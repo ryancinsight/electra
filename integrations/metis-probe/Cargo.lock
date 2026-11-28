@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -517,11 +517,11 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.7.2"
+version = "0.8.0"
 
 [[package]]
 name = "electra-board-field"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "electra-ac",
  "electra-board",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "electra-iris-ac"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "electra-ac",
  "electra-schematic",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "electra-metis-probe"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "electra-ac",
  "electra-board",
@@ -563,14 +563,14 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "aequitas",
 ]
 
 [[package]]
 name = "electra-schematic"
-version = "0.7.2"
+version = "0.8.0"
 
 [[package]]
 name = "elliptic-curve"
