@@ -1,5 +1,6 @@
-//! Exact PCB coordinates, shared copper storage and placement and routing operations.
+//! Exact PCB coordinates, shared copper storage, routing, and manufacturing operations.
 pub mod board;
+pub mod fabrication;
 pub mod geom;
 pub mod kicad;
 pub mod place;
