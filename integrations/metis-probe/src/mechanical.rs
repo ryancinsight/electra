@@ -4,6 +4,7 @@ use std::{fmt, io, path::Path};
 
 use metis_platform::Framebuffer;
 
+mod annotation;
 mod area;
 mod conversion;
 mod output;
