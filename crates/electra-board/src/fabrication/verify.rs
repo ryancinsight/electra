@@ -1,8 +1,12 @@
-use super::{FabricationError, assembly, excellon, gerber, invalid, read_text};
+use super::{
+    BoardSnapshot, FabricationError, Point, Segment, assembly, excellon, gerber, invalid, read_text,
+};
 use crate::fabrication::{Plating, gerber::FileFunction};
 use std::path::Path;
 
+const GERBER_TICK_NM: i64 = 1;
 const EXCELLON_TICK_NM: i64 = 1_000;
+const PLACEMENT_TICK_NM: i64 = 100;
 
 /// Counts and layer identities recovered from a manufacturing package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +27,74 @@ pub struct PackageSummary {
     pub grid_nm: i64,
 }
 
-/// Read and validate the internal contracts of an existing package.
-pub fn inspect_package(path: &Path) -> Result<PackageSummary, FabricationError> {
-    read_package(path)
+#[derive(Debug)]
+struct Package {
+    summary: PackageSummary,
+    pads: Vec<(String, gerber::GerberPad)>,
+    features: Vec<(String, String, Point)>,
+    holes: Vec<excellon::DrillHit>,
+    outline: Vec<Segment>,
+    placements: Vec<assembly::Placement>,
+    bom: Vec<assembly::BomGroup>,
 }
 
-fn read_package(path: &Path) -> Result<PackageSummary, FabricationError> {
+/// Read a package independently and compare it with facts extracted from its saved board.
+pub fn verify_package(
+    path: &Path,
+    expected: &BoardSnapshot,
+) -> Result<PackageSummary, FabricationError> {
+    validate_board_coordinates(expected)?;
+    let package = read_package(path)?;
+    let mut differences = Vec::new();
+    if package.summary.copper_layers != expected.layers {
+        differences.push(format!(
+            "copper layers {:?} != {:?}",
+            package.summary.copper_layers, expected.layers
+        ));
+    }
+    compare_pads(&package, expected, &mut differences);
+    compare_holes(&package, expected, &mut differences);
+    compare_outline(&package, expected, &mut differences);
+    compare_features(&package, expected, &mut differences);
+    compare_assembly(&package, expected, &mut differences);
+    if differences.is_empty() {
+        Ok(package.summary)
+    } else {
+        Err(FabricationError::Mismatch { differences })
+    }
+}
+
+fn validate_board_coordinates(snapshot: &BoardSnapshot) -> Result<(), FabricationError> {
+    let invalid_y = |point: Point| point.y_nm == i64::MIN;
+    if snapshot
+        .components
+        .iter()
+        .any(|item| invalid_y(item.position))
+        || snapshot.pads.iter().any(|item| invalid_y(item.position))
+        || snapshot.holes.iter().any(|item| invalid_y(item.position))
+        || snapshot
+            .features
+            .iter()
+            .any(|item| invalid_y(item.position))
+        || snapshot
+            .edges
+            .iter()
+            .any(|edge| invalid_y(edge.start) || invalid_y(edge.end))
+    {
+        return Err(invalid(
+            "board snapshot",
+            "coordinate cannot be transformed to fabrication coordinates",
+        ));
+    }
+    Ok(())
+}
+
+/// Read and validate the internal contracts of an existing package.
+pub fn inspect_package(path: &Path) -> Result<PackageSummary, FabricationError> {
+    Ok(read_package(path)?.summary)
+}
+
+fn read_package(path: &Path) -> Result<Package, FabricationError> {
     let layer_map = read_layer_map(path)?;
     let gerbers = gerber_files(path)?;
     let copper_files = gerbers
@@ -94,7 +160,7 @@ fn read_package(path: &Path) -> Result<PackageSummary, FabricationError> {
         .into_iter()
         .map(|(_, name, _)| name)
         .collect::<Vec<_>>();
-    Ok(PackageSummary {
+    let summary = PackageSummary {
         copper_layers,
         pad_count: pads.len(),
         plated_hole_count: holes
@@ -108,6 +174,15 @@ fn read_package(path: &Path) -> Result<PackageSummary, FabricationError> {
         bom_designator_count: bom.iter().map(|group| group.designators.len()).sum(),
         placement_count: placements.len(),
         grid_nm: EXCELLON_TICK_NM,
+    };
+    Ok(Package {
+        summary,
+        pads,
+        features,
+        holes,
+        outline,
+        placements,
+        bom,
     })
 }
 
@@ -125,7 +200,9 @@ fn layer_bindings_match(
         })
 }
 
-fn gerber_files(path: &Path) -> Result<Vec<(String, gerber::GerberLayer)>, FabricationError> {
+pub(crate) fn gerber_files(
+    path: &Path,
+) -> Result<Vec<(String, gerber::GerberLayer)>, FabricationError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(path).map_err(|source| FabricationError::Io {
         path: path.to_path_buf(),
@@ -176,6 +253,191 @@ fn read_layer_map(path: &Path) -> Result<Vec<(usize, String, String)>, Fabricati
         return Err(invalid("layer-map.csv", "layer indices must be contiguous"));
     }
     Ok(rows)
+}
+
+fn compare_pads(package: &Package, expected: &BoardSnapshot, differences: &mut Vec<String>) {
+    if package.pads.len() != expected.pads.len() {
+        differences.push(format!(
+            "pad/net count {} != {}",
+            package.pads.len(),
+            expected.pads.len()
+        ));
+    }
+    let mut matched = vec![false; package.pads.len()];
+    for pad in &expected.pads {
+        let expected_position = board_point(pad.position);
+        let found = package
+            .pads
+            .iter()
+            .enumerate()
+            .position(|(index, (layer, actual))| {
+                !matched[index]
+                    && layer == &pad.layer
+                    && actual.reference == pad.reference
+                    && actual.number == pad.number
+                    && actual.net == pad.net
+                    && actual.position.near(expected_position, GERBER_TICK_NM)
+            });
+        if let Some(index) = found {
+            matched[index] = true;
+        } else {
+            differences.push(format!(
+                "missing pad {}.{} net `{}` on {} at {},{}",
+                pad.reference,
+                pad.number,
+                pad.net,
+                pad.layer,
+                expected_position.x_nm,
+                expected_position.y_nm
+            ));
+        }
+    }
+}
+
+fn compare_holes(package: &Package, expected: &BoardSnapshot, differences: &mut Vec<String>) {
+    if package.holes.len() != expected.holes.len() {
+        differences.push(format!(
+            "hole count {} != {}",
+            package.holes.len(),
+            expected.holes.len()
+        ));
+    }
+    let mut matched = vec![false; package.holes.len()];
+    for hole in &expected.holes {
+        let position = board_point(hole.position);
+        let found = package
+            .holes
+            .iter()
+            .enumerate()
+            .position(|(index, actual)| {
+                !matched[index]
+                    && actual.plating == hole.plating
+                    && actual.diameter_nm.abs_diff(hole.diameter_nm)
+                        <= EXCELLON_TICK_NM.unsigned_abs()
+                    && actual.position.near(position, EXCELLON_TICK_NM)
+            });
+        if let Some(index) = found {
+            matched[index] = true;
+        } else {
+            differences.push(format!(
+                "missing {:?} {} nm hole at {},{}",
+                hole.plating, hole.diameter_nm, position.x_nm, position.y_nm
+            ));
+        }
+    }
+}
+
+fn compare_outline(package: &Package, expected: &BoardSnapshot, differences: &mut Vec<String>) {
+    if package.outline.len() != expected.edges.len() {
+        differences.push(format!(
+            "outline segment count {} != {}",
+            package.outline.len(),
+            expected.edges.len()
+        ));
+        return;
+    }
+    let wanted = expected
+        .edges
+        .iter()
+        .map(|edge| Segment::new(board_point(edge.start), board_point(edge.end)))
+        .collect::<Vec<_>>();
+    let mut matched = vec![false; package.outline.len()];
+    for edge in wanted {
+        let found = package
+            .outline
+            .iter()
+            .enumerate()
+            .position(|(index, actual)| !matched[index] && actual.near(edge, GERBER_TICK_NM));
+        if let Some(index) = found {
+            matched[index] = true;
+        } else {
+            differences.push(format!("missing outline segment {edge:?}"));
+        }
+    }
+}
+
+fn compare_features(package: &Package, expected: &BoardSnapshot, differences: &mut Vec<String>) {
+    if package.features.len() != expected.features.len() {
+        differences.push(format!(
+            "routed feature count {} != {}",
+            package.features.len(),
+            expected.features.len()
+        ));
+    }
+    let mut matched = vec![false; package.features.len()];
+    for feature in &expected.features {
+        let point = board_point(feature.position);
+        let found =
+            package
+                .features
+                .iter()
+                .enumerate()
+                .position(|(index, (layer, net, actual))| {
+                    !matched[index]
+                        && layer == &feature.layer
+                        && net == &feature.net
+                        && actual.near(point, GERBER_TICK_NM)
+                });
+        if let Some(index) = found {
+            matched[index] = true;
+        } else {
+            differences.push(format!(
+                "missing {} feature for `{}` at {},{}",
+                feature.layer, feature.net, point.x_nm, point.y_nm
+            ));
+        }
+    }
+}
+
+fn compare_assembly(package: &Package, expected: &BoardSnapshot, differences: &mut Vec<String>) {
+    let expected_placements = expected
+        .components
+        .iter()
+        .filter(|item| !item.exclude_position && !item.dnp)
+        .collect::<Vec<_>>();
+    if package.placements.len() != expected_placements.len() {
+        differences.push(format!(
+            "placement count {} != {}",
+            package.placements.len(),
+            expected_placements.len()
+        ));
+    }
+    let mut matched = vec![false; package.placements.len()];
+    for component in expected_placements {
+        let point = board_point(component.position);
+        let found = package
+            .placements
+            .iter()
+            .enumerate()
+            .position(|(index, actual)| {
+                !matched[index]
+                    && actual.reference == component.reference
+                    && actual.value == token(&component.value)
+                    && actual.footprint == token(&component.footprint)
+                    && actual.position.near(point, PLACEMENT_TICK_NM)
+                    && actual.rotation_units.abs_diff(component.rotation_units) <= 1
+                    && actual.side == component.side
+            });
+        if let Some(index) = found {
+            matched[index] = true;
+        } else {
+            differences.push(format!(
+                "placement {} position/rotation/side differs",
+                component.reference
+            ));
+        }
+    }
+    let expected_bom = assembly::bom_from_snapshot(expected);
+    if package.bom != expected_bom {
+        differences.push("BOM groups or designators differ".to_owned());
+    }
+}
+
+fn board_point(point: Point) -> Point {
+    Point::new(point.x_nm, -point.y_nm)
+}
+fn token(value: &str) -> String {
+    value.replace(' ', "_")
 }
 
 #[cfg(test)]
