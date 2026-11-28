@@ -13,11 +13,17 @@ import time
 
 
 def replay(editor, cli):
+    class Point(ctypes.Structure):
+        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
     user = ctypes.WinDLL("user32", use_last_error=True)
     user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user.FindWindowW.restype = wintypes.HWND
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(Point)]
+    user.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "channels.elcp"
         process = subprocess.Popen([editor, path], stdout=subprocess.PIPE, text=True)
@@ -43,10 +49,20 @@ def replay(editor, cli):
                 post(0x100, code, 1)
                 post(0x101, code, 0xC0000001)
 
-            def click(row):
-                point = 24 | ((72 + 22 * row + 8) << 16)
-                post(0x201, 1, point)
-                post(0x202, 0, point)
+            def select(row):
+                key(0x24)  # Home
+                for _ in range(row):
+                    key(0x28)  # Down
+
+            def click(x, y):
+                point = Point(x, y)
+                assert user.ClientToScreen(hwnd, ctypes.byref(point))
+                user.SetForegroundWindow(hwnd)
+                assert user.SetCursorPos(point.x, point.y)
+                client = x | (y << 16)
+                post(0x0200, 0, client)
+                post(0x0201, 1, client)
+                post(0x0202, 0, client)
 
             def command(text, expected=None):
                 for character in text:
@@ -62,17 +78,17 @@ def replay(editor, cli):
             command("place A")
             command("place B")
             command("bus taps 4 2")
-            click(6)
+            select(6)
             command("wire 1")
-            click(4)
+            select(4)
             command("wire off")
             faults = command("erc", "ERC [")
             assert "OutputConflict" in faults and "Unconnected" in faults
             command("wire 2")
-            click(6)
+            select(6)
             command("wire 3")
             assert command("erc", "ERC") == "ERC []"
-            click(5)
+            select(5)
             key(0x26)  # Focus the A load using native Up navigation.
             command("label A/TAP")
             command("bind R2k 1 2")
@@ -87,7 +103,7 @@ def replay(editor, cli):
             command("open")
             command("save")
             assert path.read_bytes() == edited
-            click(4)
+            select(4)
             assert command("inspect", "sheet") == "sheet A part 3 pin 1 model R2k [1, 2]"
             assert command("lanes taps", "lanes") == "lanes 4 2"
             assert command("junction 2", "pins") == "pins 2.2 3.1"
@@ -109,9 +125,7 @@ def replay(editor, cli):
             path.with_suffix(".rail").write_bytes(fixture.read_bytes())
             for mode, zoom in [("drop", 1), ("thermal", 2)]:
                 command(f"field {mode} {zoom}", f"field {mode} zoom {zoom}")
-                point = (380 + 36 * zoom) | ((320 + 12 * zoom) << 16)
-                post(0x201, 1, point)
-                post(0x202, 0, point)
+                click(380 + 36 * zoom, 320 + 12 * zoom)
                 sample = lines.get(timeout=15)
                 match = re.fullmatch(r"net 7 x=(\S+) mm y=(\S+) mm drop=(\S+) V rise=(\S+) K", sample)
                 assert match, sample
