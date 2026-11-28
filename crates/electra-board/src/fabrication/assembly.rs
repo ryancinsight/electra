@@ -1,4 +1,5 @@
 use super::{FabricationError, Point, Side, decimal_scaled, invalid};
+use crate::fabrication::snapshot::csv_row;
 use std::path::Path;
 
 /// Counts recovered from one KiCad ASCII placement file.
@@ -37,6 +38,13 @@ pub(crate) struct Placement {
     pub(crate) position: Point,
     pub(crate) rotation_units: i64,
     pub(crate) side: Side,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BomGroup {
+    pub(crate) designators: Vec<String>,
+    pub(crate) value: String,
+    pub(crate) footprint: String,
 }
 
 pub(crate) fn parse_placements(
@@ -111,4 +119,68 @@ pub(crate) fn parse_placements(
 
 fn decimal_places(value: &str) -> Option<usize> {
     value.split_once('.').map(|(_, fraction)| fraction.len())
+}
+
+pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, FabricationError> {
+    let mut lines = source.lines();
+    if lines.next() != Some("Designators,Value,Footprint,Quantity") {
+        return Err(invalid(artifact, "unexpected BOM header"));
+    }
+    let mut groups = Vec::new();
+    for (index, line) in lines.enumerate() {
+        let row = csv_row(line, artifact)?;
+        if row.len() != 4 {
+            return Err(invalid(
+                artifact,
+                format!("BOM row {} needs four fields", index + 2),
+            ));
+        }
+        let mut designators = row[0].split(';').map(str::to_owned).collect::<Vec<_>>();
+        if designators.iter().any(String::is_empty) {
+            return Err(invalid(artifact, "BOM designator is empty"));
+        }
+        designators.sort();
+        let quantity = row[3]
+            .parse::<usize>()
+            .map_err(|_| invalid(artifact, "invalid BOM quantity"))?;
+        if quantity != designators.len() {
+            return Err(invalid(
+                artifact,
+                "BOM quantity differs from its designator count",
+            ));
+        }
+        groups.push(BomGroup {
+            designators,
+            value: row[1].clone(),
+            footprint: row[2].clone(),
+        });
+    }
+    groups.sort();
+    Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POS: &str = "### Printed by KiCad version 9.0.2\n## Unit = mm, Angle = deg.\n## Side : All\n# Ref Val Package PosX PosY Rot Side\nJ3 Dual Dual 32.0000 -18.0000 90.0000 bottom\n## End\n";
+
+    #[test]
+    fn rejects_wrong_units_side_and_bom_quantity() {
+        let inches = POS.replace("Unit = mm", "Unit = inches");
+        assert!(matches!(
+            parse_placements(&inches, "placement.pos"),
+            Err(FabricationError::Invalid { .. })
+        ));
+        let wrong_side = POS.replace("bottom", "left");
+        assert!(matches!(
+            parse_placements(&wrong_side, "placement.pos"),
+            Err(FabricationError::Invalid { .. })
+        ));
+        let bom = "Designators,Value,Footprint,Quantity\n\"J1;J2\",\"Dual\",\"Dual\",\"1\"\n";
+        assert!(matches!(
+            parse_bom(bom, "bom.csv"),
+            Err(FabricationError::Invalid { .. })
+        ));
+    }
 }
