@@ -19,6 +19,7 @@ from pathlib import Path
 
 
 CLEANUP_TIMEOUT_SECONDS = 5.0
+RSS_SAMPLE_SECONDS = 0.001
 
 
 @dataclass(frozen=True)
@@ -144,15 +145,22 @@ def _measure_posix(
             stderr=stderr_file,
             start_new_session=True,
         )
-        _, status, usage = os.wait4(process.pid, 0)
+        peak = 0
+        while True:
+            peak = max(peak, _linux_group_rss(process.pid))
+            waited, status, usage = os.wait4(process.pid, os.WNOHANG)
+            if waited == process.pid:
+                break
+            time.sleep(RSS_SAMPLE_SECONDS)
         elapsed = time.perf_counter_ns() - started
         process.returncode = os.waitstatus_to_exitcode(status)
         _retire_posix_group(process.pid)
         stdout_file.seek(0)
         stderr_file.seek(0)
-        peak = int(usage.ru_maxrss)
+        direct_peak = int(usage.ru_maxrss)
         if platform.system() != "Darwin":
-            peak *= 1024
+            direct_peak *= 1024
+        peak = max(peak, direct_peak)
         return ProcessReading(
             elapsed,
             peak,
@@ -160,6 +168,28 @@ def _measure_posix(
             stdout_file.read(),
             stderr_file.read(),
         )
+
+
+def _linux_group_rss(group: int) -> int:
+    """Sample aggregate resident bytes for live members of one process group."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return 0
+    resident_pages = 0
+    for stat in proc.glob("[0-9]*/stat"):
+        try:
+            stat_text = stat.read_text(encoding="utf-8")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        suffix = stat_text.rsplit(") ", 1)[1].split()
+        if int(suffix[2]) != group or suffix[0] == "Z":
+            continue
+        try:
+            statm_text = (stat.parent / "statm").read_text(encoding="utf-8")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        resident_pages += int(statm_text.split()[1])
+    return resident_pages * int(os.sysconf("SC_PAGE_SIZE"))
 
 
 def _retire_posix_group(group: int) -> None:
@@ -183,11 +213,12 @@ def _posix_group_is_live(group: int) -> bool:
     if proc.is_dir():
         for stat in proc.glob("[0-9]*/stat"):
             try:
-                suffix = stat.read_text(encoding="utf-8").rsplit(") ", 1)[1].split()
-                if int(suffix[2]) == group and suffix[0] != "Z":
-                    return True
-            except (FileNotFoundError, IndexError, ValueError):
+                stat_text = stat.read_text(encoding="utf-8")
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+            suffix = stat_text.rsplit(") ", 1)[1].split()
+            if int(suffix[2]) == group and suffix[0] != "Z":
+                return True
         return False
     try:
         os.killpg(group, 0)
@@ -228,6 +259,7 @@ def machine_identity(root: Path, manifest: dict[str, object]) -> dict[str, objec
         "python": sys.version.splitlines()[0],
         "timer_resolution_ns": math.ceil(time.get_clock_info("perf_counter").resolution * 1e9),
         "memory_page_bytes": int(mmap.PAGESIZE),
+        "memory_metric": _memory_metric(),
     }
     if os.name == "nt":
         import winreg
@@ -268,3 +300,11 @@ def machine_identity(root: Path, manifest: dict[str, object]) -> dict[str, objec
     )
     identity["kicad"] = _run_text([str(kicad), "version"], root)
     return identity
+
+
+def _memory_metric() -> str:
+    if os.name == "nt":
+        return "aggregate peak committed bytes from Windows Job Object"
+    if platform.system() == "Linux":
+        return "max of nominal 1 ms process-group RSS samples and wait4 root high-water"
+    return "wait4 direct-process maximum resident set size"
