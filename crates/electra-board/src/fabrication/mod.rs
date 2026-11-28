@@ -4,12 +4,16 @@ mod error;
 mod excellon;
 mod gerber;
 mod snapshot;
+mod verify;
 
 pub use assembly::{PlacementSummary, inspect_placement};
 pub use error::FabricationError;
 pub use excellon::{DrillSummary, inspect_excellon};
 pub use gerber::{GerberSummary, inspect_gerber};
 pub use snapshot::{BoardSnapshot, Component, CopperFeature, Hole, Pad, Plating, Side};
+pub use verify::{PackageSummary, inspect_package};
+
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Point {
@@ -89,4 +93,11 @@ fn decimal_scaled(text: &str, scale: i64, artifact: &str) -> Result<i64, Fabrica
     }
     let value = numerator / divisor;
     Ok(if negative { -value } else { value })
+}
+
+fn read_text(path: &Path) -> Result<String, FabricationError> {
+    std::fs::read_to_string(path).map_err(|source| FabricationError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
