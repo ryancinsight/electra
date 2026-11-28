@@ -29,3 +29,11 @@ of each connector and rejects displacements or rotations of two ticks. KiCad 9.0
 0.05 mm above the outer copper to each model's specified mounting offset. The reader
 checks the bottom-side flip as well as the rotations. The test also rejects an occupied
 export path and verifies that its contents survive. [KiCad 9.0.2 placement convention](https://github.com/KiCad/kicad-source-mirror/blob/9.0.2/pcbnew/exporters/step/step_pcb_model.cpp#L2807-L2868)
+
+Export located triangle facets with the independent reader:
+
+```text
+python integrations/kicad-board/mechanical/readback.py ASSEMBLY.step ASSEMBLY.mesh
+```
+
+The stream stores millimetre vertices grouped by occurrence and copper elevation.
