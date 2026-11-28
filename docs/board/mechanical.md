@@ -1,0 +1,31 @@
+# Mechanical assembly readback
+
+Build `cargo build --locked -p electra-board --bin electra-step`. With KiCad 9 on PATH,
+run `electra-step BOARD.kicad_pcb ASSEMBLY.step` to export the saved board, routed copper,
+pads, zones, holes and resolved component models at PCB origin (0, 0). Use a new output
+path. KiCad prints model resolution diagnostics during export.
+
+The independent reader uses OpenCASCADE through `cadquery-ocp-novtk==8.0.1.1.0`.
+In that Python environment, run the following with the Python interpreter that provides
+KiCad 9 pcbnew and an absolute path to the Electra executable.
+
+```text
+python integrations/kicad-board/mechanical/qualify.py KICAD_PYTHON ELECTRA_STEP
+```
+
+The coupon has a 40 × 27 mm outline with a 10 × 9 mm notch. Four 35 µm copper foils
+surround three cores of 0.40, 0.66 and 0.40 mm. The reader measures exact B-rep vertices and
+substrate volume before any display tessellation. It verifies millimetres, the reversal
+of PCB Y in the STEP frame and four track positions at their expected elevations.
+The two keyed connectors have a 5 mm directed datum edge and a 2.5 mm body height.
+
+| Connector | Reimported mounting datum XYZ (mm) | Directed edge angle | Outer face Z (mm) |
+| --- | --- | ---: | ---: |
+| J1, front | 10.000, −9.000, 2.115 | +29.000° | 4.615 |
+| J2, back | 25.000, −15.000, −0.835 | −17.000° | −3.335 |
+
+The drawing acceptance ticks are 0.001 mm and 0.001°. The fixture checks all ten vertices
+of each connector and rejects displacements or rotations of two ticks. KiCad 9.0.2 adds
+0.05 mm above the outer copper to each model's specified mounting offset. The reader
+checks the bottom-side flip as well as the rotations. The test also rejects an occupied
+export path and verifies that its contents survive. [KiCad 9.0.2 placement convention](https://github.com/KiCad/kicad-source-mirror/blob/9.0.2/pcbnew/exporters/step/step_pcb_model.cpp#L2807-L2868)
