@@ -52,6 +52,9 @@ def run_edits(project, actions, reader):
                 action["position"],
                 locked=action.get("locked", False),
             )
+        elif op == "value":
+            occurrence = int(action["occurrence"])
+            project.set_value(occurrence, str(action["value"]))
         elif op in ("track", "via", "zone", "keepout"):
             net = None if op == "keepout" else board.FindNet(action["net"])
             if op != "keepout" and net is None:
@@ -111,6 +114,11 @@ def main():
     check = subs.add_parser("check")
     check.add_argument("--pair-binary", default="electra-pair")
     check.add_argument("--copper-binary", default="electra-copper")
+    desktop = subs.add_parser("desktop")
+    desktop.add_argument("output_dir", type=Path)
+    desktop.add_argument("--actions", type=Path)
+    desktop.add_argument("--kicad-cli", default="kicad-cli")
+    desktop.add_argument("--reader", default="electra-fabrication")
     args = parser.parse_args()
     if args.op == "init":
         if (
@@ -154,6 +162,30 @@ def main():
         )
         return 0
     project = Project.open(args.board, args.bindings)
+    if args.op == "desktop":
+        from .desktop_workflow import run_saved_project
+
+        expected_values = {}
+        if args.actions is not None:
+            actions = json.loads(args.actions.read_text())
+            run_edits(project, actions, "electra-pin-table")
+            expected_values = {
+                int(action["occurrence"]): str(action["value"])
+                for action in actions
+                if action["op"] == "value"
+            }
+            save(project.board, args.board)
+
+        package = run_saved_project(
+            args.board,
+            args.bindings,
+            args.output_dir,
+            kicad_cli=args.kicad_cli,
+            reader=args.reader,
+            expected_values=expected_values,
+        )
+        print(json.dumps(package, sort_keys=True))
+        return 0
     if args.op == "bind":
         candidates = [
             f
