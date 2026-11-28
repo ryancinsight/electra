@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import signal
+import subprocess
 import sys
 import unittest
-import ctypes
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from process_resource import file_identity, measure_process, verify_file_identities
+from process_resource import (
+    _linux_group_rss,
+    _memory_metric,
+    _posix_group_is_live,
+    file_identity,
+    measure_process,
+    verify_file_identities,
+)
 
 
 class ProcessMeasurementTests(unittest.TestCase):
@@ -95,6 +105,92 @@ class ArtifactIdentityTests(unittest.TestCase):
             verify_file_identities({}, [artifact])
         with self.assertRaisesRegex(ValueError, "identity changed"):
             verify_file_identities({str(artifact.resolve()): "0" * 64}, [artifact])
+
+
+class ProcParsingTests(unittest.TestCase):
+    def test_platform_memory_metric_names_the_observed_scope(self) -> None:
+        with (
+            patch("process_resource.os.name", "posix"),
+            patch("process_resource.platform.system", return_value="Linux"),
+        ):
+            self.assertIn("process-group RSS", _memory_metric())
+        with (
+            patch("process_resource.os.name", "posix"),
+            patch("process_resource.platform.system", return_value="Darwin"),
+        ):
+            self.assertEqual(_memory_metric(), "wait4 direct-process maximum resident set size")
+
+    def test_vanishing_proc_member_is_not_a_sampling_failure(self) -> None:
+        stat = Path("/proc/123/stat")
+        with (
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "glob", return_value=[stat]),
+            patch.object(
+                Path,
+                "read_text",
+                side_effect=["123 (child) S 1 123", ProcessLookupError(3, "vanished")],
+            ),
+            patch("process_resource.os.sysconf", create=True, return_value=4096),
+        ):
+            self.assertEqual(_linux_group_rss(123), 0)
+
+        with (
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "glob", return_value=[stat]),
+            patch.object(Path, "read_text", side_effect=ProcessLookupError(3, "vanished")),
+        ):
+            self.assertFalse(_posix_group_is_live(123))
+
+    def test_malformed_proc_member_is_reported(self) -> None:
+        stat = Path("/proc/123/stat")
+        with (
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "glob", return_value=[stat]),
+            patch.object(Path, "read_text", return_value="malformed"),
+            self.assertRaises(IndexError),
+        ):
+            _linux_group_rss(123)
+
+        with (
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "glob", return_value=[stat]),
+            patch.object(Path, "read_text", return_value="malformed"),
+            self.assertRaises(IndexError),
+        ):
+            _posix_group_is_live(123)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc evidence")
+class LinuxResidentMemoryTests(unittest.TestCase):
+    def test_process_group_sampler_observes_a_live_descendant(self) -> None:
+        descendant = (
+            "import sys; held=bytearray(4*1024*1024); "
+            "print('ready', flush=True); sys.stdin.read(1)"
+        )
+        source = (
+            "import subprocess, sys; "
+            f"child=subprocess.Popen([sys.executable, '-c', {descendant!r}], "
+            "stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); "
+            "print(child.stdout.readline().strip(), flush=True); sys.stdin.read(1); "
+            "child.stdin.write('x'); child.stdin.flush(); raise SystemExit(child.wait())"
+        )
+        root = subprocess.Popen(
+            [sys.executable, "-c", source],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            self.assertEqual(root.stdout.readline(), "ready\n")
+            self.assertGreater(_linux_group_rss(root.pid), 0)
+            root.stdin.write("x")
+            root.stdin.flush()
+            self.assertEqual(root.wait(timeout=5), 0)
+        finally:
+            if root.poll() is None:
+                os.killpg(root.pid, signal.SIGKILL)
+                root.wait(timeout=5)
 
 
 if __name__ == "__main__":
