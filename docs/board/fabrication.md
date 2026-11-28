@@ -5,9 +5,7 @@ back through Rust parsers before accepting the package. The reader does not use
 an expected-output manifest. Its comparison input contains raw board facts
 extracted through KiCad's Python API.
 
-## Production API
-
-KiCad's Python interpreter loads the saved board and calls the adapter:
+## Export from KiCad's Python interpreter
 
 ```python
 from electra_pcb.fabricator import export
@@ -88,3 +86,5 @@ copper pads, four plated holes, one non-plated hole, four BOM designators, and
 four placements. It then changes a Gerber net, reroutes the profile while
 retaining its bounds, changes a drill diameter, changes a BOM designator, and
 changes a placement side. Every changed package must be rejected.
+
+The deadline replay also checks that an interrupted export leaves the requested package path absent. The saved board remains available for the successful export.
