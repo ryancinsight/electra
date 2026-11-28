@@ -148,6 +148,27 @@ pub(crate) fn bom_from_snapshot(snapshot: &BoardSnapshot) -> Vec<BomGroup> {
     result
 }
 
+pub(crate) fn write_bom(groups: &[BomGroup]) -> String {
+    let mut output = String::from("Designators,Value,Footprint,Quantity\n");
+    for group in groups {
+        let fields = [
+            group.designators.join(";"),
+            group.value.clone(),
+            group.footprint.clone(),
+            group.designators.len().to_string(),
+        ];
+        output.push_str(
+            &fields
+                .iter()
+                .map(|field| csv_field(field))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        output.push('\n');
+    }
+    output
+}
+
 pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, FabricationError> {
     let mut lines = source.lines();
     if lines.next() != Some("Designators,Value,Footprint,Quantity") {
@@ -184,6 +205,10 @@ pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, F
     }
     groups.sort();
     Ok(groups)
+}
+
+fn csv_field(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 #[cfg(test)]

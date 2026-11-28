@@ -26,6 +26,15 @@ pub enum FabricationError {
         /// Standard error emitted by KiCad.
         stderr: String,
     },
+    /// KiCad exceeded the export deadline and was terminated.
+    CommandTimeout {
+        /// Executable operation.
+        operation: String,
+        /// Configured deadline in seconds.
+        seconds: u64,
+        /// Standard error captured before termination.
+        stderr: String,
+    },
     /// Independent readback differs from the saved board.
     Mismatch {
         /// All observed differences.
@@ -47,6 +56,17 @@ impl fmt::Display for FabricationError {
                 "{operation} returned {status}: {}",
                 stderr.trim()
             ),
+            Self::CommandTimeout {
+                operation,
+                seconds,
+                stderr,
+            } => {
+                write!(
+                    formatter,
+                    "{operation} exceeded its {seconds}-second deadline: {}",
+                    stderr.trim()
+                )
+            }
             Self::Mismatch { differences } => {
                 write!(
                     formatter,
@@ -62,7 +82,10 @@ impl std::error::Error for FabricationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Invalid { .. } | Self::Command { .. } | Self::Mismatch { .. } => None,
+            Self::Invalid { .. }
+            | Self::Command { .. }
+            | Self::CommandTimeout { .. }
+            | Self::Mismatch { .. } => None,
         }
     }
 }

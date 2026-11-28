@@ -1,7 +1,8 @@
-//! Manufacturing-package format parsing.
+//! Manufacturing-package export and independent KiCad output readback.
 mod assembly;
 mod error;
 mod excellon;
+mod export;
 mod gerber;
 mod snapshot;
 mod verify;
@@ -9,6 +10,7 @@ mod verify;
 pub use assembly::{PlacementSummary, inspect_placement};
 pub use error::FabricationError;
 pub use excellon::{DrillSummary, inspect_excellon};
+pub use export::export_package;
 pub use gerber::{GerberSummary, inspect_gerber};
 pub use snapshot::{BoardSnapshot, Component, CopperFeature, Hole, Pad, Plating, Side};
 pub use verify::{PackageSummary, inspect_package, verify_package};
@@ -19,17 +21,6 @@ use std::path::Path;
 pub(crate) struct Point {
     x_nm: i64,
     y_nm: i64,
-}
-
-impl Point {
-    const fn new(x_nm: i64, y_nm: i64) -> Self {
-        Self { x_nm, y_nm }
-    }
-
-    fn near(self, other: Self, tick_nm: i64) -> bool {
-        self.x_nm.abs_diff(other.x_nm) <= tick_nm.unsigned_abs()
-            && self.y_nm.abs_diff(other.y_nm) <= tick_nm.unsigned_abs()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,11 +47,29 @@ impl Segment {
     }
 }
 
+impl Point {
+    const fn new(x_nm: i64, y_nm: i64) -> Self {
+        Self { x_nm, y_nm }
+    }
+
+    fn near(self, other: Self, tick_nm: i64) -> bool {
+        self.x_nm.abs_diff(other.x_nm) <= tick_nm.unsigned_abs()
+            && self.y_nm.abs_diff(other.y_nm) <= tick_nm.unsigned_abs()
+    }
+}
+
 fn invalid(artifact: impl Into<String>, reason: impl Into<String>) -> FabricationError {
     FabricationError::Invalid {
         artifact: artifact.into(),
         reason: reason.into(),
     }
+}
+
+fn read_text(path: &Path) -> Result<String, FabricationError> {
+    std::fs::read_to_string(path).map_err(|source| FabricationError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn decimal_scaled(text: &str, scale: i64, artifact: &str) -> Result<i64, FabricationError> {
@@ -103,11 +112,4 @@ fn decimal_scaled(text: &str, scale: i64, artifact: &str) -> Result<i64, Fabrica
     }
     let value = numerator / divisor;
     Ok(if negative { -value } else { value })
-}
-
-fn read_text(path: &Path) -> Result<String, FabricationError> {
-    std::fs::read_to_string(path).map_err(|source| FabricationError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
 }
