@@ -4,6 +4,7 @@ use std::fmt;
 
 mod area;
 mod parser;
+pub mod projection;
 
 #[cfg(test)]
 mod tests;
@@ -64,6 +65,11 @@ impl FacetMesh {
     }
 }
 
+fn is_copper(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("copper_"))
+}
+
 /// A malformed facet exchange record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshError {
@@ -94,3 +100,23 @@ impl fmt::Display for MeshError {
 }
 
 impl std::error::Error for MeshError {}
+
+/// Failure to produce a mechanical preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderError {
+    /// No facets were supplied.
+    EmptyMesh,
+    /// A body name or geometry value changed after validation.
+    InvalidMesh,
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::EmptyMesh => "mechanical mesh contains no facets",
+            Self::InvalidMesh => "mechanical mesh contains invalid geometry",
+        })
+    }
+}
+
+impl std::error::Error for RenderError {}
