@@ -22,6 +22,7 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from allocation_resource import measure_allocations
 from process_resource import (
     file_identity,
     machine_identity,
@@ -323,6 +324,18 @@ def derive(args: argparse.Namespace) -> int:
     return 0
 
 
+def allocations(args: argparse.Namespace) -> int:
+    """Count Linux process-tree allocation traffic separately from timing."""
+    if os.name == "nt":
+        raise RuntimeError("DHAT allocation measurement requires Linux")
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    verify_file_identities(manifest.get("artifacts"), artifact_paths(manifest))
+    environment = dict(os.environ)
+    environment["CARGO_TARGET_DIR"] = str(manifest["target_dir"])
+    environment["PATH"] = str(manifest["kicad_bin"]) + os.pathsep + environment.get("PATH", "")
+    return measure_allocations(args, ROOT, workload_commands(manifest), environment)
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     modes = result.add_subparsers(dest="mode", required=True)
@@ -344,6 +357,18 @@ def parser() -> argparse.ArgumentParser:
     capacity.add_argument("--calibration", type=Path, required=True)
     capacity.add_argument("--output", type=Path, required=True)
     capacity.set_defaults(handler=derive)
+    heap = modes.add_parser("allocations", help="count Linux process-tree heap traffic")
+    heap.add_argument("--manifest", type=Path, required=True)
+    heap.add_argument("--valgrind", default="valgrind")
+    heap.add_argument(
+        "--expected-processes",
+        action="append",
+        default=[],
+        metavar="WORKLOAD=COUNT",
+    )
+    heap.add_argument("--output-dir", type=Path, required=True)
+    heap.add_argument("--output", type=Path, required=True)
+    heap.set_defaults(handler=allocations)
     return result
 
 

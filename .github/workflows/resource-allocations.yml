@@ -1,0 +1,132 @@
+name: Resource allocation evidence
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/resource-allocations.yml'
+      - 'scripts/measure-resource-budgets.py'
+      - 'scripts/allocation_resource.py'
+      - 'scripts/process_resource.py'
+      - 'scripts/tests/test_process_resource.py'
+      - 'scripts/tests/test_resource_allocations.py'
+      - 'scripts/tests/test_resource_workloads.py'
+
+permissions:
+  contents: read
+
+jobs:
+  allocations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+    steps:
+      - name: Install Git for a revision-addressed checkout
+        run: apt-get update -qq && apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install the pinned measurement environment
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git kicad python3 valgrind
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.97.0
+          . "$HOME/.cargo/env"
+          curl -fsSL --retry 2 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.143/cargo-nextest-0.9.143-x86_64-unknown-linux-musl.tar.gz -o /tmp/nextest.tar.gz
+          echo "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389  /tmp/nextest.tar.gz" | sha256sum --check
+          tar -xzf /tmp/nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
+          cargo fetch --locked
+
+      - name: Record the allocation host
+        run: |
+          . "$HOME/.cargo/env"
+          {
+            uname -a
+            cat /etc/os-release
+            lscpu
+            rustc -Vv
+            cargo nextest --version
+            kicad-cli version
+            valgrind --version
+            getconf PAGESIZE
+          } > "$RUNNER_TEMP/electra-resource-machine.txt"
+
+      - name: Falsify workload and log oracles
+        run: |
+          python3 -B -m unittest \
+            scripts/tests/test_process_resource.py \
+            scripts/tests/test_resource_allocations.py \
+            scripts/tests/test_resource_workloads.py
+
+      - name: Build the release workloads
+        run: |
+          . "$HOME/.cargo/env"
+          python3 scripts/measure-resource-budgets.py prepare \
+            --target-dir "$GITHUB_WORKSPACE/target" \
+            --kicad-bin /usr/bin \
+            --kicad-python /usr/bin/python3 \
+            --output "$RUNNER_TEMP/electra-resource-manifest.json"
+
+      - name: Measure warmed native capacities
+        run: |
+          . "$HOME/.cargo/env"
+          python3 scripts/measure-resource-budgets.py sample \
+            --manifest "$RUNNER_TEMP/electra-resource-manifest.json" \
+            --phase calibration --warmups 1 --repetitions 5 \
+            --output "$RUNNER_TEMP/electra-resource-calibration.json"
+          python3 scripts/measure-resource-budgets.py derive \
+            --calibration "$RUNNER_TEMP/electra-resource-calibration.json" \
+            --output "$RUNNER_TEMP/electra-resource-budgets.json"
+          python3 scripts/measure-resource-budgets.py sample \
+            --manifest "$RUNNER_TEMP/electra-resource-manifest.json" \
+            --phase holdout --warmups 1 --repetitions 3 \
+            --budgets "$RUNNER_TEMP/electra-resource-budgets.json" \
+            --output "$RUNNER_TEMP/electra-resource-holdout.json"
+
+      - name: Count allocation traffic
+        run: |
+          . "$HOME/.cargo/env"
+          python3 scripts/measure-resource-budgets.py allocations \
+            --manifest "$RUNNER_TEMP/electra-resource-manifest.json" \
+            --expected-processes linear=1 \
+            --expected-processes nonlinear=3 \
+            --expected-processes board=56 \
+            --output-dir "$RUNNER_TEMP/electra-valgrind" \
+            --output "$RUNNER_TEMP/electra-resource-allocations.json"
+          {
+            echo '### Resource allocation evidence'
+            echo '```json'
+            cat "$RUNNER_TEMP/electra-resource-allocations.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage raw allocation evidence
+        id: evidence
+        if: always()
+        run: |
+          evidence="$GITHUB_WORKSPACE/electra-resource-evidence"
+          mkdir "$evidence"
+          for path in \
+            "$RUNNER_TEMP/electra-resource-machine.txt" \
+            "$RUNNER_TEMP/electra-resource-manifest.json" \
+            "$RUNNER_TEMP/electra-resource-calibration.json" \
+            "$RUNNER_TEMP/electra-resource-budgets.json" \
+            "$RUNNER_TEMP/electra-resource-holdout.json" \
+            "$RUNNER_TEMP/electra-resource-allocations.json" \
+            "$RUNNER_TEMP/electra-valgrind"
+          do
+            if [ -e "$path" ]; then cp -a "$path" "$evidence/"; fi
+          done
+          echo "path=$evidence" >> "$GITHUB_OUTPUT"
+
+      - name: Upload allocation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: electra-resource-allocations
+          path: ${{ steps.evidence.outputs.path }}
+          if-no-files-found: error
