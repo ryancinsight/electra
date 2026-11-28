@@ -1,9 +1,11 @@
 //! Manufacturing-package format parsing.
 mod error;
 mod gerber;
+mod snapshot;
 
 pub use error::FabricationError;
 pub use gerber::{GerberSummary, inspect_gerber};
+pub use snapshot::{BoardSnapshot, Component, CopperFeature, Hole, Pad, Plating, Side};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Point {
