@@ -1,9 +1,11 @@
 //! Manufacturing-package format parsing.
+mod assembly;
 mod error;
 mod excellon;
 mod gerber;
 mod snapshot;
 
+pub use assembly::{PlacementSummary, inspect_placement};
 pub use error::FabricationError;
 pub use excellon::{DrillSummary, inspect_excellon};
 pub use gerber::{GerberSummary, inspect_gerber};
