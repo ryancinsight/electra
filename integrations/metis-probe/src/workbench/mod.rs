@@ -121,6 +121,12 @@ impl<'a> Workbench<'a> {
                 let name = words
                     .next()
                     .ok_or("enter a model and its two ordered pins")?;
+                let name = match name {
+                    "v2" => "V2",
+                    "r1k" => "R1k",
+                    "r2k" => "R2k",
+                    name => name,
+                };
                 dc::part(name)?;
                 let pins = words
                     .map(str::parse)
@@ -243,3 +249,6 @@ fn save(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod recovery;
