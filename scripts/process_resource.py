@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -28,6 +30,34 @@ class ProcessReading:
     return_code: int
     stdout: bytes
     stderr: bytes
+
+
+def file_identity(path: Path) -> str:
+    """Return the SHA-256 content identity of one pinned artifact."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_file_identities(identities: object, paths: list[Path]) -> None:
+    """Reject missing, extra, replaced, or malformed pinned artifacts."""
+    if not isinstance(identities, dict):
+        raise ValueError("workload manifest has no artifact identities")
+    expected = {str(path.resolve()) for path in paths}
+    if set(identities) != expected:
+        raise ValueError("workload manifest artifact set does not match its entry points")
+    for path in paths:
+        resolved = path.resolve()
+        recorded = identities[str(resolved)]
+        if not isinstance(recorded, str) or file_identity(resolved) != recorded:
+            raise ValueError(f"workload artifact identity changed: {resolved}")
+
+
+def positive_count(value: str) -> int:
+    """Parse a strictly positive repetition count."""
+    count = int(value)
+    if count <= 0:
+        raise argparse.ArgumentTypeError("count must be positive")
+    return count
 
 
 def _windows_job_peak(job: int, atlas_scripts: Path) -> int:
