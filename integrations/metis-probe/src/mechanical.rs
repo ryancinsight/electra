@@ -5,9 +5,11 @@ use std::{fmt, io, path::Path};
 use metis_platform::Framebuffer;
 
 mod area;
+mod conversion;
 mod output;
 mod parser;
 pub mod projection;
+mod render;
 
 #[cfg(test)]
 mod tests;
@@ -184,6 +186,31 @@ impl<'frame> MechanicalFrame<'frame> {
     /// Returns the underlying file creation, write, or flush error.
     pub fn write_ppm(&self, path: &Path) -> io::Result<()> {
         output::write_ppm(self.framebuffer, path)
+    }
+}
+
+/// Bounded software renderer for dimensioned top and oblique views.
+pub struct MechanicalRenderer {
+    framebuffer: Framebuffer,
+    depth: Vec<f64>,
+}
+
+impl MechanicalRenderer {
+    /// Standard inspectable preview width in pixels.
+    pub const WIDTH: u32 = 1400;
+    /// Standard inspectable preview height in pixels.
+    pub const HEIGHT: u32 = 820;
+
+    /// Allocates the standard Metis framebuffer and its depth buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Metis bounded-allocation error if the frame cannot be
+    /// allocated.
+    pub fn new() -> Result<Self, metis_core::error::MetisError> {
+        let framebuffer = Framebuffer::new(Self::WIDTH, Self::HEIGHT)?;
+        let depth = vec![f64::NEG_INFINITY; framebuffer.pixels().len()];
+        Ok(Self { framebuffer, depth })
     }
 }
 
