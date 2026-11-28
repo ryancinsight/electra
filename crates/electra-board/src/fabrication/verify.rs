@@ -200,7 +200,9 @@ fn layer_bindings_match(
         })
 }
 
-fn gerber_files(path: &Path) -> Result<Vec<(String, gerber::GerberLayer)>, FabricationError> {
+pub(crate) fn gerber_files(
+    path: &Path,
+) -> Result<Vec<(String, gerber::GerberLayer)>, FabricationError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(path).map_err(|source| FabricationError::Io {
         path: path.to_path_buf(),
