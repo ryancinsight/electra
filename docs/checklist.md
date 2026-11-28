@@ -153,7 +153,7 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 
 - [x] Independently read back copper layers, plated/non-plated holes and outline. Compare pad nets and drill counts exactly and feature positions within one declared export grid unit. Check BOM designators and pick-and-place position, units, rotation and board side. The four-layer export preserved six pads, four plated holes, one nonplated hole, four placements and their BOM designators. Five altered packages were rejected. [Fabrication readback results](board/fabrication.md)
 - [x] On each supported desktop OS, open an earlier project, edit a component value, re-simulate, update layout, run DRC, generate the manufacturing package and reopen it. Preserve a recoverable project after an interrupted save. Windows, Ubuntu and macOS each completed the coupled replay. A writer interrupted halfway through staging preserved the original project bytes. [Desktop results](board/desktop-workflow.md)
-- [ ] Record runtime, peak memory, allocations and return status for the pinned 10k-element linear circuit, nonlinear suite and four-layer board. Establish machine-specific budgets from release-mode runs on named hardware before RC.
+- [x] Record runtime, peak memory, allocations and return status for the pinned 10k-element linear circuit, nonlinear suite and four-layer board. Establish machine-specific budgets from release-mode runs on named hardware before RC. The three warmed release workloads returned zero on the named Linux holdout. All 60 raw heap profiles matched the reported allocation totals. [Measured capacities](resource-budgets.md)
 
 <a id="v10"></a>
 ## 1.0 · Stable release
