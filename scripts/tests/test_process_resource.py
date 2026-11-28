@@ -11,7 +11,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from process_resource import measure_process
+from process_resource import file_identity, measure_process, verify_file_identities
 
 
 class ProcessMeasurementTests(unittest.TestCase):
@@ -82,6 +82,19 @@ class ProcessMeasurementTests(unittest.TestCase):
             return kernel32.WaitForSingleObject(handle, 0) == 0x00000102
         finally:
             kernel32.CloseHandle(handle)
+
+
+class ArtifactIdentityTests(unittest.TestCase):
+    """Reject a path whose content changes after manifest creation."""
+
+    def test_replaced_artifact_fails(self) -> None:
+        artifact = SCRIPTS / "tests" / "test_process_resource.py"
+        identities = {str(artifact.resolve()): file_identity(artifact)}
+        verify_file_identities(identities, [artifact])
+        with self.assertRaisesRegex(ValueError, "artifact set"):
+            verify_file_identities({}, [artifact])
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            verify_file_identities({str(artifact.resolve()): "0" * 64}, [artifact])
 
 
 if __name__ == "__main__":
