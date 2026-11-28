@@ -1,8 +1,11 @@
 //! Triangulated mechanical assembly preview on the Iris/Metis render seam.
 
-use std::fmt;
+use std::{fmt, io, path::Path};
+
+use metis_platform::Framebuffer;
 
 mod area;
+mod output;
 mod parser;
 pub mod projection;
 
@@ -58,6 +61,16 @@ impl FacetMesh {
         parser::parse(source)
     }
 
+    /// Reads and parses a facet mesh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error or a line-addressed mesh error.
+    pub fn read(path: &Path) -> Result<Self, MeshReadError> {
+        let source = std::fs::read_to_string(path).map_err(MeshReadError::Io)?;
+        Self::parse(&source).map_err(MeshReadError::Mesh)
+    }
+
     /// Total number of surface facets across all bodies.
     #[must_use]
     pub fn triangle_count(&self) -> usize {
@@ -100,6 +113,79 @@ impl fmt::Display for MeshError {
 }
 
 impl std::error::Error for MeshError {}
+
+/// Failure while loading a facet mesh from disk.
+#[derive(Debug)]
+pub enum MeshReadError {
+    /// File-system read failure.
+    Io(io::Error),
+    /// Facet schema or geometry failure.
+    Mesh(MeshError),
+}
+
+impl fmt::Display for MeshReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "cannot read facet mesh: {error}"),
+            Self::Mesh(error) => write!(formatter, "invalid facet mesh: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Mesh(error) => Some(error),
+        }
+    }
+}
+
+/// Summary of geometry projected into the preview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewStats {
+    /// Number of bodies presented.
+    pub bodies: usize,
+    /// Number of triangulated facets presented.
+    pub triangles: usize,
+    /// Assembly extent along X in millimetres.
+    pub width_mm: f64,
+    /// Assembly extent along Y in millimetres.
+    pub height_mm: f64,
+    /// Assembly extent along Z in millimetres.
+    pub depth_mm: f64,
+    /// Pixels whose depth buffer accepted a mesh fragment.
+    pub mesh_pixels: usize,
+}
+
+/// One completed preview borrowing the renderer-owned Metis framebuffer.
+pub struct MechanicalFrame<'frame> {
+    framebuffer: &'frame Framebuffer,
+    stats: PreviewStats,
+}
+
+impl<'frame> MechanicalFrame<'frame> {
+    /// Rendered Metis framebuffer.
+    #[must_use]
+    pub const fn framebuffer(&self) -> &'frame Framebuffer {
+        self.framebuffer
+    }
+
+    /// Projection and coverage measurements for this frame.
+    #[must_use]
+    pub const fn stats(&self) -> PreviewStats {
+        self.stats
+    }
+
+    /// Writes the framebuffer as a binary RGB PPM image.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying file creation, write, or flush error.
+    pub fn write_ppm(&self, path: &Path) -> io::Result<()> {
+        output::write_ppm(self.framebuffer, path)
+    }
+}
 
 /// Failure to produce a mechanical preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
