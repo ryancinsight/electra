@@ -16,6 +16,9 @@ electra-schematic = { path = "../../crates/electra-schematic" }
 metis-core = { git = "https://github.com/ryancinsight/metis.git", rev = "b20399c1a2888b5c404ac05d8dd9851fe4412d7e" }
 metis-platform = { git = "https://github.com/ryancinsight/metis.git", rev = "b20399c1a2888b5c404ac05d8dd9851fe4412d7e" }
 
+[target.'cfg(unix)'.dependencies]
+minifb = "0.29.0"
+
 [dependencies.electra-iris-ac]
 path = "../iris-ac"
 
