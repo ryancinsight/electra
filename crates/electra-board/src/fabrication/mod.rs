@@ -1,9 +1,11 @@
 //! Manufacturing-package format parsing.
 mod error;
+mod excellon;
 mod gerber;
 mod snapshot;
 
 pub use error::FabricationError;
+pub use excellon::{DrillSummary, inspect_excellon};
 pub use gerber::{GerberSummary, inspect_gerber};
 pub use snapshot::{BoardSnapshot, Component, CopperFeature, Hole, Pad, Plating, Side};
 
@@ -43,4 +45,46 @@ fn invalid(artifact: impl Into<String>, reason: impl Into<String>) -> Fabricatio
         artifact: artifact.into(),
         reason: reason.into(),
     }
+}
+
+fn decimal_scaled(text: &str, scale: i64, artifact: &str) -> Result<i64, FabricationError> {
+    let (negative, unsigned) = text
+        .strip_prefix('-')
+        .map_or((false, text), |rest| (true, rest));
+    let unsigned = unsigned.strip_prefix('+').unwrap_or(unsigned);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid(artifact, format!("invalid decimal `{text}`")));
+    }
+    let whole = whole
+        .parse::<i64>()
+        .map_err(|_| invalid(artifact, format!("decimal out of range `{text}`")))?;
+    let digits = u32::try_from(fraction.len())
+        .map_err(|_| invalid(artifact, "decimal precision is too large"))?;
+    let divisor = 10_i64
+        .checked_pow(digits)
+        .ok_or_else(|| invalid(artifact, "decimal precision is too large"))?;
+    let fraction = if fraction.is_empty() {
+        0
+    } else {
+        fraction
+            .parse::<i64>()
+            .map_err(|_| invalid(artifact, format!("decimal out of range `{text}`")))?
+    };
+    let numerator = whole
+        .checked_mul(divisor)
+        .and_then(|value| value.checked_add(fraction))
+        .and_then(|value| value.checked_mul(scale))
+        .ok_or_else(|| invalid(artifact, format!("decimal out of range `{text}`")))?;
+    if numerator % divisor != 0 {
+        return Err(invalid(
+            artifact,
+            format!("`{text}` is below the one-nanometre representation"),
+        ));
+    }
+    let value = numerator / divisor;
+    Ok(if negative { -value } else { value })
 }
