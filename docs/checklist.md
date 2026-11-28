@@ -149,7 +149,7 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 <a id="v09"></a>
 ## 0.9 · Fabrication and workflow
 
-- [ ] Reopen a DipTrace-style STEP export in an independent reader. Match connector position, rotation and height to within one declared linear/angular export tick. Inspect board layers, units and orientation through the Metis/Iris 3D preview.
+- [x] Reopen a DipTrace-style STEP export in an independent reader. Match connector position, rotation and height to within one declared linear/angular export tick. Inspect board layers, units and orientation through the Metis/Iris 3D preview. The independent reader recovered seven solid groups, all four copper elevations and both keyed connector transforms within 0.001 mm and 0.001°. [STEP and preview results](board/mechanical.md)
 
 - [ ] Independently read back copper layers, plated/non-plated holes and outline. Compare pad nets and drill counts exactly and feature positions within one declared export grid unit. Check BOM designators and pick-and-place position, units, rotation and board side.
 - [ ] On each supported desktop OS, open an earlier project, edit a component value, re-simulate, update layout, run DRC, generate the manufacturing package and reopen it. Preserve a recoverable project after an interrupted save.

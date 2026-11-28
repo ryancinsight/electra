@@ -7,10 +7,10 @@ path. KiCad prints model resolution diagnostics during export.
 
 The independent reader uses OpenCASCADE through `cadquery-ocp-novtk==8.0.1.1.0`.
 In that Python environment, run the following with the Python interpreter that provides
-KiCad 9 pcbnew and an absolute path to the Electra executable.
+KiCad 9 pcbnew and absolute paths to the exporter and presenter.
 
 ```text
-python integrations/kicad-board/mechanical/qualify.py KICAD_PYTHON ELECTRA_STEP
+python integrations/kicad-board/mechanical/qualify.py KICAD_PYTHON ELECTRA_STEP ELECTRA_MECHANICAL
 ```
 
 The coupon has a 40 × 27 mm outline with a 10 × 9 mm notch. Four 35 µm copper foils
@@ -30,10 +30,24 @@ of each connector and rejects displacements or rotations of two ticks. KiCad 9.0
 checks the bottom-side flip as well as the rotations. The test also rejects an occupied
 export path and verifies that its contents survive. [KiCad 9.0.2 placement convention](https://github.com/KiCad/kicad-source-mirror/blob/9.0.2/pcbnew/exporters/step/step_pcb_model.cpp#L2807-L2868)
 
-Export located triangle facets with the independent reader:
+
+## Inspect the exported board
+
+Build the presenter with `cargo +1.97.0 build --locked --manifest-path integrations/metis-probe/Cargo.toml --bin electra-mechanical`.
+The CAD reader recovers assembly occurrences and applies their cumulative placements
+before tessellating surfaces. The copper group names contain the actual lower Z in mm.
+STEP does not encode the original electrical nets in these group names.
 
 ```text
 python integrations/kicad-board/mechanical/readback.py ASSEMBLY.step ASSEMBLY.mesh
+electra-mechanical ASSEMBLY.mesh PREVIEW.ppm
 ```
 
-The stream stores millimetre vertices grouped by occurrence and copper elevation.
+The first command needs the independent OpenCASCADE environment. The second creates a
+binary PPM image from the imported facets using the Metis framebuffer and Iris render
+interface. The top view preserves the notch and underside occlusion. The oblique copper-only
+view shows all four tracks at their true elevations. The reference mesh has seven groups,
+2,084 triangles and overall extents of 40.000 × 27.000 × 7.950 mm.
+
+Use `--output NEW_DIRECTORY` on the qualification command to retain the source
+board, keyed model, exported STEP, mesh and preview together.

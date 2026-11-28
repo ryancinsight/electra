@@ -12,7 +12,7 @@ from OCP.TopAbs import TopAbs_VERTEX
 from OCP.TopoDS import TopoDS
 
 from connector import write_model
-from readback import bounds, read, subshapes
+from readback import bounds, read, subshapes, write_mesh
 
 # Acceptance ticks in mechanical drawing units. STEP stores higher precision.
 LINEAR_MM = 0.001
@@ -76,7 +76,7 @@ def check(bodies):
             raise ValueError("out-of-tolerance connector passed")
 
 
-def qualify(root, pcb_python, exporter):
+def qualify(root, pcb_python, exporter, presenter):
     write_model(root/"keyed.step")
     board = root/"board.kicad_pcb"
     subprocess.run([pcb_python, Path(__file__).with_name("board.py"), board], check=True, timeout=60)
@@ -88,18 +88,29 @@ def qualify(root, pcb_python, exporter):
         raise ValueError("export did not preserve the occupied destination")
     bodies = read(step)
     check(bodies)
-    print(f"reopened {len(bodies)} solid groups")
+    mesh, image = root/"assembly.mesh", root/"assembly.ppm"
+    with mesh.open("x", encoding="ascii") as out:
+        write_mesh(bodies, out)
+    subprocess.run([presenter, mesh, image], check=True, timeout=60)
+    with image.open("rb") as stream:
+        if stream.readline().strip() != b"P6":
+            raise ValueError("expected binary PPM")
+        width, height = map(int,stream.readline().split())
+        if stream.readline().strip() != b"255" or len(stream.read()) != 3*width*height:
+            raise ValueError("invalid framebuffer dimensions")
+    print(f"reopened {len(bodies)} groups, {len(before)} STEP bytes; preview {width} × {height}")
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("pcb_python", type=Path)
     cli.add_argument("exporter", type=Path)
+    cli.add_argument("presenter", type=Path)
     cli.add_argument("--output", type=Path, help="retain all outputs in a new directory")
     args = cli.parse_args()
     if args.output:
         args.output.mkdir()
-        qualify(args.output, args.pcb_python, args.exporter)
+        qualify(args.output, args.pcb_python, args.exporter, args.presenter)
     else:
         with TemporaryDirectory() as tmp:
-            qualify(Path(tmp), args.pcb_python, args.exporter)
+            qualify(Path(tmp), args.pcb_python, args.exporter, args.presenter)
