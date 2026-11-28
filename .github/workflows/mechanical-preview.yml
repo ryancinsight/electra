@@ -1,0 +1,45 @@
+name: Mechanical assembly readback
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/electra-board/src/bin/electra-step.rs'
+      - 'integrations/kicad-board/mechanical/**'
+      - 'integrations/metis-probe/src/mechanical*'
+      - 'integrations/metis-probe/src/mechanical/**'
+      - 'integrations/metis-probe/src/bin/electra-mechanical.rs'
+      - 'integrations/metis-probe/Cargo.*'
+      - '.github/workflows/mechanical-preview.yml'
+permissions:
+  contents: read
+jobs:
+  step:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build Electra exporter and presenter
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          cargo +1.97.0 build --locked -p electra-board --bin electra-step
+          cargo +1.97.0 build --locked --manifest-path integrations/metis-probe/Cargo.toml --bin electra-mechanical
+      - name: Reopen native STEP solids and render both views
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -v "$RUNNER_TEMP:/result" -w /repo \
+            debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 sh -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends kicad python3-venv
+              python3 -m venv /tmp/reader
+              /tmp/reader/bin/pip install cadquery-ocp-novtk==8.0.1.1.0
+              kicad-cli version
+              /tmp/reader/bin/python integrations/kicad-board/mechanical/qualify.py \
+                /usr/bin/python3 /repo/target/debug/electra-step /repo/target/debug/electra-mechanical \
+                --output /result/mechanical'
+      - name: Retain the assembly and its preview
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mechanical-assembly
+          path: ${{ runner.temp }}/mechanical
+          if-no-files-found: error
