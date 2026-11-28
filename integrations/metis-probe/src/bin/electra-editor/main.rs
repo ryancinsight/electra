@@ -5,8 +5,9 @@ mod windows;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     windows::run()
 }
-#[cfg(not(windows))]
-fn main() -> std::process::ExitCode {
-    eprintln!("The pinned Metis desktop window provider requires Windows.");
-    std::process::ExitCode::FAILURE
+#[cfg(unix)]
+mod portable;
+#[cfg(unix)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    portable::run()
 }
