@@ -9,6 +9,7 @@ use metis_platform::{
 
 use super::{
     FacetMesh, MechanicalFrame, MechanicalRenderer, PreviewStats, RenderError, Triangle,
+    annotation::{draw_dimensions, draw_heading, draw_legend},
     conversion,
     output::body_color,
     projection::{BodyFilter, Bounds3, Camera, Panel, Projected, Projection},
@@ -46,6 +47,7 @@ fn render_sheet(
     let bounds = Bounds3::from_mesh(mesh)?;
     renderer.framebuffer.clear(BACKGROUND);
     renderer.depth.fill(f64::NEG_INFINITY);
+    draw_heading(&mut renderer.framebuffer, mesh);
     render_panel(
         renderer,
         mesh,
@@ -62,6 +64,8 @@ fn render_sheet(
         "COPPER STACK / XYZ PROJECTION",
         BodyFilter::Copper,
     )?;
+    draw_dimensions(&mut renderer.framebuffer, bounds);
+    draw_legend(&mut renderer.framebuffer, mesh);
     let extent = bounds.extent();
     Ok(PreviewStats {
         bodies: mesh.bodies.len(),
