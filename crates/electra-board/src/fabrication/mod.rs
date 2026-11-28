@@ -11,7 +11,7 @@ pub use error::FabricationError;
 pub use excellon::{DrillSummary, inspect_excellon};
 pub use gerber::{GerberSummary, inspect_gerber};
 pub use snapshot::{BoardSnapshot, Component, CopperFeature, Hole, Pad, Plating, Side};
-pub use verify::{PackageSummary, inspect_package};
+pub use verify::{PackageSummary, inspect_package, verify_package};
 
 use std::path::Path;
 
@@ -24,6 +24,11 @@ pub(crate) struct Point {
 impl Point {
     const fn new(x_nm: i64, y_nm: i64) -> Self {
         Self { x_nm, y_nm }
+    }
+
+    fn near(self, other: Self, tick_nm: i64) -> bool {
+        self.x_nm.abs_diff(other.x_nm) <= tick_nm.unsigned_abs()
+            && self.y_nm.abs_diff(other.y_nm) <= tick_nm.unsigned_abs()
     }
 }
 
@@ -43,6 +48,11 @@ impl Segment {
                 end: start,
             }
         }
+    }
+
+    fn near(self, other: Self, tick_nm: i64) -> bool {
+        (self.start.near(other.start, tick_nm) && self.end.near(other.end, tick_nm))
+            || (self.start.near(other.end, tick_nm) && self.end.near(other.start, tick_nm))
     }
 }
 

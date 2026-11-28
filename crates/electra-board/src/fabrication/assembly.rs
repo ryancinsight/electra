@@ -1,5 +1,6 @@
-use super::{FabricationError, Point, Side, decimal_scaled, invalid};
+use super::{BoardSnapshot, FabricationError, Point, Side, decimal_scaled, invalid};
 use crate::fabrication::snapshot::csv_row;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Counts recovered from one KiCad ASCII placement file.
@@ -119,6 +120,32 @@ pub(crate) fn parse_placements(
 
 fn decimal_places(value: &str) -> Option<usize> {
     value.split_once('.').map(|(_, fraction)| fraction.len())
+}
+
+pub(crate) fn bom_from_snapshot(snapshot: &BoardSnapshot) -> Vec<BomGroup> {
+    let mut groups = BTreeMap::<(String, String), Vec<String>>::new();
+    for component in &snapshot.components {
+        if component.exclude_bom || component.dnp {
+            continue;
+        }
+        groups
+            .entry((component.value.clone(), component.footprint.clone()))
+            .or_default()
+            .push(component.reference.clone());
+    }
+    let mut result = groups
+        .into_iter()
+        .map(|((value, footprint), mut designators)| {
+            designators.sort();
+            BomGroup {
+                designators,
+                value,
+                footprint,
+            }
+        })
+        .collect::<Vec<_>>();
+    result.sort();
+    result
 }
 
 pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, FabricationError> {
