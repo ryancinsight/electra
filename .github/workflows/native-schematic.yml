@@ -5,23 +5,135 @@ on:
     paths:
       - 'crates/**'
       - 'integrations/**'
+      - 'scripts/verify-desktop-workflow.py'
       - 'scripts/verify-native-editor.py'
       - '.github/workflows/native-schematic.yml'
 permissions:
   contents: read
 jobs:
-  replay:
-    runs-on: windows-latest
+  desktop-replay:
+    name: Native desktop replay (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install the Metis toolchain
         run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Build native editor
-        run: cargo +1.97.0 build --locked --manifest-path integrations/metis-probe/Cargo.toml --bin electra-editor
-      - name: Verify Iris curves on the native framebuffer
-        run: cargo +1.97.0 test --locked --manifest-path integrations/metis-probe/Cargo.toml --bin electra-editor
-      - name: Build CLI oracle
-        run: cargo +1.97.0 build --locked -p electra-circuit --bin electra
-      - name: Compare native window readback with CLI
-        run: python scripts/verify-native-editor.py integrations/metis-probe/target/debug/electra-editor.exe target/debug/electra.exe
+      - name: Install Linux desktop and KiCad
+        if: runner.os == 'Linux'
+        run: |
+          sudo add-apt-repository --yes ppa:kicad/kicad-9.0-releases
+          sudo apt-get update
+          sudo apt-get install --yes kicad xvfb xdotool
+          kicad-cli version | grep '^9\.'
+          /usr/bin/python3 -c 'import pcbnew; print(pcbnew.Version())'
+          echo "KICAD_CLI=/usr/bin/kicad-cli" >> "$GITHUB_ENV"
+          echo "PCB_PYTHON=/usr/bin/python3" >> "$GITHUB_ENV"
+      - name: Install Windows KiCad
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install kicad --version=9.0.7 --yes --no-progress
+          $cli = Get-ChildItem 'C:\Program Files\KiCad' -Recurse -Filter kicad-cli.exe |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $cli) { throw 'KiCad CLI was not installed' }
+          $python = Join-Path $cli.DirectoryName 'python.exe'
+          if (-not (Test-Path $python)) { throw 'KiCad Python was not installed' }
+          if (-not (& $cli.FullName version).StartsWith('9.')) { throw 'KiCad 9 is required' }
+          & $python -c 'import pcbnew; print(pcbnew.Version())'
+          "KICAD_CLI=$($cli.FullName)" >> $env:GITHUB_ENV
+          "PCB_PYTHON=$python" >> $env:GITHUB_ENV
+      - name: Install macOS KiCad
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          image="$RUNNER_TEMP/kicad-9.0.7.dmg"
+          curl --fail --location --retry 3 \
+            --output "$image" \
+            https://github.com/KiCad/kicad-source-mirror/releases/download/9.0.7/kicad-unified-universal-9.0.7.dmg
+          echo '449525e4ac119dc79a36b9a5aba5e6a269ecdc1905b94dce9eaf44ea45fd84c2  '"$image" | shasum --algorithm 256 --check
+          mount="$RUNNER_TEMP/kicad-volume"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          sudo ditto "$mount/KiCad" /Applications/KiCad
+          hdiutil detach "$mount"
+          root=/Applications/KiCad/KiCad.app/Contents
+          cli="$root/MacOS/kicad-cli"
+          test -x "$cli"
+          "$cli" version | grep '^9\.'
+          python=''
+          while IFS= read -r candidate; do
+            if "$candidate" -c 'import pcbnew' 2>/dev/null; then
+              python="$candidate"
+              break
+            fi
+          done < <(find -L "$root" -type f -name 'python3*' -perm -111 | sort)
+          test -n "$python"
+          echo "KICAD_CLI=$cli" >> "$GITHUB_ENV"
+          echo "PCB_PYTHON=$python" >> "$GITHUB_ENV"
+      - name: Build desktop and independent readers
+        shell: bash
+        run: |
+          cargo +1.97.0 build --locked --manifest-path integrations/metis-probe/Cargo.toml --bin electra-editor
+          cargo +1.97.0 build --locked -p electra-circuit --bin electra
+          cargo +1.97.0 build --locked -p electra-schematic --bin electra-pin-table
+          cargo +1.97.0 build --locked -p electra-board --bin electra-fabrication
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.143
+      - name: Run desktop unit oracles
+        run: cargo +1.97.0 nextest run --locked --manifest-path integrations/metis-probe/Cargo.toml --lib --test workflow --bin electra-editor
+      - name: Replay native desktop workflow (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/verify-desktop-workflow.py `
+            --editor target/debug/electra-editor.exe `
+            --circuit-cli target/debug/electra.exe `
+            --pin-table target/debug/electra-pin-table.exe `
+            --fabrication-reader target/debug/electra-fabrication.exe `
+            --pcb-python "$env:PCB_PYTHON" `
+            --kicad-cli "$env:KICAD_CLI" 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP/desktop-workflow.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Replay native desktop workflow (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum python3 scripts/verify-desktop-workflow.py \
+            --editor target/debug/electra-editor \
+            --circuit-cli target/debug/electra \
+            --pin-table target/debug/electra-pin-table \
+            --fabrication-reader target/debug/electra-fabrication \
+            --pcb-python "$PCB_PYTHON" \
+            --kicad-cli "$KICAD_CLI" 2>&1 | tee "$RUNNER_TEMP/desktop-workflow.log"
+      - name: Replay native desktop workflow (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 scripts/verify-desktop-workflow.py \
+            --editor target/debug/electra-editor \
+            --circuit-cli target/debug/electra \
+            --pin-table target/debug/electra-pin-table \
+            --fabrication-reader target/debug/electra-fabrication \
+            --pcb-python "$PCB_PYTHON" \
+            --kicad-cli "$KICAD_CLI" 2>&1 | tee "$RUNNER_TEMP/desktop-workflow.log"
+      - name: Preserve desktop diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-workflow-${{ matrix.os }}
+          path: ${{ runner.temp }}/desktop-workflow.log
+          if-no-files-found: ignore
+      - name: Compare native window readback with CLI (Windows provider)
+        if: runner.os == 'Windows'
+        run: python scripts/verify-native-editor.py target/debug/electra-editor.exe target/debug/electra.exe
