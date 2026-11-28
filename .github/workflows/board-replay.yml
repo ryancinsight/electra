@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Build and test the board engines
         run: |
           rustup toolchain install 1.97.0 --profile minimal
@@ -26,4 +26,5 @@ jobs:
             apt-get update -qq
             apt-get install -y --no-install-recommends kicad python3
             kicad-cli version
-            /usr/bin/python3 integrations/kicad-board/verify.py /repo/target/debug/electra-pin-table /repo/target/debug/electra-pair'
+            /usr/bin/python3 integrations/kicad-board/verify.py /repo/target/debug/electra-pin-table /repo/target/debug/electra-pair
+            /usr/bin/python3 integrations/kicad-board/fabrication_replay.py /repo/target/debug/electra-fabrication'
