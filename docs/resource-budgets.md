@@ -1,0 +1,209 @@
+# Release workload resource budgets
+
+These budgets bind the pinned 0.8.0 release workloads on the named Windows and
+Linux machines. They are hardware-specific capacity checks, not cross-machine
+performance claims. The measurement driver is
+[`scripts/measure-resource-budgets.py`](../scripts/measure-resource-budgets.py).
+It builds release artifacts once, records their exact paths and revision, then
+runs those artifacts directly so compilation is outside every sample.
+The manifest also records SHA-256 identities for every direct executable,
+script and KiCad CLI entry and rejects replacement before any sample.
+
+## Pinned workloads
+
+| Workload | Normal entry point | Correctness evidence in every sample |
+| --- | --- | --- |
+| 10,000-element linear circuit | `mna_profile 10000 mna` | The 101-point MNA sweep checks driven and stationary cells, source currents, KCL and source-voltage residuals. The driver also rejects nonfinite output or a residual above `1e-10` A/V. |
+| Nonlinear suite | Release test binaries `diode_iv`, `transistor_reference` and `power_startup` | All seven accepted tests must run: the ngspice diode, NPN, NMOS and common-source references; half-wave rectifier and synchronous buck startup; and distinct nonlinear failure modes. |
+| Four-layer board | `integrations/kicad-board/verify.py` with the release pin-table, pair and copper binaries | The replay checks the four-layer stack, ECO and undo, five injected and repaired physical faults, IPC-2581 stack export, save/reopen identity, native and KiCad DRC, footprint export and the final acceptance marker. |
+
+The nonlinear suite is one sequential workload: elapsed time is the sum of its
+three test processes and peak memory is the largest process-tree observation.
+The board replay includes every Python, KiCad and Rust descendant in its Windows
+Job Object.
+
+## Windows calibration
+
+Revision `f0580f8f33d1715f57365d32888c6a7cce7d4dc4` was measured on Windows 11
+build 26340, an Intel Core Ultra 9 285K with 24 cores and 24 logical processors,
+40 MiB reported L2 cache, 36 MiB reported L3 cache, 31.70 GiB physical memory
+and 4 KiB memory pages. The release compiler was Rust 1.97.0
+(`2d8144b78`); the board replay used KiCad 9.0.2 with its Python 3.11.5 runtime.
+
+Each workload received one unreported warm-up. Five calibration repetitions
+then ran in rotating workload order. The table reports the full observed
+minimum, median and maximum. Windows memory is the Job Object's aggregate peak
+committed bytes, expressed here in MiB. It is not resident set size (RSS).
+
+| Workload | Elapsed min / median / max | Peak committed min / median / max |
+| --- | ---: | ---: |
+| Linear circuit | 29.761 / 30.998 / 31.255 ms | 8.184 / 8.188 / 8.188 MiB |
+| Nonlinear suite | 50.759 / 54.690 / 67.103 ms | 0.938 / 0.957 / 0.969 MiB |
+| Four-layer board | 14.203 / 14.895 / 17.117 s | 291.773 / 291.930 / 292.793 MiB |
+
+The engineering capacity policy is fixed in the driver. First, integer ceiling
+division rounds each maximum to a count of 1 ms elapsed-time quanta or 1 MiB
+memory quanta. Second, the policy selects the strictly larger power-of-two
+quantum count. For example, 31.255 ms becomes 32 one-millisecond quanta, then
+64 ms; merely rounding up to a power of two would yield 32 ms and would not
+provide the declared headroom. The memory unit is an integral set of 256 4-KiB
+pages. These capacities are not confidence intervals or population bounds.
+
+| Workload | Elapsed budget | Peak committed budget | Required return status |
+| --- | ---: | ---: | ---: |
+| Linear circuit | 64 ms | 16 MiB | 0 |
+| Nonlinear suite | 128 ms | 2 MiB | 0 |
+| Four-layer board | 32.768 s | 512 MiB | 0 |
+
+Three held-out repetitions ran after a separate warm-up and all passed those
+limits with status zero.
+
+| Workload | Held-out elapsed min / median / max | Held-out peak committed min / median / max |
+| --- | ---: | ---: |
+| Linear circuit | 31.940 / 33.346 / 38.123 ms | 8.188 / 8.195 / 8.199 MiB |
+| Nonlinear suite | 59.434 / 79.550 / 80.918 ms | 0.945 / 0.949 / 0.973 MiB |
+| Four-layer board | 16.060 / 16.476 / 16.714 s | 292.133 / 292.184 / 292.391 MiB |
+
+An earlier Windows probe recorded 70,649,800 ns (70.650 ms) for the linear
+fixture and returned zero. That sample exceeded the subsequently derived 64 ms
+capacity. The probe recorded no warm-up count, so its startup conditions are unknown.
+
+## Linux hosted calibration
+
+The [fixed hosted run](https://github.com/ryancinsight/electra/actions/runs/46196411203)
+is tied by its metadata to candidate head
+`6e004dc1f9afd45146e376e3512d9a5b87ebe5f7`; its artifact manifest records the
+tested pull-request merge revision. It ran in Debian 13 on a hosted Intel Xeon
+6975P-C exposing two cores and four logical processors, 4 MiB L2, 480 MiB L3
+and 4-KiB pages. Rust was 1.97.0, KiCad was 9.0.2, Valgrind was 3.24.0 and
+Python was 3.13.5.
+
+The run used one unreported warm-up, five calibration repetitions and one
+separate warm-up followed by three held-out repetitions. Linux memory is the
+maximum of nominal 1-ms `/proc` process-group resident-set-size samples and the
+root process's `wait4` high-water value. Each `/proc` scan adds work beyond the
+nominal interval, and finite sampling can miss a shorter-lived aggregate peak.
+This resident-memory metric is not Windows committed memory.
+
+| Workload | Calibration elapsed min / median / max | Calibration peak resident min / median / max |
+| --- | ---: | ---: |
+| Linear circuit | 23.563 / 23.661 / 23.910 ms | 22.797 / 23.383 / 23.383 MiB |
+| Nonlinear suite | 9.763 / 9.899 / 10.066 ms | 22.797 / 23.383 / 23.383 MiB |
+| Four-layer board | 12.841 / 12.905 / 12.985 s | 549.754 / 553.648 / 555.934 MiB |
+
+The same integer capacity derivation used for Windows produced these Linux
+limits before the holdout samples ran:
+
+| Workload | Elapsed budget | Peak resident budget | Required return status |
+| --- | ---: | ---: | ---: |
+| Linear circuit | 32 ms | 32 MiB | 0 |
+| Nonlinear suite | 16 ms | 32 MiB | 0 |
+| Four-layer board | 16.384 s | 1,024 MiB | 0 |
+
+Every held-out sample returned status zero and remained within both limits.
+
+| Workload | Held-out elapsed min / median / max | Held-out peak resident min / median / max |
+| --- | ---: | ---: |
+| Linear circuit | 23.477 / 23.574 / 23.616 ms | 22.777 / 23.301 / 23.301 MiB |
+| Nonlinear suite | 9.743 / 9.787 / 9.839 ms | 22.777 / 22.777 / 23.301 MiB |
+| Four-layer board | 12.738 / 12.875 / 12.893 s | 550.863 / 554.250 / 555.406 MiB |
+
+These wall times describe this hosted cohort. Shared-runner scheduling and
+machine assignment prevent treating them as cross-machine throughput bounds.
+
+## Allocation accounting
+
+Timing and memory use uninstrumented release executables. Allocation traffic is
+measured separately on the exact Linux release entry points with Valgrind DHAT
+in heap mode and `--trace-children=yes`; instrumented wall time is discarded.
+The [DHAT manual](https://valgrind.org/docs/manual/dh-manual.html) defines
+total allocated bytes and blocks. The raw heap profiles record those totals as
+`tb` and `tbk` per program point. The parser sums them across points and then across
+the distinct per-process JSON profiles. It fails on a missing profile once the
+workload's observed process count is pinned. Raw DHAT JSON, Valgrind text logs
+and application output remain in the workflow artifact on success or failure.
+DHAT is an allocation profiler; this measurement provides no memory-safety
+evidence. Its allocation events are not the Windows Job Object metric and not
+resident memory.
+
+The [first successful baseline run](https://github.com/ryancinsight/electra/actions/runs/46193885185)
+completed on Debian 13 with Valgrind 3.24.0. The hosted machine exposed four
+logical processors of an Intel Xeon Platinum 8573C, 4 MiB L2, 260 MiB L3 and
+4-KiB pages. Rust was 1.97.0 and KiCad was 9.0.2. Its verified job log records:
+
+| Workload | Allocation calls | Allocated bytes | Process profiles |
+| --- | ---: | ---: | ---: |
+| Linear circuit | 27,652 | 11,457,695 | 1 |
+| Nonlinear suite | 714 | 105,372 | 3 |
+| Four-layer board | 14,486,074 | 2,853,525,950 | 56 |
+
+Before the next hosted run, the same engineering capacity policy used for the
+native measurements was applied independently to allocation calls and bytes.
+Calls use a one-call quantum. Bytes use a 1-MiB quantum. Each baseline maximum
+is first rounded up to an integer number of quanta, then to the next strictly
+larger binary quantum count:
+
+| Workload | Call ceiling | Allocated-byte ceiling |
+| --- | ---: | ---: |
+| Linear circuit | 32,768 | 16,777,216 |
+| Nonlinear suite | 1,024 | 2,097,152 |
+| Four-layer board | 16,777,216 | 4,294,967,296 |
+
+These are capacity limits derived from the first observed cohort, not
+confidence intervals. The allocation collector writes the exact observed
+totals before enforcing them, so an unfavorable holdout remains in the
+artifact.
+
+The [fixed run and its `electra-resource-allocations` artifact](https://github.com/ryancinsight/electra/actions/runs/46196411203)
+form the untouched holdout. Independent download and parsing found exactly one
+linear, three nonlinear and 56 board DHAT JSON profiles, each with its matching
+Valgrind log. Re-aggregation of every `tb` and `tbk` field reproduced the
+summary exactly. Every workload remained below both predeclared ceilings:
+
+| Workload | Calls observed / ceiling | Bytes observed / ceiling | Profiles |
+| --- | ---: | ---: | ---: |
+| Linear circuit | 27,652 / 32,768 | 11,457,695 / 16,777,216 | 1 |
+| Nonlinear suite | 714 / 1,024 | 105,372 / 2,097,152 | 3 |
+| Four-layer board | 14,491,945 / 16,777,216 | 2,847,721,988 / 4,294,967,296 | 56 |
+
+The process counts are mandatory workflow inputs, so an omitted child profile
+fails before aggregation. The baseline artifact exposed only its machine record
+because the container and host temporary paths differed. The fixed workflow
+staged the manifest, native calibration, derived budgets, holdout, allocation
+summary, all raw DHAT JSON, text logs and application output into one workspace
+directory before upload.
+
+Two contrary native attempts,
+[46195688666](https://github.com/ryancinsight/electra/actions/runs/46195688666)
+and [46195927249](https://github.com/ryancinsight/electra/actions/runs/46195927249),
+emitted `[Errno 3] No such process` during `/proc` sampling before DHAT began,
+so neither supplies an allocation holdout. The fixed scanner treats only a
+vanished member (`ENOENT` or `ESRCH`) as a race; malformed records and other
+operating-system errors remain failures.
+
+The earlier [Memcheck diagnostic run](https://github.com/ryancinsight/electra/actions/runs/46193230160)
+reached the fifth injected board-fault repair, then the KiCad IPC-2581
+subprocess returned status 101 under Memcheck. That workflow version did not
+retain its per-process logs, so the specific reported memory error is
+unavailable and no root-cause or memory-safety conclusion follows from the
+failed run. It is contrary diagnostic evidence, not an allocation measurement.
+
+The manual, path-scoped
+[`resource-allocations.yml`](../.github/workflows/resource-allocations.yml)
+records the Linux CPU, operating system, page size, Rust, KiCad and Valgrind
+versions beside the allocation totals. Its artifact is the evidence source for
+Linux allocation budgets; the Windows timing table does not imply Linux
+throughput.
+
+## Reproduction
+
+All output paths below are session scratch paths outside the repository. Run
+each command through the Atlas bounded runner with a deadline that covers the
+declared repetitions.
+
+```text
+python scripts/measure-resource-budgets.py prepare --target-dir D:/atlas/target --kicad-bin <kicad-bin> --kicad-python <kicad-python> --output <scratch>/manifest.json
+python scripts/measure-resource-budgets.py sample --manifest <scratch>/manifest.json --phase calibration --warmups 1 --repetitions 5 --output <scratch>/calibration.json
+python scripts/measure-resource-budgets.py derive --calibration <scratch>/calibration.json --output <scratch>/budgets.json
+python scripts/measure-resource-budgets.py sample --manifest <scratch>/manifest.json --phase holdout --warmups 1 --repetitions 3 --budgets <scratch>/budgets.json --output <scratch>/holdout.json
+```
