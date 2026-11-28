@@ -67,6 +67,14 @@ class Project:
         self.board.HighLightON()
         return [identity(pad) for pad in group]
 
+    def set_value(self, occurrence, value):
+        """Backannotate a component value through its stable schematic occurrence."""
+        if occurrence not in self.parts:
+            raise ValueError(f"unknown occurrence {occurrence}")
+        if not value:
+            raise ValueError("component value cannot be empty")
+        self.parts[occurrence].SetValue(value)
+
     def _validate_references(self, replacements):
         names = [
             replacements.get(identity(fp), fp.GetReference())
