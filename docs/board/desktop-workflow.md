@@ -38,3 +38,7 @@ uses the window message queue, Linux uses focused XTEST input under Xvfb, and
 macOS uses Quartz events targeted at the editor process. Every job installs
 KiCad 9 with an importable `pcbnew` interpreter, runs the real DRC and package
 export, and preserves the replay log.
+
+## Observed desktop replay
+
+The Windows, Ubuntu and macOS jobs reopened the 252-byte v3 project, changed the upper divider resistor from 1 kΩ to 2 kΩ, and recovered the updated value from both the schematic and the board. The measured tap moved from 0.5 V to one third of a volt. Each job passed the zero-error DRC, fabrication readback and interrupted-save checks. [Three-platform run](https://github.com/ryancinsight/electra/actions/runs/46196544359)
