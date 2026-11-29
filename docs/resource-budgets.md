@@ -195,6 +195,25 @@ versions beside the allocation totals. Its artifact is the evidence source for
 Linux allocation budgets; the Windows timing table does not imply Linux
 throughput.
 
+## Workspace 0.9.0 capacity replay
+
+At workspace commit `19ace5b7001efcba9b2b6aa8584023a82ad96c96` the
+three new holdout samples per workload fit the previously recorded Linux
+limits. Both runs report the Xeon 6975P-C, four logical CPUs, KiCad 9.0.2,
+Rust 1.97.0 and Valgrind 3.24.0. The table gives the largest of three native
+measurements and the separately instrumented allocation totals. All nine
+native processes or process groups returned zero. [Workspace 0.9.0 run](https://github.com/ryancinsight/electra/actions/runs/46217819491)
+· [Earlier limits](https://github.com/ryancinsight/electra/actions/runs/46196411203)
+
+| Workload | Maximum elapsed / limit | Maximum sampled RSS / limit | Allocation calls | Allocated bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 10k-element linear circuit | 25.061 / 32 ms | 23.30 / 32 MiB | 27,652 | 11,457,695 |
+| Nonlinear suite | 11.331 / 16 ms | 23.30 / 32 MiB | 714 | 105,372 |
+| Four-layer board | 13.183 / 16.384 s | 554.61 / 1,024 MiB | 14,492,422 | 2,847,966,640 |
+
+These measurements qualify the named revision on this host class. Run the
+same comparison on the final candidate, retaining the earlier ceilings.
+
 ## Reproduction
 
 All output paths below are session scratch paths outside the repository. Run
