@@ -39,9 +39,11 @@ def verify(revision, supplied):
                    check=True, timeout=600)
     lock = tomllib.loads(command("git", "show", f"{head}:Cargo.lock"))
     locked = {(p["name"], p["version"], p.get("source")): p.get("checksum") for p in lock["package"]}
-    for name, filename in sorted(files.items()):
+    for name, filename in files.items():
         if digests[name] != sha256(rebuilt / filename):
             raise ValueError(f"{filename}: supplied bytes differ from rebuilt archive")
+    reports = []
+    for name, filename in sorted(files.items()):
         # Only inspect Cargo's own output after comparing the complete compressed archive.
         prefix = filename.removesuffix(".crate")
         with tarfile.open(rebuilt / filename, "r:gz") as archive:
@@ -59,7 +61,8 @@ def verify(revision, supplied):
                     raise ValueError(f"{filename}: dependency differs from candidate {p['name']}")
             elif key not in locked or p.get("checksum") != locked[key]:
                 raise ValueError(f"{filename}: unreviewed package {key}")
-        print(f"{digests[name]}  {filename}  {len(package_lock['package'])} locked packages")
+        reports.append(f"{digests[name]}  {filename}  {len(package_lock['package'])} locked packages")
+    print("\n".join(reports))
 
 
 if __name__ == "__main__":
