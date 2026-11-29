@@ -79,6 +79,11 @@ fn nmos_transfer_and_common_source_gain() {
     assert!((low - 4.).abs() < 1e-12);
     let bias = model.at(V::from_base(2.), V::from_base(low)).unwrap();
     let gain = -bias.gm.into_base() / (0.0005 + bias.gds.into_base());
+    let drain_current = bias.drain.into_base();
+    let supply_current = (5. - low) / 2000.;
+    let supply_power = 5. * supply_current;
+    assert!(relative(drain_current, supply_current, 1e-12) < 1e-9);
+    assert!(relative(supply_power, 0.0025, 1e-12) < 1e-9);
     let ac = include_str!("../../../examples/semiconductor/nmos-gain.dat");
     assert_eq!(ac.lines().count(), 3);
     for [_, real, imag] in rows(ac) {

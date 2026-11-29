@@ -122,6 +122,25 @@ jobs:
           name: piezo-port-${{ matrix.os }}
           path: ${{ runner.temp }}/piezo-port/
           if-no-files-found: error
+      - name: Install and replay the common-source amplifier
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/amplifier-install"
+          test ! -e "$prefix"
+          cargo +1.97.0 install --debug --locked --root "$prefix" --path crates/electra-circuit --example common_source
+          cargo +1.97.0 install --debug --locked --root "$prefix" --path crates/electra-board --bin electra-fabrication
+          suffix=''
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix='.exe'; fi
+          "$PCB_PYTHON" integrations/kicad-board/common_source/replay.py \
+            --solver "$prefix/bin/common_source$suffix" --kicad-cli "$KICAD_CLI" \
+            --fabrication-reader "$prefix/bin/electra-fabrication$suffix" --output "$RUNNER_TEMP/amplifier"
+      - name: Archive amplifier measurements and manufacturing files
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: common-source-${{ matrix.os }}
+          path: ${{ runner.temp }}/amplifier/
+          if-no-files-found: error
       - name: Install cargo-nextest
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
