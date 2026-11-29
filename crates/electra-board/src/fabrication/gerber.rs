@@ -1,3 +1,4 @@
+mod aperture;
 use super::{FabricationError, Point, Segment, invalid};
 use std::path::Path;
 
@@ -75,7 +76,7 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut lines = source.lines();
     while let Some(raw) = lines.next() {
         if let Some(declaration) = raw.trim_start().strip_prefix("%AM") {
-            aperture_macro(declaration, &mut lines, artifact)?;
+            aperture::consume(declaration, &mut lines, artifact)?;
             continue;
         }
         let token = raw.trim().trim_matches('%').trim_end_matches('*');
@@ -185,53 +186,6 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
         features,
         profile_segments,
     })
-}
-
-/// Consume a percent-delimited aperture template. This reader compares flash
-/// locations and X2 attributes. Rendering the template's image is outside its
-/// contract. The closing delimiter can share the opening or a later line.
-fn aperture_macro<'a>(
-    declaration: &'a str,
-    lines: &mut std::str::Lines<'a>,
-    artifact: &str,
-) -> Result<(), FabricationError> {
-    let (name, first) = declaration
-        .split_once('*')
-        .ok_or_else(|| invalid(artifact, "aperture macro lacks a name terminator"))?;
-    if name.is_empty() || name.contains(['%', ' ', '\t']) {
-        return Err(invalid(artifact, "invalid aperture macro name"));
-    }
-    let mut saw_block = false;
-    let mut end_of_block = true;
-    for line in std::iter::once(first).chain(lines.by_ref()) {
-        let (body, suffix) = line
-            .split_once('%')
-            .map_or((line, None), |(b, s)| (b, Some(s)));
-        for part in body.split_inclusive('*') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            if end_of_block {
-                let Some(start) = part.as_bytes().first() else {
-                    continue;
-                };
-                if !start.is_ascii_digit() && *start != b'$' {
-                    return Err(invalid(artifact, "invalid aperture macro block"));
-                }
-                saw_block = true;
-            }
-            end_of_block = part.ends_with('*');
-        }
-        if let Some(rest) = suffix {
-            return if rest.trim().is_empty() && saw_block && end_of_block {
-                Ok(())
-            } else {
-                Err(invalid(artifact, "invalid aperture macro delimiter"))
-            };
-        }
-    }
-    Err(invalid(artifact, "unterminated aperture macro"))
 }
 
 fn parse_function(value: &str, artifact: &str) -> Result<FileFunction, FabricationError> {
@@ -361,7 +315,7 @@ mod tests {
 
     #[test]
     fn reads_macro_defined_roundrect_flashes() {
-        let rounded_pad = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%AMRoundRect*\n0 rectangle*\n1,1,1*%\n%ADD10RoundRect*%\n%TO.P,R1,1*%\n%TO.N,DRAIN*%\nD10*\nX5600000Y1200000D03*\nM02*\n";
+        let rounded_pad = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%AMRoundRect*\n0 rectangle*\n1,1,1,0,0*%\n%ADD10RoundRect*%\n%TO.P,R1,1*%\n%TO.N,DRAIN*%\nD10*\nX5600000Y1200000D03*\nM02*\n";
         let layer = parse(rounded_pad, "KiCad 9 X2 macro flash")
             .expect("invariant: macro-defined flash is valid");
         assert_eq!(layer.pads.len(), 1);
@@ -372,13 +326,20 @@ mod tests {
     #[test]
     fn macro_delimiters_are_independent_of_newlines() {
         let pad = parse(PAD_EXAMPLE, "single pad").unwrap();
-        for definition in ["%AMCircle*1,1,0.5,0,0*%", "%AMCircle*\n1,1,0.5,0,0*\n%"] {
+        for definition in [
+            "%AMCircle*1,1,0.5,0,0*%",
+            "%AMCircle*$1=2x(1+0.5)*1,1,$1,\n0,0*%",
+            "%AMCircle*\n1,1,0.5,0,0*\n%",
+        ] {
             let valid = format!("{definition}\n{PAD_EXAMPLE}");
             assert_eq!(parse(&valid, "macro pad").unwrap(), pad);
         }
         for definition in [
             "%AMOuter*\n%AMInner*\n1,1,0.5,0,0*%",
             "%AMEmpty*%",
+            "%AMBad*1*%",
+            "%AMBad*$1*%",
+            "%AMBad*20,1,1,1,1,1,1,$1+*%",
             "%AMBad*1,1,0,0%",
         ] {
             let invalid = format!("{definition}\n{PAD_EXAMPLE}");
