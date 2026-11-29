@@ -211,8 +211,22 @@ native processes or process groups returned zero. [Workspace 0.9.0 run](https://
 | Nonlinear suite | 11.331 / 16 ms | 23.30 / 32 MiB | 714 | 105,372 |
 | Four-layer board | 13.183 / 16.384 s | 554.61 / 1,024 MiB | 14,492,422 | 2,847,966,640 |
 
-These measurements qualify the named revision on this host class. Run the
-same comparison on the final candidate, retaining the earlier ceilings.
+### Three-board candidate
+
+The [three-board revision](https://github.com/ryancinsight/electra/commit/453abd880e2583a16e22718381f86d2fab17746a) passed all 18 held-out capacity checks on the previously specified Windows Core Ultra 9 285K and Linux Xeon 6975P-C host classes. Each workload ran once for warm-up, then three times per host. All returned zero. Windows reports peak committed memory from the Job Object. Linux reports process-group RSS under the sampling method above. The table compares the worst observations with the pre-existing ceilings. [Linux samples and raw heap profiles](https://github.com/ryancinsight/electra/actions/runs/46223578672)
+
+| Host and workload | Max elapsed / limit | Max memory / limit |
+| --- | ---: | ---: |
+| Windows, linear | 33.911 / 64 ms | 8.29 / 16 MiB |
+| Windows, nonlinear | 75.599 / 128 ms | 0.96 / 2 MiB |
+| Windows, board | 15774.202 / 32768 ms | 294.76 / 512 MiB |
+| Linux, linear | 24.861 / 32 ms | 23.30 / 32 MiB |
+| Linux, nonlinear | 9.878 / 16 ms | 23.30 / 32 MiB |
+| Linux, board | 12815.122 / 16384 ms | 552.37 / 1024 MiB |
+
+The 60 raw Linux DHAT profiles sum to 27,652 calls and 11,457,695 bytes for the linear solve, 714 calls and 105,372 bytes for the nonlinear suite, and 14,492,422 calls and 2,847,960,744 bytes for the board. Each total fits the call and byte ceilings above.
+
+The release CLI passed 30,720 voltage and current comparisons with an independent rational modified-nodal-analysis solution across flat and hierarchical controlled-source sweeps under both documented tolerance settings. The largest absolute discrepancies were 4.238 × 10⁻¹² V and 4.969 × 10⁻¹³ A. Six rebuilt crate archives matched their SHA-256 digests, source revision and locked dependency checksums. An offline Windows installation from those archives returned 6 V and 3 mA on the packaged divider. The source-qualified dependency graph contains nine inherited third-party versions. [Rational comparison procedure](modified-nodal-analysis.md) · [Verified archives and checksums](https://github.com/ryancinsight/electra/actions/runs/46224546149)
 
 ## Reproduction
 
