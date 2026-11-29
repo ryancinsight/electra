@@ -154,17 +154,7 @@ locate_stack() {
       echo "$hook: the candidate Atlas stack at $probe sits inside a repository at $outer that git cannot read, so it cannot be told apart from a submodule; refusing. If git reports dubious ownership and you trust that checkout: git config --global --add safe.directory $outer" >&2
       return 2
     fi
-    same_atlas_outer=0
-    if [ -n "$outer" ] && [ -z "$superproject" ]; then
-      outer_facts="$(outside_checkout git -C "$outer" rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null || true)"
-      outer_top=""
-      outer_common=""
-      { IFS= read -r outer_top; IFS= read -r outer_common; } <<<"$outer_facts" || true
-      if [ "$outer_common" = "$stack_common" ]; then
-        same_atlas_outer=1
-      fi
-    fi
-    if [ -z "$superproject" ] && { [ -z "$outer" ] || [ "$same_atlas_outer" -eq 1 ]; }; then
+    if [ -z "$superproject" ] && [ -z "$outer" ]; then
     # A checkout whose own object store is the candidate stack's is the stack
     # root itself, so it matches the same way a registered member does.
     if [ "$own_store" = "$stack_common" ]; then
