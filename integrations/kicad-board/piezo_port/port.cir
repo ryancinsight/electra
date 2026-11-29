@@ -1,0 +1,8 @@
+* RMS electrical test port with a single motional branch.
+V1 drive 0 AC 1
+R1 drive piezo 47
+C0 piezo 0 1n
+Rm piezo m 8
+Lm m n 250u
+Cm n 0 100p
+.end
