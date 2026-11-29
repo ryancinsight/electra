@@ -1,6 +1,6 @@
 # Electrical design evidence for v1
 
-Reviewed through 2026-11-27. The [backlog](../backlog.md) assigns implementation to releases. The [checklist](checklist.md) defines the tests. Vendor documentation establishes reference workflows. Published research provides hypotheses and independent test designs. Neither establishes Electra capability until its fixture passes.
+Reviewed through 2026-11-28. The [backlog](../backlog.md) assigns implementation to releases. The [checklist](checklist.md) defines the tests. Vendor documentation establishes reference workflows. Published research provides hypotheses and independent test designs. Neither establishes Electra capability until its fixture passes.
 
 ## Reference workflows
 
@@ -46,3 +46,20 @@ Reviewed November 27, 2026. The search repeated the previous cutoff for PCB plac
 ### 0.8 evidence refresh
 
 The November 27–28, 2026 incremental screen covered indexed arXiv, IEEE Xplore and ACM results for SPICE, differential-algebraic simulation, compact and mixed-signal models, PCB routing, signal and power integrity, and heater measurements. The dated results reviewed supplied no additional acceptance fixture. The published Hannover thermograms and board designs support the two-layout experiment. The independently computed FiPy reference tests the declared boundary conditions, while the measured power steps quantify the limits of a linear extrapolation. The via and capacitor study reports both target violations. [Heater observations](field/heater-observations.md) · [Via and capacitor results](field/pdn.md)
+
+### 1.0 beta evidence refresh
+
+Reviewed November 28, 2026. The source register was checked against the KiCad developer format index, KiCad's SPICE integration description and the ngspice 47 manual. The search covered KiCad file formats, SPICE model and subcircuit syntax, mixed-signal analysis, dimensional circuit APIs, PCB field extraction and Metis/Iris presentation. The dated register keeps five reference workflows and records the maturity and transfer limit of each source. The primary references are [KiCad file formats](https://dev-docs.kicad.org/en/file-formats/), [KiCad SPICE simulation](https://www.kicad.org/discover/spice/) and the [ngspice manual](https://ngspice.sourceforge.io/docs/ngspice-manual.pdf).
+
+The support matrix below is the beta contract. A row is supported only when the named Electra fixture passes. “Partial” means that the represented subset is tested and the omitted syntax or format is an explicit compatibility boundary. “Deferred” means that no implementation or acceptance fixture exists in this release.
+
+| Area | Supported at beta | Evidence fixture | Boundary and diagnostic |
+| --- | --- | --- | --- |
+| Components and analyses | Resistors, independent sources, controlled sources, diode and transistor reference models, DC operating point, DC transfer, AC sweep, transient and thermal-noise paths | `crates/electra-circuit/tests/`, `crates/electra-ac/tests/`, `examples/semiconductor/`, `scripts/verify-dc-mna.py` | Unsupported devices and malformed decks return typed parse or model errors. Full vendor model-library compatibility is deferred. |
+| SPICE syntax | Element lines, `.model`, `.subckt`/`.ends`, `.include`, parameters, probes and the documented analysis controls | `crates/electra-circuit/tests/hierarchy/`, `crates/electra-circuit/tests/ac_netlist.rs`, `docs/hierarchical-netlists.md` | Verilog-A, arbitrary XSPICE code models and complete PSpice behavioral syntax are outside this contract. |
+| KiCad interchange | Versioned S-expression symbol properties, schematic connectivity, board copper, drills, placements, BOM and fabrication export | `crates/electra-schematic/tests/kicad.rs`, `integrations/kicad-board/fabrication_replay.py`, `docs/board/fabrication.md` | Unknown fields are preserved only where the parser's opaque subtree contract covers them. Unsupported KiCad versions and binary third-party formats are rejected or left to KiCad. |
+| Physical quantities | Aequitas-typed voltage, current, resistance, conductance, power, frequency, time, thermal and field quantities at the public model seams | `crates/electra-circuit/tests/driver_sensitivity.rs`, `crates/electra-board-field/tests/`, `integrations/iris-ac/tests/` | Dimension errors fail at compile time or at typed constructors. IDs, indices and screen pixels remain discrete types. |
+| Presentation | Metis event and editor paths for native interaction, Iris typed series and field views, and the qualified desktop workflow | `integrations/metis-probe/tests/`, `integrations/iris-ac/tests/`, `scripts/verify-desktop-workflow.py` | Headless analysis does not require either provider. Unqualified provider capabilities remain outside Electra's contract. |
+| Field extraction | The documented board cross-section and material assumptions used by the 0.8 heater, via and capacitor fixtures | `crates/electra-board-field/examples/heater_coupon/`, `docs/field/`, `docs/field/heater-observations.md` | Results are valid over the stated stack-up, frequency and boundary regime. Extrapolation to other materials or bandwidths requires a new fixture. |
+
+The matrix is checked mechanically by `scripts/verify-v1-support-matrix.py`, then behaviorally by the Rust and integration fixtures named in each row. This check verifies references and declared boundaries; it does not replace numerical, interoperability or cross-platform tests.
