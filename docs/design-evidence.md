@@ -35,6 +35,16 @@ At each minor release and before the 1.0 RC, search from the previous review dat
 
 For each relevant result, assign an owner, comparison baseline, metric, limitation and adopt/experiment/defer decision. Link a release gate before promoting an experiment. A speedup, accuracy figure or manufacturing result transfers to Electra only after an independent replay. The register is a dated, scoped review; new evidence remains eligible at every release.
 
+### RC fixture review, November 28, 2026 (US Eastern)
+
+The candidate [three-platform replay](https://github.com/ryancinsight/electra/actions/runs/46223535967) fixes the review basis. On November 28, the review revisited the prior register through that date and searched arXiv for “SPICE circuit simulation PCB amplifier switching converter Gerber circuit solver 2026”. It also checked the KiCad format and simulator indexes, the ngspice shared-library interface and Ucamco's 2026.05 layer specification.
+
+| Source and maturity | Decision and tested regime |
+| --- | --- |
+| [KiCad simulator](https://www.kicad.org/discover/spice/), [KiCad format index](https://dev-docs.kicad.org/en/file-formats/) and [ngspice shared-library interface](https://ngspice.sourceforge.io/shared.html), project documentation | Adopt pinned independent traces for the nominal amplifier and switching supply. Keep fixture inputs, simulator versions and electrical signs with each board. Each host replays the reference values from a clean prefix. |
+| [Ucamco Gerber Layer Format 2026.05, §4.5](https://www.ucamco.com/files/downloads/file_en/554/gerber-layer-format-specification-revision-2026-05_en.pdf#page=58), format-owner specification | Adopt attributed pad-flash identity and coordinate readback for the KiCad round-rectangle coupon. The tested quantities are pad positions and nets. Rendered macro geometry remains outside the measured scope. |
+| [Su et al., October 28, 2026](https://arxiv.org/abs/2610.38201), arXiv preprint | Defer synthesis from natural language. The authors examine a buck converter and an isolated dual-active bridge. Electra tests a prescribed ideal switching module. Automated design, component selection, and hardware operation require separate evidence. |
+
 ### Retrospective for the four earlier minor manifests
 
 This review was performed November 28, 2026. The first-parent changes to
