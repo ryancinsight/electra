@@ -12,7 +12,7 @@ from .project import Project, identity
 KICAD_TIMEOUT_SECONDS = 60
 
 
-def _drc(board_path, kicad_cli):
+def drc_report(board_path, kicad_cli):
     """Run KiCad's real board DRC and return its JSON report."""
     with tempfile.TemporaryDirectory(prefix="electra-drc-") as directory:
         report = Path(directory) / "drc.json"
@@ -92,7 +92,7 @@ def run_saved_project(
     }
     if mismatches:
         raise ValueError(f"saved board values do not match backannotation: {mismatches}")
-    drc = _drc(board_path, kicad_cli)
+    drc = drc_report(board_path, kicad_cli)
     if output_dir.exists():
         raise FileExistsError("fabrication output path must not exist")
     output_dir.parent.mkdir(parents=True, exist_ok=True)
