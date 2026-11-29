@@ -27,6 +27,7 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Rebuild packages and compare their locked sources
         env:
           REQUESTED_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}
@@ -41,6 +42,14 @@ jobs:
           mkdir "$archives"
           cp target/package/*.crate "$archives/"
           python3 scripts/verify-release-packages.py "$revision" "$archives" | tee "$archives/SHA256.txt"
+      - name: Install the API checker
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-semver-checks@0.51.0
+      - name: Check all six libraries against the frozen beta API
+        run: |
+          cargo +1.97.0 semver-checks check-release --workspace \
+            --baseline-rev 19ace5b7001efcba9b2b6aa8584023a82ad96c96 --release-type patch
       - name: Preserve verified packages and checksums
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
