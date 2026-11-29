@@ -80,6 +80,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             || token.starts_with("ADD")
             || token == "LPD"
             || token == "G01"
+            // KiCad emits these commands around rounded SMD-pad outlines.
+            // The outline is enclosed by G36/G37 and therefore contributes no
+            // routed feature, but its coordinate endpoints still need parsing.
+            || token == "G75"
+            || token == "G02"
+            || token == "G03"
             || token.starts_with('D')
         {
             continue;
@@ -299,5 +305,18 @@ mod tests {
             .expect("invariant: a closed copper region is a supported non-feature contour");
         assert_eq!(layer.features, Vec::new());
         assert_eq!(layer.profile_segments, Vec::new());
+    }
+
+    #[test]
+    fn accepts_quadrant_arc_commands_inside_copper_pad_regions() {
+        let rounded_pad = PAD_EXAMPLE.replace(
+            "X5600000Y1200000D03*",
+            "G36*\nG01*\nX5000000Y1000000D02*\nX6000000Y1000000D01*\nG75*\nG02*\nX6000000Y2000000I0J500000D01*\nG01*\nX5000000Y2000000D01*\nG75*\nG02*\nX5000000Y1000000I-500000J0D01*\nG37*",
+        );
+        let layer = parse(&rounded_pad, "KiCad 9 rounded SMD pad")
+            .expect("invariant: quadrant arcs inside a copper pad region are valid");
+        assert_eq!(layer.pads.len(), 0);
+        assert!(layer.features.is_empty());
+        assert!(layer.profile_segments.is_empty());
     }
 }
