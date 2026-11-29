@@ -106,3 +106,46 @@ fn invalid_components_and_frequency_are_diagnosed() {
         AcError::DynamicRange { stage: 0 }
     );
 }
+
+#[test]
+fn displayed_rc_columns_round_trip_to_typed_solver_values() {
+    let frequency = 1250.25;
+    let cells = [stage(1800.0, 2.5e-7, 0.000125)];
+    let point = RcLadder::new(&cells)
+        .unwrap()
+        .at(Frequency::from_base(frequency))
+        .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_electra-rc"))
+        .args(["1250.25", "1250.25", "1", "1800", "2.5e-7", "0.000125"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let csv = String::from_utf8(output.stdout).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some("frequency_Hz,gain_re,gain_im,gain_magnitude,phase_deg,zout_re_ohm,zout_im_ohm")
+    );
+    let values: Vec<f64> = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(lines.next(), None);
+    let gain = point.gain.into_base();
+    let impedance = point.output_impedance.into_base();
+    // Decimal Display and FromStr round-trip each finite f64 without a unit change.
+    assert_eq!(
+        values,
+        [
+            frequency,
+            gain.re,
+            gain.im,
+            point.magnitude().into_base(),
+            point.phase().unwrap().in_unit::<Degree>(),
+            impedance.re,
+            impedance.im,
+        ]
+    );
+}

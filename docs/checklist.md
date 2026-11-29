@@ -159,7 +159,7 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 ## 1.0 · Stable release
 
 - [ ] Update the dated competitor and research register at each minor and the RC. Record search window, method, source maturity, tested regime and adopt/experiment/defer decision for relevant new work.
-- [ ] Audit every physical public API and serialized field for Aequitas dimension and unit, check display/parse round-trips, and trace each graphical surface to Metis and Iris. Re-run provider integration fixtures and list supported competitor workflows and remaining gaps.
+- [x] Audit every physical public API and serialized field for Aequitas dimension and unit, check display/parse round-trips, and trace each graphical surface to Metis and Iris. Re-run provider integration fixtures and list supported competitor workflows and remaining gaps. [Physical interfaces, file units and remaining gaps](physical-interfaces.md)
 
 - [x] At beta publish the supported component/model levels, analyses, SPICE syntax and KiCad format versions; list unsupported fields and diagnostics. Freeze file migration rules and versioned API contracts. Explicitly specify the validated bandwidth/material regime for board field extraction. [Beta support matrix and compatibility baseline](design-evidence.md#public-api-and-file-compatibility-baseline)
 - [ ] At RC run three clean-install workflows: discrete amplifier, switching supply and a piezoelectric driver/load board. Archive project inputs, model provenance, reference traces, simulated node currents and power, DRC and manufacturing readback. Reproduce each on macOS, Windows and Linux.
