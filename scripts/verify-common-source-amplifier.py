@@ -9,6 +9,7 @@ objects before DRC and Electra's manufacturing reader are invoked.
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -19,6 +20,11 @@ sys.path.insert(0, str(ROOT / "integrations" / "kicad-board"))
 from electra_pcb.fabricator import export, snapshot_csv  # noqa: E402
 
 NM = 1_000_000
+DECK_PADS = {
+    ("Q1", "1"): "GATE", ("Q1", "2"): "DRAIN", ("Q1", "3"): "GND",
+    ("R1", "1"): "VDD", ("R1", "2"): "DRAIN",
+    ("J1", "1"): "GATE", ("J2", "1"): "VDD", ("J3", "1"): "GND",
+}
 
 
 def point(x, y):
@@ -49,25 +55,23 @@ def make_board(path):
     board = k.BOARD()
     board.SetCopperLayerCount(2)
     nets = {}
-    for name in ("GATE", "DRAIN", "SOURCE", "VDD", "GND"):
+    for name in ("GATE", "DRAIN", "VDD", "GND"):
         net = k.NETINFO_ITEM(board, name)
         board.Add(net)
         nets[name] = net
 
-    # Q1: gate, drain, source; resistors and connectors are physical pads,
-    # not schematic-only labels.
+    # Q1: gate, drain, source; the source is directly returned to ground as
+    # required by nmos-gain.cir. Resistors and connectors are physical pads.
     parts = {
         "Q1": footprint(board, "Q1", "2N7000", (20, 18), [("1", (-2, 0)), ("2", (0, -2)), ("3", (0, 2))]),
         "R1": footprint(board, "R1", "2k", (29, 16), [("1", (0, -2)), ("2", (0, 2))]),
-        "R2": footprint(board, "R2", "1k", (29, 24), [("1", (0, -2)), ("2", (0, 2))]),
         "J1": footprint(board, "J1", "VIN_GATE", (12, 18), [("1", (0, 0))]),
         "J2": footprint(board, "J2", "VDD_5V", (36, 14), [("1", (0, 0))]),
         "J3": footprint(board, "J3", "GND", (36, 26), [("1", (0, 0))]),
     }
     assignments = {
-        ("Q1", "1"): "GATE", ("Q1", "2"): "DRAIN", ("Q1", "3"): "SOURCE",
+        ("Q1", "1"): "GATE", ("Q1", "2"): "DRAIN", ("Q1", "3"): "GND",
         ("R1", "1"): "VDD", ("R1", "2"): "DRAIN",
-        ("R2", "1"): "SOURCE", ("R2", "2"): "GND",
         ("J1", "1"): "GATE", ("J2", "1"): "VDD", ("J3", "1"): "GND",
     }
     for (reference, number), name in assignments.items():
@@ -85,9 +89,10 @@ def make_board(path):
 
     # Every segment terminates at pad centres; this makes the connectivity
     # oracle independent of the schematic and of the DRC implementation.
-    track("GATE", (12, 18), (18, 18)); track("DRAIN", (20, 16), (29, 18))
-    track("VDD", (29, 14), (36, 14)); track("SOURCE", (20, 20), (29, 22))
-    track("GND", (29, 26), (36, 26))
+    track("GATE", (12, 18), (18, 18))
+    track("DRAIN", (20, 16), (29, 18))
+    track("VDD", (29, 14), (36, 14))
+    track("GND", (20, 20), (36, 26))
     edge = k.PCB_SHAPE(board)
     edge.SetShape(k.SHAPE_T_RECT); edge.SetStart(point(8, 10)); edge.SetEnd(point(40, 30))
     edge.SetLayer(k.Edge_Cuts); edge.SetWidth(round(0.05 * NM)); board.Add(edge)
@@ -101,7 +106,9 @@ def readback(path, assignments):
     for fp in board.GetFootprints():
         for pad in fp.Pads():
             observed[(fp.GetReference(), pad.GetNumber())] = pad.GetNetname()
-    expected = {(ref, number): name for (ref, number), name in assignments.items()}
+    expected = dict(DECK_PADS)
+    if assignments != expected:
+        raise AssertionError({"deck_mapping": expected, "board_mapping": assignments})
     if observed != expected:
         raise AssertionError({"expected": expected, "observed": observed})
     return {"pads": len(observed), "nets": sorted(set(observed.values()))}
@@ -112,8 +119,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--kicad-cli", default="kicad-cli")
     parser.add_argument("--reader", type=Path)
+    parser.add_argument("--reference", type=Path, default=ROOT / "examples" / "semiconductor" / "nmos-gain.cir")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    reference = args.reference.read_text(encoding="utf-8")
+    required = ("RD supply d 2k", "VG g 0 DC 2 AC 1", "M1 d g 0 0 ideal")
+    if any(line not in reference for line in required):
+        raise AssertionError("reference deck does not match the common-source topology")
+    shutil.copy2(args.reference, args.output / "nmos-gain.cir")
     board_path = args.output / "common-source-amplifier.kicad_pcb"
     assignments = make_board(board_path)
     pad_summary = readback(board_path, assignments)
@@ -123,7 +136,7 @@ def main():
     errors = drc["violations"] + drc["unconnected_items"]
     if errors:
         raise AssertionError({"drc_errors": errors})
-    result = {"design": "common-source-nmos", "pad_readback": pad_summary, "drc_errors": 0}
+    result = {"design": "common-source-nmos", "reference_deck": "nmos-gain.cir", "pad_readback": pad_summary, "drc_errors": 0}
     if args.reader is not None:
         package = args.output / "fabrication-package"
         summary = export(board_path, package, kicad_cli=args.kicad_cli, reader=args.reader)
