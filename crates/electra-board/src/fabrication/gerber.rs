@@ -225,12 +225,15 @@ fn coordinate(
     let fields = &token[..operation_at];
     let x_at = fields.find('X');
     let y_at = fields.find('Y');
+    // Circular interpolation appends I/J offsets to the coordinate word.
+    // They are arc metadata, not part of the absolute X/Y fixed-point fields.
+    let arc_at = fields.find(|character: char| character == 'I' || character == 'J');
     let x = match (x_at, y_at) {
-        (Some(x), Some(y)) if x < y => Some(&fields[x + 1..y]),
-        (Some(x), None) => Some(&fields[x + 1..]),
+        (Some(x), Some(y)) if x < y => Some(&fields[x + 1..arc_at.unwrap_or(y)]),
+        (Some(x), None) => Some(&fields[x + 1..arc_at.unwrap_or(fields.len())]),
         _ => None,
     };
-    let y = y_at.map(|index| &fields[index + 1..]);
+    let y = y_at.map(|index| &fields[index + 1..arc_at.unwrap_or(fields.len())]);
     let prior = current.unwrap_or(Point::new(0, 0));
     let x_nm = x.map_or(Ok(prior.x_nm), |value| fixed(value, artifact))?;
     let y_nm = y.map_or(Ok(prior.y_nm), |value| fixed(value, artifact))?;
