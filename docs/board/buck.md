@@ -1,45 +1,41 @@
-# Synchronous buck qualification
+# Synchronous switching supply
 
-The buck fixture is a routed, ideal complementary half-bridge: `VIN` (5 V)
-and `GND` feed the high- and low-side pole, the pole midpoint is `SW`, and
-`SW` drives the `100 uH` inductor into `VOUT`. A `10 uF` capacitor and `5 ohm`
-load are both connected from `VOUT` to `GND`. The board must retain those nets
-at every component pad; a disconnected pad or a net-name substitution is a
-failed fixture, even if KiCad DRC reports no violations.
+The routed two-layer coupon exposes a 5 V supply, PWM test contact and
+output connector. The four-terminal switching-module interface connects
+supply, return, control and switched output. Its output drives 100 µH in
+series with a 10 µF capacitor and 5 Ω load in parallel. All seven footprints
+are surface-mounted. The electrical model represents an ideal complementary
+switching pole. It does not predict transistor losses, dead time, or thermal
+performance for a particular physical switching module.
 
-The electrical deck is [buck.cir](../../examples/power/buck.cir). Its ideal
-switch is high for 40% of each 100 us period. The production typed transient
-model is `electra_circuit::transient::power::SynchronousBuck`, exercised by
-the runnable [`buck_trace`](../../crates/electra-circuit/examples/buck_trace.rs)
-example. The example prints one record per phase boundary with signed
-inductor current, load current, source power, and load power, then qualifies
-the final millisecond against the independent ngspice 44.2 trace (`1.999998 V`
-mean and `1.876973 V` peak-to-peak ripple, 2% relative bound).
+The [ngspice deck](../../examples/power/buck.cir) starts at zero stored
+energy. Its pulse is high for 40% of a 100 µs cycle, with 1 ns ramps.
+Electra advances the ideal switched system at 0.1 µs and samples inside
+each phase, 20 µs and 70 µs into each of 20 cycles. The archive records
+voltage, signed inductor and load current, source power and load power.
+The 1–2 ms mean and ripple use the [existing ngspice 44.2 startup
+reference](../../crates/electra-circuit/tests/power_startup.rs).
 
-## End-to-end runner
-
-From the repository root, run the typed trace first:
-
-```text
-cargo run -p electra-circuit --example buck_trace
-```
-
-The board runner must then invoke KiCad 9.0.2's `kicad-cli pcb drc` on the
-saved board, invoke `electra_pcb.fabricator.export` with that same board, and
-feed the resulting package to `electra-fabrication verify`. The runner records
-the DRC JSON, fabrication readback, board/deck/model provenance, and the typed
-trace output in the run-output root. It fails if any required `VIN`, `SW`,
-`VOUT`, or `GND` pad is absent, disconnected, or assigned to another net.
-
-The committed routed fixture and runner are:
+The [40-row reference trace](../../examples/power/buck-phase.csv) comes
+from the ngspice-44 shared library shipped in KiCad 9.0.2 on Windows.
+The run at 27 °C reports 20,823 adaptive time points. To regenerate,
+run the original circuit and transient settings with these commands after
+`run` and before `quit` in the deck's control block.
 
 ```text
-set KICAD=C:\path\to\kicad-portable\bin
-set PYTHONPATH=integrations\kicad-board
-%KICAD%\python.exe integrations\kicad-board\verify_buck.py integrations\kicad-board\fixtures\buck.kicad_pcb --kicad-cli %KICAD%\kicad-cli.exe --reader target\debug\electra-fabrication --output run-output\buck
+set wr_singlescale
+set numdgt=16
+wrdata samples.dat v(out) i(L1) v(sw) i(Vsw)
 ```
 
-The output directory is a run artifact and is not committed. The runner checks
-pad-to-net membership and track connectivity before DRC, then performs the
-independent Gerber, plated-drill, BOM, placement, and fabrication readback
-through the existing `electra_pcb.fabricator.export` path.
+Linearly interpolate the four exported columns at the 40 phase sample
+times. SPICE's positive voltage-source current enters its positive
+terminal, so delivered power is `-v(sw) * i(Vsw)`. The load uses
+`i=v(out)/5 Ω` and `p=v(out)*i`. Each comparison uses the existing 2%
+startup budget, with exact zero source power in the low phase.
+
+The native desktop workflow installs the Rust `buck_trace` example and
+`electra-fabrication` in a fresh prefix. Its `switching-supply-<OS>`
+archive includes both input files, the reference and measured waveforms,
+the DRC report, and the manufacturing package. The independent reader
+checks 15 copper pad records, seven BOM designators and seven placements.

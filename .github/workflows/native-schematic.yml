@@ -84,6 +84,25 @@ jobs:
           cargo +1.97.0 build --locked -p electra-circuit --bin electra
           cargo +1.97.0 build --locked -p electra-schematic --bin electra-pin-table
           cargo +1.97.0 build --locked -p electra-board --bin electra-fabrication
+      - name: Install and replay the switching supply
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/buck-install"
+          test ! -e "$prefix"
+          cargo +1.97.0 install --debug --locked --root "$prefix" --path crates/electra-circuit --example buck_trace
+          cargo +1.97.0 install --debug --locked --root "$prefix" --path crates/electra-board --bin electra-fabrication
+          suffix=''
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix='.exe'; fi
+          "$PCB_PYTHON" integrations/kicad-board/verify_buck.py \
+            --solver "$prefix/bin/buck_trace$suffix" --kicad-cli "$KICAD_CLI" \
+            --fabrication-reader "$prefix/bin/electra-fabrication$suffix" --output "$RUNNER_TEMP/switching-supply"
+      - name: Archive switching-supply measurements and manufacturing files
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: switching-supply-${{ matrix.os }}
+          path: ${{ runner.temp }}/switching-supply/
+          if-no-files-found: error
       - name: Install and replay the passive piezo test port
         shell: bash
         run: |

@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         voltage: ElectricPotential::default(),
         current: ElectricCurrent::default(),
     };
-    let mut samples = Vec::with_capacity(STEPS);
+    let (mut sum, mut low, mut peak) = (0., f64::INFINITY, f64::NEG_INFINITY);
 
     println!("step,phase,voltage_v,inductor_current_a,load_current_a,source_power_w,load_power_w");
     for step in 0..STEPS {
@@ -49,25 +49,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         let load_current = voltage / 5.0;
         let source_power = if high { BUS_VOLTAGE * current } else { 0.0 };
         let load_power = voltage * load_current;
-        if step % PERIOD_STEPS == 0 || step + 1 == STEPS {
+        // Sample the middle of each switch phase, away from the 1 ns deck edges.
+        let tick = step + 1;
+        if matches!(tick % PERIOD_STEPS, 200 | 700) {
             println!(
-                "{step},{},{voltage:.9},{current:.9},{load_current:.9},{source_power:.9},{load_power:.9}",
+                "{tick},{},{voltage:.16e},{current:.16e},{load_current:.16e},{source_power:.16e},{load_power:.16e}",
                 if high { "high" } else { "low" }
             );
         }
         if step >= STEPS / 2 {
-            samples.push(voltage);
+            sum += voltage;
+            low = low.min(voltage);
+            peak = peak.max(voltage);
         }
     }
 
-    let sample_count = u32::try_from(samples.len())?;
-    let mean = samples.iter().sum::<f64>() / f64::from(sample_count);
-    let (low, high) = samples
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| {
-            (low.min(*value), high.max(*value))
-        });
-    let ripple = high - low;
+    let sample_count = u32::try_from(STEPS - STEPS / 2)?;
+    let mean = sum / f64::from(sample_count);
+    let ripple = peak - low;
     let mean_error = (mean / MEAN_REFERENCE - 1.0).abs();
     let ripple_error = (ripple / RIPPLE_REFERENCE - 1.0).abs();
     if mean_error >= QUALIFICATION_RELATIVE_BOUND || ripple_error >= QUALIFICATION_RELATIVE_BOUND {
