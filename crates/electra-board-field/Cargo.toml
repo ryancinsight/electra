@@ -8,12 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-electra-ac = { path = "../electra-ac", version = "0.8.0" }
-electra-board = { path = "../electra-board", version = "0.8.0" }
+electra-ac = { path = "../electra-ac", version = "0.9.0" }
+electra-board = { path = "../electra-board", version = "0.9.0" }
 
 [dev-dependencies]
 aequitas.workspace = true
-electra-network = { path = "../electra-network", version = "0.8.0" }
+electra-network = { path = "../electra-network", version = "0.9.0" }
 
 [[example]]
 name = "heater_sheet"
