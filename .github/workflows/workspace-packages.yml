@@ -1,0 +1,49 @@
+name: Verify workspace packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full Electra commit to package
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'scripts/verify-release-packages.py'
+      - '.github/workflows/workspace-packages.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.revision || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Rebuild packages and compare their locked sources
+        env:
+          REQUESTED_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          test "$revision" = "$REQUESTED_REVISION"
+          rustup toolchain install 1.97.0 --profile minimal
+          cargo +1.97.0 fetch --locked
+          cargo +1.97.0 package --locked --workspace --offline
+          archives="$RUNNER_TEMP/electra-packages"
+          mkdir "$archives"
+          cp target/package/*.crate "$archives/"
+          python3 scripts/verify-release-packages.py "$revision" "$archives" | tee "$archives/SHA256.txt"
+      - name: Preserve verified packages and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: electra-workspace-packages
+          path: ${{ runner.temp }}/electra-packages
+          if-no-files-found: error
