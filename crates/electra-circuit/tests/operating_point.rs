@@ -93,3 +93,26 @@ fn cli_runs_the_checked_in_deck() {
             .contains("V(out) = 6.000000000000e0 V")
     );
 }
+
+#[test]
+fn probe_text_preserves_unit_sign_and_display_precision() {
+    // The probe format specifies twelve fractional digits in scientific notation.
+    let circuit = electra_circuit::parse("V1 a 0 1.23456789012345\nR1 a 0 1k").unwrap();
+    let result = circuit.operating_point(Default::default()).unwrap();
+    let mut bytes = Vec::new();
+    result.write_probes(&mut bytes).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    for (prefix, expected, unit) in [
+        ("V(a) = ", 1.234_567_890_123, "V"),
+        ("I(R1) = ", 1.234_567_890_123e-3, "A"),
+        ("I(V1) = ", -1.234_567_890_123e-3, "A"),
+    ] {
+        let record = text
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap();
+        let (magnitude, emitted_unit) = record.split_once(' ').unwrap();
+        assert_eq!(emitted_unit, unit);
+        assert_eq!(magnitude.parse::<f64>().unwrap(), expected);
+    }
+}
