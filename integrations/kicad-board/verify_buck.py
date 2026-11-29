@@ -94,7 +94,15 @@ def main():
                 "board": str(args.board),
                 "deck": "examples/power/buck.cir",
                 "model": "electra_circuit::transient::power::SynchronousBuck",
-                "summary": summary.__dict__,
+                "summary": {
+                    "grid_nm": summary.grid_nm,
+                    "layers": list(summary.layers),
+                    "pads": summary.pads,
+                    "plated_holes": summary.plated_holes,
+                    "non_plated_holes": summary.non_plated_holes,
+                    "bom_designators": summary.bom_designators,
+                    "placements": summary.placements,
+                },
             },
             indent=2,
         )
