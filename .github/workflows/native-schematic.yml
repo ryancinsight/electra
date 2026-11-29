@@ -84,6 +84,25 @@ jobs:
           cargo +1.97.0 build --locked -p electra-circuit --bin electra
           cargo +1.97.0 build --locked -p electra-schematic --bin electra-pin-table
           cargo +1.97.0 build --locked -p electra-board --bin electra-fabrication
+      - name: Install and replay the passive piezo test port
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/piezo-install"
+          test ! -e "$prefix"
+          cargo +1.97.0 install --debug --locked --root "$prefix" --path integrations/leto-direct --bin electra-ac-solve
+          cargo +1.97.0 install --debug --locked --root "$prefix" --path crates/electra-board --bin electra-fabrication
+          suffix=''
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix='.exe'; fi
+          "$PCB_PYTHON" integrations/kicad-board/piezo_port/replay.py \
+            --solver "$prefix/bin/electra-ac-solve$suffix" --kicad-cli "$KICAD_CLI" \
+            --fabrication-reader "$prefix/bin/electra-fabrication$suffix" --output "$RUNNER_TEMP/piezo-port"
+      - name: Archive piezo port measurements and manufacturing files
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: piezo-port-${{ matrix.os }}
+          path: ${{ runner.temp }}/piezo-port/
+          if-no-files-found: error
       - name: Install cargo-nextest
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
