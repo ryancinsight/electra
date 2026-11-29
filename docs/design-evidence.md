@@ -35,6 +35,28 @@ At each minor release and before the 1.0 RC, search from the previous review dat
 
 For each relevant result, assign an owner, comparison baseline, metric, limitation and adopt/experiment/defer decision. Link a release gate before promoting an experiment. A speedup, accuracy figure or manufacturing result transfers to Electra only after an independent replay. The register is a dated, scoped review; new evidence remains eligible at every release.
 
+### Retrospective for the four earlier minor manifests
+
+This review was performed November 28, 2026. The first-parent changes to
+the workspace manifest place 0.2 and 0.3 on November 26 and 0.4 and 0.5 on
+November 27. The register at each of those four commits still contains the
+November 24 review. The decisions below record what can be supported now.
+
+| First manifest | Primary reference and maturity | Scope and decision |
+| --- | --- | --- |
+| [0.2 DC](https://github.com/ryancinsight/electra/commit/c1be597ad94b8a93d032662d2b794f086fce028c) | [FOSSEE eSim](https://esim.fossee.in/) documents model and subcircuit authoring. | Adopt the two-instance parameterized subcircuit comparison with flat-deck and analytical DC probes. Keep full mixed-language import outside the supported parser. [Electra fixture](hierarchical-netlists.md) |
+| [0.3 AC](https://github.com/ryancinsight/electra/commit/4b973773883090ac443d2b56429c2783d64e7e3a) | [KiCad simulator](https://www.kicad.org/discover/spice/) documents ngspice AC sweeps and node and pin probes. | Adopt complex voltage and drive-current readback for passive small-signal circuits. Use the analytical RC pole and bridge equations as numerical references. [Electra fixture](rc-frequency-response.md) |
+| [0.4 transient](https://github.com/ryancinsight/electra/commit/f79376af2192973153eaad2b2833d1f57c43b081) | The [ngspice documentation](https://ngspice.sourceforge.io/docs.html) distinguishes transient initialization and timestep control. | Adopt charge, energy, event ordering and restart checks on the switched RLC fixture. Its clocked comparator qualifies sampled transitions. [Electra fixture](../crates/electra-circuit/tests/sampled_restart.rs) |
+| [0.5 active devices](https://github.com/ryancinsight/electra/commit/a57b569f9c851dc891409b6eb9669c9d5c9297f1) | [ADSPICE](https://arxiv.org/abs/2611.23571) is a November 17 preprint studying SPICE derivatives and optimization. | Retain the single-divider adjoint as an experiment with a closed-form and central-difference check. Use ngspice 44.2 reference decks for the separate ideal NPN and level-1 MOS operating regimes. Larger-circuit gradient performance remains unqualified. [Sensitivity](../crates/electra-circuit/tests/driver_sensitivity.rs) · [Devices](../crates/electra-circuit/tests/transistor_reference.rs) |
+
+The retrospective search covered November 25–28. Date-filtered queries used
+SPICE nodal, transient and sensitivity analysis, PCB power integrity, routing
+and thermal coupling across web-indexed arXiv, IEEE Xplore and ACM records.
+Broader queries located the April EEspice preprint and the November ADSPICE
+preprint already in this register. The dated search results reviewed yielded
+no additional in-window primary study for these four fixtures. Search index
+coverage limits that observation.
+
 ### 0.6 evidence refresh
 
 The November 25–27, 2026 incremental search covered IEEE Xplore, ACM and arXiv using schematic simulation, DAE, SPICE, behavioral and mixed-signal models, probing, routing optimization, SI/PI, electrothermal analysis and fabrication verification. No newly dated result screened in this window supplied a new acceptance fixture. The prior eSim, EasyEDA and DipTrace workflow comparisons remain the basis for the two-sheet qualification. It exercises a Windows host, the independent KiCad 9.0.2 property round-trip and a resistive DC project. The [milestone checklist](checklist.md#v06) links the executable evidence.
