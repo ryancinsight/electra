@@ -69,10 +69,24 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut current = None;
     let mut net = None::<String>;
     let mut pin = None::<(String, String)>;
+    let mut in_macro = false;
     let mut pads = Vec::new();
     let mut features = Vec::new();
     let mut profile_segments = Vec::new();
     for raw in source.lines() {
+        if raw.trim_start().starts_with("%AM") {
+            in_macro = true;
+            continue;
+        }
+        if in_macro {
+            if raw.trim_start().starts_with('%') {
+                return Err(invalid(artifact, "unterminated aperture macro"));
+            }
+            if raw.trim_end().ends_with("%") {
+                in_macro = false;
+            }
+            continue;
+        }
         let token = raw.trim().trim_matches('%').trim_end_matches('*');
         if token.is_empty()
             || token.starts_with("G04")
@@ -80,12 +94,6 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             || token.starts_with("ADD")
             || token == "LPD"
             || token == "G01"
-            // KiCad emits these commands around rounded SMD-pad outlines.
-            // The outline is enclosed by G36/G37 and therefore contributes no
-            // routed feature, but its coordinate endpoints still need parsing.
-            || token == "G75"
-            || token == "G02"
-            || token == "G03"
             || token.starts_with('D')
         {
             continue;
@@ -177,7 +185,7 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             ));
         }
     }
-    if !metric || !format || !ended || in_region {
+    if !metric || !format || !ended || in_region || in_macro {
         return Err(invalid(artifact, "missing metric format or end command"));
     }
     Ok(GerberLayer {
@@ -225,15 +233,18 @@ fn coordinate(
     let fields = &token[..operation_at];
     let x_at = fields.find('X');
     let y_at = fields.find('Y');
-    // Circular interpolation appends I/J offsets to the coordinate word.
-    // They are arc metadata, not part of the absolute X/Y fixed-point fields.
-    let arc_at = fields.find(|character: char| character == 'I' || character == 'J');
+    if fields.contains('I') || fields.contains('J') {
+        return Err(invalid(
+            artifact,
+            "circular Gerber interpolation is unsupported",
+        ));
+    }
     let x = match (x_at, y_at) {
-        (Some(x), Some(y)) if x < y => Some(&fields[x + 1..arc_at.unwrap_or(y)]),
-        (Some(x), None) => Some(&fields[x + 1..arc_at.unwrap_or(fields.len())]),
+        (Some(x), Some(y)) if x < y => Some(&fields[x + 1..y]),
+        (Some(x), None) => Some(&fields[x + 1..]),
         _ => None,
     };
-    let y = y_at.map(|index| &fields[index + 1..arc_at.unwrap_or(fields.len())]);
+    let y = y_at.map(|index| &fields[index + 1..]);
     let prior = current.unwrap_or(Point::new(0, 0));
     let x_nm = x.map_or(Ok(prior.x_nm), |value| fixed(value, artifact))?;
     let y_nm = y.map_or(Ok(prior.y_nm), |value| fixed(value, artifact))?;
@@ -311,15 +322,29 @@ mod tests {
     }
 
     #[test]
-    fn accepts_quadrant_arc_commands_inside_copper_pad_regions() {
-        let rounded_pad = PAD_EXAMPLE.replace(
+    fn reads_macro_defined_roundrect_flashes() {
+        let rounded_pad = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%AMRoundRect*\n0 rectangle*\n1,1,1*%\n%ADD10RoundRect*%\n%TO.P,R1,1*%\n%TO.N,DRAIN*%\nD10*\nX5600000Y1200000D03*\nM02*\n";
+        let layer = parse(rounded_pad, "KiCad 9 X2 macro flash")
+            .expect("invariant: macro-defined flash is valid");
+        assert_eq!(layer.pads.len(), 1);
+        assert_eq!(layer.pads[0].reference, "R1");
+        assert_eq!(layer.pads[0].position, Point::new(5_600_000, 1_200_000));
+    }
+
+    #[test]
+    fn rejects_unterminated_macros_and_arc_interpolation() {
+        let unterminated = PAD_EXAMPLE.replace("%TO.P,U1,4*%", "%AMBad*\n1,1,1*");
+        assert!(matches!(
+            parse(&unterminated, "unterminated macro"),
+            Err(FabricationError::Invalid { .. })
+        ));
+        let arc = PAD_EXAMPLE.replace(
             "X5600000Y1200000D03*",
-            "G36*\nG01*\nX5000000Y1000000D02*\nX6000000Y1000000D01*\nG75*\nG02*\nX6000000Y2000000I0J500000D01*\nG01*\nX5000000Y2000000D01*\nG75*\nG02*\nX5000000Y1000000I-500000J0D01*\nG37*",
+            "G75*\nG02*\nX5600000Y1200000I1J1D01*",
         );
-        let layer = parse(&rounded_pad, "KiCad 9 rounded SMD pad")
-            .expect("invariant: quadrant arcs inside a copper pad region are valid");
-        assert_eq!(layer.pads.len(), 0);
-        assert!(layer.features.is_empty());
-        assert!(layer.profile_segments.is_empty());
+        assert!(matches!(
+            parse(&arc, "unsupported arc"),
+            Err(FabricationError::Invalid { .. })
+        ));
     }
 }
