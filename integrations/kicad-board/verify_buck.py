@@ -15,6 +15,7 @@ REQUIRED = {
     "SW": {"Q1.2", "L1.1"},
     "VOUT": {"L1.2", "C1.1", "R1.1", "J2.1"},
     "GND": {"J1.2", "C1.2", "R1.2", "J2.2"},
+    "PWM": {"Q1.3", "J3.1"},
 }
 
 
@@ -54,6 +55,7 @@ def main():
     parser.add_argument("board", type=Path)
     parser.add_argument("--kicad-cli", default="kicad-cli")
     parser.add_argument("--reader", default="electra-fabrication")
+    parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     board = pcbnew.LoadBoard(str(args.board))
@@ -86,6 +88,10 @@ def main():
     errors = drc["violations"] + drc["unconnected_items"]
     if errors:
         raise SystemExit(f"KiCad DRC errors: {errors!r}")
+    trace = subprocess.run([str(args.trace)], check=True, capture_output=True, text=True)
+    trace_rows = [line for line in trace.stdout.splitlines() if line and line[0].isdigit()]
+    if not trace_rows or not any(",high," in line for line in trace_rows) or not any(",low," in line for line in trace_rows):
+        raise SystemExit("buck trace did not contain both PWM phases")
     package = args.output / "fabrication"
     summary = export(args.board, package, kicad_cli=args.kicad_cli, reader=args.reader)
     (args.output / "provenance.json").write_text(
@@ -109,6 +115,7 @@ def main():
         + "\n",
         encoding="utf-8",
     )
+    (args.output / "phase-trace.csv").write_text(trace.stdout, encoding="utf-8")
     print(f"buck board passed: {summary.pads} pads, DRC clean, fabrication readback clean")
 
 
