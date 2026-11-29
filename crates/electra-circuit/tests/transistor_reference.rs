@@ -84,9 +84,6 @@ fn nmos_transfer_and_common_source_gain() {
     let supply_power = 5. * supply_current;
     assert!(relative(drain_current, supply_current, 1e-12) < 1e-9);
     assert!(relative(supply_power, 0.0025, 1e-12) < 1e-9);
-    println!(
-        "common-source operating point: drain_current={drain_current:.16e} A supply_power={supply_power:.16e} W"
-    );
     let ac = include_str!("../../../examples/semiconductor/nmos-gain.dat");
     assert_eq!(ac.lines().count(), 3);
     for [_, real, imag] in rows(ac) {
