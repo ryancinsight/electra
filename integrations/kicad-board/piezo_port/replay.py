@@ -25,7 +25,7 @@ def copper_terminals(board_path, deck):
     board = pcbnew.LoadBoard(str(board_path))
     actual = {part.GetReference(): {pad.GetNumber(): pad.GetNetname() for pad in part.Pads()}
               for part in board.GetFootprints()}
-    wanted = {ref: dict(zip(("1", "2"), nodes, strict=True)) for ref, nodes in expected.items()}
+    wanted = {ref: {"1": first, "2": second} for ref, (first, second) in expected.items()}
     if actual != wanted or board.FindFootprintByReference("R1").GetValue() != cards["R1"][2] + "R":
         raise ValueError(f"deck and assembled board differ: {actual}, expected {wanted}")
     return actual
