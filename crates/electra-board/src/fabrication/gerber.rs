@@ -1,3 +1,4 @@
+mod aperture;
 use super::{FabricationError, Point, Segment, invalid};
 use std::path::Path;
 
@@ -72,7 +73,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut pads = Vec::new();
     let mut features = Vec::new();
     let mut profile_segments = Vec::new();
-    for raw in source.lines() {
+    let mut lines = source.lines();
+    while let Some(raw) = lines.next() {
+        if let Some(declaration) = raw.trim_start().strip_prefix("%AM") {
+            aperture::consume(declaration, &mut lines, artifact)?;
+            continue;
+        }
         let token = raw.trim().trim_matches('%').trim_end_matches('*');
         if token.is_empty()
             || token.starts_with("G04")
@@ -219,6 +225,12 @@ fn coordinate(
     let fields = &token[..operation_at];
     let x_at = fields.find('X');
     let y_at = fields.find('Y');
+    if fields.contains('I') || fields.contains('J') {
+        return Err(invalid(
+            artifact,
+            "circular Gerber interpolation is unsupported",
+        ));
+    }
     let x = match (x_at, y_at) {
         (Some(x), Some(y)) if x < y => Some(&fields[x + 1..y]),
         (Some(x), None) => Some(&fields[x + 1..]),
@@ -299,5 +311,59 @@ mod tests {
             .expect("invariant: a closed copper region is a supported non-feature contour");
         assert_eq!(layer.features, Vec::new());
         assert_eq!(layer.profile_segments, Vec::new());
+    }
+
+    #[test]
+    fn reads_macro_defined_roundrect_flashes() {
+        let rounded_pad = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%AMRoundRect*\n0 rectangle*\n1,1,1,0,0*%\n%ADD10RoundRect*%\n%TO.P,R1,1*%\n%TO.N,DRAIN*%\nD10*\nX5600000Y1200000D03*\nM02*\n";
+        let layer = parse(rounded_pad, "KiCad 9 X2 macro flash")
+            .expect("invariant: macro-defined flash is valid");
+        assert_eq!(layer.pads.len(), 1);
+        assert_eq!(layer.pads[0].reference, "R1");
+        assert_eq!(layer.pads[0].position, Point::new(5_600_000, 1_200_000));
+    }
+
+    #[test]
+    fn macro_delimiters_are_independent_of_newlines() {
+        let pad = parse(PAD_EXAMPLE, "single pad").unwrap();
+        for definition in [
+            "%AMCircle*1,1,0.5,0,0*%",
+            "%AMCircle*$1=2x(1+0.5)*1,1,$1,\n0,0*%",
+            "%AMCircle*\n1,1,0.5,0,0*\n%",
+        ] {
+            let valid = format!("{definition}\n{PAD_EXAMPLE}");
+            assert_eq!(parse(&valid, "macro pad").unwrap(), pad);
+        }
+        for definition in [
+            "%AMOuter*\n%AMInner*\n1,1,0.5,0,0*%",
+            "%AMEmpty*%",
+            "%AMBad*1*%",
+            "%AMBad*$1*%",
+            "%AMBad*20,1,1,1,1,1,1,$1+*%",
+            "%AMBad*1,1,0,0%",
+        ] {
+            let invalid = format!("{definition}\n{PAD_EXAMPLE}");
+            assert!(matches!(
+                parse(&invalid, "invalid template"),
+                Err(FabricationError::Invalid { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_unterminated_macros_and_arc_interpolation() {
+        let unterminated = PAD_EXAMPLE.replace("%TO.P,U1,4*%", "%AMBad*\n1,1,1*");
+        assert!(matches!(
+            parse(&unterminated, "unterminated macro"),
+            Err(FabricationError::Invalid { .. })
+        ));
+        let arc = PAD_EXAMPLE.replace(
+            "X5600000Y1200000D03*",
+            "G75*\nG02*\nX5600000Y1200000I1J1D01*",
+        );
+        assert!(matches!(
+            parse(&arc, "unsupported arc"),
+            Err(FabricationError::Invalid { .. })
+        ));
     }
 }

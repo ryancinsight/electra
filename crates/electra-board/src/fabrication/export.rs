@@ -72,7 +72,6 @@ fn export_created(
             "--precision",
             "6",
             "--no-protel-ext",
-            "--disable-aperture-macros",
             path(board)?,
         ],
         &stderr,

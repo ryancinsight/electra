@@ -5,6 +5,12 @@ back through Rust parsers before accepting the package. The reader does not use
 an expected-output manifest. Its comparison input contains raw board facts
 extracted through KiCad's Python API.
 
+KiCad exports rounded copper lands as aperture-macro flashes. The X2 reader
+retains the net, reference, pad number and flash position, and treats the
+percent-delimited aperture geometry as a template. Its comparison covers
+those identities and positions. Aperture shape rendering and curved board
+outlines are outside the qualified readback. [Gerber aperture macros, §4.5](https://www.ucamco.com/files/downloads/file_en/554/gerber-layer-format-specification-revision-2026-05_en.pdf)
+
 ## Export from KiCad's Python interpreter
 
 ```python
