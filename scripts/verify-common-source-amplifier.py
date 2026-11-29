@@ -120,6 +120,7 @@ def main():
     parser.add_argument("--kicad-cli", default="kicad-cli")
     parser.add_argument("--reader", type=Path)
     parser.add_argument("--reference", type=Path, default=ROOT / "examples" / "semiconductor" / "nmos-gain.cir")
+    parser.add_argument("--trace", type=Path, default=ROOT / "examples" / "semiconductor" / "nmos-gain.dat")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     reference = args.reference.read_text(encoding="utf-8")
@@ -127,6 +128,12 @@ def main():
     if any(line not in reference for line in required):
         raise AssertionError("reference deck does not match the common-source topology")
     shutil.copy2(args.reference, args.output / "nmos-gain.cir")
+    trace_rows = [line.split() for line in args.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(trace_rows) != 3 or any(len(row) != 3 for row in trace_rows):
+        raise AssertionError("reference AC trace must contain three frequency/real/imag rows")
+    if any(abs(float(row[1]) + 2.0) > 1e-12 or abs(float(row[2])) > 1e-12 for row in trace_rows):
+        raise AssertionError("reference AC trace does not contain the expected common-source gain")
+    shutil.copy2(args.trace, args.output / "nmos-gain.dat")
     board_path = args.output / "common-source-amplifier.kicad_pcb"
     assignments = make_board(board_path)
     pad_summary = readback(board_path, assignments)
@@ -140,7 +147,12 @@ def main():
     if args.reader is not None:
         package = args.output / "fabrication-package"
         summary = export(board_path, package, kicad_cli=args.kicad_cli, reader=args.reader)
-        result["fabrication"] = summary.__dict__
+        fabrication = summary.__dict__
+        expected = {"grid_nm": 1_000, "layers": ("F.Cu", "B.Cu"), "pads": 8, "plated_holes": 0, "non_plated_holes": 0, "bom_designators": 5, "placements": 5}
+        if fabrication != expected:
+            raise AssertionError({"expected_fabrication": expected, "observed_fabrication": fabrication})
+        result["fabrication"] = fabrication
+    result["reference_trace"] = {"rows": len(trace_rows), "gain_real": float(trace_rows[0][1]), "gain_imag": float(trace_rows[0][2])}
     (args.output / "common-source-amplifier-result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, sort_keys=True))
 
