@@ -42,3 +42,7 @@ export, and preserves the replay log.
 ## Observed desktop replay
 
 The Windows, Ubuntu and macOS jobs reopened the 252-byte v3 project, changed the upper divider resistor from 1 kΩ to 2 kΩ, and recovered the updated value from both the schematic and the board. The measured tap moved from 0.5 V to one third of a volt. Each job passed the zero-error DRC, fabrication readback and interrupted-save checks. [Three-platform run](https://github.com/ryancinsight/electra/actions/runs/46196544359)
+
+## Passive piezoelectric load coupon
+
+The [electrical port project](../../integrations/kicad-board/piezo_port/README.md) couples a passive load model to a two-layer test board. On the Windows KiCad 9.0.2 replay all 35 voltage, current and power comparisons passed. The maximum relative complex or real discrepancy was 3.44 × 10⁻¹⁴. DRC reported zero errors and unconnected items. Readback recovered all three placements and four plated holes. Swapping the input pad net or doubling the motional resistance failed the corresponding comparison.
