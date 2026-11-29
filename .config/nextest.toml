@@ -6,4 +6,4 @@ retries = 0
 fail-fast = false
 retries = 0
 slow-timeout = { period = "30s", terminate-after = 2 }
-junit = { path = "target/nextest/ci/junit.xml", store-success-output = true }
+junit = { path = "junit.xml", store-success-output = true }
