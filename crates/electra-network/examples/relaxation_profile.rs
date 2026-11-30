@@ -4,13 +4,23 @@
 //! compiled network reuses its potentials, rhs and scale buffers across
 //! points; no allocation occurs inside the solved loop.
 //! Usage: relaxation_profile NODES REPEATS
-use aequitas::systems::si::quantities::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
+use aequitas::systems::si::quantities::{
+    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
+};
 use electra_network::{Branch, PreparedNetwork, SolveOptions};
 use std::{env, fmt::Write, time::Instant};
 
 fn main() {
-    let nodes: usize = env::args().nth(1).expect("node count").parse().expect("integer");
-    let repeats: usize = env::args().nth(2).expect("repeat count").parse().expect("integer");
+    let nodes: usize = env::args()
+        .nth(1)
+        .expect("node count")
+        .parse()
+        .expect("integer");
+    let repeats: usize = env::args()
+        .nth(2)
+        .expect("repeat count")
+        .parse()
+        .expect("integer");
     assert!(nodes > 2 && repeats > 0);
     // Grounded ladder: node 0 held at 1 V, final node grounded, unit
     // conductance between neighbours, 1 mA injected at node 1.
