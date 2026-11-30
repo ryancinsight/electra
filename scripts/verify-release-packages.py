@@ -22,12 +22,30 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True, timeout=600).strip()
 
 
+def check_integration_lock_versions(root, members):
+    """Reject old versions of path-sourced workspace crates in standalone integrations."""
+    errors = []
+    for manifest in sorted((root / "integrations").glob("*/Cargo.toml")):
+        lock_path = manifest.with_name("Cargo.lock")
+        with lock_path.open("rb") as lock:
+            for package in tomllib.load(lock)["package"]:
+                name = package["name"]
+                if package.get("source") is None and name in members:
+                    expected = members[name]["version"]
+                    if package["version"] != expected:
+                        errors.append(f"{lock_path.relative_to(root).as_posix()}: {name} "
+                                      f"{package['version']} (expected {expected})")
+    if errors:
+        raise ValueError("stale workspace versions in integration locks:\n" + "\n".join(errors))
+
+
 def verify(revision, supplied):
     head = command("git", "rev-parse", "--verify", "HEAD")
     if revision != head or command("git", "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("use a clean checkout of the full reviewed commit")
     meta = json.loads(command(*CARGO, "metadata", "--no-deps", "--locked", "--format-version", "1"))
     members = {p["name"]: p for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+    check_integration_lock_versions(ROOT, members)
     files = {name: f"{name}-{p['version']}.crate" for name, p in members.items()}
     if set(files.values()) != {p.name for p in supplied.glob("*.crate")}:
         raise ValueError("candidate directory must contain exactly the workspace archives")

@@ -8,7 +8,7 @@ use aequitas::systems::si::quantities::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
 };
 use electra_network::{Branch, PreparedNetwork, SolveOptions};
-use std::{env, fmt::Write, time::Instant};
+use std::{env, time::Instant};
 
 fn main() {
     let nodes: usize = env::args()
@@ -46,7 +46,9 @@ fn main() {
     };
     let mut network = PreparedNetwork::new(&fixed, &branches).expect("network compiles");
     // Warm-up.
-    let _ = network.solve(&fixed, &injections, options);
+    network
+        .solve(&fixed, &injections, options)
+        .expect("warm-up solves");
     let start = Instant::now();
     let mut total_sweeps = 0usize;
     for _ in 0..repeats {
@@ -55,11 +57,7 @@ fn main() {
     }
     let elapsed = start.elapsed();
     let per_ms = elapsed.as_secs_f64() / repeats as f64 * 1e3;
-    let mut out = String::new();
-    writeln!(
-        out,
+    println!(
         "relaxation solve: {per_ms:.3} ms per point ({repeats} points, {nodes} nodes, {total_sweeps} total sweeps)"
-    )
-    .unwrap();
-    print!("{out}");
+    );
 }
