@@ -92,7 +92,7 @@ where
             *out = value.unwrap_or_default();
         }
         self.rhs.copy_from_slice(injections);
-        for &(row, other, g) in &graph.boundary {
+        for (row, other, g) in graph.boundary_terms() {
             self.rhs[row] += g * point.potentials[other];
         }
         if self.rhs.iter().any(|q| !q.as_base().is_finite()) {
@@ -118,16 +118,26 @@ where
                 self.scale[edge.to] += current.abs();
             }
             let mut converged = true;
-            point.max_residual = Si::default();
-            for (i, imbalance) in point.reactions.iter_mut().enumerate() {
-                if !imbalance.as_base().is_finite() || !self.scale[i].as_base().is_finite() {
+            for ((imbalance, scale), &prescribed) in
+                point.reactions.iter().zip(&self.scale).zip(&graph.fixed)
+            {
+                // Every signed partial balance is bounded by the corresponding
+                // sum of magnitudes. A nonfinite flux also contaminates that sum.
+                if !scale.as_base().is_finite() {
                     return Err(Error::Arithmetic);
                 }
-                if !graph.fixed[i] {
-                    let residual = imbalance.abs();
-                    point.max_residual = point.max_residual.max(residual);
-                    converged &= residual <= options.absolute + self.scale[i] * options.relative;
-                    *imbalance = Si::default();
+                if converged && !prescribed {
+                    converged = imbalance.abs() <= options.absolute + *scale * options.relative;
+                }
+            }
+            if converged || count == options.max_sweeps {
+                // Intermediate rejected sweeps never expose reactions or a maximum.
+                point.max_residual = Si::default();
+                for (reaction, &prescribed) in point.reactions.iter_mut().zip(&graph.fixed) {
+                    if !prescribed {
+                        point.max_residual = point.max_residual.max(reaction.abs());
+                        *reaction = Si::default();
+                    }
                 }
             }
             if converged {
