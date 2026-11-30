@@ -240,3 +240,47 @@ python scripts/measure-resource-budgets.py sample --manifest <scratch>/manifest.
 python scripts/measure-resource-budgets.py derive --calibration <scratch>/calibration.json --output <scratch>/budgets.json
 python scripts/measure-resource-budgets.py sample --manifest <scratch>/manifest.json --phase holdout --warmups 1 --repetitions 3 --budgets <scratch>/budgets.json --output <scratch>/holdout.json
 ```
+
+## Local measurement workbench (unverified baseline)
+
+The two release profilers below are local measurement instruments, not CI gates: wall time is machine-specific and the budgets above are tied to the named calibration hosts. They reproduce the pinned workloads from a release build so compilation is outside every sample.
+
+| Profiler | Command | What it measures |
+|---|---|---|
+| `crates/electra-network/examples/relaxation_profile.rs` | `cargo run --release --example relaxation_profile -p electra-network -- NODES REPEATS` | Anchored Gauss–Seidel relaxation solve (grounded DC decks). Reuses potentials/rhs/scale buffers; allocation-free per solve. |
+| `crates/electra-circuit/examples/mna_profile.rs` | `cargo run --release --example mna_profile -p electra-circuit -- ELEMENTS mna` | Athena GMRES MNA sweep (the pinned 10 k-element linear circuit). Reuses the Krylov workspace across all 101 points. |
+
+Local baseline on this host (Rust 1.97.0 release, not the CI calibration host; for comparison only):
+
+| Workload | Measured | Reference budget |
+|---|---|---|
+| Relaxation, 100 nodes | 8.17 ms per point | structural (no CI budget) |
+| MNA sweep, 10 k elements / 101 points | 13.28 ms total | 32 ms (Linux) / 64 ms (Windows) |
+| Reduced sweep, 10 k elements / 101 points | 10.48 ms total | 32 ms (Linux) / 64 ms (Windows) |
+
+All three hot paths compile to allocation-free loops and remain within the declared capacity ceilings. Regression confirmation is a clean release build plus these profilers; criterion adoption is deferred pending dependency vetting (no new dependency is introduced here).
+
+## Prepared DC network storage in 0.9.2
+
+Electra now borrows one original branch per fixed–free connection. On a 64-bit host each entry occupies 8 bytes versus 24 for two repeated node indices and a conductance. Compilation fills the compressed adjacency rows in branch order using the offsets themselves as write cursors. It explores one anchored component at a time. Matrix sums, fixed-source contributions and signed branch fluxes retain their previous addition order.
+
+Every sweep still checks physical flow balance. Once a free node fails its tolerance, the solver continues checking the absolute flow scales for arithmetic failures. Each absolute scale bounds the magnitude of the corresponding signed partial balance, since both accumulate the same fluxes in the same order. Conservative candidates and the final exhausted sweep still compute the maximum across all free nodes. Tests cover an overflow at a fixed node after an earlier node has failed tolerance, and a later residual larger than the first failure. [Regression cases](../crates/electra-network/tests/topology_order.rs)
+
+The following release measurements used Rust 1.97.0 on macOS arm64. For each workload the 0.9.1 lock-repair tree at `cd47f0d` and the candidate alternated order over 11 measured executions following a warm-up. The 100-node ladder had identical sweep counts. Both 10,000-free-node runs had identical printed voltage checksums. These are same-host medians, independent of the Linux release capacity limits.
+
+| Workload | 0.9.1 | 0.9.2 |
+| --- | ---: | ---: |
+| 100-node ladder, time per solve | 5.441 ms | 5.237 ms |
+| 101 DC points, one prepared topology | 121.422 ms | 116.392 ms |
+| 101 DC points, rebuild per point | 135.286 ms | 133.443 ms |
+| Solver-owned live bytes after preparing the 10,000-free-node chain | 1,130,001 | 970,001 |
+| Heap allocations during one prepared solve | 0 | 0 |
+
+The counting system allocator started after input construction. The 160,000-byte reduction equals 16 bytes for each of the 10,000 fixed–free branches. A paired binary comparison also exercised 320 generated connected networks with mixed endpoint orientations, parallel branches, changing fixed potentials and four iteration budgets. All 352 accepted points matched bit for bit in potentials, reactions and maximum residual. The 928 exhausted budgets matched in sweep count and residual.
+
+```sh
+cargo build --release --locked -p electra-network --examples
+target/release/examples/relaxation_profile 100 3
+target/release/examples/transfer_profile 10000 prepared
+target/release/examples/transfer_profile 10000 rebuild
+```
