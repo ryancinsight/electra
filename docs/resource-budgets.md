@@ -240,3 +240,22 @@ python scripts/measure-resource-budgets.py sample --manifest <scratch>/manifest.
 python scripts/measure-resource-budgets.py derive --calibration <scratch>/calibration.json --output <scratch>/budgets.json
 python scripts/measure-resource-budgets.py sample --manifest <scratch>/manifest.json --phase holdout --warmups 1 --repetitions 3 --budgets <scratch>/budgets.json --output <scratch>/holdout.json
 ```
+
+## Local measurement workbench (unverified baseline)
+
+The two release profilers below are local measurement instruments, not CI gates: wall time is machine-specific and the budgets above are tied to the named calibration hosts. They reproduce the pinned workloads from a release build so compilation is outside every sample.
+
+| Profiler | Command | What it measures |
+|---|---|---|
+| `crates/electra-network/examples/relaxation_profile.rs` | `cargo run --release --example relaxation_profile -p electra-network -- NODES REPEATS` | Anchored Gauss–Seidel relaxation solve (grounded DC decks). Reuses potentials/rhs/scale buffers; allocation-free per solve. |
+| `crates/electra-circuit/examples/mna_profile.rs` | `cargo run --release --example mna_profile -p electra-circuit -- ELEMENTS mna` | Athena GMRES MNA sweep (the pinned 10 k-element linear circuit). Reuses the Krylov workspace across all 101 points. |
+
+Local baseline on this host (Rust 1.97.0 release, not the CI calibration host; for comparison only):
+
+| Workload | Measured | Reference budget |
+|---|---|---|
+| Relaxation, 100 nodes | 8.17 ms per point | structural (no CI budget) |
+| MNA sweep, 10 k elements / 101 points | 13.28 ms total | 32 ms (Linux) / 64 ms (Windows) |
+| Reduced sweep, 10 k elements / 101 points | 10.48 ms total | 32 ms (Linux) / 64 ms (Windows) |
+
+All three hot paths compile to allocation-free loops and remain within the declared capacity ceilings. Regression confirmation is a clean release build plus these profilers; criterion adoption is deferred pending dependency vetting (no new dependency is introduced here).
