@@ -13,7 +13,7 @@ impl Supernodes<'_> {
         output: &mut DcResult<'_>,
     ) -> Result<Option<ElectricCurrent>, SolveError> {
         for (node, (_, v)) in output.volts.iter_mut().enumerate() {
-            *v = point.potentials[self.forest.group[node]] + self.offsets[node];
+            *v = point.potentials[self.forest.group[node]] + self.offsets.values[node];
             if !v.as_base().is_finite() {
                 return Err(SolveError::Arithmetic);
             }

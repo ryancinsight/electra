@@ -17,6 +17,14 @@ impl CurrentSum {
         };
         self.sum = next;
     }
+    pub fn checked(self) -> Result<ElectricCurrent, crate::SolveError> {
+        let current = self.value();
+        if current.as_base().is_finite() {
+            Ok(current)
+        } else {
+            Err(crate::SolveError::Arithmetic)
+        }
+    }
     pub fn with(mut self, delta: ElectricCurrent) -> ElectricCurrent {
         self.add(delta);
         self.value()
@@ -47,7 +55,17 @@ pub(super) fn injections(
     group: impl Fn(usize) -> usize,
 ) -> Vec<CurrentSum> {
     let mut rhs = vec![CurrentSum::default(); count];
-    for (i, p) in c.parts.iter().enumerate() {
+    stamp_currents(&c.parts, swept, group, &mut rhs);
+    rhs
+}
+
+pub(super) fn stamp_currents(
+    parts: &[Part],
+    swept: Option<usize>,
+    group: impl Fn(usize) -> usize,
+    rhs: &mut [CurrentSum],
+) {
+    for (i, p) in parts.iter().enumerate() {
         if Some(i) != swept
             && let Element::Current { amperes } = p.element
         {
@@ -58,5 +76,4 @@ pub(super) fn injections(
             }
         }
     }
-    rhs
 }

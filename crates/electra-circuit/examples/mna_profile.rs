@@ -1,5 +1,5 @@
 //! Profile preparation and a streamed sweep of repeated cells.
-//! Usage: mna_profile ELEMENTS reduced|mna|controlled|deck
+//! Usage: mna_profile ELEMENTS reduced|mna|controlled|deck [DRIVEN_CELL]
 use electra_circuit::{MnaOptions, SourceValue, parse};
 use std::{env, fmt::Write, time::Instant};
 
@@ -12,6 +12,11 @@ fn main() {
     let per_cell = if controlled { 10 } else { 4 };
     let cells = elements / per_cell;
     assert!(cells > 0 && cells * per_cell == elements);
+    let driven = env::args()
+        .nth(3)
+        .map_or(0, |arg| arg.parse::<usize>().unwrap());
+    assert!(driven < cells);
+    let stationary = if driven == 0 { cells - 1 } else { 0 };
     let mut deck = String::new();
     if controlled {
         deck.push_str(
@@ -32,10 +37,7 @@ Rh h 0 1k
         for i in 0..cells {
             writeln!(deck, "X{i} cell").unwrap();
         }
-        deck.push_str(
-            ".dc X0/Vin 0 10 0.1
-",
-        );
+        writeln!(deck, ".dc X{driven}/Vin 0 10 0.1").unwrap();
     } else {
         for i in 0..cells {
             writeln!(
@@ -44,7 +46,7 @@ Rh h 0 1k
             )
             .unwrap();
         }
-        deck.push_str(".dc V0 0 10 0.1\n");
+        writeln!(deck, ".dc V{driven} 0 10 0.1").unwrap();
     }
     if mode == "deck" {
         print!("{deck}");
@@ -64,13 +66,14 @@ Rh h 0 1k
             unreachable!()
         };
         let q = applied.into_base();
-        assert!((probes.volts[1].1.into_base() - q).abs() < 1e-10);
-        let i = probes.amperes[0].1.into_base();
-        let other = probes.amperes[(cells - 1) * per_cell].1.into_base();
+        let first_node = driven * if controlled { 5 } else { 3 };
+        assert!((probes.volts[first_node + 1].1.into_base() - q).abs() < 1e-10);
+        let i = probes.amperes[driven * per_cell].1.into_base();
+        let other = probes.amperes[stationary * per_cell].1.into_base();
         let kcl = probes.residual_amperes.into_base();
         if controlled {
             for (n, factor) in [(2, 2. / 3.), (3, -2.), (4, 2.), (5, 3.)] {
-                assert!((probes.volts[n].1.into_base() - q * factor).abs() < 1e-9);
+                assert!((probes.volts[first_node + n].1.into_base() - q * factor).abs() < 1e-9);
             }
             assert!((i + q / 1000.).abs() < 1e-12);
             if cells > 1 {
