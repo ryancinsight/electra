@@ -1,6 +1,10 @@
 # Electra backlog
 
-**Workspace version: 0.9.3.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check is the strict provider closure. Four of five 1.0 checks pass, including the three-board desktop replay and validation of both released consumers. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.4.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 checks cover the strict provider closure and qualification of both consumers at the same release revision. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+
+The 0.9.3 adoption record covers the landed [Atlas registration](https://github.com/ryancinsight/atlas/pull/857) and the [hydraulic](https://github.com/ryancinsight/CFDrs/pull/603) and [electrical](https://github.com/ryancinsight/kwavers/pull/1191) consumer switches. Both recorded locks resolve Electra 0.9.2.
+
+The 0.9.4 patch corrects cancellation in reduced DC voltage sweeps. It preserves the order of current contributions and reuses invariant work across samples. [Numerical and performance evidence](docs/resource-budgets.md#coupled-voltage-sweeps-in-094)
 
 The 0.9.2 patch reduces the memory held by prepared DC networks, preserves the ordered solve and its diagnostics, and checks local workspace package versions across the standalone integration locks during release verification. [Measured solver changes](docs/resource-budgets.md#prepared-dc-network-storage-in-092)
 

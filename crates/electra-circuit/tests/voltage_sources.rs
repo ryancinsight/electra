@@ -1,4 +1,6 @@
 //! Acceptance fixtures for independent voltage constraints and original-node conservation.
+#[path = "voltage_sources/cancellation.rs"]
+mod cancellation;
 #[path = "voltage_sources/constraints.rs"]
 mod constraints;
 #[path = "voltage_sources/currents.rs"]

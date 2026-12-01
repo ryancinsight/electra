@@ -284,3 +284,26 @@ target/release/examples/relaxation_profile 100 3
 target/release/examples/transfer_profile 10000 prepared
 target/release/examples/transfer_profile 10000 rebuild
 ```
+
+## Coupled voltage sweeps in 0.9.4
+
+A reduced DC voltage sweep now uses the same compensated, deck-ordered current stamps as a one-shot solve. With three 1 Ω resistors joining a free node to +10¹⁶ V, the swept input, and −10¹⁶ V, Kirchhoff's current law gives one third of the swept voltage. At −1 V the 0.9.2 sweep reported 0 V. The repaired sweep and a separately prepared operating point both give −0.3333333333333333 V. The tests also cover a small current between cancelling bias and resistor stamps, a reversed source, descendant voltages, unchanged groups and a later sample that overflows. [Regression fixtures](../crates/electra-circuit/tests/voltage_sources/cancellation.rs)
+
+The first sample evaluates the whole circuit. Later samples update the section of the voltage tree containing the swept source and its descendants. Resistor contributions preceding the first varying offset remain invariant. For rows shared with the remaining branches, the sweep restores both parts of the compensated prefix before replaying the suffix. Rows first encountered in the suffix need only an index. A short prefix uses full compensated assembly when restoring its rows would cost more row visits than there are prefix branches. The circuit's projection buffer supplies the workspace for stamping.
+
+The timings below include preparation and all 101 checked points in a release build on macOS arm64 with Rust 1.97.0. The baseline was `0014a4a9`. Both builds used the same profiler, one warm-up and 15 measured runs per version with alternating order. Each run checked the driven and stationary cells, currents and sample count. A separate counting-allocator run added a 10⁻¹⁸ A independent bias into the first cell and measured live solver bytes after preparation, excluding parsing and the input circuit. Both versions performed zero heap allocations while advancing the 101 points.
+
+| Driven cell of 2,500 | 0.9.2 median | 0.9.4 median | 0.9.2 live bytes | 0.9.4 live bytes |
+| --- | ---: | ---: | ---: | ---: |
+| First | 9.727 ms | 10.654 ms | 902,653 | 882,645 |
+| Middle (index 1,249) | 9.581 ms | 9.117 ms | 902,653 | 892,725 |
+| Last | 9.529 ms | 7.617 ms | 902,653 | 882,725 |
+
+With the driven cell first, every resistor stamp needs replay and compensated summation costs 9.5% on this fixture. The middle and last positions took 4.8% and 20.1% less time. The existing Windows and Linux MNA budgets use a separate solver.
+
+```sh
+cargo build --release --locked -p electra-circuit --example mna_profile
+target/release/examples/mna_profile 10000 reduced 0
+target/release/examples/mna_profile 10000 reduced 1249
+target/release/examples/mna_profile 10000 reduced 2499
+```
