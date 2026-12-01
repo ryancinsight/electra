@@ -100,22 +100,50 @@ pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
         return false;
     }
     let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let pi = poly[i];
-        let pj = poly[j];
-        if pi.y.0 == pj.y.0 {
-            j = i;
+    let mut previous = poly[poly.len() - 1];
+    for &current in poly {
+        let (low, high) = if previous.y.0 <= current.y.0 {
+            (previous, current)
+        } else {
+            (current, previous)
+        };
+        previous = current;
+        let y = p.y.0;
+        if y < low.y.0 || y > high.y.0 {
             continue;
         }
-        let edge_x = (pj.x.0 - pi.x.0) as f64 * (p.y.0 - pi.y.0) as f64 / (pj.y.0 - pi.y.0) as f64
-            + pi.x.0 as f64;
-        if ((pi.y.0 > p.y.0) != (pj.y.0 > p.y.0)) && ((p.x.0 as f64) < edge_x) {
-            inside = !inside;
+        if low.y == high.y {
+            if (low.x.0.min(high.x.0)..=low.x.0.max(high.x.0)).contains(&p.x.0) {
+                return false;
+            }
+            continue;
         }
-        j = i;
+        // Compare p.x with the intersection without division or rounding.
+        let dx = i128::from(high.x.0) - i128::from(low.x.0);
+        let dy = i128::from(high.y.0) - i128::from(low.y.0);
+        let px = i128::from(p.x.0) - i128::from(low.x.0);
+        let py = i128::from(y) - i128::from(low.y.0);
+        match compare_scaled_offsets(px, dy, dx, py) {
+            std::cmp::Ordering::Equal => return false,
+            std::cmp::Ordering::Less if y < high.y.0 => inside = !inside,
+            _ => {}
+        }
     }
     inside
+}
+
+/// Both scales are nonnegative. The coordinate differences fit in 64 unsigned
+/// bits, so each product fits in u128 even when it would overflow i128.
+#[inline]
+fn compare_scaled_offsets(a: i128, a_scale: i128, b: i128, b_scale: i128) -> std::cmp::Ordering {
+    let a_mag = a.unsigned_abs() * a_scale.unsigned_abs();
+    let b_mag = b.unsigned_abs() * b_scale.unsigned_abs();
+    match (a < 0 && a_mag != 0, b < 0 && b_mag != 0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => b_mag.cmp(&a_mag),
+        (false, false) => a_mag.cmp(&b_mag),
+    }
 }
 
 /// Minimum distance from `p` to the closed polygon boundary. Returns `None` for a degenerate
