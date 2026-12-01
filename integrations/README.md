@@ -9,7 +9,18 @@ The original Electra 0.1.0 fixtures replace hydraulic and electrical assembly co
 
 ## Source-pinned consumers
 
-The hydraulic matrix and electrical IR-drop integration candidates both require Electra 0.9.0 at revision `19ace5b7001efcba9b2b6aa8584023a82ad96c96`. Both use `electra-network`. The electrical consumer also pins `electra-board`. All three hosted Rust test shards passed on the hydraulic candidate at `438f3c6`. The electrical candidate at `1bae2ee` still reports eight conformance classes above the committed limits. The adoption check requires both changes on their default branches with clean lockfiles. The release check additionally requires installation and validation of both released consumers. [Hydraulic candidate](https://github.com/ryancinsight/CFDrs/pull/597) · [Hydraulic test run](https://github.com/ryancinsight/CFDrs/actions/runs/46223354372) · [Electrical candidate](https://github.com/ryancinsight/kwavers/pull/1191)
+The hydraulic matrix and board analysis consumers both resolve Electra 0.9.4 at
+`b17666d830a6e36337ff692e75d5f791e130ac29` in their standalone locks. CFDrs uses `electra-network`.
+Kwavers uses `electra-network` and `electra-board`. Atlas pins this Electra
+revision and the two tested consumer defaults. [Atlas #872](https://github.com/ryancinsight/atlas/pull/872)
+
+| Consumer | Landed commit | Gate receipts |
+| --- | --- | --- |
+| [CFDrs #607](https://github.com/ryancinsight/CFDrs/pull/607) | `3ebcf62c133b886c7a1b49afa5919ee7c9654b4c` | [Rust and SemVer](https://github.com/ryancinsight/CFDrs/actions/runs/46595124615) · [Python wheels](https://github.com/ryancinsight/CFDrs/actions/runs/46595167515) |
+| [Kwavers #1205](https://github.com/ryancinsight/kwavers/pull/1205) | `08c3c0170ad81e1f02ac5b2dbd7176464015c3b1` | [Rust](https://github.com/ryancinsight/kwavers/actions/runs/46594490318) · [k-Wave and wheel](https://github.com/ryancinsight/kwavers/actions/runs/46594489708) |
+
+The v1.0 release check additionally requires installation and validation
+of both released consumer artifacts.
 
 ## Checking the release archives
 
@@ -27,15 +38,25 @@ each packaged Electra dependency to its sibling archive's digest. At
 `707e6a9047d451f5fdfc8c341e8f2bd6fdc0ac05` all six archives reproduced.
 Changing one byte of the board archive caused rejection. All six three-board candidate archives also reproduced. An offline installation of the circuit CLI from those archives returned 6 V and 3 mA on the packaged divider. [Candidate budgets and package results](../docs/resource-budgets.md#three-board-candidate)
 
-## Reproduce the integration candidates
+At the registered 0.9.4 source, all six archives reproduced and the frozen
+beta API check passed. An offline Windows install of the circuit archive
+used Cargo 1.97.0 and verified all 15 dependency archive checksums against
+the packaged lock. The installed CLI returned 6 V at the divider output,
+3 mA through both resistors, and −3 mA at the ideal source. These values
+follow from a 9 V source across 1 kΩ and 2 kΩ series resistors.
+[Exact package archives](https://github.com/ryancinsight/electra/actions/runs/46592731186) ·
+[Install evidence](https://github.com/ryancinsight/atlas/pull/872) ·
+[Windows, macOS, and Linux replay](https://github.com/ryancinsight/electra/actions/runs/46587539617)
 
-Fetch the named pull head from its consumer repository, check out the full candidate revision in a clean worktree and run the corresponding command. Cargo uses that consumer's committed dependency lock.
+## Replay the consumer integrations
+
+Fetch the landed commit listed above from its consumer repository and check it out in a clean worktree. Run the command from that repository root with its committed dependency lock.
 
 ~~~sh
-# CFDrs at 438f3c6bd00d6326e9e20d8fc244abf005cc1965 (pull/597/head)
+# CFDrs
 cargo +1.97.0 nextest run --locked -p cfd-1d --lib
 
-# kwavers at 1bae2ee7705588fcb1439cfbae405dfc9dc4f53b (pull/1191/head)
+# Kwavers
 cargo +1.97.0 nextest run --locked -p kwavers-driver --lib
 ~~~
 
