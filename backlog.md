@@ -1,6 +1,8 @@
 # Electra backlog
 
-**Workspace version: 0.9.4.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.5.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+
+The 0.9.5 patch makes polygon containment exact at nanometre coordinates and adds strict whole-segment containment for PCB trace centerlines. Touching the outline does not count as coverage. This checks a single polygon, not physical copper fill, trace width, or clearance. See the [polygon regression tests](crates/electra-board/tests/polygon.rs).
 
 The 0.9.4 patch corrects cancellation in reduced DC voltage sweeps. It preserves the order of current contributions and reuses invariant work across samples. [Numerical and performance evidence](docs/resource-budgets.md#coupled-voltage-sweeps-in-094)
 
