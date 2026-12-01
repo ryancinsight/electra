@@ -20,7 +20,17 @@ revision and the two tested consumer defaults. [Atlas #872](https://github.com/r
 | [Kwavers #1205](https://github.com/ryancinsight/kwavers/pull/1205) | `08c3c0170ad81e1f02ac5b2dbd7176464015c3b1` | [Rust](https://github.com/ryancinsight/kwavers/actions/runs/46594490318) · [k-Wave and wheel](https://github.com/ryancinsight/kwavers/actions/runs/46594489708) |
 
 The v1.0 release check additionally requires installation and validation
-of both released consumer artifacts.
+of both released consumer artifacts. The CFDrs Python 0.3.0 release's
+source predates the Electra network edge, and the public registry has no
+`cfd-1d` entry. The latest published Kwavers driver, 0.5.0, has no Electra
+dependency. The source-aligned 0.5.1 driver remains unpublished. The
+Kwavers cohort later published Grid 5.1.0 and Kwavers 6.0.0. The
+Driver is outside that cohort. Its independent release SemVer check
+rejects the 0.5.1 public API against 0.5.0.
+[CFDrs Python release](https://github.com/ryancinsight/CFDrs/releases/tag/cfdrs-python-v0.3.0)
+· [Published Kwavers driver](https://crates.io/crates/kwavers-driver/0.5.0)
+· [Published Kwavers cohort](https://github.com/ryancinsight/kwavers/actions/runs/46583637927/attempts/2)
+· [Driver release SemVer](https://github.com/ryancinsight/kwavers/actions/runs/46678196744)
 
 ## Checking the release archives
 

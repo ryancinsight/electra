@@ -307,3 +307,46 @@ target/release/examples/mna_profile 10000 reduced 0
 target/release/examples/mna_profile 10000 reduced 1249
 target/release/examples/mna_profile 10000 reduced 2499
 ```
+
+## Candidate replay from the 0.9.4 source
+
+Candidate `3c9c3f7ceaf8055db7eba626639e316a18f98b9f` changes three
+Markdown documents from the registered source `b17666d830a6e36337ff692e75d5f791e130ac29`.
+Both commits have identical Rust, manifests and lockfiles.
+Rust 1.97.0 passed warning-denied Clippy and Rustdoc, 197 Nextest cases
+and 13 doctests on Windows. The release CLI matched all 6,144 operating
+point and 30,720 sweep probes on flat and hierarchical controlled-source
+decks at both tolerance settings. The largest discrepancies were
+4.238 × 10⁻¹² V and 4.969 × 10⁻¹³ A. [Exact rational method](modified-nodal-analysis.md)
+· [Frozen beta API and rebuilt packages](https://github.com/ryancinsight/electra/actions/runs/46672926753)
+
+Linux native holdouts measured three samples per workload on an AMD EPYC
+9V45 host. Windows holdouts measured three samples on the Core Ultra 9 285K host
+with the official KiCad 9.0.2 Windows binaries and Python 3.11.5. Each workload used one warm-up and the unchanged
+acceptance oracle. Every measured sample fit the original ceilings.
+The earlier Linux calibration used a Xeon host, so the EPYC times
+describe this run's capacity. [Exact Linux run](https://github.com/ryancinsight/electra/actions/runs/46672926658)
+
+| Host and workload | Max elapsed / limit | Max memory / limit |
+| --- | ---: | ---: |
+| Windows, linear | 34.456 / 64 ms | 8.273 / 16 MiB committed |
+| Windows, nonlinear | 92.524 / 128 ms | 0.969 / 2 MiB committed |
+| Windows, board | 17,014.895 / 32,768 ms | 311.152 / 512 MiB committed |
+| Linux, linear | 21.017 / 32 ms | 23.379 / 32 MiB RSS |
+| Linux, nonlinear | 10.589 / 16 ms | 23.379 / 32 MiB RSS |
+| Linux, board | 11,917.541 / 16,384 ms | 556.469 / 1,024 MiB RSS |
+
+The Linux DHAT totals also fit the existing call and byte ceilings.
+The linear solve used 27,656 calls and 11,457,831 bytes, the nonlinear
+suite used 714 calls and 105,372 bytes, and the board used 14,492,457
+calls and 2,847,972,026 bytes. The profile counts were one, three,
+and 56. The Windows board run used the extracted KiCad installer after
+verifying its SHA-256 against the [WinGet 9.0.2 manifest](https://github.com/microsoft/winget-pkgs/blob/master/manifests/k/KiCad/KiCad/9.0.2/KiCad.KiCad.installer.yaml#L17-L20).
+[Windows sample receipt](https://github.com/ryancinsight/electra/pull/111)
+· [Three-host functional replay](https://github.com/ryancinsight/electra/actions/runs/46598568458)
+
+All six published Electra 0.9.4 archives match the sparse-index SHA-256
+and the complete compressed bytes from the registered source's hosted
+build. Each archive's Git source and package path match the reviewed
+workspace. [Registered-source archive receipt](https://github.com/ryancinsight/electra/actions/runs/46592731186)
+· [Released consumer status](../integrations/README.md#source-pinned-consumers)
