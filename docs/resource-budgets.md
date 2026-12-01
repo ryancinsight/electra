@@ -295,11 +295,11 @@ The timings below include preparation and all 101 checked points in a release bu
 
 | Driven cell of 2,500 | 0.9.2 median | 0.9.4 median | 0.9.2 live bytes | 0.9.4 live bytes |
 | --- | ---: | ---: | ---: | ---: |
-| First | 10.480 ms | 11.648 ms | 902,653 | 882,645 |
-| Middle (index 1,249) | 10.546 ms | 10.083 ms | 902,653 | 892,725 |
-| Last | 10.453 ms | 8.332 ms | 902,653 | 882,725 |
+| First | 9.727 ms | 10.654 ms | 902,653 | 882,645 |
+| Middle (index 1,249) | 9.581 ms | 9.117 ms | 902,653 | 892,725 |
+| Last | 9.529 ms | 7.617 ms | 902,653 | 882,725 |
 
-With the driven cell first, every resistor stamp needs replay and compensated summation costs 11.1% on this fixture. The middle and last positions took 4.4% and 20.3% less time. The existing Windows and Linux MNA budgets use a separate solver.
+With the driven cell first, every resistor stamp needs replay and compensated summation costs 9.5% on this fixture. The middle and last positions took 4.8% and 20.1% less time. The existing Windows and Linux MNA budgets use a separate solver.
 
 ```sh
 cargo build --release --locked -p electra-circuit --example mna_profile
