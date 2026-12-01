@@ -1,6 +1,6 @@
 # Electra backlog
 
-**Workspace version: 0.9.2.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 checks cover the strict provider closure and adoption by both consumers. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.3.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check is the strict provider closure. Four of five 1.0 checks pass, including the three-board desktop replay and validation of both released consumers. [Release checklist](docs/checklist.md)
 
 The 0.9.2 patch reduces the memory held by prepared DC networks, preserves the ordered solve and its diagnostics, and checks local workspace package versions across the standalone integration locks during release verification. [Measured solver changes](docs/resource-budgets.md#prepared-dc-network-storage-in-092)
 
