@@ -48,3 +48,50 @@ fn differences_and_products_cover_the_i64_coordinate_range() {
     assert!(!point_in_polygon(p(hi - 1, hi - 1), &tri));
     assert!(!point_in_polygon(p(hi - 2, hi - 1), &tri));
 }
+
+#[test]
+fn segment_requires_continuous_interior_in_both_directions() {
+    use electra_board::geom::segment_in_polygon;
+    let mut notch = [
+        p(0, 0),
+        p(4, 0),
+        p(4, 6),
+        p(6, 6),
+        p(6, 0),
+        p(20, 0),
+        p(20, 10),
+        p(0, 10),
+    ];
+    for _ in 0..2 {
+        for (a, b, expected) in [
+            (p(2, 4), p(18, 4), false), // cuts a notch
+            (p(2, 6), p(18, 6), false), // overlaps the notch edge
+            (p(2, 4), p(6, 8), false),  // touches only a notch vertex
+            (p(2, 7), p(18, 7), true),
+            (p(2, 7), p(2, 7), true),
+            (p(2, 7), p(0, 7), false), // boundary endpoint
+            (p(0, 7), p(0, 7), false),
+        ] {
+            assert_eq!(segment_in_polygon(a, b, &notch), expected, "{a:?} -> {b:?}");
+            assert_eq!(segment_in_polygon(b, a, &notch), expected, "{b:?} -> {a:?}");
+        }
+        notch.reverse();
+    }
+}
+
+#[test]
+fn segment_handles_full_i64_coordinate_range() {
+    use electra_board::geom::segment_in_polygon;
+    let (lo, hi) = (i64::MIN, i64::MAX);
+    let triangle = [p(lo, lo), p(hi, lo), p(hi, hi)];
+    assert!(segment_in_polygon(
+        p(hi - 1, hi - 2),
+        p(lo + 2, lo + 1),
+        &triangle
+    ));
+    assert!(!segment_in_polygon(
+        p(hi - 1, hi - 2),
+        p(lo + 1, lo + 2),
+        &triangle
+    ));
+}

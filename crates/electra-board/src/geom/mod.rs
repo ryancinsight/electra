@@ -1,6 +1,8 @@
 //! Integer nanometre geometry and planar distance queries.
 mod length;
+mod segment;
 pub use length::Nm;
+pub use segment::segment_in_polygon;
 /// A point on the board in exact nanometre coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Point {
@@ -132,13 +134,16 @@ pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
     inside
 }
 
-/// Both scales are nonnegative. The coordinate differences fit in 64 unsigned
-/// bits, so each product fits in u128 even when it would overflow i128.
+/// Compare signed products of coordinate differences. Each magnitude fits in
+/// 64 unsigned bits, so each product fits in u128 even when it would overflow i128.
 #[inline]
 fn compare_scaled_offsets(a: i128, a_scale: i128, b: i128, b_scale: i128) -> std::cmp::Ordering {
     let a_mag = a.unsigned_abs() * a_scale.unsigned_abs();
     let b_mag = b.unsigned_abs() * b_scale.unsigned_abs();
-    match (a < 0 && a_mag != 0, b < 0 && b_mag != 0) {
+    match (
+        (a < 0) ^ (a_scale < 0) && a_mag != 0,
+        (b < 0) ^ (b_scale < 0) && b_mag != 0,
+    ) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
         (true, true) => b_mag.cmp(&a_mag),
