@@ -8,6 +8,48 @@ The 0.9.2 patch reduces the memory held by prepared DC networks, preserves the o
 
 The release sequence below defines the v1 product scope. Each item has a dependency, deliverable and acceptance fixture. Implementation evidence lives in the [release checklist](docs/checklist.md). Versions are targets. Each verified development increment between minor milestones advances the workspace patch version. Completing the next minor milestone advances the minor version and resets the patch to zero. The 0.2.0 source recorded general DC, 0.3.0 recorded AC qualification, and the 0.4.0 workspace records transient fixture qualification. Workspace 0.4.1 records the first 0.5 increment, [independent divider tolerance analysis](https://github.com/ryancinsight/electra/pull/22). Workspace 0.4.2 adds ordered RC drive updates and divider adjoint sensitivity. Workspace 0.4.3 adds sampled Schmitt hysteresis with inertial delay and a single pending edge. Workspace 0.4.4 adds the fixed-temperature ideal junction current and differential conductance API. Workspace 0.4.5 qualifies ideal NPN, forward-channel square-law NMOS and a resistively loaded common-source amplifier against ngspice. These are static branch APIs; nonlinear deck solving remains open. Workspace 0.5.0 completes the scoped 0.5 checklist with nonlinear half-wave rectifier and ideal synchronous buck startup verification. Workspace 0.5.1 adds occurrence-aware pin connectivity and streaming ERC for required pins and conflicting push-pull drivers. The [rewiring fixture](crates/electra-schematic/tests/connectivity.rs) verifies exact pin identities and clears both faults after editing. Workspace 0.5.2 adds versioned native connectivity snapshots that preserve occurrence, pin and net identities and electrical properties. Model bindings, editor state and KiCad interchange remain open. Workspace 0.5.3 verifies two placed occurrences against a shared physical pad map. The [package audit fixture](crates/electra-schematic/tests/package.rs) identifies both swapped pads and the missing supply terminal by occurrence and pin, then verifies the repair. Workspace 0.5.4 adds atomic multi-pin wiring commands with undo and redo. The [reopen fixture](crates/electra-schematic/tests/rewire.rs) checks byte-identical restoration and rejects stale or missing targets without partial edits. Workspace 0.5.5 preserves net display labels across reopen and resolves placed pins to distinct net identities even when labels match. Unlabeled snapshots retain the original v1 encoding. Workspace 0.5.6 connects reopened schematic pin selections to borrowed Iris voltage and terminal-current series. The [cross-probe fixture](integrations/iris-ac/tests/probe.rs) checks shared net voltages, opposite terminal currents, duplicate labels and missing columns. Native Metis selection and CLI replay remain open. Workspace 0.5.7 validates a reopened schematic voltage probe against all 17 frequency samples emitted by the RC CLI for a loaded two-stage filter. The [CLI replay](integrations/iris-ac/tests/rc_cli.rs) applies a 2.5 V RMS drive. Native pointer and keyboard selection and solver-derived terminal-current replay remain open. Workspace 0.5.8 extends the RC CLI replay to the in-phase RMS current entering the final resistive shunt. Both terminal signs are checked across 17 frequencies using the CLI complex gain and the fixture conductance. Native Metis input replay remains open. Workspace 0.5.9 streams paired RC probe values from one ladder solve per frequency. The CLI replay checks the paired results against the individual voltage and current paths. Native selection remains open. Workspace 0.5.10 adds Metis pointer capture and keyboard navigation for placed pin rows. The input adapter borrows the visible pin list and uses the pinned Metis core revision bbf6ffc9 with Rust 1.97. Workspace 0.5.11 qualifies reusable channel placement, targeted package-fault inspection and post-reopen selection of distinct labeled voltage and current traces. [Replay instructions](docs/schematic-channel-replay.md). Workspace 0.5.12 persists each component model key and its ordered terminal-to-pin map. Repeated placements share immutable definitions in memory, and unbound projects keep their original snapshot encoding. Workspace 0.5.13 adds Metis-selected wiring, net naming and model assignment with host-primary undo/redo. The [editing replay](integrations/metis-probe/tests/channel.rs) verifies exact restoration, rejected edits, post-reopen part identities and labeled Iris readback. Block authoring in the desktop editor remains open. Workspace 0.5.14 qualifies lossless KiCad 9 property edits. The [independent replay](scripts/verify-kicad-interchange.py) edits the installed Arduino Nano schematic and regulator symbol library, verifies all bytes outside the value, and reimports both with KiCad CLI 9.0.2. Workspace 0.5.15 adds a Windows Metis schematic workbench and compiles placed, pin-aware source and resistor models to the shared DC deck. The platform-independent command replay verifies editing, ERC repair and three CLI-equivalent cursor samples; native execution has a separate Windows replay. Package publication and consumer adoption are tracked by their release gates. The [design evidence](docs/design-evidence.md) records official product sources, recent papers, limitations and acceptance fixtures. Each minor release refreshes this register. All GUI work goes through Metis and all visualization through Iris. Extend reusable capabilities in the owning provider. Physical values use Aequitas across storage, simulation, display and export.
 
+## Versioned sprints to v1.0.0
+
+The release line is shared by all six Cargo crates. In `vX.Y.Z`, `X` is the public compatibility generation, `Y` is the qualified product milestone, and `Z` is the verified patch increment within that minor. `v0.1.0` through `v0.9.0` establish the historical milestones below. The numbered patch increments in this backlog record the intervening slices. From `v0.9.4`, advance one patch sprint at a time. Record source version bumps, registry publications, consumer adoption and GitHub tags independently. Earlier workspace increments retain their historical release status, including versions that were never separately published. `v1.0.0-rc.N` uses the final major/minor/patch tuple and increments the prerelease ordinal for each changed candidate.
+
+### Starting point
+
+Reviewed December 2, 2026. The v0.9.1 increment established the relaxation profile and aligned the standalone locks. The v0.9.2 increment compacted prepared network storage and added release checks for the standalone locks. The v0.9.3 adoption record qualified the first landed consumer switches on the v0.9.2 provider. The v0.9.4 increment corrected compensated voltage sweeps and aligned the published provider with both consumer defaults.
+
+The v0.9.4 registered source has six verified registry archives and both default-branch consumer locks aligned in Atlas. The v0.9.4 numerical, capacity and three-platform receipts qualify their recorded source. The released CFDrs Python artifact predates the Electra edge, and the published Kwavers driver lacks it. Source-pinned CI and archive installs already recorded remain valid for that baseline. [Provider and consumer receipts](integrations/README.md#source-pinned-consumers) · [v0.9.4 replay](docs/resource-budgets.md#candidate-replay-from-the-094-source)
+
+Four standalone Rust integration locks track the workspace version in addition to the root lock. The KiCad board replay is a separate fixture. The package and adapter gates cover all six crates even though plain `cargo test` defaults to the network and circuit members. [Package workflow](.github/workflows/workspace-packages.yml)
+
+### Ordered release work
+
+| Sprint | Depends on | Deliverable and release boundary |
+| --- | --- | --- |
+| v0.9.5 | v0.9.4 | Finish [PR #112](https://github.com/ryancinsight/electra/pull/112). Qualify exact, strict containment of an entire trace centerline in one drawn polygon, including concavity, outline contact and integer limits. Rebuild all six packages and review the affected driver behavior with the resolved lock. Track publication and coordinated Atlas adoption as separate receipts. Advance Atlas only with a published provider and both qualified consumer locks. |
+| v0.9.6 | v0.9.5 | Qualify Aequitas dimension arithmetic and exact roots in the owning provider. Establish the published Electra-compatible provider and demonstrate the disappearance of `typenum` from the resolved Electra graph with typed probes, dimension-law and downstream compatibility evidence. |
+| v0.9.7 | v0.9.6 | Qualify the Eunomia scalar, complex math and packed-layout closure in the owning provider. Verify documented representation and byte-layout contracts and the remaining third-party edges in published provider versions. Update the Electra locks and satisfy the existing zero-inherited-dependency gate. [Provider contract inventory](docs/architecture.md#atlas-only-dependency-rule) |
+| v0.9.8 | v0.9.7 | Rehearse consumer releases and the Atlas cutover. Qualify the published patch provider with default-branch consumer locks, verify a CFDrs release path for the actual hydraulic kernel and resolve the Kwavers Driver SemVer failure. Reproduce both installed consumer workflows on release-shaped artifacts. Record the candidate upgrade path and the coordinated Atlas pin cutover, including retirement of the bounded waiver. [Atlas #873](https://github.com/ryancinsight/atlas/pull/873) |
+| v0.9.9 | v0.9.8 | Close the research evidence decision and refresh the dated register. Compare all six public APIs and the documented project/netlist/CLI contracts to the frozen beta baseline. Rehearse package publication, clean installs, exact consumer dependency selection and migration/recovery. Freeze the candidate feature and compatibility surface. [Beta baseline](docs/design-evidence.md#public-api-and-file-compatibility-baseline) |
+| v1.0.0-rc.1 | v0.9.9 | Produce a registry-resolvable candidate cohort. Qualify the exact revision on all three desktop hosts, replay the existing numerical and resource budgets, and install both released consumer artifacts with provenance for that exact RC. Record all package and consumer receipts. |
+| v1.0.0-rc.N | Prior RC requiring a fix | Advance the RC ordinal for each replacement candidate. Repeat source, package and both consumer identity checks for the new SHA and rerun every applicable gate. |
+| v1.0.0 | Accepted RC and all [release gates](docs/checklist.md#v10) | Review the diff from the accepted RC, qualify the exact stable tree and build/package/install all six stable crates. Publish verified archives in dependency order, verify registry checksums and installation, then record the stable tag, release notes and Atlas/provider link receipts. |
+
+Provider and consumer work can proceed while its Electra sprint is queued. Promote only after the preceding sprint's exit criteria pass. If an additional 0.9 patch is needed, assign the next unused patch number in sequence and update both tables. A blocked sprint keeps its gate open and records the blocking provider, consumer or evidence decision.
+
+### Crate responsibilities and v1 gates
+
+| Crate | Work before v1 | Evidence owned by the crate |
+| --- | --- | --- |
+| `electra-network` | v0.9.6 typed provider compatibility, v0.9.7 locked closure, v0.9.8 both consumer replays | Fixed/free and reversed branch stamps, signed hydraulic/electrical conservation, prepared topology order, bounded storage and the legacy driver IR-drop bit pattern. [Network tests](crates/electra-network/tests) |
+| `electra-circuit` | v0.9.6 quantity compatibility, v0.9.9 API/CLI freeze, RC numerical and install replay | Exact rational DC/MNA and coupled sweeps, fatal solver diagnostics, transient rejection/restart, pinned active-device and startup references, and the installed `electra` divider. [Circuit tests](crates/electra-circuit/tests) |
+| `electra-ac` | v0.9.7 complex/scalar provider replay, v0.9.9 supported deck and Iris units freeze | Physical KCL, grounded passive decks and documented bounded solver paths, transformer, RC noise, PDN, line/passivity and typed Bode/PSD readback. [AC tests](crates/electra-ac/tests) · [Iris integration](integrations/iris-ac) |
+| `electra-schematic` | v0.9.9 snapshot, KiCad and Metis/Iris migration replay | Stable occurrence/pin/net IDs, hierarchical binding, atomic undo/redo, ERC repair, byte preservation or explicit rejection on interchange, and native/CLI cursor equality. [Schematic tests](crates/electra-schematic/tests) · [Metis integration](integrations/metis-probe) |
+| `electra-board` | v0.9.5 geometry, v0.9.8 driver adoption, v0.9.9 PCB and fabrication compatibility | Strict polygon oracle, routed-pair/UUID compatibility, four-layer fault injection, KiCad and independent manufacturing readback, STEP and native preview. [Board tests](crates/electra-board/tests) · [Board replay](integrations/kicad-board) |
+| `electra-board-field` | v0.9.6 physical typing, v0.9.7 scalar-provider replay, RC coupled qualification | Typed rail, thermal, PDN and piezoelectric port results against the existing references and documented validity ranges. [Field tests](crates/electra-board-field/tests) · [Field qualification](docs/checklist.md#v08) |
+
+### Scope held at the beta boundary
+
+Ship the documented [support matrix](docs/design-evidence.md#public-api-and-file-compatibility-baseline). Keep wider general sparse AC and floating AC sources, arbitrary nonlinear SPICE decks, general tolerance and adjoint sweeps, unrestricted autorouting, physical plane-fill/clearance inference from polygon coverage, and broader field or measured-device claims in follow-up scope. A defect inside the frozen support matrix blocks promotion. Use Aequitas for physical typing, Athena/Leto for their qualified solver paths, Metis for interaction and Iris for display. Track provider fixes in the owning repositories.
+
 <a id="electra-01"></a>
 ## ELECTRA-01 — 0.1 Resistive DC and shared network math [minor] — todo
 
@@ -19,7 +61,7 @@ The release sequence below defines the v1 product scope. Each item has a depende
 - [Acceptance checklist](docs/checklist.md#v01)
 
 <a id="electra-02"></a>
-## ELECTRA-02 — 0.2 Modified nodal analysis and a real netlist model [minor] — todo
+## ELECTRA-02 — 0.2 Modified nodal analysis and a real netlist model [minor] — done (qualified scope)
 
 - priority: correctness
 - needs: 0.1
@@ -32,7 +74,7 @@ The release sequence below defines the v1 product scope. Each item has a depende
 - [Acceptance checklist](docs/checklist.md#v02)
 
 <a id="electra-03"></a>
-## ELECTRA-03 — 0.3 Linear frequency response and noise [minor] — todo
+## ELECTRA-03 — 0.3 Linear frequency response and noise [minor] — done (qualified scope)
 
 - priority: feature
 - needs: 0.2
@@ -46,7 +88,7 @@ The release sequence below defines the v1 product scope. Each item has a depende
 - [Acceptance checklist](docs/checklist.md#v03)
 
 <a id="electra-04"></a>
-## ELECTRA-04 — 0.4 Transient simulation and switching waveforms [minor] — todo
+## ELECTRA-04 — 0.4 Transient simulation and switching waveforms [minor] — done (qualified scope)
 
 - priority: correctness
 - needs: 0.2, 0.3
@@ -57,7 +99,7 @@ The release sequence below defines the v1 product scope. Each item has a depende
 - [Acceptance checklist](docs/checklist.md#v04)
 
 <a id="electra-05"></a>
-## ELECTRA-05 — 0.5 Semiconductors, mixed-signal behavior and tolerances [minor] — todo
+## ELECTRA-05 — 0.5 Semiconductors, mixed-signal behavior and tolerances [minor] — done (qualified scope)
 
 - priority: feature
 - needs: 0.3, 0.4
