@@ -1,6 +1,6 @@
 # Electra backlog
 
-**Workspace version: 0.9.4.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.4.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Four of five 1.0 checks pass, including the dated competitor and research register refresh and the three-board desktop replay. [Release checklist](docs/checklist.md)
 
 The 0.9.4 patch corrects cancellation in reduced DC voltage sweeps. It preserves the order of current contributions and reuses invariant work across samples. [Numerical and performance evidence](docs/resource-budgets.md#coupled-voltage-sweeps-in-094)
 
