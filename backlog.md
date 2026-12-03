@@ -1,8 +1,11 @@
 # Electra backlog
 
-**Workspace version: 0.9.5.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+[Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
-The 0.9.5 patch makes polygon containment exact at nanometre coordinates and adds strict whole-segment containment for PCB trace centerlines. Touching the outline does not count as coverage. This checks a single polygon, not physical copper fill, trace width, or clearance. Point and segment containment share one edge traversal with separate compile-time specializations. Segment containment tests ray parity and edge contacts in one pass, reusing the segment bounds. Boundary distance uses the same borrowed edge iterator. See the [polygon regression tests](crates/electra-board/tests/polygon.rs).
+
+**Workspace version: 0.9.5.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. The December 2 research window is documented. Four earlier milestone records remain retrospective. [Release checklist](docs/checklist.md)
+
+The 0.9.5 patch shares a borrowed edge traversal for strict polygon containment and boundary distance. The copper contact sweep reuses sorted index storage and rejects vertically separated candidates before computing distance. [Polygon regressions](crates/electra-board/tests/polygon.rs) · [Copper sweep measurements](docs/board/editor.md#sparse-copper-timing-and-peak-memory)
 
 The 0.9.4 patch corrects cancellation in reduced DC voltage sweeps. It preserves the order of current contributions and reuses invariant work across samples. [Numerical and performance evidence](docs/resource-budgets.md#coupled-voltage-sweeps-in-094)
 

@@ -1,5 +1,8 @@
 # Electra release checklist
 
+[Atlas v1 dependency backlog and release checklist](atlas-v1-handoffs.md)
+
+
 Use the checkboxes for evidence state. The [design evidence](design-evidence.md) gives sources, study limitations and the reference workflow for each added gate. The [backlog](../backlog.md) owns feature scope and dependencies. Each release inherits the qualified earlier cases. Numerical thresholds below are proposed fixture-specific limits for double precision unless explicitly marked as observed. Each comparison records units, sign convention, fixture revision and expected result. Archive the baseline before acceptance.
 
 <a id="v01"></a>
@@ -158,7 +161,7 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 <a id="v10"></a>
 ## 1.0 · Stable release
 
-- [ ] Update the dated competitor and research register at each minor and the RC. Record search window, method, source maturity, tested regime and adopt/experiment/defer decision for relevant new work. The [dated register](design-evidence.md#retrospective-for-the-four-earlier-minor-manifests) includes the four reconstructed reviews and a review of the RC fixtures. The four milestone revisions contain the same November 24 register, and their pull request records provide no corresponding dated register updates.
+- [ ] Update the dated competitor and research register at each minor and the RC. Record search window, method, source maturity, tested regime and adopt/experiment/defer decision for relevant new work. The [dated register](design-evidence.md#retrospective-for-the-four-earlier-minor-manifests) includes the four reconstructed reviews and a review of the RC fixtures. The four milestone revisions contain the same November 24 register, and their pull request records provide no corresponding dated register updates. The [0.9 refresh](design-evidence.md#09-evidence-refresh-december-2-2026-us-eastern) records the November 28 to December 2 window with its queries, index counts, source maturity, tested regime and decision for each relevant result, and re-opens every named product and format-owner source.
 - [x] Audit every physical public API and serialized field for Aequitas dimension and unit, check display/parse round-trips, and trace each graphical surface to Metis and Iris. Re-run provider integration fixtures and list supported competitor workflows and remaining gaps. [Physical interfaces, file units and remaining gaps](physical-interfaces.md)
 
 - [x] At beta publish the supported component/model levels, analyses, SPICE syntax and KiCad format versions; list unsupported fields and diagnostics. Freeze file migration rules and versioned API contracts. Explicitly specify the validated bandwidth/material regime for board field extraction. [Beta support matrix and compatibility baseline](design-evidence.md#public-api-and-file-compatibility-baseline)
