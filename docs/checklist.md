@@ -8,6 +8,8 @@ Use the checkboxes for evidence state. The [design evidence](design-evidence.md)
 <a id="v01"></a>
 ## 0.1 · DC network foundation
 
+Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation parity across both internal index widths. The 2,048-network replay matches 0.9.6. [Memory and timing results](resource-budgets.md#compact-network-topology-in-097)
+
 - [x] Aequitas carries voltages, currents, resistive impedances, conductances, hydraulic pressures/flows, residuals and tolerances through assembly and solve. Run three compile-fail cases for a voltage/current probe, a wrongly dimensioned tolerance and a hydraulic/electrical mismatch, plus the typed power calculation.
 - [ ] Reduce the Aequitas/Eunomia transitive dependency closure in the providers and pass the strict transitive audit. The default audit currently allows nine reviewed inherited package versions.
 

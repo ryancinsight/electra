@@ -1,15 +1,12 @@
 //! Check that every free component can reach a prescribed node.
-use super::free_fixed;
-use crate::{
-    Branch,
-    solve::{Error, Si},
-};
+use super::{Neighbour, free_fixed};
+use crate::{Branch, solve::Error};
 
 pub(super) fn check<G, F>(
     fixed: &[bool],
     boundary: &[&Branch<G>],
     offsets: &[usize],
-    neighbours: &[(usize, Si<G>)],
+    neighbours: &[impl Neighbour<G>],
 ) -> Result<(), Error<F>> {
     let mut seen = fixed.to_vec();
     let mut stack = Vec::new();
@@ -21,7 +18,8 @@ pub(super) fn check<G, F>(
         seen[root] = true;
         stack.push(root);
         while let Some(node) = stack.pop() {
-            for &(other, _) in &neighbours[offsets[node]..offsets[node + 1]] {
+            for other in &neighbours[offsets[node]..offsets[node + 1]] {
+                let other = other.node();
                 if !seen[other] {
                     seen[other] = true;
                     stack.push(other);
