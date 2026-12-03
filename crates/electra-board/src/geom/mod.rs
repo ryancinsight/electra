@@ -1,8 +1,8 @@
 //! Integer nanometre geometry and planar distance queries.
 mod length;
-mod segment;
+mod polygon;
 pub use length::Nm;
-pub use segment::segment_in_polygon;
+pub use polygon::{distance_to_polygon_boundary, point_in_polygon, segment_in_polygon};
 /// A point on the board in exact nanometre coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Point {
@@ -91,80 +91,6 @@ pub fn dist_seg_seg(a: Point, b: Point, c: Point, d: Point) -> f64 {
         .min(dist_point_seg(b, c, d))
         .min(dist_point_seg(c, a, b))
         .min(dist_point_seg(d, a, b))
-}
-
-/// Whether `p` lies inside `poly` using the even-odd rule. Boundary points are not treated as
-/// inside; callers that need boundary-inclusive behavior should combine this with segment-distance
-/// checks using the required tolerance.
-#[must_use]
-pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
-    if poly.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut previous = poly[poly.len() - 1];
-    for &current in poly {
-        let (low, high) = if previous.y.0 <= current.y.0 {
-            (previous, current)
-        } else {
-            (current, previous)
-        };
-        previous = current;
-        let y = p.y.0;
-        if y < low.y.0 || y > high.y.0 {
-            continue;
-        }
-        if low.y == high.y {
-            if (low.x.0.min(high.x.0)..=low.x.0.max(high.x.0)).contains(&p.x.0) {
-                return false;
-            }
-            continue;
-        }
-        // Compare p.x with the intersection without division or rounding.
-        let dx = i128::from(high.x.0) - i128::from(low.x.0);
-        let dy = i128::from(high.y.0) - i128::from(low.y.0);
-        let px = i128::from(p.x.0) - i128::from(low.x.0);
-        let py = i128::from(y) - i128::from(low.y.0);
-        match compare_scaled_offsets(px, dy, dx, py) {
-            std::cmp::Ordering::Equal => return false,
-            std::cmp::Ordering::Less if y < high.y.0 => inside = !inside,
-            _ => {}
-        }
-    }
-    inside
-}
-
-/// Compare signed products of coordinate differences. Each magnitude fits in
-/// 64 unsigned bits, so each product fits in u128 even when it would overflow i128.
-#[inline]
-fn compare_scaled_offsets(a: i128, a_scale: i128, b: i128, b_scale: i128) -> std::cmp::Ordering {
-    let a_mag = a.unsigned_abs() * a_scale.unsigned_abs();
-    let b_mag = b.unsigned_abs() * b_scale.unsigned_abs();
-    match (
-        (a < 0) ^ (a_scale < 0) && a_mag != 0,
-        (b < 0) ^ (b_scale < 0) && b_mag != 0,
-    ) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (true, true) => b_mag.cmp(&a_mag),
-        (false, false) => a_mag.cmp(&b_mag),
-    }
-}
-
-/// Minimum distance from `p` to the closed polygon boundary. Returns `None` for a degenerate
-/// polygon with fewer than two points.
-#[must_use]
-pub fn distance_to_polygon_boundary(p: Point, poly: &[Point]) -> Option<f64> {
-    if poly.len() < 2 {
-        return None;
-    }
-    let mut best = f64::INFINITY;
-    for i in 0..poly.len() {
-        let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
-        best = best.min(dist_point_seg(p, a, b));
-    }
-    Some(best)
 }
 
 /// Convex hull of a point set (Andrew's monotone chain), returned counter-clockwise without the

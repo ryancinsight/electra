@@ -54,3 +54,78 @@ fn buried_and_through_vias_connect_only_layers_within_their_span() {
     via.layers = [0, 3];
     assert!(findings(&[ends[0], ends[1], via]).is_empty());
 }
+
+#[test]
+fn vertical_filter_preserves_odd_width_contacts_and_clearances() {
+    let a = pad(1, 0, 0);
+    let at_y = |y| Conductor {
+        width: Nm(99),
+        axis: [Point::new(Nm(0), Nm(y)); 2],
+        ..pad(2, 0, 0)
+    };
+    assert_eq!(findings(&[a, at_y(99)]), [Finding::Short(0, 1)]);
+    assert_eq!(findings(&[a, at_y(119)]), [Finding::Clearance(0, 1)]);
+    assert!(findings(&[a, at_y(120)]).is_empty());
+
+    let long = Conductor {
+        axis: [Point::new(Nm(0), Nm(-500)), Point::new(Nm(0), Nm(500))],
+        ..a
+    };
+    assert_eq!(findings(&[long, at_y(400)]), [Finding::Short(0, 1)]);
+
+    let wide = Conductor {
+        width: Nm(i64::MAX),
+        axis: [Point::new(Nm(0), Nm(i64::from(i32::MIN))); 2],
+        ..a
+    };
+    assert_eq!(
+        findings(&[wide, at_y(i64::from(i32::MAX))]),
+        [Finding::Short(0, 1)]
+    );
+}
+
+#[test]
+fn sweep_preserves_finding_order_and_reports_each_open_once() {
+    let mut via = pad(2, 250, 0);
+    via.drill = Some(Nm(5));
+    let items = [
+        pad(1, -200, 0),
+        pad(1, 250, 0),
+        pad(1, 500, 0),
+        pad(1, 750, 0),
+        via,
+        pad(3, 250, 0),
+        pad(4, 239, 0),
+        pad(3, 500, 1),
+    ];
+    let expected = [
+        Finding::Short(6, 1),
+        Finding::Drill(4),
+        Finding::Short(6, 4),
+        Finding::Short(1, 4),
+        Finding::Short(6, 5),
+        Finding::Short(1, 5),
+        Finding::Short(4, 5),
+        Finding::Open(NetId(1)),
+        Finding::Open(NetId(3)),
+    ];
+    assert_eq!(findings(&items), expected);
+
+    let mut actual = Vec::new();
+    check(
+        &items,
+        Nm(20),
+        Nm(10),
+        Nm(5),
+        &BTreeSet::from([NetId(1)]),
+        |finding| actual.push(finding),
+    )
+    .unwrap();
+    assert_eq!(
+        actual,
+        expected
+            .into_iter()
+            .filter(|finding| *finding != Finding::Open(NetId(1)))
+            .collect::<Vec<_>>()
+    );
+}

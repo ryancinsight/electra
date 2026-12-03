@@ -1,9 +1,13 @@
 //! Grid-free connectivity and edge-clearance checks for round pads, linear tracks and round vias.
+mod sweep;
+
 use crate::{
     board::NetId,
     geom::{Nm, Point, dist_seg_seg},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
+use sweep::{Span, Sweep};
 /// A capsule of copper spanning a continuous range of layer indices.
 /// Coincident endpoints describe a disk.
 #[derive(Clone, Copy, Debug)]
@@ -67,19 +71,9 @@ pub fn check(
             return Err("invalid copper dimension, coordinate or span");
         }
     }
-    let extent = |i: usize| {
-        let t = &items[i];
-        let [a, b] = t.axis;
-        (
-            (a.x.0.min(b.x.0) as i128) * 2 - i128::from(t.width.0),
-            (a.x.0.max(b.x.0) as i128) * 2 + i128::from(t.width.0),
-        )
-    };
-    let mut order: Vec<_> = (0..items.len()).collect();
-    order.sort_unstable_by_key(|&i| (extent(i).0, i));
     let mut parents: Vec<_> = (0..items.len()).collect();
-    let mut active: Vec<usize> = Vec::new();
-    for i in order {
+    let mut sweep = Sweep::new(items, clearance);
+    while let Some((i, active)) = sweep.next() {
         let a = &items[i];
         if let Some(d) = a.drill {
             if d < min_drill {
@@ -89,11 +83,10 @@ pub fn check(
                 report(Finding::Ring(i));
             }
         }
-        let left = extent(i).0 - 2 * i128::from(clearance.0);
-        active.retain(|&j| extent(j).1 >= left);
-        for &j in &active {
+        let y = Span::y(a).expand(clearance);
+        for &j in active {
             let b = &items[j];
-            if a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] {
+            if a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] || !y.overlaps(Span::y(b)) {
                 continue;
             }
             let gap = dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
@@ -110,17 +103,19 @@ pub fn check(
                 report(Finding::Clearance(j, i));
             }
         }
-        active.push(i);
     }
-    let mut first = BTreeMap::new();
-    let mut open = BTreeSet::new();
+    drop(sweep);
+    let mut terminal_roots = BTreeMap::new();
     for (i, t) in items
         .iter()
         .enumerate()
         .filter(|(_, t)| t.terminal && !deferred.contains(&t.net))
     {
-        let r = root(&mut parents, i);
-        if *first.entry(t.net).or_insert(r) != r && open.insert(t.net) {
+        // Encode each root as index + 1. None marks a net whose open was already reported.
+        let representative = NonZeroUsize::new(root(&mut parents, i) + 1);
+        let first = terminal_roots.entry(t.net).or_insert(representative);
+        if first.is_some() && *first != representative {
+            *first = None;
             report(Finding::Open(t.net));
         }
     }

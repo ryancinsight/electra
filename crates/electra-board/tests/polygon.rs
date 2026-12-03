@@ -95,3 +95,24 @@ fn segment_handles_full_i64_coordinate_range() {
         &triangle
     ));
 }
+
+#[test]
+fn closed_edge_traversal_handles_short_and_explicitly_closed_outlines() {
+    use electra_board::geom::{distance_to_polygon_boundary, segment_in_polygon};
+
+    let a = p(0, 0);
+    let b = p(6, 0);
+    let interior = p(2, 2);
+    for outline in [&[][..], &[a], &[a, b]] {
+        assert!(!point_in_polygon(interior, outline));
+        assert!(!segment_in_polygon(interior, p(3, 3), outline));
+    }
+    assert_eq!(distance_to_polygon_boundary(interior, &[]), None);
+    assert_eq!(distance_to_polygon_boundary(interior, &[a]), None);
+    assert_eq!(distance_to_polygon_boundary(interior, &[a, b]), Some(2.0));
+
+    let closed = [a, b, p(6, 6), p(0, 6), a];
+    assert!(segment_in_polygon(interior, p(4, 4), &closed));
+    assert!(!segment_in_polygon(interior, p(0, 3), &closed));
+    assert_eq!(distance_to_polygon_boundary(p(1, 3), &closed), Some(1.0));
+}
