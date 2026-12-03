@@ -1,5 +1,8 @@
 # Electra release checklist
 
+[Atlas v1 dependency backlog and release checklist](atlas-v1-handoffs.md)
+
+
 Use the checkboxes for evidence state. The [design evidence](design-evidence.md) gives sources, study limitations and the reference workflow for each added gate. The [backlog](../backlog.md) owns feature scope and dependencies. Each release inherits the qualified earlier cases. Numerical thresholds below are proposed fixture-specific limits for double precision unless explicitly marked as observed. Each comparison records units, sign convention, fixture revision and expected result. Archive the baseline before acceptance.
 
 <a id="v01"></a>
