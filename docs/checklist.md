@@ -152,6 +152,8 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 <a id="v09"></a>
 ## 0.9 · Fabrication and workflow
 
+Workspace 0.9.6 qualifies compact copper contact storage across sparse, overlapping and disconnected layouts. The regressions cover finding order across both index widths and the full supported coordinate, width and clearance ranges. [Measurements](board/editor.md#compact-copper-contact-in-096)
+
 - [x] Reopen a DipTrace-style STEP export in an independent reader. Match connector position, rotation and height to within one declared linear/angular export tick. Inspect board layers, units and orientation through the Metis/Iris 3D preview. The independent reader recovered seven solid groups, all four copper elevations and both keyed connector transforms within 0.001 mm and 0.001°. [STEP and preview results](board/mechanical.md)
 
 - [x] Independently read back copper layers, plated/non-plated holes and outline. Compare pad nets and drill counts exactly and feature positions within one declared export grid unit. Check BOM designators and pick-and-place position, units, rotation and board side. The four-layer export preserved six pads, four plated holes, one nonplated hole, four placements and their BOM designators. Five altered packages were rejected. [Fabrication readback results](board/fabrication.md)

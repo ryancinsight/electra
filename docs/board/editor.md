@@ -52,3 +52,18 @@ The [standalone benchmark](../../crates/electra-board/examples/copper_scale.rs) 
 Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Pass `1000 rows` to rotate the same geometry so objects on separate nets share horizontal extents. The vertical filter skips distance calculations in this case. The sweep can still visit a quadratic number of pairs when many horizontal extents overlap.
 
 On macOS arm64 with Rust 1.97.0, 11 interleaved release-mode runs against the [v0.9.5 polygon candidate](https://github.com/ryancinsight/electra/pull/115) measured medians of 62.35 ms before and 12.07 ms after on the 3,000-object rows. Peak live DRC heap fell from 72,576 to 50,352 bytes, excluding input construction. The 30,000-object columns measured 1.38 ms before and 1.26 ms after, with about 503 kB peak live DRC heap in both runs. Both fixtures reported zero violations.
+
+### Compact copper contact in 0.9.6
+
+The sweep, connectivity forest and terminal representatives share 32-bit indices when the conductor count fits in `u32`. A monomorphized `usize` path supports larger counts. Both paths keep the original object IDs in their findings. The sweep checks retained candidates during active-set compaction and uses 64-bit projected extents. The coordinate validation bounds every possible gap between projected endpoints, so widths and clearance can be capped at that bound during overlap tests. The left-edge sort uses the original width, preserving order even at extreme widths.
+
+The table compares 0.9.5 and 0.9.6 on macOS arm64 with Rust 1.97.0. Each time is the median per check from 11 interleaved release trials. Peak live heap covers the checker, with fixtures built outside the timed region and findings counted without storing them. The columns and rows use the standalone fixture above. The isolated fixture removes the connecting traces from the columns. The coincident fixture overlays all columns.
+
+| Layout | Objects | 0.9.5 median | 0.9.6 median | 0.9.5 peak bytes | 0.9.6 peak bytes |
+|---|---:|---:|---:|---:|---:|
+| Columns | 30,000 | 1.266 ms | 1.248 ms | 502,752 | 316,112 |
+| Rows | 3,000 | 11.712 ms | 6.673 ms | 50,352 | 31,672 |
+| Isolated terminals | 20,000 | 0.786 ms | 0.801 ms | 422,752 | 276,112 |
+| Coincident conductors | 600 | 2.598 ms | 2.454 ms | 10,032 | 6,312 |
+
+A seeded comparison against 0.9.5 matched the count and ordered fingerprint for 1,373,060 findings across 2,048 boards. The regression suite also compares the compact and wide paths directly and checks extreme dimensions and clearance.
