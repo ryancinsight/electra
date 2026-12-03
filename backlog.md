@@ -3,7 +3,9 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.9.7.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. The December 2 research window is documented. Four earlier milestone records remain retrospective. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.8.** The three open v1.0 gates require a strict provider dependency pass, a dated research register through the RC, and exact qualification of the released consumer artifacts. [Release checklist](docs/checklist.md)
+
+The 0.9.8 patch shares the in-place CSR row cursor between network assembly and MNA rank checks. It stores one offset per saved pivot row. Isolated rank preparation used 4.8–5.1% less peak heap and one fewer allocation. [Rank and sweep measurements](docs/resource-budgets.md#rank-assembly-storage-in-098)
 
 The 0.9.7 patch shares branch-ordered CSR assembly, anchor checking and relaxation across compact and machine-word network layouts. Peak prepared-solver heap fell by 11.7–18.5% on three 40,000-node fixtures. [Network qualification](docs/resource-budgets.md#compact-network-topology-in-097)
 

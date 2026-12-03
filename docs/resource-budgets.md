@@ -366,3 +366,28 @@ Timing uses Rust 1.97.0 release builds on macOS arm64 with both solvers linked i
 | Star | 39,999 | 2,483,616 | 2,192,712 | −3.8% to −2.8% | −1.4% to +0.9% |
 
 A seeded replay compared both versions on 2,048 networks with mixed branch orientation, prescribed boundaries, subnormal conductances and repeated solves with changed voltages. The serialized potentials, reactions, maximum residuals, sweep counts and error indices matched byte for byte. The topology regression also exercises the compact and machine-word assembly and sweep paths on the same fixture.
+
+## Rank assembly storage in 0.9.8
+
+Branch-ordered network assembly and controlled-source MNA rank verification
+use the same in-place CSR cursor. The offset vector holds row degrees, then
+write positions, then final offsets. Rank elimination also stores only the
+exclusive end and scaling value for each saved pivot. The preceding end marks
+the next row's start. Both changes preserve stamp and elimination order.
+
+The table compares 0.9.7 and 0.9.8 release builds on macOS arm64 with Rust 1.97.0
+using the ten-element controlled-source cell from the [MNA profiler](../crates/electra-circuit/examples/mna_profile.rs).
+A direct-factor benchmark stops at the factorization callback to isolate
+system assembly and rank verification. The inputs are parsed ahead of time.
+Timing compares 44 measured, order-alternating pairs in the same process.
+Peak live bytes and allocation counts were measured in separate calls.
+
+| Elements | 0.9.7 peak bytes | 0.9.8 peak bytes | Peak reduction | 0.9.7 / 0.9.8 allocations | Median paired elapsed change |
+|---|---:|---:|---:|---:|---:|
+| 1,000 | 125,184 | 118,784 | 5.1% | 20 / 19 | +0.4% |
+| 10,000 | 1,324,704 | 1,260,704 | 4.8% | 24 / 23 | −1.1% |
+| 50,000 | 6,426,528 | 6,106,528 | 5.0% | 26 / 25 | −2.6% |
+
+Full sweep preparation also removes one allocation at each size. Its peak
+is set by the later Krylov workspace and remained the same across these
+fixtures. Median paired preparation times fell by 0.8–1.5%.

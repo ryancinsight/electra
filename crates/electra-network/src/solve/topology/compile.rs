@@ -1,6 +1,6 @@
 use super::{Csr, FreeRow, Index, Neighbour, Storage, Topology, anchors};
 use crate::{
-    Branch,
+    Branch, RowCursors,
     solve::{Error, Si},
 };
 use std::ops::AddAssign;
@@ -36,31 +36,23 @@ where
                 }
             }
         }
-        // Each cell starts as a degree, becomes its row's write cursor, and
-        // finishes as the exclusive row end. Slot zero stays the CSR sentinel.
-        let mut entries = 0;
-        for cell in &mut offsets[1..] {
-            let degree = *cell;
-            *cell = entries;
-            entries += degree;
-        }
+        let cursors = RowCursors::from_degrees(&mut offsets);
+        let entries = cursors.entries();
         let mut boundary = Vec::with_capacity(boundary_edges);
         let storage = if u32::try_from(n.max(entries)).is_ok() {
             Storage::Compact(assemble(
                 &fixed,
                 branches,
-                &mut offsets,
+                cursors,
                 diagonal,
-                entries,
                 &mut boundary,
             )?)
         } else {
             Storage::Wide(assemble(
                 &fixed,
                 branches,
-                &mut offsets,
+                cursors,
                 diagonal,
-                entries,
                 &mut boundary,
             )?)
         };
@@ -78,12 +70,11 @@ where
 fn assemble<'a, G, F, I: Index>(
     fixed: &[bool],
     branches: &'a [Branch<G>],
-    offsets: &mut [usize],
+    mut cursors: RowCursors<'_>,
     diagonal: Vec<Si<G>>,
-    entries: usize,
     boundary: &mut Vec<&'a Branch<G>>,
 ) -> Result<Csr<G, I>, Error<F>> {
-    let mut neighbours: Vec<_> = (0..entries)
+    let mut neighbours: Vec<_> = (0..cursors.entries())
         .map(|_| I::Entry::new(0, Si::default()))
         .collect();
     for edge in branches {
@@ -91,12 +82,11 @@ fn assemble<'a, G, F, I: Index>(
             if fixed[other] {
                 boundary.push(edge);
             } else {
-                let cursor = &mut offsets[row + 1];
-                neighbours[*cursor] = I::Entry::new(other, edge.conductance);
-                *cursor += 1;
+                neighbours[cursors.next_slot(row)] = I::Entry::new(other, edge.conductance);
             }
         }
     }
+    let offsets = cursors.finish();
     anchors::check(fixed, boundary, offsets, &neighbours)?;
     let mut rows = Vec::with_capacity(fixed.iter().filter(|&&v| !v).count());
     for (node, ((diagonal, &prescribed), limits)) in diagonal
@@ -151,11 +141,10 @@ mod tests {
         let wide = assemble::<G, F, usize>(
             &graph.fixed,
             &edges,
-            &mut [0, 0, 0, 2, 5],
+            RowCursors::from_degrees(&mut [0, 0, 2, 3, 1]),
             [0.0, 4.5, 2.5, 3.0]
                 .map(ElectricConductance::from_base)
                 .into(),
-            6,
             &mut boundary,
         )
         .unwrap();
