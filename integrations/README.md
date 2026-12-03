@@ -32,6 +32,34 @@ driver tests against candidate source. Those were local consumer replays.
 | CFDrs | The CFDrs Python 0.3.0 release predates its Electra dependency. The public registry has no `cfd-1d` package. CFDrs merged internal path/version declarations and the 0.9.5 Electra source pin. | Publish an artifact with the Electra-backed hydraulic path. Install with a clean dependency lock, verify the Electra artifact digest and replay the matrix/solver fixtures. [CFDrs Python 0.3.0](https://github.com/ryancinsight/CFDrs/releases/tag/cfdrs-python-v0.3.0) · [Internal version declarations](https://github.com/ryancinsight/CFDrs/pull/612) · [Electra pin](https://github.com/ryancinsight/CFDrs/pull/613) |
 | Kwavers Driver | The latest published driver is 0.5.0, which predates the Electra dependency. The 0.5.1 source uses the Electra 0.9.5 source pin. Its independent release SemVer check rejected the 0.5.1 API against 0.5.0. | Resolve the driver’s SemVer release gate, publish the Electra-backed driver and replay IR drop and board checks from a clean installation with the candidate digest. [Kwavers Driver 0.5.0](https://crates.io/crates/kwavers-driver/0.5.0) · [Source integration](https://github.com/ryancinsight/kwavers/pull/1213) · [Driver release SemVer](https://github.com/ryancinsight/kwavers/actions/runs/46678196744) |
 
+## Checking a released consumer
+
+The [CFDrs registry migration](https://github.com/ryancinsight/CFDrs/pull/614)
+landed on December 3. Its [release plan](https://github.com/ryancinsight/CFDrs/actions/runs/47208924577)
+verified the graph and reports that the new CFDrs crate names need a token for
+their first publication. The [Kwavers Driver 0.6 release change](https://github.com/ryancinsight/kwavers/pull/1214)
+selects the published Electra provider checksums and gives the existing API
+changes a breaking 0.x version.
+
+Run the consumer qualification fixture from a fresh standalone workspace and
+Cargo home. Fetch the locked registry dependencies, then verify the resolved
+consumer and its direct Electra dependencies before running the fixture.
+Supply the registry archives, the exact Electra candidate version, and the
+reviewed Git commit. The verifier checks the archive digests against the actual
+Cargo lock, follows the resolved consumer's dependency edges, and checks the
+Electra archives' commit and repository paths. Save its output with the
+fixture results and Cargo lock.
+
+~~~sh
+python3 scripts/verify-consumer-packages.py \
+  kwavers-driver /absolute/qualification/Cargo.toml \
+  ELECTRA_VERSION ELECTRA_GIT_SHA /absolute/registry-archives
+~~~
+
+Select `cfd-1d` for the hydraulic fixture. The verifier expects
+`electra-network` for both consumers and `electra-board` for Kwavers Driver.
+The consumer artifact and each required Electra archive must be present.
+
 ## Checking the release archives
 
 Use Cargo 1.97.0 to package the reviewed workspace with

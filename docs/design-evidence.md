@@ -1,6 +1,6 @@
 # Electrical design evidence for v1
 
-Reviewed through 2026-12-02. The [backlog](../backlog.md) assigns implementation to releases. The [checklist](checklist.md) defines the tests. Vendor documentation establishes reference workflows. Published research provides hypotheses and independent test designs. Neither establishes Electra capability until its fixture passes.
+Reviewed through 2026-12-03. The [backlog](../backlog.md) assigns implementation to releases. The [checklist](checklist.md) defines the tests. Vendor documentation establishes reference workflows. Published research provides hypotheses and independent test designs. Neither establishes Electra capability until its fixture passes.
 
 ## Reference workflows
 
@@ -148,6 +148,21 @@ The named commercial and open-source sources were re-opened on December 2, 2026.
 | DipTrace overview and PCB layout pages | Product documentation, re-opened and reachable. | Keep the hierarchical capture, differential-routing and STEP comparison with the existing fixture. |
 
 Coverage limits: IEEE Xplore and the ACM Digital Library were not queried directly, so Crossref’s DOI index is the peer-reviewed proxy and its bibliographic matching is fuzzy; the arXiv screen covered the records that index holds for the window, which include accepted and published versions as well as preprints, and each query returned at most 100 records; the window is five days. The register remains a dated, scoped review, and the 1.0 stable release still needs a second window before its tag.
+
+### Release-candidate research review, December 3, 2026 (US Eastern)
+
+This review uses the v1 support matrix and the [0.9.8 qualification candidate](https://github.com/ryancinsight/electra/commit/0d66d210e07616b3c0d6252ad40f06dad352a196) as the scope baseline. The historical review requirement for 0.2–0.5 is accepted for this release through the November 28 retrospective above. The source revisions retain their November 24 register. The retrospective provides the tested regimes and the fixture decisions, and the historical timing gap remains in the record. Future minors and release candidates retain dated reviews. Reopen this review if the stable candidate changes the supported scope or the independent fixtures.
+
+The December 2–3 update screened the December 3 listings for [hardware architecture](https://arxiv.org/list/cs.AR/recent) (22 entries), [systems and control](https://arxiv.org/list/eess.SY/recent) (37 entries), and [numerical analysis](https://arxiv.org/list/math.NA/recent) (37 entries). It included index searches for SPICE circuit simulation, PCB placement and routing, power integrity, and electrothermal verification filtered to the December 2–3 window. The [earlier index log](#09-evidence-refresh-december-2-2026-us-eastern) supplies the preceding venue and DOI coverage. Current results were checked at their primary sources where available. The date listings and the web index define the coverage of this update.
+
+| Source and maturity | Tested regime and Electra decision |
+| --- | --- |
+| Yoshioka, TSUMIKI, arXiv preprint submitted December 2. | Defer analog layout generation. The evaluation uses verified SKY130 leaf blocks and larger compositions, GDS, LVS, and post-layout simulation. An independent verifier is consistent with Electra’s existing placement gate. The reported success rates apply to IC layout synthesis. Electra qualifies board placement with its own experiment. Electra's placement owner retains the shared-router, fixed-seed comparison. [Paper](https://arxiv.org/abs/2612.03056) · [Existing placement test](board/placement.md) |
+| Monir et al., decentralized policy synthesis for DC microgrids, arXiv preprint submitted December 2. | Defer controller synthesis. The study uses switched-affine buck, boost and mixed-converter microgrid cases with disturbances and parameter uncertainty. Electra tests a prescribed buck drive, trace current and manufacturing output. Certified microgrid regulation would need an independent controller-in-the-loop fixture with explicit state constraints. [Paper](https://arxiv.org/abs/2612.04182) |
+| KiCad project release and format documentation, ngspice release notes, and Ucamco format-owner specification. | Retain the pinned KiCad 9 and ngspice fixture versions and Gerber 2026.05 readback. KiCad 10 is a distinct release line with expanding interchange support. Qualification of a new format or simulator version requires the independent file and numerical replays. [KiCad release recap](https://www.kicad.org/blog/2026/12/2026-End-of-Year-Fund-Drive-The-Year-Our-Contributors-Doubled/) · [KiCad simulation](https://www.kicad.org/discover/spice/) · [ngspice releases](https://ngspice.sourceforge.io/news.html) · [Gerber downloads](https://www.ucamco.com/en/gerber/downloads) |
+| Cadence, FOSSEE eSim, EasyEDA Pro and DipTrace product documentation. | Retain the existing constraint, reusable model and layout, differential-route, and STEP comparisons. The v1 fixtures cover the scoped resistor, layout and mechanical cases. Proprietary project import and full mixed-language simulation remain deferred. [Cadence](https://resources.academic.cadence.com/schematic-capture/managing-constraints-like-a-pro-in-orcad-x-faq) · [eSim](https://esim.fossee.in/resources) · [EasyEDA](https://prodocs.easyeda.com/en/reuse-block/edit-update-reuse-block/) · [DipTrace](https://diptrace.com/diptrace-software/whats-new/) |
+
+The review leaves the accepted numerical bounds and the candidate's three clean-install desktop workflows in place. The [release checklist](checklist.md#v10) still requires exact stable-candidate qualification and both released consumer replays.
 
 ### Public API and file compatibility baseline
 
