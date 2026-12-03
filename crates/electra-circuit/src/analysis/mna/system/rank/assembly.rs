@@ -1,6 +1,7 @@
 //! Two passes place all pre-elimination terms in one contiguous buffer.
 use super::super::System;
 use athena_core::LinearOperator;
+use electra_network::RowCursors;
 
 pub(super) struct SparseRows {
     pub offsets: Vec<usize>,
@@ -11,14 +12,10 @@ impl SparseRows {
         let dimension = system.dimension();
         let mut offsets = vec![0; dimension + 1];
         system.coefficients(|row: usize, _, _| offsets[row + 1] += 1);
-        for i in 0..dimension {
-            offsets[i + 1] += offsets[i];
-        }
-        let mut cursor = offsets[..dimension].to_vec();
-        let mut data = vec![(0, 0.); offsets[dimension]];
+        let mut cursors = RowCursors::from_degrees(&mut offsets);
+        let mut data = vec![(0, 0.); cursors.entries()];
         system.coefficients(|row: usize, column, value| {
-            data[cursor[row]] = (column, value);
-            cursor[row] += 1;
+            data[cursors.next_slot(row)] = (column, value);
         });
         Self { offsets, data }
     }

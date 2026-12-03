@@ -6,7 +6,6 @@ use crate::MnaError;
 use assembly::SparseRows;
 
 struct Pivot {
-    start: usize,
     end: usize,
     scale: f64,
 }
@@ -50,7 +49,12 @@ impl Row {
             let (_, factor) = self.entries.remove(i);
             let pivot = &previous[prior];
             self.scale += factor.abs() * pivot.scale;
-            for &(c, k) in &coefficients[pivot.start..pivot.end] {
+            let start = if prior == 0 {
+                0
+            } else {
+                previous[prior - 1].end
+            };
+            for &(c, k) in &coefficients[start..pivot.end] {
                 self.add(c, -factor * k);
             }
         }
@@ -96,10 +100,8 @@ pub(super) fn verify(system: &System) -> Result<(), MnaError> {
         }
         let column = row.reduce(i, &pivots, &coefficients, &owner)?;
         owner[column] = pivots.len();
-        let start = coefficients.len();
         coefficients.extend_from_slice(&row.entries);
         pivots.push(Pivot {
-            start,
             end: coefficients.len(),
             scale: row.scale,
         });

@@ -2,8 +2,10 @@
 //! Endpoints are dense zero-based node indices. Each connected component
 //! requires a prescribed potential; positive injection enters a node.
 mod branch;
+mod csr;
 mod relaxation;
 mod solve;
 pub use branch::Branch;
+pub use csr::RowCursors;
 pub use relaxation::{RelaxationRow, sweep};
 pub use solve::{Error, OperatingPoint, PreparedNetwork, SolveOptions, solve};

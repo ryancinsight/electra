@@ -19,18 +19,18 @@ revision and the two tested consumer defaults. [Atlas #872](https://github.com/r
 | [CFDrs #607](https://github.com/ryancinsight/CFDrs/pull/607) | `3ebcf62c133b886c7a1b49afa5919ee7c9654b4c` | [Rust and SemVer](https://github.com/ryancinsight/CFDrs/actions/runs/46595124615) · [Python wheels](https://github.com/ryancinsight/CFDrs/actions/runs/46595167515) |
 | [Kwavers #1205](https://github.com/ryancinsight/kwavers/pull/1205) | `08c3c0170ad81e1f02ac5b2dbd7176464015c3b1` | [Rust](https://github.com/ryancinsight/kwavers/actions/runs/46594490318) · [k-Wave and wheel](https://github.com/ryancinsight/kwavers/actions/runs/46594489708) |
 
-The v1.0 release check additionally requires installation and validation
-of both released consumer artifacts. The CFDrs Python 0.3.0 release's
-source predates the Electra network edge, and the public registry has no
-`cfd-1d` entry. The latest published Kwavers driver, 0.5.0, has no Electra
-dependency. The source-aligned 0.5.1 driver remains unpublished. The
-Kwavers cohort later published Grid 5.1.0 and Kwavers 6.0.0. The
-Driver is outside that cohort. Its independent release SemVer check
-rejects the 0.5.1 public API against 0.5.0.
-[CFDrs Python release](https://github.com/ryancinsight/CFDrs/releases/tag/cfdrs-python-v0.3.0)
-· [Published Kwavers driver](https://crates.io/crates/kwavers-driver/0.5.0)
-· [Published Kwavers cohort](https://github.com/ryancinsight/kwavers/actions/runs/46583637927/attempts/2)
-· [Driver release SemVer](https://github.com/ryancinsight/kwavers/actions/runs/46678196744)
+## Released consumer blockers
+
+The v1.0 release check requires both consumer artifacts to install from their
+release channels and pass the integration fixtures against the reviewed
+Electra candidate. The 0.9.7 work confirmed 523 CFDrs and 498 all-feature Kwavers
+driver tests against candidate source. Those were local consumer replays.
+[Electra 0.9.7 qualification](https://github.com/ryancinsight/electra/pull/121)
+
+| Consumer | Released artifact checked December 3, 2026 | Evidence needed |
+| --- | --- | --- |
+| CFDrs | The CFDrs Python 0.3.0 release predates its Electra dependency. The public registry has no `cfd-1d` package. CFDrs merged internal path/version declarations and the 0.9.5 Electra source pin. | Publish an artifact with the Electra-backed hydraulic path. Install with a clean dependency lock, verify the Electra artifact digest and replay the matrix/solver fixtures. [CFDrs Python 0.3.0](https://github.com/ryancinsight/CFDrs/releases/tag/cfdrs-python-v0.3.0) · [Internal version declarations](https://github.com/ryancinsight/CFDrs/pull/612) · [Electra pin](https://github.com/ryancinsight/CFDrs/pull/613) |
+| Kwavers Driver | The latest published driver is 0.5.0, which predates the Electra dependency. The 0.5.1 source uses the Electra 0.9.5 source pin. Its independent release SemVer check rejected the 0.5.1 API against 0.5.0. | Resolve the driver’s SemVer release gate, publish the Electra-backed driver and replay IR drop and board checks from a clean installation with the candidate digest. [Kwavers Driver 0.5.0](https://crates.io/crates/kwavers-driver/0.5.0) · [Source integration](https://github.com/ryancinsight/kwavers/pull/1213) · [Driver release SemVer](https://github.com/ryancinsight/kwavers/actions/runs/46678196744) |
 
 ## Checking the release archives
 
