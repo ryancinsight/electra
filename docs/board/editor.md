@@ -37,7 +37,7 @@ The [four-layer replay](../../integrations/kicad-board/verify.py) places two cop
 
 Rule 17 allows 23 mm per member and 0.5 mm absolute skew. Two 20 mm conductors have +3 mm length and +0.5 mm skew margin. A connected 4 mm detour produces −1 mm and −3.5 mm respectively. Undoing the detour restores both original margins. Length is planar track centreline distance. The pair checker rejects arcs and missing members and excludes via barrel length.
 
-The native contact checker sweeps straight copper segments, circular pads and round vias in left-edge order, filtering by copper-layer span and using a disjoint-set forest for connectivity. Its storage scales with objects, independent of routing-grid pitch. Clearance equality is legal and electrical contact between different nets is a short. KiCad DRC handles the full padstack, shapes, pours, local rules and board outline. The native subset defers open checks on nets with unsupported pads, arcs or filled zones. The combined check returns failure for findings from either engine. The fixture injects and repairs short, open, clearance, drill and ring faults on the same board.
+The native contact checker sweeps straight copper segments, circular pads and round vias in left-edge order. It reuses the processed prefix of the sorted index array for active objects. It filters by copper-layer span and exact projected vertical extents before evaluating segment distance, and uses a disjoint-set forest for connectivity. Its storage scales with objects, independent of routing-grid pitch. Clearance equality is legal and electrical contact between different nets is a short. KiCad DRC handles the full padstack, shapes, pours, local rules and board outline. The native subset defers open checks on nets with unsupported pads, arcs or filled zones. The combined check returns failure for findings from either engine. The fixture injects and repairs short, open, clearance, drill and ring faults on the same board.
 
 ### Sparse copper timing and peak memory
 
@@ -49,4 +49,6 @@ The [standalone benchmark](../../crates/electra-board/examples/copper_scale.rs) 
 | 1,000 | 3,000 | 220 µs | 1,332 KiB |
 | 10,000 | 30,000 | 2.644 ms | 3,664 KiB |
 
-Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Long segments whose horizontal extents overlap can require many more candidate comparisons than the separated columns in this fixture.
+Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Pass `1000 rows` to rotate the same geometry so objects on separate nets share horizontal extents. The vertical filter skips distance calculations in this case. The sweep can still visit a quadratic number of pairs when many horizontal extents overlap.
+
+On macOS arm64 with Rust 1.97.0, 11 interleaved release-mode runs against the [v0.9.5 polygon candidate](https://github.com/ryancinsight/electra/pull/115) measured medians of 62.35 ms before and 12.07 ms after on the 3,000-object rows. Peak live DRC heap fell from 72,576 to 50,352 bytes, excluding input construction. The 30,000-object columns measured 1.38 ms before and 1.26 ms after, with about 503 kB peak live DRC heap in both runs. Both fixtures reported zero violations.

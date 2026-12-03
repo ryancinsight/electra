@@ -1,4 +1,4 @@
-//! Benchmark independent columns, each with two circular pads and a connecting trace.
+//! Benchmark independent rows or columns, each with two pads and a connecting trace.
 use electra_board::{
     board::NetId,
     geom::{Nm, Point},
@@ -6,18 +6,24 @@ use electra_board::{
 };
 use std::{error::Error, time::Instant};
 fn main() -> Result<(), Box<dyn Error>> {
-    let nets: u32 = std::env::args()
-        .nth(1)
-        .ok_or("usage: copper_scale NETS (1..=10000)")?
+    let mut args = std::env::args().skip(1);
+    let nets: u32 = args
+        .next()
+        .ok_or("usage: copper_scale NETS (1..=10000) [columns|rows]")?
         .parse()?;
     if !(1..=10000).contains(&nets) {
         return Err("net count outside fixture range".into());
     }
+    let point: fn(Nm, Nm) -> Point = match args.next().as_deref() {
+        None | Some("columns") => Point::new,
+        Some("rows") => |offset, along| Point::new(along, offset),
+        Some(_) => return Err("fixture layout must be columns or rows".into()),
+    };
     let mut objects = Vec::with_capacity(3 * nets as usize);
     for n in 0..nets {
-        let x = Nm(i64::from(n) * 200_000);
-        let a = Point::new(x, Nm(0));
-        let b = Point::new(x, Nm(500_000));
+        let offset = Nm(i64::from(n) * 200_000);
+        let a = point(offset, Nm(0));
+        let b = point(offset, Nm(500_000));
         let pad = Conductor {
             net: NetId(n),
             axis: [a, a],
