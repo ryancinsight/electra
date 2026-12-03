@@ -3,7 +3,9 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.9.8.** The three open v1.0 gates require a strict provider dependency pass, a dated research register through the RC, and exact qualification of the released consumer artifacts. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.9.** The December 3 candidate review records the disposition of the earlier research windows. The strict provider dependency audit and exact released-consumer qualification are still open. [Release checklist](docs/checklist.md)
+
+The 0.9.9 patch reduces MNA rank-check peak heap by 2.5–2.7% with compact pivot owners. It verifies the registry checksums and reviewed source of the Electra packages resolved by each released consumer. The earlier Linux setup now installs only the KiCad packages used by the desktop replay, reducing mirror traffic for the acceptance runs. [Rank measurements](docs/resource-budgets.md#compact-pivot-ownership-in-099) · [Consumer replay](integrations/README.md#checking-a-released-consumer)
 
 The 0.9.8 patch shares the in-place CSR row cursor between network assembly and MNA rank checks. It stores one offset per saved pivot row. Isolated rank preparation used 4.8–5.1% less peak heap and one fewer allocation. [Rank and sweep measurements](docs/resource-budgets.md#rank-assembly-storage-in-098)
 

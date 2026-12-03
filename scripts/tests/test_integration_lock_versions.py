@@ -1,11 +1,13 @@
 """Regression for root version advances leaving standalone path locks stale."""
 import importlib.util
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 
 script = Path(__file__).resolve().parents[1] / "verify-release-packages.py"
+sys.path.insert(0, str(script.parent))
 spec = importlib.util.spec_from_file_location("verify_release_packages", script)
 verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)

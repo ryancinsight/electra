@@ -1,9 +1,11 @@
 //! A homogeneous right-hand side can satisfy every residual even at a singular feedback loop.
 //! Prove numerical row independence once, before GMRES or the sweep predictor can accept zero.
 mod assembly;
+mod owners;
 use super::System;
 use crate::MnaError;
 use assembly::SparseRows;
+use owners::Owner;
 
 struct Pivot {
     end: usize,
@@ -30,20 +32,22 @@ impl Row {
             Err(i) => self.entries.insert(i, (column, value)),
         }
     }
-    fn reduce(
+    fn reduce<I: Owner>(
         &mut self,
         equation: usize,
         previous: &[Pivot],
         coefficients: &[(usize, f64)],
-        owner: &[usize],
+        owner: &[I],
     ) -> Result<usize, MnaError> {
         // Clear pivots in creation order. A stored row contains only later pivots or free columns.
         while let Some((i, prior)) = self
             .entries
             .iter()
             .enumerate()
-            .map(|(i, &(c, _))| (i, owner[c]))
-            .filter(|&(_, prior)| prior != usize::MAX)
+            .filter_map(|(i, &(column, _))| {
+                let prior = owner[column];
+                (prior != I::UNASSIGNED).then(|| (i, prior.index()))
+            })
             .min_by_key(|&(_, prior)| prior)
         {
             let (_, factor) = self.entries.remove(i);
@@ -87,7 +91,15 @@ impl Row {
 pub(super) fn verify(system: &System) -> Result<(), MnaError> {
     let rows = SparseRows::new(system);
     let dimension = rows.offsets.len() - 1;
-    let mut owner = vec![usize::MAX; dimension];
+    if u32::try_from(dimension).is_ok() {
+        verify_rows::<u32>(&rows, dimension)
+    } else {
+        verify_rows::<usize>(&rows, dimension)
+    }
+}
+
+fn verify_rows<I: Owner>(rows: &SparseRows, dimension: usize) -> Result<(), MnaError> {
+    let mut owner = vec![I::UNASSIGNED; dimension];
     let mut pivots = Vec::with_capacity(dimension - 1);
     let mut coefficients = Vec::new();
     let mut row = Row::default();
@@ -99,7 +111,7 @@ pub(super) fn verify(system: &System) -> Result<(), MnaError> {
             row.add(column, value);
         }
         let column = row.reduce(i, &pivots, &coefficients, &owner)?;
-        owner[column] = pivots.len();
+        owner[column] = I::from_index(pivots.len());
         coefficients.extend_from_slice(&row.entries);
         pivots.push(Pivot {
             end: coefficients.len(),
@@ -107,4 +119,29 @@ pub(super) fn verify(system: &System) -> Result<(), MnaError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_and_wide_pivots_agree_on_rank() {
+        let mut rows = SparseRows {
+            offsets: vec![0, 0, 2, 4],
+            data: vec![(1, 1.0), (2, 1.0), (1, 2.0), (2, 3.0)],
+        };
+        verify_rows::<u32>(&rows, 3).unwrap();
+        verify_rows::<usize>(&rows, 3).unwrap();
+
+        rows.data[3].1 = 2.0;
+        assert!(matches!(
+            verify_rows::<u32>(&rows, 3),
+            Err(MnaError::RankDeficient)
+        ));
+        assert!(matches!(
+            verify_rows::<usize>(&rows, 3),
+            Err(MnaError::RankDeficient)
+        ));
+    }
 }

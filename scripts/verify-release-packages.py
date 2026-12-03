@@ -1,21 +1,16 @@
 """Verify release archives with the Cargo toolchain used for Electra qualification."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import subprocess
 import tarfile
 import tomllib
 
+from release_identity import REGISTRY, check_vcs, sha256
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO = ["cargo", "+1.97.0"]
-REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-
-
-def sha256(path):
-    with path.open("rb") as archive:
-        return hashlib.file_digest(archive, "sha256").hexdigest()
 
 
 def command(*args):
@@ -68,8 +63,7 @@ def verify(revision, supplied):
             vcs = json.load(archive.extractfile(f"{prefix}/.cargo_vcs_info.json"))
             package_lock = tomllib.loads(archive.extractfile(f"{prefix}/Cargo.lock").read().decode())
         directory = Path(members[name]["manifest_path"]).parent.relative_to(ROOT).as_posix()
-        if vcs["git"]["sha1"] != head or vcs["git"].get("dirty") or vcs["path_in_vcs"] != directory:
-            raise ValueError(f"{filename}: unexpected Git revision, path or dirty source")
+        check_vcs(vcs, head, directory, filename)
         for p in package_lock["package"]:
             key = p["name"], p["version"], p.get("source")
             if p["name"] in members and p["name"] != name:

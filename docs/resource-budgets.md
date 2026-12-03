@@ -391,3 +391,19 @@ Peak live bytes and allocation counts were measured in separate calls.
 Full sweep preparation also removes one allocation at each size. Its peak
 is set by the later Krylov workspace and remained the same across these
 fixtures. Median paired preparation times fell by 0.8–1.5%.
+
+## Compact pivot ownership in 0.9.9
+
+MNA rank verification uses 32-bit pivot owners when the node and branch-current
+dimension fits. A machine-word instance handles larger systems. Both widths
+use the same elimination order and reserve their maximum index for unassigned
+columns. The pivot list and numerical coefficients retain their earlier layouts.
+
+The [paired 0.9.8 method](#rank-assembly-storage-in-098) isolates rank
+preparation on macOS arm64 with Rust 1.97.0. Peak live heap fell from 118,784
+to 115,580 bytes at 1,000 elements, from 1,260,704 to 1,228,700 bytes at
+10,000, and from 6,106,528 to 5,946,524 bytes at 50,000. That is a 2.5–2.7%
+reduction. Paired rank timings were within 0.7% of 0.9.8 across the three
+fixtures. Full sweep heap peaks and allocation counts agreed with the baseline.
+A replay matched 1,668,318 voltage/current probes, residuals and iteration
+counts across 303 samples. The rank regression exercises both owner widths.
