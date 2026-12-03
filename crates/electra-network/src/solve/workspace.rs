@@ -1,5 +1,5 @@
 use super::{Error, OperatingPoint, Si, SolveOptions, topology::Topology};
-use crate::{Branch, sweep};
+use crate::Branch;
 use aequitas::systems::si::quantities::Dimensionless;
 use std::ops::{Add, AddAssign, Div, Mul, Sub, SubAssign};
 
@@ -99,7 +99,7 @@ where
             return Err(Error::Arithmetic);
         }
         for count in 1..=options.max_sweeps {
-            sweep(&mut point.potentials, graph.equations(&self.rhs));
+            graph.sweep(&mut point.potentials, &self.rhs);
             for ((residual, scale), &q) in point
                 .reactions
                 .iter_mut()

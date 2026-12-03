@@ -350,3 +350,19 @@ and the complete compressed bytes from the registered source's hosted
 build. Each archive's Git source and package path match the reviewed
 workspace. [Registered-source archive receipt](https://github.com/ryancinsight/electra/actions/runs/46592731186)
 · [Released consumer status](../integrations/README.md#source-pinned-consumers)
+
+## Compact network topology in 0.9.7
+
+The prepared DC solver chooses its CSR layout once from the validated node count and directional-neighbour count. The compact layout uses 16 bytes per free row and 12 bytes per directional neighbour on macOS arm64, down from 24 and 16 bytes. An oversized topology uses machine-word indices. One generic assembly, anchor check and relaxation path preserves the original row and branch order in both layouts. The compact entry round-trips the full conductance bits without taking an unaligned reference. Boundary terms and physical residual checks continue to use the original branches.
+
+The test layouts have 40,000 nodes each. They connect consecutive nodes in a chain, connect the horizontal and vertical neighbours of a 200 × 200 mesh, or connect each leaf to the fixed hub of a star. Each fixture prescribes every eleventh node. Branch conductance is 0.5 + 0.25 × (from mod 13 + to mod 7) S. Prescribed voltages are the node index modulo 7 in volts. A 1 mA injection is supplied at node indices congruent to 1 modulo 13.
+
+Timing uses Rust 1.97.0 release builds on macOS arm64 with both solvers linked into one benchmark process. Both trials alternate the starting version across 44 measured pairs, each averaging 16 operations per version. One operation prepares a fresh solver or completes one relaxed sweep with its physical residual evaluation. The table shows the range of median paired elapsed changes from the two trials. Peak allocated bytes were measured separately around preparation and exclude the input fixture. Each prepared solve allocated zero times.
+
+| Fixture | Branches | 0.9.6 peak bytes | 0.9.7 peak bytes | Preparation elapsed change | Solve elapsed change |
+|---|---:|---:|---:|---:|---:|
+| Chain | 39,999 | 3,298,128 | 2,745,416 | −4.1% to −3.2% | −18.2% to −18.1% |
+| Mesh | 79,600 | 4,392,536 | 3,580,624 | −4.4% to −3.5% | −21.2% |
+| Star | 39,999 | 2,483,616 | 2,192,712 | −3.8% to −2.8% | −1.4% to +0.9% |
+
+A seeded replay compared both versions on 2,048 networks with mixed branch orientation, prescribed boundaries, subnormal conductances and repeated solves with changed voltages. The serialized potentials, reactions, maximum residuals, sweep counts and error indices matched byte for byte. The topology regression also exercises the compact and machine-word assembly and sweep paths on the same fixture.
