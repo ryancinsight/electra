@@ -407,3 +407,27 @@ reduction. Paired rank timings were within 0.7% of 0.9.8 across the three
 fixtures. Full sweep heap peaks and allocation counts agreed with the baseline.
 A replay matched 1,668,318 voltage/current probes, residuals and iteration
 counts across 303 samples. The rank regression exercises both owner widths.
+
+## Qualification from the 0.9.9 source
+
+The Rust 1.97.0 release CLI replay on macOS arm64 matched the independent
+rational solution for 6,144 operating-point and 30,720 sweep probes. The
+flat and hierarchical controlled-source decks used both documented tolerance
+settings. The largest printed discrepancies were 4.238 × 10⁻¹² V and
+4.969 × 10⁻¹³ A. Every probe met the existing gate. [Rational reference and commands](modified-nodal-analysis.md#independent-qualification)
+
+The hosted Linux run used publish source `a5412114e8de2715751134331d9d29ad7a54e8f5`.
+All nine native holdouts returned zero and fit the recorded Linux timing and
+RSS ceilings. The DHAT counters also fit the existing call and byte ceilings.
+The run retains host identity, sample records and all 60 allocation profiles.
+[Linux workload receipt](https://github.com/ryancinsight/electra/actions/runs/47240388920)
+
+| Workload | Maximum elapsed / limit | Maximum sampled RSS / limit | Allocation calls | Allocated bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Linear circuit | 23.868 / 32 ms | 23.379 / 32 MiB | 27,656 | 11,457,831 |
+| Nonlinear suite | 9.929 / 16 ms | 23.379 / 32 MiB | 714 | 105,372 |
+| Four-layer board | 12,970.731 / 16,384 ms | 555.988 / 1,024 MiB | 14,492,418 | 2,847,963,637 |
+
+Both published consumers pass against the exact 0.9.9 registry archives.
+Windows resource capacity on the selected candidate and the strict provider
+dependency audit remain open. [Consumer receipt](../integrations/README.md#published-consumer-qualification)
