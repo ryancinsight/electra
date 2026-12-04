@@ -16,16 +16,24 @@ pub(super) fn check<G, F, I: Index>(
             continue;
         }
         seen[root] = true;
-        stack.push(I::encode(root));
-        while let Some(node) = stack.pop() {
-            let node = node.position();
+        let mut node = root;
+        loop {
+            let mut next = None;
             for other in &neighbours[offsets[node]..offsets[node + 1]] {
                 let other = other.node();
                 if !seen[other] {
                     seen[other] = true;
-                    stack.push(I::encode(other));
+                    if let Some(deferred) = next.replace(I::encode(other)) {
+                        stack.push(deferred);
+                    }
                 }
             }
+            // Descend into the newest neighbour directly. A single path
+            // needs no heap-backed frontier, and branches keep DFS order.
+            let Some(next) = next.or_else(|| stack.pop()) else {
+                break;
+            };
+            node = next.position();
         }
     }
     match seen.iter().position(|&found| !found) {
