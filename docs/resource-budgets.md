@@ -449,3 +449,35 @@ overall run cancelled. [Package and API receipt](https://github.com/ryancinsight
 
 Both published consumers pass against the exact 0.9.9 registry archives.
 The strict provider dependency audit remains open. [Consumer receipt](../integrations/README.md#published-consumer-qualification)
+
+## Compact anchoring stack in 0.9.10
+
+The network anchor check uses the same index width as the compiled CSR
+topology. A compact graph stores each pending node in four bytes. A wide graph
+uses machine-word indices. The most recently discovered neighbour is visited
+without placing it on the stack. The same traversal preserves branch order
+and reports the lowest unanchored node.
+
+On macOS arm64 with Rust 1.97.0, a counting system allocator measured
+preparation after fixture construction. The free-hub fixture places the only
+prescribed potential at the last leaf, so traversal must queue the adjacent
+free leaves together. Allocation traffic includes allocations released during
+preparation. Peak and retained heap were unchanged on these fixtures.
+
+| Fixture | Nodes | 0.9.9 allocated bytes | 0.9.10 allocated bytes | Bytes saved |
+| --- | ---: | ---: | ---: | ---: |
+| Chain | 40,000 | 3,425,456 | 3,425,424 | 32 |
+| Mesh | 40,000 | 4,522,744 | 4,391,688 | 131,056 |
+| Fixed hub | 40,000 | 2,872,752 | 2,872,720 | 32 |
+| Free hub | 40,000 | 4,648,496 | 4,124,224 | 524,272 |
+| Free hub | 200,000 | 22,194,224 | 20,097,088 | 2,097,136 |
+
+The chain and fixed-hub fixtures each made one fewer allocation. Two
+same-process timing trials each used 44 alternating pairs per fixture.
+Preparation was 1.7–3.5% faster on the chain and 3.0–6.3% faster on the
+fixed hub. It was 0.6–1.6% slower on the mesh and 2.1–2.7% slower on the
+free-hub fixtures. Prepared solve timings were within 1.1% of 0.9.9.
+
+The 2,048-case generated replay produced identical potentials, physical
+reactions, residuals, sweep counts and error indices. The compact and wide
+index regression also passed.

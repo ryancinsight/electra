@@ -87,7 +87,7 @@ fn assemble<'a, G, F, I: Index>(
         }
     }
     let offsets = cursors.finish();
-    anchors::check(fixed, boundary, offsets, &neighbours)?;
+    anchors::check::<G, F, I>(fixed, boundary, offsets, &neighbours)?;
     let mut rows = Vec::with_capacity(fixed.iter().filter(|&&v| !v).count());
     for (node, ((diagonal, &prescribed), limits)) in diagonal
         .into_iter()
