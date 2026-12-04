@@ -513,3 +513,11 @@ to +2.3%.
 The 2,048-network replay matched full potential and reaction values, residuals,
 sweep counts and error indices byte for byte. The width regression replays
 both prescribed endpoint orientations in the original branch order.
+
+All six 0.9.11 crates published from
+`51d65ffd9bebf5bfb28bdc1eaa03f301f36a8cee`. The registry replay verified the
+`electra-network` and `electra-board` archives against their resolved
+checksums and the published commit. All three downstream tests passed against
+the released CFDrs and Kwavers Driver crates.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47392600467) ·
+[Consumer replay and lock](https://github.com/ryancinsight/electra/actions/runs/47393219238)
