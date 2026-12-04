@@ -7,7 +7,7 @@ Atlas audited [`b17666d8`](https://github.com/ryancinsight/electra/commit/b17666
 ## Dependency backlog
 
 - Incoming gates **F02, F06, F07, F16, F17**. Inspect the actual dependency version, source and activated feature before changing a product path.
-- Outgoing gates **F20**. Both published consumers passed from a clean registry graph against Electra 0.9.9. Capture Windows capacity on the candidate and repeat the consumer replay when the candidate changes. [Consumer receipt](https://github.com/ryancinsight/electra/actions/runs/47240229295) Schedule the private placement study only after the Kwavers Driver handoff.
+- Outgoing gates **F20**. Both published consumers passed from a clean registry graph against Electra 0.9.9. The 0.9.9 candidate also passed all nine Windows capacity holdouts. Repeat both replays when the candidate changes. [Windows receipt](https://github.com/ryancinsight/electra/actions/runs/47244239652) [Consumer receipt](https://github.com/ryancinsight/electra/actions/runs/47240229295) Schedule the private placement study only after the Kwavers Driver handoff.
 
 ## Release checklist
 
