@@ -48,7 +48,7 @@ fn check_stamp(reverse: bool, injected_flow: f64) {
     for (row, diagonal) in [1.0, 3.0, 1.0].into_iter().enumerate() {
         for column in 0..3 {
             let expected = if column == row { diagonal } else { 0.0 };
-            assert_eq!(matrix.get(row, column).copied().unwrap_or(0.0), expected);
+            assert_eq!(matrix.get(row, column).unwrap_or(0.0), expected);
         }
     }
     assert_eq!(
