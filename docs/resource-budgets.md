@@ -521,3 +521,27 @@ checksums and the published commit. All three downstream tests passed against
 the released CFDrs and Kwavers Driver crates.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47392600467) ·
 [Consumer replay and lock](https://github.com/ryancinsight/electra/actions/runs/47393219238)
+
+## Packed independent rows in 0.9.12
+
+When every neighbour of a free node is prescribed, preparation stores its
+node and diagonal using the compiled index width. The compact entry is
+12 bytes, down from 16 bytes. The RHS assembly still uses the packed
+boundary references and preserves input order. The shared Gauss–Seidel
+kernel specializes an empty neighbour iterator, so the independent sweep
+does not walk CSR row slices.
+
+A counting system allocator measured Rust 1.97.0 release builds on macOS
+arm64, excluding input construction. Each timing range covers three
+same-process trials with 44 alternating pairs per trial.
+
+| Fixed-hub fixture | 0.9.11 peak bytes | 0.9.12 peak bytes | Peak reduction | Checked sweep time |
+| --- | ---: | ---: | ---: | ---: |
+| 40,000 nodes | 2,047,260 | 1,901,808 | 7.1% | 3.6–5.1% faster |
+| 200,000 nodes | 10,236,360 | 9,509,088 | 7.1% | 2.7–3.1% faster |
+
+Retained heap fell by the same amount as peak heap on both fixtures. The
+chain, mesh and free-hub fixtures kept their measured heap usage. Their
+checked sweep timings varied from 1.4% faster to 0.6% slower. The
+2,048-network output replay matched byte for byte. The compact and wide
+independent rows retain the sign of zero and produce the same division bits.
