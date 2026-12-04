@@ -1,4 +1,4 @@
-use super::{Csr, FreeRow, Index, Neighbour, Storage, Topology, anchors};
+use super::{Boundary, Csr, FreeRow, Index, Neighbour, Storage, Topology, anchors};
 use crate::{
     Branch, RowCursors,
     solve::{Error, Si},
@@ -38,14 +38,15 @@ where
         }
         let cursors = RowCursors::from_degrees(&mut offsets);
         let entries = cursors.entries();
-        let mut boundary = Vec::with_capacity(boundary_edges);
-        let storage = if u32::try_from(n.max(entries)).is_ok() {
+        // Boundary indices also encode one bit of orientation. The branch
+        // slice bounds its length to well below half the machine-word range.
+        let storage = if u32::try_from(n.max(entries).max(branches.len() * 2)).is_ok() {
             Storage::Compact(assemble(
                 &fixed,
                 branches,
                 cursors,
                 diagonal,
-                &mut boundary,
+                boundary_edges,
             )?)
         } else {
             Storage::Wide(assemble(
@@ -53,41 +54,41 @@ where
                 branches,
                 cursors,
                 diagonal,
-                &mut boundary,
+                boundary_edges,
             )?)
         };
         Ok(Self {
             branches,
             fixed,
             storage,
-            boundary,
         })
     }
 }
 
 /// Fill each row in the caller's branch order, then check connectivity using
 /// only the endpoint stream. Both index representations use the same assembly.
-fn assemble<'a, G, F, I: Index>(
+fn assemble<G, F, I: Index>(
     fixed: &[bool],
-    branches: &'a [Branch<G>],
+    branches: &[Branch<G>],
     mut cursors: RowCursors<'_>,
     diagonal: Vec<Si<G>>,
-    boundary: &mut Vec<&'a Branch<G>>,
+    boundary_edges: usize,
 ) -> Result<Csr<G, I>, Error<F>> {
     let mut neighbours: Vec<_> = (0..cursors.entries())
         .map(|_| I::Entry::new(0, Si::default()))
         .collect();
-    for edge in branches {
+    let mut boundary = Vec::with_capacity(boundary_edges);
+    for (index, edge) in branches.iter().enumerate() {
         for (row, other) in edge.free_ends([fixed[edge.from], fixed[edge.to]]) {
             if fixed[other] {
-                boundary.push(edge);
+                boundary.push(Boundary::new(index, row != edge.from));
             } else {
                 neighbours[cursors.next_slot(row)] = I::Entry::new(other, edge.conductance);
             }
         }
     }
     let offsets = cursors.finish();
-    anchors::check::<G, F, I>(fixed, boundary, offsets, &neighbours)?;
+    anchors::check::<G, F, I>(fixed, branches, &boundary, offsets, &neighbours)?;
     let mut rows = Vec::with_capacity(fixed.iter().filter(|&&v| !v).count());
     for (node, ((diagonal, &prescribed), limits)) in diagonal
         .into_iter()
@@ -106,7 +107,11 @@ fn assemble<'a, G, F, I: Index>(
             });
         }
     }
-    Ok(Csr { rows, neighbours })
+    Ok(Csr {
+        rows,
+        neighbours,
+        boundary,
+    })
 }
 
 #[cfg(test)]
@@ -125,7 +130,7 @@ mod tests {
             (0, 1, 2.0),
             (1, 2, 2.0),
             (2, 1, 0.5),
-            (0, 3, 3.0),
+            (3, 0, 3.0),
             (2, 3, tiny),
         ]
         .map(|(from, to, conductance)| Branch {
@@ -137,7 +142,6 @@ mod tests {
         let Storage::Compact(compact) = &graph.storage else {
             panic!("the fixture fits in compact storage");
         };
-        let mut boundary = Vec::new();
         let wide = assemble::<G, F, usize>(
             &graph.fixed,
             &edges,
@@ -145,9 +149,13 @@ mod tests {
             [0.0, 4.5, 2.5, 3.0]
                 .map(ElectricConductance::from_base)
                 .into(),
-            &mut boundary,
+            2,
         )
         .unwrap();
+        let terms = [(1, 0, 2.0), (3, 0, 3.0)]
+            .map(|(row, fixed, g)| (row, fixed, ElectricConductance::from_base(g)));
+        assert!(super::super::boundary_terms(&edges, &compact.boundary).eq(terms));
+        assert!(super::super::boundary_terms(&edges, &wide.boundary).eq(terms));
         let entry = |node, weight: ElectricConductance| (node, weight.into_base().to_bits());
         assert!(
             compact
@@ -176,5 +184,6 @@ mod tests {
 
         assert_eq!(std::mem::size_of::<<u32 as Index>::Entry<G>>(), 12);
         assert_eq!(std::mem::size_of::<FreeRow<G, u32>>(), 16);
+        assert_eq!(std::mem::size_of::<Boundary<u32>>(), 4);
     }
 }
