@@ -19,13 +19,15 @@ jobs:
     env:
       ELECTRA_VERSION: '0.9.9'
       ELECTRA_REVISION: 'a5412114e8de2715751134331d9d29ad7a54e8f5'
-      CARGO_HOME: ${{ runner.temp }}/consumer-cargo
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Set up the isolated Cargo home
+        run: |
+          printf 'CARGO_HOME=%s/consumer-cargo\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          rustup toolchain install 1.97.0 --profile minimal
       - name: Resolve the published dependency graph
         run: |
           workspace="$RUNNER_TEMP/released-consumers"
