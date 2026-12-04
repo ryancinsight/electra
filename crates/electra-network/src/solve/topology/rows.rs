@@ -1,5 +1,6 @@
 use super::{Index, Neighbour, Si};
 use crate::{Branch, RelaxationRow, sweep};
+use std::iter::empty;
 use std::ops::{Add, AddAssign, Div, Mul};
 
 /// Free–free conductances in input order, plus the free–fixed RHS terms.
@@ -15,15 +16,34 @@ pub(super) enum Storage<G> {
 }
 
 pub(super) struct Csr<G, I: Index> {
-    pub(super) rows: Vec<FreeRow<G, I>>,
+    pub(super) rows: Rows<G, I>,
     pub(super) neighbours: Vec<I::Entry<G>>,
     pub(super) boundary: Vec<Boundary<I>>,
+}
+
+pub(super) enum Rows<G, I: Index> {
+    Independent(Vec<I::Entry<G>>),
+    Coupled(Vec<FreeRow<G, I>>),
 }
 
 pub(super) struct FreeRow<G, I> {
     pub(super) node: I,
     pub(super) diagonal: Si<G>,
     pub(super) neighbours: I,
+}
+
+fn equation<G, F, N>(
+    node: usize,
+    diagonal: Si<G>,
+    rhs: &[Si<F>],
+    neighbours: N,
+) -> RelaxationRow<G, F, N> {
+    RelaxationRow {
+        node,
+        source: rhs[node],
+        diagonal,
+        neighbours,
+    }
 }
 
 impl<G> Topology<'_, G> {
@@ -66,24 +86,32 @@ impl<G, I: Index> Csr<G, I> {
         Si<G>: Mul<Si<P>, Output = Si<F>>,
         Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
     {
-        sweep(potentials, self.equations(rhs));
+        match &self.rows {
+            // Every neighbour is prescribed and already contributes to the RHS.
+            Rows::Independent(rows) => sweep(
+                potentials,
+                rows.iter()
+                    .map(|row| equation(row.node(), row.conductance(), rhs, empty())),
+            ),
+            Rows::Coupled(rows) => sweep(potentials, self.equations(rows, rhs)),
+        }
     }
 
     fn equations<'s, F>(
         &'s self,
+        rows: &'s [FreeRow<G, I>],
         rhs: &'s [Si<F>],
     ) -> impl Iterator<Item = RelaxationRow<G, F, impl Iterator<Item = (usize, Si<G>)> + 's>> {
         let mut remaining = self.neighbours.as_slice();
-        self.rows.iter().map(move |row| {
+        rows.iter().map(move |row| {
             let (run, tail) = remaining.split_at(row.neighbours.position());
             remaining = tail;
-            let node = row.node.position();
-            RelaxationRow {
-                node,
-                source: rhs[node],
-                diagonal: row.diagonal,
-                neighbours: run.iter().map(|entry| (entry.node(), entry.conductance())),
-            }
+            equation(
+                row.node.position(),
+                row.diagonal,
+                rhs,
+                run.iter().map(|entry| (entry.node(), entry.conductance())),
+            )
         })
     }
 }

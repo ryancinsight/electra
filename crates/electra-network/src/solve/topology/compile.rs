@@ -1,4 +1,4 @@
-use super::{Boundary, Csr, FreeRow, Index, Neighbour, Storage, Topology, anchors};
+use super::{Boundary, Csr, FreeRow, Index, Neighbour, Rows, Storage, Topology, anchors};
 use crate::{
     Branch, RowCursors,
     solve::{Error, Si},
@@ -89,29 +89,50 @@ fn assemble<G, F, I: Index>(
     }
     let offsets = cursors.finish();
     anchors::check::<G, F, I>(fixed, branches, &boundary, offsets, &neighbours)?;
-    let mut rows = Vec::with_capacity(fixed.iter().filter(|&&v| !v).count());
-    for (node, ((diagonal, &prescribed), limits)) in diagonal
+    let free_count = fixed.iter().filter(|&&v| !v).count();
+    let free_rows = diagonal
         .into_iter()
         .zip(fixed)
         .zip(offsets.windows(2))
         .enumerate()
-    {
-        if !prescribed {
-            if !diagonal.as_base().is_finite() {
-                return Err(Error::Arithmetic);
-            }
-            rows.push(FreeRow {
+        .filter_map(|(node, ((diagonal, &prescribed), limits))| {
+            (!prescribed).then_some((node, diagonal, limits[1] - limits[0]))
+        });
+    let rows = if neighbours.is_empty() {
+        Rows::Independent(collect_rows(free_rows, free_count, |node, diagonal, _| {
+            I::Entry::new(node, diagonal)
+        })?)
+    } else {
+        Rows::Coupled(collect_rows(
+            free_rows,
+            free_count,
+            |node, diagonal, neighbours| FreeRow {
                 node: I::encode(node),
                 diagonal,
-                neighbours: I::encode(limits[1] - limits[0]),
-            });
-        }
-    }
+                neighbours: I::encode(neighbours),
+            },
+        )?)
+    };
     Ok(Csr {
         rows,
         neighbours,
         boundary,
     })
+}
+
+fn collect_rows<G, F, R>(
+    free_rows: impl Iterator<Item = (usize, Si<G>, usize)>,
+    free_count: usize,
+    make_row: impl Fn(usize, Si<G>, usize) -> R,
+) -> Result<Vec<R>, Error<F>> {
+    let mut rows = Vec::with_capacity(free_count);
+    for (node, diagonal, neighbours) in free_rows {
+        if !diagonal.as_base().is_finite() {
+            return Err(Error::Arithmetic);
+        }
+        rows.push(make_row(node, diagonal, neighbours));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -121,6 +142,44 @@ mod tests {
         dimensions::{ElectricConductance as G, ElectricCurrent as F},
         quantities::{ElectricConductance, ElectricCurrent, ElectricPotential},
     };
+
+    #[test]
+    fn independent_rows_preserve_division_bits_for_both_widths() {
+        let fixed =
+            [Some(7.0), None, Some(-5.0), None].map(|v| v.map(ElectricPotential::from_base));
+        let edges = [(0, 1, 2.0), (1, 2, 3.0), (2, 3, 4.0)].map(|(from, to, conductance)| Branch {
+            from,
+            to,
+            conductance: ElectricConductance::from_base(conductance),
+        });
+        let mut graph = Topology::new::<_, F>(&fixed, &edges).unwrap();
+        let Storage::Compact(compact) = &graph.storage else {
+            panic!("the fixture fits in compact storage");
+        };
+        assert!(matches!(&compact.rows, Rows::Independent(rows) if rows.len() == 2));
+        let wide = assemble::<G, F, usize>(
+            &graph.fixed,
+            &edges,
+            RowCursors::from_degrees(&mut [0; 5]),
+            [0.0, 5.0, 0.0, 4.0]
+                .map(ElectricConductance::from_base)
+                .into(),
+            3,
+        )
+        .unwrap();
+        assert!(matches!(&wide.rows, Rows::Independent(rows) if rows.len() == 2));
+
+        let initial = [7.0, 0.0, -5.0, 0.0].map(ElectricPotential::from_base);
+        let rhs = [99.0, -0.0, 99.0, 14.0].map(ElectricCurrent::from_base);
+        let expected = [7.0_f64, -0.0, -5.0, 3.5].map(f64::to_bits);
+        let mut compact_points = initial;
+        graph.sweep(&mut compact_points, &rhs);
+        assert_eq!(compact_points.map(|v| v.into_base().to_bits()), expected);
+        graph.storage = Storage::Wide(wide);
+        let mut wide_points = initial;
+        graph.sweep(&mut wide_points, &rhs);
+        assert_eq!(wide_points.map(|v| v.into_base().to_bits()), expected);
+    }
 
     #[test]
     fn index_widths_preserve_stored_bits_and_relaxation_order() {
