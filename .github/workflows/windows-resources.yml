@@ -8,6 +8,12 @@ on:
         required: true
         default: a5412114e8de2715751134331d9d29ad7a54e8f5
         type: string
+      runner:
+        description: GitHub Windows image to measure
+        required: true
+        default: windows-2022
+        type: choice
+        options: [windows-2022, windows-2025]
   pull_request:
     paths:
       - '.github/workflows/windows-resources.yml'
@@ -17,7 +23,7 @@ permissions:
 
 jobs:
   windows-capacity:
-    runs-on: windows-latest
+    runs-on: ${{ inputs.runner || 'windows-2022' }}
     timeout-minutes: 35
     env:
       CANDIDATE: ${{ inputs.revision || 'a5412114e8de2715751134331d9d29ad7a54e8f5' }}
