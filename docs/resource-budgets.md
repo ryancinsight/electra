@@ -428,6 +428,11 @@ The run retains host identity, sample records and all 60 allocation profiles.
 | Nonlinear suite | 9.929 / 16 ms | 23.379 / 32 MiB | 714 | 105,372 |
 | Four-layer board | 12,970.731 / 16,384 ms | 555.988 / 1,024 MiB | 14,492,418 | 2,847,963,637 |
 
+All six rebuilt archives matched the SHA-256 digests in the crates.io index.
+The same run passed the frozen beta API checks for all six libraries and
+uploaded the archives and checksum receipt. GitHub subsequently marked the
+overall run cancelled. [Package and API receipt](https://github.com/ryancinsight/electra/actions/runs/47241013861)
+
 Both published consumers pass against the exact 0.9.9 registry archives.
 Windows resource capacity on the selected candidate and the strict provider
 dependency audit remain open. [Consumer receipt](../integrations/README.md#published-consumer-qualification)
