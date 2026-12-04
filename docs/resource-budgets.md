@@ -553,3 +553,8 @@ and 2.6–3.1% faster at 200,000 nodes.
 All six 0.9.12 crates published from
 `5db8f4463d914fb2ee18891262583245e7f44d88`.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47398053151)
+
+All three released CFDrs and Kwavers Driver tests passed on the registry
+archives. The replay matched the checksums and recorded source for
+`electra-network` and `electra-board`.
+[Downstream replay and lock](https://github.com/ryancinsight/electra/actions/runs/47399311905)
