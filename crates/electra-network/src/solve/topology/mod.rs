@@ -5,6 +5,6 @@ mod rows;
 
 use neighbours::{Index, Neighbour};
 pub(super) use rows::Topology;
-use rows::{Csr, FreeRow, Storage, free_fixed};
+use rows::{Boundary, Csr, FreeRow, Storage, boundary_terms};
 
 use super::Si;

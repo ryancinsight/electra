@@ -481,3 +481,35 @@ free-hub fixtures. Prepared solve timings were within 1.1% of 0.9.9.
 The 2,048-case generated replay produced identical potentials, physical
 reactions, residuals, sweep counts and error indices. The compact and wide
 index regression also passed.
+
+## Compact prescribed-boundary entries in 0.9.11
+
+Prepared networks store each boundary branch as an index and one orientation
+bit. The compact topology uses four bytes per entry. The wide topology uses
+a machine word. Anchoring and RHS assembly share the same decoder and keep
+the original input order. The borrowed branch remains the source of the
+conductance and physical residual, with no duplicated weight storage.
+
+A counting system allocator measured Rust 1.97.0 release builds on macOS
+arm64 after constructing the inputs. The 200,000-node star prescribes its
+hub and every eleventh node. Peak and retained heap fell by the same amount
+on every fixture. The prepared solve made zero heap allocations.
+
+| Fixture | Nodes | 0.9.10 peak bytes | 0.9.11 peak bytes | Bytes saved |
+| --- | ---: | ---: | ---: | ---: |
+| Chain | 40,000 | 2,745,416 | 2,716,324 | 29,092 |
+| Mesh | 40,000 | 3,580,624 | 3,522,728 | 57,896 |
+| Fixed hub | 40,000 | 2,192,712 | 2,047,260 | 145,452 |
+| Free hub | 40,000 | 2,919,944 | 2,919,940 | 4 |
+| Fixed hub | 200,000 | 10,963,632 | 10,236,360 | 727,272 |
+
+Two same-process timing trials each used 44 alternating pairs. Preparation
+was 3.0–4.3% faster on the fixed-hub stars and 0.7–1.1% faster on the chain.
+The mesh and free-hub preparation took up to 1.8% longer. A single checked
+sweep took 5.9–7.2% longer on the 40,000-node fixed hub and 0.4–0.7% less
+time on the 200,000-node fixed hub. Other solve timings varied from −0.4%
+to +2.3%.
+
+The 2,048-network replay matched full potential and reaction values, residuals,
+sweep counts and error indices byte for byte. The width regression replays
+both prescribed endpoint orientations in the original branch order.

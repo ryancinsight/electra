@@ -92,9 +92,7 @@ where
             *out = value.unwrap_or_default();
         }
         self.rhs.copy_from_slice(injections);
-        for (row, other, g) in graph.boundary_terms() {
-            self.rhs[row] += g * point.potentials[other];
-        }
+        graph.apply_boundary(&point.potentials, &mut self.rhs);
         if self.rhs.iter().any(|q| !q.as_base().is_finite()) {
             return Err(Error::Arithmetic);
         }
