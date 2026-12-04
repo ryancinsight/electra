@@ -3,7 +3,9 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.9.9.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The strict provider dependency audit and remaining exact-candidate qualification are open. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.10.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The strict provider dependency audit and remaining exact-candidate qualification are open. [Release checklist](docs/checklist.md)
+
+The 0.9.10 patch uses the existing compact CSR index for the anchoring traversal stack. It requests 2,097,136 fewer bytes while preparing a 200,000-node network with a free hub. [Network preparation measurements](docs/resource-budgets.md#compact-anchoring-stack-in-0910)
 
 The 0.9.9 patch reduces MNA rank-check peak heap by 2.5–2.7% with compact pivot owners. It verifies the registry checksums and reviewed source of the Electra packages resolved by each released consumer. The earlier Linux setup now installs only the KiCad packages used by the desktop replay, reducing mirror traffic for the acceptance runs. [Rank measurements](docs/resource-budgets.md#compact-pivot-ownership-in-099) · [Consumer replay](integrations/README.md#checking-a-released-consumer)
 
