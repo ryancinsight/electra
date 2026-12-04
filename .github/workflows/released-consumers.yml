@@ -2,6 +2,15 @@ name: Verify published consumers
 
 on:
   workflow_dispatch:
+    inputs:
+      electra_version:
+        description: Published Electra version to install
+        required: true
+        type: string
+      electra_revision:
+        description: Full Electra commit recorded in the published crate archives
+        required: true
+        type: string
   pull_request:
     paths:
       - '.github/workflows/released-consumers.yml'
@@ -17,8 +26,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      ELECTRA_VERSION: '0.9.9'
-      ELECTRA_REVISION: 'a5412114e8de2715751134331d9d29ad7a54e8f5'
+      ELECTRA_VERSION: ${{ inputs.electra_version || '0.9.10' }}
+      ELECTRA_REVISION: ${{ inputs.electra_revision || '6ad8c885fe15c56fb83a6ddf672d5072eadb8992' }}
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -29,10 +38,14 @@ jobs:
           printf 'CARGO_HOME=%s/consumer-cargo\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           rustup toolchain install 1.97.0 --profile minimal
       - name: Resolve the published dependency graph
+        shell: bash
         run: |
+          [[ "$ELECTRA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$ELECTRA_REVISION" =~ ^[0-9a-f]{40}$ ]]
           workspace="$RUNNER_TEMP/released-consumers"
           cp -a scripts/tests/released-consumers "$workspace"
           cd "$workspace"
+          sed -i -E "/^electra-(board|network) = /s/[0-9]+\.[0-9]+\.[0-9]+/$ELECTRA_VERSION/" Cargo.toml
           cargo +1.97.0 generate-lockfile
           cargo +1.97.0 fetch --locked
       - name: Verify the resolved archives and replay both consumers
