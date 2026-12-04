@@ -1,0 +1,17 @@
+[package]
+name = "electra-released-consumer-qualification"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+aequitas = "=0.5.0"
+cfd-1d = "=0.3.0"
+cfd-core = { version = "=0.3.0", default-features = false }
+cfd-schematics = "=0.3.0"
+electra-board = "=0.9.9"
+electra-network = "=0.9.9"
+kwavers-driver = "=0.6.0"
+petgraph = "0.6"

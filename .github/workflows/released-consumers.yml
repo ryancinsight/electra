@@ -1,0 +1,61 @@
+name: Verify published consumers
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/released-consumers.yml'
+      - 'scripts/tests/released-consumers/**'
+      - 'scripts/verify-consumer-packages.py'
+      - 'scripts/release_identity.py'
+
+permissions:
+  contents: read
+
+jobs:
+  consumers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ELECTRA_VERSION: '0.9.9'
+      ELECTRA_REVISION: 'a5412114e8de2715751134331d9d29ad7a54e8f5'
+      CARGO_HOME: ${{ runner.temp }}/consumer-cargo
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Resolve the published dependency graph
+        run: |
+          workspace="$RUNNER_TEMP/released-consumers"
+          cp -a scripts/tests/released-consumers "$workspace"
+          cd "$workspace"
+          cargo +1.97.0 generate-lockfile
+          cargo +1.97.0 fetch --locked
+      - name: Verify the resolved archives and replay both consumers
+        shell: bash
+        run: |
+          workspace="$RUNNER_TEMP/released-consumers"
+          archives="$RUNNER_TEMP/registry-archives"
+          mkdir "$archives"
+          for archive in "electra-board-$ELECTRA_VERSION" "electra-network-$ELECTRA_VERSION" cfd-1d-0.3.0 kwavers-driver-0.6.0; do
+            cp "$CARGO_HOME"/registry/cache/*/"$archive.crate" "$archives/"
+          done
+          {
+            printf 'Electra %s from %s\n' "$ELECTRA_VERSION" "$ELECTRA_REVISION"
+            for consumer in cfd-1d kwavers-driver; do
+              python3 scripts/verify-consumer-packages.py "$consumer" "$workspace/Cargo.toml" \
+                "$ELECTRA_VERSION" "$ELECTRA_REVISION" "$archives"
+            done
+          } | tee "$workspace/registry-receipt.txt"
+          cd "$workspace"
+          cargo +1.97.0 test --locked --offline -- --nocapture | tee replay.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: published-consumer-receipt
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/released-consumers/Cargo.lock
+            ${{ runner.temp }}/released-consumers/registry-receipt.txt
+            ${{ runner.temp }}/released-consumers/replay.log
