@@ -19,27 +19,25 @@ revision and the two tested consumer defaults. [Atlas #872](https://github.com/r
 | [CFDrs #607](https://github.com/ryancinsight/CFDrs/pull/607) | `3ebcf62c133b886c7a1b49afa5919ee7c9654b4c` | [Rust and SemVer](https://github.com/ryancinsight/CFDrs/actions/runs/46595124615) · [Python wheels](https://github.com/ryancinsight/CFDrs/actions/runs/46595167515) |
 | [Kwavers #1205](https://github.com/ryancinsight/kwavers/pull/1205) | `08c3c0170ad81e1f02ac5b2dbd7176464015c3b1` | [Rust](https://github.com/ryancinsight/kwavers/actions/runs/46594490318) · [k-Wave and wheel](https://github.com/ryancinsight/kwavers/actions/runs/46594489708) |
 
-## Released consumer blockers
+<a id="released-consumer-blockers"></a>
+## Published consumer qualification
 
-The v1.0 release check requires both consumer artifacts to install from their
-release channels and pass the integration fixtures against the reviewed
-Electra candidate. The 0.9.7 work confirmed 523 CFDrs and 498 all-feature Kwavers
-driver tests against candidate source. Those were local consumer replays.
-[Electra 0.9.7 qualification](https://github.com/ryancinsight/electra/pull/121)
+The clean Cargo replay resolves [Electra 0.9.9](https://github.com/ryancinsight/electra/actions/runs/47212828026) from crates.io.
+The verifier checks the locked consumer and Electra archive digests, then checks
+the Electra archive paths and recorded source commit
+`a5412114e8de2715751134331d9d29ad7a54e8f5`. All three use-case tests passed
+with that resolved graph under `--locked --offline`. The [workflow receipt](https://github.com/ryancinsight/electra/actions/runs/47240229295)
+retains the Cargo lock, SHA-256 verification and test output.
 
-| Consumer | Released artifact checked December 3, 2026 | Evidence needed |
+| Consumer release | Electra packages | Acceptance |
 | --- | --- | --- |
-| CFDrs | The CFDrs Python 0.3.0 release predates its Electra dependency. The public registry has no `cfd-1d` package. CFDrs merged internal path/version declarations and the 0.9.5 Electra source pin. | Publish an artifact with the Electra-backed hydraulic path. Install with a clean dependency lock, verify the Electra artifact digest and replay the matrix/solver fixtures. [CFDrs Python 0.3.0](https://github.com/ryancinsight/CFDrs/releases/tag/cfdrs-python-v0.3.0) · [Internal version declarations](https://github.com/ryancinsight/CFDrs/pull/612) · [Electra pin](https://github.com/ryancinsight/CFDrs/pull/613) |
-| Kwavers Driver | The latest published driver is 0.5.0, which predates the Electra dependency. The 0.5.1 source uses the Electra 0.9.5 source pin. Its independent release SemVer check rejected the 0.5.1 API against 0.5.0. | Resolve the driver’s SemVer release gate, publish the Electra-backed driver and replay IR drop and board checks from a clean installation with the candidate digest. [Kwavers Driver 0.5.0](https://crates.io/crates/kwavers-driver/0.5.0) · [Source integration](https://github.com/ryancinsight/kwavers/pull/1213) · [Driver release SemVer](https://github.com/ryancinsight/kwavers/actions/runs/46678196744) |
+| [CFDrs `cfd-1d` 0.3.0](https://crates.io/crates/cfd-1d/0.3.0) · [Registry release setup](https://github.com/ryancinsight/CFDrs/pull/615) | `electra-network` 0.9.9 | The typed hydraulic assembler matches the hand-calculated fixed-pressure rows and signed load in both edge orientations. |
+| [`kwavers-driver` 0.6.0](https://crates.io/crates/kwavers-driver/0.6.0) · [Registry release setup](https://github.com/ryancinsight/kwavers/pull/1215) | `electra-board` and `electra-network` 0.9.9 | The board driver produces zero drop at zero load, reproduces the 100-segment 1 A result bit for bit, reduces drop when the track widens, and rejects a segment crossing a concave reference-plane notch. |
 
 ## Checking a released consumer
 
-The [CFDrs registry migration](https://github.com/ryancinsight/CFDrs/pull/614)
-landed on December 3. Its [release plan](https://github.com/ryancinsight/CFDrs/actions/runs/47208924577)
-verified the graph and reports that the new CFDrs crate names need a token for
-their first publication. The [Kwavers Driver 0.6 release change](https://github.com/ryancinsight/kwavers/pull/1214)
-selects the published Electra provider checksums and gives the existing API
-changes a breaking 0.x version.
+From the Electra repository, run the [Verify published consumers workflow](https://github.com/ryancinsight/electra/actions/runs/47240229295)
+to reproduce the standalone registry graph and fixtures.
 
 Run the consumer qualification fixture from a fresh standalone workspace and
 Cargo home. Fetch the locked registry dependencies, then verify the resolved
