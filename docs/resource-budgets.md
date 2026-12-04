@@ -545,3 +545,16 @@ chain, mesh and free-hub fixtures kept their measured heap usage. Their
 checked sweep timings varied from 1.4% faster to 0.6% slower. The
 2,048-network output replay matched byte for byte. The compact and wide
 independent rows retain the sign of zero and produce the same division bits.
+
+A separate set of direct paired trials against 0.9.10 used the same
+fixed-hub fixtures. The checked sweep was 1.8–2.1% faster at 40,000 nodes
+and 2.6–3.1% faster at 200,000 nodes.
+
+All six 0.9.12 crates published from
+`5db8f4463d914fb2ee18891262583245e7f44d88`.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47398053151)
+
+All three released CFDrs and Kwavers Driver tests passed on the registry
+archives. The replay matched the checksums and recorded source for
+`electra-network` and `electra-board`.
+[Downstream replay and lock](https://github.com/ryancinsight/electra/actions/runs/47399311905)
