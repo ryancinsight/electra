@@ -428,14 +428,27 @@ The run retains host identity, sample records and all 60 allocation profiles.
 | Nonlinear suite | 9.929 / 16 ms | 23.379 / 32 MiB | 714 | 105,372 |
 | Four-layer board | 12,970.731 / 16,384 ms | 555.988 / 1,024 MiB | 14,492,418 | 2,847,963,637 |
 
+The same published commit passed all nine holdouts against the existing
+Windows ceilings on a hosted Windows Server 2025 runner with an AMD EPYC
+9V74 and four logical CPUs. The build used Rust 1.97.0 and the verified KiCad
+9.0.2 installer. Each workload ran once to warm up and three times for
+measurement. Windows peak committed memory comes from the Job Object.
+The artifact records this host separately from the earlier Core Ultra 9
+285K calibration. [Windows workload receipt](https://github.com/ryancinsight/electra/actions/runs/47244239652)
+
+| Workload | Maximum elapsed / limit | Maximum peak committed / limit |
+| --- | ---: | ---: |
+| Linear circuit | 28.440 / 64 ms | 8.098 / 16 MiB |
+| Nonlinear suite | 24.129 / 128 ms | 0.871 / 2 MiB |
+| Four-layer board | 13,580.490 / 32,768 ms | 289.793 / 512 MiB |
+
 All six rebuilt archives matched the SHA-256 digests in the crates.io index.
 The same run passed the frozen beta API checks for all six libraries and
 uploaded the archives and checksum receipt. GitHub subsequently marked the
 overall run cancelled. [Package and API receipt](https://github.com/ryancinsight/electra/actions/runs/47241013861)
 
 Both published consumers pass against the exact 0.9.9 registry archives.
-Windows resource capacity on the selected candidate and the strict provider
-dependency audit remain open. [Consumer receipt](../integrations/README.md#published-consumer-qualification)
+The strict provider dependency audit remains open. [Consumer receipt](../integrations/README.md#published-consumer-qualification)
 
 ## Compact anchoring stack in 0.9.10
 
