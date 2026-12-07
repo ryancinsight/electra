@@ -8,6 +8,8 @@ Use the checkboxes for evidence state. The [design evidence](design-evidence.md)
 <a id="v01"></a>
 ## 0.1 · DC network foundation
 
+Workspace 0.9.14 reuses the physical result on independent DC networks and preserves per-sweep callback behavior. The independent review matched 0.9.13 bit for bit across 31,496 prepared solves. All three published consumer tests passed. [Solver measurements](resource-budgets.md#stationary-dc-sweeps-in-0914) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47873778949)
+
 Workspace 0.9.13 prepares independent rows without CSR offsets and preserves the first floating-node diagnostic. The independent subagent replay matched 0.9.12 across 8,192 cases, and all three published consumer tests passed. [Preparation measurements](resource-budgets.md#independent-network-preparation-in-0913) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47861650349)
 
 Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation parity across both internal index widths. The 2,048-network replay matches 0.9.6. [Memory and timing results](resource-budgets.md#compact-network-topology-in-097)

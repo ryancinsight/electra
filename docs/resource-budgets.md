@@ -633,3 +633,13 @@ The 2,048-network replay matched 0.9.13 byte for byte. The callback and
 physical-rejection regression independently checks both failure residuals,
 the physical residual seen by later callbacks, and success after a rejected
 solve.
+
+Counting-allocator runs found the same peak and retained heap for both
+fixed hubs, the 40,000-node chain and the mesh. The prepared solver
+allocated nothing during a checked sweep on all four fixtures.
+
+All six 0.9.14 crates published from `91d88a72a51bc4ce7fef6fa1da03314f4be1f708`.
+The released CFDrs and Kwavers Driver replay verified the `electra-board` and
+`electra-network` checksums and source commit. All three downstream tests
+passed. The run retains the resolved Cargo lockfile, registry receipt and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47872070696) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47873778949)
