@@ -8,10 +8,6 @@ use assembly::SparseRows;
 use athena_core::LinearOperator;
 use owners::RankIndex;
 
-struct Pivot {
-    end: usize,
-    scale: f64,
-}
 #[derive(Default)]
 struct Row {
     entries: Vec<(usize, f64)>,
@@ -33,10 +29,10 @@ impl Row {
             Err(i) => self.entries.insert(i, (column, value)),
         }
     }
-    fn reduce<I: RankIndex>(
+    fn reduce<I: RankIndex, P: RankIndex>(
         &mut self,
         equation: usize,
-        previous: &[Pivot],
+        previous: &[P::Coefficient],
         coefficients: &[(usize, f64)],
         owner: &[I],
     ) -> Result<usize, MnaError> {
@@ -52,14 +48,14 @@ impl Row {
             .min_by_key(|&(_, prior)| prior)
         {
             let (_, factor) = self.entries.remove(i);
-            let pivot = &previous[prior];
-            self.scale += factor.abs() * pivot.scale;
+            let (end, scale) = P::load(previous[prior]);
+            self.scale += factor.abs() * scale;
             let start = if prior == 0 {
                 0
             } else {
-                previous[prior - 1].end
+                P::load(previous[prior - 1]).0
             };
-            for &(c, k) in &coefficients[start..pivot.end] {
+            for &(c, k) in &coefficients[start..end] {
                 self.add(c, -factor * k);
             }
         }
@@ -92,13 +88,28 @@ impl Row {
 pub(super) fn verify(system: &System) -> Result<(), MnaError> {
     let dimension = system.dimension();
     if u32::try_from(dimension).is_ok() {
-        verify_rows(&SparseRows::<u32>::new(system), dimension)
+        let rows = SparseRows::<u32>::new(system);
+        if compact_pivot_ends(dimension) {
+            verify_rows::<u32, u32>(&rows, dimension)
+        } else {
+            verify_rows::<u32, usize>(&rows, dimension)
+        }
     } else {
-        verify_rows(&SparseRows::<usize>::new(system), dimension)
+        verify_rows::<usize, usize>(&SparseRows::new(system), dimension)
     }
 }
 
-fn verify_rows<I: RankIndex>(rows: &SparseRows<I>, dimension: usize) -> Result<(), MnaError> {
+fn compact_pivot_ends(dimension: usize) -> bool {
+    // The ground slot is excluded. The kth pivot stores only the remaining
+    // n - k columns, so the total fits in the strict triangular bound.
+    let n = dimension.saturating_sub(1) as u128;
+    n * n.saturating_sub(1) / 2 <= u128::from(u32::MAX)
+}
+
+fn verify_rows<I: RankIndex, P: RankIndex>(
+    rows: &SparseRows<I>,
+    dimension: usize,
+) -> Result<(), MnaError> {
     let mut owner = vec![I::UNASSIGNED; dimension];
     let mut pivots = Vec::with_capacity(dimension - 1);
     let mut coefficients = Vec::new();
@@ -114,13 +125,10 @@ fn verify_rows<I: RankIndex>(rows: &SparseRows<I>, dimension: usize) -> Result<(
             row.scale = row.scale.max(value.abs());
             row.add(column, value);
         }
-        let column = row.reduce(i, &pivots, &coefficients, &owner)?;
+        let column = row.reduce::<I, P>(i, &pivots, &coefficients, &owner)?;
         owner[column] = I::from_index(pivots.len());
         coefficients.extend_from_slice(&row.entries);
-        pivots.push(Pivot {
-            end: coefficients.len(),
-            scale: row.scale,
-        });
+        pivots.push(P::store(coefficients.len(), row.scale));
     }
     Ok(())
 }
@@ -130,12 +138,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_and_wide_pivots_agree_on_rank() {
-        check_rank::<u32>();
-        check_rank::<usize>();
+    fn rank_agrees_across_index_and_pivot_widths() {
+        check_rank::<u32, u32>();
+        check_rank::<u32, usize>();
+        check_rank::<usize, usize>();
     }
 
-    fn check_rank<I: RankIndex>() {
+    #[test]
+    fn pivot_width_accounts_for_dense_fill_in() {
+        assert!(compact_pivot_ends(1));
+        assert!(compact_pivot_ends(92_683));
+        assert!(!compact_pivot_ends(92_684));
+        assert!(!compact_pivot_ends(usize::MAX));
+    }
+
+    fn check_rank<I: RankIndex, P: RankIndex>() {
         let mut rows = SparseRows {
             offsets: vec![0, 0, 2, 4],
             data: [(1, 1.0), (2, 1.0), (1, 2.0), (2, 3.0)]
@@ -143,11 +160,11 @@ mod tests {
                 .map(|(column, value)| I::store(column, value))
                 .collect(),
         };
-        verify_rows::<I>(&rows, 3).unwrap();
+        verify_rows::<I, P>(&rows, 3).unwrap();
 
         rows.data[3] = I::store(2, 2.0);
         assert!(matches!(
-            verify_rows::<I>(&rows, 3),
+            verify_rows::<I, P>(&rows, 3),
             Err(MnaError::RankDeficient)
         ));
     }

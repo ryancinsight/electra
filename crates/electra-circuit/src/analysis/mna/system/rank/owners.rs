@@ -1,4 +1,4 @@
-//! Select the column representation and pivot owner width together.
+//! Select widths for sparse columns, pivot owners and saved row ends.
 use electra_network::CompactEntry;
 
 pub(super) trait RankIndex: Copy + Eq {
@@ -7,7 +7,7 @@ pub(super) trait RankIndex: Copy + Eq {
 
     fn index(self) -> usize;
     fn from_index(index: usize) -> Self;
-    fn store(column: usize, value: f64) -> Self::Coefficient;
+    fn store(index: usize, value: f64) -> Self::Coefficient;
     fn load(term: Self::Coefficient) -> (usize, f64);
 }
 
@@ -20,12 +20,12 @@ impl RankIndex for u32 {
     }
 
     fn from_index(index: usize) -> Self {
-        // The compact path is selected only if the whole dimension fits.
+        // Dispatch bounds all indices before using the compact representation.
         index as Self
     }
 
-    fn store(column: usize, value: f64) -> Self::Coefficient {
-        CompactEntry::new(Self::from_index(column), value)
+    fn store(index: usize, value: f64) -> Self::Coefficient {
+        CompactEntry::new(Self::from_index(index), value)
     }
 
     fn load(term: Self::Coefficient) -> (usize, f64) {
@@ -45,8 +45,8 @@ impl RankIndex for usize {
         index
     }
 
-    fn store(column: usize, value: f64) -> Self::Coefficient {
-        (column, value)
+    fn store(index: usize, value: f64) -> Self::Coefficient {
+        (index, value)
     }
 
     fn load(term: Self::Coefficient) -> (usize, f64) {
