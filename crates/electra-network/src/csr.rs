@@ -36,11 +36,22 @@ impl CompactEntry {
     }
 }
 
-pub(crate) trait RowOffset: Copy + PartialEq + AddAssign {
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u32 {}
+    impl Sealed for usize {}
+}
+
+/// Supported storage widths for in-place CSR row offsets.
+pub trait RowOffset: sealed::Sealed + Copy + PartialEq + AddAssign {
+    /// Zero offset or row degree.
     const ZERO: Self;
+    /// Increment for one entry.
     const ONE: Self;
 
+    /// Add two offsets if the result is representable in this width.
     fn checked_add(self, rhs: Self) -> Option<Self>;
+    /// Convert an offset to a slice position.
     fn position(self) -> usize;
 }
 
@@ -75,7 +86,7 @@ impl RowOffset for usize {
 /// The first element is a zero sentinel. Each following element starts as its
 /// row's degree, becomes the next write position, and ends at the next row's
 /// start. Callers allocate the entry storage using the total degree.
-pub struct RowCursors<'a>(Cursors<'a, usize>);
+pub struct RowCursors<'a>(IndexedRowCursors<'a, usize>);
 
 impl<'a> RowCursors<'a> {
     /// Convert the row degrees stored after the sentinel into starting positions.
@@ -83,7 +94,7 @@ impl<'a> RowCursors<'a> {
     /// # Panics
     /// Panics if the zero sentinel is missing or the sum of degrees overflows.
     pub fn from_degrees(offsets: &'a mut [usize]) -> Self {
-        Self(Cursors::from_degrees(offsets))
+        Self(IndexedRowCursors::from_degrees(offsets))
     }
 
     /// Total number of entries declared by the initial row degrees.
@@ -105,14 +116,21 @@ impl<'a> RowCursors<'a> {
     }
 }
 
-/// Row assembly shared by the compact network and machine-word consumers.
-pub(crate) struct Cursors<'a, I> {
+/// Convert row degrees into CSR offsets in the selected storage width.
+///
+/// The caller supplies the sentinel and one degree per row. Write each
+/// row's entries in consumer order using the positions returned here.
+pub struct IndexedRowCursors<'a, I> {
     offsets: &'a mut [I],
     entries: I,
 }
 
-impl<'a, I: RowOffset> Cursors<'a, I> {
-    pub(crate) fn from_degrees(offsets: &'a mut [I]) -> Self {
+impl<'a, I: RowOffset> IndexedRowCursors<'a, I> {
+    /// Convert the row degrees following a zero sentinel into write positions.
+    ///
+    /// # Panics
+    /// Panics if the sentinel is missing or the total exceeds the index width.
+    pub fn from_degrees(offsets: &'a mut [I]) -> Self {
         assert!(
             offsets.first() == Some(&I::ZERO),
             "CSR offsets require a zero sentinel"
@@ -128,25 +146,31 @@ impl<'a, I: RowOffset> Cursors<'a, I> {
         Self { offsets, entries }
     }
 
-    pub(crate) fn entries(&self) -> usize {
+    /// Total number of entries declared by the initial row degrees.
+    pub fn entries(&self) -> usize {
         self.entries.position()
     }
 
-    pub(crate) fn next_slot(&mut self, row: usize) -> usize {
+    /// Return and advance the next write position for a row.
+    ///
+    /// Call exactly as many times as the declared degree for that row.
+    /// Panics for an invalid row index.
+    pub fn next_slot(&mut self, row: usize) -> usize {
         let cursor = &mut self.offsets[1..][row];
         let slot = cursor.position();
         *cursor += I::ONE;
         slot
     }
 
-    pub(crate) fn finish(self) -> &'a [I] {
+    /// Borrow the CSR offsets after writing every declared entry.
+    pub fn finish(self) -> &'a [I] {
         self.offsets
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CompactEntry, Cursors, RowCursors};
+    use super::{CompactEntry, IndexedRowCursors, RowCursors};
 
     #[test]
     fn compact_entry_retains_float_bits_at_full_index_width() {
@@ -177,7 +201,7 @@ mod tests {
     #[test]
     fn compact_cursor_reaches_the_largest_representable_end_offset() {
         let mut offsets = [0_u32, u32::MAX - 1, 1];
-        let mut rows = Cursors::from_degrees(&mut offsets);
+        let mut rows = IndexedRowCursors::from_degrees(&mut offsets);
         assert_eq!(rows.entries(), u32::MAX as usize);
         assert_eq!(rows.next_slot(1), (u32::MAX - 1) as usize);
         assert_eq!(offsets[2], u32::MAX);
@@ -187,6 +211,6 @@ mod tests {
     #[should_panic(expected = "CSR entry count overflow")]
     fn compact_prefix_sum_rejects_overflow() {
         let mut offsets = [0_u32, u32::MAX, 1];
-        Cursors::from_degrees(&mut offsets);
+        IndexedRowCursors::from_degrees(&mut offsets);
     }
 }

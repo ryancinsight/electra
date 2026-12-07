@@ -796,3 +796,34 @@ registry checksums for `electra-board` and `electra-network`. All three
 downstream tests passed. The run retains the lockfile, archive receipt
 and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47924953893) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47925500308)
+
+## Compact MNA assembly offsets in 0.9.19
+
+MNA rank assembly and DC topology use the same in-place indexed CSR cursor.
+The existing machine-word cursor remains available. MNA uses 32-bit offsets
+when the sum of conservative stamp bounds fits. The bound allows four
+entries per resistor or controlled current stamp and six per voltage
+source. The offset width is selected independently of column indices and
+saved pivot offsets, whose bounds differ.
+
+The counting allocator used the controlled-source fixture and
+[direct-factor stop](#rank-assembly-storage-in-098) on macOS arm64 with
+Rust 1.97.0. Timings cover three trials of 44 alternating pairs against
+0.9.18. Input parsing was outside the measurements.
+
+| Elements | 0.9.18 peak heap | 0.9.19 peak heap | Rank preparation time |
+| --- | ---: | ---: | ---: |
+| 1,000 | 105,980 B | 102,772 B | 2.9% faster to 0.5% slower |
+| 10,000 | 1,132,700 B | 1,100,692 B | 1.2–3.0% faster |
+| 50,000 | 5,466,524 B | 5,306,516 B | 1.6–3.2% faster |
+| 150,000 | 17,665,820 B | 17,185,812 B | 0.2–1.0% slower |
+
+The isolated peak fell by 2.7–3.0%. Allocation counts matched at every size.
+The full sweep peak matched at 10,000 and 50,000 elements. Full sweep
+preparation was 1.9–3.5% faster at 10,000 elements and 1.5–3.8% faster
+at 50,000 elements in these trials.
+
+The controlled-source replay matched 1,668,318 named voltage and current
+probes across 303 samples, along with the excitations, residuals and
+iteration counts. Rank tests cover all five supported storage
+combinations and the compact offset guard.

@@ -6,6 +6,7 @@ use super::System;
 use crate::MnaError;
 use assembly::SparseRows;
 use athena_core::LinearOperator;
+use electra_network::RowOffset;
 use owners::RankIndex;
 
 #[derive(Default)]
@@ -87,15 +88,21 @@ impl Row {
 }
 pub(super) fn verify(system: &System) -> Result<(), MnaError> {
     let dimension = system.dimension();
-    if u32::try_from(dimension).is_ok() {
-        let rows = SparseRows::<u32>::new(system);
-        if compact_pivot_ends(dimension) {
-            verify_rows::<u32, u32>(&rows, dimension)
-        } else {
-            verify_rows::<u32, usize>(&rows, dimension)
-        }
+    if u32::try_from(dimension).is_err() {
+        verify_rows::<usize, usize, usize>(&SparseRows::new(system), dimension)
+    } else if system.compact_coefficient_offsets() {
+        verify_compact_columns::<u32>(system, dimension)
     } else {
-        verify_rows::<usize, usize>(&SparseRows::new(system), dimension)
+        verify_compact_columns::<usize>(system, dimension)
+    }
+}
+
+fn verify_compact_columns<O: RowOffset>(system: &System, dimension: usize) -> Result<(), MnaError> {
+    let rows = SparseRows::<u32, O>::new(system);
+    if compact_pivot_ends(dimension) {
+        verify_rows::<u32, O, u32>(&rows, dimension)
+    } else {
+        verify_rows::<u32, O, usize>(&rows, dimension)
     }
 }
 
@@ -106,8 +113,8 @@ fn compact_pivot_ends(dimension: usize) -> bool {
     n * n.saturating_sub(1) / 2 <= u128::from(u32::MAX)
 }
 
-fn verify_rows<I: RankIndex, P: RankIndex>(
-    rows: &SparseRows<I>,
+fn verify_rows<I: RankIndex, O: RowOffset, P: RankIndex>(
+    rows: &SparseRows<I, O>,
     dimension: usize,
 ) -> Result<(), MnaError> {
     let mut owner = vec![I::UNASSIGNED; dimension];
@@ -117,7 +124,7 @@ fn verify_rows<I: RankIndex, P: RankIndex>(
     for i in 1..dimension {
         row.entries.clear();
         row.scale = 0.;
-        for (column, value) in rows.data[rows.offsets[i]..rows.offsets[i + 1]]
+        for (column, value) in rows.data[rows.offsets[i].position()..rows.offsets[i + 1].position()]
             .iter()
             .copied()
             .map(I::load)
@@ -139,9 +146,11 @@ mod tests {
 
     #[test]
     fn rank_agrees_across_index_and_pivot_widths() {
-        check_rank::<u32, u32>();
-        check_rank::<u32, usize>();
-        check_rank::<usize, usize>();
+        check_rank::<u32, u32, u32>();
+        check_rank::<u32, u32, usize>();
+        check_rank::<u32, usize, u32>();
+        check_rank::<u32, usize, usize>();
+        check_rank::<usize, usize, usize>();
     }
 
     #[test]
@@ -152,19 +161,21 @@ mod tests {
         assert!(!compact_pivot_ends(usize::MAX));
     }
 
-    fn check_rank<I: RankIndex, P: RankIndex>() {
+    fn check_rank<I: RankIndex, O: RowOffset, P: RankIndex>() {
+        let two = O::ONE.checked_add(O::ONE).unwrap();
+        let four = two.checked_add(two).unwrap();
         let mut rows = SparseRows {
-            offsets: vec![0, 0, 2, 4],
+            offsets: vec![O::ZERO, O::ZERO, two, four],
             data: [(1, 1.0), (2, 1.0), (1, 2.0), (2, 3.0)]
                 .into_iter()
                 .map(|(column, value)| I::store(column, value))
                 .collect(),
         };
-        verify_rows::<I, P>(&rows, 3).unwrap();
+        verify_rows::<I, O, P>(&rows, 3).unwrap();
 
         rows.data[3] = I::store(2, 2.0);
         assert!(matches!(
-            verify_rows::<I, P>(&rows, 3),
+            verify_rows::<I, O, P>(&rows, 3),
             Err(MnaError::RankDeficient)
         ));
     }
