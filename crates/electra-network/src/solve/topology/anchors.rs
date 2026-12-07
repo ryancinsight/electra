@@ -6,7 +6,7 @@ pub(super) fn check<G, F, I: Index>(
     fixed: &[bool],
     branches: &[Branch<G>],
     boundary: &[Boundary<I>],
-    offsets: &[usize],
+    offsets: &[I],
     neighbours: &[I::Entry<G>],
 ) -> Result<(), Error<F>> {
     let mut seen = fixed.to_vec();
@@ -19,7 +19,7 @@ pub(super) fn check<G, F, I: Index>(
         let mut node = root;
         loop {
             let mut next = None;
-            for other in &neighbours[offsets[node]..offsets[node + 1]] {
+            for other in &neighbours[offsets[node].position()..offsets[node + 1].position()] {
                 let other = other.node();
                 if !seen[other] {
                     seen[other] = true;

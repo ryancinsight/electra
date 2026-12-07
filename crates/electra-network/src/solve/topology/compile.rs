@@ -1,6 +1,7 @@
 use super::{Boundary, Csr, FreeRow, Index, Neighbour, Rows, Storage, Topology, anchors};
 use crate::{
-    Branch, RowCursors,
+    Branch,
+    csr::Cursors,
     solve::{Error, Si},
 };
 use std::ops::AddAssign;
@@ -15,56 +16,13 @@ where
             return Err(Error::InvalidInput);
         }
         let fixed: Vec<_> = fixed.iter().map(Option::is_some).collect();
-        let mut offsets = Vec::new();
-        let mut diagonal = vec![Si::default(); n];
-        let mut boundary_edges = 0;
-        for (index, edge) in branches.iter().enumerate() {
-            if edge.from >= n
-                || edge.to >= n
-                || edge.from == edge.to
-                || !edge.conductance.as_base().is_finite()
-                || edge.conductance <= Si::default()
-            {
-                return Err(Error::InvalidBranch(index));
-            }
-            match [fixed[edge.from], fixed[edge.to]] {
-                [true, true] => {}
-                [from_fixed, to_fixed] if from_fixed || to_fixed => {
-                    let row = if from_fixed { edge.to } else { edge.from };
-                    diagonal[row] += edge.conductance;
-                    boundary_edges += 1;
-                }
-                _ => {
-                    diagonal[edge.from] += edge.conductance;
-                    diagonal[edge.to] += edge.conductance;
-                    if offsets.is_empty() {
-                        offsets.resize(n + 1, 0);
-                    }
-                    offsets[edge.from + 1] += 1;
-                    offsets[edge.to + 1] += 1;
-                }
-            }
-        }
-        let cursors = (!offsets.is_empty()).then(|| RowCursors::from_degrees(&mut offsets));
-        let entries = cursors.as_ref().map_or(0, RowCursors::entries);
-        // Boundary indices also encode one bit of orientation. The branch
-        // slice bounds its length to well below half the machine-word range.
-        let storage = if u32::try_from(n.max(entries).max(branches.len() * 2)).is_ok() {
-            Storage::Compact(assemble(
-                &fixed,
-                branches,
-                cursors,
-                diagonal,
-                boundary_edges,
-            )?)
+        // Each branch contributes at most two entries. Boundary indices
+        // also use one orientation bit. A Rust slice cannot contain enough
+        // Branch values for doubling its length to overflow usize.
+        let storage = if u32::try_from(n.max(branches.len() * 2)).is_ok() {
+            Storage::Compact(compile::<G, F, u32>(&fixed, branches)?)
         } else {
-            Storage::Wide(assemble(
-                &fixed,
-                branches,
-                cursors,
-                diagonal,
-                boundary_edges,
-            )?)
+            Storage::Wide(compile::<G, F, usize>(&fixed, branches)?)
         };
         Ok(Self {
             branches,
@@ -74,16 +32,55 @@ where
     }
 }
 
+fn compile<G, F, I: Index>(fixed: &[bool], branches: &[Branch<G>]) -> Result<Csr<G, I>, Error<F>>
+where
+    Si<G>: AddAssign,
+{
+    let n = fixed.len();
+    let mut offsets = Vec::new();
+    let mut diagonal = vec![Si::default(); n];
+    let mut boundary_edges = 0;
+    for (index, edge) in branches.iter().enumerate() {
+        if edge.from >= n
+            || edge.to >= n
+            || edge.from == edge.to
+            || !edge.conductance.as_base().is_finite()
+            || edge.conductance <= Si::default()
+        {
+            return Err(Error::InvalidBranch(index));
+        }
+        match [fixed[edge.from], fixed[edge.to]] {
+            [true, true] => {}
+            [from_fixed, to_fixed] if from_fixed || to_fixed => {
+                let row = if from_fixed { edge.to } else { edge.from };
+                diagonal[row] += edge.conductance;
+                boundary_edges += 1;
+            }
+            _ => {
+                diagonal[edge.from] += edge.conductance;
+                diagonal[edge.to] += edge.conductance;
+                if offsets.is_empty() {
+                    offsets.resize(n + 1, I::ZERO);
+                }
+                offsets[edge.from + 1] += I::ONE;
+                offsets[edge.to + 1] += I::ONE;
+            }
+        }
+    }
+    let cursors = (!offsets.is_empty()).then(|| Cursors::from_degrees(&mut offsets));
+    assemble(fixed, branches, cursors, diagonal, boundary_edges)
+}
+
 /// Fill each row in the caller's branch order, then check connectivity using
 /// only the endpoint stream. Both index representations use the same assembly.
 fn assemble<G, F, I: Index>(
     fixed: &[bool],
     branches: &[Branch<G>],
-    mut cursors: Option<RowCursors<'_>>,
+    mut cursors: Option<Cursors<'_, I>>,
     diagonal: Vec<Si<G>>,
     boundary_edges: usize,
 ) -> Result<Csr<G, I>, Error<F>> {
-    let mut neighbours: Vec<_> = (0..cursors.as_ref().map_or(0, RowCursors::entries))
+    let mut neighbours: Vec<_> = (0..cursors.as_ref().map_or(0, Cursors::entries))
         .map(|_| I::Entry::new(0, Si::default()))
         .collect();
     let mut boundary = Vec::with_capacity(boundary_edges);
@@ -99,7 +96,7 @@ fn assemble<G, F, I: Index>(
             }
         }
     }
-    let offsets = cursors.map(RowCursors::finish);
+    let offsets = cursors.map(Cursors::finish);
     if let Some(offsets) = offsets {
         anchors::check::<G, F, I>(fixed, branches, &boundary, offsets, &neighbours)?;
     } else if let Some(node) = fixed
@@ -115,7 +112,9 @@ fn assemble<G, F, I: Index>(
         Rows::Coupled(collect_rows(
             fixed,
             diagonal,
-            offsets.windows(2).map(|w| w[1] - w[0]),
+            offsets
+                .windows(2)
+                .map(|w| w[1].position() - w[0].position()),
             |node, diagonal, neighbours| FreeRow {
                 node: I::encode(node),
                 diagonal,
@@ -205,16 +204,7 @@ mod tests {
             panic!("the fixture fits in compact storage");
         };
         assert!(matches!(&compact.rows, Rows::Independent(rows) if rows.len() == 2));
-        let wide = assemble::<G, F, usize>(
-            &graph.fixed,
-            &edges,
-            None,
-            [0.0, 5.0, 0.0, 4.0]
-                .map(ElectricConductance::from_base)
-                .into(),
-            3,
-        )
-        .unwrap();
+        let wide = compile::<G, F, usize>(&graph.fixed, &edges).unwrap();
         assert!(matches!(&wide.rows, Rows::Independent(rows) if rows.len() == 2));
 
         let initial = [7.0, 0.0, -5.0, 0.0].map(ElectricPotential::from_base);
@@ -249,16 +239,7 @@ mod tests {
         let Storage::Compact(compact) = &graph.storage else {
             panic!("the fixture fits in compact storage");
         };
-        let wide = assemble::<G, F, usize>(
-            &graph.fixed,
-            &edges,
-            Some(RowCursors::from_degrees(&mut [0, 0, 2, 3, 1])),
-            [0.0, 4.5, 2.5, 3.0]
-                .map(ElectricConductance::from_base)
-                .into(),
-            2,
-        )
-        .unwrap();
+        let wide = compile::<G, F, usize>(&graph.fixed, &edges).unwrap();
         let terms = [(1, 0, 2.0), (3, 0, 3.0)]
             .map(|(row, fixed, g)| (row, fixed, ElectricConductance::from_base(g)));
         assert!(super::super::boundary_terms(&edges, &compact.boundary).eq(terms));
