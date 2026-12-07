@@ -828,3 +828,10 @@ The controlled-source replay matched 1,668,318 named voltage and current
 probes across 303 samples, along with the excitations, residuals and
 iteration counts. Rank tests cover all five supported storage
 combinations and the compact offset guard.
+
+All six 0.9.19 crates published from `bf735cd333820a0383140f3a83db42cfd9d26271`.
+The released CFDrs and Kwavers Driver replay verified the source and
+registry checksums for `electra-board` and `electra-network`. All three
+downstream tests passed. The run retains the lockfile, archive receipt
+and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47929368687) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47930229790)

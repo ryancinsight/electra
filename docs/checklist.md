@@ -30,6 +30,8 @@ Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation pa
 <a id="v02"></a>
 ## 0.2 · General DC and netlists
 
+Workspace 0.9.19 shares the indexed CSR cursor across MNA rank assembly and DC topology. The independent review matched 0.9.18 across 1,253 controlled-source decks, 2,802 sweep samples and 47,294 prepared DC solves. All three published consumer tests passed. [Offset measurements](resource-budgets.md#compact-mna-assembly-offsets-in-0919) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47930229790)
+
 Workspace 0.9.18 packs saved MNA pivot metadata when worst-case fill-in fits in 32 bits. The independent review matched 0.9.17 across 1,253 controlled-source decks and 2,802 sweep samples. Four large circuits exercised both sides of the pivot-width cutoff. All three published consumer tests passed. [Pivot measurements](resource-budgets.md#compact-mna-pivot-ends-in-0918) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47925500308)
 
 Workspace 0.9.17 shares the compact indexed coefficient used by MNA rank assembly and DC adjacency. The independent review matched 0.9.16 across 1,253 controlled-source decks and 2,802 sweep samples, including a forced machine-word run. All three published consumer tests passed. [Rank measurements](resource-budgets.md#compact-mna-rank-coefficients-in-0917) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47902890820)
