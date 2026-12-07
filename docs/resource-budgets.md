@@ -717,3 +717,35 @@ registry checksums for `electra-board` and `electra-network`. All three
 downstream tests passed. The run retains the lockfile, archive receipt
 and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47892118650) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47892728423)
+
+## Compact MNA rank coefficients in 0.9.17
+
+Controlled-source MNA rank verification stores each assembled input term
+as a 32-bit column and an exact double-precision coefficient when the
+system dimension fits. The 12-byte entry is shared with compact DC
+adjacency. Larger systems retain machine-word columns. Both layouts run the
+same elimination algorithm, and saved pivot rows retain the machine-word
+layout used during elimination.
+
+A counting allocator measured isolated rank verification on macOS arm64
+with Rust 1.97.0, using the ten-element controlled-source cell and the
+[direct-factor stop](#rank-assembly-storage-in-098). The input is parsed
+before measurement. The time range covers three trials of 44 alternating
+pairs against 0.9.16.
+
+| Elements | 0.9.16 peak heap | 0.9.17 peak heap | Rank preparation time |
+| --- | ---: | ---: | ---: |
+| 1,000 | 115,580 B | 109,180 B | 3.2% faster to 0.7% slower |
+| 10,000 | 1,228,700 B | 1,164,700 B | 0.8–2.3% faster |
+| 50,000 | 5,946,524 B | 5,626,524 B | 1.8% faster to 0.7% slower |
+
+The isolated peak fell by 5.2–5.5% with unchanged allocation counts.
+The full sweep peak stayed at 3,531,192 B for 10,000 elements and
+17,643,192 B for 50,000 elements. Preparation times varied from 1.4%
+faster to 1.6% slower. The later Krylov workspace sets the full sweep peak.
+
+The controlled-source replay matched 1,668,318 named voltage and current
+probes across 303 samples, as well as excitation values, residuals and
+iteration counts. The 2,048-network replay also matched byte for byte.
+The entry regression verifies signed zero, subnormal values, NaN payloads
+and the maximum stored index.

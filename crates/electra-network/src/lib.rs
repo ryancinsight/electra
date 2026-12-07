@@ -6,6 +6,6 @@ mod csr;
 mod relaxation;
 mod solve;
 pub use branch::Branch;
-pub use csr::RowCursors;
+pub use csr::{CompactEntry, RowCursors};
 pub use relaxation::{RelaxationRow, sweep};
 pub use solve::{Error, OperatingPoint, PreparedNetwork, SolveOptions, solve};

@@ -2,6 +2,40 @@
 
 use std::ops::AddAssign;
 
+/// A 32-bit index and an IEEE-754 coefficient in 12 bytes.
+///
+/// The coefficient is stored as bytes so it retains its exact representation
+/// without requiring an unaligned reference. This is an in-memory layout.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct CompactEntry {
+    index: u32,
+    value: [u8; 8],
+}
+
+impl CompactEntry {
+    /// Pack an index and a coefficient without changing the coefficient bits.
+    #[inline]
+    pub const fn new(index: u32, value: f64) -> Self {
+        Self {
+            index,
+            value: value.to_ne_bytes(),
+        }
+    }
+
+    /// Return the stored index.
+    #[inline]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// Return the coefficient with its original bits.
+    #[inline]
+    pub const fn value(self) -> f64 {
+        f64::from_ne_bytes(self.value)
+    }
+}
+
 pub(crate) trait RowOffset: Copy + PartialEq + AddAssign {
     const ZERO: Self;
     const ONE: Self;
@@ -112,7 +146,22 @@ impl<'a, I: RowOffset> Cursors<'a, I> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cursors, RowCursors};
+    use super::{CompactEntry, Cursors, RowCursors};
+
+    #[test]
+    fn compact_entry_retains_float_bits_at_full_index_width() {
+        assert_eq!(std::mem::size_of::<CompactEntry>(), 12);
+        for bits in [
+            (-0.0_f64).to_bits(),
+            1,
+            f64::MAX.to_bits(),
+            0x7ff8_0000_0000_1234,
+        ] {
+            let entry = CompactEntry::new(u32::MAX, f64::from_bits(bits));
+            assert_eq!(entry.index(), u32::MAX);
+            assert_eq!(entry.value().to_bits(), bits);
+        }
+    }
 
     #[test]
     fn positions_preserve_write_order_across_empty_rows() {
