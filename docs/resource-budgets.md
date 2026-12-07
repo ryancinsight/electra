@@ -588,3 +588,10 @@ fixtures retained zero allocations per checked sweep. The 2,048-network
 output replay matched byte for byte. The independent anchoring regression
 covers subnormal positive conductance and the precedence of a floating
 node over an overflowing diagonal.
+
+All six 0.9.13 crates published from `6c5fa58880cd2f9e1d94ca6ed4051e7fb51e09f4`.
+The registry replay matched the checksums and recorded source of
+`electra-network` and `electra-board`. All three tests passed against the
+released CFDrs and Kwavers Driver consumers. The run retains the resolved
+lockfile, archive receipt and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47860655025) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47861650349)
