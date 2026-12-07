@@ -595,3 +595,41 @@ The registry replay matched the checksums and recorded source of
 released CFDrs and Kwavers Driver consumers. The run retains the resolved
 lockfile, archive receipt and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47860655025) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47861650349)
+
+## Stationary DC sweeps in 0.9.14
+
+When no branches connect free nodes, the free potentials and physical
+branch currents are identical on every sweep. A network that fails physical
+conservation can return its unchanged residual at the sweep budget after
+one sweep. If it passes, each requested callback still receives the physical
+residual, reactions, potentials and consecutive sweep number. At exhaustion,
+the final callback's residual remains the reported value.
+
+The shared residual scan specializes whether it records the maximum and
+clears the free reactions. It does both in the conservation scan for an
+independent network or the last allowed sweep. Coupled solves continue
+updating their potentials in order. Prepared workspace storage is unchanged.
+
+Rust 1.97.0 release builds were paired in the same process on macOS arm64
+against 0.9.13. Ranges cover three trials with 44 alternating pairs per trial.
+The two retry fixtures prescribe a 1e16 V hub with 1 S spokes and give each
+free node a 1 A injection. The rounding-limited fixture permits zero error.
+The checked fixture permits 1 A of physical residual and its callback accepts
+on sweep 101.
+
+| Fixture | Paired change in solve time |
+| --- | ---: |
+| 40,000-node fixed hub, 101-sweep budget, rounding-limited | 63.2–64.2× speedup |
+| 40,000-node fixed hub, callback accepts on sweep 101 | 85.5–87.4× speedup |
+| 40,000-node fixed hub, one-sweep budget | 0.5–1.8% faster |
+| 200,000-node fixed hub, one-sweep budget | 5.8–6.5% faster |
+| 200 × 200 mesh, one-sweep budget | 2.5–3.1% faster |
+| 40,000-node chain, one-sweep budget | 5.2–6.1% faster |
+
+A separate 4,400-node coupled chain reached the default tolerance in 598
+sweeps in both versions and took 1.3–1.8% longer in the candidate.
+
+The 2,048-network replay matched 0.9.13 byte for byte. The callback and
+physical-rejection regression independently checks both failure residuals,
+the physical residual seen by later callbacks, and success after a rejected
+solve.

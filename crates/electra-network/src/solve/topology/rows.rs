@@ -47,6 +47,13 @@ fn equation<G, F, N>(
 }
 
 impl<G> Topology<'_, G> {
+    pub fn is_independent(&self) -> bool {
+        match &self.storage {
+            Storage::Compact(csr) => matches!(&csr.rows, Rows::Independent(_)),
+            Storage::Wide(csr) => matches!(&csr.rows, Rows::Independent(_)),
+        }
+    }
+
     pub fn apply_boundary<P, F>(&self, potentials: &[Si<P>], rhs: &mut [Si<F>])
     where
         Si<G>: Mul<Si<P>, Output = Si<F>>,
