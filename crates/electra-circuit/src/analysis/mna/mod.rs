@@ -28,7 +28,7 @@ pub struct MnaOptions {
     pub voltage_absolute: ElectricPotential,
     /// Relative tolerance for incident branch currents and individual source voltages.
     pub relative: Dimensionless,
-    /// Maximum Arnoldi steps per point.
+    /// Maximum Arnoldi steps per point, including correction and retry steps.
     pub max_iterations: usize,
 }
 impl Default for MnaOptions {
@@ -72,7 +72,7 @@ impl<'a> Session<'a> {
     fn new(c: &'a Circuit, limits: MnaOptions, swept: Option<usize>) -> Result<Self, MnaError> {
         limits.validate()?;
         let system = System::new(c, usize::MAX)?;
-        let mut linear = Krylov::new(system.dimension())?;
+        let mut linear = Krylov::new(system.dimension(), limits.max_iterations)?;
         let drive = system.rhs(c, swept, &mut linear.rhs)?;
         Ok(Self {
             circuit: c,
