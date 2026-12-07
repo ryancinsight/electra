@@ -675,3 +675,10 @@ default tolerance in one sweep and varied from 2.9% faster to 7.2% slower.
 The 2,048-network replay matched 0.9.14 byte for byte. The recovery
 fixture checks RHS overflow, flux-scale overflow and the exact potentials
 and reactions after changing prescribed values and injections.
+
+All six 0.9.15 crates published from `252664c6ce9d4388e6af0afb28b07bab4ba4faf8`.
+The released CFDrs and Kwavers Driver replay matched the recorded source
+and registry checksums for `electra-board` and `electra-network`. All
+three downstream tests passed. The replay retains the resolved lockfile,
+archive receipt and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47883185173) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47883900947)
