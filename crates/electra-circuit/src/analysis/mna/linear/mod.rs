@@ -1,23 +1,22 @@
 //! Athena owns the recurrence. The scaled circuit operator borrows host slice views.
 mod vectors;
+mod workspace;
 use super::MnaError;
-use athena_core::{
-    ConvergencePolicy, Gmres, GmresWorkspace, Identity, LinearOperator, SolveReport,
-};
+use athena_core::{ConvergencePolicy, LinearOperator, SolveReport};
 pub(super) use vectors::Host;
 
-// Fixed restart width bounds basis storage independently of iteration budget.
-const RESTART: usize = 16;
+use workspace::Workspace;
+
 pub(super) struct Krylov {
-    workspace: GmresWorkspace<Host, RESTART>,
+    workspace: Workspace,
     refinement: Option<(Vec<f64>, Vec<f64>)>,
     pub x: Vec<f64>,
     pub rhs: Vec<f64>,
 }
 impl Krylov {
-    pub fn new(n: usize) -> Result<Self, MnaError> {
+    pub fn new(n: usize, max_iterations: usize) -> Result<Self, MnaError> {
         Ok(Self {
-            workspace: GmresWorkspace::new(&Host, n).map_err(MnaError::Backend)?,
+            workspace: Workspace::new(n, max_iterations)?,
             refinement: None,
             x: vec![0.; n],
             rhs: vec![0.; n],
@@ -46,19 +45,7 @@ impl Krylov {
         } else {
             (&self.rhs, &mut self.x)
         };
-        let report = Gmres::<Host, RESTART>::solve_into(
-            &Host,
-            op,
-            &Identity,
-            b,
-            x,
-            &mut self.workspace,
-            policy,
-        )
-        .map_err(|e| match e {
-            athena_core::SolveError::Backend(reason) => MnaError::Backend(reason),
-            _ => MnaError::Backend("inconsistent Krylov dimensions"),
-        })?;
+        let report = self.workspace.solve(op, b, x, policy)?;
         if refine && report.converged() {
             let (_, correction) = self.refinement.as_ref().expect("correction allocated");
             for (v, &delta) in self.x.iter_mut().zip(correction) {

@@ -835,3 +835,39 @@ registry checksums for `electra-board` and `electra-network`. All three
 downstream tests passed. The run retains the lockfile, archive receipt
 and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47929368687) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47930229790)
+
+## Budget-sized MNA Krylov bases in 0.9.20
+
+Electra selects an Athena GMRES basis width of 1, 2, 4 or 8 when that
+width covers the entire point's iteration budget. Budgets of 9 and
+higher keep the 16-step restart. Each solve dispatches to the same
+const-generic adapter. Subsequent sweep points, cold retries and
+correction solves reuse the selected workspace.
+
+Measured full MNA sweep preparation using the controlled-source
+fixture on macOS arm64 with Rust 1.97.0. The counting allocator
+excludes parsing. Timing ranges span three trials of 44 alternating
+pairs against 0.9.19. The allocation counts matched in each pair.
+
+| Elements | Arnoldi budget | 0.9.19 peak heap | 0.9.20 peak heap | Preparation time |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 | 1 | 3,531,192 B | 1,608,192 B | 0.7–1.7% faster |
+| 10,000 | 2 | 3,531,192 B | 1,736,280 B | 1.0% faster to 1.2% slower |
+| 10,000 | 4 | 3,531,192 B | 1,992,504 B | 0.4% faster to 0.6% slower |
+| 10,000 | 8 | 3,531,192 B | 2,505,144 B | 0.2–0.9% faster |
+| 10,000 | Default | 3,531,192 B | 3,531,192 B | 0.9–1.4% slower |
+| 50,000 | 1 | 17,643,192 B | 8,040,192 B | 1.5–4.3% faster |
+| 50,000 | 2 | 17,643,192 B | 8,680,280 B | 3.5% faster to 0.8% slower |
+| 50,000 | 4 | 17,643,192 B | 9,960,504 B | 0.1–2.4% faster |
+| 50,000 | 8 | 17,643,192 B | 12,521,144 B | 0.0–1.4% faster |
+| 50,000 | Default | 17,643,192 B | 17,643,192 B | 0.6% faster to 1.8% slower |
+
+Budget 9 also matched the previous peak heap at both fixture sizes.
+The specialized solvers added 32 KiB of machine code to the macOS
+arm64 release CLI. Preparation timings do not measure solve throughput.
+
+The paired sweep replay matched 10,010,004 named voltage and current
+probes across 1,824 solved points and 18 terminating errors. It covered
+budgets 1 through 9, 16, 17 and the default. The solver regression
+compares reports and solution bits to a 16-step workspace at budgets 1
+through 17, with reuse across shorter remaining budgets.

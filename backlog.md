@@ -3,7 +3,9 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.9.19.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.20.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+
+The 0.9.20 patch sizes the reusable Athena GMRES basis to the iteration budget. For a 50,000-element fixture and a one-step budget, peak heap during sweep preparation falls by 9,603,000 bytes. [Krylov workspace measurements](docs/resource-budgets.md#budget-sized-mna-krylov-bases-in-0920)
 
 The 0.9.19 patch shares indexed CSR cursors across DC topology and MNA rank assembly. The 150,000-element fixture uses 480,008 fewer peak heap bytes during isolated rank verification. [Row-offset measurements](docs/resource-budgets.md#compact-mna-assembly-offsets-in-0919)
 
