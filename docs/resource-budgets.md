@@ -756,3 +756,36 @@ registry checksums for `electra-board` and `electra-network`. All three
 downstream tests passed. The run retains the lockfile, archive receipt
 and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47902272788) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47902890820)
+
+## Compact MNA pivot ends in 0.9.18
+
+Saved pivot rows share the 12-byte indexed entry with MNA assembly and
+DC adjacency when all possible row-end offsets fit in 32 bits. For
+`n` unknowns excluding ground, the kth pivot leaves at most `n - k`
+unassigned columns. The sum is bounded by `n(n - 1)/2`. Systems above
+that bound keep machine-word pivot offsets and can still use compact
+assembled columns. One statically specialized elimination algorithm
+handles all three combinations.
+
+The counting allocator used the controlled-source fixture and
+[direct-factor stop](#rank-assembly-storage-in-098) on macOS arm64 with
+Rust 1.97.0. Timings cover three trials of 44 alternating pairs against
+0.9.17. Input parsing was outside the measurements.
+
+| Elements | 0.9.17 peak heap | 0.9.18 peak heap | Rank preparation time |
+| --- | ---: | ---: | ---: |
+| 1,000 | 109,180 B | 105,980 B | 0.5–1.1% slower |
+| 10,000 | 1,164,700 B | 1,132,700 B | 1.9% faster to 3.4% slower |
+| 50,000 | 5,626,524 B | 5,466,524 B | 0.3% faster to 0.6% slower |
+| 150,000 | 17,665,820 B | 17,665,820 B | 1.9–2.6% faster |
+
+The 150,000-element fixture exercises the machine-word pivot fallback.
+Allocation counts matched at every size. The full sweep peak matched at
+10,000 and 50,000 elements. Full sweep preparation took 0.3–1.6% more
+time at 10,000 elements and 0.1–0.6% less time at 50,000 elements.
+
+The controlled-source replay matched 1,668,318 named voltage and current
+probes across 303 samples, along with the excitations, residuals and
+iteration counts. The rank tests exercise all three storage combinations
+and check the last dimension for which 32-bit pivot offsets can hold
+the worst-case fill-in.
