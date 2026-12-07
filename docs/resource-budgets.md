@@ -789,3 +789,10 @@ probes across 303 samples, along with the excitations, residuals and
 iteration counts. The rank tests exercise all three storage combinations
 and check the last dimension for which 32-bit pivot offsets can hold
 the worst-case fill-in.
+
+All six 0.9.18 crates published from `4f070f6afcc624c975d100e1847b6da8edd8e340`.
+The released CFDrs and Kwavers Driver replay verified the source and
+registry checksums for `electra-board` and `electra-network`. All three
+downstream tests passed. The run retains the lockfile, archive receipt
+and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47924953893) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47925500308)
