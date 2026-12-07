@@ -1,6 +1,8 @@
 //! Integer nanometre geometry and planar distance queries.
 mod length;
+mod polygon;
 pub use length::Nm;
+pub use polygon::{distance_to_polygon_boundary, point_in_polygon, segment_in_polygon};
 /// A point on the board in exact nanometre coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Point {
@@ -89,49 +91,6 @@ pub fn dist_seg_seg(a: Point, b: Point, c: Point, d: Point) -> f64 {
         .min(dist_point_seg(b, c, d))
         .min(dist_point_seg(c, a, b))
         .min(dist_point_seg(d, a, b))
-}
-
-/// Whether `p` lies inside `poly` using the even-odd rule. Boundary points are not treated as
-/// inside; callers that need boundary-inclusive behavior should combine this with segment-distance
-/// checks using the required tolerance.
-#[must_use]
-pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
-    if poly.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let pi = poly[i];
-        let pj = poly[j];
-        if pi.y.0 == pj.y.0 {
-            j = i;
-            continue;
-        }
-        let edge_x = (pj.x.0 - pi.x.0) as f64 * (p.y.0 - pi.y.0) as f64 / (pj.y.0 - pi.y.0) as f64
-            + pi.x.0 as f64;
-        if ((pi.y.0 > p.y.0) != (pj.y.0 > p.y.0)) && ((p.x.0 as f64) < edge_x) {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-/// Minimum distance from `p` to the closed polygon boundary. Returns `None` for a degenerate
-/// polygon with fewer than two points.
-#[must_use]
-pub fn distance_to_polygon_boundary(p: Point, poly: &[Point]) -> Option<f64> {
-    if poly.len() < 2 {
-        return None;
-    }
-    let mut best = f64::INFINITY;
-    for i in 0..poly.len() {
-        let a = poly[i];
-        let b = poly[(i + 1) % poly.len()];
-        best = best.min(dist_point_seg(p, a, b));
-    }
-    Some(best)
 }
 
 /// Convex hull of a point set (Andrew's monotone chain), returned counter-clockwise without the

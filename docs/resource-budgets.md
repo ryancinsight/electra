@@ -350,3 +350,286 @@ and the complete compressed bytes from the registered source's hosted
 build. Each archive's Git source and package path match the reviewed
 workspace. [Registered-source archive receipt](https://github.com/ryancinsight/electra/actions/runs/46592731186)
 · [Released consumer status](../integrations/README.md#source-pinned-consumers)
+
+## Compact network topology in 0.9.7
+
+The prepared DC solver chooses its CSR layout once from the validated node count and directional-neighbour count. The compact layout uses 16 bytes per free row and 12 bytes per directional neighbour on macOS arm64, down from 24 and 16 bytes. An oversized topology uses machine-word indices. One generic assembly, anchor check and relaxation path preserves the original row and branch order in both layouts. The compact entry round-trips the full conductance bits without taking an unaligned reference. Boundary terms and physical residual checks continue to use the original branches.
+
+The test layouts have 40,000 nodes each. They connect consecutive nodes in a chain, connect the horizontal and vertical neighbours of a 200 × 200 mesh, or connect each leaf to the fixed hub of a star. Each fixture prescribes every eleventh node. Branch conductance is 0.5 + 0.25 × (from mod 13 + to mod 7) S. Prescribed voltages are the node index modulo 7 in volts. A 1 mA injection is supplied at node indices congruent to 1 modulo 13.
+
+Timing uses Rust 1.97.0 release builds on macOS arm64 with both solvers linked into one benchmark process. Both trials alternate the starting version across 44 measured pairs, each averaging 16 operations per version. One operation prepares a fresh solver or completes one relaxed sweep with its physical residual evaluation. The table shows the range of median paired elapsed changes from the two trials. Peak allocated bytes were measured separately around preparation and exclude the input fixture. Each prepared solve allocated zero times.
+
+| Fixture | Branches | 0.9.6 peak bytes | 0.9.7 peak bytes | Preparation elapsed change | Solve elapsed change |
+|---|---:|---:|---:|---:|---:|
+| Chain | 39,999 | 3,298,128 | 2,745,416 | −4.1% to −3.2% | −18.2% to −18.1% |
+| Mesh | 79,600 | 4,392,536 | 3,580,624 | −4.4% to −3.5% | −21.2% |
+| Star | 39,999 | 2,483,616 | 2,192,712 | −3.8% to −2.8% | −1.4% to +0.9% |
+
+A seeded replay compared both versions on 2,048 networks with mixed branch orientation, prescribed boundaries, subnormal conductances and repeated solves with changed voltages. The serialized potentials, reactions, maximum residuals, sweep counts and error indices matched byte for byte. The topology regression also exercises the compact and machine-word assembly and sweep paths on the same fixture.
+
+## Rank assembly storage in 0.9.8
+
+Branch-ordered network assembly and controlled-source MNA rank verification
+use the same in-place CSR cursor. The offset vector holds row degrees, then
+write positions, then final offsets. Rank elimination also stores only the
+exclusive end and scaling value for each saved pivot. The preceding end marks
+the next row's start. Both changes preserve stamp and elimination order.
+
+The table compares 0.9.7 and 0.9.8 release builds on macOS arm64 with Rust 1.97.0
+using the ten-element controlled-source cell from the [MNA profiler](../crates/electra-circuit/examples/mna_profile.rs).
+A direct-factor benchmark stops at the factorization callback to isolate
+system assembly and rank verification. The inputs are parsed ahead of time.
+Timing compares 44 measured, order-alternating pairs in the same process.
+Peak live bytes and allocation counts were measured in separate calls.
+
+| Elements | 0.9.7 peak bytes | 0.9.8 peak bytes | Peak reduction | 0.9.7 / 0.9.8 allocations | Median paired elapsed change |
+|---|---:|---:|---:|---:|---:|
+| 1,000 | 125,184 | 118,784 | 5.1% | 20 / 19 | +0.4% |
+| 10,000 | 1,324,704 | 1,260,704 | 4.8% | 24 / 23 | −1.1% |
+| 50,000 | 6,426,528 | 6,106,528 | 5.0% | 26 / 25 | −2.6% |
+
+Full sweep preparation also removes one allocation at each size. Its peak
+is set by the later Krylov workspace and remained the same across these
+fixtures. Median paired preparation times fell by 0.8–1.5%.
+
+## Compact pivot ownership in 0.9.9
+
+MNA rank verification uses 32-bit pivot owners when the node and branch-current
+dimension fits. A machine-word instance handles larger systems. Both widths
+use the same elimination order and reserve their maximum index for unassigned
+columns. The pivot list and numerical coefficients retain their earlier layouts.
+
+The [paired 0.9.8 method](#rank-assembly-storage-in-098) isolates rank
+preparation on macOS arm64 with Rust 1.97.0. Peak live heap fell from 118,784
+to 115,580 bytes at 1,000 elements, from 1,260,704 to 1,228,700 bytes at
+10,000, and from 6,106,528 to 5,946,524 bytes at 50,000. That is a 2.5–2.7%
+reduction. Paired rank timings were within 0.7% of 0.9.8 across the three
+fixtures. Full sweep heap peaks and allocation counts agreed with the baseline.
+A replay matched 1,668,318 voltage/current probes, residuals and iteration
+counts across 303 samples. The rank regression exercises both owner widths.
+
+## Qualification from the 0.9.9 source
+
+The Rust 1.97.0 release CLI replay on macOS arm64 matched the independent
+rational solution for 6,144 operating-point and 30,720 sweep probes. The
+flat and hierarchical controlled-source decks used both documented tolerance
+settings. The largest printed discrepancies were 4.238 × 10⁻¹² V and
+4.969 × 10⁻¹³ A. Every probe met the existing gate. [Rational reference and commands](modified-nodal-analysis.md#independent-qualification)
+
+The hosted Linux run used publish source `a5412114e8de2715751134331d9d29ad7a54e8f5`.
+All nine native holdouts returned zero and fit the recorded Linux timing and
+RSS ceilings. The DHAT counters also fit the existing call and byte ceilings.
+The run retains host identity, sample records and all 60 allocation profiles.
+[Linux workload receipt](https://github.com/ryancinsight/electra/actions/runs/47240388920)
+
+| Workload | Maximum elapsed / limit | Maximum sampled RSS / limit | Allocation calls | Allocated bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Linear circuit | 23.868 / 32 ms | 23.379 / 32 MiB | 27,656 | 11,457,831 |
+| Nonlinear suite | 9.929 / 16 ms | 23.379 / 32 MiB | 714 | 105,372 |
+| Four-layer board | 12,970.731 / 16,384 ms | 555.988 / 1,024 MiB | 14,492,418 | 2,847,963,637 |
+
+The same published commit passed all nine holdouts against the existing
+Windows ceilings on a hosted Windows Server 2025 runner with an AMD EPYC
+9V74 and four logical CPUs. The build used Rust 1.97.0 and the verified KiCad
+9.0.2 installer. Each workload ran once to warm up and three times for
+measurement. Windows peak committed memory comes from the Job Object.
+The artifact records this host separately from the earlier Core Ultra 9
+285K calibration. [Windows workload receipt](https://github.com/ryancinsight/electra/actions/runs/47244239652)
+
+| Workload | Maximum elapsed / limit | Maximum peak committed / limit |
+| --- | ---: | ---: |
+| Linear circuit | 28.440 / 64 ms | 8.098 / 16 MiB |
+| Nonlinear suite | 24.129 / 128 ms | 0.871 / 2 MiB |
+| Four-layer board | 13,580.490 / 32,768 ms | 289.793 / 512 MiB |
+
+All six rebuilt archives matched the SHA-256 digests in the crates.io index.
+The same run passed the frozen beta API checks for all six libraries and
+uploaded the archives and checksum receipt. GitHub subsequently marked the
+overall run cancelled. [Package and API receipt](https://github.com/ryancinsight/electra/actions/runs/47241013861)
+
+Both published consumers pass against the exact 0.9.9 registry archives.
+The strict provider dependency audit remains open. [Consumer receipt](../integrations/README.md#published-consumer-qualification)
+
+## Compact anchoring stack in 0.9.10
+
+The network anchor check uses the same index width as the compiled CSR
+topology. A compact graph stores each pending node in four bytes. A wide graph
+uses machine-word indices. The most recently discovered neighbour is visited
+without placing it on the stack. The same traversal preserves branch order
+and reports the lowest unanchored node.
+
+On macOS arm64 with Rust 1.97.0, a counting system allocator measured
+preparation after fixture construction. The free-hub fixture places the only
+prescribed potential at the last leaf, so traversal must queue the adjacent
+free leaves together. Allocation traffic includes allocations released during
+preparation. Peak and retained heap were unchanged on these fixtures.
+
+| Fixture | Nodes | 0.9.9 allocated bytes | 0.9.10 allocated bytes | Bytes saved |
+| --- | ---: | ---: | ---: | ---: |
+| Chain | 40,000 | 3,425,456 | 3,425,424 | 32 |
+| Mesh | 40,000 | 4,522,744 | 4,391,688 | 131,056 |
+| Fixed hub | 40,000 | 2,872,752 | 2,872,720 | 32 |
+| Free hub | 40,000 | 4,648,496 | 4,124,224 | 524,272 |
+| Free hub | 200,000 | 22,194,224 | 20,097,088 | 2,097,136 |
+
+The chain and fixed-hub fixtures each made one fewer allocation. Two
+same-process timing trials each used 44 alternating pairs per fixture.
+Preparation was 1.7–3.5% faster on the chain and 3.0–6.3% faster on the
+fixed hub. It was 0.6–1.6% slower on the mesh and 2.1–2.7% slower on the
+free-hub fixtures. Prepared solve timings were within 1.1% of 0.9.9.
+
+The 2,048-case generated replay produced identical potentials, physical
+reactions, residuals, sweep counts and error indices. The compact and wide
+index regression also passed.
+
+## Compact prescribed-boundary entries in 0.9.11
+
+Prepared networks store each boundary branch as an index and one orientation
+bit. The compact topology uses four bytes per entry. The wide topology uses
+a machine word. Anchoring and RHS assembly share the same decoder and keep
+the original input order. The borrowed branch remains the source of the
+conductance and physical residual, with no duplicated weight storage.
+
+A counting system allocator measured Rust 1.97.0 release builds on macOS
+arm64 after constructing the inputs. The 200,000-node star prescribes its
+hub and every eleventh node. Peak and retained heap fell by the same amount
+on every fixture. The prepared solve made zero heap allocations.
+
+| Fixture | Nodes | 0.9.10 peak bytes | 0.9.11 peak bytes | Bytes saved |
+| --- | ---: | ---: | ---: | ---: |
+| Chain | 40,000 | 2,745,416 | 2,716,324 | 29,092 |
+| Mesh | 40,000 | 3,580,624 | 3,522,728 | 57,896 |
+| Fixed hub | 40,000 | 2,192,712 | 2,047,260 | 145,452 |
+| Free hub | 40,000 | 2,919,944 | 2,919,940 | 4 |
+| Fixed hub | 200,000 | 10,963,632 | 10,236,360 | 727,272 |
+
+Two same-process timing trials each used 44 alternating pairs. Preparation
+was 3.0–4.3% faster on the fixed-hub stars and 0.7–1.1% faster on the chain.
+The mesh and free-hub preparation took up to 1.8% longer. A single checked
+sweep took 5.9–7.2% longer on the 40,000-node fixed hub and 0.4–0.7% less
+time on the 200,000-node fixed hub. Other solve timings varied from −0.4%
+to +2.3%.
+
+The 2,048-network replay matched full potential and reaction values, residuals,
+sweep counts and error indices byte for byte. The width regression replays
+both prescribed endpoint orientations in the original branch order.
+
+All six 0.9.11 crates published from
+`51d65ffd9bebf5bfb28bdc1eaa03f301f36a8cee`. The registry replay verified the
+`electra-network` and `electra-board` archives against their resolved
+checksums and the published commit. All three downstream tests passed against
+the released CFDrs and Kwavers Driver crates.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47392600467) ·
+[Consumer replay and lock](https://github.com/ryancinsight/electra/actions/runs/47393219238)
+
+## Packed independent rows in 0.9.12
+
+When every neighbour of a free node is prescribed, preparation stores its
+node and diagonal using the compiled index width. The compact entry is
+12 bytes, down from 16 bytes. The RHS assembly still uses the packed
+boundary references and preserves input order. The shared Gauss–Seidel
+kernel specializes an empty neighbour iterator, so the independent sweep
+does not walk CSR row slices.
+
+A counting system allocator measured Rust 1.97.0 release builds on macOS
+arm64, excluding input construction. Each timing range covers three
+same-process trials with 44 alternating pairs per trial.
+
+| Fixed-hub fixture | 0.9.11 peak bytes | 0.9.12 peak bytes | Peak reduction | Checked sweep time |
+| --- | ---: | ---: | ---: | ---: |
+| 40,000 nodes | 2,047,260 | 1,901,808 | 7.1% | 3.6–5.1% faster |
+| 200,000 nodes | 10,236,360 | 9,509,088 | 7.1% | 2.7–3.1% faster |
+
+Retained heap fell by the same amount as peak heap on both fixtures. The
+chain, mesh and free-hub fixtures kept their measured heap usage. Their
+checked sweep timings varied from 1.4% faster to 0.6% slower. The
+2,048-network output replay matched byte for byte. The compact and wide
+independent rows retain the sign of zero and produce the same division bits.
+
+A separate set of direct paired trials against 0.9.10 used the same
+fixed-hub fixtures. The checked sweep was 1.8–2.1% faster at 40,000 nodes
+and 2.6–3.1% faster at 200,000 nodes.
+
+All six 0.9.12 crates published from
+`5db8f4463d914fb2ee18891262583245e7f44d88`.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47398053151)
+
+All three released CFDrs and Kwavers Driver tests passed on the registry
+archives. The replay matched the checksums and recorded source for
+`electra-network` and `electra-board`.
+[Downstream replay and lock](https://github.com/ryancinsight/electra/actions/runs/47399311905)
+
+## Independent network preparation in 0.9.13
+
+The topology compiler allocates CSR offsets only on the first branch
+between two free nodes. In a network without those branches, a free node
+has a positive diagonal exactly when it has a prescribed neighbour.
+The compiler uses the diagonal to check anchoring in node order.
+Shared row collection specializes to a constant-size iterator for
+independent rows and uses the existing CSR cursor for coupled rows.
+
+A counting system allocator measured Rust 1.97.0 release builds on
+macOS arm64, excluding input construction. Heap traffic counts all bytes
+requested during a preparation, including temporary allocations.
+Each timing range covers three same-process trials with 44 alternating
+pairs per trial against 0.9.12.
+
+| Fixture | 0.9.12 heap traffic | 0.9.13 heap traffic | Preparation time | Checked sweep time |
+| --- | ---: | ---: | ---: | ---: |
+| 40,000-node fixed hub | 2,581,816 B | 2,221,808 B | 25.6–26.8% faster | 2.4–6.9% slower |
+| 200,000-node fixed hub | 12,909,096 B | 11,109,088 B | 24.8–26.3% faster | 0.1% faster to 0.8% slower |
+| 40,000-node chain | 3,396,332 B | 3,396,332 B | 7.9–11.0% faster | 0.4–3.2% slower |
+| 200 × 200 mesh | 4,333,792 B | 4,333,792 B | 15.7–17.2% faster | 0.1–3.3% slower |
+| 40,000-node free hub | 4,124,220 B | 4,124,220 B | 7.0–20.4% faster | 1.0% faster to 1.5% slower |
+
+Peak and retained heap matched 0.9.12 on all five fixtures. Both fixed
+hubs dropped from ten preparation allocations to eight, and all five
+fixtures retained zero allocations per checked sweep. The 2,048-network
+output replay matched byte for byte. The independent anchoring regression
+covers subnormal positive conductance and the precedence of a floating
+node over an overflowing diagonal.
+
+All six 0.9.13 crates published from `6c5fa58880cd2f9e1d94ca6ed4051e7fb51e09f4`.
+The registry replay matched the checksums and recorded source of
+`electra-network` and `electra-board`. All three tests passed against the
+released CFDrs and Kwavers Driver consumers. The run retains the resolved
+lockfile, archive receipt and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47860655025) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47861650349)
+
+## Stationary DC sweeps in 0.9.14
+
+When no branches connect free nodes, the free potentials and physical
+branch currents are identical on every sweep. A network that fails physical
+conservation can return its unchanged residual at the sweep budget after
+one sweep. If it passes, each requested callback still receives the physical
+residual, reactions, potentials and consecutive sweep number. At exhaustion,
+the final callback's residual remains the reported value.
+
+The shared residual scan specializes whether it records the maximum and
+clears the free reactions. It does both in the conservation scan for an
+independent network or the last allowed sweep. Coupled solves continue
+updating their potentials in order. Prepared workspace storage is unchanged.
+
+Rust 1.97.0 release builds were paired in the same process on macOS arm64
+against 0.9.13. Ranges cover three trials with 44 alternating pairs per trial.
+The two retry fixtures prescribe a 1e16 V hub with 1 S spokes and give each
+free node a 1 A injection. The rounding-limited fixture permits zero error.
+The checked fixture permits 1 A of physical residual and its callback accepts
+on sweep 101.
+
+| Fixture | Paired change in solve time |
+| --- | ---: |
+| 40,000-node fixed hub, 101-sweep budget, rounding-limited | 63.2–64.2× speedup |
+| 40,000-node fixed hub, callback accepts on sweep 101 | 85.5–87.4× speedup |
+| 40,000-node fixed hub, one-sweep budget | 0.5–1.8% faster |
+| 200,000-node fixed hub, one-sweep budget | 5.8–6.5% faster |
+| 200 × 200 mesh, one-sweep budget | 2.5–3.1% faster |
+| 40,000-node chain, one-sweep budget | 5.2–6.1% faster |
+
+A separate 4,400-node coupled chain reached the default tolerance in 598
+sweeps in both versions and took 1.3–1.8% longer in the candidate.
+
+The 2,048-network replay matched 0.9.13 byte for byte. The callback and
+physical-rejection regression independently checks both failure residuals,
+the physical residual seen by later callbacks, and success after a rejected
+solve.

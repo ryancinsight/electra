@@ -37,7 +37,7 @@ The [four-layer replay](../../integrations/kicad-board/verify.py) places two cop
 
 Rule 17 allows 23 mm per member and 0.5 mm absolute skew. Two 20 mm conductors have +3 mm length and +0.5 mm skew margin. A connected 4 mm detour produces −1 mm and −3.5 mm respectively. Undoing the detour restores both original margins. Length is planar track centreline distance. The pair checker rejects arcs and missing members and excludes via barrel length.
 
-The native contact checker sweeps straight copper segments, circular pads and round vias in left-edge order, filtering by copper-layer span and using a disjoint-set forest for connectivity. Its storage scales with objects, independent of routing-grid pitch. Clearance equality is legal and electrical contact between different nets is a short. KiCad DRC handles the full padstack, shapes, pours, local rules and board outline. The native subset defers open checks on nets with unsupported pads, arcs or filled zones. The combined check returns failure for findings from either engine. The fixture injects and repairs short, open, clearance, drill and ring faults on the same board.
+The native contact checker sweeps straight copper segments, circular pads and round vias in left-edge order. It reuses the processed prefix of the sorted index array for active objects. It filters by copper-layer span and exact projected vertical extents before evaluating segment distance, and uses a disjoint-set forest for connectivity. Its storage scales with objects, independent of routing-grid pitch. Clearance equality is legal and electrical contact between different nets is a short. KiCad DRC handles the full padstack, shapes, pours, local rules and board outline. The native subset defers open checks on nets with unsupported pads, arcs or filled zones. The combined check returns failure for findings from either engine. The fixture injects and repairs short, open, clearance, drill and ring faults on the same board.
 
 ### Sparse copper timing and peak memory
 
@@ -49,4 +49,21 @@ The [standalone benchmark](../../crates/electra-board/examples/copper_scale.rs) 
 | 1,000 | 3,000 | 220 µs | 1,332 KiB |
 | 10,000 | 30,000 | 2.644 ms | 3,664 KiB |
 
-Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Long segments whose horizontal extents overlap can require many more candidate comparisons than the separated columns in this fixture.
+Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Pass `1000 rows` to rotate the same geometry so objects on separate nets share horizontal extents. The vertical filter skips distance calculations in this case. The sweep can still visit a quadratic number of pairs when many horizontal extents overlap.
+
+On macOS arm64 with Rust 1.97.0, 11 interleaved release-mode runs against the [v0.9.5 polygon candidate](https://github.com/ryancinsight/electra/pull/115) measured medians of 62.35 ms before and 12.07 ms after on the 3,000-object rows. Peak live DRC heap fell from 72,576 to 50,352 bytes, excluding input construction. The 30,000-object columns measured 1.38 ms before and 1.26 ms after, with about 503 kB peak live DRC heap in both runs. Both fixtures reported zero violations.
+
+### Compact copper contact in 0.9.6
+
+The sweep, connectivity forest and terminal representatives share 32-bit indices when the conductor count fits in `u32`. A monomorphized `usize` path supports larger counts. Both paths keep the original object IDs in their findings. The sweep checks retained candidates during active-set compaction and uses 64-bit projected extents. The coordinate validation bounds every possible gap between projected endpoints, so widths and clearance can be capped at that bound during overlap tests. The left-edge sort uses the original width, preserving order even at extreme widths.
+
+The table compares 0.9.5 and 0.9.6 on macOS arm64 with Rust 1.97.0. Each time is the median per check from 11 interleaved release trials. Peak live heap covers the checker, with fixtures built outside the timed region and findings counted without storing them. The columns and rows use the standalone fixture above. The isolated fixture removes the connecting traces from the columns. The coincident fixture overlays all columns.
+
+| Layout | Objects | 0.9.5 median | 0.9.6 median | 0.9.5 peak bytes | 0.9.6 peak bytes |
+|---|---:|---:|---:|---:|---:|
+| Columns | 30,000 | 1.266 ms | 1.248 ms | 502,752 | 316,112 |
+| Rows | 3,000 | 11.712 ms | 6.673 ms | 50,352 | 31,672 |
+| Isolated terminals | 20,000 | 0.786 ms | 0.801 ms | 422,752 | 276,112 |
+| Coincident conductors | 600 | 2.598 ms | 2.454 ms | 10,032 | 6,312 |
+
+A seeded comparison against 0.9.5 matched the count and ordered fingerprint for 1,373,060 findings across 2,048 boards. The regression suite also compares the compact and wide paths directly and checks extreme dimensions and clearance.

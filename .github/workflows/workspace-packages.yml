@@ -14,7 +14,10 @@ on:
       - 'crates/**'
       - 'integrations/*/Cargo.toml'
       - 'integrations/*/Cargo.lock'
+      - 'scripts/tests/test_consumer_packages.py'
       - 'scripts/tests/test_integration_lock_versions.py'
+      - 'scripts/release_identity.py'
+      - 'scripts/verify-consumer-packages.py'
       - 'scripts/verify-release-packages.py'
       - '.github/workflows/workspace-packages.yml'
 
@@ -31,8 +34,10 @@ jobs:
           ref: ${{ inputs.revision || github.event.pull_request.head.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Test the integration lock version check
-        run: python3 -B -m unittest scripts/tests/test_integration_lock_versions.py
+      - name: Test package and consumer identity checks
+        run: |
+          python3 -B -m unittest scripts/tests/test_integration_lock_versions.py
+          python3 -B -m unittest scripts/tests/test_consumer_packages.py
       - name: Rebuild packages and compare their locked sources
         env:
           REQUESTED_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}

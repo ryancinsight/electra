@@ -1,6 +1,29 @@
 # Electra backlog
 
-**Workspace version: 0.9.4.** Milestones 0.2–0.9 have passed their checklist rows. The remaining 0.1 check covers the strict provider dependency closure. The shared source and package check passed. Three of five 1.0 checks pass, including the three-board desktop replay. [Release checklist](docs/checklist.md)
+[Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
+
+
+**Workspace version: 0.9.14.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+
+The 0.9.14 patch reuses the physical result when independent DC rows would repeat a sweep. It preserves the sweep budget and the caller's ordered checks. The final conservation scan records reactions and residuals in one pass. [Sweep measurements](docs/resource-budgets.md#stationary-dc-sweeps-in-0914)
+
+The 0.9.13 patch prepares independent DC networks without CSR offsets or an anchoring traversal. The 200,000-node fixed-hub fixture requested 1,800,008 fewer heap bytes during preparation. [Preparation measurements](docs/resource-budgets.md#independent-network-preparation-in-0913)
+
+The 0.9.12 patch stores independent DC rows without a neighbour count and specializes the shared sweep for an empty neighbour iterator. The 200,000-node fixed-hub fixture used 727,272 fewer peak heap bytes than 0.9.11. [Independent-row measurements](docs/resource-budgets.md#packed-independent-rows-in-0912)
+
+The 0.9.11 patch makes prescribed-boundary indices use the compiled topology's width. Preparation of the 200,000-node fixed-hub network retained 727,272 fewer heap bytes. [Boundary measurements](docs/resource-budgets.md#compact-prescribed-boundary-entries-in-0911)
+
+The 0.9.10 patch uses the existing compact CSR index for the anchoring traversal stack. It requests 2,097,136 fewer bytes while preparing a 200,000-node network with a free hub. [Network preparation measurements](docs/resource-budgets.md#compact-anchoring-stack-in-0910)
+
+The 0.9.9 patch reduces MNA rank-check peak heap by 2.5–2.7% with compact pivot owners. It verifies the registry checksums and reviewed source of the Electra packages resolved by each released consumer. The earlier Linux setup now installs only the KiCad packages used by the desktop replay, reducing mirror traffic for the acceptance runs. [Rank measurements](docs/resource-budgets.md#compact-pivot-ownership-in-099) · [Consumer replay](integrations/README.md#checking-a-released-consumer)
+
+The 0.9.8 patch shares the in-place CSR row cursor between network assembly and MNA rank checks. It stores one offset per saved pivot row. Isolated rank preparation used 4.8–5.1% less peak heap and one fewer allocation. [Rank and sweep measurements](docs/resource-budgets.md#rank-assembly-storage-in-098)
+
+The 0.9.7 patch shares branch-ordered CSR assembly, anchor checking and relaxation across compact and machine-word network layouts. Peak prepared-solver heap fell by 11.7–18.5% on three 40,000-node fixtures. [Network qualification](docs/resource-budgets.md#compact-network-topology-in-097)
+
+The 0.9.6 patch specializes the native copper sweep and connectivity forest for compact conductor indices and narrows overlap comparisons to 64-bit arithmetic. It preserves ordered findings and cuts peak checker heap by 34.7–37.1% across four layouts. [Copper qualification](docs/board/editor.md#compact-copper-contact-in-096)
+
+The 0.9.5 patch shares a borrowed edge traversal for strict polygon containment and boundary distance. The copper contact sweep reuses sorted index storage and rejects vertically separated candidates before computing distance. [Polygon regressions](crates/electra-board/tests/polygon.rs) · [Copper sweep measurements](docs/board/editor.md#sparse-copper-timing-and-peak-memory)
 
 The 0.9.4 patch corrects cancellation in reduced DC voltage sweeps. It preserves the order of current contributions and reuses invariant work across samples. [Numerical and performance evidence](docs/resource-budgets.md#coupled-voltage-sweeps-in-094)
 

@@ -1,12 +1,19 @@
 # Electra release checklist
 
+[Atlas v1 dependency backlog and release checklist](atlas-v1-handoffs.md)
+
+
 Use the checkboxes for evidence state. The [design evidence](design-evidence.md) gives sources, study limitations and the reference workflow for each added gate. The [backlog](../backlog.md) owns feature scope and dependencies. Each release inherits the qualified earlier cases. Numerical thresholds below are proposed fixture-specific limits for double precision unless explicitly marked as observed. Each comparison records units, sign convention, fixture revision and expected result. Archive the baseline before acceptance.
 
 <a id="v01"></a>
 ## 0.1 · DC network foundation
 
+Workspace 0.9.13 prepares independent rows without CSR offsets and preserves the first floating-node diagnostic. The independent subagent replay matched 0.9.12 across 8,192 cases, and all three published consumer tests passed. [Preparation measurements](resource-budgets.md#independent-network-preparation-in-0913) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47861650349)
+
+Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation parity across both internal index widths. The 2,048-network replay matches 0.9.6. [Memory and timing results](resource-budgets.md#compact-network-topology-in-097)
+
 - [x] Aequitas carries voltages, currents, resistive impedances, conductances, hydraulic pressures/flows, residuals and tolerances through assembly and solve. Run three compile-fail cases for a voltage/current probe, a wrongly dimensioned tolerance and a hydraulic/electrical mismatch, plus the typed power calculation.
-- [ ] Reduce the Aequitas/Eunomia transitive dependency closure in the providers and pass the strict transitive audit. The default audit currently allows nine reviewed inherited package versions.
+- [ ] Reduce the Aequitas/Eunomia transitive dependency closure in the providers and pass the strict transitive audit. Aequitas 0.5.0 and Eunomia 0.12.1 still bring nine reviewed inherited package versions through the locked provider graph. The default audit passes. Close this gate when released provider versions can be selected in the lock and `python3 scripts/check-dependencies.py --strict-transitive` passes. The provider routes are the [Aequitas native exponent roadmap](https://github.com/ryancinsight/aequitas/blob/main/backlog.md) and [Eunomia core feature split](https://github.com/ryancinsight/eunomia/pull/250). The [Eunomia candidate replay](https://github.com/ryancinsight/electra/actions/runs/47244620532) passed 223 Electra tests and doctests with a local provider overlay. It removed seven inherited versions, leaving `libm 0.2.16` in Eunomia and `typenum 1.20.1` in Aequitas. The released dependency graph still inherits all nine.
 
 - [x] Execute the divider, unbalanced bridge, parallel branches and reversed source tests. The 9 V divider gives 6 V at the tap, supplies 3 mA and balances power to 1e−15 W. The bridge gives 6/13 V and 5/13 V at the free nodes.
 - [x] Solve the two-load rail and recover 4.97 V and 4.95 V within 1e−10 V. Check every free node using absolute 1e−12 A plus relative 1e−10 times its sum of absolute incident currents and prescribed injection. Return an error on floating islands or nonconvergence.
@@ -149,6 +156,8 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 <a id="v09"></a>
 ## 0.9 · Fabrication and workflow
 
+Workspace 0.9.6 qualifies compact copper contact storage across sparse, overlapping and disconnected layouts. The regressions cover finding order across both index widths and the full supported coordinate, width and clearance ranges. [Measurements](board/editor.md#compact-copper-contact-in-096)
+
 - [x] Reopen a DipTrace-style STEP export in an independent reader. Match connector position, rotation and height to within one declared linear/angular export tick. Inspect board layers, units and orientation through the Metis/Iris 3D preview. The independent reader recovered seven solid groups, all four copper elevations and both keyed connector transforms within 0.001 mm and 0.001°. [STEP and preview results](board/mechanical.md)
 
 - [x] Independently read back copper layers, plated/non-plated holes and outline. Compare pad nets and drill counts exactly and feature positions within one declared export grid unit. Check BOM designators and pick-and-place position, units, rotation and board side. The four-layer export preserved six pads, four plated holes, one nonplated hole, four placements and their BOM designators. Five altered packages were rejected. [Fabrication readback results](board/fabrication.md)
@@ -158,12 +167,12 @@ Workspace 0.7.1 qualifies the [uniform line and annular field solve](field/inter
 <a id="v10"></a>
 ## 1.0 · Stable release
 
-- [ ] Update the dated competitor and research register at each minor and the RC. Record search window, method, source maturity, tested regime and adopt/experiment/defer decision for relevant new work. The [dated register](design-evidence.md#retrospective-for-the-four-earlier-minor-manifests) includes the four reconstructed reviews and a review of the RC fixtures. The four milestone revisions contain the same November 24 register, and their pull request records provide no corresponding dated register updates.
+- [x] Record the dated competitor and research evidence through candidate review, including the tested regime and adopt, experiment or defer decisions. The December 3 release review accepts the four dated retrospective records and preserves the original milestone timing gap. Future minor and release-candidate reviews follow the same search policy. [Candidate review and disposition](design-evidence.md#release-candidate-research-review-december-3-2026-us-eastern)
 - [x] Audit every physical public API and serialized field for Aequitas dimension and unit, check display/parse round-trips, and trace each graphical surface to Metis and Iris. Re-run provider integration fixtures and list supported competitor workflows and remaining gaps. [Physical interfaces, file units and remaining gaps](physical-interfaces.md)
 
 - [x] At beta publish the supported component/model levels, analyses, SPICE syntax and KiCad format versions; list unsupported fields and diagnostics. Freeze file migration rules and versioned API contracts. Explicitly specify the validated bandwidth/material regime for board field extraction. [Beta support matrix and compatibility baseline](design-evidence.md#public-api-and-file-compatibility-baseline)
 - [x] At RC run three clean-install workflows: discrete amplifier, switching supply and a piezoelectric driver/load board. Archive project inputs, model provenance, reference traces, simulated node currents and power, DRC and manufacturing readback. Reproduce each on macOS, Windows and Linux. All nine archives passed from the same reviewed tree. [Three-host replay and artifacts](https://github.com/ryancinsight/electra/actions/runs/46223535967)
-- [ ] Qualify the exact RC against accepted numerical and performance budgets, validate both released Atlas consumers, verify artifacts against the reviewed source tree and dependency closure, and close correctness and compatibility blockers before tagging 1.0. The [candidate budgets, numerical results and packages](resource-budgets.md#three-board-candidate) passed. The [0.9.2 DC comparison](resource-budgets.md#prepared-dc-network-storage-in-092) records an additional same-host memory and runtime measurement. The [0.9.4 candidate replay](resource-budgets.md#candidate-replay-from-the-094-source) records the numerical, capacity, and registry-archive checks. [Qualification of both released consumers](../integrations/README.md#source-pinned-consumers) remains open.
+- [x] Qualify the exact RC against accepted numerical and performance budgets, validate both released Atlas consumers, verify artifacts against the reviewed source tree and dependency closure, and close correctness and compatibility blockers before tagging 1.0. The published Electra 0.9.9 candidate passed the numerical replay and Linux and Windows capacity budgets. Both released consumers passed from their locked registry artifacts. The six rebuilt archives matched their published digests and reviewed dependency graph. The separate strict provider audit stays open and blocks stable promotion. [Exact Electra 0.9.9 receipts](resource-budgets.md#qualification-from-the-099-source)
 
 ### Sprint acceptance to v1.0.0
 

@@ -1,9 +1,16 @@
 //! Grid-free connectivity and edge-clearance checks for round pads, linear tracks and round vias.
+mod index;
+mod sweep;
+#[cfg(test)]
+mod tests;
+
 use crate::{
     board::NetId,
     geom::{Nm, Point, dist_seg_seg},
 };
+use index::Index;
 use std::collections::{BTreeMap, BTreeSet};
+use sweep::{Span, Sweep};
 /// A capsule of copper spanning a continuous range of layer indices.
 /// Coincident endpoints describe a disk.
 #[derive(Clone, Copy, Debug)]
@@ -35,13 +42,6 @@ pub enum Finding {
     /// Radial annular ring is too small.
     Ring(usize),
 }
-fn root(parents: &mut [usize], mut i: usize) -> usize {
-    while parents[i] != i {
-        parents[i] = parents[parents[i]];
-        i = parents[i];
-    }
-    i
-}
 /// Sweep by left copper edge. Auxiliary storage scales with objects and terminal nets.
 /// A caller can defer open checks for nets using copper shapes outside the capsule model.
 pub fn check(
@@ -50,7 +50,7 @@ pub fn check(
     min_drill: Nm,
     ring: Nm,
     deferred: &BTreeSet<NetId>,
-    mut report: impl FnMut(Finding),
+    report: impl FnMut(Finding),
 ) -> Result<(), &'static str> {
     if [clearance, min_drill, ring].iter().any(|n| n.0 < 0) {
         return Err("negative rule");
@@ -67,19 +67,43 @@ pub fn check(
             return Err("invalid copper dimension, coordinate or span");
         }
     }
-    let extent = |i: usize| {
-        let t = &items[i];
-        let [a, b] = t.axis;
-        (
-            (a.x.0.min(b.x.0) as i128) * 2 - i128::from(t.width.0),
-            (a.x.0.max(b.x.0) as i128) * 2 + i128::from(t.width.0),
-        )
-    };
-    let mut order: Vec<_> = (0..items.len()).collect();
-    order.sort_unstable_by_key(|&i| (extent(i).0, i));
-    let mut parents: Vec<_> = (0..items.len()).collect();
-    let mut active: Vec<usize> = Vec::new();
-    for i in order {
+    if let Ok(count) = u32::try_from(items.len()) {
+        check_sweep(
+            items,
+            clearance,
+            min_drill,
+            ring,
+            deferred,
+            0..count,
+            report,
+        );
+    } else {
+        check_sweep(
+            items,
+            clearance,
+            min_drill,
+            ring,
+            deferred,
+            0..items.len(),
+            report,
+        );
+    }
+    Ok(())
+}
+
+fn check_sweep<I: Index>(
+    items: &[Conductor],
+    clearance: Nm,
+    min_drill: Nm,
+    ring: Nm,
+    deferred: &BTreeSet<NetId>,
+    indices: impl ExactSizeIterator<Item = I> + Clone,
+    mut report: impl FnMut(Finding),
+) {
+    let mut parents: Vec<_> = indices.clone().collect();
+    let mut sweep = Sweep::new(items, clearance, indices.clone().collect());
+    while let Some(index) = sweep.next() {
+        let i = index.position();
         let a = &items[i];
         if let Some(d) = a.drill {
             if d < min_drill {
@@ -89,40 +113,38 @@ pub fn check(
                 report(Finding::Ring(i));
             }
         }
-        let left = extent(i).0 - 2 * i128::from(clearance.0);
-        active.retain(|&j| extent(j).1 >= left);
-        for &j in &active {
-            let b = &items[j];
-            if a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] {
-                continue;
+        let y = Span::y(a).expand(clearance);
+        sweep.visit_active(index, |previous, b| {
+            if a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] || !y.overlaps(Span::y(b)) {
+                return;
             }
             let gap = dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
                 - (a.width.0 as f64 + b.width.0 as f64) * 0.5;
             if a.net == b.net {
                 if gap <= 0. {
-                    let r = root(&mut parents, i);
-                    let s = root(&mut parents, j);
-                    parents[r] = s;
+                    let r = index::root(&mut parents, index);
+                    let s = index::root(&mut parents, previous);
+                    parents[r.position()] = s;
                 }
             } else if gap <= 0. {
-                report(Finding::Short(j, i));
+                report(Finding::Short(previous.position(), i));
             } else if gap < (clearance.0 as f64) {
-                report(Finding::Clearance(j, i));
+                report(Finding::Clearance(previous.position(), i));
             }
-        }
-        active.push(i);
+        });
     }
-    let mut first = BTreeMap::new();
-    let mut open = BTreeSet::new();
-    for (i, t) in items
+    drop(sweep);
+    let mut terminal_roots = BTreeMap::new();
+    for (t, index) in items
         .iter()
-        .enumerate()
-        .filter(|(_, t)| t.terminal && !deferred.contains(&t.net))
+        .zip(indices)
+        .filter(|(t, _)| t.terminal && !deferred.contains(&t.net))
     {
-        let r = root(&mut parents, i);
-        if *first.entry(t.net).or_insert(r) != r && open.insert(t.net) {
+        let representative = index::root(&mut parents, index);
+        let first = terminal_roots.entry(t.net).or_insert(representative);
+        if *first != I::OPEN_REPORTED && *first != representative {
+            *first = I::OPEN_REPORTED;
             report(Finding::Open(t.net));
         }
     }
-    Ok(())
 }

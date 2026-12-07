@@ -225,3 +225,73 @@ fn extra_conservation_checks_can_reject_a_candidate_without_poisoning_the_worksp
         1
     );
 }
+
+#[test]
+fn independent_network_preserves_physical_and_callback_residuals() {
+    let fixed = [Some(1e16), None].map(|v| v.map(ElectricPotential::from_base));
+    let edges = [Branch {
+        from: 1,
+        to: 0,
+        conductance: ElectricConductance::from_base(1.0),
+    }];
+    let rhs = [0.0, 1.0].map(ElectricCurrent::from_base);
+    let mut network = electra_network::PreparedNetwork::new(&fixed, &edges).unwrap();
+    let strict = SolveOptions {
+        absolute: ElectricCurrent::default(),
+        relative: Default::default(),
+        max_sweeps: 32,
+    };
+    // The rounded free potential equals its prescribed neighbour, so no
+    // branch flux can balance the 1 A injection.
+    assert!(matches!(
+        network.solve_checked(&fixed, &rhs, strict, |_| panic!("physical check failed")),
+        Err(Error::NoConvergence { sweeps: 32, max_residual })
+            if max_residual.into_base() == 1.0
+    ));
+
+    let options = SolveOptions {
+        absolute: ElectricCurrent::from_base(1.0),
+        max_sweeps: 3,
+        ..strict
+    };
+    let mut calls = 0;
+    let mut check = |p: &electra_network::OperatingPoint<
+        dimensions::ElectricPotential,
+        dimensions::ElectricCurrent,
+    >| {
+        calls += 1;
+        assert_eq!(p.sweeps, calls);
+        assert_eq!(p.max_residual.into_base(), 1.0);
+        assert_eq!(p.potentials, [1e16; 2].map(ElectricPotential::from_base));
+        assert_eq!(p.reactions, [ElectricCurrent::default(); 2]);
+        Ok(Some(ElectricCurrent::from_base(p.sweeps as f64 + 2.0)))
+    };
+    assert!(matches!(
+        network.solve_checked(&fixed, &rhs, options, &mut check),
+        Err(Error::NoConvergence { sweeps: 3, max_residual })
+            if max_residual.into_base() == 5.0
+    ));
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let point = network
+        .solve_checked(&fixed, &rhs, options, |p| {
+            calls += 1;
+            assert_eq!(p.sweeps, calls);
+            assert_eq!(p.max_residual.into_base(), 1.0);
+            Ok((calls < 3).then_some(ElectricCurrent::from_base(7.0)))
+        })
+        .unwrap();
+    assert_eq!(point.sweeps, 3);
+    assert_eq!(point.max_residual.into_base(), 1.0);
+    assert_eq!(calls, 3);
+
+    assert!(matches!(
+        network.solve_checked(&fixed, &rhs, options, |p| {
+            let residual = if p.sweeps == 1 { 2.0 } else { f64::NAN };
+            Ok(Some(ElectricCurrent::from_base(residual)))
+        }),
+        Err(Error::Arithmetic)
+    ));
+    assert_eq!(network.solve(&fixed, &rhs, options).unwrap().sweeps, 1);
+}

@@ -1,0 +1,100 @@
+name: Eunomia candidate qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full Eunomia candidate commit with the Electra-compatible version
+        required: true
+        default: 5187ff037fb990405fd8b5cedfda6cd5f01f1986
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/eunomia-provider-replay.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ELECTRA_REVISION: 'a5412114e8de2715751134331d9d29ad7a54e8f5'
+      EUNOMIA_REVISION: ${{ inputs.candidate || '5187ff037fb990405fd8b5cedfda6cd5f01f1986' }}
+    steps:
+      - name: Check the provider revision format
+        run: |
+          [[ "$EUNOMIA_REVISION" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.ELECTRA_REVISION }}
+          path: electra
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ryancinsight/eunomia
+          ref: ${{ env.EUNOMIA_REVISION }}
+          path: eunomia
+          persist-credentials: false
+      - name: Resolve Electra with the exact provider candidate
+        working-directory: electra
+        run: |
+          test "$(git rev-parse HEAD)" = "$ELECTRA_REVISION"
+          test "$(git -C ../eunomia rev-parse HEAD)" = "$EUNOMIA_REVISION"
+          rustup toolchain install 1.97.0 --profile minimal
+          cargo +1.97.0 metadata --locked --all-features --format-version 1 > registry-graph.json
+          mkdir -p .cargo
+          test ! -e .cargo/config.toml
+          printf '[patch.crates-io]\neunomia = { path = "%s" }\n' "$GITHUB_WORKSPACE/eunomia/crates/eunomia" > .cargo/config.toml
+          cargo +1.97.0 update -p eunomia --precise 0.12.1
+          cargo +1.97.0 metadata --locked --all-features --format-version 1 > candidate-graph.json
+      - name: Verify the provider checkout and resolved third-party closure
+        working-directory: electra
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          def packages(path):
+              return json.loads(Path(path).read_text())["packages"]
+
+          def inherited(rows):
+              atlas = "https://github.com/ryancinsight/"
+              return {
+                  (row["name"], row["version"]) for row in rows
+                  if not (row["repository"] or "").startswith(atlas)
+              }
+
+          registry = packages("registry-graph.json")
+          candidate = packages("candidate-graph.json")
+          provider = [row for row in candidate if row["name"] == "eunomia"]
+          expected = Path("../eunomia/crates/eunomia/Cargo.toml").resolve()
+          assert len(provider) == 1 and Path(provider[0]["manifest_path"]).resolve() == expected
+          assert provider[0]["source"] is None
+          before, after = inherited(registry), inherited(candidate)
+          report = {
+              "electra": os.environ["ELECTRA_REVISION"],
+              "eunomia": os.environ["EUNOMIA_REVISION"],
+              "eliminated": sorted(before - after),
+              "remaining": sorted(after),
+          }
+          receipt = json.dumps(report, indent=2) + "\n"
+          print(receipt, end="")
+          Path("provider-closure.json").write_text(receipt)
+          assert {name for name, version in after} <= {"libm", "typenum"}, report
+          PY
+      - name: Run Electra with the provider candidate
+        working-directory: electra
+        run: cargo +1.97.0 test --workspace --locked --offline --all-features
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: electra-eunomia-candidate
+          if-no-files-found: ignore
+          path: |
+            electra/Cargo.lock
+            electra/registry-graph.json
+            electra/candidate-graph.json
+            electra/provider-closure.json

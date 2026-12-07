@@ -1,52 +1,148 @@
-use super::super::Si;
-use crate::{Branch, RelaxationRow};
+use super::{Index, Neighbour, Si};
+use crate::{Branch, RelaxationRow, sweep};
+use std::iter::empty;
+use std::ops::{Add, AddAssign, Div, Mul};
 
 /// Free–free conductances in input order, plus the free–fixed RHS terms.
 pub(in crate::solve) struct Topology<'a, G> {
     pub(in crate::solve) branches: &'a [Branch<G>],
     pub(in crate::solve) fixed: Vec<bool>,
-    pub(super) rows: Vec<FreeRow<G>>,
-    pub(super) neighbours: Vec<(usize, Si<G>)>,
-    pub(super) boundary: Vec<&'a Branch<G>>,
+    pub(super) storage: Storage<G>,
 }
 
-pub(super) struct FreeRow<G> {
-    pub(super) node: usize,
+pub(super) enum Storage<G> {
+    Compact(Csr<G, u32>),
+    Wide(Csr<G, usize>),
+}
+
+pub(super) struct Csr<G, I: Index> {
+    pub(super) rows: Rows<G, I>,
+    pub(super) neighbours: Vec<I::Entry<G>>,
+    pub(super) boundary: Vec<Boundary<I>>,
+}
+
+pub(super) enum Rows<G, I: Index> {
+    Independent(Vec<I::Entry<G>>),
+    Coupled(Vec<FreeRow<G, I>>),
+}
+
+pub(super) struct FreeRow<G, I> {
+    pub(super) node: I,
     pub(super) diagonal: Si<G>,
-    pub(super) neighbours: usize,
+    pub(super) neighbours: I,
+}
+
+fn equation<G, F, N>(
+    node: usize,
+    diagonal: Si<G>,
+    rhs: &[Si<F>],
+    neighbours: N,
+) -> RelaxationRow<G, F, N> {
+    RelaxationRow {
+        node,
+        source: rhs[node],
+        diagonal,
+        neighbours,
+    }
 }
 
 impl<G> Topology<'_, G> {
-    pub fn boundary_terms(&self) -> impl Iterator<Item = (usize, usize, Si<G>)> {
-        self.boundary.iter().map(|edge| {
-            let (row, other) = free_fixed(edge, &self.fixed);
-            (row, other, edge.conductance)
-        })
+    pub fn is_independent(&self) -> bool {
+        match &self.storage {
+            Storage::Compact(csr) => matches!(&csr.rows, Rows::Independent(_)),
+            Storage::Wide(csr) => matches!(&csr.rows, Rows::Independent(_)),
+        }
     }
 
-    pub fn equations<'s, F>(
+    pub fn apply_boundary<P, F>(&self, potentials: &[Si<P>], rhs: &mut [Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: AddAssign,
+    {
+        match &self.storage {
+            Storage::Compact(csr) => csr.apply_boundary(self, potentials, rhs),
+            Storage::Wide(csr) => csr.apply_boundary(self, potentials, rhs),
+        }
+    }
+
+    pub fn sweep<P, F>(&self, potentials: &mut [Si<P>], rhs: &[Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
+    {
+        match &self.storage {
+            Storage::Compact(csr) => csr.sweep(potentials, rhs),
+            Storage::Wide(csr) => csr.sweep(potentials, rhs),
+        }
+    }
+}
+
+impl<G, I: Index> Csr<G, I> {
+    fn apply_boundary<P, F>(&self, graph: &Topology<'_, G>, potentials: &[Si<P>], rhs: &mut [Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: AddAssign,
+    {
+        for (row, other, g) in boundary_terms(graph.branches, &self.boundary) {
+            rhs[row] += g * potentials[other];
+        }
+    }
+
+    fn sweep<P, F>(&self, potentials: &mut [Si<P>], rhs: &[Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
+    {
+        match &self.rows {
+            // Every neighbour is prescribed and already contributes to the RHS.
+            Rows::Independent(rows) => sweep(
+                potentials,
+                rows.iter()
+                    .map(|row| equation(row.node(), row.conductance(), rhs, empty())),
+            ),
+            Rows::Coupled(rows) => sweep(potentials, self.equations(rows, rhs)),
+        }
+    }
+
+    fn equations<'s, F>(
         &'s self,
+        rows: &'s [FreeRow<G, I>],
         rhs: &'s [Si<F>],
     ) -> impl Iterator<Item = RelaxationRow<G, F, impl Iterator<Item = (usize, Si<G>)> + 's>> {
         let mut remaining = self.neighbours.as_slice();
-        self.rows.iter().map(move |row| {
-            let (run, tail) = remaining.split_at(row.neighbours);
+        rows.iter().map(move |row| {
+            let (run, tail) = remaining.split_at(row.neighbours.position());
             remaining = tail;
-            RelaxationRow {
-                node: row.node,
-                source: rhs[row.node],
-                diagonal: row.diagonal,
-                neighbours: run.iter().copied(),
-            }
+            equation(
+                row.node.position(),
+                row.diagonal,
+                rhs,
+                run.iter().map(|entry| (entry.node(), entry.conductance())),
+            )
         })
     }
 }
 
-// A boundary branch has exactly one prescribed endpoint.
-pub(super) fn free_fixed<G>(edge: &Branch<G>, fixed: &[bool]) -> (usize, usize) {
-    if fixed[edge.from] {
-        (edge.to, edge.from)
-    } else {
-        (edge.from, edge.to)
+/// The low bit identifies which endpoint is prescribed.
+pub(super) struct Boundary<I>(I);
+
+impl<I: Index> Boundary<I> {
+    pub(super) fn new(index: usize, from_is_fixed: bool) -> Self {
+        Self(I::encode(index * 2 + usize::from(from_is_fixed)))
     }
+}
+
+pub(super) fn boundary_terms<'a, G: 'a, I: Index + 'a>(
+    branches: &'a [Branch<G>],
+    boundary: &'a [Boundary<I>],
+) -> impl Iterator<Item = (usize, usize, Si<G>)> + 'a {
+    boundary.iter().map(|term| {
+        let encoded = term.0.position();
+        let edge = &branches[encoded / 2];
+        if encoded & 1 != 0 {
+            (edge.to, edge.from, edge.conductance)
+        } else {
+            (edge.from, edge.to, edge.conductance)
+        }
+    })
 }

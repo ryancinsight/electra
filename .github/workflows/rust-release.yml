@@ -1,0 +1,23 @@
+name: Publish Electra releases
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - .github/workflows/rust-release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  publish-cohort:
+    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@482fe5d87842c8655114492a08067a2e9c02d69d
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      rust-toolchain: '1.97.0'
+      cohort-json: >-
+        {"electra-ac":"0.9.14","electra-board":"0.9.14","electra-board-field":"0.9.14",
+        "electra-circuit":"0.9.14","electra-network":"0.9.14","electra-schematic":"0.9.14"}

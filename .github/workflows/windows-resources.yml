@@ -1,0 +1,129 @@
+name: Windows resource qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full Electra candidate commit
+        required: true
+        default: a5412114e8de2715751134331d9d29ad7a54e8f5
+        type: string
+      runner:
+        description: GitHub Windows image to measure
+        required: true
+        default: windows-2022
+        type: choice
+        options: [windows-2022, windows-2025]
+  pull_request:
+    paths:
+      - '.github/workflows/windows-resources.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-capacity:
+    runs-on: ${{ inputs.runner || 'windows-2022' }}
+    timeout-minutes: 35
+    env:
+      CANDIDATE: ${{ inputs.revision || 'a5412114e8de2715751134331d9d29ad7a54e8f5' }}
+    steps:
+      - name: Check the requested revision format
+        shell: pwsh
+        run: |
+          if ($env:CANDIDATE -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Specify a full lowercase Electra commit SHA'
+          }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ryancinsight/atlas
+          ref: a126c0e81cb5838f98be61808035f0dcd23b8423
+          path: atlas
+          sparse-checkout: scripts/windows_process.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install the candidate toolchain
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:CANDIDATE) {
+            throw 'Candidate checkout does not match the requested commit'
+          }
+          rustup show
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --locked
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+        with:
+          tool: cargo-nextest@0.9.143
+      - name: Extract the verified KiCad 9.0.2 toolchain
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/KiCad/kicad-source-mirror/releases/download/9.0.2/kicad-9.0.2-x86_64.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'kicad-9.0.2.exe'
+          curl.exe --fail --location --retry 3 --silent --show-error --output $installer $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = '9BC40BCD596DAC78ACC46833D65F29495C9D1645E9342E14EBABAC8DAFF97F5B'
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -cne $expected) {
+            throw 'KiCad installer SHA-256 mismatch'
+          }
+          $kicad = Join-Path $env:RUNNER_TEMP 'kicad-9.0.2'
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $installer "-o$kicad" -y -bso0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cli = Get-ChildItem $kicad -Recurse -Filter kicad-cli.exe | Select-Object -First 1
+          if (-not $cli) { throw 'The archive did not provide KiCad CLI' }
+          $pcbPython = Join-Path $cli.DirectoryName 'python.exe'
+          if ((& $cli.FullName version).Trim() -ne '9.0.2') { throw 'KiCad 9.0.2 is required' }
+          & $pcbPython -c 'import pcbnew; print(pcbnew.Version())'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "KICAD_BIN=$($cli.DirectoryName)" >> $env:GITHUB_ENV
+          "PCB_PYTHON=$pcbPython" >> $env:GITHUB_ENV
+      - name: Build the release workloads
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:GITHUB_WORKSPACE 'atlas/target'
+          $manifest = Join-Path $env:RUNNER_TEMP 'windows-resource-manifest.json'
+          python -B scripts/measure-resource-budgets.py prepare --target-dir $target --kicad-bin $env:KICAD_BIN --kicad-python $env:PCB_PYTHON --output $manifest
+      - name: Record warmed holdouts and check the existing ceilings
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          $manifest = Join-Path $env:RUNNER_TEMP 'windows-resource-manifest.json'
+          $holdout = Join-Path $env:RUNNER_TEMP 'windows-resource-holdout.json'
+          python -B scripts/measure-resource-budgets.py sample --manifest $manifest --phase holdout --warmups 1 --repetitions 3 --output $holdout
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = Get-Content -Raw $holdout | ConvertFrom-Json -AsHashtable
+          if ($result.revision -cne $env:CANDIDATE) { throw 'Incorrect sample provenance' }
+          $result.identity | ConvertTo-Json -Depth 8
+          # From the accepted Windows capacities in docs/resource-budgets.md.
+          $limits = [ordered]@{
+            linear = @{elapsed = 64000000; committed = 16MB}
+            nonlinear = @{elapsed = 128000000; committed = 2MB}
+            board = @{elapsed = 32768000000; committed = 512MB}
+          }
+          $violations = foreach ($name in $limits.Keys) {
+            $samples = $result.samples[$name]
+            if ($samples.Count -ne 3) { throw "Missing holdout samples for $name" }
+            foreach ($sample in $samples) {
+              if ($sample.return_code -ne 0 -or $sample.elapsed_ns -le 0 -or
+                  $sample.peak_memory_bytes -le 0 -or $sample.elapsed_ns -gt $limits[$name].elapsed -or
+                  $sample.peak_memory_bytes -gt $limits[$name].committed) {
+                "$name returned $($sample.return_code) in $($sample.elapsed_ns) ns with $($sample.peak_memory_bytes) committed bytes"
+              }
+            }
+          }
+          if ($violations) { throw ($violations -join [Environment]::NewLine) }
+      - name: Preserve the candidate identity and measurements
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: electra-windows-resources
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/windows-resource-manifest.json
+            ${{ runner.temp }}/windows-resource-holdout.json

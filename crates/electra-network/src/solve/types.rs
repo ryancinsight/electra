@@ -48,7 +48,7 @@ pub struct OperatingPoint<P, F> {
     pub reactions: Vec<Si<F>>,
     /// Largest absolute imbalance at a free node.
     pub max_residual: Si<F>,
-    /// Number of relaxation sweeps performed.
+    /// Sweep number at acceptance, including reused independent candidates.
     pub sweeps: usize,
 }
 
@@ -65,7 +65,7 @@ pub enum Error<F> {
     Arithmetic,
     /// Conservation tolerance failed at the iteration budget.
     NoConvergence {
-        /// Number of sweeps executed.
+        /// Exhausted sweep budget.
         sweeps: usize,
         /// Worst absolute imbalance in caller units.
         max_residual: Si<F>,

@@ -19,18 +19,44 @@ revision and the two tested consumer defaults. [Atlas #872](https://github.com/r
 | [CFDrs #607](https://github.com/ryancinsight/CFDrs/pull/607) | `3ebcf62c133b886c7a1b49afa5919ee7c9654b4c` | [Rust and SemVer](https://github.com/ryancinsight/CFDrs/actions/runs/46595124615) · [Python wheels](https://github.com/ryancinsight/CFDrs/actions/runs/46595167515) |
 | [Kwavers #1205](https://github.com/ryancinsight/kwavers/pull/1205) | `08c3c0170ad81e1f02ac5b2dbd7176464015c3b1` | [Rust](https://github.com/ryancinsight/kwavers/actions/runs/46594490318) · [k-Wave and wheel](https://github.com/ryancinsight/kwavers/actions/runs/46594489708) |
 
-The v1.0 release check additionally requires installation and validation
-of both released consumer artifacts. The CFDrs Python 0.3.0 release's
-source predates the Electra network edge, and the public registry has no
-`cfd-1d` entry. The latest published Kwavers driver, 0.5.0, has no Electra
-dependency. The source-aligned 0.5.1 driver remains unpublished. The
-Kwavers cohort later published Grid 5.1.0 and Kwavers 6.0.0. The
-Driver is outside that cohort. Its independent release SemVer check
-rejects the 0.5.1 public API against 0.5.0.
-[CFDrs Python release](https://github.com/ryancinsight/CFDrs/releases/tag/cfdrs-python-v0.3.0)
-· [Published Kwavers driver](https://crates.io/crates/kwavers-driver/0.5.0)
-· [Published Kwavers cohort](https://github.com/ryancinsight/kwavers/actions/runs/46583637927/attempts/2)
-· [Driver release SemVer](https://github.com/ryancinsight/kwavers/actions/runs/46678196744)
+<a id="released-consumer-blockers"></a>
+## Published consumer qualification
+
+The clean Cargo replay resolves [Electra 0.9.9](https://github.com/ryancinsight/electra/actions/runs/47212828026) from crates.io.
+The verifier checks the locked consumer and Electra archive digests, then checks
+the Electra archive paths and recorded source commit
+`a5412114e8de2715751134331d9d29ad7a54e8f5`. All three use-case tests passed
+with that resolved graph under `--locked --offline`. The [workflow receipt](https://github.com/ryancinsight/electra/actions/runs/47240229295)
+retains the Cargo lock, SHA-256 verification and test output.
+
+| Consumer release | Electra packages | Acceptance |
+| --- | --- | --- |
+| [CFDrs `cfd-1d` 0.3.0](https://crates.io/crates/cfd-1d/0.3.0) · [Registry release setup](https://github.com/ryancinsight/CFDrs/pull/615) | `electra-network` 0.9.9 | The typed hydraulic assembler matches the hand-calculated fixed-pressure rows and signed load in both edge orientations. |
+| [`kwavers-driver` 0.6.0](https://crates.io/crates/kwavers-driver/0.6.0) · [Registry release setup](https://github.com/ryancinsight/kwavers/pull/1215) | `electra-board` and `electra-network` 0.9.9 | The board driver produces zero drop at zero load, reproduces the 100-segment 1 A result bit for bit, reduces drop when the track widens, and rejects a segment crossing a concave reference-plane notch. |
+
+## Checking a released consumer
+
+From the Electra repository, run the [Verify published consumers workflow](https://github.com/ryancinsight/electra/actions/runs/47240229295)
+to reproduce the standalone registry graph and fixtures.
+
+Run the consumer qualification fixture from a fresh standalone workspace and
+Cargo home. Fetch the locked registry dependencies, then verify the resolved
+consumer and its direct Electra dependencies before running the fixture.
+Supply the registry archives, the exact Electra candidate version, and the
+reviewed Git commit. The verifier checks the archive digests against the actual
+Cargo lock, follows the resolved consumer's dependency edges, and checks the
+Electra archives' commit and repository paths. Save its output with the
+fixture results and Cargo lock.
+
+~~~sh
+python3 scripts/verify-consumer-packages.py \
+  kwavers-driver /absolute/qualification/Cargo.toml \
+  ELECTRA_VERSION ELECTRA_GIT_SHA /absolute/registry-archives
+~~~
+
+Select `cfd-1d` for the hydraulic fixture. The verifier expects
+`electra-network` for both consumers and `electra-board` for Kwavers Driver.
+The consumer artifact and each required Electra archive must be present.
 
 ## Checking the release archives
 

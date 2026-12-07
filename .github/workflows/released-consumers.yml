@@ -1,0 +1,76 @@
+name: Verify published consumers
+
+on:
+  workflow_dispatch:
+    inputs:
+      electra_version:
+        description: Published Electra version to install
+        required: true
+        type: string
+      electra_revision:
+        description: Full Electra commit recorded in the published crate archives
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/released-consumers.yml'
+      - 'scripts/tests/released-consumers/**'
+      - 'scripts/verify-consumer-packages.py'
+      - 'scripts/release_identity.py'
+
+permissions:
+  contents: read
+
+jobs:
+  consumers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ELECTRA_VERSION: ${{ inputs.electra_version || '0.9.10' }}
+      ELECTRA_REVISION: ${{ inputs.electra_revision || '6ad8c885fe15c56fb83a6ddf672d5072eadb8992' }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up the isolated Cargo home
+        run: |
+          printf 'CARGO_HOME=%s/consumer-cargo\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          rustup toolchain install 1.97.0 --profile minimal
+      - name: Resolve the published dependency graph
+        shell: bash
+        run: |
+          [[ "$ELECTRA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$ELECTRA_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          workspace="$RUNNER_TEMP/released-consumers"
+          cp -a scripts/tests/released-consumers "$workspace"
+          cd "$workspace"
+          sed -i -E "/^electra-(board|network) = /s/[0-9]+\.[0-9]+\.[0-9]+/$ELECTRA_VERSION/" Cargo.toml
+          cargo +1.97.0 generate-lockfile
+          cargo +1.97.0 fetch --locked
+      - name: Verify the resolved archives and replay both consumers
+        shell: bash
+        run: |
+          workspace="$RUNNER_TEMP/released-consumers"
+          archives="$RUNNER_TEMP/registry-archives"
+          mkdir "$archives"
+          for archive in "electra-board-$ELECTRA_VERSION" "electra-network-$ELECTRA_VERSION" cfd-1d-0.3.0 kwavers-driver-0.6.0; do
+            cp "$CARGO_HOME"/registry/cache/*/"$archive.crate" "$archives/"
+          done
+          {
+            printf 'Electra %s from %s\n' "$ELECTRA_VERSION" "$ELECTRA_REVISION"
+            for consumer in cfd-1d kwavers-driver; do
+              python3 scripts/verify-consumer-packages.py "$consumer" "$workspace/Cargo.toml" \
+                "$ELECTRA_VERSION" "$ELECTRA_REVISION" "$archives"
+            done
+          } | tee "$workspace/registry-receipt.txt"
+          cd "$workspace"
+          cargo +1.97.0 test --locked --offline -- --nocapture | tee replay.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: published-consumer-receipt
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/released-consumers/Cargo.lock
+            ${{ runner.temp }}/released-consumers/registry-receipt.txt
+            ${{ runner.temp }}/released-consumers/replay.log
