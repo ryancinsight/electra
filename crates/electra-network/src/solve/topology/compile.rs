@@ -15,7 +15,7 @@ where
             return Err(Error::InvalidInput);
         }
         let fixed: Vec<_> = fixed.iter().map(Option::is_some).collect();
-        let mut offsets = vec![0; n + 1];
+        let mut offsets = Vec::new();
         let mut diagonal = vec![Si::default(); n];
         let mut boundary_edges = 0;
         for (index, edge) in branches.iter().enumerate() {
@@ -27,17 +27,26 @@ where
             {
                 return Err(Error::InvalidBranch(index));
             }
-            for (row, other) in edge.free_ends([fixed[edge.from], fixed[edge.to]]) {
-                diagonal[row] += edge.conductance;
-                if fixed[other] {
+            match [fixed[edge.from], fixed[edge.to]] {
+                [true, true] => {}
+                [from_fixed, to_fixed] if from_fixed || to_fixed => {
+                    let row = if from_fixed { edge.to } else { edge.from };
+                    diagonal[row] += edge.conductance;
                     boundary_edges += 1;
-                } else {
-                    offsets[row + 1] += 1;
+                }
+                _ => {
+                    diagonal[edge.from] += edge.conductance;
+                    diagonal[edge.to] += edge.conductance;
+                    if offsets.is_empty() {
+                        offsets.resize(n + 1, 0);
+                    }
+                    offsets[edge.from + 1] += 1;
+                    offsets[edge.to + 1] += 1;
                 }
             }
         }
-        let cursors = RowCursors::from_degrees(&mut offsets);
-        let entries = cursors.entries();
+        let cursors = (!offsets.is_empty()).then(|| RowCursors::from_degrees(&mut offsets));
+        let entries = cursors.as_ref().map_or(0, RowCursors::entries);
         // Boundary indices also encode one bit of orientation. The branch
         // slice bounds its length to well below half the machine-word range.
         let storage = if u32::try_from(n.max(entries).max(branches.len() * 2)).is_ok() {
@@ -70,47 +79,55 @@ where
 fn assemble<G, F, I: Index>(
     fixed: &[bool],
     branches: &[Branch<G>],
-    mut cursors: RowCursors<'_>,
+    mut cursors: Option<RowCursors<'_>>,
     diagonal: Vec<Si<G>>,
     boundary_edges: usize,
 ) -> Result<Csr<G, I>, Error<F>> {
-    let mut neighbours: Vec<_> = (0..cursors.entries())
+    let mut neighbours: Vec<_> = (0..cursors.as_ref().map_or(0, RowCursors::entries))
         .map(|_| I::Entry::new(0, Si::default()))
         .collect();
     let mut boundary = Vec::with_capacity(boundary_edges);
     for (index, edge) in branches.iter().enumerate() {
-        for (row, other) in edge.free_ends([fixed[edge.from], fixed[edge.to]]) {
-            if fixed[other] {
-                boundary.push(Boundary::new(index, row != edge.from));
-            } else {
-                neighbours[cursors.next_slot(row)] = I::Entry::new(other, edge.conductance);
+        match [fixed[edge.from], fixed[edge.to]] {
+            [true, true] => {}
+            [true, false] => boundary.push(Boundary::new(index, true)),
+            [false, true] => boundary.push(Boundary::new(index, false)),
+            [false, false] => {
+                let cursors = cursors.as_mut().expect("a free–free branch has a CSR row");
+                neighbours[cursors.next_slot(edge.from)] = I::Entry::new(edge.to, edge.conductance);
+                neighbours[cursors.next_slot(edge.to)] = I::Entry::new(edge.from, edge.conductance);
             }
         }
     }
-    let offsets = cursors.finish();
-    anchors::check::<G, F, I>(fixed, branches, &boundary, offsets, &neighbours)?;
-    let free_count = fixed.iter().filter(|&&v| !v).count();
-    let free_rows = diagonal
-        .into_iter()
-        .zip(fixed)
-        .zip(offsets.windows(2))
-        .enumerate()
-        .filter_map(|(node, ((diagonal, &prescribed), limits))| {
-            (!prescribed).then_some((node, diagonal, limits[1] - limits[0]))
-        });
-    let rows = if neighbours.is_empty() {
-        Rows::Independent(collect_rows(free_rows, free_count, |node, diagonal, _| {
-            I::Entry::new(node, diagonal)
-        })?)
-    } else {
+    let offsets = cursors.map(RowCursors::finish);
+    if let Some(offsets) = offsets {
+        anchors::check::<G, F, I>(fixed, branches, &boundary, offsets, &neighbours)?;
+    } else if let Some(node) = fixed
+        .iter()
+        .zip(&diagonal)
+        .position(|(&prescribed, g)| !prescribed && *g.as_base() == 0.0)
+    {
+        // Every admitted conductance is positive. With no free–free
+        // branches, a zero diagonal identifies an unanchored free node.
+        return Err(Error::Floating(node));
+    }
+    let rows = if let Some(offsets) = offsets {
         Rows::Coupled(collect_rows(
-            free_rows,
-            free_count,
+            fixed,
+            diagonal,
+            offsets.windows(2).map(|w| w[1] - w[0]),
             |node, diagonal, neighbours| FreeRow {
                 node: I::encode(node),
                 diagonal,
                 neighbours: I::encode(neighbours),
             },
+        )?)
+    } else {
+        Rows::Independent(collect_rows(
+            fixed,
+            diagonal,
+            std::iter::repeat(()),
+            |node, g, ()| I::Entry::new(node, g),
         )?)
     };
     Ok(Csr {
@@ -120,17 +137,23 @@ fn assemble<G, F, I: Index>(
     })
 }
 
-fn collect_rows<G, F, R>(
-    free_rows: impl Iterator<Item = (usize, Si<G>, usize)>,
-    free_count: usize,
-    make_row: impl Fn(usize, Si<G>, usize) -> R,
+fn collect_rows<G, F, R, D>(
+    fixed: &[bool],
+    diagonal: Vec<Si<G>>,
+    degrees: impl Iterator<Item = D>,
+    make_row: impl Fn(usize, Si<G>, D) -> R,
 ) -> Result<Vec<R>, Error<F>> {
+    let free_count = fixed.iter().filter(|&&v| !v).count();
     let mut rows = Vec::with_capacity(free_count);
-    for (node, diagonal, neighbours) in free_rows {
-        if !diagonal.as_base().is_finite() {
-            return Err(Error::Arithmetic);
+    for (node, ((diagonal, &prescribed), degree)) in
+        diagonal.into_iter().zip(fixed).zip(degrees).enumerate()
+    {
+        if !prescribed {
+            if !diagonal.as_base().is_finite() {
+                return Err(Error::Arithmetic);
+            }
+            rows.push(make_row(node, diagonal, degree));
         }
-        rows.push(make_row(node, diagonal, neighbours));
     }
     Ok(rows)
 }
@@ -142,6 +165,31 @@ mod tests {
         dimensions::{ElectricConductance as G, ElectricCurrent as F},
         quantities::{ElectricConductance, ElectricCurrent, ElectricPotential},
     };
+
+    #[test]
+    fn independent_anchor_diagnostics_preserve_error_order() {
+        let fixed = [Some(0.0), None, None, None].map(|v| v.map(ElectricPotential::from_base));
+        let edges = [
+            (0, 1, f64::MAX),
+            (1, 0, f64::MAX),
+            (3, 0, f64::from_bits(1)),
+            (2, 0, 1.0),
+        ]
+        .map(|(from, to, conductance)| Branch {
+            from,
+            to,
+            conductance: ElectricConductance::from_base(conductance),
+        });
+        assert!(matches!(
+            Topology::new::<_, F>(&fixed, &edges[..3]),
+            Err(Error::Floating(2))
+        ));
+        assert!(matches!(
+            Topology::new::<_, F>(&fixed, &edges),
+            Err(Error::Arithmetic)
+        ));
+        assert!(Topology::new::<_, F>(&fixed, &edges[1..]).is_ok());
+    }
 
     #[test]
     fn independent_rows_preserve_division_bits_for_both_widths() {
@@ -160,7 +208,7 @@ mod tests {
         let wide = assemble::<G, F, usize>(
             &graph.fixed,
             &edges,
-            RowCursors::from_degrees(&mut [0; 5]),
+            None,
             [0.0, 5.0, 0.0, 4.0]
                 .map(ElectricConductance::from_base)
                 .into(),
@@ -204,7 +252,7 @@ mod tests {
         let wide = assemble::<G, F, usize>(
             &graph.fixed,
             &edges,
-            RowCursors::from_degrees(&mut [0, 0, 2, 3, 1]),
+            Some(RowCursors::from_degrees(&mut [0, 0, 2, 3, 1])),
             [0.0, 4.5, 2.5, 3.0]
                 .map(ElectricConductance::from_base)
                 .into(),

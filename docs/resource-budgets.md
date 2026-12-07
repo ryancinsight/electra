@@ -558,3 +558,33 @@ All three released CFDrs and Kwavers Driver tests passed on the registry
 archives. The replay matched the checksums and recorded source for
 `electra-network` and `electra-board`.
 [Downstream replay and lock](https://github.com/ryancinsight/electra/actions/runs/47399311905)
+
+## Independent network preparation in 0.9.13
+
+The topology compiler allocates CSR offsets only on the first branch
+between two free nodes. In a network without those branches, a free node
+has a positive diagonal exactly when it has a prescribed neighbour.
+The compiler uses the diagonal to check anchoring in node order.
+Shared row collection specializes to a constant-size iterator for
+independent rows and uses the existing CSR cursor for coupled rows.
+
+A counting system allocator measured Rust 1.97.0 release builds on
+macOS arm64, excluding input construction. Heap traffic counts all bytes
+requested during a preparation, including temporary allocations.
+Each timing range covers three same-process trials with 44 alternating
+pairs per trial against 0.9.12.
+
+| Fixture | 0.9.12 heap traffic | 0.9.13 heap traffic | Preparation time | Checked sweep time |
+| --- | ---: | ---: | ---: | ---: |
+| 40,000-node fixed hub | 2,581,816 B | 2,221,808 B | 25.6–26.8% faster | 2.4–6.9% slower |
+| 200,000-node fixed hub | 12,909,096 B | 11,109,088 B | 24.8–26.3% faster | 0.1% faster to 0.8% slower |
+| 40,000-node chain | 3,396,332 B | 3,396,332 B | 7.9–11.0% faster | 0.4–3.2% slower |
+| 200 × 200 mesh | 4,333,792 B | 4,333,792 B | 15.7–17.2% faster | 0.1–3.3% slower |
+| 40,000-node free hub | 4,124,220 B | 4,124,220 B | 7.0–20.4% faster | 1.0% faster to 1.5% slower |
+
+Peak and retained heap matched 0.9.12 on all five fixtures. Both fixed
+hubs dropped from ten preparation allocations to eight, and all five
+fixtures retained zero allocations per checked sweep. The 2,048-network
+output replay matched byte for byte. The independent anchoring regression
+covers subnormal positive conductance and the precedence of a floating
+node over an overflowing diagonal.
