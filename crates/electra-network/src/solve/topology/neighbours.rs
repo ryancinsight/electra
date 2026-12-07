@@ -1,13 +1,13 @@
 //! Compact CSR entries retain both the input order and the conductance bits.
 use super::Si;
+use crate::csr::RowOffset;
 use std::marker::PhantomData;
 
 /// One layout choice determines both row counters and adjacency entries.
-pub(super) trait Index: Copy {
+pub(super) trait Index: RowOffset {
     type Entry<G>: Neighbour<G>;
 
     fn encode(value: usize) -> Self;
-    fn position(self) -> usize;
 }
 
 impl Index for u32 {
@@ -17,10 +17,6 @@ impl Index for u32 {
         // Compact storage is selected only when both counts fit in u32.
         value as Self
     }
-
-    fn position(self) -> usize {
-        self as usize
-    }
 }
 
 impl Index for usize {
@@ -28,10 +24,6 @@ impl Index for usize {
 
     fn encode(value: usize) -> Self {
         value
-    }
-
-    fn position(self) -> usize {
-        self
     }
 }
 

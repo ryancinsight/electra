@@ -3,7 +3,9 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.9.15.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+**Workspace version: 0.9.16.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+
+The 0.9.16 patch shares the CSR row cursor across 32-bit and machine-word offsets. The compact 200,000-node chain requests 800,004 fewer heap bytes during preparation. [CSR measurements](docs/resource-budgets.md#compact-csr-row-cursors-in-0916)
 
 The 0.9.15 patch reuses independent DC right-hand-side storage for the conservation scan. The 200,000-node fixed hub retains 1,600,000 fewer heap bytes. [Workspace measurements](docs/resource-budgets.md#reused-dc-workspace-in-0915)
 

@@ -682,3 +682,31 @@ and registry checksums for `electra-board` and `electra-network`. All
 three downstream tests passed. The replay retains the resolved lockfile,
 archive receipt and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47883185173) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47883900947)
+
+## Compact CSR row cursors in 0.9.16
+
+Coupled DC networks use the same index width for temporary CSR offsets and
+their compiled adjacency. The builder selects the width before stamping
+branches, using the node count and two entries per branch as bounds.
+Both widths share the algorithm that turns row degrees into write positions
+and then CSR offsets. MNA uses the same algorithm through the existing
+machine-word cursor API.
+
+A counting allocator measured Rust 1.97.0 release builds on macOS arm64,
+excluding input construction. Heap traffic includes all requests during
+preparation. Timing ranges cover three same-process trials with 44
+alternating pairs per trial against 0.9.15.
+
+| Fixture | 0.9.15 heap traffic | 0.9.16 heap traffic | Preparation time | Checked sweep time |
+| --- | ---: | ---: | ---: | ---: |
+| 40,000-node chain | 3,396,332 B | 3,236,328 B | 10.9–12.9% faster | 0.3–1.7% slower |
+| 200 × 200 mesh | 4,333,792 B | 4,173,788 B | 8.4–9.2% faster | 0.1% faster to 0.4% slower |
+| 40,000-node free hub | 4,124,220 B | 3,964,216 B | 13.6–15.4% faster | 0.2% faster to 0.3% slower |
+| 200,000-node chain | 16,981,812 B | 16,181,808 B | 13.1–13.5% faster | 0.2–0.9% slower |
+| 40,000-node fixed hub | 1,901,808 B | 1,901,808 B | 10.8–12.9% faster | 0.1–3.4% slower |
+
+Peak and retained heap matched 0.9.15 on all five fixtures. Preparation
+retained the same allocation counts, and each checked sweep allocated
+nothing. The 2,048-network replay matched 0.9.15 byte for byte. The
+compact cursor tests cover the largest representable end offset and
+prefix overflow. The width parity tests run both preparations from branches.
