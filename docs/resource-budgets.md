@@ -749,3 +749,10 @@ probes across 303 samples, as well as excitation values, residuals and
 iteration counts. The 2,048-network replay also matched byte for byte.
 The entry regression verifies signed zero, subnormal values, NaN payloads
 and the maximum stored index.
+
+All six 0.9.17 crates published from `3a4461071d4578f34e3414968146b8c770810032`.
+The released CFDrs and Kwavers Driver replay verified the source and
+registry checksums for `electra-board` and `electra-network`. All three
+downstream tests passed. The run retains the lockfile, archive receipt
+and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47902272788) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47902890820)
