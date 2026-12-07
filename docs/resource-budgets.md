@@ -803,8 +803,9 @@ MNA rank assembly and DC topology use the same in-place indexed CSR cursor.
 The existing machine-word cursor remains available. MNA uses 32-bit offsets
 when the sum of conservative stamp bounds fits. The bound allows four
 entries per resistor or controlled current stamp and six per voltage
-source. The offset width is selected independently of column indices and
-saved pivot offsets, whose bounds differ.
+source. For compact columns, separate bounds select the assembly offset
+and saved pivot widths. Systems with machine-word columns use machine-word
+assembly offsets and pivot ends.
 
 The counting allocator used the controlled-source fixture and
 [direct-factor stop](#rank-assembly-storage-in-098) on macOS arm64 with
