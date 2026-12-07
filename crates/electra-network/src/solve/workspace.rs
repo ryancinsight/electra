@@ -173,7 +173,7 @@ where
         if !scale.as_base().is_finite() {
             return Err(Error::Arithmetic);
         }
-        if !prescribed {
+        if (RECORD || converged) && !prescribed {
             let residual = reaction.abs();
             if converged {
                 converged = residual <= options.absolute + *scale * options.relative;

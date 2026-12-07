@@ -619,12 +619,15 @@ on sweep 101.
 
 | Fixture | Paired change in solve time |
 | --- | ---: |
-| 40,000-node fixed hub, 101-sweep budget, rounding-limited | 58.4–63.6× speedup |
-| 40,000-node fixed hub, callback accepts on sweep 101 | 73.2–86.1× speedup |
-| 40,000-node fixed hub, one-sweep budget | 1.0% faster to 5.6% slower |
-| 200,000-node fixed hub, one-sweep budget | 6.1–6.3% faster |
-| 200 × 200 mesh, one-sweep budget | 2.1–3.1% faster |
-| 40,000-node chain, one-sweep budget | 5.1–5.6% faster |
+| 40,000-node fixed hub, 101-sweep budget, rounding-limited | 63.2–64.2× speedup |
+| 40,000-node fixed hub, callback accepts on sweep 101 | 85.5–87.4× speedup |
+| 40,000-node fixed hub, one-sweep budget | 0.5–1.8% faster |
+| 200,000-node fixed hub, one-sweep budget | 5.8–6.5% faster |
+| 200 × 200 mesh, one-sweep budget | 2.5–3.1% faster |
+| 40,000-node chain, one-sweep budget | 5.2–6.1% faster |
+
+A separate 4,400-node coupled chain reached the default tolerance in 598
+sweeps in both versions and took 1.3–1.8% longer in the candidate.
 
 The 2,048-network replay matched 0.9.13 byte for byte. The callback and
 physical-rejection regression independently checks both failure residuals,
