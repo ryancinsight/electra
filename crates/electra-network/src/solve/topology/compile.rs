@@ -1,7 +1,7 @@
 use super::{Boundary, Csr, FreeRow, Index, Neighbour, Rows, Storage, Topology, anchors};
 use crate::{
     Branch,
-    csr::Cursors,
+    csr::IndexedRowCursors,
     solve::{Error, Si},
 };
 use std::ops::AddAssign;
@@ -67,7 +67,7 @@ where
             }
         }
     }
-    let cursors = (!offsets.is_empty()).then(|| Cursors::from_degrees(&mut offsets));
+    let cursors = (!offsets.is_empty()).then(|| IndexedRowCursors::from_degrees(&mut offsets));
     assemble(fixed, branches, cursors, diagonal, boundary_edges)
 }
 
@@ -76,11 +76,11 @@ where
 fn assemble<G, F, I: Index>(
     fixed: &[bool],
     branches: &[Branch<G>],
-    mut cursors: Option<Cursors<'_, I>>,
+    mut cursors: Option<IndexedRowCursors<'_, I>>,
     diagonal: Vec<Si<G>>,
     boundary_edges: usize,
 ) -> Result<Csr<G, I>, Error<F>> {
-    let mut neighbours: Vec<_> = (0..cursors.as_ref().map_or(0, Cursors::entries))
+    let mut neighbours: Vec<_> = (0..cursors.as_ref().map_or(0, IndexedRowCursors::entries))
         .map(|_| I::Entry::new(0, Si::default()))
         .collect();
     let mut boundary = Vec::with_capacity(boundary_edges);
@@ -96,7 +96,7 @@ fn assemble<G, F, I: Index>(
             }
         }
     }
-    let offsets = cursors.map(Cursors::finish);
+    let offsets = cursors.map(IndexedRowCursors::finish);
     if let Some(offsets) = offsets {
         anchors::check::<G, F, I>(fixed, branches, &boundary, offsets, &neighbours)?;
     } else if let Some(node) = fixed

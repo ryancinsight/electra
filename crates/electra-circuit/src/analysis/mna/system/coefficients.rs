@@ -21,4 +21,32 @@ impl System {
     pub(in crate::analysis::mna) fn coefficients(&self, visit: impl FnMut(usize, usize, f64)) {
         self.stamp(&mut Coefficients(visit));
     }
+
+    pub(super) fn compact_coefficient_offsets(&self) -> bool {
+        // A resistor or controlled current stamps at most two terms per
+        // endpoint. A voltage source stamps at most two current terms and
+        // two terms for each difference in its constraint.
+        compact_offsets(
+            self.resistors.len(),
+            self.sources.len(),
+            self.controls.currents.len(),
+        )
+    }
+}
+
+fn compact_offsets(resistors: usize, sources: usize, currents: usize) -> bool {
+    let bound = 4 * resistors as u128 + 6 * sources as u128 + 4 * currents as u128;
+    bound <= u128::from(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_offsets;
+
+    #[test]
+    fn compact_offsets_use_the_total_of_all_stamp_families() {
+        assert!(compact_offsets(1_073_741_820, 2, 0));
+        assert!(!compact_offsets(1_073_741_820, 2, 1));
+        assert!(!compact_offsets(usize::MAX, usize::MAX, usize::MAX));
+    }
 }
