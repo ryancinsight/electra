@@ -5,7 +5,8 @@ mod owners;
 use super::System;
 use crate::MnaError;
 use assembly::SparseRows;
-use owners::Owner;
+use athena_core::LinearOperator;
+use owners::RankIndex;
 
 struct Pivot {
     end: usize,
@@ -32,7 +33,7 @@ impl Row {
             Err(i) => self.entries.insert(i, (column, value)),
         }
     }
-    fn reduce<I: Owner>(
+    fn reduce<I: RankIndex>(
         &mut self,
         equation: usize,
         previous: &[Pivot],
@@ -89,16 +90,15 @@ impl Row {
     }
 }
 pub(super) fn verify(system: &System) -> Result<(), MnaError> {
-    let rows = SparseRows::new(system);
-    let dimension = rows.offsets.len() - 1;
+    let dimension = system.dimension();
     if u32::try_from(dimension).is_ok() {
-        verify_rows::<u32>(&rows, dimension)
+        verify_rows(&SparseRows::<u32>::new(system), dimension)
     } else {
-        verify_rows::<usize>(&rows, dimension)
+        verify_rows(&SparseRows::<usize>::new(system), dimension)
     }
 }
 
-fn verify_rows<I: Owner>(rows: &SparseRows, dimension: usize) -> Result<(), MnaError> {
+fn verify_rows<I: RankIndex>(rows: &SparseRows<I>, dimension: usize) -> Result<(), MnaError> {
     let mut owner = vec![I::UNASSIGNED; dimension];
     let mut pivots = Vec::with_capacity(dimension - 1);
     let mut coefficients = Vec::new();
@@ -106,7 +106,11 @@ fn verify_rows<I: Owner>(rows: &SparseRows, dimension: usize) -> Result<(), MnaE
     for i in 1..dimension {
         row.entries.clear();
         row.scale = 0.;
-        for &(column, value) in &rows.data[rows.offsets[i]..rows.offsets[i + 1]] {
+        for (column, value) in rows.data[rows.offsets[i]..rows.offsets[i + 1]]
+            .iter()
+            .copied()
+            .map(I::load)
+        {
             row.scale = row.scale.max(value.abs());
             row.add(column, value);
         }
@@ -127,20 +131,23 @@ mod tests {
 
     #[test]
     fn compact_and_wide_pivots_agree_on_rank() {
+        check_rank::<u32>();
+        check_rank::<usize>();
+    }
+
+    fn check_rank<I: RankIndex>() {
         let mut rows = SparseRows {
             offsets: vec![0, 0, 2, 4],
-            data: vec![(1, 1.0), (2, 1.0), (1, 2.0), (2, 3.0)],
+            data: [(1, 1.0), (2, 1.0), (1, 2.0), (2, 3.0)]
+                .into_iter()
+                .map(|(column, value)| I::store(column, value))
+                .collect(),
         };
-        verify_rows::<u32>(&rows, 3).unwrap();
-        verify_rows::<usize>(&rows, 3).unwrap();
+        verify_rows::<I>(&rows, 3).unwrap();
 
-        rows.data[3].1 = 2.0;
+        rows.data[3] = I::store(2, 2.0);
         assert!(matches!(
-            verify_rows::<u32>(&rows, 3),
-            Err(MnaError::RankDeficient)
-        ));
-        assert!(matches!(
-            verify_rows::<usize>(&rows, 3),
+            verify_rows::<I>(&rows, 3),
             Err(MnaError::RankDeficient)
         ));
     }

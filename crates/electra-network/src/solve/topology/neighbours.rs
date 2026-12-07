@@ -1,6 +1,6 @@
 //! Compact CSR entries retain both the input order and the conductance bits.
 use super::Si;
-use crate::csr::RowOffset;
+use crate::csr::{CompactEntry, RowOffset};
 use std::marker::PhantomData;
 
 /// One layout choice determines both row counters and adjacency entries.
@@ -33,29 +33,26 @@ pub(super) trait Neighbour<G>: Sized {
     fn conductance(&self) -> Si<G>;
 }
 
-#[repr(C)]
+#[repr(transparent)]
 pub(super) struct CompactNeighbour<G> {
-    node: u32,
-    conductance: [u8; 8],
+    term: CompactEntry,
     dimension: PhantomData<fn() -> G>,
 }
 
 impl<G> Neighbour<G> for CompactNeighbour<G> {
     fn new(node: usize, conductance: Si<G>) -> Self {
         Self {
-            node: u32::encode(node),
-            conductance: conductance.into_base().to_ne_bytes(),
+            term: CompactEntry::new(u32::encode(node), conductance.into_base()),
             dimension: PhantomData,
         }
     }
 
     fn node(&self) -> usize {
-        self.node.position()
+        self.term.index().position()
     }
 
     fn conductance(&self) -> Si<G> {
-        // Byte storage keeps the entry at 12 bytes without unaligned references.
-        Si::from_base(f64::from_ne_bytes(self.conductance))
+        Si::from_base(self.term.value())
     }
 }
 
