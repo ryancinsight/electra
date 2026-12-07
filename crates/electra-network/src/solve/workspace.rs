@@ -11,7 +11,8 @@ pub struct PreparedNetwork<'a, P, G, F> {
     topology: Topology<'a, G>,
     point: OperatingPoint<P, F>,
     rhs: Vec<Si<F>>,
-    scale: Vec<Si<F>>,
+    /// Coupled rows need the RHS again after the conservation scan.
+    coupled_scale: Option<Vec<Si<F>>>,
 }
 
 impl<'a, P, G, F> PreparedNetwork<'a, P, G, F>
@@ -28,6 +29,7 @@ where
     pub fn new(fixed: &[Option<Si<P>>], branches: &'a [Branch<G>]) -> Result<Self, Error<F>> {
         let topology = Topology::new(fixed, branches)?;
         let n = fixed.len();
+        let coupled_scale = (!topology.is_independent()).then(|| vec![Si::default(); n]);
         Ok(Self {
             topology,
             point: OperatingPoint {
@@ -37,7 +39,7 @@ where
                 sweeps: 0,
             },
             rhs: vec![Si::default(); n],
-            scale: vec![Si::default(); n],
+            coupled_scale,
         })
     }
 
@@ -86,26 +88,63 @@ where
         fixed: &[Option<Si<P>>],
         injections: &[Si<F>],
         options: SolveOptions<F>,
-        mut check: impl FnMut(&OperatingPoint<P, F>) -> Result<Option<Si<F>>, Error<F>>,
+        check: impl FnMut(&OperatingPoint<P, F>) -> Result<Option<Si<F>>, Error<F>>,
     ) -> Result<&OperatingPoint<P, F>, Error<F>> {
-        let graph = &self.topology;
-        let point = &mut self.point;
-        for (out, &value) in point.potentials.iter_mut().zip(fixed) {
+        for (out, &value) in self.point.potentials.iter_mut().zip(fixed) {
             *out = value.unwrap_or_default();
         }
         self.rhs.copy_from_slice(injections);
-        graph.apply_boundary(&point.potentials, &mut self.rhs);
-        if self.rhs.iter().any(|q| !q.as_base().is_finite()) {
-            return Err(Error::Arithmetic);
+        self.topology
+            .apply_boundary(&self.point.potentials, &mut self.rhs);
+        if let Some(scales) = self.coupled_scale.as_deref_mut() {
+            if self.rhs.iter().any(|q| !q.as_base().is_finite()) {
+                return Err(Error::Arithmetic);
+            }
+            Self::solve_rows::<false>(
+                &self.topology,
+                &mut self.point,
+                &mut self.rhs,
+                scales,
+                injections,
+                options,
+                check,
+            )
+        } else {
+            // An overflowing RHS produces a nonfinite potential and flux.
+            // Every independent row has a prescribed neighbour, so the
+            // conservation scan detects the resulting nonfinite scale.
+            Self::solve_rows::<true>(
+                &self.topology,
+                &mut self.point,
+                &mut self.rhs,
+                &mut [],
+                injections,
+                options,
+                check,
+            )
         }
-        let independent = graph.is_independent();
+    }
+
+    fn solve_rows<'b, const INDEPENDENT: bool>(
+        graph: &Topology<'_, G>,
+        point: &'b mut OperatingPoint<P, F>,
+        rhs: &mut [Si<F>],
+        coupled_scale: &mut [Si<F>],
+        injections: &[Si<F>],
+        options: SolveOptions<F>,
+        mut check: impl FnMut(&OperatingPoint<P, F>) -> Result<Option<Si<F>>, Error<F>>,
+    ) -> Result<&'b OperatingPoint<P, F>, Error<F>> {
         for count in 1..=options.max_sweeps {
-            graph.sweep(&mut point.potentials, &self.rhs);
-            for ((residual, scale), &q) in point
-                .reactions
-                .iter_mut()
-                .zip(&mut self.scale)
-                .zip(injections)
+            graph.sweep(&mut point.potentials, rhs);
+            // Independent rows perform one physical sweep. The next solve
+            // always refills the RHS before reading it.
+            let scales = if INDEPENDENT {
+                &mut *rhs
+            } else {
+                &mut *coupled_scale
+            };
+            for ((residual, scale), &q) in
+                point.reactions.iter_mut().zip(&mut *scales).zip(injections)
             {
                 *residual = -q;
                 *scale = q.abs();
@@ -115,14 +154,14 @@ where
                     edge.conductance * (point.potentials[edge.from] - point.potentials[edge.to]);
                 point.reactions[edge.from] += current;
                 point.reactions[edge.to] -= current;
-                self.scale[edge.from] += current.abs();
-                self.scale[edge.to] += current.abs();
+                scales[edge.from] += current.abs();
+                scales[edge.to] += current.abs();
             }
-            let record = independent || count == options.max_sweeps;
+            let record = INDEPENDENT || count == options.max_sweeps;
             let (converged, residual) = if record {
-                assess::<true, _>(&mut point.reactions, &self.scale, &graph.fixed, &options)?
+                assess::<true, _>(&mut point.reactions, scales, &graph.fixed, &options)?
             } else {
-                assess::<false, _>(&mut point.reactions, &self.scale, &graph.fixed, &options)?
+                assess::<false, _>(&mut point.reactions, scales, &graph.fixed, &options)?
             };
             if converged {
                 let physical_residual = if record {
@@ -134,7 +173,7 @@ where
                 if check_candidate(point, count, &mut check)? {
                     return Ok(point);
                 }
-                if count < options.max_sweeps && independent {
+                if count < options.max_sweeps && INDEPENDENT {
                     // No row reads another free potential. Later sweeps give the
                     // same physical result, but the caller's check can change.
                     return replay_checks(

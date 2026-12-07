@@ -295,3 +295,45 @@ fn independent_network_preserves_physical_and_callback_residuals() {
     ));
     assert_eq!(network.solve(&fixed, &rhs, options).unwrap().sweeps, 1);
 }
+
+#[test]
+fn independent_rhs_is_refilled_after_reusing_conservation_storage() {
+    let fixed = |a, b| [Some(a), None, Some(b)].map(|v| v.map(ElectricPotential::from_base));
+    let edges = [(0, 1, 2.0), (1, 2, 1.0), (2, 0, 1.0)].map(|(from, to, g)| Branch {
+        from,
+        to,
+        conductance: ElectricConductance::from_base(g),
+    });
+    let mut network = electra_network::PreparedNetwork::new(&fixed(2.0, -1.0), &edges).unwrap();
+    let injections = [ElectricCurrent::default(); 3];
+    let point = network
+        .solve(&fixed(2.0, -1.0), &injections, Default::default())
+        .unwrap();
+    assert_eq!(point.potentials[1].into_base(), 1.0);
+    assert_eq!(
+        point.reactions,
+        [5.0, 0.0, -5.0].map(ElectricCurrent::from_base)
+    );
+
+    for (a, b) in [(f64::MAX, 0.0), (f64::MAX / 2.0, -f64::MAX / 2.0)] {
+        assert!(matches!(
+            network.solve(&fixed(a, b), &injections, Default::default()),
+            Err(Error::Arithmetic)
+        ));
+    }
+
+    let point = network
+        .solve(
+            &fixed(3.0, -2.0),
+            &[1.0, 2.0, -1.0].map(ElectricCurrent::from_base),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(point.potentials[1].into_base(), 2.0);
+    assert_eq!(
+        point.reactions,
+        [6.0, 0.0, -8.0].map(ElectricCurrent::from_base)
+    );
+    assert_eq!(point.max_residual.into_base(), 0.0);
+    assert_eq!(point.sweeps, 1);
+}
