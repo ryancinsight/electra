@@ -871,3 +871,10 @@ probes across 1,824 solved points and 18 terminating errors. It covered
 budgets 1 through 9, 16, 17 and the default. The solver regression
 compares reports and solution bits to a 16-step workspace at budgets 1
 through 17, with reuse across shorter remaining budgets.
+
+All six 0.9.20 crates published from `fae2f85eff04f8944e1f8498987c0e5f83ea79f9`.
+The released CFDrs and Kwavers Driver replay verified the source and
+registry checksums for `electra-board` and `electra-network`. All three
+downstream tests passed. The run retains the lockfile, archive receipt
+and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47937118603) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47937552653)
