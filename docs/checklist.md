@@ -8,6 +8,8 @@ Use the checkboxes for evidence state. The [design evidence](design-evidence.md)
 <a id="v01"></a>
 ## 0.1 · DC network foundation
 
+Workspace 0.9.16 shares CSR cursor assembly across compact and machine-word offsets. The independent review matched 0.9.15 across 47,294 prepared solves and checked 4,096 streams through the public machine-word cursor. All three published consumer tests passed. [CSR measurements](resource-budgets.md#compact-csr-row-cursors-in-0916) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47892728423)
+
 Workspace 0.9.15 reuses the independent DC right-hand-side buffer for conservation. The independent review matched 0.9.14 across 47,294 prepared solves and 104,776 callback snapshots, including the replay with forced machine-word indices. All three published consumer tests passed. [Workspace measurements](resource-budgets.md#reused-dc-workspace-in-0915) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47883900947)
 
 Workspace 0.9.14 reuses the physical result on independent DC networks and preserves per-sweep callback behavior. The independent review matched 0.9.13 bit for bit across 31,496 prepared solves. All three published consumer tests passed. [Solver measurements](resource-budgets.md#stationary-dc-sweeps-in-0914) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47873778949)

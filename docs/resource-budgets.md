@@ -710,3 +710,10 @@ retained the same allocation counts, and each checked sweep allocated
 nothing. The 2,048-network replay matched 0.9.15 byte for byte. The
 compact cursor tests cover the largest representable end offset and
 prefix overflow. The width parity tests run both preparations from branches.
+
+All six 0.9.16 crates published from `3cdd0aff89cda9c49bb379bed0718024a6313fb7`.
+The published CFDrs and Kwavers Driver replay verified the source and
+registry checksums for `electra-board` and `electra-network`. All three
+downstream tests passed. The run retains the lockfile, archive receipt
+and test log.
+[Publication](https://github.com/ryancinsight/electra/actions/runs/47892118650) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47892728423)
