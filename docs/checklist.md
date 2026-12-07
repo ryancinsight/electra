@@ -30,6 +30,8 @@ Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation pa
 <a id="v02"></a>
 ## 0.2 · General DC and netlists
 
+Workspace 0.9.17 shares the compact indexed coefficient used by MNA rank assembly and DC adjacency. The independent review matched 0.9.16 across 1,253 controlled-source decks and 2,802 sweep samples, including a forced machine-word run. All three published consumer tests passed. [Rank measurements](resource-budgets.md#compact-mna-rank-coefficients-in-0917) · [Registry and consumer evidence](https://github.com/ryancinsight/electra/actions/runs/47902890820)
+
 - [x] Reproduce an eSim-style subcircuit with two parameterized instances. Check every voltage and branch current against a flat deck and closed form. A time-valued resistor override identifies its instance, parameter and conflicting units. [Example and results](hierarchical-netlists.md)
 - [x] Verify the full MNA ideal-source blocks. Check original-node current imbalance in amperes and individual ideal-source voltage error in volts, including zero-diagonal and disparate-scale cases. [Qualification](modified-nodal-analysis.md)
 
