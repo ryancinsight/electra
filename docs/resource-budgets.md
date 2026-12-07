@@ -643,3 +643,35 @@ The released CFDrs and Kwavers Driver replay verified the `electra-board` and
 `electra-network` checksums and source commit. All three downstream tests
 passed. The run retains the resolved Cargo lockfile, registry receipt and test log.
 [Publication](https://github.com/ryancinsight/electra/actions/runs/47872070696) · [Downstream replay and receipt](https://github.com/ryancinsight/electra/actions/runs/47873778949)
+
+## Reused DC workspace in 0.9.15
+
+Independent DC rows finish their physical solve in one sweep. They reuse
+the right-hand-side buffer to accumulate the absolute flux scale, then
+refill the buffer on the next solve. Coupled rows keep separate buffers
+so the right-hand side remains available for every sweep. The solver
+selects a statically specialized workspace layout once per solve.
+A nonfinite independent right-hand side yields a nonfinite flux at a
+prescribed neighbour and is detected by conservation before any callback.
+
+Peak and retained heap were identical within each preparation profile.
+A counting allocator on macOS arm64 measured Rust 1.97.0 release builds
+against 0.9.14. The fixed hubs each made one fewer allocation, and
+all fixtures retained zero allocations during a checked sweep.
+
+| Fixture | 0.9.14 peak and retained heap | 0.9.15 peak and retained heap | Checked sweep time |
+| --- | ---: | ---: | ---: |
+| 40,000-node fixed hub | 1,901,808 B | 1,581,808 B | 1.1–1.8% slower |
+| 200,000-node fixed hub | 9,509,088 B | 7,909,088 B | 1.2–2.8% faster |
+| 200 × 200 mesh | 3,522,728 B | 3,522,728 B | 0.6–0.9% faster |
+| 40,000-node chain | 2,716,324 B | 2,716,324 B | 0.8–1.3% faster |
+| 40,000-node free hub | 2,919,940 B | 2,919,940 B | 0.5% faster to 0.7% slower |
+
+Timing ranges cover three same-process trials of 44 alternating pairs.
+At default tolerances, a separate 4,400-node coupled chain reached the same
+598 sweeps and was 4.1–4.9% faster. The 40,000-node fixed hub reached the
+default tolerance in one sweep and varied from 2.9% faster to 7.2% slower.
+
+The 2,048-network replay matched 0.9.14 byte for byte. The recovery
+fixture checks RHS overflow, flux-scale overflow and the exact potentials
+and reactions after changing prescribed values and injections.

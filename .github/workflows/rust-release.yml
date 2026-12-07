@@ -19,5 +19,5 @@ jobs:
     with:
       rust-toolchain: '1.97.0'
       cohort-json: >-
-        {"electra-ac":"0.9.14","electra-board":"0.9.14","electra-board-field":"0.9.14",
-        "electra-circuit":"0.9.14","electra-network":"0.9.14","electra-schematic":"0.9.14"}
+        {"electra-ac":"0.9.15","electra-board":"0.9.15","electra-board-field":"0.9.15",
+        "electra-circuit":"0.9.15","electra-network":"0.9.15","electra-schematic":"0.9.15"}
