@@ -66,7 +66,7 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6e3faed630fb2e7b938e5aea5164ac71cfb2a562ee6935e810d930ac2e18c7a"
 dependencies = [
- "eunomia 0.13.0",
+ "eunomia 0.13.1",
  "typenum",
 ]
 
@@ -106,11 +106,11 @@ dependencies = [
 
 [[package]]
 name = "athena-core"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f4010fb6b71e1c733e80749846f352e68ee1c5d2b6460194bca735eb2418658"
+checksum = "6fd660f15c05c6880ce8c858a4419888b97ca410546c4a3159e28626b8b738b9"
 dependencies = [
- "eunomia 0.12.1",
+ "eunomia 0.13.1",
 ]
 
 [[package]]
@@ -543,7 +543,7 @@ version = "0.10.0"
 dependencies = [
  "aequitas",
  "electra-network",
- "eunomia 0.13.0",
+ "eunomia 0.13.1",
 ]
 
 [[package]]
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -655,9 +655,9 @@ dependencies = [
 
 [[package]]
 name = "eunomia"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602c8f4215e0869681cee0ad6107f84df243e21999764ea95fec66d7dfa5e32a"
+checksum = "ea80ef31ebfdb14ffb8b4ef046607f7be96cfa966b88ba301be4d912887e77f8"
 dependencies = [
  "bytemuck",
  "libm",

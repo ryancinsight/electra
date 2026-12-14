@@ -7,6 +7,8 @@
 
 The 0.10.0 minor moves the provider cohort to Aequitas 0.11.0 and Eunomia 0.13.0. Electra Network, AC, Circuit and Board Field expose Aequitas quantities and Eunomia `Complex64` in their public APIs, so the breaking provider minors advance those four crates to 0.10.0. Electra Board and Electra Schematic have no provider dependency and stay at 0.9.20. No Electra source or test changed: Electra uses no integer-element complex numbers, no Eunomia `I8`, `I16` or `I32` elements, custom `AbsoluteTolerance` epsilons, or `f32` conversions through scaled units (its `f32` fixture uses base SI units), and every workspace and integration test passes unchanged. Athena Core 0.4.0 still requires Eunomia ^0.12.1, so the lock carries both Eunomia minors until Athena moves to 0.13. [Release checklist](docs/checklist.md#v01)
 
+Electra Circuit 0.11.0 moves to Athena Core 0.5.0, which runs on Eunomia 0.13, so the lock now carries one Eunomia minor. `MnaError::Krylov` exposes Athena's `Termination`, so Electra Circuit takes a minor while the other crates, which don't depend on Athena, stay where they are.
+
 The 0.9.20 patch sizes the reusable Athena GMRES basis to the iteration budget. For a 50,000-element fixture and a one-step budget, peak heap during sweep preparation falls by 9,603,000 bytes. [Krylov workspace measurements](docs/resource-budgets.md#budget-sized-mna-krylov-bases-in-0920)
 
 The 0.9.19 patch shares indexed CSR cursors across DC topology and MNA rank assembly. The 150,000-element fixture uses 480,008 fewer peak heap bytes during isolated rank verification. [Row-offset measurements](docs/resource-budgets.md#compact-mna-assembly-offsets-in-0919)
