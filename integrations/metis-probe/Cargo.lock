@@ -62,11 +62,11 @@ dependencies = [
 
 [[package]]
 name = "aequitas"
-version = "0.5.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa1c7df9ce6ddf18b2f205cc24a2d9ce665434362dd015453b63f02283c3f619"
+checksum = "f6e3faed630fb2e7b938e5aea5164ac71cfb2a562ee6935e810d930ac2e18c7a"
 dependencies = [
- "eunomia",
+ "eunomia 0.13.0",
  "typenum",
 ]
 
@@ -110,7 +110,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f4010fb6b71e1c733e80749846f352e68ee1c5d2b6460194bca735eb2418658"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
 ]
 
 [[package]]
@@ -539,11 +539,11 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
  "aequitas",
  "electra-network",
- "eunomia",
+ "eunomia 0.13.0",
 ]
 
 [[package]]
@@ -552,7 +552,7 @@ version = "0.9.20"
 
 [[package]]
 name = "electra-board-field"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
  "electra-ac",
  "electra-board",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
  "aequitas",
 ]
@@ -651,6 +651,16 @@ dependencies = [
  "eunomia-derive",
  "libm",
  "rkyv",
+]
+
+[[package]]
+name = "eunomia"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602c8f4215e0869681cee0ad6107f84df243e21999764ea95fec66d7dfa5e32a"
+dependencies = [
+ "bytemuck",
+ "libm",
 ]
 
 [[package]]
@@ -911,7 +921,7 @@ name = "hermes-simd"
 version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#87832abef93a3faa187341fc843d80876f2f7664"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "hermes-simd-core",
  "hermes-simd-intrinsics",
  "hermes-simd-macros",
@@ -925,7 +935,7 @@ name = "hermes-simd-core"
 version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#87832abef93a3faa187341fc843d80876f2f7664"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "mnemosyne-memory",
  "rkyv",
  "themis-topology",
@@ -936,7 +946,7 @@ name = "hermes-simd-intrinsics"
 version = "0.10.0"
 source = "git+https://github.com/ryancinsight/hermes.git#87832abef93a3faa187341fc843d80876f2f7664"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "hermes-simd-core",
  "hermes-simd-macros",
 ]
@@ -1168,7 +1178,7 @@ name = "metis-platform"
 version = "0.5.0"
 source = "git+https://github.com/ryancinsight/metis.git?rev=b20399c1a2888b5c404ac05d8dd9851fe4412d7e#b20399c1a2888b5c404ac05d8dd9851fe4412d7e"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "hermes-simd",
  "metis-core",
  "moirai-async",

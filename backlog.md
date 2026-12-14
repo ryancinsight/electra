@@ -3,7 +3,9 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.9.20.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+**Workspace version: 0.10.0.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+
+The 0.10.0 minor moves the provider cohort to Aequitas 0.11.0 and Eunomia 0.13.0. Electra Network, AC, Circuit and Board Field expose Aequitas quantities and Eunomia `Complex64` in their public APIs, so the breaking provider minors advance those four crates to 0.10.0. Electra Board and Electra Schematic have no provider dependency and stay at 0.9.20. No Electra source or test changed: Electra uses no integer-element complex numbers, no Eunomia `I8`, `I16` or `I32` elements, custom `AbsoluteTolerance` epsilons, or `f32` conversions through scaled units (its `f32` fixture uses base SI units), and every workspace and integration test passes unchanged. Athena Core 0.4.0 still requires Eunomia ^0.12.1, so the lock carries both Eunomia minors until Athena moves to 0.13. [Release checklist](docs/checklist.md#v01)
 
 The 0.9.20 patch sizes the reusable Athena GMRES basis to the iteration budget. For a 50,000-element fixture and a one-step budget, peak heap during sweep preparation falls by 9,603,000 bytes. [Krylov workspace measurements](docs/resource-budgets.md#budget-sized-mna-krylov-bases-in-0920)
 
