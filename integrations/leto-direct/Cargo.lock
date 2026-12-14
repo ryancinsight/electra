@@ -23,7 +23,17 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa1c7df9ce6ddf18b2f205cc24a2d9ce665434362dd015453b63f02283c3f619"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
+ "typenum",
+]
+
+[[package]]
+name = "aequitas"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e3faed630fb2e7b938e5aea5164ac71cfb2a562ee6935e810d930ac2e18c7a"
+dependencies = [
+ "eunomia 0.13.0",
  "typenum",
 ]
 
@@ -42,7 +52,7 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f4010fb6b71e1c733e80749846f352e68ee1c5d2b6460194bca735eb2418658"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
 ]
 
 [[package]]
@@ -133,18 +143,18 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "electra-ac"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.11.0",
  "electra-network",
- "eunomia",
+ "eunomia 0.13.0",
 ]
 
 [[package]]
 name = "electra-circuit"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.11.0",
  "athena-core",
  "electra-ac",
  "electra-network",
@@ -162,9 +172,9 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.11.0",
 ]
 
 [[package]]
@@ -183,6 +193,16 @@ dependencies = [
  "eunomia-derive",
  "libm",
  "rkyv",
+]
+
+[[package]]
+name = "eunomia"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602c8f4215e0869681cee0ad6107f84df243e21999764ea95fec66d7dfa5e32a"
+dependencies = [
+ "bytemuck",
+ "libm",
 ]
 
 [[package]]
@@ -258,7 +278,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd1feb445f55967cbf6bc3537a151409934dbf7a593f06a443d9672dc7991c11"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "hermes-simd-core",
  "hermes-simd-intrinsics",
  "hermes-simd-macros",
@@ -273,7 +293,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5161b72190051bfdfd03352a92770023d1e7f84e1502fcfc1b25c657f2b1d2d"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "mnemosyne-memory",
  "rkyv",
  "themis-topology",
@@ -285,7 +305,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73ee40db3eb820402b7bcfa2999e355488766a4fd35b45865d7907cbde0f1c2a"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "hermes-simd-core",
  "hermes-simd-macros",
 ]
@@ -344,8 +364,8 @@ version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc2dcc1b2fb90e6f8f3c53de0ca975914b26219cacb10dea87a59c3fa8e0d1a"
 dependencies = [
- "aequitas",
- "eunomia",
+ "aequitas 0.5.0",
+ "eunomia 0.12.1",
  "mnemosyne-memory",
  "serde",
  "thiserror",
@@ -357,7 +377,7 @@ version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a00c590edea971a5c6130fee3d3a9c9e03b2cd7c6b3606f5b5fe81984105525"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "hermes-simd",
  "leto",
  "serde",
@@ -431,7 +451,7 @@ version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "713caef28430481ed55d99942e341084f00b9eeaf59b3bece4d124ac13979ce5"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "libc",
  "loom",
  "mnemosyne-backend",
@@ -503,7 +523,7 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6b4ad8c809bc1f7e27b606aee09006808039b27a5f33c469c5f82a1bd1f62c7"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "mnemosyne-arena",
  "mnemosyne-backend",
  "mnemosyne-decay",

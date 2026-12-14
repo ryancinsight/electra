@@ -8,8 +8,18 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa1c7df9ce6ddf18b2f205cc24a2d9ce665434362dd015453b63f02283c3f619"
 dependencies = [
- "eunomia",
+ "eunomia 0.12.1",
  "serde",
+ "typenum",
+]
+
+[[package]]
+name = "aequitas"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e3faed630fb2e7b938e5aea5164ac71cfb2a562ee6935e810d930ac2e18c7a"
+dependencies = [
+ "eunomia 0.13.0",
  "typenum",
 ]
 
@@ -35,18 +45,18 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.11.0",
  "electra-network",
- "eunomia",
+ "eunomia 0.13.0",
 ]
 
 [[package]]
 name = "electra-network"
-version = "0.9.20"
+version = "0.10.0"
 dependencies = [
- "aequitas",
+ "aequitas 0.11.0",
 ]
 
 [[package]]
@@ -65,6 +75,16 @@ checksum = "3555339ae7116eb610fafe44da23aedf0389b58d725d75a959fed659d010f0a7"
 dependencies = [
  "bytemuck",
  "eunomia-derive",
+ "libm",
+]
+
+[[package]]
+name = "eunomia"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602c8f4215e0869681cee0ad6107f84df243e21999764ea95fec66d7dfa5e32a"
+dependencies = [
+ "bytemuck",
  "libm",
 ]
 
@@ -90,8 +110,8 @@ name = "kwavers-driver"
 version = "0.5.1"
 source = "git+https://github.com/ryancinsight/kwavers.git?rev=34fa3f47ae07e28d433b10a22c746f2c982e042e#34fa3f47ae07e28d433b10a22c746f2c982e042e"
 dependencies = [
- "aequitas",
- "eunomia",
+ "aequitas 0.5.0",
+ "eunomia 0.12.1",
  "serde_json",
  "thiserror",
 ]
