@@ -2,7 +2,7 @@
 
 use metis_platform::Rect;
 
-use super::{FacetMesh, Point3, RenderError, is_copper};
+use super::{FacetMesh, Millimetre, Point3, RenderError, is_copper};
 
 #[derive(Clone, Copy)]
 /// Pixel rectangle reserving labels around a geometry viewport.
@@ -51,8 +51,10 @@ struct Vec3 {
 
 impl Vec3 {
     fn dot(self, point: Point3) -> f64 {
-        self.x
-            .mul_add(point.x, self.y.mul_add(point.y, self.z * point.z))
+        let x = point.x.millimetres();
+        let y = point.y.millimetres();
+        let z = point.z.millimetres();
+        self.x.mul_add(x, self.y.mul_add(y, self.z * z))
     }
 
     fn normalized(self) -> Self {
@@ -137,14 +139,14 @@ impl Bounds3 {
     /// Rejects an empty mesh or non-finite coordinates.
     pub fn from_mesh(mesh: &FacetMesh) -> Result<Self, RenderError> {
         let mut min = Point3 {
-            x: f64::INFINITY,
-            y: f64::INFINITY,
-            z: f64::INFINITY,
+            x: Millimetre::from_millimetres(f64::INFINITY),
+            y: Millimetre::from_millimetres(f64::INFINITY),
+            z: Millimetre::from_millimetres(f64::INFINITY),
         };
         let mut max = Point3 {
-            x: f64::NEG_INFINITY,
-            y: f64::NEG_INFINITY,
-            z: f64::NEG_INFINITY,
+            x: Millimetre::from_millimetres(f64::NEG_INFINITY),
+            y: Millimetre::from_millimetres(f64::NEG_INFINITY),
+            z: Millimetre::from_millimetres(f64::NEG_INFINITY),
         };
         let mut any = false;
         for point in mesh
@@ -316,7 +318,15 @@ impl BodyFilter {
 #[cfg(test)]
 mod tests {
     use super::{BodyFilter, Bounds3, Camera, Projection};
-    use crate::mechanical::{FacetMesh, Point3};
+    use crate::mechanical::{FacetMesh, Millimetre, Point3};
+
+    fn at(x: f64, y: f64, z: f64) -> Point3 {
+        Point3 {
+            x: Millimetre::from_millimetres(x),
+            y: Millimetre::from_millimetres(y),
+            z: Millimetre::from_millimetres(z),
+        }
+    }
     use metis_platform::Rect;
 
     #[test]
@@ -328,14 +338,7 @@ mod tests {
         let extent = Bounds3::from_mesh(&mesh)
             .expect("finite mesh bounds")
             .extent();
-        assert_eq!(
-            extent,
-            Point3 {
-                x: 4.0,
-                y: 4.0,
-                z: 0.0
-            }
-        );
+        assert_eq!(extent, at(4.0, 4.0, 0.0));
         let projection = Projection::fit(
             &mesh,
             Camera::TOP,
@@ -343,16 +346,8 @@ mod tests {
             BodyFilter::All,
         )
         .expect("finite top projection");
-        let lower_left = projection.point(Point3 {
-            x: -1.0,
-            y: -2.0,
-            z: 0.0,
-        });
-        let upper_right = projection.point(Point3 {
-            x: 3.0,
-            y: 2.0,
-            z: 0.0,
-        });
+        let lower_left = projection.point(at(-1.0, -2.0, 0.0));
+        let upper_right = projection.point(at(3.0, 2.0, 0.0));
         assert!(lower_left.x < upper_right.x);
         assert!(lower_left.y > upper_right.y);
         assert_eq!((lower_left.depth, upper_right.depth), (0.0, 0.0));

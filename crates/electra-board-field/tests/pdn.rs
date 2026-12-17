@@ -81,7 +81,9 @@ fn trace(geometry: Geometry, bom: [Part; 2]) -> Vec<Complex64> {
 
 fn independent(geometry: Geometry, bom: [Part; 2], hz: f64) -> Complex64 {
     let resistance = 2.0 * RHO * 1.6e-3 / (std::f64::consts::PI * geometry.0 * 20e-6);
-    let inductance = 4.0e-7 * 1.6e-3 * (geometry.1 / geometry.0).acosh();
+    let permeability = aequitas::systems::si::constants::VACUUM_PERMEABILITY.into_base();
+    let inductance =
+        permeability * 1.6e-3 / std::f64::consts::PI * (geometry.1 / geometry.0).acosh();
     let omega = std::f64::consts::TAU * hz;
     let admittance = bom.into_iter().fold(Complex64::default(), |sum, part| {
         let z = Complex64::new(

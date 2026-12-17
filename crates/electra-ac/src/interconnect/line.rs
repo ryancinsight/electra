@@ -1,9 +1,9 @@
 use super::CoaxSection;
+use crate::angular::angular;
 use crate::{
     Capacitance, Complex64, ElectricConductance, ElectricalImpedance, Frequency, Inductance,
     Length, Time,
 };
-use std::f64::consts::TAU;
 
 /// Uniform line described by its four integrated RLGC parameters over the route.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +66,7 @@ impl Line {
     /// Solve the telegrapher equations at positive frequency with equal real port references.
     /// Uses the decaying travelling wave so long attenuating routes do not overflow cosh.
     pub fn at(self, frequency: Frequency, reference: ElectricalImpedance) -> Option<TwoPort> {
-        let w = TAU * frequency.into_base();
+        let w = angular(frequency).into_base();
         let reference = reference.into_base();
         if !w.is_finite() || w <= 0. || !reference.is_finite() || reference <= 0. {
             return None;

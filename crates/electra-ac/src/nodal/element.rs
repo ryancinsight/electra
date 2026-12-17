@@ -1,6 +1,6 @@
 use super::StampError;
+use crate::angular::{capacitor_susceptance, inductor_susceptance};
 use crate::{Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance};
-use core::f64::consts::TAU;
 
 /// Frequency-independent passive device. Resistor conductance is cached at construction.
 #[derive(Clone, Copy, Debug)]
@@ -50,29 +50,16 @@ impl PassiveElement {
         let b = match self.0 {
             Model::Resistor(g) => return Ok(Complex64::from(g.into_base())),
             Model::Capacitor(c) => {
-                let c = c.into_base();
-                if hz == 0. || c == 0. {
+                if hz == 0. || c.into_base() == 0. {
                     return Ok(Complex64::default());
                 }
-                // Scale the larger factor first to retain tiny positive products.
-                let product = hz * c;
-                if product < f64::MIN_POSITIVE {
-                    (TAU * hz.max(c)) * hz.min(c)
-                } else {
-                    TAU * product
-                }
+                capacitor_susceptance(f, c)
             }
             Model::Inductor(l) => {
                 if hz == 0. {
                     return Err(StampError::DcInductor);
                 }
-                let l = l.into_base();
-                let product = hz * l;
-                if product.is_infinite() {
-                    -(TAU.recip() / hz.max(l)) / hz.min(l)
-                } else {
-                    -TAU.recip() / product
-                }
+                inductor_susceptance(f, l)
             }
         };
         if !b.is_finite() || b == 0. {

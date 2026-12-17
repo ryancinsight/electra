@@ -5,9 +5,15 @@ use electra_ac::{
 };
 use electra_board::board::Track;
 
-/// Material resistivity in Ω m, at the ambient reference temperature.
+/// Material resistivity in Ω·m, at the ambient reference temperature.
+///
+/// Aequitas 0.12 has no named electrical-resistivity quantity. This alias is
+/// the impedance–length product, so a resistance still divides it by a length.
 pub type Resistivity = <ElectricalImpedance as std::ops::Mul<Length>>::Output;
 /// Effective path resistance to ambient in K/W.
+///
+/// Aequitas 0.12 has no named thermal-resistance quantity. This alias is the
+/// temperature-difference per power already produced by the thermal law.
 pub type ThermalResistance = <TemperatureDifference as std::ops::Div<Power>>::Output;
 
 /// Steady-state result for one uniform copper segment.
@@ -31,8 +37,8 @@ pub fn solve(
     theta: ThermalResistance,
     current: ElectricCurrent,
 ) -> Option<RailSample> {
-    let length = track.start.euclid(track.end) * 1e-9;
-    let width = track.width.to_mm() * 1e-3;
+    let length = track.start.euclid(track.end).length().into_base();
+    let width = track.width.length().into_base();
     let (t, rho, alpha, theta, i) = (
         thickness.into_base(),
         resistivity.into_base(),

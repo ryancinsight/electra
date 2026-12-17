@@ -4,8 +4,29 @@ use electra_schematic::PinId;
 use metis_core::input::{Key, PointerDrag, PointerDragError};
 use std::borrow::Cow;
 
+/// Horizontal extent of the pin list, in device pixels.
+///
+/// Distinct from [`RowHeightPx`] so the two constructor arguments cannot be
+/// exchanged. Logical-versus-device pixel calibration stays with Metis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListWidthPx(pub f64);
+
+/// Height of one pin row, in device pixels.
+///
+/// Distinct from [`ListWidthPx`] so the two constructor arguments cannot be
+/// exchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowHeightPx(pub f64);
+
 /// Focus and press capture over a borrowed list of visible pin rows.
 /// Rows begin at local y=0 and have equal positive height.
+///
+/// ```compile_fail,E0308
+/// use electra_metis_probe::{ListWidthPx, PinList, RowHeightPx};
+/// use electra_schematic::PinId;
+/// let rows = [PinId { instance: 1, pin: 1 }];
+/// let _ = PinList::new(&rows, RowHeightPx(22.0), ListWidthPx(360.0));
+/// ```
 pub struct PinList<'a> {
     rows: Cow<'a, [PinId]>,
     width: f64,
@@ -16,7 +37,9 @@ pub struct PinList<'a> {
 
 impl<'a> PinList<'a> {
     /// Construct a hit-testable region with a finite width and row height.
-    pub fn new(rows: &'a [PinId], width: f64, row_height: f64) -> Option<Self> {
+    pub fn new(rows: &'a [PinId], width: ListWidthPx, row_height: RowHeightPx) -> Option<Self> {
+        let width = width.0;
+        let row_height = row_height.0;
         (width.is_finite() && width > 0.0 && row_height.is_finite() && row_height > 0.0).then_some(
             Self {
                 rows: Cow::Borrowed(rows),

@@ -45,9 +45,9 @@ impl SeriesCapacitor {
 
     /// Rectangular impedance for a strictly positive frequency under exp(+jωt).
     pub(super) fn impedance(self, frequency: Frequency) -> Result<Complex64, BankError> {
-        let inductive: ElectricalImpedance = (frequency * self.esl) * std::f64::consts::TAU;
-        let susceptance: ElectricConductance =
-            (frequency * self.capacitance) * std::f64::consts::TAU;
+        let tau = crate::angular::cycle();
+        let inductive: ElectricalImpedance = (frequency * self.esl) * tau;
+        let susceptance: ElectricConductance = (frequency * self.capacitance) * tau;
         let capacitive = susceptance.into_base().recip();
         let reactance = inductive.into_base() - capacitive;
         if !reactance.is_finite()

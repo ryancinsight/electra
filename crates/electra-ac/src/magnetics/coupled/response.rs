@@ -28,18 +28,7 @@ pub(super) fn reactance(
     f: Frequency,
     inductance: Inductance,
 ) -> Result<ElectricalImpedance, MagneticError> {
-    let product: ElectricalImpedance = f * inductance;
-    let tau = std::f64::consts::TAU;
-    let x = if product.into_base() < f64::MIN_POSITIVE {
-        // Round only after the angular factor when fL is subnormal.
-        if f.into_base() >= inductance.into_base() {
-            (f * tau) * inductance
-        } else {
-            f * (inductance * tau)
-        }
-    } else {
-        product * tau
-    };
+    let x = crate::angular::inductive_reactance(f, inductance);
     if x.as_base().is_finite() && x.into_base() > 0. {
         Ok(x)
     } else {

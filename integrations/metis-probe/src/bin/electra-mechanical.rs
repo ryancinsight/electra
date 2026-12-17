@@ -2,6 +2,7 @@
 
 use std::{env, path::PathBuf, process::ExitCode};
 
+use aequitas::systems::si::units::Millimeter;
 use electra_metis_probe::mechanical::{FacetMesh, MechanicalRenderer};
 use iris::render::RenderBackend;
 
@@ -51,9 +52,9 @@ fn main() -> ExitCode {
         stats.bodies,
         stats.triangles,
         stats.mesh_pixels,
-        stats.width_mm,
-        stats.height_mm,
-        stats.depth_mm,
+        stats.width.in_unit::<Millimeter>(),
+        stats.height.in_unit::<Millimeter>(),
+        stats.depth.in_unit::<Millimeter>(),
         output.display()
     );
     ExitCode::SUCCESS

@@ -1,4 +1,6 @@
 use super::Overlay;
+use aequitas::systems::si::units::{Meter, Millimeter};
+use aequitas::unit::prefixes::{Micro, Prefixed};
 use electra_ac::*;
 use electra_board::{
     board::{LayerId, NetId, Track},
@@ -25,10 +27,10 @@ impl RailMap {
         let mut map = Self {
             shape: [h.parse().ok()?, w.parse().ok()?],
             origin: [
-                Length::from_base(number(x)? * 1e-3),
-                Length::from_base(number(y)? * 1e-3),
+                Length::from_unit::<Millimeter>(number(x)?),
+                Length::from_unit::<Millimeter>(number(y)?),
             ],
-            pitch: Length::from_base(number(pitch)? * 1e-3),
+            pitch: Length::from_unit::<Millimeter>(number(pitch)?),
             nets: vec![],
             volts: vec![],
             rise: vec![],
@@ -44,7 +46,7 @@ impl RailMap {
             };
             let sample = solve(
                 &track,
-                Length::from_base(number(thickness)? * 1e-6),
+                Length::from_unit::<Prefixed<Micro, Meter>>(number(thickness)?),
                 Resistivity::from_base(number(rho)?),
                 ReciprocalTemperature::from_base(number(alpha)?),
                 ThermalResistance::from_base(number(theta)?),

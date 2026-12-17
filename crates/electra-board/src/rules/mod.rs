@@ -2,7 +2,7 @@
 pub mod contact;
 use crate::{
     board::{NetId, Track},
-    geom::Nm,
+    geom::{Nm, NmF64},
 };
 /// Capture and layout share the identifier independently of the constraint's display name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,16 +23,16 @@ pub struct PairRule {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PairMargins {
     /// Positive then negative member lengths.
-    pub lengths: [f64; 2],
+    pub lengths: [NmF64; 2],
     /// Maximum allowed length minus the longer measured member.
-    pub length: f64,
+    pub length: NmF64,
     /// Allowed skew minus the absolute length difference.
-    pub skew: f64,
+    pub skew: NmF64,
 }
 /// Accumulated centreline lengths for exactly one rule.
 pub struct PairSweep<'a> {
     rule: &'a PairRule,
-    lengths: [f64; 2],
+    lengths: [NmF64; 2],
 }
 impl PairRule {
     /// Validate the rule once and start a constant-storage scan.
@@ -42,7 +42,7 @@ impl PairRule {
         }
         Ok(PairSweep {
             rule: self,
-            lengths: [0.; 2],
+            lengths: [NmF64::ZERO; 2],
         })
     }
     /// Measure the existing copper in its iteration order.
@@ -67,13 +67,14 @@ impl PairSweep<'_> {
     /// Return signed margins. An unrouted conductor is an error.
     pub fn finish(self) -> Result<PairMargins, &'static str> {
         let lengths = self.lengths;
-        if lengths.contains(&0.) {
+        if lengths.iter().any(|length| length.nanometres() == 0.0) {
             return Err("unrouted pair member");
         }
+        let difference = (lengths[0] - lengths[1]).abs();
         Ok(PairMargins {
             lengths,
-            length: self.rule.length.0 as f64 - lengths[0].max(lengths[1]),
-            skew: self.rule.skew.0 as f64 - (lengths[0] - lengths[1]).abs(),
+            length: NmF64::from_nanometres(self.rule.length.0 as f64) - lengths[0].max(lengths[1]),
+            skew: NmF64::from_nanometres(self.rule.skew.0 as f64) - difference,
         })
     }
 }

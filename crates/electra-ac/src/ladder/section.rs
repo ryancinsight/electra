@@ -24,7 +24,7 @@ impl Stage {
         let series =
             upstream + ElectricalImpedance::from_base(Complex64::from(self.series.into_base()));
         let susceptance: ElectricConductance =
-            (frequency * self.capacitance) * core::f64::consts::TAU;
+            (frequency * self.capacitance) * crate::angular::cycle();
         let admittance = ElectricConductance::from_base(Complex64::new(
             self.load.into_base(),
             susceptance.into_base(),

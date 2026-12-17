@@ -4,9 +4,16 @@ use super::Triangle;
 
 pub(super) fn collinear(triangle: Triangle) -> bool {
     let [a, b, c] = triangle.vertices;
-    zero_area([a.x, b.x, c.x], [a.y, b.y, c.y])
-        && zero_area([a.y, b.y, c.y], [a.z, b.z, c.z])
-        && zero_area([a.z, b.z, c.z], [a.x, b.x, c.x])
+    zero_area(
+        [a.x.millimetres(), b.x.millimetres(), c.x.millimetres()],
+        [a.y.millimetres(), b.y.millimetres(), c.y.millimetres()],
+    ) && zero_area(
+        [a.y.millimetres(), b.y.millimetres(), c.y.millimetres()],
+        [a.z.millimetres(), b.z.millimetres(), c.z.millimetres()],
+    ) && zero_area(
+        [a.z.millimetres(), b.z.millimetres(), c.z.millimetres()],
+        [a.x.millimetres(), b.x.millimetres(), c.x.millimetres()],
+    )
 }
 
 // Each finite IEEE-754 value is sign × significand × 2^(shift − 1074).

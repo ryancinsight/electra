@@ -1,7 +1,13 @@
 //! Triangulated mechanical assembly preview on the Iris/Metis render seam.
 
-use std::{fmt, io, path::Path};
+use std::{
+    fmt, io,
+    ops::{Add, Mul, Sub},
+    path::Path,
+};
 
+use aequitas::systems::si::units::Millimeter;
+use electra_ac::Length;
 use metis_platform::Framebuffer;
 
 mod annotation;
@@ -15,15 +21,98 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+/// One assembly coordinate stored in millimetres, the facet-file unit.
+///
+/// Projection kernels read [`Millimetre::millimetres`](Self::millimetres) and
+/// do not rescale each vertex. [`Millimetre::length`](Self::length) is the
+/// conversion into metres.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct Millimetre(f64);
+
+impl Millimetre {
+    /// A coordinate that is already expressed in millimetres.
+    #[inline]
+    #[must_use]
+    pub const fn from_millimetres(millimetres: f64) -> Self {
+        Self(millimetres)
+    }
+
+    /// The stored millimetre count, unchanged from the facet file.
+    #[inline]
+    #[must_use]
+    pub const fn millimetres(self) -> f64 {
+        self.0
+    }
+
+    /// This coordinate as an SI length.
+    #[inline]
+    #[must_use]
+    pub fn length(self) -> Length {
+        Length::from_unit::<Millimeter>(self.0)
+    }
+
+    /// Whether the stored value is finite.
+    #[inline]
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+
+    /// The smaller coordinate. `NaN` follows `f64::min`.
+    #[inline]
+    #[must_use]
+    pub fn min(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+
+    /// The larger coordinate. `NaN` follows `f64::max`.
+    #[inline]
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+}
+
+impl Add for Millimetre {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+
+impl Sub for Millimetre {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+
+impl Mul<f64> for Millimetre {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: f64) -> Self {
+        Self(self.0 * rhs)
+    }
+}
+
+impl fmt::Display for Millimetre {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
 /// One point in the source assembly, measured in millimetres.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point3 {
     /// X coordinate in millimetres.
-    pub x: f64,
+    pub x: Millimetre,
     /// Y coordinate in millimetres.
-    pub y: f64,
+    pub y: Millimetre,
     /// Z coordinate in millimetres.
-    pub z: f64,
+    pub z: Millimetre,
 }
 
 /// One nondegenerate surface facet.
@@ -151,12 +240,12 @@ pub struct PreviewStats {
     pub bodies: usize,
     /// Number of triangulated facets presented.
     pub triangles: usize,
-    /// Assembly extent along X in millimetres.
-    pub width_mm: f64,
-    /// Assembly extent along Y in millimetres.
-    pub height_mm: f64,
-    /// Assembly extent along Z in millimetres.
-    pub depth_mm: f64,
+    /// Assembly extent along X.
+    pub width: Length,
+    /// Assembly extent along Y.
+    pub height: Length,
+    /// Assembly extent along Z.
+    pub depth: Length,
     /// Pixels whose depth buffer accepted a mesh fragment.
     pub mesh_pixels: usize,
 }
