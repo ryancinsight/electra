@@ -64,8 +64,11 @@ jobs:
           tool: cargo-semver-checks@0.51.0
       - name: Check all six libraries against the frozen beta API
         run: |
+          # The manifest version selects the semver class. For 0.y.z, Cargo
+          # treats a bump of y as incompatible, so a breaking board or AC
+          # change is checked as that bump rather than as a patch.
           cargo +1.97.0 semver-checks check-release --workspace \
-            --baseline-rev 19ace5b7001efcba9b2b6aa8584023a82ad96c96 --release-type patch
+            --baseline-rev 19ace5b7001efcba9b2b6aa8584023a82ad96c96
       - name: Preserve verified packages and checksums
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

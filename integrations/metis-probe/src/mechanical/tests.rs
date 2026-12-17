@@ -50,7 +50,7 @@ fn schema_preserves_named_body_facets_and_extents() {
     assert_eq!(mesh.bodies[0].name, "copper_top");
     assert_eq!(mesh.bodies[1].name, "board");
     assert_eq!(mesh.bodies[7].name, "shield-can");
-    assert_eq!(mesh.bodies[5].triangles[0].vertices[2].z, 4.2);
+    assert_eq!(mesh.bodies[5].triangles[0].vertices[2].z.millimetres(), 4.2);
 }
 
 #[test]
@@ -82,9 +82,27 @@ fn top_projection_uses_depth_instead_of_body_order() {
     assert_eq!(pixel(first.framebuffer(), 500, 360), top_color);
     assert_eq!(first.stats().bodies, 8);
     assert_eq!(first.stats().triangles, 15);
-    assert_eq!(first.stats().width_mm, 20.0);
-    assert_eq!(first.stats().height_mm, 10.0);
-    assert_eq!(first.stats().depth_mm, 5.2);
+    assert_eq!(
+        first
+            .stats()
+            .width
+            .in_unit::<aequitas::systems::si::units::Millimeter>(),
+        20.0
+    );
+    assert_eq!(
+        first
+            .stats()
+            .height
+            .in_unit::<aequitas::systems::si::units::Millimeter>(),
+        10.0
+    );
+    assert_eq!(
+        first
+            .stats()
+            .depth
+            .in_unit::<aequitas::systems::si::units::Millimeter>(),
+        5.2
+    );
     assert!(first.stats().mesh_pixels > 100_000);
 
     for body in &mut mesh.bodies {
@@ -96,7 +114,7 @@ fn top_projection_uses_depth_instead_of_body_order() {
         if let Some(z) = replacement {
             for triangle in &mut body.triangles {
                 for vertex in &mut triangle.vertices {
-                    vertex.z = z;
+                    vertex.z = super::Millimetre::from_millimetres(z);
                 }
             }
         }

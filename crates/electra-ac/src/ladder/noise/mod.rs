@@ -1,6 +1,7 @@
 //! Independent Johnson–Nyquist sources in a loaded RC ladder.
 mod density;
 mod stage;
+pub use aequitas::systems::si::spectral::{SpectralRoot, VoltageAmplitudeSpectralDensity};
 pub use density::VoltageNoisePsd;
 pub use stage::{NoiseError, ThermalStage};
 

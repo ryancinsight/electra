@@ -1,12 +1,11 @@
 //! Board-geometry parasitics for capacitor-bank comparisons.
+use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
 use electra_ac::{
-    Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, Length,
+    AngularFrequency, Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, Length,
     pdn::{BankError, SeriesCapacitor},
 };
 
 use crate::rail::Resistivity;
-
-const VACUUM_PERMEABILITY: f64 = 4.0e-7 * std::f64::consts::PI;
 
 /// Invalid geometry, component input, or unrepresentable impedance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +65,9 @@ impl ViaPair {
         if pitch <= drill {
             return Err(PdnError::ViaClearance);
         }
+        let permeability = VACUUM_PERMEABILITY.into_base();
         let resistance = 2.0 * rho * length / (std::f64::consts::PI * drill * plating);
-        let inductance =
-            VACUUM_PERMEABILITY * length / std::f64::consts::PI * (pitch / drill).acosh();
+        let inductance = permeability * length / std::f64::consts::PI * (pitch / drill).acosh();
         // Reject finite inputs whose derived parasitic was erased by underflow.
         if ![resistance, inductance]
             .into_iter()
@@ -91,7 +90,9 @@ impl ViaPair {
         if !frequency.is_finite() || frequency <= 0.0 {
             return Err(PdnError::DynamicRange);
         }
-        let reactance = std::f64::consts::TAU * frequency * self.inductance.into_base();
+        let reactance = AngularFrequency::from_frequency(Frequency::from_base(frequency))
+            .into_base()
+            * self.inductance.into_base();
         if !reactance.is_finite() || reactance <= 0.0 {
             return Err(PdnError::DynamicRange);
         }

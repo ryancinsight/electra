@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::{FacetMesh, MeshBody, MeshError, Point3, Triangle};
+use super::{FacetMesh, MeshBody, MeshError, Millimetre, Point3, Triangle};
 
 pub(super) fn parse(source: &str) -> Result<FacetMesh, MeshError> {
     let mut header_seen = false;
@@ -111,9 +111,9 @@ fn point(values: &[f64]) -> Point3 {
         unreachable!("invariant: point receives exactly three parsed coordinates")
     };
     Point3 {
-        x: *x,
-        y: *y,
-        z: *z,
+        x: Millimetre::from_millimetres(*x),
+        y: Millimetre::from_millimetres(*y),
+        z: Millimetre::from_millimetres(*z),
     }
 }
 

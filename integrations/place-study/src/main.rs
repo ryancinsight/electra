@@ -1,6 +1,9 @@
 //! Compare placement policies on a fixed physical network and driver router.
 mod input;
 mod research;
+use aequitas::systems::si::dimensions;
+use aequitas::systems::si::units::{Millimeter, Nanometer};
+use aequitas::unit::LinearUnit;
 use kwavers_driver::{
     board::{LayerId, NetClassKind},
     cost::RoutingCost,
@@ -68,11 +71,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let result = router.route_with_obstacles(&pins.terminals, &pins.obstacles);
     router.apply_to_board(&mut data.board, &pins.terminals, &result, &rules);
+    let millimetres_per_nanometre = <Nanometer as LinearUnit<dimensions::Length>>::SCALE
+        / <Millimeter as LinearUnit<dimensions::Length>>::SCALE;
     let length: f64 = data
         .board
         .tracks
         .iter()
-        .map(|t| t.start.euclid(t.end) * 1e-6)
+        .map(|t| t.start.euclid(t.end) * millimetres_per_nanometre)
         .sum();
     let lvs = kwavers_driver::verify::lvs(&data.board);
     let connected = result.routes.iter().filter(|r| r.connected).count();

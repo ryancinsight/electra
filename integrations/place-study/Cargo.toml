@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+aequitas = { version = "0.12.0", default-features = false }
 kwavers-driver = { git = "https://github.com/ryancinsight/kwavers.git", rev = "34fa3f47ae07e28d433b10a22c746f2c982e042e" }
 
 [dev-dependencies]

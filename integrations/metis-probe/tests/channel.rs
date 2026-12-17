@@ -4,7 +4,7 @@ use electra_ac::{
     Stage,
 };
 use electra_iris_ac::{ShuntTerminal, probe::ProbeTable, visit_rc_probe};
-use electra_metis_probe::{PinEditor, PinList};
+use electra_metis_probe::{ListWidthPx, PinEditor, PinList, RowHeightPx};
 use electra_schematic::{
     ModelBinding, NetId, PackageFinding, Pin, PinId, PinMap, PlacementError, Role, Schematic,
 };
@@ -76,7 +76,7 @@ fn two_channel_block_fault_audit_and_metis_iris_replay() {
     project.check_package(21, &contract, &contract, |f| panic!("{f:?}"));
 
     let rows = [id(12, 1), id(22, 1)];
-    let mut list = PinList::new(&rows, 160., 24.).unwrap();
+    let mut list = PinList::new(&rows, ListWidthPx(160.), RowHeightPx(24.)).unwrap();
     list.press([12., 36.]).unwrap();
     list.release([12., 36.]).unwrap();
     // Start the edit replay with the B load disconnected. Restore it to the
