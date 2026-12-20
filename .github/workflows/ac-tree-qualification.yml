@@ -53,6 +53,7 @@ jobs:
           cargo +1.97.0 test --locked --manifest-path "$manifest"
           cargo +1.97.0 clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
       - name: Build exact baseline and candidate with the same harness
+        id: build
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/electra-base"
@@ -81,8 +82,9 @@ jobs:
           {
             /usr/bin/python3 integrations/leto-direct/scripts/verify-tree.py "$solver"
             /usr/bin/python3 integrations/leto-direct/scripts/verify-tree.py "$solver" --ring
-          } | tee "$RUNNER_TEMP/ac-tree-evidence/existing-sparse-reference.txt"
+          } 2>&1 | tee "$RUNNER_TEMP/ac-tree-evidence/existing-sparse-reference.txt"
       - name: Compare same-host release solves and heap traffic
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           /usr/bin/python3 integrations/leto-direct/scripts/qualify-ac-tree.py \

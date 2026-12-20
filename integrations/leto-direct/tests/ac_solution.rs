@@ -459,3 +459,34 @@ fn near_resonant_passive_trees_match_analytical_kcl_across_dense_limit() {
         }
     }
 }
+
+#[test]
+fn distributed_weak_leaf_tree_recovers_identical_loaded_hubs() {
+    let inductance: f64 = 1.0101010101010102;
+    let a = inductance.recip();
+    let delta = 1. - a;
+    // Each hub has the same independent two-equation solution, so the
+    // inter-hub resistors carry zero current even in the large tree.
+    let hub = Complex64::new(a * a, -a * delta);
+    let hub = hub / Complex64::from(a * a + delta * delta);
+    let leaf = Complex64::new(hub.re + hub.im, hub.im - hub.re);
+    let mut text = String::from("Vdrive drive 0 AC 1\n");
+    for i in 0..1023 {
+        text.push_str(&format!(
+            "Rg{i} hub{i} 0 1\nC{i} hub{i} leaf{i} 1\nL{i} drive leaf{i} {inductance}\n"
+        ));
+        if i > 0 {
+            text.push_str(&format!("Rt{i} hub{i} hub{} 1\n", (i - 1) / 2));
+        }
+    }
+    let deck = parse_ac(&text).unwrap();
+    let point = solve(&deck, Frequency::from_base(TAU.recip())).unwrap();
+    for (name, voltage) in deck.nodes().iter().zip(&point.volts) {
+        if name.starts_with("hub") {
+            near(voltage.into_base(), hub);
+        } else if name.starts_with("leaf") {
+            near(voltage.into_base(), leaf);
+        }
+    }
+    assert!(point.residual.into_base() < 1e-12);
+}
