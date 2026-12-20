@@ -12,6 +12,7 @@ pub(super) struct Step<E> {
 pub(super) enum Recovery {
     Scalar(Step<[Option<(usize, Complex64)>; 2]>),
     Constraint(Step<Vec<(usize, Complex64)>>),
+    PivotedLeaf(Step<Vec<(usize, Complex64)>>),
 }
 
 fn recover(
@@ -46,7 +47,7 @@ impl Recovery {
                 free,
                 volts,
             ),
-            Self::Constraint(s) => {
+            Self::Constraint(s) | Self::PivotedLeaf(s) => {
                 recover(s.slot, s.diagonal, s.rhs, s.edges.into_iter(), free, volts)
             }
         }

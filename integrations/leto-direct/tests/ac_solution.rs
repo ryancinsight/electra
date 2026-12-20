@@ -367,3 +367,126 @@ fn center_seeded_cylinder_recovers_axial_voltage_gradient() {
     }
     assert_eq!(checked, 1220);
 }
+
+#[test]
+fn near_resonant_passive_trees_match_analytical_kcl_across_dense_limit() {
+    // Independent two-equation oracle: after eliminating the symmetric
+    // resistive leaves analytically, G = 1 + leaves/2000, a = 1/(wL),
+    // b = wC, and the free-node KCL equations are
+    // (G + jb) * hub - jb * leaf = 0
+    // -jb * hub + j(b - a) * leaf = -ja.
+    // Solve these without ever dividing by the weak leaf pivot (b - a).
+    for (hz, inductance, capacitance, cap_literal) in [
+        (1000., 1e-3, 25.33029591058444e-6, "25.33029591058444u"),
+        (1000., 1e-3, 25.330296e-6, "25.330296u"),
+        (1000., 1e-3, 25.3302958e-6, "25.3302958u"),
+        (1000., 1e-3, 50e-6, "50u"),
+        (TAU.recip(), 1., 1., "1"),
+    ] {
+        let f = Frequency::from_base(hz);
+        let a = (TAU * hz * inductance).recip();
+        let b = TAU * hz * capacitance;
+        for leaves in [126, 127, 511] {
+            let g = 1. + f64::from(leaves) / 2000.;
+            let t = (b - a) * g / b;
+            let denominator = a * a + t * t;
+            let hub = Complex64::new(a * a / denominator, -a * t / denominator);
+            let leaf = Complex64::new(hub.re + hub.im * g / b, hub.im - hub.re * g / b);
+            for leaf_first in [false, true] {
+                for add_loop in [false, true] {
+                    let mut text = String::from("V1 in 0 AC 1\n");
+                    let inductor = format!("L1 in leaf {inductance}\n");
+                    if leaf_first {
+                        text.push_str(&inductor);
+                        text.push_str("R0 hub 0 1\n");
+                    } else {
+                        text.push_str("R0 hub 0 1\n");
+                        text.push_str(&inductor);
+                    }
+                    text.push_str(&format!("C1 hub leaf {cap_literal}\n"));
+                    for i in 1..=leaves {
+                        text.push_str(&format!("Rn{i} hub n{i} 1k\nRg{i} n{i} 0 1k\n"));
+                    }
+                    if add_loop {
+                        // A symmetric edge forces the general sparse-reduction
+                        // route above the dense limit but carries zero current.
+                        text.push_str("Rloop n1 n2 1k\n");
+                    }
+                    let deck = parse_ac(&text).unwrap();
+                    let point = solve(&deck, f).unwrap_or_else(|err| {
+                        panic!(
+                            "hz={hz}, C={cap_literal}, leaves={leaves}, leaf_first={leaf_first}, loop={add_loop}: {err}"
+                        )
+                    });
+                    let voltage = |name: &str| {
+                        let i = deck.nodes().iter().position(|node| node == name).unwrap();
+                        point.volts[i].into_base()
+                    };
+                    assert_eq!(voltage("0"), Complex64::default());
+                    assert_eq!(voltage("in"), Complex64::from(1.));
+                    let actual_hub = voltage("hub");
+                    let actual_leaf = voltage("leaf");
+                    near(actual_hub, hub);
+                    near(actual_leaf, leaf);
+                    // Reconstruct physical KCL without the solver's assembly or
+                    // residual checker. All quantities here are unscaled SI.
+                    let branch_c = Complex64::new(0., b) * (actual_hub - actual_leaf);
+                    let branch_l = Complex64::new(0., -a) * (actual_leaf - voltage("in"));
+                    let leaf_kcl = branch_l - branch_c;
+                    let mut hub_kcl = actual_hub + branch_c;
+                    let mut worst = leaf_kcl.re.hypot(leaf_kcl.im);
+                    for (name, v) in deck.nodes().iter().zip(&point.volts) {
+                        if name.starts_with('n') {
+                            let node = v.into_base();
+                            near(node, hub * Complex64::from(0.5));
+                            let branch = (actual_hub - node) * Complex64::from(1e-3);
+                            hub_kcl += branch;
+                            let mut node_kcl = node * Complex64::from(1e-3) - branch;
+                            if add_loop && name == "n1" {
+                                node_kcl += (node - voltage("n2")) * Complex64::from(1e-3);
+                            }
+                            if add_loop && name == "n2" {
+                                node_kcl += (node - voltage("n1")) * Complex64::from(1e-3);
+                            }
+                            worst = worst.max(node_kcl.re.hypot(node_kcl.im));
+                        }
+                    }
+                    worst = worst.max(hub_kcl.re.hypot(hub_kcl.im));
+                    assert!(worst < 1e-12, "independent KCL residual {worst:e} A");
+                    assert!(point.residual.into_base() < 1e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distributed_weak_leaf_tree_recovers_identical_loaded_hubs() {
+    let inductance: f64 = 1.0101010101010102;
+    let a = inductance.recip();
+    let delta = 1. - a;
+    // Each hub has the same independent two-equation solution, so the
+    // inter-hub resistors carry zero current even in the large tree.
+    let hub = Complex64::new(a * a, -a * delta);
+    let hub = hub / Complex64::from(a * a + delta * delta);
+    let leaf = Complex64::new(hub.re + hub.im, hub.im - hub.re);
+    let mut text = String::from("Vdrive drive 0 AC 1\n");
+    for i in 0..1023 {
+        text.push_str(&format!(
+            "Rg{i} hub{i} 0 1\nC{i} hub{i} leaf{i} 1\nL{i} drive leaf{i} {inductance}\n"
+        ));
+        if i > 0 {
+            text.push_str(&format!("Rt{i} hub{i} hub{} 1\n", (i - 1) / 2));
+        }
+    }
+    let deck = parse_ac(&text).unwrap();
+    let point = solve(&deck, Frequency::from_base(TAU.recip())).unwrap();
+    for (name, voltage) in deck.nodes().iter().zip(&point.volts) {
+        if name.starts_with("hub") {
+            near(voltage.into_base(), hub);
+        } else if name.starts_with("leaf") {
+            near(voltage.into_base(), leaf);
+        }
+    }
+    assert!(point.residual.into_base() < 1e-12);
+}

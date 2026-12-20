@@ -2,7 +2,11 @@
 mod constraint;
 mod core;
 mod recovery;
-use super::scaling::{quotient, row_scale, scaled};
+mod row_pivot;
+use super::{
+    pivot,
+    scaling::{quotient, row_scale, scaled},
+};
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use electra_circuit::AcSystem;
 use recovery::{Recovery, Step};
@@ -80,15 +84,18 @@ pub(super) fn solve(
             remaining -= 2;
             continue;
         }
-        let magnitude = pivot.re.abs().max(pivot.im.abs());
         // Leave zero or weak column pivots for the pivoted core. Only a neighbor
         // update can change their eligibility, and that update requeues the row.
-        if magnitude == 0.
-            || row.edges.keys().any(|&j| {
-                let incoming = rows[j].as_ref().unwrap().edges[&i].total();
-                magnitude < 0.5 * incoming.re.abs().max(incoming.im.abs())
-            })
-        {
+        if !pivot::accepts(
+            pivot,
+            row.edges
+                .keys()
+                .map(|&j| rows[j].as_ref().unwrap().edges[&i].total()),
+        ) {
+            if let Some(step) = row_pivot::try_eliminate(i, &mut rows, &mut queue) {
+                steps.push(step);
+                remaining -= 1;
+            }
             continue;
         }
         let row = rows[i].take().unwrap();
@@ -110,9 +117,7 @@ pub(super) fn solve(
                 };
                 target.add(-multiplier * y);
             }
-            if neighbor.edges.len() <= 2 {
-                queue.push_back(j);
-            }
+            requeue(j, neighbor, &mut queue);
         }
         remaining -= 1;
         steps.push(Recovery::Scalar(Step {
@@ -129,4 +134,16 @@ pub(super) fn solve(
         step.apply(free, volts)?;
     }
     Ok(())
+}
+
+// A bounded-degree neighbor may now admit a stable leaf row interchange.
+// Reconsider its incident rows too; the work per successful reduction is
+// bounded, even when a high-degree articulation is being pruned.
+fn requeue(i: usize, row: &Row, queue: &mut VecDeque<usize>) {
+    if row.edges.len() <= 2 {
+        queue.push_back(i);
+    }
+    if row.edges.len() <= row_pivot::MAX_NEIGHBOR_DEGREE {
+        queue.extend(row.edges.keys().copied());
+    }
 }

@@ -1,6 +1,7 @@
 //! Bounded complex AC operating points using the shared pivoted LU provider.
 mod block;
 mod components;
+mod pivot;
 mod reduction;
 mod residual;
 mod scaling;
@@ -19,8 +20,8 @@ pub struct AcPoint {
 }
 
 /// Solve a parsed passive deck at one frequency. The dense factor is bounded
-/// to 128 free voltages per component. Larger tree components use leaf elimination.
-/// An unanchored component is rejected even
+/// to 128 free voltages per component. Larger tree components use guarded leaf
+/// elimination with pivoted fallback. An unanchored component is rejected even
 /// with zero excitation. Each free equation is checked in original SI units.
 pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Error>> {
     let system = deck.assemble(frequency)?;

@@ -49,7 +49,12 @@ def check(binary, path, count, ring):
     elapsed = []
     for _ in range(7):
         start = perf_counter()
-        run = subprocess.run([binary, path, "1000"], check=True, capture_output=True, text=True)
+        run = subprocess.run([binary, path, "1000"], capture_output=True, text=True)
+        if run.returncode:
+            raise RuntimeError(
+                f"seeded RLC {'ring' if ring else 'tree'} ({count} nodes): "
+                f"solver exit {run.returncode}: {run.stderr.strip()}"
+            )
         elapsed.append(1000 * (perf_counter() - start))
     actual = np.full(count, np.nan + 0j)
     for row in csv.DictReader(io.StringIO(run.stdout)):

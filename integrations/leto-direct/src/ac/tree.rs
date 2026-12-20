@@ -1,5 +1,8 @@
 //! Leaf-to-root Schur elimination on a breadth-first ordered admittance tree.
-use super::scaling::{quotient, row_scale, scaled};
+use super::{
+    pivot,
+    scaling::{quotient, row_scale, scaled},
+};
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use electra_circuit::AcSystem;
 use std::error::Error;
@@ -48,19 +51,32 @@ pub(super) fn try_solve(
         let p = row
             .parent
             .expect("each non-root traversal node has an earlier neighbor");
-        if row.diagonal.total() == Complex64::default() {
+        let diagonal = row.diagonal.total();
+        if !pivot::accepts(diagonal, [row.from_parent]) {
             return Ok(false);
         }
-        let multiplier = quotient(row.from_parent, row.diagonal.total())?;
+        let Ok(multiplier) = quotient(row.from_parent, diagonal) else {
+            return Ok(false);
+        };
         rows[p].diagonal.add(-multiplier * row.to_parent);
         rows[p].rhs.add(-multiplier * row.rhs.total());
+    }
+    // A zero/nonfinite reduced root cannot be back-substituted. Do not
+    // commit any voltages before checking the last pivot.
+    if !pivot::accepts(rows[0].diagonal.total(), []) {
+        return Ok(false);
     }
     for (r, row) in rows.iter().enumerate() {
         let mut rhs = row.rhs;
         if let Some(p) = row.parent {
             rhs.add(-row.to_parent * volts[free[p]].into_base());
         }
-        volts[free[r]] = ElectricPotential::from_base(quotient(rhs.total(), row.diagonal.total())?);
+        let Ok(voltage) = quotient(rhs.total(), row.diagonal.total()) else {
+            // Recovery can fail for this ordering too. Reduction rebuilds
+            // from the original system and replaces every free voltage.
+            return Ok(false);
+        };
+        volts[free[r]] = ElectricPotential::from_base(voltage);
     }
     Ok(true)
 }

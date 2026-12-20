@@ -1,6 +1,6 @@
 //! A zero-diagonal leaf directly prescribes its neighbor's voltage. Recover
 //! the leaf later from that neighbor's original equation (a two-node pivot).
-use super::{Recovery, Row, Step, quotient};
+use super::{Recovery, Row, Step, quotient, requeue};
 use electra_ac::{Complex64, ElectricPotential};
 use std::{collections::VecDeque, error::Error};
 
@@ -24,9 +24,7 @@ pub(super) fn eliminate(
         let incoming = neighbor.edges.remove(&j).unwrap().total();
         neighbor.rhs.add(-incoming * known);
         edges.push((k, y.total()));
-        if neighbor.edges.len() <= 2 {
-            queue.push_back(k);
-        }
+        requeue(k, neighbor, queue);
     }
     Ok(Recovery::Constraint(Step {
         slot: i,
