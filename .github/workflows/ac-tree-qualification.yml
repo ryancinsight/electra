@@ -1,0 +1,98 @@
+name: AC tree stability and resource qualification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ac-tree-qualification.yml'
+      - 'integrations/leto-direct/**'
+      - 'crates/electra-ac/**'
+      - 'crates/electra-circuit/**'
+      - 'scripts/allocation_resource.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  ac-tree-qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+      CANDIDATE_REVISION: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare identical measurement environment
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_REVISION"
+          git worktree add --detach "$RUNNER_TEMP/electra-base" "$BASE_REVISION"
+          test "$(git -C "$RUNNER_TEMP/electra-base" rev-parse HEAD)" = "$BASE_REVISION"
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind python3-numpy python3-scipy
+          mkdir -p "$RUNNER_TEMP/ac-tree-evidence"
+          {
+            printf 'base=%s\ncandidate=%s\n' "$BASE_REVISION" "$CANDIDATE_REVISION"
+            uname -a
+            lscpu
+            rustc +1.97.0 -Vv
+            valgrind --version
+            /usr/bin/python3 -c 'import scipy,numpy; print(scipy.__version__, numpy.__version__)'
+          } | tee "$RUNNER_TEMP/ac-tree-evidence/machine.txt"
+      - name: Qualify candidate integration
+        run: |
+          set -euo pipefail
+          manifest=integrations/leto-direct/Cargo.toml
+          cargo +1.97.0 fmt --manifest-path "$manifest" --all --check
+          cargo +1.97.0 test --locked --manifest-path "$manifest"
+          cargo +1.97.0 clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+      - name: Build exact baseline and candidate with the same harness
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/electra-base"
+          manifest=integrations/leto-direct/Cargo.toml
+          mkdir -p "$base/integrations/leto-direct/examples"
+          cp integrations/leto-direct/examples/ac-tree-benchmark.rs "$base/integrations/leto-direct/examples/"
+          cargo +1.97.0 build --locked --release --manifest-path "$base/$manifest" \
+            --target-dir "$RUNNER_TEMP/ac-tree-base-target" --example ac-tree-benchmark
+          cargo +1.97.0 build --locked --release --manifest-path "$manifest" \
+            --target-dir "$RUNNER_TEMP/ac-tree-candidate-target" --example ac-tree-benchmark --bin electra-ac-solve
+          sha256sum integrations/leto-direct/examples/ac-tree-benchmark.rs \
+            "$base/integrations/leto-direct/examples/ac-tree-benchmark.rs" \
+            "$RUNNER_TEMP/ac-tree-base-target/release/examples/ac-tree-benchmark" \
+            "$RUNNER_TEMP/ac-tree-candidate-target/release/examples/ac-tree-benchmark" \
+            > "$RUNNER_TEMP/ac-tree-evidence/binaries.txt"
+      - name: Independent near-resonant sparse-reference sweep
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 integrations/leto-direct/scripts/electra161-sparse-oracle.py \
+            --solver "$RUNNER_TEMP/ac-tree-candidate-target/release/electra-ac-solve" \
+            | tee "$RUNNER_TEMP/ac-tree-evidence/sparse-reference.json"
+      - name: Verify existing seeded RLC trees and rings
+        run: |
+          set -euo pipefail
+          solver="$RUNNER_TEMP/ac-tree-candidate-target/release/electra-ac-solve"
+          {
+            /usr/bin/python3 integrations/leto-direct/scripts/verify-tree.py "$solver"
+            /usr/bin/python3 integrations/leto-direct/scripts/verify-tree.py "$solver" --ring
+          } | tee "$RUNNER_TEMP/ac-tree-evidence/existing-sparse-reference.txt"
+      - name: Compare same-host release solves and heap traffic
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 integrations/leto-direct/scripts/qualify-ac-tree.py \
+            --base "$RUNNER_TEMP/ac-tree-base-target/release/examples/ac-tree-benchmark" \
+            --candidate "$RUNNER_TEMP/ac-tree-candidate-target/release/examples/ac-tree-benchmark" \
+            --output "$RUNNER_TEMP/ac-tree-evidence/measurements"
+      - name: Retain raw numerical, timing, and allocation receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ac-tree-qualification
+          path: ${{ runner.temp }}/ac-tree-evidence
+          if-no-files-found: error
