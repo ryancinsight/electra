@@ -12,9 +12,7 @@ pub(super) fn accepts(pivot: Complex64, incoming: impl IntoIterator<Item = Compl
         && pivot.im.is_finite()
         && magnitude != 0.
         && incoming.into_iter().all(|z| {
-            z.re.is_finite()
-                && z.im.is_finite()
-                && magnitude >= 0.5 * z.re.abs().max(z.im.abs())
+            z.re.is_finite() && z.im.is_finite() && magnitude >= 0.5 * z.re.abs().max(z.im.abs())
         })
 }
 
@@ -30,6 +28,11 @@ mod tests {
             assert!(!accepts(Complex64::new(0., 0.49 * scale), [incoming]));
         }
         assert!(!accepts(Complex64::default(), []));
+        assert!(accepts(Complex64::from(1e-200), []));
+        assert!(!accepts(
+            Complex64::from(1.),
+            [Complex64::from(1.), Complex64::from(4.)]
+        ));
         assert!(!accepts(
             Complex64::new(f64::NAN, 1.),
             [Complex64::from(1.)]

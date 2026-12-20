@@ -422,6 +422,8 @@ fn near_resonant_passive_trees_match_analytical_kcl_across_dense_limit() {
                         let i = deck.nodes().iter().position(|node| node == name).unwrap();
                         point.volts[i].into_base()
                     };
+                    assert_eq!(voltage("0"), Complex64::default());
+                    assert_eq!(voltage("in"), Complex64::from(1.));
                     let actual_hub = voltage("hub");
                     let actual_leaf = voltage("leaf");
                     near(actual_hub, hub);
@@ -438,15 +440,13 @@ fn near_resonant_passive_trees_match_analytical_kcl_across_dense_limit() {
                             let node = v.into_base();
                             near(node, hub * Complex64::from(0.5));
                             let branch = (actual_hub - node) * Complex64::from(1e-3);
-                            hub_kcl = hub_kcl + branch;
+                            hub_kcl += branch;
                             let mut node_kcl = node * Complex64::from(1e-3) - branch;
                             if add_loop && name == "n1" {
-                                node_kcl =
-                                    node_kcl + (node - voltage("n2")) * Complex64::from(1e-3);
+                                node_kcl += (node - voltage("n2")) * Complex64::from(1e-3);
                             }
                             if add_loop && name == "n2" {
-                                node_kcl =
-                                    node_kcl + (node - voltage("n1")) * Complex64::from(1e-3);
+                                node_kcl += (node - voltage("n1")) * Complex64::from(1e-3);
                             }
                             worst = worst.max(node_kcl.re.hypot(node_kcl.im));
                         }
