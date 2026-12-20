@@ -2,7 +2,10 @@
 mod constraint;
 mod core;
 mod recovery;
-use super::scaling::{quotient, row_scale, scaled};
+use super::{
+    pivot,
+    scaling::{quotient, row_scale, scaled},
+};
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use electra_circuit::AcSystem;
 use recovery::{Recovery, Step};
@@ -80,15 +83,14 @@ pub(super) fn solve(
             remaining -= 2;
             continue;
         }
-        let magnitude = pivot.re.abs().max(pivot.im.abs());
         // Leave zero or weak column pivots for the pivoted core. Only a neighbor
         // update can change their eligibility, and that update requeues the row.
-        if magnitude == 0.
-            || row.edges.keys().any(|&j| {
-                let incoming = rows[j].as_ref().unwrap().edges[&i].total();
-                magnitude < 0.5 * incoming.re.abs().max(incoming.im.abs())
-            })
-        {
+        if !pivot::accepts(
+            pivot,
+            row.edges
+                .keys()
+                .map(|&j| rows[j].as_ref().unwrap().edges[&i].total()),
+        ) {
             continue;
         }
         let row = rows[i].take().unwrap();
