@@ -64,4 +64,3 @@ fn unit_taper_ratio_recovers_the_uniform_beam() {
         assert_eq!(a.section(s_bar), b.section(s_bar));
     }
 }
-
