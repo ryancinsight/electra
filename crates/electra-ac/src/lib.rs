@@ -24,9 +24,10 @@ mod sweep;
 pub use summation::PhasorSum;
 
 pub use aequitas::systems::si::quantities::{
-    Angle, Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
-    ElectricalImpedance, Frequency, Inductance, Length, MagneticPermeability, Permittivity, Power,
-    ReciprocalTemperature, TemperatureDifference, ThermodynamicTemperature, Time,
+    Angle, Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricFieldStrength,
+    ElectricPotential, ElectricalImpedance, Energy, FlexuralRigidity, Force, Frequency, Inductance,
+    Length, LengthPerElectricPotential, MagneticPermeability, Permittivity, Power, Pressure,
+    ReciprocalTemperature, TemperatureDifference, ThermodynamicTemperature, Time, Torque,
 };
 pub use error::AcError;
 pub use eunomia::Complex64;
