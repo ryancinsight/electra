@@ -1,5 +1,5 @@
 //! Reciprocal Ebers–Moll model with ideal transport junctions.
-use super::{JunctionDiode, ThermodynamicTemperature};
+use super::{JunctionDiode, JunctionTemperatureLaw, ThermodynamicTemperature};
 use crate::{Dimensionless, ElectricCurrent, ElectricPotential};
 
 /// Ideal DC NPN at a fixed temperature, with unit junction emission factors.
@@ -43,6 +43,20 @@ impl Npn {
             reverse_beta,
         })
     }
+
+    /// Scale nominal transport IS with unit emission for both junctions.
+    /// The gains are still supplied at the operating temperature.
+    pub fn from_nominal(
+        saturation: ElectricCurrent,
+        forward_beta: Dimensionless,
+        reverse_beta: Dimensionless,
+        law: JunctionTemperatureLaw,
+        temperature: ThermodynamicTemperature,
+    ) -> Option<Self> {
+        let current = law.saturation_at(saturation, Dimensionless::from_base(1.), temperature)?;
+        Self::new(current, forward_beta, reverse_beta, temperature)
+    }
+
     /// Evaluate terminal currents from the base-emitter and base-collector voltages.
     pub fn at(&self, vbe: ElectricPotential, vbc: ElectricPotential) -> Option<NpnPoint> {
         let forward = self.junction.current(vbe)?;

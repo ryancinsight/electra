@@ -6,3 +6,5 @@ mod nmos;
 mod npn;
 pub use nmos::{LongChannelNmos, NmosPoint};
 pub use npn::{Npn, NpnPoint};
+mod temperature;
+pub use temperature::JunctionTemperatureLaw;

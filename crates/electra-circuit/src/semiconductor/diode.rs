@@ -1,9 +1,10 @@
-use super::ThermodynamicTemperature;
+use super::{JunctionTemperatureLaw, ThermodynamicTemperature};
 use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 
-/// Ideal Shockley junction at a fixed temperature. Supply saturation current
-/// at that temperature. Series resistance, breakdown and dynamic charge are excluded.
+/// Ideal Shockley junction prepared for one operating temperature.
+/// Use [Self::new] for an already corrected IS or [Self::from_nominal] for IS at TNOM.
+/// Series resistance, breakdown and dynamic charge are excluded.
 pub struct JunctionDiode {
     saturation: f64,
     slope_voltage: f64,
@@ -18,7 +19,8 @@ pub struct DiodePoint {
 }
 
 impl JunctionDiode {
-    /// Construct from positive finite saturation current, emission coefficient and kelvin.
+    /// Construct from positive finite saturation current at the supplied
+    /// temperature, emission coefficient and kelvin. No IS scaling is applied.
     pub fn new(
         saturation: ElectricCurrent,
         emission: Dimensionless,
@@ -40,6 +42,19 @@ impl JunctionDiode {
             slope_voltage,
         })
     }
+
+    /// Scale nominal IS to the operating temperature, then prepare the fixed junction.
+    /// Returns None for invalid parameters or an unrepresentable saturation or slope.
+    pub fn from_nominal(
+        saturation: ElectricCurrent,
+        emission: Dimensionless,
+        law: JunctionTemperatureLaw,
+        temperature: ThermodynamicTemperature,
+    ) -> Option<Self> {
+        let current = law.saturation_at(saturation, emission, temperature)?;
+        Self::new(current, emission, temperature)
+    }
+
     fn transport(&self, voltage: ElectricPotential) -> Option<(f64, f64, f64)> {
         let v = voltage.into_base();
         if !v.is_finite() {

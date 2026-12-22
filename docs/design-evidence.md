@@ -180,3 +180,34 @@ choose the lowest schema representing the current project (V1–V4). The fixed-s
 RLC restart format separately binds the `ERLC0001` header, little-endian cursor
 and six SI values. A change to their order or interpretation requires a new
 header and an explicit reader/migration for existing files.
+
+### Nominal versus operating-temperature junctions (#182)
+
+Use `JunctionDiode::from_nominal(is, n, law, temperature)` once per temperature
+when IS comes from a model card. The silicon default uses TNOM = 300.15 K,
+EG = 1.11 eV and XTI = 3. Supply EG as an Aequitas energy. With r = T/TNOM
+and EG in joules, the natural logarithm of the IS multiplier is
+`(XTI ln(r) + EG (r - 1)/(k T))/N`. The emission coefficient divides both terms.
+`JunctionDiode::new` still accepts IS at the operating temperature, including
+an externally corrected IS. Applying both corrections would count the shift twice.
+
+- For #172, prepare the diode outside Newton iteration and use the same
+  `DiodePoint` for current and conductance. The half-wave rectifier already
+  takes a prepared diode. No D/Q/M parsing or general nonlinear solve is added.
+- `Npn::from_nominal` uses the same transport law with unit emission in both
+  directions. Both gains remain operating-temperature inputs. `Npn::new`
+  retains its fixed-IS contract. The square-law NMOS has no junction IS.
+  Its threshold and gain must still be supplied at the operating temperature.
+- For #176, the [ngspice deck](../examples/semiconductor/diode-temperature.cir)
+  and [44.2 output](../examples/semiconductor/diode-temperature.dat) are a
+  focused API fixture. Columns are °C, Vf and gd at 1 mA, then I and gd at
+  0.45 V for the silicon and custom junctions, in V, A and S. Regenerate with
+  `ngspice -b diode-temperature.cir` in that directory. Run
+  `cargo test -p electra-circuit --test diode_temperature -- --nocapture`.
+  Each of the 54 nonzero comparisons must have relative error below 0.002%.
+  The test solves for Vf by bisection using current alone.
+- The hosted workflow checks both committed and freshly generated results.
+  `python3 scripts/qualify-diode.py PATH_TO_BASE_CHECKOUT` compares release
+  point evaluation at 85 °C against the base with externally corrected IS.
+  It checks current and conductance sums, excludes model setup, alternates
+  execution order and gates the median of 12 paired time ratios at 1.10.
