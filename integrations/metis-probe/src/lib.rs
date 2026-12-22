@@ -5,4 +5,4 @@ pub mod overlay;
 mod selection;
 pub mod workbench;
 pub use editor::{EditError, PinEditor};
-pub use selection::PinList;
+pub use selection::{ListWidthPx, PinList, RowHeightPx};

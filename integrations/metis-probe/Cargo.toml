@@ -1,6 +1,6 @@
 [package]
 name = "electra-metis-probe"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -10,6 +10,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
+aequitas = { version = "0.12.0", default-features = false }
 electra-circuit = {path="../../crates/electra-circuit"}
 iris = { package = "iris-viz", git = "https://github.com/ryancinsight/iris.git", rev = "7f378a654cb06fa22e4863e97db26b8f57d238c3", default-features = false }
 electra-schematic = { path = "../../crates/electra-schematic" }

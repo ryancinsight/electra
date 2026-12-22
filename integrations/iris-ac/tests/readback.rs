@@ -26,6 +26,16 @@ fn reads_levels_and_density_at_the_exported_frequency() {
     assert!((gain.decibels() - 6.020599913279624).abs() < 1e-12);
     let asd = VoltageNoiseAsd::from_psd(noise.samples()[1]).unwrap();
     assert!((asd.volts_per_root_hertz() / 2e-9 - 1.).abs() < 1e-14);
+    assert_eq!(asd.amplitude().squared().into_base(), 4e-18);
+    let typed = electra_ac::AmplitudeLevel::from_ratio(
+        electra_ac::Dimensionless::from_base(2.),
+        electra_ac::Dimensionless::from_base(1.),
+    )
+    .unwrap()
+    .square_law_power()
+    .in_unit::<electra_ac::Decibel>();
+    assert_eq!(gain.decibels(), typed);
+    assert!((typed - 20. * 2_f64.log10()).abs() < 1e-12);
     assert!(rms_voltage_spectrum(&f, &rms[..1]).is_err());
 }
 

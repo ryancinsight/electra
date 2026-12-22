@@ -70,9 +70,9 @@ fn render_sheet(
     Ok(PreviewStats {
         bodies: mesh.bodies.len(),
         triangles: mesh.triangle_count(),
-        width_mm: extent.x,
-        height_mm: extent.y,
-        depth_mm: extent.z,
+        width: extent.x.length(),
+        height: extent.y.length(),
+        depth: extent.z.length(),
         mesh_pixels: renderer
             .depth
             .iter()

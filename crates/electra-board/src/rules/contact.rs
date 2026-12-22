@@ -118,7 +118,9 @@ fn check_sweep<I: Index>(
             if a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] || !y.overlaps(Span::y(b)) {
                 return;
             }
-            let gap = dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
+            // Half-widths stay in the nanometre kernel. `NmF64` does not scale by a
+            // bare factor, so the clearance comparison cannot pick up a unit conversion.
+            let gap = dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1]).nanometres()
                 - (a.width.0 as f64 + b.width.0 as f64) * 0.5;
             if a.net == b.net {
                 if gap <= 0. {

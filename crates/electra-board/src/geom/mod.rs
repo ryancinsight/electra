@@ -1,7 +1,7 @@
 //! Integer nanometre geometry and planar distance queries.
 mod length;
 mod polygon;
-pub use length::Nm;
+pub use length::{Nm, NmF64};
 pub use polygon::{distance_to_polygon_boundary, point_in_polygon, segment_in_polygon};
 /// A point on the board in exact nanometre coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -27,13 +27,13 @@ impl Point {
         (self.x - other.x).abs() + (self.y - other.y).abs()
     }
 
-    /// Euclidean distance to another point, in nanometres (as `f64`).
+    /// Euclidean distance to another point, in nanometres.
     #[inline]
     #[must_use]
-    pub fn euclid(self, other: Point) -> f64 {
+    pub fn euclid(self, other: Point) -> NmF64 {
         let dx = (i128::from(self.x.0) - i128::from(other.x.0)) as f64;
         let dy = (i128::from(self.y.0) - i128::from(other.y.0)) as f64;
-        (dx * dx + dy * dy).sqrt()
+        NmF64::from_nanometres((dx * dx + dy * dy).sqrt())
     }
 }
 
@@ -60,11 +60,11 @@ pub fn segments_cross(p1: Point, p2: Point, p3: Point, p4: Point) -> bool {
     ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
 }
 
-/// Euclidean distance (nm, as `f64`) from point `p` to segment `ab` — the closest approach, with
+/// Euclidean distance in nanometres from point `p` to segment `ab` — the closest approach, with
 /// the foot clamped to the segment endpoints. Degenerate (zero-length) `ab` reduces to point distance.
 #[inline]
 #[must_use]
-pub fn dist_point_seg(p: Point, a: Point, b: Point) -> f64 {
+pub fn dist_point_seg(p: Point, a: Point, b: Point) -> NmF64 {
     let (ax, ay) = (a.x.0 as f64, a.y.0 as f64);
     let (bx, by) = (b.x.0 as f64, b.y.0 as f64);
     let (px, py) = (p.x.0 as f64, p.y.0 as f64);
@@ -75,17 +75,17 @@ pub fn dist_point_seg(p: Point, a: Point, b: Point) -> f64 {
     }
     let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
     let (cx, cy) = (ax + t * dx, ay + t * dy);
-    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+    NmF64::from_nanometres(((px - cx).powi(2) + (py - cy).powi(2)).sqrt())
 }
 
-/// Minimum Euclidean distance (nm, as `f64`) between segments `ab` and `cd`. Zero if they cross or
+/// Minimum Euclidean distance in nanometres between segments `ab` and `cd`. Zero if they cross or
 /// touch; otherwise the smallest of the four endpoint-to-opposite-segment distances (exact for the
 /// non-crossing case, since the closest pair then involves at least one endpoint).
 #[inline]
 #[must_use]
-pub fn dist_seg_seg(a: Point, b: Point, c: Point, d: Point) -> f64 {
+pub fn dist_seg_seg(a: Point, b: Point, c: Point, d: Point) -> NmF64 {
     if segments_cross(a, b, c, d) {
-        return 0.0;
+        return NmF64::ZERO;
     }
     dist_point_seg(a, c, d)
         .min(dist_point_seg(b, c, d))
@@ -122,4 +122,23 @@ pub fn convex_hull(points: &[Point]) -> Vec<Point> {
     }
     hull.pop(); // last point == first
     hull
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Nm, Point, orient};
+
+    #[test]
+    fn three_four_five_and_the_integer_orientation_are_exact() {
+        let origin = Point::new(Nm(0), Nm(0));
+        let three = Point::new(Nm(3), Nm(0));
+        let four = Point::new(Nm(0), Nm(4));
+        assert_eq!(origin.euclid(Point::new(Nm(3), Nm(4))).nanometres(), 5.0);
+        assert_eq!(
+            origin.euclid(Point::new(Nm(3), Nm(4))).length().into_base(),
+            5.0e-9
+        );
+        assert_eq!(orient(origin, three, four), 12);
+        assert_eq!(orient(origin, four, three), -12);
+    }
 }

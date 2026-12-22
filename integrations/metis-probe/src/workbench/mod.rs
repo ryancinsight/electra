@@ -1,7 +1,7 @@
 //! Command surface shared by native event handling and deterministic project replay.
 mod channel;
 mod dc;
-use crate::{PinEditor, PinList};
+use crate::{ListWidthPx, PinEditor, PinList, RowHeightPx};
 pub use dc::DcCurves;
 use electra_schematic::{ModelBinding, NetId, PinId, Schematic};
 use metis_core::input::{Accelerator, Key};
@@ -23,7 +23,8 @@ impl<'a> Workbench<'a> {
     pub fn new(model: &'a mut Schematic) -> Self {
         let mut state = Self {
             editor: PinEditor::new(model),
-            list: PinList::new(&[], 360., 22.).expect("positive row geometry"),
+            list: PinList::new(&[], ListWidthPx(360.), RowHeightPx(22.))
+                .expect("positive row geometry"),
             trace: None,
         };
         state.refresh();

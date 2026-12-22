@@ -1,5 +1,16 @@
 //! Frequency- and time-domain evidence for reciprocal model passivity repair.
-use electra_ac::{Complex64, Frequency, Time, interconnect::DelayedReciprocalModel};
+use electra_ac::{
+    Complex64, Dimensionless, Frequency, Time,
+    interconnect::{DelayedReciprocalModel, EvenModeGain, OddModeGain},
+};
+
+fn reciprocal(delay: f64, even: f64, odd: f64) -> Option<DelayedReciprocalModel> {
+    DelayedReciprocalModel::new(
+        Time::from_base(delay),
+        EvenModeGain::from_dimensionless(Dimensionless::from_base(even)),
+        OddModeGain::from_dimensionless(Dimensionless::from_base(odd)),
+    )
+}
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 const DELAY: f64 = 0.75e-9;
@@ -107,8 +118,7 @@ fn transient_energy(model: DelayedReciprocalModel, load_reflection: f64) -> Ener
 fn fitted_models() -> ([f64; 2], DelayedReciprocalModel, DelayedReciprocalModel) {
     let trained = fit_reference(&[20e6, 80e6, 160e6, 320e6]);
     let injected = [trained[0] + 0.01, trained[1] - 0.47];
-    let active =
-        DelayedReciprocalModel::new(Time::from_base(DELAY), injected[0], injected[1]).unwrap();
+    let active = reciprocal(DELAY, injected[0], injected[1]).unwrap();
     (injected, active, active.project_passive())
 }
 
@@ -125,14 +135,12 @@ fn odd_pulse_loss(model: DelayedReciprocalModel) -> f64 {
 #[test]
 fn modal_projection_detects_and_repairs_active_fit() {
     let trained_gains = fit_reference(&[20e6, 80e6, 160e6, 320e6]);
-    let reference_fit =
-        DelayedReciprocalModel::new(Time::from_base(DELAY), trained_gains[0], trained_gains[1])
-            .unwrap();
+    let reference_fit = reciprocal(DELAY, trained_gains[0], trained_gains[1]).unwrap();
     let dc_fit = reference_fit.at(Frequency::from_base(0.)).unwrap();
     assert!((dc_fit.reflection.re - 0.02).abs() < FIT_ROUNDING_BOUND);
     assert!((dc_fit.transmission.re - 0.63).abs() < FIT_ROUNDING_BOUND);
 
-    let passive = DelayedReciprocalModel::new(Time::from_base(DELAY), 0.66, -0.94).unwrap();
+    let passive = reciprocal(DELAY, 0.66, -0.94).unwrap();
     assert_eq!(passive.project_passive(), passive);
     assert!((passive.passivity_margin() - 0.06).abs() < FIT_ROUNDING_BOUND);
 
@@ -174,31 +182,22 @@ fn modal_projection_detects_and_repairs_active_fit() {
         ((before - after) - (expected_before - expected_after)).abs() < 2. * FIT_ROUNDING_BOUND
     );
 
-    assert_eq!(
-        DelayedReciprocalModel::new(Time::from_base(-1e-9), 0., 0.),
-        None
-    );
-    assert_eq!(
-        DelayedReciprocalModel::new(Time::from_base(0.), f64::NAN, 0.),
-        None
-    );
-    assert_eq!(
-        DelayedReciprocalModel::new(Time::from_base(0.), f64::INFINITY, 0.),
-        None
-    );
+    assert_eq!(reciprocal(-1e-9, 0., 0.), None);
+    assert_eq!(reciprocal(0., f64::NAN, 0.), None);
+    assert_eq!(reciprocal(0., f64::INFINITY, 0.), None);
     assert_eq!(
         repaired
             .at(Frequency::from_base(f64::INFINITY))
             .map(|port| (port.reflection, port.transmission)),
         None
     );
-    let short = DelayedReciprocalModel::new(Time::from_base(0.), 1., -1.)
+    let short = reciprocal(0., 1., -1.)
         .unwrap()
         .at(Frequency::from_base(f64::MAX))
         .unwrap();
     assert_eq!(short.reflection, Complex64::from(0.));
     assert_eq!(short.transmission, Complex64::from(1.));
-    let extreme = DelayedReciprocalModel::new(Time::from_base(0.), f64::MAX, -f64::MAX)
+    let extreme = reciprocal(0., f64::MAX, -f64::MAX)
         .unwrap()
         .project_passive()
         .at(Frequency::from_base(1e9))
@@ -254,4 +253,16 @@ fn passive_terminations_absorb_no_more_than_source_energy() {
     assert!(high.load < low.load);
     assert!(high.second_reflection > 0.);
     assert!(low.second_reflection < 0.);
+}
+
+#[test]
+fn swapping_modal_gains_flips_the_transmission_sign() {
+    let forward = reciprocal(1.0e-9, 0.2, -0.5).unwrap();
+    let swapped = reciprocal(1.0e-9, -0.5, 0.2).unwrap();
+    let dc = Frequency::from_base(0.0);
+    let forward_transmission = forward.at(dc).unwrap().transmission.re;
+    let swapped_transmission = swapped.at(dc).unwrap().transmission.re;
+    assert!(forward_transmission > 0.0);
+    assert!(swapped_transmission < 0.0);
+    assert!((forward_transmission + swapped_transmission).abs() < 1.0e-15);
 }
