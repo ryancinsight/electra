@@ -5,7 +5,28 @@ use electra_circuit::{
 };
 use std::{hint::black_box, time::Instant};
 
+#[cfg(candidate)]
+fn prepare_sweep() {
+    const MODELS: u32 = 2_000_000;
+    let start = Instant::now();
+    for k in 0..MODELS {
+        let t = 238.15 + 20. * f64::from(k % 9);
+        let diode = JunctionDiode::from_nominal(
+            ElectricCurrent::from_base(1e-14),
+            Dimensionless::from_base(1.),
+            Default::default(),
+            ThermodynamicTemperature::from_base(black_box(t)),
+        );
+        black_box(diode.unwrap());
+    }
+    println!("{}", start.elapsed().as_secs_f64() * 1e9 / f64::from(MODELS));
+}
+
 fn main() {
+    #[cfg(candidate)]
+    if std::env::args().nth(1).as_deref() == Some("--prepare") {
+        return prepare_sweep();
+    }
     let t = ThermodynamicTemperature::from_base(358.15);
     let n = Dimensionless::from_base(1.);
     // The base takes an externally corrected IS at 85 C. The candidate

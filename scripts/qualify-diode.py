@@ -46,6 +46,11 @@ def compare(folder):
             print(json.dumps(dict(pair=i, base_ns=a[0], candidate_ns=b[0], ratio=ratios[-1])))
     median = statistics.median(ratios)
     print(f"Median paired candidate/base time per point = {median:.5f}")
+    # The base has no nominal constructor. Report its new cost separately.
+    setup = [float(subprocess.check_output([head, "--prepare"], text=True)) for _ in range(8)]
+    if not all(math.isfinite(x) and x > 0 for x in setup):
+        raise ValueError("invalid preparation time")
+    print(f"Median nominal junction preparation = {statistics.median(setup[1:]):.3f} ns/model")
     if median > 1.10:
         raise SystemExit("prepared junction evaluation regressed by more than 10%")
 

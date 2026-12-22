@@ -1,8 +1,9 @@
 //! Reference decks exercise the operating-temperature API, independent of netlist support.
 use aequitas::systems::si::{quantities::Energy, units::ElectronVolt};
 use electra_circuit::{
-    Dimensionless, ElectricCurrent, ElectricPotential,
+    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     semiconductor::{JunctionDiode, JunctionTemperatureLaw, Npn, ThermodynamicTemperature},
+    transient::{Capacitance, Time, power::HalfWaveRectifier},
 };
 
 fn kelvin(t: f64) -> ThermodynamicTemperature {
@@ -37,6 +38,28 @@ fn at_one_ma(diode: &JunctionDiode) -> f64 {
         }
     }
     high
+}
+
+// From zero, a 0.5 V endpoint draws 0.5 mA through 1 kΩ and another
+// 0.5 mA into 1 µF over 1 ms. Drive the source with ngspice's 1 mA Vf
+// plus 0.5 V to exercise the actual Newton consumer at each temperature.
+fn check_rectifier(diode: JunctionDiode, vf: f64) {
+    let stage = HalfWaveRectifier::new(
+        diode,
+        Capacitance::from_base(1e-6),
+        ElectricalImpedance::from_base(1000.),
+    )
+    .unwrap();
+    let endpoint = stage
+        .advance(
+            ElectricPotential::from_base(0.),
+            ElectricPotential::from_base(0.5 + vf),
+            Time::from_base(1e-3),
+            ElectricCurrent::from_base(1e-12),
+            40,
+        )
+        .unwrap();
+    assert!((endpoint.into_base() - 0.5).abs() < 1e-6);
 }
 
 #[test]
@@ -96,6 +119,7 @@ fn ngspice_temperature_sweep() {
             );
             maxima[kind] = maxima[kind].max(error);
         }
+        check_rectifier(diode, vf);
         println!("{c} C: Vf={v:.9} V, ngspice={vf:.9} V");
     }
     println!("max relative errors [Vf, I, dI/dV, NPN] = {maxima:?}");

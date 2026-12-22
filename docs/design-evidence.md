@@ -192,8 +192,10 @@ and EG in joules, the natural logarithm of the IS multiplier is
 an externally corrected IS. Applying both corrections would count the shift twice.
 
 - For #172, prepare the diode outside Newton iteration and use the same
-  `DiodePoint` for current and conductance. The half-wave rectifier already
-  takes a prepared diode. No D/Q/M parsing or general nonlinear solve is added.
+  `DiodePoint` for current and conductance. The half-wave rectifier regression
+  drives its Newton solver with the ngspice 1 mA Vf plus 0.5 V at each
+  temperature. A 1 kΩ load and a 1 µF capacitor charging from zero in 1 ms
+  must give 0.5 V within 1 µV. D/Q/M parsing remains separate.
 - `Npn::from_nominal` uses the same transport law with unit emission in both
   directions. Both gains remain operating-temperature inputs. `Npn::new`
   retains its fixed-IS contract. The square-law NMOS has no junction IS.
@@ -213,3 +215,5 @@ an externally corrected IS. Applying both corrections would count the shift twic
   point evaluation at 85 °C against the base with externally corrected IS.
   It checks current and conductance sums, excludes model setup, alternates
   execution order and gates the median of 12 paired time ratios at 1.10.
+  A separate measurement reports the median cost of nominal preparation
+  over seven runs of two million models after warmup. The base lacks this API.
