@@ -19,7 +19,10 @@ fn prepare_sweep() {
         );
         black_box(diode.unwrap());
     }
-    println!("{}", start.elapsed().as_secs_f64() * 1e9 / f64::from(MODELS));
+    println!(
+        "{}",
+        start.elapsed().as_secs_f64() * 1e9 / f64::from(MODELS)
+    );
 }
 
 fn main() {
