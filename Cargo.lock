@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "aequitas"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e3faed630fb2e7b938e5aea5164ac71cfb2a562ee6935e810d930ac2e18c7a"
+checksum = "fe41f8003444281beb1724a105e7e98b991978a581474588614d9fb23fa4fff8"
 dependencies = [
  "eunomia",
  "typenum",
@@ -29,7 +29,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "electra-ac"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -42,7 +42,7 @@ version = "0.9.20"
 
 [[package]]
 name = "electra-board-field"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aequitas",
  "electra-ac",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aequitas",
 ]
