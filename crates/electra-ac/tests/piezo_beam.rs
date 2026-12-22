@@ -4,7 +4,8 @@
 //! (SciPy `solve_bvp` on the first-order moment form, computed
 //! 2026-12-20; values embedded below with their provenance).
 use electra_ac::piezo::beam::{
-    BeamError, BeamLoad, Bimorph, ElectricalDrive, SolverConfig, Taper, solve,
+    BeamError, BeamLoad, Bimorph, ElectricalDrive, SolverConfig, Taper, blocked_force,
+    critical_axial_load, peak_energy, solve,
 };
 use electra_ac::{ElectricPotential, Force, Length, LengthPerElectricPotential, Pressure, Torque};
 
@@ -91,6 +92,17 @@ fn leo_blocked_force_check_from_the_paper() {
     let w_bar = sol.tip_vertical().into_base() / L_LEO;
     assert!(w_bar < 0.0 && w_bar.abs() < 5e-6, "w_bar = {w_bar}");
     assert!((w_bar - (-1.0963e-6)).abs() < 2e-6, "w_bar = {w_bar}");
+}
+
+#[test]
+fn blocked_force_recovers_leos_value() {
+    let load = BeamLoad {
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0)),
+        ..Default::default()
+    };
+    let p = blocked_force(&leo_beam(), &load, &SolverConfig::default()).unwrap();
+    assert!(p.into_base() < 0.0, "blocked force must oppose the drive");
+    assert!(rel(p.into_base().abs(), 45.4e-3) < 2e-3);
 }
 
 #[test]
@@ -275,6 +287,25 @@ fn voltage_drive_and_uniform_field_differ_under_piezo_taper() {
 }
 
 #[test]
+fn tapered_blocked_force_matches_reference() {
+    let beam = tapered_beam(Taper::Linear { tip_ratio: 0.5 }, Taper::Uniform);
+    let load = BeamLoad {
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(100.0)),
+        ..Default::default()
+    };
+    let config = SolverConfig {
+        intervals: 200,
+        load_steps: 200,
+    };
+    let p = blocked_force(&beam, &load, &config).unwrap();
+    assert!(
+        rel(p.into_base(), -0.1959130644) < 1e-4,
+        "p = {}",
+        p.into_base()
+    );
+}
+
+#[test]
 fn tapering_increases_free_displacement_for_both_configurations() {
     // The qualitative headline of Ray & Pandit (2026), at the
     // reference operating point: both taper configurations deflect
@@ -340,6 +371,35 @@ fn small_deflection_tapered_limit_matches_quadrature() {
         rel(actual, expected) < 1e-3,
         "actual {actual}, quadrature {expected}"
     );
+}
+
+#[test]
+fn buckling_loads_match_euler_and_reference() {
+    // Prismatic: the Euler load pi^2 (YI) / (4 L^2) = 6.6846890948 N.
+    let p = critical_axial_load(&leo_beam(), &SolverConfig::default()).unwrap();
+    assert!(rel(p.into_base(), 6.6846890948) < 1e-8);
+    // Substrate-tapered reference beam: first determinant crossing at
+    // 11.1091803763 N (independent IVP reference). A blind root-find
+    // over a wide bracket lands on a higher mode (1571.9 N); the scan
+    // must return the first crossing.
+    let beam = tapered_beam(Taper::Uniform, Taper::Linear { tip_ratio: 0.5 });
+    let p = critical_axial_load(&beam, &SolverConfig::default()).unwrap();
+    assert!(
+        rel(p.into_base(), 11.1091803763) < 1e-4,
+        "p = {}",
+        p.into_base()
+    );
+}
+
+#[test]
+fn peak_energy_is_half_blocked_force_times_free_displacement() {
+    let load = BeamLoad {
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0)),
+        ..Default::default()
+    };
+    let energy = peak_energy(&leo_beam(), &load, &SolverConfig::default()).unwrap();
+    // 0.5 * 45.4 mN * 0.2 mm = 4.54e-6 J at the literature values.
+    assert!(rel(energy.into_base(), 4.54e-6) < 1e-2);
 }
 
 #[test]

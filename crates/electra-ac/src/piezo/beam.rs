@@ -85,7 +85,7 @@
 //!   (2007) — small-deflection bimorph results used as anchors.
 
 use aequitas::systems::si::quantities::{
-    Angle, ElectricFieldStrength, ElectricPotential, FlexuralRigidity, Force, Length,
+    Angle, ElectricFieldStrength, ElectricPotential, Energy, FlexuralRigidity, Force, Length,
     LengthPerElectricPotential, Pressure, Torque,
 };
 use core::fmt;
@@ -620,4 +620,155 @@ pub fn solve(
         stations,
         length: beam.length,
     })
+}
+
+/// Blocked force: the tip force that holds the tip at zero vertical
+/// displacement under the drive and tip moment in `load` (whose own
+/// `tip_force` is ignored and treated as zero).
+///
+/// Found by bracketing and bisection on the tip displacement, each
+/// evaluation a full large-deflection solve. The blocked force opposes
+/// the free displacement: it has the opposite sign of the unloaded
+/// response.
+pub fn blocked_force(
+    beam: &Bimorph,
+    load: &BeamLoad,
+    config: &SolverConfig,
+) -> Result<Force, BeamError> {
+    let tip_at = |p: f64| -> Result<f64, BeamError> {
+        let trial = BeamLoad {
+            tip_force: Force::from_base(p),
+            ..*load
+        };
+        Ok(solve(beam, &trial, config)?.tip_vertical().into_base())
+    };
+    let free = tip_at(0.0)?;
+    if free == 0.0 {
+        return Ok(Force::from_base(0.0));
+    }
+    // Force scale of the problem: the drive moment acting over the span,
+    // with the elastic tip-load scale as a floor.
+    let grid = Grid::build(beam, load.drive, config.intervals.max(4));
+    let moment_scale = (load.tip_moment.into_base() + grid.q[grid.q.len() - 1]).abs();
+    let scale = (moment_scale / beam.length)
+        .max(beam.section(0.0).flexural_rigidity.into_base() / (beam.length * beam.length) * 1e-3);
+    let direction = -free.signum();
+    let mut lo = 0.0_f64;
+    let mut hi = direction * scale;
+    let mut f_hi = tip_at(hi)?;
+    let mut expansions = 0;
+    while f_hi.signum() == free.signum() && f_hi != 0.0 {
+        lo = hi;
+        hi *= 4.0;
+        f_hi = tip_at(hi)?;
+        expansions += 1;
+        if expansions > 40 || !hi.is_finite() {
+            return Err(BeamError::NotBracketed);
+        }
+    }
+    let mut f_lo = free;
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (hi - lo).abs() <= 1e-10 * (1.0 + mid.abs()) {
+            return Ok(Force::from_base(mid));
+        }
+        let f_mid = tip_at(mid)?;
+        if f_mid == 0.0 {
+            return Ok(Force::from_base(mid));
+        }
+        if f_mid.signum() == f_lo.signum() {
+            lo = mid;
+            f_lo = f_mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Force::from_base(0.5 * (lo + hi)))
+}
+
+/// Peak energy of the bimorph under the drive and tip moment in `load`:
+/// half the product of free displacement and blocked force, the
+/// single-figure actuator metric of the source papers.
+pub fn peak_energy(
+    beam: &Bimorph,
+    load: &BeamLoad,
+    config: &SolverConfig,
+) -> Result<Energy, BeamError> {
+    let free_load = BeamLoad {
+        tip_force: Force::from_base(0.0),
+        ..*load
+    };
+    let free = solve(beam, &free_load, config)?.tip_vertical().into_base();
+    let blocked = blocked_force(beam, load, config)?.into_base();
+    Ok(Energy::from_base(0.5 * (blocked * free).abs()))
+}
+
+/// Critical axial (buckling) load of the cantilever under a compressive
+/// dead end load along the beam axis, from the linearised elastica
+/// about the straight configuration: the load at which
+/// `(YI v')' + P v = 0` with `v(0) = 0`, `v'(L) = 0` first admits a
+/// nontrivial solution. For a prismatic beam this is the Euler load
+/// `pi^2 (YI) / (4 L^2)`; tapering shifts it through the rigidity
+/// distribution. Only the critical load is reported, not a
+/// post-buckling path.
+pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Force, BeamError> {
+    config.validate()?;
+    let intervals = config.intervals;
+    let h = beam.length / intervals as f64;
+    let grid = Grid::build(beam, ElectricalDrive::Off, intervals);
+    // Determinant: integrate v' = m/(YI), m' = -P v with v(0) = 0,
+    // m(0) = 1; a buckling load has m(L) = 0.
+    let determinant = |p: f64| -> f64 {
+        let (mut v, mut m) = (0.0_f64, 1.0_f64);
+        for i in 0..intervals {
+            let pos = i as f64;
+            let rhs = |v: f64, m: f64, pos: f64| (m / interp(&grid.yi, pos), -p * v);
+            let (a1, b1) = rhs(v, m, pos);
+            let (a2, b2) = rhs(v + 0.5 * h * a1, m + 0.5 * h * b1, pos + 0.5);
+            let (a3, b3) = rhs(v + 0.5 * h * a2, m + 0.5 * h * b2, pos + 0.5);
+            let (a4, b4) = rhs(v + h * a3, m + h * b3, pos + 1.0);
+            v += h / 6.0 * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
+            m += h / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
+        }
+        m
+    };
+    let root_rigidity = grid.yi[0];
+    let scale = root_rigidity / (beam.length * beam.length);
+    let mut prev_p = scale * 1e-6;
+    let mut prev_d = determinant(prev_p);
+    let mut probe = prev_p;
+    for _ in 0..200 {
+        probe *= 1.6;
+        let d = determinant(probe);
+        if !d.is_finite() {
+            return Err(BeamError::DynamicRange);
+        }
+        if d == 0.0 {
+            return Ok(Force::from_base(probe));
+        }
+        if d.signum() != prev_d.signum() {
+            let (mut lo, mut hi) = (prev_p, probe);
+            let mut f_lo = prev_d;
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if hi - lo <= 1e-12 * (1.0 + mid) {
+                    return Ok(Force::from_base(mid));
+                }
+                let f_mid = determinant(mid);
+                if f_mid.signum() == f_lo.signum() {
+                    lo = mid;
+                    f_lo = f_mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Ok(Force::from_base(0.5 * (lo + hi)));
+        }
+        prev_p = probe;
+        prev_d = d;
+        if probe > scale * 1e6 {
+            break;
+        }
+    }
+    Err(BeamError::BucklingNotFound)
 }
