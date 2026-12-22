@@ -42,11 +42,11 @@ fn at_one_ma(diode: &JunctionDiode) -> f64 {
 #[test]
 fn ngspice_temperature_sweep() {
     let data = include_str!("../../../examples/semiconductor/diode-temperature.dat");
-    let mut maxima = [0_f64; 3];
+    let mut maxima = [0_f64; 4];
     let mut previous = 1.;
     assert_eq!(data.lines().count(), 9);
     for (index, line) in data.lines().enumerate() {
-        let [c, vf, gd, i, g, i_custom, g_custom]: [f64; 7] = line
+        let [c, vf, gd, i, g, i_custom, g_custom, ic, ib, ie]: [f64; 10] = line
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect::<Vec<_>>()
@@ -66,6 +66,12 @@ fn ngspice_temperature_sweep() {
             kelvin(t),
         )
         .unwrap();
+        let q = npn(t)
+            .at(
+                ElectricPotential::from_base(0.55),
+                ElectricPotential::from_base(-0.45),
+            )
+            .unwrap();
         let v = at_one_ma(&diode);
         assert!(v < previous);
         previous = v;
@@ -79,6 +85,9 @@ fn ngspice_temperature_sweep() {
             (2, a.conductance.into_base(), g),
             (1, b.current.into_base(), i_custom),
             (2, b.conductance.into_base(), g_custom),
+            (3, q.collector.into_base(), ic),
+            (3, q.base.into_base(), ib),
+            (3, q.emitter.into_base(), ie),
         ] {
             let error = (actual / reference - 1.).abs();
             assert!(
@@ -89,7 +98,7 @@ fn ngspice_temperature_sweep() {
         }
         println!("{c} C: Vf={v:.9} V, ngspice={vf:.9} V");
     }
-    println!("max relative errors [Vf, I, dI/dV] = {maxima:?}");
+    println!("max relative errors [Vf, I, dI/dV, NPN] = {maxima:?}");
 }
 
 #[test]
@@ -126,18 +135,22 @@ fn fixed_is_and_nominal_identity_are_preserved() {
     assert!((at_one_ma(&silicon(358.15)) - 0.55086).abs() < 1e-6);
 }
 
-#[test]
-fn npn_scales_both_transport_junctions_once() {
+fn npn(t: f64) -> Npn {
     let d = Dimensionless::from_base;
-    let v = ElectricPotential::from_base;
-    let npn = Npn::from_nominal(
+    Npn::from_nominal(
         ElectricCurrent::from_base(1e-14),
         d(100.),
         d(2.),
         JunctionTemperatureLaw::default(),
-        kelvin(358.15),
+        kelvin(t),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn npn_scales_both_transport_junctions_once() {
+    let npn = npn(358.15);
+    let v = ElectricPotential::from_base;
     let vf = at_one_ma(&silicon(358.15));
     let forward = npn.at(v(vf), v(0.)).unwrap();
     let reverse = npn.at(v(0.), v(vf)).unwrap();
@@ -145,6 +158,24 @@ fn npn_scales_both_transport_junctions_once() {
     assert!((reverse.emitter.into_base() - 1e-3).abs() < 1e-16);
     assert!((forward.base.into_base() - 1e-5).abs() < 1e-16);
     assert!((reverse.base.into_base() - 5e-4).abs() < 1e-16);
+}
+
+#[test]
+fn zero_temperature_coefficients_leave_saturation_exact() {
+    let law = JunctionTemperatureLaw {
+        activation_energy: Energy::from_base(0.),
+        exponent: Dimensionless::from_base(0.),
+        ..Default::default()
+    };
+    let diode = JunctionDiode::from_nominal(
+        ElectricCurrent::from_base(1e-14),
+        Dimensionless::from_base(1.),
+        law,
+        kelvin(358.15),
+    )
+    .unwrap();
+    let reverse = diode.at(ElectricPotential::from_base(-10.)).unwrap();
+    assert_eq!(reverse.current.into_base(), -1e-14);
 }
 
 #[test]

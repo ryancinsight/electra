@@ -50,7 +50,7 @@ impl JunctionTemperatureLaw {
         {
             return None;
         }
-        if t == t0 {
+        if t == t0 || (eg == 0. && xti == 0.) {
             return Some(nominal);
         }
         // Retain close temperature differences and avoid exponentiating a

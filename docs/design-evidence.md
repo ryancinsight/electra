@@ -201,10 +201,12 @@ an externally corrected IS. Applying both corrections would count the shift twic
 - For #176, the [ngspice deck](../examples/semiconductor/diode-temperature.cir)
   and [44.2 output](../examples/semiconductor/diode-temperature.dat) are a
   focused API fixture. Columns are °C, Vf and gd at 1 mA, then I and gd at
-  0.45 V for the silicon and custom junctions, in V, A and S. Regenerate with
+  0.45 V for the silicon and custom junctions, followed by NPN collector,
+  base and emitter currents at VBE = 0.55 V and VBC = −0.45 V. Electrical
+  values use V, A and S. Regenerate with
   `ngspice -b diode-temperature.cir` in that directory. Run
   `cargo test -p electra-circuit --test diode_temperature -- --nocapture`.
-  Each of the 54 nonzero comparisons must have relative error below 0.002%.
+  Each of the 81 nonzero comparisons must have relative error below 0.002%.
   The test solves for Vf by bisection using current alone.
 - The hosted workflow checks both committed and freshly generated results.
   `python3 scripts/qualify-diode.py PATH_TO_BASE_CHECKOUT` compares release
