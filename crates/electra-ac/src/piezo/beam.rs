@@ -50,6 +50,17 @@
 //! coordinates follow from `x' = cos phi`, `w' = sin phi` by Simpson
 //! quadrature, as in the papers.
 //!
+//! # Electrical drive: voltage is not field
+//!
+//! [`ElectricalDrive`] distinguishes the two quantities a tapered
+//! bimorph keeps apart. With `VoltagePerLayer(V)` the electrodes impose
+//! `V` across each piezoelectric layer, so the field `E(s) = V / t_p(s)`
+//! *varies along the span* wherever the piezoelectric layer tapers.
+//! `UniformField(E)` holds the field itself constant. For a prismatic
+//! beam the two coincide; for a tapered piezoelectric layer they give
+//! materially different responses, and the physically controlled
+//! quantity in an experiment is the voltage.
+//!
 //! # Validity regime
 //!
 //! Slender Euler–Bernoulli beams (span/thickness large, shear
@@ -74,7 +85,8 @@
 //!   (2007) — small-deflection bimorph results used as anchors.
 
 use aequitas::systems::si::quantities::{
-    FlexuralRigidity, Length, LengthPerElectricPotential, Pressure,
+    Angle, ElectricFieldStrength, ElectricPotential, FlexuralRigidity, Force, Length,
+    LengthPerElectricPotential, Pressure, Torque,
 };
 use core::fmt;
 
@@ -275,4 +287,337 @@ impl Bimorph {
             piezo_moment_per_field: moment,
         }
     }
+}
+
+/// How the bimorph is electrically driven. The distinction matters
+/// wherever the piezoelectric layer tapers: see the module docs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ElectricalDrive {
+    /// No applied voltage or field.
+    #[default]
+    Off,
+    /// A voltage imposed across each piezoelectric layer; the field
+    /// `E(s) = V / t_p(s)` then varies along a tapered layer.
+    VoltagePerLayer(ElectricPotential),
+    /// A spatially uniform electric field in the piezoelectric layers.
+    UniformField(ElectricFieldStrength),
+}
+
+impl ElectricalDrive {
+    /// Local electric field at a station with piezoelectric thickness
+    /// `tp` (metres).
+    fn field_at(&self, tp: f64) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::VoltagePerLayer(v) => v.into_base() / tp,
+            Self::UniformField(e) => e.into_base(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), BeamError> {
+        let finite = match self {
+            Self::Off => true,
+            Self::VoltagePerLayer(v) => v.into_base().is_finite(),
+            Self::UniformField(e) => e.into_base().is_finite(),
+        };
+        if finite { Ok(()) } else { Err(BeamError::Load) }
+    }
+}
+
+/// Combined mechanical and electrical loading of the cantilever.
+///
+/// Sign convention: a positive tip force acts in the `+w` direction and
+/// a positive tip moment, voltage or field is taken with the sign that
+/// produces positive curvature (positive slope growth) in the
+/// formulation of the module documentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BeamLoad {
+    /// Vertical dead force at the free end.
+    pub tip_force: Force,
+    /// Moment applied at the free end.
+    pub tip_moment: Torque,
+    /// Electrical drive of the piezoelectric layers.
+    pub drive: ElectricalDrive,
+}
+
+impl BeamLoad {
+    fn validate(&self) -> Result<(), BeamError> {
+        if !self.tip_force.into_base().is_finite() || !self.tip_moment.into_base().is_finite() {
+            return Err(BeamError::Load);
+        }
+        self.drive.validate()
+    }
+}
+
+/// Numerical controls for the pseudo-time shooting solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolverConfig {
+    /// Number of arc-length intervals (stations are `intervals + 1`).
+    /// Must be even (Simpson quadrature) and at least 4.
+    pub intervals: usize,
+    /// Number of pseudo-time load increments. The source papers use
+    /// 100; accuracy depends on the increment size, so raise this for
+    /// strongly deflected cases.
+    pub load_steps: usize,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        Self {
+            intervals: 200,
+            load_steps: 100,
+        }
+    }
+}
+
+impl SolverConfig {
+    fn validate(&self) -> Result<(), BeamError> {
+        if self.intervals < 4 || !self.intervals.is_multiple_of(2) || self.load_steps == 0 {
+            return Err(BeamError::Config);
+        }
+        Ok(())
+    }
+}
+
+/// One station of a solved deformed centreline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationSample {
+    /// Arc length from the clamped end.
+    pub s: Length,
+    /// Horizontal coordinate of the centreline.
+    pub x: Length,
+    /// Vertical coordinate of the centreline (deflection).
+    pub w: Length,
+    /// Centreline slope angle.
+    pub slope: Angle,
+}
+
+/// The deformed shape of the bimorph under a [`BeamLoad`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BeamSolution {
+    stations: Vec<StationSample>,
+    length: f64,
+}
+
+impl BeamSolution {
+    /// Centreline stations from clamped end to free end.
+    pub fn stations(&self) -> &[StationSample] {
+        &self.stations
+    }
+
+    /// Vertical tip displacement (the free displacement when the only
+    /// load is the electrical drive).
+    pub fn tip_vertical(&self) -> Length {
+        Length::from_base(self.stations.last().map_or(0.0, |s| s.w.into_base()))
+    }
+
+    /// Horizontal tip coordinate; the tip shortening is
+    /// `length - tip_horizontal`.
+    pub fn tip_horizontal(&self) -> Length {
+        Length::from_base(self.stations.last().map_or(0.0, |s| s.x.into_base()))
+    }
+
+    /// Horizontal tip shortening `L - x_tip`, the finite-deflection
+    /// effect small-deflection theory misses.
+    pub fn tip_shortening(&self) -> Length {
+        Length::from_base(self.length - self.tip_horizontal().into_base())
+    }
+
+    /// Tip slope angle.
+    pub fn tip_slope(&self) -> Angle {
+        Angle::from_base(self.stations.last().map_or(0.0, |s| s.slope.into_base()))
+    }
+}
+
+/// Station-grid section data for one solve: rigidity, the piezoelectric
+/// moment distribution `Q(s) = M_p(s) E(s)` and its arc-length
+/// derivative, all at the `intervals + 1` stations.
+struct Grid {
+    yi: Vec<f64>,
+    q: Vec<f64>,
+    dq: Vec<f64>,
+}
+
+impl Grid {
+    fn build(beam: &Bimorph, drive: ElectricalDrive, intervals: usize) -> Grid {
+        let n = intervals + 1;
+        let h_bar = 1.0 / intervals as f64;
+        let mut yi = Vec::with_capacity(n);
+        let mut q = Vec::with_capacity(n);
+        for i in 0..n {
+            let s_bar = i as f64 * h_bar;
+            let section = beam.section(s_bar);
+            yi.push(section.flexural_rigidity.into_base());
+            let tp = beam.piezo_root * beam.piezo_taper.at(s_bar);
+            q.push(section.piezo_moment_per_field * drive.field_at(tp));
+        }
+        // Fourth-order centred differences of Q over arc length; the
+        // moment distribution of a tapered bimorph is smooth, and its
+        // gradient is a genuine distributed load in the governing
+        // equation, so it is computed to the grid's full order.
+        let h = beam.length / intervals as f64;
+        let mut dq = vec![0.0; n];
+        for i in 0..n {
+            dq[i] = match i {
+                0 => {
+                    (-25.0 * q[0] + 48.0 * q[1] - 36.0 * q[2] + 16.0 * q[3] - 3.0 * q[4])
+                        / (12.0 * h)
+                }
+                1 => (-3.0 * q[0] - 10.0 * q[1] + 18.0 * q[2] - 6.0 * q[3] + q[4]) / (12.0 * h),
+                _ if i == n - 2 => {
+                    (3.0 * q[n - 1] + 10.0 * q[n - 2] - 18.0 * q[n - 3] + 6.0 * q[n - 4] - q[n - 5])
+                        / (12.0 * h)
+                }
+                _ if i == n - 1 => {
+                    (25.0 * q[n - 1] - 48.0 * q[n - 2] + 36.0 * q[n - 3] - 16.0 * q[n - 4]
+                        + 3.0 * q[n - 5])
+                        / (12.0 * h)
+                }
+                _ => (q[i - 2] - 8.0 * q[i - 1] + 8.0 * q[i + 1] - q[i + 2]) / (12.0 * h),
+            };
+        }
+        Grid { yi, q, dq }
+    }
+}
+
+/// Linear interpolation of a station-grid function at fractional index
+/// `pos` in `[0, n - 1]`.
+fn interp(grid: &[f64], pos: f64) -> f64 {
+    let pos = pos.clamp(0.0, (grid.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(grid.len() - 1);
+    let frac = pos - lo as f64;
+    grid[lo] * (1.0 - frac) + grid[hi] * frac
+}
+
+/// Solve the large-deflection response of `beam` under `load` with the
+/// pseudo-time shooting method of the module documentation.
+///
+/// All load components ramp together from zero in
+/// `config.load_steps` equal increments (the papers' scheme); the
+/// linearised increment problem at each step is solved by shooting with
+/// fourth-order Runge–Kutta integration over `config.intervals`
+/// arc-length intervals.
+pub fn solve(
+    beam: &Bimorph,
+    load: &BeamLoad,
+    config: &SolverConfig,
+) -> Result<BeamSolution, BeamError> {
+    config.validate()?;
+    load.validate()?;
+    let intervals = config.intervals;
+    let n = intervals + 1;
+    let h = beam.length / intervals as f64;
+    let grid = Grid::build(beam, load.drive, intervals);
+
+    let p_total = load.tip_force.into_base();
+    // Tip-moment boundary value of the internal moment, ramped with the
+    // other loads: m(L) = M_0 + Q(L).
+    let m_tip_total = load.tip_moment.into_base() + grid.q[n - 1];
+    let steps = config.load_steps as f64;
+    let dp = p_total / steps;
+    let dm_tip = m_tip_total / steps;
+    let dq_step: Vec<f64> = grid.dq.iter().map(|v| v / steps).collect();
+
+    let mut phi = vec![0.0_f64; n];
+    let mut sin_phi = vec![0.0_f64; n];
+    let mut cos_phi = vec![1.0_f64; n];
+
+    // Coefficient access for the linearised increment system at
+    // fractional station positions.
+    let coeff = |sin_phi: &[f64], cos_phi: &[f64], pos: f64| {
+        (
+            interp(&grid.yi, pos),
+            interp(sin_phi, pos),
+            interp(cos_phi, pos),
+            interp(&dq_step, pos),
+        )
+    };
+
+    for step in 0..config.load_steps {
+        // Current (pre-increment) tip force of this pseudo-time step.
+        let p_now = p_total * step as f64 / steps;
+        // Integrate the particular (u) and homogeneous (v) shooting
+        // systems together. State: [a_u, m_u, a_v, m_v] with
+        // a' = m / (YI), m' = P sin(phi) a - DP cos(phi) + DQ' (u only).
+        let deriv = |state: &[f64; 4], pos: f64, sin_phi: &[f64], cos_phi: &[f64]| -> [f64; 4] {
+            let (yi, s, c, dq) = coeff(sin_phi, cos_phi, pos);
+            [
+                state[1] / yi,
+                p_now * s * state[0] - dp * c + dq,
+                state[3] / yi,
+                p_now * s * state[2],
+            ]
+        };
+        let mut state = [0.0_f64; 4];
+        state[3] = 1.0; // v carries unit initial moment; u starts at zero.
+        let mut a_u = vec![0.0_f64; n];
+        let mut a_v = vec![0.0_f64; n];
+        for i in 0..intervals {
+            let pos = i as f64;
+            let k1 = deriv(&state, pos, &sin_phi, &cos_phi);
+            let s2: [f64; 4] = core::array::from_fn(|j| state[j] + 0.5 * h * k1[j]);
+            let k2 = deriv(&s2, pos + 0.5, &sin_phi, &cos_phi);
+            let s3: [f64; 4] = core::array::from_fn(|j| state[j] + 0.5 * h * k2[j]);
+            let k3 = deriv(&s3, pos + 0.5, &sin_phi, &cos_phi);
+            let s4: [f64; 4] = core::array::from_fn(|j| state[j] + h * k3[j]);
+            let k4 = deriv(&s4, pos + 1.0, &sin_phi, &cos_phi);
+            for j in 0..4 {
+                state[j] += h / 6.0 * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
+            }
+            a_u[i + 1] = state[0];
+            a_v[i + 1] = state[2];
+        }
+        if !state.iter().all(|v| v.is_finite()) {
+            return Err(BeamError::DynamicRange);
+        }
+        // Shooting constant from the tip-moment increment; at a
+        // conjugate point the homogeneous moment vanishes at the tip
+        // and the papers' guard (c = 0) is applied.
+        let m_u_tip = state[1];
+        let m_v_tip = state[3];
+        let c = if m_v_tip.abs() > 1e-12 * (1.0 + m_u_tip.abs()) {
+            (dm_tip - m_u_tip) / m_v_tip
+        } else {
+            0.0
+        };
+        for i in 0..n {
+            phi[i] += a_u[i] + c * a_v[i];
+            sin_phi[i] = phi[i].sin();
+            cos_phi[i] = phi[i].cos();
+        }
+    }
+
+    // Centreline coordinates by cumulative Simpson quadrature: over
+    // each double interval the quadratic interpolant of cos/sin(phi)
+    // gives both the mid-station integral h(5 f0 + 8 f1 - f2)/12 and
+    // the full Simpson panel h(f0 + 4 f1 + f2)/3.
+    let mut stations = Vec::with_capacity(n);
+    let mut x = 0.0_f64;
+    let mut w = 0.0_f64;
+    let push = |stations: &mut Vec<StationSample>, i: usize, x: f64, w: f64| {
+        stations.push(StationSample {
+            s: Length::from_base(i as f64 * h),
+            x: Length::from_base(x),
+            w: Length::from_base(w),
+            slope: Angle::from_base(phi[i]),
+        });
+    };
+    push(&mut stations, 0, x, w);
+    let mut i = 0;
+    while i + 2 < n {
+        let (c0, c1, c2) = (cos_phi[i], cos_phi[i + 1], cos_phi[i + 2]);
+        let (s0, s1, s2) = (sin_phi[i], sin_phi[i + 1], sin_phi[i + 2]);
+        x += h / 12.0 * (5.0 * c0 + 8.0 * c1 - c2);
+        w += h / 12.0 * (5.0 * s0 + 8.0 * s1 - s2);
+        push(&mut stations, i + 1, x, w);
+        x += h / 12.0 * (-c0 + 8.0 * c1 + 5.0 * c2);
+        w += h / 12.0 * (-s0 + 8.0 * s1 + 5.0 * s2);
+        push(&mut stations, i + 2, x, w);
+        i += 2;
+    }
+    Ok(BeamSolution {
+        stations,
+        length: beam.length,
+    })
 }

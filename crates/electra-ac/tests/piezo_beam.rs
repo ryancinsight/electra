@@ -3,8 +3,8 @@
 //! elastica solutions, and an independent collocation reference
 //! (SciPy `solve_bvp` on the first-order moment form, computed
 //! 2026-12-20; values embedded below with their provenance).
-use electra_ac::piezo::beam::{Bimorph, Taper};
-use electra_ac::{Length, LengthPerElectricPotential, Pressure};
+use electra_ac::piezo::beam::{BeamLoad, Bimorph, ElectricalDrive, SolverConfig, Taper, solve};
+use electra_ac::{ElectricPotential, Length, LengthPerElectricPotential, Pressure};
 
 const L_LEO: f64 = 35.8e-3;
 
@@ -51,6 +51,24 @@ fn section_coefficients_match_the_paper_worked_values() {
     let section = leo_beam().section(0.0);
     assert!(rel(section.flexural_rigidity.into_base(), 3.4722e-3) < 1e-4);
     assert!(rel(section.piezo_moment_per_field, 5.4166e-9) < 1e-4);
+}
+
+#[test]
+fn leo_free_displacement_matches_paper_and_exact_arc() {
+    // Paper: nondimensional free displacement 0.0055847 (their method),
+    // 0.00558659 (small-deflection literature value). The exact
+    // elastica value for a pure end moment Mbar is (1 - cos Mbar)/Mbar
+    // with Mbar = 0.0111696: 0.0055847419.
+    let load = BeamLoad {
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0)),
+        ..Default::default()
+    };
+    let sol = solve(&leo_beam(), &load, &SolverConfig::default()).unwrap();
+    let w_bar = sol.tip_vertical().into_base() / L_LEO;
+    assert!(rel(w_bar, 0.00558474193695416) < 1e-9, "w_bar = {w_bar}");
+    // The dimensional free displacement is Leo's 0.2 mm to the accuracy
+    // of the small-deflection limit.
+    assert!(rel(sol.tip_vertical().into_base(), 0.2e-3) < 1e-3);
 }
 
 #[test]
