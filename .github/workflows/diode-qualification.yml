@@ -1,0 +1,60 @@
+name: Junction temperature and performance
+
+on:
+  push:
+    branches: ['qualify/semiconductor/**']
+  pull_request:
+    paths:
+      - '.github/workflows/diode-qualification.yml'
+      - 'crates/electra-circuit/src/semiconductor/**'
+      - 'crates/electra-circuit/tests/diode*.rs'
+      - 'examples/semiconductor/diode*'
+      - 'scripts/diode-profile.rs'
+      - 'scripts/qualify-diode.py'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  diode:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BASE_REVISION: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+      CANDIDATE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.CANDIDATE_REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare exact revisions and tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_REVISION"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_REVISION"
+          git -C "$RUNNER_TEMP/base" rev-parse HEAD
+          git rev-parse HEAD
+          rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt
+          rustc -Vv
+          lscpu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ngspice
+          ngspice --version
+      - name: Check fixed-temperature compatibility and pinned ngspice data
+        run: |
+          set -euo pipefail
+          cargo fmt -p electra-circuit --check
+          rustfmt --edition 2024 --check scripts/diode-profile.rs
+          cargo clippy --locked -p electra-circuit --all-targets -- -D warnings
+          cargo test --locked -p electra-circuit
+      - name: Regenerate with the host simulator and check release results
+        run: |
+          set -euo pipefail
+          (cd examples/semiconductor && rm diode-temperature.dat && ngspice -b diode-temperature.cir)
+          test -s examples/semiconductor/diode-temperature.dat
+          cargo test --release --locked -p electra-circuit --test diode_temperature -- --nocapture
+      - name: Compare prepared junctions on this runner
+        run: python3 scripts/qualify-diode.py "$RUNNER_TEMP/base"
