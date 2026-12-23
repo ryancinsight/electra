@@ -669,7 +669,7 @@ pub fn blocked_force(
     let mut f_lo = free;
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if (hi - lo).abs() <= 1e-10 * (1.0 + mid.abs()) {
+        if (hi - lo).abs() <= 1e-10 * mid.abs() {
             return Ok(Force::from_base(mid));
         }
         let f_mid = tip_at(mid)?;
@@ -751,7 +751,7 @@ pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Forc
             let mut f_lo = prev_d;
             for _ in 0..200 {
                 let mid = 0.5 * (lo + hi);
-                if hi - lo <= 1e-12 * (1.0 + mid) {
+                if hi - lo <= 1e-12 * mid {
                     return Ok(Force::from_base(mid));
                 }
                 let f_mid = determinant(mid);

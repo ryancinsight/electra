@@ -7,7 +7,10 @@ use electra_ac::piezo::beam::{
     BeamError, BeamLoad, Bimorph, ElectricalDrive, SolverConfig, Taper, blocked_force,
     critical_axial_load, peak_energy, solve,
 };
-use electra_ac::{ElectricPotential, Force, Length, LengthPerElectricPotential, Pressure, Torque};
+use electra_ac::{
+    ElectricFieldStrength, ElectricPotential, Force, Length, LengthPerElectricPotential, Pressure,
+    Torque,
+};
 
 const L_LEO: f64 = 35.8e-3;
 
@@ -455,4 +458,42 @@ fn invalid_inputs_are_rejected() {
         solve(&leo_beam(), &nan_drive, &SolverConfig::default()).unwrap_err(),
         BeamError::Load
     );
+}
+
+/// At equal field, forces scale with the square of the beam size. The root
+/// searches must therefore resolve micrometre beams as well as centimetre ones.
+#[test]
+fn blocked_force_and_buckling_load_are_scale_invariant() {
+    let scaled = |s: f64| {
+        let beam = Bimorph::new(
+            Length::from_base(0.05 * s),
+            Length::from_base(0.005 * s),
+            Pressure::from_base(60e9),
+            Pressure::from_base(100e9),
+            LengthPerElectricPotential::from_base(200e-12),
+            Length::from_base(2e-4 * s),
+            Length::from_base(2e-4 * s),
+            Taper::Uniform,
+            Taper::Uniform,
+        )
+        .unwrap();
+        let load = BeamLoad {
+            drive: ElectricalDrive::UniformField(ElectricFieldStrength::from_base(1e5)),
+            ..Default::default()
+        };
+        let config = SolverConfig::default();
+        (
+            blocked_force(&beam, &load, &config).unwrap().into_base() / (s * s),
+            critical_axial_load(&beam, &config).unwrap().into_base() / (s * s),
+        )
+    };
+    let (force, buckling) = scaled(1.);
+    for s in [1e-2, 1e-4, 1e-5] {
+        let (f, p) = scaled(s);
+        assert!(
+            (f / force - 1.).abs() < 1e-7,
+            "scale {s:e}: {f:e} {force:e}"
+        );
+        assert!((p / buckling - 1.).abs() < 1e-9, "scale {s:e}");
+    }
 }
