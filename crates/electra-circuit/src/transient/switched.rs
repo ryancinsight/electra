@@ -109,25 +109,67 @@ fn balance<const N: usize>(a: &mut Matrix<N>) -> [f64; N] {
             let factor = (0.5 * (row / column).log2()).round().exp2();
             if factor != 1. && factor.is_normal() {
                 changed = true;
-                scale[i] *= factor;
-                for (k, line) in a.iter_mut().enumerate() {
-                    if k == i {
-                        for (j, value) in line.iter_mut().enumerate() {
-                            if j != i {
-                                *value /= factor;
-                            }
-                        }
-                    } else {
-                        line[i] *= factor;
-                    }
-                }
+                rescale(a, &mut scale, i, factor);
             }
         }
         if !changed {
             break;
         }
     }
+    // A state that only drives others, or is only driven, has no balance point.
+    // Its coupling shrinks to the largest rate of the rest of the network, so
+    // that an integrator or a source-like state does not set the matrix norm.
+    let coupling = |a: &Matrix<N>, i: usize| -> (f64, f64) {
+        let others = || (0..N).filter(|&k| k != i);
+        (
+            others().map(|k| a[i][k].abs()).sum(),
+            others().map(|k| a[k][i].abs()).sum(),
+        )
+    };
+    let one_way: [bool; N] = std::array::from_fn(|i| {
+        let (row, column) = coupling(a, i);
+        row == 0. || column == 0.
+    });
+    let mut rate = 0_f64;
+    for (i, row) in a.iter().enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            if i == j || !(one_way[i] || one_way[j]) {
+                rate = rate.max(value.abs());
+            }
+        }
+    }
+    if rate > 0. {
+        for i in (0..N).filter(|&i| one_way[i]) {
+            let (row, column) = coupling(a, i);
+            let factor = if row == 0. && column > rate {
+                (rate / column).log2().floor().exp2()
+            } else if column == 0. && row > rate {
+                (row / rate).log2().ceil().exp2()
+            } else {
+                continue;
+            };
+            if factor.is_normal() {
+                rescale(a, &mut scale, i, factor);
+            }
+        }
+    }
     scale
+}
+
+/// Measure state `i` in units of `factor` times its present unit.
+fn rescale<const N: usize>(a: &mut Matrix<N>, scale: &mut [f64; N], i: usize, factor: f64) {
+    scale[i] *= factor;
+    for (k, line) in a.iter_mut().enumerate() {
+        if k == i {
+            for (j, value) in line.iter_mut().enumerate() {
+                if j != i {
+                    *value /= factor;
+                }
+            }
+        } else {
+            line[i] *= factor;
+        }
+    }
 }
 
 impl<const N: usize> LinearMode<N> {

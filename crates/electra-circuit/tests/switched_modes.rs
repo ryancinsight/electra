@@ -216,3 +216,39 @@ fn small_ripple_and_long_holds_keep_their_energy() {
         }
     }
 }
+
+#[test]
+fn one_way_states_do_not_hide_a_valid_periodic_state() {
+    // A tank held at 100 V through 1 ohm for 200 ns, then released for 50 ns.
+    // State: node voltage, tank current, an unused branch current and its
+    // capacitor voltage, and the source charge. The last three couple one way.
+    let (c, l) = (352e-12, 7.7e-6);
+    let mode = |g: f64| {
+        LinearMode::new(
+            [
+                [-g / c, -1. / c, -1. / c, 0., 0.],
+                [1. / l, 0., 0., 0., 0.],
+                [0.; 5],
+                [0., 0., 1e12, 0., 0.],
+                [-g, 0., 0., 0., 0.],
+            ],
+            [g * 100. / c, 0., 0., 0., g * 100.],
+        )
+        .unwrap()
+    };
+    for ohms in [1e-3_f64, 1., 10.] {
+        let map = mode(ohms.recip())
+            .over(seconds(200e-9))
+            .unwrap()
+            .then(&mode(0.).over(seconds(50e-9)).unwrap());
+        let start = map.periodic_state(Periodicity::HalfWave).unwrap();
+        let end = map.apply(&start).unwrap();
+        close(end[0], -start[0], 1e-9);
+        close(end[1], -start[1], 1e-9);
+        assert_eq!(start[2], 0.);
+        // The lossless limit of the release current is V t / 2 L.
+        if ohms < 0.01 {
+            close(-start[1], 100. * 200e-9 / (2. * l), 1e-3);
+        }
+    }
+}
