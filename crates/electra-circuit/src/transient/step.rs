@@ -29,6 +29,20 @@ pub(super) fn advance(state: f64, target: f64, tau: Time, dt: Time) -> Result<f6
     }
 }
 
+/// Exponential relaxation toward a held target.
+pub(super) fn relax(state: f64, target: f64, tau: Time, dt: Time) -> Result<f64, StepError> {
+    let dt = interval(dt)?;
+    if !state.is_finite() || !target.is_finite() {
+        return Err(StepError::State);
+    }
+    if dt == 0. || state == target {
+        return Ok(state);
+    }
+    let x = -dt / tau.into_base();
+    // The weights are nonnegative and sum to one, so the result stays between the inputs.
+    Ok(x.exp().mul_add(state, -x.exp_m1() * target))
+}
+
 pub(super) fn interval(dt: Time) -> Result<f64, StepError> {
     let dt = dt.into_base();
     if !dt.is_finite() || dt < 0. {

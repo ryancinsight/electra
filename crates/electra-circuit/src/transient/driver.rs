@@ -17,7 +17,7 @@ impl RcDriver {
         voltage: ElectricPotential,
         drive: ElectricPotential,
     ) -> Result<Self, StepError> {
-        load.advance(voltage, drive, Time::default())?;
+        load.relax(voltage, drive, Time::default())?;
         Ok(Self {
             load,
             time: Time::default(),
@@ -28,7 +28,8 @@ impl RcDriver {
 
     /// Advance to a clock instant and install the next drive. Equal-time updates
     /// apply in caller order with no integration between them; the last drives
-    /// the next interval. Returns the continuous capacitor voltage at the event.
+    /// the next interval. Returns the continuous capacitor voltage at the event,
+    /// which does not depend on how many observations precede it.
     pub fn update(
         &mut self,
         time: Time,
@@ -40,7 +41,7 @@ impl RcDriver {
         }
         let voltage = self
             .load
-            .advance(self.voltage, self.drive, time - self.time)?;
+            .relax(self.voltage, self.drive, time - self.time)?;
         self.voltage = voltage;
         self.drive = next_drive;
         self.time = time;

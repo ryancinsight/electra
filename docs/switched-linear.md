@@ -1,0 +1,21 @@
+# Switched linear networks
+
+`electra_circuit::transient::LinearMode` propagates a linear network exactly between switching events. Use it when a circuit changes configuration at known instants, such as a converter phase, a clamp interval or a released node.
+
+Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor voltages in V, inductor currents in A). `over` returns the affine map of the state across a duration. `then` composes maps in time order. `periodic_state` returns the start state that a pattern reproduces, for a full period or for half a period of a half-wave symmetric drive. `square_integral` integrates the square of a linear output, which gives the energy a resistance dissipates.
+
+## Method
+
+The matrix exponential uses a Taylor series on a base step of norm at most 0.25 and repeated doubling. The map stores `exp(A h) - I`, so short steps keep their relative accuracy. States are balanced with powers of two, because `1/C` and `1/L` differ by many orders. The periodic state is a direct solve with partial pivoting; it does not iterate over cycles.
+
+## Limits
+
+- Switching instants are inputs. The mode does not detect a diode or comparator crossing.
+- Every element is linear within a mode. Represent a switch by its on-resistance.
+- A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`.
+
+## Verification
+
+`crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
+
+`SeriesRc::relax` and `SeriesRl::relax` are the one-state exponential solutions. `RcDriver` uses them, so its output does not depend on how often it is observed. `advance` remains the backward Euler step for convergence studies.

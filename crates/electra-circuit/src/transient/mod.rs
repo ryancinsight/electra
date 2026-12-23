@@ -5,8 +5,10 @@ use std::fmt;
 mod driver;
 pub mod power;
 mod schmitt;
+mod switched;
 pub use driver::RcDriver;
 pub use schmitt::{LogicTransition, SchmittReceiver};
+pub use switched::{LinearMode, ModeError, Periodicity, StateMap};
 mod rlc;
 mod step;
 pub use rlc::{
@@ -60,6 +62,18 @@ impl SeriesRc {
         step::advance(state.into_base(), drive.into_base(), self.tau, dt)
             .map(ElectricPotential::from_base)
     }
+
+    /// Capacitor voltage after `dt` at a held drive, from the exponential solution.
+    /// Splitting an interval changes the result by rounding error only.
+    pub fn relax(
+        &self,
+        state: ElectricPotential,
+        drive: ElectricPotential,
+        dt: Time,
+    ) -> Result<ElectricPotential, StepError> {
+        step::relax(state.into_base(), drive.into_base(), self.tau, dt)
+            .map(ElectricPotential::from_base)
+    }
 }
 
 /// Series RL model. Positive current flows from the positive drive terminal.
@@ -87,6 +101,18 @@ impl SeriesRl {
     ) -> Result<ElectricCurrent, StepError> {
         let target: ElectricCurrent = drive / self.resistance;
         step::advance(state.into_base(), target.into_base(), self.tau, dt)
+            .map(ElectricCurrent::from_base)
+    }
+
+    /// Inductor current after `dt` at a held drive, from the exponential solution.
+    pub fn relax(
+        &self,
+        state: ElectricCurrent,
+        drive: ElectricPotential,
+        dt: Time,
+    ) -> Result<ElectricCurrent, StepError> {
+        let target: ElectricCurrent = drive / self.resistance;
+        step::relax(state.into_base(), target.into_base(), self.tau, dt)
             .map(ElectricCurrent::from_base)
     }
 }

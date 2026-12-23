@@ -1,0 +1,166 @@
+//! Closed-form qualification of switched linear modes and their periodic states.
+use electra_circuit::{
+    ElectricPotential, ElectricalImpedance,
+    transient::{
+        Capacitance, LinearMode, ModeError, Periodicity, RcDriver, SeriesRc, SeriesRl, Time,
+    },
+};
+
+fn seconds(t: f64) -> Time {
+    Time::from_base(t)
+}
+fn close(actual: f64, expected: f64, relative: f64) {
+    assert!(
+        (actual - expected).abs() <= relative * expected.abs().max(f64::MIN_POSITIVE),
+        "{actual:e} against {expected:e}"
+    );
+}
+
+/// Parallel LC with a shunt resistance. State: node voltage, inductor current.
+fn tank(l: f64, c: f64, r: f64) -> LinearMode<2> {
+    LinearMode::new([[-1. / (r * c), -1. / c], [1. / l, 0.]], [0., 0.]).unwrap()
+}
+
+#[test]
+fn damped_ring_matches_the_closed_form_over_many_cycles() {
+    let (l, c, r) = (7.7e-6_f64, 352e-12_f64, 5e3_f64);
+    let alpha = 1. / (2. * r * c);
+    let wd = (1. / (l * c) - alpha * alpha).sqrt();
+    let mode = tank(l, c, r);
+    for t in [1e-12, 1e-9, 50e-9, 327e-9, 10e-6] {
+        let [v, i] = mode.over(seconds(t)).unwrap().apply(&[100., 0.]).unwrap();
+        let decay = (-alpha * t).exp();
+        let expected_v = 100. * decay * ((wd * t).cos() - alpha / wd * (wd * t).sin());
+        let expected_i = 100. / (wd * l) * decay * (wd * t).sin();
+        assert!((v - expected_v).abs() < 1e-10, "{t}: {v} {expected_v}");
+        assert!((i - expected_i).abs() < 1e-12, "{t}: {i} {expected_i}");
+    }
+}
+
+#[test]
+fn splitting_an_interval_changes_nothing_but_rounding() {
+    let mode = LinearMode::new([[-3e8, -2.8e9], [1.3e5, -4e5]], [3e10, 2.]).unwrap();
+    let whole = mode.over(seconds(1e-6)).unwrap();
+    let part = mode.over(seconds(1e-8)).unwrap();
+    let mut split = part;
+    for _ in 1..100 {
+        split = split.then(&part);
+    }
+    let start = [17., -0.4];
+    let (a, b) = (whole.apply(&start).unwrap(), split.apply(&start).unwrap());
+    close(a[0], b[0], 1e-11);
+    close(a[1], b[1], 1e-11);
+}
+
+#[test]
+fn square_wave_rc_reaches_the_analytic_periodic_state() {
+    let (tau, half, v) = (2e-6_f64, 3e-6_f64, 5.);
+    let high = LinearMode::new([[-1. / tau]], [v / tau]).unwrap();
+    let low = LinearMode::new([[-1. / tau]], [-v / tau]).unwrap();
+    let expected = -v * (half / (2. * tau)).tanh();
+    let up = high.over(seconds(half)).unwrap();
+    let [x] = up.periodic_state(Periodicity::HalfWave).unwrap();
+    close(x, expected, 1e-14);
+    let [y] = up
+        .then(&low.over(seconds(half)).unwrap())
+        .periodic_state(Periodicity::Full)
+        .unwrap();
+    close(y, expected, 1e-14);
+}
+
+#[test]
+fn source_energy_equals_dissipation_in_a_periodic_series_rlc() {
+    // State: capacitor voltage, inductor current. Drive: +V for half a period, then -V.
+    let (r, l, c, v) = (50., 10e-6, 1e-9, 12.);
+    let mode = LinearMode::new([[0., 1. / c], [-1. / l, -r / l]], [0., v / l]).unwrap();
+    let half = seconds(0.7e-6);
+    let map = mode.over(half).unwrap();
+    let start = map.periodic_state(Periodicity::HalfWave).unwrap();
+    let end = map.apply(&start).unwrap();
+    close(end[0], -start[0], 1e-12);
+    close(end[1], -start[1], 1e-12);
+    // The source charge over the half period is the change of capacitor charge.
+    let supplied = v * c * (end[0] - start[0]);
+    let dissipated = r * mode.square_integral(&start, &[0., 1.], 0., half).unwrap();
+    close(dissipated, supplied, 1e-11);
+}
+
+#[test]
+fn square_integral_includes_the_offset_and_matches_an_rc_charge() {
+    // Current (V - v)/R into C from rest. Energy lost is C V^2 / 2 for long times.
+    let (r, c, v) = (13., 352e-12, 100.);
+    let mode = LinearMode::new([[-1. / (r * c)]], [v / (r * c)]).unwrap();
+    let t = 1.7 * r * c;
+    let lost = r * mode
+        .square_integral(&[0.], &[-1. / r], v / r, seconds(t))
+        .unwrap();
+    close(lost, 0.5 * c * v * v * -(-2. * 1.7_f64).exp_m1(), 1e-12);
+    let settled = r * mode
+        .square_integral(&[0.], &[-1. / r], v / r, seconds(1e-3))
+        .unwrap();
+    close(settled, 0.5 * c * v * v, 1e-11);
+}
+
+#[test]
+fn invalid_data_and_conserved_states_are_errors() {
+    assert_eq!(
+        LinearMode::new([[f64::NAN]], [0.]).unwrap_err(),
+        ModeError::Input
+    );
+    let mode = LinearMode::new([[-1.]], [0.]).unwrap();
+    assert_eq!(mode.over(seconds(-1.)).unwrap_err(), ModeError::Interval);
+    assert_eq!(mode.over(seconds(1e300)).unwrap_err(), ModeError::Interval);
+    // A capacitor with no path keeps any voltage, so no unique full-period state exists.
+    let isolated = LinearMode::new([[0.]], [0.]).unwrap();
+    assert_eq!(
+        isolated
+            .over(seconds(1.))
+            .unwrap()
+            .periodic_state(Periodicity::Full)
+            .unwrap_err(),
+        ModeError::Singular
+    );
+}
+
+#[test]
+fn rc_driver_output_does_not_depend_on_observation_cadence() {
+    let volts = ElectricPotential::from_base;
+    let exact = -(-1_f64).exp_m1();
+    for n in [1_u32, 2, 10, 1000] {
+        let rc = SeriesRc::new(
+            ElectricalImpedance::from_base(1e3),
+            Capacitance::from_base(1e-9),
+        )
+        .unwrap();
+        let mut driver = RcDriver::new(rc, volts(0.), volts(1.)).unwrap();
+        let mut v = volts(0.);
+        for k in 1..=n {
+            v = driver
+                .update(seconds(1e-6 * f64::from(k) / f64::from(n)), volts(1.))
+                .unwrap();
+        }
+        close(v.into_base(), exact, 1e-12);
+    }
+}
+
+#[test]
+fn rl_relaxation_settles_and_spans_the_full_range() {
+    let rl = SeriesRl::new(
+        ElectricalImpedance::from_base(4.),
+        electra_circuit::transient::Inductance::from_base(2.),
+    )
+    .unwrap();
+    let start = electra_circuit::ElectricCurrent::from_base(1.);
+    let drive = ElectricPotential::from_base(-8.);
+    close(
+        rl.relax(start, drive, seconds(0.5)).unwrap().into_base(),
+        -2. + 3. * (-1_f64).exp(),
+        1e-14,
+    );
+    assert_eq!(
+        rl.relax(start, drive, seconds(f64::MAX))
+            .unwrap()
+            .into_base(),
+        -2.
+    );
+}
