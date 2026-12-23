@@ -1,7 +1,7 @@
 //! Command-line DC operating-point and transfer analysis.
 mod cli;
 use cli::{Mode, Request, Solver};
-use electra_circuit::DcResult;
+use electra_circuit::{DcResult, direct::SparseLu};
 use std::{
     env,
     io::{self, Write},
@@ -60,6 +60,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         (Mode::Sweep, Solver::Mna(options)) => {
             let mut sweep = circuit.dc_sweep_mna(options)?;
+            let name = sweep.source_name();
+            while let Some(sample) = sweep.next_point()? {
+                writeln!(out, "{name} = {}", sample.excitation)?;
+                write_mna(&mut out, sample.result)?;
+            }
+        }
+        (Mode::OperatingPoint, Solver::Direct(options)) => write_mna(
+            &mut out,
+            &circuit.operating_point_direct::<SparseLu>(options)?,
+        )?,
+        (Mode::Sweep, Solver::Direct(options)) => {
+            let mut sweep = circuit.dc_sweep_direct::<SparseLu>(options)?;
             let name = sweep.source_name();
             while let Some(sample) = sweep.next_point()? {
                 writeln!(out, "{name} = {}", sample.excitation)?;

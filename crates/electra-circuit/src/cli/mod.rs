@@ -5,7 +5,7 @@ use electra_circuit::{
 };
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str = "usage: electra {op|dc} FILE [--solver reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
+const USAGE: &str = "usage: electra {op|dc} FILE [--solver reduced|mna|direct] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
 
 pub(super) enum Mode {
     OperatingPoint,
@@ -15,6 +15,14 @@ pub(super) enum Mode {
 pub(super) enum Solver {
     Reduced(SolveOptions),
     Mna(MnaOptions),
+    Direct(MnaOptions),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Reduced,
+    Mna,
+    Direct,
 }
 
 pub(super) struct Request {
@@ -41,8 +49,9 @@ impl Request {
             match flag.to_str() {
                 Some("--solver") if solver.is_none() => {
                     solver = Some(match value {
-                        "reduced" => false,
-                        "mna" => true,
+                        "reduced" => Kind::Reduced,
+                        "mna" => Kind::Mna,
+                        "direct" => Kind::Direct,
                         _ => return Err(USAGE.into()),
                     })
                 }
@@ -78,7 +87,7 @@ impl Request {
 }
 
 pub(super) struct Settings {
-    solver: Option<bool>,
+    solver: Option<Kind>,
     absolute: Option<ElectricCurrent>,
     relative: Option<Dimensionless>,
     budget: Option<usize>,
@@ -95,7 +104,7 @@ impl Settings {
             volts,
             iterations,
         } = self;
-        if controlled && solver == Some(false) {
+        if controlled && solver == Some(Kind::Reduced) {
             return Err("controlled sources require the MNA solver".into());
         }
         let defaults = SolveOptions::default();
@@ -104,7 +113,11 @@ impl Settings {
             relative: relative.unwrap_or(defaults.relative),
             max_sweeps: budget.unwrap_or(defaults.max_sweeps),
         };
-        let solver = if solver.unwrap_or(controlled) {
+        let kind = solver.unwrap_or(if controlled { Kind::Mna } else { Kind::Reduced });
+        if kind == Kind::Direct && (budget.is_some() || iterations.is_some()) {
+            return Err("--solver direct takes no iteration budget".into());
+        }
+        let solver = if kind != Kind::Reduced {
             if budget.is_some() {
                 return Err(
                     "--max-sweeps applies to the reduced solver; use --max-iterations for MNA"
@@ -112,15 +125,20 @@ impl Settings {
                 );
             }
             let defaults = MnaOptions::default();
-            Solver::Mna(MnaOptions {
+            let limits = MnaOptions {
                 current_absolute: options.absolute,
                 relative: options.relative,
                 voltage_absolute: volts.unwrap_or(defaults.voltage_absolute),
                 max_iterations: iterations.unwrap_or(defaults.max_iterations),
-            })
+            };
+            if kind == Kind::Direct {
+                Solver::Direct(limits)
+            } else {
+                Solver::Mna(limits)
+            }
         } else {
             if volts.is_some() || iterations.is_some() {
-                return Err("--atol-volts and --max-iterations require --solver mna".into());
+                return Err("--atol-volts requires --solver mna or direct; --max-iterations requires --solver mna".into());
             }
             options.validate()?;
             Solver::Reduced(options)

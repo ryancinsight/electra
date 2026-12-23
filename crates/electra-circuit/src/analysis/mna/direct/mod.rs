@@ -1,11 +1,13 @@
 //! Provider interface for checked direct solutions of normalized MNA systems.
 mod session;
+mod sparse;
 mod sweep;
 
 use super::{MnaError, MnaOptions, MnaPoint, System};
 use crate::Circuit;
 use athena_core::LinearOperator;
 use session::Session;
+pub use sparse::SparseLu;
 pub use sweep::DirectSweep;
 
 /// Borrowed scaled coefficient matrix with the reference equation and column eliminated.
