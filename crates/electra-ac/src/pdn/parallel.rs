@@ -3,7 +3,7 @@ use super::{BankError, PortImpedance};
 use crate::{Complex64, ElectricalImpedance};
 
 /// Scale before squaring so finite impedances around 1e±200 Ω are invertible.
-fn reciprocal(z: Complex64) -> Result<Complex64, BankError> {
+pub(super) fn reciprocal(z: Complex64) -> Result<Complex64, BankError> {
     let scale = z.re.abs().max(z.im.abs());
     if !scale.is_finite() || scale == 0.0 {
         return Err(BankError::DynamicRange);

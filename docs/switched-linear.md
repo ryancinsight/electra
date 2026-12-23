@@ -8,6 +8,10 @@ Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor v
 
 The matrix exponential uses a Taylor series on a base step of norm at most 0.25 and repeated doubling. The map stores `exp(A h) - I`, so short steps keep their relative accuracy. States are balanced with powers of two, because `1/C` and `1/L` differ by many orders. Energy integrals are split at doubling times and measured from the state at each split, so a small ripple around a settled state keeps its accuracy. The periodic state is a direct solve with partial pivoting; it does not iterate over cycles.
 
+## Piezoelectric port
+
+`piezo_mode` builds the modes of a Butterworth–Van Dyke element with any number of motional branches, connected to a voltage source behind a resistance or left open. The element is the same `electra_ac::piezo::BvdLoad` that the AC port uses. Its motional currents are states, so the motion of each mode and the power it takes are available directly. `tests/piezo_transient.rs` checks the harmonics of a square-wave drive against the AC port and the energy of an open ring-down against the motional loss.
+
 ## Limits
 
 - Switching instants are inputs. The mode does not detect a diode or comparator crossing.
