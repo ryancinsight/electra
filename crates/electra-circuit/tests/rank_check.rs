@@ -53,3 +53,34 @@ fn a_loop_that_cancels_its_own_load_is_rejected() {
         Err(MnaError::RankDeficient)
     ));
 }
+
+#[test]
+fn a_small_link_beside_a_large_leak_is_accepted() {
+    // E1 only makes the rank check run. The current source puts 1 V on the leak.
+    let deck = "I1 0 a 1e-9\nR1 a b 1e-3\nR2 b 0 1e9\nV2 c 0 1\nE1 d 0 c 0 2\nR3 d 0 10";
+    let circuit = parse(deck).unwrap();
+    let point = circuit
+        .operating_point_direct::<SparseLu>(Default::default())
+        .unwrap();
+    let volts = |name| {
+        let found = point.probes.volts.iter().find(|(n, _)| *n == name);
+        found.unwrap().1.into_base()
+    };
+    assert!((volts("b") - 1.).abs() < 1e-3);
+    assert!((volts("d") - 2.).abs() < 1e-12);
+}
+
+#[test]
+fn a_cascade_of_high_gain_stages_is_accepted() {
+    let mut deck = String::from("V1 n0 0 1e-24\n");
+    for k in 0..8 {
+        writeln!(deck, "E{k} e{k} 0 n{k} 0 1000").unwrap();
+        writeln!(deck, "Ra{k} e{k} n{} 1k\nRb{k} n{} 0 1k", k + 1, k + 1).unwrap();
+    }
+    let circuit = parse(&deck).unwrap();
+    let point = circuit
+        .operating_point_direct::<SparseLu>(Default::default())
+        .unwrap();
+    let last = point.probes.volts.iter().find(|(n, _)| *n == "n8").unwrap();
+    assert!((last.1.into_base() / (1e-24 * 500_f64.powi(8)) - 1.).abs() < 1e-9);
+}

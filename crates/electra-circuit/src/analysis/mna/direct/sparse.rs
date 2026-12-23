@@ -8,7 +8,8 @@ const THRESHOLD: f64 = 0.1;
 const CANDIDATES: usize = 4;
 /// A row this many times longer than the pivot row is searched, not merged.
 const SHORT: usize = 16;
-/// Fill kept unsorted at the end of a long row before it is sorted into place.
+/// Least fill kept unsorted at the end of a long row before it is sorted into place.
+/// The limit grows with the square root of the row, so that a hub stays cheap.
 const FILL: usize = 64;
 /// Refinement passes against the assembled coefficients.
 const REFINEMENTS: usize = 2;
@@ -44,7 +45,8 @@ impl Line {
         let fill = self.entries.len() > self.sorted;
         self.entries.retain(|entry| !gone[entry.0]);
         if fill {
-            self.entries.sort_unstable_by_key(|entry| entry.0);
+            // A stable sort takes the sorted part as one run.
+            self.entries.sort_by_key(|entry| entry.0);
         }
         self.sorted = self.entries.len();
     }
@@ -204,7 +206,7 @@ impl SparseLu {
                             row_count[i] += 1;
                         }
                     }
-                    if line.entries.len() - line.sorted > FILL {
+                    if line.entries.len() - line.sorted > FILL.max(line.sorted.isqrt()) {
                         line.compact(&gone);
                     }
                     queue.push(Reverse((row_count[i], i)));

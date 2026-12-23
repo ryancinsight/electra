@@ -14,8 +14,10 @@ use athena_core::LinearOperator;
 /// Rounding operations allowed for in one coefficient, besides one for each pivot that
 /// updates its row.
 const ROUNDINGS: f64 = 8.;
-/// Row and column passes of the scaling.
-const SWEEPS: usize = 8;
+/// Limit on the row and column passes of the scaling. Chains of high gain need the most.
+const SWEEPS: usize = 64;
+/// Change of a column scale, in powers of two, at which the passes stop.
+const SETTLED: f64 = 1. / 64.;
 /// Steps of the norm estimate. It rarely changes after the second.
 const STEPS: usize = 5;
 
@@ -32,20 +34,30 @@ pub(super) fn verify(system: &System) -> Result<(), MnaError> {
 /// Alternate row and column means of the logarithms approach the least-squares scaling,
 /// which removes any product of a row factor and a column factor.
 fn column_scale(rows: &[Vec<(usize, f64)>]) -> Vec<f64> {
+    let logs: Vec<Vec<(usize, f64)>> = rows
+        .iter()
+        .map(|row| row.iter().map(|&(j, v)| (j, v.abs().log2())).collect())
+        .collect();
     let mut shift = vec![0_f64; rows.len()];
     let mut sums = vec![(0_f64, 0_u32); rows.len()];
     for _ in 0..SWEEPS {
         sums.fill((0., 0));
-        for row in rows {
-            let size = |&(j, v): &(usize, f64)| v.abs().log2() + shift[j];
-            let mean = row.iter().map(size).sum::<f64>() / row.len() as f64;
-            for &(j, v) in row {
-                sums[j].0 += v.abs().log2() - mean;
+        for row in &logs {
+            let total: f64 = row.iter().map(|&(j, size)| size + shift[j]).sum();
+            let mean = total / row.len() as f64;
+            for &(j, size) in row {
+                sums[j].0 += size - mean;
                 sums[j].1 += 1;
             }
         }
+        let mut change = 0_f64;
         for (to, &(sum, count)) in shift.iter_mut().zip(&sums) {
-            *to = -sum / f64::from(count.max(1));
+            let next = -sum / f64::from(count.max(1));
+            change = change.max((next - *to).abs());
+            *to = next;
+        }
+        if change < SETTLED {
+            break;
         }
     }
     let middle = shift.iter().sum::<f64>() / shift.len().max(1) as f64;
@@ -57,16 +69,18 @@ fn independent(mut rows: Vec<Vec<(usize, f64)>>) -> Result<(), MnaError> {
     if rows.iter().flatten().any(|entry| !entry.1.is_finite()) {
         return Err(MnaError::Arithmetic);
     }
-    rows.iter_mut()
-        .for_each(|row| row.retain(|entry| entry.1 != 0.));
+    // Scale the summed coefficients. A leak stamped beside a much larger link must not
+    // shift its column.
+    let stamps = rows.clone();
+    rows.iter_mut().for_each(merge);
     let scale = column_scale(&rows);
+    rows.iter_mut().flatten().for_each(|(j, v)| *v *= scale[*j]);
     // Start each bound with the stamps, so that it covers their cancellation too.
-    let mut bound = Vec::with_capacity(rows.len());
-    for row in &mut rows {
-        row.iter_mut().for_each(|(j, v)| *v *= scale[*j]);
-        bound.push(row.iter().map(|entry| entry.1.abs()).sum::<f64>());
-        merge(row);
-    }
+    let mut bound: Vec<f64> = stamps
+        .iter()
+        .map(|row| row.iter().map(|&(j, v)| v.abs() * scale[j]).sum())
+        .collect();
+    drop(stamps);
     let pivots = SparseLu::eliminate(&rows)?;
     drop(rows);
     let mut roundings = vec![ROUNDINGS; pivots.len()];
