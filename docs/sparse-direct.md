@@ -21,3 +21,7 @@ Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest ma
 - The factor holds one operating point topology. A sweep reuses it.
 - Networks without a sparse ordering, such as dense coupling, fill in and lose the advantage.
 - A node voltage `V` rounds to about `V * 2.2e-16`. Through a resistance `R` this is a current of `V * 2.2e-16 / R`, and no solver can balance the node below it. Raise `--atol-amps` when very small resistances meet large voltages.
+
+## Rank check of controlled sources
+
+A circuit with controlled sources is tested for independent equations before any solver runs. The test factors the matrix with the same Markowitz elimination and estimates how far a rounding error in the coefficients can move the solution. It returns `MnaError::RankDeficient` when an error of rounding size could make the equations dependent. The result does not depend on the units of the rows or columns, and it does not become stricter as the circuit grows. The norm estimate is a lower bound of the true norm.
