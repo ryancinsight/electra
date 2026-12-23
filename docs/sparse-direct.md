@@ -1,0 +1,23 @@
+# Sparse direct DC analysis
+
+`electra op FILE --solver direct` and `electra dc FILE --solver direct` factor the modified nodal equations once with the first-party `direct::SparseLu`. In Rust, call `operating_point_direct::<SparseLu>` or `dc_sweep_direct::<SparseLu>`.
+
+## When to use it
+
+Use it when a circuit has long resistive paths or more than a few hundred nodes. The conditioning of a rail grows with the square of its length, and both iterative solvers stall on it. The rail below has 0.0048 ohm segments and a 24.7 mA draw at every tap, fed through the resistance shown. Tolerances are the defaults.
+
+| Rails x taps | Feed (ohm) | Reduced solver | GMRES | Sparse direct |
+|---|---|---|---|---|
+| 1 x 24 | 1 | no convergence | stagnates | solves |
+| 48 x 24 | 0.008 | solves | stagnates | solves |
+| 1 x 200 | 1 | no convergence | stagnates | solves |
+
+## Method
+
+Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A row that cancels to rounding level returns `MnaError::RankDeficient`. Each solution gets two refinement passes against the assembled coefficients. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
+
+## Limits
+
+- The factor holds one operating point topology. A sweep reuses it.
+- Networks without a sparse ordering, such as dense coupling, fill in and lose the advantage.
+- A node voltage `V` rounds to about `V * 2.2e-16`. Through a resistance `R` this is a current of `V * 2.2e-16 / R`, and no solver can balance the node below it. Raise `--atol-amps` when very small resistances meet large voltages.

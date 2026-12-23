@@ -5,5 +5,7 @@ mod direct;
 mod failure;
 #[path = "mna/operating_point.rs"]
 mod operating_point;
+#[path = "mna/sparse.rs"]
+mod sparse;
 #[path = "mna/transfer.rs"]
 mod transfer;
