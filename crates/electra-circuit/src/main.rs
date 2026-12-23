@@ -18,15 +18,30 @@ fn write_point(out: &mut impl Write, result: &DcResult<'_>) -> io::Result<()> {
     )
 }
 
-fn write_mna(out: &mut impl Write, result: &electra_circuit::MnaPoint<'_>) -> io::Result<()> {
+fn write_mna(
+    out: &mut impl Write,
+    result: &electra_circuit::MnaPoint<'_>,
+    work: std::fmt::Arguments<'_>,
+) -> io::Result<()> {
     result.probes.write_probes(out)?;
     writeln!(
         out,
-        "max KCL residual = {:.6e} A; max source voltage residual = {:.6e} V ({} GMRES iterations)",
+        "max KCL residual = {:.6e} A; max source voltage residual = {:.6e} V ({work})",
         result.probes.residual_amperes.into_base(),
         result.residual_volts.into_base(),
-        result.iterations
     )
+}
+
+fn write_krylov(out: &mut impl Write, result: &electra_circuit::MnaPoint<'_>) -> io::Result<()> {
+    write_mna(
+        out,
+        result,
+        format_args!("{} GMRES iterations", result.iterations),
+    )
+}
+
+fn write_direct(out: &mut impl Write, result: &electra_circuit::MnaPoint<'_>) -> io::Result<()> {
+    write_mna(out, result, format_args!("sparse LU"))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,17 +71,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         (Mode::OperatingPoint, Solver::Mna(options)) => {
-            write_mna(&mut out, &circuit.operating_point_mna(options)?)?
+            write_krylov(&mut out, &circuit.operating_point_mna(options)?)?
         }
         (Mode::Sweep, Solver::Mna(options)) => {
             let mut sweep = circuit.dc_sweep_mna(options)?;
             let name = sweep.source_name();
             while let Some(sample) = sweep.next_point()? {
                 writeln!(out, "{name} = {}", sample.excitation)?;
-                write_mna(&mut out, sample.result)?;
+                write_krylov(&mut out, sample.result)?;
             }
         }
-        (Mode::OperatingPoint, Solver::Direct(options)) => write_mna(
+        (Mode::OperatingPoint, Solver::Direct(options)) => write_direct(
             &mut out,
             &circuit.operating_point_direct::<SparseLu>(options)?,
         )?,
@@ -75,7 +90,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let name = sweep.source_name();
             while let Some(sample) = sweep.next_point()? {
                 writeln!(out, "{name} = {}", sample.excitation)?;
-                write_mna(&mut out, sample.result)?;
+                write_direct(&mut out, sample.result)?;
             }
         }
     }

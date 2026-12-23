@@ -386,6 +386,12 @@ impl<const N: usize> StateMap<N> {
     /// source, has no unique periodic state and returns [`ModeError::Singular`].
     /// So does a pattern whose slowest decay per period is below the rounding
     /// level, about 1e-15 times the duration over the fastest time constant.
+    ///
+    /// The test compares each pivot with an estimate of the rounding error, not
+    /// with a bound. Close to that level, and most of all when the state scales
+    /// span many decades, it can reject a solvable pattern or accept one that
+    /// has no unique periodic state. Apply the map to the result, and compare
+    /// the change with the accuracy needed, when a pattern is that close.
     pub fn periodic_state(&self, periodicity: Periodicity) -> Result<[f64; N], ModeError> {
         // Full: -delta x = gamma. Half wave: (2I + delta) x = -gamma.
         let (shift, sign) = match periodicity {
