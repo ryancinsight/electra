@@ -12,7 +12,7 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 - Switching instants are inputs. The mode does not detect a diode or comparator crossing.
 - Every element is linear within a mode. Represent a switch by its on-resistance.
-- A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error. The test uses an estimate of the rounding error, not a bound, so close to that level it can err either way, most of all when capacitances or inductances span many decades. Apply the map to the result to check a pattern that close.
+- A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error. The test uses an estimate of the rounding error, not a bound, so close to that level it can err either way, most of all when capacitances or inductances span many decades. To test a pattern that close, compose it again with each interval split into two unequal parts and compare the two periodic states. Applying the map to the result is not a test, because the map carries the rounding error that produced the state.
 - Rounding is relative to the larger of the start and end states.
 
 ## Verification
