@@ -77,6 +77,18 @@ fn qualified_sweeps_read_included_models_and_cli_rejects_misapplied_flags() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.matches("GMRES iterations)").count(), 4);
     assert_eq!(text.matches("I(Xleft/Vsense)").count(), 4);
+    let out = Command::new(env!("CARGO_BIN_EXE_electra"))
+        .args(["dc", file, "--solver", "direct"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.matches("(sparse LU)").count(), 4);
+    assert!(!text.contains("GMRES"));
     for wrong in [
         ["--solver", "bad"],
         ["--max-iterations", "2"],
