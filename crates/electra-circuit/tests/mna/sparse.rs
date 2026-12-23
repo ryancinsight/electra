@@ -113,3 +113,28 @@ fn sweep_reuses_the_factor() {
     }
     assert!(sweep.next_point().unwrap().is_none());
 }
+
+#[test]
+fn hub_with_many_loads_matches_the_parallel_sum() {
+    // Each leaf puts 110 ohm across the hub.
+    let n = 20_000;
+    let mut deck = String::from("Vs s 0 5\nRf s hub 0.01\n");
+    for k in 0..n {
+        writeln!(deck, "Ra{k} hub l{k} 10\nRb{k} l{k} 0 100").unwrap();
+    }
+    let circuit = parse(&deck).unwrap();
+    // The hub sums 20,000 branch currents, so its balance has a higher rounding floor.
+    let limits = MnaOptions {
+        current_absolute: ElectricCurrent::from_base(1e-9),
+        ..Default::default()
+    };
+    let point = circuit.operating_point_direct::<SparseLu>(limits).unwrap();
+    let load = 110. / f64::from(n);
+    let hub = 5. * load / (load + 0.01);
+    let find = |name: &str| {
+        let found = point.probes.volts.iter().find(|(n, _)| *n == name);
+        found.unwrap().1.into_base()
+    };
+    assert!((find("hub") - hub).abs() < 1e-11);
+    assert!((find("l19999") - hub / 1.1).abs() < 1e-11);
+}

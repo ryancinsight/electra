@@ -14,7 +14,7 @@ Use it when a circuit has long resistive paths or more than a few hundred nodes.
 
 ## Method
 
-Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A row that cancels to rounding level returns `MnaError::RankDeficient`. Each solution gets two refinement passes against the assembled coefficients. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
+Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A row that cancels to rounding level returns `MnaError::RankDeficient`. Floating nodes, source loops and dependent controlled sources are checked before the factor, and those checks catch most singular circuits. Each solution gets two refinement passes against the assembled coefficients. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
 
 ## Limits
 
