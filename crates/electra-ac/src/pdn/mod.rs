@@ -3,7 +3,7 @@ mod branch;
 mod parallel;
 
 pub use crate::PortImpedance;
-use crate::{ElectricalImpedance, Frequency};
+use crate::{Complex64, ElectricalImpedance, Frequency};
 pub use branch::SeriesCapacitor;
 
 /// Invalid physical input or unrepresentable arithmetic in a bank evaluation.
@@ -46,31 +46,58 @@ impl<'a> CapacitorBank<'a> {
 
     /// Evaluate one frequency in O(branches) time and constant auxiliary storage.
     pub fn at(self, frequency: Frequency) -> Result<PortImpedance, BankError> {
-        if !frequency.as_base().is_finite() || frequency.into_base() < 0.0 {
-            return Err(BankError::Frequency);
-        }
-        if frequency.into_base() == 0.0 {
-            return Ok(PortImpedance::Open);
-        }
-        if let [branch] = self.0 {
-            return branch
-                .impedance(frequency)
-                .map(|z| PortImpedance::Finite(ElectricalImpedance::from_base(z)));
-        }
-        let mut parallel = parallel::Parallel::default();
-        let mut unresolved = false;
-        for &branch in self.0 {
-            match branch.impedance(frequency) {
-                Ok(z) if z.re == 0.0 && z.im == 0.0 => {
-                    return Ok(PortImpedance::Finite(ElectricalImpedance::default()));
-                }
-                Ok(z) => unresolved |= parallel.add(z).is_err(),
-                Err(_) => unresolved = true,
-            }
-        }
-        if unresolved {
-            return Err(BankError::DynamicRange);
-        }
-        parallel.impedance()
+        parallel_impedance(self.0.iter().map(|&branch| Ok(branch)), frequency)
     }
+}
+
+fn check(frequency: Frequency) -> Result<(), BankError> {
+    if !frequency.as_base().is_finite() || frequency.into_base() < 0.0 {
+        return Err(BankError::Frequency);
+    }
+    Ok(())
+}
+
+/// Impedance of parallel series branches in constant auxiliary storage.
+pub(crate) fn parallel_impedance(
+    branches: impl Iterator<Item = Result<SeriesCapacitor, BankError>>,
+    frequency: Frequency,
+) -> Result<PortImpedance, BankError> {
+    check(frequency)?;
+    if frequency.into_base() == 0.0 {
+        return Ok(PortImpedance::Open);
+    }
+    let mut parallel = parallel::Parallel::default();
+    let mut unresolved = false;
+    let mut only = None;
+    for (count, branch) in branches.enumerate() {
+        let z = branch?.impedance(frequency);
+        only = (count == 0).then_some(z);
+        match z {
+            Ok(z) if z.re == 0.0 && z.im == 0.0 => {
+                return Ok(PortImpedance::Finite(ElectricalImpedance::default()));
+            }
+            Ok(z) => unresolved |= parallel.add(z).is_err(),
+            Err(_) => unresolved = true,
+        }
+    }
+    // One branch needs no inversion, so its full range is kept.
+    if let Some(z) = only {
+        return z.map(|z| PortImpedance::Finite(ElectricalImpedance::from_base(z)));
+    }
+    if unresolved {
+        return Err(BankError::DynamicRange);
+    }
+    parallel.impedance()
+}
+
+/// Admittance of one series branch, zero at DC.
+pub(crate) fn series_admittance(
+    branch: SeriesCapacitor,
+    frequency: Frequency,
+) -> Result<Complex64, BankError> {
+    check(frequency)?;
+    if frequency.into_base() == 0.0 {
+        return Ok(Complex64::new(0., 0.));
+    }
+    parallel::reciprocal(branch.impedance(frequency)?)
 }

@@ -4,4 +4,4 @@
 pub mod beam;
 mod bvd;
 
-pub use bvd::BvdLoad;
+pub use bvd::{BvdLoad, MotionalBranch};
