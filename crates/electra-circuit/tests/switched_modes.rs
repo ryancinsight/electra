@@ -374,3 +374,50 @@ fn a_lossless_mode_may_touch_the_level_for_many_cycles() {
         assert!(touch.unwrap().is_none(), "{w}");
     }
 }
+
+/// A floating RC pattern whose common voltage is conserved up to rounding.
+fn drifting(split: Option<f64>) -> Result<[f64; 3], ModeError> {
+    let b = [2751.3174596125286, 0., 0.];
+    let modes = [
+        (
+            4.55977540782385e-06,
+            [
+                [-32794661.923733626, 32794661.923733626, 0.],
+                [12943789.34501601, -12956289.167385543, 12499.822369533647],
+                [0., 426802203.9928283, -426802203.9928283],
+            ],
+        ),
+        (
+            2.2987134483286346e-06,
+            [
+                [-410737865.1983074, 410737865.1983074, 0.],
+                [162114932.47018042, -162115032.08314487, 99.61296444678128],
+                [0., 3401250.955035106, -3401250.955035106],
+            ],
+        ),
+    ];
+    let mut maps = Vec::new();
+    for (t, a) in modes {
+        let mode = LinearMode::new(a, b)?;
+        match split {
+            None => maps.push(mode.over(seconds(t))?),
+            Some(part) => {
+                maps.push(mode.over(seconds(part * t))?);
+                maps.push(mode.over(seconds(t - part * t))?);
+            }
+        }
+    }
+    let first = maps.remove(0);
+    maps.iter()
+        .fold(first, |all, next| all.then(next))
+        .periodic_state(Periodicity::Full)
+}
+
+#[test]
+fn split_intervals_expose_a_state_made_of_rounding() {
+    // The documented test of a pattern close to the rounding level. Either the
+    // pattern is rejected, or a split changes its state by more than rounding.
+    if let (Ok(whole), Ok(split)) = (drifting(None), drifting(Some(0.375))) {
+        assert!((whole[0] - split[0]).abs() > 1e-3 * whole[0].abs());
+    }
+}
