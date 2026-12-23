@@ -8,27 +8,53 @@ use assembly::SparseRows;
 use athena_core::LinearOperator;
 use electra_network::RowOffset;
 use owners::RankIndex;
+use std::{cmp::Reverse, collections::BinaryHeap};
 
-#[derive(Default)]
+/// Coefficients from which a row counts as long, about three times a square mesh row.
+const LONG_ROW: usize = 16;
+
+/// One row under elimination, scattered over all columns.
 struct Row {
+    values: Vec<f64>,
+    present: Vec<bool>,
+    /// Columns without a pivot that this row has touched, in any order.
+    free: Vec<usize>,
+    /// Earlier pivots still to be cleared, first created on top.
+    pending: BinaryHeap<Reverse<(usize, usize)>>,
+    /// The finished row without its pivot, by column.
     entries: Vec<(usize, f64)>,
     // Bound the magnitude before cancellation, including row eliminations.
     scale: f64,
 }
 impl Row {
-    fn add(&mut self, column: usize, value: f64) {
+    fn new(dimension: usize) -> Self {
+        Self {
+            values: vec![0.; dimension],
+            present: vec![false; dimension],
+            free: Vec::new(),
+            pending: BinaryHeap::new(),
+            entries: Vec::new(),
+            scale: 0.,
+        }
+    }
+    fn add<I: RankIndex>(&mut self, column: usize, value: f64, owner: &[I]) {
         if column == 0 || value == 0. {
             return;
         }
-        match self.entries.binary_search_by_key(&column, |&(c, _)| c) {
-            Ok(i) => {
-                self.entries[i].1 += value;
-                if self.entries[i].1 == 0. {
-                    self.entries.remove(i);
-                }
+        if !self.present[column] {
+            self.present[column] = true;
+            let prior = owner[column];
+            if prior == I::UNASSIGNED {
+                self.free.push(column);
+            } else {
+                self.pending.push(Reverse((prior.index(), column)));
             }
-            Err(i) => self.entries.insert(i, (column, value)),
         }
+        self.values[column] += value;
+    }
+    fn take(&mut self, column: usize) -> f64 {
+        self.present[column] = false;
+        std::mem::take(&mut self.values[column])
     }
     fn reduce<I: RankIndex, P: RankIndex>(
         &mut self,
@@ -38,17 +64,11 @@ impl Row {
         owner: &[I],
     ) -> Result<usize, MnaError> {
         // Clear pivots in creation order. A stored row contains only later pivots or free columns.
-        while let Some((i, prior)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &(column, _))| {
-                let prior = owner[column];
-                (prior != I::UNASSIGNED).then(|| (i, prior.index()))
-            })
-            .min_by_key(|&(_, prior)| prior)
-        {
-            let (_, factor) = self.entries.remove(i);
+        while let Some(Reverse((prior, column))) = self.pending.pop() {
+            let factor = self.take(column);
+            if factor == 0. {
+                continue;
+            }
             let (end, scale) = P::load(previous[prior]);
             self.scale += factor.abs() * scale;
             let start = if prior == 0 {
@@ -57,9 +77,19 @@ impl Row {
                 P::load(previous[prior - 1]).0
             };
             for &(c, k) in &coefficients[start..end] {
-                self.add(c, -factor * k);
+                self.add(c, -factor * k, owner);
             }
         }
+        self.entries.clear();
+        self.free.sort_unstable();
+        for at in 0..self.free.len() {
+            let column = self.free[at];
+            let value = self.take(column);
+            if value != 0. {
+                self.entries.push((column, value));
+            }
+        }
+        self.free.clear();
         let (index, &(_, weight)) = self
             .entries
             .iter()
@@ -120,17 +150,18 @@ fn verify_rows<I: RankIndex, O: RowOffset, P: RankIndex>(
     let mut owner = vec![I::UNASSIGNED; dimension];
     let mut pivots = Vec::with_capacity(dimension - 1);
     let mut coefficients = Vec::new();
-    let mut row = Row::default();
-    for i in 1..dimension {
-        row.entries.clear();
+    let mut row = Row::new(dimension);
+    let span = |i: usize| rows.offsets[i].position()..rows.offsets[i + 1].position();
+    // Long rows last. A rail joined to many loads then comes after the loads, which
+    // each leave it one coefficient instead of filling in one another. Other rows
+    // keep their order, so that a mesh keeps its narrow front.
+    let mut order: Vec<usize> = (1..dimension).collect();
+    order.sort_by_key(|&i| (span(i).len() / LONG_ROW).checked_ilog2());
+    for i in order {
         row.scale = 0.;
-        for (column, value) in rows.data[rows.offsets[i].position()..rows.offsets[i + 1].position()]
-            .iter()
-            .copied()
-            .map(I::load)
-        {
+        for (column, value) in rows.data[span(i)].iter().copied().map(I::load) {
             row.scale = row.scale.max(value.abs());
-            row.add(column, value);
+            row.add(column, value, &owner);
         }
         let column = row.reduce::<I, P>(i, &pivots, &coefficients, &owner)?;
         owner[column] = I::from_index(pivots.len());
@@ -159,6 +190,40 @@ mod tests {
         assert!(compact_pivot_ends(92_683));
         assert!(!compact_pivot_ends(92_684));
         assert!(!compact_pivot_ends(usize::MAX));
+    }
+
+    /// Rows of `n` loads on one rail; each load pulls `gain` from the rail.
+    fn rail(n: usize, feed: f64, gain: f64) -> SparseRows<u32, u32> {
+        let (g, h) = (0.5, 0.25);
+        let mut data = vec![(1, feed + g * n as f64)];
+        data.extend((2..n + 2).map(|leaf| (leaf, gain - g)));
+        let mut offsets = vec![0, 0, data.len() as u32];
+        for leaf in 2..n + 2 {
+            data.extend([(1, -g), (leaf, g + h)]);
+            offsets.push(data.len() as u32);
+        }
+        SparseRows {
+            offsets,
+            data: data.into_iter().map(|(c, v)| u32::store(c, v)).collect(),
+        }
+    }
+
+    #[test]
+    fn loads_on_one_rail_leave_one_coefficient_each() {
+        // The loads outweigh the feed, so the rail row taken first would fill
+        // every later row: about n^2 / 2 coefficients and n^3 / 3 operations.
+        let n = 20_000;
+        let rows = rail(n, 1., 0.125);
+        verify_rows::<u32, u32, u32>(&rows, n + 2).unwrap();
+        // The rail row reduces to feed + n g - n g (g - gain) / (g + h), which
+        // is zero for this gain.
+        let n = 64;
+        let gain = 0.5 - 0.75 * (1. + 0.5 * n as f64) / (0.5 * n as f64);
+        let rows = rail(n, 1., gain);
+        assert!(matches!(
+            verify_rows::<u32, u32, u32>(&rows, n + 2),
+            Err(MnaError::RankDeficient)
+        ));
     }
 
     fn check_rank<I: RankIndex, O: RowOffset, P: RankIndex>() {
