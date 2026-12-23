@@ -19,13 +19,17 @@ pub struct MotionalBranch {
 
 impl MotionalBranch {
     /// Branch from its compliance, series resonance and quality factor:
-    /// `L = 1 / (w^2 C)` and `R = w L / Q`. All three must be positive.
+    /// `L = 1 / (w^2 C)` and `R = w L / Q`. All three must be positive and finite;
+    /// a quality factor that is not returns [`BankError::Resistance`].
     pub fn resonant(
         capacitance: Capacitance,
         series: Frequency,
         quality: f64,
     ) -> Result<Self, BankError> {
         let (c, w) = (capacitance.into_base(), TAU * series.into_base());
+        if !(c.is_finite() && c > 0.) {
+            return Err(BankError::Capacitance);
+        }
         if !(w.is_finite() && w > 0.) {
             return Err(BankError::Frequency);
         }

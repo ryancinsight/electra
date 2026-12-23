@@ -16,14 +16,14 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 ## Events
 
-`crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map, follows a dip that touches the level and returns inside a step, and bisects to the resolution of the time. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
+`crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map. Where the output may reach the level, the step is written as a polynomial in the Bernstein basis and split until its coefficients settle the sign, so close pairs of crossings are not missed. Values below the rounding level of the terms that add up in the output, about 1e-13 of their size, count as zero. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
 
 To find a periodic state with events, solve the pattern for trial durations, take the event times from that state and repeat until they settle.
 
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
-- `crossing` scans in steps of a quarter of the inverse balanced norm. Two crossings inside one step are found when the slope changes sign once between them.
+- `crossing` returns `ModeError::Interval` when the horizon needs more than 1e8 steps of a quarter of the inverse balanced norm.
 - Every element is linear within a mode. Represent a switch by its on-resistance.
 - A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error.
 - Rounding is relative to the larger of the start and end states.

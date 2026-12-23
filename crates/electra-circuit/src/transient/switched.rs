@@ -78,6 +78,10 @@ const TERMS: u32 = 14;
 const MAX_DOUBLINGS: u32 = 64;
 /// Largest number of steps that a crossing scan may take.
 const MAX_SCAN: f64 = 1e8;
+/// Rounding level of a propagated output per state.
+const NOISE: f64 = 128. * f64::EPSILON;
+/// Halvings of one scan step.
+const SPLITS: u32 = 52;
 
 fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -174,6 +178,94 @@ fn rescale<const N: usize>(a: &mut Matrix<N>, scale: &mut [f64; N], i: usize, fa
     }
 }
 
+/// Values of a polynomial on the unit interval in the Bernstein basis. The
+/// polynomial stays between its smallest and largest coefficient.
+type Bernstein = [f64; TERMS as usize + 1];
+
+fn bernstein(terms: Bernstein) -> Bernstein {
+    // b[i] = sum over j <= i of C(i, j) / C(n, j) a[j], by repeated sums.
+    let n = TERMS as usize;
+    let mut b = terms;
+    let mut choose = 1.;
+    for (j, value) in b.iter_mut().enumerate() {
+        *value /= choose;
+        choose *= (n - j) as f64 / (j + 1) as f64;
+    }
+    for j in 1..=n {
+        for i in (j..=n).rev() {
+            b[i] += b[i - 1];
+        }
+    }
+    b
+}
+
+/// Root of the polynomial next to `part`, where it has just cleared the noise
+/// floor. A flat crossing keeps `part`.
+fn polish(terms: &Bernstein, part: f64) -> f64 {
+    let mut t = part;
+    for _ in 0..4 {
+        let (mut value, mut slope) = (0., 0.);
+        for term in terms.iter().rev() {
+            slope = slope * t + value;
+            value = value * t + term;
+        }
+        let next = t - value / slope;
+        if !(next - part).abs().le(&1e-3) {
+            return part;
+        }
+        t = next;
+    }
+    t
+}
+
+/// Search for the first resolved sign change of an output.
+#[derive(Default)]
+struct Scan {
+    /// Sign of the output since it left zero, or zero.
+    side: f64,
+    /// Magnitude below which the output counts as zero.
+    floor: f64,
+}
+
+impl Scan {
+    /// First sign change of `b` on `[from, from + size]`. Updates the side when
+    /// the output leaves zero.
+    fn first(&mut self, b: Bernstein, from: f64, size: f64, depth: u32) -> Option<f64> {
+        let low = b.iter().fold(f64::INFINITY, |a, v| a.min(*v));
+        let high = b.iter().fold(f64::NEG_INFINITY, |a, v| a.max(*v));
+        let (above, below) = (high > self.floor, low < -self.floor);
+        if self.side == 0. {
+            if !(above && below) {
+                self.side = f64::from(u8::from(above)) - f64::from(u8::from(below));
+                return None;
+            }
+        } else if !(if self.side > 0. { below } else { above }) {
+            return None;
+        }
+        // de Casteljau split at the midpoint.
+        let (mut left, mut right) = (b, b);
+        let n = b.len() - 1;
+        for (j, value) in left.iter_mut().enumerate().skip(1) {
+            for i in 0..=n - j {
+                right[i] = 0.5 * (right[i] + right[i + 1]);
+            }
+            *value = right[0];
+        }
+        if depth == SPLITS {
+            // The part is below the resolution of the time.
+            return if self.side == 0. {
+                self.side = b[n].signum();
+                None
+            } else {
+                Some(from)
+            };
+        }
+        let half = 0.5 * size;
+        self.first(left, from, half, depth + 1)
+            .or_else(|| self.first(right, from + half, half, depth + 1))
+    }
+}
+
 impl<const N: usize> LinearMode<N> {
     /// Set the state matrix and constant source vector in SI base units.
     pub fn new(mut a: [[f64; N]; N], b: [f64; N]) -> Result<Self, ModeError> {
@@ -262,37 +354,18 @@ impl<const N: usize> LinearMode<N> {
         }
     }
 
-    /// Instant in `[lo, hi]` of a step from `x` at which `test` stops holding,
-    /// in balanced coordinates and to the resolution of the time.
-    fn boundary(
-        &self,
-        x: &[f64; N],
-        mut lo: f64,
-        mut hi: f64,
-        test: impl Fn(&[f64; N]) -> bool,
-    ) -> f64 {
-        loop {
-            let mid = 0.5 * (lo + hi);
-            if mid <= lo || mid >= hi {
-                return hi;
-            }
-            if test(&self.short(mid).carry(x)) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-    }
-
     /// First instant in `(0, within]` at which `weight . x(t) + offset` changes
-    /// sign, starting from `state`. `None` means that it keeps its sign.
+    /// sign, starting from `state`. `None` means that no change is resolved.
     ///
     /// Use it to end a mode at a diode or comparator event. An output that
-    /// starts at zero has not crossed: it must first leave zero. The scan
-    /// covers the interval in steps of a quarter of the inverse balanced norm
-    /// and also follows an output that touches zero and returns inside a step.
-    /// Two crossings inside one step are found when the slope changes sign once
-    /// between them.
+    /// starts at zero has not crossed: it must first leave zero. Values below
+    /// the rounding level of the terms that add up in the output, about `1e-13` of
+    /// their size, count as zero, so an output that rests on or settles to the level
+    /// does not cross it. Within that resolution the first change is always
+    /// found, however close the next one follows.
+    ///
+    /// The scan takes steps of a quarter of the inverse balanced norm and
+    /// returns [`ModeError::Interval`] above `1e8` steps.
     pub fn crossing(
         &self,
         state: &[f64; N],
@@ -308,57 +381,48 @@ impl<const N: usize> LinearMode<N> {
         if !count.is_finite() || count > MAX_SCAN {
             return Err(ModeError::Interval);
         }
+        if total == 0. {
+            return Ok(None);
+        }
         let h = total / count;
         let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        let value = |x: &[f64; N]| dot(&c, x) + offset;
-        let slope = |x: &[f64; N]| dot(&c, &sum(&apply(&self.a, x), &self.b));
+        let reach: f64 = c.iter().map(|v| v.abs()).sum();
         let map = self.short(h);
         let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
-        let mut sign = value(&x);
+        let mut scan = Scan::default();
         for k in 0..count as u64 {
-            let next = map.carry(&x);
-            if !next.iter().all(|v| v.is_finite()) {
+            let value = dot(&c, &x) + offset;
+            let rate = sum(&apply(&self.a, &x), &self.b);
+            let largest = |x: &[f64; N]| x.iter().fold(0_f64, |a, v| a.max(v.abs()));
+            // |x(t) - x| <= t |Ax + b| (e^n - 1) / n with n = norm t <= 1/4.
+            let travel = reach * largest(&rate) * h * 1.14;
+            // Largest terms that the step adds up in each state, seen by the output.
+            let sums: f64 = (0..N)
+                .map(|i| {
+                    let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
+                    c[i].abs() * (x[i].abs() + mixed + map.gamma[i].abs())
+                })
+                .sum();
+            scan.floor = NOISE * N as f64 * (sums + offset.abs());
+            if !(value.is_finite() && travel.is_finite() && scan.floor.is_finite()) {
                 return Err(ModeError::Range);
             }
-            if sign == 0. {
-                // The output leaves zero with the sign of its slope.
-                let start = slope(&x);
-                sign = if start == 0. { value(&next) } else { start };
-            }
-            if sign != 0. {
-                let side = sign.signum();
-                let same = |x: &[f64; N]| side * value(x) > 0.;
-                let begin = k as f64 * h;
-                let (from, to) = (side * slope(&x), side * slope(&next));
-                let turn = if from < 0. && to > 0. {
-                    // A dip toward zero inside the step.
-                    Some(self.boundary(&x, 0., h, |x| side * slope(x) < 0.))
-                } else if value(&x) == 0. && from > 0. && !same(&next) {
-                    // Leaves zero and returns within its first step.
-                    Some(self.boundary(&x, 0., h, |x| side * slope(x) > 0.))
-                } else {
-                    None
-                };
-                if let Some(turn) = turn {
-                    let inside = same(&self.short(turn).carry(&x));
-                    if from < 0. && !inside {
-                        return Ok(Some(Time::from_base(
-                            begin + self.boundary(&x, 0., turn, same),
-                        )));
-                    }
-                    if from > 0. && inside {
-                        return Ok(Some(Time::from_base(
-                            begin + self.boundary(&x, turn, h, same),
-                        )));
-                    }
+            if scan.side == 0. || scan.side * value <= travel + scan.floor {
+                // The output over this step as a polynomial of t / h.
+                let mut terms = [0.; TERMS as usize + 1];
+                terms[0] = value;
+                let mut power = rate.map(|v| v * h);
+                for (k, term) in terms.iter_mut().enumerate().skip(1) {
+                    *term = dot(&c, &power);
+                    let factor = h / (k + 1) as f64;
+                    power = apply(&self.a, &power).map(|v| v * factor);
                 }
-                if !same(&next) {
-                    return Ok(Some(Time::from_base(
-                        begin + self.boundary(&x, 0., h, same),
-                    )));
+                if let Some(part) = scan.first(bernstein(terms), 0., 1., 0) {
+                    let instant = (k as f64 + polish(&terms, part)) * h;
+                    return Ok(Some(Time::from_base(instant.clamp(0., total))));
                 }
             }
-            x = next;
+            x = map.carry(&x);
         }
         Ok(None)
     }

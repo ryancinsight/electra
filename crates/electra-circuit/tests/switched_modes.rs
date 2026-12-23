@@ -307,3 +307,60 @@ fn crossing_handles_starts_at_zero_and_rejects_bad_input() {
     let back = mode.crossing(&[0., 1.], &[1., 0.], 0., seconds(-1.));
     assert_eq!(back.unwrap_err(), ModeError::Interval);
 }
+
+#[test]
+fn rounding_at_rest_is_not_a_crossing() {
+    // Each start sits on the level, settles to it or restarts at a returned event.
+    let (l, c, r) = (2.2e-6_f64, 352e-12_f64, 5e3_f64);
+    let ring = tank(l, c, r);
+    let k = 1. / (3.3e3 * 1.1e-9);
+    for n in 1..1000 {
+        let v = f64::from(n) * 0.1;
+        let peak = ring.crossing(&[v, -v / r], &[1., 0.], -v, seconds(200e-9));
+        assert!(peak.unwrap().is_none(), "{v}");
+        let rc = LinearMode::new([[-k]], [k * v]).unwrap();
+        for start in [v, 0.] {
+            let rest = rc.crossing(&[start], &[1.], -v, seconds(1e-3));
+            assert!(rest.unwrap().is_none(), "{v} from {start}");
+        }
+        let level = 0.1 * v;
+        let find = |x: &[f64; 2]| {
+            let t = ring.crossing(x, &[1., 0.], -level, seconds(1e-6)).unwrap();
+            t.unwrap()
+        };
+        let first = find(&[100., 0.]);
+        let there = ring.over(first).unwrap().apply(&[100., 0.]).unwrap();
+        // The next event is the return of the ring half a cycle later.
+        assert!(find(&there).into_base() > 50e-9, "{level}");
+    }
+}
+
+#[test]
+fn crossing_resolves_high_order_starts_and_close_roots() {
+    // y = t^2/2 - 1e6 t^3/6 leaves zero without slope and returns at 3 us.
+    let chain = |jerk: f64| {
+        LinearMode::new([[0., 1., 0.], [0., 0., 1.], [0., 0., 0.]], [0., 0., jerk]).unwrap()
+    };
+    let t = chain(-1e6).crossing(&[0., 0., 1.], &[1., 0., 0.], 0., seconds(10e-6));
+    close(t.unwrap().unwrap().into_base(), 3e-6, 1e-9);
+    // y = t^3 - 0.35 t^2 + 0.035 t - 0.001 has roots 0.05, 0.1 and 0.2.
+    let t = chain(6.).crossing(&[-0.001, 0.035, -0.7], &[1., 0., 0.], 0., seconds(0.22));
+    close(t.unwrap().unwrap().into_base(), 0.05, 1e-9);
+}
+
+#[test]
+fn crossing_respects_its_horizon_and_range() {
+    let mode = LinearMode::new([[0., 1.], [0., 0.]], [0., -2e6]).unwrap();
+    let none = mode.crossing(&[0., 1.], &[1., 0.], 0., seconds(0.));
+    assert!(none.unwrap().is_none());
+    let decay = LinearMode::new([[-1e6, 0.], [0., -1e6]], [0., 0.]).unwrap();
+    let huge = decay.crossing(&[1e200, 1e200], &[1e200, -1e200], 0., seconds(1e-6));
+    assert_eq!(huge.unwrap_err(), ModeError::Range);
+    for k in 1..400 {
+        let end = seconds(f64::from(k) * 3.7e-9);
+        let hit = tank(2.2e-6, 352e-12, 5e3).crossing(&[100., 0.], &[1., 0.], 0., end);
+        if let Some(t) = hit.unwrap() {
+            assert!(t.into_base() <= end.into_base());
+        }
+    }
+}
