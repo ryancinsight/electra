@@ -16,7 +16,7 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 ## Events
 
-`crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map. Where the output may reach the level, the step is written as a polynomial in the Bernstein basis and split until its coefficients settle the sign, so close pairs of crossings are not missed. Values below the rounding level of the terms that add up in the output, about 1e-13 of their size, count as zero. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
+`crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map. Where the output may reach the level, the step is written as a polynomial in the Bernstein basis and split until its coefficients settle the sign, so close pairs of crossings are not missed. Values below the rounding level of the terms that add up in the output, about 1e-13 of their size, count as zero. That level grows by a hundredth per scan step to cover drift in modes that keep their energy. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
 
 To find a periodic state with events, solve the pattern for trial durations, take the event times from that state and repeat until they settle.
 

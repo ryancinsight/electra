@@ -80,6 +80,8 @@ const MAX_DOUBLINGS: u32 = 64;
 const MAX_SCAN: f64 = 1e8;
 /// Rounding level of a propagated output per state.
 const NOISE: f64 = 128. * f64::EPSILON;
+/// Growth of that level per scan step, for modes that keep their energy.
+const DRIFT: f64 = 0.01;
 /// Halvings of one scan step.
 const SPLITS: u32 = 52;
 
@@ -199,19 +201,29 @@ fn bernstein(terms: Bernstein) -> Bernstein {
     b
 }
 
-/// Root of the polynomial next to `part`, where it has just cleared the noise
-/// floor. A flat crossing keeps `part`.
-fn polish(terms: &Bernstein, part: f64) -> f64 {
-    let mut t = part;
-    for _ in 0..4 {
+/// Root of the polynomial inside a bracket whose lower end has the sign `side`,
+/// by Newton steps kept inside the bracket. A flat bracket returns its lower end.
+fn root(terms: &Bernstein, side: f64, (mut low, mut high): (f64, f64)) -> f64 {
+    let mut t = 0.5 * (low + high);
+    for _ in 0..64 {
         let (mut value, mut slope) = (0., 0.);
         for term in terms.iter().rev() {
             slope = slope * t + value;
             value = value * t + term;
         }
-        let next = t - value / slope;
-        if !(next - part).abs().le(&1e-3) {
-            return part;
+        if side * value > 0. {
+            low = t;
+        } else {
+            high = t;
+        }
+        let newton = t - value / slope;
+        let next = if newton > low && newton < high {
+            newton
+        } else {
+            0.5 * (low + high)
+        };
+        if (next - t).abs() <= f64::EPSILON * t || next <= low || next >= high {
+            return next;
         }
         t = next;
     }
@@ -228,9 +240,9 @@ struct Scan {
 }
 
 impl Scan {
-    /// First sign change of `b` on `[from, from + size]`. Updates the side when
-    /// the output leaves zero.
-    fn first(&mut self, b: Bernstein, from: f64, size: f64, depth: u32) -> Option<f64> {
+    /// Bracket of the first sign change of `b` on `[from, from + size]`. Updates
+    /// the side when the output leaves zero.
+    fn first(&mut self, b: Bernstein, from: f64, size: f64, depth: u32) -> Option<(f64, f64)> {
         let low = b.iter().fold(f64::INFINITY, |a, v| a.min(*v));
         let high = b.iter().fold(f64::NEG_INFINITY, |a, v| a.max(*v));
         let (above, below) = (high > self.floor, low < -self.floor);
@@ -241,6 +253,10 @@ impl Scan {
             }
         } else if !(if self.side > 0. { below } else { above }) {
             return None;
+        }
+        // Coefficients that only move toward the other side enclose one root.
+        if self.side * b[0] > 0. && b.windows(2).all(|w| self.side * (w[1] - w[0]) <= 0.) {
+            return Some((from, from + size));
         }
         // de Casteljau split at the midpoint.
         let (mut left, mut right) = (b, b);
@@ -257,7 +273,7 @@ impl Scan {
                 self.side = b[n].signum();
                 None
             } else {
-                Some(from)
+                Some((from, from))
             };
         }
         let half = 0.5 * size;
@@ -361,7 +377,10 @@ impl<const N: usize> LinearMode<N> {
     /// starts at zero has not crossed: it must first leave zero. Values below
     /// the rounding level of the terms that add up in the output, about `1e-13` of
     /// their size, count as zero, so an output that rests on or settles to the level
-    /// does not cross it. Within that resolution the first change is always
+    /// does not cross it. The level grows by a hundredth per scan step to cover
+    /// drift in modes that keep their energy; a new call starts at zero again,
+    /// so carry on from a returned event only when the modes in between damp.
+    /// Within that resolution the first change is always
     /// found, however close the next one follows.
     ///
     /// The scan takes steps of a quarter of the inverse balanced norm and
@@ -396,18 +415,18 @@ impl<const N: usize> LinearMode<N> {
             let largest = |x: &[f64; N]| x.iter().fold(0_f64, |a, v| a.max(v.abs()));
             // |x(t) - x| <= t |Ax + b| (e^n - 1) / n with n = norm t <= 1/4.
             let travel = reach * largest(&rate) * h * 1.14;
-            // Largest terms that the step adds up in each state, seen by the output.
-            let sums: f64 = (0..N)
-                .map(|i| {
-                    let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
-                    c[i].abs() * (x[i].abs() + mixed + map.gamma[i].abs())
-                })
-                .sum();
-            scan.floor = NOISE * N as f64 * (sums + offset.abs());
-            if !(value.is_finite() && travel.is_finite() && scan.floor.is_finite()) {
+            if !(value.is_finite() && travel.is_finite()) {
                 return Err(ModeError::Range);
             }
-            if scan.side == 0. || scan.side * value <= travel + scan.floor {
+            if scan.side == 0. || scan.side * value <= travel {
+                // Largest terms that the step adds up in each state, seen by the output.
+                let sums: f64 = (0..N)
+                    .map(|i| {
+                        let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
+                        c[i].abs() * (x[i].abs() + mixed + map.gamma[i].abs())
+                    })
+                    .sum();
+                scan.floor = NOISE * N as f64 * (sums + offset.abs()) * (1. + DRIFT * k as f64);
                 // The output over this step as a polynomial of t / h.
                 let mut terms = [0.; TERMS as usize + 1];
                 terms[0] = value;
@@ -417,8 +436,8 @@ impl<const N: usize> LinearMode<N> {
                     let factor = h / (k + 1) as f64;
                     power = apply(&self.a, &power).map(|v| v * factor);
                 }
-                if let Some(part) = scan.first(bernstein(terms), 0., 1., 0) {
-                    let instant = (k as f64 + polish(&terms, part)) * h;
+                if let Some(bracket) = scan.first(bernstein(terms), 0., 1., 0) {
+                    let instant = (k as f64 + root(&terms, scan.side, bracket)) * h;
                     return Ok(Some(Time::from_base(instant.clamp(0., total))));
                 }
             }

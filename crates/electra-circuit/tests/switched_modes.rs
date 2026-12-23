@@ -364,3 +364,13 @@ fn crossing_respects_its_horizon_and_range() {
         }
     }
 }
+
+#[test]
+fn a_lossless_mode_may_touch_the_level_for_many_cycles() {
+    for (w, side) in [(1e7, -1.), (1.3e7, 1.), (3.7e6, -1.)] {
+        let mode = LinearMode::new([[0., -w], [w, 0.]], [0., 0.]).unwrap();
+        let horizon = seconds(2e4 * std::f64::consts::TAU / w);
+        let touch = mode.crossing(&[1., 0.], &[side, 0.], 1., horizon);
+        assert!(touch.unwrap().is_none(), "{w}");
+    }
+}
