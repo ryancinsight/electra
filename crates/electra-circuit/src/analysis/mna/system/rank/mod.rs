@@ -10,7 +10,7 @@ use electra_network::RowOffset;
 use owners::RankIndex;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
-/// Coefficients from which a row counts as long, about three times a square mesh row.
+/// Distinct columns from which a row counts as long, about three times a square mesh row.
 const LONG_ROW: usize = 16;
 
 /// One row under elimination, scattered over all columns.
@@ -155,9 +155,19 @@ fn verify_rows<I: RankIndex, O: RowOffset, P: RankIndex>(
     // Long rows last. A rail joined to many loads then comes after the loads, which
     // each leave it one coefficient instead of filling in one another. Other rows
     // keep their order, so that a mesh keeps its narrow front.
-    let mut order: Vec<usize> = (1..dimension).collect();
-    order.sort_by_key(|&i| (span(i).len() / LONG_ROW).checked_ilog2());
-    for i in order {
+    // Parallel elements repeat a column, so count each column once.
+    let mut seen = vec![0; dimension];
+    let mut order: Vec<(Option<u32>, usize)> = (1..dimension)
+        .map(|i| {
+            let columns = rows.data[span(i)]
+                .iter()
+                .filter(|&&term| std::mem::replace(&mut seen[I::load(term).0], i) != i)
+                .count();
+            ((columns / LONG_ROW).checked_ilog2(), i)
+        })
+        .collect();
+    order.sort_unstable();
+    for (_, i) in order {
         row.scale = 0.;
         for (column, value) in rows.data[span(i)].iter().copied().map(I::load) {
             row.scale = row.scale.max(value.abs());
