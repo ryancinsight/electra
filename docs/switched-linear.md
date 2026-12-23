@@ -12,9 +12,18 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 `piezo_mode` builds the modes of a Butterworth–Van Dyke element with any number of motional branches, connected to a voltage source behind a resistance or left open. The element is the same `electra_ac::piezo::BvdLoad` that the AC port uses. Its motional currents are states, so the motion of each mode and the power it takes are available directly. `tests/piezo_transient.rs` checks the harmonics of a square-wave drive against the AC port and the energy of an open ring-down against the motional loss.
 
+`BvdLoad::from_resonances` builds the element from a measured sweep (clamped capacitance, series and parallel resonance, motional resistance). `MotionalBranch::immersed` returns the same mode in a fluid from its loaded resonance and quality factor: the compliance stays and the inductance grows with the square of the frequency ratio.
+
+## Events
+
+`crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map, follows a dip that touches the level and returns inside a step, and bisects to the resolution of the time. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
+
+To find a periodic state with events, solve the pattern for trial durations, take the event times from that state and repeat until they settle.
+
 ## Limits
 
-- Switching instants are inputs. The mode does not detect a diode or comparator crossing.
+- `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
+- `crossing` scans in steps of a quarter of the inverse balanced norm. Two crossings inside one step are found when the slope changes sign once between them.
 - Every element is linear within a mode. Represent a switch by its on-resistance.
 - A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error.
 - Rounding is relative to the larger of the start and end states.

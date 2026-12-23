@@ -76,6 +76,8 @@ const PIVOT_MARGIN: f64 = 4.;
 const STEP_NORM: f64 = 0.25;
 const TERMS: u32 = 14;
 const MAX_DOUBLINGS: u32 = 64;
+/// Largest number of steps that a crossing scan may take.
+const MAX_SCAN: f64 = 1e8;
 
 fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -260,6 +262,107 @@ impl<const N: usize> LinearMode<N> {
         }
     }
 
+    /// Instant in `[lo, hi]` of a step from `x` at which `test` stops holding,
+    /// in balanced coordinates and to the resolution of the time.
+    fn boundary(
+        &self,
+        x: &[f64; N],
+        mut lo: f64,
+        mut hi: f64,
+        test: impl Fn(&[f64; N]) -> bool,
+    ) -> f64 {
+        loop {
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                return hi;
+            }
+            if test(&self.short(mid).carry(x)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+
+    /// First instant in `(0, within]` at which `weight . x(t) + offset` changes
+    /// sign, starting from `state`. `None` means that it keeps its sign.
+    ///
+    /// Use it to end a mode at a diode or comparator event. An output that
+    /// starts at zero has not crossed: it must first leave zero. The scan
+    /// covers the interval in steps of a quarter of the inverse balanced norm
+    /// and also follows an output that touches zero and returns inside a step.
+    /// Two crossings inside one step are found when the slope changes sign once
+    /// between them.
+    pub fn crossing(
+        &self,
+        state: &[f64; N],
+        weight: &[f64; N],
+        offset: f64,
+        within: Time,
+    ) -> Result<Option<Time>, ModeError> {
+        if !offset.is_finite() || !state.iter().chain(weight).all(|v| v.is_finite()) {
+            return Err(ModeError::Input);
+        }
+        let total = step::interval(within).map_err(|_| ModeError::Interval)?;
+        let count = (self.norm() * total / STEP_NORM).ceil().max(1.);
+        if !count.is_finite() || count > MAX_SCAN {
+            return Err(ModeError::Interval);
+        }
+        let h = total / count;
+        let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
+        let value = |x: &[f64; N]| dot(&c, x) + offset;
+        let slope = |x: &[f64; N]| dot(&c, &sum(&apply(&self.a, x), &self.b));
+        let map = self.short(h);
+        let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let mut sign = value(&x);
+        for k in 0..count as u64 {
+            let next = map.carry(&x);
+            if !next.iter().all(|v| v.is_finite()) {
+                return Err(ModeError::Range);
+            }
+            if sign == 0. {
+                // The output leaves zero with the sign of its slope.
+                let start = slope(&x);
+                sign = if start == 0. { value(&next) } else { start };
+            }
+            if sign != 0. {
+                let side = sign.signum();
+                let same = |x: &[f64; N]| side * value(x) > 0.;
+                let begin = k as f64 * h;
+                let (from, to) = (side * slope(&x), side * slope(&next));
+                let turn = if from < 0. && to > 0. {
+                    // A dip toward zero inside the step.
+                    Some(self.boundary(&x, 0., h, |x| side * slope(x) < 0.))
+                } else if value(&x) == 0. && from > 0. && !same(&next) {
+                    // Leaves zero and returns within its first step.
+                    Some(self.boundary(&x, 0., h, |x| side * slope(x) > 0.))
+                } else {
+                    None
+                };
+                if let Some(turn) = turn {
+                    let inside = same(&self.short(turn).carry(&x));
+                    if from < 0. && !inside {
+                        return Ok(Some(Time::from_base(
+                            begin + self.boundary(&x, 0., turn, same),
+                        )));
+                    }
+                    if from > 0. && inside {
+                        return Ok(Some(Time::from_base(
+                            begin + self.boundary(&x, turn, h, same),
+                        )));
+                    }
+                }
+                if !same(&next) {
+                    return Ok(Some(Time::from_base(
+                        begin + self.boundary(&x, 0., h, same),
+                    )));
+                }
+            }
+            x = next;
+        }
+        Ok(None)
+    }
+
     /// Integral of `(c . x(t) + d)^2` over `dt`, starting from `state`.
     ///
     /// With `c . x + d` equal to a branch current, the product with the branch
@@ -352,6 +455,11 @@ impl<const N: usize> LinearMode<N> {
 }
 
 impl<const N: usize> StateMap<N> {
+    /// End state without a range check.
+    fn carry(&self, state: &[f64; N]) -> [f64; N] {
+        sum(&sum(state, &self.gamma), &apply(&self.delta, state))
+    }
+
     /// The map that applies `self` first and `next` second.
     pub fn then(&self, next: &Self) -> Self {
         let cross = product(&next.delta, &self.delta);
@@ -372,7 +480,7 @@ impl<const N: usize> StateMap<N> {
         if !state.iter().all(|v| v.is_finite()) {
             return Err(ModeError::Input);
         }
-        let next = sum(&sum(state, &self.gamma), &apply(&self.delta, state));
+        let next = self.carry(state);
         if next.iter().all(|v| v.is_finite()) {
             Ok(next)
         } else {

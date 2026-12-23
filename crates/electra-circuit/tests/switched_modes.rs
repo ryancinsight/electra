@@ -252,3 +252,58 @@ fn one_way_states_do_not_hide_a_valid_periodic_state() {
         }
     }
 }
+
+#[test]
+fn crossing_finds_the_half_cycle_of_a_damped_ring() {
+    let (l, c, r) = (2.2e-6_f64, 352e-12_f64, 5e3_f64);
+    let alpha = 1. / (2. * r * c);
+    let wd = (1. / (l * c) - alpha * alpha).sqrt();
+    let mode = tank(l, c, r);
+    // The current starts at zero, rises and returns to zero after half a ring.
+    let t = mode
+        .crossing(&[100., 0.], &[0., 1.], 0., seconds(1e-6))
+        .unwrap()
+        .unwrap();
+    close(t.into_base(), std::f64::consts::PI / wd, 1e-13);
+    // The same event inside a long horizon, and none inside a short one.
+    let long = mode
+        .crossing(&[100., 0.], &[0., 1.], 0., seconds(50e-6))
+        .unwrap()
+        .unwrap();
+    close(long.into_base(), t.into_base(), 1e-12);
+    let short = mode.crossing(&[100., 0.], &[0., 1.], 0., seconds(80e-9));
+    assert!(short.unwrap().is_none());
+}
+
+#[test]
+fn crossing_follows_a_dip_that_touches_the_level() {
+    // cos(w t) + 1 - e dips below zero only for |w t - pi| < sqrt(2 e).
+    let w = 1e7_f64;
+    let mode = LinearMode::new([[0., -w], [w, 0.]], [0., 0.]).unwrap();
+    let e = 1e-6_f64;
+    let t = mode
+        .crossing(&[1., 0.], &[1., 0.], 1. - e, seconds(1e-6))
+        .unwrap()
+        .unwrap()
+        .into_base();
+    close(w * t, (e - 1.).acos(), 1e-9);
+    let above = mode.crossing(&[1., 0.], &[1., 0.], 1. + e, seconds(1e-6));
+    assert!(above.unwrap().is_none());
+}
+
+#[test]
+fn crossing_handles_starts_at_zero_and_rejects_bad_input() {
+    // x' = 1 - 2e6 t: leaves zero, returns at 1 us. State: x, slope.
+    let mode = LinearMode::new([[0., 1.], [0., 0.]], [0., -2e6]).unwrap();
+    for horizon in [1.5e-6, 30e-6] {
+        let t = mode.crossing(&[0., 1.], &[1., 0.], 0., seconds(horizon));
+        close(t.unwrap().unwrap().into_base(), 1e-6, 1e-12);
+    }
+    // A resting output never leaves zero.
+    let rest = tank(1e-6, 1e-9, 1e3).crossing(&[0., 0.], &[1., 0.], 0., seconds(1e-6));
+    assert!(rest.unwrap().is_none());
+    let bad = mode.crossing(&[f64::NAN, 1.], &[1., 0.], 0., seconds(1e-6));
+    assert_eq!(bad.unwrap_err(), ModeError::Input);
+    let back = mode.crossing(&[0., 1.], &[1., 0.], 0., seconds(-1.));
+    assert_eq!(back.unwrap_err(), ModeError::Interval);
+}
