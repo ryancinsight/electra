@@ -6,13 +6,14 @@ Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor v
 
 ## Method
 
-The matrix exponential uses a Taylor series on a base step of norm at most 0.25 and repeated doubling. The map stores `exp(A h) - I`, so short steps keep their relative accuracy. States are balanced with powers of two, because `1/C` and `1/L` differ by many orders. The periodic state is a direct solve with partial pivoting; it does not iterate over cycles.
+The matrix exponential uses a Taylor series on a base step of norm at most 0.25 and repeated doubling. The map stores `exp(A h) - I`, so short steps keep their relative accuracy. States are balanced with powers of two, because `1/C` and `1/L` differ by many orders. Energy integrals are split at doubling times and measured from the state at each split, so a small ripple around a settled state keeps its accuracy. The periodic state is a direct solve with partial pivoting; it does not iterate over cycles.
 
 ## Limits
 
 - Switching instants are inputs. The mode does not detect a diode or comparator crossing.
 - Every element is linear within a mode. Represent a switch by its on-resistance.
-- A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`.
+- A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error.
+- Rounding is relative to the larger of the start and end states.
 
 ## Verification
 

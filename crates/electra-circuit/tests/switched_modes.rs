@@ -164,3 +164,55 @@ fn rl_relaxation_settles_and_spans_the_full_range() {
         -2.
     );
 }
+
+#[test]
+fn floating_networks_with_rounding_have_no_unique_periodic_state() {
+    // Three capacitors joined by resistors but not to ground: the common
+    // voltage is conserved, whatever current is injected.
+    let (c1, c2, c3) = (100e-12, 220e-12, 470e-12);
+    let (g2, g3) = (1. / 10., 1. / 33.);
+    let a = [
+        [-(g2 + g3) / c1, g2 / c1, g3 / c1],
+        [g2 / c2, -g2 / c2, 0.],
+        [g3 / c3, 0., -g3 / c3],
+    ];
+    for b in [[1e7, 0., 0.], [0.; 3]] {
+        let map = LinearMode::new(a, b).unwrap().over(seconds(1e-6)).unwrap();
+        for map in [map, map.then(&map)] {
+            assert_eq!(
+                map.periodic_state(Periodicity::Full).unwrap_err(),
+                ModeError::Singular
+            );
+        }
+    }
+    // A 1 Mohm leak at the first node makes the state unique: V = I R.
+    let mut leaky = a;
+    leaky[0][0] -= 1e-6 / c1;
+    let state = LinearMode::new(leaky, [1e-3 / c1, 0., 0.])
+        .unwrap()
+        .over(seconds(1e-6))
+        .unwrap()
+        .periodic_state(Periodicity::Full)
+        .unwrap();
+    for v in state {
+        close(v, 1e3, 1e-6);
+    }
+}
+
+#[test]
+fn small_ripple_and_long_holds_keep_their_energy() {
+    // 10 ohm and 100 pF from a 100 V source, started just below equilibrium.
+    let (r, c, v) = (10., 100e-12, 100.);
+    let mode = LinearMode::new([[-1. / (r * c)]], [v / (r * c)]).unwrap();
+    for gap in [100., 1., 1e-3, 1e-6] {
+        let start = v - gap;
+        // The representable gap differs from the requested one by rounding.
+        let gap: f64 = v - start;
+        for hold in [1e-3, 1.] {
+            let lost = r * mode
+                .square_integral(&[start], &[-1. / r], v / r, seconds(hold))
+                .unwrap();
+            close(lost, 0.5 * c * gap * gap, 1e-6);
+        }
+    }
+}

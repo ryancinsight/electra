@@ -61,13 +61,18 @@ pub struct LinearMode<const N: usize> {
 }
 
 /// Affine map of the state across one or more consecutive modes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct StateMap<const N: usize> {
     /// `Phi - I`. Keeping the identity separate preserves short-step accuracy.
     delta: Matrix<N>,
     gamma: [f64; N],
+    /// Relative rounding level of `delta`. Each doubling also doubles the
+    /// error along a conserved direction, so this grows with the duration.
+    noise: f64,
 }
 
+/// Margin between the rounding level and the smallest accepted pivot.
+const PIVOT_MARGIN: f64 = 4.;
 const STEP_NORM: f64 = 0.25;
 const TERMS: u32 = 14;
 const MAX_DOUBLINGS: u32 = 64;
@@ -95,10 +100,9 @@ fn balance<const N: usize>(a: &mut Matrix<N>) -> [f64; N] {
     for _ in 0..32 {
         let mut changed = false;
         for i in 0..N {
-            let off = |entry: &dyn Fn(usize) -> f64| -> f64 {
-                (0..N).filter(|&k| k != i).map(|k| entry(k).abs()).sum()
-            };
-            let (row, column) = (off(&|k| a[i][k]), off(&|k| a[k][i]));
+            let others = || (0..N).filter(|&k| k != i);
+            let row: f64 = others().map(|k| a[i][k].abs()).sum();
+            let column: f64 = others().map(|k| a[k][i].abs()).sum();
             if row == 0. || column == 0. {
                 continue;
             }
@@ -140,15 +144,18 @@ impl<const N: usize> LinearMode<N> {
         Ok(Self { a, b, scale })
     }
 
+    /// Largest absolute row sum of the balanced state matrix.
+    fn norm(&self) -> f64 {
+        self.a
+            .iter()
+            .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0., f64::max)
+    }
+
     /// Number of doublings and the base step whose norm is at most `STEP_NORM`.
     fn resolve(&self, dt: Time) -> Result<(u32, f64), ModeError> {
         let h = step::interval(dt).map_err(|_| ModeError::Interval)?;
-        let norm = self
-            .a
-            .iter()
-            .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
-            .fold(0., f64::max);
-        let ratio = norm * h / STEP_NORM;
+        let ratio = self.norm() * h / STEP_NORM;
         if !ratio.is_finite() {
             return Err(ModeError::Interval);
         }
@@ -171,6 +178,7 @@ impl<const N: usize> LinearMode<N> {
         let mut map = StateMap {
             delta: [[0.; N]; N],
             gamma: source,
+            noise: f64::EPSILON * N as f64 * (self.norm() * h).max(1.),
         };
         for k in 1..=TERMS {
             let next = product(&self.a, &power);
@@ -186,7 +194,9 @@ impl<const N: usize> LinearMode<N> {
         map
     }
 
-    /// Exact state map over `dt`, to rounding error.
+    /// State map over `dt` without a time-step error. Rounding is relative to
+    /// the larger of the start and end states, so a state that decays by more
+    /// than about sixteen digits returns as zero.
     pub fn over(&self, dt: Time) -> Result<StateMap<N>, ModeError> {
         let (doublings, h) = self.resolve(dt)?;
         let mut map = self.short(h);
@@ -195,6 +205,7 @@ impl<const N: usize> LinearMode<N> {
         }
         let s = &self.scale;
         let map = StateMap {
+            noise: f64::EPSILON * N as f64 * (self.norm() * dt.into_base()).max(1.),
             delta: std::array::from_fn(|i| {
                 std::array::from_fn(|j| map.delta[i][j] * (s[i] / s[j]))
             }),
@@ -222,9 +233,35 @@ impl<const N: usize> LinearMode<N> {
             return Err(ModeError::Input);
         }
         let (doublings, h) = self.resolve(dt)?;
-        let x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let start: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
         let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        // J(x) = x'Px + 2p'x + r over the base step, by five-point Gauss-Legendre.
+        // Pieces [0, h], [h, 2h], [2h, 4h], ... each measured from its own start
+        // state. A settled or nearly settled output then has no large terms to cancel.
+        let mut total = 0.;
+        let mut x = start;
+        let mut map = self.short(h);
+        for piece in 0..=doublings {
+            let local = Self {
+                b: sum(&apply(&self.a, &x), &self.b),
+                ..*self
+            };
+            total += local.rest_integral(&c, dot(&c, &x) + offset, h, piece.saturating_sub(1));
+            if piece > 0 {
+                map = map.then(&map);
+            }
+            x = sum(&sum(&start, &map.gamma), &apply(&map.delta, &start));
+        }
+        if total.is_finite() {
+            Ok(total)
+        } else {
+            Err(ModeError::Range)
+        }
+    }
+
+    /// Integral of `(c . x(t) + d)^2` over `h * 2^doublings` from a zero state,
+    /// in balanced coordinates.
+    fn rest_integral(&self, c: &[f64; N], d: f64, h: f64, doublings: u32) -> f64 {
+        // J(x) = x'Px + 2q'x + r over the base step, by five-point Gauss-Legendre.
         let root = 2. * (10_f64 / 7.).sqrt();
         let (near, far) = ((5. - root).sqrt() / 3., (5. + root).sqrt() / 3.);
         let tail = 13. * 70_f64.sqrt();
@@ -243,7 +280,7 @@ impl<const N: usize> LinearMode<N> {
             let w = 0.5 * h * gauss;
             let row: [f64; N] =
                 std::array::from_fn(|j| c[j] + (0..N).map(|i| c[i] * map.delta[i][j]).sum::<f64>());
-            let constant = dot(&c, &map.gamma) + offset;
+            let constant = dot(c, &map.gamma) + d;
             for i in 0..N {
                 for j in 0..N {
                     p[i][j] += w * row[i] * row[j];
@@ -268,12 +305,7 @@ impl<const N: usize> LinearMode<N> {
             }
             map = map.then(&map);
         }
-        let total = dot(&x, &apply(&p, &x)) + 2. * dot(&q, &x) + r;
-        if total.is_finite() {
-            Ok(total.max(0.))
-        } else {
-            Err(ModeError::Range)
-        }
+        r.max(0.)
     }
 }
 
@@ -289,6 +321,7 @@ impl<const N: usize> StateMap<N> {
                 &sum(&self.gamma, &next.gamma),
                 &apply(&next.delta, &self.gamma),
             ),
+            noise: self.noise + next.noise,
         }
     }
 
@@ -309,6 +342,8 @@ impl<const N: usize> StateMap<N> {
     ///
     /// A pattern with a conserved quantity, such as a lossless loop with no
     /// source, has no unique periodic state and returns [`ModeError::Singular`].
+    /// So does a pattern whose slowest decay per period is below the rounding
+    /// level, about 1e-15 times the duration over the fastest time constant.
     pub fn periodic_state(&self, periodicity: Periodicity) -> Result<[f64; N], ModeError> {
         // Full: -delta x = gamma. Half wave: (2I + delta) x = -gamma.
         let (shift, sign) = match periodicity {
@@ -323,6 +358,7 @@ impl<const N: usize> StateMap<N> {
         for (value, scale) in rhs.iter_mut().zip(&column) {
             *value /= scale;
         }
+        let smallest = PIVOT_MARGIN * self.noise;
         let largest = m.iter().flatten().fold(0_f64, |a, v| a.max(v.abs()));
         for k in 0..N {
             let pivot = (k..N).fold(k, |best, i| {
@@ -332,7 +368,7 @@ impl<const N: usize> StateMap<N> {
                     best
                 }
             });
-            if m[pivot][k].is_nan() || m[pivot][k].abs() <= largest * f64::EPSILON * N as f64 {
+            if m[pivot][k].is_nan() || m[pivot][k].abs() <= largest * smallest {
                 return Err(ModeError::Singular);
             }
             m.swap(k, pivot);

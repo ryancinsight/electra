@@ -39,8 +39,9 @@ pub(super) fn relax(state: f64, target: f64, tau: Time, dt: Time) -> Result<f64,
         return Ok(state);
     }
     let x = -dt / tau.into_base();
-    // The weights are nonnegative and sum to one, so the result stays between the inputs.
-    Ok(x.exp().mul_add(state, -x.exp_m1() * target))
+    let next = x.exp().mul_add(state, -x.exp_m1() * target);
+    // Rounding can step just past an end of the interval.
+    Ok(next.clamp(state.min(target), state.max(target)))
 }
 
 pub(super) fn interval(dt: Time) -> Result<f64, StepError> {
