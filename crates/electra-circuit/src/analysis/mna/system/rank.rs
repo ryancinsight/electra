@@ -11,7 +11,7 @@ use crate::MnaError;
 use crate::analysis::mna::direct::sparse::{Pivot, SparseLu, merge};
 use athena_core::LinearOperator;
 
-/// Rounding operations allowed for in one coefficient, besides one for each pivot that
+/// Rounding operations allowed for in one coefficient, besides two for each pivot that
 /// updates its row.
 const ROUNDINGS: f64 = 8.;
 /// Limit on the row and column passes of the scaling. Chains of high gain need the most.
@@ -21,12 +21,19 @@ const SETTLED: f64 = 1. / 64.;
 /// Steps of the norm estimate. It rarely changes after the second.
 const STEPS: usize = 5;
 
-pub(super) fn verify(system: &System) -> Result<(), MnaError> {
+pub(in crate::analysis::mna) fn verify(system: &System) -> Result<(), MnaError> {
     let mut rows = vec![Vec::new(); system.dimension() - 1];
     system.coefficients(|r, c, v| {
         rows[r - 1].push((c - 1, v));
     });
-    independent(rows)
+    independent(rows).map(drop)
+}
+
+/// Factors of a matrix whose rows are independent, with each column multiplied by `scale`.
+pub(in crate::analysis::mna) struct Independent {
+    pub rows: Vec<Vec<(usize, f64)>>,
+    pub pivots: Vec<Pivot>,
+    pub scale: Vec<f64>,
 }
 
 /// Powers of two that bring the columns to a common size, whatever the units of the rows.
@@ -65,7 +72,10 @@ fn column_scale(rows: &[Vec<(usize, f64)>]) -> Vec<f64> {
     shift.into_iter().map(power).collect()
 }
 
-fn independent(mut rows: Vec<Vec<(usize, f64)>>) -> Result<(), MnaError> {
+/// Factor additive coefficients, given by row, and test that the rows are independent.
+pub(in crate::analysis::mna) fn independent(
+    mut rows: Vec<Vec<(usize, f64)>>,
+) -> Result<Independent, MnaError> {
     if rows.iter().flatten().any(|entry| !entry.1.is_finite()) {
         return Err(MnaError::Arithmetic);
     }
@@ -82,14 +92,13 @@ fn independent(mut rows: Vec<Vec<(usize, f64)>>) -> Result<(), MnaError> {
         .collect();
     drop(stamps);
     let pivots = SparseLu::eliminate(&rows)?;
-    drop(rows);
     let mut roundings = vec![ROUNDINGS; pivots.len()];
     for p in &pivots {
         let size = p.value.abs() + p.upper.iter().map(|entry| entry.1.abs()).sum::<f64>();
         bound[p.row] += size;
         for &(i, factor) in &p.lower {
             bound[i] += factor.abs() * size;
-            roundings[i] += 1.;
+            roundings[i] += 2.;
         }
     }
     for (b, count) in bound.iter_mut().zip(&roundings) {
@@ -101,7 +110,11 @@ fn independent(mut rows: Vec<Vec<(usize, f64)>>) -> Result<(), MnaError> {
     let sensitivity = inverse_norm(&pivots, &bound);
     // A failed comparison also rejects an estimate that is not a number.
     if f64::EPSILON * sensitivity < 1. {
-        Ok(())
+        Ok(Independent {
+            rows,
+            pivots,
+            scale,
+        })
     } else {
         Err(MnaError::RankDeficient)
     }

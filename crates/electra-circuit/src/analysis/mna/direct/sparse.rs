@@ -1,5 +1,6 @@
 //! Sparse LU with Markowitz ordering and threshold pivoting.
 use super::{DirectFactor, Matrix, MnaError};
+use crate::analysis::mna::system::rank::{Independent, independent};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// A pivot must reach this fraction of the largest magnitude left in its row.
@@ -67,6 +68,8 @@ impl Line {
 pub struct SparseLu {
     rows: Vec<Vec<(usize, f64)>>,
     pivots: Vec<Pivot>,
+    /// Factor on each column of `rows`. Empty when the columns are not scaled.
+    scale: Vec<f64>,
     work: Vec<f64>,
     residual: Vec<f64>,
 }
@@ -136,7 +139,9 @@ impl SparseLu {
         let mut done = vec![false; n];
         let mut pivots = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(CANDIDATES);
-        let mut merged = Vec::new();
+        // The current pivot row by column, and the columns met in a row that takes fill.
+        let mut scattered = vec![(0_f64, false); n];
+        let mut met = vec![usize::MAX; n];
         for _ in 0..n {
             kept.clear();
             let mut best: Option<(usize, f64, usize, usize)> = None;
@@ -151,7 +156,17 @@ impl SparseLu {
                 kept.push((count, i));
                 active[i].compact(&gone);
                 let limit = THRESHOLD * magnitude(&active[i].entries);
-                for &(j, value) in &active[i].entries {
+                // An acceptable diagonal keeps the pattern of a passive network symmetric,
+                // so its fill stays that of a minimum degree order.
+                let diagonal = active[i].find(i).filter(|&at| {
+                    let size = active[i].entries[at].1.abs();
+                    size >= limit && size > floor[i]
+                });
+                let eligible = match diagonal {
+                    Some(at) => &active[i].entries[at..=at],
+                    None => &active[i].entries[..],
+                };
+                for &(j, value) in eligible {
                     let size = value.abs();
                     if size < limit || size <= floor[i] {
                         continue;
@@ -182,6 +197,9 @@ impl SparseLu {
                 column_count[j] -= 1;
             }
             gone[column] = true;
+            for &(j, y) in &upper {
+                scattered[j] = (y, true);
+            }
             let mut lower = Vec::new();
             for i in std::mem::take(&mut columns[column]) {
                 if done[i] {
@@ -198,7 +216,7 @@ impl SparseLu {
                     // Short pivot row: update a long row in place and append its fill.
                     for &(j, y) in &upper {
                         if let Some(at) = line.find(j) {
-                            line.entries[at].1 = (-factor).mul_add(y, line.entries[at].1);
+                            line.entries[at].1 -= factor * y;
                         } else {
                             line.entries.push((j, -factor * y));
                             columns[j].push(i);
@@ -212,33 +230,35 @@ impl SparseLu {
                     queue.push(Reverse((row_count[i], i)));
                     continue;
                 }
-                line.compact(&gone);
-                merged.clear();
-                let (mut old, mut new) = (line.entries.iter().peekable(), upper.iter().peekable());
-                loop {
-                    match (old.peek(), new.peek()) {
-                        (Some(&&(a, x)), Some(&&(b, y))) if a == b => {
-                            merged.push((a, (-factor).mul_add(y, x)));
-                            old.next();
-                            new.next();
-                        }
-                        (Some(&&(a, x)), other) if other.is_none_or(|&&(b, _)| a < b) => {
-                            merged.push((a, x));
-                            old.next();
-                        }
-                        (_, Some(&&(b, y))) => {
-                            merged.push((b, -factor * y));
-                            columns[b].push(i);
-                            column_count[b] += 1;
-                            new.next();
-                        }
-                        _ => break,
+                if line.entries.len() > 2 * row_count[i] {
+                    line.compact(&gone);
+                }
+                // Subtract through the scattered pivot row. Other columns subtract zero.
+                let mut shared = 0;
+                for (j, x) in &mut line.entries {
+                    let (y, here) = scattered[*j];
+                    *x -= factor * y;
+                    shared += usize::from(here);
+                }
+                if shared < upper.len() {
+                    for &(j, _) in &line.entries {
+                        met[j] = i;
+                    }
+                    for &(j, y) in upper.iter().filter(|entry| met[entry.0] != i) {
+                        line.entries.push((j, -factor * y));
+                        columns[j].push(i);
+                        column_count[j] += 1;
+                        row_count[i] += 1;
+                    }
+                    // Another pivot can fill the same row again.
+                    for &(j, _) in &line.entries {
+                        met[j] = usize::MAX;
                     }
                 }
-                std::mem::swap(&mut line.entries, &mut merged);
-                line.sorted = line.entries.len();
-                row_count[i] = line.entries.len();
                 queue.push(Reverse((row_count[i], i)));
+            }
+            for &(j, _) in &upper {
+                scattered[j] = (0., false);
             }
             pivots.push(Pivot {
                 row,
@@ -256,7 +276,7 @@ impl SparseLu {
         for p in &self.pivots {
             let lead = self.work[p.row];
             for &(i, factor) in &p.lower {
-                self.work[i] = (-factor).mul_add(lead, self.work[i]);
+                self.work[i] -= factor * lead;
             }
         }
         for p in self.pivots.iter().rev() {
@@ -271,6 +291,7 @@ impl SparseLu {
 
 impl DirectFactor for SparseLu {
     const MAX_ORDER: usize = 1 << 20;
+    const PROVES_RANK: bool = true;
 
     fn factor(matrix: Matrix<'_>) -> Result<Self, MnaError> {
         let n = matrix.order();
@@ -278,10 +299,22 @@ impl DirectFactor for SparseLu {
         rows.try_reserve_exact(n).map_err(allocation)?;
         rows.resize_with(n, Vec::new);
         matrix.for_each_entry(|i, j, v| rows[i].push((j, v)));
-        rows.iter_mut().for_each(merge);
+        let (rows, pivots, scale) = if matrix.0.controlled {
+            let Independent {
+                rows,
+                pivots,
+                scale,
+            } = independent(rows)?;
+            (rows, pivots, scale)
+        } else {
+            rows.iter_mut().for_each(merge);
+            let pivots = Self::eliminate(&rows)?;
+            (rows, pivots, Vec::new())
+        };
         Ok(Self {
-            pivots: Self::eliminate(&rows)?,
+            pivots,
             rows,
+            scale,
             work: zeros(n)?,
             residual: zeros(n)?,
         })
@@ -304,6 +337,9 @@ impl DirectFactor for SparseLu {
             self.substitute(&mut step, solution);
         }
         self.residual = step;
+        for (value, scale) in solution.iter_mut().zip(&self.scale) {
+            *value *= scale;
+        }
         if solution.iter().all(|v| v.is_finite()) {
             Ok(())
         } else {
@@ -347,6 +383,29 @@ mod tests {
     }
 
     #[test]
+    fn uneven_mesh_fills_like_a_minimum_degree_order() {
+        // Conductances of a square mesh, with a small load on every node.
+        let (n, mut seed) = (60, 0x9e37_79b9_7f4a_7c15);
+        let mut rows = vec![Vec::new(); n * n];
+        for k in 0..n * n {
+            rows[k].push((k, 0.01));
+            for (inside, next) in [(k % n + 1 < n, k + 1), (k + n < n * n, k + n)] {
+                if inside {
+                    let g = (4 + draw(&mut seed)) as f64;
+                    rows[k].extend([(k, g), (next, -g)]);
+                    rows[next].extend([(next, g), (k, -g)]);
+                }
+            }
+        }
+        rows.iter_mut().for_each(merge);
+        let pivots = SparseLu::eliminate(&rows).unwrap();
+        assert!(pivots.iter().all(|p| p.row == p.column));
+        // SuperLU with multiple minimum degree stores 51 thousand off the diagonal.
+        let upper: usize = pivots.iter().map(|p| p.upper.len()).sum();
+        assert!(upper < 70_000, "{upper}");
+    }
+
+    #[test]
     fn random_matrices_match_exact_rank_and_solution() {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         let (mut singular, mut regular) = (0, 0);
@@ -376,6 +435,7 @@ mod tests {
                     let mut factor = SparseLu {
                         rows,
                         pivots,
+                        scale: Vec::new(),
                         work: vec![0.; n],
                         residual: vec![0.; n],
                     };

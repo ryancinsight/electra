@@ -1,6 +1,7 @@
 use super::{DirectFactor, Matrix};
 use crate::Circuit;
 use crate::analysis::excitation::Excitation;
+use crate::analysis::mna::system::rank;
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
 use athena_core::LinearOperator;
 
@@ -19,6 +20,9 @@ impl<'a, F: DirectFactor> Session<'a, F> {
     pub fn new(c: &'a Circuit, limits: MnaOptions, swept: Option<usize>) -> Result<Self, MnaError> {
         limits.validate()?;
         let system = System::new(c, F::MAX_ORDER)?;
+        if system.controlled && !F::PROVES_RANK {
+            rank::verify(&system)?;
+        }
         let factor = F::factor(Matrix(&system))?;
         let mut rhs = vec![0.; system.dimension()];
         let drive = system.rhs(c, swept, &mut rhs)?;

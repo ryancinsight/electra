@@ -31,6 +31,9 @@ impl Matrix<'_> {
 pub trait DirectFactor: Sized {
     /// Largest supported order, enforced before assembling the normalized operator.
     const MAX_ORDER: usize;
+    /// Whether `factor` itself rejects numerically dependent equations of circuits with
+    /// controlled sources. Electra otherwise factors the matrix once more to test them.
+    const PROVES_RANK: bool = false;
     /// Factor once for this circuit topology and its fixed linear element values.
     fn factor(matrix: Matrix<'_>) -> Result<Self, MnaError>;
     /// Overwrite every normalized unknown using the supplied right-hand side.
