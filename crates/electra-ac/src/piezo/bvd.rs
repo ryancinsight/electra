@@ -4,6 +4,7 @@ use crate::{
     PortImpedance,
     pdn::{BankError, SeriesCapacitor, parallel_impedance, series_admittance},
 };
+use std::f64::consts::TAU;
 
 /// Series resistance, inductance and capacitance of one motional mode.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +18,42 @@ pub struct MotionalBranch {
 }
 
 impl MotionalBranch {
+    /// Branch from its compliance, series resonance and quality factor:
+    /// `L = 1 / (w^2 C)` and `R = w L / Q`. All three must be positive.
+    pub fn resonant(
+        capacitance: Capacitance,
+        series: Frequency,
+        quality: f64,
+    ) -> Result<Self, BankError> {
+        let (c, w) = (capacitance.into_base(), TAU * series.into_base());
+        if !(w.is_finite() && w > 0.) {
+            return Err(BankError::Frequency);
+        }
+        let l = 1. / (w * w * c);
+        let r = w * l / quality;
+        if !(l.is_normal() && l > 0.) {
+            return Err(BankError::Inductance);
+        }
+        if !(r.is_normal() && r > 0.) {
+            return Err(BankError::Resistance);
+        }
+        let branch = Self {
+            resistance: ElectricalImpedance::from_base(r),
+            inductance: Inductance::from_base(l),
+            capacitance,
+        };
+        branch.series()?;
+        Ok(branch)
+    }
+
+    /// The same mode in a fluid, from its loaded resonance and quality factor.
+    ///
+    /// The compliance stays. The added mass scales the inductance with the
+    /// square of the frequency ratio, `L' = L (f / f')^2`.
+    pub fn immersed(self, series: Frequency, quality: f64) -> Result<Self, BankError> {
+        Self::resonant(self.capacitance, series, quality)
+    }
+
     fn series(self) -> Result<SeriesCapacitor, BankError> {
         if self.inductance.into_base() <= 0. {
             return Err(BankError::Inductance);
@@ -36,6 +73,29 @@ pub struct BvdLoad<const MODES: usize = 1> {
 }
 
 impl BvdLoad<1> {
+    /// Element from a measured impedance sweep: the clamped capacitance, the series
+    /// and parallel resonances of the lossless port and the motional resistance.
+    /// `Cm = C0 ((fp / fs)^2 - 1)`, so `parallel` must exceed `series`.
+    pub fn from_resonances(
+        clamped: Capacitance,
+        series: Frequency,
+        parallel: Frequency,
+        resistance: ElectricalImpedance,
+    ) -> Result<Self, BankError> {
+        let (fs, fp) = (series.into_base(), parallel.into_base());
+        if !(fs > 0. && fp > fs && fp.is_finite()) {
+            return Err(BankError::Frequency);
+        }
+        let c = clamped.into_base() * (fp - fs) * (fp + fs) / (fs * fs);
+        let l = 1. / ((TAU * fs).powi(2) * c);
+        Self::new(
+            resistance,
+            Inductance::from_base(l),
+            Capacitance::from_base(c),
+            clamped,
+        )
+    }
+
     /// Construct a single-mode load. Motional inductance and both capacitances must be positive.
     pub fn new(
         r: ElectricalImpedance,

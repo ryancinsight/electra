@@ -88,3 +88,51 @@ fn invalid_modes_are_rejected() {
         BankError::Frequency
     );
 }
+
+#[test]
+fn measured_resonances_return_from_the_port() {
+    // A lossless port has zero reactance at fs and no admittance at fp.
+    let (c0, fs, fp) = (26.5e-12, 9.6e6, 9.7e6);
+    let element = BvdLoad::from_resonances(
+        Capacitance::from_base(c0),
+        Frequency::from_base(fs),
+        Frequency::from_base(fp),
+        ElectricalImpedance::from_base(0.),
+    )
+    .unwrap();
+    let [mode] = *element.modes();
+    let (l, c) = (mode.inductance.into_base(), mode.capacitance.into_base());
+    let susceptance = |f: f64| {
+        let w = std::f64::consts::TAU * f;
+        w * c0 - 1. / (w * l - 1. / (w * c))
+    };
+    assert!((std::f64::consts::TAU * fs * (l * c).sqrt() - 1.).abs() < 1e-14);
+    let scale = std::f64::consts::TAU * fp * c0;
+    assert!(susceptance(fp).abs() < 1e-11 * scale);
+    let swapped = BvdLoad::from_resonances(
+        Capacitance::from_base(c0),
+        Frequency::from_base(fp),
+        Frequency::from_base(fs),
+        ElectricalImpedance::from_base(1.),
+    );
+    assert_eq!(swapped.unwrap_err(), BankError::Frequency);
+}
+
+#[test]
+fn immersion_keeps_the_compliance_and_scales_mass_with_the_square() {
+    let air = MotionalBranch::resonant(
+        Capacitance::from_base(0.35e-12),
+        Frequency::from_base(9.64e6),
+        140.,
+    )
+    .unwrap();
+    let wet = air.immersed(Frequency::from_base(6.57e6), 2.).unwrap();
+    let ratio = wet.inductance.into_base() / air.inductance.into_base();
+    assert!((ratio - (9.64_f64 / 6.57).powi(2)).abs() < 1e-13);
+    assert_eq!(wet.capacitance.into_base(), air.capacitance.into_base());
+    let w = std::f64::consts::TAU * 6.57e6;
+    let quality = w * wet.inductance.into_base() / wet.resistance.into_base();
+    assert!((quality - 2.).abs() < 1e-13);
+    let still = air.immersed(Frequency::from_base(6.57e6), 0.);
+    assert_eq!(still.unwrap_err(), BankError::Resistance);
+}
