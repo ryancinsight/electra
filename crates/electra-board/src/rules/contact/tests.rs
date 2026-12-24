@@ -87,3 +87,66 @@ fn extreme_widths_preserve_sweep_order_and_extreme_clearance_keeps_distant_pairs
     .unwrap();
     assert_eq!(findings, [Finding::Clearance(0, 1)]);
 }
+
+#[test]
+fn strips_find_every_near_pair_in_sweep_order() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = |below: i64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as i64 % below
+    };
+    let edges = i64::from(i32::MIN)..=i64::from(i32::MAX);
+    let mut found = 0;
+    for case in 0..400 {
+        // Small crowded boards, full-range boards, and boards with a few huge objects.
+        let side = [200, 20_000, i64::from(i32::MAX)][case % 3];
+        let clearance = Nm([0, 7, side / 3, i64::MAX][case % 4]);
+        let items: Vec<_> = (0..60)
+            .map(|_| {
+                let at = Point::new(Nm(draw(2 * side) - side), Nm(draw(2 * side) - side));
+                let run = [0, 30, side][draw(3) as usize];
+                let end = [at.x, at.y].map(|v| Nm((v.0 + run).clamp(*edges.start(), *edges.end())));
+                let end = [at, Point::new(end[0], at.y), Point::new(at.x, end[1])];
+                let low = draw(3) as u16;
+                Conductor {
+                    net: NetId(draw(9) as u32),
+                    axis: [at, end[draw(3) as usize]],
+                    width: Nm(1 + [draw(40), draw(side), i64::MAX - 1][(draw(30) / 14) as usize]),
+                    layers: [low, low + draw(2) as u16],
+                    terminal: false,
+                    drill: None,
+                }
+            })
+            .collect();
+        let mut order: Vec<_> = (0..items.len()).collect();
+        order.sort_by_key(|&i| {
+            let item = &items[i];
+            2 * i128::from(item.axis[0].x.0.min(item.axis[1].x.0)) - i128::from(item.width.0)
+        });
+        let mut expected = Vec::new();
+        for (rank, &i) in order.iter().enumerate() {
+            let a = &items[i];
+            for &j in &order[..rank] {
+                let b = &items[j];
+                if a.net == b.net || a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] {
+                    continue;
+                }
+                let gap = super::dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
+                    - (a.width.0 as f64 + b.width.0 as f64) * 0.5;
+                if gap <= 0. {
+                    expected.push(Finding::Short(j, i));
+                } else if gap < clearance.0 as f64 {
+                    expected.push(Finding::Clearance(j, i));
+                }
+            }
+        }
+        let mut actual = Vec::new();
+        let none = BTreeSet::new();
+        check(&items, clearance, Nm(0), Nm(0), &none, |f| actual.push(f)).unwrap();
+        assert_eq!(actual, expected, "board {case}");
+        found += actual.len();
+    }
+    assert!(found > 10_000, "{found}");
+}

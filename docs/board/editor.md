@@ -37,7 +37,7 @@ The [four-layer replay](../../integrations/kicad-board/verify.py) places two cop
 
 Rule 17 allows 23 mm per member and 0.5 mm absolute skew. Two 20 mm conductors have +3 mm length and +0.5 mm skew margin. A connected 4 mm detour produces −1 mm and −3.5 mm respectively. Undoing the detour restores both original margins. Length is planar track centreline distance. The pair checker rejects arcs and missing members and excludes via barrel length.
 
-The native contact checker sweeps straight copper segments, circular pads and round vias in left-edge order. It reuses the processed prefix of the sorted index array for active objects. It filters by copper-layer span and exact projected vertical extents before evaluating segment distance, and uses a disjoint-set forest for connectivity. Its storage scales with objects, independent of routing-grid pitch. Clearance equality is legal and electrical contact between different nets is a short. KiCad DRC handles the full padstack, shapes, pours, local rules and board outline. The native subset defers open checks on nets with unsupported pads, arcs or filled zones. The combined check returns failure for findings from either engine. The fixture injects and repairs short, open, clearance, drill and ring faults on the same board.
+The native contact checker sweeps straight copper segments, circular pads and round vias in left-edge order. Active objects are kept in horizontal strips about as high as the mean object, so each object meets only its neighbours above and below. The sweep filters by copper-layer span and exact projected vertical extents before evaluating segment distance, and uses a disjoint-set forest for connectivity. Its storage scales with objects, independent of routing-grid pitch. Clearance equality is legal and electrical contact between different nets is a short. KiCad DRC handles the full padstack, shapes, pours, local rules and board outline. The native subset defers open checks on nets with unsupported pads, arcs or filled zones. The combined check returns failure for findings from either engine. The fixture injects and repairs short, open, clearance, drill and ring faults on the same board.
 
 ### Sparse copper timing and peak memory
 
@@ -49,7 +49,7 @@ The [standalone benchmark](../../crates/electra-board/examples/copper_scale.rs) 
 | 1,000 | 3,000 | 220 µs | 1,332 KiB |
 | 10,000 | 30,000 | 2.644 ms | 3,664 KiB |
 
-Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Pass `1000 rows` to rotate the same geometry so objects on separate nets share horizontal extents. The vertical filter skips distance calculations in this case. The sweep can still visit a quadratic number of pairs when many horizontal extents overlap.
+Run `cargo run --release --locked -p electra-board --example copper_scale -- 10000`. Pass `1000 rows` to rotate the same geometry so objects on separate nets share horizontal extents. The vertical strips keep the work near-linear in this case. Objects whose bounds, with the clearance, overlap many others still meet each of them.
 
 On macOS arm64 with Rust 1.97.0, 11 interleaved release-mode runs against the [v0.9.5 polygon candidate](https://github.com/ryancinsight/electra/pull/115) measured medians of 62.35 ms before and 12.07 ms after on the 3,000-object rows. Peak live DRC heap fell from 72,576 to 50,352 bytes, excluding input construction. The 30,000-object columns measured 1.38 ms before and 1.26 ms after, with about 503 kB peak live DRC heap in both runs. Both fixtures reported zero violations.
 
@@ -67,3 +67,15 @@ The table compares 0.9.5 and 0.9.6 on macOS arm64 with Rust 1.97.0. Each time is
 | Coincident conductors | 600 | 2.598 ms | 2.454 ms | 10,032 | 6,312 |
 
 A seeded comparison against 0.9.5 matched the count and ordered fingerprint for 1,373,060 findings across 2,048 boards. The regression suite also compares the compact and wide paths directly and checks extreme dimensions and clearance.
+
+### Strips of active copper
+
+Until 0.9.20 the sweep compared each object with every active object. It now compares it with the objects in the strips it reaches. The table compares both versions on x86-64 Linux with Rust 1.97.0. Times are the minimum of five runs on a shared host. Peak heap is from DHAT and includes the fixture.
+
+| Layout | Objects | Time before | Time after | Peak heap before | Peak heap after |
+|---|---:|---:|---:|---:|---:|
+| Columns | 30,000 | 19.4 ms | 13.6 ms | 2,476,708 B | 2,476,708 B |
+| Rows | 3,000 | 31.5 ms | 0.47 ms | 248,292 B | 347,468 B |
+| Rows | 30,000 | 5,892 ms | 14.1 ms | 2,476,732 B | 3,468,708 B |
+
+Rows need more memory because every object is active at the end. A comparison on 4,000 random boards matched the ordered fingerprint of all 2,943,714 findings.

@@ -5,6 +5,8 @@
 
 **Workspace version: 0.12.0.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
 
+Electra Circuit 0.13.3, Board 0.9.21 and Schematic 0.9.21 remove quadratic work and copies without a change of API. Fabrication records, copper contacts and block placement are looked up by position or name instead of by full scans. The sparse direct solver stores flat factors in elimination order, and deck names live in one buffer. [Sparse direct solver](docs/sparse-direct.md) · [Board checks](docs/board/editor.md)
+
 Electra AC 0.12.1 adds `piezo::Plate`: the exact loaded impedance of a thickness-mode plate or pillar and its Butterworth–Van Dyke modes from size and material. Electra Circuit 0.13.2 uses it to model the Open-LIFU transmit module from its published schematic. [Example and limits](docs/openwater-transmit.md)
 
 Electra Circuit 0.13.1 adds `transient::circuit`, which builds exact switched circuits from typed parts and follows diode, current-limit and level events. It covers the linear and piecewise-linear part of issue #173; companion models for nonlinear devices and the deck syntax stay open. [Switched networks](docs/switched-linear.md)

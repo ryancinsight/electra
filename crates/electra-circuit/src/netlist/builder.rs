@@ -1,5 +1,6 @@
-use super::{device::Input, fold, value::Value};
+use super::{device::Input, value::Value};
 use crate::device::Controlled;
+use crate::names::{Folded, Names};
 use crate::{
     Circuit, ElectricConductance, ElectricalImpedance, Element, Part, Resistor,
     constraints::Constraints,
@@ -7,22 +8,28 @@ use crate::{
 use std::collections::HashMap;
 
 pub(super) struct Builder {
-    nodes: Vec<String>,
+    nodes: Names,
+    part_names: Names,
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<Controlled>,
     // Resolve forward branch references once after elaboration.
-    references: Vec<(usize, usize, String)>,
+    references: Vec<(usize, usize)>,
+    senses: Names,
 }
 
 impl Builder {
     pub fn new() -> Self {
+        let mut nodes = Names::default();
+        nodes.push("", "0");
         Self {
-            nodes: vec!["0".into()],
+            nodes,
+            part_names: Names::default(),
             branches: Vec::new(),
             parts: Vec::new(),
             controlled: Vec::new(),
             references: Vec::new(),
+            senses: Names::default(),
         }
     }
     pub fn reserve(
@@ -31,30 +38,30 @@ impl Builder {
         resistors: usize,
     ) -> Result<(), std::collections::TryReserveError> {
         self.parts.try_reserve_exact(parts)?;
+        self.part_names.try_reserve_exact(parts)?;
         self.branches.try_reserve_exact(resistors)
     }
-    pub fn node(&mut self, name: String) -> usize {
-        let index = self.nodes.len();
-        self.nodes.push(name);
-        index
+    pub fn node(&mut self, path: &str, label: &str) -> usize {
+        self.nodes.push(path, label)
     }
+    /// Add a part. The path qualifies its label and the name of a sensed branch.
     pub fn emit(
         &mut self,
-        name: String,
+        [path, label]: [&str; 2],
         positive: usize,
         negative: usize,
-        input: Input<usize, String>,
+        input: Input<usize, &str>,
         value: Value,
     ) -> Result<(), String> {
         if positive == negative {
-            return Err(format!("{name}: element endpoints must differ"));
+            return Err(format!("{path}{label}: element endpoints must differ"));
         }
         let element = match (input, value) {
             (Input::Independent, Value::Resistance(r)) => {
                 let g: ElectricConductance = r.reciprocal();
                 if r <= ElectricalImpedance::default() || !g.as_base().is_finite() {
                     return Err(format!(
-                        "{name}: resistance must have finite positive conductance"
+                        "{path}{label}: resistance must have finite positive conductance"
                     ));
                 }
                 let branch = self.branches.len();
@@ -69,7 +76,7 @@ impl Builder {
             (Input::Independent, Value::Current(amperes)) => Element::Current { amperes },
             (_, Value::Time(t)) => {
                 return Err(format!(
-                    "{name}: time ({} s) cannot drive a DC primitive",
+                    "{path}{label}: time ({} s) cannot drive a DC primitive",
                     t.into_base()
                 ));
             }
@@ -81,23 +88,26 @@ impl Builder {
                         Controlled::Transconductance(pair, g)
                     }
                     (Input::Branch(sense), value) => {
-                        self.references.push((slot, self.parts.len(), sense));
+                        self.references.push((slot, self.parts.len()));
+                        self.senses.push(path, sense);
                         match value {
                             Value::Gain(k) => Controlled::CurrentGain(0, k),
                             Value::Resistance(r) => Controlled::Transresistance(0, r),
                             _ => {
-                                return Err(format!("{name}: invalid current-control coefficient"));
+                                return Err(format!(
+                                    "{path}{label}: invalid current-control coefficient"
+                                ));
                             }
                         }
                     }
-                    _ => return Err(format!("{name}: invalid device coefficient")),
+                    _ => return Err(format!("{path}{label}: invalid device coefficient")),
                 };
                 self.controlled.push(law);
                 Element::Controlled(slot)
             }
         };
+        self.part_names.push(path, label);
         self.parts.push(Part {
-            name,
             positive,
             negative,
             element,
@@ -105,21 +115,26 @@ impl Builder {
         Ok(())
     }
     pub fn finish<E>(
-        self,
+        mut self,
         empty: impl FnOnce() -> E,
         locate: impl Fn(&str, String) -> E,
     ) -> Result<Circuit, E> {
         if self.parts.is_empty() {
             return Err(empty());
         }
+        self.nodes.shrink_to_fit();
+        self.part_names.shrink_to_fit();
+        self.parts.shrink_to_fit();
+        self.branches.shrink_to_fit();
         let constraints = if self.controlled.is_empty() {
             Constraints::compile(self.nodes.len(), &self.parts, &self.branches)
         } else {
             Constraints::general(self.nodes.len(), &self.parts)
         }
-        .map_err(|e| locate(&self.parts[e.source].name, e.reason.to_string()))?;
+        .map_err(|e| locate(self.part_names.get(e.source), e.reason.to_string()))?;
         let mut circuit = Circuit {
             names: self.nodes,
+            part_names: self.part_names,
             parts: self.parts,
             branches: self.branches,
             constraints,
@@ -128,16 +143,17 @@ impl Builder {
         };
         if !self.references.is_empty() {
             let branches: HashMap<_, _> = circuit
-                .parts
+                .part_names
                 .iter()
-                .filter(|p| circuit.voltage_output(p))
+                .zip(&circuit.parts)
+                .filter(|(_, p)| circuit.voltage_output(p))
                 .enumerate()
-                .map(|(slot, p)| (fold(&p.name), slot))
+                .map(|(slot, (name, _))| (Folded(name), slot))
                 .collect();
-            for (law, part, name) in self.references {
-                let slot = *branches.get(&fold(&name)).ok_or_else(|| {
+            for ((law, part), name) in self.references.into_iter().zip(self.senses.iter()) {
+                let slot = *branches.get(&Folded(name)).ok_or_else(|| {
                     locate(
-                        &circuit.parts[part].name,
+                        circuit.part_names.get(part),
                         format!("controlling branch {name} must name a voltage source (V, E or H)"),
                     )
                 })?;

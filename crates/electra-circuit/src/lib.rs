@@ -5,6 +5,7 @@
 mod analysis;
 mod constraints;
 mod device;
+mod names;
 mod netlist;
 pub mod semiconductor;
 pub mod tolerance;
@@ -37,7 +38,6 @@ enum Element {
 }
 #[derive(Debug)]
 struct Part {
-    name: String,
     positive: usize,
     negative: usize,
     element: Element,
@@ -48,7 +48,8 @@ type Resistor = Branch<dimensions::ElectricConductance>;
 /// A checked, named circuit. Node zero is the reference.
 #[derive(Debug)]
 pub struct Circuit {
-    names: Vec<String>,
+    names: names::Names,
+    part_names: names::Names,
     constraints: constraints::Constraints,
     sweep: Option<analysis::sweep::SweepPlan>,
     branches: Vec<Resistor>,

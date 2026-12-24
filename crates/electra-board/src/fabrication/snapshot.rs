@@ -1,5 +1,25 @@
 use super::{FabricationError, Point, Segment, invalid};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fmt::Display,
+    sync::Arc,
+};
+
+/// One shared copy of each name. Boards repeat a few net, layer and pad names many times.
+#[derive(Default)]
+pub(crate) struct Names(HashSet<Arc<str>>);
+
+impl Names {
+    pub(crate) fn share(&mut self, name: &str) -> Arc<str> {
+        if let Some(shared) = self.0.get(name) {
+            return shared.clone();
+        }
+        let shared = Arc::<str>::from(name);
+        self.0.insert(shared.clone());
+        shared
+    }
+}
 
 /// Copper-hole plating class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,10 +56,10 @@ pub struct Component {
 /// One copper pad and its saved net assignment.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pad {
-    pub(crate) layer: String,
-    pub(crate) reference: String,
-    pub(crate) number: String,
-    pub(crate) net: String,
+    pub(crate) layer: Arc<str>,
+    pub(crate) reference: Arc<str>,
+    pub(crate) number: Arc<str>,
+    pub(crate) net: Arc<str>,
     pub(crate) position: Point,
 }
 
@@ -54,8 +74,8 @@ pub struct Hole {
 /// A saved copper position that must survive plotting.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CopperFeature {
-    pub(crate) layer: String,
-    pub(crate) net: String,
+    pub(crate) layer: Arc<str>,
+    pub(crate) net: Arc<str>,
     pub(crate) position: Point,
 }
 
@@ -83,21 +103,23 @@ impl BoardSnapshot {
             features: Vec::new(),
             edges: Vec::new(),
         };
+        let mut names = Names::default();
+        let mut row = Vec::new();
         for (line_index, line) in source.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let artifact = format!("board snapshot line {}", line_index + 1);
-            let row = csv_row(line, &artifact)?;
-            match row.first().map(String::as_str) {
+            let artifact = format_args!("board snapshot line {}", line_index + 1);
+            csv_row(line, &artifact, &mut row)?;
+            match row.first().map(Cow::as_ref) {
                 Some("grid") if row.len() == 2 && snapshot.grid_nm == 0 => {
                     snapshot.grid_nm = positive(&row[1], &artifact)?;
                 }
-                Some("layer") if row.len() == 2 => snapshot.layers.push(row[1].clone()),
+                Some("layer") if row.len() == 2 => snapshot.layers.push(row[1].to_string()),
                 Some("component") if row.len() == 12 => {
                     snapshot.components.push(Component {
                         reference: required(&row[1], &artifact)?.to_owned(),
-                        value: row[2].clone(),
+                        value: row[2].to_string(),
                         footprint: required(&row[3], &artifact)?.to_owned(),
                         position: Point::new(
                             integer(&row[4], &artifact)?,
@@ -118,10 +140,10 @@ impl BoardSnapshot {
                 }
                 Some("pad") if row.len() == 8 && row[7] == "board" => {
                     snapshot.pads.push(Pad {
-                        layer: required(&row[1], &artifact)?.to_owned(),
-                        reference: required(&row[2], &artifact)?.to_owned(),
-                        number: row[3].clone(),
-                        net: row[4].clone(),
+                        layer: names.share(required(&row[1], &artifact)?),
+                        reference: names.share(required(&row[2], &artifact)?),
+                        number: names.share(&row[3]),
+                        net: names.share(&row[4]),
                         position: Point::new(
                             integer(&row[5], &artifact)?,
                             integer(&row[6], &artifact)?,
@@ -140,8 +162,8 @@ impl BoardSnapshot {
                 }
                 Some("feature") if row.len() == 6 && row[5] == "board" => {
                     snapshot.features.push(CopperFeature {
-                        layer: required(&row[1], &artifact)?.to_owned(),
-                        net: row[2].clone(),
+                        layer: names.share(required(&row[1], &artifact)?),
+                        net: names.share(&row[2]),
                         position: Point::new(
                             integer(&row[3], &artifact)?,
                             integer(&row[4], &artifact)?,
@@ -167,16 +189,20 @@ impl BoardSnapshot {
                 "grid, copper layers, and outline edges are required",
             ));
         }
-        let layer_set = snapshot.layers.iter().collect::<BTreeSet<_>>();
+        let layer_set = snapshot
+            .layers
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
         if layer_set.len() != snapshot.layers.len()
             || snapshot
                 .pads
                 .iter()
-                .any(|pad| !layer_set.contains(&pad.layer))
+                .any(|pad| !layer_set.contains(&*pad.layer))
             || snapshot
                 .features
                 .iter()
-                .any(|feature| !layer_set.contains(&feature.layer))
+                .any(|feature| !layer_set.contains(&*feature.layer))
         {
             return Err(invalid(
                 "board snapshot",
@@ -184,6 +210,9 @@ impl BoardSnapshot {
             ));
         }
         validate_edges(&snapshot.edges)?;
+        // These lists dominate a routed board. Growth leaves up to half of them unused.
+        snapshot.pads.shrink_to_fit();
+        snapshot.features.shrink_to_fit();
         Ok(snapshot)
     }
 }
@@ -231,54 +260,72 @@ fn validate_edges(edges: &[Segment]) -> Result<(), FabricationError> {
     Ok(())
 }
 
-pub(crate) fn csv_row(line: &str, artifact: &str) -> Result<Vec<String>, FabricationError> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut chars = line.chars().peekable();
-    let mut quoted = false;
-    while let Some(character) = chars.next() {
-        match character {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                field.push('"');
-                chars.next();
+/// Split one CSV line into `fields`, replacing its content. Fields without quotes are borrowed.
+pub(crate) fn csv_row<'a>(
+    line: &'a str,
+    artifact: &impl Display,
+    fields: &mut Vec<Cow<'a, str>>,
+) -> Result<(), FabricationError> {
+    fields.clear();
+    if line.chars().any(char::is_control) {
+        return Err(invalid(artifact, "control character in CSV"));
+    }
+    let (mut start, mut quoted, mut quotes) = (0, false, false);
+    for (at, byte) in line.bytes().enumerate() {
+        match byte {
+            // An escaped quote toggles twice.
+            b'"' => (quoted, quotes) = (!quoted, true),
+            b',' if !quoted => {
+                fields.push(csv_value(&line[start..at], quotes));
+                (start, quotes) = (at + 1, false);
             }
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                fields.push(std::mem::take(&mut field));
-            }
-            value if value.is_control() => {
-                return Err(invalid(artifact, "control character in CSV"));
-            }
-            value => field.push(value),
+            _ => {}
         }
     }
     if quoted {
         return Err(invalid(artifact, "unterminated quoted CSV field"));
     }
-    fields.push(field);
-    Ok(fields)
+    fields.push(csv_value(&line[start..], quotes));
+    Ok(())
 }
 
-fn required<'a>(value: &'a str, artifact: &str) -> Result<&'a str, FabricationError> {
+fn csv_value(field: &str, quotes: bool) -> Cow<'_, str> {
+    if !quotes {
+        return Cow::Borrowed(field);
+    }
+    let mut value = String::with_capacity(field.len());
+    let mut chars = field.chars().peekable();
+    let mut quoted = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => value.push('"'),
+            '"' => quoted = !quoted,
+            other => value.push(other),
+        }
+    }
+    Cow::Owned(value)
+}
+
+fn required<'a>(value: &'a str, artifact: &impl Display) -> Result<&'a str, FabricationError> {
     (!value.is_empty())
         .then_some(value)
         .ok_or_else(|| invalid(artifact, "required field is empty"))
 }
 
-fn integer(value: &str, artifact: &str) -> Result<i64, FabricationError> {
+fn integer(value: &str, artifact: &impl Display) -> Result<i64, FabricationError> {
     value
         .parse()
         .map_err(|_| invalid(artifact, format!("invalid integer `{value}`")))
 }
 
-fn positive(value: &str, artifact: &str) -> Result<i64, FabricationError> {
+fn positive(value: &str, artifact: &impl Display) -> Result<i64, FabricationError> {
     let parsed = integer(value, artifact)?;
     (parsed > 0)
         .then_some(parsed)
         .ok_or_else(|| invalid(artifact, "value must be positive"))
 }
 
-fn boolean(value: &str, artifact: &str) -> Result<bool, FabricationError> {
+fn boolean(value: &str, artifact: &impl Display) -> Result<bool, FabricationError> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -286,7 +333,7 @@ fn boolean(value: &str, artifact: &str) -> Result<bool, FabricationError> {
     }
 }
 
-fn side(value: &str, artifact: &str) -> Result<Side, FabricationError> {
+fn side(value: &str, artifact: &impl Display) -> Result<Side, FabricationError> {
     match value {
         "front" => Ok(Side::Front),
         "back" => Ok(Side::Back),
@@ -294,7 +341,7 @@ fn side(value: &str, artifact: &str) -> Result<Side, FabricationError> {
     }
 }
 
-fn plating(value: &str, artifact: &str) -> Result<Plating, FabricationError> {
+fn plating(value: &str, artifact: &impl Display) -> Result<Plating, FabricationError> {
     match value {
         "plated" => Ok(Plating::Plated),
         "nonplated" => Ok(Plating::NonPlated),
@@ -336,5 +383,34 @@ mod tests {
             BoardSnapshot::parse(&shifted),
             Err(FabricationError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn csv_fields_borrow_plain_text_and_decode_quotes() {
+        let mut row = Vec::new();
+        csv_row("a,,\"b,\"\"c\"\"\",d\"e,\"f,µm", &"row", &mut row)
+            .expect("invariant: every quoted section is closed");
+        assert_eq!(row, ["a", "", "b,\"c\"", "de,f", "µm"]);
+        assert!(matches!(row[0], Cow::Borrowed("a")));
+        // The buffer keeps nothing of the previous line.
+        csv_row("", &"row", &mut row).expect("invariant: an empty line is one empty field");
+        assert_eq!(row, [""]);
+        for line in ["a,\"b", "a,\u{7}"] {
+            assert!(csv_row(line, &"row", &mut row).is_err());
+        }
+    }
+
+    #[test]
+    fn repeated_names_share_one_allocation() {
+        let source = format!(
+            "{RECTANGLE}pad,F.Cu,R1,1,N1,0,0,board\nfeature,F.Cu,N1,1,1,board\nfeature,F.Cu,N1,2,2,board\n"
+        );
+        let snapshot = BoardSnapshot::parse(&source).expect("invariant: valid snapshot");
+        let [first, second] = &snapshot.features[..] else {
+            panic!("two features");
+        };
+        assert!(Arc::ptr_eq(&first.net, &second.net));
+        assert!(Arc::ptr_eq(&first.net, &snapshot.pads[0].net));
+        assert!(Arc::ptr_eq(&first.layer, &snapshot.pads[0].layer));
     }
 }

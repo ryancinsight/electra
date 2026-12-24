@@ -31,6 +31,9 @@ impl Schematic {
         if !lanes.iter().all(|net| unique.insert(net)) {
             return Err("duplicate bus lane");
         }
+        if let Some(used) = &mut self.used {
+            used.add(lanes.iter().copied());
+        }
         Ok(self.buses.insert(name, lanes))
     }
     /// Borrow bus lane identities in declared order.

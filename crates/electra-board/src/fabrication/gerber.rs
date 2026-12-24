@@ -1,6 +1,6 @@
 mod aperture;
-use super::{FabricationError, Point, Segment, invalid};
-use std::path::Path;
+use super::{FabricationError, Point, Segment, invalid, snapshot::Names};
+use std::{path::Path, sync::Arc};
 
 /// Counts and physical role recovered from one Gerber file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +47,9 @@ pub(crate) enum FileFunction {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GerberPad {
-    pub(crate) reference: String,
-    pub(crate) number: String,
-    pub(crate) net: String,
+    pub(crate) reference: Arc<str>,
+    pub(crate) number: Arc<str>,
+    pub(crate) net: Arc<str>,
     pub(crate) position: Point,
 }
 
@@ -57,7 +57,7 @@ pub(crate) struct GerberPad {
 pub(crate) struct GerberLayer {
     pub(crate) function: FileFunction,
     pub(crate) pads: Vec<GerberPad>,
-    pub(crate) features: Vec<(String, Point)>,
+    pub(crate) features: Vec<(Arc<str>, Point)>,
     pub(crate) profile_segments: Vec<Segment>,
 }
 
@@ -68,8 +68,9 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut ended = false;
     let mut in_region = false;
     let mut current = None;
-    let mut net = None::<String>;
-    let mut pin = None::<(String, String)>;
+    let mut names = Names::default();
+    let mut net = None::<Arc<str>>;
+    let mut pin = None::<(Arc<str>, Arc<str>)>;
     let mut pads = Vec::new();
     let mut features = Vec::new();
     let mut profile_segments = Vec::new();
@@ -127,16 +128,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
         } else if token.starts_with("TD.") {
             continue;
         } else if let Some(value) = token.strip_prefix("TO.N,") {
-            net = Some(if value == "N/C" {
-                String::new()
-            } else {
-                value.to_owned()
-            });
+            net = Some(names.share(if value == "N/C" { "" } else { value }));
         } else if let Some(value) = token.strip_prefix("TO.P,") {
             let (reference, number) = value
                 .split_once(',')
                 .ok_or_else(|| invalid(artifact, "pad attribute needs reference and number"))?;
-            pin = Some((reference.to_owned(), number.to_owned()));
+            pin = Some((names.share(reference), names.share(number)));
         } else if token == "M02" {
             ended = true;
         } else if token.starts_with('X') || token.starts_with('Y') {
@@ -261,9 +258,9 @@ mod tests {
         let layer = parse(PAD_EXAMPLE, "Ucamco 2024.05 sections 4.2 and 5.6")
             .expect("invariant: published Gerber subset is valid");
         assert_eq!(layer.function, FileFunction::Copper { index: 1 });
-        assert_eq!(layer.pads[0].reference, "U1");
-        assert_eq!(layer.pads[0].number, "4");
-        assert_eq!(layer.pads[0].net, "Clk3");
+        assert_eq!(&*layer.pads[0].reference, "U1");
+        assert_eq!(&*layer.pads[0].number, "4");
+        assert_eq!(&*layer.pads[0].net, "Clk3");
         assert_eq!(layer.pads[0].position, Point::new(5_600_000, 1_200_000));
         assert_eq!(summarize(layer).pad_count, 1);
     }
@@ -319,7 +316,7 @@ mod tests {
         let layer = parse(rounded_pad, "KiCad 9 X2 macro flash")
             .expect("invariant: macro-defined flash is valid");
         assert_eq!(layer.pads.len(), 1);
-        assert_eq!(layer.pads[0].reference, "R1");
+        assert_eq!(&*layer.pads[0].reference, "R1");
         assert_eq!(layer.pads[0].position, Point::new(5_600_000, 1_200_000));
     }
 

@@ -15,10 +15,10 @@ fn layer_map_requires_one_distinct_gerber_per_row() {
 fn one_output_record_cannot_satisfy_duplicate_source_records() {
     let point = Point::new(2_000_000, 3_000_000);
     let pad = Pad {
-        layer: "F.Cu".to_owned(),
-        reference: "J1".to_owned(),
-        number: "1".to_owned(),
-        net: "N1".to_owned(),
+        layer: "F.Cu".into(),
+        reference: "J1".into(),
+        number: "1".into(),
+        net: "N1".into(),
         position: point,
     };
     let hole = Hole {
@@ -46,11 +46,11 @@ fn one_output_record_cannot_satisfy_duplicate_source_records() {
             grid_nm: EXCELLON_TICK_NM,
         },
         pads: vec![(
-            "F.Cu".to_owned(),
+            "F.Cu".into(),
             gerber::GerberPad {
-                reference: "J1".to_owned(),
-                number: "1".to_owned(),
-                net: "N1".to_owned(),
+                reference: "J1".into(),
+                number: "1".into(),
+                net: "N1".into(),
                 position: board_point(point),
             },
         )],
@@ -80,8 +80,8 @@ fn unmatched_output_feature_is_rejected() {
         pads: Vec::new(),
         holes: Vec::new(),
         features: vec![CopperFeature {
-            layer: "F.Cu".to_owned(),
-            net: "N1".to_owned(),
+            layer: "F.Cu".into(),
+            net: "N1".into(),
             position: point,
         }],
         edges: Vec::new(),
@@ -97,15 +97,15 @@ fn unmatched_output_feature_is_rejected() {
             grid_nm: EXCELLON_TICK_NM,
         },
         pads: Vec::new(),
-        features: vec![("F.Cu".to_owned(), "N1".to_owned(), board_point(point))],
+        features: vec![("F.Cu".into(), "N1".into(), board_point(point))],
         holes: Vec::new(),
         outline: Vec::new(),
         placements: Vec::new(),
         bom: Vec::new(),
     };
     package.features.push((
-        "F.Cu".to_owned(),
-        "N2".to_owned(),
+        "F.Cu".into(),
+        "N2".into(),
         Point::new(point.x_nm + 1_000, -point.y_nm),
     ));
     let mut differences = Vec::new();
@@ -125,8 +125,8 @@ fn rejects_unrepresentable_board_coordinate() {
         edges: Vec::new(),
     };
     snapshot.features.push(CopperFeature {
-        layer: "F.Cu".to_owned(),
-        net: "N1".to_owned(),
+        layer: "F.Cu".into(),
+        net: "N1".into(),
         position: Point::new(0, i64::MIN),
     });
     assert!(matches!(
