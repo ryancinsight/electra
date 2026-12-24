@@ -189,7 +189,7 @@ impl Plate {
     fn phase(&self, index: u32) -> f64 {
         let k2 = self.0.coupling.into_base().powi(2);
         // X = n pi/2 - y with n odd: tan y = k^2 / X on (0, pi/2).
-        let top = f64::from(2 * index + 1) * FRAC_PI_2;
+        let top = (2. * f64::from(index) + 1.) * FRAC_PI_2;
         let (mut low, mut high) = (0., FRAC_PI_2);
         for _ in 0..64 {
             let y = 0.5 * (low + high);

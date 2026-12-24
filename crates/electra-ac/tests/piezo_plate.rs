@@ -154,6 +154,9 @@ fn resonances_and_input_checks() {
     let plate = Plate::new(spec(0.49, 75.)).unwrap();
     assert!((plate.parallel_resonance().into_base() / 2.175e6 - 1.).abs() < 1e-15);
     // k^2 = (pi/2) (fs/fp) tan((pi/2) (1 - fs/fp)), IEEE Std 176.
+    // High modes approach the odd harmonics, up to the largest index.
+    let top = plate.series_resonance(u32::MAX).into_base() / 2.175e6;
+    assert!((top / (2. * f64::from(u32::MAX) + 1.) - 1.).abs() < 1e-9);
     let ratio = plate.series_resonance(0).into_base() / 2.175e6;
     let k2 = FRAC_PI_2 * ratio * (FRAC_PI_2 * (1. - ratio)).tan();
     assert!((k2 / 0.49_f64.powi(2) - 1.).abs() < 1e-13);
