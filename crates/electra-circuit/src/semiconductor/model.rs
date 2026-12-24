@@ -83,7 +83,9 @@ impl DiodeModel {
         // current is at most v / R, which bounds the junction voltage much closer.
         let (bounds, start) = if v > 0. {
             let top = self.junction.voltage_at(v / self.series).min(v);
-            ([0., top], top)
+            // The current that this bound leaves gives a start close to the solution.
+            let start = self.junction.voltage_at((v - top) / self.series);
+            ([0., top], start.min(top))
         } else {
             ([v, 0.], v)
         };

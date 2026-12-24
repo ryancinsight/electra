@@ -23,6 +23,10 @@ pub(super) fn rising(
         }
         let step = value / slope;
         let newton = x - step;
+        // A step of a few roundings would only follow the noise of the function.
+        if step.abs() <= 8. * f64::EPSILON * x.abs() {
+            return newton.clamp(low, high);
+        }
         // Not a number fails here as well.
         let next = if newton > low && newton < high && 2. * step.abs() < before.abs() {
             newton
