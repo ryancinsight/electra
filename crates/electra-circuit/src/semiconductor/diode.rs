@@ -2,10 +2,20 @@ use super::{SaturationLaw, ThermodynamicTemperature};
 use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 
-/// Ideal Shockley junction at a fixed temperature. Series resistance, breakdown and dynamic charge are excluded.
+/// Ideal Shockley junction at a fixed temperature. Series resistance and dynamic charge are excluded.
+/// [`JunctionDiode::with_breakdown`] adds the reverse breakdown.
 pub struct JunctionDiode {
     saturation: f64,
     slope_voltage: f64,
+    thermal: f64,
+    breakdown: Option<Breakdown>,
+}
+
+/// Reverse current `exp((-v - origin) / slope) - rest` in ampere. It is zero at zero volts.
+struct Breakdown {
+    origin: f64,
+    slope: f64,
+    rest: f64,
 }
 
 /// Current from anode to cathode and local derivative dI/dV.
@@ -19,6 +29,8 @@ pub struct DiodePoint {
 impl JunctionDiode {
     /// Construct from the saturation current at the reference temperature of `law`, and
     /// move it to `temperature`. Data sheets and SPICE model cards give it this way.
+    /// Returns `None` for invalid input, and when the moved current leaves the range of
+    /// `f64`, as for silicon below about 20 K.
     pub fn at_temperature(
         saturation: ElectricCurrent,
         emission: Dimensionless,
@@ -48,10 +60,56 @@ impl JunctionDiode {
             return None;
         }
         let thermal_per_kelvin = BOLTZMANN_CONSTANT.into_base() / ELEMENTARY_CHARGE.into_base();
-        let slope_voltage = (kelvin * thermal_per_kelvin) * n;
+        let thermal = kelvin * thermal_per_kelvin;
+        let slope_voltage = thermal * n;
         (slope_voltage > 0. && slope_voltage.is_finite()).then_some(Self {
             saturation,
             slope_voltage,
+            thermal,
+            breakdown: None,
+        })
+    }
+    /// Add a reverse breakdown, as in a Zener or avalanche diode.
+    ///
+    /// The added reverse current is zero at zero volts, reaches `current` at the reverse
+    /// `voltage`, and grows by a factor
+    /// e for each `emission` times the thermal voltage. SPICE calls these BV, IBV and NBV.
+    /// All three must be positive, finite and hold at the temperature of the junction.
+    /// `current` should be far above the saturation current.
+    #[must_use]
+    pub fn with_breakdown(
+        mut self,
+        voltage: ElectricPotential,
+        current: ElectricCurrent,
+        emission: Dimensionless,
+    ) -> Option<Self> {
+        let (voltage, current) = (voltage.into_base(), current.into_base());
+        let slope = self.thermal * emission.into_base();
+        // `current = rest * (exp(voltage / slope) - 1)`.
+        let origin = voltage - slope * current.ln() + slope * (-(-voltage / slope).exp()).ln_1p();
+        let valid = |v: f64| v.is_finite() && v > 0.;
+        if !(valid(voltage) && valid(current) && valid(slope) && origin.is_finite()) {
+            return None;
+        }
+        let rest = (-origin / slope).exp();
+        self.breakdown = Some(Breakdown {
+            origin,
+            slope,
+            rest,
+        });
+        Some(self)
+    }
+    /// Reverse current of the breakdown and its slope.
+    fn reverse(&self, voltage: f64) -> (f64, f64) {
+        self.breakdown.as_ref().map_or((0., 0.), |b| {
+            let exponential = ((-voltage - b.origin) / b.slope).exp();
+            let x = -voltage / b.slope;
+            let current = if x.abs() < 0.5 {
+                b.rest * x.exp_m1()
+            } else {
+                exponential - b.rest
+            };
+            (current, exponential / b.slope)
         })
     }
     fn transport(&self, voltage: ElectricPotential) -> Option<(f64, f64, f64)> {
@@ -72,6 +130,7 @@ impl JunctionDiode {
         } else {
             (self.saturation.ln() + x).exp() - self.saturation
         };
+        let current = current - self.reverse(v).0;
         current.is_finite().then_some((current, exponential, x))
     }
 
@@ -90,6 +149,15 @@ impl JunctionDiode {
     /// Voltage for a factor e of the forward current, and the saturation current.
     pub(crate) fn exponential(&self) -> [f64; 2] {
         [self.slope_voltage, self.saturation]
+    }
+
+    /// Reverse breakdown as an exponential of the same scale as the forward current: its
+    /// slope and scale, and the voltage that shifts `-v` to its argument.
+    pub(crate) fn avalanche(&self) -> Option<([f64; 2], f64)> {
+        self.breakdown.as_ref().map(|b| {
+            let shift = b.origin + b.slope * self.saturation.ln();
+            ([b.slope, self.saturation], shift)
+        })
     }
 
     /// Voltage at which the ideal junction carries a positive current.
@@ -114,6 +182,7 @@ impl JunctionDiode {
         } else {
             ((self.saturation.ln() - self.slope_voltage.ln()) + x).exp()
         };
+        let conductance = conductance + self.reverse(voltage.into_base()).1;
         conductance.is_finite().then_some(DiodePoint {
             current: ElectricCurrent::from_base(current),
             conductance: ElectricConductance::from_base(conductance),

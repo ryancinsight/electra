@@ -4,8 +4,8 @@ pub use adaptive::{AdaptiveOptions, SegmentResult};
 mod checkpoint;
 mod sampled;
 use super::{
-    Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Inductance, StepError,
-    Time, step,
+    Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Inductance, LinearMode,
+    ModeError, StepError, Time, step,
 };
 pub use checkpoint::RlcCheckpoint;
 pub use sampled::{AdcEdge, ClockResult};
@@ -45,6 +45,28 @@ impl SeriesRlc {
         })
     }
 
+    /// Both states after `dt` at a held drive, from the matrix exponential.
+    /// Splitting an interval changes the result by rounding error only.
+    pub fn relax(
+        &self,
+        state: RlcState,
+        drive: ElectricPotential,
+        dt: Time,
+    ) -> Result<RlcState, StepError> {
+        let (r, l) = (self.resistance.into_base(), self.inductance.into_base());
+        let elastance = self.capacitance.into_base().recip();
+        settle(
+            [[0., elastance], [-l.recip(), -r / l]],
+            [0., drive.into_base() / l],
+            state,
+            dt,
+        )
+        .map_err(|error| match error {
+            ModeError::Interval => StepError::Interval,
+            _ => StepError::State,
+        })
+    }
+
     /// Advance both states with the voltage held constant over one interval.
     /// The step uses a closed two-equation solve and allocates no waveform or matrix.
     pub fn advance(
@@ -81,4 +103,19 @@ impl SeriesRlc {
             current: ElectricCurrent::from_base(next_current),
         })
     }
+}
+
+/// State after `dt` of the capacitor voltage and inductor current of `x' = a x + b`.
+pub(super) fn settle(
+    a: [[f64; 2]; 2],
+    b: [f64; 2],
+    state: RlcState,
+    dt: Time,
+) -> Result<RlcState, ModeError> {
+    let start = [state.voltage.into_base(), state.current.into_base()];
+    let [voltage, current] = LinearMode::new(a, b)?.over(dt)?.apply(&start)?;
+    Ok(RlcState {
+        voltage: ElectricPotential::from_base(voltage),
+        current: ElectricCurrent::from_base(current),
+    })
 }

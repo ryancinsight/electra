@@ -8,7 +8,8 @@ use crate::{ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalI
 /// The charge is that of the depletion layer plus the transit time times the junction
 /// current, which is the charge-control model of SPICE. High injection, conductivity
 /// modulation of the series resistance and the tail of a recovery are excluded.
-/// All parts must hold at the same temperature.
+/// All parts must hold at the same temperature. A breakdown of the junction acts behind the
+/// series resistance and stores no charge.
 ///
 /// ```
 /// use electra_circuit::semiconductor::{DiodeModel, JunctionDiode, ThermodynamicTemperature};
@@ -87,6 +88,10 @@ impl DiodeModel {
 
     pub(crate) fn exponential(&self) -> [f64; 2] {
         self.junction.exponential()
+    }
+
+    pub(crate) fn avalanche(&self) -> Option<([f64; 2], f64)> {
+        self.junction.avalanche()
     }
 
     /// Current and conductance of the junction alone.
