@@ -29,10 +29,11 @@ The decks are in [`examples/nonlinear`](../examples/nonlinear). The [tests](../c
 | Differential pair with active load and current mirror | 25 | 1.1e-9 V, 5e-14 A |
 | CMOS inverter with body effect | 26 | 2.4e-10 V, 4e-16 A |
 | Diode bridge with series resistances, ±24 V | 17 | 6e-11 V, 3e-12 A |
+| Regulator with a breakdown diode, −4 V to 20 V | 25 | 3e-10 V, 4e-12 A |
 | Half bridge of power MOSFETs, −400 A to 60 A | 24 | 2e-11 V, 2e-12 A |
 | Logarithmic amplifier with a gain of 200,000 | 20 | 4e-11 V |
 
-ngspice 42 uses the 2014 values of k and q. The tests scale the temperature by the ratio of k/q, 3.4e-7, to compare the models alone. The first two decks set GMIN to 1 fS, because ngspice also puts it across the substrate junction, which these models do not have.
+ngspice 42 uses the 2014 values of k and q. The tests scale the temperature by the ratio of k/q, 3.4e-7, to compare the models alone. The decks of the amplifier, the pair and the regulator set GMIN to 1 fS, because ngspice also puts it across the substrate junction, which these models do not have.
 
 A further test connects 1 to 40 devices at random to the nodes of random resistor networks with two supplies. All of its 470 circuits, and all of 6,000 in a longer run, reached an operating point.
 

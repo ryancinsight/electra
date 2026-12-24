@@ -47,7 +47,12 @@ fn every_random_circuit_has_an_operating_point() {
         DiodeModel::new(junction).with_series(ohm(series)).unwrap()
     };
     let both = [Polarity::N, Polarity::P];
-    let diodes = [diode(0.), diode(0.5)];
+    let zener = JunctionDiode::new(ampere(1e-14), number(1.), t)
+        .unwrap()
+        .with_breakdown(volt(6.2), ampere(5e-3), number(1.3))
+        .unwrap();
+    let zener = DiodeModel::new(zener).with_series(ohm(1.)).unwrap();
+    let diodes = [diode(0.), diode(0.5), zener];
     let bipolars = both.map(|polarity| {
         let spec = BipolarSpec {
             polarity,
@@ -115,7 +120,7 @@ fn every_random_circuit_has_an_operating_point() {
                 let [a, b, c, d] = std::array::from_fn(|_| random.node(nodes));
                 let name = format!("X{k}");
                 match kind {
-                    0 => net.diode(&name, [&a, &b], &diodes[sign]),
+                    0 => net.diode(&name, [&a, &b], &diodes[random.below(3)]),
                     1 | 2 => net.bipolar(&name, [&a, &b, &c], &bipolars[sign]),
                     3 => net.mosfet(&name, [&a, &b, &c, &d], &mosfets[sign]),
                     _ => net.power_mosfet(&name, [&a, &b, &c], &power[sign]),

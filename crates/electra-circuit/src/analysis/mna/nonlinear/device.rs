@@ -151,17 +151,23 @@ impl Model<2> for DiodeModel {
 impl DiodeModel {
     /// Terminal voltage after a step that is limited at the junction.
     fn limited(&self, new: f64, old: f64) -> f64 {
-        let law = self.exponential();
+        // A breakdown is the same exponential for the reversed and shifted voltage.
+        let (law, shift) = match self.avalanche() {
+            Some((law, shift)) if new < 0. => (law, Some(shift)),
+            _ => (self.exponential(), None),
+        };
+        let argument = |v: f64| shift.map_or(v, |shift| -v - shift);
         // The junction takes less voltage than the terminals and changes by less.
-        if new <= critical(law) || (new - old).abs() <= 2. * law[0] {
+        if argument(new) <= critical(law) || (new - old).abs() <= 2. * law[0] {
             return new;
         }
         let across = |v| self.across(v).unwrap_or(v);
-        let inner = across(new);
-        let near = junction(inner, across(old), law);
+        let inner = argument(across(new));
+        let near = junction(inner, argument(across(old)), law);
         if near == inner {
             new
         } else {
+            let near = argument(near);
             self.terminal(near).unwrap_or(near)
         }
     }

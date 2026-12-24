@@ -243,6 +243,34 @@ fn diode_bridge() {
 }
 
 #[test]
+fn breakdown_regulator() {
+    let zener = silicon(1e-14, 1.1).with_breakdown(volt(5.6), ampere(5e-3), number(1.5));
+    let zener = DiodeModel::new(zener.unwrap())
+        .with_series(ohm(4.))
+        .unwrap();
+    let spec = BipolarSpec {
+        saturation: ampere(5e-14),
+        gain: [number(90.), number(1.)],
+        early: [volt(60.), volt(f64::INFINITY)],
+        knee: [ampere(1.), ampere(f64::INFINITY)],
+        base_resistance: [ohm(5.); 2],
+        emitter_resistance: ohm(0.05),
+        ..room()
+    };
+    let follower = Bipolar::new(&spec, kelvin(27.)).unwrap();
+    let mut net = NonlinearCircuit::new(linear(deck!("regulator", ".cir")));
+    net.diode("D1", ["0", "ref"], &zener).unwrap();
+    net.bipolar("Q1", ["in", "ref", "out"], &follower).unwrap();
+    let worst = compare(
+        &net,
+        1e-15,
+        deck!("regulator", ".dat"),
+        ["ref", "out", "VIN"],
+    );
+    below(worst, [1e-8, 1e-8, 1e-9]);
+}
+
+#[test]
 fn half_bridge_in_both_directions() {
     let spec = PowerMosfetSpec {
         threshold: volt(3.1),

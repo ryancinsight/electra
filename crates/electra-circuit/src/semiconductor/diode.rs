@@ -151,6 +151,15 @@ impl JunctionDiode {
         [self.slope_voltage, self.saturation]
     }
 
+    /// Reverse breakdown as an exponential of the same scale as the forward current: its
+    /// slope and scale, and the voltage that shifts `-v` to its argument.
+    pub(crate) fn avalanche(&self) -> Option<([f64; 2], f64)> {
+        self.breakdown.as_ref().map(|b| {
+            let shift = b.origin + b.slope * self.saturation.ln();
+            ([b.slope, self.saturation], shift)
+        })
+    }
+
     /// Voltage at which the ideal junction carries a positive current.
     pub(super) fn voltage_at(&self, current: f64) -> f64 {
         let ratio = current / self.saturation;

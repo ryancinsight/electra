@@ -90,6 +90,10 @@ impl DiodeModel {
         self.junction.exponential()
     }
 
+    pub(crate) fn avalanche(&self) -> Option<([f64; 2], f64)> {
+        self.junction.avalanche()
+    }
+
     /// Current and conductance of the junction alone.
     fn inner(&self, junction: f64) -> Option<[f64; 2]> {
         let point = self.junction.at(ElectricPotential::from_base(junction))?;

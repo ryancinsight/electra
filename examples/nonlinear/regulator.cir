@@ -1,0 +1,19 @@
+Shunt regulator with a breakdown diode and an emitter follower
+* Rows of regulator.dat: input voltage, voltage of the breakdown diode, output, input current.
+VIN in 0 0
+R1 in ref 470
+RL out 0 68
+D1 0 ref zener
+Q1 in ref out n
+.model zener D(IS=1e-14 N=1.1 RS=4 BV=5.6 IBV=5m NBV=1.5)
+.model n NPN(IS=5e-14 BF=90 VAF=60 IKF=1 RB=5 RE=0.05)
+* GMIN is small because ngspice also puts it across the substrate junction.
+.options gmin=1e-15 reltol=1e-10 abstol=1e-16 vntol=1e-13 itl1=500 itl2=500
+.control
+set numdgt=16
+set wr_singlescale
+dc VIN -4 20 1
+wrdata regulator.dat v(ref) v(out) i(VIN)
+quit
+.endc
+.end
