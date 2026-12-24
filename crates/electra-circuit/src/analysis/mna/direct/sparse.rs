@@ -1,5 +1,5 @@
 //! Sparse LU with Markowitz ordering and threshold pivoting.
-use super::{DirectFactor, Matrix, MnaError, dense};
+use super::{DirectFactor, Matrix, MnaError, dense, front};
 use crate::analysis::mna::system::rank::{Independent, independent};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -16,6 +16,10 @@ const FILL: usize = 64;
 const DENSE_ORDER: usize = 32;
 /// Such a block has at least one entry in this many.
 const DENSE_SHARE: usize = 3;
+/// Least number of rows worth a separate order and dense fronts.
+const FRONT_ORDER: usize = 200;
+/// Longest pivot row that is always eliminated here. Sources, chains and trees need no more.
+const FRONT_COUNT: usize = 4;
 
 pub(in crate::analysis::mna) struct Pivot {
     pub row: usize,
@@ -33,6 +37,11 @@ pub(super) struct Line {
     sorted: usize,
 }
 impl Line {
+    /// A row whose entries are sorted by column.
+    pub fn new(entries: Vec<(usize, f64)>) -> Self {
+        let sorted = entries.len();
+        Self { entries, sorted }
+    }
     fn find(&self, column: usize) -> Option<usize> {
         let (sorted, fill) = self.entries.split_at(self.sorted);
         match sorted.binary_search_by_key(&column, |entry| entry.0) {
@@ -107,13 +116,7 @@ impl SparseLu {
         rows: &[Vec<(usize, f64)>],
     ) -> Result<Vec<Pivot>, MnaError> {
         let n = rows.len();
-        let mut active: Vec<Line> = rows
-            .iter()
-            .map(|row| Line {
-                entries: row.clone(),
-                sorted: row.len(),
-            })
-            .collect();
+        let mut active: Vec<Line> = rows.iter().map(|row| Line::new(row.clone())).collect();
         let floor: Vec<f64> = rows
             .iter()
             .map(|row| 4. * f64::EPSILON * magnitude(row))
@@ -143,6 +146,7 @@ impl SparseLu {
         let mut scattered = vec![(0_f64, false); n];
         let mut met = vec![usize::MAX; n];
         let mut stored: usize = row_count.iter().sum();
+        let mut fronts = n >= FRONT_ORDER;
         for step in 0..n {
             let left = n - step;
             if left >= DENSE_ORDER && stored >= left * left / DENSE_SHARE {
@@ -196,6 +200,16 @@ impl SparseLu {
             let Some((_, _, row, column)) = best else {
                 return Err(MnaError::RankDeficient);
             };
+            // Once no short row is left, eliminate the rest through dense fronts.
+            if fronts && kept[0].0 > FRONT_COUNT {
+                fronts = false;
+                let rows: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+                if rows.len() >= FRONT_ORDER
+                    && front::eliminate(&active, &rows, &gone, &floor, &mut pivots)?
+                {
+                    break;
+                }
+            }
             for &(count, i) in kept.iter().filter(|(_, i)| *i != row) {
                 queue.push(Reverse((count, i)));
             }
@@ -403,13 +417,7 @@ mod tests {
 
     /// Factor of a matrix taken as one dense block.
     fn all_dense(rows: &[Vec<(usize, f64)>]) -> Result<Vec<Pivot>, MnaError> {
-        let mut active: Vec<Line> = rows
-            .iter()
-            .map(|row| Line {
-                entries: row.clone(),
-                sorted: row.len(),
-            })
-            .collect();
+        let mut active: Vec<Line> = rows.iter().map(|row| Line::new(row.clone())).collect();
         let floor: Vec<f64> = rows
             .iter()
             .map(|row| 4. * f64::EPSILON * magnitude(row))
