@@ -1,8 +1,9 @@
 use super::{
-    BoardSnapshot, FabricationError, Point, Segment, assembly, excellon, gerber, invalid, read_text,
+    BoardSnapshot, FabricationError, Point, Segment, assembly, excellon, gerber, invalid,
+    nearby::Nearby, read_text,
 };
 use crate::fabrication::{Plating, gerber::FileFunction};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 const GERBER_TICK_NM: i64 = 1;
 const EXCELLON_TICK_NM: i64 = 1_000;
@@ -30,8 +31,8 @@ pub struct PackageSummary {
 #[derive(Debug)]
 struct Package {
     summary: PackageSummary,
-    pads: Vec<(String, gerber::GerberPad)>,
-    features: Vec<(String, String, Point)>,
+    pads: Vec<(Arc<str>, gerber::GerberPad)>,
+    features: Vec<(Arc<str>, Arc<str>, Point)>,
     holes: Vec<excellon::DrillHit>,
     outline: Vec<Segment>,
     placements: Vec<assembly::Placement>,
@@ -116,7 +117,7 @@ fn read_package(path: &Path) -> Result<Package, FabricationError> {
                 let name = layer_map
                     .iter()
                     .find(|(mapped, _, mapped_file)| *mapped == index && mapped_file == &file)
-                    .map(|(_, name, _)| name.clone())
+                    .map(|(_, name, _)| Arc::<str>::from(name.as_str()))
                     .ok_or_else(|| invalid("layer-map.csv", format!("no entry for `{file}`")))?;
                 pads.extend(layer.pads.into_iter().map(|pad| (name.clone(), pad)));
                 features.extend(
@@ -234,15 +235,16 @@ fn read_layer_map(path: &Path) -> Result<Vec<(usize, String, String)>, Fabricati
         return Err(invalid("layer-map.csv", "unexpected header"));
     }
     let mut rows = Vec::new();
+    let mut fields = Vec::new();
     for line in lines {
-        let fields = crate::fabrication::snapshot::csv_row(line, "layer-map.csv")?;
+        crate::fabrication::snapshot::csv_row(line, &"layer-map.csv", &mut fields)?;
         if fields.len() != 3 {
             return Err(invalid("layer-map.csv", "row needs three fields"));
         }
         let index = fields[0]
             .parse::<usize>()
             .map_err(|_| invalid("layer-map.csv", "invalid layer index"))?;
-        rows.push((index, fields[1].clone(), fields[2].clone()));
+        rows.push((index, fields[1].to_string(), fields[2].to_string()));
     }
     rows.sort_by_key(|row| row.0);
     if rows
@@ -264,20 +266,19 @@ fn compare_pads(package: &Package, expected: &BoardSnapshot, differences: &mut V
         ));
     }
     let mut matched = vec![false; package.pads.len()];
+    let positions = package.pads.iter().map(|(_, pad)| pad.position);
+    let nearby = Nearby::new(positions.enumerate(), GERBER_TICK_NM);
     for pad in &expected.pads {
         let expected_position = board_point(pad.position);
-        let found = package
-            .pads
-            .iter()
-            .enumerate()
-            .position(|(index, (layer, actual))| {
-                !matched[index]
-                    && layer == &pad.layer
-                    && actual.reference == pad.reference
-                    && actual.number == pad.number
-                    && actual.net == pad.net
-                    && actual.position.near(expected_position, GERBER_TICK_NM)
-            });
+        let found = nearby.first(expected_position, |index| {
+            let (layer, actual) = &package.pads[index];
+            !matched[index]
+                && actual.position.near(expected_position, GERBER_TICK_NM)
+                && layer == &pad.layer
+                && actual.reference == pad.reference
+                && actual.number == pad.number
+                && actual.net == pad.net
+        });
         if let Some(index) = found {
             matched[index] = true;
         } else {
@@ -303,19 +304,17 @@ fn compare_holes(package: &Package, expected: &BoardSnapshot, differences: &mut 
         ));
     }
     let mut matched = vec![false; package.holes.len()];
+    let positions = package.holes.iter().map(|hole| hole.position);
+    let nearby = Nearby::new(positions.enumerate(), EXCELLON_TICK_NM);
     for hole in &expected.holes {
         let position = board_point(hole.position);
-        let found = package
-            .holes
-            .iter()
-            .enumerate()
-            .position(|(index, actual)| {
-                !matched[index]
-                    && actual.plating == hole.plating
-                    && actual.diameter_nm.abs_diff(hole.diameter_nm)
-                        <= EXCELLON_TICK_NM.unsigned_abs()
-                    && actual.position.near(position, EXCELLON_TICK_NM)
-            });
+        let found = nearby.first(position, |index| {
+            let actual = &package.holes[index];
+            !matched[index]
+                && actual.plating == hole.plating
+                && actual.diameter_nm.abs_diff(hole.diameter_nm) <= EXCELLON_TICK_NM.unsigned_abs()
+                && actual.position.near(position, EXCELLON_TICK_NM)
+        });
         if let Some(index) = found {
             matched[index] = true;
         } else {
@@ -336,18 +335,18 @@ fn compare_outline(package: &Package, expected: &BoardSnapshot, differences: &mu
         ));
         return;
     }
-    let wanted = expected
-        .edges
-        .iter()
-        .map(|edge| Segment::new(board_point(edge.start), board_point(edge.end)))
-        .collect::<Vec<_>>();
     let mut matched = vec![false; package.outline.len()];
-    for edge in wanted {
-        let found = package
-            .outline
-            .iter()
-            .enumerate()
-            .position(|(index, actual)| !matched[index] && actual.near(edge, GERBER_TICK_NM));
+    // Rounding can swap the ends of a segment, so either end can lie at the start of an edge.
+    let ends = package.outline.iter().enumerate();
+    let nearby = Nearby::new(
+        ends.flat_map(|(index, actual)| [(index, actual.start), (index, actual.end)]),
+        GERBER_TICK_NM,
+    );
+    for edge in &expected.edges {
+        let edge = Segment::new(board_point(edge.start), board_point(edge.end));
+        let found = nearby.first(edge.start, |index| {
+            !matched[index] && package.outline[index].near(edge, GERBER_TICK_NM)
+        });
         if let Some(index) = found {
             matched[index] = true;
         } else {
@@ -365,19 +364,17 @@ fn compare_features(package: &Package, expected: &BoardSnapshot, differences: &m
         ));
     }
     let mut matched = vec![false; package.features.len()];
+    let positions = package.features.iter().map(|&(_, _, position)| position);
+    let nearby = Nearby::new(positions.enumerate(), GERBER_TICK_NM);
     for feature in &expected.features {
         let point = board_point(feature.position);
-        let found =
-            package
-                .features
-                .iter()
-                .enumerate()
-                .position(|(index, (layer, net, actual))| {
-                    !matched[index]
-                        && layer == &feature.layer
-                        && net == &feature.net
-                        && actual.near(point, GERBER_TICK_NM)
-                });
+        let found = nearby.first(point, |index| {
+            let (layer, net, actual) = &package.features[index];
+            !matched[index]
+                && actual.near(point, GERBER_TICK_NM)
+                && layer == &feature.layer
+                && net == &feature.net
+        });
         if let Some(index) = found {
             matched[index] = true;
         } else {
@@ -403,21 +400,20 @@ fn compare_assembly(package: &Package, expected: &BoardSnapshot, differences: &m
         ));
     }
     let mut matched = vec![false; package.placements.len()];
+    let positions = package.placements.iter().map(|part| part.position);
+    let nearby = Nearby::new(positions.enumerate(), PLACEMENT_TICK_NM);
     for component in expected_placements {
         let point = board_point(component.position);
-        let found = package
-            .placements
-            .iter()
-            .enumerate()
-            .position(|(index, actual)| {
-                !matched[index]
-                    && actual.reference == component.reference
-                    && actual.value == token(&component.value)
-                    && actual.footprint == token(&component.footprint)
-                    && actual.position.near(point, PLACEMENT_TICK_NM)
-                    && actual.rotation_units.abs_diff(component.rotation_units) <= 1
-                    && actual.side == component.side
-            });
+        let found = nearby.first(point, |index| {
+            let actual = &package.placements[index];
+            !matched[index]
+                && actual.position.near(point, PLACEMENT_TICK_NM)
+                && actual.reference == component.reference
+                && actual.value == token(&component.value)
+                && actual.footprint == token(&component.footprint)
+                && actual.rotation_units.abs_diff(component.rotation_units) <= 1
+                && actual.side == component.side
+        });
         if let Some(index) = found {
             matched[index] = true;
         } else {

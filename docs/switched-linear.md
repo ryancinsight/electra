@@ -24,7 +24,7 @@ The conducting set follows Murty's rule for complementarity problems: change the
 
 An inductor current below 1e-10 of its scale (up to 1e-9 in very stiff circuits) counts as zero when its path opens. The scale is the current that the inductor would carry if it held all the energy that the circuit stores at the start of the run, or the largest current since then. A large charged capacitor raises it: 1 µF at 50 V beside 1 µH drops up to 5 nA, and 10 mF at 400 V beside 10 nH up to 40 µA. The energy lost is below 1e-18 of the stored energy.
 
-A passive network with constant sources cannot raise the stored-energy norm of `dx/dt`. That bounds how far an output can move, so the event search passes over quiet stretches also when a switch node is a million times faster than the pattern.
+A passive network with constant sources cannot raise the stored-energy norm of `dx/dt`. That bounds how far an output can move, so the event search passes over quiet stretches also when a switch node is a million times faster than the pattern. States that never act on the output are left out of the bound, and the bound falls as fast parts of the output settle: from the exact value and slope after each step of the doubling map, the search goes on as long as the curvature that is left cannot reach the level.
 
 ## Method
 
@@ -40,12 +40,12 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 `crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map. Where the output may reach the level, the step is written as a polynomial in the Bernstein basis and split until its coefficients settle the sign, so close pairs of crossings are not missed. Values below the rounding level of the terms that add up in the output, about 1e-13 of their size, count as zero. That level grows by a hundredth per scan step to cover drift in modes that keep their energy. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
 
-For a circuit built from parts, `run` and `periodic` do this for every diode, current limit and level.
+For a circuit built from parts, `run` and `periodic` do this for every diode, current limit and level. A passive network amplifies no error, so the rounding level there grows with the square root of the number of steps.
 
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
-- A search in a circuit takes at most ten million steps. A fast ring with almost no loss over a long interval can need more, and so can a condition that approaches its limit slowly beside a time constant a billion times shorter. The run then returns `CircuitError::Mode(ModeError::Interval)`.
+- A search in a circuit takes at most ten million steps. A fast ring with almost no loss over a long interval can need more. The run then returns `CircuitError::Mode(ModeError::Interval)`.
 - `crossing` returns `ModeError::Interval` when the horizon needs more than 1e8 steps of a quarter of the inverse balanced norm.
 - Every element is linear within a mode. Represent a switch by its on-resistance, and a current limit by a limited switch.
 - A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error. The test uses an estimate of the rounding error, not a bound, so close to that level it can err either way, most of all when capacitances or inductances span many decades. To test a pattern that close, compose it again with each interval split into two unequal parts and compare the two periodic states. Applying the map to the result is not a test, because the map carries the rounding error that produced the state.

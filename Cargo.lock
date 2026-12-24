@@ -29,7 +29,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "electra-ac"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.9.20"
+version = "0.9.21"
 
 [[package]]
 name = "electra-board-field"
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "electra-schematic"
-version = "0.9.20"
+version = "0.9.21"
 
 [[package]]
 name = "eunomia"

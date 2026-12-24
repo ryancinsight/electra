@@ -1,13 +1,13 @@
-use super::{Circuit, ParseError, builder::Builder, control, device::Device, fold};
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use super::{Circuit, ParseError, builder::Builder, control, device::Device};
+use crate::names::Folded;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut builder = Builder::new();
-    let mut nodes = HashMap::from([(Cow::Borrowed("0"), 0)]);
-    let mut names = HashSet::new();
+    let mut nodes = HashMap::from([(Folded("0"), 0)]);
+    // The shortest card has eight characters.
+    let cards = text.lines().count().min(text.len() / 8 + 1);
+    let mut names = HashSet::with_capacity(cards);
     let mut ended = false;
     let mut directive = None;
     for (line, raw) in text.lines().enumerate() {
@@ -33,27 +33,20 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             }
             continue;
         }
-        if !names.insert(fold(name)) {
+        if !names.insert(Folded(name)) {
             return Err(ParseError::new(line, "duplicate element name"));
         }
         let err = |msg| ParseError::new(line, msg);
         let card = Device::read(name, fields).map_err(err)?;
         let value = card.unit.value(card.magnitude).map_err(err)?;
         let mut intern = |label| {
-            let key = fold(label);
-            if let Some(&id) = nodes.get(key.as_ref()) {
-                return id;
-            }
-            let id = builder.node(label.into());
-            nodes.insert(key, id);
-            id
+            *nodes
+                .entry(Folded(label))
+                .or_insert_with(|| builder.node("", label))
         };
         let [a, b] = card.ports.map(&mut intern);
-        let input = card
-            .input
-            .map(|n| Ok(intern(n)), |s| Ok(s.to_owned()))
-            .map_err(err)?;
-        builder.emit(name.into(), a, b, input, value).map_err(err)?;
+        let input = card.input.map(|n| Ok(intern(n)), Ok).map_err(err)?;
+        builder.emit(["", name], a, b, input, value).map_err(err)?;
     }
     drop((names, nodes));
     let mut circuit = builder.finish(

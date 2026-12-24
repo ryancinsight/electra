@@ -515,14 +515,196 @@ impl Grid {
     }
 }
 
-/// Linear interpolation of a station-grid function at fractional index
-/// `pos` in `[0, n - 1]`.
-fn interp(grid: &[f64], pos: f64) -> f64 {
-    let pos = pos.clamp(0.0, (grid.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(grid.len() - 1);
-    let frac = pos - lo as f64;
-    grid[lo] * (1.0 - frac) + grid[hi] * frac
+/// Values of a station-grid function halfway between neighbouring stations, by
+/// linear interpolation.
+fn midpoints(grid: &[f64]) -> Vec<f64> {
+    grid.windows(2).map(|w| w[0] * 0.5 + w[1] * 0.5).collect()
+}
+
+/// Zero of `f` in a bracket whose ends have values of opposite sign, by
+/// Chandrupatla's method (Advances in Engineering Software 28, 145, 1997):
+/// inverse quadratic interpolation where the last three points allow it and
+/// bisection elsewhere. The result lies within `tolerance` times its size of a
+/// sign change.
+fn root(
+    [mut a, mut b]: [(f64, f64); 2],
+    tolerance: f64,
+    mut f: impl FnMut(f64) -> Result<f64, BeamError>,
+) -> Result<f64, BeamError> {
+    let mut t = 0.5;
+    for _ in 0..200 {
+        let best = if a.1.abs() < b.1.abs() { a } else { b };
+        // Smallest useful step as a fraction of the bracket.
+        let least = 0.5 * tolerance * best.0.abs() / (b.0 - a.0).abs();
+        if best.1 == 0.0 || least > 0.5 {
+            return Ok(best.0);
+        }
+        let x = a.0 + f64::clamp(t, least, 1.0 - least) * (b.0 - a.0);
+        let new = (x, f(x)?);
+        // `a` is the newest point, `b` the other end and `c` the point left behind.
+        let c = if new.1.signum() == a.1.signum() {
+            a
+        } else {
+            std::mem::replace(&mut b, a)
+        };
+        a = new;
+        let position = (a.0 - b.0) / (c.0 - b.0);
+        let height = (a.1 - b.1) / (c.1 - b.1);
+        let monotone =
+            height * height < position && (1.0 - height) * (1.0 - height) < 1.0 - position;
+        t = if monotone {
+            a.1 / (b.1 - a.1) * c.1 / (b.1 - c.1)
+                + (c.0 - a.0) / (b.0 - a.0) * a.1 / (c.1 - a.1) * b.1 / (c.1 - b.1)
+        } else {
+            0.5
+        };
+    }
+    Ok(0.5 * (a.0 + b.0))
+}
+
+/// Pseudo-time shooting solver of one beam under one drive and tip moment. Only
+/// the tip force changes between solves, so a force search reuses the section
+/// data and the work arrays.
+struct Shooting {
+    config: SolverConfig,
+    /// Arc length between stations.
+    h: f64,
+    /// Rigidity at the stations and between them.
+    yi: Vec<f64>,
+    yi_mid: Vec<f64>,
+    /// Increment of the distributed load per pseudo-time step.
+    dq: Vec<f64>,
+    dq_mid: Vec<f64>,
+    /// Boundary value of the internal moment at the tip, `M_0 + Q(L)`.
+    tip_moment: f64,
+    /// Shape of the last solve.
+    phi: Vec<f64>,
+    sin: Vec<f64>,
+    cos: Vec<f64>,
+    /// Particular and homogeneous slope increments of the present step.
+    increment: Vec<[f64; 2]>,
+}
+
+impl Shooting {
+    fn new(beam: &Bimorph, load: &BeamLoad, config: &SolverConfig) -> Result<Self, BeamError> {
+        config.validate()?;
+        load.validate()?;
+        let n = config.intervals + 1;
+        let Grid { yi, q, mut dq } = Grid::build(beam, load.drive, config.intervals);
+        let steps = config.load_steps as f64;
+        dq.iter_mut().for_each(|v| *v /= steps);
+        Ok(Self {
+            config: *config,
+            h: beam.length / config.intervals as f64,
+            yi_mid: midpoints(&yi),
+            yi,
+            dq_mid: midpoints(&dq),
+            dq,
+            tip_moment: load.tip_moment.into_base() + q[n - 1],
+            phi: vec![0.; n],
+            sin: vec![0.; n],
+            cos: vec![1.; n],
+            increment: vec![[0.; 2]; n],
+        })
+    }
+
+    /// Ramp all loads together from zero to the tip force `force`.
+    fn solve(&mut self, force: f64) -> Result<(), BeamError> {
+        if !force.is_finite() {
+            return Err(BeamError::Load);
+        }
+        self.phi.fill(0.);
+        self.sin.fill(0.);
+        self.cos.fill(1.);
+        let h = self.h;
+        let steps = self.config.load_steps as f64;
+        let dp = force / steps;
+        let dm_tip = self.tip_moment / steps;
+        for step in 0..self.config.load_steps {
+            // Current (pre-increment) tip force of this pseudo-time step.
+            let p_now = force * step as f64 / steps;
+            // Integrate the particular and homogeneous shooting systems together,
+            // slopes `a` and moments `m`:
+            // a' = m / (YI), m' = P sin(phi) a - DP cos(phi) + DQ' (particular only).
+            let bend = |m: [f64; 2], yi: f64| m.map(|m| m / yi);
+            let turn = |a: [f64; 2], sin: f64, cos: f64, dq: f64| {
+                let pull = p_now * sin;
+                [pull * a[0] - dp * cos + dq, pull * a[1]]
+            };
+            let ahead = |x: [f64; 2], h: f64, k: [f64; 2]| [x[0] + h * k[0], x[1] + h * k[1]];
+            let mut a = [0.; 2];
+            // The homogeneous system carries unit initial moment.
+            let mut m = [0., 1.];
+            for i in 0..self.config.intervals {
+                let (sin, cos) = (&self.sin[i..i + 2], &self.cos[i..i + 2]);
+                let (yi, dq) = (&self.yi[i..i + 2], &self.dq[i..i + 2]);
+                let (yi_mid, dq_mid) = (self.yi_mid[i], self.dq_mid[i]);
+                let sin_mid = sin[0] * 0.5 + sin[1] * 0.5;
+                let cos_mid = cos[0] * 0.5 + cos[1] * 0.5;
+                let (a1, m1) = (bend(m, yi[0]), turn(a, sin[0], cos[0], dq[0]));
+                let (at, mt) = (ahead(a, 0.5 * h, a1), ahead(m, 0.5 * h, m1));
+                let (a2, m2) = (bend(mt, yi_mid), turn(at, sin_mid, cos_mid, dq_mid));
+                let (at, mt) = (ahead(a, 0.5 * h, a2), ahead(m, 0.5 * h, m2));
+                let (a3, m3) = (bend(mt, yi_mid), turn(at, sin_mid, cos_mid, dq_mid));
+                let (at, mt) = (ahead(a, h, a3), ahead(m, h, m3));
+                let (a4, m4) = (bend(mt, yi[1]), turn(at, sin[1], cos[1], dq[1]));
+                for j in 0..2 {
+                    a[j] += h / 6.0 * (a1[j] + 2.0 * a2[j] + 2.0 * a3[j] + a4[j]);
+                    m[j] += h / 6.0 * (m1[j] + 2.0 * m2[j] + 2.0 * m3[j] + m4[j]);
+                }
+                self.increment[i + 1] = a;
+            }
+            if !a.iter().chain(&m).all(|v| v.is_finite()) {
+                return Err(BeamError::DynamicRange);
+            }
+            // Shooting constant from the tip-moment increment; at a
+            // conjugate point the homogeneous moment vanishes at the tip
+            // and the papers' guard (c = 0) is applied.
+            let c = if m[1].abs() > 1e-12 * (1.0 + m[0].abs()) {
+                (dm_tip - m[0]) / m[1]
+            } else {
+                0.0
+            };
+            for (((phi, sin), cos), [u, v]) in self
+                .phi
+                .iter_mut()
+                .zip(&mut self.sin)
+                .zip(&mut self.cos)
+                .zip(&self.increment)
+            {
+                *phi += u + c * v;
+                (*sin, *cos) = phi.sin_cos();
+            }
+        }
+        Ok(())
+    }
+
+    /// Centreline coordinates by cumulative Simpson quadrature: over each
+    /// double interval the quadratic interpolant of cos/sin(phi) gives both the
+    /// mid-station integral `h (5 f0 + 8 f1 - f2) / 12` and the full Simpson
+    /// panel `h (f0 + 4 f1 + f2) / 3`. Reports every station after the clamp and
+    /// returns the vertical tip displacement.
+    fn trace(&self, mut station: impl FnMut(usize, f64, f64)) -> f64 {
+        let h = self.h;
+        let (mut x, mut w) = (0.0_f64, 0.0_f64);
+        for i in (0..self.config.intervals).step_by(2) {
+            let (c0, c1, c2) = (self.cos[i], self.cos[i + 1], self.cos[i + 2]);
+            let (s0, s1, s2) = (self.sin[i], self.sin[i + 1], self.sin[i + 2]);
+            x += h / 12.0 * (5.0 * c0 + 8.0 * c1 - c2);
+            w += h / 12.0 * (5.0 * s0 + 8.0 * s1 - s2);
+            station(i + 1, x, w);
+            x += h / 12.0 * (-c0 + 8.0 * c1 + 5.0 * c2);
+            w += h / 12.0 * (-s0 + 8.0 * s1 + 5.0 * s2);
+            station(i + 2, x, w);
+        }
+        w
+    }
+
+    /// Vertical tip displacement under the tip force `force`.
+    fn tip(&mut self, force: f64) -> Result<f64, BeamError> {
+        self.solve(force)?;
+        Ok(self.trace(|_, _, _| ()))
+    }
 }
 
 /// Solve the large-deflection response of `beam` under `load` with the
@@ -538,119 +720,17 @@ pub fn solve(
     load: &BeamLoad,
     config: &SolverConfig,
 ) -> Result<BeamSolution, BeamError> {
-    config.validate()?;
-    load.validate()?;
-    let intervals = config.intervals;
-    let n = intervals + 1;
-    let h = beam.length / intervals as f64;
-    let grid = Grid::build(beam, load.drive, intervals);
-
-    let p_total = load.tip_force.into_base();
-    // Tip-moment boundary value of the internal moment, ramped with the
-    // other loads: m(L) = M_0 + Q(L).
-    let m_tip_total = load.tip_moment.into_base() + grid.q[n - 1];
-    let steps = config.load_steps as f64;
-    let dp = p_total / steps;
-    let dm_tip = m_tip_total / steps;
-    let dq_step: Vec<f64> = grid.dq.iter().map(|v| v / steps).collect();
-
-    let mut phi = vec![0.0_f64; n];
-    let mut sin_phi = vec![0.0_f64; n];
-    let mut cos_phi = vec![1.0_f64; n];
-
-    // Coefficient access for the linearised increment system at
-    // fractional station positions.
-    let coeff = |sin_phi: &[f64], cos_phi: &[f64], pos: f64| {
-        (
-            interp(&grid.yi, pos),
-            interp(sin_phi, pos),
-            interp(cos_phi, pos),
-            interp(&dq_step, pos),
-        )
+    let mut shooting = Shooting::new(beam, load, config)?;
+    shooting.solve(load.tip_force.into_base())?;
+    let sample = |i: usize, x: f64, w: f64| StationSample {
+        s: Length::from_base(i as f64 * shooting.h),
+        x: Length::from_base(x),
+        w: Length::from_base(w),
+        slope: Angle::from_base(shooting.phi[i]),
     };
-
-    for step in 0..config.load_steps {
-        // Current (pre-increment) tip force of this pseudo-time step.
-        let p_now = p_total * step as f64 / steps;
-        // Integrate the particular (u) and homogeneous (v) shooting
-        // systems together. State: [a_u, m_u, a_v, m_v] with
-        // a' = m / (YI), m' = P sin(phi) a - DP cos(phi) + DQ' (u only).
-        let deriv = |state: &[f64; 4], pos: f64, sin_phi: &[f64], cos_phi: &[f64]| -> [f64; 4] {
-            let (yi, s, c, dq) = coeff(sin_phi, cos_phi, pos);
-            [
-                state[1] / yi,
-                p_now * s * state[0] - dp * c + dq,
-                state[3] / yi,
-                p_now * s * state[2],
-            ]
-        };
-        let mut state = [0.0_f64; 4];
-        state[3] = 1.0; // v carries unit initial moment; u starts at zero.
-        let mut a_u = vec![0.0_f64; n];
-        let mut a_v = vec![0.0_f64; n];
-        for i in 0..intervals {
-            let pos = i as f64;
-            let k1 = deriv(&state, pos, &sin_phi, &cos_phi);
-            let s2: [f64; 4] = core::array::from_fn(|j| state[j] + 0.5 * h * k1[j]);
-            let k2 = deriv(&s2, pos + 0.5, &sin_phi, &cos_phi);
-            let s3: [f64; 4] = core::array::from_fn(|j| state[j] + 0.5 * h * k2[j]);
-            let k3 = deriv(&s3, pos + 0.5, &sin_phi, &cos_phi);
-            let s4: [f64; 4] = core::array::from_fn(|j| state[j] + h * k3[j]);
-            let k4 = deriv(&s4, pos + 1.0, &sin_phi, &cos_phi);
-            for j in 0..4 {
-                state[j] += h / 6.0 * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
-            }
-            a_u[i + 1] = state[0];
-            a_v[i + 1] = state[2];
-        }
-        if !state.iter().all(|v| v.is_finite()) {
-            return Err(BeamError::DynamicRange);
-        }
-        // Shooting constant from the tip-moment increment; at a
-        // conjugate point the homogeneous moment vanishes at the tip
-        // and the papers' guard (c = 0) is applied.
-        let m_u_tip = state[1];
-        let m_v_tip = state[3];
-        let c = if m_v_tip.abs() > 1e-12 * (1.0 + m_u_tip.abs()) {
-            (dm_tip - m_u_tip) / m_v_tip
-        } else {
-            0.0
-        };
-        for i in 0..n {
-            phi[i] += a_u[i] + c * a_v[i];
-            sin_phi[i] = phi[i].sin();
-            cos_phi[i] = phi[i].cos();
-        }
-    }
-
-    // Centreline coordinates by cumulative Simpson quadrature: over
-    // each double interval the quadratic interpolant of cos/sin(phi)
-    // gives both the mid-station integral h(5 f0 + 8 f1 - f2)/12 and
-    // the full Simpson panel h(f0 + 4 f1 + f2)/3.
-    let mut stations = Vec::with_capacity(n);
-    let mut x = 0.0_f64;
-    let mut w = 0.0_f64;
-    let push = |stations: &mut Vec<StationSample>, i: usize, x: f64, w: f64| {
-        stations.push(StationSample {
-            s: Length::from_base(i as f64 * h),
-            x: Length::from_base(x),
-            w: Length::from_base(w),
-            slope: Angle::from_base(phi[i]),
-        });
-    };
-    push(&mut stations, 0, x, w);
-    let mut i = 0;
-    while i + 2 < n {
-        let (c0, c1, c2) = (cos_phi[i], cos_phi[i + 1], cos_phi[i + 2]);
-        let (s0, s1, s2) = (sin_phi[i], sin_phi[i + 1], sin_phi[i + 2]);
-        x += h / 12.0 * (5.0 * c0 + 8.0 * c1 - c2);
-        w += h / 12.0 * (5.0 * s0 + 8.0 * s1 - s2);
-        push(&mut stations, i + 1, x, w);
-        x += h / 12.0 * (-c0 + 8.0 * c1 + 5.0 * c2);
-        w += h / 12.0 * (-s0 + 8.0 * s1 + 5.0 * s2);
-        push(&mut stations, i + 2, x, w);
-        i += 2;
-    }
+    let mut stations = Vec::with_capacity(config.intervals + 1);
+    stations.push(sample(0, 0., 0.));
+    shooting.trace(|i, x, w| stations.push(sample(i, x, w)));
     Ok(BeamSolution {
         stations,
         length: beam.length,
@@ -661,7 +741,7 @@ pub fn solve(
 /// displacement under the drive and tip moment in `load` (whose own
 /// `tip_force` is ignored and treated as zero).
 ///
-/// Found by bracketing and bisection on the tip displacement, each
+/// Found by bracketing the zero of the tip displacement, each
 /// evaluation a full large-deflection solve. The blocked force opposes
 /// the free displacement: it has the opposite sign of the unloaded
 /// response.
@@ -670,55 +750,44 @@ pub fn blocked_force(
     load: &BeamLoad,
     config: &SolverConfig,
 ) -> Result<Force, BeamError> {
-    let tip_at = |p: f64| -> Result<f64, BeamError> {
-        let trial = BeamLoad {
-            tip_force: Force::from_base(p),
-            ..*load
-        };
-        Ok(solve(beam, &trial, config)?.tip_vertical().into_base())
+    free_and_blocked(beam, load, config).map(|(_, blocked)| Force::from_base(blocked))
+}
+
+/// Free tip displacement and blocked force in SI base units.
+fn free_and_blocked(
+    beam: &Bimorph,
+    load: &BeamLoad,
+    config: &SolverConfig,
+) -> Result<(f64, f64), BeamError> {
+    let load = BeamLoad {
+        tip_force: Force::from_base(0.0),
+        ..*load
     };
-    let free = tip_at(0.0)?;
+    let mut shooting = Shooting::new(beam, &load, config)?;
+    let free = shooting.tip(0.0)?;
     if free == 0.0 {
-        return Ok(Force::from_base(0.0));
+        return Ok((free, 0.0));
     }
     // Force scale of the problem: the drive moment acting over the span,
     // with the elastic tip-load scale as a floor.
-    let grid = Grid::build(beam, load.drive, config.intervals.max(4));
-    let moment_scale = (load.tip_moment.into_base() + grid.q[grid.q.len() - 1]).abs();
-    let scale = (moment_scale / beam.length)
+    let scale = (shooting.tip_moment.abs() / beam.length)
         .max(beam.section(0.0).flexural_rigidity.into_base() / (beam.length * beam.length) * 1e-3);
     let direction = -free.signum();
-    let mut lo = 0.0_f64;
+    let (mut lo, mut f_lo) = (0.0_f64, free);
     let mut hi = direction * scale;
-    let mut f_hi = tip_at(hi)?;
+    let mut f_hi = shooting.tip(hi)?;
     let mut expansions = 0;
     while f_hi.signum() == free.signum() && f_hi != 0.0 {
-        lo = hi;
+        (lo, f_lo) = (hi, f_hi);
         hi *= 4.0;
-        f_hi = tip_at(hi)?;
+        f_hi = shooting.tip(hi)?;
         expansions += 1;
         if expansions > 40 || !hi.is_finite() {
             return Err(BeamError::NotBracketed);
         }
     }
-    let mut f_lo = free;
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if (hi - lo).abs() <= 1e-10 * mid.abs() {
-            return Ok(Force::from_base(mid));
-        }
-        let f_mid = tip_at(mid)?;
-        if f_mid == 0.0 {
-            return Ok(Force::from_base(mid));
-        }
-        if f_mid.signum() == f_lo.signum() {
-            lo = mid;
-            f_lo = f_mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(Force::from_base(0.5 * (lo + hi)))
+    let force = root([(lo, f_lo), (hi, f_hi)], 5e-11, |force| shooting.tip(force))?;
+    Ok((free, force))
 }
 
 /// Peak energy of the bimorph under the drive and tip moment in `load`:
@@ -729,12 +798,7 @@ pub fn peak_energy(
     load: &BeamLoad,
     config: &SolverConfig,
 ) -> Result<Energy, BeamError> {
-    let free_load = BeamLoad {
-        tip_force: Force::from_base(0.0),
-        ..*load
-    };
-    let free = solve(beam, &free_load, config)?.tip_vertical().into_base();
-    let blocked = blocked_force(beam, load, config)?.into_base();
+    let (free, blocked) = free_and_blocked(beam, load, config)?;
     Ok(Energy::from_base(0.5 * (blocked * free).abs()))
 }
 
@@ -751,17 +815,17 @@ pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Forc
     let intervals = config.intervals;
     let h = beam.length / intervals as f64;
     let grid = Grid::build(beam, ElectricalDrive::Off, intervals);
+    let yi_mid = midpoints(&grid.yi);
     // Determinant: integrate v' = m/(YI), m' = -P v with v(0) = 0,
     // m(0) = 1; a buckling load has m(L) = 0.
     let determinant = |p: f64| -> f64 {
         let (mut v, mut m) = (0.0_f64, 1.0_f64);
-        for i in 0..intervals {
-            let pos = i as f64;
-            let rhs = |v: f64, m: f64, pos: f64| (m / interp(&grid.yi, pos), -p * v);
-            let (a1, b1) = rhs(v, m, pos);
-            let (a2, b2) = rhs(v + 0.5 * h * a1, m + 0.5 * h * b1, pos + 0.5);
-            let (a3, b3) = rhs(v + 0.5 * h * a2, m + 0.5 * h * b2, pos + 0.5);
-            let (a4, b4) = rhs(v + h * a3, m + h * b3, pos + 1.0);
+        for (yi, &middle) in grid.yi.windows(2).zip(&yi_mid) {
+            let rhs = |v: f64, m: f64, yi: f64| (m / yi, -p * v);
+            let (a1, b1) = rhs(v, m, yi[0]);
+            let (a2, b2) = rhs(v + 0.5 * h * a1, m + 0.5 * h * b1, middle);
+            let (a3, b3) = rhs(v + 0.5 * h * a2, m + 0.5 * h * b2, middle);
+            let (a4, b4) = rhs(v + h * a3, m + h * b3, yi[1]);
             v += h / 6.0 * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
             m += h / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
         }
@@ -782,22 +846,10 @@ pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Forc
             return Ok(Force::from_base(probe));
         }
         if d.signum() != prev_d.signum() {
-            let (mut lo, mut hi) = (prev_p, probe);
-            let mut f_lo = prev_d;
-            for _ in 0..200 {
-                let mid = 0.5 * (lo + hi);
-                if hi - lo <= 1e-12 * mid {
-                    return Ok(Force::from_base(mid));
-                }
-                let f_mid = determinant(mid);
-                if f_mid.signum() == f_lo.signum() {
-                    lo = mid;
-                    f_lo = f_mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            return Ok(Force::from_base(0.5 * (lo + hi)));
+            return root([(prev_p, prev_d), (probe, d)], 5e-13, |p| {
+                Ok(determinant(p))
+            })
+            .map(Force::from_base);
         }
         prev_p = probe;
         prev_d = d;

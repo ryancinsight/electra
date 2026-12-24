@@ -313,6 +313,32 @@ fn tapered_blocked_force_matches_reference() {
     );
 }
 
+/// The force search returns a point next to the sign change of the tip displacement.
+#[test]
+fn blocked_force_brackets_the_zero_displacement() {
+    let config = SolverConfig {
+        intervals: 40,
+        load_steps: 40,
+    };
+    for (ratio, volts) in [(0.4, 5.0), (0.7, -80.0), (1.8, 300.0)] {
+        let beam = tapered_beam(Taper::Linear { tip_ratio: ratio }, Taper::Uniform);
+        let load = BeamLoad {
+            drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(volts)),
+            ..Default::default()
+        };
+        let force = blocked_force(&beam, &load, &config).unwrap();
+        let tip = |scale: f64| {
+            let load = BeamLoad {
+                tip_force: force * scale,
+                ..load
+            };
+            let shape = solve(&beam, &load, &config).unwrap();
+            shape.tip_vertical().into_base()
+        };
+        assert!(tip(1.0 - 1e-10) * tip(1.0 + 1e-10) < 0.0, "{ratio}");
+    }
+}
+
 #[test]
 fn tapering_increases_free_displacement_for_both_configurations() {
     // The qualitative headline of Ray & Pandit (2026), at the

@@ -5,7 +5,10 @@ use super::{
     netlist::{Groups, Link},
     run::SwitchState,
 };
-use crate::{ElectricCurrent, transient::LinearMode};
+use crate::{
+    ElectricCurrent,
+    transient::{LinearMode, Time, switched::Flow},
+};
 use aequitas::{Quantity, systems::si::dimensions, systems::si::quantities::Energy};
 use std::marker::PhantomData;
 
@@ -179,6 +182,10 @@ pub struct Phase<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     conduction: Conduction,
     mode: LinearMode<STATES>,
+    flow: Flow<STATES>,
+    /// `A` and `b` in SI base units.
+    pub(super) equations: ([[f64; STATES]; STATES], [f64; STATES]),
+    guards: Vec<Guard<STATES>>,
     /// Node voltages, source currents, capacitor-tree currents, slopes of the
     /// inductor currents and currents of the conducting parts.
     rows: Rows<STATES>,
@@ -420,10 +427,14 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 rows.offset[coil + i - caps][0]
             }
         });
-        Ok(Phase {
+        let mode = LinearMode::new(state, constant)?;
+        let mut phase = Phase {
             circuit: self,
             conduction: conduction.clone(),
-            mode: LinearMode::new(state, constant)?,
+            equations: mode.equations(),
+            flow: Flow::new(&mode),
+            mode,
+            guards: Vec::new(),
             rows,
             impulse,
             excess,
@@ -431,7 +442,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             group,
             held,
             lanes,
-        })
+        };
+        phase.guards = phase.conditions();
+        Ok(phase)
     }
 }
 
@@ -439,6 +452,12 @@ impl<const STATES: usize> Phase<'_, STATES> {
     /// Exact state equations of the phase.
     pub fn mode(&self) -> &LinearMode<STATES> {
         &self.mode
+    }
+
+    /// State `after` from `start`. The phase keeps what the first call prepares, so
+    /// many instants cost much less than a map of [`Self::mode`] for each.
+    pub fn state(&self, start: &[f64; STATES], after: Time) -> Result<[f64; STATES], CircuitError> {
+        Ok(self.flow.state(&self.mode, start, after)?)
     }
 
     /// Conducting diodes and switch states.
@@ -480,12 +499,12 @@ impl<const STATES: usize> Phase<'_, STATES> {
             }
             Element::Capacitor(c) => {
                 let value = net.capacitors.get(c.0).ok_or(missing)?.value.into_base();
-                let (a, b) = self.mode.equations();
+                let (a, b) = &self.equations;
                 let path = self.circuit.paths[c.0];
                 let weight = std::array::from_fn(|j| {
                     value * (0..STATES).map(|i| path[i] * a[i][j]).sum::<f64>()
                 });
-                Output::new(weight, value * crate::transient::switched::dot(&path, &b))
+                Output::new(weight, value * crate::transient::switched::dot(&path, b))
             }
             Element::Inductor(l) => {
                 net.inductors.get(l.0).ok_or(missing)?;
@@ -532,7 +551,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
         &self,
         part: impl Into<Element>,
         state: &[f64; STATES],
-        dt: crate::transient::Time,
+        dt: Time,
     ) -> Result<Energy, CircuitError> {
         let part = part.into();
         let net = &self.circuit.parts;
@@ -578,13 +597,13 @@ impl<const STATES: usize> Phase<'_, STATES> {
                 source.value.into_base() * flux(source.ends)?
             }
             Element::Capacitor(c) => {
-                let end = self.mode.over(dt)?.apply(state)?;
+                let end = self.state(state, dt)?;
                 let v = |x: &[f64; STATES]| value(&self.circuit.paths[c.0], 0., x);
                 let (first, last) = (v(state), v(&end));
                 0.5 * net.capacitors[c.0].value.into_base() * (last - first) * (last + first)
             }
             Element::Inductor(l) => {
-                let end = self.mode.over(dt)?.apply(state)?;
+                let end = self.state(state, dt)?;
                 let row = self.circuit.tree.len() + l.0;
                 // Its own terminal: half of the mutual terms belongs to each winding.
                 let own = |x: &[f64; STATES]| {
@@ -618,7 +637,11 @@ impl<const STATES: usize> Phase<'_, STATES> {
     }
 
     /// Conditions of every diode and closed current-limited switch, in a fixed order.
-    pub(super) fn guards(&self) -> Vec<Guard<STATES>> {
+    pub(super) fn guards(&self) -> &[Guard<STATES>] {
+        &self.guards
+    }
+
+    fn conditions(&self) -> Vec<Guard<STATES>> {
         let net = &self.circuit.parts;
         let mut out = Vec::with_capacity(net.diodes.len() + 2 * net.switches.len());
         // `sign * output + extra <= 0` for the voltage across or the current through a part.

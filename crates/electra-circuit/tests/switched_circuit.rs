@@ -706,6 +706,64 @@ fn energy_needs_a_defined_voltage() {
     );
 }
 
+/// A run that meets more patterns than it keeps, twice, never uses the equations of
+/// another pattern: every step equals the same step of a new run.
+#[test]
+fn kept_patterns_do_not_mix() {
+    let mut net = SwitchedNetlist::new();
+    let (bus, out) = (net.node(), net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    net.resistor(out, GROUND, ohm(100.)).unwrap();
+    net.capacitor(out, GROUND, farad(1e-6)).unwrap();
+    let banks = [1., 2., 4., 8., 16., 32.].map(|r| net.switch(bus, out, ohm(r)).unwrap());
+    let circuit = net.prepare::<1>().unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
+    for step in (0..64).chain((0..64).rev()).chain([5, 9, 5, 9]) {
+        let closed: Vec<_> = (0..6).filter(|k| step >> k & 1 == 1).collect();
+        let gates = circuit.gates(&closed.iter().map(|&k| banks[k]).collect::<Vec<_>>());
+        let single = circuit.advance(&gates, *run.state(), sec(1e-7)).unwrap();
+        run.advance(&gates, sec(1e-7), |i| {
+            assert_eq!(i.phase.conduction(), &gates);
+        })
+        .unwrap();
+        assert_eq!(run.state(), &single);
+    }
+}
+
+/// The sampled state of a phase follows the exact map from the shortest to the
+/// longest times, in any order of the calls, and refuses the same durations.
+#[test]
+fn sampled_states_follow_the_exact_map() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, swing, out] = [(); 3].map(|()| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let gate = net.switch(bus, swing, ohm(0.01)).unwrap();
+    net.capacitor(swing, GROUND, farad(200e-12)).unwrap();
+    net.inductor(swing, out, henry(10e-6)).unwrap();
+    net.capacitor(out, GROUND, farad(20e-6)).unwrap();
+    net.resistor(out, GROUND, ohm(50.)).unwrap();
+    let circuit = net.prepare::<3>().unwrap();
+    let start = [-0.7, 20., 1.5];
+    for closed in [&[gate][..], &[]] {
+        let phase = circuit.phase(&circuit.gates(closed)).unwrap();
+        for exponent in [-6, -15, -9, -12, -7, -10, -8, -13, -11, -14] {
+            for part in [1., 2.3, 7.1] {
+                let time = sec(part * 10_f64.powi(exponent));
+                let exact = phase.mode().over(time).unwrap().apply(&start).unwrap();
+                let sampled = phase.state(&start, time).unwrap();
+                for ((a, b), size) in sampled.iter().zip(exact).zip([48., 48., 5.]) {
+                    assert!((a - b).abs() < 1e-10 * size, "{time:?}: {a} {b}");
+                }
+            }
+        }
+        assert_eq!(phase.state(&start, sec(0.)).unwrap(), start);
+        for time in [-1e-9, f64::NAN, f64::INFINITY, 1e300] {
+            assert!(phase.state(&start, sec(time)).is_err(), "{time}");
+        }
+        assert!(phase.state(&[f64::NAN, 0., 0.], sec(1e-9)).is_err());
+    }
+}
+
 /// A diode with its anode, cathode and forward voltage.
 type Placed = (Diode, Node, Node, f64);
 
@@ -858,4 +916,80 @@ fn a_diode_beside_a_large_resistor_lets_go() {
     ];
     let count = conforms::<6>(net, &list, start, &[], 1e-6);
     assert!(count > 100, "{count}");
+}
+
+/// A current rises to its limit over microseconds beside a time constant of
+/// femtoseconds. The rounding level must not run ahead of it.
+#[test]
+fn a_slow_current_meets_its_limit_beside_a_fast_node() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, left, right, mid, end] = [(); 5].map(|()| net.node());
+    net.voltage(bus, GROUND, volt(304.848)).unwrap();
+    let gates = [
+        net.limited_switch(bus, left, ohm(1.417e-3), amp(1.08315))
+            .unwrap(),
+        net.switch(bus, right, ohm(1.045e-3)).unwrap(),
+        net.switch(right, GROUND, ohm(0.1613)).unwrap(),
+    ];
+    let list: Vec<Placed> = [
+        (left, bus, 0.278, 0.218),
+        (right, bus, 0.411, 6.49e-3),
+        (GROUND, left, 0.586, 1.62e-3),
+        (GROUND, right, 0.451, 0.0916),
+    ]
+    .into_iter()
+    .map(|(p, n, drop, on)| {
+        let part = net.diode(p, n, volt(drop), ohm(on)).unwrap();
+        (part, p, n, drop)
+    })
+    .collect();
+    net.capacitor(left, GROUND, farad(2.263e-12)).unwrap();
+    net.inductor(left, mid, henry(2.695e-7)).unwrap();
+    net.resistor(mid, end, ohm(0.8997)).unwrap();
+    net.capacitor(end, right, farad(1.0098e-9)).unwrap();
+    net.inductor(end, right, henry(9.46e-6)).unwrap();
+    let start = [-23.85, 6.043, 0., 0.2428];
+    let count = conforms::<4>(net, &list, start, &gates, 25e-6);
+    assert!((3..1000).contains(&count), "{count}");
+}
+
+/// A node that rings through zero while other states hold still or run free: the
+/// search must keep every state that acts on the diode.
+#[test]
+fn a_ringing_node_turns_on_its_diode() {
+    let mut net = SwitchedNetlist::new();
+    let [a, b, c, d, e, f] = [(); 6].map(|()| net.node());
+    let coils = [
+        (e, GROUND, 7.38e-6),
+        (c, e, 0.1379e-3),
+        (a, GROUND, 0.17077e-3),
+    ]
+    .map(|(p, n, l)| net.inductor(p, n, henry(l)).unwrap());
+    net.couple(coils[0], coils[1], Dimensionless::from_base(0.2667))
+        .unwrap();
+    for (p, n, value) in [
+        (d, f, 25.47e-9),
+        (a, f, 52.48e-9),
+        (GROUND, d, 10.61e-9),
+        (c, d, 1.593e-9),
+        (a, e, 250e-9),
+        (b, d, 50.74e-9),
+    ] {
+        net.capacitor(p, n, farad(value)).unwrap();
+    }
+    for (p, n, value) in [(c, d, 137.68), (a, f, 179.53), (b, a, 5226.)] {
+        net.resistor(p, n, ohm(value)).unwrap();
+    }
+    let list: Vec<Placed> = [(f, a, 0.7, 0.0214), (c, d, 0., 0.0314)]
+        .into_iter()
+        .map(|(p, n, drop, on)| {
+            let part = net.diode(p, n, volt(drop), ohm(on)).unwrap();
+            (part, p, n, drop)
+        })
+        .collect();
+    let start = [
+        10.93, -20.04, -48.9, -28.42, -33.78, 3.562, -1.946, 0., -1.501,
+    ];
+    let count = conforms::<9>(net, &list, start, &[], 20e-6);
+    assert!(count > 40, "{count}");
 }

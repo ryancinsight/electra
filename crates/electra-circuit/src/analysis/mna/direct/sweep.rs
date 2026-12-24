@@ -39,7 +39,7 @@ impl<'a, F: DirectFactor> DirectSweep<'a, F> {
     fn new(c: &'a Circuit, plan: SweepPlan, limits: MnaOptions) -> Result<Self, MnaError> {
         Ok(Self {
             session: Session::new(c, limits, Some(plan.source))?,
-            name: &c.parts[plan.source].name,
+            name: c.part_names.get(plan.source),
             cursor: Cursor::new(plan),
         })
     }

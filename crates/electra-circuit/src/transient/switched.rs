@@ -15,7 +15,10 @@ use super::{Time, step};
 use std::fmt;
 
 mod crossing;
-pub(super) use crossing::{Metric, NOISE};
+mod flow;
+mod integral;
+pub(super) use crossing::{Ladder, Metric, NOISE};
+pub(super) use flow::Flow;
 
 /// Invalid mode data, or a map without a representable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,8 @@ const PIVOT_MARGIN: f64 = 4.;
 const STEP_NORM: f64 = 0.25;
 const TERMS: u32 = 14;
 const MAX_DOUBLINGS: u32 = 64;
+/// States from which a matrix product looks for zeros.
+const SPARSE: usize = 6;
 
 pub(super) fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -86,8 +91,21 @@ pub(super) fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 fn apply<const N: usize>(m: &Matrix<N>, x: &[f64; N]) -> [f64; N] {
     std::array::from_fn(|i| dot(&m[i], x))
 }
-fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..N).map(|k| a[i][k] * b[k][j]).sum()))
+/// Matrix product row by row. The terms of an entry add up in the order of `k`.
+/// The inner loop runs along contiguous rows. From `SPARSE` states on, an absent
+/// coupling of a circuit matrix skips its row; below that the test costs more.
+pub(super) fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
+    let mut out = [[0.; N]; N];
+    for (line, factors) in out.iter_mut().zip(a) {
+        for (&factor, row) in factors.iter().zip(b) {
+            if N < SPARSE || factor != 0. {
+                for (value, v) in line.iter_mut().zip(row) {
+                    *value += factor * v;
+                }
+            }
+        }
+    }
+    out
 }
 fn finite<const N: usize>(m: &Matrix<N>, v: &[f64; N]) -> bool {
     m.iter().flatten().chain(v).all(|x| x.is_finite())
@@ -242,11 +260,16 @@ impl<const N: usize> LinearMode<N> {
             noise: f64::EPSILON * N as f64 * (self.norm() * h).max(1.),
         };
         for k in 1..=TERMS {
-            let next = product(&self.a, &power);
+            power = product(&self.a, &power);
             let factor = h / f64::from(k);
-            power = next.map(|row| row.map(|v| v * factor));
-            for (line, term) in map.delta.iter_mut().zip(&power) {
-                *line = sum(line, term);
+            for (total, term) in map
+                .delta
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(power.as_flattened_mut())
+            {
+                *term *= factor;
+                *total += *term;
             }
             let factor = h / f64::from(k + 1);
             source = apply(&self.a, &source).map(|v| v * factor);
@@ -264,6 +287,11 @@ impl<const N: usize> LinearMode<N> {
         for _ in 0..doublings {
             map = map.then(&map);
         }
+        self.unbalanced(&map, dt)
+    }
+
+    /// Map over `dt` in SI base units from the one in balanced coordinates.
+    fn unbalanced(&self, map: &StateMap<N>, dt: Time) -> Result<StateMap<N>, ModeError> {
         let s = &self.scale;
         let map = StateMap {
             noise: f64::EPSILON * N as f64 * (self.norm() * dt.into_base()).max(1.),
@@ -277,157 +305,6 @@ impl<const N: usize> LinearMode<N> {
         } else {
             Err(ModeError::Range)
         }
-    }
-
-    /// Integral of `c . x(t) + d` over `dt`, starting from `state`: the charge of
-    /// a current or the flux of a voltage.
-    pub fn integral(
-        &self,
-        state: &[f64; N],
-        weight: &[f64; N],
-        offset: f64,
-        dt: Time,
-    ) -> Result<f64, ModeError> {
-        if !offset.is_finite() || !state.iter().chain(weight).all(|v| v.is_finite()) {
-            return Err(ModeError::Input);
-        }
-        let (doublings, h) = self.resolve(dt)?;
-        let start: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
-        let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        // From a state with rate r the excursion is F(t) r, with F the integral of
-        // exp(A s), and its integral is S(t) r. Pieces [0, h], [h, 2h], [2h, 4h], ...
-        // are each measured from their own start state, so an output that settles
-        // leaves no large terms to cancel.
-        let identity = |v: f64| -> Matrix<N> {
-            std::array::from_fn(|i| std::array::from_fn(|j| if i == j { v } else { 0. }))
-        };
-        let series = |first: f64, order: u32| {
-            let mut term = identity(first);
-            let mut total = term;
-            for k in 1..=TERMS {
-                let factor = h / f64::from(k + order);
-                term = product(&self.a, &term).map(|row| row.map(|v| v * factor));
-                total = std::array::from_fn(|i| sum(&total[i], &term[i]));
-            }
-            total
-        };
-        let (mut once, mut twice) = (series(h, 1), series(0.5 * h * h, 2));
-        let mut map = self.short(h);
-        let (mut x, mut span, mut total) = (start, h, 0.);
-        for piece in 0..=doublings {
-            if piece > 1 {
-                // Double the span: S <- 2 S + t F + (Phi - I) S, F <- 2 F + (Phi - I) F.
-                let (f, g) = (product(&map.delta, &once), product(&map.delta, &twice));
-                twice = std::array::from_fn(|i| {
-                    std::array::from_fn(|j| 2. * twice[i][j] + span * once[i][j] + g[i][j])
-                });
-                once = std::array::from_fn(|i| std::array::from_fn(|j| 2. * once[i][j] + f[i][j]));
-                span *= 2.;
-            }
-            if piece > 0 {
-                if piece > 1 {
-                    map = map.then(&map);
-                }
-                x = sum(&sum(&start, &map.gamma), &apply(&map.delta, &start));
-            }
-            let rate = sum(&apply(&self.a, &x), &self.b);
-            total += (dot(&c, &x) + offset) * span + dot(&c, &apply(&twice, &rate));
-        }
-        if total.is_finite() {
-            Ok(total)
-        } else {
-            Err(ModeError::Range)
-        }
-    }
-
-    /// Integral of `(c . x(t) + d)^2` over `dt`, starting from `state`.
-    ///
-    /// With `c . x + d` equal to a branch current, the product with the branch
-    /// resistance is the energy that the branch dissipates.
-    pub fn square_integral(
-        &self,
-        state: &[f64; N],
-        weight: &[f64; N],
-        offset: f64,
-        dt: Time,
-    ) -> Result<f64, ModeError> {
-        if !offset.is_finite() || !state.iter().chain(weight).all(|v| v.is_finite()) {
-            return Err(ModeError::Input);
-        }
-        let (doublings, h) = self.resolve(dt)?;
-        let start: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
-        let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        // Pieces [0, h], [h, 2h], [2h, 4h], ... each measured from its own start
-        // state. A settled or nearly settled output then has no large terms to cancel.
-        let mut total = 0.;
-        let mut x = start;
-        let mut map = self.short(h);
-        for piece in 0..=doublings {
-            let local = Self {
-                b: sum(&apply(&self.a, &x), &self.b),
-                ..*self
-            };
-            total += local.rest_integral(&c, dot(&c, &x) + offset, h, piece.saturating_sub(1));
-            if piece > 0 {
-                map = map.then(&map);
-            }
-            x = sum(&sum(&start, &map.gamma), &apply(&map.delta, &start));
-        }
-        if total.is_finite() {
-            Ok(total)
-        } else {
-            Err(ModeError::Range)
-        }
-    }
-
-    /// Integral of `(c . x(t) + d)^2` over `h * 2^doublings` from a zero state,
-    /// in balanced coordinates.
-    fn rest_integral(&self, c: &[f64; N], d: f64, h: f64, doublings: u32) -> f64 {
-        // J(x) = x'Px + 2q'x + r over the base step, by five-point Gauss-Legendre.
-        let root = 2. * (10_f64 / 7.).sqrt();
-        let (near, far) = ((5. - root).sqrt() / 3., (5. + root).sqrt() / 3.);
-        let tail = 13. * 70_f64.sqrt();
-        let (heavy, light) = ((322. + tail) / 900., (322. - tail) / 900.);
-        let mut p = [[0.; N]; N];
-        let mut q = [0.; N];
-        let mut r = 0.;
-        for (node, gauss) in [
-            (0., 128. / 225.),
-            (-near, heavy),
-            (near, heavy),
-            (-far, light),
-            (far, light),
-        ] {
-            let map = self.short(0.5 * h * (1. + node));
-            let w = 0.5 * h * gauss;
-            let row: [f64; N] =
-                std::array::from_fn(|j| c[j] + (0..N).map(|i| c[i] * map.delta[i][j]).sum::<f64>());
-            let constant = dot(c, &map.gamma) + d;
-            for i in 0..N {
-                for j in 0..N {
-                    p[i][j] += w * row[i] * row[j];
-                }
-                q[i] += w * constant * row[i];
-            }
-            r += w * constant * constant;
-        }
-        // J over two steps is J at the start plus J at the midpoint state.
-        let mut map = self.short(h);
-        for _ in 0..doublings {
-            let phi: Matrix<N> = std::array::from_fn(|i| {
-                std::array::from_fn(|j| map.delta[i][j] + if i == j { 1. } else { 0. })
-            });
-            let transpose: Matrix<N> = std::array::from_fn(|i| std::array::from_fn(|j| phi[j][i]));
-            let driven = sum(&apply(&p, &map.gamma), &q);
-            r += r + dot(&map.gamma, &driven) + dot(&map.gamma, &q);
-            q = sum(&q, &apply(&transpose, &driven));
-            let moved = product(&transpose, &product(&p, &phi));
-            for (line, extra) in p.iter_mut().zip(&moved) {
-                *line = sum(line, extra);
-            }
-            map = map.then(&map);
-        }
-        r.max(0.)
     }
 }
 

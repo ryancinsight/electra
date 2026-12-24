@@ -70,7 +70,7 @@ impl Schematic {
                 return Err(PlacementError::OccupiedNet(*target));
             }
         }
-        if !private.is_empty() {
+        if !private.is_empty() && self.may_use(&private) {
             for pin in self.pins.values() {
                 if let Some(net) = pin.net
                     && private.contains(&net)
@@ -133,6 +133,10 @@ impl Schematic {
         }
         for (path, parts) in sheets {
             self.sheets.entry(path).or_default().extend(parts);
+        }
+        if let Some(used) = &mut self.used {
+            used.add(buses.values().flatten().copied());
+            used.add(block.pins.values().filter_map(|p| p.net).map(|n| nets[&n]));
         }
         self.buses.append(&mut buses);
         for (id, pin) in &block.pins {
