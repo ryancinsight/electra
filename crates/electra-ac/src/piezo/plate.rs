@@ -296,12 +296,7 @@ impl Plate {
     /// compliances join the clamped capacitance. The low-frequency capacitance is
     /// then exactly `C0 / (1 - k^2)`.
     pub fn bvd<const MODES: usize>(&self, faces: Faces) -> Result<BvdLoad<MODES>, PlateError> {
-        let zero = MotionalBranch {
-            resistance: ElectricalImpedance::default(),
-            inductance: crate::Inductance::default(),
-            capacitance: Capacitance::default(),
-        };
-        let mut modes = [zero; MODES];
+        let mut modes = [MotionalBranch::default(); MODES];
         let k2 = self.0.coupling.into_base().powi(2);
         let mut rest = self.clamped().into_base() / (1. - k2);
         for (slot, index) in modes.iter_mut().zip(0..) {

@@ -28,8 +28,8 @@ use super::{
     beam::{BeamError, BeamSolution, Bimorph, ElectricalDrive},
 };
 use crate::{
-    Capacitance, Dimensionless, ElectricPotential, ElectricalImpedance, Force, Frequency,
-    Inductance, Permittivity, Torque, pdn::BankError,
+    Capacitance, Dimensionless, ElectricPotential, Force, Frequency, Permittivity, Torque,
+    pdn::BankError,
 };
 use aequitas::systems::si::quantities::{
     ElectricCharge, Mass, MassDensity, MomentOfInertia, SpringStiffness,
@@ -102,7 +102,7 @@ impl core::fmt::Display for BenderError {
 impl std::error::Error for BenderError {}
 
 /// One bending mode of the shorted beam, seen from the electrodes and from the tip.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BenderMode {
     /// Motional branch between the electrodes.
     pub branch: MotionalBranch,
@@ -151,18 +151,107 @@ pub struct Bender {
     per_force: f64,
     per_moment: f64,
     elements: Vec<Element>,
+    /// Mass at the tip, and inertia over the element length squared.
+    tip: [f64; 2],
 }
 
 /// Elements of the dynamic model.
 const ELEMENTS: usize = 200;
 
-/// Stiffness and mass of one beam element for the displacement and the slope times the
-/// element length at both ends, and the charge per displacement.
+/// Cubic beam element between two nodes, each with its displacement and its slope times
+/// the element length.
+///
+/// The curvature of a cubic is linear in the position `xi` along the element, so three
+/// moments of the rigidity hold its stiffness and two of the coupling its charge. The
+/// mass per length is kept at the Gauss points.
 #[derive(Clone, Copy, Debug, Default)]
 struct Element {
-    stiffness: [[f64; 4]; 4],
-    mass: [[f64; 4]; 4],
-    charge: [f64; 4],
+    rigidity: [f64; 3],
+    coupling: [f64; 2],
+    line: [f64; 4],
+}
+
+/// Displacement and scaled slope at both ends.
+type Ends = [f64; 4];
+
+impl Element {
+    /// Value at `xi = 0` and slope of the curvature, times the element length squared.
+    fn curvature([w1, t1, w2, t2]: Ends) -> [f64; 2] {
+        let rise = w2 - w1;
+        [6. * rise - 4. * t1 - 2. * t2, 6. * (t1 + t2) - 12. * rise]
+    }
+
+    /// Displacement at the Gauss points.
+    fn displacement(x: Ends) -> [f64; 4] {
+        SHAPES.map(|shape| shape[0] * x[0] + shape[1] * x[1] + shape[2] * x[2] + shape[3] * x[3])
+    }
+
+    /// `M x` for the mass `M`.
+    fn inertia(&self, x: Ends) -> Ends {
+        let mut out = [0.; 4];
+        for ((w, line), shape) in Self::displacement(x).iter().zip(self.line).zip(SHAPES) {
+            for (value, n) in out.iter_mut().zip(shape) {
+                *value += w * line * n;
+            }
+        }
+        out
+    }
+
+    /// The entries of `K - shift M` in the order of [`PAIRS`].
+    fn matrix(&self, shift: f64) -> [f64; 10] {
+        let ([s0, s1, s2], line) = (self.rigidity, self.line.map(|m| -shift * m));
+        let parts = [s0, s1, s2, line[0], line[1], line[2], line[3]];
+        let mut out = [0.; 10];
+        for (part, row) in parts.iter().zip(&ENTRIES) {
+            for (value, entry) in out.iter_mut().zip(row) {
+                *value += part * entry;
+            }
+        }
+        out
+    }
+
+    /// Twice the strain energy, twice the kinetic energy at unit angular frequency and
+    /// the charge.
+    fn energies(&self, x: Ends) -> [f64; 3] {
+        let ([a, b], [s0, s1, s2]) = (Self::curvature(x), self.rigidity);
+        let w = Self::displacement(x);
+        [
+            s0 * a * a + 2. * s1 * a * b + s2 * b * b,
+            w.iter().zip(self.line).map(|(w, line)| line * w * w).sum(),
+            self.coupling[0] * a + self.coupling[1] * b,
+        ]
+    }
+}
+
+/// Symmetric two-by-two matrix as its diagonal and its off-diagonal value.
+type Pivot = [f64; 3];
+
+fn inverse([a, d, b]: Pivot) -> Pivot {
+    let determinant = a * d - b * b;
+    [d / determinant, a / determinant, -b / determinant]
+}
+
+fn times([a, d, b]: Pivot, x: [f64; 2]) -> [f64; 2] {
+    [a * x[0] + b * x[1], b * x[0] + d * x[1]]
+}
+
+/// Inverse pivot of a free node and its coupling to the next one, by columns.
+#[derive(Clone, Copy, Default)]
+struct Factor {
+    inverse: Pivot,
+    next: [[f64; 2]; 2],
+}
+
+fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+fn negative_values([a, d, b]: Pivot) -> usize {
+    match (a * d - b * b, a) {
+        (determinant, _) if determinant < 0. => 1,
+        (_, a) if a < 0. => 2,
+        _ => 0,
+    }
 }
 
 impl Bender {
@@ -189,11 +278,12 @@ impl Bender {
             per_force: 0.,
             per_moment: 0.,
             elements: vec![Element::default(); ELEMENTS],
+            tip: [tip[0], tip[1] / (h * h)],
             beam,
         };
         let strain_free = bender.beam.clamped_permittivity(spec.permittivity);
         for (i, element) in bender.elements.iter_mut().enumerate() {
-            for (xi, weight) in GAUSS {
+            for (point, (xi, weight)) in GAUSS.into_iter().enumerate() {
                 let s_bar = (i as f64 + xi) / ELEMENTS as f64;
                 let (section, weight) = (bender.beam.section(s_bar), weight * h);
                 let rigidity = section.flexural_rigidity.into_base();
@@ -210,26 +300,15 @@ impl Bender {
                 bender.compliant += weight * coupling * coupling / rigidity;
                 bender.per_force += weight * coupling * arm / rigidity;
                 bender.per_moment += weight * coupling / rigidity;
-                let shape = [
-                    1. + xi * xi * (2. * xi - 3.),
-                    xi * (1. + xi * (xi - 2.)),
-                    xi * xi * (3. - 2. * xi),
-                    xi * xi * (xi - 1.),
-                ];
-                let bend =
-                    [12. * xi - 6., 6. * xi - 4., 6. - 12. * xi, 6. * xi - 2.].map(|v| v / (h * h));
-                for j in 0..4 {
-                    element.charge[j] += weight * coupling * bend[j];
-                    for k in 0..4 {
-                        element.stiffness[j][k] += weight * rigidity * bend[j] * bend[k];
-                        element.mass[j][k] += weight * line * shape[j] * shape[k];
-                    }
+                let bend = weight * rigidity / (h * h) / (h * h);
+                for (moment, power) in element.rigidity.iter_mut().zip([1., xi, xi * xi]) {
+                    *moment += bend * power;
                 }
+                for (moment, power) in element.coupling.iter_mut().zip([1., xi]) {
+                    *moment += weight * coupling / (h * h) * power;
+                }
+                element.line[point] = weight * line;
             }
-        }
-        if let Some(last) = bender.elements.last_mut() {
-            last.mass[2][2] += tip[0];
-            last.mass[3][3] += tip[1] / (h * h);
         }
         let statics = [
             bender.clamped,
@@ -284,9 +363,14 @@ impl Bender {
     /// with the drive [`Self::drive`] of the same voltage.
     pub fn charge(&self, shape: &BeamSolution, volts: ElectricPotential) -> ElectricCharge {
         let share = self.wiring.coupling_share();
-        let bending = shape.integrate(|s_bar| {
-            let moment = self.beam.section(s_bar).piezo_moment_per_field.quantity();
-            moment.into_base() / self.beam.piezo_thickness(s_bar).into_base() * share
+        let layer = volts.into_base() * share;
+        let bending = shape.integrate(|s_bar, moment| {
+            let section = self.beam.section(s_bar);
+            // Moment per volt across each layer.
+            let coupling = section.piezo_moment_per_field.quantity().into_base()
+                / self.beam.piezo_thickness(s_bar).into_base();
+            let curvature = (moment + coupling * layer) / section.flexural_rigidity.into_base();
+            coupling * share * curvature
         });
         ElectricCharge::from_base(self.clamped * volts.into_base() + bending)
     }
@@ -294,20 +378,16 @@ impl Bender {
     /// Bending mode `index`, counted from zero, with the mechanical quality factor
     /// `quality`.
     pub fn mode(&self, index: usize, quality: Dimensionless) -> Result<BenderMode, BenderError> {
-        let shape = self.shape(index)?;
-        let [stiffness, mass, charge] = self.energies(&shape);
-        // Refer all three to the motion of the tip.
-        let tip = shape[ELEMENTS][0];
-        let (stiffness, mass, factor) = (stiffness / tip / tip, mass / tip / tip, charge / tip);
-        let frequency = Frequency::from_base((stiffness / mass).sqrt() / TAU);
-        let compliance = Capacitance::from_base(factor * factor / stiffness);
-        Ok(BenderMode {
-            branch: MotionalBranch::resonant(compliance, frequency, quality.into_base())?,
-            frequency,
-            mass: Mass::from_base(mass),
-            stiffness: SpringStiffness::from_base(stiffness),
-            force_factor: ForceFactor::from_base(factor),
-        })
+        self.solve::<1>(index, quality).map(|[mode]| mode)
+    }
+
+    /// The first `MODES` bending modes, all with the mechanical quality factor `quality`.
+    /// They share the search for their frequencies and one workspace.
+    pub fn modes<const MODES: usize>(
+        &self,
+        quality: Dimensionless,
+    ) -> Result<[BenderMode; MODES], BenderError> {
+        self.solve(0, quality)
     }
 
     /// Butterworth–Van Dyke element with the first `MODES` modes, all with the
@@ -319,164 +399,216 @@ impl Bender {
         &self,
         quality: Dimensionless,
     ) -> Result<BvdLoad<MODES>, BenderError> {
-        let zero = MotionalBranch {
-            resistance: ElectricalImpedance::default(),
-            inductance: Inductance::default(),
-            capacitance: Capacitance::default(),
-        };
-        let mut modes = [zero; MODES];
-        let mut rest = self.clamped + self.compliant;
-        for (index, slot) in modes.iter_mut().enumerate() {
-            *slot = self.mode(index, quality)?.branch;
-            rest -= slot.capacitance.into_base();
-        }
-        Ok(BvdLoad::with_modes(Capacitance::from_base(rest), modes)?)
+        let branches = self.modes::<MODES>(quality)?.map(|mode| mode.branch);
+        let modal: f64 = branches.iter().map(|b| b.capacitance.into_base()).sum();
+        let rest = Capacitance::from_base(self.clamped + (self.compliant - modal));
+        Ok(BvdLoad::with_modes(rest, branches)?)
     }
 
-    /// Twice the strain energy, twice the kinetic energy at unit angular frequency and
-    /// the charge of a shape. Sums over the elements keep the digits that a product with
-    /// the assembled stiffness would lose.
-    fn energies(&self, shape: &[[f64; 2]]) -> [f64; 3] {
-        let mut sum = [0.; 3];
-        for (element, ends) in self.elements.iter().zip(shape.windows(2)) {
-            let x = [ends[0][0], ends[0][1], ends[1][0], ends[1][1]];
-            let form = |matrix: &[[f64; 4]; 4]| -> f64 {
-                matrix
-                    .iter()
-                    .zip(x)
-                    .map(|(row, x_j)| x_j * row.iter().zip(x).map(|(m, x_k)| m * x_k).sum::<f64>())
-                    .sum()
+    /// `MODES` successive modes from the mode `first`.
+    fn solve<const MODES: usize>(
+        &self,
+        first: usize,
+        quality: Dimensionless,
+    ) -> Result<[BenderMode; MODES], BenderError> {
+        let mut search = Search::<MODES>::new(self, first);
+        let mut modes = [BenderMode::default(); MODES];
+        for (i, mode) in modes.iter_mut().enumerate() {
+            search.shape(i)?;
+            let [stiffness, mass, charge] = search.energies();
+            // Refer all three to the motion of the tip.
+            let tip = search.shape[ELEMENTS][0];
+            let (stiffness, mass, factor) = (stiffness / tip / tip, mass / tip / tip, charge / tip);
+            let frequency = Frequency::from_base((stiffness / mass).sqrt() / TAU);
+            let compliance = Capacitance::from_base(factor * factor / stiffness);
+            *mode = BenderMode {
+                branch: MotionalBranch::resonant(compliance, frequency, quality.into_base())?,
+                frequency,
+                mass: Mass::from_base(mass),
+                stiffness: SpringStiffness::from_base(stiffness),
+                force_factor: ForceFactor::from_base(factor),
             };
-            sum[0] += form(&element.stiffness);
-            sum[1] += form(&element.mass);
-            sum[2] += element
-                .charge
-                .iter()
-                .zip(x)
-                .map(|(g, x)| g * x)
-                .sum::<f64>();
         }
-        sum
+        Ok(modes)
     }
 
-    /// Shape of a mode at all nodes, the clamp first.
-    fn shape(&self, index: usize) -> Result<Vec<[f64; 2]>, BenderError> {
-        let mut factors = vec![Factor::default(); ELEMENTS];
-        // The number of negative pivots of K - s M is the number of modes below s.
-        let mut shape = vec![[1., 0.]; ELEMENTS + 1];
-        // Rigid motion gives the whole mass, and with it the order of the first mode.
-        let [_, mass, _] = self.energies(&shape);
-        let rigidity = self.beam.section(0.).flexural_rigidity.into_base();
-        let length = self.beam.length().into_base();
-        let (mut low, mut high) = (0., rigidity / (mass * length.powi(3)));
-        while self.factor(high, &mut factors) <= index {
-            low = high;
-            high *= 4.;
-            if !high.is_finite() {
-                return Err(BeamError::DynamicRange.into());
+    /// Eliminate `K - shift M` from the first free node to the tip and report the
+    /// factors. Returns the number of negative pivots, which is that of the modes below
+    /// the shift.
+    fn eliminate(&self, shift: f64, mut keep: impl FnMut(usize, Factor)) -> usize {
+        let mut negative = 0;
+        // Pivot of the node at the start of the element.
+        let mut pivot = [0.; 3];
+        for (i, element) in self.elements.iter().enumerate() {
+            let [k11, k22, k21, k31, k32, k41, k42, k33, k44, k43] = element.matrix(shift);
+            let end = [k33, k44, k43];
+            if i == 0 {
+                pivot = end;
+                continue;
+            }
+            for (value, start) in pivot.iter_mut().zip([k11, k22, k21]) {
+                *value += start;
+            }
+            negative += negative_values(pivot);
+            let factor = Factor {
+                inverse: inverse(pivot),
+                next: [[k31, k32], [k41, k42]],
+            };
+            keep(i - 1, factor);
+            let next = factor.next;
+            let scaled = next.map(|column| times(factor.inverse, column));
+            pivot = [
+                end[0] - dot(next[0], scaled[0]),
+                end[1] - dot(next[1], scaled[1]),
+                end[2] - dot(next[0], scaled[1]),
+            ];
+        }
+        pivot[0] -= shift * self.tip[0];
+        pivot[1] -= shift * self.tip[1];
+        let last = Factor {
+            inverse: inverse(pivot),
+            ..Factor::default()
+        };
+        keep(ELEMENTS - 1, last);
+        negative + negative_values(pivot)
+    }
+}
+
+/// Search for `MODES` successive modes in one workspace.
+struct Search<'a, const MODES: usize> {
+    bender: &'a Bender,
+    first: usize,
+    /// Closest shifts known below and above each squared angular frequency, with their
+    /// numbers of lower modes. Every count narrows all of them.
+    bounds: [[(f64, usize); 2]; MODES],
+    /// Order of the lowest squared angular frequency.
+    scale: f64,
+    /// Factors of the free nodes.
+    factors: Vec<Factor>,
+    shape: Vec<[f64; 2]>,
+    load: Vec<[f64; 2]>,
+}
+
+impl<'a, const MODES: usize> Search<'a, MODES> {
+    fn new(bender: &'a Bender, first: usize) -> Self {
+        let line: f64 = bender.elements.iter().flat_map(|e| e.line).sum();
+        let rigidity = bender.beam.section(0.).flexural_rigidity.into_base();
+        let length = bender.beam.length().into_base();
+        Self {
+            bender,
+            first,
+            bounds: [[(0., 0), (f64::INFINITY, usize::MAX)]; MODES],
+            scale: rigidity / ((line + bender.tip[0]) * length.powi(3)),
+            factors: vec![Factor::default(); ELEMENTS],
+            shape: vec![[0.; 2]; ELEMENTS + 1],
+            load: vec![[0.; 2]; ELEMENTS + 1],
+        }
+    }
+
+    /// Count the modes below a shift and narrow the bounds of all modes.
+    fn count(&mut self, shift: f64) {
+        let count = self.bender.eliminate(shift, |_, _| ());
+        for (i, [low, high]) in self.bounds.iter_mut().enumerate() {
+            if count <= self.first + i {
+                if shift > low.0 {
+                    *low = (shift, count);
+                }
+            } else if shift < high.0 {
+                *high = (shift, count);
             }
         }
-        let (mut below, mut above) = (self.factor(low, &mut factors), usize::MAX);
-        while below != index || above != index + 1 || high - low > 0.02 * high {
-            let middle = 0.5 * (low + high);
-            if middle <= low || middle >= high {
-                return Err(BeamError::DynamicRange.into());
-            }
-            let count = self.factor(middle, &mut factors);
-            if count <= index {
-                (low, below) = (middle, count);
+    }
+
+    /// Leave the shape of mode `first + i` at all nodes in `self.shape`, the clamp first.
+    fn shape(&mut self, i: usize) -> Result<(), BenderError> {
+        let index = self.first + i;
+        let shift = loop {
+            let [(low, below), (high, above)] = self.bounds[i];
+            let middle = if high.is_finite() {
+                0.5 * (low + high)
             } else {
-                (high, above) = (middle, count);
+                (4. * low).max(self.scale)
+            };
+            if below == index && above == index + 1 && high - low <= 0.02 * high {
+                break middle;
             }
-        }
+            if !middle.is_finite() || middle <= low || middle >= high {
+                return Err(BeamError::DynamicRange.into());
+            }
+            self.count(middle);
+        };
         // Inverse iteration beside the only mode in the interval gains two digits per
         // step in the shape and four in the frequency.
-        self.factor(0.5 * (low + high), &mut factors);
-        let mut load = vec![[0.; 2]; ELEMENTS + 1];
+        let factors = &mut self.factors;
+        self.bender
+            .eliminate(shift, |i, factor| factors[i] = factor);
+        self.shape.fill([1., 0.]);
         let mut last = 0.;
         for _ in 0..40 {
-            self.inverse_step(&factors, &mut shape, &mut load);
-            let [stiffness, mass, _] = self.energies(&shape);
+            self.step();
+            let [stiffness, mass, _] = self.energies();
             let square = stiffness / mass;
             if (square - last).abs() <= 1e-9 * square {
                 // The frequency has converged and the shape follows with this step.
-                self.inverse_step(&factors, &mut shape, &mut load);
-                return Ok(shape);
+                self.step();
+                return Ok(());
             }
             last = square;
         }
         Err(BeamError::DynamicRange.into())
     }
 
-    /// Block factors of `K - shift M` without the clamp and the number of negative pivots.
-    fn factor(&self, shift: f64, factors: &mut [Factor]) -> usize {
-        let mut negative = 0;
-        let mut carry = [[0.; 2]; 2];
-        for (i, factor) in factors.iter_mut().enumerate() {
-            let entry = |e: usize, j: usize, k: usize| {
-                self.elements[e].stiffness[j][k] - shift * self.elements[e].mass[j][k]
-            };
-            // Second end of element i and first end of the next one.
-            let pivot: [[f64; 2]; 2] = std::array::from_fn(|j| {
-                std::array::from_fn(|k| {
-                    let next = if i + 1 < ELEMENTS {
-                        entry(i + 1, j, k)
-                    } else {
-                        0.
-                    };
-                    entry(i, j + 2, k + 2) + next - carry[j][k]
-                })
-            });
-            let [[a, b], [_, d]] = pivot;
-            let determinant = a * d - b * b;
-            negative += if determinant < 0. {
-                1
-            } else if a < 0. {
-                2
-            } else {
-                0
-            };
-            factor.inverse = [
-                [d / determinant, -b / determinant],
-                [-b / determinant, a / determinant],
-            ];
-            if i + 1 < ELEMENTS {
-                factor.upper =
-                    std::array::from_fn(|j| std::array::from_fn(|k| entry(i + 1, j, k + 2)));
-                let scaled = product(factor.inverse, factor.upper);
-                carry = std::array::from_fn(|j| {
-                    std::array::from_fn(|k| {
-                        factor.upper[0][j] * scaled[0][k] + factor.upper[1][j] * scaled[1][k]
-                    })
-                });
+    /// Energies and charge of the present shape. Sums over the elements keep the digits
+    /// that a product with the assembled stiffness would lose.
+    fn energies(&self) -> [f64; 3] {
+        let mut sum = [0.; 3];
+        for (element, ends) in self.bender.elements.iter().zip(self.shape.windows(2)) {
+            let [[w1, t1], [w2, t2]] = [ends[0], ends[1]];
+            for (sum, part) in sum.iter_mut().zip(element.energies([w1, t1, w2, t2])) {
+                *sum += part;
             }
         }
-        negative
+        let ([mass, inertia], [w, t]) = (self.bender.tip, self.shape[ELEMENTS]);
+        sum[1] += mass * w * w + inertia * t * t;
+        sum
     }
 
-    /// Replace a shape by `(K - shift M)^-1 M shape`, scaled to a largest value of one.
-    fn inverse_step(&self, factors: &[Factor], shape: &mut [[f64; 2]], load: &mut [[f64; 2]]) {
-        load.fill([0.; 2]);
-        for (i, element) in self.elements.iter().enumerate() {
-            let x = [shape[i][0], shape[i][1], shape[i + 1][0], shape[i + 1][1]];
-            for (j, row) in element.mass.iter().enumerate() {
-                load[i + j / 2][j % 2] += row.iter().zip(x).map(|(m, x)| m * x).sum::<f64>();
-            }
+    /// Replace the shape by `(K - shift M)^-1 M shape` for the shift of the factors, scaled
+    /// to a largest value of one.
+    fn step(&mut self) {
+        let Self {
+            bender,
+            factors,
+            shape,
+            load,
+            ..
+        } = self;
+        load[0] = [0.; 2];
+        for (i, element) in bender.elements.iter().enumerate() {
+            let ([w1, t1], [w2, t2]) = (shape[i], shape[i + 1]);
+            let force = element.inertia([w1, t1, w2, t2]);
+            load[i][0] += force[0];
+            load[i][1] += force[1];
+            load[i + 1] = [force[2], force[3]];
+        }
+        for (k, tip) in bender.tip.iter().enumerate() {
+            load[ELEMENTS][k] += tip * shape[ELEMENTS][k];
         }
         for (i, factor) in factors.iter().enumerate().take(ELEMENTS - 1) {
-            let y = apply(factor.inverse, load[i + 1]);
-            for (k, value) in load[i + 2].iter_mut().enumerate() {
-                *value -= factor.upper[0][k] * y[0] + factor.upper[1][k] * y[1];
-            }
+            let solved = times(factor.inverse, load[i + 1]);
+            load[i + 2][0] -= dot(factor.next[0], solved);
+            load[i + 2][1] -= dot(factor.next[1], solved);
+        }
+        let mut later = [0.; 2];
+        for (i, factor) in factors.iter().enumerate().rev() {
+            let [first, second] = factor.next;
+            let rest = std::array::from_fn(|k| {
+                load[i + 1][k] - first[k] * later[0] - second[k] * later[1]
+            });
+            later = times(factor.inverse, rest);
+            shape[i + 1] = later;
         }
         shape[0] = [0.; 2];
-        let mut next = [0.; 2];
-        for (i, factor) in factors.iter().enumerate().rev() {
-            let back = apply(factor.upper, next);
-            let rest = [load[i + 1][0] - back[0], load[i + 1][1] - back[1]];
-            next = apply(factor.inverse, rest);
-            shape[i + 1] = next;
-        }
         let largest = shape.iter().fold(0_f64, |top, x| top.max(x[0].abs()));
         shape
             .iter_mut()
@@ -496,21 +628,6 @@ impl Wiring {
     }
 }
 
-/// Inverse pivot and coupling to the next node of a block factorization.
-#[derive(Clone, Copy, Default)]
-struct Factor {
-    inverse: [[f64; 2]; 2],
-    upper: [[f64; 2]; 2],
-}
-
-fn apply(a: [[f64; 2]; 2], x: [f64; 2]) -> [f64; 2] {
-    a.map(|row| row[0] * x[0] + row[1] * x[1])
-}
-
-fn product(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
-    a.map(|row| std::array::from_fn(|k| row[0] * b[0][k] + row[1] * b[1][k]))
-}
-
 /// Points and weights of the four-point Gauss rule on the unit interval.
 const GAUSS: [(f64, f64); 4] = [
     (0.06943184420297371, 0.17392742256872692),
@@ -518,3 +635,55 @@ const GAUSS: [(f64, f64); 4] = [
     (0.6699905217924281, 0.32607257743127307),
     (0.9305681557970263, 0.17392742256872692),
 ];
+
+/// Shape functions of a cubic element at the Gauss points.
+const SHAPES: [Ends; 4] = {
+    let mut shapes = [[0.; 4]; 4];
+    let mut i = 0;
+    while i < 4 {
+        let xi = GAUSS[i].0;
+        shapes[i] = [
+            1. + xi * xi * (2. * xi - 3.),
+            xi * (1. + xi * (xi - 2.)),
+            xi * xi * (3. - 2. * xi),
+            xi * xi * (xi - 1.),
+        ];
+        i += 1;
+    }
+    shapes
+};
+
+/// Entries of the symmetric element matrices: start node, coupling, end node.
+const PAIRS: [(usize, usize); 10] = [
+    (0, 0),
+    (1, 1),
+    (1, 0),
+    (2, 0),
+    (2, 1),
+    (3, 0),
+    (3, 1),
+    (2, 2),
+    (3, 3),
+    (3, 2),
+];
+
+/// Every entry of [`PAIRS`] per rigidity moment and per mass at a Gauss point.
+const ENTRIES: [[f64; 10]; 7] = {
+    // Curvature at the start of the element and its slope for each displacement.
+    let (start, slope) = ([-6., -4., 6., -2.], [12., 6., -12., 6.]);
+    let mut entries = [[0.; 10]; 7];
+    let mut i = 0;
+    while i < 10 {
+        let (j, k) = PAIRS[i];
+        entries[0][i] = start[j] * start[k];
+        entries[1][i] = start[j] * slope[k] + slope[j] * start[k];
+        entries[2][i] = slope[j] * slope[k];
+        let mut g = 0;
+        while g < 4 {
+            entries[3 + g][i] = SHAPES[g][j] * SHAPES[g][k];
+            g += 1;
+        }
+        i += 1;
+    }
+    entries
+};

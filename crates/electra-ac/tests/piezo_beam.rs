@@ -232,6 +232,73 @@ fn a_tip_force_gives_the_exact_elastica() {
     }
 }
 
+/// A strong force keeps the beam on its only stable shape, whatever the limit of load
+/// increments. A solver that shoots from the clamp loses this shape near 185 and finds
+/// a coiled one instead. References: the elliptic integrals with 60 digits.
+#[test]
+fn strong_forces_stay_on_the_stable_shape() {
+    let beam = leo_beam();
+    let yi = beam.section(0.0).flexural_rigidity.into_base();
+    for (p_bar, w) in [
+        (185., 0.956932124559),
+        (200., 0.958578643761),
+        (300., 0.966179604255),
+        (400., 0.970710678119),
+        (1000., 0.981475806347),
+    ] {
+        let load = BeamLoad {
+            tip_force: Force::from_base(p_bar * yi / (L_LEO * L_LEO)),
+            ..Default::default()
+        };
+        for load_steps in [100, 1000] {
+            let config = SolverConfig {
+                intervals: 200,
+                load_steps,
+            };
+            let tip = solve(&beam, &load, &config).unwrap().tip_vertical();
+            let error = (tip.into_base() / L_LEO - w).abs();
+            assert!(error < 5e-8, "{p_bar} with {load_steps} steps: {error:e}");
+        }
+    }
+    // At this load the beam turns within less than one interval at the clamp.
+    let load = BeamLoad {
+        tip_force: Force::from_base(1e5 * yi / (L_LEO * L_LEO)),
+        ..Default::default()
+    };
+    assert_eq!(
+        solve(&beam, &load, &SolverConfig::default()).unwrap_err(),
+        BeamError::Config
+    );
+}
+
+/// Both layers tapered to the given ratio, under `P L^2 / (YI)` of the clamp section. The
+/// thin tip bends a thousand times more easily than the root. References: SciPy DOP853
+/// from the tip to the clamp with a relative tolerance of 1e-13.
+#[test]
+fn strong_tapers_need_no_more_load_increments() {
+    for (tip_ratio, p_bar, w) in [
+        (0.3, 5., 0.7476911217807858),
+        (0.2, 1., 0.5016705911767154),
+        (0.15, 0.5, 0.37701819009179466),
+        (0.1, 0.1, 0.1293670141011957),
+    ] {
+        let taper = Taper::Linear { tip_ratio };
+        let beam = tapered_beam(taper.clone(), taper);
+        let yi = beam.section(0.0).flexural_rigidity.into_base();
+        let load = BeamLoad {
+            tip_force: Force::from_base(p_bar * yi / 0.01),
+            ..Default::default()
+        };
+        // Four increments are enough for each of them.
+        let config = SolverConfig {
+            intervals: 200,
+            load_steps: 4,
+        };
+        let tip = solve(&beam, &load, &config).unwrap().tip_vertical();
+        assert!(rel(tip.into_base() / 0.1, w) < 1e-7, "{tip_ratio}: {tip:?}");
+    }
+}
+
 /// The load increments only lead to the solution. Their limit does not change it, and
 /// a limit that is too low for the load is an error instead of a wrong shape.
 #[test]
