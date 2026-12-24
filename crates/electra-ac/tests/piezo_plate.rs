@@ -34,22 +34,38 @@ fn far(a: Complex64, b: Complex64) -> f64 {
     (a.re - b.re).hypot(a.im - b.im) / b.re.hypot(b.im)
 }
 
+/// Frequency and loads, then the impedance from mpmath with 50 digits. Far below
+/// resonance `1 - cos(theta)` loses every digit: at 1 mHz the plate used to show the
+/// reactance of its clamped capacitance, 32 % more than that of the free plate.
+#[test]
+fn low_frequency_impedance_keeps_the_free_capacitance() {
+    let plate = Plate::new(spec(0.49, 75.)).unwrap();
+    for (f, front, back, re, im) in [
+        (1e-3, 0., 0., 693084981.4702161, -164555963929.72745),
+        (1e-3, 1.48e6, 3e6, 693084983.6766857, -164555963929.7863),
+        (1., 0., 0., 693084.981470457, -164555963.92971842),
+        (1., 1.48e6, 3e6, 693087.187940114, -164555963.98856503),
+        (1e3, 0., 0., 693.0852224271317, -164555.95489545044),
+        (1e3, 1.48e6, 3e6, 695.2918063956204, -164556.01072012229),
+        (2e6, 1.48e6, 3e6, 62.83516032325742, -4.708502199383883),
+    ] {
+        let z = plate.impedance(Frequency::from_base(f), faces(front, back));
+        let z = ohms(z.unwrap());
+        assert!((z.re / re - 1.).abs() < 1e-13, "{f:e} Hz: {z:?} for {re}");
+        assert!((z.im / im - 1.).abs() < 1e-13, "{f:e} Hz: {z:?} for {im}");
+    }
+}
+
 /// References: NumPy solution of T = c u' - h D, E = -h u' + D / eps with
 /// c = c0 (1 + j/Q) and T = -Z du/dt on each face, for unit current.
 #[test]
 fn exact_impedance_solves_the_boundary_value_problem() {
     let plate = Plate::new(spec(0.49, 75.)).unwrap();
     for (f, front, back, re, im) in [
-        (1e5, 0., 0., 6.955021100582552, -1.644654323966462e3),
-        (1.9e6, 1.48e6, 0., 1.574475692128092e1, -1.741257167851968e1),
-        (
-            2.175e6,
-            1.48e6,
-            6e6,
-            1.253895832310585e2,
-            -9.952215118789726e1,
-        ),
-        (6.4e6, 2e7, 3e6, 4.505030397654362, -3.280237611983699e1),
+        (1e5, 0., 0., 6.955021100582552, -1644.654323966462),
+        (1.9e6, 1.48e6, 0., 15.74475692128092, -17.41257167851968),
+        (2.175e6, 1.48e6, 6e6, 125.3895832310585, -99.52215118789726),
+        (6.4e6, 2e7, 3e6, 4.505030397654362, -32.80237611983699),
     ] {
         let z = ohms(
             plate
@@ -128,24 +144,21 @@ fn loaded_mode_approaches_the_exact_plate_as_the_load_softens() {
 fn front_pressure_and_power_agree_with_the_exact_plate() {
     let plate = Plate::new(spec(0.49, 75.)).unwrap();
     let mode = plate.mode(0, faces(1.48e6, 0.)).unwrap();
-    // Exact: 3.947857096870e5 Pa per ampere of total current at 1.9 MHz.
+    // Exact: 394785.709687 Pa per ampere of total current at 1.9 MHz.
     let f = Frequency::from_base(1.9e6);
     let element = plate.bvd::<4>(faces(1.48e6, 0.)).unwrap();
     let y = element.motional_admittance(f).unwrap()[0].into_base();
     let z = ohms(element.at(f).unwrap());
     let motional = (y * z).re.hypot((y * z).im);
     let pressure = mode.front_pressure.into_base() * motional;
-    assert!(
-        (pressure / 3.947857096870e5 - 1.).abs() < 0.03,
-        "{pressure:e}"
-    );
+    assert!((pressure / 394785.709687 - 1.).abs() < 0.03, "{pressure:e}");
     // I^2 R share / 2 = p^2 A / (2 Z).
     let share = mode.front_share.into_base();
     let p = mode.front_pressure.into_base();
     let ratio = p * p * 1e-4 / 1.48e6 / (mode.branch.resistance.into_base() * share);
     assert!((ratio - 1.).abs() < 1e-12);
     // The exact plate radiates p^2 A / 2 Z of the electrical input at 1.9 MHz.
-    let exact = 3.947857096870e5_f64.powi(2) * 1e-4 / 1.48e6 / 1.574475692128092e1;
+    let exact = 3.947857096870e5_f64.powi(2) * 1e-4 / 1.48e6 / 15.74475692128092;
     assert!((share / exact - 1.).abs() < 0.01, "{share} {exact}");
 }
 

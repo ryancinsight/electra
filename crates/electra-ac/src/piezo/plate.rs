@@ -228,23 +228,25 @@ impl Plate {
         );
         let theta =
             real(TAU * hz * self.0.thickness.into_base() / self.0.velocity.into_base()) / root;
+        // Half angles keep 1 - cos(theta) at low frequency.
+        let half = theta * 0.5;
         let (sin, cos) = (
             Complex64::new(
-                theta.re.sin() * theta.im.cosh(),
-                theta.re.cos() * theta.im.sinh(),
+                half.re.sin() * half.im.cosh(),
+                half.re.cos() * half.im.sinh(),
             ),
             Complex64::new(
-                theta.re.cos() * theta.im.cosh(),
-                -theta.re.sin() * theta.im.sinh(),
+                half.re.cos() * half.im.cosh(),
+                -half.re.sin() * half.im.sinh(),
             ),
         );
         let own = real(self.acoustic_impedance().into_base()) * root;
         let [z1, z2] = loads.map(|z| real(z) / own);
         let k2 = real(self.0.coupling.into_base().powi(2)) / slope;
-        let up = j * (z1 + z2) * sin - real(2.) * (real(1.) - cos);
-        let down = (z1 + z2) * cos + j * (real(1.) + z1 * z2) * sin;
+        let up = j * (z1 + z2) * cos - sin * 2.;
+        let down = (z1 + z2) * (cos * cos - sin * sin) + j * (real(1.) + z1 * z2) * sin * cos * 2.;
         let susceptance = j * real(TAU * hz * self.clamped().into_base());
-        let z = (real(1.) + j * k2 / theta * up / down) / susceptance;
+        let z = (real(1.) + j * k2 * (sin / half) * up / down) / susceptance;
         if z.re.is_finite() && z.im.is_finite() {
             Ok(PortImpedance::Finite(ElectricalImpedance::from_base(z)))
         } else {
@@ -294,12 +296,7 @@ impl Plate {
     /// compliances join the clamped capacitance. The low-frequency capacitance is
     /// then exactly `C0 / (1 - k^2)`.
     pub fn bvd<const MODES: usize>(&self, faces: Faces) -> Result<BvdLoad<MODES>, PlateError> {
-        let zero = MotionalBranch {
-            resistance: ElectricalImpedance::default(),
-            inductance: crate::Inductance::default(),
-            capacitance: Capacitance::default(),
-        };
-        let mut modes = [zero; MODES];
+        let mut modes = [MotionalBranch::default(); MODES];
         let k2 = self.0.coupling.into_base().powi(2);
         let mut rest = self.clamped().into_base() / (1. - k2);
         for (slot, index) in modes.iter_mut().zip(0..) {
