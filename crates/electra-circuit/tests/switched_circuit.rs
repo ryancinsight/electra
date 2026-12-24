@@ -706,10 +706,13 @@ fn energy_needs_a_defined_voltage() {
     );
 }
 
+/// A diode with its anode, cathode and forward voltage.
+type Placed = (Diode, Node, Node, f64);
+
 /// Follow a pattern from a state and check every diode in every interval.
 fn conforms<const N: usize>(
     net: SwitchedNetlist,
-    diodes: &[(Diode, Node, Node, f64)],
+    diodes: &[Placed],
     start: [f64; N],
     closed: &[electra_circuit::transient::circuit::Switch],
     length: f64,
@@ -751,7 +754,7 @@ fn rectifier(
 ) -> (
     SwitchedNetlist,
     electra_circuit::transient::circuit::Switch,
-    Vec<(Diode, Node, Node, f64)>,
+    Vec<Placed>,
 ) {
     let mut net = SwitchedNetlist::new();
     let [rail, swing, hot, a, b, plus] = [(); 6].map(|()| net.node());
