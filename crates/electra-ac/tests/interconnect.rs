@@ -214,3 +214,32 @@ fn weakly_lossy_and_lossless_routes_stay_passive() {
         }
     }
 }
+
+/// The closed form is the limit of the shells, also for a gap far thinner than the radius.
+#[test]
+fn coax_closed_form_is_the_limit_of_the_shells() {
+    let section = |b: f64| {
+        let (inner, outer) = (Length::from_base(1e-3), Length::from_base(b));
+        let (eps, mu) = (
+            Permittivity::from_base(2e-11),
+            MagneticPermeability::from_base(4e-7 * std::f64::consts::PI),
+        );
+        (
+            CoaxSection::new(inner, outer, eps, mu).unwrap(),
+            CoaxSection::extract(inner, outer, eps, mu, 2000).unwrap(),
+        )
+    };
+    for outer in [3.5e-3, 1.000_001e-3] {
+        let (exact, shells) = section(outer);
+        let ratio = exact.capacitance_per_length / shells.capacitance_per_length;
+        assert!((ratio.into_base() - 1.).abs() < 1e-6);
+        let ratio = exact.inductance_per_length / shells.inductance_per_length;
+        assert!((ratio.into_base() - 1.).abs() < 1e-6);
+    }
+    let (eps, mu) = (
+        Permittivity::from_base(1.),
+        MagneticPermeability::from_base(1.),
+    );
+    let same = Length::from_base(1e-3);
+    assert!(CoaxSection::new(same, same, eps, mu).is_none());
+}

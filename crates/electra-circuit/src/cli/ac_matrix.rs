@@ -20,6 +20,7 @@ pub(crate) fn run(
     let located = |e| format!("{}: {e}", path.display());
     let deck = electra_circuit::parse_ac(&text).map_err(located)?;
     drop(text);
+    super::note_title(deck.title());
     let system = deck.assemble(Frequency::from_base(hz)).map_err(located)?;
     writeln!(out, "kind,row,column,label,real,imag")?;
     for (i, (name, fixed)) in deck.nodes().iter().zip(deck.boundary()).enumerate() {

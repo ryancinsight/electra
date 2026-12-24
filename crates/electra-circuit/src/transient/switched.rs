@@ -231,6 +231,11 @@ impl<const N: usize> LinearMode<N> {
             .fold(0., f64::max)
     }
 
+    /// A quarter of the inverse balanced norm: a step that no part of the state outruns.
+    pub(super) fn time_scale(&self) -> f64 {
+        STEP_NORM / self.norm()
+    }
+
     /// Number of doublings and the base step whose norm is at most `STEP_NORM`.
     fn resolve(&self, dt: Time) -> Result<(u32, f64), ModeError> {
         let h = step::interval(dt).map_err(|_| ModeError::Interval)?;
@@ -309,6 +314,11 @@ impl<const N: usize> LinearMode<N> {
 }
 
 impl<const N: usize> StateMap<N> {
+    /// `exp(A dt) - I` in SI base units.
+    pub(super) fn change(&self) -> &Matrix<N> {
+        &self.delta
+    }
+
     /// End state without a range check.
     fn carry(&self, state: &[f64; N]) -> [f64; N] {
         sum(&sum(state, &self.gamma), &apply(&self.delta, state))

@@ -78,7 +78,7 @@ fn invalid_cards_report_the_offending_line() {
         "V1 out 0 AC -1",
         "V1 out 0 2",
         "V1 out 0 AC 1 junk",
-        "R2 n 0 1kohm",
+        "R2 n 0 1kk",
         "C1 n 0 -1",
         "L1 a b 0",
         ".ac dec 10 1 100",
