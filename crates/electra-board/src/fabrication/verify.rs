@@ -3,7 +3,7 @@ use super::{
     nearby::Nearby, read_text,
 };
 use crate::fabrication::{Plating, gerber::FileFunction};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 const GERBER_TICK_NM: i64 = 1;
 const EXCELLON_TICK_NM: i64 = 1_000;
@@ -31,8 +31,8 @@ pub struct PackageSummary {
 #[derive(Debug)]
 struct Package {
     summary: PackageSummary,
-    pads: Vec<(String, gerber::GerberPad)>,
-    features: Vec<(String, String, Point)>,
+    pads: Vec<(Arc<str>, gerber::GerberPad)>,
+    features: Vec<(Arc<str>, Arc<str>, Point)>,
     holes: Vec<excellon::DrillHit>,
     outline: Vec<Segment>,
     placements: Vec<assembly::Placement>,
@@ -117,7 +117,7 @@ fn read_package(path: &Path) -> Result<Package, FabricationError> {
                 let name = layer_map
                     .iter()
                     .find(|(mapped, _, mapped_file)| *mapped == index && mapped_file == &file)
-                    .map(|(_, name, _)| name.clone())
+                    .map(|(_, name, _)| Arc::<str>::from(name.as_str()))
                     .ok_or_else(|| invalid("layer-map.csv", format!("no entry for `{file}`")))?;
                 pads.extend(layer.pads.into_iter().map(|pad| (name.clone(), pad)));
                 features.extend(
@@ -235,15 +235,16 @@ fn read_layer_map(path: &Path) -> Result<Vec<(usize, String, String)>, Fabricati
         return Err(invalid("layer-map.csv", "unexpected header"));
     }
     let mut rows = Vec::new();
+    let mut fields = Vec::new();
     for line in lines {
-        let fields = crate::fabrication::snapshot::csv_row(line, "layer-map.csv")?;
+        crate::fabrication::snapshot::csv_row(line, &"layer-map.csv", &mut fields)?;
         if fields.len() != 3 {
             return Err(invalid("layer-map.csv", "row needs three fields"));
         }
         let index = fields[0]
             .parse::<usize>()
             .map_err(|_| invalid("layer-map.csv", "invalid layer index"))?;
-        rows.push((index, fields[1].clone(), fields[2].clone()));
+        rows.push((index, fields[1].to_string(), fields[2].to_string()));
     }
     rows.sort_by_key(|row| row.0);
     if rows

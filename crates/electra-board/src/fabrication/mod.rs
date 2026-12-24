@@ -59,9 +59,9 @@ impl Point {
     }
 }
 
-fn invalid(artifact: impl Into<String>, reason: impl Into<String>) -> FabricationError {
+fn invalid(artifact: impl std::fmt::Display, reason: impl Into<String>) -> FabricationError {
     FabricationError::Invalid {
-        artifact: artifact.into(),
+        artifact: artifact.to_string(),
         reason: reason.into(),
     }
 }

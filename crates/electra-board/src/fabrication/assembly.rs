@@ -175,8 +175,9 @@ pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, F
         return Err(invalid(artifact, "unexpected BOM header"));
     }
     let mut groups = Vec::new();
+    let mut row = Vec::new();
     for (index, line) in lines.enumerate() {
-        let row = csv_row(line, artifact)?;
+        csv_row(line, &artifact, &mut row)?;
         if row.len() != 4 {
             return Err(invalid(
                 artifact,
@@ -199,8 +200,8 @@ pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, F
         }
         groups.push(BomGroup {
             designators,
-            value: row[1].clone(),
-            footprint: row[2].clone(),
+            value: row[1].to_string(),
+            footprint: row[2].to_string(),
         });
     }
     groups.sort();
