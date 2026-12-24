@@ -64,7 +64,10 @@ impl Line {
         Time::from_base(self.l.sqrt() * self.c.sqrt())
     }
     /// Solve the telegrapher equations at positive frequency with equal real port references.
-    /// Uses the decaying travelling wave so long attenuating routes do not overflow cosh.
+    /// Every hyperbolic term carries the decaying factor `exp(-gamma)`, so long
+    /// attenuating routes do not overflow. The series and shunt terms enter as
+    /// `sinh(gamma) / gamma`, so an electrically short route, or one whose
+    /// characteristic impedance is far from the reference, keeps its reflection.
     pub fn at(self, frequency: Frequency, reference: ElectricalImpedance) -> Option<TwoPort> {
         let w = TAU * frequency.into_base();
         let reference = reference.into_base();
@@ -73,18 +76,24 @@ impl Line {
         }
         let z = Complex64::new(self.r, w * self.l);
         let y = Complex64::new(self.g, w * self.c);
-        let zc = (z / y).sqrt();
-        // Select the forward branch using Z = gamma * Zc, including the lossless axis.
-        let gamma = z / zc;
-        let propagation = Complex64::from_polar((-gamma.re).exp(), -gamma.im);
-        let rho = (zc - reference) / (zc + reference);
-        let one = Complex64::from(1.);
-        let p2 = propagation * propagation;
-        let rho2 = rho * rho;
-        let denominator = one - rho2 * p2;
+        // The product lies in the upper half plane, so the principal root is the
+        // forward branch: attenuation and phase are both nonnegative.
+        let gamma = (z * y).sqrt();
+        // 1 - exp(-2 gamma), which is 2 sinh(gamma) exp(-gamma).
+        let rise = -(gamma * -2.).exp_m1();
+        // sinh(gamma) exp(-gamma) / gamma, one in the limit of a vanishing route.
+        let sinhc = if gamma == Complex64::default() {
+            Complex64::from(1.)
+        } else {
+            rise * 0.5 / gamma
+        };
+        let series = z / reference * sinhc;
+        let shunt = y * reference * sinhc;
+        // 2 cosh(gamma) exp(-gamma) plus both sinh terms.
+        let denominator = Complex64::from(2.) - rise + series + shunt;
         let s = TwoPort {
-            reflection: rho * (one - p2) / denominator,
-            transmission: (one - rho2) * propagation / denominator,
+            reflection: (series - shunt) / denominator,
+            transmission: (-gamma).exp() * 2. / denominator,
         };
         [s.reflection, s.transmission]
             .iter()
