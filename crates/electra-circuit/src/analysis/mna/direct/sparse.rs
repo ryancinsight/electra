@@ -6,11 +6,10 @@ mod rows;
 use super::{DirectFactor, Matrix, MnaError};
 use crate::analysis::mna::system::rank::{Independent, independent};
 pub(in crate::analysis::mna) use eliminate::eliminate;
+pub(super) use eliminate::{Line, THRESHOLD};
 pub(in crate::analysis::mna) use factors::Factors;
 pub(in crate::analysis::mna) use rows::Rows;
-
-/// Refinement passes against the assembled coefficients.
-const REFINEMENTS: usize = 2;
+pub(super) use rows::{allocation, filled};
 
 /// Sparse factor for resistive networks with sources of any supported kind.
 ///
@@ -25,22 +24,17 @@ const REFINEMENTS: usize = 2;
 /// assert!((point.probes.volts[2].1.into_base() - 6.).abs() < 1e-12);
 /// ```
 pub struct SparseLu {
-    /// The factored matrix by elimination step.
-    rows: Rows,
     factors: Factors,
     /// Factor on each unknown. Empty when the columns are not scaled.
     scale: Vec<f64>,
-    /// Solution and its correction by elimination step.
-    solution: Vec<f64>,
+    /// Right-hand side, then solution, by elimination step.
     work: Vec<f64>,
 }
 
 impl SparseLu {
-    fn new(rows: &Rows, factors: Factors, scale: Vec<f64>) -> Result<Self, MnaError> {
+    fn new(factors: Factors, scale: Vec<f64>) -> Result<Self, MnaError> {
         Ok(Self {
-            rows: rows.by_step(&factors.pivots)?,
-            solution: rows::filled(rows.len(), 0.)?,
-            work: rows::filled(rows.len(), 0.)?,
+            work: filled(factors.pivots.len(), 0.)?,
             factors,
             scale,
         })
@@ -48,46 +42,30 @@ impl SparseLu {
 }
 
 impl DirectFactor for SparseLu {
-    const MAX_ORDER: usize = 1 << 20;
+    const MAX_ORDER: usize = 1 << 24;
     const PROVES_RANK: bool = true;
 
     fn factor(matrix: Matrix<'_>) -> Result<Self, MnaError> {
         let mut rows = Rows::new(matrix.0)?;
-        let (rows, factors, scale) = if matrix.0.controlled {
-            let Independent {
-                rows,
-                factors,
-                scale,
-            } = independent(rows)?;
-            (rows, factors, scale)
+        if matrix.0.controlled {
+            let Independent { factors, scale } = independent(rows)?;
+            Self::new(factors, scale)
         } else {
             rows.merge();
-            let factors = eliminate(&rows)?;
-            (rows, factors, Vec::new())
-        };
-        Self::new(&rows, factors, scale)
+            Self::new(eliminate(rows)?, Vec::new())
+        }
     }
 
     fn solve_into(&mut self, rhs: &[f64], solution: &mut [f64]) -> Result<(), MnaError> {
-        if rhs.len() != self.rows.len() || solution.len() != self.rows.len() {
+        if rhs.len() != self.work.len() || solution.len() != rhs.len() {
             return Err(MnaError::Backend("sparse factor order mismatch"));
         }
-        let (x, pivots) = (&mut self.solution, &self.factors.pivots);
-        x.fill(0.);
-        for pass in 0..=REFINEMENTS {
-            for ((value, p), row) in self.work.iter_mut().zip(pivots).zip(self.rows.iter()) {
-                *value = rhs[p.row as usize];
-                if pass != 0 {
-                    *value -= factors::known(row, x);
-                }
-            }
-            self.factors.solve(&mut self.work);
-            for (x, dx) in x.iter_mut().zip(&self.work) {
-                *x += dx;
-            }
+        for (value, p) in self.work.iter_mut().zip(&self.factors.pivots) {
+            *value = rhs[p.row as usize];
         }
-        for (x, p) in x.iter().zip(pivots) {
-            solution[p.column as usize] = *x;
+        self.factors.solve(&mut self.work);
+        for (value, p) in self.work.iter().zip(&self.factors.pivots) {
+            solution[p.column as usize] = *value;
         }
         for (value, scale) in solution.iter_mut().zip(&self.scale) {
             *value *= scale;
@@ -103,6 +81,7 @@ impl DirectFactor for SparseLu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::mna::direct::dense;
 
     fn merged(lists: &[Vec<(usize, f64)>]) -> Rows {
         let mut rows = Rows::from_lists(lists);
@@ -155,11 +134,70 @@ mod tests {
                 }
             }
         }
-        let factors = eliminate(&merged(&rows)).unwrap();
+        let factors = eliminate(merged(&rows)).unwrap();
         assert!(factors.pivots.iter().all(|p| p.row == p.column));
         // SuperLU with multiple minimum degree stores 51 thousand off the diagonal.
         let upper = factors.upper.len();
         assert!(upper < 70_000, "{upper}");
+    }
+
+    /// Factor of a matrix taken as one dense block.
+    fn all_dense(rows: &Rows) -> Result<Factors, MnaError> {
+        let (mut active, floor) = eliminate::prepare(rows);
+        let all: Vec<usize> = (0..rows.len()).collect();
+        let mut factors = Factors::default();
+        dense::eliminate(&mut active, all.clone(), all, &floor, &mut factors)?;
+        factors.renumber();
+        Ok(factors)
+    }
+
+    /// Orders around the panel and tile sizes, with and without one dependent row.
+    #[test]
+    fn dense_blocks_of_every_size_solve_and_detect_a_dependent_row() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for n in [31, 47, 48, 49, 97, 150, 310] {
+            for dependent in [false, true] {
+                let mut m: Vec<Vec<f64>> = (0..n)
+                    .map(|_| (0..n).map(|_| draw(&mut seed) as f64).collect())
+                    .collect();
+                if dependent {
+                    m[n / 2] = (0..n).map(|j| m[0][j] - m[n - 1][j]).collect();
+                }
+                let want: Vec<f64> = (0..n).map(|_| draw(&mut seed) as f64).collect();
+                let rhs: Vec<f64> = m
+                    .iter()
+                    .map(|row| row.iter().zip(&want).map(|(a, x)| a * x).sum())
+                    .collect();
+                let rows: Vec<Vec<(usize, f64)>> = m
+                    .iter()
+                    .map(|row| row.iter().copied().enumerate().collect())
+                    .collect();
+                let singular = dependent;
+                match all_dense(&merged(&rows)) {
+                    Err(MnaError::RankDeficient) => assert!(singular, "{n}"),
+                    Err(error) => panic!("{n}: {error}"),
+                    Ok(factors) => {
+                        // Rounding can hide a dependent row of a large block; the last
+                        // pivot is then at rounding level.
+                        if singular {
+                            let least = factors
+                                .pivots
+                                .iter()
+                                .map(|p| p.value.abs())
+                                .fold(1., f64::min);
+                            assert!(least < 1e-9, "{n} {least}");
+                            continue;
+                        }
+                        let mut factor = SparseLu::new(factors, Vec::new()).unwrap();
+                        let mut got = vec![0.; n];
+                        factor.solve_into(&rhs, &mut got).unwrap();
+                        for (a, b) in got.iter().zip(&want) {
+                            assert!((a - b).abs() < 1e-8, "{n} {a} {b}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -172,30 +210,33 @@ mod tests {
                 .map(|_| (0..n).map(|_| draw(&mut seed)).collect())
                 .collect();
             let want: Vec<f64> = (0..n).map(|_| draw(&mut seed) as f64).collect();
-            let lists: Vec<Vec<(usize, f64)>> = m
+            let rows: Vec<Vec<(usize, f64)>> = m
                 .iter()
                 .map(|row| row.iter().map(|&v| v as f64).enumerate().collect())
                 .collect();
-            let rhs: Vec<f64> = lists
+            let rhs: Vec<f64> = rows
                 .iter()
                 .map(|row| row.iter().map(|&(j, v)| v * want[j]).sum())
                 .collect();
-            let rows = merged(&lists);
-            match eliminate(&rows) {
-                Err(error) => {
-                    assert!(matches!(error, MnaError::RankDeficient));
-                    assert_eq!(determinant(&m), 0, "{m:?}");
-                    singular += 1;
-                }
-                Ok(factors) => {
-                    assert_ne!(determinant(&m), 0, "{m:?}");
-                    let mut factor = SparseLu::new(&rows, factors, Vec::new()).unwrap();
-                    let mut got = vec![0.; n];
-                    factor.solve_into(&rhs, &mut got).unwrap();
-                    for (a, b) in got.iter().zip(&want) {
-                        assert!((a - b).abs() < 1e-9, "{m:?}");
+            let sparse = eliminate(merged(&rows));
+            // The dense elimination alone must reach the same verdict and solution.
+            for result in [sparse, all_dense(&merged(&rows))] {
+                match result {
+                    Err(error) => {
+                        assert!(matches!(error, MnaError::RankDeficient));
+                        assert_eq!(determinant(&m), 0, "{m:?}");
+                        singular += 1;
                     }
-                    regular += 1;
+                    Ok(factors) => {
+                        assert_ne!(determinant(&m), 0, "{m:?}");
+                        let mut factor = SparseLu::new(factors, Vec::new()).unwrap();
+                        let mut got = vec![0.; n];
+                        factor.solve_into(&rhs, &mut got).unwrap();
+                        for (a, b) in got.iter().zip(&want) {
+                            assert!((a - b).abs() < 1e-9, "{m:?}");
+                        }
+                        regular += 1;
+                    }
                 }
             }
         }

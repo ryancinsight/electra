@@ -1,11 +1,12 @@
 //! Elimination in Markowitz order with threshold pivoting.
 use super::{Factors, Rows, rows::allocation, rows::filled};
 use crate::MnaError;
+use crate::analysis::mna::direct::dense;
 use electra_network::CompactEntry;
 use std::collections::BTreeSet;
 
 /// A pivot must reach this fraction of the largest magnitude left in its row.
-const THRESHOLD: f64 = 0.1;
+pub(in crate::analysis::mna::direct) const THRESHOLD: f64 = 0.1;
 /// Rows of least count compared before each elimination step.
 const CANDIDATES: usize = 4;
 /// A row this many times longer than the pivot row is searched, not merged.
@@ -13,14 +14,24 @@ const SHORT: usize = 16;
 /// Least fill kept unsorted at the end of a long row before it is sorted into place.
 /// The limit grows with the square root of the row, so that a hub stays cheap.
 const FILL: usize = 64;
+/// Least order of a remaining block that is eliminated as a dense one.
+const DENSE_ORDER: usize = 32;
+/// Such a block has at least one entry in this many.
+const DENSE_SHARE: usize = 3;
 
 /// One row under elimination: a part sorted by column, then recent fill in any order.
-struct Line {
-    entries: Vec<CompactEntry>,
+pub(in crate::analysis::mna::direct) struct Line {
+    pub entries: Vec<CompactEntry>,
     sorted: usize,
 }
 
 impl Line {
+    /// Entries sorted by column.
+    pub(super) fn new(entries: Vec<CompactEntry>) -> Self {
+        let sorted = entries.len();
+        Self { entries, sorted }
+    }
+
     fn find(&self, column: u32) -> Option<usize> {
         let (sorted, fill) = self.entries.split_at(self.sorted);
         match sorted.binary_search_by_key(&column, |entry| entry.index()) {
@@ -140,25 +151,27 @@ fn magnitude(row: &[CompactEntry]) -> f64 {
     sizes.fold(0., |m, size| if size > m { size } else { m })
 }
 
+/// Rows ready for elimination, and the size at which an entry of each counts as rounding.
+pub(super) fn prepare(rows: &Rows) -> (Vec<Line>, Vec<f64>) {
+    let line = |row: &[CompactEntry]| Line::new(row.to_vec());
+    let floor = |row: &[CompactEntry]| 4. * f64::EPSILON * magnitude(row);
+    (
+        rows.iter().map(line).collect(),
+        rows.iter().map(floor).collect(),
+    )
+}
+
 /// Factor merged rows, or report that they are dependent.
-pub(in crate::analysis::mna) fn eliminate(rows: &Rows) -> Result<Factors, MnaError> {
+pub(in crate::analysis::mna) fn eliminate(rows: Rows) -> Result<Factors, MnaError> {
     let n = rows.len();
-    let mut active: Vec<Line> = rows
-        .iter()
-        .map(|row| Line {
-            entries: row.to_vec(),
-            sorted: row.len(),
-        })
-        .collect();
-    let floor: Vec<f64> = rows
-        .iter()
-        .map(|row| 4. * f64::EPSILON * magnitude(row))
-        .collect();
+    let (mut active, floor) = prepare(&rows);
     // Removal is lazy, so that a hub joined to many leaves costs little work
     // per leaf: entries of eliminated columns stay in a row, and finished rows
     // stay in a column list, until the next merge. The counts are exact.
-    let mut columns = Columns::new(rows)?;
+    let mut columns = Columns::new(&rows)?;
     let mut row_count: Vec<u32> = rows.iter().map(|row| row.len() as u32).collect();
+    let mut stored = rows.entries().len();
+    drop(rows);
     let mut gone = vec![false; n];
     let mut done = vec![false; n];
     let mut queue: BTreeSet<_> = row_count
@@ -169,7 +182,19 @@ pub(in crate::analysis::mna) fn eliminate(rows: &Rows) -> Result<Factors, MnaErr
     let mut factors = Factors::default();
     factors.pivots.try_reserve_exact(n).map_err(allocation)?;
     let mut scattered = vec![EMPTY; n];
-    for _ in 0..n {
+    for step in 0..n {
+        let left = n - step;
+        if left >= DENSE_ORDER && stored >= left * left / DENSE_SHARE {
+            let rows: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+            // Put each diagonal in place, and other columns in the positions that remain.
+            let mut other = (0..n).filter(|&j| done[j] && !gone[j]);
+            let columns = rows
+                .iter()
+                .filter_map(|&i| if gone[i] { other.next() } else { Some(i) })
+                .collect();
+            dense::eliminate(&mut active, rows, columns, &floor, &mut factors)?;
+            break;
+        }
         let mut best: Option<(u64, f64, usize, u32)> = None;
         for record in queue.iter().take(CANDIDATES) {
             let (count, i) = ((record >> 32) as u32, *record as u32 as usize);
@@ -206,6 +231,7 @@ pub(in crate::analysis::mna) fn eliminate(rows: &Rows) -> Result<Factors, MnaErr
         };
         queue.remove(&key(row_count[row], row));
         done[row] = true;
+        stored -= row_count[row] as usize;
         gone[column as usize] = true;
         let mut value = None;
         let (start, first) = (factors.upper.len(), factors.lower.len());
@@ -277,6 +303,7 @@ pub(in crate::analysis::mna) fn eliminate(rows: &Rows) -> Result<Factors, MnaErr
                     }
                 }
             }
+            stored = stored + row_count[i] as usize - before as usize;
             if row_count[i] != before {
                 queue.remove(&key(before, i));
                 queue.insert(key(row_count[i], i));

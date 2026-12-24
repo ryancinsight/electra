@@ -1,0 +1,84 @@
+//! Solution in two words and its residual in twice the working precision.
+use super::System;
+
+/// Unevaluated sum of two parts per unknown. Large potentials that differ by a
+/// little then keep the drop between them, and with it the branch current.
+pub(in crate::analysis::mna) struct Refined {
+    pub head: Vec<f64>,
+    tail: Vec<f64>,
+}
+
+/// Relative size of a correction that ends the refinement, about 1e-12.
+const SETTLED: f64 = 1. / (1_u64 << 40) as f64;
+
+/// Rounded sum and its exact error.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let t = s - a;
+    (s, (a - (s - t)) + (b - t))
+}
+
+impl Refined {
+    pub fn new(order: usize) -> Self {
+        Self {
+            head: vec![0.; order],
+            tail: vec![0.; order],
+        }
+    }
+    /// Start again from the contents of `head`.
+    pub fn restart(&mut self) {
+        self.tail.fill(0.);
+    }
+    #[inline]
+    pub fn difference(&self, a: usize, b: usize) -> f64 {
+        (self.head[a] - self.head[b]) + (self.tail[a] - self.tail[b])
+    }
+    /// Whether a correction no longer matters: it is far below each unknown, or below
+    /// what the two words resolve beside the largest one.
+    pub fn settled(&self, correction: &[f64]) -> bool {
+        let largest = self.head.iter().fold(0_f64, |m, x| m.max(x.abs()));
+        let floor = largest * f64::EPSILON * f64::EPSILON;
+        self.head
+            .iter()
+            .zip(correction)
+            .all(|(x, d)| d.abs() <= (x.abs() * SETTLED).max(floor))
+    }
+    /// Largest magnitude in a correction.
+    pub fn size(correction: &[f64]) -> f64 {
+        correction.iter().fold(0_f64, |m, d| m.max(d.abs()))
+    }
+    /// Add a correction. A correction that is not finite leaves the solution as it is.
+    pub fn correct(&mut self, correction: &[f64]) -> bool {
+        if !correction.iter().all(|d| d.is_finite()) {
+            return false;
+        }
+        for ((x, y), d) in self.head.iter_mut().zip(&mut self.tail).zip(correction) {
+            let (sum, error) = two_sum(*x, *d);
+            (*x, *y) = two_sum(sum, error + *y);
+        }
+        true
+    }
+}
+
+impl System {
+    /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors.
+    /// Returns whether any equation has a remainder.
+    pub fn residual(&self, x: &Refined, rhs: &[f64], out: &mut [f64], carry: &mut [f64]) -> bool {
+        out.copy_from_slice(rhs);
+        carry.fill(0.);
+        self.coefficients(|row, column, value| {
+            let head = x.head[column];
+            let product = -value * head;
+            let (sum, error) = two_sum(out[row], product);
+            out[row] = sum;
+            carry[row] += error + ((-value).mul_add(head, -product) - value * x.tail[column]);
+        });
+        let mut any = false;
+        for (value, error) in out.iter_mut().zip(carry) {
+            *value += *error;
+            any |= *value != 0.;
+        }
+        any
+    }
+}

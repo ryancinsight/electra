@@ -75,7 +75,7 @@ fn all_four_gains_and_load_currents_follow_the_drive_through_zero() {
     assert!(sweep.next_point().unwrap().is_none());
 }
 #[test]
-fn cli_selects_mna_for_both_modes_and_rejects_forced_reduction() {
+fn cli_selects_the_direct_solver_and_rejects_forced_reduction() {
     let run = |opts: &[&str], mode: &str| {
         Command::new(env!("CARGO_BIN_EXE_electra"))
             .args([
@@ -91,7 +91,7 @@ fn cli_selects_mna_for_both_modes_and_rejects_forced_reduction() {
     };
     for mode in ["dc", "op"] {
         let auto = run(&[], mode);
-        let explicit = run(&["--solver", "mna"], mode);
+        let explicit = run(&["--solver", "direct"], mode);
         assert!(auto.status.success() && explicit.status.success());
         assert_eq!(auto.stdout, explicit.stdout);
         let forced = run(&["--solver", "reduced"], mode);
@@ -102,4 +102,34 @@ fn cli_selects_mna_for_both_modes_and_rejects_forced_reduction() {
                 .contains("controlled sources require")
         );
     }
+}
+
+#[test]
+fn cli_default_solves_what_the_reduced_solver_cannot() {
+    let path = std::env::temp_dir().join(format!("electra-default-{}.cir", std::process::id()));
+    std::fs::write(
+        &path,
+        "R0 1 0 35.84\nR1 2 0 30.9k\nR2 3 2 4.62k\nR3 4 3 86.18\nR4 5 2 2.26m\nR5 6 4 81.9m\n\
+         R6 0 3 15.93\nI7 0 3 75.97\nI8 1 4 87.22u\nV9 5 6 -65.49m\n",
+    )
+    .unwrap();
+    let run = |opts: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_electra"))
+            .arg("op")
+            .arg(&path)
+            .args(opts)
+            .output()
+            .unwrap()
+    };
+    let default = run(&[]);
+    // A sweep budget selects the solver that it belongs to.
+    let reduced = run(&["--max-sweeps", "100"]);
+    std::fs::remove_file(&path).unwrap();
+    assert!(default.status.success());
+    assert!(
+        String::from_utf8(default.stdout)
+            .unwrap()
+            .contains("(sparse LU)")
+    );
+    assert!(!reduced.status.success());
 }

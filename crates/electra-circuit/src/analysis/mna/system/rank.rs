@@ -27,7 +27,6 @@ pub(in crate::analysis::mna) fn verify(system: &System) -> Result<(), MnaError> 
 
 /// Factors of a matrix whose rows are independent, with each column multiplied by `scale`.
 pub(in crate::analysis::mna) struct Independent {
-    pub rows: Rows,
     pub factors: Factors,
     pub scale: Vec<f64>,
 }
@@ -90,7 +89,7 @@ pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent,
     };
     let mut bound: Vec<f64> = stamps.iter().map(size).collect();
     drop(stamps);
-    let factors = eliminate(&rows)?;
+    let factors = eliminate(rows)?;
     let mut roundings = vec![ROUNDINGS; bound.len()];
     for (p, upper, lower) in factors.steps() {
         let size = p.value.abs() + upper.iter().map(|e| e.value().abs()).sum::<f64>();
@@ -110,11 +109,7 @@ pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent,
     let sensitivity = inverse_norm(&factors, &bound);
     // A failed comparison also rejects an estimate that is not a number.
     if f64::EPSILON * sensitivity < 1. {
-        Ok(Independent {
-            rows,
-            factors,
-            scale,
-        })
+        Ok(Independent { factors, scale })
     } else {
         Err(MnaError::RankDeficient)
     }
@@ -218,7 +213,7 @@ mod tests {
     fn norm_estimate_matches_the_inverse() {
         // Inverse of [[4, 1], [2, 3]] is [[3, -1], [-2, 4]] / 10.
         let rows = Rows::from_lists(&[vec![(0, 4.), (1, 1.)], vec![(0, 2.), (1, 3.)]]);
-        let factors = eliminate(&rows).unwrap();
+        let factors = eliminate(rows).unwrap();
         assert!((inverse_norm(&factors, &[1., 10.]) - 4.2).abs() < 1e-14);
     }
 }
