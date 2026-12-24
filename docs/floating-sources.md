@@ -6,7 +6,7 @@ A voltage card constrains the difference between two terminals. The current repo
 
 For a tree of voltage sources, write the potential at each node as the sum of an unknown root potential and a signed offset along the source tree. Summing Kirchhoff’s current law (KCL) over the tree cancels its internal source currents. An external resistor between nodes i and j contributes its ordinary conductance between the roots and a known current G × (offsetᵢ − offsetⱼ). A resistor wholly within the tree still contributes a reported current at its physical terminals. After solving the root potentials, walking the tree from leaves to root recovers each source current from the original circuit’s KCL. [Supernode derivation](https://www-inst.eecs.berkeley.edu/~ee40/su06/lectures/lecture03.pdf)
 
-The reduced network first checks its own conservation. The circuit then checks every recovered source voltage and evaluates KCL in original coordinates. Choosing each tree-edge current closes its child equation. An unbalanced non-reference root can request another relaxation sweep even after the reduced network passes. The circuit computes relative current scales only when the absolute check is insufficient. Source-voltage readback must agree within 1e−12 V plus 1e−9 times the applied magnitude. A nonzero source drop that rounds to zero in the absolute node voltages produces an arithmetic error.
+The reduced network first checks its own conservation. The circuit then checks every recovered source voltage and evaluates KCL in original coordinates. Choosing each tree-edge current closes its child equation. An unbalanced non-reference root can request more iterations even after the reduced network passes. The circuit computes relative current scales only when the absolute check is insufficient. Source-voltage readback must agree within 1e−12 V plus 1e−9 times the applied magnitude. A nonzero source drop that rounds to zero in the absolute node voltages produces an arithmetic error.
 
 | Input | Result |
 | --- | --- |
@@ -24,10 +24,10 @@ The verifier builds and solves conventional modified nodal equations using Pytho
 
 | CLI settings | Deck solves | Largest voltage error | Largest current error | Probes outside the 0.2 gate |
 | --- | ---: | ---: | ---: | ---: |
-| Defaults, 1e−12 A absolute and 1e−10 relative KCL | 64 | 2.575e−9 V | 1.704e−10 A | 12 / 2,368 |
-| Qualification, 1e−14 A absolute and 1e−13 relative KCL | 64 | 4.796e−12 V | 5.469e−13 A | 0 / 2,368 |
+| Defaults, 1e−12 A absolute and 1e−10 relative KCL | 64 | 4.796e−12 V | 4.992e−13 A | 0 / 2,368 |
+| Qualification, 1e−14 A absolute and 1e−13 relative KCL | 64 | 4.796e−12 V | 4.992e−13 A | 0 / 2,368 |
 
-Both settings use the same 100,000-sweep budget. The default settings govern nodal imbalance. Tightening them controls individual probe errors on these fixtures. These figures are for `--solver reduced`, which handles independent sources through supernode reduction. The CLI default is the [sparse direct solver](sparse-direct.md). The [full MNA qualification](modified-nodal-analysis.md) covers the opt-in Athena solver. The [controlled-source qualification](controlled-sources.md) covers dependent-source gains and feedback.
+Both settings use the same 100,000-sweep budget. The remaining differences come from the digits that the CLI prints. With the earlier Gauss–Seidel iteration, 12 probes missed the gate at the default settings. These figures are for `--solver reduced`, which handles independent sources through supernode reduction. The CLI default is the [sparse direct solver](sparse-direct.md). The [full MNA qualification](modified-nodal-analysis.md) covers the opt-in Athena solver. The [controlled-source qualification](controlled-sources.md) covers dependent-source gains and feedback.
 
 ```sh
 cargo test --workspace --offline --locked

@@ -75,6 +75,32 @@ impl<G> Topology<'_, G> {
             Storage::Wide(csr) => csr.sweep(potentials, rhs),
         }
     }
+
+    /// Sweep the coupled rows from last to first.
+    pub fn sweep_back<P, F>(&self, potentials: &mut [Si<P>], rhs: &[Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
+    {
+        match &self.storage {
+            Storage::Compact(csr) => csr.sweep_back(potentials, rhs),
+            Storage::Wide(csr) => csr.sweep_back(potentials, rhs),
+        }
+    }
+
+    /// Net flux that potentials drive out of each coupled node. Prescribed nodes count as zero
+    /// and receive zero.
+    pub fn outflow<P, F>(&self, potentials: &[Si<P>], flux: &mut [Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>>,
+    {
+        flux.fill(Si::default());
+        match &self.storage {
+            Storage::Compact(csr) => csr.outflow(potentials, flux),
+            Storage::Wide(csr) => csr.outflow(potentials, flux),
+        }
+    }
 }
 
 impl<G, I: Index> Csr<G, I> {
@@ -101,6 +127,46 @@ impl<G, I: Index> Csr<G, I> {
                     .map(|row| equation(row.node(), row.conductance(), rhs, empty())),
             ),
             Rows::Coupled(rows) => sweep(potentials, self.equations(rows, rhs)),
+        }
+    }
+
+    fn coupled(&self) -> &[FreeRow<G, I>] {
+        match &self.rows {
+            Rows::Coupled(rows) => rows,
+            Rows::Independent(_) => &[],
+        }
+    }
+
+    fn sweep_back<P, F>(&self, potentials: &mut [Si<P>], rhs: &[Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
+    {
+        let mut remaining = self.neighbours.as_slice();
+        let rows = self.coupled().iter().rev().map(|row| {
+            let (head, run) = remaining.split_at(remaining.len() - row.neighbours.position());
+            remaining = head;
+            let terms = run.iter().map(|entry| (entry.node(), entry.conductance()));
+            equation(row.node.position(), row.diagonal, rhs, terms)
+        });
+        sweep(potentials, rows);
+    }
+
+    fn outflow<P, F>(&self, potentials: &[Si<P>], flux: &mut [Si<F>])
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>>,
+    {
+        let mut remaining = self.neighbours.as_slice();
+        for row in self.coupled() {
+            let (run, tail) = remaining.split_at(row.neighbours.position());
+            remaining = tail;
+            let node = row.node.position();
+            let inflow = run.iter().fold(Si::default(), |sum, entry| {
+                sum + entry.conductance() * potentials[entry.node()]
+            });
+            let own = row.diagonal * potentials[node];
+            flux[node] = Si::from_base(own.as_base() - inflow.as_base());
         }
     }
 

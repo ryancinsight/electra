@@ -70,9 +70,14 @@ fn exhausted_budget_reports_largest_physical_imbalance() {
             },
         )
         .unwrap_err();
-    // V1=0.5, V2=0.75, V3=4.375. The first failed balance is 0.75 A.
+    // By hand: one sweep in each direction gives z = (1.96875, 2.9375, 4.375) V, which drives
+    // (1, -0.46875, 5.8125) A. The step along z is (inj·z)/(z·Az).
+    let step = 39.90625 / 26.021484375;
+    let expected = 1. + 0.46875 * step;
     assert!(
-        matches!(error,Error::NoConvergence{sweeps:1,max_residual} if max_residual.into_base()==4.375)
+        matches!(error, Error::NoConvergence { sweeps: 1, max_residual }
+            if (max_residual.into_base() - expected).abs() < 1e-14),
+        "{error:?} {expected}"
     );
 }
 

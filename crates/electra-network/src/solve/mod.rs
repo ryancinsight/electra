@@ -1,3 +1,4 @@
+mod krylov;
 mod topology;
 mod types;
 mod workspace;
@@ -11,7 +12,7 @@ pub use workspace::PreparedNetwork;
 
 /// Solve a passive, linear network with prescribed potentials and signed nodal injections.
 /// Every connected component must meet a prescribed node. Branches may be parallel.
-/// Conservation is checked using physical branch fluxes after every sweep.
+/// Conservation is checked using physical branch fluxes before a solution is returned.
 /// The conductance multiplied by a potential must have the flux dimension.
 /// A hydraulic branch cannot be connected to an electrical nodal equation.
 /// ```compile_fail

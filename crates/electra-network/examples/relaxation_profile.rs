@@ -1,4 +1,4 @@
-//! Profile the anchored Gauss–Seidel relaxation solver on a grounded ladder.
+//! Profile the anchored network solver on a grounded ladder.
 //! Mirrors crates/electra-circuit/examples/mna_profile.rs so the two release
 //! workloads are measured with the same Instant-based convention. The
 //! compiled network reuses its potentials, rhs and scale buffers across
@@ -38,8 +38,7 @@ fn main() {
         });
     }
     let options = SolveOptions {
-        // Loose tolerance for profiling: measure kernel throughput, not
-        // tight convergence (Gauss-Seidel needs O(n^2) sweeps on a chain).
+        // Loose tolerance for profiling: measure kernel throughput.
         absolute: ElectricCurrent::from_base(1e-6),
         relative: Dimensionless::from_base(1e-6),
         max_sweeps: 200_000,

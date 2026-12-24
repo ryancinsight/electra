@@ -10,7 +10,8 @@ pub struct SolveOptions<F> {
     pub absolute: Si<F>,
     /// Relative tolerance against the sum of absolute physical flows at each node.
     pub relative: Dimensionless,
-    /// Maximum number of Gauss–Seidel sweeps.
+    /// Maximum number of sweeps. A coupled network uses each symmetric Gauss–Seidel sweep as
+    /// one step of a conjugate-gradient iteration.
     pub max_sweeps: usize,
 }
 impl<F> Default for SolveOptions<F> {
@@ -63,9 +64,9 @@ pub enum Error<F> {
     Floating(usize),
     /// The physical result exceeds the available floating-point range or resolution.
     Arithmetic,
-    /// Conservation tolerance failed at the iteration budget.
+    /// Conservation tolerance failed at the iteration budget, or rounding ended the progress.
     NoConvergence {
-        /// Exhausted sweep budget.
+        /// Sweeps performed, or the budget of a network without free–free branches.
         sweeps: usize,
         /// Worst absolute imbalance in caller units.
         max_residual: Si<F>,

@@ -1,0 +1,82 @@
+//! Conjugate gradients on the free nodes, preconditioned by a symmetric Gauss–Seidel sweep.
+use super::{Si, topology::Topology};
+use std::ops::{Add, Div, Mul};
+
+/// Work vectors with one entry for each node. Entries of prescribed nodes stay zero.
+pub(super) struct Krylov<P, F> {
+    /// Flux that is still missing at each free node.
+    pub(super) residual: Vec<Si<F>>,
+    /// Second part of each potential, below the rounding of the first.
+    pub(super) low: Vec<Si<P>>,
+    direction: Vec<Si<P>>,
+    relaxed: Vec<Si<P>>,
+}
+
+impl<P, F> Krylov<P, F> {
+    pub(super) fn new(n: usize) -> Self {
+        Self {
+            residual: vec![Si::default(); n],
+            low: vec![Si::default(); n],
+            direction: vec![Si::default(); n],
+            relaxed: vec![Si::default(); n],
+        }
+    }
+
+    /// Reduce the residual until `done` accepts it, and add the correction to `low`.
+    ///
+    /// Returns the number of sweeps, at most `budget`. The recurrence of the residual drifts
+    /// from the physical one by rounding, so the caller checks the branches afterwards.
+    /// `flux` is scratch storage.
+    pub(super) fn correct<G>(
+        &mut self,
+        graph: &Topology<'_, G>,
+        flux: &mut [Si<F>],
+        budget: usize,
+        mut done: impl FnMut(&[Si<F>]) -> bool,
+    ) -> usize
+    where
+        Si<G>: Mul<Si<P>, Output = Si<F>>,
+        Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
+    {
+        let mut previous = f64::INFINITY;
+        self.direction.fill(Si::default());
+        for count in 1..=budget {
+            // From a zero start, one sweep in each direction is a symmetric positive operator.
+            self.relaxed.fill(Si::default());
+            graph.sweep(&mut self.relaxed, &self.residual);
+            graph.sweep_back(&mut self.relaxed, &self.residual);
+            let energy = dot(&self.residual, &self.relaxed);
+            for (p, z) in self.direction.iter_mut().zip(&self.relaxed) {
+                *p = Si::from_base(z.as_base() + energy / previous * p.as_base());
+            }
+            previous = energy;
+            graph.outflow(&self.direction, flux);
+            let step = energy / dot(&self.direction, flux);
+            if !(step.is_finite() && step > 0.) {
+                // The products left the number range. A plain relaxation still helps.
+                add_scaled(&mut self.low, 1., &self.relaxed);
+                return count;
+            }
+            add_scaled(&mut self.low, step, &self.direction);
+            add_scaled(&mut self.residual, -step, flux);
+            if done(&self.residual) {
+                return count;
+            }
+        }
+        budget
+    }
+}
+
+/// Sum of the products in base units.
+fn dot<A, B>(a: &[Si<A>], b: &[Si<B>]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| a.as_base() * b.as_base())
+        .sum()
+}
+
+fn add_scaled<D>(sum: &mut [Si<D>], factor: f64, term: &[Si<D>]) {
+    for (sum, term) in sum.iter_mut().zip(term) {
+        *sum = Si::from_base(sum.as_base() + factor * term.as_base());
+    }
+}
