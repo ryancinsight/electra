@@ -11,7 +11,7 @@
 //!   rectangular, linear ramps, or raised-cosine ramps.
 //! - [`BurstEnvelope`] combines timing and shape into the dimensionless
 //!   envelope function `a(t)`, and [`BurstDrive`] composes an envelope with
-//!   the bimorph [`ElectricalDrive`](super::beam::ElectricalDrive) so a
+//!   the bimorph [`ElectricalDrive`] so a
 //!   caller can ask for the excitation at any instant.
 //!
 //! # Timing: two authoritative quantities, one derived
@@ -32,7 +32,7 @@
 //!
 //! [`BurstTiming::Continuous`] is the steady-state special case: the
 //! envelope is identically 1 and a `BurstDrive` built on it returns the
-//! wrapped [`ElectricalDrive`](super::beam::ElectricalDrive) unchanged at
+//! wrapped [`ElectricalDrive`] unchanged at
 //! every instant. Note that a *pulsed* train at 100 % duty is not
 //! continuous transmission: its envelope shape still applies once per
 //! period.
@@ -60,7 +60,8 @@ use core::fmt;
 /// implied duty cycle exceeds 1 by at most this fraction is read as a
 /// duty cycle of exactly 1 (the burst fills its period), absorbing the
 /// rounding of `1 / PRF` and of the caller's own inputs. Anything larger
-/// is a genuine inconsistency and is rejected.
+/// is a genuine inconsistency and is rejected. A ramp of half the burst has the
+/// same slack.
 const DUTY_SLACK: f64 = 1e-12;
 
 /// Invalid burst timing, duty cycle or envelope shape.
@@ -233,6 +234,23 @@ impl EnvelopeShape {
         }
     }
 
+    /// The shape with its ramp limited to `half` a burst, in seconds, when it exceeds that
+    /// by rounding only.
+    fn within(self, half: f64) -> Result<Self, BurstError> {
+        if self.ramp() <= half {
+            return Ok(self);
+        }
+        if self.ramp() > half * (1.0 + DUTY_SLACK) {
+            return Err(BurstError::Ramp);
+        }
+        let ramp = Time::from_base(half);
+        Ok(match self {
+            Self::Rectangular => Self::Rectangular,
+            Self::LinearRamp { .. } => Self::LinearRamp { ramp },
+            Self::RaisedCosine { .. } => Self::RaisedCosine { ramp },
+        })
+    }
+
     /// Shape value at local burst time `tau` in a burst of length
     /// `burst` (both seconds, `0 <= tau < burst`). The caller
     /// guarantees the ramp fits the burst (see [`BurstEnvelope::new`]).
@@ -285,7 +303,9 @@ impl EnvelopeShape {
 /// is 0 before that and in the off part of each period, the interval
 /// `[T_b, T)` of each period), and the burst interval within a period is
 /// `[0, T_b)`, so a rectangular envelope switches off exactly at
-/// `t = T_b`.
+/// `t = T_b`. At later burst edges the period and the time carry their own
+/// rounding, so a time computed as `k / PRF` can fall on either side of the
+/// edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BurstEnvelope {
     timing: BurstTiming,
@@ -301,11 +321,10 @@ impl BurstEnvelope {
         if !ramp.is_finite() || ramp < 0.0 {
             return Err(BurstError::Ramp);
         }
-        if let BurstTiming::Pulsed(train) = timing
-            && ramp > train.burst_length().into_base() / 2.0
-        {
-            return Err(BurstError::Ramp);
-        }
+        let shape = match timing {
+            BurstTiming::Continuous => shape,
+            BurstTiming::Pulsed(train) => shape.within(train.burst_length().into_base() / 2.0)?,
+        };
         Ok(Self { timing, shape })
     }
 
@@ -330,8 +349,11 @@ impl BurstEnvelope {
     }
 
     /// Envelope value `a(t)` at time `t`. Non-finite times give 0.
-    pub fn at(&self, time: Time) -> f64 {
-        let t = time.into_base();
+    pub fn at(&self, time: Time) -> Dimensionless {
+        Dimensionless::from_base(self.value(time.into_base()))
+    }
+
+    fn value(&self, t: f64) -> f64 {
         match self.timing {
             BurstTiming::Continuous => {
                 if t.is_finite() {
@@ -360,28 +382,30 @@ impl BurstEnvelope {
     /// transmission). For a pulsed train this is the duty cycle reduced
     /// by the ramp area: `(T_b - ramp) / T` for both ramped shapes,
     /// `T_b / T` for the rectangular shape.
-    pub fn mean(&self) -> f64 {
-        match self.timing {
+    pub fn mean(&self) -> Dimensionless {
+        let value = match self.timing {
             BurstTiming::Continuous => 1.0,
             BurstTiming::Pulsed(train) => {
                 self.shape.integrals(train.burst_length().into_base()).0
                     / train.period().into_base()
             }
-        }
+        };
+        Dimensionless::from_base(value)
     }
 
     /// Time average of `a(t)^2` over one period (1 for continuous
     /// transmission) — the factor by which burst gating scales a
     /// mean-square (intensity-like) quantity relative to continuous
     /// transmission at the same peak amplitude.
-    pub fn mean_square(&self) -> f64 {
-        match self.timing {
+    pub fn mean_square(&self) -> Dimensionless {
+        let value = match self.timing {
             BurstTiming::Continuous => 1.0,
             BurstTiming::Pulsed(train) => {
                 self.shape.integrals(train.burst_length().into_base()).1
                     / train.period().into_base()
             }
-        }
+        };
+        Dimensionless::from_base(value)
     }
 }
 
@@ -419,7 +443,7 @@ impl BurstDrive {
     }
 
     /// Envelope value `a(t)` at time `t`; see [`BurstEnvelope::at`].
-    pub fn envelope_at(&self, time: Time) -> f64 {
+    pub fn envelope_at(&self, time: Time) -> Dimensionless {
         self.envelope.at(time)
     }
 
@@ -430,7 +454,7 @@ impl BurstDrive {
     /// the result is the wrapped drive itself, unchanged, at every
     /// instant — the steady-state behaviour this module extends.
     pub fn drive_at(&self, time: Time) -> ElectricalDrive {
-        let a = self.envelope.at(time);
+        let a = self.envelope.value(time.into_base());
         match self.drive {
             ElectricalDrive::Off => ElectricalDrive::Off,
             ElectricalDrive::VoltagePerLayer(v) => {
@@ -446,8 +470,9 @@ impl BurstDrive {
     /// time-domain excitation shape, to be scaled by the caller's
     /// carrier amplitude (the wrapped drive's voltage or field). With a
     /// continuous envelope this is the bare carrier.
-    pub fn waveform_at(&self, time: Time, carrier: Frequency) -> f64 {
-        self.envelope.at(time)
-            * (core::f64::consts::TAU * carrier.into_base() * time.into_base()).cos()
+    pub fn waveform_at(&self, time: Time, carrier: Frequency) -> Dimensionless {
+        // Whole cycles drop out first, so late times keep their phase.
+        let cycles = (carrier.into_base() * time.into_base()).fract();
+        self.envelope.at(time) * (core::f64::consts::TAU * cycles).cos()
     }
 }
