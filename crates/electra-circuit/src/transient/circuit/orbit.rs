@@ -171,7 +171,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         // Weights of the event that ended the last interval.
         let mut event: Option<[f64; STATES]> = None;
         for (gates, time) in pattern {
-            self.follow(gates, *time, None, |interval, end, map| {
+            self.follow::<true>(gates, *time, None, |interval, end, map| {
                 if let Some(previous) = intervals.last() {
                     let state = &interval.start;
                     widen(state);
@@ -191,7 +191,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                         }
                     }
                 }
-                then(&mut delta, &map.delta);
+                if let Some(map) = map {
+                    then(&mut delta, &map.delta);
+                }
                 event = match end {
                     End::Time => None,
                     End::Event(weight) => Some(weight),

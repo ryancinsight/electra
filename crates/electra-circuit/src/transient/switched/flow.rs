@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 /// Exact maps of a mode over a fixed power-of-two step and its doublings. They do
 /// not depend on a duration, so one set serves every instant: the binary digits of
 /// the number of whole steps select the maps, and a Taylor series carries the state
-/// over the rest. A map is made when it is first needed.
+/// over the rest. A map is made when it is first needed. Event searches use them too.
 pub(in crate::transient) struct Flow<const N: usize> {
     step: f64,
     maps: Vec<OnceLock<Box<StateMap<N>>>>,
@@ -34,6 +34,67 @@ impl<const N: usize> Flow<N> {
         })
     }
 
+    /// Whole steps in `dt` and the rest. Both are exact, because the step is a power
+    /// of two.
+    fn split(&self, dt: Time) -> Result<(u64, f64), ModeError> {
+        let dt = step::interval(dt).map_err(|_| ModeError::Interval)?;
+        let steps = (dt / self.step).floor();
+        if steps >= f64::from(MAX_DOUBLINGS).exp2() || self.step == 0. {
+            return Err(ModeError::Interval);
+        }
+        let rest = if steps > 0. {
+            dt - steps * self.step
+        } else {
+            dt
+        };
+        Ok((steps as u64, rest))
+    }
+
+    /// Maps for a search through `total`.
+    pub(in crate::transient) fn ladder<'a>(
+        &'a self,
+        mode: &'a LinearMode<N>,
+        total: Time,
+    ) -> Result<Ladder<'a, N>, ModeError> {
+        let (steps, _) = self.split(total)?;
+        // A span below the step is searched in one step of its own.
+        let (h, short) = if steps == 0 {
+            let h = total.into_base();
+            (h, Some(mode.short(h)))
+        } else {
+            (self.step, None)
+        };
+        Ok(Ladder {
+            mode,
+            flow: self,
+            short,
+            h,
+            doublings: (u64::BITS - steps.leading_zeros()).min(MAX_DOUBLINGS - 1) as usize,
+        })
+    }
+
+    /// [`LinearMode::over`] from the maps that the flow keeps.
+    pub(in crate::transient) fn over(
+        &self,
+        mode: &LinearMode<N>,
+        dt: Time,
+    ) -> Result<StateMap<N>, ModeError> {
+        let (mut digits, rest) = self.split(dt)?;
+        // The maps of one mode commute, so their order does not matter.
+        let mut map = if rest > 0. || digits == 0 {
+            mode.short(rest)
+        } else {
+            let first = digits.trailing_zeros();
+            digits &= digits - 1;
+            *self.map(mode, first as usize)
+        };
+        while digits != 0 {
+            map = map.then(self.map(mode, digits.trailing_zeros() as usize));
+            digits &= digits - 1;
+        }
+        mode.unbalanced(&map, dt)
+    }
+
     /// State `dt` after `state`, with the accuracy of [`LinearMode::over`] but
     /// without a matrix product. `mode` is the one that the flow was made for.
     pub(in crate::transient) fn state(
@@ -45,19 +106,8 @@ impl<const N: usize> Flow<N> {
         if !state.iter().all(|v| v.is_finite()) {
             return Err(ModeError::Input);
         }
-        let dt = step::interval(dt).map_err(|_| ModeError::Interval)?;
-        // Both are exact, because the step is a power of two.
-        let steps = (dt / self.step).floor();
-        if steps >= f64::from(MAX_DOUBLINGS).exp2() || self.step == 0. {
-            return Err(ModeError::Interval);
-        }
-        let rest = if steps > 0. {
-            dt - steps * self.step
-        } else {
-            dt
-        };
+        let (mut digits, rest) = self.split(dt)?;
         let mut x: [f64; N] = std::array::from_fn(|i| state[i] / mode.scale[i]);
-        let mut digits = steps as u64;
         while digits != 0 {
             let level = digits.trailing_zeros();
             x = self.map(mode, level as usize).carry(&x);
@@ -79,6 +129,26 @@ impl<const N: usize> Flow<N> {
             Ok(end)
         } else {
             Err(ModeError::Range)
+        }
+    }
+}
+
+/// Maps of one mode over `h`, `2 h`, `4 h`, ... that resolve every time constant of
+/// the mode on the way through a span, in balanced coordinates.
+pub(in crate::transient) struct Ladder<'a, const N: usize> {
+    mode: &'a LinearMode<N>,
+    flow: &'a Flow<N>,
+    /// Map over the whole span when that is a single step.
+    short: Option<StateMap<N>>,
+    pub(super) h: f64,
+    pub(super) doublings: usize,
+}
+
+impl<const N: usize> Ladder<'_, N> {
+    pub(super) fn map(&self, level: usize) -> &StateMap<N> {
+        match &self.short {
+            Some(map) => map,
+            None => self.flow.map(self.mode, level),
         }
     }
 }

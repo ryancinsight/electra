@@ -40,6 +40,7 @@
 //! # let _ = (coil, ElectricCurrent::from_base(0.));
 //! # Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
 //! ```
+mod curve;
 mod dense;
 mod netlist;
 mod orbit;
@@ -47,6 +48,7 @@ mod phase;
 mod run;
 
 use super::ModeError;
+pub use curve::{CapacitanceCurve, InductanceCurve, StorageCurve};
 pub use netlist::{
     Capacitor, CurrentSource, Diode, Element, GROUND, Inductor, Node, Piezo, Resistor, Switch,
     SwitchedCircuit, SwitchedNetlist, VoltageSource,
@@ -71,8 +73,7 @@ pub enum CircuitError {
         /// Independent capacitor voltages plus inductor currents of the circuit.
         needed: usize,
     },
-    /// Voltage sources, or a voltage source and capacitors, form a loop.
-    /// Give the source its series resistance.
+    /// Voltage sources form a loop.
     VoltageLoop,
     /// A node has no resolvable path to the reference in this conduction pattern.
     Floating,
@@ -105,7 +106,7 @@ impl fmt::Display for CircuitError {
             Self::States { needed } => {
                 return write!(f, "circuit has {needed} independent states");
             }
-            Self::VoltageLoop => "voltage source closes a loop of sources and capacitors",
+            Self::VoltageLoop => "voltage sources form a loop",
             Self::Floating => "a node has no resolvable path to the reference",
             Self::InterruptedCurrent => "an inductor current has no path",
             Self::State => "state value is not finite or not independent",

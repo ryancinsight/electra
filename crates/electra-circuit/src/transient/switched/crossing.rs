@@ -1,7 +1,5 @@
 //! First sign change of a linear output during one mode.
-use super::{
-    LinearMode, Matrix, ModeError, STEP_NORM, StateMap, TERMS, Time, apply, dot, step, sum,
-};
+use super::{Ladder, LinearMode, Matrix, ModeError, STEP_NORM, TERMS, Time, apply, dot, step, sum};
 
 /// Halvings of one scan step.
 const SPLITS: u32 = 52;
@@ -138,25 +136,6 @@ pub(in crate::transient) struct Metric<const N: usize> {
     pub(in crate::transient) inverse: Matrix<N>,
 }
 
-/// Exact maps of one mode over `h`, `2 h`, `4 h`, ... up to a span, in balanced
-/// coordinates. A map is made when it is first needed.
-#[derive(Clone, Debug)]
-pub(in crate::transient) struct Ladder<const N: usize> {
-    h: f64,
-    doublings: usize,
-    maps: Vec<StateMap<N>>,
-}
-
-impl<const N: usize> Ladder<N> {
-    fn map(&mut self, level: usize) -> &StateMap<N> {
-        while self.maps.len() <= level {
-            let last = &self.maps[self.maps.len() - 1];
-            self.maps.push(last.then(last));
-        }
-        &self.maps[level]
-    }
-}
-
 /// An output, its state and their rates at one instant of a search.
 struct Here<const N: usize> {
     side: f64,
@@ -196,7 +175,7 @@ impl<'a, const N: usize> Ahead<'a, N> {
         }
     }
 
-    fn row(&mut self, ladder: &mut Ladder<N>, level: usize) -> &Row<N> {
+    fn row(&mut self, ladder: &Ladder<'_, N>, level: usize) -> &Row<N> {
         if self.rows.len() <= level {
             self.rows.resize(level + 1, None);
         }
@@ -223,7 +202,7 @@ impl<'a, const N: usize> Ahead<'a, N> {
     /// After the time `t` of a step the output is `weight . map` applied to what the
     /// state does from now on, so its second derivative stays below the gain of that
     /// row times the present `pace`. The value and the slope at `t` are exact.
-    fn leap(&mut self, ladder: &mut Ladder<N>, mut level: usize, here: &Here<N>) -> usize {
+    fn leap(&mut self, ladder: &Ladder<'_, N>, mut level: usize, here: &Here<N>) -> usize {
         while here.side != 0. && level < ladder.doublings {
             let span = (1_u64 << level) as f64 * ladder.h;
             if span >= here.left {
@@ -358,38 +337,11 @@ impl<const N: usize> LinearMode<N> {
         Ok(None)
     }
 
-    /// Maps that resolve every time constant of the mode, up to the span `total`.
-    /// `storage` is any earlier ladder, whose memory is used again.
-    pub(in crate::transient) fn ladder(
-        &self,
-        total: Time,
-        storage: Option<Ladder<N>>,
-    ) -> Result<Ladder<N>, ModeError> {
-        let (doublings, h) = self.resolve(total)?;
-        let mut maps = storage.map_or_else(Vec::new, |ladder| ladder.maps);
-        maps.clear();
-        maps.push(self.short(h));
-        Ok(Ladder {
-            h,
-            doublings: doublings as usize,
-            maps,
-        })
-    }
-
-    /// [`Self::over`] for the whole span `total` that the ladder was made for.
-    pub(in crate::transient) fn whole(
-        &self,
-        ladder: &mut Ladder<N>,
-        total: Time,
-    ) -> Result<StateMap<N>, ModeError> {
-        self.unbalanced(ladder.map(ladder.doublings), total)
-    }
-
     /// Sizes of the terms that add up in each state on the way through `within`.
     /// A state that swings out and returns to zero keeps the size of its swing.
     pub(in crate::transient) fn terms(
         &self,
-        ladder: &mut Ladder<N>,
+        ladder: &Ladder<'_, N>,
         state: &[f64; N],
         within: Time,
     ) -> [f64; N] {
@@ -423,7 +375,7 @@ impl<const N: usize> LinearMode<N> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::transient) fn passive_crossing(
         &self,
-        ladder: &mut Ladder<N>,
+        ladder: &Ladder<'_, N>,
         metric: &Metric<N>,
         state: &[f64; N],
         (weight, offset): (&[f64; N], f64),
@@ -462,7 +414,7 @@ impl<const N: usize> LinearMode<N> {
             if !(value.is_finite() && speed.is_finite()) {
                 return Err(ModeError::Range);
             }
-            let map = &ladder.maps[0];
+            let map = ladder.map(0);
             let sums: f64 = (0..N)
                 .map(|i| {
                     let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
