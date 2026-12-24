@@ -1,14 +1,19 @@
 //! Power MOSFET against the VDMOS model of ngspice 42. The decks `power-mosfet.cir` and
 //! `gate-charge.cir` in `examples/semiconductor` write the references.
+use electra_circuit::ElectricPotential;
 use electra_circuit::semiconductor::{
-    ChannelGain, Depletion, DepletionSpec, DiodeModel, JunctionDiode, PerVolt, Polarity,
-    PowerMosfet, PowerMosfetSpec, SaturationLaw, ThermodynamicTemperature, VoltPerKelvin,
+    ChannelGain, Depletion, DepletionSpec, DiodeModel, ElectricCharge, JunctionDiode, PerVolt,
+    Polarity, PowerMosfet, PowerMosfetSpec, SaturationLaw, ThermodynamicTemperature, VoltPerKelvin,
 };
+use electra_circuit::transient::Capacitance;
 mod ngspice;
 use ngspice::{ampere, error, farad, kelvin, number, ohm, rows, second, volt};
 
+/// Temperature in °C at which the data of the part hold in both decks.
+const NOMINAL: f64 = 60.;
+
 fn body(temperature: ThermodynamicTemperature, series: f64) -> DiodeModel {
-    let reference = kelvin(27.);
+    let reference = kelvin(NOMINAL);
     let law = SaturationLaw {
         reference,
         ..SaturationLaw::silicon()
@@ -46,7 +51,7 @@ fn spec(resistances: bool) -> PowerMosfetSpec {
         threshold_drift: VoltPerKelvin::from_base(6e-3),
         gain_exponent: number(-1.4),
         drain_exponent: number(1.7),
-        reference: kelvin(27.),
+        reference: kelvin(NOMINAL),
         ..Default::default()
     }
 }
@@ -125,7 +130,7 @@ fn gate_charge_follows_the_transient_of_ngspice() {
     let there = part.at(plateau, supply).unwrap().drain.into_base();
     assert!((there / 20. - 1.).abs() < 1e-12);
     assert!(
-        (3.8..3.95).contains(&plateau.into_base()),
+        (4.0..4.1).contains(&plateau.into_base()),
         "{}",
         plateau.into_base()
     );
@@ -150,7 +155,7 @@ fn slopes_and_capacitances_are_derivatives() {
             let channel = (p.drain + p.body).into_base();
             let [gate, drain] = p.channel.map(|v| v.into_base());
             assert!((vgs - gate - 2e-3 * channel).abs() < 1e-12);
-            let drift = 6e-3 * (353.15_f64 / 300.15).powf(1.7);
+            let drift = 6e-3 * (353.15_f64 / (NOMINAL + 273.15)).powf(1.7);
             assert!((vds - drain - (drift + 2e-3) * channel).abs() < 1e-9);
 
             let stored = |a: f64, b: f64| part.charge([volt(vgs + a), volt(vds + b)]).unwrap();
@@ -173,6 +178,131 @@ fn slopes_and_capacitances_are_derivatives() {
                 ) < 1e-6
             );
         }
+    }
+}
+
+/// The series resistances can raise the current: with a reversed drain through the channel
+/// length modulation, and in a depletion part through the mobility.
+/// `examples/semiconductor/reverse-channel.cir` writes the reference.
+#[test]
+fn resistances_that_raise_the_current_follow_ngspice() {
+    let t = kelvin(27.);
+    let blocked = || {
+        let junction = JunctionDiode::new(ampere(1e-30), number(50.), t).unwrap();
+        DiodeModel::new(junction)
+    };
+    let plain = PowerMosfetSpec {
+        transition: volt(0.1),
+        reference: t,
+        ..Default::default()
+    };
+    let first = PowerMosfetSpec {
+        threshold: volt(3.632),
+        gain: ChannelGain::from_base(17.76),
+        modulation: PerVolt::from_base(0.084),
+        triode: number(2.564),
+        drain_resistance: ohm(0.275e-3),
+        source_resistance: ohm(8.4e-3),
+        ..plain
+    };
+    let second = PowerMosfetSpec {
+        threshold: volt(-8.),
+        gain: ChannelGain::from_base(0.5),
+        modulation: PerVolt::from_base(0.02),
+        mobility: PerVolt::from_base(0.5),
+        drain_resistance: ohm(10e-3),
+        source_resistance: ohm(50e-3),
+        ..plain
+    };
+    let bare = |spec: PowerMosfetSpec| PowerMosfetSpec {
+        drain_resistance: ohm(0.),
+        source_resistance: ohm(0.),
+        ..spec
+    };
+    let build = |spec| PowerMosfet::new(&spec, blocked(), t).unwrap();
+    let parts = [first, second].map(build);
+    let channels = [first, second].map(|spec| build(bare(spec)));
+    let reference = include_str!("../../../examples/semiconductor/reverse-channel.dat");
+    let (mut worst, mut raised) = (0_f64, [0; 2]);
+    for [_, vg1, vd1, id1, vg2, vd2, id2] in rows(reference) {
+        for (k, [gate, drain, want]) in [[vg1, vd1, id1], [vg2, vd2, id2]].into_iter().enumerate() {
+            let point = parts[k].at(volt(gate), volt(drain)).unwrap();
+            let got = point.drain.into_base();
+            worst = worst.max(error(got, want, 1e-3));
+            // The channel alone carries the same current at the voltages inside.
+            let [inner_gate, inner_drain] = point.channel;
+            let inside = channels[k]
+                .at(inner_gate, inner_drain)
+                .unwrap()
+                .drain
+                .into_base();
+            assert!(
+                (inside - got).abs() <= 1e-10 * got.abs(),
+                "{gate} {drain}: {got} {inside}"
+            );
+            let ideal = channels[k]
+                .at(volt(gate), volt(drain))
+                .unwrap()
+                .drain
+                .into_base();
+            raised[k] += usize::from(got.abs() > 1.001 * ideal.abs());
+        }
+    }
+    println!("largest error {worst:e}, raised {raised:?}");
+    assert!(worst < 1e-8, "{worst:e}");
+    assert!(raised.iter().all(|&n| n > 0), "{raised:?}");
+}
+
+/// The charges are typed functions of one voltage that rise, as a capacitor with a curve
+/// needs them, and make up the charges of the whole part.
+#[test]
+fn charges_are_curves_over_their_own_voltage() {
+    /// Capacitance between the ends of equal pieces, from the difference of the charge.
+    fn slopes(
+        [low, high]: [ElectricPotential; 2],
+        pieces: u32,
+        mut stored: impl FnMut(ElectricPotential) -> ElectricCharge,
+    ) -> Vec<Capacitance> {
+        let step = (high - low) / f64::from(pieces);
+        let at = |k: u32| low + step * f64::from(k);
+        (0..pieces)
+            .map(|k| (stored(at(k + 1)) - stored(at(k))) / step)
+            .collect()
+    }
+    let t = kelvin(27.);
+    let layer = Depletion::new(&DepletionSpec {
+        zero_bias: farad(1e-9),
+        ..Default::default()
+    })
+    .unwrap();
+    for (polarity, sign) in [(Polarity::N, 1.), (Polarity::P, -1.)] {
+        let spec = PowerMosfetSpec {
+            polarity,
+            ..spec(true)
+        };
+        let part = PowerMosfet::new(&spec, body(t, 0.), t).unwrap();
+        // The junctions block below zero, and that of the part from drain to source above.
+        let blocked = [volt(-40.), volt(0.5)];
+        let drain = if sign > 0. {
+            [volt(-0.5), volt(40.)]
+        } else {
+            blocked
+        };
+        let curves = [
+            slopes(blocked, 81, |v| part.gate_drain_charge(v).unwrap().charge),
+            slopes(drain, 81, |v| part.drain_source_charge(v).unwrap().charge),
+            slopes(blocked, 81, |v| layer.at(v).unwrap().charge),
+        ];
+        assert!(curves.iter().flatten().all(|&c| c > farad(0.)));
+        let whole = part.charge([volt(sign * 4.), volt(sign * 30.)]).unwrap();
+        let gate_drain = part.gate_drain_charge(volt(sign * -26.)).unwrap();
+        let drain_source = part.drain_source_charge(volt(sign * 30.)).unwrap();
+        assert_eq!(
+            (whole.gate_drain, whole.drain_source),
+            (gate_drain, drain_source)
+        );
+        assert!(sign * drain_source.charge.into_base() > 0.);
+        assert!(sign * gate_drain.charge.into_base() < 0.);
     }
 }
 

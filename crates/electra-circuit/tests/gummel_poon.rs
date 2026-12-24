@@ -33,7 +33,7 @@ fn real() -> BipolarSpec {
         transit_current: ampere(0.1),
         gain_exponent: number(1.5),
         law: SaturationLaw {
-            reference: kelvin(27.),
+            reference: kelvin(50.),
             gap: volt(1.17),
             exponent: number(3.2),
         },

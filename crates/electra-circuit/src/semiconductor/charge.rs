@@ -47,6 +47,9 @@ impl Default for DepletionSpec {
     }
 }
 
+/// Temperature in kelvin to which SPICE refers its capacitance law, 27 °C.
+const ROOM: f64 = 300.15;
+
 /// Depletion charge of a junction at one temperature:
 /// `C(v) = C₀ / (1 − v/V_j)^m` below `FC · V_j`, and its tangent above, as in SPICE.
 ///
@@ -98,8 +101,9 @@ impl Depletion {
 
     /// Move the data from `reference` to `temperature` with the law of SPICE for silicon.
     ///
-    /// The built-in potential follows the gap `1.16 V − 0.702 mV/K · T² / (T + 1108 K)` and
-    /// the intrinsic density. The capacitance follows `1 + m (4·10⁻⁴/K · ΔT + 1 − V_j(T)/V_j)`.
+    /// The built-in potential V_j follows the gap `1.16 V − 0.702 mV/K · T² / (T + 1108 K)` and
+    /// the intrinsic density. The capacitance goes from the reference to 27 °C and from there
+    /// to T, each time with `1 + m (4·10⁻⁴/K · (T − 300.15 K) + 1 − V_j(T)/V_j(300.15 K))`.
     /// Returns `None` where the built-in potential is gone, above 500 °C for 0.8 V.
     pub fn at_temperature(
         spec: &DepletionSpec,
@@ -111,17 +115,23 @@ impl Depletion {
         if !(t > 0. && t.is_finite() && t0 > 0. && t0.is_finite()) {
             return None;
         }
-        let rise = (t - t0) / t0;
-        let built_in = nominal.built_in
-            + (nominal.built_in - silicon_gap(t0)) * rise
-            + (silicon_gap(t) - silicon_gap(t0))
-            - 3. * thermal_voltage(t) * rise.ln_1p();
-        let growth = 1.
-            + nominal.grading
-                * (4e-4 * (t - t0) - (built_in - nominal.built_in) / nominal.built_in);
-        (built_in > 0. && growth > 0.).then_some(Self {
-            zero_bias: nominal.zero_bias * growth,
-            built_in,
+        let built_in = |t: f64| {
+            let rise = (t - t0) / t0;
+            nominal.built_in
+                + (nominal.built_in - silicon_gap(t0)) * rise
+                + (silicon_gap(t) - silicon_gap(t0))
+                - 3. * thermal_voltage(t) * rise.ln_1p()
+        };
+        let room = built_in(ROOM);
+        // Capacitance over that at 27 °C.
+        let growth = |t: f64, built_in: f64| {
+            1. + nominal.grading * (4e-4 * (t - ROOM) - (built_in - room) / room)
+        };
+        let moved = built_in(t);
+        let [from, to] = [growth(t0, nominal.built_in), growth(t, moved)];
+        (moved > 0. && room > 0. && from > 0. && to > 0.).then_some(Self {
+            zero_bias: nominal.zero_bias * (to / from),
+            built_in: moved,
             ..nominal
         })
     }

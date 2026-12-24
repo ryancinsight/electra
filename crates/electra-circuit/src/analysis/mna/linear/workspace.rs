@@ -18,11 +18,11 @@ impl Workspace {
         // Smaller bases cover the entire point budget and cannot force an
         // earlier restart. Retries and corrections use the remaining budget.
         let workspace = match max_iterations {
-            1 => GmresWorkspace::new(&Host, n).map(Self::One),
-            2 => GmresWorkspace::new(&Host, n).map(Self::Two),
-            3..=4 => GmresWorkspace::new(&Host, n).map(Self::Four),
-            5..=8 => GmresWorkspace::new(&Host, n).map(Self::Eight),
-            _ => GmresWorkspace::new(&Host, n).map(Self::Standard),
+            1 => GmresWorkspace::new_unpreconditioned(&Host, n).map(Self::One),
+            2 => GmresWorkspace::new_unpreconditioned(&Host, n).map(Self::Two),
+            3..=4 => GmresWorkspace::new_unpreconditioned(&Host, n).map(Self::Four),
+            5..=8 => GmresWorkspace::new_unpreconditioned(&Host, n).map(Self::Eight),
+            _ => GmresWorkspace::new_unpreconditioned(&Host, n).map(Self::Standard),
         };
         workspace.map_err(MnaError::Backend)
     }
@@ -63,7 +63,7 @@ fn solve<const WIDTH: usize>(
 #[cfg(test)]
 mod tests {
     use super::{Host, LinearOperator, RESTART, Workspace, solve};
-    use athena_core::{ConvergencePolicy, GmresWorkspace};
+    use athena_core::{AbsoluteTolerance, ConvergencePolicy, GmresWorkspace, RelativeTolerance};
 
     struct Diagonal([f64; 20]);
 
@@ -95,7 +95,12 @@ mod tests {
             // exercises reuse with shorter budgets and different tolerances.
             for remaining in (1..=budget).rev() {
                 let tolerance = if remaining == budget { 1e-16 } else { 1e-5 };
-                let policy = ConvergencePolicy::new(0., tolerance, remaining).unwrap();
+                let policy = ConvergencePolicy::new(
+                    AbsoluteTolerance::from_residual_units(0.),
+                    RelativeTolerance::from_ratio(tolerance),
+                    remaining,
+                )
+                .unwrap();
                 let reference = solve(&mut standard, &op, &rhs, &mut expected, policy).unwrap();
                 let result = workspace.solve(&op, &rhs, &mut actual, policy).unwrap();
                 assert_eq!(result, reference, "budget {budget}, remaining {remaining}");

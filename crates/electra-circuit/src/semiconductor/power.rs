@@ -238,15 +238,14 @@ impl PowerMosfet {
         let current = if whole == 0. || ideal[0] == 0. {
             ideal[0]
         } else {
-            // The resistances take voltage in proportion to the current, which only lowers
-            // it: the current lies between zero and the smaller of two bounds.
-            let bound = if ideal[0].abs() < (drain / whole).abs() {
-                ideal[0]
-            } else {
-                drain / whole
-            };
-            let bounds = [bound.min(0.), bound.max(0.)];
-            root::rising(bounds, bound, |i| {
+            // With no current the resistances take nothing, and at `drain / whole` they take the
+            // whole drain voltage. The current lies between, but not always below that of the
+            // channel alone: less voltage can raise the prefactor for a reversed drain, and
+            // the mobility of a depletion part.
+            let most = drain / whole;
+            let bounds = [most.min(0.), most.max(0.)];
+            let start = ideal[0].clamp(bounds[0], bounds[1]);
+            root::rising(bounds, start, |i| {
                 let [gate, drain] = inner(i);
                 let [current, gm, gds] = self.channel(gate, drain);
                 (i - current, 1. + gm * source + gds * whole)
@@ -324,16 +323,32 @@ impl PowerMosfet {
     /// Charges at the voltages across the channel, as [`PowerMosfetPoint::channel`] gives
     /// them. The body diode takes the same drain voltage, without its own series resistance.
     pub fn charge(&self, [gate, drain]: [ElectricPotential; 2]) -> Option<PowerMosfetCharge> {
-        let [gate, drain] = [gate, drain].map(|v| self.sign * v.into_base());
-        let mirrored = |(charge, capacitance): (f64, f64)| {
-            ChargePoint::from_base((self.sign * charge, capacitance))
-        };
-        let diode = self.body.charge(ElectricPotential::from_base(-drain))?;
+        let source = (self.gate_source * gate.into_base(), self.gate_source);
         Some(PowerMosfetCharge {
-            gate_source: mirrored((self.gate_source * gate, self.gate_source))?,
-            gate_drain: mirrored(self.miller(gate - drain))?,
-            drain_source: mirrored((-diode.charge.into_base(), diode.capacitance.into_base()))?,
+            gate_source: ChargePoint::from_base(source)?,
+            gate_drain: self.gate_drain_charge(gate - drain)?,
+            drain_source: self.drain_source_charge(drain)?,
         })
+    }
+
+    /// Charge between gate and drain at the voltage between these two.
+    ///
+    /// The charge rises with the voltage, so it can define a capacitor that depends on its
+    /// own voltage. So can [`PowerMosfet::drain_source_charge`], [`DiodeModel::charge`] and
+    /// [`Depletion::at`](super::Depletion::at).
+    pub fn gate_drain_charge(&self, voltage: ElectricPotential) -> Option<ChargePoint> {
+        let (charge, capacitance) = self.miller(self.sign * voltage.into_base());
+        ChargePoint::from_base((self.sign * charge, capacitance))
+    }
+
+    /// Charge between drain and source at the voltage between these two, from the depletion
+    /// layer and the transit time of the body diode.
+    pub fn drain_source_charge(&self, voltage: ElectricPotential) -> Option<ChargePoint> {
+        // The cathode of the body diode is the drain of an N-channel part.
+        let junction = ElectricPotential::from_base(-self.sign * voltage.into_base());
+        let diode = self.body.charge(junction)?;
+        let charge = -self.sign * diode.charge.into_base();
+        ChargePoint::from_base((charge, diode.capacitance.into_base()))
     }
 
     /// Gate voltage at which the drain carries `load` with the full `supply` across it. The

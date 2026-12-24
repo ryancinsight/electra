@@ -1,12 +1,12 @@
 Diode with series resistance and stored charge, over temperature
-* Rows of diode-charge.dat: temperature, terminal voltage, junction voltage, current,
-* conductance at the terminals, and junction capacitance.
+* The data of the diode hold at 40 C. Rows of diode-charge.dat: temperature, terminal voltage,
+* junction voltage, current, conductance at the terminals, and junction capacitance.
 V1 a 0 0
 D1 a 0 fast
 V2 b 0 0
 D2 b 0 inner
-.model fast D(IS=3e-10 N=1.7 RS=0.04 EG=1.11 XTI=3 CJO=0 TT=0)
-.model inner D(IS=3e-10 N=1.7 EG=1.11 XTI=3 CJO=210p VJ=0.55 M=0.38 FC=0.5 TT=25n)
+.model fast D(IS=3e-10 N=1.7 RS=0.04 EG=1.11 XTI=3 CJO=0 TT=0 TNOM=40)
+.model inner D(IS=3e-10 N=1.7 EG=1.11 XTI=3 CJO=210p VJ=0.55 M=0.38 FC=0.5 TT=25n TNOM=40)
 .options gmin=1e-20 reltol=1e-9 abstol=1e-16 vntol=1e-12
 .control
 set numdgt=16
