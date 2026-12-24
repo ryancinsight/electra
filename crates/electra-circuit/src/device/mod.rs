@@ -19,14 +19,12 @@ impl Controlled {
 
     pub fn response(
         self,
-        potential: impl Fn(usize) -> ElectricPotential,
+        drop: impl Fn(usize, usize) -> ElectricPotential,
         current: impl Fn(usize) -> ElectricCurrent,
     ) -> SourceValue {
         match self {
-            Self::VoltageGain([a, b], k) => SourceValue::Voltage((potential(a) - potential(b)) * k),
-            Self::Transconductance([a, b], g) => {
-                SourceValue::Current(g * (potential(a) - potential(b)))
-            }
+            Self::VoltageGain([a, b], k) => SourceValue::Voltage(drop(a, b) * k),
+            Self::Transconductance([a, b], g) => SourceValue::Current(g * drop(a, b)),
             Self::CurrentGain(s, k) => SourceValue::Current(current(s) * k),
             Self::Transresistance(s, r) => SourceValue::Voltage(r * current(s)),
         }

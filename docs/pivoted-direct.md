@@ -34,6 +34,8 @@ The provider correction returns the pivot-required diagnostic on the first requi
 
 ## Sweep cost and operating limit
 
+The timings below were taken before every direct solution was [corrected against the assembled equations](sparse-direct.md#method). With at least one correction, each sweep point now needs two or more substitutions. In one check at about 240 unknowns this made a point about 2.5 times slower. Setup is unchanged.
+
 Measurements used Rust 1.95.0 in release mode on macOS arm64. Each four-device cell has a grounded supply, two resistors and a floating voltage source. The sweep drives the first supply through 101 points from 0 to 10 V. Times are medians of nine uninstrumented executions after warm-up. Peak heap is the maximum of live requested bytes above the parsed circuit, measured separately with a counting system allocator. It excludes parsing, allocator overhead and process RSS. Setup includes operator construction and factorization. Each successful row had zero allocations while advancing the sweep.
 
 | Elements | Unknowns | Direct setup / total | Direct peak / setup allocations | Published dispatcher setup / total | Dispatcher peak / setup allocations |

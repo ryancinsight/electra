@@ -11,16 +11,17 @@ pub(in crate::analysis::mna) struct Pivot {
     lower: u32,
 }
 
-/// `L` and `U` by elimination step. A step stands for its pivot's row in `L` and for
+/// `L` and `U` by elimination step. While they grow, entries name rows and columns of the
+/// matrix. After [`Factors::renumber`], a step stands for its pivot's row in `L` and for
 /// its pivot's column in `U`, so both solutions work in place on one vector that they
 /// cross almost in order.
 #[derive(Default)]
 pub(in crate::analysis::mna) struct Factors {
     pub pivots: Vec<Pivot>,
     /// Entries of each pivot row in columns eliminated later.
-    pub(super) upper: Vec<CompactEntry>,
+    pub upper: Vec<CompactEntry>,
     /// Rows updated by each pivot, with their multipliers.
-    pub(super) lower: Vec<CompactEntry>,
+    pub lower: Vec<CompactEntry>,
 }
 
 fn take<'a>(entries: &mut &'a [CompactEntry], count: u32) -> &'a [CompactEntry] {
@@ -35,8 +36,7 @@ fn take_last<'a>(entries: &mut &'a [CompactEntry], count: u32) -> &'a [CompactEn
     last
 }
 
-/// Sum of the terms with the values in `x`.
-pub(super) fn known(entries: &[CompactEntry], x: &[f64]) -> f64 {
+fn known(entries: &[CompactEntry], x: &[f64]) -> f64 {
     entries
         .iter()
         .map(|e| e.value() * x[e.index() as usize])
@@ -58,7 +58,7 @@ fn relabel(entries: &mut Vec<CompactEntry>, steps: &[u32]) {
 
 impl Factors {
     /// Close a step with the last `upper` and `lower` entries.
-    pub(super) fn push(&mut self, row: usize, column: u32, value: f64, upper: usize, lower: usize) {
+    pub fn push(&mut self, row: usize, column: u32, value: f64, upper: usize, lower: usize) {
         self.pivots.push(Pivot {
             row: row as u32,
             column,

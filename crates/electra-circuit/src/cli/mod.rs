@@ -5,7 +5,7 @@ use electra_circuit::{
 };
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str = "usage: electra {op|dc} FILE [--solver reduced|mna|direct] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
+const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
 
 pub(super) enum Mode {
     OperatingPoint,
@@ -104,16 +104,28 @@ impl Settings {
             volts,
             iterations,
         } = self;
-        if controlled && solver == Some(Kind::Reduced) {
-            return Err("controlled sources require the MNA solver".into());
-        }
         let defaults = SolveOptions::default();
         let options = SolveOptions {
             absolute: absolute.unwrap_or(defaults.absolute),
             relative: relative.unwrap_or(defaults.relative),
             max_sweeps: budget.unwrap_or(defaults.max_sweeps),
         };
-        let kind = solver.unwrap_or(if controlled { Kind::Mna } else { Kind::Reduced });
+        // The direct solver is the default. A budget selects the solver that it belongs to.
+        let kind = solver.unwrap_or(if iterations.is_some() {
+            Kind::Mna
+        } else if budget.is_some() {
+            Kind::Reduced
+        } else {
+            Kind::Direct
+        });
+        if controlled && kind == Kind::Reduced {
+            return Err(if solver.is_none() {
+                "controlled sources require the direct or MNA solver; --max-sweeps belongs to the reduced solver"
+            } else {
+                "controlled sources require the direct or MNA solver"
+            }
+            .into());
+        }
         if kind == Kind::Direct && (budget.is_some() || iterations.is_some()) {
             return Err("--solver direct takes no iteration budget".into());
         }
