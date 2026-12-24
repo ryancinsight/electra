@@ -1,8 +1,9 @@
 //! Follow a switched circuit through the events that it decides itself.
 use super::{
-    CircuitError, CurrentOutput, Element, Node, Phase, Switch, SwitchedCircuit,
-    phase::{Change, Guard, value},
+    CircuitError, Element, Node, Phase, Switch, SwitchedCircuit,
+    phase::{Change, Guard, Sized, value},
 };
+use crate::transient::switched::NOISE;
 use crate::{ElectricCurrent, ElectricPotential, transient::Time};
 use aequitas::systems::si::quantities::Energy;
 
@@ -92,14 +93,14 @@ pub enum Level {
     Current(Element, ElectricCurrent),
 }
 
-/// Relative size below which a guard, a current balance or a rate counts as zero,
-/// measured against the largest values seen in the run.
-const ZERO: f64 = 1e-10;
-/// Widest band around zero that is tried.
-const COARSE: f64 = 1e-5;
 const MAX_EVENTS: u32 = 100_000;
-/// Samples per interval for the size of each state.
-const SAMPLES: u32 = 8;
+/// Part of the largest inductor current below which a rest that has no path counts
+/// as zero.
+const LEFT: f64 = 1e-10;
+/// Events in a row without any time between them.
+const MAX_STALLED: u32 = 64;
+/// Largest number of conduction patterns that a tie is searched through.
+const MAX_PATTERNS: u32 = 4096;
 
 /// How an interval ended.
 pub(super) enum End<const N: usize> {
@@ -114,13 +115,16 @@ pub(super) enum End<const N: usize> {
 pub struct Run<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     state: [f64; STATES],
-    /// Largest magnitude of each state so far.
+    /// Largest terms that added up in each state so far.
     reach: [f64; STATES],
+    /// Rounding error of each state: the largest so far.
+    noise: [f64; STATES],
 }
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Conduction pattern with the given switches closed, the others open and
-    /// every diode blocking. Switches of another circuit are ignored.
+    /// every diode blocking. A handle names a part by its position, so use only
+    /// switches of the netlist that this circuit was prepared from.
     pub fn gates(&self, closed: &[Switch]) -> Conduction {
         let state = |k| {
             if closed.contains(&Switch(k)) {
@@ -140,10 +144,16 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         if !state.iter().all(|v| v.is_finite()) {
             return Err(CircuitError::State);
         }
+        // No state holds more than the stored energy, whose rounding error comes
+        // with a state that was computed before.
+        let twice = 2. * self.stored_energy(&state).into_base();
+        let reach: [f64; STATES] =
+            std::array::from_fn(|i| (twice * self.metric.inverse[i][i]).max(0.).sqrt());
         Ok(Run {
             circuit: self,
             state,
-            reach: state.map(f64::abs),
+            reach,
+            noise: reach.map(|v| relative::<STATES>() * v),
         })
     }
 
@@ -160,14 +170,23 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     }
 }
 
-/// Size of the terms in `weight . x + offset` for states of size `reach`.
-fn size<const N: usize>(weight: &[f64; N], offset: f64, reach: &[f64; N]) -> f64 {
-    weight
-        .iter()
-        .zip(reach)
-        .map(|(w, r)| (w * r).abs())
-        .sum::<f64>()
-        + offset.abs()
+/// Relative rounding error of a guard. The event search uses four times as much,
+/// so a guard that it reports is also decided here.
+fn relative<const N: usize>() -> f64 {
+    0.25 * NOISE * N as f64
+}
+
+fn weighted<const N: usize>(weight: &[f64; N], size: &[f64; N]) -> f64 {
+    weight.iter().zip(size).map(|(w, s)| (w * s).abs()).sum()
+}
+
+/// How a conduction pattern fits a state.
+enum Fit {
+    Good,
+    /// This condition fails.
+    Wrong(Change),
+    /// Every condition holds, but an inductor current has no path.
+    Interrupted,
 }
 
 impl<'a, const STATES: usize> Run<'a, STATES> {
@@ -202,95 +221,165 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         Ok(crossed.then_some(time))
     }
 
-    /// Sign of the first term that is not zero among the voltage impulse, the
-    /// value and the derivatives of a guard. An interrupted current moves to the
-    /// coupled windings at once, so the value is taken after that jump.
-    fn sign(
-        &self,
-        phase: &Phase<'_, STATES>,
-        guard: &Guard<STATES>,
-        interrupted: bool,
-        zero: f64,
-    ) -> f64 {
-        let decide = |y: f64, scale: f64| {
-            if y.abs() > zero * scale {
-                y.signum()
-            } else {
-                0.
-            }
-        };
-        let mut state = self.state;
-        if interrupted {
-            for (value, change) in state.iter_mut().zip(phase.correction(&self.state)) {
-                *value += change;
-            }
-            let (w, d) = &guard.impulse;
-            let sign = {
-                let (w_size, d_size) = &guard.impulse_size;
-                decide(
-                    value(w, *d, &self.state),
-                    size(w_size, *d_size, &self.reach),
-                )
-            };
-            if sign != 0. {
-                return sign;
-            }
-        }
-        let sign = decide(
-            value(&guard.weight, guard.offset, &state),
-            size(&guard.size.0, guard.size.1, &self.reach),
-        );
-        if sign != 0. {
-            return sign;
+    /// Sign of the first term beyond rounding among the value and the derivatives
+    /// of a guard at `state`, which counts as exact.
+    fn sign(phase: &Phase<'_, STATES>, guard: &Guard<STATES>, state: &[f64; STATES]) -> f64 {
+        let (output, relative) = (&guard.output, relative::<STATES>());
+        let y = output.at(state);
+        if y.abs() > relative * output.terms(state) {
+            return y.signum();
         }
         let (a, b) = phase.mode().equations();
-        let mut slope = phase.mode().rate(&state);
-        let mut scale: [f64; STATES] = std::array::from_fn(|i| size(&a[i], b[i], &self.reach));
+        let mut slope = phase.mode().rate(state);
+        let mut error: [f64; STATES] =
+            std::array::from_fn(|i| relative * (weighted(&a[i], state) + b[i].abs()));
         for _ in 0..=STATES {
-            let sign = decide(
-                value(&guard.weight, 0., &slope),
-                size(&guard.size.0, 0., &scale),
-            );
-            if sign != 0. {
-                return sign;
+            let y = value(&output.weight, 0., &slope);
+            let noise =
+                relative * weighted(&output.size.0, &slope) + weighted(&output.weight, &error);
+            if y.abs() > noise {
+                return y.signum();
             }
+            error = std::array::from_fn(|i| {
+                relative * weighted(&a[i], &slope) + weighted(&a[i], &error)
+            });
             slope = std::array::from_fn(|i| value(&a[i], 0., &slope));
-            scale = std::array::from_fn(|i| size(&a[i], 0., &scale));
         }
         0.
     }
 
-    /// Diodes and current limits that agree with the state. Changing the first
-    /// violated condition each time ends for passive circuits without visiting a
-    /// pattern twice (Murty's rule). A repeat therefore means that a condition
-    /// sits on its limit within rounding, and the search starts again with a
-    /// wider band around zero.
-    fn settle(&self, conduction: &mut Conduction) -> Result<Phase<'a, STATES>, CircuitError> {
-        let mut zero = ZERO;
-        while zero < COARSE {
-            let mut seen = vec![conduction.clone()];
-            loop {
-                let phase = self.circuit.phase(conduction)?;
-                let interrupted = phase.excess.iter().any(|(w, d)| {
-                    value(w, *d, &self.state).abs() > zero * size(w, *d, &self.reach)
-                });
-                let wrong = phase
-                    .guards()
-                    .into_iter()
-                    .find(|guard| self.sign(&phase, guard, interrupted, zero) > 0.);
-                match wrong {
-                    Some(guard) => conduction.apply(guard.change),
-                    None if interrupted => return Err(CircuitError::InterruptedCurrent),
-                    None => return Ok(phase),
+    /// Whether an inductor current has no path in a phase.
+    fn interrupted(&self, phase: &Phase<'_, STATES>) -> bool {
+        phase.excess.iter().any(|(w, d)| {
+            let size = weighted(w, &self.reach) + d.abs();
+            let noise = weighted(w, &self.noise).clamp(LEFT * size, 10. * LEFT * size);
+            value(w, *d, &self.state).abs() > noise
+        })
+    }
+
+    /// Compare the state with every condition of a phase. An interrupted current
+    /// makes a voltage impulse, whose sign comes first, and moves to the coupled
+    /// windings at once, so the other terms are taken after that jump.
+    fn fit(&self, phase: &Phase<'_, STATES>) -> Fit {
+        let interrupted = self.interrupted(phase);
+        let change = phase.correction(&self.state);
+        let state = std::array::from_fn(|i| self.state[i] + change[i]);
+        let wrong = phase.guards().into_iter().find(|guard| {
+            if interrupted {
+                let impulse = &guard.impulse;
+                let y = impulse.at(&self.state);
+                let noise = weighted(&impulse.weight, &self.noise)
+                    + relative::<STATES>() * impulse.terms(&self.state);
+                if y.abs() > noise {
+                    return y > 0.;
                 }
-                if seen.contains(conduction) {
-                    break;
-                }
-                seen.push(conduction.clone());
             }
-            zero *= 10.;
+            Self::sign(phase, guard, &state) > 0.
+        });
+        match wrong {
+            Some(guard) => Fit::Wrong(guard.change),
+            None if interrupted => Fit::Interrupted,
+            None => Fit::Good,
         }
-        Err(CircuitError::Conduction)
+    }
+
+    /// Diodes and current limits that agree with the state.
+    ///
+    /// Changing the first condition that fails ends for passive circuits without
+    /// visiting a pattern twice (Murty's rule), unless rounding decides a
+    /// condition that sits on its limit. Every pattern is then compared.
+    fn settle(&self, conduction: &mut Conduction) -> Result<Phase<'a, STATES>, CircuitError> {
+        let mut seen = vec![conduction.clone()];
+        loop {
+            let phase = match self.circuit.phase(conduction) {
+                Err(CircuitError::Floating) => break,
+                phase => phase?,
+            };
+            match self.fit(&phase) {
+                Fit::Good => return Ok(phase),
+                Fit::Wrong(change) => conduction.apply(change),
+                Fit::Interrupted => break,
+            }
+            if seen.contains(conduction) {
+                break;
+            }
+            seen.push(conduction.clone());
+        }
+        self.search(conduction)
+    }
+
+    /// Compare the state with every pattern of the diodes and closed limited
+    /// switches. Among patterns that all fail by rounding only, the closest wins;
+    /// the event search corrects it as soon as a condition fails beyond rounding.
+    fn search(&self, conduction: &mut Conduction) -> Result<Phase<'a, STATES>, CircuitError> {
+        let limited: Vec<usize> = (0..conduction.switches.len())
+            .filter(|&k| {
+                self.circuit.parts.switches[k].value.limit.is_some()
+                    && conduction.switches[k] != SwitchState::Open
+            })
+            .collect();
+        let count = u32::try_from(conduction.diodes.len())
+            .ok()
+            .and_then(|n| 2_u32.checked_pow(n))
+            .zip(
+                u32::try_from(limited.len())
+                    .ok()
+                    .and_then(|n| 3_u32.checked_pow(n)),
+            )
+            .and_then(|(d, s)| d.checked_mul(s))
+            .filter(|&n| n <= MAX_PATTERNS)
+            .ok_or(CircuitError::Conduction)?;
+        let (mut interrupted, mut solved) = (false, false);
+        let mut close: Option<(f64, Phase<'a, STATES>)> = None;
+        for index in 0..count {
+            let mut code = index;
+            for on in &mut conduction.diodes {
+                *on = code % 2 == 1;
+                code /= 2;
+            }
+            for &k in &limited {
+                conduction.switches[k] = [
+                    SwitchState::Closed,
+                    SwitchState::Forward,
+                    SwitchState::Reverse,
+                ][(code % 3) as usize];
+                code /= 3;
+            }
+            let phase = match self.circuit.phase(conduction) {
+                Err(CircuitError::Floating) => continue,
+                phase => phase?,
+            };
+            solved = true;
+            match self.fit(&phase) {
+                Fit::Good => return Ok(phase),
+                Fit::Interrupted => interrupted = true,
+                Fit::Wrong(_) => {
+                    if self.interrupted(&phase) {
+                        continue;
+                    }
+                    let worst = phase
+                        .guards()
+                        .iter()
+                        .map(|g| g.output.at(&self.state) / g.output.terms(&self.state))
+                        .fold(0., f64::max);
+                    // Within what the event search takes as zero.
+                    if worst <= 4. * relative::<STATES>()
+                        && close.as_ref().is_none_or(|c| worst < c.0)
+                    {
+                        close = Some((worst, phase));
+                    }
+                }
+            }
+        }
+        match close {
+            Some((_, phase)) => {
+                *conduction = phase.conduction().clone();
+                Ok(phase)
+            }
+            None if !solved => Err(CircuitError::Floating),
+            None if interrupted => Err(CircuitError::InterruptedCurrent),
+            None => Err(CircuitError::Conduction),
+        }
     }
 
     /// Move through `duration` or to the stop level. Reports each interval with
@@ -304,58 +393,59 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     ) -> Result<(Time, bool), CircuitError> {
         let mut conduction = gates.clone();
         let mut left = duration;
+        // Side of the stop level, zero until the output leaves it.
+        let mut side = 0.;
+        let mut stalled = 0;
         for _ in 0..MAX_EVENTS {
             let phase = self.settle(&mut conduction)?;
             let change = phase.correction(&self.state);
             let start: [f64; STATES] = std::array::from_fn(|i| self.state[i] + change[i]);
             let mode = phase.mode();
             let ladder = mode.ladder(left)?;
-            let find = |weight: &[f64; STATES], offset: f64, within: Time| {
+            let find = |output: &Sized<STATES>, side: f64, within: Time| {
                 let metric = &self.circuit.metric;
-                mode.passive_crossing(&ladder, metric, &start, weight, offset, within)
+                let line = (&output.weight, output.offset);
+                mode.passive_crossing(&ladder, metric, &start, line, &output.size, side, within)
             };
             // The first event among the guards and the stop level.
             let mut first: Option<(Time, [f64; STATES])> = None;
             let mut stopped = false;
             for guard in phase.guards() {
                 let within = first.map_or(left, |f| f.0);
-                if let Some(t) = find(&guard.weight, guard.offset, within)? {
-                    first = Some((t, guard.weight));
+                if let (Some(t), _) = find(&guard.output, -1., within)? {
+                    first = Some((t, guard.output.weight));
                 }
             }
-            if let Some(level) = stop {
-                let (weight, offset) = match level {
-                    Level::Voltage(a, b, at) => {
-                        let out = phase.voltage(a, b)?;
-                        (out.weight, out.offset - at.into_base())
-                    }
-                    Level::Current(part, at) => {
-                        let out: CurrentOutput<STATES> = phase.current(part)?;
-                        (out.weight, out.offset - at.into_base())
-                    }
-                };
+            let level = stop.map(|level| phase.distance(level)).transpose()?;
+            if let Some(output) = &level {
                 let within = first.map_or(left, |f| f.0);
-                if let Some(t) = find(&weight, offset, within)? {
-                    first = Some((t, weight));
+                let (crossed, last) = find(output, side, within)?;
+                side = last;
+                if let Some(t) = crossed {
+                    first = Some((t, output.weight));
                     stopped = true;
                 }
             }
             let time = first.map_or(left, |f| f.0);
-            let part = mode.over(time * (1. / f64::from(SAMPLES)))?;
-            let mut x = start;
-            for _ in 0..SAMPLES {
-                // The terms that add up in a state set its rounding error, also
-                // when the state itself stays near zero.
-                for (i, reach) in self.reach.iter_mut().enumerate() {
-                    *reach = reach.max(size(&part.delta[i], part.gamma[i], &x));
-                }
-                x = part.apply(&x)?;
-                for (reach, x) in self.reach.iter_mut().zip(x) {
-                    *reach = reach.max(x.abs());
+            let map = mode.over(time)?;
+            let relative = map.noise.max(relative::<STATES>());
+            for (i, terms) in mode.terms(&ladder, &start, time).into_iter().enumerate() {
+                self.reach[i] = self.reach[i].max(terms);
+                self.noise[i] = self.noise[i].max(relative * terms);
+            }
+            self.state = map.apply(&start)?;
+            left = Time::from_base((left - time).into_base().max(0.));
+            if let (Some(output), false) = (&level, stopped) {
+                let y = output.at(&self.state);
+                let noise = weighted(&output.weight, &self.noise)
+                    + 4. * relative * output.terms(&self.state);
+                if y.abs() > noise {
+                    side = y.signum();
+                } else if side != 0. && first.is_some() {
+                    // The event that ended the interval sits on the level itself.
+                    stopped = true;
                 }
             }
-            self.state = mode.over(time)?.apply(&start)?;
-            left = Time::from_base((left - time).into_base().max(0.));
             let interval = Interval {
                 phase,
                 start,
@@ -370,6 +460,14 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             if stopped {
                 return Ok((duration - left, true));
+            }
+            stalled = if time.into_base() > 0. {
+                0
+            } else {
+                stalled + 1
+            };
+            if stalled > MAX_STALLED {
+                return Err(CircuitError::Conduction);
             }
         }
         Err(CircuitError::Events)

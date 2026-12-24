@@ -1,6 +1,6 @@
 //! State equations and outputs of one conduction pattern.
 use super::{
-    CircuitError, Conduction, Element, Node, SwitchedCircuit,
+    CircuitError, Conduction, Element, Level, Node, SwitchedCircuit,
     dense::Factor,
     netlist::{Groups, Link},
     run::SwitchState,
@@ -47,70 +47,119 @@ pub(super) fn value<const N: usize>(weight: &[f64; N], offset: f64, state: &[f64
     weight.iter().zip(state).map(|(w, x)| w * x).sum::<f64>() + offset
 }
 
-/// Rows of unknowns as functions of the state: `weight . x + offset`.
+/// Weights and offset of one linear output of the state.
+type Row<const N: usize> = ([f64; N], f64);
+
+/// Solved unknowns as functions of the state: `weight . x + offset`.
 struct Rows<const N: usize> {
     weight: Vec<[f64; N]>,
     offset: Vec<[f64; 1]>,
-    /// Largest weight of each state, and largest offset, among the node voltages.
-    largest: ([f64; N], f64),
+    /// Largest weight of each state and largest offset among the node voltages,
+    /// then among the currents of the conducting parts.
+    largest: [Row<N>; 2],
 }
-/// Rounding level of a solved voltage relative to the largest one.
+/// Rounding level of a solved weight relative to the largest one of its kind.
 const RESIDUE: f64 = 256. * f64::EPSILON;
+const VOLTAGE: usize = 0;
+const CURRENT: usize = 1;
+
 impl<const N: usize> Rows<N> {
     fn zero(n: usize) -> Self {
         Self {
             weight: vec![[0.; N]; n],
             offset: vec![[0.]; n],
-            largest: ([0.; N], 0.),
+            largest: [([0.; N], 0.); 2],
         }
     }
-    fn solve(mut self, factor: &Factor, nodes: usize) -> Self {
+    /// Solve, with the node voltages in the first `nodes` rows and the currents of
+    /// conducting parts from row `currents` on. `conductance` is the largest one in
+    /// the node equations: its current rounds, and a part next to it that carries
+    /// nothing takes up that error.
+    fn solve(mut self, factor: &Factor, nodes: usize, currents: usize, conductance: f64) -> Self {
         factor.solve(&mut self.weight);
         factor.solve(&mut self.offset);
-        for (weight, offset) in self.weight.iter().zip(&self.offset).take(nodes) {
-            for (largest, w) in self.largest.0.iter_mut().zip(weight) {
-                *largest = largest.max(w.abs());
+        for (kind, range) in [(VOLTAGE, 0..nodes), (CURRENT, currents..self.weight.len())] {
+            let largest = &mut self.largest[kind];
+            for (weight, offset) in self.weight[range.clone()].iter().zip(&self.offset[range]) {
+                for (largest, w) in largest.0.iter_mut().zip(weight) {
+                    *largest = largest.max(w.abs());
+                }
+                largest.1 = largest.1.max(offset[0].abs());
             }
-            self.largest.1 = self.largest.1.max(offset[0].abs());
         }
+        let [(volts, constant), current] = &mut self.largest;
+        for (largest, v) in current.0.iter_mut().zip(volts) {
+            *largest = largest.max(conductance * *v);
+        }
+        current.1 = current.1.max(conductance * *constant);
         self
     }
-    /// Size of the voltages that a difference between two nodes comes from. It
-    /// sets the rounding error of the difference.
-    fn size(&self, scale: f64, extra: f64) -> ([f64; N], f64) {
-        let scale = scale.abs();
+    /// A state that does not act on an output has a weight of zero, not the
+    /// rounding residue of the solution.
+    fn clean(&self, kind: usize, (weight, offset): Row<N>) -> Row<N> {
+        let zero = |v: f64, largest: f64| if v.abs() <= RESIDUE * largest { 0. } else { v };
+        let (w, d) = self.largest[kind];
         (
-            self.largest.0.map(|v| v * scale),
-            self.largest.1 * scale + extra.abs(),
+            std::array::from_fn(|k| zero(weight[k], w[k])),
+            zero(offset, d),
         )
     }
-    /// `scale * (row a - row b) + extra`; the reference node has no row.
-    fn across(&self, [a, b]: [usize; 2], scale: f64, extra: f64) -> ([f64; N], f64) {
+    /// `row a - row b` of two nodes; the reference node has no row.
+    fn across(&self, [a, b]: [usize; 2]) -> Row<N> {
         let row = |n: usize| match n.checked_sub(1) {
             Some(n) => (self.weight[n], self.offset[n][0]),
             None => ([0.; N], 0.),
         };
         let ((wa, oa), (wb, ob)) = (row(a), row(b));
-        // A state that does not act on the difference has a weight of zero, not
-        // the rounding residue of the solution.
-        let clean = |v: f64, largest: f64| if v.abs() <= RESIDUE * largest { 0. } else { v };
+        self.clean(VOLTAGE, (std::array::from_fn(|k| wa[k] - wb[k]), oa - ob))
+    }
+    /// Current of a conducting part.
+    fn through(&self, row: usize) -> Row<N> {
+        self.clean(CURRENT, (self.weight[row], self.offset[row][0]))
+    }
+    /// Sizes that set the rounding error of an output: the largest weights of its
+    /// kind where it has a weight at all.
+    fn size(&self, kind: usize, (weight, offset): &Row<N>) -> Row<N> {
+        let (w, d) = &self.largest[kind];
         (
-            std::array::from_fn(|k| scale * clean(wa[k] - wb[k], self.largest.0[k])),
-            scale * clean(oa - ob, self.largest.1) + extra,
+            std::array::from_fn(|k| if weight[k] == 0. { 0. } else { w[k] }),
+            if *offset == 0. { 0. } else { *d },
         )
     }
 }
 
-/// A condition `weight . x + offset <= 0` that holds the present conduction, and
-/// the change that follows when it fails.
-pub(super) struct Guard<const N: usize> {
+/// A linear output with the sizes of the terms behind it.
+#[derive(Clone, Copy)]
+pub(super) struct Sized<const N: usize> {
     pub(super) weight: [f64; N],
     pub(super) offset: f64,
-    /// Sizes of the terms behind `weight` and `offset`.
-    pub(super) size: ([f64; N], f64),
+    pub(super) size: Row<N>,
+}
+impl<const N: usize> Sized<N> {
+    /// `sign * row + extra`.
+    fn new(sign: f64, row: Row<N>, size: Row<N>, extra: f64) -> Self {
+        Self {
+            weight: row.0.map(|v| sign * v),
+            offset: sign * row.1 + extra,
+            size: (size.0, size.1 + extra.abs()),
+        }
+    }
+    pub(super) fn at(&self, x: &[f64; N]) -> f64 {
+        value(&self.weight, self.offset, x)
+    }
+    /// Size of the terms at a state.
+    pub(super) fn terms(&self, x: &[f64; N]) -> f64 {
+        let sum: f64 = self.size.0.iter().zip(x).map(|(w, x)| (w * x).abs()).sum();
+        sum + self.size.1
+    }
+}
+
+/// A condition `output <= 0` that holds the present conduction, and the change
+/// that follows when it fails.
+pub(super) struct Guard<const N: usize> {
+    pub(super) output: Sized<N>,
     /// The same output of the voltage impulse that an interrupted inductor current makes.
-    pub(super) impulse: ([f64; N], f64),
-    pub(super) impulse_size: ([f64; N], f64),
+    pub(super) impulse: Sized<N>,
     pub(super) change: Change,
 }
 #[derive(Clone, Copy)]
@@ -124,7 +173,8 @@ pub struct Phase<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     conduction: Conduction,
     mode: LinearMode<STATES>,
-    /// Node voltages, source currents, capacitor-tree currents and inductor voltages over L.
+    /// Node voltages, source currents, capacitor-tree currents, slopes of the
+    /// inductor currents and currents of the conducting parts.
     rows: Rows<STATES>,
     impulse: Rows<STATES>,
     /// Current that leaves each group of nodes held only by inductors. It must be zero.
@@ -132,7 +182,17 @@ pub struct Phase<'a, const STATES: usize> {
     /// Conductively joined group of each node, and whether anything holds its level.
     group: Vec<usize>,
     held: Vec<bool>,
+    /// Row of the current of each part that conducts through a small resistance.
+    lanes: Lanes,
 }
+struct Lanes {
+    resistors: Vec<Option<usize>>,
+    switches: Vec<Option<usize>>,
+    diodes: Vec<Option<usize>>,
+}
+/// Conductance ratio above which a resistor current is solved for itself. A
+/// conductance next to a much larger one would round away in a node equation.
+const SPREAD: f64 = 1e3;
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// State equations for a conduction pattern. [`Self::gates`] builds the
@@ -145,11 +205,17 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             return Err(CircuitError::Connection);
         }
         let (nodes, sources, caps) = (net.nodes, net.voltages.len(), self.tree.len());
-        let size = nodes + sources + caps + net.inductors.len();
-        let mut a = vec![0.; size * size];
-        let mut rows = Rows::<STATES>::zero(size);
-        let mut add = |row: usize, column: usize, value: f64| a[row * size + column] += value;
-        let mut groups = Groups::new(nodes + 1);
+        let coil = nodes + sources + caps;
+        let first = coil + net.inductors.len();
+        // Conducting parts with their own current unknown: `v - r i = drop`.
+        let mut series: Vec<Link<[f64; 2]>> = Vec::new();
+        let mut lane = |ends: [usize; 2], ohms: f64, drop: f64| {
+            series.push(Link {
+                ends,
+                value: [ohms, drop],
+            });
+            Some(first + series.len() - 1)
+        };
         // Constant current that a part drives out of its first node.
         let mut steady: Vec<Link<f64>> = net
             .currents
@@ -159,47 +225,83 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 value: s.value.into_base(),
             })
             .collect();
-        let mut conductive = |ends: [usize; 2], g: f64, bias: f64| {
-            groups.join(ends);
-            for (this, other, sign) in [(ends[0], ends[1], 1.), (ends[1], ends[0], -1.)] {
+        let least = net
+            .resistors
+            .iter()
+            .fold(f64::INFINITY, |g, r| g.min(r.value.into_base()));
+        let mut lanes = Lanes {
+            resistors: Vec::with_capacity(net.resistors.len()),
+            switches: Vec::with_capacity(net.switches.len()),
+            diodes: Vec::with_capacity(net.diodes.len()),
+        };
+        for r in &net.resistors {
+            let g = r.value.into_base();
+            let stiff = g > SPREAD * least;
+            lanes.resistors.push(if stiff {
+                lane(r.ends, g.recip(), 0.)
+            } else {
+                None
+            });
+        }
+        for (s, state) in net.switches.iter().zip(&conduction.switches) {
+            let limit = s.value.limit.map(ElectricCurrent::into_base);
+            lanes.switches.push(match (state, limit) {
+                (SwitchState::Open, _) => None,
+                (SwitchState::Closed, _) => lane(s.ends, s.value.on.into_base(), 0.),
+                (_, None) => return Err(CircuitError::Conduction),
+                (held, Some(limit)) => {
+                    let sign = if *held == SwitchState::Forward {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    steady.push(Link {
+                        ends: s.ends,
+                        value: sign * limit,
+                    });
+                    None
+                }
+            });
+        }
+        for (d, &on) in net.diodes.iter().zip(&conduction.diodes) {
+            let (ohms, drop) = (d.value.on.into_base(), d.value.drop.into_base());
+            lanes
+                .diodes
+                .push(if on { lane(d.ends, ohms, drop) } else { None });
+        }
+        let size = first + series.len();
+        let mut a = vec![0.; size * size];
+        let mut rows = Rows::<STATES>::zero(size);
+        let mut add = |row: usize, column: usize, value: f64| a[row * size + column] += value;
+        let mut groups = Groups::new(nodes + 1);
+        let mut most = 0_f64;
+        for (r, lane) in net.resistors.iter().zip(&lanes.resistors) {
+            if lane.is_some() {
+                continue;
+            }
+            groups.join(r.ends);
+            let g = r.value.into_base();
+            most = most.max(g);
+            for (this, other) in [(r.ends[0], r.ends[1]), (r.ends[1], r.ends[0])] {
                 if this > 0 {
                     add(this - 1, this - 1, g);
                     if other > 0 {
                         add(this - 1, other - 1, -g);
                     }
-                    rows.offset[this - 1][0] += sign * g * bias;
                 }
             }
-        };
-        for r in &net.resistors {
-            conductive(r.ends, r.value.into_base(), 0.);
         }
-        for (s, state) in net.switches.iter().zip(&conduction.switches) {
-            let limit = s.value.limit.map_or(f64::INFINITY, |i| i.into_base());
-            match state {
-                SwitchState::Open => {}
-                SwitchState::Closed => conductive(s.ends, s.value.on.into_base().recip(), 0.),
-                SwitchState::Forward | SwitchState::Reverse if limit.is_infinite() => {
-                    return Err(CircuitError::Conduction);
+        for (k, part) in series.iter().enumerate() {
+            groups.join(part.ends);
+            let row = first + k;
+            for (node, sign) in part.ends.into_iter().zip([1., -1.]) {
+                if node > 0 {
+                    add(node - 1, row, sign);
+                    add(row, node - 1, sign);
                 }
-                SwitchState::Forward => steady.push(Link {
-                    ends: s.ends,
-                    value: limit,
-                }),
-                SwitchState::Reverse => steady.push(Link {
-                    ends: s.ends,
-                    value: -limit,
-                }),
             }
-        }
-        for (d, &on) in net.diodes.iter().zip(&conduction.diodes) {
-            if on {
-                conductive(
-                    d.ends,
-                    d.value.on.into_base().recip(),
-                    d.value.drop.into_base(),
-                );
-            }
+            add(row, row, -part.value[0]);
+            rows.offset[row][0] = part.value[1];
         }
         // Parts that fix a voltage: sources, then independent capacitors.
         let fixed = net
@@ -221,7 +323,6 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 None => rows.offset[row][0] = net.voltages[k].value.into_base(),
             }
         }
-        let coil = nodes + sources + caps;
         for (k, l) in net.inductors.iter().enumerate() {
             for (node, sign) in l.ends.into_iter().zip([1., -1.]) {
                 if node > 0 {
@@ -275,11 +376,11 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             excess.push(out);
         }
         let factor = Factor::new(a, size).ok_or(CircuitError::Floating)?;
-        let rows = rows.solve(&factor, nodes);
+        let rows = rows.solve(&factor, nodes, first, most);
         let impulse = if excess.is_empty() {
             impulse
         } else {
-            impulse.solve(&factor, nodes)
+            impulse.solve(&factor, nodes, first, most)
         };
         // Capacitor voltages follow the tree currents, inductor currents the last rows.
         let mut slope = vec![[0.; STATES]; caps];
@@ -313,6 +414,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             excess,
             group,
             held,
+            lanes,
         })
     }
 }
@@ -338,7 +440,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
         if self.group[from.0] != self.group[to.0] && !(self.held[from.0] && self.held[to.0]) {
             return Err(CircuitError::Floating);
         }
-        let (weight, offset) = self.rows.across([from.0, to.0], 1., 0.);
+        let (weight, offset) = self.rows.across([from.0, to.0]);
         Ok(Output::new(weight, offset))
     }
 
@@ -350,8 +452,15 @@ impl<const STATES: usize> Phase<'_, STATES> {
         let steady = |i: ElectricCurrent| Output::new([0.; STATES], i.into_base());
         Ok(match part {
             Element::Resistor(r) => {
-                let r = net.resistors.get(r.0).ok_or(missing)?;
-                self.conduct(r.ends, r.value.into_base(), 0.)
+                let part = net.resistors.get(r.0).ok_or(missing)?;
+                match self.lanes.resistors[r.0] {
+                    Some(row) => self.through(row),
+                    None => {
+                        let (weight, offset) = self.rows.across(part.ends);
+                        let g = part.value.into_base();
+                        Output::new(weight.map(|w| g * w), g * offset)
+                    }
+                }
             }
             Element::Capacitor(c) => {
                 let value = net.capacitors.get(c.0).ok_or(missing)?.value.into_base();
@@ -377,29 +486,25 @@ impl<const STATES: usize> Phase<'_, STATES> {
             Element::Switch(s) => {
                 let switch = net.switches.get(s.0).ok_or(missing)?;
                 let limit = switch.value.limit.unwrap_or_default();
-                match self.conduction.switches[s.0] {
-                    SwitchState::Open => steady(ElectricCurrent::default()),
-                    SwitchState::Closed => {
-                        self.conduct(switch.ends, switch.value.on.into_base().recip(), 0.)
-                    }
-                    SwitchState::Forward => steady(limit),
-                    SwitchState::Reverse => steady(-limit),
+                match (self.conduction.switches[s.0], self.lanes.switches[s.0]) {
+                    (_, Some(row)) => self.through(row),
+                    (SwitchState::Forward, _) => steady(limit),
+                    (SwitchState::Reverse, _) => steady(-limit),
+                    _ => steady(ElectricCurrent::default()),
                 }
             }
             Element::Diode(d) => {
-                let diode = net.diodes.get(d.0).ok_or(missing)?;
-                if self.conduction.diodes[d.0] {
-                    let g = diode.value.on.into_base().recip();
-                    self.conduct(diode.ends, g, -g * diode.value.drop.into_base())
-                } else {
-                    steady(ElectricCurrent::default())
-                }
+                net.diodes.get(d.0).ok_or(missing)?;
+                self.lanes.diodes[d.0].map_or_else(
+                    || steady(ElectricCurrent::default()),
+                    |row| self.through(row),
+                )
             }
         })
     }
 
-    fn conduct(&self, ends: [usize; 2], g: f64, extra: f64) -> CurrentOutput<STATES> {
-        let (weight, offset) = self.rows.across(ends, g, extra);
+    fn through(&self, row: usize) -> CurrentOutput<STATES> {
+        let (weight, offset) = self.rows.through(row);
         Output::new(weight, offset)
     }
 
@@ -427,9 +532,9 @@ impl<const STATES: usize> Phase<'_, STATES> {
             self.mode
                 .integral(state, &current.weight, current.offset, dt)
         };
-        let flux = |ends: [usize; 2]| {
-            let (weight, offset) = self.rows.across(ends, 1., 0.);
-            self.mode.integral(state, &weight, offset, dt)
+        let flux = |[from, to]: [usize; 2]| -> Result<f64, CircuitError> {
+            let v = self.voltage(Node(from), Node(to))?;
+            Ok(self.mode.integral(state, &v.weight, v.offset, dt)?)
         };
         let joules = match part {
             Element::Resistor(r) => square(net.resistors[r.0].value.into_base())?,
@@ -475,27 +580,58 @@ impl<const STATES: usize> Phase<'_, STATES> {
         Ok(Energy::from_base(joules))
     }
 
+    /// Voltage or current less its level.
+    pub(super) fn distance(&self, level: Level) -> Result<Sized<STATES>, CircuitError> {
+        let (row, kind, at) = match level {
+            Level::Voltage(from, to, at) => {
+                let v = self.voltage(from, to)?;
+                ((v.weight, v.offset), VOLTAGE, at.into_base())
+            }
+            Level::Current(part, at) => {
+                let i = self.current(part)?;
+                ((i.weight, i.offset), CURRENT, at.into_base())
+            }
+        };
+        // The current of a capacitor or a state is not among the solved rows.
+        let mut size = self.rows.size(kind, &row);
+        for (size, weight) in size.0.iter_mut().zip(row.0) {
+            *size = size.max(weight.abs());
+        }
+        size.1 = size.1.max(row.1.abs());
+        Ok(Sized::new(1., row, size, -at))
+    }
+
     /// Conditions of every diode and closed current-limited switch, in a fixed order.
     pub(super) fn guards(&self) -> Vec<Guard<STATES>> {
         let net = &self.circuit.parts;
-        let mut out = Vec::new();
-        let mut push = |ends: [usize; 2], scale: f64, extra: f64, change: Change| {
-            let (weight, offset) = self.rows.across(ends, scale, extra);
+        let mut out = Vec::with_capacity(net.diodes.len() + 2 * net.switches.len());
+        // `sign * output + extra <= 0` for the voltage across or the current through a part.
+        let across = |ends: [usize; 2], sign: f64, extra: f64| {
+            [(&self.rows, extra), (&self.impulse, 0.)].map(|(rows, extra)| {
+                let row = rows.across(ends);
+                Sized::new(sign, row, rows.size(VOLTAGE, &row), extra)
+            })
+        };
+        let through = |lane: usize, sign: f64, extra: f64| {
+            [(&self.rows, extra), (&self.impulse, 0.)].map(|(rows, extra)| {
+                let row = rows.through(lane);
+                Sized::new(sign, row, rows.size(CURRENT, &row), extra)
+            })
+        };
+        let mut push = |[output, impulse]: [Sized<STATES>; 2], change: Change| {
             out.push(Guard {
-                weight,
-                offset,
-                size: self.rows.size(scale, extra),
-                impulse: self.impulse.across(ends, scale, 0.),
-                impulse_size: self.impulse.size(scale, 0.),
+                output,
+                impulse,
                 change,
             });
         };
-        for (k, (d, &on)) in net.diodes.iter().zip(&self.conduction.diodes).enumerate() {
-            let (drop, g) = (d.value.drop.into_base(), d.value.on.into_base().recip());
-            if on {
-                push(d.ends, -g, g * drop, Change::Diode(k, false));
-            } else {
-                push(d.ends, 1., -drop, Change::Diode(k, true));
+        for (k, (d, lane)) in net.diodes.iter().zip(&self.lanes.diodes).enumerate() {
+            match lane {
+                Some(lane) => push(through(*lane, -1., 0.), Change::Diode(k, false)),
+                None => push(
+                    across(d.ends, 1., -d.value.drop.into_base()),
+                    Change::Diode(k, true),
+                ),
             }
         }
         for (k, (s, &state)) in net
@@ -507,26 +643,22 @@ impl<const STATES: usize> Phase<'_, STATES> {
             let Some(limit) = s.value.limit.map(ElectricCurrent::into_base) else {
                 continue;
             };
-            let on = s.value.on.into_base();
-            match state {
-                SwitchState::Open => {}
-                SwitchState::Closed => {
-                    let g = on.recip();
-                    push(s.ends, g, -limit, Change::Switch(k, SwitchState::Forward));
-                    push(s.ends, -g, -limit, Change::Switch(k, SwitchState::Reverse));
+            let knee = limit * s.value.on.into_base();
+            match (state, self.lanes.switches[k]) {
+                (_, Some(lane)) => {
+                    let change = |state| Change::Switch(k, state);
+                    push(through(lane, 1., -limit), change(SwitchState::Forward));
+                    push(through(lane, -1., -limit), change(SwitchState::Reverse));
                 }
-                SwitchState::Forward => push(
-                    s.ends,
-                    -1.,
-                    limit * on,
+                (SwitchState::Forward, _) => push(
+                    across(s.ends, -1., knee),
                     Change::Switch(k, SwitchState::Closed),
                 ),
-                SwitchState::Reverse => push(
-                    s.ends,
-                    1.,
-                    limit * on,
+                (SwitchState::Reverse, _) => push(
+                    across(s.ends, 1., knee),
                     Change::Switch(k, SwitchState::Closed),
                 ),
+                _ => {}
             }
         }
         out

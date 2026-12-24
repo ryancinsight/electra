@@ -15,7 +15,7 @@ use super::{Time, step};
 use std::fmt;
 
 mod crossing;
-pub(super) use crossing::Metric;
+pub(super) use crossing::{Metric, NOISE};
 
 /// Invalid mode data, or a map without a representable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub struct StateMap<const N: usize> {
     pub(super) gamma: [f64; N],
     /// Relative rounding level of `delta`. Each doubling also doubles the
     /// error along a conserved direction, so this grows with the duration.
-    noise: f64,
+    pub(super) noise: f64,
 }
 
 /// Margin between the rounding level and the smallest accepted pivot.

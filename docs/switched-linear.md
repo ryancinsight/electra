@@ -20,7 +20,9 @@ A diode is a forward voltage and a series resistance without reverse recovery. A
 
 For one conduction pattern the capacitor voltages and inductor currents are known, so the rest is a resistive network. Its solution gives the capacitor currents and inductor voltages, and with them `dx/dt = A x + b`. A capacitor that closes a loop adds its value to the charge matrix of the others. A group of nodes that only inductors reach has no current balance of its own; the derivative of that balance takes its place.
 
-The conducting set follows Murty's rule for complementarity problems: change the first violated condition until none is left. A condition at its limit is decided by its first derivative that is not zero, and an interrupted inductor current by the sign of the voltage impulse it makes.
+The conducting set follows Murty's rule for complementarity problems: change the first violated condition until none is left. A condition at its limit is decided by its first derivative beyond rounding, and an interrupted inductor current by the sign of the voltage impulse it makes. If the rule repeats a pattern, up to 4,096 patterns are compared one by one. Rounding is measured from the terms of each quantity, not from the largest value in the circuit, because milliohms beside picofarads make real slopes a hundred billion times smaller than the fastest possible one. A condition that is violated by more than rounding ends the interval at once, so it cannot pass unnoticed.
+
+An inductor current below 1e-10 of the largest it has carried (1e-9 in very stiff circuits) counts as zero when its path opens.
 
 A passive network with constant sources cannot raise the stored-energy norm of `dx/dt`. That bounds how far an output can move, so the event search passes over quiet stretches also when a switch node is a million times faster than the pattern.
 
@@ -43,6 +45,7 @@ For a circuit built from parts, `run` and `periodic` do this for every diode, cu
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
+- A search in a circuit takes at most ten million steps. A fast ring with almost no loss over a long interval can need more and returns `CircuitError::Mode(ModeError::Interval)`.
 - `crossing` returns `ModeError::Interval` when the horizon needs more than 1e8 steps of a quarter of the inverse balanced norm.
 - Every element is linear within a mode. Represent a switch by its on-resistance, and a current limit by a limited switch.
 - A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error. The test uses an estimate of the rounding error, not a bound, so close to that level it can err either way, most of all when capacitances or inductances span many decades. To test a pattern that close, compose it again with each interval split into two unequal parts and compare the two periodic states. Applying the map to the result is not a test, because the map carries the rounding error that produced the state.
@@ -50,7 +53,7 @@ For a circuit built from parts, `run` and `periodic` do this for every diode, cu
 
 ## Verification
 
-`crates/electra-circuit/tests/switched_circuit.rs` checks circuits built from parts: the piezo part against `piezo_mode`, a loop of three capacitors and a current-limited charge against closed forms, a buck converter in both conduction modes against its conversion ratio, and a flyback and 25 random circuits against their energy balance. `examples/switched/limited-pulser.cir` is a current-limited half bridge with clamp diodes, a series inductor and a two-mode element. Over three periods the voltages and currents stay within 3e-6 of full scale of ngspice-42 with 10 ps gate edges.
+`crates/electra-circuit/tests/switched_circuit.rs` checks circuits built from parts: the piezo part against `piezo_mode`, a loop of three capacitors and a current-limited charge against closed forms, a buck converter in both conduction modes against its conversion ratio, stiff 48 V and 400 V converters against ngspice-42, and a flyback and 25 random circuits against their energy balance. The random circuits also check every diode and current limit at five points of each interval; the energy balance alone does not notice a diode that conducts backwards. `examples/switched/limited-pulser.cir` is a current-limited half bridge with clamp diodes, a series inductor and a two-mode element. Over three periods the voltages and currents stay within 3e-6 of full scale of ngspice-42 with 10 ps gate edges.
 
 `crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
 
