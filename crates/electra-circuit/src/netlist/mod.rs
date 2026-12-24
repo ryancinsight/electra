@@ -8,6 +8,7 @@ mod flat;
 mod hierarchy;
 mod number;
 mod value;
+pub(crate) mod waveform;
 
 use crate::Circuit;
 pub use error::{FileError, ParseError};
