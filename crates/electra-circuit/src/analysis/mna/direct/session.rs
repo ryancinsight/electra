@@ -56,6 +56,7 @@ impl<'a, F: DirectFactor> Session<'a, F> {
         // corrections from an accurate residual remove them. The physical checks alone
         // would accept an error whose current is below their tolerance.
         let mut result = Ok(());
+        let mut previous = f64::INFINITY;
         for _ in 0..REFINEMENTS {
             let remains = self.system.residual(
                 &self.solution,
@@ -68,7 +69,11 @@ impl<'a, F: DirectFactor> Session<'a, F> {
                 self.work[0] = 0.;
                 self.factor
                     .solve_into(&self.residual[1..], &mut self.work[1..])?;
-                settled = self.solution.settled(&self.work);
+                // An unknown that is exactly zero keeps a correction of its own size.
+                // Corrections that stop shrinking are rounding noise.
+                let size = Refined::size(&self.work);
+                settled = self.solution.settled(&self.work) || size > 0.5 * previous;
+                previous = size;
                 self.solution.correct(&self.work)
             };
             result = self.point.project(

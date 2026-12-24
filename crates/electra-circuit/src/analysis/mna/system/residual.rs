@@ -44,6 +44,10 @@ impl Refined {
             .zip(correction)
             .all(|(x, d)| d.abs() <= (x.abs() * SETTLED).max(floor))
     }
+    /// Largest magnitude in a correction.
+    pub fn size(correction: &[f64]) -> f64 {
+        correction.iter().fold(0_f64, |m, d| m.max(d.abs()))
+    }
     /// Add a correction. A correction that is not finite leaves the solution as it is.
     pub fn correct(&mut self, correction: &[f64]) -> bool {
         if !correction.iter().all(|d| d.is_finite()) {

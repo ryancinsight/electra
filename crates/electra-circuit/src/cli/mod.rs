@@ -119,7 +119,12 @@ impl Settings {
             Kind::Direct
         });
         if controlled && kind == Kind::Reduced {
-            return Err("controlled sources require the direct or MNA solver; --max-sweeps belongs to the reduced solver".into());
+            return Err(if solver.is_none() {
+                "controlled sources require the direct or MNA solver; --max-sweeps belongs to the reduced solver"
+            } else {
+                "controlled sources require the direct or MNA solver"
+            }
+            .into());
         }
         if kind == Kind::Direct && (budget.is_some() || iterations.is_some()) {
             return Err("--solver direct takes no iteration budget".into());
