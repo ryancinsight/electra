@@ -78,6 +78,7 @@ impl Circuit {
     /// The parts with their values and without names, for a solver that changes the values.
     fn values(&self) -> Self {
         Self {
+            title: None,
             names: names::Names::default(),
             part_names: names::Names::default(),
             constraints: constraints::Constraints::General,
