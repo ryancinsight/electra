@@ -132,15 +132,15 @@ fn reference_envelope(shape: EnvelopeShape) -> BurstEnvelope {
 #[test]
 fn rectangular_envelope_gates_on_burst_and_period() {
     let env = reference_envelope(EnvelopeShape::Rectangular);
-    assert_eq!(env.at(Time::default()), 1.0);
-    assert_eq!(env.at(ms(5.0)), 1.0);
-    assert_eq!(env.at(ms(10.0)), 0.0, "burst end is exclusive");
-    assert_eq!(env.at(ms(100.0)), 0.0);
-    assert_eq!(env.at(ms(199.0)), 0.0);
-    assert_eq!(env.at(ms(200.0)), 1.0, "second period starts");
-    assert_eq!(env.at(ms(205.0)), 1.0);
+    assert_eq!(env.at(Time::default()).into_base(), 1.0);
+    assert_eq!(env.at(ms(5.0)).into_base(), 1.0);
+    assert_eq!(env.at(ms(10.0)).into_base(), 0.0, "burst end is exclusive");
+    assert_eq!(env.at(ms(100.0)).into_base(), 0.0);
+    assert_eq!(env.at(ms(199.0)).into_base(), 0.0);
+    assert_eq!(env.at(ms(200.0)).into_base(), 1.0, "second period starts");
+    assert_eq!(env.at(ms(205.0)).into_base(), 1.0);
     assert_eq!(
-        env.at(ms(-1.0)),
+        env.at(ms(-1.0)).into_base(),
         0.0,
         "no excitation before the train starts"
     );
@@ -150,11 +150,11 @@ fn rectangular_envelope_gates_on_burst_and_period() {
 fn envelope_is_periodic() {
     let env = reference_envelope(EnvelopeShape::RaisedCosine { ramp: ms(2.0) });
     for t_ms in [0.0, 0.5, 1.0, 3.0, 9.0, 10.0, 50.0, 199.0] {
-        let base = env.at(ms(t_ms));
+        let base = env.at(ms(t_ms)).into_base();
         for k in 1..=5 {
             // Periodic up to the rounding of `t % period` (a few ulps);
             // exact bit equality across periods is not claimed.
-            let shifted = env.at(ms(t_ms + 200.0 * f64::from(k)));
+            let shifted = env.at(ms(t_ms + 200.0 * f64::from(k))).into_base();
             assert!(
                 (shifted - base).abs() < 1e-12,
                 "t = {t_ms} ms, period {k}: {shifted} vs {base}"
@@ -166,28 +166,28 @@ fn envelope_is_periodic() {
 #[test]
 fn linear_ramp_sample_points() {
     let env = reference_envelope(EnvelopeShape::LinearRamp { ramp: ms(2.0) });
-    assert_eq!(env.at(ms(0.0)), 0.0);
-    assert!((env.at(ms(1.0)) - 0.5).abs() < 1e-15);
-    assert_eq!(env.at(ms(2.0)), 1.0);
-    assert_eq!(env.at(ms(5.0)), 1.0);
-    assert_eq!(env.at(ms(8.0)), 1.0);
-    assert!((env.at(ms(9.0)) - 0.5).abs() < 1e-15);
-    assert_eq!(env.at(ms(10.0)), 0.0);
-    assert_eq!(env.at(ms(15.0)), 0.0);
+    assert_eq!(env.at(ms(0.0)).into_base(), 0.0);
+    assert!((env.at(ms(1.0)).into_base() - 0.5).abs() < 1e-15);
+    assert_eq!(env.at(ms(2.0)).into_base(), 1.0);
+    assert_eq!(env.at(ms(5.0)).into_base(), 1.0);
+    assert_eq!(env.at(ms(8.0)).into_base(), 1.0);
+    assert!((env.at(ms(9.0)).into_base() - 0.5).abs() < 1e-15);
+    assert_eq!(env.at(ms(10.0)).into_base(), 0.0);
+    assert_eq!(env.at(ms(15.0)).into_base(), 0.0);
 }
 
 #[test]
 fn raised_cosine_sample_points() {
     let env = reference_envelope(EnvelopeShape::RaisedCosine { ramp: ms(2.0) });
-    assert_eq!(env.at(ms(0.0)), 0.0);
+    assert_eq!(env.at(ms(0.0)).into_base(), 0.0);
     // Quarter ramp: 0.5 * (1 - cos(pi/4)).
     let quarter = 0.5 * (1.0 - (std::f64::consts::FRAC_PI_4).cos());
-    assert!((env.at(ms(0.5)) - quarter).abs() < 1e-15);
-    assert!((env.at(ms(1.0)) - 0.5).abs() < 1e-15);
-    assert_eq!(env.at(ms(2.0)), 1.0);
-    assert_eq!(env.at(ms(8.0)), 1.0);
-    assert!((env.at(ms(9.0)) - 0.5).abs() < 1e-15);
-    assert_eq!(env.at(ms(10.0)), 0.0);
+    assert!((env.at(ms(0.5)).into_base() - quarter).abs() < 1e-15);
+    assert!((env.at(ms(1.0)).into_base() - 0.5).abs() < 1e-15);
+    assert_eq!(env.at(ms(2.0)).into_base(), 1.0);
+    assert_eq!(env.at(ms(8.0)).into_base(), 1.0);
+    assert!((env.at(ms(9.0)).into_base() - 0.5).abs() < 1e-15);
+    assert_eq!(env.at(ms(10.0)).into_base(), 0.0);
 }
 
 #[test]
@@ -203,7 +203,11 @@ fn zero_ramp_shapes_reduce_to_rectangular() {
         let env = reference_envelope(shape);
         let rect = reference_envelope(EnvelopeShape::Rectangular);
         for t_ms in [0.0, 1.0, 5.0, 9.999, 10.0, 100.0] {
-            assert_eq!(env.at(ms(t_ms)), rect.at(ms(t_ms)), "t = {t_ms} ms");
+            assert_eq!(
+                env.at(ms(t_ms)).into_base(),
+                rect.at(ms(t_ms)).into_base(),
+                "t = {t_ms} ms"
+            );
         }
     }
 }
@@ -242,7 +246,7 @@ fn period_integral(env: &BurstEnvelope, square: bool) -> f64 {
     let dt = period / n as f64;
     let mut sum = 0.0;
     for i in 0..n {
-        let a = env.at(Time::from_base((i as f64 + 0.5) * dt));
+        let a = env.at(Time::from_base((i as f64 + 0.5) * dt)).into_base();
         sum += if square { a * a } else { a };
     }
     sum * dt / period
@@ -259,15 +263,15 @@ fn mean_envelope_matches_independent_integral() {
         let env = reference_envelope(shape);
         let numeric = period_integral(&env, false);
         assert!(
-            (env.mean() - numeric).abs() < 2e-5,
+            (env.mean().into_base() - numeric).abs() < 2e-5,
             "{shape:?}: analytic {} vs numeric {numeric}",
-            env.mean()
+            env.mean().into_base()
         );
         let numeric_sq = period_integral(&env, true);
         assert!(
-            (env.mean_square() - numeric_sq).abs() < 2e-5,
+            (env.mean_square().into_base() - numeric_sq).abs() < 2e-5,
             "{shape:?}: analytic {} vs numeric {numeric_sq}",
-            env.mean_square()
+            env.mean_square().into_base()
         );
     }
 }
@@ -276,17 +280,17 @@ fn mean_envelope_matches_independent_integral() {
 fn mean_envelope_closed_forms() {
     // Rectangular: mean = mean square = duty.
     let env = reference_envelope(EnvelopeShape::Rectangular);
-    assert!((env.mean() - 0.05).abs() < 1e-15);
-    assert!((env.mean_square() - 0.05).abs() < 1e-15);
+    assert!((env.mean().into_base() - 0.05).abs() < 1e-15);
+    assert!((env.mean_square().into_base() - 0.05).abs() < 1e-15);
     // Ramped shapes lose exactly one ramp of area: mean = (burst - ramp) / period.
     let env = reference_envelope(EnvelopeShape::LinearRamp { ramp: ms(2.0) });
-    assert!((env.mean() - 0.04).abs() < 1e-15);
+    assert!((env.mean().into_base() - 0.04).abs() < 1e-15);
     // Linear ramps: mean square = (burst - 4 ramp / 3) / period.
-    assert!((env.mean_square() - (0.010 - 4.0 * 0.002 / 3.0) / 0.2).abs() < 1e-15);
+    assert!((env.mean_square().into_base() - (0.010 - 4.0 * 0.002 / 3.0) / 0.2).abs() < 1e-15);
     // Raised-cosine ramps: mean square = (burst - 5 ramp / 4) / period.
     let env = reference_envelope(EnvelopeShape::RaisedCosine { ramp: ms(2.0) });
-    assert!((env.mean() - 0.04).abs() < 1e-15);
-    assert!((env.mean_square() - (0.010 - 5.0 * 0.002 / 4.0) / 0.2).abs() < 1e-15);
+    assert!((env.mean().into_base() - 0.04).abs() < 1e-15);
+    assert!((env.mean_square().into_base() - (0.010 - 5.0 * 0.002 / 4.0) / 0.2).abs() < 1e-15);
 }
 // ---- Part C: composition with the electrical drive ------------------------
 
@@ -295,10 +299,10 @@ fn continuous_envelope_is_identically_one() {
     let env = BurstEnvelope::continuous();
     assert_eq!(env.timing(), BurstTiming::Continuous);
     for t_s in [0.0, 1e-6, 0.01, 0.37, 1.0, 80.0, 3600.0] {
-        assert_eq!(env.at(Time::from_base(t_s)), 1.0, "t = {t_s} s");
+        assert_eq!(env.at(Time::from_base(t_s)).into_base(), 1.0, "t = {t_s} s");
     }
-    assert_eq!(env.mean(), 1.0);
-    assert_eq!(env.mean_square(), 1.0);
+    assert_eq!(env.mean().into_base(), 1.0);
+    assert_eq!(env.mean_square().into_base(), 1.0);
 }
 
 #[test]
@@ -327,7 +331,7 @@ fn continuous_waveform_is_the_bare_carrier() {
     for t_s in [0.0, 0.25e-6, 0.5e-6, 1.3e-6, 0.01] {
         let expected = (std::f64::consts::TAU * 500e3 * t_s).cos();
         assert!(
-            (burst.waveform_at(Time::from_base(t_s), carrier) - expected).abs() < 1e-12,
+            (burst.waveform_at(Time::from_base(t_s), carrier).into_base() - expected).abs() < 1e-12,
             "t = {t_s} s"
         );
     }
@@ -361,7 +365,7 @@ fn drive_at_scales_the_drive_by_the_envelope() {
         field.drive_at(ms(100.0)),
         ElectricalDrive::UniformField(ElectricFieldStrength::from_base(0.0))
     );
-    assert_eq!(field.envelope_at(ms(5.0)), 1.0);
+    assert_eq!(field.envelope_at(ms(5.0)).into_base(), 1.0);
 }
 
 #[test]
@@ -374,7 +378,31 @@ fn duty_one_pulsed_train_is_not_continuous() {
         EnvelopeShape::RaisedCosine { ramp: ms(2.0) },
     )
     .unwrap();
-    assert_eq!(env.at(ms(0.0)), 0.0);
-    assert_eq!(env.at(ms(5.0)), 1.0);
-    assert!(env.mean() < 1.0);
+    assert_eq!(env.at(ms(0.0)).into_base(), 0.0);
+    assert_eq!(env.at(ms(5.0)).into_base(), 1.0);
+    assert!(env.mean().into_base() < 1.0);
+}
+
+/// Rounding of the period or the burst does not reject a ramp of half the burst.
+#[test]
+fn half_ramps_fit_every_burst() {
+    let hann = |train: PulseTrain, ramp: f64| {
+        let shape = EnvelopeShape::RaisedCosine {
+            ramp: Time::from_base(ramp),
+        };
+        BurstEnvelope::new(BurstTiming::Pulsed(train), shape)
+    };
+    for k in 1..=2000 {
+        let burst = f64::from(k) * 1e-6;
+        let prf = Frequency::from_base(1e6 / f64::from(k));
+        let train = PulseTrain::from_burst_and_prf(Time::from_base(burst), prf).unwrap();
+        let envelope = hann(train, burst / 2.).unwrap();
+        // The top is a point, and no part of the envelope leaves the unit range.
+        let top = envelope.at(Time::from_base(burst / 2.)).into_base();
+        assert!((top - 1.).abs() < 1e-12, "{k}");
+    }
+    let prf = Frequency::from_base(3e3);
+    let train = PulseTrain::from_prf_and_duty(prf, Dimensionless::from_base(0.35)).unwrap();
+    assert!(hann(train, 0.35 / 3e3 / 2.).is_ok());
+    assert_eq!(hann(train, 0.36 / 3e3 / 2.), Err(BurstError::Ramp));
 }

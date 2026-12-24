@@ -1,9 +1,8 @@
-use super::ThermodynamicTemperature;
+use super::{SaturationLaw, ThermodynamicTemperature};
 use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 
-/// Ideal Shockley junction at a fixed temperature. Supply saturation current
-/// at that temperature. Series resistance, breakdown and dynamic charge are excluded.
+/// Ideal Shockley junction at a fixed temperature. Series resistance, breakdown and dynamic charge are excluded.
 pub struct JunctionDiode {
     saturation: f64,
     slope_voltage: f64,
@@ -18,7 +17,22 @@ pub struct DiodePoint {
 }
 
 impl JunctionDiode {
+    /// Construct from the saturation current at the reference temperature of `law`, and
+    /// move it to `temperature`. Data sheets and SPICE model cards give it this way.
+    pub fn at_temperature(
+        saturation: ElectricCurrent,
+        emission: Dimensionless,
+        temperature: ThermodynamicTemperature,
+        law: &SaturationLaw,
+    ) -> Option<Self> {
+        let growth = law.growth(temperature.into_base(), emission.into_base())?;
+        let moved = ElectricCurrent::from_base(saturation.into_base() * growth.exp());
+        Self::new(moved, emission, temperature)
+    }
     /// Construct from positive finite saturation current, emission coefficient and kelvin.
+    ///
+    /// The saturation current must hold at `temperature` itself. It does not follow a
+    /// change of temperature. For that, use [`JunctionDiode::at_temperature`].
     pub fn new(
         saturation: ElectricCurrent,
         emission: Dimensionless,
