@@ -10,7 +10,7 @@ mod number;
 mod value;
 pub(crate) mod waveform;
 
-use crate::Circuit;
+use crate::{Circuit, TranSpec};
 pub use error::{FileError, ParseError};
 use std::{borrow::Cow, fs, path::Path};
 
@@ -59,7 +59,8 @@ fn needs_elaboration(text: &str) -> bool {
 }
 
 /// Parse an in-memory netlist, with case-insensitive names and globally shared node zero.
-/// Supports R/C/L/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
+/// Supports R/C/L/I/V/E/G/F/H, .op, .dc, .tran, .end, .subckt/.ends, X instances and typed .param cards.
+/// A `tran` command inside a .control/.endc block is accepted as the deck's transient request.
 /// At DC a capacitor is an open circuit and an inductor an ideal short.
 /// A first line that cannot begin a card is accepted and ignored as the deck's title.
 /// Part values are in base SI units and accept decimal or scientific notation with

@@ -145,6 +145,7 @@ impl Builder {
             branches: self.branches,
             constraints,
             sweep: None,
+            tran: None,
             controlled: self.controlled,
         };
         if !self.references.is_empty() {

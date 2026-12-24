@@ -3,7 +3,9 @@ mod dc;
 mod excitation;
 mod operating_point;
 pub(crate) mod sweep;
+pub(crate) mod tran;
 pub use operating_point::DcResult;
 pub use sweep::{DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
+pub use tran::TranSpec;
 
 pub(crate) mod mna;

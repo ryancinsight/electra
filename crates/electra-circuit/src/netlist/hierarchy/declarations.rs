@@ -51,6 +51,7 @@ pub(super) struct Definitions<'a> {
     pub blocks: Vec<Block<'a>>,
     pub ids: HashMap<String, usize>,
     pub sweep: Option<Span>,
+    pub tran: Option<Span>,
 }
 impl<'a> Definitions<'a> {
     pub fn read(deck: &'a Deck, cards: Vec<Span>) -> Result<Self, FileError> {
@@ -58,6 +59,7 @@ impl<'a> Definitions<'a> {
             blocks: vec![Block::new("<root>")],
             ids: HashMap::new(),
             sweep: None,
+            tran: None,
         };
         let mut scope = 0;
         for span in cards {
@@ -98,6 +100,13 @@ impl<'a> Definitions<'a> {
                     }
                 } else if words.next().is_some() {
                     return Err(err("unexpected fields after .op".into()));
+                }
+            } else if word.eq_ignore_ascii_case(".tran") {
+                if scope != 0 {
+                    return Err(err(".tran requires root scope".into()));
+                }
+                if d.tran.replace(span).is_some() {
+                    return Err(err("duplicate .tran directive".into()));
                 }
             } else {
                 d.blocks[scope].cards.push(span);

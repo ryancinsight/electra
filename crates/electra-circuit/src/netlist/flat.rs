@@ -1,4 +1,6 @@
-use super::{Circuit, ParseError, builder::Builder, control, device::Device, fold, is_title};
+use super::{
+    Circuit, ParseError, TranSpec, builder::Builder, control, device::Device, fold, is_title,
+};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -10,6 +12,9 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut names = HashSet::new();
     let mut ended = false;
     let mut directive = None;
+    let mut tran_directive: Option<TranSpec> = None;
+    let mut control_tran: Option<TranSpec> = None;
+    let mut in_control = false;
     for (line, raw) in text.lines().enumerate() {
         let line = line + 1;
         if line == 1 && is_title(raw) {
@@ -19,6 +24,24 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         let Some(name) = fields.next() else { continue };
         if name.starts_with('*') {
             continue;
+        }
+        if in_control {
+            if raw.trim().eq_ignore_ascii_case(".endc") {
+                in_control = false;
+                continue;
+            }
+            if name.eq_ignore_ascii_case("tran") {
+                let values: Vec<&str> = fields.collect();
+                let spec = control::tran_spec(line, &values)?;
+                if control_tran.replace(spec).is_some() {
+                    return Err(ParseError::new(line, "duplicate tran command in .control"));
+                }
+                continue;
+            }
+            return Err(ParseError::new(
+                line,
+                format!("unsupported control command '{name}': only tran is supported"),
+            ));
         }
         if ended {
             return Err(ParseError::new(line, "unexpected content after .end"));
@@ -34,6 +57,21 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             if directive.replace((line, raw)).is_some() {
                 return Err(ParseError::new(line, "duplicate .dc directive"));
             }
+            continue;
+        }
+        if name.eq_ignore_ascii_case(".tran") {
+            let values: Vec<&str> = fields.collect();
+            let spec = control::tran_spec(line, &values)?;
+            if tran_directive.replace(spec).is_some() {
+                return Err(ParseError::new(line, "duplicate .tran directive"));
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case(".control") {
+            if fields.next().is_some() {
+                return Err(ParseError::new(line, "unexpected fields after .control"));
+            }
+            in_control = true;
             continue;
         }
         if !names.insert(fold(name)) {
@@ -63,6 +101,12 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             .emit(name.into(), a, b, input, value, card.waveform)
             .map_err(err)?;
     }
+    if in_control {
+        return Err(ParseError::new(
+            text.lines().count(),
+            "unterminated .control block (missing .endc)",
+        ));
+    }
     drop((names, nodes));
     let mut circuit = builder.finish(
         || ParseError::new(1, "empty circuit"),
@@ -81,6 +125,11 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     )?;
     if let Some((line, card)) = directive {
         circuit.sweep = Some(control::parse_card(&circuit, line, card)?);
+    }
+    // A `tran` command in a .control block is the executed request and
+    // wins over a .tran directive when a deck carries both.
+    if let Some(spec) = control_tran.or(tran_directive) {
+        circuit.tran = Some(spec);
     }
     Ok(circuit)
 }

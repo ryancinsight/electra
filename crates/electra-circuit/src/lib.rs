@@ -16,7 +16,9 @@ pub use aequitas::systems::si::quantities::{
 };
 pub use analysis::mna::direct;
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
-pub use analysis::{DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
+pub use analysis::{
+    DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange, TranSpec,
+};
 use electra_network::Branch;
 /// Electrical convergence limits measured in amperes and dimensionless relative error.
 /// ```compile_fail
@@ -57,6 +59,7 @@ pub struct Circuit {
     names: Vec<String>,
     constraints: constraints::Constraints,
     sweep: Option<analysis::sweep::SweepPlan>,
+    tran: Option<analysis::tran::TranSpec>,
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<device::Controlled>,
@@ -73,6 +76,11 @@ impl Circuit {
                 .parts
                 .iter()
                 .any(|p| matches!(p.element, Element::Inductor { .. }))
+    }
+
+    /// The deck's transient analysis request, when it carries one.
+    pub fn tran_spec(&self) -> Option<TranSpec> {
+        self.tran
     }
 
     fn voltage_output(&self, part: &Part) -> bool {
