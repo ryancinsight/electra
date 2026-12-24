@@ -18,7 +18,7 @@
 //!
 //! Reference: S. Ramo, J. R. Whinnery, T. Van Duzer, *Fields and Waves in
 //! Communication Electronics* (1994), section 4.5.
-mod diffusion;
+pub(crate) mod diffusion;
 mod tube;
 mod wire;
 

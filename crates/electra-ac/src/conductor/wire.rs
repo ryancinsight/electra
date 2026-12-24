@@ -59,10 +59,14 @@ impl RoundWire {
         self,
         frequency: Frequency,
     ) -> Result<ImpedancePerLength<Complex64>, ConductorError> {
-        let a = self.radius.into_base();
-        let dc = (PI * a * a * self.metal.conductivity.into_base()).recip();
-        let z = (self.rise(frequency)? + 1.) * dc;
+        let z = self.internal(self.rise(frequency)?);
         finite(z).map(ImpedancePerLength::from_base)
+    }
+
+    /// Internal impedance in ohm/m from its relative rise above DC.
+    pub(crate) fn internal(self, rise: Complex64) -> Complex64 {
+        let a = self.radius.into_base();
+        (rise + 1.) * (PI * a * a * self.metal.conductivity.into_base()).recip()
     }
 
     /// Series impedance per length that the wire adds to the winding or line whose
@@ -75,14 +79,18 @@ impl RoundWire {
         self,
         frequency: Frequency,
     ) -> Result<TransverseImpedance<Complex64>, ConductorError> {
-        let h = self.rise(frequency)? * 2.;
         let mu0 = VACUUM_PERMEABILITY.into_base();
-        let relative = self.metal.permeability.into_base() / mu0;
-        // Dipole of the wire over its area and twice the field.
-        let dipole = (Complex64::from(relative - 1.) - h) / (Complex64::from(relative + 1.) + h);
+        let dipole = self.dipole(frequency)?;
         let a = self.radius.into_base();
         let scale = TAU * frequency.into_base() * mu0 * TAU * a * a;
         finite(Complex64::new(-dipole.im, dipole.re) * scale).map(TransverseImpedance::from_base)
+    }
+
+    /// Magnetic moment of the wire over twice its area and the transverse field.
+    pub(crate) fn dipole(self, frequency: Frequency) -> Result<Complex64, ConductorError> {
+        let h = self.rise(frequency)? * 2.;
+        let relative = self.metal.permeability.into_base() / VACUUM_PERMEABILITY.into_base();
+        Ok((Complex64::from(relative - 1.) - h) / (Complex64::from(relative + 1.) + h))
     }
 }
 
