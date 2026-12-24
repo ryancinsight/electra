@@ -25,7 +25,7 @@ pub use summation::PhasorSum;
 
 pub use aequitas::systems::si::quantities::{
     Angle, BeamFlexuralRigidity, Capacitance, Dimensionless, ElasticModulus, ElectricConductance,
-    ElectricCurrent, ElectricFieldStrength, ElectricPotential, ElectricalImpedance, Energy, Force,
+    ElectricCurrent, ElectricDipoleMoment, ElectricFieldStrength, ElectricPotential, ElectricalImpedance, Energy, Force,
     Frequency, Inductance, Length, LengthPerElectricPotential, MagneticPermeability, Permittivity,
     Power, Pressure, ReciprocalTemperature, TemperatureDifference, ThermodynamicTemperature, Time,
     Torque,

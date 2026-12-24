@@ -96,8 +96,8 @@ use core::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeamError {
     /// A length, thickness, width or modulus is not finite and positive
-    /// (substrate thickness and modulus may be zero only as a pair limit;
-    /// see [`Bimorph::new`]).
+    /// (the substrate may have zero thickness; see
+    /// [`BimorphSpec::substrate_root`]).
     Geometry,
     /// A taper ratio or sampled taper value is not finite and positive.
     Taper,
