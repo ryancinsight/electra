@@ -10,7 +10,7 @@
 //! - [`EnvelopeShape`] fixes the amplitude profile within one burst:
 //!   rectangular, linear ramps, or raised-cosine ramps.
 //! - [`BurstEnvelope`] combines timing and shape into the dimensionless
-//!   envelope function `a(t)`, and `BurstDrive` composes an envelope with
+//!   envelope function `a(t)`, and [`BurstDrive`] composes an envelope with
 //!   the bimorph [`ElectricalDrive`](super::beam::ElectricalDrive) so a
 //!   caller can ask for the excitation at any instant.
 //!
@@ -52,7 +52,8 @@
 //! representable here; a theta burst can be approximated by its inner or
 //! outer train, not both.
 
-use crate::{Dimensionless, Frequency, Time};
+use super::beam::ElectricalDrive;
+use crate::{Dimensionless, ElectricFieldStrength, ElectricPotential, Frequency, Time};
 use core::fmt;
 
 /// Relative slack in the duty-cycle check: an authoritative pair whose
@@ -381,5 +382,72 @@ impl BurstEnvelope {
                     / train.period().into_base()
             }
         }
+    }
+}
+
+/// An [`ElectricalDrive`] gated by a [`BurstEnvelope`]: the commanded
+/// transmit excitation over time.
+///
+/// The composition is deliberately thin: the envelope scales the
+/// drive's amplitude, nothing else. Feeding the scaled drive into the
+/// bimorph solver (or any other consumer) at a sequence of times is the
+/// caller's loop; this type answers the per-instant questions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BurstDrive {
+    drive: ElectricalDrive,
+    envelope: BurstEnvelope,
+}
+
+impl BurstDrive {
+    /// Gate a drive with an envelope. The drive's own finiteness is
+    /// validated where it is consumed (as before this composition
+    /// existed, e.g. by `BeamLoad`); the envelope is already validated
+    /// by its constructor.
+    pub fn new(drive: ElectricalDrive, envelope: BurstEnvelope) -> Self {
+        Self { drive, envelope }
+    }
+
+    /// The underlying steady-state drive: the excitation at envelope
+    /// peak.
+    pub fn drive(&self) -> ElectricalDrive {
+        self.drive
+    }
+
+    /// The envelope this drive is gated by.
+    pub fn envelope(&self) -> BurstEnvelope {
+        self.envelope
+    }
+
+    /// Envelope value `a(t)` at time `t`; see [`BurstEnvelope::at`].
+    pub fn envelope_at(&self, time: Time) -> f64 {
+        self.envelope.at(time)
+    }
+
+    /// The drive scaled by the envelope at time `t`: `Off` stays `Off`;
+    /// the voltage or field of the other variants is multiplied by
+    /// `a(t)`. In the off part of a period the result is the wrapped
+    /// variant at zero amplitude, not `Off`. With a continuous envelope
+    /// the result is the wrapped drive itself, unchanged, at every
+    /// instant — the steady-state behaviour this module extends.
+    pub fn drive_at(&self, time: Time) -> ElectricalDrive {
+        let a = self.envelope.at(time);
+        match self.drive {
+            ElectricalDrive::Off => ElectricalDrive::Off,
+            ElectricalDrive::VoltagePerLayer(v) => {
+                ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(v.into_base() * a))
+            }
+            ElectricalDrive::UniformField(e) => {
+                ElectricalDrive::UniformField(ElectricFieldStrength::from_base(e.into_base() * a))
+            }
+        }
+    }
+
+    /// Unit-peak carrier waveform sample, `a(t) cos(2 pi f t)`: the
+    /// time-domain excitation shape, to be scaled by the caller's
+    /// carrier amplitude (the wrapped drive's voltage or field). With a
+    /// continuous envelope this is the bare carrier.
+    pub fn waveform_at(&self, time: Time, carrier: Frequency) -> f64 {
+        self.envelope.at(time)
+            * (core::f64::consts::TAU * carrier.into_base() * time.into_base()).cos()
     }
 }

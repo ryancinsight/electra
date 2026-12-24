@@ -5,8 +5,11 @@
 //! Every expected value below is either a definition (duty = burst x PRF),
 //! a closed-form shape value, or an independent numerical integral of the
 //! envelope samples; nothing is transcribed from the implementation.
-use electra_ac::piezo::burst::{BurstEnvelope, BurstError, BurstTiming, EnvelopeShape, PulseTrain};
-use electra_ac::{Dimensionless, Frequency, Time};
+use electra_ac::piezo::beam::ElectricalDrive;
+use electra_ac::piezo::burst::{
+    BurstDrive, BurstEnvelope, BurstError, BurstTiming, EnvelopeShape, PulseTrain,
+};
+use electra_ac::{Dimensionless, ElectricFieldStrength, ElectricPotential, Frequency, Time};
 
 fn ms(v: f64) -> Time {
     Time::from_base(v * 1e-3)
@@ -284,4 +287,94 @@ fn mean_envelope_closed_forms() {
     let env = reference_envelope(EnvelopeShape::RaisedCosine { ramp: ms(2.0) });
     assert!((env.mean() - 0.04).abs() < 1e-15);
     assert!((env.mean_square() - (0.010 - 5.0 * 0.002 / 4.0) / 0.2).abs() < 1e-15);
+}
+// ---- Part C: composition with the electrical drive ------------------------
+
+#[test]
+fn continuous_envelope_is_identically_one() {
+    let env = BurstEnvelope::continuous();
+    assert_eq!(env.timing(), BurstTiming::Continuous);
+    for t_s in [0.0, 1e-6, 0.01, 0.37, 1.0, 80.0, 3600.0] {
+        assert_eq!(env.at(Time::from_base(t_s)), 1.0, "t = {t_s} s");
+    }
+    assert_eq!(env.mean(), 1.0);
+    assert_eq!(env.mean_square(), 1.0);
+}
+
+#[test]
+fn continuous_drive_is_the_unmodified_drive() {
+    // The continuous-transmission special case must reproduce the existing
+    // steady-state drive exactly, for every drive variant.
+    for drive in [
+        ElectricalDrive::Off,
+        ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0)),
+        ElectricalDrive::UniformField(ElectricFieldStrength::from_base(2.0e5)),
+    ] {
+        let burst = BurstDrive::new(drive, BurstEnvelope::continuous());
+        for t_s in [0.0, 0.013, 0.5, 80.0] {
+            assert_eq!(burst.drive_at(Time::from_base(t_s)), drive, "t = {t_s} s");
+        }
+    }
+}
+
+#[test]
+fn continuous_waveform_is_the_bare_carrier() {
+    let burst = BurstDrive::new(
+        ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0)),
+        BurstEnvelope::continuous(),
+    );
+    let carrier = hz(500e3);
+    for t_s in [0.0, 0.25e-6, 0.5e-6, 1.3e-6, 0.01] {
+        let expected = (std::f64::consts::TAU * 500e3 * t_s).cos();
+        assert!(
+            (burst.waveform_at(Time::from_base(t_s), carrier) - expected).abs() < 1e-12,
+            "t = {t_s} s"
+        );
+    }
+}
+
+#[test]
+fn drive_at_scales_the_drive_by_the_envelope() {
+    let drive = ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0));
+    let burst = BurstDrive::new(
+        drive,
+        reference_envelope(EnvelopeShape::LinearRamp { ramp: ms(2.0) }),
+    );
+    // Plateau: the full drive.
+    assert_eq!(burst.drive_at(ms(5.0)), drive);
+    // Mid-ramp: half the drive.
+    assert_eq!(
+        burst.drive_at(ms(1.0)),
+        ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(25.0))
+    );
+    // Off interval: zero voltage (a scaled drive, not `Off`).
+    assert_eq!(
+        burst.drive_at(ms(100.0)),
+        ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(0.0))
+    );
+    // UniformField scales the same way.
+    let field = BurstDrive::new(
+        ElectricalDrive::UniformField(ElectricFieldStrength::from_base(2.0e5)),
+        reference_envelope(EnvelopeShape::Rectangular),
+    );
+    assert_eq!(
+        field.drive_at(ms(100.0)),
+        ElectricalDrive::UniformField(ElectricFieldStrength::from_base(0.0))
+    );
+    assert_eq!(field.envelope_at(ms(5.0)), 1.0);
+}
+
+#[test]
+fn duty_one_pulsed_train_is_not_continuous() {
+    // A pulsed train at 100 % duty still applies its envelope shape every
+    // period; only `BurstTiming::Continuous` is the steady-state case.
+    let train = PulseTrain::from_burst_and_duty(ms(10.0), Dimensionless::from_base(1.0)).unwrap();
+    let env = BurstEnvelope::new(
+        BurstTiming::Pulsed(train),
+        EnvelopeShape::RaisedCosine { ramp: ms(2.0) },
+    )
+    .unwrap();
+    assert_eq!(env.at(ms(0.0)), 0.0);
+    assert_eq!(env.at(ms(5.0)), 1.0);
+    assert!(env.mean() < 1.0);
 }
