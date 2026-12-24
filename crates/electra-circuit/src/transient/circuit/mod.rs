@@ -77,8 +77,9 @@ pub enum CircuitError {
     VoltageLoop,
     /// A node has no resolvable path to the reference in this conduction pattern.
     Floating,
-    /// An inductor current has no path left after a switch opened. A real switch
-    /// arcs or avalanches here; add its capacitance, a diode or a snubber.
+    /// An inductor current has no path left after a switch opened, or a constant
+    /// current has none at all. A real switch arcs or avalanches here; add its
+    /// capacitance, a diode or a snubber.
     InterruptedCurrent,
     /// The capacitor or inductor is fixed by the others, or a state value is not finite.
     State,
@@ -108,7 +109,7 @@ impl fmt::Display for CircuitError {
             }
             Self::VoltageLoop => "voltage sources form a loop",
             Self::Floating => "a node has no resolvable path to the reference",
-            Self::InterruptedCurrent => "an inductor current has no path",
+            Self::InterruptedCurrent => "an inductor or source current has no path",
             Self::State => "state value is not finite or not independent",
             Self::Conduction => "no consistent conduction pattern",
             Self::Events => "too many events in one interval",

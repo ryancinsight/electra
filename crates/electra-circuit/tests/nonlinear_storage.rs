@@ -474,12 +474,12 @@ fn curved_coils_meet_in_one_node() {
         net.resistor(c, GROUND, ohm(3.)).unwrap();
         let limits = [(-0.6, 1e-7), (0., 4e-7), (0.2, 1.3e-6)].map(|(i, l)| (amp(i), henry(l)));
         let curve = InductanceCurve::steps(henry(3e-6), &limits).unwrap();
-        let first = net.nonlinear_inductor(b, star, &curve).unwrap();
+        net.nonlinear_inductor(b, star, &curve).unwrap();
         net.nonlinear_inductor(star, c, &curve).unwrap();
         net.inductor(star, GROUND, henry(4e-7)).unwrap();
-        (net, gate, first)
+        (net, gate)
     };
-    let (net, gate, first) = build();
+    let (net, gate) = build();
     let circuit = net.prepare::<3>().unwrap();
     let mut run = circuit.run([0.; 3]).unwrap();
     for k in 0..200 {
@@ -505,7 +505,19 @@ fn curved_coils_meet_in_one_node() {
         .unwrap();
     let off = run.advance(&circuit.gates(&[]), sec(1e-6), |_| {});
     assert_eq!(off, Err(CircuitError::InterruptedCurrent));
-    let _ = first;
+
+    // So does a constant current into a limited switch that leads nowhere.
+    let mut net = SwitchedNetlist::new();
+    let [rail, node, end] = [(); 3].map(|()| net.node());
+    net.voltage(rail, GROUND, volt(5.)).unwrap();
+    net.capacitor(rail, GROUND, farad(1e-9)).unwrap();
+    net.inductor(rail, GROUND, henry(1e-6)).unwrap();
+    net.current(GROUND, node, amp(0.8)).unwrap();
+    let gate = net.limited_switch(node, end, ohm(0.1), amp(0.5)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut run = circuit.run([0.]).unwrap();
+    let on = run.advance(&circuit.gates(&[gate]), sec(1e-6), |_| {});
+    assert_eq!(on, Err(CircuitError::InterruptedCurrent));
 }
 
 /// A circuit that only one diode ties to the reference. Nothing returns through the

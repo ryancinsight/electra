@@ -540,7 +540,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         // Curved parts that sit on a limit take the side to which they move under
         // each pattern. That choice is unique and found one condition at a time.
         let turns = 1_u32 << conduction.pieces.len().min(8);
-        let (mut interrupted, mut solved) = (false, false);
+        // Whether a pattern fails only for the path of a current, and whether every one
+        // leaves some current without a path.
+        let (mut interrupted, mut none, mut solved) = (false, true, false);
         let mut close: Option<(bool, f64, Arc<Phase<'a, STATES>>)> = None;
         for index in 0..count {
             let mut code = index;
@@ -577,6 +579,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     if self.interrupted(&phase) {
                         continue;
                     }
+                    none = false;
                     let worst = phase
                         .guards()
                         .map(|g| g.output.at(&self.state) / g.output.terms(&self.state))
@@ -596,7 +599,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 Ok(phase)
             }
             None if !solved => Err(CircuitError::Floating),
-            None if interrupted => Err(CircuitError::InterruptedCurrent),
+            None if interrupted || none => Err(CircuitError::InterruptedCurrent),
             None => Err(CircuitError::Conduction),
         }
     }
