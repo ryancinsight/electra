@@ -7,9 +7,9 @@
 //!
 //! - [`PulseTrain`] (with [`BurstTiming`]) fixes the burst timing:
 //!   burst length, pulse repetition frequency (PRF) and duty cycle.
-//! - `EnvelopeShape` fixes the amplitude profile within one burst:
+//! - [`EnvelopeShape`] fixes the amplitude profile within one burst:
 //!   rectangular, linear ramps, or raised-cosine ramps.
-//! - `BurstEnvelope` combines timing and shape into the dimensionless
+//! - [`BurstEnvelope`] combines timing and shape into the dimensionless
 //!   envelope function `a(t)`, and `BurstDrive` composes an envelope with
 //!   the bimorph [`ElectricalDrive`](super::beam::ElectricalDrive) so a
 //!   caller can ask for the excitation at any instant.
@@ -189,4 +189,197 @@ pub enum BurstTiming {
     Continuous,
     /// A periodic burst train.
     Pulsed(PulseTrain),
+}
+
+/// Amplitude profile within one burst, as a function of the local burst
+/// time `tau in [0, T_b]`. The profile is 0 at the burst edges for the
+/// ramped shapes and 1 on the plateau between the ramps.
+///
+/// The ramp duration is the duration of *each* ramp (up and down are
+/// symmetric); it may be at most half the burst length, so a ramp of
+/// exactly `T_b / 2` gives a triangular (linear) or full Hann
+/// (raised-cosine) burst with no plateau. A zero ramp reduces both
+/// ramped shapes to [`EnvelopeShape::Rectangular`]. New shapes are added
+/// as variants here; every variant is defined on the whole burst and
+/// takes values in `[0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvelopeShape {
+    /// Full amplitude for the whole burst, switching on and off
+    /// instantaneously at the burst edges.
+    Rectangular,
+    /// Linear ramps up and down, each of duration `ramp`, with a
+    /// full-amplitude plateau between them.
+    LinearRamp {
+        /// Duration of each ramp.
+        ramp: Time,
+    },
+    /// Raised-cosine (Hann) ramps up and down, each of duration `ramp`,
+    /// with a full-amplitude plateau between them. The ramp is
+    /// `0.5 (1 - cos(pi tau / ramp))` up and its mirror down, so the
+    /// profile is smooth (continuous first derivative) at the plateau.
+    RaisedCosine {
+        /// Duration of each ramp.
+        ramp: Time,
+    },
+}
+
+impl EnvelopeShape {
+    /// Ramp duration in seconds (0 for the rectangular shape).
+    fn ramp(&self) -> f64 {
+        match self {
+            Self::Rectangular => 0.0,
+            Self::LinearRamp { ramp } | Self::RaisedCosine { ramp } => ramp.into_base(),
+        }
+    }
+
+    /// Shape value at local burst time `tau` in a burst of length
+    /// `burst` (both seconds, `0 <= tau < burst`). The caller
+    /// guarantees the ramp fits the burst (see [`BurstEnvelope::new`]).
+    fn at(&self, tau: f64, burst: f64) -> f64 {
+        match self {
+            Self::Rectangular => 1.0,
+            Self::LinearRamp { .. } => {
+                let ramp = self.ramp();
+                if ramp <= 0.0 || (tau >= ramp && tau <= burst - ramp) {
+                    1.0
+                } else if tau < ramp {
+                    tau / ramp
+                } else {
+                    (burst - tau) / ramp
+                }
+            }
+            Self::RaisedCosine { .. } => {
+                let ramp = self.ramp();
+                if ramp <= 0.0 || (tau >= ramp && tau <= burst - ramp) {
+                    1.0
+                } else if tau < ramp {
+                    0.5 * (1.0 - (core::f64::consts::PI * tau / ramp).cos())
+                } else {
+                    0.5 * (1.0 + (core::f64::consts::PI * (tau - (burst - ramp)) / ramp).cos())
+                }
+            }
+        }
+    }
+
+    /// Integrals of the shape and of its square over one burst of
+    /// length `burst` (seconds). Both ramped shapes have ramp area
+    /// `ramp / 2` per ramp; the squared integrals differ (linear ramps
+    /// contribute `ramp / 3` per ramp, raised-cosine ramps
+    /// `3 ramp / 8`).
+    fn integrals(&self, burst: f64) -> (f64, f64) {
+        let ramp = self.ramp();
+        match self {
+            Self::Rectangular => (burst, burst),
+            Self::LinearRamp { .. } => (burst - ramp, burst - 4.0 * ramp / 3.0),
+            Self::RaisedCosine { .. } => (burst - ramp, burst - 5.0 * ramp / 4.0),
+        }
+    }
+}
+
+/// A complete burst envelope: when bursts occur ([`BurstTiming`]) and
+/// the amplitude profile within each burst ([`EnvelopeShape`]).
+///
+/// The envelope function `a(t)` is dimensionless, in `[0, 1]`, and is
+/// defined for all `t`: a pulsed train starts at `t = 0` (the envelope
+/// is 0 before that and in the off part of each period, the interval
+/// `[T_b, T)` of each period), and the burst interval within a period is
+/// `[0, T_b)`, so a rectangular envelope switches off exactly at
+/// `t = T_b`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BurstEnvelope {
+    timing: BurstTiming,
+    shape: EnvelopeShape,
+}
+
+impl BurstEnvelope {
+    /// Combine a timing and a shape. The shape's ramp must be finite,
+    /// nonnegative and — for a pulsed train — at most half the burst
+    /// length.
+    pub fn new(timing: BurstTiming, shape: EnvelopeShape) -> Result<Self, BurstError> {
+        let ramp = shape.ramp();
+        if !ramp.is_finite() || ramp < 0.0 {
+            return Err(BurstError::Ramp);
+        }
+        if let BurstTiming::Pulsed(train) = timing
+            && ramp > train.burst_length().into_base() / 2.0
+        {
+            return Err(BurstError::Ramp);
+        }
+        Ok(Self { timing, shape })
+    }
+
+    /// The continuous-transmission envelope: identically 1. This is the
+    /// special case that reproduces the existing steady-state drive
+    /// behaviour exactly.
+    pub fn continuous() -> Self {
+        Self {
+            timing: BurstTiming::Continuous,
+            shape: EnvelopeShape::Rectangular,
+        }
+    }
+
+    /// When the bursts of this envelope occur.
+    pub fn timing(&self) -> BurstTiming {
+        self.timing
+    }
+
+    /// The amplitude profile within each burst.
+    pub fn shape(&self) -> EnvelopeShape {
+        self.shape
+    }
+
+    /// Envelope value `a(t)` at time `t`. Non-finite times give 0.
+    pub fn at(&self, time: Time) -> f64 {
+        let t = time.into_base();
+        match self.timing {
+            BurstTiming::Continuous => {
+                if t.is_finite() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            BurstTiming::Pulsed(train) => {
+                if !t.is_finite() || t < 0.0 {
+                    return 0.0;
+                }
+                let period = train.period().into_base();
+                let burst = train.burst_length().into_base();
+                let tau = t % period;
+                if tau >= burst {
+                    0.0
+                } else {
+                    self.shape.at(tau, burst)
+                }
+            }
+        }
+    }
+
+    /// Time average of `a(t)` over one period (1 for continuous
+    /// transmission). For a pulsed train this is the duty cycle reduced
+    /// by the ramp area: `(T_b - ramp) / T` for both ramped shapes,
+    /// `T_b / T` for the rectangular shape.
+    pub fn mean(&self) -> f64 {
+        match self.timing {
+            BurstTiming::Continuous => 1.0,
+            BurstTiming::Pulsed(train) => {
+                self.shape.integrals(train.burst_length().into_base()).0
+                    / train.period().into_base()
+            }
+        }
+    }
+
+    /// Time average of `a(t)^2` over one period (1 for continuous
+    /// transmission) — the factor by which burst gating scales a
+    /// mean-square (intensity-like) quantity relative to continuous
+    /// transmission at the same peak amplitude.
+    pub fn mean_square(&self) -> f64 {
+        match self.timing {
+            BurstTiming::Continuous => 1.0,
+            BurstTiming::Pulsed(train) => {
+                self.shape.integrals(train.burst_length().into_base()).1
+                    / train.period().into_base()
+            }
+        }
+    }
 }
