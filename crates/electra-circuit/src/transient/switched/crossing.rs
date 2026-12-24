@@ -17,18 +17,30 @@ const MAX_SCAN: f64 = 1e8;
 /// polynomial stays between its smallest and largest coefficient.
 type Bernstein = [f64; TERMS as usize + 1];
 
+/// Binomial coefficients `C(TERMS, j)`.
+const CHOOSE: Bernstein = {
+    let n = TERMS as usize;
+    let mut row = [1.; TERMS as usize + 1];
+    let mut j = 0;
+    while j < n {
+        row[j + 1] = row[j] * ((n - j) as f64 / (j + 1) as f64);
+        j += 1;
+    }
+    row
+};
+
 fn bernstein(terms: Bernstein) -> Bernstein {
     // b[i] = sum over j <= i of C(i, j) / C(n, j) a[j], by repeated sums.
-    let n = TERMS as usize;
     let mut b = terms;
-    let mut choose = 1.;
-    for (j, value) in b.iter_mut().enumerate() {
+    for (value, choose) in b.iter_mut().zip(CHOOSE) {
         *value /= choose;
-        choose *= (n - j) as f64 / (j + 1) as f64;
     }
-    for j in 1..=n {
-        for i in (j..=n).rev() {
-            b[i] += b[i - 1];
+    for j in 1..b.len() {
+        let mut below = b[j - 1];
+        for value in &mut b[j..] {
+            let old = *value;
+            *value += below;
+            below = old;
         }
     }
     b
@@ -143,6 +155,11 @@ impl<const N: usize> Ladder<N> {
         }
         &self.maps[level]
     }
+}
+
+/// Largest `k` with `2^k <= ratio`, for a ratio of at least one.
+fn exponent(ratio: f64) -> usize {
+    (ratio.to_bits() >> 52) as usize - 1023
 }
 
 fn quadratic<const N: usize>(m: &Matrix<N>, x: &[f64; N]) -> f64 {
@@ -364,7 +381,7 @@ impl<const N: usize> LinearMode<N> {
             }
             before = x;
             if safe >= h && room > 0. {
-                let k = ((safe / h).log2() as usize).min(ladder.doublings);
+                let k = exponent(safe / h).min(ladder.doublings);
                 x = ladder.map(k).carry(&x);
                 at += 1 << k;
                 continue;
