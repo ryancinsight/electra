@@ -17,7 +17,7 @@ use std::fmt;
 mod crossing;
 mod flow;
 mod integral;
-pub(super) use crossing::{Metric, NOISE};
+pub(super) use crossing::{Metric, NOISE, Probe};
 pub(super) use flow::{Flow, Ladder};
 
 /// Invalid mode data, or a map without a representable answer.

@@ -8,17 +8,14 @@ use crate::{
     ElectricCurrent, ElectricPotential,
     transient::{
         StateMap, Time,
-        switched::{NOISE, dot},
+        switched::{NOISE, Probe},
     },
 };
 use aequitas::systems::si::quantities::Energy;
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 /// State of one switch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwitchState {
     /// No current.
     Open,
@@ -33,7 +30,7 @@ pub enum SwitchState {
 /// Which switches and diodes conduct, and the piece of its curve on which every
 /// nonlinear capacitor and inductor is. [`SwitchedCircuit::gates`] makes one from
 /// the closed switches; the solver finds the rest.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conduction {
     pub(super) switches: Vec<SwitchState>,
     pub(super) diodes: Vec<bool>,
@@ -67,10 +64,17 @@ impl Conduction {
             Change::Piece(k, piece) => self.pieces[k] = piece,
         }
     }
+    /// Hash of the pattern (FNV-1a over its parts).
     fn key(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
+        let switches = self.switches.iter().map(|&s| s as u64);
+        let diodes = self.diodes.iter().map(|&d| u64::from(d));
+        let pieces = self.pieces.iter().map(|&p| u64::from(p));
+        switches
+            .chain(diodes)
+            .chain(pieces)
+            .fold(0xcbf2_9ce4_8422_2325, |hash, value| {
+                (hash ^ value).wrapping_mul(0x0100_0000_01b3)
+            })
     }
 }
 
@@ -617,23 +621,14 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             let mode = phase.mode();
             let metric = &phase.stored.metric;
             let ladder = phase.flow.ladder(mode, left)?;
-            let find = |output: &Sized<STATES>, side: f64, within: Time| {
-                let line = (&output.weight, output.offset);
-                mode.passive_crossing(
-                    &ladder,
-                    metric,
-                    &start,
-                    line,
-                    &output.size,
-                    &phase.network.excess,
-                    side,
-                    within,
-                )
+            let find = |probe: &Probe<STATES>, side: f64, within: Time| {
+                mode.passive_crossing(&ladder, metric, &start, probe, side, within)
             };
             // The first event among the guards and the stop level.
             let mut first: Option<(Time, Sized<STATES>, Option<Change>)> = None;
             let mut stopped = false;
             let level = stop.map(|level| phase.distance(level)).transpose()?;
+            let level = level.map(|l| (l, l.probe(mode, &phase.stored, &phase.network.excess)));
             let entered = side;
             // Search a stretch of a few recent intervals for every condition before a
             // longer one. A condition that never fails would otherwise be followed to
@@ -646,15 +641,15 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             };
             loop {
                 let stretch = Time::from_base(window);
-                for guard in phase.guards() {
+                for (guard, probe) in phase.guards().zip(&phase.probes) {
                     let within = first.map_or(stretch, |f| f.0);
-                    if let (Some(t), _) = find(&guard.output, -1., within)? {
+                    if let (Some(t), _) = find(probe, -1., within)? {
                         first = Some((t, guard.output, Some(guard.change)));
                     }
                 }
-                if let Some(output) = &level {
+                if let Some((output, probe)) = &level {
                     let within = first.map_or(stretch, |f| f.0);
-                    let (crossed, last) = find(output, entered, within)?;
+                    let (crossed, last) = find(probe, entered, within)?;
                     side = last;
                     if let Some(t) = crossed {
                         first = Some((t, *output, None));
@@ -676,7 +671,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             self.state = phase.flow.state(mode, &start, time)?;
             left = Time::from_base((left - time).into_base().max(0.));
-            if let (Some(output), false) = (&level, stopped) {
+            if let (Some((output, _)), false) = (&level, stopped) {
                 let y = output.at(&self.state);
                 let noise = weighted(&output.weight, &self.noise)
                     + 4. * relative * output.terms(&self.state);

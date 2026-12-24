@@ -145,6 +145,10 @@ pub(in crate::transient) struct Ladder<'a, const N: usize> {
 }
 
 impl<const N: usize> Ladder<'_, N> {
+    /// Units of the balanced coordinates.
+    pub(super) fn scale(&self) -> &[f64; N] {
+        &self.mode.scale
+    }
     pub(super) fn map(&self, level: usize) -> &StateMap<N> {
         match &self.short {
             Some(map) => map,

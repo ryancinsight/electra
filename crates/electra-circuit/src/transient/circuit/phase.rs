@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     ElectricCurrent,
-    transient::{LinearMode, Time, switched::Flow},
+    transient::{
+        LinearMode, Time,
+        switched::{Flow, Probe},
+    },
 };
 use aequitas::{Quantity, systems::si::dimensions, systems::si::quantities::Energy};
 use std::{marker::PhantomData, sync::Arc};
@@ -156,6 +159,20 @@ impl<const N: usize> Sized<N> {
     pub(super) fn at(&self, x: &[f64; N]) -> f64 {
         value(&self.weight, self.offset, x)
     }
+    /// Event search for this output in one mode.
+    pub(super) fn probe(
+        &self,
+        mode: &LinearMode<N>,
+        stored: &Stored<N>,
+        bonds: &[([f64; N], f64)],
+    ) -> Probe<N> {
+        mode.probe(
+            &stored.metric,
+            (&self.weight, self.offset),
+            &self.size,
+            bonds,
+        )
+    }
     /// Size of the terms at a state.
     pub(super) fn terms(&self, x: &[f64; N]) -> f64 {
         let sum: f64 = self.size.0.iter().zip(x).map(|(w, x)| (w * x).abs()).sum();
@@ -191,6 +208,8 @@ pub struct Phase<'a, const STATES: usize> {
     pub(super) network: Arc<Network<STATES>>,
     /// Conditions that keep the curved parts on their pieces.
     ends: Vec<Guard<STATES>>,
+    /// Event search of every condition, in the order of [`Self::guards`].
+    pub(super) probes: Vec<Probe<STATES>>,
 }
 
 /// Resistive network of one pattern of switches and diodes, solved for given
@@ -472,6 +491,12 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             Some(k) => rows.offset[coils + k][0],
         });
         let mode = LinearMode::new(state, constant)?;
+        let ends = self.ends(&conduction.pieces);
+        let probes = ends
+            .iter()
+            .chain(&network.guards)
+            .map(|guard| guard.output.probe(&mode, &stored, &network.excess))
+            .collect();
         Ok(Phase {
             circuit: self,
             conduction: conduction.clone(),
@@ -480,7 +505,8 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             mode,
             stored,
             network,
-            ends: self.ends(&conduction.pieces),
+            ends,
+            probes,
         })
     }
 
@@ -724,10 +750,11 @@ impl<const STATES: usize> Phase<'_, STATES> {
         Ok(Sized::new(1., row, size, -at))
     }
 
-    /// Conditions of every diode, closed current-limited switch and curved part, in a
-    /// fixed order.
+    /// Conditions of every curved part, diode and closed current-limited switch, in a
+    /// fixed order. The curved parts come first, because the slopes that decide a
+    /// diode at its limit depend on them.
     pub(super) fn guards(&self) -> impl Iterator<Item = &Guard<STATES>> {
-        self.network.guards.iter().chain(&self.ends)
+        self.ends.iter().chain(&self.network.guards)
     }
 
     /// Change of the inductor currents that restores the current balance. A balance

@@ -46,9 +46,8 @@ const CLOSED: f64 = 1e-9;
 /// Change at which the search stops. Below the accepted change it also stops
 /// when a step no longer helps.
 const EXACT: f64 = 1e-14;
-const STEPS: u32 = 60;
 /// Largest number of free periods between two Newton steps.
-const LONGEST: u32 = 512;
+const LONGEST: u32 = 2048;
 
 /// Apply `I + m` after `I + delta`.
 fn then<const N: usize>(delta: &mut Matrix<N>, m: &Matrix<N>) {
@@ -83,6 +82,19 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         pattern: &[(Conduction, Time)],
         start: [f64; STATES],
     ) -> Result<Orbit<'_, STATES>, CircuitError> {
+        self.run(start)?.periodic(pattern, start)
+    }
+}
+
+impl<'a, const STATES: usize> Run<'a, STATES> {
+    /// [`SwitchedCircuit::periodic`] with the conduction patterns that this run has
+    /// prepared. Use one run for a series of gate patterns of one circuit. The run is
+    /// left at the end of a period.
+    pub fn periodic(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        start: [f64; STATES],
+    ) -> Result<Orbit<'a, STATES>, CircuitError> {
         let period = pattern
             .iter()
             .fold(Time::default(), |sum, step| sum + step.1);
@@ -90,11 +102,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             return Err(CircuitError::Periodic);
         }
         let mut x = start;
-        // One run, so that every period uses the same prepared phases.
-        let mut run = self.run(x)?;
-        let mut lap = run.lap(pattern, x)?;
+        let mut lap = self.lap(pattern, x)?;
         let mut free = 1;
-        for _ in 0..STEPS {
+        loop {
             if lap.closure <= EXACT {
                 break;
             }
@@ -111,7 +121,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 for _ in 0..6 {
                     let trial = std::array::from_fn(|i| x[i] + part * step[i][0]);
                     // A trial state far from the orbit may have no solution of its own.
-                    if let Ok(l) = run.lap(pattern, trial)
+                    if let Ok(l) = self.lap(pattern, trial)
                         && l.closure < 0.9 * lap.closure
                     {
                         next = Some((trial, l));
@@ -121,23 +131,22 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 }
             }
             (x, lap) = match next {
-                Some(next) => {
-                    free = 1;
-                    next
-                }
+                Some(next) => next,
                 None if lap.closure <= CLOSED => break,
+                None if free > LONGEST => break,
                 // Far from the orbit the events change from lap to lap. Let the
-                // circuit settle by itself, longer each time.
+                // circuit settle by itself, longer each time. Steps that only seem to
+                // help in between do not shorten it again.
                 None => {
-                    run.restart(lap.end)?;
+                    self.restart(lap.end)?;
                     for _ in 1..free {
                         for (gates, time) in pattern {
-                            run.advance(gates, *time, |_| {})?;
+                            self.advance(gates, *time, |_| {})?;
                         }
                     }
-                    free = (2 * free).min(LONGEST);
-                    let end = *run.state();
-                    (end, run.lap(pattern, end)?)
+                    free *= 2;
+                    let end = *self.state();
+                    (end, self.lap(pattern, end)?)
                 }
             };
         }
@@ -150,9 +159,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             closure: lap.closure,
         })
     }
-}
 
-impl<'a, const STATES: usize> Run<'a, STATES> {
     /// Run the pattern once from `start`.
     fn lap(
         &mut self,
