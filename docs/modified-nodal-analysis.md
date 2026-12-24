@@ -1,6 +1,6 @@
 # Modified nodal DC analysis
 
-Select `--solver mna` on an operating point or a single-source transfer sweep. MNA supports resistors, independent sources, floating and zero-volt probes, and linear E/G/F/H sources. The CLI selects MNA for dependent sources and reduction for independent-source decks. Reduction uses boundary elimination or supernodes. [Controlled-source equations and qualification](controlled-sources.md) Both solvers accept hierarchical decks, included files and fully qualified source names.
+Select `--solver mna` on an operating point or a single-source transfer sweep. MNA supports resistors, independent sources, floating and zero-volt probes, and linear E/G/F/H sources. The CLI default is the [sparse direct solver](sparse-direct.md), which factors the same equations. `--solver reduced` accepts independent-source decks only. Reduction uses boundary elimination or supernodes. [Controlled-source equations and qualification](controlled-sources.md) Both solvers accept hierarchical decks, included files and fully qualified source names.
 
 ```sh
 cargo run --release --offline --locked --bin electra -- op examples/floating-source.cir --solver mna

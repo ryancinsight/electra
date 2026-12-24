@@ -136,10 +136,12 @@ impl<'a> Session<'a> {
                 iterations: self.point.iterations,
             });
         }
+        let x = &self.linear.x;
         self.point.project(
             self.circuit,
             &self.system,
-            &self.linear.x,
+            x,
+            |a, b| x[a] - x[b],
             excitation,
             self.limits,
             &mut self.balance,

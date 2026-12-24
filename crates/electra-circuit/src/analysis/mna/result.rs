@@ -32,11 +32,15 @@ impl<'a> MnaPoint<'a> {
         }
     }
 
+    /// Convert and check a normalized solution. `difference` returns the drop between two
+    /// nodes in volts, which a refined solution knows better than its rounded potentials.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
         &mut self,
         c: &Circuit,
         system: &System,
         x: &[f64],
+        difference: impl Fn(usize, usize) -> f64,
         excitation: Excitation,
         limits: MnaOptions,
         balance: &mut [Balance],
@@ -51,12 +55,12 @@ impl<'a> MnaPoint<'a> {
         let mut sources = system.sources.iter().enumerate();
         self.residual_volts = ElectricPotential::default();
         for (i, (p, (_, out))) in c.parts.iter().zip(&mut self.probes.amperes).enumerate() {
-            let potential = |n: usize| self.probes.volts[n].1;
+            let drop = |a: usize, b: usize| VOLT * difference(a, b);
             let specified = match p.element {
-                Element::Controlled(index) => c.controlled[index].response(potential, |branch| {
+                Element::Controlled(index) => c.controlled[index].response(drop, |branch| {
                     system.sources[branch].current_unit * x[system.node_count() + branch]
                 }),
-                _ => match p.passive_current(c, potential, i, excitation) {
+                _ => match p.passive_current(c, drop, i, excitation) {
                     Some(current) => SourceValue::Current(current),
                     None => SourceValue::Voltage(voltage(p, i, excitation)),
                 },
@@ -65,7 +69,7 @@ impl<'a> MnaPoint<'a> {
                 SourceValue::Current(value) => value,
                 SourceValue::Voltage(target) => {
                     let (j, s) = sources.next().expect("compiled voltage source slot");
-                    let measured = potential(p.positive) - potential(p.negative);
+                    let measured = drop(p.positive, p.negative);
                     let error = (measured - target).abs();
                     let limit = limits.voltage_absolute + target.abs() * limits.relative;
                     if !error.as_base().is_finite() || !limit.as_base().is_finite() {
@@ -79,7 +83,7 @@ impl<'a> MnaPoint<'a> {
                         });
                     }
                     if matches!(p.element, Element::Voltage { .. })
-                        && measured == ElectricPotential::default()
+                        && self.probes.volts[p.positive].1 == self.probes.volts[p.negative].1
                         && target != ElectricPotential::default()
                     {
                         return Err(MnaError::Resolution { part: i });
