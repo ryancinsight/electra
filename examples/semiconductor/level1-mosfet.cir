@@ -1,0 +1,73 @@
+Level 1 MOSFETs of both polarities with body effect, over temperature
+* Rows of level1-mosfet.dat: temperature, gate, drain and bulk voltage to the source, then
+* drain current, gm, gds, gmb, source and bulk current of the N and of the P channel part.
+* The P channel part sees every voltage reversed.
+VG g 0 1
+VD d 0 1
+VB b 0 0
+EG gp 0 g 0 -1
+ED dp 0 d 0 -1
+EB bp 0 b 0 -1
+M1 d g 0 b nch W=10u L=1u
+M2 dp gp 0 bp pch W=10u L=1u
+.model nch NMOS(LEVEL=1 VTO=0.8 KP=60u LAMBDA=0.03 GAMMA=0.45 PHI=0.65 IS=2e-15)
+.model pch PMOS(LEVEL=1 VTO=-0.8 KP=60u LAMBDA=0.03 GAMMA=0.45 PHI=0.65 IS=2e-15)
+.options gmin=1e-20 reltol=1e-9 abstol=1e-18 vntol=1e-12
+.control
+set numdgt=16
+set wr_singlescale
+setplot const
+let k = 0
+let celsius = vector(48)
+let gate = vector(48)
+let drain = vector(48)
+let bulk = vector(48)
+let nid = vector(48)
+let ngm = vector(48)
+let ngds = vector(48)
+let ngmb = vector(48)
+let nis = vector(48)
+let nib = vector(48)
+let pid = vector(48)
+let pgm = vector(48)
+let pgds = vector(48)
+let pgmb = vector(48)
+let pis = vector(48)
+let pib = vector(48)
+foreach t -40 110
+  set temp = $t
+  foreach vg 0.5 1.2 3
+    alter VG dc = $vg
+    foreach vd -0.4 -0.1 0.3 5
+      alter VD dc = $vd
+      foreach vb -3 0.2
+        alter VB dc = $vb
+        op
+        let const.celsius[const.k] = $t
+        let const.gate[const.k] = $vg
+        let const.drain[const.k] = $vd
+        let const.bulk[const.k] = $vb
+        let const.nid[const.k] = @m1[id]
+        let const.ngm[const.k] = @m1[gm]
+        let const.ngds[const.k] = @m1[gds]
+        let const.ngmb[const.k] = @m1[gmbs]
+        let const.nis[const.k] = @m1[is]
+        let const.nib[const.k] = @m1[ib]
+        let const.pid[const.k] = @m2[id]
+        let const.pgm[const.k] = @m2[gm]
+        let const.pgds[const.k] = @m2[gds]
+        let const.pgmb[const.k] = @m2[gmbs]
+        let const.pis[const.k] = @m2[is]
+        let const.pib[const.k] = @m2[ib]
+        let const.k = const.k + 1
+        destroy
+      end
+    end
+  end
+end
+setplot const
+setscale celsius
+wrdata level1-mosfet.dat gate drain bulk nid ngm ngds ngmb nis nib pid pgm pgds pgmb pis pib
+quit
+.endc
+.end
