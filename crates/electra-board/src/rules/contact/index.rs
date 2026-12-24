@@ -4,11 +4,17 @@ pub(super) trait Index: Copy + Ord {
     // The exclusive end of each index range is at most MAX, leaving MAX unused.
     const OPEN_REPORTED: Self;
 
+    /// Store a position below the length of an index range.
+    fn encode(position: usize) -> Self;
     fn position(self) -> usize;
 }
 
 impl Index for u32 {
     const OPEN_REPORTED: Self = Self::MAX;
+
+    fn encode(position: usize) -> Self {
+        position as Self
+    }
 
     fn position(self) -> usize {
         self as usize
@@ -17,6 +23,10 @@ impl Index for u32 {
 
 impl Index for usize {
     const OPEN_REPORTED: Self = Self::MAX;
+
+    fn encode(position: usize) -> Self {
+        position
+    }
 
     fn position(self) -> usize {
         self

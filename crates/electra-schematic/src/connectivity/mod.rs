@@ -8,6 +8,7 @@ pub use edit::{Rewire, RewireError};
 mod package;
 pub use package::{PackageFinding, PinMap};
 mod labels;
+mod nets;
 mod rules;
 mod snapshot;
 pub use rules::Diagnostic;
@@ -54,6 +55,8 @@ pub struct Schematic {
     labels: BTreeMap<NetId, String>,
     sheets: BTreeMap<String, std::collections::BTreeSet<u64>>,
     buses: BTreeMap<String, Vec<NetId>>,
+    /// Built by the first placement that needs it, then kept up to date.
+    used: Option<nets::UsedNets>,
 }
 
 impl Schematic {
@@ -61,6 +64,9 @@ impl Schematic {
     pub fn insert(&mut self, id: PinId, pin: Pin) -> bool {
         if let Entry::Vacant(entry) = self.pins.entry(id) {
             entry.insert(pin);
+            if let Some(used) = &mut self.used {
+                used.add(pin.net);
+            }
             true
         } else {
             false
@@ -69,7 +75,11 @@ impl Schematic {
 
     /// Borrow an existing pin to edit its properties or reconnect it.
     pub fn pin_mut(&mut self, id: PinId) -> Option<&mut Pin> {
-        self.pins.get_mut(&id)
+        let pin = self.pins.get_mut(&id)?;
+        if let Some(used) = &mut self.used {
+            used.lend(id);
+        }
+        Some(pin)
     }
 }
 

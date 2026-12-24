@@ -1,6 +1,6 @@
 # Modified nodal DC analysis
 
-Select `--solver mna` on an operating point or a single-source transfer sweep. MNA supports resistors, independent sources, floating and zero-volt probes, and linear E/G/F/H sources. The CLI selects MNA for dependent sources and reduction for independent-source decks. Reduction uses boundary elimination or supernodes. [Controlled-source equations and qualification](controlled-sources.md) Both solvers accept hierarchical decks, included files and fully qualified source names.
+Select `--solver mna` on an operating point or a single-source transfer sweep. MNA supports resistors, independent sources, floating and zero-volt probes, and linear E/G/F/H sources. The CLI default is the [sparse direct solver](sparse-direct.md), which factors the same equations. `--solver reduced` accepts independent-source decks only. Reduction uses boundary elimination or supernodes. [Controlled-source equations and qualification](controlled-sources.md) Both solvers accept hierarchical decks, included files and fully qualified source names.
 
 ```sh
 cargo run --release --offline --locked --bin electra -- op examples/floating-source.cir --solver mna
@@ -84,6 +84,6 @@ target/release/examples/mna_profile 10000 reduced
 
 ## Provider scope
 
-From workspace 0.12.0 the providers are `athena-core 0.5.0`, `aequitas 0.14.0` and `eunomia 0.13.14`, with one version of each in the lock. The three inherited third-party versions are `bytemuck 1.25.2`, `libm 0.2.16` and `typenum 1.20.1`. A separate dependency-resolution trial with `athena-leto 0.5.0` added 95 locked packages over the existing lockfile. Electra links only the core recurrence for this milestone. [Dependency policy](architecture.md#atlas-only-dependency-rule)
+From workspace 0.12.0 the providers are `athena-core 0.5.0`, `aequitas 0.14.0` and `eunomia 0.13.15`, with one version of each in the lock. The three inherited third-party versions are `bytemuck 1.25.2`, `libm 0.2.16` and `typenum 1.20.1`. A separate dependency-resolution trial with `athena-leto 0.5.0` added 95 locked packages over the existing lockfile. Electra links only the core recurrence for this milestone. [Dependency policy](architecture.md#atlas-only-dependency-rule)
 
 The optional Leto adapter shares the normalized stamps, drive and physical checks with the iterative path. [Pivoted LU qualification](pivoted-direct.md)

@@ -8,13 +8,6 @@ use crate::{
     netlist::{builder::Builder, value::Value},
 };
 
-fn qualified(prefix: &str, label: &str) -> String {
-    let mut name = String::with_capacity(prefix.len() + label.len());
-    name.push_str(prefix);
-    name.push_str(label);
-    name
-}
-
 struct Frame {
     model: usize,
     next: usize,
@@ -51,7 +44,7 @@ impl<'a> Expansion<'a> {
     fn node(&mut self, node: usize, base: usize, label: &str) -> usize {
         let slot = &mut self.slots[base + node];
         if *slot == usize::MAX {
-            *slot = self.builder.node(qualified(&self.path, label));
+            *slot = self.builder.node(&self.path, label);
         }
         *slot
     }
@@ -83,11 +76,11 @@ impl<'a> Expansion<'a> {
                         Input::Potential(pair) => {
                             Input::Potential(pair.map(|n| self.node(n, base, model.nodes[n])))
                         }
-                        Input::Branch(s) => Input::Branch(qualified(&self.path, s)),
+                        Input::Branch(s) => Input::Branch(s),
                     };
                     self.builder
                         .emit(
-                            qualified(&self.path, card.name),
+                            [&self.path, card.name],
                             a,
                             b,
                             input,

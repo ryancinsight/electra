@@ -59,6 +59,10 @@ impl Rewire {
             schematic.pins.get_mut(id).expect("validated pin").net =
                 if reverse { before } else { after };
         }
+        if let Some(used) = &mut schematic.used {
+            let wired = |&(before, after): &(_, _)| if reverse { before } else { after };
+            used.add(self.changes.values().filter_map(wired));
+        }
         Ok(())
     }
 }

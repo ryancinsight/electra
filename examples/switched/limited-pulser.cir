@@ -1,0 +1,36 @@
+Current-limited half bridge on a two-mode piezoelectric element
+* ngspice reference for crates/electra-circuit/tests/switched_circuit.rs.
+* Run: ngspice -b limited-pulser.cir. limited-pulser.dat holds every 25 ns of the output:
+* time (ns), V(out), V(plate), I(Ls), I(Lp1). ngspice-42.
+* Piecewise-linear parts: switch 8 ohm limited to 1.2 A, diode 0.7 V and 0.5 ohm.
+.param period=500n
+Vp hp 0 60
+Vn hn 0 -60
+* Gates with 40 ns dead time, 0.01 ns edges.
+Vgp gp 0 PULSE(0 1 0 0.01n 0.01n 209.99n 500n)
+Vgn gn 0 PULSE(0 1 250n 0.01n 0.01n 209.99n 500n)
+Bp hp out I = V(gp) * max(-1.2, min(1.2, V(hp,out)/8))
+Bn hn out I = V(gn) * max(-1.2, min(1.2, V(hn,out)/8))
+Bdp out hp I = max(0, (V(out,hp)-0.7)/0.5)
+Bdn hn out I = max(0, (V(hn,out)-0.7)/0.5)
+Cout out 0 60p
+Rs out s1 2
+Ls s1 plate 1.5u
+C0 plate 0 250p
+Lp1 plate m1 76u
+Rp1 m1 m2 318
+Cp1 m2 0 83p
+Lp2 plate n1 75.6u
+Rp2 n1 n2 90
+Cp2 n2 0 9p
+.ic V(out)=0 V(plate)=0
+.options reltol=1e-7 abstol=1e-10 vntol=1e-8 chgtol=1e-18 method=gear maxord=4
+.tran 1n 1500n 0 0.005n uic
+.control
+set wr_singlescale
+set wr_vecnames
+run
+linearize v(out) v(plate) i(ls) i(lp1)
+wrdata full.txt v(out) v(plate) i(ls) i(lp1)
+.endc
+.end

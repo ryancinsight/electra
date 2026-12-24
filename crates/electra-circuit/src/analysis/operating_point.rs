@@ -47,12 +47,12 @@ impl<'a> DcResult<'a> {
             volts: circuit
                 .names
                 .iter()
-                .map(|name| (name.as_str(), ElectricPotential::default()))
+                .map(|name| (name, ElectricPotential::default()))
                 .collect(),
             amperes: circuit
-                .parts
+                .part_names
                 .iter()
-                .map(|part| (part.name.as_str(), ElectricCurrent::default()))
+                .map(|name| (name, ElectricCurrent::default()))
                 .collect(),
             sweeps: 0,
             residual_amperes: ElectricCurrent::default(),

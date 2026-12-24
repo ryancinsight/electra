@@ -4,14 +4,13 @@ use super::{
     parameters::{Operand, assignment, identifier},
     source::{Deck, Loc},
 };
+use crate::names::Folded;
 use crate::netlist::{
     FileError,
     device::{Device, Input},
-    fold,
     value::Value,
 };
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     ops::Range,
 };
@@ -62,12 +61,12 @@ pub(super) struct Template<'a> {
 
 struct NodeTable<'a> {
     names: Vec<&'a str>,
-    ids: HashMap<Cow<'a, str>, usize>,
+    ids: HashMap<Folded<'a>, usize>,
 }
 impl<'a> NodeTable<'a> {
     fn intern(&mut self, name: &'a str) -> Result<usize, String> {
         identifier(name)?;
-        Ok(*self.ids.entry(fold(name)).or_insert_with(|| {
+        Ok(*self.ids.entry(Folded(name)).or_insert_with(|| {
             let i = self.names.len();
             self.names.push(name);
             i
@@ -83,7 +82,7 @@ impl<'a> Template<'a> {
     ) -> Result<Self, FileError> {
         let mut nodes = NodeTable {
             names: vec!["0"],
-            ids: HashMap::from([(Cow::Borrowed("0"), 0)]),
+            ids: HashMap::from([(Folded("0"), 0)]),
         };
         for &pin in &block.pins {
             nodes.intern(pin).expect("validated formal pin");
@@ -105,7 +104,7 @@ impl<'a> Template<'a> {
             let name = words.next().unwrap();
             let err = |msg: String| deck.error(span.at, format!("{} / {name}: {msg}", block.name));
             identifier(name).map_err(err)?;
-            if !names.insert(fold(name)) {
+            if !names.insert(Folded(name)) {
                 return Err(err("duplicate element or instance name".into()));
             }
             let op = if name.as_bytes()[0].eq_ignore_ascii_case(&b'X') {
@@ -150,7 +149,7 @@ impl<'a> Template<'a> {
                 ..
             } = card.op
                 && (!matches!(sense.as_bytes()[0].to_ascii_uppercase(), b'V' | b'E' | b'H')
-                    || !names.contains(&fold(sense)))
+                    || !names.contains(&Folded(sense)))
             {
                 return Err(deck.error(card.at, format!("{} / {}: controlling branch {sense} must name a local voltage source (V, E or H)",block.name,card.name)));
             }
@@ -177,7 +176,7 @@ impl<'a> Template<'a> {
             .ok_or("missing instance model")?;
         let target = *defs
             .ids
-            .get(fold(model).as_ref())
+            .get(&Folded(model))
             .ok_or_else(|| format!("unknown subcircuit {model}"))?;
         let child = &defs.blocks[target];
         if positional - 1 != child.pins.len() {

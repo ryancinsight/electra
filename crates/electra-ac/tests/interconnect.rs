@@ -106,3 +106,111 @@ fn lossy_line_matches_independent_chain_matrix() {
         assert!(s.maximum_gain() <= 1. + 1e-12);
     }
 }
+
+/// R, L, G, C and frequency of a route, then its reflection and transmission in
+/// a 50 Ω system from the chain matrix in 60-digit arithmetic. The first three
+/// are electrically short, with a characteristic impedance far from 50 Ω for the
+/// second. The last attenuates by about 78 dB.
+#[test]
+fn short_and_attenuating_routes_keep_both_coefficients() {
+    let references: [([f64; 5], [f64; 4]); 5] = [
+        (
+            [0.0, 1.23e-10, 3.56e-10, 1.05e-11, 0.0508],
+            [
+                -8.899999920797022e-09,
+                -8.339367602911027e-11,
+                0.9999999911,
+                -8.41788731305779e-11,
+            ],
+        ),
+        (
+            [0.5, 2.5e-07, 0.0, 1e-10, 0.001],
+            [
+                0.004975124378109453,
+                -1.5603894107085394e-13,
+                0.9950248756218906,
+                -3.125988759482708e-11,
+            ],
+        ),
+        (
+            [0.001, 1e-09, 1e-09, 1e-12, 50.0],
+            [
+                9.974900001572344e-06,
+                -4.712451418857237e-09,
+                0.9999899750999995,
+                -1.0995511063690976e-08,
+            ],
+        ),
+        (
+            [3.0, 2.5e-07, 0.001, 1e-10, 37000000.0],
+            [
+                0.0015651587912655215,
+                -0.0033956279902411083,
+                0.37589134691225146,
+                -0.86865039632272,
+            ],
+        ),
+        (
+            [400.0, 2.5e-07, 0.2, 1e-10, 10000000.0],
+            [
+                -0.05565920960427525,
+                0.001954962563888437,
+                0.00012363369676997906,
+                -4.04085352535442e-05,
+            ],
+        ),
+    ];
+    for ([r, l, g, c, f], [re, im, forward_re, forward_im]) in references {
+        let s = Line::new(
+            ElectricalImpedance::from_base(r),
+            Inductance::from_base(l),
+            ElectricConductance::from_base(g),
+            Capacitance::from_base(c),
+        )
+        .unwrap()
+        .at(Frequency::from_base(f), ElectricalImpedance::from_base(50.))
+        .unwrap();
+        for (actual, expected) in [
+            (s.reflection, Complex64::new(re, im)),
+            (s.transmission, Complex64::new(forward_re, forward_im)),
+        ] {
+            let error = (actual - expected).norm() / expected.norm();
+            assert!(error < 2e-14, "{f} Hz: {actual:?} for {expected:?}");
+        }
+        assert!(s.maximum_gain() <= 1. + 1e-12);
+    }
+}
+
+/// A loss angle near 1e-9 must still attenuate, at any mismatch.
+#[test]
+fn weakly_lossy_and_lossless_routes_stay_passive() {
+    for r in [0., 1e-6, 1e-5] {
+        let line = Line::new(
+            ElectricalImpedance::from_base(r),
+            Inductance::from_base(250e-9),
+            ElectricConductance::default(),
+            Capacitance::from_base(100e-12),
+        )
+        .unwrap();
+        for step in 1..=100 {
+            let f = f64::from(step) * 61e6;
+            for reference in [5., 75., 900.] {
+                let s = line
+                    .at(
+                        Frequency::from_base(f),
+                        ElectricalImpedance::from_base(reference),
+                    )
+                    .unwrap();
+                let loss = 1. - s.maximum_gain();
+                assert!(
+                    loss > -1e-14,
+                    "{r} ohm, {f} Hz: gain above one by {}",
+                    -loss
+                );
+                if r > 0. {
+                    assert!(loss > 0., "{r} ohm, {f} Hz: no attenuation");
+                }
+            }
+        }
+    }
+}

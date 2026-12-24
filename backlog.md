@@ -5,6 +5,18 @@
 
 **Workspace version: 0.12.0.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
 
+Electra AC 0.12.3 publishes the uniform line without cancellation (#203) and the move to Eunomia 0.13.15, which had landed after 0.12.2 was released.
+
+Electra Circuit 0.14.1 stores the sparse direct factor in a few flat arrays, which lowers its peak heap by 10 to 50 % and shortens long sweeps, with bit-identical results. [Measurements](docs/sparse-direct.md#cost)
+
+Electra Circuit 0.14.0 and AC 0.12.2 speed up switched circuits and the bimorph solver. A run keeps the phases and state maps it has prepared, `Interval::phase` is a shared `Arc<Phase>`, `Run` is no longer `Copy`, and `Run::restart` and `Phase::state` are new. The event search leaps past settled parts, which removes most `ModeError::Interval` refusals in stiff circuits and a delay of slow crossings beside a fast node. Two failures stay open: two zero-drop diodes at rest can end in `CircuitError::Events`, and `periodic` does not converge from every start. [Switched networks](docs/switched-linear.md)
+
+Electra Board 0.9.21 and Schematic 0.9.21, with Circuit 0.14.0, remove quadratic work and copies without a change of their API. Fabrication records, copper contacts and block placement are looked up by position or name instead of by full scans, and deck names live in one buffer. [Board checks](docs/board/editor.md)
+
+Electra AC 0.12.1 adds `piezo::Plate`: the exact loaded impedance of a thickness-mode plate or pillar and its Butterworth–Van Dyke modes from size and material. Electra Circuit 0.13.2 uses it to model the Open-LIFU transmit module from its published schematic. [Example and limits](docs/openwater-transmit.md)
+
+Electra Circuit 0.13.1 adds `transient::circuit`, which builds exact switched circuits from typed parts and follows diode, current-limit and level events. It covers the linear and piecewise-linear part of issue #173; companion models for nonlinear devices and the deck syntax stay open. [Switched networks](docs/switched-linear.md)
+
 The 0.12.0 minor moves the provider cohort to Aequitas 0.14.0 and Eunomia 0.13.14. Electra Network, AC and Board Field move to 0.12.0 and Electra Circuit to 0.13.0, because Aequitas quantities are part of their public APIs. Electra Board and Electra Schematic have no provider dependency and stay at 0.9.20. Aequitas 0.13 limits unary negation to quantities that add, so the generic network solvers now state `Neg` as a bound. The piezo beam now types its rigidity as `BeamFlexuralRigidity` (N·m²; it was `FlexuralRigidity`, N·m), its moduli as `ElasticModulus` and its moment coefficient as `PiezoMomentCoefficient`, and `Bimorph::new` takes a `BimorphSpec` with named fields (issue #189). The lock keeps its three inherited third-party package versions. Athena Core stays at 0.5.0: 0.7.0 requires Aequitas ^0.12.0, which would put two Aequitas minors in the lock.
 
 The 0.11.0 minor moves the provider cohort from Aequitas 0.11.0 to Aequitas 0.12.0. Electra Network, AC, Board Field and Circuit take minor bumps (`0.11.0`, `0.11.0`, `0.11.0` and `0.12.0` respectively) because Aequitas quantities are part of their public APIs or dependency graph. Electra Board and Electra Schematic have no Atlas provider dependency and stay at `0.9.20`. `athena-core` stays at `0.5.0` (which has no Aequitas dependency); upgrading to `athena-core 0.6.x` waits until Athena releases against Aequitas 0.12.0. No Electra source or test changes were required.

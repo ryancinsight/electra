@@ -10,7 +10,7 @@ use crate::{
 };
 use index::Index;
 use std::collections::{BTreeMap, BTreeSet};
-use sweep::{Span, Sweep};
+use sweep::Sweep;
 /// A capsule of copper spanning a continuous range of layer indices.
 /// Coincident endpoints describe a disk.
 #[derive(Clone, Copy, Debug)]
@@ -42,7 +42,8 @@ pub enum Finding {
     /// Radial annular ring is too small.
     Ring(usize),
 }
-/// Sweep by left copper edge. Auxiliary storage scales with objects and terminal nets.
+/// Sweep by left copper edge, comparing objects in the same horizontal strips.
+/// Auxiliary storage scales with objects and terminal nets.
 /// A caller can defer open checks for nets using copper shapes outside the capsule model.
 pub fn check(
     items: &[Conductor],
@@ -113,11 +114,7 @@ fn check_sweep<I: Index>(
                 report(Finding::Ring(i));
             }
         }
-        let y = Span::y(a).expand(clearance);
-        sweep.visit_active(index, |previous, b| {
-            if a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] || !y.overlaps(Span::y(b)) {
-                return;
-            }
+        sweep.visit_near(index, |previous, b| {
             let gap = dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
                 - (a.width.0 as f64 + b.width.0 as f64) * 0.5;
             if a.net == b.net {

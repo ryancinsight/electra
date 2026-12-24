@@ -192,9 +192,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.controlled and args.solver == "reduced":
         parser.error("controlled devices require an MNA solver")
-    solver_options = []
+    solver_options = ["--solver", args.solver]
     if args.solver != "reduced":
-        solver_options += ["--solver", args.solver, "--atol-volts", "1e-12"]
+        solver_options += ["--atol-volts", "1e-12"]
     layout = "hierarchical" if args.hierarchical else "flat"
     nominal_gate = {"V": 1e-10, "I": 1e-12} if args.solver != "reduced" else {"V": 2e-8, "I": 2e-9}
     verify(args.binary.resolve(), f"{args.solver} {layout} default", solver_options, nominal_gate, args.hierarchical, args.sweep, args.controlled)

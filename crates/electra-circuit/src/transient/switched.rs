@@ -14,6 +14,12 @@
 use super::{Time, step};
 use std::fmt;
 
+mod crossing;
+mod flow;
+mod integral;
+pub(super) use crossing::{Ladder, Metric, NOISE};
+pub(super) use flow::Flow;
+
 /// Invalid mode data, or a map without a representable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeError {
@@ -64,11 +70,11 @@ pub struct LinearMode<const N: usize> {
 #[derive(Clone, Copy, Debug)]
 pub struct StateMap<const N: usize> {
     /// `Phi - I`. Keeping the identity separate preserves short-step accuracy.
-    delta: Matrix<N>,
-    gamma: [f64; N],
+    pub(super) delta: Matrix<N>,
+    pub(super) gamma: [f64; N],
     /// Relative rounding level of `delta`. Each doubling also doubles the
     /// error along a conserved direction, so this grows with the duration.
-    noise: f64,
+    pub(super) noise: f64,
 }
 
 /// Margin between the rounding level and the smallest accepted pivot.
@@ -76,23 +82,30 @@ const PIVOT_MARGIN: f64 = 4.;
 const STEP_NORM: f64 = 0.25;
 const TERMS: u32 = 14;
 const MAX_DOUBLINGS: u32 = 64;
-/// Largest number of steps that a crossing scan may take.
-const MAX_SCAN: f64 = 1e8;
-/// Rounding level of a propagated output per state.
-const NOISE: f64 = 128. * f64::EPSILON;
-/// Growth of that level per scan step, for modes that keep their energy.
-const DRIFT: f64 = 0.01;
-/// Halvings of one scan step.
-const SPLITS: u32 = 52;
+/// States from which a matrix product looks for zeros.
+const SPARSE: usize = 6;
 
-fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
+pub(super) fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 fn apply<const N: usize>(m: &Matrix<N>, x: &[f64; N]) -> [f64; N] {
     std::array::from_fn(|i| dot(&m[i], x))
 }
-fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..N).map(|k| a[i][k] * b[k][j]).sum()))
+/// Matrix product row by row. The terms of an entry add up in the order of `k`.
+/// The inner loop runs along contiguous rows. From `SPARSE` states on, an absent
+/// coupling of a circuit matrix skips its row; below that the test costs more.
+pub(super) fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
+    let mut out = [[0.; N]; N];
+    for (line, factors) in out.iter_mut().zip(a) {
+        for (&factor, row) in factors.iter().zip(b) {
+            if N < SPARSE || factor != 0. {
+                for (value, v) in line.iter_mut().zip(row) {
+                    *value += factor * v;
+                }
+            }
+        }
+    }
+    out
 }
 fn finite<const N: usize>(m: &Matrix<N>, v: &[f64; N]) -> bool {
     m.iter().flatten().chain(v).all(|x| x.is_finite())
@@ -180,108 +193,6 @@ fn rescale<const N: usize>(a: &mut Matrix<N>, scale: &mut [f64; N], i: usize, fa
     }
 }
 
-/// Values of a polynomial on the unit interval in the Bernstein basis. The
-/// polynomial stays between its smallest and largest coefficient.
-type Bernstein = [f64; TERMS as usize + 1];
-
-fn bernstein(terms: Bernstein) -> Bernstein {
-    // b[i] = sum over j <= i of C(i, j) / C(n, j) a[j], by repeated sums.
-    let n = TERMS as usize;
-    let mut b = terms;
-    let mut choose = 1.;
-    for (j, value) in b.iter_mut().enumerate() {
-        *value /= choose;
-        choose *= (n - j) as f64 / (j + 1) as f64;
-    }
-    for j in 1..=n {
-        for i in (j..=n).rev() {
-            b[i] += b[i - 1];
-        }
-    }
-    b
-}
-
-/// Root of the polynomial inside a bracket whose lower end has the sign `side`,
-/// by Newton steps kept inside the bracket. A flat bracket returns its lower end.
-fn root(terms: &Bernstein, side: f64, (mut low, mut high): (f64, f64)) -> f64 {
-    let mut t = 0.5 * (low + high);
-    for _ in 0..64 {
-        let (mut value, mut slope) = (0., 0.);
-        for term in terms.iter().rev() {
-            slope = slope * t + value;
-            value = value * t + term;
-        }
-        if side * value > 0. {
-            low = t;
-        } else {
-            high = t;
-        }
-        let newton = t - value / slope;
-        let next = if newton > low && newton < high {
-            newton
-        } else {
-            0.5 * (low + high)
-        };
-        if (next - t).abs() <= f64::EPSILON * t || next <= low || next >= high {
-            return next;
-        }
-        t = next;
-    }
-    t
-}
-
-/// Search for the first resolved sign change of an output.
-#[derive(Default)]
-struct Scan {
-    /// Sign of the output since it left zero, or zero.
-    side: f64,
-    /// Magnitude below which the output counts as zero.
-    floor: f64,
-}
-
-impl Scan {
-    /// Bracket of the first sign change of `b` on `[from, from + size]`. Updates
-    /// the side when the output leaves zero.
-    fn first(&mut self, b: Bernstein, from: f64, size: f64, depth: u32) -> Option<(f64, f64)> {
-        let low = b.iter().fold(f64::INFINITY, |a, v| a.min(*v));
-        let high = b.iter().fold(f64::NEG_INFINITY, |a, v| a.max(*v));
-        let (above, below) = (high > self.floor, low < -self.floor);
-        if self.side == 0. {
-            if !(above && below) {
-                self.side = f64::from(u8::from(above)) - f64::from(u8::from(below));
-                return None;
-            }
-        } else if !(if self.side > 0. { below } else { above }) {
-            return None;
-        }
-        // Coefficients that only move toward the other side enclose one root.
-        if self.side * b[0] > 0. && b.windows(2).all(|w| self.side * (w[1] - w[0]) <= 0.) {
-            return Some((from, from + size));
-        }
-        // de Casteljau split at the midpoint.
-        let (mut left, mut right) = (b, b);
-        let n = b.len() - 1;
-        for (j, value) in left.iter_mut().enumerate().skip(1) {
-            for i in 0..=n - j {
-                right[i] = 0.5 * (right[i] + right[i + 1]);
-            }
-            *value = right[0];
-        }
-        if depth == SPLITS {
-            // The part is below the resolution of the time.
-            return if self.side == 0. {
-                self.side = b[n].signum();
-                None
-            } else {
-                Some((from, from))
-            };
-        }
-        let half = 0.5 * size;
-        self.first(left, from, half, depth + 1)
-            .or_else(|| self.first(right, from + half, half, depth + 1))
-    }
-}
-
 impl<const N: usize> LinearMode<N> {
     /// Set the state matrix and constant source vector in SI base units.
     pub fn new(mut a: [[f64; N]; N], b: [f64; N]) -> Result<Self, ModeError> {
@@ -294,6 +205,22 @@ impl<const N: usize> LinearMode<N> {
             return Err(ModeError::Range);
         }
         Ok(Self { a, b, scale })
+    }
+
+    /// State matrix and source vector in SI base units.
+    pub(super) fn equations(&self) -> (Matrix<N>, [f64; N]) {
+        let s = &self.scale;
+        (
+            std::array::from_fn(|i| std::array::from_fn(|j| self.a[i][j] * (s[i] / s[j]))),
+            std::array::from_fn(|i| self.b[i] * s[i]),
+        )
+    }
+
+    /// Time derivative of the state in SI base units per second.
+    pub fn rate(&self, state: &[f64; N]) -> [f64; N] {
+        let x = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let rate = sum(&apply(&self.a, &x), &self.b);
+        std::array::from_fn(|i| rate[i] * self.scale[i])
     }
 
     /// Largest absolute row sum of the balanced state matrix.
@@ -333,11 +260,16 @@ impl<const N: usize> LinearMode<N> {
             noise: f64::EPSILON * N as f64 * (self.norm() * h).max(1.),
         };
         for k in 1..=TERMS {
-            let next = product(&self.a, &power);
+            power = product(&self.a, &power);
             let factor = h / f64::from(k);
-            power = next.map(|row| row.map(|v| v * factor));
-            for (line, term) in map.delta.iter_mut().zip(&power) {
-                *line = sum(line, term);
+            for (total, term) in map
+                .delta
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(power.as_flattened_mut())
+            {
+                *term *= factor;
+                *total += *term;
             }
             let factor = h / f64::from(k + 1);
             source = apply(&self.a, &source).map(|v| v * factor);
@@ -355,6 +287,11 @@ impl<const N: usize> LinearMode<N> {
         for _ in 0..doublings {
             map = map.then(&map);
         }
+        self.unbalanced(&map, dt)
+    }
+
+    /// Map over `dt` in SI base units from the one in balanced coordinates.
+    fn unbalanced(&self, map: &StateMap<N>, dt: Time) -> Result<StateMap<N>, ModeError> {
         let s = &self.scale;
         let map = StateMap {
             noise: f64::EPSILON * N as f64 * (self.norm() * dt.into_base()).max(1.),
@@ -368,172 +305,6 @@ impl<const N: usize> LinearMode<N> {
         } else {
             Err(ModeError::Range)
         }
-    }
-
-    /// First instant in `(0, within]` at which `weight . x(t) + offset` changes
-    /// sign, starting from `state`. `None` means that no change is resolved.
-    ///
-    /// Use it to end a mode at a diode or comparator event. An output that
-    /// starts at zero has not crossed: it must first leave zero. Values below
-    /// the rounding level of the terms that add up in the output, about `1e-13` of
-    /// their size, count as zero, so an output that rests on or settles to the level
-    /// does not cross it. The level grows by a hundredth per scan step to cover
-    /// drift in modes that keep their energy; a new call starts at zero again,
-    /// so carry on from a returned event only when the modes in between damp.
-    /// Within that resolution the first change is always
-    /// found, however close the next one follows.
-    ///
-    /// The scan takes steps of a quarter of the inverse balanced norm and
-    /// returns [`ModeError::Interval`] above `1e8` steps.
-    pub fn crossing(
-        &self,
-        state: &[f64; N],
-        weight: &[f64; N],
-        offset: f64,
-        within: Time,
-    ) -> Result<Option<Time>, ModeError> {
-        if !offset.is_finite() || !state.iter().chain(weight).all(|v| v.is_finite()) {
-            return Err(ModeError::Input);
-        }
-        let total = step::interval(within).map_err(|_| ModeError::Interval)?;
-        let count = (self.norm() * total / STEP_NORM).ceil().max(1.);
-        if !count.is_finite() || count > MAX_SCAN {
-            return Err(ModeError::Interval);
-        }
-        if total == 0. {
-            return Ok(None);
-        }
-        let h = total / count;
-        let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        let reach: f64 = c.iter().map(|v| v.abs()).sum();
-        let map = self.short(h);
-        let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
-        let mut scan = Scan::default();
-        for k in 0..count as u64 {
-            let value = dot(&c, &x) + offset;
-            let rate = sum(&apply(&self.a, &x), &self.b);
-            let largest = |x: &[f64; N]| x.iter().fold(0_f64, |a, v| a.max(v.abs()));
-            // |x(t) - x| <= t |Ax + b| (e^n - 1) / n with n = norm t <= 1/4.
-            let travel = reach * largest(&rate) * h * 1.14;
-            if !(value.is_finite() && travel.is_finite()) {
-                return Err(ModeError::Range);
-            }
-            if scan.side == 0. || scan.side * value <= travel {
-                // Largest terms that the step adds up in each state, seen by the output.
-                let sums: f64 = (0..N)
-                    .map(|i| {
-                        let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
-                        c[i].abs() * (x[i].abs() + mixed + map.gamma[i].abs())
-                    })
-                    .sum();
-                scan.floor = NOISE * N as f64 * (sums + offset.abs()) * (1. + DRIFT * k as f64);
-                // The output over this step as a polynomial of t / h.
-                let mut terms = [0.; TERMS as usize + 1];
-                terms[0] = value;
-                let mut power = rate.map(|v| v * h);
-                for (k, term) in terms.iter_mut().enumerate().skip(1) {
-                    *term = dot(&c, &power);
-                    let factor = h / (k + 1) as f64;
-                    power = apply(&self.a, &power).map(|v| v * factor);
-                }
-                if let Some(bracket) = scan.first(bernstein(terms), 0., 1., 0) {
-                    let instant = (k as f64 + root(&terms, scan.side, bracket)) * h;
-                    return Ok(Some(Time::from_base(instant.clamp(0., total))));
-                }
-            }
-            x = map.carry(&x);
-        }
-        Ok(None)
-    }
-
-    /// Integral of `(c . x(t) + d)^2` over `dt`, starting from `state`.
-    ///
-    /// With `c . x + d` equal to a branch current, the product with the branch
-    /// resistance is the energy that the branch dissipates.
-    pub fn square_integral(
-        &self,
-        state: &[f64; N],
-        weight: &[f64; N],
-        offset: f64,
-        dt: Time,
-    ) -> Result<f64, ModeError> {
-        if !offset.is_finite() || !state.iter().chain(weight).all(|v| v.is_finite()) {
-            return Err(ModeError::Input);
-        }
-        let (doublings, h) = self.resolve(dt)?;
-        let start: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
-        let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        // Pieces [0, h], [h, 2h], [2h, 4h], ... each measured from its own start
-        // state. A settled or nearly settled output then has no large terms to cancel.
-        let mut total = 0.;
-        let mut x = start;
-        let mut map = self.short(h);
-        for piece in 0..=doublings {
-            let local = Self {
-                b: sum(&apply(&self.a, &x), &self.b),
-                ..*self
-            };
-            total += local.rest_integral(&c, dot(&c, &x) + offset, h, piece.saturating_sub(1));
-            if piece > 0 {
-                map = map.then(&map);
-            }
-            x = sum(&sum(&start, &map.gamma), &apply(&map.delta, &start));
-        }
-        if total.is_finite() {
-            Ok(total)
-        } else {
-            Err(ModeError::Range)
-        }
-    }
-
-    /// Integral of `(c . x(t) + d)^2` over `h * 2^doublings` from a zero state,
-    /// in balanced coordinates.
-    fn rest_integral(&self, c: &[f64; N], d: f64, h: f64, doublings: u32) -> f64 {
-        // J(x) = x'Px + 2q'x + r over the base step, by five-point Gauss-Legendre.
-        let root = 2. * (10_f64 / 7.).sqrt();
-        let (near, far) = ((5. - root).sqrt() / 3., (5. + root).sqrt() / 3.);
-        let tail = 13. * 70_f64.sqrt();
-        let (heavy, light) = ((322. + tail) / 900., (322. - tail) / 900.);
-        let mut p = [[0.; N]; N];
-        let mut q = [0.; N];
-        let mut r = 0.;
-        for (node, gauss) in [
-            (0., 128. / 225.),
-            (-near, heavy),
-            (near, heavy),
-            (-far, light),
-            (far, light),
-        ] {
-            let map = self.short(0.5 * h * (1. + node));
-            let w = 0.5 * h * gauss;
-            let row: [f64; N] =
-                std::array::from_fn(|j| c[j] + (0..N).map(|i| c[i] * map.delta[i][j]).sum::<f64>());
-            let constant = dot(c, &map.gamma) + d;
-            for i in 0..N {
-                for j in 0..N {
-                    p[i][j] += w * row[i] * row[j];
-                }
-                q[i] += w * constant * row[i];
-            }
-            r += w * constant * constant;
-        }
-        // J over two steps is J at the start plus J at the midpoint state.
-        let mut map = self.short(h);
-        for _ in 0..doublings {
-            let phi: Matrix<N> = std::array::from_fn(|i| {
-                std::array::from_fn(|j| map.delta[i][j] + if i == j { 1. } else { 0. })
-            });
-            let transpose: Matrix<N> = std::array::from_fn(|i| std::array::from_fn(|j| phi[j][i]));
-            let driven = sum(&apply(&p, &map.gamma), &q);
-            r += r + dot(&map.gamma, &driven) + dot(&map.gamma, &q);
-            q = sum(&q, &apply(&transpose, &driven));
-            let moved = product(&transpose, &product(&p, &phi));
-            for (line, extra) in p.iter_mut().zip(&moved) {
-                *line = sum(line, extra);
-            }
-            map = map.then(&map);
-        }
-        r.max(0.)
     }
 }
 

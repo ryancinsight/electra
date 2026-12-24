@@ -11,15 +11,7 @@ mod value;
 
 use crate::Circuit;
 pub use error::{FileError, ParseError};
-use std::{borrow::Cow, fs, path::Path};
-
-fn fold(name: &str) -> Cow<'_, str> {
-    if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(name.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(name)
-    }
-}
+use std::{fs, path::Path};
 
 fn needs_elaboration(text: &str) -> bool {
     text.lines().any(|raw| {
