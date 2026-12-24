@@ -43,10 +43,13 @@ const PATH: [f64; 3] = [0.5e-9, 2e-9, 5e-9];
 /// C152 to C158: three 1 uF capacitors on each rail.
 const BULK: f64 = 3e-6;
 /// Each rail has 14 small capacitors labelled 0.1 uF and 2 labelled 0.22 uF in the
-/// schematic. The parts list orders 100 pF and 220 pF parts for them.
-const LOCAL: [(&str, f64); 2] = [
+/// schematic. The parts list contradicts itself for the 14: the text says 1000 pF and
+/// the part number is a 100 pF part. It gives 220 pF for the 2. The capacitors
+/// between each rail and the floating supply pins of the chips are left out.
+const LOCAL: [(&str, f64); 3] = [
     ("schematic labels", 14. * 0.1e-6 + 2. * 0.22e-6),
-    ("ordered parts", 14. * 100e-12 + 2. * 220e-12),
+    ("parts list text", 14. * 1000e-12 + 2. * 220e-12),
+    ("part numbers", 14. * 100e-12 + 2. * 220e-12),
 ];
 const DUTY: f64 = 0.66;
 

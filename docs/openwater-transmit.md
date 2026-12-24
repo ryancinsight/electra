@@ -29,18 +29,19 @@ No Butterworth–Van Dyke values of the element were found in Openwater's public
 | 400 kHz | 500 (PZT-4) | 740 | 9,968 | 3,500 | 193 |
 | 400 kHz | 18 (fitted) | 2,131 | 3,500 | 3,500 | 73.9 |
 
-Powers are for the time in which the module transmits. The 155 kHz element is a pillar about twice as tall as wide, for which the model is meant; without a fit it is 1.5 times above the published value. The 400 kHz element is about as wide as thick, so its modes couple and the unfitted value has no meaning. A fitted quality stands for every loss and matching layer that the files do not describe. It is not a material constant.
+Powers are for the time in which the module transmits, from an ideal supply. The console gives at most 110 W (ER-00015), so it could not supply the unfitted 400 kHz case. The 155 kHz element is a pillar about twice as tall as wide, for which the model is meant; without a fit it gives 1.5 times the published value. The 400 kHz element is about as wide as thick, so its modes couple and the unfitted value has no meaning. A fitted quality stands for every loss and matching layer that the files do not describe. It is not a material constant.
 
 ### Small rail capacitors
 
-The schematic labels 14 capacitors on each rail 0.1 µF and two 0.22 µF. The parts list gives GMC04CG101G200NT (100 pF) and C0402C221J2GAC (220 pF) for the same designators. That is 1.84 µF or 1.84 nF next to the chips.
+The schematic labels 14 capacitors on each rail 0.1 µF and two 0.22 µF. The parts list differs, and it contradicts itself for the 14: its text says 1000 pF, but its part number GMC04CG101G200NT is a 100 pF part. For the two it gives C0402C221J2GAC, 220 pF. That is 1.84 µF, 14.4 nF or 1.84 nF next to the chips.
 
 | Small capacitors | Rail swing at the chips (V peak to peak) | Change in pressure |
 | --- | --- | --- |
 | Schematic labels | 0.2 to 0.6 | reference |
-| Ordered parts | 37 to 71 | below 0.3 % |
+| Text of the parts list | 11 to 21 | below 0.3 % |
+| Part numbers of the parts list | 37 to 71 | below 0.3 % |
 
-The range covers 0.5 to 5 nH between the 1 µF capacitors and the chips. The model switches at once, while a real output needs a few nanoseconds, so the swing is an upper estimate. Which parts are on built boards is not known from the files.
+The range covers 0.5 to 5 nH between the 1 µF capacitors and the chips. The model switches at once, while a real output needs a few nanoseconds, so the swing is an upper estimate. The capacitors between each rail and the floating supply pins of the chips (sheet 8, 0.22 µF in the schematic and 220 pF in the parts list) are not modelled. Which parts are on built boards is not known from the files.
 
 ## Use measured values
 
