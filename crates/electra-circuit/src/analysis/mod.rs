@@ -6,6 +6,6 @@ pub(crate) mod sweep;
 pub(crate) mod tran;
 pub use operating_point::DcResult;
 pub use sweep::{DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
-pub use tran::TranSpec;
+pub use tran::{TranError, TranSample, TranSpec, Transient};
 
 pub(crate) mod mna;

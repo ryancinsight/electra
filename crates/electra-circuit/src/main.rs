@@ -1,4 +1,4 @@
-//! Command-line DC operating-point and transfer analysis.
+//! Command-line DC operating-point, transfer and transient analysis.
 mod cli;
 use cli::{Mode, Request, Solver};
 use electra_circuit::{DcResult, direct::SparseLu};
@@ -55,10 +55,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request = Request::parse(args)?;
     let circuit = electra_circuit::parse_file(request.path)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
+    if request.mode == Mode::Tran {
+        // The transient runs the deck's own .tran request; the DC solver
+        // selection does not apply to it.
+        let run = circuit.transient()?;
+        writeln!(
+            out,
+            "# transient: {} samples, step {:.9e} s",
+            run.samples.len(),
+            run.step.into_base()
+        )?;
+        for sample in &run.samples {
+            let t = sample.time.into_base();
+            for (name, volts) in &sample.volts {
+                writeln!(
+                    out,
+                    "t = {t:.9e} s; V({name}) = {:.9e} V",
+                    volts.into_base()
+                )?;
+            }
+            for (name, amperes) in &sample.amperes {
+                writeln!(
+                    out,
+                    "t = {t:.9e} s; I({name}) = {:.9e} A",
+                    amperes.into_base()
+                )?;
+            }
+        }
+        out.flush()?;
+        return Ok(());
+    }
     match (
         request.mode,
         request.settings.select(circuit.requires_mna())?,
     ) {
+        // The transient returned above; this arm cannot be reached.
+        (Mode::Tran, _) => unreachable!("tran mode returns before solver selection"),
         (Mode::OperatingPoint, Solver::Reduced(options)) => {
             write_point(&mut out, &circuit.operating_point(options)?)?
         }

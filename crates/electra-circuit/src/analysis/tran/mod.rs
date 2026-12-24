@@ -6,7 +6,10 @@
 //! is the checked spec; [`crate::Circuit::transient`] runs it.
 
 mod lu;
+mod solve;
 mod system;
+
+pub use solve::{TranError, TranSample, Transient};
 
 /// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request, in seconds.
 ///

@@ -17,7 +17,8 @@ pub use aequitas::systems::si::quantities::{
 pub use analysis::mna::direct;
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::{
-    DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange, TranSpec,
+    DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange, TranError,
+    TranSample, TranSpec, Transient,
 };
 use electra_network::Branch;
 /// Electrical convergence limits measured in amperes and dimensionless relative error.
