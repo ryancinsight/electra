@@ -14,9 +14,9 @@ The conditioning of a rail grows with the square of its length, and both iterati
 
 ## Method
 
-Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A diagonal entry that does is preferred, which keeps the fill of a passive network close to that of a minimum degree order. A row that cancels to rounding level returns `MnaError::RankDeficient`. 
+Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A diagonal entry that does is preferred, which keeps the fill of a passive network close to that of a minimum degree order. A row that cancels to rounding level returns `MnaError::RankDeficient`.
 
-Once no row with four entries or fewer is left, 200 equations or more continue in a multifrontal elimination. An approximate minimum degree order groups the nodes into small dense fronts that form a tree. A pivot below the threshold of its row moves to the parent of its front. The fronts use the same pivot rules. Branches of the tree, and the update of a large front, run on all available processors. The answer is bit for bit the same for any number of threads. A network with a hub, or one whose rows cannot be paired with pivots, stays in the Markowitz elimination, which turns to a dense block when a third of the rest is filled.
+Once no row with four entries or fewer is left, 200 equations or more continue in a multifrontal elimination. An approximate minimum degree order groups the nodes into small dense fronts that form a tree. A pivot below the threshold of its row moves to the parent of its front. The fronts use the same pivot rules. Branches of the tree, and the update of a large front, run on all available processors. The answer is bit for bit the same for any number of threads. A network with a hub, which is a node with more neighbours than ten times the square root of the number of equations, stays in the Markowitz elimination at its slower speed. So does one whose rows cannot be paired with pivots. That elimination turns to a dense block when a third of the rest is filled.
 
 Floating nodes, source loops and dependent controlled sources are checked before the factor, and those checks catch most singular circuits. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
 

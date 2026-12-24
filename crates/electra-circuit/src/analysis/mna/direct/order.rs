@@ -5,7 +5,7 @@
 
 /// Fronts with fewer pivots than this may join their parent at the cost of some zeros.
 const SMALL: usize = 16;
-/// Largest share of explicit zeros that joining may add to a front, as one part in this many.
+/// Largest share of explicit zeros that a joined front may hold, as one part in this many.
 const ZEROS: usize = 6;
 const NONE: u32 = u32::MAX;
 
@@ -218,6 +218,8 @@ impl Graph {
 
 /// Join small fronts to their parents, and return the rest in postorder.
 fn join(mut fronts: Vec<Front>) -> Vec<Front> {
+    // Zeros above the diagonal that earlier joins have put into each front.
+    let mut held = vec![0_usize; fronts.len()];
     for at in 0..fronts.len() {
         // Children come first, so they already have their final size.
         let mut children = std::mem::take(&mut fronts[at].children);
@@ -227,10 +229,15 @@ fn join(mut fronts: Vec<Front>) -> Vec<Front> {
         for c in children {
             let (child, parent) = (&fronts[c as usize], &fronts[at]);
             let own = child.pivots.len();
-            let zeros = own * (parent.order() - child.border.len());
-            let size = own * (own + parent.order());
+            let added = own * (parent.order() - child.border.len());
+            // Count all zeros of the joined front. A chain of joins that each add a few
+            // would otherwise turn a long narrow network into one dense block.
+            let zeros = added + held[c as usize] + held[at];
+            let pivots = own + parent.pivots.len();
+            let size = pivots * (pivots + 2 * parent.border.len()) / 2;
             let small = own < SMALL || parent.pivots.len() < SMALL;
-            if zeros == 0 || (small && zeros * ZEROS <= size) {
+            if added == 0 || (small && zeros * ZEROS <= size) {
+                held[at] = zeros;
                 let mut child = std::mem::take(&mut fronts[c as usize]);
                 child.pivots.append(&mut fronts[at].pivots);
                 fronts[at].pivots = child.pivots;
@@ -342,5 +349,26 @@ mod tests {
         }
         // SuperLU with multiple minimum degree stores 38 thousand on this grid.
         assert!(fill < 45_000, "{fill}");
+    }
+
+    /// A strip has small separators, so its fronts must stay small however long it is.
+    #[test]
+    fn long_strips_keep_small_fronts() {
+        let (length, width) = (2000, 5);
+        let edges = (0..length * width)
+            .map(|k: usize| {
+                let across = k % width;
+                let near = [
+                    k.checked_sub(width),
+                    (across > 0).then(|| k - 1),
+                    (across + 1 < width).then(|| k + 1),
+                    (k + width < length * width).then(|| k + width),
+                ];
+                near.into_iter().flatten().map(index).collect()
+            })
+            .collect();
+        let fronts = fronts(edges);
+        let largest = fronts.iter().map(Front::order).max().unwrap();
+        assert!(largest <= 6 * width, "{largest}");
     }
 }

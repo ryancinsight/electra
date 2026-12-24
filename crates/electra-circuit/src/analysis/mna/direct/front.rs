@@ -111,20 +111,20 @@ fn pair(active: &[Line], rows: &[usize], gone: &[bool]) -> Option<Vec<usize>> {
 ///
 /// A pivot below the threshold of its row moves to the parent of its front. Returns `false`,
 /// with nothing changed, when the equations do not suit this method: a hub, rows that cannot
-/// be paired, or a root without a pivot. The sparse elimination then takes over.
+/// be paired, a root without a pivot, or fronts too large for the memory. The sparse elimination then takes over.
 pub(super) fn eliminate(
     active: &[Line],
     rows: &[usize],
     gone: &[bool],
     floor: &[f64],
     pivots: &mut Vec<Pivot>,
-) -> Result<bool, MnaError> {
+) -> bool {
     let n = rows.len();
     let Some(columns) = pair(active, rows, gone) else {
-        return Ok(false);
+        return false;
     };
     if u32::try_from(n).is_err() {
-        return Ok(false);
+        return false;
     }
     let mut place = vec![0_u32; gone.len()];
     for (at, &j) in (0_u32..).zip(&columns) {
@@ -147,7 +147,7 @@ pub(super) fn eliminate(
         near.sort_unstable();
         near.dedup();
         if near.len() > hub {
-            return Ok(false);
+            return false;
         }
     }
     let fronts = order::fronts(edges);
@@ -194,14 +194,21 @@ pub(super) fn eliminate(
         entries: &entries,
         starts: &starts,
     };
-    let Some(parts) = tree.run()? else {
-        return Ok(false);
+    let work = tree.work();
+    let threads = if work.iter().sum::<usize>() < PARALLEL {
+        1
+    } else {
+        thread::available_parallelism().map_or(1, NonZero::get)
+    };
+    // The only error is a lack of memory. The sparse elimination can need less.
+    let Ok(Some(parts)) = tree.run(&work, threads) else {
+        return false;
     };
     pivots.reserve_exact(n);
     parts
         .into_iter()
         .for_each(|mut part| pivots.append(&mut part));
-    Ok(true)
+    true
 }
 
 /// Buffers that one thread uses again for each front.
@@ -220,13 +227,7 @@ impl Tree<'_> {
     }
 
     /// Pivots of all fronts, children first, or nothing when a pivot fails.
-    fn run(&self) -> Result<Option<Vec<Vec<Pivot>>>, MnaError> {
-        let work = self.work();
-        let threads = if work.iter().sum::<usize>() < PARALLEL {
-            1
-        } else {
-            thread::available_parallelism().map_or(1, NonZero::get)
-        };
+    fn run(&self, work: &[usize], threads: usize) -> Result<Option<Vec<Vec<Pivot>>>, MnaError> {
         let mut rests: Vec<Option<Rest>> = Vec::new();
         rests.resize_with(self.fronts.len(), || None);
         if threads == 1 {
@@ -235,7 +236,7 @@ impl Tree<'_> {
                 .branch(all, &mut rests, &mut self.worker(), false)?
                 .map(|part| vec![part]));
         }
-        let branches = self.branches(&work, threads);
+        let branches = self.branches(work, threads);
         // Large branches first, each with the pivots and the rest that it returns.
         let mut order: Vec<usize> = (0..branches.len()).collect();
         let size = |range: &std::ops::Range<usize>| work[range.clone()].iter().sum::<usize>();
@@ -508,7 +509,7 @@ mod tests {
             let all: Vec<usize> = (0..n).collect();
             let mut pivots = Vec::new();
             let used = eliminate(&active, &all, &vec![false; n], &vec![1e-15; n], &mut pivots);
-            assert!(used.unwrap(), "{side} {weak}");
+            assert!(used, "{side} {weak}");
             assert_eq!(pivots.len(), n);
             let want: Vec<f64> = (0..n).map(|k| ((3 * k) % 17) as f64 - 8.).collect();
             let error = error(&rows, &pivots, &want);
@@ -516,7 +517,6 @@ mod tests {
         }
     }
 
-    /// The branches of the tree and their order do not depend on the number of threads.
     #[test]
     fn branches_cover_disjoint_ranges() {
         let side = 120;
@@ -566,7 +566,96 @@ mod tests {
         let mut pivots = Vec::new();
         let free = vec![false; rows.len()];
         let floor = vec![1e-14; rows.len()];
-        assert!(!eliminate(&active, &all, &free, &floor, &mut pivots).unwrap());
+        assert!(!eliminate(&active, &all, &free, &floor, &mut pivots));
         assert!(pivots.is_empty());
+    }
+
+    /// One node joined to all others stays in the sparse elimination.
+    #[test]
+    fn a_hub_is_refused() {
+        let mut rows = mesh(20, usize::MAX);
+        let n = rows.len();
+        for k in 1..n {
+            rows[0].insert(k, -0.01);
+            rows[k].insert(0, -0.01);
+        }
+        let active: Vec<Line> = rows
+            .iter()
+            .map(|row| Line::new(row.iter().map(|(&j, &v)| (j, v)).collect()))
+            .collect();
+        let all: Vec<usize> = (0..n).collect();
+        let mut pivots = Vec::new();
+        let used = eliminate(&active, &all, &vec![false; n], &vec![0.; n], &mut pivots);
+        assert!(!used && pivots.is_empty());
+    }
+
+    /// Every bit of the factor is the same for any number of threads.
+    #[test]
+    fn the_factor_does_not_depend_on_the_threads() {
+        let rows = mesh(60, 31);
+        let n = rows.len();
+        let edges = (0..n)
+            .map(|k| {
+                rows[k]
+                    .keys()
+                    .filter(|&&j| j != k)
+                    .map(|&j| j as u32)
+                    .collect()
+            })
+            .collect();
+        let fronts = order::fronts(edges);
+        let mut home = vec![0; n];
+        for (at, front) in fronts.iter().enumerate() {
+            front.pivots.iter().for_each(|&v| home[v as usize] = at);
+        }
+        let mut entries: Vec<(usize, (u32, u32, f64))> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            entries.extend(
+                row.iter()
+                    .map(|(&j, &v)| (home[i].min(home[j]), (i as u32, j as u32, v))),
+            );
+        }
+        entries.sort_by_key(|entry| entry.0);
+        let starts: Vec<usize> = (0..=fronts.len())
+            .map(|at| entries.partition_point(|entry| entry.0 < at))
+            .collect();
+        let entries: Vec<_> = entries.into_iter().map(|entry| entry.1).collect();
+        let names: Vec<usize> = (0..n).collect();
+        let tree = Tree {
+            rows: &names,
+            columns: &names,
+            floor: &vec![0.; n],
+            fronts: &fronts,
+            entries: &entries,
+            starts: &starts,
+        };
+        let work = tree.work();
+        let factor = |threads| {
+            let parts = tree.run(&work, threads).unwrap().unwrap();
+            let bits = |list: &[(usize, f64)]| -> Vec<(usize, u64)> {
+                list.iter().map(|&(i, v)| (i, v.to_bits())).collect()
+            };
+            // The order of independent branches may differ, not what they hold.
+            let mut pivots: Vec<_> = parts
+                .iter()
+                .flatten()
+                .map(|p| {
+                    (
+                        p.row,
+                        p.column,
+                        p.value.to_bits(),
+                        bits(&p.upper),
+                        bits(&p.lower),
+                    )
+                })
+                .collect();
+            pivots.sort_unstable();
+            pivots
+        };
+        let one = factor(1);
+        assert_eq!(one.len(), n);
+        for threads in [2, 3, 8] {
+            assert!(factor(threads) == one, "{threads}");
+        }
     }
 }

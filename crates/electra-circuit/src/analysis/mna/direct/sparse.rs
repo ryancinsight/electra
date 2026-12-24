@@ -205,7 +205,7 @@ impl SparseLu {
                 fronts = false;
                 let rows: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
                 if rows.len() >= FRONT_ORDER
-                    && front::eliminate(&active, &rows, &gone, &floor, &mut pivots)?
+                    && front::eliminate(&active, &rows, &gone, &floor, &mut pivots)
                 {
                     break;
                 }
