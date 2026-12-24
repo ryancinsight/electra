@@ -60,6 +60,8 @@ struct Rows<const N: usize> {
 }
 /// Rounding level of a solved weight relative to the largest one of its kind.
 const RESIDUE: f64 = 256. * f64::EPSILON;
+/// Rounding level of a sum of inductor currents relative to its terms.
+const BALANCE: f64 = 16. * f64::EPSILON;
 const VOLTAGE: usize = 0;
 const CURRENT: usize = 1;
 
@@ -78,6 +80,10 @@ impl<const N: usize> Rows<N> {
     fn solve(mut self, factor: &Factor, nodes: usize, currents: usize, conductance: f64) -> Self {
         factor.solve(&mut self.weight);
         factor.solve(&mut self.offset);
+        self.measured(nodes, currents, conductance)
+    }
+    /// Find the largest weights of solved rows.
+    fn measured(mut self, nodes: usize, currents: usize, conductance: f64) -> Self {
         for (kind, range) in [(VOLTAGE, 0..nodes), (CURRENT, currents..self.weight.len())] {
             let largest = &mut self.largest[kind];
             for (weight, offset) in self.weight[range.clone()].iter().zip(&self.offset[range]) {
@@ -179,6 +185,8 @@ pub struct Phase<'a, const STATES: usize> {
     impulse: Rows<STATES>,
     /// Current that leaves each group of nodes held only by inductors. It must be zero.
     pub(super) excess: Vec<([f64; STATES], f64)>,
+    /// Change of every unknown for one ampere out of each of these groups.
+    response: Vec<Vec<[f64; 1]>>,
     /// Conductively joined group of each node, and whether anything holds its level.
     group: Vec<usize>,
     held: Vec<bool>,
@@ -351,6 +359,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         let held: Vec<bool> = (0..=nodes).map(|n| groups.of(n) == 0).collect();
         let mut impulse = Rows::<STATES>::zero(size);
         let mut excess = Vec::new();
+        let mut response: Vec<Vec<[f64; 1]>> = Vec::new();
         for root in (1..=nodes).filter(|&n| group[n] == n) {
             let mut out = ([0.; STATES], 0.);
             let crossing = |ends: [usize; 2]| {
@@ -371,17 +380,23 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             }
             rows.weight[row] = [0.; STATES];
             rows.offset[row] = [0.];
-            impulse.weight[row] = out.0.map(|v| -v);
-            impulse.offset[row] = [-out.1];
+            let mut unit = vec![[0.]; size];
+            unit[row] = [-1.];
+            response.push(unit);
             excess.push(out);
         }
         let factor = Factor::new(a, size).ok_or(CircuitError::Floating)?;
         let rows = rows.solve(&factor, nodes, first, most);
-        let impulse = if excess.is_empty() {
-            impulse
-        } else {
-            impulse.solve(&factor, nodes, first, most)
-        };
+        for (column, (weight, offset)) in response.iter_mut().zip(&excess) {
+            factor.solve(column);
+            for (k, [gain]) in column.iter().enumerate() {
+                for (total, w) in impulse.weight[k].iter_mut().zip(weight) {
+                    *total += gain * w;
+                }
+                impulse.offset[k][0] += gain * offset;
+            }
+        }
+        let impulse = impulse.measured(nodes, first, most);
         // Capacitor voltages follow the tree currents, inductor currents the last rows.
         let mut slope = vec![[0.; STATES]; caps];
         let mut drive = vec![[0.; 1]; caps];
@@ -412,6 +427,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             rows,
             impulse,
             excess,
+            response,
             group,
             held,
             lanes,
@@ -664,20 +680,22 @@ impl<const STATES: usize> Phase<'_, STATES> {
         out
     }
 
-    /// Change of the inductor currents that restores the current balance.
+    /// Change of the inductor currents that restores the current balance. A balance
+    /// that holds within rounding changes nothing: the change would come back at
+    /// every event and move the other windings off zero.
     pub(super) fn correction(&self, state: &[f64; STATES]) -> [f64; STATES] {
-        let (net, caps) = (&self.circuit.parts, self.circuit.tree.len());
-        let first = net.nodes + net.voltages.len();
-        std::array::from_fn(|i| {
-            if i < caps || self.excess.is_empty() {
-                0.
-            } else {
-                value(
-                    &self.impulse.weight[first + i],
-                    self.impulse.offset[first + i][0],
-                    state,
-                )
+        let caps = self.circuit.tree.len();
+        let coil = self.circuit.parts.nodes + self.circuit.parts.voltages.len() + caps;
+        let mut change = [0.; STATES];
+        for ((weight, offset), column) in self.excess.iter().zip(&self.response) {
+            let terms: f64 = weight.iter().zip(state).map(|(w, x)| (w * x).abs()).sum();
+            let out = value(weight, *offset, state);
+            if out.abs() > BALANCE * (terms + offset.abs()) {
+                for (total, [gain]) in change[caps..].iter_mut().zip(&column[coil..]) {
+                    *total += gain * out;
+                }
             }
-        })
+        }
+        change
     }
 }

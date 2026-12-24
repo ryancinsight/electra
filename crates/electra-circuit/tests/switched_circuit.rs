@@ -705,3 +705,157 @@ fn energy_needs_a_defined_voltage() {
         CircuitError::Floating
     );
 }
+
+/// A diode with its anode, cathode and forward voltage.
+type Placed = (Diode, Node, Node, f64);
+
+/// Follow a pattern from a state and check every diode in every interval.
+fn conforms<const N: usize>(
+    net: SwitchedNetlist,
+    diodes: &[Placed],
+    start: [f64; N],
+    closed: &[electra_circuit::transient::circuit::Switch],
+    length: f64,
+) -> usize {
+    let circuit = net.prepare::<N>().unwrap();
+    let mut run = circuit.run(start).unwrap();
+    let (mut count, mut time) = (0, 0.);
+    run.advance(&circuit.gates(closed), sec(length), |i| {
+        count += 1;
+        time += i.duration.into_base();
+        for part in [0., 0.3, 1.] {
+            let x = i.state(i.duration * part).unwrap();
+            for &(diode, anode, cathode, drop) in diodes {
+                let amps = i.phase.current(diode).unwrap().at(&x).into_base();
+                assert!(amps > -1e-7, "{amps:e} A at {time:e} s");
+                // A string of blocking diodes leaves the levels between them open.
+                if let Ok(v) = i.phase.voltage(anode, cathode)
+                    && !i.phase.conduction().diode(diode)
+                {
+                    let v = v.at(&x).into_base();
+                    assert!(v < drop + 1e-7, "{v} V at {time:e} s");
+                }
+            }
+        }
+    })
+    .unwrap();
+    close(time, length, 1e-9);
+    count
+}
+
+/// Transformer-coupled full-bridge rectifier behind a half bridge.
+fn rectifier(
+    bus: f64,
+    limit: f64,
+    [couple, primary, secondary, coupling]: [f64; 4],
+    diodes: [(f64, f64); 4],
+    [store, load]: [f64; 2],
+    node: Option<f64>,
+) -> (
+    SwitchedNetlist,
+    electra_circuit::transient::circuit::Switch,
+    Vec<Placed>,
+) {
+    let mut net = SwitchedNetlist::new();
+    let [rail, swing, hot, a, b, plus] = [(); 6].map(|()| net.node());
+    net.voltage(rail, GROUND, volt(bus)).unwrap();
+    let high = net
+        .limited_switch(rail, swing, ohm(5e-3), amp(limit))
+        .unwrap();
+    net.capacitor(swing, hot, farad(couple)).unwrap();
+    let first = net.inductor(hot, GROUND, henry(primary)).unwrap();
+    let second = net.inductor(a, b, henry(secondary)).unwrap();
+    net.couple(first, second, Dimensionless::from_base(coupling))
+        .unwrap();
+    let ends = [(a, plus), (b, plus), (GROUND, a), (GROUND, b)];
+    let mut list: Vec<_> = ends
+        .into_iter()
+        .zip(diodes)
+        .map(|((p, n), (drop, on))| {
+            let part = net.diode(p, n, volt(drop), ohm(on)).unwrap();
+            (part, p, n, drop)
+        })
+        .collect();
+    for (p, n) in [(swing, rail), (GROUND, swing)] {
+        let part = net.diode(p, n, volt(0.6), ohm(5e-3)).unwrap();
+        list.push((part, p, n, 0.6));
+    }
+    net.capacitor(plus, GROUND, farad(store)).unwrap();
+    net.resistor(plus, GROUND, ohm(load)).unwrap();
+    if let Some(node) = node {
+        net.capacitor(swing, GROUND, farad(node)).unwrap();
+    }
+    (net, high, list)
+}
+
+/// A winding that carries nothing keeps its diodes at exactly zero. It must neither
+/// end an interval again and again nor slow the search down to its base step.
+#[test]
+fn idle_windings_do_not_stall_a_run() {
+    let drops = [
+        (0.855, 0.028),
+        (0.99, 3.7e-3),
+        (0.286, 0.108),
+        (0.463, 0.218),
+    ];
+    let windings = [0.318e-6, 7.66e-6, 2.26e-6, 0.356];
+    let (net, high, list) = rectifier(51.3, 0.703, windings, drops, [0.229e-6, 41.9], None);
+    let count = conforms::<4>(net, &list, [0.; 4], &[high], 19.8e-6);
+    assert!(count < 1000, "{count}");
+
+    let drops = [(0.26, 0.04), (0.46, 3.4e-3), (0.69, 0.053), (0.46, 0.0133)];
+    let windings = [44.7e-9, 18.9e-6, 333e-6, -0.947];
+    let store = [0.449e-6, 99.4];
+    let (net, high, list) = rectifier(5.1, 5.22, windings, drops, store, Some(17e-12));
+    let count = conforms::<5>(net, &list, [0.; 5], &[high], 10.1e-6);
+    assert!(count < 1000, "{count}");
+}
+
+/// When a diode current ends, rounding of the two patterns differs by the ratio of
+/// their resistances. The pattern whose conditions move the right way must win.
+#[test]
+fn a_diode_beside_a_large_resistor_lets_go() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, left, right, hot, plus] = [(); 5].map(|()| net.node());
+    net.voltage(bus, GROUND, volt(224.57718404855814)).unwrap();
+    let l = 3.0066289827481203e-6;
+    let coils = [
+        net.inductor(bus, left, henry(l)).unwrap(),
+        net.inductor(right, bus, henry(l)).unwrap(),
+        net.inductor(hot, GROUND, henry(1.0017920742055136e-6))
+            .unwrap(),
+    ];
+    let side = 0.9192817939700739;
+    for (a, b, k) in [(0, 1, 0.9477131896598701), (0, 2, side), (1, 2, side)] {
+        net.couple(coils[a], coils[b], Dimensionless::from_base(k))
+            .unwrap();
+    }
+    net.capacitor(left, GROUND, farad(2.514459184712662e-12))
+        .unwrap();
+    net.capacitor(right, GROUND, farad(2.101894318378399e-12))
+        .unwrap();
+    let list: Vec<_> = [
+        (hot, plus, 0.5583165433140241, 0.01612132172572728),
+        (GROUND, hot, 0.7816645018147252, 0.0090790365560736),
+    ]
+    .into_iter()
+    .map(|(p, n, drop, on)| {
+        let part = net.diode(p, n, volt(drop), ohm(on)).unwrap();
+        (part, p, n, drop)
+    })
+    .collect();
+    net.capacitor(plus, GROUND, farad(1.453737631756612e-7))
+        .unwrap();
+    net.resistor(plus, GROUND, ohm(163.0449524167355)).unwrap();
+    net.resistor(hot, GROUND, ohm(10000.)).unwrap();
+    let start = [
+        -27.710042068873296,
+        46.75711916938056,
+        -13.087562599288782,
+        0.,
+        0.,
+        0.6634180188094945,
+    ];
+    let count = conforms::<6>(net, &list, start, &[], 1e-6);
+    assert!(count > 100, "{count}");
+}
