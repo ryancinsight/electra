@@ -125,7 +125,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
         } else if token == "TD" {
             net = None;
             pin = None;
+        } else if token == "TD.N" {
+            net = None;
+        } else if token == "TD.P" {
+            pin = None;
         } else if token.starts_with("TD.") {
+            // Other attributes are not kept, so their deletion changes nothing.
             continue;
         } else if let Some(value) = token.strip_prefix("TO.N,") {
             net = Some(names.share(if value == "N/C" { "" } else { value }));
@@ -252,6 +257,22 @@ mod tests {
 
     const PAD_EXAMPLE: &str = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%TO.P,U1,4*%\n%TO.N,Clk3*%\nX5600000Y1200000D03*\nM02*\n";
     const PROFILE_EXAMPLE: &str = "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y-5000000D01*\nX0Y-5000000D01*\nX0Y0D01*\nM02*\n";
+
+    /// Ucamco 2024.05 section 5.4: a named deletion removes that attribute only.
+    #[test]
+    fn a_named_deletion_clears_one_attribute() {
+        let flashes = "X6000000Y1200000D03*\n%TD.N*%\nX7000000Y1200000D03*\nM02*";
+        let source = PAD_EXAMPLE.replace("M02*", &format!("%TD.P*%\n%TD.C*%\n{flashes}"));
+        let layer = parse(&source, "named deletion").unwrap();
+        assert_eq!(layer.pads.len(), 1);
+        assert_eq!(layer.features.len(), 2);
+        // The pad outlives the net.
+        let source = PAD_EXAMPLE.replace("M02*", "%TD.N*%\nX6000000Y1200000D03*\nM02*");
+        let layer = parse(&source, "net deletion").unwrap();
+        assert_eq!(layer.features.len(), 1);
+        assert_eq!(&*layer.pads[1].net, "");
+        assert_eq!(&*layer.pads[1].number, "4");
+    }
 
     #[test]
     fn reads_published_x2_pad_and_net_attributes() {

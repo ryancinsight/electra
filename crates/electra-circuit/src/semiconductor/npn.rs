@@ -1,5 +1,5 @@
 //! Reciprocal Ebers–Moll model with ideal transport junctions.
-use super::{JunctionDiode, ThermodynamicTemperature};
+use super::{JunctionDiode, SaturationLaw, ThermodynamicTemperature};
 use crate::{Dimensionless, ElectricCurrent, ElectricPotential};
 
 /// Ideal DC NPN at a fixed temperature, with unit junction emission factors.
@@ -21,6 +21,27 @@ pub struct NpnPoint {
 }
 
 impl Npn {
+    /// Construct from the transport saturation current and gains at the reference
+    /// temperature of `law`, and move them to `temperature`. Both gains change with the
+    /// power `gain_exponent` of the temperature, which SPICE calls XTB.
+    pub fn at_temperature(
+        saturation: ElectricCurrent,
+        forward_beta: Dimensionless,
+        reverse_beta: Dimensionless,
+        temperature: ThermodynamicTemperature,
+        law: &SaturationLaw,
+        gain_exponent: Dimensionless,
+    ) -> Option<Self> {
+        let growth = law.growth(temperature.into_base(), 1.)?;
+        let gain =
+            (temperature.into_base() / law.reference.into_base()).powf(gain_exponent.into_base());
+        Self::new(
+            ElectricCurrent::from_base(saturation.into_base() * growth.exp()),
+            Dimensionless::from_base(forward_beta.into_base() * gain),
+            Dimensionless::from_base(reverse_beta.into_base() * gain),
+            temperature,
+        )
+    }
     /// Construct from transport saturation current at the supplied temperature
     /// and positive finite forward and reverse common-emitter gains.
     pub fn new(
