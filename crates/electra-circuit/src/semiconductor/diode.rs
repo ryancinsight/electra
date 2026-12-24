@@ -28,6 +28,8 @@ pub struct DiodePoint {
 impl JunctionDiode {
     /// Construct from the saturation current at the reference temperature of `law`, and
     /// move it to `temperature`. Data sheets and SPICE model cards give it this way.
+    /// Returns `None` for invalid input, and when the moved current leaves the range of
+    /// `f64`, as for silicon below about 20 K.
     pub fn at_temperature(
         saturation: ElectricCurrent,
         emission: Dimensionless,
