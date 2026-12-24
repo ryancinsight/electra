@@ -12,8 +12,6 @@ const SHORT: usize = 16;
 /// Least fill kept unsorted at the end of a long row before it is sorted into place.
 /// The limit grows with the square root of the row, so that a hub stays cheap.
 const FILL: usize = 64;
-/// Refinement passes against the assembled coefficients.
-const REFINEMENTS: usize = 2;
 
 pub(in crate::analysis::mna) struct Pivot {
     pub row: usize,
@@ -66,9 +64,8 @@ impl Line {
 /// assert!((point.probes.volts[2].1.into_base() - 6.).abs() < 1e-12);
 /// ```
 pub struct SparseLu {
-    rows: Vec<Vec<(usize, f64)>>,
     pivots: Vec<Pivot>,
-    /// Factor on each column of `rows`. Empty when the columns are not scaled.
+    /// Factor on each unknown. Empty when the columns are not scaled.
     scale: Vec<f64>,
     work: Vec<f64>,
     residual: Vec<f64>,
@@ -299,21 +296,15 @@ impl DirectFactor for SparseLu {
         rows.try_reserve_exact(n).map_err(allocation)?;
         rows.resize_with(n, Vec::new);
         matrix.for_each_entry(|i, j, v| rows[i].push((j, v)));
-        let (rows, pivots, scale) = if matrix.0.controlled {
-            let Independent {
-                rows,
-                pivots,
-                scale,
-            } = independent(rows)?;
-            (rows, pivots, scale)
+        let (pivots, scale) = if matrix.0.controlled {
+            let Independent { pivots, scale } = independent(rows)?;
+            (pivots, scale)
         } else {
             rows.iter_mut().for_each(merge);
-            let pivots = Self::eliminate(&rows)?;
-            (rows, pivots, Vec::new())
+            (Self::eliminate(&rows)?, Vec::new())
         };
         Ok(Self {
             pivots,
-            rows,
             scale,
             work: zeros(n)?,
             residual: zeros(n)?,
@@ -321,21 +312,13 @@ impl DirectFactor for SparseLu {
     }
 
     fn solve_into(&mut self, rhs: &[f64], solution: &mut [f64]) -> Result<(), MnaError> {
-        if rhs.len() != self.rows.len() || solution.len() != self.rows.len() {
+        if rhs.len() != self.work.len() || solution.len() != rhs.len() {
             return Err(MnaError::Backend("sparse factor order mismatch"));
         }
         solution.fill(0.);
+        self.work.copy_from_slice(rhs);
         let mut step = std::mem::take(&mut self.residual);
-        for pass in 0..=REFINEMENTS {
-            for ((value, row), &b) in self.work.iter_mut().zip(&self.rows).zip(rhs) {
-                *value = if pass == 0 {
-                    b
-                } else {
-                    b - row.iter().map(|&(j, v)| v * solution[j]).sum::<f64>()
-                };
-            }
-            self.substitute(&mut step, solution);
-        }
+        self.substitute(&mut step, solution);
         self.residual = step;
         for (value, scale) in solution.iter_mut().zip(&self.scale) {
             *value *= scale;
@@ -433,7 +416,6 @@ mod tests {
                 Ok(pivots) => {
                     assert_ne!(determinant(&m), 0, "{m:?}");
                     let mut factor = SparseLu {
-                        rows,
                         pivots,
                         scale: Vec::new(),
                         work: vec![0.; n],

@@ -3,10 +3,12 @@ mod coefficients;
 mod control;
 mod operator;
 pub(super) mod rank;
+mod residual;
 mod rhs;
 use super::{MnaError, linear::Host};
 use crate::{Circuit, ElectricCurrent, ElectricPotential, constraints};
 use control::{Couplings, Signal};
+pub(super) use residual::Refined;
 pub(super) use rhs::Drive;
 pub(super) const VOLT: ElectricPotential = ElectricPotential::from_base(1.);
 

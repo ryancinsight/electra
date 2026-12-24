@@ -24,14 +24,9 @@ fn long_rails_match_the_ladder_sum() {
         let (deck, expected) = rail(n, feed);
         let circuit = parse(&deck).unwrap();
         let scale = expected.iter().fold(1_f64, |m, v| m.max(v.abs()));
-        // A node voltage rounds to about scale * EPSILON, which is this much
-        // current through one segment. No solver can balance a node below it.
-        let rounding = 8. * scale * f64::EPSILON / 0.0048;
-        let limits = MnaOptions {
-            current_absolute: ElectricCurrent::from_base(rounding.max(1e-12)),
-            ..Default::default()
-        };
-        let point = circuit.operating_point_direct::<SparseLu>(limits).unwrap();
+        let point = circuit
+            .operating_point_direct::<SparseLu>(Default::default())
+            .unwrap();
         for (k, want) in expected.iter().enumerate() {
             let (name, got) = point.probes.volts[k + 2];
             assert_eq!(name, format!("n{k}"));
@@ -137,4 +132,83 @@ fn hub_with_many_loads_matches_the_parallel_sum() {
     };
     assert!((find("hub") - hub).abs() < 1e-11);
     assert!((find("l19999") - hub / 1.1).abs() < 1e-11);
+}
+
+/// Decks with conductances over many decades, their node voltages and one branch
+/// current from exact rational arithmetic. The iterative solvers fail on all but the last,
+/// which the reduced solver accepts with an error of 15 uV.
+#[test]
+fn wide_conductance_spreads_match_exact_arithmetic() {
+    let cases: [(&str, &[f64], (&str, f64)); 4] = [
+        (
+            "R0 1 0 2.91meg\nR1 2 0 82.86k\nR2 1 0 6.14\nR3 2 1 33.41k\nV4 1 0 15.85\n\
+             H5 1 2 V4 2.18meg\nE6 0 2 1 2 -27.05",
+            &[15.85, 15.2849376114082],
+            ("V4", 2.5920293054669744e-7),
+        ),
+        (
+            "R0 1 0 14.17k\nR1 2 1 20.06k\nR2 3 2 92.78\nR3 4 1 64.31k\nR4 3 2 19.64k\n\
+             R5 0 4 97.49meg\nR6 4 1 91.53meg\nI7 2 0 69.37\nI8 2 0 23.67m\nV9 4 2 -88.15m",
+            &[
+                -983011.2736021497,
+                -2043576.7458254567,
+                -2043576.7458254567,
+                -2043576.8339754567,
+            ],
+            ("V9", 16.524005382686585),
+        ),
+        (
+            "R0 1 0 35.84\nR1 2 0 30.9k\nR2 3 2 4.62k\nR3 4 3 86.18\nR4 5 2 2.26m\nR5 6 4 81.9m\n\
+             R6 0 3 15.93\nI7 0 3 75.97\nI8 1 4 87.22u\nV9 5 6 -65.49m",
+            &[
+                -0.0031259648,
+                1206.2190292454823,
+                1209.5816425169987,
+                1206.2877432784205,
+                1206.2191158224125,
+                1206.2846058224125,
+            ],
+            ("R4", 0.03830837616823064),
+        ),
+        (
+            "R0 1 0 78.04m\nR1 2 1 15.14meg\nR2 3 1 26.28k\nR3 4 0 68.19meg\nR4 5 3 35.93m\n\
+             R5 6 3 42.21m\nR6 7 2 18.75meg\nR7 6 5 85.09k\nR8 0 5 75.34\nV9 2 3 -24.13m",
+            &[
+                -1.240227648403479e-10,
+                -0.024129880211029738,
+                1.1978897026051876e-7,
+                0.,
+                1.1973186959343685e-7,
+                1.1978897023219324e-7,
+                -0.024129880211029738,
+            ],
+            ("R4", -1.5892197907572275e-9),
+        ),
+    ];
+    for (deck, volts, (branch, current)) in cases {
+        let circuit = parse(deck).unwrap();
+        let point = circuit
+            .operating_point_direct::<SparseLu>(Default::default())
+            .unwrap();
+        let find =
+            |list: &[(&str, f64)], name: &str| list.iter().find(|entry| entry.0 == name).unwrap().1;
+        let nodes: Vec<_> = point
+            .probes
+            .volts
+            .iter()
+            .map(|v| (v.0, v.1.into_base()))
+            .collect();
+        for (k, want) in volts.iter().enumerate() {
+            let got = find(&nodes, &(k + 1).to_string());
+            assert!((got - want).abs() <= 1e-10 * want.abs(), "{got} for {want}");
+        }
+        let currents: Vec<_> = point
+            .probes
+            .amperes
+            .iter()
+            .map(|i| (i.0, i.1.into_base()))
+            .collect();
+        let got = find(&currents, branch);
+        assert!((got / current - 1.).abs() < 1e-10, "{got} for {current}");
+    }
 }

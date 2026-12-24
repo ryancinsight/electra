@@ -20,9 +20,12 @@ impl Supernodes<'_> {
         }
         self.imbalance.fill(CurrentSum::default());
         for (index, ((_, out), p)) in output.amperes.iter_mut().zip(&c.parts).enumerate() {
-            if let Some(current) =
-                p.passive_current(c, |node| output.volts[node].1, index, excitation)
-            {
+            if let Some(current) = p.passive_current(
+                c,
+                |a, b| output.volts[a].1 - output.volts[b].1,
+                index,
+                excitation,
+            ) {
                 *out = current;
                 self.imbalance[p.positive].add(current);
                 self.imbalance[p.negative].add(-current);
