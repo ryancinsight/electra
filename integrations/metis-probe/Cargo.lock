@@ -126,10 +126,11 @@ dependencies = [
 
 [[package]]
 name = "athena-core"
-version = "0.5.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fd660f15c05c6880ce8c858a4419888b97ca410546c4a3159e28626b8b738b9"
+checksum = "f6ec58b2a1f471ba29312314d46bfe0d9db2ad8cf46f6275d9f29a41f1c04164"
 dependencies = [
+ "aequitas 0.14.0",
  "eunomia",
 ]
 
