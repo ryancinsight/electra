@@ -99,7 +99,7 @@ fn leo_blocked_force_check_from_the_paper() {
     let sol = solve(&beam, &load, &SolverConfig::default()).unwrap();
     let w_bar = sol.tip_vertical().into_base() / L_LEO;
     assert!(w_bar < 0.0 && w_bar.abs() < 5e-6, "w_bar = {w_bar}");
-    assert!((w_bar - (-1.0963e-6)).abs() < 2e-6, "w_bar = {w_bar}");
+    assert!((w_bar - (-1.0963e-6)).abs() < 1e-9, "w_bar = {w_bar}");
 }
 
 #[test]
@@ -161,10 +161,8 @@ fn free_displacement_has_an_interior_maximum() {
 #[test]
 fn combined_load_case_matches_collocation_reference() {
     // The paper's bvp4c cross-check case, Pbar = Mbar = 1 (figure-only
-    // in the paper). Independent collocation reference values:
-    // w/L = 0.6062054688, x/L = 0.7093495436, tip slope 1.2903714379.
-    // The pseudo-time scheme is first-order in the load increment, so
-    // this test runs 800 steps and asserts the remaining error scale.
+    // in the paper), against the independent collocation reference. The
+    // paper's linearised load increments miss it by 8e-4 at 100 steps.
     let beam = leo_beam();
     let yi = beam.section(0.0).flexural_rigidity.into_base();
     let load = BeamLoad {
@@ -172,42 +170,118 @@ fn combined_load_case_matches_collocation_reference() {
         tip_moment: Torque::from_base(yi / L_LEO),
         ..Default::default()
     };
-    let config = SolverConfig {
-        intervals: 200,
-        load_steps: 800,
-    };
-    let sol = solve(&beam, &load, &config).unwrap();
+    let sol = solve(&beam, &load, &SolverConfig::default()).unwrap();
     let w_bar = sol.tip_vertical().into_base() / L_LEO;
     let x_bar = sol.tip_horizontal().into_base() / L_LEO;
-    assert!((w_bar - 0.6062054688).abs() < 3e-4, "w_bar = {w_bar}");
-    assert!((x_bar - 0.7093495436).abs() < 3e-4, "x_bar = {x_bar}");
-    assert!((sol.tip_slope().into_base() - 1.2903714379).abs() < 1e-3);
+    assert!(
+        (w_bar - 0.6062054688272289).abs() < 1e-11,
+        "w_bar = {w_bar}"
+    );
+    assert!(
+        (x_bar - 0.7093495436103215).abs() < 2e-11,
+        "x_bar = {x_bar}"
+    );
+    assert!((sol.tip_slope().into_base() - 1.2903714379).abs() < 1e-9);
 }
 
+/// Load `P L^2 / (YI)`, then slope, deflection and reach of the tip over the length
+/// from the elliptic integrals of Bisshopp and Drucker (1945), 30 digits.
 #[test]
-fn pseudo_time_error_is_first_order_in_load_steps() {
-    // Halving the load increment must roughly halve the error against
-    // the collocation reference: the documented convergence behaviour
-    // of the papers' explicit scheme.
+fn a_tip_force_gives_the_exact_elastica() {
     let beam = leo_beam();
     let yi = beam.section(0.0).flexural_rigidity.into_base();
+    for (p_bar, [slope, w, x], limit) in [
+        (
+            1.,
+            [0.461351949711879, 0.30172077379981355, 0.9435667637166231],
+            1e-10,
+        ),
+        (
+            5.,
+            [1.215368117611681, 0.7137915236119127, 0.6123716392755701],
+            1e-9,
+        ),
+        (
+            10.,
+            [1.4302855388038576, 0.8106090248802965, 0.4450044022462487],
+            1e-8,
+        ),
+        (
+            50.,
+            [1.5679819015714367, 0.9171554473035876, 0.19999960395040237],
+            1e-6,
+        ),
+    ] {
+        for sign in [1., -1.] {
+            let load = BeamLoad {
+                tip_force: Force::from_base(sign * p_bar * yi / (L_LEO * L_LEO)),
+                ..Default::default()
+            };
+            let sol = solve(&beam, &load, &SolverConfig::default()).unwrap();
+            let over = |v: Length| v.into_base() / L_LEO;
+            assert!(
+                (sign * sol.tip_slope().into_base() - slope).abs() < limit,
+                "{p_bar}"
+            );
+            assert!(
+                (sign * over(sol.tip_vertical()) - w).abs() < limit,
+                "{p_bar}"
+            );
+            assert!((over(sol.tip_horizontal()) - x).abs() < limit, "{p_bar}");
+        }
+    }
+}
+
+/// The load increments only lead to the solution. Their limit does not change it, and
+/// a limit that is too low for the load is an error instead of a wrong shape.
+#[test]
+fn the_result_does_not_depend_on_the_load_increments() {
+    let beam = tapered_beam(
+        Taper::Linear { tip_ratio: 0.5 },
+        Taper::Linear { tip_ratio: 1.3 },
+    );
+    let yi = beam.section(0.5).flexural_rigidity.into_base();
     let load = BeamLoad {
-        tip_force: Force::from_base(yi / (L_LEO * L_LEO)),
-        tip_moment: Torque::from_base(yi / L_LEO),
-        ..Default::default()
+        tip_force: Force::from_base(11.5 * yi / 0.01),
+        tip_moment: Torque::from_base(3. * yi / 0.1),
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(300.0)),
     };
-    let reference = 0.6062054688;
-    let err = |steps: usize| {
+    let tip = |load_steps| {
         let config = SolverConfig {
             intervals: 200,
-            load_steps: steps,
+            load_steps,
         };
-        let sol = solve(&beam, &load, &config).unwrap();
-        (sol.tip_vertical().into_base() / L_LEO - reference).abs()
+        solve(&beam, &load, &config).map(|shape| shape.tip_vertical().into_base())
     };
-    let (e100, e200, e400) = (err(100), err(200), err(400));
-    assert!(e200 < 0.65 * e100, "e100={e100} e200={e200}");
-    assert!(e400 < 0.65 * e200, "e200={e200} e400={e400}");
+    let expected = tip(100).unwrap();
+    for steps in [50, 1000] {
+        assert_eq!(tip(steps).unwrap(), expected, "{steps}");
+    }
+    assert_eq!(tip(2).unwrap_err(), BeamError::Config);
+}
+
+/// Halving the grid divides the error by sixteen on a smooth taper.
+#[test]
+fn grid_error_is_of_fourth_order() {
+    let beam = tapered_beam(Taper::Linear { tip_ratio: 0.5 }, Taper::Uniform);
+    let load = BeamLoad {
+        tip_force: Force::from_base(0.5),
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(100.0)),
+        ..Default::default()
+    };
+    let tip = |intervals| {
+        let config = SolverConfig {
+            intervals,
+            load_steps: 100,
+        };
+        solve(&beam, &load, &config)
+            .unwrap()
+            .tip_vertical()
+            .into_base()
+    };
+    let exact = tip(400);
+    let order = ((tip(10) - exact) / (tip(20) - exact)).log2();
+    assert!((3.7..4.3).contains(&order), "order {order}");
 }
 
 #[test]
@@ -215,10 +289,7 @@ fn tapered_cases_match_collocation_reference() {
     // Independent collocation reference (see module note), V = 100 V
     // per layer: uniform D0, piezo-taper D1, substrate-taper D2, and
     // D1 under a 0.5 N tip force D3. Tip vertical displacements (m).
-    let config = SolverConfig {
-        intervals: 200,
-        load_steps: 400,
-    };
+    let config = SolverConfig::default();
     let drive = ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(100.0));
     let cases: [(Bimorph, BeamLoad, f64); 4] = [
         (
@@ -227,7 +298,7 @@ fn tapered_cases_match_collocation_reference() {
                 drive,
                 ..Default::default()
             },
-            1.1011319621e-3,
+            0.0011011319621,
         ),
         (
             tapered_beam(Taper::Linear { tip_ratio: 0.5 }, Taper::Uniform),
@@ -235,7 +306,7 @@ fn tapered_cases_match_collocation_reference() {
                 drive,
                 ..Default::default()
             },
-            1.3449324498e-3,
+            0.0013449324498,
         ),
         (
             tapered_beam(Taper::Uniform, Taper::Linear { tip_ratio: 0.5 }),
@@ -243,7 +314,7 @@ fn tapered_cases_match_collocation_reference() {
                 drive,
                 ..Default::default()
             },
-            1.3013372172e-3,
+            0.0013013372172,
         ),
         (
             tapered_beam(Taper::Linear { tip_ratio: 0.5 }, Taper::Uniform),
@@ -252,13 +323,13 @@ fn tapered_cases_match_collocation_reference() {
                 drive,
                 ..Default::default()
             },
-            4.7676018338e-3,
+            0.0047676018338,
         ),
     ];
     for (beam, load, expected) in &cases {
         let sol = solve(beam, load, &config).unwrap();
         let w = sol.tip_vertical().into_base();
-        assert!(rel(w, *expected) < 2e-5, "w = {w}, expected {expected}");
+        assert!(rel(w, *expected) < 1e-10, "w = {w}, expected {expected}");
     }
 }
 
@@ -266,8 +337,8 @@ fn tapered_cases_match_collocation_reference() {
 fn voltage_drive_and_uniform_field_differ_under_piezo_taper() {
     // With the piezoelectric layer tapered to half at the tip, holding
     // the per-layer voltage constant doubles the tip field, while a
-    // uniform field does not. Reference values: 1.3449324498e-3 (V)
-    // vs 1.0978730983e-3 (E). The two drives must not be conflated.
+    // uniform field does not. Reference values: 0.0013449324498 (V)
+    // vs 0.0010978730983 (E). The two drives must not be conflated.
     let beam = tapered_beam(Taper::Linear { tip_ratio: 0.5 }, Taper::Uniform);
     let config = SolverConfig::default();
     let by_voltage = solve(
@@ -290,8 +361,8 @@ fn voltage_drive_and_uniform_field_differ_under_piezo_taper() {
         &config,
     )
     .unwrap();
-    assert!(rel(by_voltage.tip_vertical().into_base(), 1.3449324498e-3) < 1e-5);
-    assert!(rel(by_field.tip_vertical().into_base(), 1.0978730983e-3) < 1e-5);
+    assert!(rel(by_voltage.tip_vertical().into_base(), 0.0013449324498) < 1e-10);
+    assert!(rel(by_field.tip_vertical().into_base(), 0.0010978730983) < 1e-10);
 }
 
 #[test]
@@ -301,13 +372,9 @@ fn tapered_blocked_force_matches_reference() {
         drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(100.0)),
         ..Default::default()
     };
-    let config = SolverConfig {
-        intervals: 200,
-        load_steps: 200,
-    };
-    let p = blocked_force(&beam, &load, &config).unwrap();
+    let p = blocked_force(&beam, &load, &SolverConfig::default()).unwrap();
     assert!(
-        rel(p.into_base(), -0.1959130644) < 1e-4,
+        rel(p.into_base(), -0.1959130644) < 1e-9,
         "p = {}",
         p.into_base()
     );
@@ -403,7 +470,7 @@ fn small_deflection_tapered_limit_matches_quadrature() {
     let expected = integral * length * length / (3.0 * panels as f64);
     let actual = sol.tip_vertical().into_base();
     assert!(
-        rel(actual, expected) < 1e-3,
+        rel(actual, expected) < 1e-8,
         "actual {actual}, quadrature {expected}"
     );
 }
@@ -420,7 +487,7 @@ fn buckling_loads_match_euler_and_reference() {
     let beam = tapered_beam(Taper::Uniform, Taper::Linear { tip_ratio: 0.5 });
     let p = critical_axial_load(&beam, &SolverConfig::default()).unwrap();
     assert!(
-        rel(p.into_base(), 11.1091803763) < 1e-4,
+        rel(p.into_base(), 11.1091803763) < 1e-10,
         "p = {}",
         p.into_base()
     );
