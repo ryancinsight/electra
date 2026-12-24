@@ -510,7 +510,16 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             let ladder = self.phases.ladder(&phase, left)?;
             let mut find = |output: &Sized<STATES>, side: f64, within: Time| {
                 let line = (&output.weight, output.offset);
-                mode.passive_crossing(ladder, metric, &start, line, &output.size, side, within)
+                mode.passive_crossing(
+                    ladder,
+                    metric,
+                    &start,
+                    line,
+                    &output.size,
+                    &phase.excess,
+                    side,
+                    within,
+                )
             };
             // The first event among the guards and the stop level.
             let mut first: Option<(Time, [f64; STATES])> = None;
