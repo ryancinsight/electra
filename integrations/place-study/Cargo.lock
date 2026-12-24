@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "aequitas 0.14.0",
  "electra-network",
