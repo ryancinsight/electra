@@ -2,3 +2,4 @@
 pub mod copper;
 pub mod pdn;
 pub mod rail;
+pub mod trace;
