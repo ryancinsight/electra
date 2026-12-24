@@ -292,6 +292,20 @@ fn hard_starts_converge() {
         assert!((sum / current - 1.).abs() < 1e-9, "{current}");
     }
 
+    // Far below the current tolerance the voltage still settles.
+    for current in [1e-13, 1e-15] {
+        let mut net = NonlinearCircuit::new(parse(&format!("I1 0 a {current}")).unwrap());
+        let small = DiodeModel::new(silicon(1e-18, 1.));
+        net.diode("D1", ["a", "0"], &small).unwrap();
+        let bare = NewtonOptions {
+            leakage: ElectricConductance::from_base(0.),
+            ..Default::default()
+        };
+        let v = net.operating_point(bare).unwrap().voltage("a").unwrap();
+        let got = small.at(v).unwrap().current.into_base();
+        assert!((got / current - 1.).abs() < 1e-9, "{current} {got}");
+    }
+
     // Two junctions block each other. Their leakage defines the node between them.
     let mut blocked = NonlinearCircuit::new(parse("V1 a 0 5").unwrap());
     blocked.diode("D1", ["m", "a"], &ideal).unwrap();

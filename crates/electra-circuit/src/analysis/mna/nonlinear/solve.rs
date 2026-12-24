@@ -13,6 +13,8 @@ use athena_core::LinearOperator;
 const ATTEMPT: usize = 60;
 /// Linear solutions for one step of a continuation.
 const STAGE: usize = 40;
+/// Largest step that can be rounding: over the largest unknown, and in volt.
+const NOISE: [f64; 2] = [1e-9, 1e-15];
 /// First and least step of the sources, over their full value.
 const STEPS: [f64; 2] = [0.1, 1e-5];
 /// First, largest and least conductance that holds a node, over the largest one of its
@@ -444,6 +446,7 @@ impl<'c, 'm> Session<'c, 'm> {
         }
         let mut previous = f64::INFINITY;
         let mut failed = None;
+        let [part, floor] = NOISE;
         for _ in 0..attempts {
             if self.used == self.limits.max_iterations {
                 return Err(Stop::Budget);
@@ -467,8 +470,12 @@ impl<'c, 'm> Session<'c, 'm> {
                         self.now.x.correct(&self.step);
                         return Ok(());
                     }
-                } else if self.now.x.settled(&self.step) || size > 0.5 * previous {
-                    // Another step would only change the rounding.
+                } else if self.now.x.settled(&self.step)
+                    || (size > 0.5 * previous
+                        && size <= part.mul_add(Refined::size(&self.now.x.head), floor))
+                {
+                    // Another step would only change the rounding. Larger steps of one size are
+                    // those down the exponential of a junction, and go on.
                     match self.check(excitation) {
                         Ok(()) => return self.unique().map_err(|e| Stop::Lost(Some(e))),
                         Err(error) => failed = Some(error),
