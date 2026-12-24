@@ -5,15 +5,14 @@ impl Part {
     pub(in crate::analysis) fn passive_current(
         &self,
         c: &Circuit,
-        voltage_at: impl Fn(usize) -> ElectricPotential,
+        drop: impl Fn(usize, usize) -> ElectricPotential,
         index: usize,
         excitation: Excitation,
     ) -> Option<ElectricCurrent> {
         match self.element {
-            Element::Resistor { branch } => Some(
-                c.branches[branch].conductance
-                    * (voltage_at(self.positive) - voltage_at(self.negative)),
-            ),
+            Element::Resistor { branch } => {
+                Some(c.branches[branch].conductance * drop(self.positive, self.negative))
+            }
             Element::Current { amperes } => Some(match excitation {
                 Some((swept, SourceValue::Current(value))) if swept == index => value,
                 _ => amperes,
@@ -30,7 +29,12 @@ impl DcResult<'_> {
         }
         for (index, ((_, out), part)) in self.amperes.iter_mut().zip(&c.parts).enumerate() {
             *out = part
-                .passive_current(c, |node| point.potentials[node], index, None)
+                .passive_current(
+                    c,
+                    |a, b| point.potentials[a] - point.potentials[b],
+                    index,
+                    None,
+                )
                 .unwrap_or_else(|| {
                     if part.negative == 0 {
                         -point.reactions[part.positive]

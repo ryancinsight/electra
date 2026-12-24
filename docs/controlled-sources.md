@@ -1,6 +1,6 @@
 # Linear controlled sources in DC analysis
 
-Electra accepts all four linear dependent-source cards in operating points and single-source DC sweeps. On a deck containing any of these cards the CLI selects modified nodal analysis (MNA). In Rust, select `operating_point_mna`, `dc_sweep_mna` or `sweep_source_mna`. A generic caller can inspect `Circuit::requires_mna()` before choosing the backend. [Runnable example](../examples/controlled-sources.cir)
+Electra accepts all four linear dependent-source cards in operating points and single-source DC sweeps. The CLI solves the modified nodal equations (MNA) with the sparse direct solver by default, or with GMRES under `--solver mna`. The reduced solver rejects these cards. In Rust, select `operating_point_direct`, `operating_point_mna` or the matching sweep methods. A generic caller can inspect `Circuit::requires_mna()` before choosing the backend. [Runnable example](../examples/controlled-sources.cir)
 
 | Card | Enforced output from p to n | Gain parameter |
 | --- | --- | --- |

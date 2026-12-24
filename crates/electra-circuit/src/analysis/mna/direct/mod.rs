@@ -1,4 +1,5 @@
 //! Provider interface for checked direct solutions of normalized MNA systems.
+mod dense;
 mod session;
 pub(super) mod sparse;
 mod sweep;

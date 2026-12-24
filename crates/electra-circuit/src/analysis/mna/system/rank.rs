@@ -31,7 +31,6 @@ pub(in crate::analysis::mna) fn verify(system: &System) -> Result<(), MnaError> 
 
 /// Factors of a matrix whose rows are independent, with each column multiplied by `scale`.
 pub(in crate::analysis::mna) struct Independent {
-    pub rows: Vec<Vec<(usize, f64)>>,
     pub pivots: Vec<Pivot>,
     pub scale: Vec<f64>,
 }
@@ -110,11 +109,7 @@ pub(in crate::analysis::mna) fn independent(
     let sensitivity = inverse_norm(&pivots, &bound);
     // A failed comparison also rejects an estimate that is not a number.
     if f64::EPSILON * sensitivity < 1. {
-        Ok(Independent {
-            rows,
-            pivots,
-            scale,
-        })
+        Ok(Independent { pivots, scale })
     } else {
         Err(MnaError::RankDeficient)
     }
