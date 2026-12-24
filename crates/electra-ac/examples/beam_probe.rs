@@ -1,37 +1,39 @@
 //! Convergence probe for the bimorph beam solver (development aid).
 use electra_ac::piezo::beam::{
-    BeamLoad, Bimorph, ElectricalDrive, SolverConfig, Taper, blocked_force, critical_axial_load,
-    solve,
+    BeamLoad, Bimorph, BimorphSpec, ElectricalDrive, SolverConfig, Taper, blocked_force,
+    critical_axial_load, solve,
 };
-use electra_ac::{ElectricPotential, Force, Length, LengthPerElectricPotential, Pressure, Torque};
+use electra_ac::{
+    ElasticModulus, ElectricPotential, Force, Length, LengthPerElectricPotential, Torque,
+};
 
 fn leo() -> Bimorph {
-    Bimorph::new(
-        Length::from_base(35.8e-3),
-        Length::from_base(5e-3),
-        Pressure::from_base(1e12 / 15.0),
-        Pressure::from_base(0.0),
-        LengthPerElectricPotential::from_base(260e-12),
-        Length::from_base(0.25e-3),
-        Length::from_base(0.0),
-        Taper::Uniform,
-        Taper::Uniform,
-    )
+    Bimorph::new(BimorphSpec {
+        length: Length::from_base(35.8e-3),
+        width: Length::from_base(5e-3),
+        piezo_modulus: ElasticModulus::from_base(1e12 / 15.0),
+        substrate_modulus: ElasticModulus::from_base(0.0),
+        piezo_strain_coefficient: LengthPerElectricPotential::from_base(260e-12),
+        piezo_layer_root: Length::from_base(0.25e-3),
+        substrate_root: Length::from_base(0.0),
+        piezo_taper: Taper::Uniform,
+        substrate_taper: Taper::Uniform,
+    })
     .unwrap()
 }
 
 fn tapered(piezo: Taper, substrate: Taper) -> Bimorph {
-    Bimorph::new(
-        Length::from_base(100e-3),
-        Length::from_base(10e-3),
-        Pressure::from_base(1e12 / 15.0),
-        Pressure::from_base(100e9),
-        LengthPerElectricPotential::from_base(260e-12),
-        Length::from_base(0.25e-3),
-        Length::from_base(0.5e-3),
-        piezo,
-        substrate,
-    )
+    Bimorph::new(BimorphSpec {
+        length: Length::from_base(100e-3),
+        width: Length::from_base(10e-3),
+        piezo_modulus: ElasticModulus::from_base(1e12 / 15.0),
+        substrate_modulus: ElasticModulus::from_base(100e9),
+        piezo_strain_coefficient: LengthPerElectricPotential::from_base(260e-12),
+        piezo_layer_root: Length::from_base(0.25e-3),
+        substrate_root: Length::from_base(0.5e-3),
+        piezo_taper: piezo,
+        substrate_taper: substrate,
+    })
     .unwrap()
 }
 

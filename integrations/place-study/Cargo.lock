@@ -15,11 +15,11 @@ dependencies = [
 
 [[package]]
 name = "aequitas"
-version = "0.12.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe41f8003444281beb1724a105e7e98b991978a581474588614d9fb23fa4fff8"
+checksum = "c9d3de224411dfa8748443c096de82a673a875611ce6e506381d4e777651bba3"
 dependencies = [
- "eunomia 0.13.0",
+ "eunomia 0.13.14",
  "typenum",
 ]
 
@@ -45,18 +45,18 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
- "aequitas 0.12.0",
+ "aequitas 0.14.0",
  "electra-network",
- "eunomia 0.13.0",
+ "eunomia 0.13.14",
 ]
 
 [[package]]
 name = "electra-network"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
- "aequitas 0.12.0",
+ "aequitas 0.14.0",
 ]
 
 [[package]]
@@ -80,9 +80,9 @@ dependencies = [
 
 [[package]]
 name = "eunomia"
-version = "0.13.0"
+version = "0.13.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602c8f4215e0869681cee0ad6107f84df243e21999764ea95fec66d7dfa5e32a"
+checksum = "c31ecb243261222e3acf01255799ff85832456db44a1e7471b664825d1ef4acd"
 dependencies = [
  "bytemuck",
  "libm",

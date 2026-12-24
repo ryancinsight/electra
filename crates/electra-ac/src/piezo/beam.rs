@@ -85,8 +85,9 @@
 //!   (2007) — small-deflection bimorph results used as anchors.
 
 use aequitas::systems::si::quantities::{
-    Angle, ElectricFieldStrength, ElectricPotential, Energy, FlexuralRigidity, Force, Length,
-    LengthPerElectricPotential, Pressure, Torque,
+    Angle, BeamFlexuralRigidity, ElasticModulus, ElectricDipoleMoment, ElectricFieldStrength,
+    ElectricPotential, Energy, Force, Length, LengthPerElectricPotential, SecondMomentOfArea,
+    Torque,
 };
 use core::fmt;
 
@@ -178,15 +179,65 @@ impl Taper {
     }
 }
 
+/// Bending moment that a piezoelectric section develops per unit electric
+/// field, in N·m²/V = C·m.
+///
+/// It has the dimension of a dipole moment but is a coupling coefficient of
+/// the section, so it keeps its own type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(transparent)]
+pub struct PiezoMomentCoefficient(ElectricDipoleMoment);
+
+impl PiezoMomentCoefficient {
+    /// The coefficient as an SI quantity.
+    pub fn quantity(self) -> ElectricDipoleMoment {
+        self.0
+    }
+
+    /// Piezoelectric eigenmoment at a local electric field.
+    pub fn moment(self, field: ElectricFieldStrength) -> Torque {
+        self.0.torque(field)
+    }
+}
+
 /// Composite section properties at one station of the bimorph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SectionProperties {
-    /// Flexural rigidity `(YI)(s)` of the sandwich section.
-    pub flexural_rigidity: FlexuralRigidity,
+    /// Flexural rigidity `(YI)(s)` of the sandwich section, in N·m².
+    pub flexural_rigidity: BeamFlexuralRigidity,
     /// Piezoelectric moment coefficient `M_p(s)`: bending moment per
-    /// unit electric field, in N·m²/V. Multiplied by the local field it
-    /// gives the piezoelectric eigenmoment at the station.
-    pub piezo_moment_per_field: f64,
+    /// unit electric field. [`PiezoMomentCoefficient::moment`] of the local
+    /// field gives the piezoelectric eigenmoment at the station.
+    pub piezo_moment_per_field: PiezoMomentCoefficient,
+}
+
+/// Root (clamped-end) geometry and materials of a [`Bimorph`]. Named fields
+/// keep the two moduli, the two thicknesses and the two tapers from being
+/// exchanged at a call site.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BimorphSpec {
+    /// Beam length from the clamp to the free end.
+    pub length: Length,
+    /// Beam width.
+    pub width: Length,
+    /// Young's modulus of the piezoelectric layers along the beam.
+    pub piezo_modulus: ElasticModulus,
+    /// Young's modulus of the substrate. Unused but still finite and
+    /// nonnegative when the substrate thickness is zero.
+    pub substrate_modulus: ElasticModulus,
+    /// Transverse strain coefficient `d_31`, taken as a magnitude with the
+    /// layer polarities arranged for bending. A negative value flips the
+    /// bending direction.
+    pub piezo_strain_coefficient: LengthPerElectricPotential,
+    /// Thickness of each piezoelectric layer at the clamp.
+    pub piezo_layer_root: Length,
+    /// Substrate thickness at the clamp. Zero models two piezoelectric
+    /// layers alone.
+    pub substrate_root: Length,
+    /// Thickness profile of each piezoelectric layer.
+    pub piezo_taper: Taper,
+    /// Thickness profile of the substrate.
+    pub substrate_taper: Taper,
 }
 
 /// A symmetric piezoelectric bimorph: substrate between two piezoelectric
@@ -195,8 +246,8 @@ pub struct SectionProperties {
 pub struct Bimorph {
     length: f64,
     width: f64,
-    piezo_modulus: f64,
-    substrate_modulus: f64,
+    piezo_modulus: ElasticModulus,
+    substrate_modulus: ElasticModulus,
     d31: f64,
     piezo_root: f64,
     substrate_root: f64,
@@ -205,48 +256,28 @@ pub struct Bimorph {
 }
 
 impl Bimorph {
-    /// Construct a bimorph from its root (clamped-end) geometry and
-    /// material data.
-    ///
-    /// `piezo_strain_coefficient` is the transverse piezoelectric strain
-    /// coefficient `d_31` in m/V, taken as a magnitude with the layer
-    /// polarities arranged for bending (the convention of the source
-    /// papers); a signed value flips the bending direction. A substrate
-    /// thickness of zero models a bimorph of two piezoelectric layers
-    /// alone, in which case `substrate_modulus` is unused but must still
-    /// be finite and nonnegative.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        length: Length,
-        width: Length,
-        piezo_modulus: Pressure,
-        substrate_modulus: Pressure,
-        piezo_strain_coefficient: LengthPerElectricPotential,
-        piezo_layer_root: Length,
-        substrate_root: Length,
-        piezo_taper: Taper,
-        substrate_taper: Taper,
-    ) -> Result<Self, BeamError> {
+    /// Construct a bimorph from its root geometry and material data.
+    pub fn new(spec: BimorphSpec) -> Result<Self, BeamError> {
         let beam = Self {
-            length: length.into_base(),
-            width: width.into_base(),
-            piezo_modulus: piezo_modulus.into_base(),
-            substrate_modulus: substrate_modulus.into_base(),
-            d31: piezo_strain_coefficient.into_base(),
-            piezo_root: piezo_layer_root.into_base(),
-            substrate_root: substrate_root.into_base(),
-            piezo_taper,
-            substrate_taper,
+            length: spec.length.into_base(),
+            width: spec.width.into_base(),
+            piezo_modulus: spec.piezo_modulus,
+            substrate_modulus: spec.substrate_modulus,
+            d31: spec.piezo_strain_coefficient.into_base(),
+            piezo_root: spec.piezo_layer_root.into_base(),
+            substrate_root: spec.substrate_root.into_base(),
+            piezo_taper: spec.piezo_taper,
+            substrate_taper: spec.substrate_taper,
         };
         let positive = |v: f64| v.is_finite() && v > 0.0;
         if !positive(beam.length)
             || !positive(beam.width)
-            || !positive(beam.piezo_modulus)
+            || !positive(beam.piezo_modulus.into_base())
             || !positive(beam.piezo_root)
             || !beam.d31.is_finite()
             || beam.d31 == 0.0
-            || !beam.substrate_modulus.is_finite()
-            || beam.substrate_modulus < 0.0
+            || !beam.substrate_modulus.into_base().is_finite()
+            || beam.substrate_modulus.into_base() < 0.0
             || !beam.substrate_root.is_finite()
             || beam.substrate_root < 0.0
         {
@@ -279,12 +310,17 @@ impl Bimorph {
         let s_bar = s_bar.clamp(0.0, 1.0);
         let tp = self.piezo_root * self.piezo_taper.at(s_bar);
         let ts = self.substrate_root * self.substrate_taper.at(s_bar);
-        let rigidity = self.substrate_modulus * self.width * ts.powi(3) / 12.0
-            + self.piezo_modulus * self.width * (tp.powi(3) / 6.0 + tp * (ts + tp).powi(2) / 2.0);
-        let moment = self.piezo_modulus * self.width * self.d31 * tp * (ts + tp);
+        // Second moments of area about the shared neutral axis.
+        let substrate = SecondMomentOfArea::from_base(self.width * ts.powi(3) / 12.0);
+        let piezo = SecondMomentOfArea::from_base(
+            self.width * (tp.powi(3) / 6.0 + tp * (ts + tp).powi(2) / 2.0),
+        );
+        // Each layer pushes with Y d31 E b tp at the arm (ts + tp) / 2.
+        let moment = self.piezo_modulus.into_base() * self.width * self.d31 * tp * (ts + tp);
         SectionProperties {
-            flexural_rigidity: FlexuralRigidity::from_base(rigidity),
-            piezo_moment_per_field: moment,
+            flexural_rigidity: self.substrate_modulus.beam_flexural_rigidity(substrate)
+                + self.piezo_modulus.beam_flexural_rigidity(piezo),
+            piezo_moment_per_field: PiezoMomentCoefficient(ElectricDipoleMoment::from_base(moment)),
         }
     }
 }
@@ -304,13 +340,12 @@ pub enum ElectricalDrive {
 }
 
 impl ElectricalDrive {
-    /// Local electric field at a station with piezoelectric thickness
-    /// `tp` (metres).
-    fn field_at(&self, tp: f64) -> f64 {
+    /// Local electric field at a station with piezoelectric thickness `tp`.
+    fn field_at(&self, tp: Length) -> ElectricFieldStrength {
         match self {
-            Self::Off => 0.0,
-            Self::VoltagePerLayer(v) => v.into_base() / tp,
-            Self::UniformField(e) => e.into_base(),
+            Self::Off => ElectricFieldStrength::default(),
+            Self::VoltagePerLayer(v) => *v / tp,
+            Self::UniformField(e) => *e,
         }
     }
 
@@ -448,8 +483,8 @@ impl Grid {
             let s_bar = i as f64 * h_bar;
             let section = beam.section(s_bar);
             yi.push(section.flexural_rigidity.into_base());
-            let tp = beam.piezo_root * beam.piezo_taper.at(s_bar);
-            q.push(section.piezo_moment_per_field * drive.field_at(tp));
+            let field = drive.field_at(beam.piezo_thickness(s_bar));
+            q.push(section.piezo_moment_per_field.moment(field).into_base());
         }
         // Fourth-order centred differences of Q over arc length; the
         // moment distribution of a tapered bimorph is smooth, and its
