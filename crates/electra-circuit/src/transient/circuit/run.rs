@@ -3,7 +3,7 @@ use super::{
     CircuitError, CurrentOutput, Element, Node, Phase, Switch, SwitchedCircuit,
     phase::{Change, Guard, value},
 };
-use crate::transient::Time;
+use crate::{ElectricCurrent, ElectricPotential, transient::Time};
 use aequitas::systems::si::quantities::Energy;
 
 /// State of one switch.
@@ -75,13 +75,21 @@ impl<const STATES: usize> Interval<'_, STATES> {
     }
 }
 
-/// A voltage or current that can end a step of a pattern.
+/// A voltage or current level that can end a step of a pattern.
+///
+/// ```compile_fail
+/// use electra_circuit::{ElectricPotential, transient::circuit::{GROUND, Level, SwitchedNetlist}};
+/// let mut net = SwitchedNetlist::new();
+/// let top = net.node();
+/// let coil = net.inductor(top, GROUND, Default::default()).unwrap();
+/// let _ = Level::Current(coil.into(), ElectricPotential::from_base(0.));
+/// ```
 #[derive(Clone, Copy, Debug)]
-pub enum Probe {
-    /// Voltage of the first node above the second, in volts.
-    Voltage(Node, Node),
-    /// Current through a part, in amperes.
-    Current(Element),
+pub enum Level {
+    /// Voltage of the first node above the second.
+    Voltage(Node, Node, ElectricPotential),
+    /// Current through a part, positive from its first node to its second.
+    Current(Element, ElectricCurrent),
 }
 
 /// Relative size below which a guard, a current balance or a rate counts as zero,
@@ -179,20 +187,18 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             .map(|_| ())
     }
 
-    /// Hold the gates until `probe` crosses `level` (in SI base units), at most for
-    /// `within`. Returns the elapsed time, or `None` when the level was not crossed.
-    /// A probe that starts at the level must first leave it.
+    /// Hold the gates until the circuit crosses `level`, at most for `within`.
+    /// Returns the elapsed time, or `None` when the level was not crossed. A
+    /// voltage or current that starts at the level must first leave it.
     pub fn until(
         &mut self,
         gates: &Conduction,
-        probe: Probe,
-        level: f64,
+        level: Level,
         within: Time,
         mut each: impl FnMut(Interval<'a, STATES>),
     ) -> Result<Option<Time>, CircuitError> {
-        let (time, crossed) = self.follow(gates, within, Some((probe, level)), |interval, _| {
-            each(interval)
-        })?;
+        let (time, crossed) =
+            self.follow(gates, within, Some(level), |interval, _| each(interval))?;
         Ok(crossed.then_some(time))
     }
 
@@ -293,7 +299,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         &mut self,
         gates: &Conduction,
         duration: Time,
-        stop: Option<(Probe, f64)>,
+        stop: Option<Level>,
         mut each: impl FnMut(Interval<'a, STATES>, End<STATES>),
     ) -> Result<(Time, bool), CircuitError> {
         let mut conduction = gates.clone();
@@ -317,19 +323,19 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     first = Some((t, guard.weight));
                 }
             }
-            if let Some((probe, level)) = stop {
-                let (weight, offset) = match probe {
-                    Probe::Voltage(a, b) => {
+            if let Some(level) = stop {
+                let (weight, offset) = match level {
+                    Level::Voltage(a, b, at) => {
                         let out = phase.voltage(a, b)?;
-                        (out.weight, out.offset)
+                        (out.weight, out.offset - at.into_base())
                     }
-                    Probe::Current(part) => {
+                    Level::Current(part, at) => {
                         let out: CurrentOutput<STATES> = phase.current(part)?;
-                        (out.weight, out.offset)
+                        (out.weight, out.offset - at.into_base())
                     }
                 };
                 let within = first.map_or(left, |f| f.0);
-                if let Some(t) = find(&weight, offset - level, within)? {
+                if let Some(t) = find(&weight, offset, within)? {
                     first = Some((t, weight));
                     stopped = true;
                 }
