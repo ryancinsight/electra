@@ -106,6 +106,10 @@ const MAX_EVENTS: u32 = 100_000;
 const LEFT: f64 = 1e-10;
 /// Events in a row without any time between them.
 const MAX_STALLED: u32 = 64;
+/// First stretch of an event search over the last interval, and its growth while
+/// nothing happens.
+const NEARBY: f64 = 8.;
+const WIDER: f64 = 16.;
 /// Largest number of conduction patterns that a tie is searched through.
 const MAX_PATTERNS: u32 = 4096;
 
@@ -501,6 +505,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         // Side of the stop level, zero until the output leaves it.
         let mut side = 0.;
         let mut stalled = 0;
+        let mut recent = 0_f64;
         for _ in 0..MAX_EVENTS {
             let phase = self.settle(&mut conduction)?;
             let change = phase.correction(&self.state);
@@ -524,23 +529,42 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             // The first event among the guards and the stop level.
             let mut first: Option<(Time, [f64; STATES])> = None;
             let mut stopped = false;
-            for guard in phase.guards() {
-                let within = first.map_or(left, |f| f.0);
-                if let (Some(t), _) = find(&guard.output, -1., within)? {
-                    first = Some((t, guard.output.weight));
-                }
-            }
             let level = stop.map(|level| phase.distance(level)).transpose()?;
-            if let Some(output) = &level {
-                let within = first.map_or(left, |f| f.0);
-                let (crossed, last) = find(output, side, within)?;
-                side = last;
-                if let Some(t) = crossed {
-                    first = Some((t, output.weight));
-                    stopped = true;
+            let entered = side;
+            // Search a stretch of a few recent intervals for every condition before a
+            // longer one. A condition that never fails would otherwise be followed to
+            // the end of the step again after each event of another.
+            let whole = left.into_base();
+            let mut window = if recent > 0. {
+                whole.min(NEARBY * recent)
+            } else {
+                whole
+            };
+            loop {
+                let stretch = Time::from_base(window);
+                for guard in phase.guards() {
+                    let within = first.map_or(stretch, |f| f.0);
+                    if let (Some(t), _) = find(&guard.output, -1., within)? {
+                        first = Some((t, guard.output.weight));
+                    }
                 }
+                if let Some(output) = &level {
+                    let within = first.map_or(stretch, |f| f.0);
+                    let (crossed, last) = find(output, entered, within)?;
+                    side = last;
+                    if let Some(t) = crossed {
+                        first = Some((t, output.weight));
+                        stopped = true;
+                    }
+                }
+                if first.is_some() || window >= whole {
+                    break;
+                }
+                window = whole.min(WIDER * window);
             }
             let time = first.map_or(left, |f| f.0);
+            // Events at one instant say nothing about the next stretch.
+            recent = time.into_base().max(1e-9 * duration.into_base());
             let map = match first {
                 Some(_) => mode.over(time)?,
                 None => mode.whole(ladder, left)?,
