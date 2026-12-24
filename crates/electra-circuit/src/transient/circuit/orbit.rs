@@ -1,0 +1,199 @@
+//! Periodic state of a gate pattern by Newton's method through its events.
+use super::{
+    CircuitError, Conduction, Element, Interval, SwitchedCircuit, dense::Factor, phase::value,
+    run::End,
+};
+use crate::transient::Time;
+use aequitas::systems::si::quantities::{Energy, Power};
+
+/// A pattern in its periodic state.
+pub struct Orbit<'a, const STATES: usize> {
+    intervals: Vec<Interval<'a, STATES>>,
+    period: Time,
+    closure: f64,
+}
+
+impl<'a, const STATES: usize> Orbit<'a, STATES> {
+    /// Linear intervals of one period in time order.
+    pub fn intervals(&self) -> &[Interval<'a, STATES>] {
+        &self.intervals
+    }
+    /// Length of the pattern.
+    pub fn period(&self) -> Time {
+        self.period
+    }
+    /// Change of each state over the period, as a fraction of its largest value;
+    /// the largest over the states.
+    pub fn closure(&self) -> f64 {
+        self.closure
+    }
+    /// Energy that a part takes up in one period.
+    pub fn energy(&self, part: impl Into<Element>) -> Result<Energy, CircuitError> {
+        let part = part.into();
+        self.intervals
+            .iter()
+            .try_fold(Energy::default(), |sum, i| Ok(sum + i.energy(part)?))
+    }
+    /// Mean power that a part takes up.
+    pub fn power(&self, part: impl Into<Element>) -> Result<Power, CircuitError> {
+        Ok(self.energy(part)? / self.period)
+    }
+}
+
+type Matrix<const N: usize> = [[f64; N]; N];
+/// Accepted change over one period, relative to the largest value of each state.
+const CLOSED: f64 = 1e-9;
+/// Change at which the search stops. Below the accepted change it also stops
+/// when a step no longer helps.
+const EXACT: f64 = 1e-14;
+const STEPS: u32 = 60;
+/// Largest number of free periods between two Newton steps.
+const LONGEST: u32 = 512;
+
+/// One period: its intervals, end state, sensitivity minus the identity and closure.
+struct Lap<'a, const N: usize> {
+    intervals: Vec<Interval<'a, N>>,
+    end: [f64; N],
+    delta: Matrix<N>,
+    closure: f64,
+}
+
+impl<const STATES: usize> SwitchedCircuit<STATES> {
+    /// Periodic state of a gate pattern, searched from `start`.
+    ///
+    /// Each step solves for the start state with the sensitivity of the end state,
+    /// including the shift of every diode and current-limit event. Close to the
+    /// solution the error squares each step, however slowly the circuit itself
+    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`].
+    pub fn periodic(
+        &self,
+        pattern: &[(Conduction, Time)],
+        start: [f64; STATES],
+    ) -> Result<Orbit<'_, STATES>, CircuitError> {
+        let period = pattern
+            .iter()
+            .fold(Time::default(), |sum, step| sum + step.1);
+        if period.into_base().is_nan() || period.into_base() <= 0. {
+            return Err(CircuitError::Periodic);
+        }
+        let mut x = start;
+        let mut lap = self.lap(pattern, x)?;
+        let mut free = 1;
+        for _ in 0..STEPS {
+            if lap.closure <= EXACT {
+                break;
+            }
+            // (I - J) dx = x(T) - x(0), with J - I in `delta`.
+            let flat: Vec<f64> = lap.delta.iter().flatten().map(|v| -v).collect();
+            let step = Factor::new(flat, STATES).map(|factor| {
+                let mut rhs: Vec<[f64; 1]> = (0..STATES).map(|i| [lap.end[i] - x[i]]).collect();
+                factor.solve(&mut rhs);
+                rhs
+            });
+            let mut next = None;
+            if let Some(step) = step {
+                let mut part = 1.;
+                for _ in 0..6 {
+                    let trial = std::array::from_fn(|i| x[i] + part * step[i][0]);
+                    // A trial state far from the orbit may have no solution of its own.
+                    if let Ok(l) = self.lap(pattern, trial)
+                        && l.closure < 0.9 * lap.closure
+                    {
+                        next = Some((trial, l));
+                        break;
+                    }
+                    part *= 0.5;
+                }
+            }
+            (x, lap) = match next {
+                Some(next) => {
+                    free = 1;
+                    next
+                }
+                None if lap.closure <= CLOSED => break,
+                // Far from the orbit the events change from lap to lap. Let the
+                // circuit settle by itself, longer each time.
+                None => {
+                    let mut run = self.run(lap.end)?;
+                    for _ in 1..free {
+                        for (gates, time) in pattern {
+                            run.advance(gates, *time, |_| {})?;
+                        }
+                    }
+                    free = (2 * free).min(LONGEST);
+                    let end = *run.state();
+                    (end, self.lap(pattern, end)?)
+                }
+            };
+        }
+        if lap.closure > CLOSED {
+            return Err(CircuitError::Periodic);
+        }
+        Ok(Orbit {
+            intervals: lap.intervals,
+            period,
+            closure: lap.closure,
+        })
+    }
+
+    fn lap(
+        &self,
+        pattern: &[(Conduction, Time)],
+        start: [f64; STATES],
+    ) -> Result<Lap<'_, STATES>, CircuitError> {
+        let mut run = self.run(start)?;
+        let mut intervals: Vec<Interval<'_, STATES>> = Vec::new();
+        // Weights of the event that ended each interval.
+        let mut ends: Vec<Option<[f64; STATES]>> = Vec::new();
+        for (gates, time) in pattern {
+            run.follow(gates, *time, None, |interval, end| {
+                intervals.push(interval);
+                ends.push(match end {
+                    End::Time => None,
+                    End::Event(weight) => Some(weight),
+                });
+            })?;
+        }
+        let end = *run.state();
+        let mut delta: Matrix<STATES> = [[0.; STATES]; STATES];
+        // Apply (I + m) after (I + delta).
+        let mut then = |m: &Matrix<STATES>| {
+            let old = delta;
+            for (line, row) in delta.iter_mut().zip(m) {
+                for (j, value) in line.iter_mut().enumerate() {
+                    *value += row[j] + (0..STATES).map(|k| row[k] * old[k][j]).sum::<f64>();
+                }
+            }
+        };
+        let mut largest = start.map(f64::abs);
+        for (k, interval) in intervals.iter().enumerate() {
+            let mode = interval.phase.mode();
+            then(&mode.over(interval.duration)?.delta);
+            let last = intervals.get(k + 1).map_or(end, |next| next.start);
+            for (size, x) in largest.iter_mut().zip(last) {
+                *size = size.max(x.abs());
+            }
+            // An event that comes later by dt keeps the old rate for dt longer.
+            if let (Some(weight), Some(next)) = (ends[k], intervals.get(k + 1)) {
+                let (before, after) = (mode.rate(&last), next.phase.mode().rate(&last));
+                let speed = value(&weight, 0., &before);
+                let terms: f64 = weight.iter().zip(&before).map(|(w, r)| (w * r).abs()).sum();
+                // The output only grazes the level: the shift has no first order.
+                if speed.abs() > 1e-9 * terms {
+                    then(&std::array::from_fn(|i| {
+                        std::array::from_fn(|j| (after[i] - before[i]) * weight[j] / speed)
+                    }));
+                }
+            }
+        }
+        let closure = (0..STATES)
+            .map(|i| (end[i] - start[i]).abs() / largest[i].max(f64::MIN_POSITIVE))
+            .fold(0., f64::max);
+        Ok(Lap {
+            intervals,
+            end,
+            delta,
+            closure,
+        })
+    }
+}

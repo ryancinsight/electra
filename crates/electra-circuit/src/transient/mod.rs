@@ -2,6 +2,7 @@
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 pub use aequitas::systems::si::quantities::{Capacitance, Inductance, Time};
 use std::fmt;
+pub mod circuit;
 mod driver;
 mod piezo;
 pub mod power;
