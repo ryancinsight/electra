@@ -168,6 +168,21 @@ pub struct Bipolar {
     growth_current: f64,
 }
 
+/// Currents of the branches of an NPN transistor and their slopes in SI base units.
+pub(crate) struct Branches {
+    /// From collector to emitter.
+    pub transport: f64,
+    /// From base to emitter and from base to collector.
+    pub emitter: f64,
+    pub collector: f64,
+    pub transfer: f64,
+    pub input: f64,
+    pub feedback: f64,
+    pub output: f64,
+    /// Base resistance and its derivatives by the base-emitter and base-collector voltage.
+    pub resistance: [f64; 3],
+}
+
 /// Terminal currents, positive into the transistor, and the small-signal conductances of
 /// the hybrid-π circuit.
 ///
@@ -348,25 +363,50 @@ impl Bipolar {
         ]
     }
 
-    /// Resistance to the inner base at a base charge and a base current.
-    fn spreading(&self, charge: f64, base: f64) -> f64 {
+    /// Resistance to the inner base at a base charge and a base current, and its
+    /// derivatives by both.
+    fn spreading(&self, charge: f64, base: f64) -> [f64; 3] {
         let [low, high] = self.base;
         if low == high {
-            low
-        } else if self.crowding == f64::INFINITY {
-            high + (low - high) / charge
-        } else {
-            // Current crowding under the emitter: z tan z = 12 I / (π² IRB) in series form.
-            let ratio = (base.abs() / self.crowding).max(1e-9);
-            let z = ((1. + 14.59025 * ratio).sqrt() - 1.) / (2.4317 * ratio.sqrt());
-            let tangent = z.tan();
-            high + 3. * (low - high) * (tangent - z) / (z * tangent * tangent)
+            return [low, 0., 0.];
         }
+        let part = low - high;
+        if self.crowding == f64::INFINITY {
+            let share = part / charge;
+            return [high + share, -share / charge, 0.];
+        }
+        // Current crowding under the emitter: `3 (tan z − z) / (z tan² z)` with a fit of z
+        // to the solution of z tan z = 12 I / (π² IRB).
+        let ratio = base.abs() / self.crowding;
+        let root = (14.59025_f64.mul_add(ratio, 1.)).sqrt();
+        // (√(1 + a r) − 1) / √r without cancellation.
+        let z = 14.59025 * ratio.sqrt() / (2.4317 * (root + 1.));
+        let (share, slope) = if z < 0.05 {
+            let square = z * z;
+            (
+                1. - square * (12. / 45. + square * (12. / 315.)),
+                -z * (24. / 45. + square * (48. / 315.)),
+            )
+        } else {
+            let cotangent = z.tan().recip();
+            let turn = -cotangent.mul_add(cotangent, 1.);
+            (
+                3. * cotangent * (z.recip() - cotangent),
+                3. * (turn * (z.recip() - 2. * cotangent) - cotangent / (z * z)),
+            )
+        };
+        // d(ln z)/d(ln r) = 1/2 − (root − 1) / (2 root), which is 1 / (2 root).
+        let by_base = if base == 0. {
+            // Without base current the fall sets in with the current itself.
+            -part * 12. / 45. * (0.5 * 14.59025_f64 / 2.4317).powi(2) / self.crowding
+        } else {
+            part * slope * z / (2. * root * base)
+        };
+        [part.mul_add(share, high), 0., by_base]
     }
 
-    /// Currents and conductances from the inner base to emitter and base to collector voltage.
-    pub fn at(&self, vbe: ElectricPotential, vbc: ElectricPotential) -> Option<BipolarPoint> {
-        let v = [vbe, vbc].map(|v| self.sign * v.into_base());
+    /// Branch currents and conductances for voltages of the NPN mirror image.
+    pub(crate) fn evaluate(&self, v: [f64; 2]) -> Branches {
         let (forward, forward_slope) = self.forward.at(v[0]);
         let (reverse, reverse_slope) = self.reverse.at(v[1]);
         let leak = [self.leakage[0].at(v[0]), self.leakage[1].at(v[1])];
@@ -375,16 +415,46 @@ impl Bipolar {
         let transport = (forward - reverse) / charge;
         let output = (reverse_slope + transport * by_bc) / charge;
         let transfer = (forward_slope - transport * by_be) / charge - output;
-        let emitter_diode = forward.mul_add(self.inverse_gain[0], leak[0].0);
-        let collector_diode = reverse.mul_add(self.inverse_gain[1], leak[1].0);
+        let emitter = forward.mul_add(self.inverse_gain[0], leak[0].0);
+        let collector = reverse.mul_add(self.inverse_gain[1], leak[1].0);
         let input = forward_slope.mul_add(self.inverse_gain[0], leak[0].1);
         let feedback = reverse_slope.mul_add(self.inverse_gain[1], leak[1].1);
-        let collector = transport - collector_diode;
-        let base = emitter_diode + collector_diode;
-        let emitter = -transport - emitter_diode;
-        let resistance = self.spreading(charge, base);
+        let [resistance, by_charge, by_base] = self.spreading(charge, emitter + collector);
+        Branches {
+            transport,
+            emitter,
+            collector,
+            transfer,
+            input,
+            feedback,
+            output,
+            resistance: [
+                resistance,
+                by_charge.mul_add(by_be, by_base * input),
+                by_charge.mul_add(by_bc, by_base * feedback),
+            ],
+        }
+    }
+
+    /// Slope and saturation current of the emitter and collector exponential.
+    pub(crate) fn junctions(&self) -> [[f64; 2]; 2] {
+        [self.forward, self.reverse].map(|e| [e.slope, e.scale])
+    }
+
+    /// Sign of the voltages and currents: minus one for PNP.
+    pub(crate) fn sign(&self) -> f64 {
+        self.sign
+    }
+
+    /// Currents and conductances from the inner base to emitter and base to collector voltage.
+    pub fn at(&self, vbe: ElectricPotential, vbc: ElectricPotential) -> Option<BipolarPoint> {
+        let b = self.evaluate([vbe, vbc].map(|v| self.sign * v.into_base()));
+        let collector = b.transport - b.collector;
+        let base = b.emitter + b.collector;
+        let emitter = -b.transport - b.emitter;
+        let resistance = b.resistance[0];
         [
-            collector, base, emitter, transfer, input, feedback, output, resistance,
+            collector, base, emitter, b.transfer, b.input, b.feedback, b.output, resistance,
         ]
         .iter()
         .all(|x| x.is_finite())
@@ -392,10 +462,10 @@ impl Bipolar {
             collector: ElectricCurrent::from_base(self.sign * collector),
             base: ElectricCurrent::from_base(self.sign * base),
             emitter: ElectricCurrent::from_base(self.sign * emitter),
-            transfer: ElectricConductance::from_base(transfer),
-            input: ElectricConductance::from_base(input),
-            feedback: ElectricConductance::from_base(feedback),
-            output: ElectricConductance::from_base(output),
+            transfer: ElectricConductance::from_base(b.transfer),
+            input: ElectricConductance::from_base(b.input),
+            feedback: ElectricConductance::from_base(b.feedback),
+            output: ElectricConductance::from_base(b.output),
             base_resistance: ElectricalImpedance::from_base(resistance),
         })
     }

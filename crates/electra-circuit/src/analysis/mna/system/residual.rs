@@ -3,6 +3,7 @@ use super::System;
 
 /// Unevaluated sum of two parts per unknown. Large potentials that differ by a
 /// little then keep the drop between them, and with it the branch current.
+#[derive(Clone)]
 pub(in crate::analysis::mna) struct Refined {
     pub head: Vec<f64>,
     tail: Vec<f64>,
@@ -25,6 +26,11 @@ impl Refined {
             head: vec![0.; order],
             tail: vec![0.; order],
         }
+    }
+    /// Take the values of a solution of the same order.
+    pub fn copy_from(&mut self, other: &Self) {
+        self.head.copy_from_slice(&other.head);
+        self.tail.copy_from_slice(&other.tail);
     }
     /// Start again from the contents of `head`.
     pub fn restart(&mut self) {
@@ -62,9 +68,17 @@ impl Refined {
 }
 
 impl System {
-    /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors.
+    /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors. `attached`
+    /// reports further terms by row, which are subtracted as well.
     /// Returns whether any equation has a remainder.
-    pub fn residual(&self, x: &Refined, rhs: &[f64], out: &mut [f64], carry: &mut [f64]) -> bool {
+    pub fn residual(
+        &self,
+        x: &Refined,
+        rhs: &[f64],
+        out: &mut [f64],
+        carry: &mut [f64],
+        attached: impl FnOnce(&mut dyn FnMut(usize, f64)),
+    ) -> bool {
         out.copy_from_slice(rhs);
         carry.fill(0.);
         self.coefficients(|row, column, value| {
@@ -74,6 +88,14 @@ impl System {
             out[row] = sum;
             carry[row] += error + ((-value).mul_add(head, -product) - value * x.tail[column]);
         });
+        attached(&mut |row, value| {
+            let (sum, error) = two_sum(out[row], -value);
+            out[row] = sum;
+            carry[row] += error;
+        });
+        // Attached terms may also reach the reference, which has no equation.
+        out[0] = 0.;
+        carry[0] = 0.;
         let mut any = false;
         for (value, error) in out.iter_mut().zip(carry) {
             *value += *error;

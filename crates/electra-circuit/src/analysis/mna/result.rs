@@ -34,6 +34,7 @@ impl<'a> MnaPoint<'a> {
 
     /// Convert and check a normalized solution. `difference` returns the drop between two
     /// nodes in volts, which a refined solution knows better than its rounded potentials.
+    /// `attached` reports each current that leaves a node through a device beside the parts.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
         &mut self,
@@ -44,6 +45,7 @@ impl<'a> MnaPoint<'a> {
         excitation: Excitation,
         limits: MnaOptions,
         balance: &mut [Balance],
+        attached: impl FnOnce(&mut dyn FnMut(usize, ElectricCurrent)),
     ) -> Result<(), MnaError> {
         if !x.iter().all(|v| v.is_finite()) {
             return Err(MnaError::Arithmetic);
@@ -101,6 +103,10 @@ impl<'a> MnaPoint<'a> {
                 balance[n].scale += current.abs();
             }
         }
+        attached(&mut |n, current| {
+            balance[n].net.add(current);
+            balance[n].scale += current.abs();
+        });
         let mut max = ElectricCurrent::default();
         for (n, b) in balance.iter().enumerate() {
             let error = b.net.value().abs();

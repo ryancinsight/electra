@@ -81,6 +81,8 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 
 `electra_circuit::semiconductor` has typed diode, Gummel–Poon, level 1 MOSFET and power MOSFET models with their conductances and charges over temperature, and the reverse recovery and gate charge figures of a data sheet. They are compared with ngspice 42. [Models, limits and comparison](docs/semiconductor-models.md)
 
+`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves the DC bias and transfer curves by Newton's method. Device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
+
 ## Packages and ownership
 
 | Package | Responsibility |

@@ -35,4 +35,4 @@ Currents below a floor stated in each test are compared with that floor. Two dif
 
 ## Charges
 
-Charges are integrals of the capacitances in closed form, so a circuit that stores them conserves charge. They are charges at given voltages. No analysis uses them yet, except the gate charge curve and the recovery of a diode, which have closed forms.
+Charges are integrals of the capacitances in closed form, so a circuit that stores them conserves charge. They are charges at given voltages. The [nonlinear DC analysis](nonlinear-dc.md) uses the currents only. No analysis uses the charges yet, except the gate charge curve and the recovery of a diode, which have closed forms.

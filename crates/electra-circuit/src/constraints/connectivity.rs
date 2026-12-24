@@ -19,13 +19,17 @@ pub(super) fn join(links: &mut [usize], a: usize, b: usize) -> bool {
 use crate::{Circuit, Element};
 
 /// A passive/ideal-voltage component needs a route to reference for a unique potential.
-pub(crate) fn floating_node(c: &Circuit) -> Option<usize> {
-    let mut links: Vec<_> = (0..c.names.len()).collect();
+/// `links` are further pairs of nodes with a path for current between them.
+pub(crate) fn floating_node(c: &Circuit, links: &[[usize; 2]]) -> Option<usize> {
+    let mut parents: Vec<_> = (0..c.names.len()).collect();
     for part in &c.parts {
         if !matches!(part.element, Element::Current { .. }) {
-            join(&mut links, part.positive, part.negative);
+            join(&mut parents, part.positive, part.negative);
         }
     }
-    let ground = root(&mut links, 0);
-    (1..c.names.len()).find(|&n| root(&mut links, n) != ground)
+    for &[a, b] in links {
+        join(&mut parents, a, b);
+    }
+    let ground = root(&mut parents, 0);
+    (1..c.names.len()).find(|&n| root(&mut parents, n) != ground)
 }

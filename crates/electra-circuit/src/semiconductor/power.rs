@@ -229,15 +229,9 @@ impl PowerMosfet {
         ]
     }
 
-    /// Currents at the gate and drain terminal voltages, both to the source terminal.
-    ///
-    /// The voltages lost in the series resistances are solved here, so a circuit needs no
-    /// extra nodes for them.
-    pub fn at(&self, vgs: ElectricPotential, vds: ElectricPotential) -> Option<PowerMosfetPoint> {
-        let [gate, drain] = [vgs, vds].map(|v| self.sign * v.into_base());
-        if !(gate.is_finite() && drain.is_finite()) {
-            return None;
-        }
+    /// Channel current through the series resistances with its slopes, and the voltages
+    /// that are left across the channel. Voltages and current of the N-channel mirror image.
+    fn conducted(&self, gate: f64, drain: f64) -> ([f64; 3], [f64; 2]) {
         let [whole, source] = self.series;
         let inner = |i: f64| [gate - source * i, drain - whole * i];
         let ideal = self.channel(gate, drain);
@@ -261,24 +255,52 @@ impl PowerMosfet {
         let across = inner(current);
         let [_, gm, gds] = self.channel(across[0], across[1]);
         let feedback = 1. + gm * source + gds * whole;
-        let diode = self.body.at(ElectricPotential::from_base(-drain))?;
-        let body = diode.current.into_base();
-        let values = [
-            current - body,
-            gm / feedback,
-            gds / feedback + diode.conductance.into_base(),
-        ];
-        let [total, gm, gds] = values;
-        values
-            .iter()
-            .all(|x| x.is_finite())
-            .then(|| PowerMosfetPoint {
-                drain: ElectricCurrent::from_base(self.sign * total),
-                body: ElectricCurrent::from_base(self.sign * body),
-                gm: ElectricConductance::from_base(gm),
-                gds: ElectricConductance::from_base(gds),
-                channel: across.map(|v| ElectricPotential::from_base(self.sign * v)),
-            })
+        ([current, gm / feedback, gds / feedback], across)
+    }
+
+    /// Drain current with the body diode and its slopes, the current of that diode, and the
+    /// voltages across the channel.
+    fn solve(&self, vgs: f64, vds: f64) -> Option<([f64; 3], f64, [f64; 2])> {
+        let (gate, drain) = (self.sign * vgs, self.sign * vds);
+        if !(gate.is_finite() && drain.is_finite()) {
+            return None;
+        }
+        let ([current, gm, gds], across) = self.conducted(gate, drain);
+        let [body, conductance] = self.body.evaluate(-drain)?;
+        let point = [self.sign * (current - body), gm, gds + conductance];
+        let across = across.map(|v| self.sign * v);
+        let finite = point.iter().all(|x| x.is_finite());
+        finite.then_some((point, self.sign * body, across))
+    }
+
+    /// Drain current and its slopes by the gate and drain voltage.
+    pub(crate) fn evaluate(&self, vgs: f64, vds: f64) -> Option<[f64; 3]> {
+        self.solve(vgs, vds).map(|(point, ..)| point)
+    }
+
+    pub(crate) fn sign(&self) -> f64 {
+        self.sign
+    }
+    pub(crate) fn threshold(&self) -> f64 {
+        self.threshold
+    }
+    pub(crate) fn body(&self) -> &DiodeModel {
+        &self.body
+    }
+
+    /// Currents at the gate and drain terminal voltages, both to the source terminal.
+    ///
+    /// The voltages lost in the series resistances are solved here, so a circuit needs no
+    /// extra nodes for them.
+    pub fn at(&self, vgs: ElectricPotential, vds: ElectricPotential) -> Option<PowerMosfetPoint> {
+        let ([drain, gm, gds], body, channel) = self.solve(vgs.into_base(), vds.into_base())?;
+        Some(PowerMosfetPoint {
+            drain: ElectricCurrent::from_base(drain),
+            body: ElectricCurrent::from_base(body),
+            gm: ElectricConductance::from_base(gm),
+            gds: ElectricConductance::from_base(gds),
+            channel: channel.map(ElectricPotential::from_base),
+        })
     }
 
     /// Charge and capacitance between gate and drain.

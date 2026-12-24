@@ -87,6 +87,11 @@ impl JunctionDiode {
         (current.is_finite() && conductance.is_finite()).then_some((current, conductance))
     }
 
+    /// Voltage for a factor e of the forward current, and the saturation current.
+    pub(crate) fn exponential(&self) -> [f64; 2] {
+        [self.slope_voltage, self.saturation]
+    }
+
     /// Voltage at which the ideal junction carries a positive current.
     pub(super) fn voltage_at(&self, current: f64) -> f64 {
         let ratio = current / self.saturation;
