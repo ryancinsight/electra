@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.9.20"
+version = "0.9.21"
 
 [[package]]
 name = "electra-board-field"
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "electra-schematic"
-version = "0.9.20"
+version = "0.9.21"
 
 [[package]]
 name = "elliptic-curve"
