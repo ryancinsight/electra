@@ -38,7 +38,7 @@ impl Tube {
         self,
         frequency: Frequency,
     ) -> Result<ImpedancePerLength<Complex64>, ConductorError> {
-        self.impedance(frequency, self.inner.into_base(), self.wall.into_base())
+        self.impedance(frequency, false)
     }
 
     /// Internal impedance per length for a current that returns outside the tube, as
@@ -47,24 +47,22 @@ impl Tube {
         self,
         frequency: Frequency,
     ) -> Result<ImpedancePerLength<Complex64>, ConductorError> {
-        let outer = self.inner.into_base() + self.wall.into_base();
-        self.impedance(frequency, outer, -self.wall.into_base())
+        self.impedance(frequency, true)
     }
 
     /// `u / (2 pi sigma g)` at the surface that faces the return current.
     fn impedance(
         self,
         frequency: Frequency,
-        surface: f64,
-        wall: f64,
+        outside: bool,
     ) -> Result<ImpedancePerLength<Complex64>, ConductorError> {
         let depth = self.metal.skin_depth(frequency)?.into_base();
+        let (b, w) = (self.inner.into_base(), self.wall.into_base());
         let z = if frequency.into_base() == 0. {
             let sigma = self.metal.conductivity.into_base();
-            let (b, w) = (self.inner.into_base(), self.wall.into_base());
             Complex64::from((PI * sigma * w * (2. * b + w)).recip())
         } else {
-            let (u, g) = diffusion::march(surface / depth, wall / depth);
+            let (u, g) = diffusion::march(b / depth, w / depth, outside);
             // sigma delta^2 = 1 / (pi f mu).
             u / g * (0.5 * self.metal.permeability.into_base() * frequency.into_base())
         };

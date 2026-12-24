@@ -78,8 +78,15 @@ impl RoundWire {
         let h = self.rise(frequency)? * 2.;
         let mu0 = VACUUM_PERMEABILITY.into_base();
         let relative = self.metal.permeability.into_base() / mu0;
-        // Dipole of the wire over its area and twice the field.
-        let dipole = (Complex64::from(relative - 1.) - h) / (Complex64::from(relative + 1.) + h);
+        // Dipole of the wire over its area and twice the field,
+        // (relative - 1 - h) / (relative + 1 + h). It tends to -1 at great depth, where
+        // the split form keeps the small difference that carries the loss.
+        let sum = h + (relative + 1.);
+        let dipole = if h.re > relative + 1. {
+            Complex64::from(2. * relative) / sum - 1.
+        } else {
+            (Complex64::from(relative - 1.) - h) / sum
+        };
         let a = self.radius.into_base();
         let scale = TAU * frequency.into_base() * mu0 * TAU * a * a;
         finite(Complex64::new(-dipole.im, dipole.re) * scale).map(TransverseImpedance::from_base)

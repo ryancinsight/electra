@@ -39,25 +39,30 @@ pub(super) fn rise(depth: f64) -> Complex64 {
     Complex64::new(0.5, 0.5) * depth * (i0 / i1) - 1.
 }
 
-/// Field `u` and enclosed current moment `g = integral of r u dr` at the radius
-/// `to` of a wall whose far surface carries no field, with `u = 1` there. The far
-/// surface lies at `to + wall`, or at `to - wall` for a negative wall. Lengths are
-/// in units of the skin depth.
+/// Field `u` and enclosed current moment `g = integral of r u dr` at one surface of a
+/// tube whose other surface carries no field, with `u = 1` there. The march runs from
+/// that surface to the outer one if `outwards`, otherwise to the bore. Lengths are in
+/// units of the skin depth.
 ///
-/// The solution grows towards `to`, so the march in successive Taylor series is
-/// stable. A wall thicker than 20 skin depths starts inside the metal, because the
-/// far surface contributes less than `exp(-40)`.
-pub(super) fn march(to: f64, wall: f64) -> (Complex64, Complex64) {
-    let mut left = wall.abs().min(20.);
-    let sign = 1_f64.copysign(wall);
+/// The solution grows along the march, so successive Taylor series are stable. A wall
+/// thicker than 20 skin depths starts inside the metal, because the far surface
+/// contributes less than `exp(-40)`.
+pub(super) fn march(bore: f64, wall: f64, outwards: bool) -> (Complex64, Complex64) {
+    // A smaller bore is the same as none. Its square would leave the numeric range.
+    let bore = bore.max(1e-100);
+    let mut left = wall.min(20.);
+    // Outwards the radius adds up from the bore, so that a small one keeps its digits.
+    let mut out = bore + (wall - left);
+    let sign = if outwards { -1. } else { 1. };
     let mut u = Complex64::from(1.);
     let mut g = Complex64::default();
     while left > 0. {
-        let r = to + sign * left;
+        let r = if outwards { out } else { bore + left };
         // Series in s with r' = r (1 - s). Terms fall like s^n and |M s|^n / n!.
         let step = left.min(0.25 * r).min(4.);
         let s = step / r;
         left -= step;
+        out += step;
         // (1 - s) u' = M^2 G and G' = (1 - s) u, with M^2 = 2 j r^2 and G = g / r^2.
         // A march outwards reverses the sign of s and G.
         let square = 2. * r * r;
