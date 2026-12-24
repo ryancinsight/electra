@@ -1,0 +1,48 @@
+Diode with series resistance and stored charge, over temperature
+* Rows of diode-charge.dat: temperature, terminal voltage, junction voltage, current,
+* conductance at the terminals, and junction capacitance.
+V1 a 0 0
+D1 a 0 fast
+V2 b 0 0
+D2 b 0 inner
+.model fast D(IS=3e-10 N=1.7 RS=0.04 EG=1.11 XTI=3 CJO=0 TT=0)
+.model inner D(IS=3e-10 N=1.7 EG=1.11 XTI=3 CJO=210p VJ=0.55 M=0.38 FC=0.5 TT=25n)
+.options gmin=1e-20 reltol=1e-9 abstol=1e-16 vntol=1e-12
+.control
+set numdgt=16
+set wr_singlescale
+setplot const
+let k = 0
+let celsius = vector(24)
+let terminal = vector(24)
+let junction = vector(24)
+let current = vector(24)
+let slope = vector(24)
+let farad = vector(24)
+foreach t -40 27 125
+  set temp = $t
+  foreach v -60 -5 0.1 0.4 0.7 0.9 1.3 3
+    alter V1 dc = $v
+    alter V1 ac = 1
+    ac lin 1 1k 1k
+    let const.celsius[const.k] = $t
+    let const.terminal[const.k] = $v
+    let const.junction[const.k] = @d1[vd]
+    let const.current[const.k] = @d1[id]
+    let const.slope[const.k] = -real(i(V1))
+    destroy
+    * The second diode has no resistance and sees the junction voltage of the first.
+    alter V2 dc = const.junction[const.k]
+    alter V2 ac = 1
+    ac lin 1 1k 1k
+    let const.farad[const.k] = -imag(i(V2))/(2*pi*1e3)
+    destroy
+    let const.k = const.k + 1
+  end
+end
+setplot const
+setscale celsius
+wrdata diode-charge.dat terminal junction current slope farad
+quit
+.endc
+.end

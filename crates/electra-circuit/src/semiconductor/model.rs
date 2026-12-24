@@ -1,0 +1,127 @@
+//! Diode with series resistance and stored charge.
+use super::{ChargePoint, Depletion, DiodePoint, JunctionDiode, not_negative, root};
+use crate::transient::Time;
+use crate::{ElectricConductance, ElectricPotential, ElectricalImpedance};
+
+/// Junction with the series resistance and the stored charge of a real diode.
+///
+/// The charge is that of the depletion layer plus the transit time times the junction
+/// current, which is the charge-control model of SPICE. High injection, conductivity
+/// modulation of the series resistance and the tail of a recovery are excluded.
+/// All parts must hold at the same temperature.
+///
+/// ```
+/// use electra_circuit::semiconductor::{DiodeModel, JunctionDiode, ThermodynamicTemperature};
+/// use electra_circuit::{Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance};
+///
+/// let junction = JunctionDiode::new(
+///     ElectricCurrent::from_base(1e-9),
+///     Dimensionless::from_base(1.8),
+///     ThermodynamicTemperature::from_base(300.15),
+/// ).unwrap();
+/// let diode = DiodeModel::new(junction)
+///     .with_series(ElectricalImpedance::from_base(0.05))
+///     .unwrap();
+/// // At 1.2 V the resistance takes a part of the voltage.
+/// let v = ElectricPotential::from_base(1.2);
+/// let point = diode.at(v).unwrap();
+/// let across = diode.junction_voltage(v).unwrap();
+/// let lost = (v - across).into_base();
+/// assert!((lost - 0.05 * point.current.into_base()).abs() < 1e-12);
+/// assert!(point.current.into_base() > 1.);
+/// ```
+pub struct DiodeModel {
+    junction: JunctionDiode,
+    series: f64,
+    depletion: Option<Depletion>,
+    transit: f64,
+}
+
+impl DiodeModel {
+    /// Junction without resistance and charge.
+    #[must_use]
+    pub fn new(junction: JunctionDiode) -> Self {
+        Self {
+            junction,
+            series: 0.,
+            depletion: None,
+            transit: 0.,
+        }
+    }
+    /// Set the resistance in series with the junction. SPICE calls it RS.
+    pub fn with_series(mut self, resistance: ElectricalImpedance) -> Option<Self> {
+        self.series = resistance.into_base();
+        not_negative(self.series).then_some(self)
+    }
+    /// Set the charge of the depletion layer.
+    #[must_use]
+    pub fn with_depletion(mut self, layer: Depletion) -> Self {
+        self.depletion = Some(layer);
+        self
+    }
+    /// Set the transit time, the stored charge over the forward current. SPICE calls it TT.
+    pub fn with_transit(mut self, time: Time) -> Option<Self> {
+        self.transit = time.into_base();
+        not_negative(self.transit).then_some(self)
+    }
+    /// Resistance in series with the junction.
+    #[must_use]
+    pub fn series(&self) -> ElectricalImpedance {
+        ElectricalImpedance::from_base(self.series)
+    }
+
+    /// Part of the terminal voltage across the junction itself.
+    pub fn junction_voltage(&self, terminal: ElectricPotential) -> Option<ElectricPotential> {
+        let v = terminal.into_base();
+        if !v.is_finite() {
+            return None;
+        }
+        if self.series == 0. || v == 0. {
+            return Some(terminal);
+        }
+        // The junction takes the sign of the terminal voltage and at most its size. A forward
+        // current is at most v / R, which bounds the junction voltage much closer.
+        let (bounds, start) = if v > 0. {
+            let top = self.junction.voltage_at(v / self.series).min(v);
+            ([0., top], top)
+        } else {
+            ([v, 0.], v)
+        };
+        let root = root::rising(bounds, start, |x| {
+            match self.junction.at(ElectricPotential::from_base(x)) {
+                Some(p) => (
+                    (x - v) + self.series * p.current.into_base(),
+                    1. + self.series * p.conductance.into_base(),
+                ),
+                None => (f64::INFINITY.copysign(x), f64::INFINITY),
+            }
+        });
+        Some(ElectricPotential::from_base(root))
+    }
+
+    /// Current and conductance at the terminals.
+    pub fn at(&self, voltage: ElectricPotential) -> Option<DiodePoint> {
+        let point = self.junction.at(self.junction_voltage(voltage)?)?;
+        let conductance = point.conductance.into_base();
+        Some(DiodePoint {
+            current: point.current,
+            conductance: ElectricConductance::from_base(
+                conductance / self.series.mul_add(conductance, 1.),
+            ),
+        })
+    }
+
+    /// Stored charge and capacitance at a voltage across the junction, without the
+    /// series resistance. Use [`DiodeModel::junction_voltage`] to find that voltage.
+    pub fn charge(&self, junction: ElectricPotential) -> Option<ChargePoint> {
+        let v = junction.into_base();
+        let (mut charge, mut capacitance) =
+            self.depletion.map_or((0., 0.), |layer| layer.evaluate(v));
+        if self.transit != 0. {
+            let (current, conductance) = self.junction.injection(v)?;
+            charge += self.transit * current;
+            capacitance += self.transit * conductance;
+        }
+        ChargePoint::from_base((charge, capacitance))
+    }
+}
