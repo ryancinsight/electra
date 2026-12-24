@@ -1,4 +1,4 @@
-use super::{Circuit, ParseError, builder::Builder, control, device::Device};
+use super::{Circuit, ParseError, builder::Builder, control, device::Device, title::title};
 use crate::names::Folded;
 use std::collections::{HashMap, HashSet};
 
@@ -10,7 +10,8 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut names = HashSet::with_capacity(cards);
     let mut ended = false;
     let mut directive = None;
-    for (line, raw) in text.lines().enumerate() {
+    let title = title(text);
+    for (line, raw) in text.lines().enumerate().skip(usize::from(title.is_some())) {
         let line = line + 1;
         let mut fields = raw.split_whitespace();
         let Some(name) = fields.next() else { continue };
@@ -52,14 +53,17 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut circuit = builder.finish(
         || ParseError::new(1, "empty circuit"),
         |source, reason| {
+            let skipped = usize::from(title.is_some());
             let line = text
                 .lines()
+                .skip(skipped)
                 .position(|raw| {
                     raw.split_whitespace()
                         .next()
                         .is_some_and(|w| w.eq_ignore_ascii_case(source))
                 })
                 .unwrap()
+                + skipped
                 + 1;
             ParseError::new(line, format!("{source}: {reason}"))
         },
@@ -67,5 +71,6 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     if let Some((line, card)) = directive {
         circuit.sweep = Some(control::parse_card(&circuit, line, card)?);
     }
+    circuit.title = title.map(Into::into);
     Ok(circuit)
 }

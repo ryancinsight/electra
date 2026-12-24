@@ -1,28 +1,27 @@
 //! Prescribed phasors for ground-referenced sources.
-use super::{ParseError, parse::value};
+use super::ParseError;
+use crate::netlist::{device::Source, value::Unit};
 use electra_ac::{Complex64, ElectricPotential};
 use std::str::SplitWhitespace;
 
 pub(super) fn prescribe(
     a: usize,
     b: usize,
-    fields: &mut SplitWhitespace<'_>,
+    fields: SplitWhitespace<'_>,
     line: usize,
     boundary: &mut [Option<ElectricPotential<Complex64>>],
 ) -> Result<(), ParseError> {
     let error = |s| ParseError::new(line, s);
-    if !fields.next().is_some_and(|t| t.eq_ignore_ascii_case("AC")) {
+    let source = Source::read(fields, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
+    let Some((amplitude, phase)) = source.phasor else {
         return Err(error("expected AC magnitude [phase_degrees]"));
+    };
+    // The constant part has no effect at a nonzero frequency, but it must be a number.
+    if let Some(level) = source.level {
+        Unit::Volt
+            .number(level)
+            .map_err(|e| ParseError::new(line, e))?;
     }
-    let amplitude = value(fields.next(), line)?;
-    if amplitude < 0. {
-        return Err(error("negative AC magnitude"));
-    }
-    let phase = fields
-        .next()
-        .map(|t| value(Some(t), line))
-        .transpose()?
-        .unwrap_or(0.);
     let (target, sign) = match (a, b) {
         (0, n) if n != 0 => (n, -1.),
         (n, 0) if n != 0 => (n, 1.),

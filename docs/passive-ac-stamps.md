@@ -26,16 +26,16 @@ cargo run --locked --release -p electra-ac --example profile-stamps -- 10000
 
 ## Flat AC netlists
 
-Run `electra ac-matrix examples/ac-bridge.cir 1000` to export the reduced system Yv = b at 1,000 Hz. The parser accepts one card per line, whole-line asterisk comments, optional final `.end`, and these cards:
+Run `electra ac-matrix examples/ac-bridge.cir 1000` to export the reduced system Yv = b at 1,000 Hz. The parser accepts one card per line, whole-line asterisk comments, optional final `.end`, a title on the first line as in the DC reader, and these cards:
 
 | Card | Quantity and convention |
 | --- | --- |
 | `Rname a b value` | Resistance in Ω |
 | `Cname a b value` | Capacitance in F |
 | `Lname a b value` | Inductance in H |
-| `Vname p n AC magnitude [phase]` | V(p) − V(n), voltage magnitude in V and optional phase in degrees. Exactly one terminal must be ground (`0`). |
+| `Vname p n [DC value] AC magnitude [phase]` | V(p) − V(n), voltage magnitude in V and optional phase in degrees. Exactly one terminal must be ground (`0`). The DC value has no effect. |
 
-The same decimal, scientific, and suffix parser serves AC and DC. The CLI frequency argument takes numeric Hz. Ground has index zero. The parser assigns other indices in first-appearance order, folds ASCII case for lookup and retains the original node spelling for display. Each driven node accepts one source. At least one passive branch is required. Unsupported cards, floating voltage sources, duplicate element names and extra fields produce line-numbered errors.
+The same decimal, scientific, and suffix parser serves AC and DC. `Ohm` and `V` can follow a resistance and a source value. Capacitance and inductance take no unit, because `F` means femto. The CLI frequency argument takes numeric Hz. Ground has index zero. The parser assigns other indices in first-appearance order, folds ASCII case for lookup and retains the original node spelling for display. Each driven node accepts one source. At least one passive branch is required. Unsupported cards, floating voltage sources, duplicate element names and extra fields produce line-numbered errors.
 
 The CSV header is `kind,row,column,label,real,imag`. A `fixed` row holds a known complex voltage in V. A `free` row identifies an unknown. `Y` rows hold complex admittances in S and `rhs` rows hold injected currents in A. The indices are the original node indices. Solve over the free rows and columns. Duplicate contributions use compensated summation for each quadrature and exact zero coefficients are omitted. A floating island or resonant singularity can therefore appear in a valid matrix export. Rank checks belong to the solve stage.
 
