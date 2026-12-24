@@ -75,7 +75,7 @@ pub struct Interval<'a, const STATES: usize> {
 impl<const STATES: usize> Interval<'_, STATES> {
     /// State at `after` from the start of the interval.
     pub fn state(&self, after: Time) -> Result<[f64; STATES], CircuitError> {
-        Ok(self.phase.mode().over(after)?.apply(&self.start)?)
+        self.phase.state(&self.start, after)
     }
     /// Energy that a part takes up during the interval, see [`Phase::energy`].
     pub fn energy(&self, part: impl Into<Element>) -> Result<Energy, CircuitError> {

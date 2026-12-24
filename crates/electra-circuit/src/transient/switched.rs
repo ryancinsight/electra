@@ -15,8 +15,10 @@ use super::{Time, step};
 use std::fmt;
 
 mod crossing;
+mod flow;
 mod integral;
 pub(super) use crossing::{Ladder, Metric, NOISE};
+pub(super) use flow::Flow;
 
 /// Invalid mode data, or a map without a representable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

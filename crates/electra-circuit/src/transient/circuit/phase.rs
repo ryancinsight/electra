@@ -5,7 +5,10 @@ use super::{
     netlist::{Groups, Link},
     run::SwitchState,
 };
-use crate::{ElectricCurrent, transient::LinearMode};
+use crate::{
+    ElectricCurrent,
+    transient::{LinearMode, Time, switched::Flow},
+};
 use aequitas::{Quantity, systems::si::dimensions, systems::si::quantities::Energy};
 use std::marker::PhantomData;
 
@@ -173,6 +176,7 @@ pub struct Phase<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     conduction: Conduction,
     mode: LinearMode<STATES>,
+    flow: Flow<STATES>,
     /// `A` and `b` in SI base units.
     pub(super) equations: ([[f64; STATES]; STATES], [f64; STATES]),
     guards: Vec<Guard<STATES>>,
@@ -413,6 +417,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             circuit: self,
             conduction: conduction.clone(),
             equations: mode.equations(),
+            flow: Flow::new(&mode),
             mode,
             guards: Vec::new(),
             rows,
@@ -431,6 +436,12 @@ impl<const STATES: usize> Phase<'_, STATES> {
     /// Exact state equations of the phase.
     pub fn mode(&self) -> &LinearMode<STATES> {
         &self.mode
+    }
+
+    /// State `after` from `start`. The phase keeps what the first call prepares, so
+    /// many instants cost much less than a map of [`Self::mode`] for each.
+    pub fn state(&self, start: &[f64; STATES], after: Time) -> Result<[f64; STATES], CircuitError> {
+        Ok(self.flow.state(&self.mode, start, after)?)
     }
 
     /// Conducting diodes and switch states.
@@ -524,7 +535,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
         &self,
         part: impl Into<Element>,
         state: &[f64; STATES],
-        dt: crate::transient::Time,
+        dt: Time,
     ) -> Result<Energy, CircuitError> {
         let part = part.into();
         let net = &self.circuit.parts;
@@ -570,13 +581,13 @@ impl<const STATES: usize> Phase<'_, STATES> {
                 source.value.into_base() * flux(source.ends)?
             }
             Element::Capacitor(c) => {
-                let end = self.mode.over(dt)?.apply(state)?;
+                let end = self.state(state, dt)?;
                 let v = |x: &[f64; STATES]| value(&self.circuit.paths[c.0], 0., x);
                 let (first, last) = (v(state), v(&end));
                 0.5 * net.capacitors[c.0].value.into_base() * (last - first) * (last + first)
             }
             Element::Inductor(l) => {
-                let end = self.mode.over(dt)?.apply(state)?;
+                let end = self.state(state, dt)?;
                 let row = self.circuit.tree.len() + l.0;
                 // Its own terminal: half of the mutual terms belongs to each winding.
                 let own = |x: &[f64; STATES]| {
