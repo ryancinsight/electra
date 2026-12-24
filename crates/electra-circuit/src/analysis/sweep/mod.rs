@@ -88,7 +88,7 @@ impl<'a> DcSweep<'a> {
     ) -> Result<Self, SweepError> {
         Ok(Self {
             session: Session::new(circuit, Some(plan.source)).map_err(SweepError::Network)?,
-            name: &circuit.parts[plan.source].name,
+            name: circuit.part_names.get(plan.source),
             plan,
             options,
             finished: false,

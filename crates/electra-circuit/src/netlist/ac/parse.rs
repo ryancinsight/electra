@@ -1,5 +1,5 @@
 use super::{AcDeck, ParseError};
-use crate::netlist::{fold, number::magnitude};
+use crate::{names::Folded, netlist::number::magnitude};
 use electra_ac::{
     Capacitance, ElectricPotential, ElectricalImpedance, Inductance,
     nodal::{PassiveBranch, PassiveElement},
@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 /// sources. Node and element names are ASCII case-insensitive. Values accept
 /// the same SI scale factors as DC decks. Frequency is supplied at assembly.
 pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
-    let mut ids = HashMap::from([(fold("0"), 0)]);
+    let mut ids = HashMap::from([(Folded("0"), 0)]);
     let mut devices = HashSet::new();
     let mut deck = AcDeck {
         names: vec!["0".into()],
@@ -39,12 +39,12 @@ pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
                 "expected R, C, L, ground-referenced AC voltage source or .end",
             ));
         }
-        if !devices.insert(fold(name)) {
+        if !devices.insert(Folded(name)) {
             return Err(error("duplicate element name"));
         }
         let mut node = || {
             let label = fields.next().ok_or_else(|| error("missing endpoint"))?;
-            let id = *ids.entry(fold(label)).or_insert_with(|| {
+            let id = *ids.entry(Folded(label)).or_insert_with(|| {
                 let id = deck.names.len();
                 deck.names.push(label.to_owned());
                 deck.boundary.push(None);

@@ -50,7 +50,7 @@ impl<'a> MnaSweep<'a> {
             predictor: Predictor::new(session.linear.x.len()),
             session,
             cursor: Cursor::new(plan),
-            name: &c.parts[plan.source].name,
+            name: c.part_names.get(plan.source),
         })
     }
     /// Original source name.

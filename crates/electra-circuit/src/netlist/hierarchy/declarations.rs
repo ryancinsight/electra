@@ -2,7 +2,7 @@ use super::{
     parameters::{Parameter, declare, identifier},
     source::{Deck, Span},
 };
-use crate::netlist::{FileError, fold};
+use crate::{names::Folded, netlist::FileError};
 use std::collections::HashMap;
 
 pub(super) struct Block<'a> {
@@ -49,7 +49,7 @@ impl<'a> Block<'a> {
 
 pub(super) struct Definitions<'a> {
     pub blocks: Vec<Block<'a>>,
-    pub ids: HashMap<String, usize>,
+    pub ids: HashMap<Folded<'a>, usize>,
     pub sweep: Option<Span>,
 }
 impl<'a> Definitions<'a> {
@@ -67,7 +67,7 @@ impl<'a> Definitions<'a> {
             if word.eq_ignore_ascii_case(".subckt") {
                 let b = Block::header(words).map_err(err)?;
                 scope = d.blocks.len();
-                if d.ids.insert(fold(b.name).into_owned(), scope).is_some() {
+                if d.ids.insert(Folded(b.name), scope).is_some() {
                     return Err(err(format!("duplicate subcircuit {}", b.name)));
                 }
                 d.blocks.push(b);

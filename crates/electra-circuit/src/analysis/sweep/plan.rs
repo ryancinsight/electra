@@ -30,9 +30,9 @@ impl SweepPlan {
 
 impl Circuit {
     pub(crate) fn source(&self, name: &str) -> Result<usize, SweepError> {
-        self.parts
+        self.part_names
             .iter()
-            .position(|p| p.name.eq_ignore_ascii_case(name))
+            .position(|part| part.eq_ignore_ascii_case(name))
             .ok_or_else(|| SweepError::UnknownSource(name.to_owned()))
     }
 
@@ -48,7 +48,11 @@ impl Circuit {
         let axis = match (&self.parts[index].element, range) {
             (Element::Voltage { .. }, SweepRange::Voltage(r)) => Axis::Voltage(Grid::new(r)?),
             (Element::Current { .. }, SweepRange::Current(r)) => Axis::Current(Grid::new(r)?),
-            _ => return Err(SweepError::SourceType(self.parts[index].name.clone())),
+            _ => {
+                return Err(SweepError::SourceType(
+                    self.part_names.get(index).to_owned(),
+                ));
+            }
         };
         Ok(SweepPlan {
             source: index,
