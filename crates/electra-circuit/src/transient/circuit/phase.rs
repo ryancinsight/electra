@@ -173,6 +173,9 @@ pub struct Phase<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     conduction: Conduction,
     mode: LinearMode<STATES>,
+    /// `A` and `b` in SI base units.
+    pub(super) equations: ([[f64; STATES]; STATES], [f64; STATES]),
+    guards: Vec<Guard<STATES>>,
     /// Node voltages, source currents, capacitor-tree currents, slopes of the
     /// inductor currents and currents of the conducting parts.
     rows: Rows<STATES>,
@@ -405,17 +408,22 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 rows.offset[coil + i - caps][0]
             }
         });
-        Ok(Phase {
+        let mode = LinearMode::new(state, constant)?;
+        let mut phase = Phase {
             circuit: self,
             conduction: conduction.clone(),
-            mode: LinearMode::new(state, constant)?,
+            equations: mode.equations(),
+            mode,
+            guards: Vec::new(),
             rows,
             impulse,
             excess,
             group,
             held,
             lanes,
-        })
+        };
+        phase.guards = phase.conditions();
+        Ok(phase)
     }
 }
 
@@ -464,12 +472,12 @@ impl<const STATES: usize> Phase<'_, STATES> {
             }
             Element::Capacitor(c) => {
                 let value = net.capacitors.get(c.0).ok_or(missing)?.value.into_base();
-                let (a, b) = self.mode.equations();
+                let (a, b) = &self.equations;
                 let path = self.circuit.paths[c.0];
                 let weight = std::array::from_fn(|j| {
                     value * (0..STATES).map(|i| path[i] * a[i][j]).sum::<f64>()
                 });
-                Output::new(weight, value * crate::transient::switched::dot(&path, &b))
+                Output::new(weight, value * crate::transient::switched::dot(&path, b))
             }
             Element::Inductor(l) => {
                 net.inductors.get(l.0).ok_or(missing)?;
@@ -602,7 +610,11 @@ impl<const STATES: usize> Phase<'_, STATES> {
     }
 
     /// Conditions of every diode and closed current-limited switch, in a fixed order.
-    pub(super) fn guards(&self) -> Vec<Guard<STATES>> {
+    pub(super) fn guards(&self) -> &[Guard<STATES>] {
+        &self.guards
+    }
+
+    fn conditions(&self) -> Vec<Guard<STATES>> {
         let net = &self.circuit.parts;
         let mut out = Vec::with_capacity(net.diodes.len() + 2 * net.switches.len());
         // `sign * output + extra <= 0` for the voltage across or the current through a part.

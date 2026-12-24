@@ -1,6 +1,6 @@
 //! Periodic state of a gate pattern by Newton's method through its events.
 use super::{
-    CircuitError, Conduction, Element, Interval, SwitchedCircuit, dense::Factor, phase::value,
+    CircuitError, Conduction, Element, Interval, Run, SwitchedCircuit, dense::Factor, phase::value,
     run::End,
 };
 use crate::transient::Time;
@@ -77,7 +77,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             return Err(CircuitError::Periodic);
         }
         let mut x = start;
-        let mut lap = self.lap(pattern, x)?;
+        // One run, so that every period uses the same prepared phases.
+        let mut run = self.run(x)?;
+        let mut lap = run.lap(pattern, x)?;
         let mut free = 1;
         for _ in 0..STEPS {
             if lap.closure <= EXACT {
@@ -96,7 +98,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 for _ in 0..6 {
                     let trial = std::array::from_fn(|i| x[i] + part * step[i][0]);
                     // A trial state far from the orbit may have no solution of its own.
-                    if let Ok(l) = self.lap(pattern, trial)
+                    if let Ok(l) = run.lap(pattern, trial)
                         && l.closure < 0.9 * lap.closure
                     {
                         next = Some((trial, l));
@@ -114,7 +116,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 // Far from the orbit the events change from lap to lap. Let the
                 // circuit settle by itself, longer each time.
                 None => {
-                    let mut run = self.run(lap.end)?;
+                    run.restart(lap.end)?;
                     for _ in 1..free {
                         for (gates, time) in pattern {
                             run.advance(gates, *time, |_| {})?;
@@ -122,7 +124,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                     }
                     free = (2 * free).min(LONGEST);
                     let end = *run.state();
-                    (end, self.lap(pattern, end)?)
+                    (end, run.lap(pattern, end)?)
                 }
             };
         }
@@ -135,18 +137,21 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             closure: lap.closure,
         })
     }
+}
 
+impl<'a, const STATES: usize> Run<'a, STATES> {
+    /// Run the pattern once from `start`.
     fn lap(
-        &self,
+        &mut self,
         pattern: &[(Conduction, Time)],
         start: [f64; STATES],
-    ) -> Result<Lap<'_, STATES>, CircuitError> {
-        let mut run = self.run(start)?;
-        let mut intervals: Vec<Interval<'_, STATES>> = Vec::new();
+    ) -> Result<Lap<'a, STATES>, CircuitError> {
+        self.restart(start)?;
+        let mut intervals: Vec<Interval<'a, STATES>> = Vec::new();
         // Weights of the event that ended each interval.
         let mut ends: Vec<Option<[f64; STATES]>> = Vec::new();
         for (gates, time) in pattern {
-            run.follow(gates, *time, None, |interval, end| {
+            self.follow(gates, *time, None, |interval, end| {
                 intervals.push(interval);
                 ends.push(match end {
                     End::Time => None,
@@ -154,7 +159,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 });
             })?;
         }
-        let end = *run.state();
+        let end = *self.state();
         let mut delta: Matrix<STATES> = [[0.; STATES]; STATES];
         // Apply (I + m) after (I + delta).
         let mut then = |m: &Matrix<STATES>| {

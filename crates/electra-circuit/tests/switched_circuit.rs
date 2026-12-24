@@ -705,3 +705,27 @@ fn energy_needs_a_defined_voltage() {
         CircuitError::Floating
     );
 }
+
+/// A run that meets more patterns than it keeps, twice, never uses the equations of
+/// another pattern: every step equals the same step of a new run.
+#[test]
+fn kept_patterns_do_not_mix() {
+    let mut net = SwitchedNetlist::new();
+    let (bus, out) = (net.node(), net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    net.resistor(out, GROUND, ohm(100.)).unwrap();
+    net.capacitor(out, GROUND, farad(1e-6)).unwrap();
+    let banks = [1., 2., 4., 8., 16., 32.].map(|r| net.switch(bus, out, ohm(r)).unwrap());
+    let circuit = net.prepare::<1>().unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
+    for step in (0..64).chain((0..64).rev()).chain([5, 9, 5, 9]) {
+        let closed: Vec<_> = (0..6).filter(|k| step >> k & 1 == 1).collect();
+        let gates = circuit.gates(&closed.iter().map(|&k| banks[k]).collect::<Vec<_>>());
+        let single = circuit.advance(&gates, *run.state(), sec(1e-7)).unwrap();
+        run.advance(&gates, sec(1e-7), |i| {
+            assert_eq!(i.phase.conduction(), &gates);
+        })
+        .unwrap();
+        assert_eq!(run.state(), &single);
+    }
+}
