@@ -1,6 +1,6 @@
 //! Provider interface for checked direct solutions of normalized MNA systems.
 mod session;
-mod sparse;
+pub(super) mod sparse;
 mod sweep;
 
 use super::{MnaError, MnaOptions, MnaPoint, System};

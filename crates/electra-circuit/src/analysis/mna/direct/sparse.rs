@@ -8,17 +8,48 @@ const THRESHOLD: f64 = 0.1;
 const CANDIDATES: usize = 4;
 /// A row this many times longer than the pivot row is searched, not merged.
 const SHORT: usize = 16;
+/// Least fill kept unsorted at the end of a long row before it is sorted into place.
+/// The limit grows with the square root of the row, so that a hub stays cheap.
+const FILL: usize = 64;
 /// Refinement passes against the assembled coefficients.
 const REFINEMENTS: usize = 2;
 
-struct Pivot {
-    row: usize,
-    column: usize,
-    value: f64,
+pub(in crate::analysis::mna) struct Pivot {
+    pub row: usize,
+    pub column: usize,
+    pub value: f64,
     /// Entries of the pivot row in columns eliminated later.
-    upper: Vec<(usize, f64)>,
+    pub upper: Vec<(usize, f64)>,
     /// Rows updated by this pivot, with their multipliers.
-    lower: Vec<(usize, f64)>,
+    pub lower: Vec<(usize, f64)>,
+}
+
+/// One row under elimination: a part sorted by column, then recent fill in any order.
+struct Line {
+    entries: Vec<(usize, f64)>,
+    sorted: usize,
+}
+impl Line {
+    fn find(&self, column: usize) -> Option<usize> {
+        let (sorted, fill) = self.entries.split_at(self.sorted);
+        match sorted.binary_search_by_key(&column, |entry| entry.0) {
+            Ok(at) => Some(at),
+            Err(_) => fill
+                .iter()
+                .position(|entry| entry.0 == column)
+                .map(|at| at + self.sorted),
+        }
+    }
+    /// Drop eliminated columns and sort the fill into place.
+    fn compact(&mut self, gone: &[bool]) {
+        let fill = self.entries.len() > self.sorted;
+        self.entries.retain(|entry| !gone[entry.0]);
+        if fill {
+            // A stable sort takes the sorted part as one run.
+            self.entries.sort_by_key(|entry| entry.0);
+        }
+        self.sorted = self.entries.len();
+    }
 }
 
 /// Sparse factor for resistive networks with sources of any supported kind.
@@ -52,7 +83,7 @@ fn zeros(n: usize) -> Result<Vec<f64>, MnaError> {
 }
 
 /// Sum repeated coordinates and drop entries that cancel exactly.
-fn merge(row: &mut Vec<(usize, f64)>) {
+pub(in crate::analysis::mna) fn merge(row: &mut Vec<(usize, f64)>) {
     row.sort_unstable_by_key(|entry| entry.0);
     row.dedup_by(|next, kept| {
         let same = next.0 == kept.0;
@@ -69,9 +100,17 @@ fn magnitude(row: &[(usize, f64)]) -> f64 {
 }
 
 impl SparseLu {
-    fn eliminate(rows: &[Vec<(usize, f64)>]) -> Result<Vec<Pivot>, MnaError> {
+    pub(in crate::analysis::mna) fn eliminate(
+        rows: &[Vec<(usize, f64)>],
+    ) -> Result<Vec<Pivot>, MnaError> {
         let n = rows.len();
-        let mut active = rows.to_vec();
+        let mut active: Vec<Line> = rows
+            .iter()
+            .map(|row| Line {
+                entries: row.clone(),
+                sorted: row.len(),
+            })
+            .collect();
         let floor: Vec<f64> = rows
             .iter()
             .map(|row| 4. * f64::EPSILON * magnitude(row))
@@ -83,13 +122,13 @@ impl SparseLu {
         let mut row_count: Vec<usize> = rows.iter().map(Vec::len).collect();
         let mut column_count = vec![0_usize; n];
         let mut gone = vec![false; n];
-        for (i, row) in active.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate() {
             for &(j, _) in row {
                 columns[j].push(i);
                 column_count[j] += 1;
             }
         }
-        let mut queue: BinaryHeap<_> = active
+        let mut queue: BinaryHeap<_> = rows
             .iter()
             .enumerate()
             .map(|(i, row)| Reverse((row.len(), i)))
@@ -110,9 +149,9 @@ impl SparseLu {
                     continue;
                 }
                 kept.push((count, i));
-                active[i].retain(|entry| !gone[entry.0]);
-                let limit = THRESHOLD * magnitude(&active[i]);
-                for &(j, value) in &active[i] {
+                active[i].compact(&gone);
+                let limit = THRESHOLD * magnitude(&active[i].entries);
+                for &(j, value) in &active[i].entries {
                     let size = value.abs();
                     if size < limit || size <= floor[i] {
                         continue;
@@ -133,7 +172,7 @@ impl SparseLu {
                 queue.push(Reverse((count, i)));
             }
             done[row] = true;
-            let mut upper = std::mem::take(&mut active[row]);
+            let mut upper = std::mem::take(&mut active[row].entries);
             let at = upper
                 .iter()
                 .position(|entry| entry.0 == column)
@@ -148,30 +187,34 @@ impl SparseLu {
                 if done[i] {
                     continue;
                 }
-                let Ok(at) = active[i].binary_search_by_key(&column, |entry| entry.0) else {
+                let line = &mut active[i];
+                let Some(at) = line.find(column) else {
                     continue;
                 };
-                let factor = active[i][at].1 / value;
+                let factor = line.entries[at].1 / value;
                 lower.push((i, factor));
                 row_count[i] -= 1;
-                let line = &mut active[i];
-                let find =
-                    |line: &[(usize, f64)], j| line.binary_search_by_key(&j, |entry| entry.0);
-                if upper.len() * SHORT < line.len()
-                    && upper.iter().all(|&(j, _)| find(line, j).is_ok())
-                {
-                    // Short pivot row and no fill: update the shared entries in place.
+                if upper.len() * SHORT < line.entries.len() {
+                    // Short pivot row: update a long row in place and append its fill.
                     for &(j, y) in &upper {
-                        if let Ok(at) = find(line, j) {
-                            line[at].1 = (-factor).mul_add(y, line[at].1);
+                        if let Some(at) = line.find(j) {
+                            line.entries[at].1 = (-factor).mul_add(y, line.entries[at].1);
+                        } else {
+                            line.entries.push((j, -factor * y));
+                            columns[j].push(i);
+                            column_count[j] += 1;
+                            row_count[i] += 1;
                         }
+                    }
+                    if line.entries.len() - line.sorted > FILL.max(line.sorted.isqrt()) {
+                        line.compact(&gone);
                     }
                     queue.push(Reverse((row_count[i], i)));
                     continue;
                 }
-                line.retain(|entry| !gone[entry.0]);
+                line.compact(&gone);
                 merged.clear();
-                let (mut old, mut new) = (active[i].iter().peekable(), upper.iter().peekable());
+                let (mut old, mut new) = (line.entries.iter().peekable(), upper.iter().peekable());
                 loop {
                     match (old.peek(), new.peek()) {
                         (Some(&&(a, x)), Some(&&(b, y))) if a == b => {
@@ -192,8 +235,9 @@ impl SparseLu {
                         _ => break,
                     }
                 }
-                std::mem::swap(&mut active[i], &mut merged);
-                row_count[i] = active[i].len();
+                std::mem::swap(&mut line.entries, &mut merged);
+                line.sorted = line.entries.len();
+                row_count[i] = line.entries.len();
                 queue.push(Reverse((row_count[i], i)));
             }
             pivots.push(Pivot {
