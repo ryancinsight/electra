@@ -2,6 +2,7 @@
 //! and the large-deflection tapered bimorph beam.
 
 pub mod beam;
+pub mod burst;
 mod bvd;
 
-pub use bvd::{BvdLoad, MotionalBranch};
+pub use bvd::BvdLoad;
