@@ -21,6 +21,27 @@ fn fold(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether a deck's first line is a SPICE title rather than a card.
+///
+/// SPICE reserves the first line of every deck for a title. Electra decks
+/// historically start with a card, so a first line counts as a title only
+/// when it cannot begin a card: not blank, a comment, a directive or a
+/// continuation, and its first letter opens no element of the deck grammar.
+/// A first line that starts with an element letter is still read as a card
+/// and fails closed when malformed, exactly as before.
+pub(super) fn is_title(line: &str) -> bool {
+    let Some(word) = line.split_whitespace().next() else {
+        return false;
+    };
+    if word.starts_with(['*', '.', '+']) {
+        return false;
+    }
+    !matches!(
+        word.as_bytes()[0].to_ascii_uppercase(),
+        b'R' | b'C' | b'L' | b'V' | b'I' | b'E' | b'F' | b'G' | b'H' | b'X'
+    )
+}
+
 fn needs_elaboration(text: &str) -> bool {
     text.lines().any(|raw| {
         let text = raw.trim_start();
@@ -38,6 +59,7 @@ fn needs_elaboration(text: &str) -> bool {
 
 /// Parse an in-memory netlist, with case-insensitive names and globally shared node zero.
 /// Supports R/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
+/// A first line that cannot begin a card is accepted and ignored as the deck's title.
 /// Part values are in base SI units and accept decimal or scientific notation with
 /// optional SPICE scale factors. Blank lines and whole-line `*` comments are accepted.
 /// Use [`parse_file`] for relative includes.

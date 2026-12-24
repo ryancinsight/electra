@@ -1,5 +1,5 @@
 use super::{AcDeck, ParseError};
-use crate::netlist::{fold, number::magnitude};
+use crate::netlist::{fold, is_title, number::magnitude};
 use electra_ac::{
     Capacitance, ElectricPotential, ElectricalImpedance, Inductance,
     nodal::{PassiveBranch, PassiveElement},
@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 /// Parse flat R/C/L cards and ground-referenced `Vname p n AC magnitude [degrees]`
 /// sources. Node and element names are ASCII case-insensitive. Values accept
 /// the same SI scale factors as DC decks. Frequency is supplied at assembly.
+/// A first line that cannot begin a card is accepted and ignored as the title.
 pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
     let mut ids = HashMap::from([(fold("0"), 0)]);
     let mut devices = HashSet::new();
@@ -20,6 +21,9 @@ pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
     let mut ended = false;
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
+        if index == 0 && is_title(raw) {
+            continue;
+        }
         let error = |s| ParseError::new(line, s);
         let mut fields = raw.split_whitespace();
         let Some(name) = fields.next() else { continue };

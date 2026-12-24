@@ -1,4 +1,4 @@
-use super::{Circuit, ParseError, builder::Builder, control, device::Device, fold};
+use super::{Circuit, ParseError, builder::Builder, control, device::Device, fold, is_title};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -12,6 +12,9 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut directive = None;
     for (line, raw) in text.lines().enumerate() {
         let line = line + 1;
+        if line == 1 && is_title(raw) {
+            continue;
+        }
         let mut fields = raw.split_whitespace();
         let Some(name) = fields.next() else { continue };
         if name.starts_with('*') {

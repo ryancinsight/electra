@@ -1,5 +1,5 @@
 //! Source ownership and depth-first, file-relative include expansion.
-use super::super::{FileError, ParseError};
+use super::super::{FileError, ParseError, is_title};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -174,6 +174,9 @@ impl<'a> Deck<'a> {
                     ));
                 }
                 stack.push(Cursor::new(target));
+                continue;
+            }
+            if span.at.file == 0 && span.at.line == 1 && is_title(card) {
                 continue;
             }
             cards.push(span);
