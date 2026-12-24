@@ -64,6 +64,16 @@ fn qualifiers_and_unit_suffixes_are_accepted() {
 }
 
 #[test]
+fn continuation_lines_extend_a_waveform_card() {
+    // Sampled decks write long PWL tables across '+' continuations.
+    let text = "Vsrc in 0 PWL( 0.0 3.0\n+ 1e-3 50.0\n+ 2e-3 50.0 )\nRload in 0 50";
+    let v = volts(text);
+    assert_eq!(v["in"], 3.);
+    // A continuation with nothing before it fails closed.
+    assert!(parse("+ 1 2 3\nV1 a 0 5\nR1 a 0 1").is_err());
+}
+
+#[test]
 fn malformed_waveforms_fail_at_parse() {
     for text in [
         "V1 a 0 SIN(1)\nR1 a 0 1",

@@ -7,6 +7,24 @@ use std::{
 };
 
 pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
+    // SPICE continuation lines (a leading '+') extend the previous
+    // logical line; logical lines keep their first line's number.
+    let mut logical: Vec<(usize, String)> = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        match raw.trim_start().strip_prefix('+') {
+            Some(rest) => {
+                let Some((_, previous)) = logical.last_mut() else {
+                    return Err(ParseError::new(
+                        index + 1,
+                        "continuation line without a preceding card",
+                    ));
+                };
+                previous.push(' ');
+                previous.push_str(rest.trim());
+            }
+            None => logical.push((index + 1, raw.to_owned())),
+        }
+    }
     let mut builder = Builder::new();
     let mut nodes = HashMap::from([(Cow::Borrowed("0"), 0)]);
     let mut names = HashSet::new();
@@ -15,8 +33,9 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let mut tran_directive: Option<TranSpec> = None;
     let mut control_tran: Option<TranSpec> = None;
     let mut in_control = false;
-    for (line, raw) in text.lines().enumerate() {
-        let line = line + 1;
+    for (line, raw) in &logical {
+        let line = *line;
+        let raw = raw.as_str();
         if line == 1 && is_title(raw) {
             continue;
         }
