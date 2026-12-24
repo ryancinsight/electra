@@ -7,7 +7,7 @@ use super::{
 use crate::{
     ElectricCurrent, ElectricPotential,
     transient::{
-        StateMap, Time,
+        LinearMode, StateMap, Time,
         switched::{NOISE, Probe},
     },
 };
@@ -621,8 +621,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             let mode = phase.mode();
             let metric = &phase.stored.metric;
             let ladder = phase.flow.ladder(mode, left)?;
+            let departure = mode.depart(metric, &start);
             let find = |probe: &Probe<STATES>, side: f64, within: Time| {
-                mode.passive_crossing(&ladder, metric, &start, probe, side, within)
+                if LinearMode::stays(&departure, probe, side, within) {
+                    return Ok((None, side));
+                }
+                mode.passive_crossing(&ladder, metric, &departure, probe, side, within)
             };
             // The first event among the guards and the stop level.
             let mut first: Option<(Time, Sized<STATES>, Option<Change>)> = None;

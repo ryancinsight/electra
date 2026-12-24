@@ -439,6 +439,9 @@ fn random_bridges_balance_energy_on_their_curves() {
         // Newton's method lands where a long run settles.
         let orbit = circuit.periodic(&pattern, circuit.rest()).unwrap();
         let settled = orbit.intervals()[0].start;
+        // One run gives the same orbit with what it has prepared.
+        let again = run.periodic(&pattern, circuit.rest()).unwrap();
+        assert_eq!(again.intervals()[0].start, settled);
         run.restart(settled).unwrap();
         for (gates, time) in pattern.iter().cycle().take(4 * 50) {
             run.advance(gates, *time, |_| {}).unwrap();

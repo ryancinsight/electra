@@ -1,7 +1,7 @@
 //! Switched circuits assembled from their parts.
 //!
 //! [`SwitchedNetlist`] collects resistors, capacitors, inductors with mutual
-//! coupling, sources, switches, current-limited switches, diodes and
+//! coupling, capacitors and inductors that follow a [`StorageCurve`], sources, switches, current-limited switches, diodes and
 //! piezoelectric elements. [`SwitchedNetlist::prepare`] checks the connections
 //! and picks the independent capacitor voltages and inductor currents as the
 //! state. [`SwitchedCircuit::phase`] then derives `dx/dt = A x + b` for one
@@ -48,7 +48,7 @@ mod phase;
 mod run;
 
 use super::ModeError;
-pub use curve::{CapacitanceCurve, InductanceCurve, StorageCurve};
+pub use curve::{CapacitanceCurve, CurvePoint, InductanceCurve, StorageCurve};
 pub use netlist::{
     Capacitor, CurrentSource, Diode, Element, GROUND, Inductor, Node, Piezo, Resistor, Switch,
     SwitchedCircuit, SwitchedNetlist, VoltageSource,

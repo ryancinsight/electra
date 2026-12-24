@@ -376,11 +376,7 @@ impl SwitchedNetlist {
         // value on the tree path that spans it.
         let mut store = [[0.; STATES]; STATES];
         for (cap, path) in self.capacitors.iter().zip(&paths) {
-            for i in 0..c {
-                for j in 0..c {
-                    store[i][j] += cap.value.into_base() * path.weight[i] * path.weight[j];
-                }
-            }
+            spread(&mut store, cap.value.into_base(), &path.weight);
         }
         for (k, coil) in self.inductors.iter().enumerate() {
             store[c + k][c + k] = coil.value.into_base();
@@ -422,6 +418,15 @@ impl SwitchedNetlist {
             curves,
             least,
         })
+    }
+}
+
+/// Add a part of the given value whose voltage or current is `weight . x`.
+fn spread<const N: usize>(store: &mut [[f64; N]; N], value: f64, weight: &[f64; N]) {
+    for (line, a) in store.iter_mut().zip(weight) {
+        for (total, b) in line.iter_mut().zip(weight) {
+            *total += value * a * b;
+        }
     }
 }
 
@@ -585,11 +590,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         let mut store = self.least.metric.store;
         for ((curved, axis), &piece) in self.parts.curved.iter().zip(&self.curves).zip(pieces) {
             let more = curved.law.slope(piece.into()) - axis.least;
-            for (line, a) in store.iter_mut().zip(&axis.weight) {
-                for (value, b) in line.iter_mut().zip(&axis.weight) {
-                    *value += more * a * b;
-                }
-            }
+            spread(&mut store, more, &axis.weight);
         }
         Stored::new(store, self.tree.len()).map(Arc::new)
     }

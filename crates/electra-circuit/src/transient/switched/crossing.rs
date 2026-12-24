@@ -165,11 +165,22 @@ pub(in crate::transient) struct Probe<const N: usize> {
     size: f64,
     /// `|weight . v| <= gain |v|` in the norm of the storage.
     gain: f64,
-    /// Scales of the states that act on the output, see [`LinearMode::acting`].
+    /// Scales of the states that act on the output, see [`LinearMode::acting`], and
+    /// whether those are all states.
     acting: [f64; N],
+    whole: bool,
     /// How the output depends on the state after each step of the flow, in groups of
     /// levels that are made when they are first needed.
     rows: [OnceLock<Box<[Row<N>; GROUP]>>; MAX_DOUBLINGS as usize / GROUP],
+}
+/// Start of an interval in balanced coordinates, shared by the searches of all outputs.
+pub(in crate::transient) struct Departure<const N: usize> {
+    state: [f64; N],
+    rate: [f64; N],
+    bend: [f64; N],
+    /// Storage norms of the rate and of its derivative.
+    speed: f64,
+    pace: f64,
 }
 /// Levels that are prepared together.
 const GROUP: usize = 4;
@@ -389,15 +400,56 @@ impl<const N: usize> LinearMode<N> {
         bonds: &[([f64; N], f64)],
     ) -> Probe<N> {
         let c = std::array::from_fn(|i| weight[i] * self.scale[i]);
+        let acting = self.acting(&c, metric, bonds);
         Probe {
             weight: c,
             reach: std::array::from_fn(|i| size.0[i] * self.scale[i]),
             offset,
             size: size.1,
             gain: quadratic(&metric.inverse, weight),
-            acting: self.acting(&c, metric, bonds),
+            acting,
+            whole: acting == self.scale,
             rows: std::array::from_fn(|_| OnceLock::new()),
         }
+    }
+
+    /// Prepare the searches that start from `state`.
+    pub(in crate::transient) fn depart(
+        &self,
+        metric: &Metric<N>,
+        state: &[f64; N],
+    ) -> Departure<N> {
+        let state = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let rate = sum(&apply(&self.a, &state), &self.b);
+        let bend = apply(&self.a, &rate);
+        let norm = |v: &[f64; N]| {
+            quadratic(
+                &metric.store,
+                &std::array::from_fn(|i| v[i] * self.scale[i]),
+            )
+        };
+        Departure {
+            state,
+            rate,
+            bend,
+            speed: norm(&rate),
+            pace: norm(&bend),
+        }
+    }
+
+    /// Whether the output surely stays on its `side` for the whole of `within`, from the
+    /// same bounds as [`Self::passive_crossing`]. No is not certain.
+    pub(in crate::transient) fn stays(
+        from: &Departure<N>,
+        probe: &Probe<N>,
+        side: f64,
+        within: Time,
+    ) -> bool {
+        let room = side * (dot(&probe.weight, &from.state) + probe.offset);
+        let slope = side * dot(&probe.weight, &from.rate);
+        let time = within.into_base();
+        let bent = slope * time - 0.5 * probe.gain * from.pace * time * time;
+        room > 0. && room + bent.min(0.).max(-probe.gain * from.speed * time) > 0.
     }
 
     /// [`Self::crossing`] for a passive network. The storage bounds the output
@@ -412,7 +464,7 @@ impl<const N: usize> LinearMode<N> {
         &self,
         ladder: &Ladder<'_, N>,
         metric: &Metric<N>,
-        state: &[f64; N],
+        from: &Departure<N>,
         probe: &Probe<N>,
         side: f64,
         within: Time,
@@ -428,11 +480,12 @@ impl<const N: usize> LinearMode<N> {
             size,
             gain,
             acting,
+            whole,
             ..
         } = probe;
         let norm =
             |v: &[f64; N]| quadratic(&metric.store, &std::array::from_fn(|i| v[i] * acting[i]));
-        let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let mut x = from.state;
         let mut before = x;
         let mut peak = [0_f64; N];
         let mut scan = Scan { side, floor: 0. };
@@ -443,10 +496,18 @@ impl<const N: usize> LinearMode<N> {
                 return Ok((None, scan.side));
             }
             let value = dot(&c, &x) + offset;
-            let rate = sum(&apply(&self.a, &x), &self.b);
-            let bend = apply(&self.a, &rate);
-            let pace = norm(&bend);
-            let (speed, turn) = (gain * norm(&rate), gain * pace);
+            let (rate, bend) = if count == 0 {
+                (from.rate, from.bend)
+            } else {
+                let rate = sum(&apply(&self.a, &x), &self.b);
+                (rate, apply(&self.a, &rate))
+            };
+            let (speed, pace) = if count == 0 && whole {
+                (from.speed, from.pace)
+            } else {
+                (norm(&rate), norm(&bend))
+            };
+            let (speed, turn) = (gain * speed, gain * pace);
             if !(value.is_finite() && speed.is_finite()) {
                 return Err(ModeError::Range);
             }

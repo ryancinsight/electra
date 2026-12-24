@@ -35,8 +35,11 @@ use std::{cmp::Ordering, collections::BinaryHeap, marker::PhantomData};
 #[derive(Clone, Debug, PartialEq)]
 pub struct StorageCurve<X, S, Q> {
     pub(super) law: Law,
-    dimensions: PhantomData<fn() -> (X, S, Q)>,
+    dimensions: Dimensions<X, S, Q>,
 }
+type Dimensions<X, S, Q> = PhantomData<fn() -> (X, S, Q)>;
+/// A voltage or current with the capacitance or inductance there.
+pub type CurvePoint<X, S> = (Quantity<f64, X>, Quantity<f64, S>);
 /// Charge of a capacitor over its voltage, first node positive.
 pub type CapacitanceCurve = StorageCurve<
     dimensions::ElectricPotential,
@@ -236,10 +239,7 @@ impl<X, S, Q> StorageCurve<X, S, Q> {
 
     /// Constant slopes: `first` below the lowest limit, then each limit with the
     /// slope above it. The limits rise and every slope is positive.
-    pub fn steps(
-        first: Quantity<f64, S>,
-        rest: &[(Quantity<f64, X>, Quantity<f64, S>)],
-    ) -> Result<Self, CircuitError> {
+    pub fn steps(first: Quantity<f64, S>, rest: &[CurvePoint<X, S>]) -> Result<Self, CircuitError> {
         let rest = rest.iter().map(|(x, s)| (x.into_base(), s.into_base()));
         Law::new(first.into_base(), rest).map(Self::from_law)
     }
@@ -262,10 +262,7 @@ impl<X, S, Q> StorageCurve<X, S, Q> {
 
     /// Curve from slopes read at rising arguments, as a data sheet gives them, with
     /// straight lines in between. Beyond the first and the last point the slope stays.
-    pub fn tabulated(
-        points: &[(Quantity<f64, X>, Quantity<f64, S>)],
-        pieces: usize,
-    ) -> Result<Self, CircuitError> {
+    pub fn tabulated(points: &[CurvePoint<X, S>], pieces: usize) -> Result<Self, CircuitError> {
         let point = |k: usize| (points[k].0.into_base(), points[k].1.into_base());
         if points.len() < 2 {
             return Err(CircuitError::Component);
