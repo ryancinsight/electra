@@ -12,6 +12,24 @@ pub(super) use residual::Refined;
 pub(super) use rhs::Drive;
 pub(super) const VOLT: ElectricPotential = ElectricPotential::from_base(1.);
 
+/// Largest power of two that does not exceed a positive size. Smaller sizes than the
+/// normal range come back unchanged.
+///
+/// Rows are divided by powers of two only. The division is then exact, and a part puts
+/// the same current into both of its nodes. With any other unit the two rows round it
+/// differently, and the difference leaks into nodes of high impedance.
+fn power_of_two(size: f64) -> f64 {
+    if size.is_normal() {
+        f64::from_bits(size.to_bits() & f64::INFINITY.to_bits())
+    } else {
+        size
+    }
+}
+
+fn unit_for(current: ElectricCurrent) -> ElectricCurrent {
+    ElectricCurrent::from_base(power_of_two(current.abs().into_base()))
+}
+
 fn normalized(current: ElectricCurrent, unit: ElectricCurrent) -> Result<f64, MnaError> {
     let value = (current / unit).into_base();
     if !value.is_finite() || (value == 0. && current != ElectricCurrent::default()) {
@@ -81,7 +99,7 @@ impl System {
         }
         let mut units = vec![ElectricCurrent::default(); c.names.len()];
         for r in &c.branches {
-            let amps = r.conductance * VOLT;
+            let amps = unit_for(r.conductance * VOLT);
             for n in [r.from, r.to] {
                 if n != 0 {
                     units[n] = units[n].max(amps);

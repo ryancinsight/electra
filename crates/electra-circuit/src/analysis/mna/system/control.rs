@@ -1,5 +1,5 @@
 //! Compile each control into a dimensionless operator term once per topology.
-use super::{Stamp, VOLT};
+use super::{Stamp, VOLT, power_of_two, unit_for};
 use crate::analysis::mna::MnaError;
 use crate::{Circuit, ElectricCurrent, Element, SourceValue, device::Controlled};
 
@@ -100,7 +100,7 @@ impl Couplings {
             if let SourceValue::Current(i) = law.unit_response(branches)? {
                 for n in [p.positive, p.negative] {
                     if n != 0 {
-                        units[n] = units[n].max(i.abs());
+                        units[n] = units[n].max(unit_for(i));
                     }
                 }
             }
@@ -123,7 +123,7 @@ impl Couplings {
                         .push((Stamp::new(p.positive, p.negative, i, units)?, signal)),
                     SourceValue::Voltage(v) => {
                         let gain = (v / VOLT).into_base();
-                        let unit = gain.abs().max(1.);
+                        let unit = power_of_two(gain.abs()).max(1.);
                         result.voltages.push(VoltageControl {
                             row: units.len() + branch,
                             signal,

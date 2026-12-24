@@ -1,5 +1,7 @@
 //! First-party sparse factor on circuits that stall the iterative solvers.
-use electra_circuit::{ElectricCurrent, MnaError, MnaOptions, direct::SparseLu, parse};
+use electra_circuit::{
+    Dimensionless, ElectricCurrent, MnaError, MnaOptions, SolveOptions, direct::SparseLu, parse,
+};
 use std::fmt::Write;
 
 /// Rail of `n` taps fed through `feed` ohms. Each tap draws the same current.
@@ -210,5 +212,57 @@ fn wide_conductance_spreads_match_exact_arithmetic() {
             .collect();
         let got = find(&currents, branch);
         assert!((got / current - 1.).abs() < 1e-10, "{got} for {current}");
+    }
+}
+
+/// No current can flow to ground here, so node 1 is at exactly 0 V. A large current runs in
+/// the loop beside it. Any mismatch between the two rows of `R3` would lift the node.
+#[test]
+fn a_large_loop_current_does_not_leak_into_a_high_impedance_node() {
+    let deck = "R0 1 0 33.18g\nR1 2 1 16.63\nR2 3 1 54.46m\nR3 4 3 39.64u\nV4 3 4 59.4m";
+    let circuit = parse(deck).unwrap();
+    let point = circuit
+        .operating_point_direct::<SparseLu>(Default::default())
+        .unwrap();
+    for (name, volts) in &point.probes.volts {
+        let want = if *name == "4" { -0.0594 } else { 0. };
+        let got = volts.into_base();
+        assert!((got - want).abs() < 1e-15, "{name} {got}");
+    }
+}
+
+/// A cube of resistors fills in until the rest is dense.
+#[test]
+fn cube_matches_the_iterative_solver() {
+    let n = 9;
+    let mut deck = String::from("Vs n0_0_0 0 10\n");
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                let here = format!("{i}_{j}_{k}");
+                writeln!(deck, "Rg{here} n{here} 0 1k").unwrap();
+                let next = [(i + 1, j, k), (i, j + 1, k), (i, j, k + 1)];
+                for (axis, (a, b, c)) in next.into_iter().enumerate() {
+                    if a.max(b).max(c) < n {
+                        let ohms = 1 + (7 * i + 13 * j + 5 * k + axis) % 11;
+                        writeln!(deck, "R{axis}_{here} n{here} n{a}_{b}_{c} {ohms}").unwrap();
+                    }
+                }
+            }
+        }
+    }
+    let circuit = parse(&deck).unwrap();
+    let direct = circuit
+        .operating_point_direct::<SparseLu>(Default::default())
+        .unwrap();
+    let tight = SolveOptions {
+        absolute: ElectricCurrent::from_base(1e-13),
+        relative: Dimensionless::from_base(1e-13),
+        ..Default::default()
+    };
+    let reduced = circuit.operating_point(tight).unwrap();
+    for (a, b) in direct.probes.volts.iter().zip(&reduced.volts) {
+        assert_eq!(a.0, b.0);
+        assert!((a.1.into_base() - b.1.into_base()).abs() < 1e-9, "{}", a.0);
     }
 }

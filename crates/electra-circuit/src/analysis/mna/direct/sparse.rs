@@ -1,10 +1,10 @@
 //! Sparse LU with Markowitz ordering and threshold pivoting.
-use super::{DirectFactor, Matrix, MnaError};
+use super::{DirectFactor, Matrix, MnaError, dense};
 use crate::analysis::mna::system::rank::{Independent, independent};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// A pivot must reach this fraction of the largest magnitude left in its row.
-const THRESHOLD: f64 = 0.1;
+pub(super) const THRESHOLD: f64 = 0.1;
 /// Rows of least count compared before each elimination step.
 const CANDIDATES: usize = 4;
 /// A row this many times longer than the pivot row is searched, not merged.
@@ -12,6 +12,10 @@ const SHORT: usize = 16;
 /// Least fill kept unsorted at the end of a long row before it is sorted into place.
 /// The limit grows with the square root of the row, so that a hub stays cheap.
 const FILL: usize = 64;
+/// Least order of a remaining block that is eliminated as a dense one.
+const DENSE_ORDER: usize = 32;
+/// Such a block has at least one entry in this many.
+const DENSE_SHARE: usize = 3;
 
 pub(in crate::analysis::mna) struct Pivot {
     pub row: usize,
@@ -24,8 +28,8 @@ pub(in crate::analysis::mna) struct Pivot {
 }
 
 /// One row under elimination: a part sorted by column, then recent fill in any order.
-struct Line {
-    entries: Vec<(usize, f64)>,
+pub(super) struct Line {
+    pub entries: Vec<(usize, f64)>,
     sorted: usize,
 }
 impl Line {
@@ -68,14 +72,13 @@ pub struct SparseLu {
     /// Factor on each unknown. Empty when the columns are not scaled.
     scale: Vec<f64>,
     work: Vec<f64>,
-    residual: Vec<f64>,
 }
 
 fn allocation<T>(_: T) -> MnaError {
     MnaError::Backend("sparse factor allocation failed")
 }
 
-fn zeros(n: usize) -> Result<Vec<f64>, MnaError> {
+pub(super) fn zeros(n: usize) -> Result<Vec<f64>, MnaError> {
     let mut values = Vec::new();
     values.try_reserve_exact(n).map_err(allocation)?;
     values.resize(n, 0.);
@@ -139,7 +142,20 @@ impl SparseLu {
         // The current pivot row by column, and the columns met in a row that takes fill.
         let mut scattered = vec![(0_f64, false); n];
         let mut met = vec![usize::MAX; n];
-        for _ in 0..n {
+        let mut stored: usize = row_count.iter().sum();
+        for step in 0..n {
+            let left = n - step;
+            if left >= DENSE_ORDER && stored >= left * left / DENSE_SHARE {
+                let rows: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+                // Put each diagonal in place, and other columns in the positions that remain.
+                let mut other = (0..n).filter(|&j| done[j] && !gone[j]);
+                let columns = rows
+                    .iter()
+                    .filter_map(|&i| if gone[i] { other.next() } else { Some(i) })
+                    .collect();
+                dense::eliminate(&mut active, rows, columns, &floor, &mut pivots)?;
+                break;
+            }
             kept.clear();
             let mut best: Option<(usize, f64, usize, usize)> = None;
             while kept.len() < CANDIDATES {
@@ -184,6 +200,7 @@ impl SparseLu {
                 queue.push(Reverse((count, i)));
             }
             done[row] = true;
+            stored -= row_count[row];
             let mut upper = std::mem::take(&mut active[row].entries);
             let at = upper
                 .iter()
@@ -209,6 +226,7 @@ impl SparseLu {
                 let factor = line.entries[at].1 / value;
                 lower.push((i, factor));
                 row_count[i] -= 1;
+                stored -= 1;
                 if upper.len() * SHORT < line.entries.len() {
                     // Short pivot row: update a long row in place and append its fill.
                     for &(j, y) in &upper {
@@ -219,6 +237,7 @@ impl SparseLu {
                             columns[j].push(i);
                             column_count[j] += 1;
                             row_count[i] += 1;
+                            stored += 1;
                         }
                     }
                     if line.entries.len() - line.sorted > FILL.max(line.sorted.isqrt()) {
@@ -246,6 +265,7 @@ impl SparseLu {
                         columns[j].push(i);
                         column_count[j] += 1;
                         row_count[i] += 1;
+                        stored += 1;
                     }
                     // Another pivot can fill the same row again.
                     for &(j, _) in &line.entries {
@@ -268,8 +288,8 @@ impl SparseLu {
         Ok(pivots)
     }
 
-    /// Solve for the right-hand side held in `work`, adding the result to `solution`.
-    fn substitute(&mut self, step: &mut [f64], solution: &mut [f64]) {
+    /// Solve for the right-hand side held in `work`, writing to `solution`.
+    fn substitute(&mut self, solution: &mut [f64]) {
         for p in &self.pivots {
             let lead = self.work[p.row];
             for &(i, factor) in &p.lower {
@@ -277,17 +297,14 @@ impl SparseLu {
             }
         }
         for p in self.pivots.iter().rev() {
-            let known: f64 = p.upper.iter().map(|&(j, v)| v * step[j]).sum();
-            step[p.column] = (self.work[p.row] - known) / p.value;
-        }
-        for (x, dx) in solution.iter_mut().zip(step) {
-            *x += *dx;
+            let known: f64 = p.upper.iter().map(|&(j, v)| v * solution[j]).sum();
+            solution[p.column] = (self.work[p.row] - known) / p.value;
         }
     }
 }
 
 impl DirectFactor for SparseLu {
-    const MAX_ORDER: usize = 1 << 20;
+    const MAX_ORDER: usize = 1 << 24;
     const PROVES_RANK: bool = true;
 
     fn factor(matrix: Matrix<'_>) -> Result<Self, MnaError> {
@@ -307,7 +324,6 @@ impl DirectFactor for SparseLu {
             pivots,
             scale,
             work: zeros(n)?,
-            residual: zeros(n)?,
         })
     }
 
@@ -315,11 +331,8 @@ impl DirectFactor for SparseLu {
         if rhs.len() != self.work.len() || solution.len() != rhs.len() {
             return Err(MnaError::Backend("sparse factor order mismatch"));
         }
-        solution.fill(0.);
         self.work.copy_from_slice(rhs);
-        let mut step = std::mem::take(&mut self.residual);
-        self.substitute(&mut step, solution);
-        self.residual = step;
+        self.substitute(solution);
         for (value, scale) in solution.iter_mut().zip(&self.scale) {
             *value *= scale;
         }
@@ -388,6 +401,75 @@ mod tests {
         assert!(upper < 70_000, "{upper}");
     }
 
+    /// Factor of a matrix taken as one dense block.
+    fn all_dense(rows: &[Vec<(usize, f64)>]) -> Result<Vec<Pivot>, MnaError> {
+        let mut active: Vec<Line> = rows
+            .iter()
+            .map(|row| Line {
+                entries: row.clone(),
+                sorted: row.len(),
+            })
+            .collect();
+        let floor: Vec<f64> = rows
+            .iter()
+            .map(|row| 4. * f64::EPSILON * magnitude(row))
+            .collect();
+        let all: Vec<usize> = (0..rows.len()).collect();
+        let mut pivots = Vec::new();
+        dense::eliminate(&mut active, all.clone(), all, &floor, &mut pivots)?;
+        Ok(pivots)
+    }
+
+    /// Orders around the panel and tile sizes, with and without one dependent row.
+    #[test]
+    fn dense_blocks_of_every_size_solve_and_detect_a_dependent_row() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for n in [31, 47, 48, 49, 97, 150, 310] {
+            for dependent in [false, true] {
+                let mut m: Vec<Vec<f64>> = (0..n)
+                    .map(|_| (0..n).map(|_| draw(&mut seed) as f64).collect())
+                    .collect();
+                if dependent {
+                    m[n / 2] = (0..n).map(|j| m[0][j] - m[n - 1][j]).collect();
+                }
+                let want: Vec<f64> = (0..n).map(|_| draw(&mut seed) as f64).collect();
+                let rhs: Vec<f64> = m
+                    .iter()
+                    .map(|row| row.iter().zip(&want).map(|(a, x)| a * x).sum())
+                    .collect();
+                let mut rows: Vec<Vec<(usize, f64)>> = m
+                    .iter()
+                    .map(|row| row.iter().copied().enumerate().collect())
+                    .collect();
+                rows.iter_mut().for_each(merge);
+                let singular = dependent;
+                match all_dense(&rows) {
+                    Err(MnaError::RankDeficient) => assert!(singular, "{n}"),
+                    Err(error) => panic!("{n}: {error}"),
+                    Ok(pivots) => {
+                        // Rounding can hide a dependent row of a large block; the last
+                        // pivot is then at rounding level.
+                        if singular {
+                            let least = pivots.iter().map(|p| p.value.abs()).fold(1., f64::min);
+                            assert!(least < 1e-9, "{n} {least}");
+                            continue;
+                        }
+                        let mut factor = SparseLu {
+                            pivots,
+                            scale: Vec::new(),
+                            work: vec![0.; n],
+                        };
+                        let mut got = vec![0.; n];
+                        factor.solve_into(&rhs, &mut got).unwrap();
+                        for (a, b) in got.iter().zip(&want) {
+                            assert!((a - b).abs() < 1e-8, "{n} {a} {b}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn random_matrices_match_exact_rank_and_solution() {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
@@ -407,26 +489,29 @@ mod tests {
                 .iter()
                 .map(|row| row.iter().map(|&(j, v)| v * want[j]).sum())
                 .collect();
-            match SparseLu::eliminate(&rows) {
-                Err(error) => {
-                    assert!(matches!(error, MnaError::RankDeficient));
-                    assert_eq!(determinant(&m), 0, "{m:?}");
-                    singular += 1;
-                }
-                Ok(pivots) => {
-                    assert_ne!(determinant(&m), 0, "{m:?}");
-                    let mut factor = SparseLu {
-                        pivots,
-                        scale: Vec::new(),
-                        work: vec![0.; n],
-                        residual: vec![0.; n],
-                    };
-                    let mut got = vec![0.; n];
-                    factor.solve_into(&rhs, &mut got).unwrap();
-                    for (a, b) in got.iter().zip(&want) {
-                        assert!((a - b).abs() < 1e-9, "{m:?}");
+            let sparse = SparseLu::eliminate(&rows);
+            // The dense elimination alone must reach the same verdict and solution.
+            for result in [sparse, all_dense(&rows)] {
+                match result {
+                    Err(error) => {
+                        assert!(matches!(error, MnaError::RankDeficient));
+                        assert_eq!(determinant(&m), 0, "{m:?}");
+                        singular += 1;
                     }
-                    regular += 1;
+                    Ok(pivots) => {
+                        assert_ne!(determinant(&m), 0, "{m:?}");
+                        let mut factor = SparseLu {
+                            pivots,
+                            scale: Vec::new(),
+                            work: vec![0.; n],
+                        };
+                        let mut got = vec![0.; n];
+                        factor.solve_into(&rhs, &mut got).unwrap();
+                        for (a, b) in got.iter().zip(&want) {
+                            assert!((a - b).abs() < 1e-9, "{m:?}");
+                        }
+                        regular += 1;
+                    }
                 }
             }
         }

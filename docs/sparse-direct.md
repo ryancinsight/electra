@@ -14,9 +14,9 @@ The conditioning of a rail grows with the square of its length, and both iterati
 
 ## Method
 
-Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A diagonal entry that does is preferred, which keeps the fill of a passive network close to that of a minimum degree order. A row that cancels to rounding level returns `MnaError::RankDeficient`. Floating nodes, source loops and dependent controlled sources are checked before the factor, and those checks catch most singular circuits. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
+Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A diagonal entry that does is preferred, which keeps the fill of a passive network close to that of a minimum degree order. A row that cancels to rounding level returns `MnaError::RankDeficient`. When a third of the remaining block is filled, the rest is eliminated as a dense block with the same pivot rules. Floating nodes, source loops and dependent controlled sources are checked before the factor, and those checks catch most singular circuits. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
 
-Each solution is corrected against the assembled equations, up to five times, until it passes these checks. The residual is computed in twice the working precision, and each unknown is held as the sum of two numbers. The current through a small resistance between two large potentials therefore keeps its digits. This applies to every `DirectFactor`, including one supplied by the caller.
+Current-law rows are divided by powers of two only, so a resistor puts exactly the same current into both of its nodes. Each solution is corrected against the assembled equations until it passes the checks and the last correction is below about 1e-12 of each unknown, or for at most 20 corrections. Most circuits take one or two. The residual is computed in twice the working precision, and each unknown is held as the sum of two numbers. The current through a small resistance between two large potentials therefore keeps its digits. This applies to every `DirectFactor`, including one supplied by the caller.
 
 ## Accuracy
 
@@ -24,26 +24,36 @@ The check used 1,500 random circuits of 2 to 7 nodes above ground with resistors
 
 | Solver | Solvable circuits solved | Singular circuits accepted | Largest relative error |
 |---|---|---|---|
-| Sparse direct, before the extended residual | 1,057 of 1,125 | 0 | 5.3e-7 |
-| Sparse direct | 1,125 of 1,125 | 0 | 5.5e-10 |
-| GMRES (`--solver mna`) | 882 of 1,125 | 0 | 1.4e-6 |
+| Sparse direct, before these corrections | 1,057 of 1,125 | 0 | 5.3e-7 |
+| Sparse direct | 1,125 of 1,125 | 0 | 8e-11 |
+| GMRES (`--solver mna`) | 874 of 1,125 | 0 | 2.5e-6 |
 | Reduced, circuits without controlled sources | 500 of 608 | 0 | 6e-4 |
 
-A test repeats four of these circuits against their exact solutions.
+Three more sets of the same kind gave a largest error of 1.1e-8, and 4 of their 3,409 solvable circuits were rejected by the rank check described below. The remaining error comes from rounding each conductance, which very high gains can amplify.
+
+Tests repeat four of these circuits against their exact solutions.
 
 Elapsed CLI times on a two-core Linux machine:
 
 | Circuit | Reduced | GMRES | Sparse direct |
 |---|---|---|---|
-| Grid, 2,500 nodes | fails after 6.2 s | stagnates after 1.6 s | 0.034 s |
-| Grid, 22,500 nodes | fails after 60 s | over 60 s | 1.2 s |
-| Grid, 90,000 nodes | over 60 s | over 60 s | 9.6 s |
-| Chain, 100,000 nodes | 54.6 s | stagnates | 0.82 s |
+| Grid, 2,500 nodes | fails after 6.2 s | stagnates after 1.6 s | 0.05 s |
+| Grid, 22,500 nodes | fails after 60 s | over 60 s | 0.54 s |
+| Grid, 90,000 nodes | over 60 s | over 60 s | 5.6 s |
+| Chain, 100,000 nodes | 54.6 s | stagnates | 0.53 s |
 
 ## Limits
 
 - The factor holds one operating point topology. A sweep reuses it.
-- Networks without a sparse ordering, such as dense coupling, fill in and lose the advantage.
+- Networks without a sparse ordering fill in, and their time grows with the cube of the block that remains. Such a network converges fast in the reduced solver when every node has a load to ground. If the default is slow there, try `--solver reduced`, which has a looser accuracy. Direct times for three-dimensional and random networks with 1 kΩ from every node to ground:
+
+  | Circuit | Sparse direct |
+  |---|---|
+  | Cube, 24 × 24 × 24 nodes | 2.8 s |
+  | Random links, 4 per node, 4,000 nodes | 0.9 s |
+  | Random links, 4 per node, 8,000 nodes | 6.9 s |
+
+  The reduced solver takes 0.05 s on the 4,000-node random network.
 - The printed node voltage is rounded to one number. Take a branch current from the reported currents and not from the difference of two printed voltages.
 
 ## Rank check of controlled sources

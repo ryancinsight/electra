@@ -5,8 +5,8 @@ use crate::analysis::mna::system::{Refined, rank};
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
 use athena_core::LinearOperator;
 
-/// Largest number of corrections for one operating point.
-const REFINEMENTS: usize = 5;
+/// Largest number of corrections for one operating point. Most circuits settle after one or two.
+const REFINEMENTS: usize = 20;
 
 pub(super) struct Session<'a, F> {
     circuit: &'a Circuit,
@@ -53,7 +53,8 @@ impl<'a, F: DirectFactor> Session<'a, F> {
             .solve_into(&self.rhs[1..], &mut self.solution.head[1..])?;
         self.solution.restart();
         // Substitution errors grow with the spread of the conductances. A few
-        // corrections from an accurate residual remove them.
+        // corrections from an accurate residual remove them. The physical checks alone
+        // would accept an error whose current is below their tolerance.
         let mut result = Ok(());
         for _ in 0..REFINEMENTS {
             let remains = self.system.residual(
@@ -62,10 +63,12 @@ impl<'a, F: DirectFactor> Session<'a, F> {
                 &mut self.residual,
                 &mut self.work,
             );
+            let mut settled = !remains;
             let corrected = remains && {
                 self.work[0] = 0.;
                 self.factor
                     .solve_into(&self.residual[1..], &mut self.work[1..])?;
+                settled = self.solution.settled(&self.work);
                 self.solution.correct(&self.work)
             };
             result = self.point.project(
@@ -77,7 +80,7 @@ impl<'a, F: DirectFactor> Session<'a, F> {
                 self.limits,
                 &mut self.balance,
             );
-            if result.is_ok() || !corrected {
+            if !corrected || (settled && result.is_ok()) {
                 break;
             }
         }

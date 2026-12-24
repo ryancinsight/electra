@@ -8,6 +8,9 @@ pub(in crate::analysis::mna) struct Refined {
     tail: Vec<f64>,
 }
 
+/// Relative size of a correction that ends the refinement, about 1e-12.
+const SETTLED: f64 = 1. / (1_u64 << 40) as f64;
+
 /// Rounded sum and its exact error.
 #[inline]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -30,6 +33,16 @@ impl Refined {
     #[inline]
     pub fn difference(&self, a: usize, b: usize) -> f64 {
         (self.head[a] - self.head[b]) + (self.tail[a] - self.tail[b])
+    }
+    /// Whether a correction no longer matters: it is far below each unknown, or below
+    /// what the two words resolve beside the largest one.
+    pub fn settled(&self, correction: &[f64]) -> bool {
+        let largest = self.head.iter().fold(0_f64, |m, x| m.max(x.abs()));
+        let floor = largest * f64::EPSILON * f64::EPSILON;
+        self.head
+            .iter()
+            .zip(correction)
+            .all(|(x, d)| d.abs() <= (x.abs() * SETTLED).max(floor))
     }
     /// Add a correction. A correction that is not finite leaves the solution as it is.
     pub fn correct(&mut self, correction: &[f64]) -> bool {
