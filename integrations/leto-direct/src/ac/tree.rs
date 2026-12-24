@@ -18,6 +18,7 @@ struct Row {
 
 pub(super) fn try_solve(
     system: &AcSystem,
+    currents: &[Complex64],
     free: &[usize],
     slots: &[usize],
     volts: &mut [ElectricPotential<Complex64>],
@@ -28,9 +29,7 @@ pub(super) fn try_solve(
         let normalize = |z: Complex64| -> Result<Complex64, Box<dyn Error>> {
             Ok(Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?))
         };
-        rows[r].rhs.add(normalize(
-            system.currents().nth(i).expect("valid node").into_base(),
-        )?);
+        rows[r].rhs.add(normalize(currents[i])?);
         for (j, y) in system.row(i) {
             let c = slots[j];
             let value = normalize(y.into_base())?;
