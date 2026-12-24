@@ -47,6 +47,8 @@ const CLOSED: f64 = 1e-9;
 /// when a step no longer helps.
 const EXACT: f64 = 1e-14;
 const STEPS: u32 = 60;
+/// Largest number of free periods between two Newton steps.
+const LONGEST: u32 = 512;
 
 /// One period: its intervals, end state, sensitivity minus the identity and closure.
 struct Lap<'a, const N: usize> {
@@ -76,6 +78,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         }
         let mut x = start;
         let mut lap = self.lap(pattern, x)?;
+        let mut free = 1;
         for _ in 0..STEPS {
             if lap.closure <= EXACT {
                 break;
@@ -102,12 +105,23 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                     part *= 0.5;
                 }
             }
-            // Otherwise let the circuit settle by itself for one period.
             (x, lap) = match next {
-                Some(next) => next,
+                Some(next) => {
+                    free = 1;
+                    next
+                }
                 None if lap.closure <= CLOSED => break,
+                // Far from the orbit the events change from lap to lap. Let the
+                // circuit settle by itself, longer each time.
                 None => {
-                    let end = lap.end;
+                    let mut run = self.run(lap.end)?;
+                    for _ in 1..free {
+                        for (gates, time) in pattern {
+                            run.advance(gates, *time, |_| {})?;
+                        }
+                    }
+                    free = (2 * free).min(LONGEST);
+                    let end = *run.state();
                     (end, self.lap(pattern, end)?)
                 }
             };
