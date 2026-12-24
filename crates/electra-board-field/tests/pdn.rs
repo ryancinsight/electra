@@ -80,8 +80,12 @@ fn trace(geometry: Geometry, bom: [Part; 2]) -> Vec<Complex64> {
 }
 
 fn independent(geometry: Geometry, bom: [Part; 2], hz: f64) -> Complex64 {
-    let resistance = 2.0 * RHO * 1.6e-3 / (std::f64::consts::PI * geometry.0 * 20e-6);
-    let inductance = 4.0e-7 * 1.6e-3 * (geometry.1 / geometry.0).acosh();
+    // Outer circle minus inner circle of the barrel.
+    let bore = geometry.0 - 2.0 * 20e-6;
+    let copper = std::f64::consts::FRAC_PI_4 * (geometry.0 * geometry.0 - bore * bore);
+    let resistance = 2.0 * RHO * 1.6e-3 / copper;
+    let inductance =
+        1.256_637_061_27e-6 / std::f64::consts::PI * 1.6e-3 * (geometry.1 / geometry.0).acosh();
     let omega = std::f64::consts::TAU * hz;
     let admittance = bom.into_iter().fold(Complex64::default(), |sum, part| {
         let z = Complex64::new(
@@ -175,8 +179,21 @@ fn rejects_nonphysical_geometry_components_and_feed_range() {
         error(pair(1e-3, 0.2e-3, 20e-6, 0.2e-3, RHO)),
         PdnError::ViaClearance
     );
+    // Plating of half the drill fills the hole. More does not fit.
+    let solid = pair(1e-3, 0.2e-3, 0.1e-3, 0.5e-3, RHO).unwrap();
+    let direct = solid
+        .impedance(Frequency::from_base(1.0))
+        .unwrap()
+        .into_base()
+        .re;
+    let copper = std::f64::consts::PI * 0.1e-3 * 0.1e-3;
+    assert!((direct - 2.0 * RHO * 1e-3 / copper).abs() < 1e-15);
     assert_eq!(
-        error(pair(f64::MIN_POSITIVE, 1.0, 1.0, 2.0, f64::MIN_POSITIVE)),
+        error(pair(1e-3, 0.2e-3, 0.11e-3, 0.5e-3, RHO)),
+        PdnError::Geometry
+    );
+    assert_eq!(
+        error(pair(f64::MIN_POSITIVE, 1.0, 0.5, 2.0, f64::MIN_POSITIVE)),
         PdnError::DynamicRange
     );
     let connection = via(GEOMETRIES[0]);

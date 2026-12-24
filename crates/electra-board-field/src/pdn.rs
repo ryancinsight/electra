@@ -5,13 +5,14 @@ use electra_ac::{
 };
 
 use crate::rail::Resistivity;
-
-const VACUUM_PERMEABILITY: f64 = 4.0e-7 * std::f64::consts::PI;
+use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
+use std::f64::consts::{PI, TAU};
 
 /// Invalid geometry, component input, or unrepresentable impedance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdnError {
-    /// Every geometric length and material resistivity must be finite and positive.
+    /// Every geometric length and material resistivity must be finite and positive, and the
+    /// plating must fit in the drilled hole.
     Geometry,
     /// A power/return pair requires a center pitch larger than its drill diameter.
     ViaClearance,
@@ -24,7 +25,7 @@ pub enum PdnError {
 impl std::fmt::Display for PdnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Geometry => "via dimensions and resistivity must be finite and positive",
+            Self::Geometry => "via dimensions or resistivity are out of range",
             Self::ViaClearance => "via-pair pitch must exceed drill diameter",
             Self::Component => "capacitor values must be finite and passive",
             Self::DynamicRange => "board impedance calculation exceeded the numeric range",
@@ -43,6 +44,10 @@ pub struct ViaPair {
 
 impl ViaPair {
     /// Derive barrel resistance and quasi-static round-conductor loop inductance.
+    ///
+    /// The plating covers the wall of the drilled hole, so the drill diameter is the outer
+    /// diameter of the barrel. The resistance is that of uniform current. The inductance is
+    /// that of current on the outer surface.
     pub fn new(
         length: Length,
         drill_diameter: Length,
@@ -63,12 +68,15 @@ impl ViaPair {
         {
             return Err(PdnError::Geometry);
         }
+        if 2.0 * plating > drill {
+            return Err(PdnError::Geometry);
+        }
         if pitch <= drill {
             return Err(PdnError::ViaClearance);
         }
-        let resistance = 2.0 * rho * length / (std::f64::consts::PI * drill * plating);
-        let inductance =
-            VACUUM_PERMEABILITY * length / std::f64::consts::PI * (pitch / drill).acosh();
+        let barrel = PI * plating * (drill - plating);
+        let resistance = 2.0 * rho * length / barrel;
+        let inductance = VACUUM_PERMEABILITY.into_base() * length / PI * (pitch / drill).acosh();
         // Reject finite inputs whose derived parasitic was erased by underflow.
         if ![resistance, inductance]
             .into_iter()
@@ -91,7 +99,7 @@ impl ViaPair {
         if !frequency.is_finite() || frequency <= 0.0 {
             return Err(PdnError::DynamicRange);
         }
-        let reactance = std::f64::consts::TAU * frequency * self.inductance.into_base();
+        let reactance = TAU * frequency * self.inductance.into_base();
         if !reactance.is_finite() || reactance <= 0.0 {
             return Err(PdnError::DynamicRange);
         }
