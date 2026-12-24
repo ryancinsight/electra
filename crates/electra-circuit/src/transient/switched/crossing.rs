@@ -7,8 +7,10 @@ use super::{
 const SPLITS: u32 = 52;
 /// Growth of that level per scan step, for modes that keep their energy.
 const DRIFT: f64 = 0.01;
+/// Largest number of steps of a search in a passive network.
+const MAX_STEPS: u64 = 10_000_000;
 /// Rounding level of a propagated output per state.
-const NOISE: f64 = 128. * f64::EPSILON;
+pub(in crate::transient) const NOISE: f64 = 128. * f64::EPSILON;
 /// Largest number of steps that a crossing scan may take.
 const MAX_SCAN: f64 = 1e8;
 /// Values of a polynomial on the unit interval in the Bernstein basis. The
@@ -221,26 +223,59 @@ impl<const N: usize> LinearMode<N> {
         Ok(Ladder { h, maps })
     }
 
+    /// Sizes of the terms that add up in each state on the way through `within`.
+    /// A state that swings out and returns to zero keeps the size of its swing.
+    pub(in crate::transient) fn terms(
+        &self,
+        ladder: &Ladder<N>,
+        state: &[f64; N],
+        within: Time,
+    ) -> [f64; N] {
+        let x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let mut terms = x.map(f64::abs);
+        let mut span = ladder.h;
+        for map in &ladder.maps {
+            for (i, term) in terms.iter_mut().enumerate() {
+                let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
+                *term = term.max(x[i].abs() + mixed + map.gamma[i].abs());
+            }
+            span *= 2.;
+            if span > within.into_base() {
+                break;
+            }
+        }
+        std::array::from_fn(|i| terms[i] * self.scale[i])
+    }
+
     /// [`Self::crossing`] for a passive network. The storage bounds the output
     /// over any step, so the search passes over stretches in which the output
     /// cannot reach the level, also when a much faster part has settled.
+    ///
+    /// `side` is the sign that the output has before the start, or zero if it is not
+    /// known. An output that starts on the other side then crosses at once, so a
+    /// violated condition is never taken for its normal state. `size` holds the
+    /// sizes of the terms behind `weight` and `offset`. Returns the crossing and the
+    /// side on which the output was last, up to there.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::transient) fn passive_crossing(
         &self,
         ladder: &Ladder<N>,
         metric: &Metric<N>,
         state: &[f64; N],
-        weight: &[f64; N],
-        offset: f64,
+        (weight, offset): (&[f64; N], f64),
+        size: &([f64; N], f64),
+        side: f64,
         within: Time,
-    ) -> Result<Option<Time>, ModeError> {
+    ) -> Result<(Option<Time>, f64), ModeError> {
         let (total, h) = (within.into_base(), ladder.h);
         if total <= 0. || h == 0. {
-            return Ok(None);
+            return Ok((None, side));
         }
         let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
+        let reach: [f64; N] = std::array::from_fn(|i| size.0[i] * self.scale[i]);
         // |weight . v| <= gain |v| in the norm of the storage.
         let gain = quadratic(&metric.inverse, weight);
-        let size = |v: &[f64; N]| {
+        let norm = |v: &[f64; N]| {
             quadratic(
                 &metric.store,
                 &std::array::from_fn(|i| v[i] * self.scale[i]),
@@ -248,17 +283,17 @@ impl<const N: usize> LinearMode<N> {
         };
         let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
         let mut before = x;
-        let mut scan = Scan::default();
+        let mut scan = Scan { side, floor: 0. };
         let mut at = 0_u64;
-        for count in 0..MAX_SCAN as u64 {
+        for count in 0..MAX_STEPS {
             let now = at as f64 * h;
             if now >= total {
-                return Ok(None);
+                return Ok((None, scan.side));
             }
             let value = dot(&c, &x) + offset;
             let rate = sum(&apply(&self.a, &x), &self.b);
             let bend = apply(&self.a, &rate);
-            let (speed, turn) = (gain * size(&rate), gain * size(&bend));
+            let (speed, turn) = (gain * norm(&rate), gain * norm(&bend));
             if !(value.is_finite() && speed.is_finite()) {
                 return Err(ModeError::Range);
             }
@@ -266,10 +301,11 @@ impl<const N: usize> LinearMode<N> {
             let sums: f64 = (0..N)
                 .map(|i| {
                     let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
-                    c[i].abs() * (x[i].abs().max(before[i].abs()) + mixed + map.gamma[i].abs())
+                    reach[i] * x[i].abs().max(before[i].abs())
+                        + c[i].abs() * (mixed + map.gamma[i].abs())
                 })
                 .sum();
-            scan.floor = NOISE * N as f64 * (sums + offset.abs()) * (1. + DRIFT * count as f64);
+            scan.floor = NOISE * N as f64 * (sums + size.1) * (1. + DRIFT * count as f64);
             // Time for which the output surely stays on its side, or at zero.
             let room = if scan.side == 0. {
                 scan.floor - value.abs()
@@ -293,7 +329,7 @@ impl<const N: usize> LinearMode<N> {
                 safe = safe.max(reach);
             }
             if now + safe >= total {
-                return Ok(None);
+                return Ok((None, scan.side));
             }
             before = x;
             if safe >= h && room > 0. {
@@ -313,7 +349,8 @@ impl<const N: usize> LinearMode<N> {
             }
             if let Some(bracket) = scan.first(bernstein(terms), 0., 1., 0) {
                 let instant = (at as f64 + root(&terms, scan.side, bracket)) * h;
-                return Ok((instant <= total).then(|| Time::from_base(instant.max(0.))));
+                let time = Time::from_base(instant.max(0.));
+                return Ok(((instant <= total).then_some(time), scan.side));
             }
             x = map.carry(&x);
             at += 1;
