@@ -16,7 +16,7 @@ use std::fmt;
 
 mod crossing;
 mod integral;
-pub(super) use crossing::{Metric, NOISE};
+pub(super) use crossing::{Ladder, Metric, NOISE};
 
 /// Invalid mode data, or a map without a representable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +92,7 @@ fn apply<const N: usize>(m: &Matrix<N>, x: &[f64; N]) -> [f64; N] {
 /// Matrix product row by row. The terms of an entry add up in the order of `k`.
 /// The inner loop runs along contiguous rows. From `SPARSE` states on, an absent
 /// coupling of a circuit matrix skips its row; below that the test costs more.
-fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
+pub(super) fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
     let mut out = [[0.; N]; N];
     for (line, factors) in out.iter_mut().zip(a) {
         for (&factor, row) in factors.iter().zip(b) {
@@ -285,6 +285,11 @@ impl<const N: usize> LinearMode<N> {
         for _ in 0..doublings {
             map = map.then(&map);
         }
+        self.unbalanced(&map, dt)
+    }
+
+    /// Map over `dt` in SI base units from the one in balanced coordinates.
+    fn unbalanced(&self, map: &StateMap<N>, dt: Time) -> Result<StateMap<N>, ModeError> {
         let s = &self.scale;
         let map = StateMap {
             noise: f64::EPSILON * N as f64 * (self.norm() * dt.into_base()).max(1.),

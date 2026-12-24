@@ -126,10 +126,23 @@ pub(in crate::transient) struct Metric<const N: usize> {
     pub(in crate::transient) inverse: Matrix<N>,
 }
 
-/// Exact maps over `h`, `2 h`, `4 h`, ... in balanced coordinates.
+/// Exact maps of one mode over `h`, `2 h`, `4 h`, ... up to a span, in balanced
+/// coordinates. A map is made when it is first needed.
+#[derive(Clone, Debug)]
 pub(in crate::transient) struct Ladder<const N: usize> {
     h: f64,
+    doublings: usize,
     maps: Vec<StateMap<N>>,
+}
+
+impl<const N: usize> Ladder<N> {
+    fn map(&mut self, level: usize) -> &StateMap<N> {
+        while self.maps.len() <= level {
+            let last = &self.maps[self.maps.len() - 1];
+            self.maps.push(last.then(last));
+        }
+        &self.maps[level]
+    }
 }
 
 fn quadratic<const N: usize>(m: &Matrix<N>, x: &[f64; N]) -> f64 {
@@ -214,27 +227,45 @@ impl<const N: usize> LinearMode<N> {
     }
 
     /// Maps that resolve every time constant of the mode, up to the span `total`.
-    pub(in crate::transient) fn ladder(&self, total: Time) -> Result<Ladder<N>, ModeError> {
+    /// `storage` is any earlier ladder, whose memory is used again.
+    pub(in crate::transient) fn ladder(
+        &self,
+        total: Time,
+        storage: Option<Ladder<N>>,
+    ) -> Result<Ladder<N>, ModeError> {
         let (doublings, h) = self.resolve(total)?;
-        let mut maps = vec![self.short(h)];
-        for k in 0..doublings as usize {
-            maps.push(maps[k].then(&maps[k]));
-        }
-        Ok(Ladder { h, maps })
+        let mut maps = storage.map_or_else(Vec::new, |ladder| ladder.maps);
+        maps.clear();
+        maps.push(self.short(h));
+        Ok(Ladder {
+            h,
+            doublings: doublings as usize,
+            maps,
+        })
+    }
+
+    /// [`Self::over`] for the whole span `total` that the ladder was made for.
+    pub(in crate::transient) fn whole(
+        &self,
+        ladder: &mut Ladder<N>,
+        total: Time,
+    ) -> Result<StateMap<N>, ModeError> {
+        self.unbalanced(ladder.map(ladder.doublings), total)
     }
 
     /// Sizes of the terms that add up in each state on the way through `within`.
     /// A state that swings out and returns to zero keeps the size of its swing.
     pub(in crate::transient) fn terms(
         &self,
-        ladder: &Ladder<N>,
+        ladder: &mut Ladder<N>,
         state: &[f64; N],
         within: Time,
     ) -> [f64; N] {
         let x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
         let mut terms = x.map(f64::abs);
         let mut span = ladder.h;
-        for map in &ladder.maps {
+        for level in 0..=ladder.doublings {
+            let map = ladder.map(level);
             for (i, term) in terms.iter_mut().enumerate() {
                 let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
                 *term = term.max(x[i].abs() + mixed + map.gamma[i].abs());
@@ -259,7 +290,7 @@ impl<const N: usize> LinearMode<N> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::transient) fn passive_crossing(
         &self,
-        ladder: &Ladder<N>,
+        ladder: &mut Ladder<N>,
         metric: &Metric<N>,
         state: &[f64; N],
         (weight, offset): (&[f64; N], f64),
@@ -333,8 +364,8 @@ impl<const N: usize> LinearMode<N> {
             }
             before = x;
             if safe >= h && room > 0. {
-                let k = ((safe / h).log2() as usize).min(ladder.maps.len() - 1);
-                x = ladder.maps[k].carry(&x);
+                let k = ((safe / h).log2() as usize).min(ladder.doublings);
+                x = ladder.map(k).carry(&x);
                 at += 1 << k;
                 continue;
             }
@@ -352,7 +383,7 @@ impl<const N: usize> LinearMode<N> {
                 let time = Time::from_base(instant.max(0.));
                 return Ok(((instant <= total).then_some(time), scan.side));
             }
-            x = map.carry(&x);
+            x = ladder.maps[0].carry(&x);
             at += 1;
         }
         Err(ModeError::Interval)

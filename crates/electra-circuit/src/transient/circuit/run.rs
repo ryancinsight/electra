@@ -3,8 +3,13 @@ use super::{
     CircuitError, Element, Node, Phase, Switch, SwitchedCircuit,
     phase::{Change, Guard, Sized, value},
 };
-use crate::transient::switched::NOISE;
-use crate::{ElectricCurrent, ElectricPotential, transient::Time};
+use crate::{
+    ElectricCurrent, ElectricPotential,
+    transient::{
+        StateMap, Time,
+        switched::{Ladder, NOISE},
+    },
+};
 use aequitas::systems::si::quantities::Energy;
 use std::sync::Arc;
 
@@ -114,6 +119,9 @@ pub(super) enum End<const N: usize> {
 
 /// Largest number of prepared conduction patterns that a run keeps.
 const KEPT: usize = 32;
+/// Largest number of durations for which each pattern keeps its state maps. The
+/// steps of a gate pattern repeat theirs, the rest of a step after an event does not.
+const SPANS: usize = 4;
 
 /// Phases of one circuit that a run prepared, the latest used last. The circuit
 /// cannot change while they borrow it, so a phase holds for its pattern as long
@@ -121,29 +129,62 @@ const KEPT: usize = 32;
 #[derive(Clone)]
 struct Phases<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
-    known: Vec<(Conduction, Prepared<'a, STATES>)>,
+    known: Vec<Known<'a, STATES>>,
+}
+#[derive(Clone)]
+struct Known<'a, const STATES: usize> {
+    conduction: Conduction,
+    phase: Prepared<'a, STATES>,
+    /// Maps of the phase for the bits of a duration, the latest used last.
+    ladders: Vec<(u64, Ladder<STATES>)>,
 }
 /// A phase, or the reason that the pattern has none.
 type Prepared<'a, const STATES: usize> = Result<Arc<Phase<'a, STATES>>, CircuitError>;
 
 impl<'a, const STATES: usize> Phases<'a, STATES> {
-    fn get(&mut self, conduction: &Conduction) -> Prepared<'a, STATES> {
-        let found = self.known.iter().rposition(|(c, _)| c == conduction);
+    fn known(&mut self, conduction: &Conduction) -> &mut Known<'a, STATES> {
+        let found = self.known.iter().rposition(|k| k.conduction == *conduction);
         if let Some(index) = found {
             self.known[index..].rotate_left(1);
         } else {
             if self.known.len() == KEPT {
-                drop(self.known.remove(0));
+                self.known.remove(0);
             }
-            let phase = self.circuit.phase(conduction).map(Arc::new);
-            self.known.push((conduction.clone(), phase));
+            self.known.push(Known {
+                conduction: conduction.clone(),
+                phase: self.circuit.phase(conduction).map(Arc::new),
+                ladders: Vec::new(),
+            });
         }
-        self.known[self.known.len() - 1].1.clone()
+        let last = self.known.len() - 1;
+        &mut self.known[last]
+    }
+
+    fn phase(&mut self, conduction: &Conduction) -> Prepared<'a, STATES> {
+        self.known(conduction).phase.clone()
+    }
+
+    /// Maps of `phase`, a phase of this circuit, for steps within `total`.
+    fn ladder(
+        &mut self,
+        phase: &Phase<'a, STATES>,
+        total: Time,
+    ) -> Result<&mut Ladder<STATES>, CircuitError> {
+        let ladders = &mut self.known(phase.conduction()).ladders;
+        let bits = total.into_base().to_bits();
+        if let Some(index) = ladders.iter().rposition(|(b, _)| *b == bits) {
+            ladders[index..].rotate_left(1);
+        } else {
+            let oldest = (ladders.len() == SPANS).then(|| ladders.remove(0).1);
+            ladders.push((bits, phase.mode().ladder(total, oldest)?));
+        }
+        let last = ladders.len() - 1;
+        Ok(&mut ladders[last].1)
     }
 }
 impl<const STATES: usize> std::fmt::Debug for Phases<'_, STATES> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let patterns = self.known.iter().map(|(conduction, _)| conduction);
+        let patterns = self.known.iter().map(|k| &k.conduction);
         f.debug_list().entries(patterns).finish()
     }
 }
@@ -255,7 +296,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         duration: Time,
         mut each: impl FnMut(Interval<'a, STATES>),
     ) -> Result<(), CircuitError> {
-        self.follow(gates, duration, None, |interval, _| each(interval))
+        self.follow(gates, duration, None, |interval, _, _| each(interval))
             .map(|_| ())
     }
 
@@ -270,7 +311,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         mut each: impl FnMut(Interval<'a, STATES>),
     ) -> Result<Option<Time>, CircuitError> {
         let (time, crossed) =
-            self.follow(gates, within, Some(level), |interval, _| each(interval))?;
+            self.follow(gates, within, Some(level), |interval, _, _| each(interval))?;
         Ok(crossed.then_some(time))
     }
 
@@ -344,7 +385,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     fn settle(&mut self, conduction: &mut Conduction) -> Prepared<'a, STATES> {
         let mut seen: Vec<Arc<Phase<'a, STATES>>> = Vec::new();
         loop {
-            let phase = match self.phases.get(conduction) {
+            let phase = match self.phases.phase(conduction) {
                 Err(CircuitError::Floating) => break,
                 phase => phase?,
             };
@@ -398,7 +439,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 ][(code % 3) as usize];
                 code /= 3;
             }
-            let phase = match self.phases.get(conduction) {
+            let phase = match self.phases.phase(conduction) {
                 Err(CircuitError::Floating) => continue,
                 phase => phase?,
             };
@@ -436,13 +477,13 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     }
 
     /// Move through `duration` or to the stop level. Reports each interval with
-    /// the way it ended, and returns the elapsed time and whether the level stopped it.
+    /// the way it ended and its state map, and returns the elapsed time and whether the level stopped it.
     pub(super) fn follow(
         &mut self,
         gates: &Conduction,
         duration: Time,
         stop: Option<Level>,
-        mut each: impl FnMut(Interval<'a, STATES>, End<STATES>),
+        mut each: impl FnMut(Interval<'a, STATES>, End<STATES>, &StateMap<STATES>),
     ) -> Result<(Time, bool), CircuitError> {
         let mut conduction = gates.clone();
         let mut left = duration;
@@ -454,11 +495,11 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             let change = phase.correction(&self.state);
             let start: [f64; STATES] = std::array::from_fn(|i| self.state[i] + change[i]);
             let mode = phase.mode();
-            let ladder = mode.ladder(left)?;
-            let find = |output: &Sized<STATES>, side: f64, within: Time| {
-                let metric = &self.circuit.metric;
+            let metric = &self.circuit.metric;
+            let ladder = self.phases.ladder(&phase, left)?;
+            let mut find = |output: &Sized<STATES>, side: f64, within: Time| {
                 let line = (&output.weight, output.offset);
-                mode.passive_crossing(&ladder, metric, &start, line, &output.size, side, within)
+                mode.passive_crossing(ladder, metric, &start, line, &output.size, side, within)
             };
             // The first event among the guards and the stop level.
             let mut first: Option<(Time, [f64; STATES])> = None;
@@ -480,9 +521,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 }
             }
             let time = first.map_or(left, |f| f.0);
-            let map = mode.over(time)?;
+            let map = match first {
+                Some(_) => mode.over(time)?,
+                None => mode.whole(ladder, left)?,
+            };
             let relative = map.noise.max(relative::<STATES>());
-            for (i, terms) in mode.terms(&ladder, &start, time).into_iter().enumerate() {
+            for (i, terms) in mode.terms(ladder, &start, time).into_iter().enumerate() {
                 self.reach[i] = self.reach[i].max(terms);
                 self.noise[i] = self.noise[i].max(relative * terms);
             }
@@ -505,9 +549,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 duration: time,
             };
             match first {
-                Some((_, weight)) => each(interval, End::Event(weight)),
+                Some((_, weight)) => each(interval, End::Event(weight), &map),
                 None => {
-                    each(interval, End::Time);
+                    each(interval, End::Time, &map);
                     return Ok((duration, false));
                 }
             }

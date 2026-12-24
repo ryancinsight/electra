@@ -3,7 +3,7 @@ use super::{
     CircuitError, Conduction, Element, Interval, Run, SwitchedCircuit, dense::Factor, phase::value,
     run::End,
 };
-use crate::transient::Time;
+use crate::transient::{Time, switched::product};
 use aequitas::systems::si::quantities::{Energy, Power};
 
 /// A pattern in its periodic state.
@@ -49,6 +49,19 @@ const EXACT: f64 = 1e-14;
 const STEPS: u32 = 60;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 512;
+
+/// Apply `I + m` after `I + delta`.
+fn then<const N: usize>(delta: &mut Matrix<N>, m: &Matrix<N>) {
+    let cross = product(m, delta);
+    for ((total, new), both) in delta
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(m.as_flattened())
+        .zip(cross.as_flattened())
+    {
+        *total += new + both;
+    }
+}
 
 /// One period: its intervals, end state, sensitivity minus the identity and closure.
 struct Lap<'a, const N: usize> {
@@ -148,49 +161,46 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     ) -> Result<Lap<'a, STATES>, CircuitError> {
         self.restart(start)?;
         let mut intervals: Vec<Interval<'a, STATES>> = Vec::new();
-        // Weights of the event that ended each interval.
-        let mut ends: Vec<Option<[f64; STATES]>> = Vec::new();
+        let mut delta: Matrix<STATES> = [[0.; STATES]; STATES];
+        let mut largest = start.map(f64::abs);
+        let mut widen = |state: &[f64; STATES]| {
+            for (size, x) in largest.iter_mut().zip(state) {
+                *size = size.max(x.abs());
+            }
+        };
+        // Weights of the event that ended the last interval.
+        let mut event: Option<[f64; STATES]> = None;
         for (gates, time) in pattern {
-            self.follow(gates, *time, None, |interval, end| {
-                intervals.push(interval);
-                ends.push(match end {
+            self.follow(gates, *time, None, |interval, end, map| {
+                if let Some(previous) = intervals.last() {
+                    let state = &interval.start;
+                    widen(state);
+                    // An event that comes later by dt keeps the old rate for dt longer.
+                    if let Some(weight) = event {
+                        let before = previous.phase.mode().rate(state);
+                        let after = interval.phase.mode().rate(state);
+                        let speed = value(&weight, 0., &before);
+                        let terms: f64 =
+                            weight.iter().zip(&before).map(|(w, r)| (w * r).abs()).sum();
+                        // The output only grazes the level: the shift has no first order.
+                        if speed.abs() > 1e-9 * terms {
+                            let shift = std::array::from_fn(|i| {
+                                std::array::from_fn(|j| (after[i] - before[i]) * weight[j] / speed)
+                            });
+                            then(&mut delta, &shift);
+                        }
+                    }
+                }
+                then(&mut delta, &map.delta);
+                event = match end {
                     End::Time => None,
                     End::Event(weight) => Some(weight),
-                });
+                };
+                intervals.push(interval);
             })?;
         }
         let end = *self.state();
-        let mut delta: Matrix<STATES> = [[0.; STATES]; STATES];
-        // Apply (I + m) after (I + delta).
-        let mut then = |m: &Matrix<STATES>| {
-            let old = delta;
-            for (line, row) in delta.iter_mut().zip(m) {
-                for (j, value) in line.iter_mut().enumerate() {
-                    *value += row[j] + (0..STATES).map(|k| row[k] * old[k][j]).sum::<f64>();
-                }
-            }
-        };
-        let mut largest = start.map(f64::abs);
-        for (k, interval) in intervals.iter().enumerate() {
-            let mode = interval.phase.mode();
-            then(&mode.over(interval.duration)?.delta);
-            let last = intervals.get(k + 1).map_or(end, |next| next.start);
-            for (size, x) in largest.iter_mut().zip(last) {
-                *size = size.max(x.abs());
-            }
-            // An event that comes later by dt keeps the old rate for dt longer.
-            if let (Some(weight), Some(next)) = (ends[k], intervals.get(k + 1)) {
-                let (before, after) = (mode.rate(&last), next.phase.mode().rate(&last));
-                let speed = value(&weight, 0., &before);
-                let terms: f64 = weight.iter().zip(&before).map(|(w, r)| (w * r).abs()).sum();
-                // The output only grazes the level: the shift has no first order.
-                if speed.abs() > 1e-9 * terms {
-                    then(&std::array::from_fn(|i| {
-                        std::array::from_fn(|j| (after[i] - before[i]) * weight[j] / speed)
-                    }));
-                }
-            }
-        }
+        widen(&end);
         let closure = (0..STATES)
             .map(|i| (end[i] - start[i]).abs() / largest[i].max(f64::MIN_POSITIVE))
             .fold(0., f64::max);
