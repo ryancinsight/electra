@@ -7,6 +7,7 @@ mod error;
 mod flat;
 mod hierarchy;
 mod number;
+mod title;
 mod value;
 
 use crate::Circuit;
@@ -32,6 +33,9 @@ fn needs_elaboration(text: &str) -> bool {
 /// Supports R/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
 /// Part values are in base SI units and accept decimal or scientific notation with
 /// optional SPICE scale factors. Blank lines and whole-line `*` comments are accepted.
+/// The first line can be a title: see [`Circuit::title`]. A V or I card also takes the
+/// SPICE form `[DC value] [AC magnitude [degrees]]`. Its AC part has no effect here, and
+/// its DC value is zero when only the AC part is given.
 /// Use [`parse_file`] for relative includes.
 pub fn parse(text: &str) -> Result<Circuit, ParseError> {
     if needs_elaboration(text) {

@@ -5,7 +5,7 @@ mod parameters;
 mod source;
 mod template;
 
-use super::{Circuit, FileError, control};
+use super::{Circuit, FileError, control, title::title};
 use std::path::Path;
 
 pub(super) fn parse(text: &str, path: Option<&Path>) -> Result<Circuit, FileError> {
@@ -26,5 +26,6 @@ pub(super) fn parse(text: &str, path: Option<&Path>) -> Result<Circuit, FileErro
                 .map_err(|e| deck.error(s.at, e.message))?,
         );
     }
+    circuit.title = title(text).map(Into::into);
     Ok(circuit)
 }

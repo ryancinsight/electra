@@ -48,6 +48,7 @@ type Resistor = Branch<dimensions::ElectricConductance>;
 /// A checked, named circuit. Node zero is the reference.
 #[derive(Debug)]
 pub struct Circuit {
+    title: Option<Box<str>>,
     names: names::Names,
     part_names: names::Names,
     constraints: constraints::Constraints,
@@ -58,6 +59,16 @@ pub struct Circuit {
 }
 
 impl Circuit {
+    /// Title of the deck, which only its first line can hold.
+    ///
+    /// A first line without any trait of a card is a title: no digit in its first word, no
+    /// number, no node `0`, no parameter and no assignment. Any other first line is read as
+    /// a card, so that a mistake in it is reported. Begin a title that has such a trait
+    /// with `*`.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     /// Whether DC analysis requires the general modified nodal solver.
     pub fn requires_mna(&self) -> bool {
         !self.controlled.is_empty()
