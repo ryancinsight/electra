@@ -442,7 +442,15 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             excess.push(out);
         }
         let factor = Factor::new(a, size).ok_or(CircuitError::Floating)?;
-        let rows = rows.solve(&factor, nodes, first, most);
+        let mut rows = rows.solve(&factor, nodes, first, most);
+        // An inductor or a source drives its whole current through the network, also
+        // when no part with a current of its own takes it. A part beside that path
+        // carries nothing but its rounding.
+        let (weight, offset) = &mut rows.largest[CURRENT];
+        weight[caps..].iter_mut().for_each(|w| *w = w.max(1.));
+        *offset = steady
+            .iter()
+            .fold(*offset, |most, s| most.max(s.value.abs()));
         for (column, (weight, offset)) in response.iter_mut().zip(&excess) {
             factor.solve(column);
             for (k, [gain]) in column.iter().enumerate() {
@@ -517,7 +525,12 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         for (k, (curved, &piece)) in self.parts.curved.iter().zip(pieces).enumerate() {
             let axis = &self.curves[k];
             let row = (axis.weight, axis.offset);
-            let size = (axis.weight.map(f64::abs), axis.offset.abs());
+            // The limits are no finer than the rounding of the largest one, so a part
+            // that rests on a limit of zero stays there.
+            let size = (
+                axis.weight.map(f64::abs),
+                axis.offset.abs().max(curved.law.reach()),
+            );
             let [low, high] = curved.law.ends(piece.into());
             for (end, sign, next) in [(high, 1., piece + 1), (low, -1., piece.wrapping_sub(1))] {
                 if end.is_finite() {

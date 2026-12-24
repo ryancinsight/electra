@@ -467,6 +467,11 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let state = std::array::from_fn(|i| self.state[i] + change[i]);
         let wrong = phase.guards().find(|guard| {
             if interrupted {
+                // The jump of the currents says nothing about the curves, and such a
+                // pattern does not hold on any piece.
+                if matches!(guard.change, Change::Piece(..)) {
+                    return false;
+                }
                 let impulse = &guard.impulse;
                 let y = impulse.at(&self.state);
                 let noise = weighted(&impulse.weight, &self.noise)

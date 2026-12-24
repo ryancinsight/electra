@@ -459,3 +459,72 @@ fn random_bridges_balance_energy_on_their_curves() {
     }
     assert!(events > 2000, "{events} intervals");
 }
+
+/// Three coils that meet in one node keep their balance, also when one of them has a
+/// curve with a limit at zero and opens with its current at rounding level. A pattern
+/// that leaves a real current without a path is refused by its own name.
+#[test]
+fn curved_coils_meet_in_one_node() {
+    let build = || {
+        let mut net = SwitchedNetlist::new();
+        let [a, b, c, star] = [(); 4].map(|()| net.node());
+        net.voltage(a, GROUND, volt(5.)).unwrap();
+        let gate = net.switch(a, b, ohm(0.5)).unwrap();
+        net.resistor(b, GROUND, ohm(100.)).unwrap();
+        net.resistor(c, GROUND, ohm(3.)).unwrap();
+        let limits = [(-0.6, 1e-7), (0., 4e-7), (0.2, 1.3e-6)].map(|(i, l)| (amp(i), henry(l)));
+        let curve = InductanceCurve::steps(henry(3e-6), &limits).unwrap();
+        let first = net.nonlinear_inductor(b, star, &curve).unwrap();
+        net.nonlinear_inductor(star, c, &curve).unwrap();
+        net.inductor(star, GROUND, henry(4e-7)).unwrap();
+        (net, gate, first)
+    };
+    let (net, gate, first) = build();
+    let circuit = net.prepare::<3>().unwrap();
+    let mut run = circuit.run([0.; 3]).unwrap();
+    for k in 0..200 {
+        let closed = [gate];
+        let gates = circuit.gates(if k % 2 == 0 { &closed } else { &[] });
+        run.advance(&gates, sec(3e-7), |i| {
+            let [a, b, c] = i.start;
+            assert!((a - b - c).abs() < 1e-12, "{a} A into {b} A and {c} A");
+        })
+        .unwrap();
+    }
+    // Without the resistor that takes it over, the current of the first coil stops.
+    let mut net = SwitchedNetlist::new();
+    let [rail, node] = [(); 2].map(|()| net.node());
+    net.voltage(rail, GROUND, volt(5.)).unwrap();
+    let gate = net.switch(rail, node, ohm(0.5)).unwrap();
+    let limits = [(amp(0.), henry(4e-7))];
+    let curve = InductanceCurve::steps(henry(3e-6), &limits).unwrap();
+    net.nonlinear_inductor(node, GROUND, &curve).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut run = circuit.run([0.]).unwrap();
+    run.advance(&circuit.gates(&[gate]), sec(1e-6), |_| {})
+        .unwrap();
+    let off = run.advance(&circuit.gates(&[]), sec(1e-6), |_| {});
+    assert_eq!(off, Err(CircuitError::InterruptedCurrent));
+    let _ = first;
+}
+
+/// A circuit that only one diode ties to the reference. Nothing returns through the
+/// diode, so its current is zero and not the rounding of the coil beside it.
+#[test]
+fn a_single_diode_to_the_reference_carries_nothing() {
+    let mut net = SwitchedNetlist::new();
+    let [a, b, c] = [(); 3].map(|()| net.node());
+    net.voltage(b, a, volt(-5.984)).unwrap();
+    net.capacitor(b, c, farad(1.6e-9)).unwrap();
+    net.inductor(c, b, henry(2.26e-6)).unwrap();
+    net.resistor(c, b, ohm(0.74185)).unwrap();
+    net.resistor(a, c, ohm(3.6174)).unwrap();
+    let tie = net.diode(GROUND, b, volt(0.38578), ohm(0.039416)).unwrap();
+    let circuit = net.prepare::<2>().unwrap();
+    let mut run = circuit.run([0.; 2]).unwrap();
+    run.advance(&circuit.gates(&[]), sec(1e-6), |i| {
+        let amps = i.phase.current(tie).unwrap().at(&i.start).into_base();
+        assert_eq!(amps, 0.);
+    })
+    .unwrap();
+}

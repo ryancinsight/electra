@@ -215,6 +215,10 @@ impl Law {
     pub(super) fn slope(&self, piece: usize) -> f64 {
         self.0[piece].slope
     }
+    /// Largest magnitude of a limit.
+    pub(super) fn reach(&self) -> f64 {
+        self.0[1..].iter().fold(0., |a, p| a.max(p.low.abs()))
+    }
     /// Smallest slope of all pieces.
     pub(super) fn least(&self) -> f64 {
         self.0.iter().fold(f64::INFINITY, |a, p| a.min(p.slope))
