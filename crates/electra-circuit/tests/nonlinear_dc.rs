@@ -270,6 +270,46 @@ fn breakdown_regulator() {
     below(worst, [1e-8, 1e-8, 1e-9]);
 }
 
+/// Breakdown diodes far beyond their voltage behind small resistors. The slope of the ideal
+/// breakdown current leaves the range of numbers on the way to these solutions.
+#[test]
+fn breakdown_diodes_behind_small_resistors() {
+    for (breakdown, series) in [(3.3, 2.), (5.1, 10.), (12., 0.5)] {
+        let part = silicon(1e-14, 1.).with_breakdown(volt(breakdown), ampere(5e-3), number(1.));
+        let zener = DiodeModel::new(part.unwrap())
+            .with_series(ohm(series))
+            .unwrap();
+        for resistance in [0.1, 1., 47.] {
+            let deck = format!("VIN in 0 0\nR1 in a {resistance}");
+            let mut net = NonlinearCircuit::new(parse(&deck).unwrap());
+            net.diode("D1", ["0", "a"], &zener).unwrap();
+            for step in 0..200 {
+                // Every point starts from rest.
+                let supply = breakdown + 0.253 * f64::from(step);
+                let range = LinearSweep {
+                    start: volt(supply),
+                    stop: volt(supply),
+                    step: volt(1.),
+                };
+                let mut sweep = net
+                    .sweep_source("VIN", SweepRange::Voltage(range), NewtonOptions::default())
+                    .unwrap();
+                let point = match sweep.next_point() {
+                    Ok(point) => point.unwrap().result,
+                    Err(error) => panic!("{breakdown} {resistance}: {error}"),
+                };
+                let across = point.voltage("a").unwrap().into_base();
+                let current = (supply - across) / resistance;
+                let ideal = across - series * current;
+                assert!(
+                    current >= 0. && ideal < breakdown + 0.3,
+                    "{supply} {across}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn half_bridge_in_both_directions() {
     let spec = PowerMosfetSpec {

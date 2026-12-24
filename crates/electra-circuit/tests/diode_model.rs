@@ -16,7 +16,7 @@ fn layer() -> DepletionSpec {
 }
 
 fn fast(temperature: ThermodynamicTemperature) -> DiodeModel {
-    let reference = kelvin(27.);
+    let reference = kelvin(40.);
     let law = SaturationLaw {
         reference,
         ..SaturationLaw::silicon()
@@ -111,6 +111,28 @@ fn breakdown_acts_behind_the_series_resistance() {
     }
     let stored = zener().charge(volt(-5.2)).unwrap().charge.into_base();
     assert!((stored + 1e-18).abs() < 1e-24);
+}
+
+/// Far beyond the breakdown the slope of the ideal current leaves the range of numbers
+/// before the current does. The series resistance still sets the current.
+#[test]
+fn breakdown_with_an_overflowing_slope_keeps_the_resistor_law() {
+    for (breakdown, emission, resistance) in [(3.3, 1., 2.), (5.1, 1., 10.), (12., 0.8, 0.5)] {
+        let junction = JunctionDiode::new(ampere(1e-14), number(1.), kelvin(27.)).unwrap();
+        let zener = junction
+            .with_breakdown(volt(breakdown), ampere(5e-3), number(emission))
+            .unwrap();
+        let diode = DiodeModel::new(zener).with_series(ohm(resistance)).unwrap();
+        for step in 0..=40_000 {
+            let v = -breakdown - 1e-3 * f64::from(step);
+            let current = diode.at(volt(v)).unwrap().current.into_base();
+            let across = diode.junction_voltage(volt(v)).unwrap().into_base();
+            assert!(
+                (across + resistance * current - v).abs() < 1e-9,
+                "{v} {current:e}"
+            );
+        }
+    }
 }
 
 /// The charge is the integral of the capacitance, also across the bend and for a grading of

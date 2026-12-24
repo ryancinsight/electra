@@ -3,7 +3,7 @@ use electra_circuit::ElectricPotential;
 use electra_metis_probe::workbench::DcCurves;
 use iris::view::SeriesView;
 use metis_platform::{
-    Color, Framebuffer, draw_line,
+    Framebuffer, draw_line, palette,
     typeface::{TextStyle, draw_text},
 };
 
@@ -70,8 +70,8 @@ fn panel<Y>(
     draw_text(frame, left, 297, &format!("{low:.3e} .. {high:.3e}"), style);
     let top = 322;
     let right = left + width - 12;
-    draw_line(frame, (left, top), (left, bottom), Color::GRAY);
-    draw_line(frame, (left, bottom), (right, bottom), Color::GRAY);
+    draw_line(frame, (left, top), (left, bottom), palette::GRAY);
+    draw_line(frame, (left, bottom), (right, bottom), palette::GRAY);
     let mut previous = None;
     for (x, y) in series.iter() {
         let dx = if x1 == x0 {
@@ -89,9 +89,9 @@ fn panel<Y>(
             bottom - (dy * f64::from(bottom - top)).round() as i32,
         );
         if let Some(start) = previous {
-            draw_line(frame, start, point, Color::GREEN);
+            draw_line(frame, start, point, palette::GREEN);
         } else {
-            frame.set_pixel(point.0, point.1, Color::GREEN);
+            frame.set_pixel(point.0, point.1, palette::GREEN);
         }
         previous = Some(point);
     }
@@ -102,7 +102,7 @@ mod tests {
     use super::*;
     use electra_circuit::ElectricCurrent;
     use iris::view::Axis;
-    use metis_platform::typeface::TextSize;
+    use metis_platform::{Color, typeface::TextSize};
 
     #[test]
     fn native_frame_draws_voltage_peak_and_constant_signed_current_from_iris_samples() {
@@ -125,8 +125,12 @@ mod tests {
             (795, 428),
             (930, 428),
         ] {
-            assert_eq!(frame.get_pixel(x, y), Color::GREEN, "sample pixel {x},{y}");
+            assert_eq!(
+                frame.get_pixel(x, y),
+                palette::GREEN,
+                "sample pixel {x},{y}"
+            );
         }
-        assert_ne!(frame.get_pixel(515, 428), Color::GREEN);
+        assert_ne!(frame.get_pixel(515, 428), palette::GREEN);
     }
 }
