@@ -4,6 +4,7 @@ mod error;
 mod excellon;
 mod export;
 mod gerber;
+mod nearby;
 mod snapshot;
 mod verify;
 
