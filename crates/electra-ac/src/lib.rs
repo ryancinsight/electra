@@ -12,6 +12,7 @@
 //! # Ok::<(), electra_ac::AcError>(())
 //! ```
 pub mod conductor;
+pub mod dielectric;
 mod error;
 pub mod interconnect;
 mod ladder;
