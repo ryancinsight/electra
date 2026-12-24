@@ -88,8 +88,8 @@
 
 use aequitas::systems::si::quantities::{
     Angle, BeamFlexuralRigidity, ElasticModulus, ElectricDipoleMoment, ElectricFieldStrength,
-    ElectricPotential, Energy, Force, Length, LengthPerElectricPotential, SecondMomentOfArea,
-    Torque,
+    ElectricPotential, Energy, Force, Length, LengthPerElectricPotential, Permittivity,
+    SecondMomentOfArea, Torque,
 };
 use core::fmt;
 
@@ -97,7 +97,7 @@ use core::fmt;
 /// in a bimorph beam evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeamError {
-    /// A length, thickness, width or modulus is not finite and positive
+    /// A length, thickness, width or material constant is not finite and positive
     /// (the substrate may have zero thickness; see
     /// [`BimorphSpec::substrate_root`]).
     Geometry,
@@ -258,6 +258,8 @@ pub struct Bimorph {
     substrate_root: f64,
     piezo_taper: Taper,
     substrate_taper: Taper,
+    /// `k^2 / (1 - k^2)` of the layers, zero while their permittivity is unknown.
+    stiffening: f64,
 }
 
 impl Bimorph {
@@ -273,6 +275,7 @@ impl Bimorph {
             substrate_root: spec.substrate_root.into_base(),
             piezo_taper: spec.piezo_taper,
             substrate_taper: spec.substrate_taper,
+            stiffening: 0.,
         };
         let positive = |v: f64| v.is_finite() && v > 0.0;
         if !positive(beam.length)
@@ -293,9 +296,39 @@ impl Bimorph {
         Ok(beam)
     }
 
+    /// The same beam with the permittivity of its piezoelectric layers at constant
+    /// stress.
+    ///
+    /// The electrodes fix the mean field of a layer. Bending strains one side of the
+    /// layer more than the other, and the field varies across it to keep the electric
+    /// displacement uniform. This stiffens each layer against bending about its own
+    /// middle by `1 / (1 - k^2)` with `k^2 = d_31^2 Y_p / eps`. The source papers take
+    /// the field as uniform. For two bare layers with `k^2 = 0.15` the rigidity rises
+    /// by 4 %.
+    pub fn with_permittivity(mut self, permittivity: Permittivity) -> Result<Self, BeamError> {
+        let coupling =
+            self.d31 * self.d31 * self.piezo_modulus.into_base() / permittivity.into_base();
+        if !(coupling > 0. && coupling < 1.) {
+            return Err(BeamError::Geometry);
+        }
+        self.stiffening = coupling / (1. - coupling);
+        Ok(self)
+    }
+
     /// Beam length.
     pub fn length(&self) -> Length {
         Length::from_base(self.length)
+    }
+
+    /// Beam width.
+    pub fn width(&self) -> Length {
+        Length::from_base(self.width)
+    }
+
+    /// Permittivity of the layers at constant strain along the beam, in F/m, for the
+    /// permittivity at constant stress.
+    pub(super) fn clamped_permittivity(&self, free: Permittivity) -> f64 {
+        free.into_base() - self.d31 * self.d31 * self.piezo_modulus.into_base()
     }
 
     /// Piezoelectric layer thickness at normalised station `s_bar`.
@@ -318,7 +351,8 @@ impl Bimorph {
         // Second moments of area about the shared neutral axis.
         let substrate = SecondMomentOfArea::from_base(self.width * ts.powi(3) / 12.0);
         let piezo = SecondMomentOfArea::from_base(
-            self.width * (tp.powi(3) / 6.0 + tp * (ts + tp).powi(2) / 2.0),
+            self.width
+                * (tp.powi(3) / 6.0 * (1.0 + self.stiffening) + tp * (ts + tp).powi(2) / 2.0),
         );
         // Each layer pushes with Y d31 E b tp at the arm (ts + tp) / 2.
         let moment = self.piezo_modulus.into_base() * self.width * self.d31 * tp * (ts + tp);
@@ -437,6 +471,8 @@ pub struct StationSample {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BeamSolution {
     stations: Vec<StationSample>,
+    /// Curvature at each station.
+    curvature: Vec<f64>,
     length: f64,
 }
 
@@ -444,6 +480,23 @@ impl BeamSolution {
     /// Centreline stations from clamped end to free end.
     pub fn stations(&self) -> &[StationSample] {
         &self.stations
+    }
+
+    /// Integral of a section value times the curvature over the arc, by Simpson's rule.
+    pub(super) fn integrate(&self, mut value: impl FnMut(f64) -> f64) -> f64 {
+        let last = self.curvature.len() - 1;
+        let sum: f64 = (0..=last)
+            .map(|i| {
+                let weight = match i {
+                    0 => 1.,
+                    _ if i == last => 1.,
+                    _ if i % 2 == 1 => 4.,
+                    _ => 2.,
+                };
+                weight * value(i as f64 / last as f64) * self.curvature[i]
+            })
+            .sum();
+        sum * self.length / (3. * last as f64)
     }
 
     /// Vertical tip displacement (the free displacement when the only
@@ -717,7 +770,9 @@ pub fn solve(
     let end = shooting.solve(load.tip_force.into_base())?;
     let h = beam.length / config.intervals as f64;
     let mut stations = Vec::with_capacity(config.intervals + 1);
-    shooting.integrate(end.level, end.force, end.clamp, |i, state, _| {
+    let mut curvature = Vec::with_capacity(config.intervals + 1);
+    shooting.integrate(end.level, end.force, end.clamp, |i, state, bend| {
+        curvature.push(bend);
         stations.push(StationSample {
             s: Length::from_base(i as f64 * h),
             x: Length::from_base(state[2]),
@@ -727,6 +782,7 @@ pub fn solve(
     });
     Ok(BeamSolution {
         stations,
+        curvature,
         length: beam.length,
     })
 }
