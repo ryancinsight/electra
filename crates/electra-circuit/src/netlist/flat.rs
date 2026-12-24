@@ -41,7 +41,10 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         }
         let err = |msg| ParseError::new(line, msg);
         let card = Device::read(name, fields).map_err(err)?;
-        let value = card.unit.value(card.magnitude).map_err(err)?;
+        let value = match card.magnitude {
+            super::device::Magnitude::Token(token) => card.unit.value(token).map_err(err)?,
+            super::device::Magnitude::Value(base) => card.unit.base(base),
+        };
         let mut intern = |label| {
             let key = fold(label);
             if let Some(&id) = nodes.get(key.as_ref()) {
@@ -56,7 +59,9 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             .input
             .map(|n| Ok(intern(n)), |s| Ok(s.to_owned()))
             .map_err(err)?;
-        builder.emit(name.into(), a, b, input, value).map_err(err)?;
+        builder
+            .emit(name.into(), a, b, input, value, card.waveform)
+            .map_err(err)?;
     }
     drop((names, nodes));
     let mut circuit = builder.finish(

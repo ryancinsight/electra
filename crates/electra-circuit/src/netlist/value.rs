@@ -46,7 +46,11 @@ impl Unit {
     pub fn value(self, token: &str) -> Result<Value, String> {
         let value = magnitude(token)
             .ok_or_else(|| format!("invalid finite {} magnitude '{token}'", self.symbol()))?;
-        Ok(match self {
+        Ok(self.base(value))
+    }
+    /// The typed value of an already-parsed base-unit magnitude.
+    pub fn base(self, value: f64) -> Value {
+        match self {
             Self::Gain => Value::Gain(Dimensionless::from_base(value)),
             Self::Siemens => Value::Conductance(ElectricConductance::from_base(value)),
             Self::Ohm => Value::Resistance(ElectricalImpedance::from_base(value)),
@@ -55,7 +59,7 @@ impl Unit {
             Self::Second => Value::Time(Time::from_base(value)),
             Self::Farad => Value::Capacitance(Capacitance::from_base(value)),
             Self::Henry => Value::Inductance(Inductance::from_base(value)),
-        })
+        }
     }
 }
 

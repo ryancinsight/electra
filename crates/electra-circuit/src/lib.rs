@@ -44,6 +44,9 @@ struct Part {
     positive: usize,
     negative: usize,
     element: Element,
+    /// A SIN, PULSE or PWL specification on an independent source, read by
+    /// the transient analysis. DC analyses use the element's DC value.
+    waveform: Option<netlist::waveform::Waveform>,
 }
 
 type Resistor = Branch<dimensions::ElectricConductance>;

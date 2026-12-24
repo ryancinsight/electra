@@ -1,4 +1,4 @@
-use super::{device::Input, fold, value::Value};
+use super::{device::Input, fold, value::Value, waveform::Waveform};
 use crate::device::Controlled;
 use crate::{
     Capacitance, Circuit, ElectricConductance, ElectricalImpedance, Element, Inductance, Part,
@@ -45,6 +45,7 @@ impl Builder {
         negative: usize,
         input: Input<usize, String>,
         value: Value,
+        waveform: Option<Waveform>,
     ) -> Result<(), String> {
         if positive == negative {
             return Err(format!("{name}: element endpoints must differ"));
@@ -108,11 +109,19 @@ impl Builder {
                 Element::Controlled(slot)
             }
         };
+        if waveform.is_some()
+            && !matches!(element, Element::Voltage { .. } | Element::Current { .. })
+        {
+            return Err(format!(
+                "{name}: a waveform specification belongs to an independent source"
+            ));
+        }
         self.parts.push(Part {
             name,
             positive,
             negative,
             element,
+            waveform,
         });
         Ok(())
     }

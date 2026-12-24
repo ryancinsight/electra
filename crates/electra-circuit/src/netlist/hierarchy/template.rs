@@ -6,9 +6,10 @@ use super::{
 };
 use crate::netlist::{
     FileError,
-    device::{Device, Input},
+    device::{Device, Input, Magnitude},
     fold,
     value::Value,
+    waveform::Waveform,
 };
 use std::{
     borrow::Cow,
@@ -21,6 +22,7 @@ pub(super) enum Operation<'a> {
         nodes: [usize; 2],
         value: Operand,
         input: Input<usize, &'a str>,
+        waveform: Option<Waveform>,
     },
     Instance {
         target: usize,
@@ -127,14 +129,19 @@ impl<'a> Template<'a> {
                         },
                     )
                     .map_err(err)?;
-                let value =
-                    Operand::bind(card.magnitude, card.unit, &block.params, false).map_err(err)?;
+                let value = match card.magnitude {
+                    Magnitude::Token(token) => {
+                        Operand::bind(token, card.unit, &block.params, false).map_err(err)?
+                    }
+                    Magnitude::Value(base) => Operand::Constant(card.unit.base(base)),
+                };
                 direct.parts += 1;
                 direct.resistors += usize::from(name.as_bytes()[0].eq_ignore_ascii_case(&b'R'));
                 Operation::Device {
                     nodes: ports,
                     input,
                     value,
+                    waveform: card.waveform,
                 }
             };
             template.cards.push(Card {
