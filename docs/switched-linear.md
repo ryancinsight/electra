@@ -4,6 +4,26 @@
 
 Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor voltages in V, inductor currents in A). `over` returns the affine map of the state across a duration. `then` composes maps in time order. `periodic_state` returns the start state that a pattern reproduces, for a full period or for half a period of a half-wave symmetric drive. `square_integral` integrates the square of a linear output, which gives the energy a resistance dissipates.
 
+## Circuits from parts
+
+`transient::circuit::SwitchedNetlist` builds the modes from parts, so no state matrix is written by hand. It takes resistors, capacitors, inductors with mutual coupling, voltage and current sources, switches, current-limited switches, diodes and piezoelectric elements, all with Aequitas quantities. `prepare` checks the connections and picks the states: the voltages of the capacitors that close no loop of capacitors, in construction order, then every inductor current.
+
+- `run` follows a gate pattern. A diode that starts or stops and a switch that enters or leaves its current limit are found by the solver at their exact instants. `until` ends a step when a voltage or current crosses a level.
+- `periodic` solves for the periodic state by Newton's method. The sensitivity includes the shift of every event, so a slow output filter does not slow the search.
+- `Phase::voltage` and `Phase::current` return typed outputs, and `energy` integrates the energy that a part takes up. The energies of all parts and the change of `stored_energy` add up to zero.
+
+The current of an inductor that loses its path when a switch opens returns `CircuitError::InterruptedCurrent`. Add the capacitance of the switch, a diode or a snubber.
+
+A diode is a forward voltage and a series resistance without reverse recovery. A limited switch is a resistance up to its limit and a constant current beyond. Capacitors and inductors are linear.
+
+### How the equations are found
+
+For one conduction pattern the capacitor voltages and inductor currents are known, so the rest is a resistive network. Its solution gives the capacitor currents and inductor voltages, and with them `dx/dt = A x + b`. A capacitor that closes a loop adds its value to the charge matrix of the others. A group of nodes that only inductors reach has no current balance of its own; the derivative of that balance takes its place.
+
+The conducting set follows Murty's rule for complementarity problems: change the first violated condition until none is left. A condition at its limit is decided by its first derivative that is not zero, and an interrupted inductor current by the sign of the voltage impulse it makes.
+
+A passive network with constant sources cannot raise the stored-energy norm of `dx/dt`. That bounds how far an output can move, so the event search passes over quiet stretches also when a switch node is a million times faster than the pattern.
+
 ## Method
 
 The matrix exponential uses a Taylor series on a base step of norm at most 0.25 and repeated doubling. The map stores `exp(A h) - I`, so short steps keep their relative accuracy. States are balanced with powers of two, because `1/C` and `1/L` differ by many orders. Energy integrals are split at doubling times and measured from the state at each split, so a small ripple around a settled state keeps its accuracy. The periodic state is a direct solve with partial pivoting; it does not iterate over cycles.
@@ -18,17 +38,19 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 `crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map. Where the output may reach the level, the step is written as a polynomial in the Bernstein basis and split until its coefficients settle the sign, so close pairs of crossings are not missed. Values below the rounding level of the terms that add up in the output, about 1e-13 of their size, count as zero. That level grows by a hundredth per scan step to cover drift in modes that keep their energy. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
 
-To find a periodic state with events, solve the pattern for trial durations, take the event times from that state and repeat until they settle.
+For a circuit built from parts, `run` and `periodic` do this for every diode, current limit and level.
 
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
 - `crossing` returns `ModeError::Interval` when the horizon needs more than 1e8 steps of a quarter of the inverse balanced norm.
-- Every element is linear within a mode. Represent a switch by its on-resistance.
+- Every element is linear within a mode. Represent a switch by its on-resistance, and a current limit by a limited switch.
 - A pattern with a conserved quantity has no unique periodic state and returns `ModeError::Singular`. A pattern whose slowest decay per period is below the rounding level returns the same error. The test uses an estimate of the rounding error, not a bound, so close to that level it can err either way, most of all when capacitances or inductances span many decades. To test a pattern that close, compose it again with each interval split into two unequal parts and compare the two periodic states. Applying the map to the result is not a test, because the map carries the rounding error that produced the state.
 - Rounding is relative to the larger of the start and end states.
 
 ## Verification
+
+`crates/electra-circuit/tests/switched_circuit.rs` checks circuits built from parts: the piezo part against `piezo_mode`, a loop of three capacitors and a current-limited charge against closed forms, a buck converter in both conduction modes against its conversion ratio, and a flyback and 25 random circuits against their energy balance. `examples/switched/limited-pulser.cir` is a current-limited half bridge with clamp diodes, a series inductor and a two-mode element. Over three periods the voltages and currents stay within 3e-6 of full scale of ngspice-42 with 10 ps gate edges.
 
 `crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
 

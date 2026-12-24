@@ -1,0 +1,547 @@
+//! Assembled switched circuits against closed forms, energy balance and the
+//! hand-derived piezo equations.
+use aequitas::systems::si::quantities::Energy;
+use electra_ac::{
+    Frequency,
+    piezo::{BvdLoad, MotionalBranch},
+};
+use electra_circuit::{
+    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    transient::{
+        Capacitance, Inductance, LinearMode, PortDrive, Time,
+        circuit::{
+            CircuitError, Element, GROUND, Node, Probe, SwitchState, SwitchedCircuit,
+            SwitchedNetlist,
+        },
+        piezo_mode,
+    },
+};
+use std::f64::consts::{PI, TAU};
+
+fn ohm(v: f64) -> ElectricalImpedance {
+    ElectricalImpedance::from_base(v)
+}
+fn volt(v: f64) -> ElectricPotential {
+    ElectricPotential::from_base(v)
+}
+fn amp(v: f64) -> ElectricCurrent {
+    ElectricCurrent::from_base(v)
+}
+fn farad(v: f64) -> Capacitance {
+    Capacitance::from_base(v)
+}
+fn henry(v: f64) -> Inductance {
+    Inductance::from_base(v)
+}
+fn sec(v: f64) -> Time {
+    Time::from_base(v)
+}
+fn close(a: f64, b: f64, tolerance: f64) {
+    assert!((a - b).abs() <= tolerance * b.abs(), "{a:e} against {b:e}");
+}
+
+#[test]
+fn piezo_part_reproduces_the_hand_derived_port() {
+    let hz = Frequency::from_base;
+    let load = BvdLoad::with_modes(
+        farad(250e-12),
+        [
+            MotionalBranch::resonant(farad(83e-12), hz(2e6), 3.).unwrap(),
+            MotionalBranch::resonant(farad(9e-12), hz(6.1e6), 20.).unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut net = SwitchedNetlist::new();
+    let (rail, plate) = (net.node(), net.node());
+    net.voltage(rail, GROUND, volt(10.)).unwrap();
+    let gate = net.switch(rail, plate, ohm(50.)).unwrap();
+    let element = net.piezo(plate, GROUND, &load).unwrap();
+    let circuit: SwitchedCircuit<5> = net.prepare().unwrap();
+    // The assembled state is [v, vm1, vm2, i1, i2]; the port has [v, i1, vm1, i2, vm2].
+    let order = [0, 2, 4, 1, 3];
+    for (closed, drive) in [
+        (vec![], PortDrive::Open),
+        (
+            vec![gate],
+            PortDrive::Source {
+                voltage: volt(10.),
+                resistance: ohm(50.),
+            },
+        ),
+    ] {
+        let phase = circuit.phase(&circuit.gates(&closed)).unwrap();
+        let port: LinearMode<5> = piezo_mode(&load, drive).unwrap();
+        let x = [4., -1., 0.5, 3e-3, -2e-3];
+        let y = [x[0], x[3], x[1], x[4], x[2]];
+        for t in [1e-9, 130e-9, 5e-6] {
+            let a = phase.mode().over(sec(t)).unwrap().apply(&x).unwrap();
+            let b = port.over(sec(t)).unwrap().apply(&y).unwrap();
+            for (k, &j) in order.iter().enumerate() {
+                assert!((a[k] - b[j]).abs() < 1e-12 * (1. + b[j].abs()));
+            }
+        }
+    }
+    let phase = circuit.phase(&circuit.gates(&[gate])).unwrap();
+    let i = phase.current(element.motion[1]).unwrap();
+    assert_eq!(i.at(&[0., 0., 0., 0., 7.]).into_base(), 7.);
+}
+
+#[test]
+fn capacitor_loops_share_charge() {
+    // 100 pF from a to ground, 40 pF from b to ground, 60 pF between them: a loop.
+    let mut net = SwitchedNetlist::new();
+    let (a, b) = (net.node(), net.node());
+    let first = net.capacitor(a, GROUND, farad(100e-12)).unwrap();
+    let second = net.capacitor(b, GROUND, farad(40e-12)).unwrap();
+    let bridge = net.capacitor(a, b, farad(60e-12)).unwrap();
+    let r = net.resistor(a, GROUND, ohm(1e3)).unwrap();
+    assert_eq!(
+        net.clone().prepare::<3>().unwrap_err(),
+        CircuitError::States { needed: 2 }
+    );
+    let circuit = net.prepare::<2>().unwrap();
+    let mut x = circuit.rest();
+    circuit.set_voltage(&mut x, first, volt(5.)).unwrap();
+    circuit.set_voltage(&mut x, second, volt(3.)).unwrap();
+    assert_eq!(
+        circuit.set_voltage(&mut x, bridge, volt(1.)),
+        Err(CircuitError::State)
+    );
+    // b floats: its charge stays. a sees 100 + 60 || 40 = 124 pF.
+    let gates = circuit.gates(&[]);
+    let t = 200e-9;
+    let end = circuit.advance(&gates, x, sec(t)).unwrap();
+    let decay = (-t / (1e3 * 124e-12)).exp();
+    close(end[0], 5. * decay, 1e-13);
+    close(end[1], 3. + 0.6 * (end[0] - 5.), 1e-13);
+    let phase = circuit.phase(&gates).unwrap();
+    // The bridge current is 24 pF dva/dt and enters b.
+    let i = phase.current(bridge).unwrap().at(&x).into_base();
+    close(i, 24e-12 * phase.mode().rate(&x)[0], 1e-13);
+    close(phase.current(second).unwrap().at(&x).into_base(), i, 1e-13);
+    let lost = circuit.stored_energy(&x) - circuit.stored_energy(&end);
+    close(
+        phase.energy(r, &x, sec(t)).unwrap().into_base(),
+        lost.into_base(),
+        1e-12,
+    );
+}
+
+#[test]
+fn current_limit_ramps_then_settles() {
+    // 60 V through 5 ohm limited to 1.2 A into 1 nF: a ramp until 6 V are left.
+    let mut net = SwitchedNetlist::new();
+    let (rail, out) = (net.node(), net.node());
+    let supply = net.voltage(rail, GROUND, volt(60.)).unwrap();
+    let gate = net.limited_switch(rail, out, ohm(5.), amp(1.2)).unwrap();
+    let load = net.capacitor(out, GROUND, farad(1e-9)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut run = circuit.run([0.]).unwrap();
+    let mut seen = Vec::new();
+    let gates = circuit.gates(&[gate]);
+    let mut supplied = 0.;
+    let mut heat = 0.;
+    run.advance(&gates, sec(100e-9), |i| {
+        seen.push((i.phase.conduction().switch(gate), i.duration.into_base()));
+        supplied -= i.energy(supply).unwrap().into_base();
+        heat += i.energy(gate).unwrap().into_base();
+    })
+    .unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, SwitchState::Forward);
+    close(seen[0].1, 54. * 1e-9 / 1.2, 1e-12);
+    assert_eq!(seen[1].0, SwitchState::Closed);
+    let v = 60. - 6. * (-(100e-9 - seen[0].1) / 5e-9_f64).exp();
+    close(run.state()[0], v, 1e-13);
+    close(supplied, 60. * 1e-9 * v, 1e-12);
+    close(heat, supplied - 0.5e-9 * v * v, 1e-12);
+    let _ = load;
+    // The reverse limit mirrors it.
+    let mut net = SwitchedNetlist::new();
+    let (rail, out) = (net.node(), net.node());
+    net.voltage(rail, GROUND, volt(-60.)).unwrap();
+    let gate = net.limited_switch(rail, out, ohm(5.), amp(1.2)).unwrap();
+    net.capacitor(out, GROUND, farad(1e-9)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let end = circuit
+        .advance(&circuit.gates(&[gate]), [0.], sec(100e-9))
+        .unwrap();
+    close(end[0], -v, 1e-13);
+}
+
+#[test]
+fn resonant_transition_ends_at_zero_current() {
+    // An inductor closed onto a charged capacitor through a small loss rings half a cycle.
+    let (l, c, r, v0) = (2e-6, 400e-12, 2., 50.);
+    let mut net = SwitchedNetlist::new();
+    let (plate, coil) = (net.node(), net.node());
+    let store = net.capacitor(plate, GROUND, farad(c)).unwrap();
+    let gate = net.switch(plate, coil, ohm(r)).unwrap();
+    let leg = net.inductor(coil, GROUND, henry(l)).unwrap();
+    let circuit = net.prepare::<2>().unwrap();
+    let mut x = circuit.rest();
+    circuit.set_voltage(&mut x, store, volt(v0)).unwrap();
+    let mut run = circuit.run(x).unwrap();
+    let t = run
+        .until(
+            &circuit.gates(&[gate]),
+            Probe::Current(leg.into()),
+            0.,
+            sec(1e-6),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap()
+        .into_base();
+    let alpha = r / (2. * l);
+    let w = (1. / (l * c) - alpha * alpha).sqrt();
+    close(t, PI / w, 1e-12);
+    close(run.state()[0], -v0 * (-alpha * PI / w).exp(), 1e-12);
+    // The switch then opens at rounding-level current, and the node holds its voltage.
+    let held = run.state()[0];
+    run.advance(&circuit.gates(&[]), sec(1e-6), |_| {}).unwrap();
+    close(run.state()[0], held, 1e-15);
+    assert!(run.state()[1].abs() < 1e-14);
+}
+
+#[test]
+fn opening_a_live_inductor_is_an_error_without_a_path() {
+    let build = |diode: bool| {
+        let mut net = SwitchedNetlist::new();
+        let (rail, swing) = (net.node(), net.node());
+        net.voltage(rail, GROUND, volt(10.)).unwrap();
+        let gate = net.switch(rail, swing, ohm(1.)).unwrap();
+        net.inductor(swing, GROUND, henry(1e-3)).unwrap();
+        if diode {
+            net.diode(GROUND, swing, volt(0.5), ohm(0.1)).unwrap();
+        }
+        (net.prepare::<1>().unwrap(), gate)
+    };
+    for diode in [false, true] {
+        let (circuit, gate) = build(diode);
+        let mut run = circuit.run([0.]).unwrap();
+        run.advance(&circuit.gates(&[gate]), sec(1e-3), |_| {})
+            .unwrap();
+        let i0 = run.state()[0];
+        let off = run.advance(&circuit.gates(&[]), sec(1e-2), |_| {});
+        if diode {
+            // i falls from i0 toward -0.5 V / 0.1 ohm and stops at zero.
+            off.unwrap();
+            assert!(i0 > 6. && run.state()[0].abs() < 1e-12);
+        } else {
+            assert_eq!(off, Err(CircuitError::InterruptedCurrent));
+        }
+    }
+}
+
+struct Converter<const N: usize> {
+    circuit: SwitchedCircuit<N>,
+    gate: electra_circuit::transient::circuit::Switch,
+    parts: Vec<Element>,
+}
+
+fn buck(load: f64) -> Converter<2> {
+    let mut net = SwitchedNetlist::new();
+    let (bus, swing, out) = (net.node(), net.node(), net.node());
+    let supply = net.voltage(bus, GROUND, volt(12.)).unwrap();
+    let gate = net.switch(bus, swing, ohm(1e-3)).unwrap();
+    let free = net.diode(GROUND, swing, volt(0.), ohm(1e-3)).unwrap();
+    net.inductor(swing, out, henry(20e-6)).unwrap();
+    net.capacitor(out, GROUND, farad(200e-6)).unwrap();
+    let r = net.resistor(out, GROUND, ohm(load)).unwrap();
+    Converter {
+        circuit: net.prepare().unwrap(),
+        gate,
+        parts: vec![supply.into(), gate.into(), free.into(), r.into()],
+    }
+}
+
+#[test]
+fn buck_reaches_the_textbook_ratio_in_both_modes() {
+    // 100 kHz, 25 % duty. The mode border is at R = 2 L f / (1 - D) = 5.33 ohm.
+    let (period, duty) = (10e-6, 0.25);
+    for (load, ratio, phases) in [
+        (1., duty, 2),
+        // M = 2 / (1 + sqrt(1 + 8 L / (R T D^2))), discontinuous current.
+        (
+            100.,
+            2. / (1. + (1_f64 + 8. * 20e-6 / (100. * period * duty * duty)).sqrt()),
+            3,
+        ),
+    ] {
+        let c = buck(load);
+        let pattern = [
+            (c.circuit.gates(&[c.gate]), sec(duty * period)),
+            (c.circuit.gates(&[]), sec((1. - duty) * period)),
+        ];
+        let orbit = c.circuit.periodic(&pattern, c.circuit.rest()).unwrap();
+        assert_eq!(orbit.intervals().len(), phases);
+        let mean: f64 = orbit.intervals()[0].start[0] / 12.;
+        // The formulas hold for a stiff output and lossless switches.
+        close(mean, ratio, 4e-3);
+        balance(&orbit, &c.parts, 1e-9);
+    }
+}
+
+fn balance<const N: usize>(
+    orbit: &electra_circuit::transient::circuit::Orbit<'_, N>,
+    parts: &[Element],
+    tolerance: f64,
+) {
+    let taken: Vec<f64> = parts
+        .iter()
+        .map(|&p| orbit.energy(p).unwrap().into_base())
+        .collect();
+    let size: f64 = taken.iter().map(|e| e.abs()).sum();
+    let sum: f64 = taken.iter().sum();
+    assert!(sum.abs() < tolerance * size, "{sum:e} of {size:e}");
+}
+
+#[test]
+fn flyback_transfers_through_coupled_windings() {
+    // 1:2 windings with 1 % leakage and a clamp on the primary; continuous current.
+    let mut net = SwitchedNetlist::new();
+    let (bus, drain, hot, out, clamp) =
+        (net.node(), net.node(), net.node(), net.node(), net.node());
+    let supply = net.voltage(bus, GROUND, volt(24.)).unwrap();
+    let primary = net.inductor(bus, drain, henry(50e-6)).unwrap();
+    let secondary = net.inductor(GROUND, hot, henry(200e-6)).unwrap();
+    net.couple(primary, secondary, Dimensionless::from_base(0.995))
+        .unwrap();
+    let gate = net.switch(drain, GROUND, ohm(5e-3)).unwrap();
+    let rectifier = net.diode(hot, out, volt(0.7), ohm(0.02)).unwrap();
+    let snub = net.diode(drain, clamp, volt(0.7), ohm(0.05)).unwrap();
+    net.capacitor(clamp, GROUND, farad(1e-6)).unwrap();
+    let bleed = net.resistor(clamp, bus, ohm(500.)).unwrap();
+    net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+    let load = net.resistor(out, GROUND, ohm(50.)).unwrap();
+    let circuit = net.prepare::<4>().unwrap();
+    let t = 10e-6;
+    let pattern = [
+        (circuit.gates(&[gate]), sec(0.5 * t)),
+        (circuit.gates(&[]), sec(0.5 * t)),
+    ];
+    let orbit = circuit.periodic(&pattern, circuit.rest()).unwrap();
+    // n Vin D / (1 - D) = 48 V less the diode drop and the leakage.
+    let v = orbit.intervals()[0].start[1];
+    assert!((44. ..48.).contains(&v), "{v}");
+    let parts: Vec<Element> = vec![
+        supply.into(),
+        gate.into(),
+        rectifier.into(),
+        snub.into(),
+        bleed.into(),
+        load.into(),
+    ];
+    balance(&orbit, &parts, 1e-8);
+}
+
+#[test]
+fn bridge_rectifies_a_floating_source() {
+    // The source floats, so at first nothing defines its level.
+    let mut net = SwitchedNetlist::new();
+    let (a, b, plus) = (net.node(), net.node(), net.node());
+    let inner = net.node();
+    net.voltage(inner, b, volt(-20.)).unwrap();
+    net.resistor(inner, a, ohm(1.)).unwrap();
+    let diodes = [(a, plus), (b, plus), (GROUND, a), (GROUND, b)]
+        .map(|(p, n)| net.diode(p, n, volt(0.6), ohm(0.05)).unwrap());
+    let store = net.capacitor(plus, GROUND, farad(1e-6)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
+    let mut on = Vec::new();
+    run.advance(&circuit.gates(&[]), sec(50e-6), |i| {
+        on = diodes.map(|d| i.phase.conduction().diode(d)).to_vec();
+    })
+    .unwrap();
+    assert_eq!(on, [false, true, true, false]);
+    close(run.state()[0], 18.8, 1e-13);
+    let _ = store;
+}
+
+#[test]
+fn impossible_circuits_are_refused() {
+    let mut net = SwitchedNetlist::new();
+    let (a, b) = (net.node(), net.node());
+    assert_eq!(net.resistor(a, a, ohm(1.)), Err(CircuitError::Connection));
+    assert_eq!(net.resistor(a, b, ohm(0.)), Err(CircuitError::Component));
+    assert_eq!(
+        net.diode(a, b, volt(-0.1), ohm(1.)),
+        Err(CircuitError::Component)
+    );
+    net.voltage(a, GROUND, volt(1.)).unwrap();
+    net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+    assert_eq!(net.prepare::<1>().unwrap_err(), CircuitError::VoltageLoop);
+    // Three windings that each couple by -0.6 would store negative energy.
+    let mut net = SwitchedNetlist::new();
+    let n: Vec<Node> = (0..3).map(|_| net.node()).collect();
+    let l: Vec<_> = n
+        .iter()
+        .map(|&n| net.inductor(n, GROUND, henry(1e-6)).unwrap())
+        .collect();
+    for (i, j) in [(0, 1), (1, 2), (0, 2)] {
+        net.couple(l[i], l[j], Dimensionless::from_base(-0.6))
+            .unwrap();
+    }
+    assert_eq!(net.prepare::<3>().unwrap_err(), CircuitError::Coupling);
+}
+
+#[test]
+fn integral_matches_closed_forms_over_many_time_constants() {
+    let (r, c) = (1e3, 1e-9);
+    let mode = LinearMode::new([[-1. / (r * c)]], [5. / (r * c)]).unwrap();
+    for ratio in [1e-3, 0.1, 1., 30., 1e6] {
+        let t = ratio * r * c;
+        // Charge that the source still delivers: (5 - 2) C (1 - exp(-t / RC)).
+        let q = mode.integral(&[2.], &[-1. / r], 5. / r, sec(t)).unwrap();
+        close(q, -3. * c * (-ratio).exp_m1(), 1e-9_f64.max(1e-16 * ratio));
+    }
+    // A lossless ring over a whole number of quarter cycles.
+    let w = TAU * 1e6;
+    let ring = LinearMode::new([[0., -w], [w, 0.]], [0., 0.]).unwrap();
+    let area = ring
+        .integral(&[1., 0.], &[1., 0.], 0., sec(10.25e-6))
+        .unwrap();
+    close(area, 1. / w, 1e-11);
+}
+
+/// Random ladders of every part keep their energy balance through all events.
+#[test]
+fn random_circuits_balance_energy_through_events() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let mut events = 0;
+    for _ in 0..25 {
+        let mut span = |low: f64, high: f64| low * (high / low).powf(next());
+        let mut net = SwitchedNetlist::new();
+        let n: Vec<Node> = (0..4).map(|_| net.node()).collect();
+        let mut parts: Vec<Element> = vec![
+            net.voltage(n[0], GROUND, volt(span(1., 100.)))
+                .unwrap()
+                .into(),
+            net.current(GROUND, n[2], amp(span(1e-3, 0.1)))
+                .unwrap()
+                .into(),
+            net.resistor(n[3], GROUND, ohm(span(1., 1e4)))
+                .unwrap()
+                .into(),
+            net.diode(GROUND, n[1], volt(span(0.1, 1.)), ohm(span(0.01, 1.)))
+                .unwrap()
+                .into(),
+            net.diode(n[1], n[0], volt(span(0.1, 1.)), ohm(span(0.01, 1.)))
+                .unwrap()
+                .into(),
+            net.diode(n[2], n[0], volt(span(0.1, 1.)), ohm(span(0.01, 1.)))
+                .unwrap()
+                .into(),
+        ];
+        let gate = net
+            .limited_switch(n[0], n[1], ohm(span(0.1, 20.)), amp(span(0.05, 5.)))
+            .unwrap();
+        parts.push(gate.into());
+        let one = net.inductor(n[1], n[2], henry(span(1e-7, 1e-4))).unwrap();
+        let two = net.inductor(n[2], n[3], henry(span(1e-7, 1e-4))).unwrap();
+        net.couple(one, two, Dimensionless::from_base(span(0.01, 0.9)))
+            .unwrap();
+        net.capacitor(n[2], GROUND, farad(span(1e-11, 1e-8)))
+            .unwrap();
+        net.capacitor(n[3], GROUND, farad(span(1e-11, 1e-8)))
+            .unwrap();
+        net.capacitor(n[2], n[3], farad(span(1e-12, 1e-9))).unwrap();
+        let circuit = net.prepare::<4>().unwrap();
+        let start = [span(1., 50.), -span(1., 50.), 0., 0.];
+        let mut run = circuit.run(start).unwrap();
+        let (mut taken, mut size) = (0., 0.);
+        for k in 0..6 {
+            let closed = [gate];
+            let gates = circuit.gates(if k % 2 == 0 { &closed } else { &[] });
+            run.advance(&gates, sec(span(1e-8, 1e-5)), |i| {
+                events += 1;
+                for &p in &parts {
+                    let e = i.energy(p).unwrap().into_base();
+                    taken += e;
+                    size += e.abs();
+                }
+            })
+            .unwrap();
+        }
+        let stored: Energy = circuit.stored_energy(run.state()) - circuit.stored_energy(&start);
+        let first = circuit.stored_energy(&start).into_base();
+        let miss = (taken + stored.into_base()).abs();
+        assert!(miss < 1e-8 * (size + first), "{miss:e} of {size:e}");
+    }
+    assert!(events > 500, "{events} intervals");
+}
+
+/// A current-limited half bridge with clamp diodes and a series inductor drives a
+/// two-mode element. ngspice integrates the same parts with 5 ps steps.
+#[test]
+fn limited_pulser_follows_ngspice() {
+    let mode = |r: f64, l: f64, c: f64| MotionalBranch {
+        resistance: ohm(r),
+        inductance: henry(l),
+        capacitance: farad(c),
+    };
+    let element = BvdLoad::with_modes(
+        farad(250e-12),
+        [mode(318., 76e-6, 83e-12), mode(90., 75.6e-6, 9e-12)],
+    )
+    .unwrap();
+    let mut net = SwitchedNetlist::new();
+    let [hp, hn, out, tap, plate] = [(); 5].map(|()| net.node());
+    net.voltage(hp, GROUND, volt(60.)).unwrap();
+    net.voltage(hn, GROUND, volt(-60.)).unwrap();
+    let high = net.limited_switch(hp, out, ohm(8.), amp(1.2)).unwrap();
+    let low = net.limited_switch(hn, out, ohm(8.), amp(1.2)).unwrap();
+    net.diode(out, hp, volt(0.7), ohm(0.5)).unwrap();
+    net.diode(hn, out, volt(0.7), ohm(0.5)).unwrap();
+    net.capacitor(out, GROUND, farad(60e-12)).unwrap();
+    net.resistor(out, tap, ohm(2.)).unwrap();
+    let series = net.inductor(tap, plate, henry(1.5e-6)).unwrap();
+    let piezo = net.piezo(plate, GROUND, &element).unwrap();
+    let circuit = net.prepare::<7>().unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
+    // Samples every 25 ns. The gates switch halfway through the 10 ps edges.
+    let mut samples = include_str!("../../../examples/switched/limited-pulser.dat")
+        .lines()
+        .map(|line| -> Vec<f64> { line.split(' ').map(|v| v.parse().unwrap()).collect() });
+    let mut sample = samples.next();
+    let mut time = 0.;
+    let mut worst = [0_f64; 4];
+    let steps = [
+        (vec![], 0.005e-9),
+        (vec![high], 210e-9),
+        (vec![], 40e-9),
+        (vec![low], 210e-9),
+        (vec![], 40e-9),
+    ];
+    let cycle = steps[1..].iter().cycle().take(12);
+    for (closed, length) in steps[..1].iter().chain(cycle) {
+        run.advance(&circuit.gates(closed), sec(*length), |i| {
+            let end = time + i.duration.into_base();
+            while let Some(s) = sample.as_ref().filter(|s| s[0] * 1e-9 <= end) {
+                let x = i.state(sec((s[0] * 1e-9 - time).max(0.))).unwrap();
+                let v = |n| i.phase.voltage(n, GROUND).unwrap().at(&x).into_base();
+                let a = |p| i.phase.current(p).unwrap().at(&x).into_base();
+                let got = [v(out), v(plate), a(series), a(piezo.motion[0])];
+                for ((worst, got), (want, size)) in worst
+                    .iter_mut()
+                    .zip(got)
+                    .zip(s[1..].iter().zip([60., 60., 0.5, 0.1]))
+                {
+                    *worst = worst.max((got - want).abs() / size);
+                }
+                sample = samples.next();
+            }
+            time = end;
+        })
+        .unwrap();
+    }
+    assert!(sample.is_none(), "all samples compared");
+    assert!(worst.iter().all(|w| *w < 3e-6), "{worst:?}");
+}
