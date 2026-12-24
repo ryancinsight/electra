@@ -2,7 +2,9 @@
 mod vectors;
 mod workspace;
 use super::MnaError;
-use athena_core::{ConvergencePolicy, LinearOperator, SolveReport};
+use athena_core::{
+    AbsoluteTolerance, ConvergencePolicy, LinearOperator, RelativeTolerance, SolveReport,
+};
 pub(super) use vectors::Host;
 
 use workspace::Workspace;
@@ -29,8 +31,12 @@ impl Krylov {
         target: f64,
         refine: bool,
     ) -> Result<SolveReport<f64>, MnaError> {
-        let policy =
-            ConvergencePolicy::new(0., target, budget).map_err(|_| MnaError::InvalidOptions)?;
+        let policy = ConvergencePolicy::new(
+            AbsoluteTolerance::from_residual_units(0.),
+            RelativeTolerance::from_ratio(target),
+            budget,
+        )
+        .map_err(|_| MnaError::InvalidOptions)?;
         let (b, x) = if refine {
             let (residual, correction) = self
                 .refinement
