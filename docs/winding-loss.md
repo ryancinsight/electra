@@ -48,7 +48,7 @@ An `Inductor` is `(winding + (jωL ∥ R_core)) ∥ C`. A `Transformer` has a se
 - `Transformer` and `Inductor` agree with ngspice 42 within 1e−12 and 1e−11 from 1 kHz to 60 MHz, across their resonances. Without loss the transformer gives the same values as `CoupledInductors`.
 - The core loss reproduces the Steinmetz law for a sampled sine, the closed form for triangles, and a separate recursive splitting for irregular waveforms with nested loops.
 
-One frequency of a winding takes about 7,000 instructions for one layer, 28,000 for three and 160,000 for ten (Rust 1.97, x86-64, counted with Valgrind).
+One frequency of a winding takes about 6,000 instructions for one layer, 28,000 for three and 160,000 for ten (Rust 1.97, x86-64, counted with Valgrind).
 
 ```sh
 cargo test --locked -p electra-ac --test winding --test winding_components --test core_loss
