@@ -4,12 +4,12 @@
 //! (SciPy `solve_bvp` on the first-order moment form, computed
 //! 2026-12-20; values embedded below with their provenance).
 use electra_ac::piezo::beam::{
-    BeamError, BeamLoad, Bimorph, ElectricalDrive, SolverConfig, Taper, blocked_force,
+    BeamError, BeamLoad, Bimorph, BimorphSpec, ElectricalDrive, SolverConfig, Taper, blocked_force,
     critical_axial_load, peak_energy, solve,
 };
 use electra_ac::{
-    ElectricFieldStrength, ElectricPotential, Force, Length, LengthPerElectricPotential, Pressure,
-    Torque,
+    ElasticModulus, ElectricFieldStrength, ElectricPotential, Force, Length,
+    LengthPerElectricPotential, Torque,
 };
 
 const L_LEO: f64 = 35.8e-3;
@@ -17,32 +17,32 @@ const L_LEO: f64 = 35.8e-3;
 fn leo_beam() -> Bimorph {
     // APC 856 bimorph of Leo (2007) as worked in Pandit et al. (2024):
     // two piezoelectric layers, no substrate.
-    Bimorph::new(
-        Length::from_base(L_LEO),
-        Length::from_base(5e-3),
-        Pressure::from_base(1e12 / 15.0),
-        Pressure::from_base(0.0),
-        LengthPerElectricPotential::from_base(260e-12),
-        Length::from_base(0.25e-3),
-        Length::from_base(0.0),
-        Taper::Uniform,
-        Taper::Uniform,
-    )
+    Bimorph::new(BimorphSpec {
+        length: Length::from_base(L_LEO),
+        width: Length::from_base(5e-3),
+        piezo_modulus: ElasticModulus::from_base(1e12 / 15.0),
+        substrate_modulus: ElasticModulus::from_base(0.0),
+        piezo_strain_coefficient: LengthPerElectricPotential::from_base(260e-12),
+        piezo_layer_root: Length::from_base(0.25e-3),
+        substrate_root: Length::from_base(0.0),
+        piezo_taper: Taper::Uniform,
+        substrate_taper: Taper::Uniform,
+    })
     .unwrap()
 }
 
 fn tapered_beam(piezo: Taper, substrate: Taper) -> Bimorph {
-    Bimorph::new(
-        Length::from_base(100e-3),
-        Length::from_base(10e-3),
-        Pressure::from_base(1e12 / 15.0),
-        Pressure::from_base(100e9),
-        LengthPerElectricPotential::from_base(260e-12),
-        Length::from_base(0.25e-3),
-        Length::from_base(0.5e-3),
-        piezo,
-        substrate,
-    )
+    Bimorph::new(BimorphSpec {
+        length: Length::from_base(100e-3),
+        width: Length::from_base(10e-3),
+        piezo_modulus: ElasticModulus::from_base(1e12 / 15.0),
+        substrate_modulus: ElasticModulus::from_base(100e9),
+        piezo_strain_coefficient: LengthPerElectricPotential::from_base(260e-12),
+        piezo_layer_root: Length::from_base(0.25e-3),
+        substrate_root: Length::from_base(0.5e-3),
+        piezo_taper: piezo,
+        substrate_taper: substrate,
+    })
     .unwrap()
 }
 
@@ -56,7 +56,12 @@ fn section_coefficients_match_the_paper_worked_values() {
     // N m^2/V for the Leo bimorph.
     let section = leo_beam().section(0.0);
     assert!(rel(section.flexural_rigidity.into_base(), 3.4722e-3) < 1e-4);
-    assert!(rel(section.piezo_moment_per_field, 5.4166e-9) < 1e-4);
+    assert!(
+        rel(
+            section.piezo_moment_per_field.quantity().into_base(),
+            5.4166e-9
+        ) < 1e-4
+    );
 }
 
 #[test]
@@ -357,8 +362,9 @@ fn small_deflection_tapered_limit_matches_quadrature() {
         let s_bar = i as f64 / panels as f64;
         let section = beam.section(s_bar);
         let tp = beam.piezo_thickness(s_bar).into_base();
-        let kappa =
-            section.piezo_moment_per_field * (voltage / tp) / section.flexural_rigidity.into_base();
+        let field = ElectricFieldStrength::from_base(voltage / tp);
+        let kappa = section.piezo_moment_per_field.moment(field).into_base()
+            / section.flexural_rigidity.into_base();
         let weight = if i == 0 || i == panels {
             1.0
         } else if i % 2 == 1 {
@@ -418,29 +424,29 @@ fn unit_taper_ratio_recovers_the_uniform_beam() {
 }
 #[test]
 fn invalid_inputs_are_rejected() {
-    let bad_length = Bimorph::new(
-        Length::from_base(0.0),
-        Length::from_base(5e-3),
-        Pressure::from_base(1e11),
-        Pressure::from_base(0.0),
-        LengthPerElectricPotential::from_base(260e-12),
-        Length::from_base(0.25e-3),
-        Length::from_base(0.0),
-        Taper::Uniform,
-        Taper::Uniform,
-    );
+    let bad_length = Bimorph::new(BimorphSpec {
+        length: Length::from_base(0.0),
+        width: Length::from_base(5e-3),
+        piezo_modulus: ElasticModulus::from_base(1e11),
+        substrate_modulus: ElasticModulus::from_base(0.0),
+        piezo_strain_coefficient: LengthPerElectricPotential::from_base(260e-12),
+        piezo_layer_root: Length::from_base(0.25e-3),
+        substrate_root: Length::from_base(0.0),
+        piezo_taper: Taper::Uniform,
+        substrate_taper: Taper::Uniform,
+    });
     assert_eq!(bad_length.unwrap_err(), BeamError::Geometry);
-    let bad_taper = Bimorph::new(
-        Length::from_base(35.8e-3),
-        Length::from_base(5e-3),
-        Pressure::from_base(1e11),
-        Pressure::from_base(0.0),
-        LengthPerElectricPotential::from_base(260e-12),
-        Length::from_base(0.25e-3),
-        Length::from_base(0.0),
-        Taper::Linear { tip_ratio: 0.0 },
-        Taper::Uniform,
-    );
+    let bad_taper = Bimorph::new(BimorphSpec {
+        length: Length::from_base(35.8e-3),
+        width: Length::from_base(5e-3),
+        piezo_modulus: ElasticModulus::from_base(1e11),
+        substrate_modulus: ElasticModulus::from_base(0.0),
+        piezo_strain_coefficient: LengthPerElectricPotential::from_base(260e-12),
+        piezo_layer_root: Length::from_base(0.25e-3),
+        substrate_root: Length::from_base(0.0),
+        piezo_taper: Taper::Linear { tip_ratio: 0.0 },
+        substrate_taper: Taper::Uniform,
+    });
     assert_eq!(bad_taper.unwrap_err(), BeamError::Taper);
     let odd_grid = SolverConfig {
         intervals: 101,
@@ -465,17 +471,17 @@ fn invalid_inputs_are_rejected() {
 #[test]
 fn blocked_force_and_buckling_load_are_scale_invariant() {
     let scaled = |s: f64| {
-        let beam = Bimorph::new(
-            Length::from_base(0.05 * s),
-            Length::from_base(0.005 * s),
-            Pressure::from_base(60e9),
-            Pressure::from_base(100e9),
-            LengthPerElectricPotential::from_base(200e-12),
-            Length::from_base(2e-4 * s),
-            Length::from_base(2e-4 * s),
-            Taper::Uniform,
-            Taper::Uniform,
-        )
+        let beam = Bimorph::new(BimorphSpec {
+            length: Length::from_base(0.05 * s),
+            width: Length::from_base(0.005 * s),
+            piezo_modulus: ElasticModulus::from_base(60e9),
+            substrate_modulus: ElasticModulus::from_base(100e9),
+            piezo_strain_coefficient: LengthPerElectricPotential::from_base(200e-12),
+            piezo_layer_root: Length::from_base(2e-4 * s),
+            substrate_root: Length::from_base(2e-4 * s),
+            piezo_taper: Taper::Uniform,
+            substrate_taper: Taper::Uniform,
+        })
         .unwrap();
         let load = BeamLoad {
             drive: ElectricalDrive::UniformField(ElectricFieldStrength::from_base(1e5)),

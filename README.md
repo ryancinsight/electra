@@ -85,7 +85,7 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 | `electra-circuit` | Electrical netlist parsing, SI conventions, independent source constraints, branch currents, DC analysis and the `electra` binary. |
 | `electra-ac` | RC ladder, thermal-noise, capacitor-bank and transformer models with streaming AC sweeps. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
 
-The workspace crates use Aequitas for dimensional arithmetic. For example, a node voltage multiplied by a branch current produces a value of type `Power`, and a voltage-valued current tolerance fails compilation. The current toolchain floor is Rust 1.95. With dependencies cached, the workspace builds offline. The locked graph has no third-party direct dependencies and nine inherited third-party package versions through Aequitas/Eunomia. See the [architecture and dependency policy](docs/architecture.md).
+The workspace crates use Aequitas for dimensional arithmetic. For example, a node voltage multiplied by a branch current produces a value of type `Power`, and a voltage-valued current tolerance fails compilation. The current toolchain floor is Rust 1.95. With dependencies cached, the workspace builds offline. The locked graph has no third-party direct dependencies and three inherited third-party package versions through Aequitas/Eunomia. See the [architecture and dependency policy](docs/architecture.md).
 
 The visual workbench is planned. Metis owns UI and interaction; Iris owns visualization. Electra supplies typed electrical data and selection identities to both. The [design evidence](docs/design-evidence.md) connects competitor features and current research to release fixtures.
 

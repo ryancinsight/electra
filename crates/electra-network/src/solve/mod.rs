@@ -4,7 +4,7 @@ mod workspace;
 
 use crate::Branch;
 use aequitas::systems::si::quantities::Dimensionless;
-use std::ops::{Add, AddAssign, Div, Mul, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use types::Si;
 pub use types::{Error, OperatingPoint, SolveOptions};
 pub use workspace::PreparedNetwork;
@@ -31,6 +31,7 @@ where
     Si<G>: AddAssign + Mul<Si<P>, Output = Si<F>>,
     Si<P>: Sub<Output = Si<P>>,
     Si<F>: Add<Output = Si<F>>
+        + Neg<Output = Si<F>>
         + AddAssign
         + SubAssign
         + Div<Si<G>, Output = Si<P>>
