@@ -729,3 +729,37 @@ fn kept_patterns_do_not_mix() {
         assert_eq!(run.state(), &single);
     }
 }
+
+/// The sampled state of a phase follows the exact map from the shortest to the
+/// longest times, in any order of the calls, and refuses the same durations.
+#[test]
+fn sampled_states_follow_the_exact_map() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, swing, out] = [(); 3].map(|()| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let gate = net.switch(bus, swing, ohm(0.01)).unwrap();
+    net.capacitor(swing, GROUND, farad(200e-12)).unwrap();
+    net.inductor(swing, out, henry(10e-6)).unwrap();
+    net.capacitor(out, GROUND, farad(20e-6)).unwrap();
+    net.resistor(out, GROUND, ohm(50.)).unwrap();
+    let circuit = net.prepare::<3>().unwrap();
+    let start = [-0.7, 20., 1.5];
+    for closed in [&[gate][..], &[]] {
+        let phase = circuit.phase(&circuit.gates(closed)).unwrap();
+        for exponent in [-6, -15, -9, -12, -7, -10, -8, -13, -11, -14] {
+            for part in [1., 2.3, 7.1] {
+                let time = sec(part * 10_f64.powi(exponent));
+                let exact = phase.mode().over(time).unwrap().apply(&start).unwrap();
+                let sampled = phase.state(&start, time).unwrap();
+                for ((a, b), size) in sampled.iter().zip(exact).zip([48., 48., 5.]) {
+                    assert!((a - b).abs() < 1e-10 * size, "{time:?}: {a} {b}");
+                }
+            }
+        }
+        assert_eq!(phase.state(&start, sec(0.)).unwrap(), start);
+        for time in [-1e-9, f64::NAN, f64::INFINITY, 1e300] {
+            assert!(phase.state(&start, sec(time)).is_err(), "{time}");
+        }
+        assert!(phase.state(&[f64::NAN, 0., 0.], sec(1e-9)).is_err());
+    }
+}
