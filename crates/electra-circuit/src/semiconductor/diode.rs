@@ -11,10 +11,11 @@ pub struct JunctionDiode {
     breakdown: Option<Breakdown>,
 }
 
-/// Reverse current `exp((-v - origin) / slope)` in ampere.
+/// Reverse current `exp((-v - origin) / slope) - rest` in ampere. It is zero at zero volts.
 struct Breakdown {
     origin: f64,
     slope: f64,
+    rest: f64,
 }
 
 /// Current from anode to cathode and local derivative dI/dV.
@@ -70,7 +71,8 @@ impl JunctionDiode {
     }
     /// Add a reverse breakdown, as in a Zener or avalanche diode.
     ///
-    /// The reverse current reaches `current` at the reverse `voltage`, and grows by a factor
+    /// The added reverse current is zero at zero volts, reaches `current` at the reverse
+    /// `voltage`, and grows by a factor
     /// e for each `emission` times the thermal voltage. SPICE calls these BV, IBV and NBV.
     /// All three must be positive, finite and hold at the temperature of the junction.
     /// `current` should be far above the saturation current.
@@ -83,19 +85,31 @@ impl JunctionDiode {
     ) -> Option<Self> {
         let (voltage, current) = (voltage.into_base(), current.into_base());
         let slope = self.thermal * emission.into_base();
-        let origin = voltage - slope * current.ln();
+        // `current = rest * (exp(voltage / slope) - 1)`.
+        let origin = voltage - slope * current.ln() + slope * (-(-voltage / slope).exp()).ln_1p();
         let valid = |v: f64| v.is_finite() && v > 0.;
         if !(valid(voltage) && valid(current) && valid(slope) && origin.is_finite()) {
             return None;
         }
-        self.breakdown = Some(Breakdown { origin, slope });
+        let rest = (-origin / slope).exp();
+        self.breakdown = Some(Breakdown {
+            origin,
+            slope,
+            rest,
+        });
         Some(self)
     }
     /// Reverse current of the breakdown and its slope.
     fn reverse(&self, voltage: f64) -> (f64, f64) {
         self.breakdown.as_ref().map_or((0., 0.), |b| {
-            let current = ((-voltage - b.origin) / b.slope).exp();
-            (current, current / b.slope)
+            let exponential = ((-voltage - b.origin) / b.slope).exp();
+            let x = -voltage / b.slope;
+            let current = if x.abs() < 0.5 {
+                b.rest * x.exp_m1()
+            } else {
+                exponential - b.rest
+            };
+            (current, exponential / b.slope)
         })
     }
     fn transport(&self, voltage: ElectricPotential) -> Option<(f64, f64, f64)> {

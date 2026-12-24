@@ -157,3 +157,39 @@ fn breakdown_follows_ngspice() {
             .is_none()
     );
 }
+
+/// Without bias no current flows, and the junction never delivers power.
+#[test]
+fn a_soft_breakdown_is_passive() {
+    let diode = JunctionDiode::new(ElectricCurrent::from_base(1e-14), number(1.), kelvin(27.))
+        .unwrap()
+        .with_breakdown(
+            ElectricPotential::from_base(2.4),
+            ElectricCurrent::from_base(5e-3),
+            number(10.),
+        )
+        .unwrap();
+    let at = |volts| {
+        let point = diode.at(ElectricPotential::from_base(volts)).unwrap();
+        (point.current.into_base(), point.conductance.into_base())
+    };
+    assert_eq!(at(0.).0, 0.);
+    // The added current reaches 5 mA at the breakdown voltage.
+    close(at(-2.4).0, -5e-3 - 1e-14);
+    let mut last = f64::NEG_INFINITY;
+    for step in -300..=70 {
+        let volts = 0.01 * f64::from(step);
+        let (current, slope) = at(volts);
+        assert!(
+            current > last && current * volts >= 0. && slope > 0.,
+            "{volts}"
+        );
+        let near = 1e-6;
+        let secant = (at(volts + near).0 - at(volts - near).0) / (2. * near);
+        assert!(
+            (secant / slope - 1.).abs() < 1e-6,
+            "{volts} {secant} {slope}"
+        );
+        last = current;
+    }
+}
