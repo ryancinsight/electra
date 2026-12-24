@@ -5,6 +5,9 @@
 //! (the command wins when both appear, as the executed one). This module
 //! is the checked spec; [`crate::Circuit::transient`] runs it.
 
+mod lu;
+mod system;
+
 /// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request, in seconds.
 ///
 /// The solver steps at the internal step — TMAX when given, TSTEP

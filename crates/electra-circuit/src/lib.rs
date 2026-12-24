@@ -12,7 +12,7 @@ pub mod transient;
 use aequitas::systems::si::dimensions;
 pub use aequitas::systems::si::quantities::{
     Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
-    ElectricalImpedance, Inductance,
+    ElectricalImpedance, Inductance, Time,
 };
 pub use analysis::mna::direct;
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
