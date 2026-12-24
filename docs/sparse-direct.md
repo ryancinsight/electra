@@ -14,7 +14,7 @@ Use it when a circuit has long resistive paths or more than a few hundred nodes.
 
 ## Method
 
-Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A row that cancels to rounding level returns `MnaError::RankDeficient`. Floating nodes, source loops and dependent controlled sources are checked before the factor, and those checks catch most singular circuits. Each solution gets two refinement passes against the assembled coefficients. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
+Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest magnitude left in its row. A diagonal entry that does is preferred, which keeps the fill of a passive network close to that of a minimum degree order. A row that cancels to rounding level returns `MnaError::RankDeficient`. Floating nodes, source loops and dependent controlled sources are checked before the factor, and those checks catch most singular circuits. Each solution gets two refinement passes against the assembled coefficients. Electra then checks Kirchhoff's current law and every source voltage in physical units, as for the other solvers.
 
 ## Limits
 
@@ -24,4 +24,4 @@ Rows are eliminated in Markowitz order. A pivot must reach 0.1 of the largest ma
 
 ## Rank check of controlled sources
 
-A circuit with controlled sources is tested for independent equations before any solver runs. The test factors the matrix with the same Markowitz elimination and estimates how far a rounding error in the coefficients can move the solution. It returns `MnaError::RankDeficient` when an error of rounding size could make the equations dependent. The units of the rows and columns hardly affect the result. The test does not become stricter only because a circuit has more nodes. It can still reject a solvable circuit in which a coefficient change of rounding size matters, such as a 1 mΩ link with a leak of 100 GΩ, or a long chain of stages with very high gain. The norm estimate is a lower bound of the true norm.
+A circuit with controlled sources is tested for independent equations before any solver runs. The test factors the matrix with the same Markowitz elimination, which `SparseLu` then also uses for the solution, and estimates how far a rounding error in the coefficients can move the solution. It returns `MnaError::RankDeficient` when an error of rounding size could make the equations dependent. The units of the rows and columns hardly affect the result. The test does not become stricter only because a circuit has more nodes. It can still reject a solvable circuit in which a coefficient change of rounding size matters, such as a 1 mΩ link with a leak of 100 GΩ, or a long chain of stages with very high gain. The norm estimate is a lower bound of the true norm.

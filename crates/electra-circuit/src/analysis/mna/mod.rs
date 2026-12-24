@@ -72,6 +72,9 @@ impl<'a> Session<'a> {
     fn new(c: &'a Circuit, limits: MnaOptions, swept: Option<usize>) -> Result<Self, MnaError> {
         limits.validate()?;
         let system = System::new(c, usize::MAX)?;
+        if system.controlled {
+            system::rank::verify(&system)?;
+        }
         let mut linear = Krylov::new(system.dimension(), limits.max_iterations)?;
         let drive = system.rhs(c, swept, &mut linear.rhs)?;
         Ok(Self {

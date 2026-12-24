@@ -2,7 +2,7 @@
 mod coefficients;
 mod control;
 mod operator;
-mod rank;
+pub(super) mod rank;
 mod rhs;
 use super::{MnaError, linear::Host};
 use crate::{Circuit, ElectricCurrent, ElectricPotential, constraints};
@@ -58,6 +58,8 @@ pub(super) struct System {
     pub sources: Vec<Source>,
     units: Vec<ElectricCurrent>,
     controls: Couplings,
+    /// Controlled sources can make the equations dependent.
+    pub controlled: bool,
 }
 
 impl System {
@@ -117,16 +119,13 @@ impl System {
                 stamp: Stamp::new(p.positive, p.negative, current_unit, &units)?,
             });
         }
-        let system = Self {
+        Ok(Self {
             controls,
+            controlled: c.requires_mna(),
             resistors,
             sources,
             units,
-        };
-        if c.requires_mna() {
-            rank::verify(&system)?;
-        }
-        Ok(system)
+        })
     }
 
     pub fn node_count(&self) -> usize {
