@@ -1,6 +1,6 @@
 //! Elimination of a dense block: a front, or what is left when a sparse factor has filled in.
 use super::kernel::{self, Packed, multipliers};
-use super::sparse::{Line, Pivot, THRESHOLD, zeros};
+use super::sparse::{Factors, Line, Part, Pivot, THRESHOLD, filled};
 use crate::analysis::mna::MnaError;
 
 /// Pivots collected before they update the rows below.
@@ -22,7 +22,7 @@ pub(super) fn eliminate(
     rows: Vec<usize>,
     columns: Vec<usize>,
     floor: &[f64],
-    pivots: &mut Vec<Pivot>,
+    factors: &mut Factors,
 ) -> Result<(), MnaError> {
     let order = rows.len();
     let size = order
@@ -32,11 +32,12 @@ pub(super) fn eliminate(
     for (at, &j) in columns.iter().enumerate() {
         place[j] = at;
     }
-    let mut values = zeros(size)?;
+    let mut values = filled(size, 0.)?;
     for (row, &i) in values.chunks_exact_mut(order).zip(&rows) {
-        for (j, value) in std::mem::take(&mut active[i].entries) {
-            if place[j] != usize::MAX {
-                row[place[j]] = value;
+        for entry in std::mem::take(&mut active[i].entries) {
+            let at = place[entry.index() as usize];
+            if at != usize::MAX {
+                row[at] = entry.value();
             }
         }
     }
@@ -51,8 +52,7 @@ pub(super) fn eliminate(
     if block.pivots < order {
         return Err(MnaError::RankDeficient);
     }
-    block.collect(pivots);
-    Ok(())
+    block.collect(&mut factors.parts)
 }
 
 /// Subtract the multiples held in `row[start..]` of the rows in `panel` from the columns
@@ -193,47 +193,54 @@ impl Block {
         k
     }
 
-    /// Append the pivots with their entries that are not zero.
-    pub fn collect(&self, pivots: &mut Vec<Pivot>) {
-        let first = pivots.len();
-        let later = |k: usize, row: &[f64]| {
-            let entries = self.columns[k + 1..].iter().zip(&row[k + 1..]);
-            // Exact zeros are common in small fronts. Count first, so that no space is lost.
-            let count = entries.clone().filter(|entry| *entry.1 != 0.).count();
-            let mut upper = Vec::with_capacity(count);
-            upper.extend(
-                entries
-                    .filter(|entry| *entry.1 != 0.)
-                    .map(|(&j, &value)| (j, value)),
-            );
-            upper
-        };
-        let rows = self.values.chunks_exact(self.order);
-        for (k, row) in rows.clone().take(self.pivots).enumerate() {
-            pivots.push(Pivot {
-                row: self.rows[k],
-                column: self.columns[k],
+    /// Append the pivots with their entries that are not zero, by row and column of the
+    /// matrix. The entries are counted first, so that no space is lost.
+    pub fn collect(&self, parts: &mut Vec<Part>) -> Result<(), MnaError> {
+        let steps = self.pivots;
+        let rows = || self.values.chunks_exact(self.order).enumerate();
+        let nonzero = |entries: &[f64]| entries.iter().filter(|v| **v != 0.).count();
+        let above = rows().take(steps).map(|(k, row)| nonzero(&row[k + 1..]));
+        let below = rows().map(|(i, row)| nonzero(&row[..i.min(steps)]));
+        let part = Part::with_room(parts, steps, above.sum(), below.sum())?;
+        let first = part.pivots.len();
+        for (k, row) in rows().take(steps) {
+            let start = part.upper.len();
+            for (&column, &value) in self.columns[k + 1..].iter().zip(&row[k + 1..]) {
+                if value != 0. {
+                    part.upper.push(column as u32, value);
+                }
+            }
+            part.pivots.push(Pivot {
+                row: self.rows[k] as u32,
+                column: self.columns[k] as u32,
                 value: row[k],
-                upper: later(k, row),
-                lower: Vec::new(),
+                upper: (part.upper.len() - start) as u32,
+                lower: 0,
             });
         }
-        let pivots = &mut pivots[first..];
-        let mut counts = vec![0_usize; self.pivots];
-        for (i, row) in rows.clone().enumerate() {
-            for (count, &factor) in counts.iter_mut().zip(&row[..i.min(self.pivots)]) {
-                *count += usize::from(factor != 0.);
+        // Each column of multipliers takes one run of `lower`, written row by row.
+        let pivots = &mut part.pivots[first..];
+        for (i, row) in rows() {
+            for (pivot, &factor) in pivots.iter_mut().zip(&row[..i.min(steps)]) {
+                pivot.lower += u32::from(factor != 0.);
             }
         }
-        for (pivot, count) in pivots.iter_mut().zip(counts) {
-            pivot.lower.reserve_exact(count);
+        let start = part.lower.len();
+        let mut end = start;
+        let mut next: Vec<usize> = Vec::with_capacity(steps);
+        for pivot in pivots {
+            next.push(end);
+            end += pivot.lower as usize;
         }
-        for ((i, row), &name) in rows.enumerate().zip(&self.rows) {
-            for (pivot, &factor) in pivots.iter_mut().zip(&row[..i.min(self.pivots)]) {
+        part.lower.grow(end - start);
+        for ((i, row), &name) in rows().zip(&self.rows) {
+            for (next, &factor) in next.iter_mut().zip(&row[..i.min(steps)]) {
                 if factor != 0. {
-                    pivot.lower.push((name, factor));
+                    part.lower.set(*next, name as u32, factor);
+                    *next += 1;
                 }
             }
         }
+        Ok(())
     }
 }

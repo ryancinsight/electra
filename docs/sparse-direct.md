@@ -46,6 +46,21 @@ Elapsed CLI times on a two-core Linux machine:
 | Grid, 90,000 nodes | over 60 s | over 60 s | 1.2 s |
 | Chain, 100,000 nodes | 54.6 s | stagnates | 0.53 s |
 
+## Cost
+
+The factors lie in a few flat arrays with 12 bytes for each entry. Small fronts share these arrays, and a large front gets arrays of its exact size. Parts from several threads therefore join without a copy. The rows under elimination keep their own storage, because they grow. The table compares versions 0.14.0 and 0.14.1, whose results are bit-identical. It gives the peak heap of `operating_point_direct` from a counting allocator, and the minimum time of nine runs on a two-core x86-64 Linux machine.
+
+| Circuit | Peak heap 0.14.0 | 0.14.1 | Time 0.14.0 | 0.14.1 | 101 sweep points 0.14.0 | 0.14.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Mesh, 128 × 128 nodes | 28.2 MB | 18.6 MB | 61 ms | 50 ms | 412 ms | 300 ms |
+| Mesh, 300 × 300 nodes | 181.2 MB | 121.4 MB | 480 ms | 390 ms | 7.8 s | 5.5 s |
+| Cube, 24 × 24 × 24 nodes | 83.2 MB | 62.6 MB | 230 ms | 213 ms | 2.3 s | 1.7 s |
+| Random links, 4 per node, 4,000 nodes | 94.3 MB | 85.2 MB | 375 ms | 348 ms | 2.0 s | 1.4 s |
+| Rail of 16,000 segments with a load at each tap | 7.2 MB | 3.7 MB | 13 ms | 6 ms | 212 ms | 194 ms |
+| 2,000 cells with every kind of source | 7.4 MB | 3.7 MB | 12 ms | 7 ms | 85 ms | 65 ms |
+
+The meshes, the cube and the random links have 1 kΩ from every node to ground. Sweep times exclude the factorization. A sweep point allocates nothing.
+
 ## Limits
 
 - The factor holds one operating point topology. A sweep reuses it.
