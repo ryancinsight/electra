@@ -1,7 +1,11 @@
 use super::{AcDeck, ParseError};
 use crate::{
     names::Folded,
-    netlist::{number::magnitude, title::title},
+    netlist::{
+        number::magnitude,
+        title::{hint, title},
+        value::Unit,
+    },
 };
 use electra_ac::{
     Capacitance, ElectricPotential, ElectricalImpedance, Inductance,
@@ -14,6 +18,10 @@ use std::collections::{HashMap, HashSet};
 /// rule of [`Circuit::title`](crate::Circuit::title). Node and element names are ASCII case-insensitive. Values accept
 /// the same SI scale factors as DC decks. Frequency is supplied at assembly.
 pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
+    parse(text).map_err(|e| hint(e, text))
+}
+
+fn parse(text: &str) -> Result<AcDeck, ParseError> {
     let mut ids = HashMap::from([(Folded("0"), 0)]);
     let mut devices = HashSet::new();
     let title = title(text);
@@ -63,7 +71,13 @@ pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
             super::source::prescribe(a, b, fields, line, &mut deck.boundary)?;
             continue;
         }
-        let x = value(fields.next(), line)?;
+        let token = fields.next();
+        let x = match (kind, token) {
+            (b'R', Some(token)) => Unit::Ohm
+                .number(token)
+                .map_err(|e| ParseError::new(line, e))?,
+            _ => value(token, line)?,
+        };
         let element = match kind {
             b'R' => PassiveElement::resistor(ElectricalImpedance::from_base(x)),
             b'C' => PassiveElement::capacitor(Capacitance::from_base(x)),

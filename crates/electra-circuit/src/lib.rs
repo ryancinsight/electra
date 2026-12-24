@@ -61,10 +61,11 @@ pub struct Circuit {
 impl Circuit {
     /// Title of the deck, which only its first line can hold.
     ///
-    /// A first line without any trait of a card is a title: no digit in its first word, no
-    /// number, no node `0`, no parameter and no assignment. Any other first line is read as
-    /// a card, so that a mistake in it is reported. Begin a title that has such a trait
-    /// with `*`.
+    /// A first line with a trait of a card is read as a card: a first word that holds a
+    /// digit or begins with `X`, `.` or `+`, a number, node `0` or `gnd`, a parameter, an
+    /// assignment, or a source with `AC` or `DC`. Any other first line is a title. A card
+    /// without a value, such as `Rload out in`, is then a title too, so show the title
+    /// to the author of the deck. Begin a title that has a trait of a card with `*`.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }

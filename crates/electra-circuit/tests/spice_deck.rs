@@ -40,10 +40,23 @@ fn a_faulty_card_on_the_first_line_is_reported() {
         "Rload in out {load}",
         "Cload in out -.5u",
         ".tran 1n 1u",
+        "Rload out gnd",
+        "Vin a b AC",
+        "+ goes on",
+        "RC filter 2",
     ] {
         let error = parse(&format!("{card}\nV9 in 0 9\n{DIVIDER}")).unwrap_err();
         assert_eq!(error.line, 1, "{card}");
+        let hint = error.message.ends_with("; begin a title with *");
+        assert_eq!(hint, !card.starts_with('.'), "{error}");
     }
+}
+
+/// Neither an instance nor its nodes and model need a digit.
+#[test]
+fn an_instance_on_the_first_line_is_a_part() {
+    let deck = "Xamp in out amp\n.subckt amp a b\nR1 a b 1k\n.ends\nV1 in 0 9\nR2 out 0 2k";
+    assert!((volts(&parse(deck).unwrap(), "out") - 6.).abs() < 1e-12);
 }
 
 #[test]
@@ -128,7 +141,8 @@ fn an_included_file_has_no_title() {
 
 #[test]
 fn ac_decks_take_titles_and_ignore_the_constant_part() {
-    let deck = parse_ac("RC filter\nVin in 0 DC 5V AC 2V 90\nR1 in out 1k\nC1 out 0 1n").unwrap();
+    let deck =
+        parse_ac("RC filter\nVin in 0 DC 5V AC 2V 90\nR1 in out 1kOhm\nC1 out 0 1n").unwrap();
     assert_eq!(deck.title(), Some("RC filter"));
     assert_eq!(deck.nodes(), ["0", "in", "out"]);
     let drive = deck.boundary()[1].unwrap().into_base();

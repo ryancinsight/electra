@@ -43,6 +43,7 @@ pub fn parse(text: &str) -> Result<Circuit, ParseError> {
     } else {
         flat::parse(text)
     }
+    .map_err(|e| title::hint(e, text))
 }
 
 /// Read a root netlist and resolve .include relative to the containing file.
@@ -53,11 +54,16 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<Circuit, FileError> {
         error: ParseError::new(1, e.to_string()),
     })?;
     if needs_elaboration(&text) {
-        hierarchy::parse(&text, Some(path))
+        hierarchy::parse(&text, Some(path)).map_err(|mut e| {
+            if fs::canonicalize(path).is_ok_and(|root| root == e.path) {
+                e.error = title::hint(e.error, &text);
+            }
+            e
+        })
     } else {
         flat::parse(&text).map_err(|error| FileError {
             path: path.into(),
-            error,
+            error: title::hint(error, &text),
         })
     }
 }
