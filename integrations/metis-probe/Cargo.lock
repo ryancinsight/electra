@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "aequitas",
  "athena-core",
