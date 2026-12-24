@@ -288,6 +288,93 @@ fn ring_down_follows_the_resonance_and_not_the_carrier() {
     assert!((last - 53.1e-6).abs() < 0.1e-6, "{last}");
 }
 
+/// Three branches given by resistance, inductance and capacitance.
+fn three_modes(clamped: f64, modes: [[f64; 3]; 3]) -> BvdLoad<3> {
+    let modes = modes.map(|[ohms, henries, farads]| MotionalBranch {
+        resistance: ElectricalImpedance::from_base(ohms),
+        inductance: Inductance::from_base(henries),
+        capacitance: Capacitance::from_base(farads),
+    });
+    BvdLoad::with_modes(Capacitance::from_base(clamped), modes).unwrap()
+}
+
+/// Two crests of nearly the same size, of which an estimate alone picks the wrong one.
+#[test]
+fn close_crests_are_compared_exactly() {
+    let load = three_modes(
+        1.072_394_714_102_902_3e-12,
+        [
+            [
+                17.570_399_577_789_25,
+                6.232_852_015_126_632e-4,
+                7.264_032_559_667_679e-12,
+            ],
+            [
+                9.308_878_157_320_944,
+                1.210_507_739_747_017_3e-3,
+                4.725_826_230_770_18e-12,
+            ],
+            [
+                55.066_803_640_864_165,
+                1.036_904_876_714_762_8e-3,
+                7.753_719_530_668_103e-12,
+            ],
+        ],
+    );
+    let burst = 1.048_808_680_193_361_2e-5;
+    let source = source(
+        burst,
+        1. / 2.097_617_360_386_722_4e-5,
+        hann(1.048_808_680_193_361_3e-9),
+        2_564_053.989_960_975,
+        408_602.304_038_699_2,
+    );
+    let response: BurstResponse<3, 13> = BurstResponse::first(&load, &source).unwrap();
+    let peak = response.electrode().unwrap().peak.into_base();
+    let near = (0..=400)
+        .map(|k| seconds(burst + 1e-10 * f64::from(k)))
+        .map(|time| response.electrode_envelope(time).unwrap().into_base())
+        .fold(0., f64::max);
+    assert!(peak >= near * (1. - 1e-12), "{peak} {near}");
+    // The stated amplitude belongs to a source of one volt.
+    assert!((peak / 50. - 0.041_551_61).abs() < 1e-8, "{peak}");
+}
+
+/// The last crest passes the level by less than a ten-thousandth, between two samples.
+#[test]
+fn ring_down_includes_a_crest_that_barely_passes() {
+    let load = three_modes(
+        1.026_548_475_166_189_6e-13,
+        [
+            [
+                287.975_981_044_841_6,
+                6.831_986_514_108_401e-4,
+                8.294_004_826_440_007e-12,
+            ],
+            [
+                146.457_129_771_888_05,
+                6.960_232_729_839_562e-4,
+                8.427_356_278_996_163e-12,
+            ],
+            [
+                252.138_845_414_437_01,
+                9.567_789_883_026_19e-4,
+                5.937_619_506_066_272e-12,
+            ],
+        ],
+    );
+    let source = source(
+        1.427_160_724_820_258e-6,
+        1. / 1.141_728_579_856_206_3e-5,
+        EnvelopeShape::Rectangular,
+        2_097_342.044_612_407_7,
+        537_258.839_774_050_7,
+    );
+    let response: BurstResponse<3, 13> = BurstResponse::first(&load, &source).unwrap();
+    let ring_down = response.motional(2).unwrap().ring_down.unwrap().into_base();
+    assert!((ring_down - 320.208e-9).abs() < 1e-12, "{ring_down}");
+}
+
 /// A branch without loss is damped by the source alone, also at its resonance.
 #[test]
 fn a_lossless_branch_settles_through_the_source() {

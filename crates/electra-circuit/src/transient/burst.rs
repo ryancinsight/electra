@@ -12,11 +12,15 @@ use std::f64::consts::{PI, TAU};
 /// carrier times the slope of the envelope, each with its quadrature part.
 const DRIVE: usize = 6;
 /// Samples per cycle of the fastest beat in a search over the envelope.
-const SAMPLES: f64 = 24.;
+const SAMPLES: f64 = 16.;
+/// Share of the drop beside a crest by which the parabola through three samples can miss it.
+const MARGIN: f64 = 0.05;
+/// Room for crests before those that cannot be the largest are dropped.
+const CRESTS: usize = 64;
 /// Growth of the sample spacing after a switching edge.
 const GROWTH: f64 = 1.3;
-/// Largest number of samples in one search.
-const MAX_SAMPLES: usize = 200_000_000;
+/// Largest number of samples in one search, a few seconds of work.
+const MAX_SAMPLES: usize = 50_000_000;
 /// Distance from the continuous response that no longer matters to a search.
 const SETTLED: f64 = 1e-10;
 
@@ -105,7 +109,7 @@ pub struct BurstResponse<const MODES: usize, const STATES: usize> {
     stretches: Vec<Stretch<STATES>>,
     burst: f64,
     period: f64,
-    /// Fastest beat between the carrier and the element.
+    /// Highest frequency in the squared amplitude.
     beat: f64,
     /// Amplitude of the drive.
     peak: f64,
@@ -225,11 +229,14 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
             });
             start += shape.length;
         }
+        // Free oscillations beat with the carrier and with each other.
+        let highest = natural(load, source.resistance);
+        let beat = highest + highest.max(carrier);
         let mut response = Self {
             stretches,
             burst,
             period,
-            beat: carrier + natural(load, source.resistance),
+            beat,
             peak,
             steady: steady::<MODES, STATES>(&element, TAU * carrier, peak)?,
             weight: weights(load),
@@ -334,6 +341,11 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
     }
 
     /// Summary for the electrode voltage.
+    ///
+    /// The search follows the amplitude until it settles. That takes about eight cycles for
+    /// each unit of quality factor, so a burst that long needs seconds at a quality factor
+    /// of 1e5, and far above it returns [`ModeError::Interval`]. The waveform has no such
+    /// limit.
     pub fn electrode(&self) -> Result<Delivered<ElectricPotential>, ModeError> {
         Ok(self.delivered(0)?.map(ElectricPotential::from_base))
     }
@@ -397,12 +409,13 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
     fn scan(&self, index: usize, level: f64) -> Result<(f64, Option<f64>), ModeError> {
         let steady = size(&self.steady, index);
         let regular = 1. / (self.beat * SAMPLES);
-        // Largest sample, and the largest crest between samples with its estimate.
-        let mut largest = 0_f64;
-        let mut crest: Option<(f64, Span<STATES>)> = None;
+        // Largest sample, a value that some crest surely reaches, and the crests between
+        // samples that may be larger, each with its upper bound.
+        let (mut largest, mut reached) = (0_f64, 0_f64);
+        let mut crests: Vec<(f64, Span<STATES>)> = Vec::with_capacity(CRESTS);
         // Last sample above the level, and last crest that may pass it between samples.
         let mut above: Option<Span<STATES>> = None;
-        let mut between: Option<Span<STATES>> = None;
+        let mut between: Option<(Span<STATES>, f64)> = None;
         let mut ends_above = false;
         let mut samples = 0;
         for stretch in &self.stretches {
@@ -449,24 +462,30 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
                     let slope = (left * step + right * width) / (width + step);
                     let bend = (left - right) / (width + step);
                     let top = value + slope * slope / (4. * bend);
+                    let miss = MARGIN * (top - earlier.min(after));
                     let span = Span::new(stretch, from, now - width, width + step);
-                    if top > crest.as_ref().map_or(0., |crest| crest.0) {
-                        crest = Some((top, span));
+                    reached = reached.max(top - miss);
+                    if top + miss > reached.max(largest) {
+                        if crests.len() == crests.capacity() {
+                            crests.retain(|(bound, _)| *bound > reached.max(largest));
+                        }
+                        crests.push((top + miss, span));
                     }
-                    if top > level && value <= level {
-                        between = Some(span);
+                    if top + miss > level && value <= level {
+                        let (offset, top) = span.top(index)?;
+                        if top > level {
+                            between = Some((span, offset));
+                        }
                     }
                 }
                 // A crest in the last step before an edge has no sample after it.
                 if step == left && after > value {
                     let span = Span::new(stretch, state, now, step);
                     if span.value(index, 0.999 * step)? > after {
-                        let top = span.top(index)?.1;
-                        if top > crest.as_ref().map_or(0., |crest| crest.0) {
-                            crest = Some((top, span));
-                        }
+                        let (offset, top) = span.top(index)?;
+                        largest = largest.max(top);
                         if top > level && after <= level {
-                            between = Some(span);
+                            between = Some((span, offset));
                         }
                     }
                 }
@@ -485,20 +504,19 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
                 }
             }
         }
-        let peak = match crest {
-            Some((top, span)) if top >= largest => largest.max(span.top(index)?.1),
-            _ => largest,
-        };
+        let mut peak = largest;
+        for (bound, span) in crests {
+            if bound > peak {
+                peak = peak.max(span.top(index)?.1);
+            }
+        }
         if ends_above {
             return Ok((peak, None));
         }
-        if let Some(span) = between
+        if let Some((span, offset)) = between
             && above.is_none_or(|above| above.start < span.start)
         {
-            let (offset, top) = span.top(index)?;
-            if top > level {
-                return Ok((peak, Some(span.fall(index, level, offset)?)));
-            }
+            return Ok((peak, Some(span.fall(index, level, offset)?)));
         }
         let last = above.map_or(Ok(0.), |span| span.fall(index, level, 0.))?;
         Ok((peak, Some(last)))
@@ -549,23 +567,20 @@ impl<'a, const N: usize> Span<'a, N> {
     fn top(&self, index: usize) -> Result<(f64, f64), ModeError> {
         let golden = 0.5 * (5_f64.sqrt() - 1.);
         let (mut low, mut high) = (0., self.length);
-        let mut best = (0., 0.);
-        for _ in 0..40 {
-            let width = golden * (high - low);
-            let (left, right) = (high - width, low + width);
-            let values = (self.value(index, left)?, self.value(index, right)?);
-            for (at, value) in [(left, values.0), (right, values.1)] {
-                if value > best.1 {
-                    best = (at, value);
-                }
-            }
-            if values.0 > values.1 {
-                high = right;
+        let sample = |at: f64| Ok::<_, ModeError>((at, self.value(index, at)?));
+        let mut left = sample(high - golden * high)?;
+        let mut right = sample(golden * high)?;
+        // The width falls to 1e-7 of the start, where the amplitude is flat to rounding.
+        for _ in 0..34 {
+            if left.1 > right.1 {
+                (high, right) = (right.0, left);
+                left = sample(high - golden * (high - low))?;
             } else {
-                low = left;
+                (low, left) = (left.0, right);
+                right = sample(low + golden * (high - low))?;
             }
         }
-        Ok(best)
+        Ok(if left.1 > right.1 { left } else { right })
     }
 
     /// Time at which the amplitude falls to `level`, after an `offset` where it is above.
@@ -663,18 +678,20 @@ fn steady<const MODES: usize, const N: usize>(
     Ok(state)
 }
 
-/// Highest natural frequency of the element behind its source.
+/// Bound on the natural frequencies of the element behind its source. The modes share the
+/// clamped capacitance, so each adds its stiffness to the highest open-circuit frequency.
 fn natural<const MODES: usize>(load: &BvdLoad<MODES>, resistance: ElectricalImpedance) -> f64 {
     let clamped = load.clamped().into_base();
-    let highest = load.modes().iter().fold(0., |highest: f64, mode| {
+    let (mut series, mut stiffening) = (0_f64, 0.);
+    for mode in load.modes() {
         let (l, c) = (mode.inductance.into_base(), mode.capacitance.into_base());
-        let series = (l * c).sqrt().recip();
-        let parallel = (l * (c * (clamped / (c + clamped)))).sqrt().recip();
-        // A source far below the reactance of the clamped capacitance shorts it.
-        let shorted = parallel * clamped * resistance.into_base() < 0.1;
-        highest.max(if shorted { series } else { parallel })
-    });
-    highest / TAU
+        series = series.max((l * c).recip());
+        stiffening += (l * clamped).recip();
+    }
+    let open = (series + stiffening).sqrt();
+    // A source far below the reactance of the clamped capacitance shorts it.
+    let shorted = open * clamped * resistance.into_base() < 0.1;
+    (if shorted { series.sqrt() } else { open }) / TAU
 }
 
 /// Weights with which the squares of the states add up to twice the stored energy.
