@@ -1,7 +1,14 @@
-//! Independent uniform resistor tolerances for an unloaded two-resistor divider.
+//! Tolerance analysis of whole circuits, and closed forms for a two-resistor divider.
+//!
+//! [`Study`] varies the parts of any circuit that [`NonlinearCircuit`] solves. The types
+//! named after the divider need no circuit.
+//!
+//! [`NonlinearCircuit`]: crate::nonlinear::NonlinearCircuit
 use crate::{ElectricPotential, ElectricalImpedance};
 mod sensitivity;
 pub use sensitivity::DividerSensitivity;
+mod study;
+pub use study::{Extreme, Probe, Samples, Sensitivity, Spread, Study, StudyError};
 mod uniform;
 use uniform::Uniform;
 

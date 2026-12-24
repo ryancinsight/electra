@@ -1,5 +1,5 @@
 use super::{System, VOLT, normalized};
-use crate::analysis::excitation::CurrentSum;
+use crate::analysis::excitation::{CurrentSum, stamp_currents};
 use crate::{Circuit, ElectricCurrent, Element, SourceValue, analysis::mna::MnaError};
 
 // Store the nominal right-hand side without the swept source. This preserves
@@ -20,7 +20,20 @@ impl System {
         swept: Option<usize>,
         rhs: &mut [f64],
     ) -> Result<Drive, MnaError> {
-        let injections = crate::analysis::excitation::injections(c, self.units.len(), swept, |n| n);
+        let mut sums = vec![CurrentSum::default(); self.units.len()];
+        self.rhs_with(c, swept, rhs, &mut sums)
+    }
+
+    /// Right-hand side with the memory for the sums of the injected currents.
+    pub fn rhs_with(
+        &self,
+        c: &Circuit,
+        swept: Option<usize>,
+        rhs: &mut [f64],
+        injections: &mut [CurrentSum],
+    ) -> Result<Drive, MnaError> {
+        injections.fill(CurrentSum::default());
+        stamp_currents(&c.parts, swept, |n| n, injections);
         let mut drive = Drive::Bias;
         let mut driven_nodes = [0, 0];
         if let Some(i) = swept
@@ -34,7 +47,7 @@ impl System {
         }
         for (n, ((v, &i), &unit)) in rhs
             .iter_mut()
-            .zip(&injections)
+            .zip(&*injections)
             .zip(&self.units)
             .enumerate()
             .skip(1)

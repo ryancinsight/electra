@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 use electra_circuit::{
-    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
-    semiconductor::ThermodynamicTemperature,
+    Circuit, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, parse,
+    semiconductor::{BipolarSpec, Polarity, SaturationLaw, ThermodynamicTemperature},
     transient::{Capacitance, Time},
 };
 
@@ -47,4 +47,62 @@ pub fn farad(v: f64) -> Capacitance {
 }
 pub fn second(v: f64) -> Time {
     Time::from_base(v)
+}
+
+/// Default transistor whose data hold at the temperature that ngspice sees as 27 °C.
+pub fn room() -> BipolarSpec {
+    BipolarSpec {
+        law: SaturationLaw {
+            reference: kelvin(27.),
+            ..SaturationLaw::silicon()
+        },
+        ..Default::default()
+    }
+}
+
+/// Linear parts of an ngspice deck, with its sweep if it has one.
+pub fn linear(deck: &str) -> Circuit {
+    let cards = deck.lines().skip(1).filter(|line| {
+        let kind = line.as_bytes().first().map(u8::to_ascii_uppercase);
+        kind.is_some_and(|kind| b"RVIE".contains(&kind))
+    });
+    let sweep = deck.lines().find(|line| line.starts_with("dc "));
+    let sweep = sweep.map_or(String::new(), |sweep| format!(".{sweep}"));
+    parse(&format!(
+        "{}\n{sweep}",
+        cards.collect::<Vec<_>>().join("\n")
+    ))
+    .unwrap()
+}
+
+/// Both transistors of `examples/nonlinear/amplifier.cir`.
+pub fn amplifier() -> [BipolarSpec; 2] {
+    let small = BipolarSpec {
+        saturation: ampere(6.7e-15),
+        gain: [number(416.), number(0.74)],
+        emission: [number(1.01), number(1.)],
+        early: [volt(74.), volt(20.)],
+        knee: [ampere(67e-3), ampere(0.1)],
+        leakage: [ampere(6.7e-15), ampere(2e-12)],
+        leakage_emission: [number(1.26), number(1.9)],
+        base_resistance: [ohm(30.), ohm(8.)],
+        collector_resistance: ohm(1.),
+        emitter_resistance: ohm(0.2),
+        ..room()
+    };
+    let large = BipolarSpec {
+        polarity: Polarity::P,
+        saturation: ampere(1.4e-15),
+        gain: [number(200.), number(4.98)],
+        early: [volt(116.), volt(30.)],
+        knee: [ampere(80e-3), ampere(f64::INFINITY)],
+        leakage: [ampere(1e-15), ampere(0.)],
+        leakage_emission: [number(1.36), number(2.)],
+        base_resistance: [ohm(10.), ohm(3.)],
+        crowding: ampere(50e-6),
+        collector_resistance: ohm(2.5),
+        emitter_resistance: ohm(0.1),
+        ..room()
+    };
+    [small, large]
 }

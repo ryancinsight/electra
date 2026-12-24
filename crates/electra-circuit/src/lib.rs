@@ -29,14 +29,14 @@ pub type SolveError = electra_network::Error<dimensions::ElectricCurrent>;
 pub use netlist::ac::{AcDeck, AcSystem, parse_ac};
 pub use netlist::{FileError, ParseError, parse, parse_file};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Element {
     Controlled(usize),
     Resistor { branch: usize },
     Current { amperes: ElectricCurrent },
     Voltage { volts: ElectricPotential },
 }
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Part {
     positive: usize,
     negative: usize,
@@ -61,6 +61,19 @@ impl Circuit {
     /// Whether DC analysis requires the general modified nodal solver.
     pub fn requires_mna(&self) -> bool {
         !self.controlled.is_empty()
+    }
+
+    /// The parts with their values and without names, for a solver that changes the values.
+    fn values(&self) -> Self {
+        Self {
+            names: names::Names::default(),
+            part_names: names::Names::default(),
+            constraints: constraints::Constraints::General,
+            sweep: None,
+            branches: self.branches.clone(),
+            parts: self.parts.clone(),
+            controlled: self.controlled.clone(),
+        }
     }
 
     fn voltage_output(&self, part: &Part) -> bool {

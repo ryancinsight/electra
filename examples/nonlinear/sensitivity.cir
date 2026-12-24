@@ -1,0 +1,93 @@
+Two-stage amplifier with an NPN and a PNP transistor
+* Rows of sensitivity.dat: number of the part, then the change of v(out) at a supply of 15 V
+* over the relative change of R1, R2, RC, RE, RT, RL and VCC, from differences of 1e-4.
+VCC supply 0 15
+R1 supply base 68k
+R2 base 0 12k
+RC supply mid 4.7k
+RE lead 0 680
+RT supply top 330
+RL out 0 1.5k
+Q1 mid base lead small
+Q2 out mid top large
+.model small NPN(IS=6.7f BF=416 NF=1.01 VAF=74 IKF=67m ISE=6.7f NE=1.26 BR=0.74 VAR=20 IKR=0.1
++ ISC=2p NC=1.9 RB=30 RBM=8 RC=1 RE=0.2)
+.model large PNP(IS=1.4f BF=200 VAF=116 IKF=80m ISE=1f NE=1.36 BR=4.98 VAR=30 RB=10 RBM=3 IRB=50u RC=2.5 RE=0.1)
+* GMIN is small because ngspice also puts it across the substrate junction.
+.options gmin=1e-15 reltol=1e-10 abstol=1e-16 vntol=1e-13 itl1=500 itl2=500
+.control
+set numdgt=16
+set wr_singlescale
+setplot const
+let up = 0
+let part = vector(7)
+let slope = vector(7)
+alter R1 = 68006.8
+op
+let const.up = v(out)
+destroy
+alter R1 = 67993.2
+op
+let const.slope[0] = (const.up-v(out))/2e-4
+destroy
+alter R1 = 68000.0
+alter R2 = 12001.2
+op
+let const.up = v(out)
+destroy
+alter R2 = 11998.8
+op
+let const.slope[1] = (const.up-v(out))/2e-4
+destroy
+alter R2 = 12000.0
+alter RC = 4700.47
+op
+let const.up = v(out)
+destroy
+alter RC = 4699.53
+op
+let const.slope[2] = (const.up-v(out))/2e-4
+destroy
+alter RC = 4700.0
+alter RE = 680.068
+op
+let const.up = v(out)
+destroy
+alter RE = 679.932
+op
+let const.slope[3] = (const.up-v(out))/2e-4
+destroy
+alter RE = 680.0
+alter RT = 330.033
+op
+let const.up = v(out)
+destroy
+alter RT = 329.967
+op
+let const.slope[4] = (const.up-v(out))/2e-4
+destroy
+alter RT = 330.0
+alter RL = 1500.15
+op
+let const.up = v(out)
+destroy
+alter RL = 1499.85
+op
+let const.slope[5] = (const.up-v(out))/2e-4
+destroy
+alter RL = 1500.0
+alter VCC dc = 15.0015
+op
+let const.up = v(out)
+destroy
+alter VCC dc = 14.9985
+op
+let const.slope[6] = (const.up-v(out))/2e-4
+destroy
+alter VCC dc = 15.0
+setplot const
+setscale part
+wrdata sensitivity.dat slope
+quit
+.endc
+.end

@@ -83,6 +83,8 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 
 `electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves the DC bias and transfer curves by Newton's method. Device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
 
+`electra_circuit::tolerance::Study` runs seeded Monte Carlo, corner, extreme-value and sensitivity analyses of the DC values of these circuits. [Tolerance analysis](docs/circuit-tolerance.md)
+
 ## Packages and ownership
 
 | Package | Responsibility |

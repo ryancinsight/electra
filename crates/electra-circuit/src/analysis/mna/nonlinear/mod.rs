@@ -26,12 +26,14 @@ mod device;
 mod error;
 mod solve;
 mod sweep;
+mod varied;
 
 use super::{MnaError, MnaOptions, MnaPoint};
 use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
 pub use circuit::NonlinearCircuit;
 pub use error::NonlinearError;
 pub use sweep::{NonlinearSample, NonlinearSweep};
+pub(crate) use varied::{Output, Slope, Varied};
 
 /// Tolerances and limits of Newton's method.
 #[derive(Clone, Copy, Debug)]

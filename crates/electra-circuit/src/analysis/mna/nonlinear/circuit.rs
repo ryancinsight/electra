@@ -53,6 +53,11 @@ impl<'m> NonlinearCircuit<'m> {
         }
     }
 
+    /// The linear parts, with those that devices have added.
+    pub(crate) fn linear(&self) -> &Circuit {
+        &self.circuit
+    }
+
     fn node(&mut self, name: &str) -> usize {
         let fresh = self.circuit.names.len();
         let node = *self.nodes.entry(name.to_ascii_lowercase()).or_insert(fresh);

@@ -2,11 +2,11 @@
 use super::circuit::{NonlinearCircuit, Placed};
 use super::device::{Load, Model};
 use super::{NewtonOptions, NonlinearError, NonlinearPoint};
-use crate::analysis::excitation::Excitation;
+use crate::analysis::excitation::{CurrentSum, Excitation};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::mna::system::{Refined, rank};
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
-use crate::{ElectricConductance, ElectricCurrent};
+use crate::{Circuit, ElectricConductance, ElectricCurrent};
 use athena_core::LinearOperator;
 
 /// Linear solutions of one attempt without a continuation.
@@ -34,8 +34,8 @@ impl<const N: usize> State<N> {
 }
 
 /// Everything that a step of Newton's method changes.
-struct Iterate {
-    x: Refined,
+pub(super) struct Iterate {
+    pub x: Refined,
     /// Whether the devices have a linearization yet.
     warm: bool,
     diodes: Vec<State<2>>,
@@ -196,17 +196,23 @@ enum Stop {
 
 pub(super) struct Session<'c, 'm> {
     net: &'c NonlinearCircuit<'m>,
-    system: System,
+    /// Values that replace those of the circuit, with the memory to assemble them.
+    pub values: Option<(Circuit, Vec<CurrentSum>)>,
+    pub system: System,
     drive: Drive,
     /// Right-hand side with the sources at full value, and scaled for a stage.
     rhs: [Vec<f64>; 2],
-    now: Iterate,
+    pub now: Iterate,
     /// The iterate before the present point.
     before: Iterate,
     /// Voltages that a stage holds the nodes at.
     held: Vec<f64>,
     matrix: Pattern,
-    factor: Option<Replay>,
+    pub factor: Option<Replay>,
+    /// Conductance that holds the nodes in the matrix of `factor`.
+    factored: Option<f64>,
+    /// Whether a matrix has needed another pivot order than the first one.
+    pub reordered: bool,
     residual: Vec<f64>,
     step: Vec<f64>,
     balance: Vec<Balance>,
@@ -266,6 +272,7 @@ impl<'c, 'm> Session<'c, 'm> {
         };
         Ok(Self {
             net,
+            values: None,
             drive,
             rhs: [rhs.clone(), rhs],
             before: rest.clone(),
@@ -273,6 +280,8 @@ impl<'c, 'm> Session<'c, 'm> {
             held: vec![0.; order],
             matrix,
             factor: None,
+            factored: None,
+            reordered: false,
             residual: vec![0.; order],
             step: vec![0.; order],
             balance: vec![Balance::default(); nodes],
@@ -287,6 +296,22 @@ impl<'c, 'm> Session<'c, 'm> {
             },
             system,
         })
+    }
+
+    /// Assemble the linear parts again from `values`.
+    pub fn refresh(&mut self) -> Result<(), MnaError> {
+        let Some((circuit, sums)) = &mut self.values else {
+            return Ok(());
+        };
+        self.system.refresh(circuit)?;
+        self.factored = None;
+        let matrix = &mut self.matrix;
+        matrix.clear();
+        self.system.coefficients(|_, _, value| matrix.add(value));
+        matrix.hold();
+        self.system
+            .rhs_with(circuit, None, &mut self.rhs[0], sums)
+            .map(drop)
     }
 
     pub fn run(&mut self, excitation: Excitation) -> Result<(), NonlinearError> {
@@ -501,6 +526,16 @@ impl<'c, 'm> Session<'c, 'm> {
                 }
             }
         });
+        self.step[0] = 0.;
+        // Without devices the matrix of the last iteration still holds.
+        if net.ends.len() == 1
+            && self.factored == Some(stage.hold)
+            && let Some(factor) = &mut self.factor
+        {
+            factor.solve(&self.residual[1..], &mut self.step[1..]);
+            return Ok(());
+        }
+        self.factored = None;
         let matrix = &mut self.matrix;
         matrix.restore();
         for _ in 1..system.node_count() {
@@ -516,9 +551,12 @@ impl<'c, 'm> Session<'c, 'm> {
         };
         let factor = match factor {
             Some(factor) => factor,
-            None => Replay::new(matrix)?,
+            None => {
+                self.reordered = true;
+                Replay::new(matrix)?
+            }
         };
-        self.step[0] = 0.;
+        self.factored = Some(stage.hold);
         self.factor
             .insert(factor)
             .solve(&self.residual[1..], &mut self.step[1..]);
@@ -529,8 +567,9 @@ impl<'c, 'm> Session<'c, 'm> {
     fn check(&mut self, excitation: Excitation) -> Result<(), MnaError> {
         let (net, now) = (self.net, &self.now);
         let x = &now.x;
+        let circuit = self.values.as_ref().map_or(&net.circuit, |v| &v.0);
         self.point.linear.project(
-            &net.circuit,
+            circuit,
             &self.system,
             &x.head,
             |a, b| x.difference(a, b),
