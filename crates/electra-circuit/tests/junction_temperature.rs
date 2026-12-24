@@ -120,3 +120,40 @@ fn invalid_laws_are_rejected() {
     };
     assert!(!build(&negative, 300.));
 }
+
+/// `D(is=2e-14 n=1.2 bv=5.1 ibv=5m nbv=2.5)` at 27 °C.
+#[test]
+fn breakdown_follows_ngspice() {
+    let diode = JunctionDiode::new(ElectricCurrent::from_base(2e-14), number(1.2), kelvin(27.))
+        .unwrap()
+        .with_breakdown(
+            ElectricPotential::from_base(5.1),
+            ElectricCurrent::from_base(5e-3),
+            number(2.5),
+        )
+        .unwrap();
+    for (volts, current, slope) in [
+        (-5.3, -1.102_147_385_759_07e-1, 1.704_466_920_120_52),
+        (-5.1, -4.999_999_997_388_7e-3, 7.732_481_795_329_26e-2),
+        (-5.0, -1.064_964_592_402_5e-3, 1.646_963_865_544_68e-2),
+        (-4.9, -2.268_299_167_326_77e-4, 3.507_916_405_375_02e-3),
+        (0.65, 2.489_344_815_209_4e-5, 8.020_338_954_758_97e-4),
+    ] {
+        let point = diode.at(ElectricPotential::from_base(volts)).unwrap();
+        close(point.current.into_base(), current);
+        close(point.conductance.into_base(), slope);
+    }
+    // Between the two regions only the saturation current flows.
+    let idle = diode.at(ElectricPotential::from_base(-1.)).unwrap();
+    close(idle.current.into_base(), -2e-14);
+    // A voltage far beyond breakdown has no finite current.
+    assert!(diode.at(ElectricPotential::from_base(-1e3)).is_none());
+    let plain = JunctionDiode::new(ElectricCurrent::from_base(2e-14), number(1.2), kelvin(27.));
+    let zero = ElectricPotential::from_base(0.);
+    assert!(
+        plain
+            .unwrap()
+            .with_breakdown(zero, ElectricCurrent::from_base(5e-3), number(1.))
+            .is_none()
+    );
+}
