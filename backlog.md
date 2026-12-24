@@ -5,6 +5,10 @@
 
 **Workspace version: 0.12.0.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
 
+Electra AC 0.12.3 publishes the uniform line without cancellation (#203) and the move to Eunomia 0.13.15, which had landed after 0.12.2 was released.
+
+Electra Circuit 0.14.1 stores the sparse direct factor in a few flat arrays, which lowers its peak heap by 10 to 50 % and shortens long sweeps, with bit-identical results. [Measurements](docs/sparse-direct.md#cost)
+
 Electra Circuit 0.14.0 and AC 0.12.2 speed up switched circuits and the bimorph solver. A run keeps the phases and state maps it has prepared, `Interval::phase` is a shared `Arc<Phase>`, `Run` is no longer `Copy`, and `Run::restart` and `Phase::state` are new. The event search leaps past settled parts, which removes most `ModeError::Interval` refusals in stiff circuits and a delay of slow crossings beside a fast node. Two failures stay open: two zero-drop diodes at rest can end in `CircuitError::Events`, and `periodic` does not converge from every start. [Switched networks](docs/switched-linear.md)
 
 Electra Board 0.9.21 and Schematic 0.9.21, with Circuit 0.14.0, remove quadratic work and copies without a change of their API. Fabrication records, copper contacts and block placement are looked up by position or name instead of by full scans, and deck names live in one buffer. [Board checks](docs/board/editor.md)
