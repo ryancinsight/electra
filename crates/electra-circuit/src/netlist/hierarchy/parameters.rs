@@ -29,7 +29,7 @@ pub(super) fn declare<'a>(params: &mut Vec<Parameter<'a>>, token: &'a str) -> Re
     if params.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
         return Err(format!("duplicate parameter {name}"));
     }
-    let default = Value::literal(token, None).map_err(|e| format!("{name}: {e}"))?;
+    let default = Value::literal(token).map_err(|e| format!("{name}: {e}"))?;
     params.push(Parameter { name, default });
     Ok(())
 }
@@ -40,12 +40,7 @@ pub(super) enum Operand {
     Parameter(usize),
 }
 impl Operand {
-    pub fn bind(
-        token: &str,
-        want: Unit,
-        params: &[Parameter],
-        unit_literal: bool,
-    ) -> Result<Self, String> {
+    pub fn bind(token: &str, want: Unit, params: &[Parameter]) -> Result<Self, String> {
         if let Some(key) = token.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
             let i = params
                 .iter()
@@ -61,12 +56,7 @@ impl Operand {
             }
             Ok(Self::Parameter(i))
         } else {
-            (if unit_literal {
-                Value::literal(token, Some(want))
-            } else {
-                want.value(token)
-            })
-            .map(Self::Constant)
+            want.value(token).map(Self::Constant)
         }
     }
     pub fn get(self, env: &[Value]) -> Value {

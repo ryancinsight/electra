@@ -4,14 +4,14 @@
 
 | Model | Contains | Leaves out |
 | --- | --- | --- |
-| `JunctionDiode` | Ideal junction and the change of its saturation current with temperature | Series resistance, charge |
+| `JunctionDiode` | Ideal junction, the change of its saturation current with temperature, reverse breakdown | Series resistance, charge |
 | `DiodeModel` | Junction with series resistance, depletion charge and transit time | High injection, conductivity modulation |
 | `Recovery` | Reverse recovery of a p-i-n diode with a lifetime and a diffusion time, after Lauritzen and Ma (1991) | Forward recovery, depletion charge |
 | `Npn` | Ideal transport model | Everything below |
 | `Bipolar` | Gummel–Poon NPN and PNP: Early effect, high injection, leakage, base resistance with crowding, both depletion charges, transit time over bias, temperature | Quasi-saturation, breakdown, substrate junction, excess phase, self-heating |
 | `LongChannelNmos` | Square law for a positive drain voltage | Everything below |
 | `Mosfet` | SPICE level 1 with four terminals: body effect, channel-length modulation, bulk junctions, both signs of Vds, temperature, optional weak inversion | Velocity saturation, short channels, charges |
-| `PowerMosfet` | VDMOS law of ngspice: triode factor, mobility loss, weak inversion, drift and source resistance, body diode, nonlinear gate to drain charge, temperature, plateau and gate charge curve | Quasi-saturation of the drift region, gate resistance, self-heating |
+| `PowerMosfet` | VDMOS law of ngspice: triode factor, mobility loss, weak inversion, drift and source resistance, body diode with its breakdown, nonlinear gate to drain charge, temperature, plateau and gate charge curve | Quasi-saturation of the drift region, gate resistance, self-heating |
 
 A P-channel or PNP part takes the parameters of its mirror image, with `Polarity::P`. The threshold of a P-channel enhancement type is therefore positive here.
 

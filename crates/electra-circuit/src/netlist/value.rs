@@ -36,9 +36,44 @@ impl Unit {
             _ => Err(format!("unsupported element {name}")),
         }
     }
+    /// Read a magnitude that this unit or no unit follows.
+    pub fn number(self, token: &str) -> Result<f64, String> {
+        if let Some(value) = magnitude(token) {
+            return Ok(value);
+        }
+        let number = match Self::labelled(token) {
+            Some((number, unit)) if unit == self => number,
+            Some((_, unit)) => {
+                return Err(format!("expected {}, got {}", self.symbol(), unit.symbol()));
+            }
+            None => token,
+        };
+        magnitude(number)
+            .ok_or_else(|| format!("invalid finite {} magnitude '{number}'", self.symbol()))
+    }
+    /// Split a token that ends in the symbol of a unit.
+    fn labelled(token: &str) -> Option<(&str, Self)> {
+        [
+            Self::Ohm,
+            Self::Volt,
+            Self::Ampere,
+            Self::Second,
+            Self::Siemens,
+            Self::Gain,
+        ]
+        .into_iter()
+        .find_map(|unit| {
+            let symbol = unit.symbol();
+            let (number, suffix) =
+                token.split_at_checked(token.len().saturating_sub(symbol.len()))?;
+            let matches = suffix == symbol
+                || !matches!(unit, Self::Second | Self::Siemens)
+                    && suffix.eq_ignore_ascii_case(symbol);
+            matches.then_some((number, unit))
+        })
+    }
     pub fn value(self, token: &str) -> Result<Value, String> {
-        let value = magnitude(token)
-            .ok_or_else(|| format!("invalid finite {} magnitude '{token}'", self.symbol()))?;
+        let value = self.number(token)?;
         Ok(match self {
             Self::Gain => Value::Gain(Dimensionless::from_base(value)),
             Self::Siemens => Value::Conductance(ElectricConductance::from_base(value)),
@@ -71,34 +106,11 @@ impl Value {
         }
     }
 
-    pub fn literal(token: &str, expected: Option<Unit>) -> Result<Self, String> {
-        for unit in [
-            Unit::Ohm,
-            Unit::Volt,
-            Unit::Ampere,
-            Unit::Second,
-            Unit::Siemens,
-            Unit::Gain,
-        ] {
-            let symbol = unit.symbol();
-            if let Some((number, suffix)) =
-                token.split_at_checked(token.len().saturating_sub(symbol.len()))
-                && (suffix == symbol
-                    || !matches!(unit, Unit::Second | Unit::Siemens)
-                        && suffix.eq_ignore_ascii_case(symbol))
-            {
-                if let Some(want) = expected
-                    && want != unit
-                {
-                    return Err(format!("expected {}, got {}", want.symbol(), unit.symbol()));
-                }
-                return unit.value(number);
-            }
-        }
-        expected
-            .ok_or_else(|| {
-                format!("parameter default '{token}' needs a unit (Ohm, V, A, s, S or x)")
-            })?
-            .value(token)
+    /// Read a value whose unit the token itself names.
+    pub fn literal(token: &str) -> Result<Self, String> {
+        let (_, unit) = Unit::labelled(token).ok_or_else(|| {
+            format!("parameter default '{token}' needs a unit (Ohm, V, A, s, S or x)")
+        })?;
+        unit.value(token)
     }
 }

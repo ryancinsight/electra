@@ -2,7 +2,7 @@
 //!
 //! | Part | Ideal | With the effects of a real part |
 //! | --- | --- | --- |
-//! | Junction | [`JunctionDiode`] | [`DiodeModel`]: series resistance, depletion and diffusion charge |
+//! | Junction | [`JunctionDiode`], also with breakdown | [`DiodeModel`]: series resistance, depletion and diffusion charge |
 //! | Turn-off of a diode | | [`Recovery`]: lifetime and diffusion of the stored charge |
 //! | Bipolar transistor | [`Npn`] | [`Bipolar`]: Gummel–Poon, NPN and PNP |
 //! | Lateral MOSFET | [`LongChannelNmos`] | [`Mosfet`]: body effect, channel-length modulation, both signs of Vds |

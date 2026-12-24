@@ -2,7 +2,7 @@
 
 /// Row-pivoted factor of an equilibrated square matrix.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Factor {
+pub(in crate::transient) struct Factor {
     n: usize,
     lu: Vec<f64>,
     order: Vec<usize>,
@@ -16,7 +16,7 @@ const PIVOT: f64 = 64. * f64::EPSILON;
 impl Factor {
     /// Factor a row-major matrix. Rows and columns are scaled by powers of two
     /// first, because one system mixes siemens, henries and incidences.
-    pub(super) fn new(mut a: Vec<f64>, n: usize) -> Option<Self> {
+    pub(in crate::transient) fn new(mut a: Vec<f64>, n: usize) -> Option<Self> {
         debug_assert_eq!(a.len(), n * n);
         if n == 0 {
             return Some(Self::default());
@@ -77,7 +77,7 @@ impl Factor {
     }
 
     /// Solve in place for every right-hand side; `rhs[i]` holds row `i` of all of them.
-    pub(super) fn solve<const M: usize>(&self, rhs: &mut Vec<[f64; M]>) {
+    pub(in crate::transient) fn solve<const M: usize>(&self, rhs: &mut Vec<[f64; M]>) {
         let n = self.n;
         let mut x: Vec<[f64; M]> = self
             .order
