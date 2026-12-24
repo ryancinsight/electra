@@ -177,5 +177,40 @@ fn short_and_attenuating_routes_keep_both_coefficients() {
             let error = (actual - expected).norm() / expected.norm();
             assert!(error < 2e-14, "{f} Hz: {actual:?} for {expected:?}");
         }
+        assert!(s.maximum_gain() <= 1. + 1e-12);
+    }
+}
+
+/// A loss angle near 1e-9 must still attenuate, at any mismatch.
+#[test]
+fn weakly_lossy_and_lossless_routes_stay_passive() {
+    for r in [0., 1e-6, 1e-5] {
+        let line = Line::new(
+            ElectricalImpedance::from_base(r),
+            Inductance::from_base(250e-9),
+            ElectricConductance::default(),
+            Capacitance::from_base(100e-12),
+        )
+        .unwrap();
+        for step in 1..=100 {
+            let f = f64::from(step) * 61e6;
+            for reference in [5., 75., 900.] {
+                let s = line
+                    .at(
+                        Frequency::from_base(f),
+                        ElectricalImpedance::from_base(reference),
+                    )
+                    .unwrap();
+                let loss = 1. - s.maximum_gain();
+                assert!(
+                    loss > -1e-14,
+                    "{r} ohm, {f} Hz: gain above one by {}",
+                    -loss
+                );
+                if r > 0. {
+                    assert!(loss > 0., "{r} ohm, {f} Hz: no attenuation");
+                }
+            }
+        }
     }
 }
