@@ -36,6 +36,12 @@ The matrix exponential uses a Taylor series on a base step of norm at most 0.25 
 
 `BvdLoad::from_resonances` builds the element from a measured sweep (clamped capacitance, series and parallel resonance, motional resistance). `MotionalBranch::immersed` returns the same mode in a fluid from its loaded resonance and quality factor: the compliance stays and the inductance grows with the square of the frequency ratio.
 
+### Bursts
+
+`BurstResponse` gives what a shaped burst delivers to the element behind a source resistance. `electra_ac::piezo::burst` describes the commanded envelope; an element with a high quality factor follows it late and rings on after it. `first` starts from rest and `settled` includes the ringing of all earlier bursts. The carrier and its ramps are extra states of the linear network, so there is no time step. `motional` and `electrode` return the amplitude under a continuous carrier, the largest amplitude, the mean square relative to the continuous carrier and the time until the ringing falls to a tenth of the continuous level. Slew, limiting and droop of the amplifier are not included.
+
+For a 5 kHz element with a quality factor of 50, a rectangular burst of 10 ms delivers 0.70 of its commanded mean square, and a burst of 1 ms with ramps of 0.5 ms delivers 0.098 of it.
+
 ## Events
 
 `crossing` returns the first instant at which a linear output `c . x + d` changes sign. It scans the interval with one exact map. Where the output may reach the level, the step is written as a polynomial in the Bernstein basis and split until its coefficients settle the sign, so close pairs of crossings are not missed. Values below the rounding level of the terms that add up in the output, about 1e-13 of their size, count as zero. That level grows by a hundredth per scan step to cover drift in modes that keep their energy. An output that starts at zero, such as an inductor current at the start of a resonant transition, must first leave zero.
@@ -56,5 +62,7 @@ For a circuit built from parts, `run` and `periodic` do this for every diode, cu
 `crates/electra-circuit/tests/switched_circuit.rs` checks circuits built from parts: the piezo part against `piezo_mode`, a loop of three capacitors and a current-limited charge against closed forms, a buck converter in both conduction modes against its conversion ratio, stiff 48 V and 400 V converters against ngspice-42, and a flyback and 25 random circuits against their energy balance. The random circuits also check every diode and current limit at five points of each interval; the energy balance alone does not notice a diode that conducts backwards. `examples/switched/limited-pulser.cir` is a current-limited half bridge with clamp diodes, a series inductor and a two-mode element. Over three periods the voltages and currents stay within 3e-6 of full scale of ngspice-42 with 10 ps gate edges.
 
 `crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
+
+`crates/electra-circuit/tests/burst_response.rs` compares burst waveforms, alone and in a train that overlaps, with ngspice-42 within 2e-4 V and 1e-5 A at 50 V drive. It checks the delivered figures against those of ngspice-47 and Xyce 7.10, and a burst that fills its period against the phasor of the AC port.
 
 `SeriesRc::relax` and `SeriesRl::relax` are the one-state exponential solutions. `RcDriver` uses them, so its output does not depend on how often it is observed. `advance` remains the backward Euler step for convergence studies.

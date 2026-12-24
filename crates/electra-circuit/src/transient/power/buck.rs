@@ -1,4 +1,5 @@
 use super::*;
+use crate::transient::{ModeError, rlc::settle};
 
 /// Ideal synchronous buck with a series inductor and parallel capacitor/load.
 /// The caller splits intervals at PWM edges. Reverse inductor current is allowed.
@@ -16,6 +17,34 @@ impl SynchronousBuck {
         } else {
             Err(PowerError::Input)
         }
+    }
+    /// Both states after `dt` with the high-side or low-side switch held closed, from the
+    /// matrix exponential. The interval needs no subdivision between switching edges.
+    pub fn relax(
+        &self,
+        state: RlcState,
+        bus: ElectricPotential,
+        high: bool,
+        dt: Time,
+    ) -> Result<RlcState, PowerError> {
+        interval(dt)?;
+        let vs = bus.into_base();
+        let states = [state.voltage.into_base(), state.current.into_base(), vs];
+        if !states.iter().all(|v| v.is_finite()) || vs < 0. {
+            return Err(PowerError::Input);
+        }
+        let drive = if high { vs } else { 0. };
+        let elastance = self.c.recip();
+        settle(
+            [[-elastance / self.r, elastance], [-self.l.recip(), 0.]],
+            [0., drive / self.l],
+            state,
+            dt,
+        )
+        .map_err(|error| match error {
+            ModeError::Interval => PowerError::Input,
+            _ => PowerError::Range,
+        })
     }
     /// Implicit midpoint step with the high-side or low-side switch held closed.
     pub fn advance(

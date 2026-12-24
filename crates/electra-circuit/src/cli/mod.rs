@@ -7,6 +7,13 @@ use std::{ffi::OsString, path::PathBuf};
 
 const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
 
+/// Show on the error stream which line was taken as the title and not as a part.
+pub(super) fn note_title(title: Option<&str>) {
+    if let Some(title) = title {
+        eprintln!("title: {title}");
+    }
+}
+
 pub(super) enum Mode {
     OperatingPoint,
     Sweep,
