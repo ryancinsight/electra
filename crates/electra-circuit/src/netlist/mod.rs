@@ -7,6 +7,7 @@ mod error;
 mod flat;
 mod hierarchy;
 mod number;
+mod title;
 mod value;
 
 use crate::Circuit;
@@ -32,6 +33,9 @@ fn needs_elaboration(text: &str) -> bool {
 /// Supports R/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
 /// Part values are in base SI units and accept decimal or scientific notation with
 /// optional SPICE scale factors. Blank lines and whole-line `*` comments are accepted.
+/// The first line can be a title: see [`Circuit::title`]. A V or I card also takes the
+/// SPICE form `[DC value] [AC magnitude [degrees]]`. Its AC part has no effect here, and
+/// its DC value is zero when only the AC part is given.
 /// Use [`parse_file`] for relative includes.
 pub fn parse(text: &str) -> Result<Circuit, ParseError> {
     if needs_elaboration(text) {
@@ -39,6 +43,7 @@ pub fn parse(text: &str) -> Result<Circuit, ParseError> {
     } else {
         flat::parse(text)
     }
+    .map_err(|e| title::hint(e, text))
 }
 
 /// Read a root netlist and resolve .include relative to the containing file.
@@ -49,11 +54,16 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<Circuit, FileError> {
         error: ParseError::new(1, e.to_string()),
     })?;
     if needs_elaboration(&text) {
-        hierarchy::parse(&text, Some(path))
+        hierarchy::parse(&text, Some(path)).map_err(|mut e| {
+            if fs::canonicalize(path).is_ok_and(|root| root == e.path) {
+                e.error = title::hint(e.error, &text);
+            }
+            e
+        })
     } else {
         flat::parse(&text).map_err(|error| FileError {
             path: path.into(),
-            error,
+            error: title::hint(error, &text),
         })
     }
 }

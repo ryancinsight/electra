@@ -133,6 +133,7 @@ impl Builder {
         }
         .map_err(|e| locate(self.part_names.get(e.source), e.reason.to_string()))?;
         let mut circuit = Circuit {
+            title: None,
             names: self.nodes,
             part_names: self.part_names,
             parts: self.parts,

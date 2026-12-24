@@ -1,5 +1,5 @@
 //! Source ownership and depth-first, file-relative include expansion.
-use super::super::{FileError, ParseError};
+use super::super::{FileError, ParseError, title::title};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -89,7 +89,11 @@ impl<'a> Deck<'a> {
             }],
         };
         let mut cards = Vec::new();
-        let mut stack = vec![Cursor::new(0)];
+        let mut root = Cursor::new(0);
+        if title(text).is_some() {
+            root.next(text);
+        }
+        let mut stack = vec![root];
         let mut active = HashSet::from([0]);
         while let Some(cursor) = stack.last_mut() {
             let Some(span) = cursor.next(&deck.files[cursor.file].text) else {

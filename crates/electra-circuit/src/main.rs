@@ -54,6 +54,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let request = Request::parse(args)?;
     let circuit = electra_circuit::parse_file(request.path)?;
+    cli::note_title(circuit.title());
     let mut out = io::BufWriter::new(io::stdout().lock());
     match (
         request.mode,
