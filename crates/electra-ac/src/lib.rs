@@ -25,10 +25,10 @@ pub use summation::PhasorSum;
 
 pub use aequitas::systems::si::quantities::{
     Angle, BeamFlexuralRigidity, Capacitance, Dimensionless, ElasticModulus, ElectricConductance,
-    ElectricCurrent, ElectricDipoleMoment, ElectricFieldStrength, ElectricPotential, ElectricalImpedance, Energy, Force,
-    Frequency, Inductance, Length, LengthPerElectricPotential, MagneticPermeability, Permittivity,
-    Power, Pressure, ReciprocalTemperature, TemperatureDifference, ThermodynamicTemperature, Time,
-    Torque,
+    ElectricCurrent, ElectricDipoleMoment, ElectricFieldStrength, ElectricPotential,
+    ElectricalImpedance, Energy, Force, Frequency, Inductance, Length, LengthPerElectricPotential,
+    MagneticPermeability, Permittivity, Power, Pressure, ReciprocalTemperature,
+    TemperatureDifference, ThermodynamicTemperature, Time, Torque,
 };
 pub use error::AcError;
 pub use eunomia::Complex64;
