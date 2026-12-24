@@ -1,13 +1,14 @@
 Gummel-Poon transistor with every effect of the model, at two temperatures
-* Rows of gummel-poon.dat: temperature, then the inner junction voltages, terminal currents,
-* conductances, capacitances and the base conductance that ngspice reports for the device.
+* The data of the part hold at 50 C. Rows of gummel-poon.dat: temperature, then the inner
+* junction voltages, terminal currents, conductances, capacitances and the base conductance
+* that ngspice reports for the device.
 VB b 0 0.7
 VC c 0 1
 Q1 c b 0 real
 .model real NPN(IS=2e-15 BF=120 NF=1.02 VAF=80 IKF=0.05 ISE=1e-13 NE=1.6
 + BR=3 NR=1.01 VAR=12 IKR=0.02 ISC=5e-13 NC=1.8 RB=40 RBM=6 IRB=1e-4 RE=0.4 RC=1.5
 + CJE=20p VJE=0.75 MJE=0.35 TF=400p XTF=2 VTF=3 ITF=0.1 CJC=8p VJC=0.6 MJC=0.4 XCJC=0.7
-+ TR=30n FC=0.5 XTB=1.5 EG=1.17 XTI=3.2)
++ TR=30n FC=0.5 XTB=1.5 EG=1.17 XTI=3.2 TNOM=50)
 .options gmin=1e-20 reltol=1e-9 abstol=1e-18 vntol=1e-12
 .control
 set numdgt=16

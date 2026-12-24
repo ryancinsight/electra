@@ -15,7 +15,7 @@ fn spec() -> MosfetSpec {
         body: volt(0.45 * 0.45),
         surface: volt(0.65),
         junctions: [ampere(2e-15); 2],
-        reference: kelvin(27.),
+        reference: kelvin(15.),
         ..Default::default()
     }
 }
@@ -120,6 +120,7 @@ fn weak_inversion_has_the_requested_slope() {
     let part = Mosfet::new(
         &MosfetSpec {
             transition,
+            reference: kelvin(27.),
             ..spec()
         },
         kelvin(27.),
@@ -134,7 +135,11 @@ fn weak_inversion_has_the_requested_slope() {
     let decade = 1.3 * thermal * 10_f64.ln();
     assert!((current(0.2) / current(0.2 - decade) - 10.).abs() < 1e-3);
     // Far above the threshold nothing changes.
-    let sharp = Mosfet::new(&spec(), kelvin(27.)).unwrap();
+    let sharp = MosfetSpec {
+        reference: kelvin(27.),
+        ..spec()
+    };
+    let sharp = Mosfet::new(&sharp, kelvin(27.)).unwrap();
     let want = sharp
         .at(volt(3.), volt(2.), volt(0.))
         .unwrap()
