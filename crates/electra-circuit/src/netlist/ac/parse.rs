@@ -1,24 +1,38 @@
 use super::{AcDeck, ParseError};
-use crate::{names::Folded, netlist::number::magnitude};
+use crate::{
+    names::Folded,
+    netlist::{
+        number::magnitude,
+        title::{hint, title},
+        value::Unit,
+    },
+};
 use electra_ac::{
     Capacitance, ElectricPotential, ElectricalImpedance, Inductance,
     nodal::{PassiveBranch, PassiveElement},
 };
 use std::collections::{HashMap, HashSet};
 
-/// Parse flat R/C/L cards and ground-referenced `Vname p n AC magnitude [degrees]`
-/// sources. Node and element names are ASCII case-insensitive. Values accept
+/// Parse flat R/C/L cards and ground-referenced `Vname p n [DC value] AC magnitude
+/// [degrees]` sources. The DC value has no effect. The first line can be a title, by the
+/// rule of [`Circuit::title`](crate::Circuit::title). Node and element names are ASCII case-insensitive. Values accept
 /// the same SI scale factors as DC decks. Frequency is supplied at assembly.
 pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
+    parse(text).map_err(|e| hint(e, text))
+}
+
+fn parse(text: &str) -> Result<AcDeck, ParseError> {
     let mut ids = HashMap::from([(Folded("0"), 0)]);
     let mut devices = HashSet::new();
+    let title = title(text);
     let mut deck = AcDeck {
+        title: title.map(Into::into),
         names: vec!["0".into()],
         boundary: vec![Some(ElectricPotential::default())],
         branches: Vec::new(),
     };
     let mut ended = false;
-    for (index, raw) in text.lines().enumerate() {
+    for (index, raw) in text.lines().enumerate().skip(usize::from(title.is_some())) {
         let line = index + 1;
         let error = |s| ParseError::new(line, s);
         let mut fields = raw.split_whitespace();
@@ -54,18 +68,24 @@ pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
         };
         let (a, b) = (node()?, node()?);
         if kind == b'V' {
-            super::source::prescribe(a, b, &mut fields, line, &mut deck.boundary)?;
-        } else {
-            let x = value(fields.next(), line)?;
-            let element = match kind {
-                b'R' => PassiveElement::resistor(ElectricalImpedance::from_base(x)),
-                b'C' => PassiveElement::capacitor(Capacitance::from_base(x)),
-                _ => PassiveElement::inductor(Inductance::from_base(x)),
-            }
-            .map_err(|e| ParseError::new(line, e.to_string()))?;
-            deck.branches
-                .push((line, PassiveBranch::new(a, b, element)));
+            super::source::prescribe(a, b, fields, line, &mut deck.boundary)?;
+            continue;
         }
+        let token = fields.next();
+        let x = match (kind, token) {
+            (b'R', Some(token)) => Unit::Ohm
+                .number(token)
+                .map_err(|e| ParseError::new(line, e))?,
+            _ => value(token, line)?,
+        };
+        let element = match kind {
+            b'R' => PassiveElement::resistor(ElectricalImpedance::from_base(x)),
+            b'C' => PassiveElement::capacitor(Capacitance::from_base(x)),
+            _ => PassiveElement::inductor(Inductance::from_base(x)),
+        }
+        .map_err(|e| ParseError::new(line, e.to_string()))?;
+        deck.branches
+            .push((line, PassiveBranch::new(a, b, element)));
         if fields.next().is_some() {
             return Err(error("unexpected trailing field"));
         }
@@ -76,7 +96,7 @@ pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
     Ok(deck)
 }
 
-pub(super) fn value(token: Option<&str>, line: usize) -> Result<f64, ParseError> {
+fn value(token: Option<&str>, line: usize) -> Result<f64, ParseError> {
     token
         .and_then(magnitude)
         .ok_or_else(|| ParseError::new(line, "invalid or missing numeric value"))

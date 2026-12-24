@@ -47,6 +47,9 @@ impl HalfWaveRectifier {
         let mut low = old.min(vs).min(0.);
         let mut high = old.max(vs).max(0.);
         let mut v = old;
+        // On the exponential of a junction, Newton can move by one thermal voltage a step.
+        // The bracket is halved when three steps have not done so.
+        let (mut width, mut stalls) = (high - low, 0);
         for _ in 0..iterations {
             if let Some(point) = self.diode.at(ElectricPotential::from_base(vs - v)) {
                 let residual = g.mul_add(v - old, v / self.r) - point.current.into_base();
@@ -64,14 +67,20 @@ impl HalfWaveRectifier {
                 let correction =
                     newton_correction(residual, g + 1. / self.r + point.conductance.into_base())?;
                 let next = v - correction;
-                if next > low && next < high {
+                if high - low <= 0.5 * width {
+                    (width, stalls) = (high - low, 0);
+                } else {
+                    stalls += 1;
+                }
+                if stalls < 3 && next > low && next < high {
                     v = next;
                     continue;
                 }
             } else if vs > v {
                 low = v;
             } else {
-                return Err(PowerError::Range);
+                // The reverse breakdown current is out of range.
+                high = v;
             }
             v = 0.5 * low + 0.5 * high;
         }
