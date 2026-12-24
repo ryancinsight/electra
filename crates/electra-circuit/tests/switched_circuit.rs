@@ -10,7 +10,7 @@ use electra_circuit::{
     transient::{
         Capacitance, Inductance, LinearMode, PortDrive, Time,
         circuit::{
-            CircuitError, Element, GROUND, Node, Probe, SwitchState, SwitchedCircuit,
+            CircuitError, Element, GROUND, Level, Node, SwitchState, SwitchedCircuit,
             SwitchedNetlist,
         },
         piezo_mode,
@@ -185,8 +185,7 @@ fn resonant_transition_ends_at_zero_current() {
     let t = run
         .until(
             &circuit.gates(&[gate]),
-            Probe::Current(leg.into()),
-            0.,
+            Level::Current(leg.into(), amp(0.)),
             sec(1e-6),
             |_| {},
         )

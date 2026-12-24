@@ -53,7 +53,7 @@ pub use netlist::{
 };
 pub use orbit::Orbit;
 pub use phase::{CurrentOutput, Output, Phase, VoltageOutput};
-pub use run::{Conduction, Interval, Probe, Run, SwitchState};
+pub use run::{Conduction, Interval, Level, Run, SwitchState};
 use std::fmt;
 
 /// A part that cannot be connected, or a circuit without a solution.
