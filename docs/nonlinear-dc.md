@@ -11,7 +11,7 @@ let collector = point.device("Q1").unwrap()[0];
 
 ## Method
 
-The unknowns and the normalized equations are those of the [linear solvers](modified-nodal-analysis.md). Each device adds the currents and slopes of its model at the last voltages, and Newton's method solves for the change. The residual is computed in twice the working precision. An iteration ends when no device was limited, the change is below about 1e-12 of each unknown or no longer shrinks, and every node and source passes the checks of the linear solvers with the exact device currents.
+The unknowns and the normalized equations are those of the [linear solvers](modified-nodal-analysis.md). Each device adds the currents and slopes of its model at the last voltages, and Newton's method solves for the change. The residual is computed in twice the working precision. An iteration ends when no device was limited, the change is below about 1e-12 of each unknown or down to rounding, and every node and source passes the checks of the linear solvers with the exact device currents.
 
 A step across the knee of a junction goes with the logarithm of the voltage, a gate voltage stops near the threshold that it crosses, and a drain voltage grows at most fourfold. If 60 iterations are not enough, each node is held at its last voltage by a conductance that falls from step to step. These are the implicit time steps of a circuit with a capacitor at every node. A trigger therefore changes its state at its threshold as the real circuit does, and a sweep up and a sweep down show its hysteresis. If that fails as well, all sources rise together from zero.
 
