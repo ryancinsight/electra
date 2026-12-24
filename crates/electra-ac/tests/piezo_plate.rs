@@ -34,6 +34,28 @@ fn far(a: Complex64, b: Complex64) -> f64 {
     (a.re - b.re).hypot(a.im - b.im) / b.re.hypot(b.im)
 }
 
+/// Frequency and loads, then the impedance from mpmath with 50 digits. Far below
+/// resonance `1 - cos(theta)` loses every digit: at 1 mHz the plate used to show the
+/// reactance of its clamped capacitance, 32 % more than that of the free plate.
+#[test]
+fn low_frequency_impedance_keeps_the_free_capacitance() {
+    let plate = Plate::new(spec(0.49, 75.)).unwrap();
+    for (f, front, back, re, im) in [
+        (1e-3, 0., 0., 693084981.4702161, -164555963929.72745),
+        (1e-3, 1.48e6, 3e6, 693084983.6766857, -164555963929.7863),
+        (1., 0., 0., 693084.981470457, -164555963.92971842),
+        (1., 1.48e6, 3e6, 693087.1879401139, -164555963.98856503),
+        (1e3, 0., 0., 693.0852224271317, -164555.95489545044),
+        (1e3, 1.48e6, 3e6, 695.2918063956204, -164556.01072012228),
+        (2e6, 1.48e6, 3e6, 62.83516032325742, -4.708502199383883),
+    ] {
+        let z = plate.impedance(Frequency::from_base(f), faces(front, back));
+        let z = ohms(z.unwrap());
+        assert!((z.re / re - 1.).abs() < 1e-13, "{f:e} Hz: {z:?} for {re}");
+        assert!((z.im / im - 1.).abs() < 1e-13, "{f:e} Hz: {z:?} for {im}");
+    }
+}
+
 /// References: NumPy solution of T = c u' - h D, E = -h u' + D / eps with
 /// c = c0 (1 + j/Q) and T = -Z du/dt on each face, for unit current.
 #[test]
