@@ -266,3 +266,40 @@ fn cube_matches_the_iterative_solver() {
         assert!((a.1.into_base() - b.1.into_base()).abs() < 1e-9, "{}", a.0);
     }
 }
+
+/// Voltage sources controlled from nodes inside a mesh, each loaded back into the mesh.
+#[test]
+fn amplifiers_inside_a_mesh_hold_their_gain() {
+    let n = 24;
+    let mut deck = String::from("Vs n0_0 0 5\n");
+    for i in 0..n {
+        for j in 0..n {
+            writeln!(deck, "Rg{i}_{j} n{i}_{j} 0 1k").unwrap();
+            for (axis, (a, b)) in [(i + 1, j), (i, j + 1)].into_iter().enumerate() {
+                if a < n && b < n {
+                    let ohms = 1 + (7 * i + 13 * j + axis) % 11;
+                    writeln!(deck, "R{axis}_{i}_{j} n{i}_{j} n{a}_{b} {ohms}").unwrap();
+                }
+            }
+            if (i + 3 * j) % 17 == 5 {
+                writeln!(deck, "E{i}_{j} o{i}_{j} 0 n{i}_{j} 0 -0.5").unwrap();
+                writeln!(deck, "Ro{i}_{j} o{i}_{j} n{j}_{i} 220").unwrap();
+            }
+        }
+    }
+    let circuit = parse(&deck).unwrap();
+    // The solver itself checks the current balance of every node.
+    let point = circuit
+        .operating_point_direct::<SparseLu>(Default::default())
+        .unwrap();
+    let volts = &point.probes.volts;
+    let find = |name: &str| volts.iter().find(|v| v.0 == name).unwrap().1.into_base();
+    let outputs = volts.iter().filter(|v| v.0.starts_with('o'));
+    let mut count = 0;
+    for (name, output) in outputs {
+        let input = find(&name.replacen('o', "n", 1));
+        assert!((output.into_base() + 0.5 * input).abs() < 1e-12, "{name}");
+        count += 1;
+    }
+    assert!(count > 20);
+}
