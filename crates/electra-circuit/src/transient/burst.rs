@@ -1,6 +1,6 @@
 //! Response of a piezoelectric port to a burst with a shaped envelope.
-use super::{LinearMode, ModeError, Time, piezo};
-use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
+use super::{LinearMode, ModeError, StateMap, Time, circuit::dense::Factor, piezo};
+use crate::{Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance};
 use electra_ac::Frequency;
 use electra_ac::piezo::{
     BvdLoad,
@@ -11,12 +11,14 @@ use std::f64::consts::{PI, TAU};
 /// States that generate the drive: the carrier, the carrier times the envelope, and the
 /// carrier times the slope of the envelope, each with its quadrature part.
 const DRIVE: usize = 6;
-/// Samples per carrier cycle in a search over the envelope.
-const SAMPLES: f64 = 8.;
+/// Samples per cycle of the fastest beat in a search over the envelope.
+const SAMPLES: f64 = 24.;
+/// Growth of the sample spacing after a switching edge.
+const GROWTH: f64 = 1.3;
 /// Largest number of samples in one search.
-const MAX_SAMPLES: f64 = 1e8;
-/// Largest number of repetition periods until the train settles.
-const MAX_PERIODS: usize = 10_000_000;
+const MAX_SAMPLES: usize = 200_000_000;
+/// Distance from the continuous response that no longer matters to a search.
+const SETTLED: f64 = 1e-10;
 
 /// Response to the carrier `cos(2πft)` and to `sin(2πft)`. Its magnitude is the envelope.
 type Pair<const N: usize> = [[f64; N]; 2];
@@ -29,9 +31,14 @@ struct Stretch<const N: usize> {
     mode: LinearMode<N>,
     /// State at the start, with the drive states set.
     state: Pair<N>,
+    /// Envelope that holds for the whole stretch, if it is constant.
+    level: Option<f64>,
 }
 
 /// Source voltage of one burst train behind its source resistance.
+///
+/// It takes a [`BurstEnvelope`] and the open-circuit amplitude that it scales. An
+/// `electra_ac` `BurstDrive` states the voltage or field of a bimorph layer instead.
 #[derive(Clone, Copy, Debug)]
 pub struct BurstSource {
     /// Commanded envelope. It must be a pulsed train.
@@ -53,7 +60,7 @@ pub struct Delivered<Quantity> {
     pub peak: Quantity,
     /// Mean square of the amplitude over the period, relative to the continuous carrier.
     /// The commanded value is [`BurstEnvelope::mean_square`].
-    pub mean_square: f64,
+    pub mean_square: Dimensionless,
     /// Time from the end of the commanded burst until the amplitude stays below a tenth
     /// of `steady`. Zero when it does so before the end, and `None` when it does not
     /// within the period.
@@ -98,9 +105,14 @@ pub struct BurstResponse<const MODES: usize, const STATES: usize> {
     stretches: Vec<Stretch<STATES>>,
     burst: f64,
     period: f64,
-    cycle: f64,
-    steady_electrode: f64,
-    steady_motional: [f64; MODES],
+    /// Fastest beat between the carrier and the element.
+    beat: f64,
+    /// Amplitude of the drive.
+    peak: f64,
+    /// Response to a continuous carrier, at the instant of its peak.
+    steady: Pair<STATES>,
+    /// Square root of twice the energy of a unit of each element state.
+    weight: [f64; STATES],
 }
 
 /// Envelope at the start of a stretch and the constants of its equations
@@ -165,7 +177,7 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
     /// Response in any period after the train has settled, so that each burst meets the
     /// ringing of those before it. The carrier runs on through the pauses.
     ///
-    /// Without a loss that settles the train the result is [`ModeError::Singular`].
+    /// A train that no loss settles returns [`ModeError::Singular`].
     pub fn settled(load: &BvdLoad<MODES>, source: &BurstSource) -> Result<Self, ModeError> {
         Self::build(load, source, true)
     }
@@ -209,52 +221,81 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
                 length: shape.length,
                 mode,
                 state,
+                level: (shape.rate == 0.).then_some(shape.value),
             });
             start += shape.length;
         }
-        let (steady_electrode, steady_motional) = steady(load, source)?;
         let mut response = Self {
             stretches,
             burst,
             period,
-            cycle: carrier.recip(),
-            steady_electrode,
-            steady_motional,
+            beat: carrier + natural(load, source.resistance),
+            peak,
+            steady: steady::<MODES, STATES>(&element, TAU * carrier, peak)?,
+            weight: weights(load),
         };
         let maps = response
             .stretches
             .iter()
             .map(|s| s.mode.over(Time::from_base(s.length)))
             .collect::<Result<Vec<_>, _>>()?;
-        let turn = TAU * (carrier * period).fract();
-        let mut start = [[0.; STATES]; 2];
-        for _ in 0..MAX_PERIODS {
-            let mut state = start;
-            for (stretch, map) in response.stretches.iter_mut().zip(&maps) {
-                for (own, carried) in stretch.state.iter_mut().zip(&mut state) {
-                    own[..2 * MODES + 1].copy_from_slice(&carried[..2 * MODES + 1]);
-                    *carried = map.apply(own)?;
-                }
-            }
-            if !settle {
-                return Ok(response);
-            }
-            // The next period starts at another carrier phase. Turn its response back.
-            let (sin, cos) = turn.sin_cos();
-            let next: Pair<STATES> = [
-                std::array::from_fn(|i| cos * state[0][i] + sin * state[1][i]),
-                std::array::from_fn(|i| cos * state[1][i] - sin * state[0][i]),
-            ];
-            let still = (0..2 * MODES + 1).all(|i| {
-                let change = (next[0][i] - start[0][i]).hypot(next[1][i] - start[1][i]);
-                change <= 1e-14 * state[0][i].hypot(state[1][i])
-            });
-            if still {
-                return Ok(response);
-            }
-            start = next;
+        response.run(&maps, &[[0.; STATES]; 2])?;
+        if settle {
+            response.settle(&maps, (carrier * period).fract())?;
         }
-        Err(ModeError::Singular)
+        Ok(response)
+    }
+
+    /// Carry the element through one period from `start`. Sets the start of every stretch
+    /// and returns the end.
+    fn run(
+        &mut self,
+        maps: &[StateMap<STATES>],
+        start: &Pair<STATES>,
+    ) -> Result<Pair<STATES>, ModeError> {
+        let mut state = *start;
+        for (stretch, map) in self.stretches.iter_mut().zip(maps) {
+            for (own, carried) in stretch.state.iter_mut().zip(&mut state) {
+                own[..2 * MODES + 1].copy_from_slice(&carried[..2 * MODES + 1]);
+                *carried = map.apply(own)?;
+            }
+        }
+        Ok(state)
+    }
+
+    /// Start every period with the state that the period reproduces. The carrier has turned
+    /// by `turn` cycles then, and the response `x` with it: `e^(jθ) x = Φ x + g`.
+    fn settle(&mut self, maps: &[StateMap<STATES>], turn: f64) -> Result<(), ModeError> {
+        let size = 2 * MODES + 1;
+        let (first, rest) = maps.split_first().ok_or(ModeError::Input)?;
+        let whole = rest.iter().fold(*first, |whole, map| whole.then(map));
+        let change = whole.change();
+        let (sin, cos) = (TAU * turn).sin_cos();
+        // `cos θ - 1` without cancellation.
+        let less = -2. * (PI * turn).sin().powi(2);
+        let equations = complex_system(size, sin, |i, j| {
+            if i == j {
+                less - change[i][j]
+            } else {
+                -change[i][j]
+            }
+        });
+        let factor = Factor::new(equations, 2 * size).ok_or(ModeError::Singular)?;
+        let mut start = [[0.; STATES]; 2];
+        // The second pass removes the rounding of the first.
+        for _ in 0..2 {
+            let end = self.run(maps, &start)?;
+            let mut rest: Vec<[f64; 1]> = (0..size)
+                .map(|i| [end[0][i] - (cos * start[0][i] - sin * start[1][i])])
+                .chain((0..size).map(|i| [end[1][i] - (cos * start[1][i] + sin * start[0][i])]))
+                .collect();
+            factor.solve(&mut rest);
+            for i in 0..size {
+                start[0][i] += rest[i][0];
+                start[1][i] += rest[size + i][0];
+            }
+        }
+        self.run(maps, &start).map(drop)
     }
 
     /// State at `time` within the period.
@@ -294,18 +335,14 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
 
     /// Summary for the electrode voltage.
     pub fn electrode(&self) -> Result<Delivered<ElectricPotential>, ModeError> {
-        self.delivered(0, self.steady_electrode, ElectricPotential::from_base)
+        Ok(self.delivered(0)?.map(ElectricPotential::from_base))
     }
 
     /// Summary for the current of motional branch `mode`. The current is proportional to
     /// the velocity of that mode.
     pub fn motional(&self, mode: usize) -> Result<Delivered<ElectricCurrent>, ModeError> {
         let index = Self::branch(mode)?;
-        self.delivered(
-            index,
-            self.steady_motional[mode],
-            ElectricCurrent::from_base,
-        )
+        Ok(self.delivered(index)?.map(ElectricCurrent::from_base))
     }
 
     fn branch(mode: usize) -> Result<usize, ModeError> {
@@ -316,130 +353,239 @@ impl<const MODES: usize, const STATES: usize> BurstResponse<MODES, STATES> {
         }
     }
 
-    fn delivered<Q>(
-        &self,
-        index: usize,
-        steady: f64,
-        quantity: impl Fn(f64) -> Q,
-    ) -> Result<Delivered<Q>, ModeError> {
+    fn delivered(&self, index: usize) -> Result<Delivered<f64>, ModeError> {
         let mut weight = [0.; STATES];
         weight[index] = 1.;
         let mut square = 0.;
         for stretch in &self.stretches {
+            let length = Time::from_base(stretch.length);
             for state in &stretch.state {
-                square += stretch.mode.square_integral(
-                    state,
-                    &weight,
-                    0.,
-                    Time::from_base(stretch.length),
-                )?;
+                square += stretch.mode.square_integral(state, &weight, 0., length)?;
             }
         }
+        let steady = size(&self.steady, index);
         let (peak, last) = self.scan(index, steady / 10.)?;
         Ok(Delivered {
-            steady: quantity(steady),
-            peak: quantity(peak),
-            mean_square: square / self.period / (steady * steady),
+            steady,
+            peak,
+            mean_square: Dimensionless::from_base(square / self.period / (steady * steady)),
             ring_down: last.map(|t| Time::from_base((t - self.burst).max(0.))),
         })
     }
 
+    /// Bound on how far the amplitude of state `index` can still get from `level` times the
+    /// continuous one while the envelope holds that level. The energy of the difference
+    /// between both responses only falls.
+    fn distance(&self, state: &Pair<STATES>, index: usize, level: f64) -> f64 {
+        let drive = 2 * MODES + 1;
+        // Present phase of the carrier.
+        let (cos, sin) = (
+            level * state[0][drive] / self.peak,
+            level * state[1][drive] / self.peak,
+        );
+        let energy: f64 = (0..drive)
+            .map(|i| {
+                let re = state[0][i] - (cos * self.steady[0][i] - sin * self.steady[1][i]);
+                let im = state[1][i] - (cos * self.steady[1][i] + sin * self.steady[0][i]);
+                self.weight[i].powi(2) * (re * re + im * im)
+            })
+            .sum();
+        energy.sqrt() / self.weight[index]
+    }
+
     /// Largest amplitude, and the last time at which the amplitude falls to `level`.
     fn scan(&self, index: usize, level: f64) -> Result<(f64, Option<f64>), ModeError> {
-        let mut peak = 0_f64;
-        // Last sample above the level: its stretch, its state and the step after it.
-        let mut above = None;
+        let steady = size(&self.steady, index);
+        let regular = 1. / (self.beat * SAMPLES);
+        // Largest sample, and the largest crest between samples with its estimate.
+        let mut largest = 0_f64;
+        let mut crest: Option<(f64, Span<STATES>)> = None;
+        // Last sample above the level, and last crest that may pass it between samples.
+        let mut above: Option<Span<STATES>> = None;
+        let mut between: Option<Span<STATES>> = None;
         let mut ends_above = false;
-        let mut highest = None;
+        let mut samples = 0;
         for stretch in &self.stretches {
-            let count = (stretch.length / self.cycle * SAMPLES).ceil().max(1.);
-            if count > MAX_SAMPLES {
-                return Err(ModeError::Interval);
-            }
-            let step = stretch.length / count;
-            let map = stretch.mode.over(Time::from_base(step))?;
+            // An edge can excite parts that settle much faster than one beat, and a crest can
+            // follow it closely, so the samples start close together.
+            let mut step = stretch.mode.time_scale().min(regular / 64.);
+            let mut map = stretch.mode.over(Time::from_base(step))?;
+            let mut now = 0.;
             let mut state = stretch.state;
-            let mut before = None;
-            for k in 0..count as usize {
-                let value = size(&state, index);
-                if value > peak {
-                    peak = value;
-                    // The top lies within one step of this sample.
-                    let before = before.map(|state| (state, 2. * step));
-                    let (from, span) = before.unwrap_or((state, step));
-                    highest = Some((&stretch.mode, from, span));
+            let mut value = size(&state, index);
+            let mut before: Option<(Pair<STATES>, f64, f64)> = None;
+            largest = largest.max(value);
+            while now < stretch.length {
+                if let Some(hold) = stretch.level {
+                    let rest = self.distance(&state, index, hold);
+                    let (low, high) = (hold * steady - rest, hold * steady + rest);
+                    let known = low > level || high < level;
+                    if known && (high <= largest || rest <= SETTLED * steady) {
+                        largest = largest.max(hold * steady);
+                        ends_above = low > level;
+                        break;
+                    }
                 }
+                samples += 1;
+                if samples > MAX_SAMPLES {
+                    return Err(ModeError::Interval);
+                }
+                let left = stretch.length - now;
+                if step >= left {
+                    step = left;
+                    map = stretch.mode.over(Time::from_base(step))?;
+                }
+                let next = [map.apply(&state[0])?, map.apply(&state[1])?];
+                let after = size(&next, index);
+                if value > level {
+                    above = Some(Span::new(stretch, state, now, step));
+                }
+                if let Some((from, earlier, width)) = before
+                    && value > earlier.min(after)
+                    && value >= earlier.max(after)
+                {
+                    // Top of the parabola through three samples.
+                    let (left, right) = ((value - earlier) / width, (after - value) / step);
+                    let slope = (left * step + right * width) / (width + step);
+                    let bend = (left - right) / (width + step);
+                    let top = value + slope * slope / (4. * bend);
+                    let span = Span::new(stretch, from, now - width, width + step);
+                    if top > crest.as_ref().map_or(0., |crest| crest.0) {
+                        crest = Some((top, span));
+                    }
+                    if top > level && value <= level {
+                        between = Some(span);
+                    }
+                }
+                // A crest in the last step before an edge has no sample after it.
+                if step == left && after > value {
+                    let span = Span::new(stretch, state, now, step);
+                    if span.value(index, 0.999 * step)? > after {
+                        let top = span.top(index)?.1;
+                        if top > crest.as_ref().map_or(0., |crest| crest.0) {
+                            crest = Some((top, span));
+                        }
+                        if top > level && after <= level {
+                            between = Some(span);
+                        }
+                    }
+                }
+                before = Some((state, value, step));
+                now = if step < left {
+                    now + step
+                } else {
+                    stretch.length
+                };
+                (state, value) = (next, after);
+                largest = largest.max(value);
                 ends_above = value > level;
-                if ends_above {
-                    above = Some((stretch, state, step, stretch.start + k as f64 * step));
+                if step < regular {
+                    step = (step * GROWTH).min(regular);
+                    map = stretch.mode.over(Time::from_base(step))?;
                 }
-                before = Some(state);
-                state = [map.apply(&state[0])?, map.apply(&state[1])?];
             }
-            let end = size(&state, index);
-            peak = peak.max(end);
-            ends_above = end > level;
         }
-        if let Some((mode, state, span)) = highest {
-            peak = peak.max(top(mode, &state, index, span)?);
-        }
+        let peak = match crest {
+            Some((top, span)) if top >= largest => largest.max(span.top(index)?.1),
+            _ => largest,
+        };
         if ends_above {
             return Ok((peak, None));
         }
-        let Some((stretch, state, step, start)) = above else {
-            return Ok((peak, Some(0.)));
-        };
-        let (mut low, mut high) = (0., step);
+        if let Some(span) = between
+            && above.is_none_or(|above| above.start < span.start)
+        {
+            let (offset, top) = span.top(index)?;
+            if top > level {
+                return Ok((peak, Some(span.fall(index, level, offset)?)));
+            }
+        }
+        let last = above.map_or(Ok(0.), |span| span.fall(index, level, 0.))?;
+        Ok((peak, Some(last)))
+    }
+}
+
+impl Delivered<f64> {
+    fn map<Quantity>(self, quantity: impl Fn(f64) -> Quantity) -> Delivered<Quantity> {
+        Delivered {
+            steady: quantity(self.steady),
+            peak: quantity(self.peak),
+            mean_square: self.mean_square,
+            ring_down: self.ring_down,
+        }
+    }
+}
+
+/// Part of a stretch that holds a crest or a crossing.
+#[derive(Clone, Copy)]
+struct Span<'a, const N: usize> {
+    mode: &'a LinearMode<N>,
+    state: Pair<N>,
+    /// Time of the state within the period.
+    start: f64,
+    length: f64,
+}
+
+impl<'a, const N: usize> Span<'a, N> {
+    fn new(stretch: &'a Stretch<N>, state: Pair<N>, now: f64, length: f64) -> Self {
+        Self {
+            mode: &stretch.mode,
+            state,
+            start: stretch.start + now,
+            length,
+        }
+    }
+
+    /// Amplitude a time `after` the start.
+    fn value(&self, index: usize, after: f64) -> Result<f64, ModeError> {
+        let map = self.mode.over(Time::from_base(after))?;
+        Ok(size(
+            &[map.apply(&self.state[0])?, map.apply(&self.state[1])?],
+            index,
+        ))
+    }
+
+    /// Position and size of the crest, by golden section.
+    fn top(&self, index: usize) -> Result<(f64, f64), ModeError> {
+        let golden = 0.5 * (5_f64.sqrt() - 1.);
+        let (mut low, mut high) = (0., self.length);
+        let mut best = (0., 0.);
+        for _ in 0..40 {
+            let width = golden * (high - low);
+            let (left, right) = (high - width, low + width);
+            let values = (self.value(index, left)?, self.value(index, right)?);
+            for (at, value) in [(left, values.0), (right, values.1)] {
+                if value > best.1 {
+                    best = (at, value);
+                }
+            }
+            if values.0 > values.1 {
+                high = right;
+            } else {
+                low = left;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Time at which the amplitude falls to `level`, after an `offset` where it is above.
+    fn fall(&self, index: usize, level: f64, offset: f64) -> Result<f64, ModeError> {
+        let (mut low, mut high) = (offset, self.length);
         for _ in 0..50 {
             let middle = 0.5 * (low + high);
-            if value(&stretch.mode, &state, index, middle)? > level {
+            if self.value(index, middle)? > level {
                 low = middle;
             } else {
                 high = middle;
             }
         }
-        Ok((peak, Some(start + high)))
+        Ok(self.start + high)
     }
 }
 
 /// Amplitude of one state.
 fn size<const N: usize>(state: &Pair<N>, index: usize) -> f64 {
     state[0][index].hypot(state[1][index])
-}
-
-/// Amplitude a time `after` the given state.
-fn value<const N: usize>(
-    mode: &LinearMode<N>,
-    state: &Pair<N>,
-    index: usize,
-    after: f64,
-) -> Result<f64, ModeError> {
-    let map = mode.over(Time::from_base(after))?;
-    Ok(size(&[map.apply(&state[0])?, map.apply(&state[1])?], index))
-}
-
-/// Largest amplitude within `span` after `state`, by golden section.
-fn top<const N: usize>(
-    mode: &LinearMode<N>,
-    state: &Pair<N>,
-    index: usize,
-    span: f64,
-) -> Result<f64, ModeError> {
-    let golden = 0.5 * (5_f64.sqrt() - 1.);
-    let (mut low, mut high) = (0., span);
-    let mut best = 0_f64;
-    for _ in 0..30 {
-        let width = golden * (high - low);
-        let left = value(mode, state, index, high - width)?;
-        let right = value(mode, state, index, low + width)?;
-        best = best.max(left).max(right);
-        if left > right {
-            high = low + width;
-        } else {
-            low = high - width;
-        }
-    }
-    Ok(best)
 }
 
 /// Element and source resistance, with the drive that the first drive output will supply.
@@ -480,21 +626,64 @@ fn driven_mode<const N: usize>(
     LinearMode::new(a, [0.; N])
 }
 
-/// Amplitudes under a continuous carrier.
-fn steady<const MODES: usize>(
-    load: &BvdLoad<MODES>,
-    source: &BurstSource,
-) -> Result<(f64, [f64; MODES]), ModeError> {
-    let range = |_| ModeError::Range;
-    let branches = load.motional_admittance(source.carrier).map_err(range)?;
-    let angular = TAU * source.carrier.into_base();
-    let (mut re, mut im) = (0., angular * load.clamped().into_base());
-    for branch in &branches {
-        re += branch.into_base().re;
-        im += branch.into_base().im;
+/// Real form of the complex system `(M + j turn I)`, with the real parts of the unknowns
+/// first.
+fn complex_system(size: usize, turn: f64, entry: impl Fn(usize, usize) -> f64) -> Vec<f64> {
+    let width = 2 * size;
+    let mut a = vec![0.; width * width];
+    for i in 0..size {
+        for j in 0..size {
+            a[width * i + j] = entry(i, j);
+            a[width * (size + i) + size + j] = entry(i, j);
+        }
+        a[width * i + size + i] = -turn;
+        a[width * (size + i) + i] = turn;
     }
-    let ohms = source.resistance.into_base();
-    let electrode = source.peak.into_base() / (1. + ohms * re).hypot(ohms * im);
-    let motional = branches.map(|b| b.into_base().norm() * electrode);
-    Ok((electrode, motional))
+    a
+}
+
+/// Response to a continuous carrier behind the source resistance, `(jω - A) x = b`.
+fn steady<const MODES: usize, const N: usize>(
+    element: &[[f64; N]; N],
+    angular: f64,
+    peak: f64,
+) -> Result<Pair<N>, ModeError> {
+    let size = 2 * MODES + 1;
+    let equations = complex_system(size, angular, |i, j| -element[i][j]);
+    let mut x = vec![[0.]; 2 * size];
+    x[0][0] = element[0][size + 2] * peak;
+    Factor::new(equations, 2 * size)
+        .ok_or(ModeError::Singular)?
+        .solve(&mut x);
+    let mut state = [[0.; N]; 2];
+    for i in 0..size {
+        state[0][i] = x[i][0];
+        state[1][i] = x[size + i][0];
+    }
+    Ok(state)
+}
+
+/// Highest natural frequency of the element behind its source.
+fn natural<const MODES: usize>(load: &BvdLoad<MODES>, resistance: ElectricalImpedance) -> f64 {
+    let clamped = load.clamped().into_base();
+    let highest = load.modes().iter().fold(0., |highest: f64, mode| {
+        let (l, c) = (mode.inductance.into_base(), mode.capacitance.into_base());
+        let series = (l * c).sqrt().recip();
+        let parallel = (l * (c * (clamped / (c + clamped)))).sqrt().recip();
+        // A source far below the reactance of the clamped capacitance shorts it.
+        let shorted = parallel * clamped * resistance.into_base() < 0.1;
+        highest.max(if shorted { series } else { parallel })
+    });
+    highest / TAU
+}
+
+/// Weights with which the squares of the states add up to twice the stored energy.
+fn weights<const MODES: usize, const N: usize>(load: &BvdLoad<MODES>) -> [f64; N] {
+    let mut weight = [0.; N];
+    weight[0] = load.clamped().into_base().sqrt();
+    for (k, mode) in load.modes().iter().enumerate() {
+        weight[2 * k + 1] = mode.inductance.into_base().sqrt();
+        weight[2 * k + 2] = mode.capacitance.into_base().sqrt();
+    }
+    weight
 }

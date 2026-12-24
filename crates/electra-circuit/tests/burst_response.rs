@@ -2,7 +2,7 @@
 use electra_ac::{
     Capacitance, Frequency, Inductance, PortImpedance,
     piezo::{
-        BvdLoad,
+        BvdLoad, MotionalBranch,
         burst::{BurstEnvelope, BurstTiming, EnvelopeShape, PulseTrain},
     },
 };
@@ -108,7 +108,7 @@ fn delivered_figures_match_two_engines() {
         let source = source(burst, 5., shape, 5e3, 2.);
         let response: BurstResponse<1, 9> = BurstResponse::first(&load, &source).unwrap();
         let current = response.motional(0).unwrap();
-        let relative = current.mean_square / source.envelope.mean_square();
+        let relative = (current.mean_square / source.envelope.mean_square()).into_base();
         assert!((relative / square - 1.).abs() < 0.02, "{relative} {square}");
         let top = (current.peak / current.steady).into_base();
         assert!((top - peak).abs() < 0.01, "{top} {peak}");
@@ -132,12 +132,12 @@ fn a_full_period_gives_the_phasor() {
     let electrode = response.electrode().unwrap();
     assert!((electrode.steady.into_base() / volts - 1.).abs() < 1e-12);
     assert!((electrode.peak.into_base() / volts - 1.).abs() < 1e-10);
-    assert!((electrode.mean_square - 1.).abs() < 1e-10);
+    assert!((electrode.mean_square.into_base() - 1.).abs() < 1e-10);
     assert!(electrode.ring_down.is_none());
     for time in [0., 1.7e-6, 9.3e-6] {
         let current = response.motional_envelope(0, seconds(time)).unwrap();
         let want = response.motional(0).unwrap().steady;
-        assert!((current / want).into_base() - 1. < 1e-10);
+        assert!(((current / want).into_base() - 1.).abs() < 1e-10);
     }
 }
 
@@ -146,7 +146,7 @@ fn a_full_period_gives_the_phasor() {
 fn split_mode_answers_as_one() {
     let one = element(100.);
     let mode = one.modes()[0];
-    let half = electra_ac::piezo::MotionalBranch {
+    let half = MotionalBranch {
         resistance: mode.resistance * 2.,
         inductance: mode.inductance * 2.,
         capacitance: mode.capacitance / 2.,
@@ -169,6 +169,161 @@ fn split_mode_answers_as_one() {
         let part = two.motional_at(1, time).unwrap().into_base();
         assert!((whole - 2. * part).abs() < 1e-12, "{whole} {part}");
     }
+}
+
+/// Series branch with a resonance, a quality factor and a capacitance.
+fn branch(resonance: f64, quality: f64, farads: f64) -> MotionalBranch {
+    let angular = std::f64::consts::TAU * resonance;
+    MotionalBranch {
+        resistance: ElectricalImpedance::from_base((angular * farads * quality).recip()),
+        inductance: Inductance::from_base((angular * angular * farads).recip()),
+        capacitance: Capacitance::from_base(farads),
+    }
+}
+/// Largest amplitude of the first motional current at `count` even times in a range.
+fn largest<const M: usize, const S: usize>(
+    response: &BurstResponse<M, S>,
+    from: f64,
+    to: f64,
+    count: u32,
+) -> f64 {
+    (0..=count)
+        .map(|k| seconds(from + (to - from) * f64::from(k) / f64::from(count)))
+        .map(|time| response.motional_envelope(0, time).unwrap().into_base())
+        .fold(0., f64::max)
+}
+
+/// The states of a period with two modes close on themselves, though the modes lie far
+/// apart and one of them is slow.
+#[test]
+fn a_settled_train_with_two_modes_repeats() {
+    let mode = |ohms, henries, farads| MotionalBranch {
+        resistance: ElectricalImpedance::from_base(ohms),
+        inductance: Inductance::from_base(henries),
+        capacitance: Capacitance::from_base(farads),
+    };
+    let load = BvdLoad::with_modes(
+        Capacitance::from_base(250e-12),
+        [mode(141., 338e-6, 75e-12), mode(849., 13.5e-3, 7.5e-12)],
+    )
+    .unwrap();
+    let source = source(5e-6, 1e4, hann(1e-6), 2e6, 20.);
+    let response: BurstResponse<2, 11> = BurstResponse::settled(&load, &source).unwrap();
+    // The period holds 200 carrier cycles, so the waveforms repeat as well.
+    let (start, end) = (seconds(0.), seconds(1e-4));
+    for mode in 0..2 {
+        let at = |time| response.motional_at(mode, time).unwrap().into_base();
+        let peak = response.motional(mode).unwrap().peak.into_base();
+        assert!((at(start) - at(end)).abs() < 1e-12 * peak);
+    }
+    let at = |time| response.electrode_at(time).unwrap().into_base();
+    assert!((at(start) - at(end)).abs() < 1e-10);
+}
+
+/// A mode at ten times the carrier beats with it, so the crest is much narrower than the
+/// carrier and the main mode suggest.
+#[test]
+fn the_peak_includes_a_fast_beat() {
+    let load = BvdLoad::with_modes(
+        Capacitance::from_base(250e-12),
+        [branch(20e6, 300., 25e-12), branch(2e6, 50., 82.5e-12)],
+    )
+    .unwrap();
+    let source = source(5e-6, 1. / 33e-6, EnvelopeShape::Rectangular, 2.1e6, 20.);
+    let response: BurstResponse<2, 11> = BurstResponse::settled(&load, &source).unwrap();
+    let peak = response.motional(0).unwrap().peak.into_base();
+    let sampled = largest(&response, 0., 5.2e-6, 20_000);
+    assert!(peak >= sampled * (1. - 1e-12), "{peak} {sampled}");
+    assert!(peak <= sampled * (1. + 1e-4), "{peak} {sampled}");
+}
+
+/// The crest lies in the last nanosecond of the ramp, where its end bends the envelope.
+#[test]
+fn the_peak_includes_a_crest_before_an_edge() {
+    let load = BvdLoad::with_modes(
+        Capacitance::from_base(175.417e-12),
+        [
+            branch(9.666_885e6, 52.9877, 42.629_61e-12),
+            branch(3.166_31e6, 123.1493, 3.299_032e-12),
+        ],
+    )
+    .unwrap();
+    let ramp = 0.234_071e-6;
+    let source = source(
+        1.041_058e-6,
+        1. / 6.336_69e-6,
+        hann(ramp),
+        1.032_555e6,
+        1.382_936,
+    );
+    let response: BurstResponse<2, 11> = BurstResponse::first(&load, &source).unwrap();
+    let near = largest(&response, ramp - 3e-9, ramp, 300);
+    assert!(near > 1.000_1 * largest(&response, ramp, ramp + 1e-12, 1));
+    let peak = response.motional(0).unwrap().peak.into_base();
+    assert!(peak >= near * (1. - 1e-12), "{peak} {near}");
+}
+
+/// Far below resonance the current is small, so the ringing at the resonance stays above a
+/// tenth of it for long.
+#[test]
+fn ring_down_follows_the_resonance_and_not_the_carrier() {
+    let load = BvdLoad::with_modes(
+        Capacitance::from_base(250e-12),
+        [branch(2e6, 50., 82.5e-12)],
+    )
+    .unwrap();
+    let source = source(20e-6, 5e3, EnvelopeShape::Rectangular, 1e5, 5.);
+    let response: BurstResponse<1, 9> = BurstResponse::first(&load, &source).unwrap();
+    let current = response.motional(0).unwrap();
+    let last = 20e-6 + current.ring_down.unwrap().into_base();
+    let level = current.steady.into_base() / 10.;
+    let at = |time| {
+        response
+            .motional_envelope(0, seconds(time))
+            .unwrap()
+            .into_base()
+    };
+    assert!((at(last) / level - 1.).abs() < 1e-9);
+    assert!(largest(&response, last + 1e-12, 200e-6, 10_000) <= level);
+    assert!((last - 53.1e-6).abs() < 0.1e-6, "{last}");
+}
+
+/// A branch without loss is damped by the source alone, also at its resonance.
+#[test]
+fn a_lossless_branch_settles_through_the_source() {
+    let load = BvdLoad::with_modes(
+        Capacitance::from_base(250e-12),
+        [MotionalBranch {
+            resistance: ElectricalImpedance::from_base(0.),
+            ..branch(2e6, 50., 82.5e-12)
+        }],
+    )
+    .unwrap();
+    let source = source(5e-6, 2e4, hann(1e-6), 2e6, 50.);
+    let response: BurstResponse<1, 9> = BurstResponse::settled(&load, &source).unwrap();
+    let current = response.motional(0).unwrap();
+    // The branch is a short at resonance, so the source resistance sets the current.
+    assert!((current.steady.into_base() - 1.).abs() < 1e-9);
+    assert!(current.peak.into_base() < 1.);
+}
+
+/// Two million carrier cycles of pause cost no more than the ringing.
+#[test]
+fn a_long_pause_is_not_sampled() {
+    let source = source(5e-6, 1., hann(1e-6), 2e6, 50.);
+    let load = element(318.);
+    let short = BurstSource {
+        envelope: self::source(5e-6, 1e4, hann(1e-6), 2e6, 50.).envelope,
+        ..source
+    };
+    let of = |source| {
+        let response: BurstResponse<1, 9> = BurstResponse::first(&load, source).unwrap();
+        response.motional(0).unwrap()
+    };
+    let (long, short) = (of(&source), of(&short));
+    assert_eq!(long.peak, short.peak);
+    let difference = long.ring_down.unwrap() - short.ring_down.unwrap();
+    assert!(difference.into_base().abs() < 1e-15);
 }
 
 #[test]
