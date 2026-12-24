@@ -2,7 +2,7 @@
 name = "electra-ac"
 description = "Typed, streaming frequency response and thermal noise for passive circuits"
 default-run = "electra-rc"
-version = "0.12.2"
+version = "0.12.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
