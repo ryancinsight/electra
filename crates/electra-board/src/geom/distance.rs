@@ -162,4 +162,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_largest_supported_coordinates_do_not_overflow() {
+        let end = (1 << 62) - 1;
+        let (a, b, c) = (p(-end, -end), p(end, end), p(end, -end));
+        assert_eq!(dist_seg_seg_nm(a, b, c, p(-end, end)), 0.0);
+        // Half the diagonal of a square whose side is nearly 2^63 nm.
+        let expected = 0.5_f64.sqrt() * 2_f64.powi(63);
+        assert!((dist_point_seg_nm(c, a, b) / expected - 1.0).abs() < 1e-15);
+    }
 }

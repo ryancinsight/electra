@@ -1,4 +1,7 @@
 //! Integer nanometre geometry and planar distance queries.
+//!
+//! Orientation, crossing and distance queries need coordinates below 2^62 nm in magnitude, where
+//! their 128-bit products cannot overflow. KiCad's coordinates have 32 bits.
 mod distance;
 mod length;
 mod polygon;
@@ -47,7 +50,7 @@ impl Point {
 }
 
 /// Signed orientation of the triplet `(a, b, c)` (twice the signed triangle area): `>0` left turn,
-/// `<0` right turn, `0` collinear. Exact integer arithmetic (nm coordinates fit in `i128`).
+/// `<0` right turn, `0` collinear. Exact for coordinates below 2^62 nm in magnitude.
 #[inline]
 #[must_use]
 pub fn orient(a: Point, b: Point, c: Point) -> i128 {

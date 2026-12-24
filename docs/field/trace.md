@@ -6,28 +6,29 @@
 | ---: | ---: | ---: |
 | DC | 1.034 | 537 |
 | 100 kHz | 1.104 | 434 |
-| 2 MHz | 1.376 | 282 |
-| 10 MHz | 1.861 | 270 |
-| 100 MHz | 5.34 | 256 |
+| 2 MHz | 1.375 | 282 |
+| 10 MHz | 1.862 | 270 |
+| 100 MHz | 5.352 | 256 |
 
 ## Series impedance
 
 `SeriesLoop::new` divides every conductor into filaments of uniform current, finer near the surfaces. The filaments obey `ρJ + jωA = E`, with the logarithmic vector potential of all the current. Skin effect, proximity effect and the spreading of the return current in a finite plane follow from this one equation. Any number of return bars is allowed, for example two planes or an equally wide track below.
 
-The filament equations are diagonalized once into decaying current patterns. Each pattern is a resistor in series with an inductor, so the model is passive at every frequency. A further frequency costs one sum over the patterns.
+The filament equations are diagonalized once into decaying current patterns, each a resistor in series with an inductor. A further frequency costs one sum over the patterns.
 
-| Highest frequency | Set-up | Each frequency |
-| ---: | ---: | ---: |
-| 1 MHz | 0.7 ms | 0.1 µs |
-| 10 MHz | 4 ms | 0.3 µs |
-| 100 MHz | 31 ms | 0.8 µs |
-| 1 GHz | 184 ms | 1.3 µs |
+A filament of uniform current misses the change of the current inside itself. This makes the resistance too low by an amount of second order in the filament size. The same integrals also give the solution on filaments joined in fours, which are twice as large, and the difference between the two solutions removes most of the error.
 
-These are release times for the track above on a two-core x86-64 Linux machine. `at` returns `None` above the highest frequency given to `new`, because the mesh does not resolve it.
+| Highest frequency | Filaments in one half | Set-up | Each frequency |
+| ---: | ---: | ---: | ---: |
+| 1 MHz | 104 | 5 ms | 0.4 µs |
+| 10 MHz | 152 | 5 ms | 0.4 µs |
+| 100 MHz | 352 | 35 ms | 0.9 µs |
+
+These are processor times of a release build for the track above on a two-core x86-64 Linux machine. Give `new` the highest frequency that you need. `at` returns `None` above it, because the mesh does not resolve the skin depth there.
 
 ## Capacitance and characteristic impedance
 
-`ShuntSection::microstrip` and `ShuntSection::stripline` solve for the charge on the surface of the thick track. Exact image charges represent the substrate and the planes, which are taken as infinitely wide. The same solution without the dielectric gives the external inductance. `ShuntSection::line` joins both parts and a loss tangent into an `electra_ac::interconnect::Line`.
+`ShuntSection::microstrip` and `ShuntSection::stripline` solve for the charge on the surface of the thick track. Exact image charges represent the substrate and the planes, which are taken as infinitely wide. The same solution without the dielectric gives the external inductance. A section takes about 5 ms at any permittivity. `ShuntSection::line` joins both parts and a loss tangent into an `electra_ac::interconnect::Line`.
 
 ## Accuracy
 
@@ -35,12 +36,12 @@ These are release times for the track above on a two-core x86-64 Linux machine. 
 
 | Result | Reference | Largest difference |
 | --- | --- | ---: |
-| Resistance, three cross sections, 1 kHz to 100 MHz | Finite volumes, extrapolated from two meshes | 0.26 % |
-| Loop inductance, same cases | Same | 0.17 % |
+| Resistance, six cross sections, 1 kHz to 100 MHz | Finite volumes, extrapolated from two meshes | 0.12 % |
+| Loop inductance, same cases | Same | 0.11 % |
 | Capacitance of four thick striplines | Exact Schwarz–Christoffel map | 0.0013 % |
-| Capacitance of five microstrips | Finite volumes, extrapolated from two meshes | 0.03 % |
+| Capacitance of seven microstrips, relative permittivity 1 to 1,000 | Finite volumes, extrapolated from two meshes | 0.033 % |
 
-Other mesh pairs move the finite-volume references by less than 0.1 %. The resistance difference is largest near the highest frequency, where the outer cells are 0.3 skin depths wide. Give `new` a higher limit if that matters.
+Each loop is solved with its own frequency as the highest one, where the filaments are as coarse as they get. The six cross sections include tracks 3 mm wide and 105 µm thick, and 10 mm wide and 35 µm thick. Other mesh pairs move the finite-volume references by less than 0.1 %, so most of the listed difference can come from the references.
 
 ```sh
 cargo test --locked -p electra-board-field --test trace

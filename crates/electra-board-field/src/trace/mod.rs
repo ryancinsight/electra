@@ -97,7 +97,9 @@ struct Mode {
 /// Loop impedance of one track over its return bars, prepared for any number of frequencies.
 ///
 /// The filament equations are diagonalized once. Each frequency then sums the current
-/// patterns, all of which decay, so the model is passive and has no poles to fit.
+/// patterns, all of which decay. A filament misses the change of the current inside itself,
+/// which is an error of second order in its size. The solution on filaments joined in fours
+/// comes from the same integrals and shows how large it is, so [`at`](Self::at) removes it.
 ///
 /// ```
 /// use electra_ac::{Frequency, Length};
@@ -119,7 +121,8 @@ struct Mode {
 /// ```
 #[derive(Clone, Debug)]
 pub struct SeriesLoop {
-    modes: Vec<Mode>,
+    fine: Modes,
+    coarse: Modes,
     highest: f64,
 }
 
@@ -184,22 +187,18 @@ impl SeriesLoop {
             let own = |(i, &g): (usize, &f64)| if (i < split) == signal { g } else { 0. };
             conductance.iter().enumerate().map(own).collect::<Vec<_>>()
         };
-        let modes: Vec<_> = modes::spectrum(n, &mut matrix, [part(true), part(false)])
-            .ok_or(TraceError::DynamicRange)?
-            .into_iter()
-            // The left half carries the same current as the right half.
-            .map(|(decay, [s, r])| Mode {
-                decay,
-                weight: [2. * s * s, 2. * s * r, 2. * r * r],
-            })
-            .collect();
-        if !modes
-            .iter()
-            .all(|m| positive(m.decay) && m.weight.iter().all(|w| w.is_finite()))
-        {
-            return Err(TraceError::DynamicRange);
-        }
-        Ok(Self { modes, highest })
+        let groups = [part(true), part(false)];
+        let coarse = Modes::new(
+            n / 4,
+            merged(n, &matrix),
+            groups.each_ref().map(|g| halves(g)),
+        )?;
+        let fine = Modes::new(n, matrix, groups)?;
+        Ok(Self {
+            fine,
+            coarse,
+            highest,
+        })
     }
 
     /// Impedance at zero or any frequency up to the highest one resolved.
@@ -209,9 +208,67 @@ impl SeriesLoop {
             return None;
         }
         let omega = TAU * frequency;
+        let [fine, coarse] = [&self.fine, &self.coarse].map(|modes| modes.loop_impedance(omega));
+        // The error is of second order in the cell size.
+        let limit = |fine: f64, coarse: f64| fine + (fine - coarse) / 3.;
+        let (resistance, inductance) = (limit(fine.0, coarse.0), limit(fine.1, coarse.1));
+        (resistance.is_finite() && inductance.is_finite()).then(|| SeriesPoint {
+            resistance: ResistancePerLength::from_base(resistance),
+            inductance: MagneticPermeability::from_base(inductance),
+        })
+    }
+}
+
+/// Matrix of the mesh that joins each run of four equal cells, in the same scaling.
+fn merged(n: usize, matrix: &[f64]) -> Vec<f64> {
+    let mut coarse = vec![0.; n * n / 16];
+    for (i, row) in matrix.chunks_exact(n).enumerate() {
+        for (sum, run) in coarse[i / 4 * (n / 4)..]
+            .iter_mut()
+            .zip(row.chunks_exact(4))
+        {
+            *sum += 0.25 * run.iter().sum::<f64>();
+        }
+    }
+    coarse
+}
+
+fn halves(vector: &[f64]) -> Vec<f64> {
+    vector
+        .chunks_exact(4)
+        .map(|run| 0.5 * run.iter().sum::<f64>())
+        .collect()
+}
+
+/// Decaying current patterns of one mesh.
+#[derive(Clone, Debug)]
+struct Modes(Vec<Mode>);
+
+impl Modes {
+    /// Diagonalize the scaled inductance matrix for the current of the signal and of the return.
+    fn new(n: usize, mut matrix: Vec<f64>, groups: [Vec<f64>; 2]) -> Result<Self, TraceError> {
+        let modes: Vec<_> = modes::spectrum(n, &mut matrix, groups)
+            .ok_or(TraceError::DynamicRange)?
+            .into_iter()
+            // The left half carries the same current as the right half.
+            .map(|(decay, [s, r])| Mode {
+                decay,
+                weight: [2. * s * s, 2. * s * r, 2. * r * r],
+            })
+            .collect();
+        let valid = |m: &Mode| positive(m.decay) && m.weight.iter().all(|w| w.is_finite());
+        if modes.iter().all(valid) {
+            Ok(Self(modes))
+        } else {
+            Err(TraceError::DynamicRange)
+        }
+    }
+
+    /// Resistance and inductance of the loop per route length.
+    fn loop_impedance(&self, omega: f64) -> (f64, f64) {
         // Real parts, and imaginary parts divided by −ω, which stay finite at zero frequency.
         let (mut conductance, mut lag) = ([0.; 3], [0.; 3]);
-        for mode in &self.modes {
+        for mode in &self.0 {
             let turn = omega * mode.decay;
             let share = 1. / (1. + turn * turn);
             for ((g, b), weight) in conductance.iter_mut().zip(&mut lag).zip(mode.weight) {
@@ -231,9 +288,6 @@ impl SeriesLoop {
                 + 2. * lag[1] * share[0] * share[1]
                 + lag[2] * share[1] * share[1]
         };
-        (impedance.re.is_finite() && inductance.is_finite()).then(|| SeriesPoint {
-            resistance: ResistancePerLength::from_base(impedance.re),
-            inductance: MagneticPermeability::from_base(inductance),
-        })
+        (impedance.re, inductance)
     }
 }

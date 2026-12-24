@@ -8,7 +8,7 @@ use electra_board_field::{
 /// Values that `scripts/verify-trace-reference.py` recomputes.
 const REFERENCES: &str = include_str!("fixtures/trace.csv");
 const RHO: f64 = 1.7241e-8;
-const TOP: Frequency = Frequency::from_base(1e8);
+const TOP: f64 = 1e8;
 
 fn bar(bottom_um: f64, width_um: f64, thickness_um: f64) -> Bar {
     let [bottom, width, thickness] =
@@ -20,19 +20,19 @@ fn bar(bottom_um: f64, width_um: f64, thickness_um: f64) -> Bar {
     }
 }
 
-fn series(track: Bar, planes: &[Bar]) -> Result<SeriesLoop, TraceError> {
-    SeriesLoop::new(track, planes, Resistivity::from_base(RHO), TOP)
+fn series(track: Bar, planes: &[Bar], highest: f64) -> Result<SeriesLoop, TraceError> {
+    let (rho, highest) = (Resistivity::from_base(RHO), Frequency::from_base(highest));
+    SeriesLoop::new(track, planes, rho, highest)
 }
 
 fn relative(actual: f64, expected: f64) -> f64 {
     (actual / expected - 1.).abs()
 }
 
+/// Every loop is solved for its own frequency only, where the cells are as coarse as they get.
 #[test]
 fn cross_sections_match_independent_field_solutions() {
     let mut rows = 0;
-    // Consecutive loop rows sweep the frequency of one cross section.
-    let mut solved: Option<([f64; 4], SeriesLoop)> = None;
     for line in REFERENCES.lines().skip(1) {
         let (kind, rest) = line.split_once(',').unwrap();
         let v: Vec<f64> = rest
@@ -40,21 +40,18 @@ fn cross_sections_match_independent_field_solutions() {
             .map(|f| f.parse().unwrap_or(f64::NAN))
             .collect();
         let (width, thickness, gap) = (v[0], v[1], v[2]);
+        let relative_permittivity = Dimensionless::from_base(v[5]);
         match kind {
             "loop" => {
-                let key = [width, thickness, gap, v[3]];
-                if solved.as_ref().is_none_or(|(at, _)| *at != key) {
-                    let track = bar(thickness + gap, width, thickness);
-                    solved = Some((key, series(track, &[bar(0., v[3], thickness)]).unwrap()));
-                }
-                let (_, route) = solved.as_ref().unwrap();
-                let point = route.at(Frequency::from_base(v[4])).unwrap();
+                let (track, plane) = (bar(v[4] + gap, width, thickness), bar(0., v[3], v[4]));
+                let route = series(track, &[plane], v[6]).unwrap();
+                let point = route.at(Frequency::from_base(v[6])).unwrap();
                 assert!(
-                    relative(point.resistance.into_base(), v[5]) < 3e-3,
+                    relative(point.resistance.into_base(), v[7]) < 2e-3,
                     "{line} {point:?}"
                 );
                 assert!(
-                    relative(point.inductance.into_base(), v[6]) < 3e-3,
+                    relative(point.inductance.into_base(), v[8]) < 1.5e-3,
                     "{line} {point:?}"
                 );
             }
@@ -62,9 +59,9 @@ fn cross_sections_match_independent_field_solutions() {
                 let track = bar(thickness + gap, width, thickness);
                 let plane = bar(0., 100. * gap, thickness);
                 let section =
-                    ShuntSection::microstrip(track, plane, Dimensionless::from_base(v[3])).unwrap();
+                    ShuntSection::microstrip(track, plane, relative_permittivity).unwrap();
                 let found = section.capacitance_per_length.into_base() / 8.854_187_818_8e-12;
-                assert!(relative(found, v[5]) < 5e-4, "{line} {found}");
+                assert!(relative(found, v[7]) < 5e-4, "{line} {found}");
             }
             "stripline" => {
                 // The exact solution puts the track midway between planes 1 mm apart.
@@ -73,19 +70,46 @@ fn cross_sections_match_independent_field_solutions() {
                 let one = Dimensionless::from_base(1.);
                 let section = ShuntSection::stripline(track, lower, upper, one).unwrap();
                 let found = section.capacitance_per_length.into_base() / 8.854_187_818_8e-12;
-                assert!(relative(found, v[5]) < 2e-5, "{line} {found}");
+                assert!(relative(found, v[7]) < 2e-5, "{line} {found}");
             }
             _ => panic!("unknown reference {line}"),
         }
         rows += 1;
     }
-    assert_eq!(rows, 27);
+    assert_eq!(rows, 32);
+}
+
+/// One model solved for 100 MHz serves every lower frequency too.
+#[test]
+fn a_model_stays_accurate_below_its_highest_frequency() {
+    let route = series(bar(235., 500., 35.), &[bar(0., 10_000., 35.)], TOP).unwrap();
+    let own = REFERENCES
+        .lines()
+        .filter(|line| line.starts_with("loop,500,"));
+    let mut rows = 0;
+    for line in own {
+        let v: Vec<f64> = line
+            .split(',')
+            .map(|f| f.parse().unwrap_or(f64::NAN))
+            .collect();
+        let point = route.at(Frequency::from_base(v[7])).unwrap();
+        assert!(
+            relative(point.resistance.into_base(), v[8]) < 1e-3,
+            "{line} {point:?}"
+        );
+        assert!(
+            relative(point.inductance.into_base(), v[9]) < 1e-3,
+            "{line} {point:?}"
+        );
+        rows += 1;
+    }
+    assert_eq!(rows, 6);
 }
 
 #[test]
 fn direct_current_fills_the_copper_and_fast_current_leaves_it() {
     let (track, plane) = (bar(235., 500., 35.), bar(0., 10_000., 35.));
-    let route = series(track, &[plane]).unwrap();
+    let route = series(track, &[plane], TOP).unwrap();
     let direct = route.at(Frequency::default()).unwrap();
     let copper = RHO / (500e-6 * 35e-6) + RHO / (10_000e-6 * 35e-6);
     assert!(relative(direct.resistance.into_base(), copper) < 1e-12);
@@ -117,9 +141,9 @@ fn direct_current_fills_the_copper_and_fast_current_leaves_it() {
 fn two_planes_share_the_return_current() {
     let track = bar(235., 200., 35.);
     let [lower, upper] = [bar(0., 4_000., 35.), bar(470., 4_000., 35.)];
-    let both = series(track, &[lower, upper]).unwrap();
-    let one = series(track, &[lower]).unwrap();
-    for hertz in [0., 1e6, 1e8] {
+    let both = series(track, &[lower, upper], 1e7).unwrap();
+    let one = series(track, &[lower], 1e7).unwrap();
+    for hertz in [0., 1e6, 1e7] {
         let [both, one] = [&both, &one].map(|r| r.at(Frequency::from_base(hertz)).unwrap());
         assert!(both.resistance.into_base() < one.resistance.into_base());
         assert!(both.inductance.into_base() < one.inductance.into_base());
@@ -147,9 +171,9 @@ fn a_route_becomes_a_passive_line_with_the_expected_impedance() {
         relative(section.filling.into_base(), 0.8749) < 1e-3,
         "{section:?}"
     );
-    let route = series(track, &[plane]).unwrap();
+    let route = series(track, &[plane], 1e7).unwrap();
     let (length, loss) = (Length::from_base(0.1), Dimensionless::from_base(0.02));
-    for hertz in [1e4, 1e6, 1e8] {
+    for hertz in [1e4, 1e6, 1e7] {
         let frequency = Frequency::from_base(hertz);
         let line = section.line(&route, loss, length, frequency).unwrap();
         let port = line.at(frequency, impedance).unwrap();
@@ -162,21 +186,19 @@ fn a_route_becomes_a_passive_line_with_the_expected_impedance() {
 #[test]
 fn rejects_impossible_cross_sections() {
     let (track, plane) = (bar(235., 500., 35.), bar(0., 10_000., 35.));
-    assert_eq!(series(track, &[]).unwrap_err(), TraceError::Geometry);
+    assert_eq!(series(track, &[], 1e6).unwrap_err(), TraceError::Geometry);
     assert_eq!(
-        series(track, &[bar(0., 0., 35.)]).unwrap_err(),
+        series(track, &[bar(0., 0., 35.)], 1e6).unwrap_err(),
         TraceError::Geometry
     );
     assert_eq!(
-        series(track, &[bar(200., 1_000., 35.)]).unwrap_err(),
+        series(track, &[bar(200., 1_000., 35.)], 1e6).unwrap_err(),
         TraceError::Overlap
     );
-    let nearly = series(track, &[bar(199.999, 1_000., 35.)]).unwrap();
+    let nearly = series(track, &[bar(199.999, 1_000., 35.)], 1e6).unwrap();
     assert!(nearly.at(Frequency::default()).is_some());
-    let fast = Frequency::from_base(1e15);
-    let rho = Resistivity::from_base(RHO);
     assert_eq!(
-        SeriesLoop::new(track, &[plane], rho, fast).unwrap_err(),
+        series(track, &[plane], 1e15).unwrap_err(),
         TraceError::Resolution
     );
     let substrate = |relative| {

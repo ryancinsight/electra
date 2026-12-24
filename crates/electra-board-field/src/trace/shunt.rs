@@ -38,16 +38,13 @@ impl ShuntSection {
         let (rect, plane) = (track.rect(), plane.rect());
         let relative = relative_permittivity.into_base();
         let [height] = Self::gaps([(plane, rect)], relative)?;
-        let at = |relative: f64| {
-            let reflection = (1. - relative) / (1. + relative);
-            let images = Microstrip { height, reflection };
-            charge(rect.width, rect.thickness, height, &images).ok_or(TraceError::DynamicRange)
-        };
-        let (vacuum, filled) = (at(1.)?, at(relative)?);
         // The energy in the dielectric is the relative sensitivity to its permittivity.
         let step = 1e-4;
-        let slope = (at(relative * (1. + step))? - at(relative * (1. - step))?) / (2. * step);
-        Self::assemble(vacuum, filled, slope / filled)
+        let cases = [1., relative, relative * (1. + step), relative * (1. - step)];
+        let images = Microstrip::new(height, cases);
+        let [vacuum, filled, more, less] =
+            charge(rect.width, rect.thickness, height, &images).ok_or(TraceError::DynamicRange)?;
+        Self::assemble(vacuum, filled, (more - less) / (2. * step * filled))
     }
 
     /// Track inside a homogeneous dielectric between two wide planes.
@@ -61,7 +58,7 @@ impl ShuntSection {
         let relative = relative_permittivity.into_base();
         let [below, above] = Self::gaps([(lower, rect), (rect, upper)], relative)?;
         let spacing = below + rect.thickness + above;
-        let vacuum = charge(rect.width, rect.thickness, below, &Stripline { spacing })
+        let [vacuum] = charge(rect.width, rect.thickness, below, &Stripline { spacing })
             .ok_or(TraceError::DynamicRange)?;
         Self::assemble(vacuum, vacuum * relative, 1.)
     }
@@ -133,9 +130,11 @@ impl ShuntSection {
 }
 
 /// Potential of a line charge `1` with all its images, as `-Σ weight ln r`.
-trait Images {
-    /// Visit the height and weight of every image of a charge at height `y`.
-    fn visit(&self, y: f64, image: impl FnMut(f64, f64));
+///
+/// `N` problems that differ in the weights only share the integrals over the images.
+trait Images<const N: usize> {
+    /// Visit the height and the weights of every image of a charge at height `y`.
+    fn visit(&self, y: f64, image: impl FnMut(f64, [f64; N]));
 
     /// Smooth part that the visited images leave out.
     fn remainder(&self, _offset: f64, _observer: f64, _source: f64) -> f64 {
@@ -144,24 +143,47 @@ trait Images {
 }
 
 /// Plane at height zero under a substrate, with observer and charge in the air above it.
-struct Microstrip {
+struct Microstrip<const N: usize> {
     height: f64,
-    /// (1 − ε)/(1 + ε)
-    reflection: f64,
+    /// `(1 − ε)/(1 + ε)` for each permittivity.
+    reflection: [f64; N],
+    /// Weights of the images at depths zero, two heights, four heights and so on.
+    series: [[f64; N]; IMAGES],
 }
 
-impl Images for Microstrip {
-    fn visit(&self, y: f64, mut image: impl FnMut(f64, f64)) {
-        let (h, k) = (self.height, self.reflection);
-        image(y, 1.);
-        image(2. * h - y, k);
-        // Expand the reflection (k − u)/(1 − k u) of the slab in u, the round trip through it.
-        let mut weight = k * k - 1.;
-        let mut depth = 0.;
-        while weight.abs() > 1e-10 {
-            image(depth - y, weight);
-            weight *= k;
-            depth -= 2. * h;
+/// Images that represent all round trips through the substrate.
+const IMAGES: usize = 18;
+
+impl<const N: usize> Microstrip<N> {
+    /// The reflection `(k − u)/(1 − k u)` of the slab, expanded in the round trip `u`, gives the
+    /// image `n` a weight `(k² − 1) kⁿ`. These weights alternate, so the acceleration by Cohen,
+    /// Rodriguez Villegas and Zagier (Experimental Mathematics 9, 2000, algorithm 1) sums the
+    /// series from its first terms, with an error near `(3 + √8)` to the power of their number.
+    fn new(height: f64, relative_permittivity: [f64; N]) -> Self {
+        let reflection = relative_permittivity.map(|e| (1. - e) / (1. + e));
+        let growth = (3. + 8_f64.sqrt()).powi(IMAGES as i32);
+        let whole = 0.5 * (growth + growth.recip());
+        let (mut b, mut c) = (-1., -whole);
+        let series = std::array::from_fn(|n| {
+            c = b - c;
+            let (order, count) = (n as f64, IMAGES as f64);
+            b *= (order + count) * (order - count) / ((order + 0.5) * (order + 1.));
+            reflection.map(|k: f64| c / whole * (k * k - 1.) * k.abs().powi(n as i32))
+        });
+        Self {
+            height,
+            reflection,
+            series,
+        }
+    }
+}
+
+impl<const N: usize> Images<N> for Microstrip<N> {
+    fn visit(&self, y: f64, mut image: impl FnMut(f64, [f64; N])) {
+        image(y, [1.; N]);
+        image(2. * self.height - y, self.reflection);
+        for (n, &weights) in self.series.iter().enumerate() {
+            image(-2. * n as f64 * self.height - y, weights);
         }
     }
 }
@@ -175,12 +197,12 @@ impl Stripline {
     const NEAR: [f64; 5] = [0., 1., -1., 2., -2.];
 }
 
-impl Images for Stripline {
-    fn visit(&self, y: f64, mut image: impl FnMut(f64, f64)) {
+impl Images<1> for Stripline {
+    fn visit(&self, y: f64, mut image: impl FnMut(f64, [f64; 1])) {
         for turn in Self::NEAR {
             let shift = 2. * turn * self.spacing;
-            image(shift + y, 1.);
-            image(shift - y, -1.);
+            image(shift + y, [1.]);
+            image(shift - y, [-1.]);
         }
     }
 
@@ -247,11 +269,16 @@ impl Panel {
 }
 
 /// Charge per volt over the full track, in units of the permittivity.
-fn charge(width: f64, thickness: f64, bottom: f64, images: &impl Images) -> Option<f64> {
+fn charge<const N: usize>(
+    width: f64,
+    thickness: f64,
+    bottom: f64,
+    images: &impl Images<N>,
+) -> Option<[f64; N]> {
     // Charge gathers at the corners. Geometric panels follow it.
     let corner = 1e-3 * width.min(thickness);
-    let across = divide(0.5 * width, &[(0.5 * width, corner)]);
-    let upward = divide(thickness, &[(0., corner), (thickness, corner)]);
+    let across = divide(0.5 * width, 0.4, &[(0.5 * width, corner)]);
+    let upward = divide(thickness, 0.4, &[(0., corner), (thickness, corner)]);
     let middle = |pair: &[f64]| (0.5 * (pair[0] + pair[1]), 0.5 * (pair[1] - pair[0]));
     let mut panels = Vec::with_capacity(2 * across.len() + upward.len());
     for pair in across.windows(2) {
@@ -274,31 +301,38 @@ fn charge(width: f64, thickness: f64, bottom: f64, images: &impl Images) -> Opti
     }
     let n = panels.len();
     // Potential of each panel and its mirror at every panel centre, equal to one volt.
-    let mut rows = vec![0.; n * (n + 1)];
-    for (i, row) in rows.chunks_exact_mut(n + 1).enumerate() {
+    let mut systems = [(); N].map(|()| vec![0.; n * (n + 1)]);
+    for i in 0..n {
         let [x, y] = panels[i].centre;
-        for (entry, panel) in row.iter_mut().zip(&panels) {
+        for (j, panel) in panels.iter().enumerate() {
             let [px, py] = panel.centre;
+            let mut sums = [0.; N];
             for side in [1., -1.] {
-                let mut sum = 0.;
-                images.visit(y, |height, weight| {
+                images.visit(y, |height, weights| {
                     // Moving the observer to its images is the same as moving the charge.
-                    sum -= weight * panel.log_integral(side * x, height);
+                    let integral = panel.log_integral(side * x, height);
+                    for (sum, weight) in sums.iter_mut().zip(weights) {
+                        *sum -= weight * integral;
+                    }
                 });
-                sum += 2. * panel.half * images.remainder(px - side * x, y, py);
-                *entry += sum / TAU;
+                let rest = 2. * panel.half * images.remainder(px - side * x, y, py);
+                sums = sums.map(|sum| sum + rest);
+            }
+            for (rows, sum) in systems.iter_mut().zip(sums) {
+                rows[i * (n + 1) + j] = sum / TAU;
             }
         }
-        row[n] = 1.;
+        for rows in &mut systems {
+            rows[i * (n + 1) + n] = 1.;
+        }
     }
-    let density = solve(n, &mut rows)?;
-    Some(
-        panels
-            .iter()
-            .zip(density)
-            .map(|(panel, q)| 4. * panel.half * q)
-            .sum(),
-    )
+    let mut charges = [0.; N];
+    for (charge, rows) in charges.iter_mut().zip(&mut systems) {
+        let density = solve(n, rows)?;
+        let shares = panels.iter().zip(density);
+        *charge = shares.map(|(panel, q)| 4. * panel.half * q).sum();
+    }
+    Some(charges)
 }
 
 /// Gaussian elimination with partial pivoting on rows that end with the right-hand side.
@@ -331,4 +365,32 @@ fn solve(n: usize, rows: &mut [f64]) -> Option<Vec<f64>> {
         solution[k] = (row[n] - known) / row[k];
     }
     Some(solution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The accelerated weights must reproduce the plain series for any distance of the images.
+    #[test]
+    fn few_images_sum_every_round_trip() {
+        for relative in [1., 2.2, 4.3, 80., 1_000.] {
+            let images = Microstrip::new(1., [relative]);
+            let k: f64 = (1. - relative) / (1. + relative);
+            for offset in [0., 0.3, 5., 60.] {
+                let term = |n: f64| f64::hypot(offset, 2. * n + 0.1).ln();
+                let (mut plain, mut weight, mut n) = (0., k * k - 1., 0.);
+                while weight.abs() > 1e-16 {
+                    plain += weight * term(n);
+                    (weight, n) = (weight * k, n + 1.);
+                }
+                let weights = images.series.iter().enumerate();
+                let fast: f64 = weights.map(|(n, w)| w[0] * term(n as f64)).sum();
+                assert!(
+                    (fast - plain).abs() < 1e-11,
+                    "{relative} {offset} {fast} {plain}"
+                );
+            }
+        }
+    }
 }

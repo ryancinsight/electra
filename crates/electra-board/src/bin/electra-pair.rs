@@ -36,9 +36,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         row.clear();
     }
     let m = scan.finish()?;
-    // Six decimals hide the last-digit rounding of the unit conversion.
-    let [p, n, length, skew] =
-        [m.lengths[0], m.lengths[1], m.length, m.skew].map(|v| v.in_unit::<Nanometer>());
-    println!("{} {p:.6} {n:.6} {length:.6} {skew:.6}", rule.id.0);
+    // Rounding to 1e-6 nm undoes the last digit of the unit conversion, so a whole number of
+    // nanometres prints as one.
+    let [p, n, length, skew] = [m.lengths[0], m.lengths[1], m.length, m.skew]
+        .map(|v| (v.in_unit::<Nanometer>() * 1e6).round() / 1e6);
+    println!("{} {p} {n} {length} {skew}", rule.id.0);
     Ok(())
 }

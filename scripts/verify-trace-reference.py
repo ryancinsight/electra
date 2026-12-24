@@ -17,13 +17,16 @@ import scipy.sparse.linalg as spl
 FIXTURE = Path(__file__).resolve().parents[1] / "crates/electra-board-field/tests/fixtures/trace.csv"
 MU0 = 1.25663706127e-6
 RHO = 1.7241e-8
-FREQUENCIES = [1e3, 1e5, 1e6, 2e6, 1e7, 1e8]
 UM = 1e-6
-# Track width, copper thickness, gap to the plane and plane width in micrometres.
-LOOPS = [(500, 35, 200, 10_000), (200, 35, 100, 4_000), (300, 35, 100, 300)]
+SWEEP = [1e3, 1e5, 1e6, 2e6, 1e7, 1e8]
+# Track width and thickness, gap, plane width and thickness in micrometres, and frequencies.
+LOOPS = [((500, 35, 200, 10_000, 35), SWEEP), ((200, 35, 100, 4_000, 35), SWEEP),
+         ((300, 35, 100, 300, 35), SWEEP), ((1_000, 70, 100, 3_000, 35), [1e7]),
+         ((3_000, 105, 200, 5_000, 105), [1e6]), ((10_000, 35, 100, 50_000, 35), [1e7])]
 # Track width, copper thickness, substrate height and relative permittivity.
 MICROSTRIPS = [(500, 35, 200, 4.3), (200, 35, 100, 4.3), (300, 35, 200, 1.0),
-               (1500, 35, 800, 4.3), (100, 18, 200, 10.2)]
+               (1500, 35, 800, 4.3), (100, 18, 200, 10.2), (500, 35, 200, 80.0),
+               (500, 35, 200, 1000.0)]
 # Track width and copper thickness, centred between planes 1000 apart.
 STRIPLINES = [(1000, 100), (500, 50), (200, 87.5), (2000, 200)]
 
@@ -51,12 +54,12 @@ def laplacian(links, order):
     return sp.csc_matrix((np.r_[g, g, -g, -g], (np.r_[a, b, a, b], np.r_[a, b, b, a])), (order, order))
 
 
-def loop(track, plane, n):
+def loop(track, plane, frequencies, n):
     """Resistance and inductance per metre. Conductors are (bottom, width, thickness)."""
     size = max(track[1], plane[1], track[0] + track[2])
     far = 400 * size
-    skin = (RHO / (np.pi * max(FREQUENCIES) * MU0)) ** 0.5
-    fine, ratio = min(skin / 3, track[2] / 6) / n, 1 + 0.25 / n
+    skin = (RHO / (np.pi * max(frequencies) * MU0)) ** 0.5
+    fine, ratio = min(skin / 3, track[2] / 6, plane[2] / 6) / n, 1 + 0.25 / n
     faces = sorted({plane[0], plane[0] + plane[2], track[0], track[0] + track[2]})
     edges = sorted({track[1] / 2, plane[1] / 2})
     x = graded([0.0, *edges, far], [track[1] / 12 / n, *[fine] * len(edges), far], ratio)
@@ -78,7 +81,7 @@ def loop(track, plane, n):
     sigma = [(((xx < c[1] / 2) & (yy > c[0]) & (yy < c[0] + c[2])) * area / RHO).ravel()
              for c in (track, plane)]
     result = []
-    for frequency in FREQUENCIES:
+    for frequency in frequencies:
         omega = 2 * np.pi * frequency
         lu = spl.splu(sp.csc_matrix(matrix + 1j * omega * sp.diags(sigma[0] + sigma[1])))
         potential = [lu.solve(s.astype(complex)) for s in sigma]
@@ -147,16 +150,16 @@ def references(coarse, fine):
         a, b = solve(coarse), solve(fine)
         return b + (b - a) / ((fine / coarse) ** order - 1)
 
-    for width, thickness, gap, plane in LOOPS:
-        track, ground = ((thickness + gap) * UM, width * UM, thickness * UM), (0.0, plane * UM, thickness * UM)
-        for frequency, (r, l) in zip(FREQUENCIES, limit(lambda n: loop(track, ground, n), 2)):
-            yield "loop", width, thickness, gap, plane, frequency, r, l
+    for (width, thickness, gap, plane, under), sweep in LOOPS:
+        track, ground = ((under + gap) * UM, width * UM, thickness * UM), (0.0, plane * UM, under * UM)
+        for frequency, (r, l) in zip(sweep, limit(lambda n: loop(track, ground, sweep, n), 2)):
+            yield "loop", width, thickness, gap, plane, under, "", f"{frequency:.0f}", r, l
     for width, thickness, height, permittivity in MICROSTRIPS:
         # The field at the corners lowers the order to four thirds.
         value = limit(lambda n: microstrip(width * UM, thickness * UM, height * UM, permittivity, n), 4 / 3)
-        yield "microstrip", width, thickness, height, permittivity, "", value, ""
+        yield "microstrip", width, thickness, height, "", "", permittivity, "", value, ""
     for width, thickness in STRIPLINES:
-        yield "stripline", width, thickness, "", "", "", stripline(width, thickness), ""
+        yield "stripline", width, thickness, "", "", "", "", "", stripline(width, thickness), ""
 
 
 def text(row):
@@ -172,17 +175,17 @@ def main():
     if args.write:
         with FIXTURE.open("w", newline="") as file:
             writer = csv.writer(file, lineterminator="\n")
-            writer.writerow("kind width_um thickness_um gap_um plane_um_or_permittivity frequency_hz "
-                            "ohm_per_m_or_capacitance henry_per_m".split())
+            writer.writerow("kind width_um thickness_um gap_um plane_um plane_thickness_um permittivity "
+                            "frequency_hz ohm_per_m_or_capacitance henry_per_m".split())
             writer.writerows(rows)
         return
     with FIXTURE.open(newline="") as file:
         saved = list(csv.reader(file))[1:]
     worst = 0.0
     for old, new in zip(saved, rows, strict=True):
-        if old[:6] != new[:6]:
+        if old[:8] != new[:8]:
             raise SystemExit(f"fixture rows differ: {old} {new}")
-        for a, b in zip(old[6:], new[6:]):
+        for a, b in zip(old[8:], new[8:]):
             if a:
                 worst = max(worst, abs(float(b) / float(a) - 1))
     print(f"{len(rows)} references, largest relative difference {worst:.1e}")
