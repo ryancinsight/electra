@@ -126,8 +126,7 @@ impl<'a> Template<'a> {
                         },
                     )
                     .map_err(err)?;
-                let value =
-                    Operand::bind(card.magnitude, card.unit, &block.params, false).map_err(err)?;
+                let value = Operand::bind(card.magnitude, card.unit, &block.params).map_err(err)?;
                 direct.parts += 1;
                 direct.resistors += usize::from(name.as_bytes()[0].eq_ignore_ascii_case(&b'R'));
                 Operation::Device {
@@ -208,9 +207,8 @@ impl<'a> Template<'a> {
             if self.overrides[start..].iter().any(|(s, _)| *s == slot) {
                 return Err(format!("duplicate override {key}"));
             }
-            let operand =
-                Operand::bind(val, child.params[slot].default.unit(), &parent.params, true)
-                    .map_err(|e| format!("{model}.{key}: {e}"))?;
+            let operand = Operand::bind(val, child.params[slot].default.unit(), &parent.params)
+                .map_err(|e| format!("{model}.{key}: {e}"))?;
             self.overrides.push((slot, operand));
         }
         Ok(Operation::Instance {

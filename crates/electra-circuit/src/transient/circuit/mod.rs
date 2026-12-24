@@ -41,7 +41,7 @@
 //! # Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
 //! ```
 mod curve;
-mod dense;
+pub(super) mod dense;
 mod netlist;
 mod orbit;
 mod phase;

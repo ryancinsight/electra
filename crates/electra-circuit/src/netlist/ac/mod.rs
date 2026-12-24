@@ -13,11 +13,17 @@ pub use parse::parse_ac;
 /// Node order, prescribed voltages, and validated passive branches reusable across frequencies.
 #[derive(Debug)]
 pub struct AcDeck {
+    title: Option<Box<str>>,
     names: Vec<String>,
     boundary: Vec<Option<ElectricPotential<Complex64>>>,
     branches: Vec<(usize, PassiveBranch)>,
 }
 impl AcDeck {
+    /// Title on the first line of the deck.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     /// Node labels in stamp index order. Node zero is ground.
     pub fn nodes(&self) -> &[String] {
         &self.names
