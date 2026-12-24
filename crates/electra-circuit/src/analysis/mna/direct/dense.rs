@@ -1,211 +1,239 @@
-//! Elimination of the dense block that is left when a sparse factor has filled in.
-use super::sparse::{Factors, Line, THRESHOLD, allocation, filled};
+//! Elimination of a dense block: a front, or what is left when a sparse factor has filled in.
+use super::kernel::{self, Packed, multipliers};
+use super::sparse::{Line, Pivot, THRESHOLD, zeros};
 use crate::analysis::mna::MnaError;
-use electra_network::CompactEntry;
 
 /// Pivots collected before they update the rows below.
-const PANEL: usize = 48;
-/// Columns updated together, so that the panel stays in cache.
-const TILE: usize = 256;
-/// Pivots applied in one pass over a row.
-const GROUP: usize = 4;
-
-/// Square block by rows. `rows` and `columns` hold the matrix index at each position.
-struct Block {
-    order: usize,
-    values: Vec<f64>,
-    rows: Vec<usize>,
-    columns: Vec<usize>,
+const PANEL: usize = 64;
+/// Square block by rows. The first `pivots` rows and columns may be eliminated.
+/// `rows` and `columns` hold the matrix index at each position.
+pub(super) struct Block {
+    pub order: usize,
+    pub pivots: usize,
+    pub values: Vec<f64>,
+    pub rows: Vec<usize>,
+    pub columns: Vec<usize>,
 }
 
-/// Eliminate the rows in `rows`, whose entries all lie in `columns`, and append the
-/// pivots with their entries by row and column of the matrix.
-///
-/// The rules for a pivot are those of the sparse part: the diagonal when it reaches the
-/// threshold of its row, otherwise the largest entry, and never a value below the row's floor.
+/// Eliminate the rows in `rows`, whose entries all lie in `columns`, and append the pivots.
+/// A row is paired with the column at the same position.
 pub(super) fn eliminate(
     active: &mut [Line],
     rows: Vec<usize>,
     columns: Vec<usize>,
     floor: &[f64],
-    factors: &mut Factors,
+    pivots: &mut Vec<Pivot>,
 ) -> Result<(), MnaError> {
     let order = rows.len();
     let size = order
         .checked_mul(order)
         .ok_or(MnaError::Backend("sparse factor allocation failed"))?;
-    // Position of each column of the matrix within the block.
     let mut place = vec![usize::MAX; floor.len()];
     for (at, &j) in columns.iter().enumerate() {
         place[j] = at;
     }
-    let mut block = Block {
-        order,
-        values: filled(size, 0.)?,
-        rows,
-        columns,
-    };
-    for (row, &i) in block.values.chunks_exact_mut(order).zip(&block.rows) {
-        for entry in std::mem::take(&mut active[i].entries) {
-            let at = place[entry.index() as usize];
-            if at != usize::MAX {
-                row[at] = entry.value();
+    let mut values = zeros(size)?;
+    for (row, &i) in values.chunks_exact_mut(order).zip(&rows) {
+        for (j, value) in std::mem::take(&mut active[i].entries) {
+            if place[j] != usize::MAX {
+                row[place[j]] = value;
             }
         }
     }
-    let mut start = 0;
-    while start < order {
-        let end = (start + PANEL).min(order);
-        block.factor_panel(start, end, floor, &mut place)?;
-        block.update(start, end);
-        start = end;
+    let mut block = Block {
+        order,
+        pivots: order,
+        values,
+        rows,
+        columns,
+    };
+    block.eliminate(floor, true)?;
+    if block.pivots < order {
+        return Err(MnaError::RankDeficient);
     }
-    block.collect(factors)
+    block.collect(pivots);
+    Ok(())
 }
 
-/// Subtract the multiples in `row[start..start + pivots]` of the panel rows from the
-/// columns `from..to` of `row`.
-fn subtract(row: &mut [f64], panel: &[f64], start: usize, pivots: usize, from: usize, to: usize) {
+/// Subtract the multiples held in `row[start..]` of the rows in `panel` from the columns
+/// `from..` of `row`.
+fn subtract(row: &mut [f64], panel: &[f64], start: usize, from: usize) {
     let order = row.len();
-    let (left, right) = row.split_at_mut(from);
-    let target = &mut right[..to - from];
-    let factors = &left[start..start + pivots];
-    let source = |k: usize| &panel[k * order + from..k * order + to];
-    let mut k = 0;
-    while k + GROUP <= pivots {
-        let f: [f64; GROUP] = std::array::from_fn(|g| factors[k + g]);
-        let [a, b, c, d]: [&[f64]; GROUP] = std::array::from_fn(|g| source(k + g));
+    let (left, target) = row.split_at_mut(from);
+    let factors = &left[start..start + panel.len() / order];
+    let mut rows = panel.chunks_exact(4 * order);
+    let mut groups = factors.chunks_exact(4);
+    for (four, f) in rows.by_ref().zip(groups.by_ref()) {
+        let [a, b, c, d] = std::array::from_fn(|g| &four[g * order + from..(g + 1) * order]);
         for ((((x, a), b), c), d) in target.iter_mut().zip(a).zip(b).zip(c).zip(d) {
             *x -= f[0] * a + f[1] * b + f[2] * c + f[3] * d;
         }
-        k += GROUP;
     }
-    for (k, factor) in factors.iter().enumerate().skip(k) {
-        for (x, a) in target.iter_mut().zip(source(k)) {
-            *x -= factor * a;
+    for (pivot, f) in rows.remainder().chunks_exact(order).zip(groups.remainder()) {
+        for (x, a) in target.iter_mut().zip(&pivot[from..]) {
+            *x -= f * a;
         }
     }
 }
 
 impl Block {
+    /// Eliminate as many pivot rows as possible and set `pivots` to their number. The rows
+    /// below keep their multipliers and what is left.
+    ///
+    /// The pivot rules are those of the sparse part: the paired column when it reaches the
+    /// threshold of its row, otherwise the largest pivot column that does, and never a value
+    /// below the row's floor. A row without one waits behind the other pivot rows, and is
+    /// tried again after them.
+    pub fn eliminate(&mut self, floor: &[f64], parallel: bool) -> Result<(), MnaError> {
+        let order = self.order;
+        // Position of the column paired with each pivot row.
+        let mut place: Vec<usize> = (0..self.pivots).collect();
+        let mut packed = Packed::default();
+        let mut start = 0;
+        // Rows from here to `pivots` wait. `tried` is the progress when they were last tried.
+        let mut limit = self.pivots;
+        let mut tried = 0;
+        loop {
+            let end = self.factor_panel(start, &mut limit, floor, &mut place);
+            let (above, below) = self.values.split_at_mut(end * order);
+            let panel = &above[start * order..];
+            packed
+                .load(panel, order, end)
+                .map_err(|_| MnaError::Backend("sparse factor allocation failed"))?;
+            kernel::update(below, order, panel, &packed, start, parallel);
+            start = end;
+            if start == limit {
+                if limit == self.pivots || start == tried {
+                    break;
+                }
+                tried = start;
+                limit = self.pivots;
+            }
+        }
+        self.pivots = start;
+        Ok(())
+    }
+
+    fn swap_rows(&mut self, a: usize, b: usize) {
+        if a != b {
+            let (a, b) = (a.min(b), a.max(b));
+            let (head, tail) = self.values.split_at_mut(b * self.order);
+            head[a * self.order..][..self.order].swap_with_slice(&mut tail[..self.order]);
+            self.rows.swap(a, b);
+        }
+    }
+
     fn swap_columns(&mut self, a: usize, b: usize, place: &mut [usize]) {
         if a != b {
             for row in self.values.chunks_exact_mut(self.order) {
                 row.swap(a, b);
             }
             self.columns.swap(a, b);
-            place[self.columns[a]] = a;
-            place[self.columns[b]] = b;
-        }
-    }
-    /// Turn the entries `start..end` of a row into multipliers of the finished pivots
-    /// there. `panel` holds the pivot rows.
-    fn multipliers(row: &mut [f64], panel: &[f64], start: usize, end: usize) {
-        let order = row.len();
-        for k in start..end {
-            let pivot = &panel[(k - start) * order..][..order];
-            let factor = row[k] / pivot[k];
-            row[k] = factor;
-            for (x, y) in row[k + 1..end].iter_mut().zip(&pivot[k + 1..end]) {
-                *x -= factor * y;
+            for at in place {
+                if *at == a {
+                    *at = b;
+                } else if *at == b {
+                    *at = a;
+                }
             }
         }
     }
-    /// Choose the pivots of the rows `start..end` and prepare these rows.
+
+    /// Choose up to `PANEL` pivots from row `start` on, prepare their rows, and return the
+    /// end of the panel. A row without a pivot moves to `limit`, which then drops by one.
     fn factor_panel(
         &mut self,
         start: usize,
-        end: usize,
+        limit: &mut usize,
         floor: &[f64],
         place: &mut [usize],
-    ) -> Result<(), MnaError> {
+    ) -> usize {
         let order = self.order;
-        for k in start..end {
+        let mut before = Vec::with_capacity(order);
+        let mut k = start;
+        while k < *limit && k < start + PANEL {
             let (above, below) = self.values.split_at_mut(k * order);
             let row = &mut below[..order];
+            before.clear();
+            before.extend_from_slice(row);
             let panel = &above[start * order..];
-            Self::multipliers(row, panel, start, k);
-            subtract(row, panel, start, k - start, k, order);
-            let (at, largest) = row[k..]
-                .iter()
-                .enumerate()
-                .fold((0, 0_f64), |best, (at, v)| {
-                    if v.abs() > best.1 {
-                        (at, v.abs())
-                    } else {
-                        best
-                    }
-                });
-            let index = self.rows[k];
-            // Later pivots change this row by multiples of what is left of it, so a row
-            // at rounding level stays there.
-            if largest <= floor[index] {
-                return Err(MnaError::RankDeficient);
-            }
-            let diagonal = place[index];
-            let usable = (k..order).contains(&diagonal) && {
-                let size = row[diagonal].abs();
-                size >= THRESHOLD * largest && size > floor[index]
+            multipliers(row, panel, start);
+            subtract(row, panel, start, k);
+            let largest = row[k..].iter().fold(0_f64, |m, v| m.max(v.abs()));
+            let floor = floor[self.rows[k]];
+            let usable = |size: f64| size > floor && size >= THRESHOLD * largest;
+            let paired = place[k];
+            let column = if paired >= k && usable(row[paired].abs()) {
+                paired
+            } else {
+                let (at, size) =
+                    row[k..self.pivots]
+                        .iter()
+                        .enumerate()
+                        .fold((0, 0_f64), |best, (at, v)| {
+                            if v.abs() > best.1 {
+                                (at, v.abs())
+                            } else {
+                                best
+                            }
+                        });
+                if !usable(size) {
+                    // Undo the panel, which `update` applies to all rows below it.
+                    row.copy_from_slice(&before);
+                    *limit -= 1;
+                    self.swap_rows(k, *limit);
+                    place.swap(k, *limit);
+                    continue;
+                }
+                k + at
             };
-            self.swap_columns(k, if usable { diagonal } else { k + at }, place);
+            self.swap_columns(k, column, place);
+            k += 1;
         }
-        Ok(())
+        k
     }
-    /// Subtract the pivot rows `start..end` from every row below.
-    fn update(&mut self, start: usize, end: usize) {
-        let order = self.order;
-        let (above, below) = self.values.split_at_mut(end * order);
-        let panel = &above[start * order..];
-        for row in below.chunks_exact_mut(order) {
-            Self::multipliers(row, panel, start, end);
+
+    /// Append the pivots with their entries that are not zero.
+    pub fn collect(&self, pivots: &mut Vec<Pivot>) {
+        let first = pivots.len();
+        let later = |k: usize, row: &[f64]| {
+            let entries = self.columns[k + 1..].iter().zip(&row[k + 1..]);
+            // Exact zeros are common in small fronts. Count first, so that no space is lost.
+            let count = entries.clone().filter(|entry| *entry.1 != 0.).count();
+            let mut upper = Vec::with_capacity(count);
+            upper.extend(
+                entries
+                    .filter(|entry| *entry.1 != 0.)
+                    .map(|(&j, &value)| (j, value)),
+            );
+            upper
+        };
+        let rows = self.values.chunks_exact(self.order);
+        for (k, row) in rows.clone().take(self.pivots).enumerate() {
+            pivots.push(Pivot {
+                row: self.rows[k],
+                column: self.columns[k],
+                value: row[k],
+                upper: later(k, row),
+                lower: Vec::new(),
+            });
         }
-        for from in (end..order).step_by(TILE) {
-            let to = (from + TILE).min(order);
-            for row in below.chunks_exact_mut(order) {
-                subtract(row, panel, start, end - start, from, to);
+        let pivots = &mut pivots[first..];
+        let mut counts = vec![0_usize; self.pivots];
+        for (i, row) in rows.clone().enumerate() {
+            for (count, &factor) in counts.iter_mut().zip(&row[..i.min(self.pivots)]) {
+                *count += usize::from(factor != 0.);
             }
         }
-    }
-    fn collect(self, factors: &mut Factors) -> Result<(), MnaError> {
-        // Each column of multipliers takes one run of `lower`, written row by row.
-        let mut counts = vec![0; self.order];
-        let mut above = 0;
-        for (k, row) in self.values.chunks_exact(self.order).enumerate() {
-            for (count, factor) in counts.iter_mut().zip(&row[..k]) {
-                *count += usize::from(*factor != 0.);
-            }
-            above += row[k + 1..].iter().filter(|v| **v != 0.).count();
+        for (pivot, count) in pivots.iter_mut().zip(counts) {
+            pivot.lower.reserve_exact(count);
         }
-        let below: usize = counts.iter().sum();
-        let Factors { upper, lower, .. } = &mut *factors;
-        upper.try_reserve_exact(above).map_err(allocation)?;
-        lower.try_reserve_exact(below).map_err(allocation)?;
-        let mut end = lower.len();
-        lower.resize(end + below, CompactEntry::new(0, 0.));
-        let mut next: Vec<usize> = counts
-            .iter()
-            .map(|count| {
-                end += count;
-                end - count
-            })
-            .collect();
-        for (k, row) in self.values.chunks_exact(self.order).enumerate() {
-            for (next, &factor) in next.iter_mut().zip(&row[..k]) {
+        for ((i, row), &name) in rows.enumerate().zip(&self.rows) {
+            for (pivot, &factor) in pivots.iter_mut().zip(&row[..i.min(self.pivots)]) {
                 if factor != 0. {
-                    factors.lower[*next] = CompactEntry::new(self.rows[k] as u32, factor);
-                    *next += 1;
+                    pivot.lower.push((name, factor));
                 }
             }
-            let start = factors.upper.len();
-            for (&column, &value) in self.columns.iter().zip(row).skip(k + 1) {
-                if value != 0. {
-                    factors.upper.push(CompactEntry::new(column as u32, value));
-                }
-            }
-            let entries = factors.upper.len() - start;
-            let column = self.columns[k] as u32;
-            factors.push(self.rows[k], column, row[k], entries, counts[k]);
         }
-        Ok(())
     }
 }

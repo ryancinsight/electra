@@ -7,7 +7,7 @@
 
 Electra Circuit 0.14.0 and AC 0.12.2 speed up switched circuits and the bimorph solver. A run keeps the phases and state maps it has prepared, `Interval::phase` is a shared `Arc<Phase>`, `Run` is no longer `Copy`, and `Run::restart` and `Phase::state` are new. The event search leaps past settled parts, which removes most `ModeError::Interval` refusals in stiff circuits and a delay of slow crossings beside a fast node. Two failures stay open: two zero-drop diodes at rest can end in `CircuitError::Events`, and `periodic` does not converge from every start. [Switched networks](docs/switched-linear.md)
 
-Electra Circuit 0.13.3, Board 0.9.21 and Schematic 0.9.21 remove quadratic work and copies without a change of API. Fabrication records, copper contacts and block placement are looked up by position or name instead of by full scans. The sparse direct solver stores flat factors in elimination order, and deck names live in one buffer. [Sparse direct solver](docs/sparse-direct.md) · [Board checks](docs/board/editor.md)
+Electra Board 0.9.21 and Schematic 0.9.21, with Circuit 0.14.0, remove quadratic work and copies without a change of their API. Fabrication records, copper contacts and block placement are looked up by position or name instead of by full scans, and deck names live in one buffer. [Board checks](docs/board/editor.md)
 
 Electra AC 0.12.1 adds `piezo::Plate`: the exact loaded impedance of a thickness-mode plate or pillar and its Butterworth–Van Dyke modes from size and material. Electra Circuit 0.13.2 uses it to model the Open-LIFU transmit module from its published schematic. [Example and limits](docs/openwater-transmit.md)
 
