@@ -89,6 +89,30 @@ fn series_resistance_holds_over_the_whole_range() {
     }
 }
 
+/// A breakdown of the junction works behind the series resistance, and stores no charge.
+#[test]
+fn breakdown_acts_behind_the_series_resistance() {
+    let junction = || JunctionDiode::new(ampere(1e-12), number(1.), kelvin(27.)).unwrap();
+    let zener = || {
+        let part = junction().with_breakdown(volt(5.1), ampere(5e-3), number(1.2));
+        DiodeModel::new(part.unwrap())
+            .with_series(ohm(2.))
+            .unwrap()
+            .with_transit(second(1e-6))
+            .unwrap()
+    };
+    // The data sheet point at the junction has 10 mV more at the terminals.
+    let point = zener().at(volt(-5.11)).unwrap();
+    assert!((point.current.into_base() + 5e-3).abs() < 1e-9);
+    for v in [-1e3, -20., -5.3, -5., -1., 0.6, 2.] {
+        let current = zener().at(volt(v)).unwrap().current.into_base();
+        let across = zener().junction_voltage(volt(v)).unwrap().into_base();
+        assert!((across + 2. * current - v).abs() < 1e-12 * v.abs(), "{v}");
+    }
+    let stored = zener().charge(volt(-5.2)).unwrap().charge.into_base();
+    assert!((stored + 1e-18).abs() < 1e-24);
+}
+
 /// The charge is the integral of the capacitance, also across the bend and for a grading of
 /// one, and tiny voltages keep their digits.
 #[test]
