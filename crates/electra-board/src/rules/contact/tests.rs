@@ -133,7 +133,7 @@ fn strips_find_every_near_pair_in_sweep_order() {
                 if a.net == b.net || a.layers[0] > b.layers[1] || b.layers[0] > a.layers[1] {
                     continue;
                 }
-                let gap = super::dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
+                let gap = super::dist_seg_seg_nm(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
                     - (a.width.0 as f64 + b.width.0 as f64) * 0.5;
                 if gap <= 0. {
                     expected.push(Finding::Short(j, i));

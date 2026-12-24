@@ -31,9 +31,9 @@ pub fn solve(
     theta: ThermalResistance,
     current: ElectricCurrent,
 ) -> Option<RailSample> {
-    let length = track.start.euclid(track.end) * 1e-9;
-    let width = track.width.to_mm() * 1e-3;
-    let (t, rho, alpha, theta, i) = (
+    let (length, width, t, rho, alpha, theta, i) = (
+        track.start.euclid(track.end).into_base(),
+        track.width.length().into_base(),
         thickness.into_base(),
         resistivity.into_base(),
         alpha.into_base(),

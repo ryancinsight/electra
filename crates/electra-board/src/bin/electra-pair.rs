@@ -1,4 +1,5 @@
 //! Evaluate a PCB pair from a stream of native KiCad segment coordinates in nanometres.
+use aequitas::systems::si::units::Nanometer;
 use electra_board::{
     board::NetId,
     geom::{Nm, Point},
@@ -35,9 +36,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         row.clear();
     }
     let m = scan.finish()?;
-    println!(
-        "{} {} {} {} {}",
-        rule.id.0, m.lengths[0], m.lengths[1], m.length, m.skew
-    );
+    // Six decimals hide the last-digit rounding of the unit conversion.
+    let [p, n, length, skew] =
+        [m.lengths[0], m.lengths[1], m.length, m.skew].map(|v| v.in_unit::<Nanometer>());
+    println!("{} {p:.6} {n:.6} {length:.6} {skew:.6}", rule.id.0);
     Ok(())
 }

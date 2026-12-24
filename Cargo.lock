@@ -39,6 +39,9 @@ dependencies = [
 [[package]]
 name = "electra-board"
 version = "0.9.21"
+dependencies = [
+ "aequitas",
+]
 
 [[package]]
 name = "electra-board-field"
