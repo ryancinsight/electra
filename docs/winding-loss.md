@@ -13,9 +13,9 @@ The layers lie in the window of a high-permeability core. The field runs paralle
 | `LitzWinding` | Strands of a regular array in the local field `H / (1 − f m)`, with fill factor `f` and relative dipole `m` of a strand |
 | `SeriesWinding` | Measured resistance and leakage inductance |
 
-The row sums of `WireWinding` do not depend on frequency and are prepared once. A frequency costs one small factorization, shared by all layers, and a few sweeps over the layers.
+The row sums of `WireWinding` do not depend on frequency and are prepared once, in a time that does not depend on the pitch. Eight multipoles per wire are the default. The API documentation lists their error by pitch, depth and permeability: at a pitch of 1.1 diameters it is 1e-7 up to four skin depths and 3e-4 up to thirty. A frequency costs one small factorization, shared by all layers, and a few sweeps over the layers.
 
-The usual closed forms leave out the distortion of the field between round turns. The table gives the resistance over its DC value from `WireWinding`, then the error of Dowell's equivalent foil with a porosity factor and of a wire in an undistorted field, in percent. Turn and layer pitch are equal.
+The usual closed forms leave out the distortion of the field between round turns. Over 1 to 10 layers, pitches of 1.05 to 2 diameters and up to 16 skin depths they are off by −14 % to 60 % (foil) and 0 to 122 % (undistorted field). The table gives the resistance over its DC value from `WireWinding`, then the error of Dowell's equivalent foil with a porosity factor and of a wire in an undistorted field, in percent. Turn and layer pitch are equal.
 
 | Pitch / wire diameter | Layers | d/δ = 1 | d/δ = 2 | d/δ = 4 | d/δ = 16 |
 | ---: | ---: | --- | --- | --- | --- |

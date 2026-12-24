@@ -88,9 +88,22 @@ impl RoundWire {
 
     /// Magnetic moment of the wire over twice its area and the transverse field.
     pub(crate) fn dipole(self, frequency: Frequency) -> Result<Complex64, ConductorError> {
-        let h = self.rise(frequency)? * 2.;
         let relative = self.metal.permeability.into_base() / VACUUM_PERMEABILITY.into_base();
-        Ok((Complex64::from(relative - 1.) - h) / (Complex64::from(relative + 1.) + h))
+        Ok(-response(self.rise(frequency)?, 1., relative))
+    }
+}
+
+/// Part of a field of angular order `n` that a round wire expels,
+/// `(t - n (mu - 1)) / (t + n (mu + 1))` with `t = 2 tail` from
+/// [`tails`](diffusion::tails) and the relative permeability `mu`. It tends to one at
+/// great depth, where the split form keeps the small difference that carries the loss.
+pub(crate) fn response(tail: Complex64, n: f64, relative: f64) -> Complex64 {
+    let t = tail * 2.;
+    let sum = t + n * (relative + 1.);
+    if t.re > n * (relative + 1.) {
+        -(Complex64::from(2. * n * relative) / sum) + 1.
+    } else {
+        (t - n * (relative - 1.)) / sum
     }
 }
 

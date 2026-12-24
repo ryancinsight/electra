@@ -110,6 +110,28 @@ fn multipoles_converge() {
     }
 }
 
+/// A staggered winding with a wide turn pitch falls apart into columns of every second
+/// layer. The search for negligible coupling must not stop at the empty layer between.
+#[test]
+fn sparse_staggered_layers_couple_across_the_next_one() {
+    let wire = RoundWire::new(m(0.25e-3), copper()).unwrap();
+    let layout = |layers, layer_pitch, staggered| WireLayers {
+        layers,
+        turns_per_layer: 10,
+        turn_length: m(0.05),
+        turn_pitch: m(1e6),
+        layer_pitch: m(layer_pitch),
+        staggered,
+    };
+    let hz = at_depth(0.1e-3);
+    let staggered = WireWinding::new(wire, layout(4, 0.3e-3, true)).unwrap();
+    let column = WireWinding::new(wire, layout(2, 0.6e-3, false)).unwrap();
+    let (a, b) = (at(&staggered, hz).re, at(&column, hz).re);
+    assert!((a / (2. * b) - 1.).abs() < 1e-12, "{a} {b}");
+    let single = WireWinding::new(wire, layout(1, 0.6e-3, false)).unwrap();
+    assert!(b > 2.02 * at(&single, hz).re);
+}
+
 /// At low frequency the loss is that of each wire in the mean field of the others.
 /// The leakage tends to that of a linear field over many layers.
 #[test]
@@ -179,6 +201,32 @@ fn foils_match_layer_by_layer_solutions() {
         let z = at(&winding, hz);
         assert!(error(z, r, x) < 1e-13, "{layers} at {hz} Hz: {z:?}");
     }
+}
+
+/// The same solution for three foils with a relative permeability of 100.
+#[test]
+fn magnetic_foils_match_layer_by_layer_solutions() {
+    let metal = Metal::magnetic(
+        ElectricalConductivity::from_base(SIGMA),
+        VACUUM_PERMEABILITY * 100.,
+    )
+    .unwrap();
+    let winding = FoilWinding::new(
+        metal,
+        FoilSpec {
+            layers: 3,
+            turn_length: m(0.05),
+            breadth: m(0.02),
+            thickness: m(0.1e-3),
+            layer_pitch: m(0.15e-3),
+        },
+    )
+    .unwrap();
+    let z = at(&winding, 1e4);
+    assert!(
+        error(z, 0.006770636220995986, 0.015370472604349563) < 1e-13,
+        "{z:?}"
+    );
 }
 
 /// The impedance of a foil is smooth where the kernel changes its formula.

@@ -39,7 +39,6 @@ pub struct FoilWinding {
 
 impl FoilWinding {
     /// Check the geometry and prepare the values that do not depend on frequency.
-    /// The metal must be nonmagnetic, because foils carry the field of the window.
     pub fn new(metal: Metal, spec: FoilSpec) -> Result<Self, WindingError> {
         let [length, breadth, thickness, pitch] = lengths([
             spec.turn_length,

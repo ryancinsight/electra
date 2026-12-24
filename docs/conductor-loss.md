@@ -20,11 +20,11 @@ The wire uses a continued fraction for the ratio of the two Bessel functions up 
 - The conductors are straight, smooth and homogeneous. A braided shield has a higher resistance than the tube of the same size.
 - The transverse field is uniform over the wire. Wires that nearly touch disturb it.
 - The line carries the TEM mode only. Current along the line inside the conductors is the only longitudinal field.
-- Conductivity, permeability and loss tangent do not depend on temperature or level. Supply their values at the operating point.
+- Conductivity, permeability and loss tangent are values at the operating point. `Metal::annealed_copper` gives copper at a temperature by the linear law of NBS Handbook 100. Its three constants are public, so other crates can use the same data.
 
 ## Verification
 
-The tests hold wires, tubes and the complete line against mpmath with 40 to 50 digits: Bessel functions I and K for the conductors, the logarithm for the dielectric, and cosh and sinh for the line. A further 150 random tubes and wires with radii and walls from 1 µm to 1 cm, from 1 Hz to 100 GHz and up to 2,000 skin depths across, agreed within 5e−15 in each component of the internal impedance and 6e−14 in the transverse impedance. A tube with a vanishing bore gives the solid wire, which checks the two algorithms against each other. A sum of 4,000 Debye relaxations gives the dielectric.
+The tests hold wires, tubes and the complete line against mpmath with 40 to 50 digits: Bessel functions I and K for the conductors, the logarithm for the dielectric, and cosh and sinh for the line. A further 150 random tubes and wires with radii and walls from 1 µm to 1 cm, from 1 Hz to 100 GHz and up to 2,000 skin depths across, agreed within 5e−15 in each component of the internal and the transverse impedance. A tube with a vanishing bore gives the solid wire, which checks the two algorithms against each other. A sum of 4,000 Debye relaxations gives the dielectric.
 
 A cable of the size of RG-58 with solid copper conductors and a loss tangent of 4e−4 attenuates by 0.45 dB at 100 kHz, 1.57 dB at 2 MHz and 11.6 dB at 100 MHz per 100 m. Its inductance falls from 290 nH/m at 1 kHz to 237 nH/m at 100 MHz, as the field leaves the conductors.
 

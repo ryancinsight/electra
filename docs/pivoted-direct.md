@@ -22,6 +22,8 @@ Forcing a natural-order sparse attempt on the 128 distinct flat bias orderings d
 | Published 0.52.0, controlled | 16 | 45 | 3 |
 | Corrected, independent | 0 | 64 | 0 |
 | Corrected, controlled | 16 | 48 | 0 |
+| Published 0.57.2, independent | 0 | 64 | 0 |
+| Published 0.57.2, controlled | 16 | 48 | 0 |
 
 The [six-device reproducer](../integrations/leto-direct/fixtures/pivot.cir) has a unique solution. Nodes a and tap are −7/3 V, mid is 8/3 V, and b is 14/3 V. Adding 27 separate 1 Ω resistors from new nodes to ground produces 33 unknowns and 43 stored entries. The default 0.52.0 dispatcher chooses sparse factorization and incorrectly reports a zero pivot at column 32. In the minimized 3 × 3 matrix below, the determinant is +1. A required row exchange invalidates the natural symbolic fill pattern before column 2 is reached.
 
@@ -30,7 +32,9 @@ A=\begin{bmatrix}0&1&0\\0&1&1\\1&0&0\end{bmatrix},\qquad
 A\begin{bmatrix}1\\2\\3\end{bmatrix}=\begin{bmatrix}2\\5\\1\end{bmatrix}.
 $$
 
-The provider correction returns the pivot-required diagnostic on the first required exchange and lets Leto retry with dense partial pivoting. It also limits the pivot search to reachable rows and removes the inverse-permutation workspace. The Electra adapter uses the published dense implementation directly. Reassess the sparse dispatcher after a published provider update. [Leto regression and fix](https://github.com/ryancinsight/leto/pull/443)
+The provider correction returns the pivot-required diagnostic on the first required exchange and lets Leto retry with dense partial pivoting. It also limits the pivot search to reachable rows and removes the inverse-permutation workspace. [Leto regression and fix](https://github.com/ryancinsight/leto/pull/443)
+
+The adapter is now locked to Leto 0.56.0 and Leto Ops 0.57.2, which contain this correction. The default dispatcher solves the reproducer, and its exact-oracle errors equal those of the dense solver. The Electra adapter keeps using the dense implementation directly, and its printed results did not change with the update.
 
 ## Sweep cost and operating limit
 
@@ -50,7 +54,7 @@ The adapter's 256-unknown ceiling bounds the two dense square buffers at 1 MiB c
 
 A second fixture isolates a successful sparse solve. It has one grounded 1 Ω resistor per node, a current source from `p0` to ground, and the same 101-point sweep. At 2,048 unknowns, median setup fell from 2,043 µs on published Leto to 110 µs with the reachable-row pivot search. Total sweep time fell from 4,270 µs to 2,309 µs in nine alternating runs. Both versions peaked at 393,328 B. The sparse triangular solve allocated two vectors per excitation, or 202 allocations for the sweep. This case exercises a different path from the dense handoffs in the table. Revisit sparse solve workspace reuse before adding it to the Electra CLI.
 
-The core workspace locks 15 packages, including nine inherited third-party versions. The isolated qualification workspace locks 108, including 83 inherited third-party versions under the Atlas providers. All direct declarations refer to Atlas repositories. Keeping Leto in a separately locked integration makes its cost explicit.
+The core workspace locks 15 packages, including nine inherited third-party versions. The isolated qualification workspace locks 93, including 68 inherited third-party versions under the Atlas providers. All direct declarations refer to Atlas repositories. Keeping Leto in a separately locked integration makes its cost explicit.
 
 ## Replay
 
@@ -63,7 +67,7 @@ cargo build --release --locked --example mna_profile
 python3 integrations/leto-direct/scripts/profile-cells.py target/release/qualify
 ```
 
-Run the exact oracle for each combination of deck layout, analysis and source family. Repeat with `solver=dispatch` for Leto's default selection and `solver=sparse-first` for the corrected provider. Published 0.52.0 reproduces the false singularities in the sparse-first run.
+Run the exact oracle for each combination of deck layout, analysis and source family. Repeat with `solver=dispatch` for Leto's default selection and `solver=sparse-first` for the corrected provider. Leto Ops 0.52.0 reproduces the false singularities in the sparse-first run.
 
 ```sh
 solver=direct

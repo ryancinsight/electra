@@ -1,7 +1,7 @@
 use super::{Winding, WindingError, finite, lattice::Lattice, lengths};
 use crate::{
     Complex64, ElectricalImpedance, Frequency, Length,
-    conductor::{ConductorError, RoundWire, diffusion},
+    conductor::{self, ConductorError, RoundWire, diffusion},
 };
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
 use std::f64::consts::TAU;
@@ -27,13 +27,24 @@ pub struct WireLayers {
 /// Series-connected round wires in regular layers.
 ///
 /// Skin effect, proximity effect and the distortion of the field by neighbouring
-/// turns are solved together with `ORDERS` multipoles per wire. The default of eight
-/// gives the resistance within 2e-8 while the wire is thinner than four skin depths.
-/// At thirty skin depths the error is 1e-4 for a pitch of 1.1 wire diameters and 1e-3
-/// for 1.05.
+/// turns are solved together with `ORDERS` multipoles per wire. The table gives the
+/// largest error of the resistance with the default of eight for one, three and ten
+/// layers, regular and staggered, against forty. Pitches are in wire diameters and equal
+/// in both directions, `d` is the wire diameter and `delta` the skin depth.
+///
+/// | Pitch | Copper, `d/delta` to 4 | to 30 | to 300 | Permeability 20 or 1000, to 300 |
+/// | ---: | ---: | ---: | ---: | ---: |
+/// | 1.5 | 1e-10 | 4e-8 | 7e-8 | 3e-8 |
+/// | 1.25 | 6e-9 | 3e-6 | 1e-5 | 4e-6 |
+/// | 1.1 | 1e-7 | 3e-4 | 1e-3 | 5e-4 |
+/// | 1.05 | 3e-7 | 1e-3 | 1e-2 | 6e-3 |
+/// | 1.02 | 5e-7 | 5e-3 | 6e-2 | 5e-2 |
+///
+/// Wires that nearly touch need more orders, magnetic ones above all. Compare with
+/// [`Self::with_orders`] there.
 ///
 /// For one to ten layers with pitches of 1.05 to 2 diameters and up to 16 skin depths,
-/// the usual closed forms miss this solution by up to 51 % (each layer as a foil) and
+/// the usual closed forms miss this solution by up to 60 % (each layer as a foil) and
 /// 122 % (each wire in an undistorted field).
 ///
 /// ```
@@ -107,12 +118,10 @@ impl<const ORDERS: usize> Winding for WireWinding<ORDERS> {
             return Err(ConductorError::DynamicRange.into());
         }
         let mu0 = VACUUM_PERMEABILITY.into_base();
-        let excess = metal.permeability().into_base() / mu0 - 1.;
+        let relative = metal.permeability().into_base() / mu0;
         let tails = diffusion::tails::<ORDERS>(depth);
-        let response = std::array::from_fn(|i| {
-            let (n, t) = ((i + 1) as f64, tails[i] * 2.);
-            (t - n * excess) / (t + n * (excess + 2.))
-        });
+        let response =
+            std::array::from_fn(|i| conductor::response(tails[i], (i + 1) as f64, relative));
         let space = self.lattice.space(&response)?;
         let own = self.wire.internal(tails[0]) * self.wire_length;
         let scale = TAU * frequency.into_base() * mu0 * self.layer_length;

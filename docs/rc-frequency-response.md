@@ -48,7 +48,7 @@ cargo run --release --locked --manifest-path crates/electra-ac/Cargo.toml --exam
 
 ## Presentation and roadmap
 
-`electra-iris-ac` wraps two Iris 0.1.4 `SeriesView` instances around borrowed frequency, dimensionless magnitude and angle slices. The selected index returns the actual solver coordinate and both ordinates. The cursor regression reads exactly 1,000 Hz from an explicitly requested 1,000 Hz sample. A compile-fail test rejects a voltage slice as a gain axis. This adapter prepares headless data for a Metis view.
+`electra-iris-ac` wraps two Iris `SeriesView` instances around borrowed frequency, dimensionless magnitude and angle slices. The selected index returns the actual solver coordinate and both ordinates. The cursor regression reads exactly 1,000 Hz from an explicitly requested 1,000 Hz sample. A compile-fail test rejects a voltage slice as a gain axis. This adapter prepares headless data for a Metis view.
 
 RC ladders now propagate independent resistor sources and expose a borrowed Iris voltage PSD trace. [Thermal-noise model](thermal-noise.md)
 

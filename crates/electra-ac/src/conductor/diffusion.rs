@@ -14,13 +14,14 @@ pub(crate) fn rise(depth: f64) -> Complex64 {
 /// The continued fraction `t[i] = y/(n + 1 + t[i+1])` with `y = x^2/4` keeps both
 /// components of a small value. Above a depth of 20 the terms of order
 /// `exp(-2 depth)` vanish and the ratio of the two asymptotic series starts an
-/// upward recurrence, which is stable there for the few orders in use.
+/// upward recurrence. Its rounding grows like `exp(n^2 / (1.4 depth))`, so it serves
+/// only while that stays near ten. Higher orders take the fraction at any depth.
 pub(crate) fn tails<const ORDERS: usize>(depth: f64) -> [Complex64; ORDERS] {
     let mut out = [Complex64::default(); ORDERS];
     let half = 0.5 * depth * depth;
-    if depth <= 20. {
-        // At most 44 terms above the highest order, chosen for full precision in
-        // both components.
+    if depth <= 20. || (ORDERS * ORDERS) as f64 > 3.2 * depth {
+        // At 1.6 terms per skin depth above the highest order both components keep
+        // full precision.
         let terms = 11 + (1.6 * depth) as usize + ORDERS;
         let mut tail = Complex64::default();
         for k in (2..=terms).rev() {
@@ -87,25 +88,30 @@ pub(crate) fn slab(depth: f64) -> [Complex64; 2] {
     ]
 }
 
-/// Field `u` and enclosed current moment `g = integral of r u dr` at the radius
-/// `to` of a wall whose far surface carries no field, with `u = 1` there. The far
-/// surface lies at `to + wall`, or at `to - wall` for a negative wall. Lengths are
-/// in units of the skin depth.
+/// Field `u` and enclosed current moment `g = integral of r u dr` at one surface of a
+/// tube whose other surface carries no field, with `u = 1` there. The march runs from
+/// that surface to the outer one if `outwards`, otherwise to the bore. Lengths are in
+/// units of the skin depth.
 ///
-/// The solution grows towards `to`, so the march in successive Taylor series is
-/// stable. A wall thicker than 20 skin depths starts inside the metal, because the
-/// far surface contributes less than `exp(-40)`.
-pub(super) fn march(to: f64, wall: f64) -> (Complex64, Complex64) {
-    let mut left = wall.abs().min(20.);
-    let sign = 1_f64.copysign(wall);
+/// The solution grows along the march, so successive Taylor series are stable. A wall
+/// thicker than 20 skin depths starts inside the metal, because the far surface
+/// contributes less than `exp(-40)`.
+pub(super) fn march(bore: f64, wall: f64, outwards: bool) -> (Complex64, Complex64) {
+    // A smaller bore is the same as none. Its square would leave the numeric range.
+    let bore = bore.max(1e-100);
+    let mut left = wall.min(20.);
+    // Outwards the radius adds up from the bore, so that a small one keeps its digits.
+    let mut out = bore + (wall - left);
+    let sign = if outwards { -1. } else { 1. };
     let mut u = Complex64::from(1.);
     let mut g = Complex64::default();
     while left > 0. {
-        let r = to + sign * left;
+        let r = if outwards { out } else { bore + left };
         // Series in s with r' = r (1 - s). Terms fall like s^n and |M s|^n / n!.
         let step = left.min(0.25 * r).min(4.);
         let s = step / r;
         left -= step;
+        out += step;
         // (1 - s) u' = M^2 G and G' = (1 - s) u, with M^2 = 2 j r^2 and G = g / r^2.
         // A march outwards reverses the sign of s and G.
         let square = 2. * r * r;
@@ -136,4 +142,27 @@ pub(super) fn march(to: f64, wall: f64) -> (Complex64, Complex64) {
 fn settled(term: Complex64, sum: Complex64) -> bool {
     let limit = 0.125 * f64::EPSILON;
     term.re.abs() <= limit * sum.re.abs() && term.im.abs() <= limit * sum.im.abs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tails;
+
+    /// Order, depth and value from mpmath with 50 digits, on both sides of the switch
+    /// between the fraction and the recurrence.
+    #[test]
+    fn every_order_keeps_its_digits() {
+        fn check<const ORDERS: usize>(depth: f64, [re, im]: [f64; 2]) {
+            let t = tails::<ORDERS>(depth)[ORDERS - 1];
+            let error = (t.re / re - 1.).abs().max((t.im / im - 1.).abs());
+            assert!(error < 1e-14, "order {ORDERS} at {depth}: {error:e}");
+        }
+        check::<1>(0.01, [2.0833333329861111e-10, 2.4999999997395832e-5]);
+        check::<8>(20.5, [6.396601799150096, 9.849245313959504]);
+        check::<8>(5000., [2495.7515937504604, 2499.9984059317103]);
+        check::<24>(20.5, [1.9512094858321563, 7.320502660588086]);
+        check::<32>(25., [2.0179386747988954, 8.476327135891811]);
+        check::<32>(319., [143.6516625391631, 159.09808927750996]);
+        check::<32>(321., [144.64915369171095, 160.1005949582804]);
+    }
 }

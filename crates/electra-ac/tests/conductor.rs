@@ -146,6 +146,79 @@ fn a_tube_without_a_bore_is_a_wire() {
     }
 }
 
+/// A bore far below the rounding of the wall ends the march like no bore at all.
+#[test]
+fn a_vanishing_bore_terminates() {
+    let solid = wire(1e-3, 5.8e7, 1.);
+    for bore in [1e-19, 1e-20, 1e-200] {
+        let tube = tube(bore, 1e-3);
+        for f in [1., 1e3, 1e6, 1e9] {
+            let a = solid.impedance(hz(f)).unwrap().into_base();
+            let b = tube.outer_impedance(hz(f)).unwrap().into_base();
+            assert!(
+                error(b, [a.re, a.im]) < 1e-13,
+                "{bore} m, {f} Hz: {a:?} {b:?}"
+            );
+            // The current crowds at the bore, so the impedance grows without limit.
+            let inner = tube.inner_impedance(hz(f)).unwrap().into_base();
+            assert!(inner.im > a.im, "{bore} m, {f} Hz: {inner:?}");
+        }
+    }
+}
+
+/// Radius, conductivity, frequency and relative permeability at up to 7e5 skin depths,
+/// then the transverse impedance from mpmath with 50 digits. The loss is what the
+/// dipole lacks to full expulsion.
+#[test]
+fn transverse_loss_keeps_its_digits_at_great_depth() {
+    for ([a, sigma, f, relative], transverse) in [
+        (
+            [1e-2, 5.8e7, 2e11, 1.],
+            [0.014661807883522875, -992.1861917223765],
+        ),
+        (
+            [1e-2, 1e7, 2e11, 200.],
+            [0.49911623599862737, -991.7014868293255],
+        ),
+        (
+            [1e-3, 5.8e7, 1e8, 1.],
+            [3.267662106931136e-5, -0.004928219136773812],
+        ),
+        (
+            [1e-3, 1e7, 1e5, 50.],
+            [1.6432682645317934e-6, 2.481017653637975e-6],
+        ),
+    ] {
+        let t = wire(a, sigma, relative).transverse(hz(f)).unwrap();
+        assert!(
+            error(t.into_base(), transverse) < 1e-14,
+            "{a} m, {f} Hz: {t:?}"
+        );
+    }
+}
+
+/// Copper at 20 and 100 °C, and the same metal from a resistivity.
+#[test]
+fn copper_follows_its_linear_law() {
+    use aequitas::systems::si::quantities::ThermodynamicTemperature;
+    use electra_ac::conductor::{ANNEALED_COPPER_RESISTIVITY, Resistivity};
+    let at = |kelvin| Metal::annealed_copper(ThermodynamicTemperature::from_base(kelvin));
+    let cold = at(293.15).unwrap();
+    assert_eq!(
+        cold,
+        Metal::from_resistivity(ANNEALED_COPPER_RESISTIVITY).unwrap()
+    );
+    let hot = at(373.15).unwrap().conductivity().into_base();
+    assert!((1.7241e-8 * 1.3144 * hot - 1.).abs() < 1e-14);
+    for kelvin in [0., -1., f64::NAN] {
+        assert_eq!(at(kelvin).unwrap_err(), ConductorError::Metal);
+    }
+    assert_eq!(
+        Metal::from_resistivity(Resistivity::from_base(0.)).unwrap_err(),
+        ConductorError::Metal
+    );
+}
+
 /// Both sides of the switch from the continued fraction to the asymptotic series.
 #[test]
 fn the_wire_impedance_is_smooth_across_the_series() {

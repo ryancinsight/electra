@@ -53,6 +53,7 @@ impl SeriesCapacitor {
 }
 
 impl CapacitorBranch for SeriesCapacitor {
+    #[inline]
     fn impedance(self, frequency: Frequency) -> Result<ElectricalImpedance<Complex64>, BankError> {
         let inductive: ElectricalImpedance = (frequency * self.esl) * std::f64::consts::TAU;
         let susceptance: ElectricConductance =
@@ -106,6 +107,7 @@ impl DissipativeCapacitor {
 }
 
 impl CapacitorBranch for DissipativeCapacitor {
+    #[inline]
     fn impedance(self, frequency: Frequency) -> Result<ElectricalImpedance<Complex64>, BankError> {
         let factor = self
             .loss

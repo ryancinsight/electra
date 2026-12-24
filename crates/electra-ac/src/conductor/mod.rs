@@ -22,7 +22,9 @@ pub(crate) mod diffusion;
 mod tube;
 mod wire;
 
-use crate::{Frequency, Length, MagneticPermeability};
+use crate::{
+    Frequency, Length, MagneticPermeability, ReciprocalTemperature, ThermodynamicTemperature,
+};
 use aequitas::systems::si::{
     constants::VACUUM_PERMEABILITY,
     quantities::{ElectricalConductivity, ElectricalImpedance},
@@ -30,9 +32,12 @@ use aequitas::systems::si::{
 use core::ops::{Div, Mul};
 pub use tube::Tube;
 pub use wire::RoundWire;
+pub(crate) use wire::response;
 
 /// Series impedance per unit length of a conductor, in Ω/m.
 pub type ImpedancePerLength<T = f64> = <ElectricalImpedance<T> as Div<Length<T>>>::Output;
+/// Specific resistance of a material, in Ω·m.
+pub type Resistivity<T = f64> = <ElectricalImpedance<T> as Mul<Length<T>>>::Output;
 /// Impedance per unit length and squared field per ampere, in Ω·m.
 pub type TransverseImpedance<T = f64> = <ElectricalImpedance<T> as Mul<Length<T>>>::Output;
 
@@ -60,6 +65,18 @@ impl core::fmt::Display for ConductorError {
 }
 impl std::error::Error for ConductorError {}
 
+/// Resistivity of annealed copper of 100 % conductivity at [`ANNEALED_COPPER_REFERENCE`],
+/// [NBS Handbook 100, section 1.1](https://nvlpubs.nist.gov/nistpubs/Legacy/hb/nbshandbook100.pdf)
+pub const ANNEALED_COPPER_RESISTIVITY: Resistivity = Resistivity::from_base(1.7241e-8);
+/// Relative rise of the resistance of annealed copper per kelvin, referred to
+/// [`ANNEALED_COPPER_REFERENCE`]. It is the coefficient for constant mass, which includes
+/// the thermal expansion.
+pub const ANNEALED_COPPER_COEFFICIENT: ReciprocalTemperature =
+    ReciprocalTemperature::from_base(0.003_93);
+/// Reference temperature of the copper data, 20 °C.
+pub const ANNEALED_COPPER_REFERENCE: ThermodynamicTemperature =
+    ThermodynamicTemperature::from_base(293.15);
+
 /// Linear, homogeneous conductor material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metal {
@@ -70,6 +87,34 @@ impl Metal {
     /// Conductor with the permeability of vacuum, such as copper or silver.
     pub fn new(conductivity: ElectricalConductivity) -> Result<Self, ConductorError> {
         Self::magnetic(conductivity, VACUUM_PERMEABILITY)
+    }
+
+    /// Nonmagnetic conductor from its resistivity.
+    pub fn from_resistivity(resistivity: Resistivity) -> Result<Self, ConductorError> {
+        Self::new(ElectricalConductivity::from_base(
+            resistivity.into_base().recip(),
+        ))
+    }
+
+    /// Annealed copper of 100 % conductivity at a temperature, by the linear law of
+    /// [`ANNEALED_COPPER_RESISTIVITY`] and [`ANNEALED_COPPER_COEFFICIENT`].
+    ///
+    /// The handbook takes the law as linear up to 200 °C and probably from -100 °C to
+    /// 300 °C. It gives the resistance of a conductor whose dimensions are taken at 20 °C.
+    ///
+    /// ```
+    /// use electra_ac::{ThermodynamicTemperature, conductor::Metal};
+    /// let at = |kelvin| Metal::annealed_copper(ThermodynamicTemperature::from_base(kelvin));
+    /// let cold = at(293.15)?.conductivity().into_base();
+    /// let hot = at(373.15)?.conductivity().into_base();
+    /// assert!((cold / 58.0e6 - 1.).abs() < 1e-4);
+    /// assert!((cold / hot - 1.3144).abs() < 1e-12);
+    /// # Ok::<(), electra_ac::conductor::ConductorError>(())
+    /// ```
+    pub fn annealed_copper(temperature: ThermodynamicTemperature) -> Result<Self, ConductorError> {
+        let rise = temperature.into_base() - ANNEALED_COPPER_REFERENCE.into_base();
+        let ratio = 1. + ANNEALED_COPPER_COEFFICIENT.into_base() * rise;
+        Self::from_resistivity(ANNEALED_COPPER_RESISTIVITY * ratio)
     }
 
     /// Conductor with a constant permeability.

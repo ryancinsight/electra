@@ -78,6 +78,69 @@ fn zeta(m: i32) -> f64 {
     }
 }
 
+/// Sum of `(w + i (j + shift) s)^-m` over the wires `j` of an endless row at the distance
+/// `w > 0`, without the uniform part `pi / s` that remains far away for `m = 1`. The shift
+/// is zero, or one half for a staggered row.
+fn row_sum(m: usize, w: f64, s: f64, staggered: bool) -> f64 {
+    let order = m as i32;
+    if w > 0.5 * s {
+        // Poisson summation: q^m / (m-1)! times the sum of l^(m-1) exp(-q l w).
+        let q = TAU / s;
+        let decay = (-q * w).exp();
+        let decay = if staggered { -decay } else { decay };
+        let (mut total, mut power) = (0., 1.);
+        for l in 1_u32.. {
+            power *= decay;
+            let term = f64::from(l).powi(order - 1) * power;
+            total += term;
+            if term.abs() <= 1e-18 * total.abs() && f64::from(l) * q * w > m as f64 {
+                break;
+            }
+        }
+        return (1..m).fold(q * total, |value, i| value * q / i as f64);
+    }
+    // The nearest wires one by one, and the rest by the Euler-Maclaurin formula with the
+    // Bernoulli numbers up to B10.
+    let near = 12;
+    let shift = if staggered { 0.5 } else { 0. };
+    let term = |j: f64| {
+        (Complex64::from(1.) / Complex64::new(w, j * s))
+            .powi(order)
+            .re
+            * 2.
+    };
+    let mut total: f64 = (0..near).map(|j| term(f64::from(j) + shift)).sum();
+    if !staggered {
+        total -= w.powi(-order);
+    }
+    let from = f64::from(near) + shift;
+    let edge = Complex64::from(1.) / Complex64::new(w, from * s);
+    let integral = if m == 1 {
+        // Both halves of the row, less the uniform part.
+        -2. / s * (from * s / w).atan()
+    } else {
+        // Integral of z^-m dj with dz = i s dj.
+        let z = edge.powi(order - 1);
+        2. * z.im / (s * f64::from(order - 1))
+    };
+    let mut correction = 0.;
+    // Odd derivatives of z^-m: -m (m+1) ... (i s)^n z^(-m-n).
+    let ratio = edge * Complex64::new(0., s);
+    let (mut derivative, mut rank) = (-(edge.powi(order) * ratio) * m as f64, m as f64);
+    for factor in [
+        1. / 12.,
+        -1. / 720.,
+        1. / 30240.,
+        -1. / 1_209_600.,
+        1. / 47_900_160.,
+    ] {
+        correction += 2. * derivative.re * factor;
+        derivative = derivative * ratio * ratio * ((rank + 1.) * (rank + 2.));
+        rank += 2.;
+    }
+    total + integral + 0.5 * term(from) - correction
+}
+
 /// `C(n + k - 1, n)` with the sign of the derivative of order `n` of `u^-k`.
 fn binomial(n: usize, k: usize) -> f64 {
     let value: f64 = (1..=n).map(|i| (k - 1 + i) as f64 / i as f64).product();
@@ -115,35 +178,20 @@ impl<const N: usize> Lattice<N> {
                 *value = sign / PI / n as f64 * zeta(n as i32) * s.powi(-(n as i32));
             }
         }
+        let mut quiet = false;
         for distance in 1..layers {
-            let q = TAU / s;
-            let decay = (-q * distance as f64 * h).exp();
-            let decay = if staggered && distance % 2 == 1 {
-                -decay
-            } else {
-                decay
-            };
-            // Sum over the row of u^-m without its uniform part, by Poisson summation:
-            // q^m / (m-1)! times the sum of l^(m-1) decay^l.
-            let sum = |m: usize| {
-                let (mut total, mut power) = (0., 1.);
-                for l in 1_u32.. {
-                    power *= decay;
-                    let term = f64::from(l).powi(m as i32 - 1) * power;
-                    total += term;
-                    if term.abs() <= 1e-18 * total.abs() && f64::from(l) * q * h > m as f64 {
-                        break;
-                    }
-                }
-                (1..m).fold(q * total, |value, i| value * q / i as f64)
-            };
-            let sums: Vec<f64> = (1..=2 * N).map(sum).collect();
+            let w = distance as f64 * h;
+            let shifted = staggered && distance % 2 == 1;
+            let sums: Vec<f64> = (1..=2 * N).map(|m| row_sum(m, w, s, shifted)).collect();
             let table: Table<N> = std::array::from_fn(|k| {
                 std::array::from_fn(|n| binomial(n + 1, k + 1) * sums[n + k + 1])
             });
-            if table.iter().flatten().all(|v| v.abs() < 1e-16) {
+            // The next layer but one of a staggered winding is closer than the next.
+            let small = table.iter().flatten().all(|v| v.abs() < 1e-16);
+            if small && (quiet || !staggered) {
                 break;
             }
+            quiet = small;
             // Current of a row below: -ln(u) / (2 pi) over its wires.
             for m in 0..layers {
                 for n in 1..=N {
@@ -158,7 +206,13 @@ impl<const N: usize> Lattice<N> {
                 }
             }
             let pairs = (layers - distance) as f64;
-            lattice.space -= pairs / PI * (-decay).ln_1p();
+            let decay = -TAU * w / s;
+            let logarithm = if shifted {
+                decay.exp().ln_1p()
+            } else {
+                (-decay.exp_m1()).ln()
+            };
+            lattice.space -= pairs / PI * logarithm;
             lattice.below.push(table);
         }
         lattice
@@ -265,4 +319,31 @@ fn answer<const N: usize>(
         d[n] *= factor[n][n];
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_sum;
+
+    /// Order, distance, pitch and staggering, then the sum from its polylogarithm with
+    /// 60 digits, on both sides of the switch at a pitch of twice the distance.
+    #[test]
+    fn row_sums_match_polylogarithms() {
+        for (m, w, s, staggered, expected) in [
+            (1, 2.1, 4.4, false, 0.07491598460246178),
+            (1, 2.1, 4.2, true, -0.061969908008277154),
+            (2, 2.1, 4.1, true, -0.08690594727800624),
+            (1, 2.1, 1000000.0, false, 0.47618733460473134),
+            (5, 2.1, 1000000.0, false, 0.024485192702139346),
+            (4, 2.1, 30.0, true, 3.283884039952022e-5),
+            (16, 2.1, 4.3, false, 6.990241686348892e-6),
+            (16, 2.1, 4.1, true, 6.484519213465946e-8),
+        ] {
+            let sum = row_sum(m, w, s, staggered);
+            // The next wire sets the size of the terms that may cancel.
+            let nearest = if staggered { w.hypot(0.5 * s) } else { w };
+            let error = (sum - expected).abs() / nearest.powi(-(m as i32));
+            assert!(error < 1e-14, "{m} {w} {s} {staggered}: {sum:e} {error:e}");
+        }
+    }
 }

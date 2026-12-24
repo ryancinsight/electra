@@ -14,5 +14,5 @@ description = "Bounded Leto direct factorization for Electra DC qualification"
 [dependencies]
 electra-circuit = { path = "../../crates/electra-circuit" }
 electra-ac = { path = "../../crates/electra-ac" }
-leto = { version = "=0.52.0", default-features = false }
-leto-ops = { version = "=0.52.0", default-features = false }
+leto = { version = "=0.56.0", default-features = false }
+leto-ops = { version = "=0.57.2", default-features = false }
