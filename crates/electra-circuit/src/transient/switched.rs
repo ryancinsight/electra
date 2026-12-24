@@ -80,6 +80,8 @@ const PIVOT_MARGIN: f64 = 4.;
 const STEP_NORM: f64 = 0.25;
 const TERMS: u32 = 14;
 const MAX_DOUBLINGS: u32 = 64;
+/// States from which a matrix product looks for zeros.
+const SPARSE: usize = 6;
 
 pub(super) fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -87,8 +89,21 @@ pub(super) fn dot<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 fn apply<const N: usize>(m: &Matrix<N>, x: &[f64; N]) -> [f64; N] {
     std::array::from_fn(|i| dot(&m[i], x))
 }
+/// Matrix product row by row. The terms of an entry add up in the order of `k`.
+/// The inner loop runs along contiguous rows. From `SPARSE` states on, an absent
+/// coupling of a circuit matrix skips its row; below that the test costs more.
 fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..N).map(|k| a[i][k] * b[k][j]).sum()))
+    let mut out = [[0.; N]; N];
+    for (line, factors) in out.iter_mut().zip(a) {
+        for (&factor, row) in factors.iter().zip(b) {
+            if N < SPARSE || factor != 0. {
+                for (value, v) in line.iter_mut().zip(row) {
+                    *value += factor * v;
+                }
+            }
+        }
+    }
+    out
 }
 fn finite<const N: usize>(m: &Matrix<N>, v: &[f64; N]) -> bool {
     m.iter().flatten().chain(v).all(|x| x.is_finite())
@@ -243,11 +258,16 @@ impl<const N: usize> LinearMode<N> {
             noise: f64::EPSILON * N as f64 * (self.norm() * h).max(1.),
         };
         for k in 1..=TERMS {
-            let next = product(&self.a, &power);
+            power = product(&self.a, &power);
             let factor = h / f64::from(k);
-            power = next.map(|row| row.map(|v| v * factor));
-            for (line, term) in map.delta.iter_mut().zip(&power) {
-                *line = sum(line, term);
+            for (total, term) in map
+                .delta
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(power.as_flattened_mut())
+            {
+                *term *= factor;
+                *total += *term;
             }
             let factor = h / f64::from(k + 1);
             source = apply(&self.a, &source).map(|v| v * factor);
