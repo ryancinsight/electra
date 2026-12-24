@@ -11,7 +11,8 @@ pub mod tolerance;
 pub mod transient;
 use aequitas::systems::si::dimensions;
 pub use aequitas::systems::si::quantities::{
-    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
+    ElectricalImpedance, Inductance,
 };
 pub use analysis::mna::direct;
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
@@ -34,6 +35,8 @@ enum Element {
     Resistor { branch: usize },
     Current { amperes: ElectricCurrent },
     Voltage { volts: ElectricPotential },
+    Capacitor { farads: Capacitance },
+    Inductor { henries: Inductance },
 }
 #[derive(Debug)]
 struct Part {
@@ -58,13 +61,20 @@ pub struct Circuit {
 
 impl Circuit {
     /// Whether DC analysis requires the general modified nodal solver.
+    /// Controlled sources need it, and so does any inductor: at DC an
+    /// inductor is an ideal short, a voltage constraint the reduced
+    /// resistor-network solver cannot represent.
     pub fn requires_mna(&self) -> bool {
         !self.controlled.is_empty()
+            || self
+                .parts
+                .iter()
+                .any(|p| matches!(p.element, Element::Inductor { .. }))
     }
 
     fn voltage_output(&self, part: &Part) -> bool {
         match part.element {
-            Element::Voltage { .. } => true,
+            Element::Voltage { .. } | Element::Inductor { .. } => true,
             Element::Controlled(i) => self.controlled[i].voltage_output(),
             _ => false,
         }

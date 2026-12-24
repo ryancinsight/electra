@@ -1,7 +1,8 @@
 //! Physical values at the deck boundary. Formal dimensions survive through binding.
 use super::number::magnitude;
 use crate::{
-    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
+    ElectricalImpedance, Inductance,
 };
 use aequitas::systems::si::quantities::Time;
 
@@ -13,6 +14,8 @@ pub(super) enum Unit {
     Volt,
     Ampere,
     Second,
+    Farad,
+    Henry,
 }
 
 impl Unit {
@@ -24,6 +27,8 @@ impl Unit {
             Self::Volt => "V",
             Self::Ampere => "A",
             Self::Second => "s",
+            Self::Farad => "F",
+            Self::Henry => "H",
         }
     }
     pub fn device(name: &str) -> Result<Self, String> {
@@ -33,6 +38,8 @@ impl Unit {
             Some(b'G') => Ok(Self::Siemens),
             Some(b'V') => Ok(Self::Volt),
             Some(b'I') => Ok(Self::Ampere),
+            Some(b'C') => Ok(Self::Farad),
+            Some(b'L') => Ok(Self::Henry),
             _ => Err(format!("unsupported element {name}")),
         }
     }
@@ -46,6 +53,8 @@ impl Unit {
             Self::Volt => Value::Voltage(ElectricPotential::from_base(value)),
             Self::Ampere => Value::Current(ElectricCurrent::from_base(value)),
             Self::Second => Value::Time(Time::from_base(value)),
+            Self::Farad => Value::Capacitance(Capacitance::from_base(value)),
+            Self::Henry => Value::Inductance(Inductance::from_base(value)),
         })
     }
 }
@@ -58,6 +67,8 @@ pub(super) enum Value {
     Voltage(ElectricPotential),
     Current(ElectricCurrent),
     Time(Time),
+    Capacitance(Capacitance),
+    Inductance(Inductance),
 }
 impl Value {
     pub fn unit(self) -> Unit {
@@ -68,6 +79,8 @@ impl Value {
             Self::Voltage(_) => Unit::Volt,
             Self::Current(_) => Unit::Ampere,
             Self::Time(_) => Unit::Second,
+            Self::Capacitance(_) => Unit::Farad,
+            Self::Inductance(_) => Unit::Henry,
         }
     }
 
@@ -78,14 +91,18 @@ impl Value {
             Unit::Ampere,
             Unit::Second,
             Unit::Siemens,
+            Unit::Farad,
+            Unit::Henry,
             Unit::Gain,
         ] {
             let symbol = unit.symbol();
             if let Some((number, suffix)) =
                 token.split_at_checked(token.len().saturating_sub(symbol.len()))
                 && (suffix == symbol
-                    || !matches!(unit, Unit::Second | Unit::Siemens)
-                        && suffix.eq_ignore_ascii_case(symbol))
+                    || !matches!(
+                        unit,
+                        Unit::Second | Unit::Siemens | Unit::Farad | Unit::Henry
+                    ) && suffix.eq_ignore_ascii_case(symbol))
             {
                 if let Some(want) = expected
                     && want != unit
@@ -97,7 +114,7 @@ impl Value {
         }
         expected
             .ok_or_else(|| {
-                format!("parameter default '{token}' needs a unit (Ohm, V, A, s, S or x)")
+                format!("parameter default '{token}' needs a unit (Ohm, V, A, s, S, F, H or x)")
             })?
             .value(token)
     }

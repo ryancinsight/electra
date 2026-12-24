@@ -22,8 +22,10 @@ impl Constraints {
     pub fn general(nodes: usize, parts: &[Part]) -> Result<Self, VoltageError> {
         let mut links: Vec<_> = (0..nodes).collect();
         for p in parts {
-            if matches!(p.element, Element::Voltage { .. })
-                && !connectivity::join(&mut links, p.positive, p.negative)
+            if matches!(
+                p.element,
+                Element::Voltage { .. } | Element::Inductor { .. }
+            ) && !connectivity::join(&mut links, p.positive, p.negative)
             {
                 return Forest::compile(nodes, parts, &[]).map(|_| Self::General);
             }

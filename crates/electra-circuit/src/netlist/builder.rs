@@ -1,8 +1,8 @@
 use super::{device::Input, fold, value::Value};
 use crate::device::Controlled;
 use crate::{
-    Circuit, ElectricConductance, ElectricalImpedance, Element, Part, Resistor,
-    constraints::Constraints,
+    Capacitance, Circuit, ElectricConductance, ElectricalImpedance, Element, Inductance, Part,
+    Resistor, constraints::Constraints,
 };
 use std::collections::HashMap;
 
@@ -67,6 +67,18 @@ impl Builder {
             }
             (Input::Independent, Value::Voltage(volts)) => Element::Voltage { volts },
             (Input::Independent, Value::Current(amperes)) => Element::Current { amperes },
+            (Input::Independent, Value::Capacitance(farads)) => {
+                if farads <= Capacitance::default() || !farads.as_base().is_finite() {
+                    return Err(format!("{name}: capacitance must be finite and positive"));
+                }
+                Element::Capacitor { farads }
+            }
+            (Input::Independent, Value::Inductance(henries)) => {
+                if henries <= Inductance::default() || !henries.as_base().is_finite() {
+                    return Err(format!("{name}: inductance must be finite and positive"));
+                }
+                Element::Inductor { henries }
+            }
             (_, Value::Time(t)) => {
                 return Err(format!(
                     "{name}: time ({} s) cannot drive a DC primitive",

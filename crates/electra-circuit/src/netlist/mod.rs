@@ -58,7 +58,8 @@ fn needs_elaboration(text: &str) -> bool {
 }
 
 /// Parse an in-memory netlist, with case-insensitive names and globally shared node zero.
-/// Supports R/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
+/// Supports R/C/L/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
+/// At DC a capacitor is an open circuit and an inductor an ideal short.
 /// A first line that cannot begin a card is accepted and ignored as the deck's title.
 /// Part values are in base SI units and accept decimal or scientific notation with
 /// optional SPICE scale factors. Blank lines and whole-line `*` comments are accepted.
