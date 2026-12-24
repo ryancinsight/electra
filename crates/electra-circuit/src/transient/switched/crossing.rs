@@ -332,7 +332,7 @@ impl<const N: usize> LinearMode<N> {
         let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
         let mut before = x;
         let mut scan = Scan { side, floor: 0. };
-        let mut at = 0_u64;
+        let (mut at, mut checked) = (0_u64, false);
         for count in 0..MAX_STEPS {
             let now = at as f64 * h;
             if now >= total {
@@ -386,6 +386,20 @@ impl<const N: usize> LinearMode<N> {
                 at += 1 << k;
                 continue;
             }
+            // An output that the moving states do not reach never moves, so its first
+            // `N` derivatives are zero. No bound sees that when it rests on the level.
+            if !checked && scan.side * value >= 0. {
+                let mut slope = rate;
+                let still = (0..N).all(|_| {
+                    let zero = dot(&c, &slope) == 0.;
+                    slope = apply(&self.a, &slope);
+                    zero
+                });
+                if still {
+                    return Ok((None, scan.side));
+                }
+            }
+            checked = true;
             // The output over the base step as a polynomial of t / h.
             let mut terms = [0.; TERMS as usize + 1];
             terms[0] = value;

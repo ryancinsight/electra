@@ -249,10 +249,13 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     }
 }
 
-/// Relative rounding error of a guard. The event search uses four times as much,
-/// so a guard that it reports is also decided here.
+/// Rounding level of the event search over that of a guard, so that a guard that
+/// the search reports is also decided.
+const FLOOR: f64 = 4.;
+
+/// Relative rounding error of a guard.
 fn relative<const N: usize>() -> f64 {
-    0.25 * NOISE * N as f64
+    NOISE / FLOOR * N as f64
 }
 
 fn weighted<const N: usize>(weight: &[f64; N], size: &[f64; N]) -> f64 {
@@ -316,11 +319,17 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     }
 
     /// Sign of the first term beyond rounding among the value and the derivatives
-    /// of a guard at `state`, which counts as exact.
-    fn sign(phase: &Phase<'_, STATES>, guard: &Guard<STATES>, state: &[f64; STATES]) -> f64 {
+    /// of a guard at `state`, which counts as exact. The value itself may be off by
+    /// `slack` times its rounding.
+    fn sign(
+        phase: &Phase<'_, STATES>,
+        guard: &Guard<STATES>,
+        state: &[f64; STATES],
+        slack: f64,
+    ) -> f64 {
         let (output, relative) = (&guard.output, relative::<STATES>());
         let y = output.at(state);
-        if y.abs() > relative * output.terms(state) {
+        if y.abs() > slack * relative * output.terms(state) {
             return y.signum();
         }
         let (a, b) = &phase.equations;
@@ -354,7 +363,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     /// Compare the state with every condition of a phase. An interrupted current
     /// makes a voltage impulse, whose sign comes first, and moves to the coupled
     /// windings at once, so the other terms are taken after that jump.
-    fn fit(&self, phase: &Phase<'_, STATES>) -> Fit {
+    fn fit(&self, phase: &Phase<'_, STATES>, slack: f64) -> Fit {
         let interrupted = self.interrupted(phase);
         let change = phase.correction(&self.state);
         let state = std::array::from_fn(|i| self.state[i] + change[i]);
@@ -368,7 +377,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     return y > 0.;
                 }
             }
-            Self::sign(phase, guard, &state) > 0.
+            Self::sign(phase, guard, &state, slack) > 0.
         });
         match wrong {
             Some(guard) => Fit::Wrong(guard.change),
@@ -389,7 +398,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 Err(CircuitError::Floating) => break,
                 phase => phase?,
             };
-            match self.fit(&phase) {
+            match self.fit(&phase, 1.) {
                 Fit::Good => return Ok(phase),
                 Fit::Wrong(change) => conduction.apply(change),
                 Fit::Interrupted => break,
@@ -403,8 +412,10 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     }
 
     /// Compare the state with every pattern of the diodes and closed limited
-    /// switches. Among patterns that all fail by rounding only, the closest wins;
-    /// the event search corrects it as soon as a condition fails beyond rounding.
+    /// switches. When none fits, patterns whose values fail within the rounding of
+    /// the event search count, first those whose values also move the right way, then
+    /// the closest. The event search corrects the choice as soon as a condition
+    /// fails beyond that rounding.
     fn search(&mut self, conduction: &mut Conduction) -> Prepared<'a, STATES> {
         let limited: Vec<usize> = (0..conduction.switches.len())
             .filter(|&k| {
@@ -424,7 +435,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             .filter(|&n| n <= MAX_PATTERNS)
             .ok_or(CircuitError::Conduction)?;
         let (mut interrupted, mut solved) = (false, false);
-        let mut close: Option<(f64, Arc<Phase<'a, STATES>>)> = None;
+        let mut close: Option<(bool, f64, Arc<Phase<'a, STATES>>)> = None;
         for index in 0..count {
             let mut code = index;
             for on in &mut conduction.diodes {
@@ -444,7 +455,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 phase => phase?,
             };
             solved = true;
-            match self.fit(&phase) {
+            match self.fit(&phase, 1.) {
                 Fit::Good => return Ok(phase),
                 Fit::Interrupted => interrupted = true,
                 Fit::Wrong(_) => {
@@ -456,17 +467,17 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                         .iter()
                         .map(|g| g.output.at(&self.state) / g.output.terms(&self.state))
                         .fold(0., f64::max);
-                    // Within what the event search takes as zero.
-                    if worst <= 4. * relative::<STATES>()
-                        && close.as_ref().is_none_or(|c| worst < c.0)
-                    {
-                        close = Some((worst, phase));
+                    if worst <= FLOOR * relative::<STATES>() {
+                        let drifts = !matches!(self.fit(&phase, FLOOR), Fit::Good);
+                        if close.as_ref().is_none_or(|c| (drifts, worst) < (c.0, c.1)) {
+                            close = Some((drifts, worst, phase));
+                        }
                     }
                 }
             }
         }
         match close {
-            Some((_, phase)) => {
+            Some((_, _, phase)) => {
                 *conduction = phase.conduction().clone();
                 Ok(phase)
             }
