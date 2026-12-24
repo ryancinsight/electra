@@ -55,11 +55,22 @@ pub fn piezo_mode<const MODES: usize, const STATES: usize>(
             (ohms.recip(), voltage.into_base())
         }
     };
-    let clamped = load.clamped().into_base();
     let mut a = [[0.; STATES]; STATES];
     let mut b = [0.; STATES];
+    b[0] = conductance * voltage / load.clamped().into_base();
+    equations(load, conductance, &mut a);
+    LinearMode::new(a, b)
+}
+
+/// Write the coefficients of the element behind a source conductance into the first
+/// `2 * MODES + 1` rows and columns of `a`.
+pub(super) fn equations<const MODES: usize, const N: usize>(
+    load: &BvdLoad<MODES>,
+    conductance: f64,
+    a: &mut [[f64; N]; N],
+) {
+    let clamped = load.clamped().into_base();
     a[0][0] = -conductance / clamped;
-    b[0] = conductance * voltage / clamped;
     for (k, mode) in load.modes().iter().enumerate() {
         let (current, charge) = (2 * k + 1, 2 * k + 2);
         let inductance = mode.inductance.into_base();
@@ -69,5 +80,4 @@ pub fn piezo_mode<const MODES: usize, const STATES: usize>(
         a[current][charge] = -1. / inductance;
         a[charge][current] = 1. / mode.capacitance.into_base();
     }
-    LinearMode::new(a, b)
 }

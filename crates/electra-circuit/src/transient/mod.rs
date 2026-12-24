@@ -2,12 +2,14 @@
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 pub use aequitas::systems::si::quantities::{Capacitance, Inductance, Time};
 use std::fmt;
+mod burst;
 pub mod circuit;
 mod driver;
 mod piezo;
 pub mod power;
 mod schmitt;
 mod switched;
+pub use burst::{BurstResponse, BurstSource, Delivered};
 pub use driver::RcDriver;
 pub use piezo::{PortDrive, piezo_mode};
 pub use schmitt::{LogicTransition, SchmittReceiver};

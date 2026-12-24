@@ -40,7 +40,7 @@
 //! # let _ = (coil, ElectricCurrent::from_base(0.));
 //! # Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
 //! ```
-mod dense;
+pub(super) mod dense;
 mod netlist;
 mod orbit;
 mod phase;

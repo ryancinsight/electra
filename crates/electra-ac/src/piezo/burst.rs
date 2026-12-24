@@ -45,8 +45,9 @@
 //! involved. The model does not include any delivery physics: amplifier
 //! slew, current limiting and thermal droop, matching-network ringing
 //! and transducer-Q envelope distortion all act between the commanded
-//! envelope and the delivered one and are outside this module (they need
-//! a transient chain solve, which this crate does not have). Burst
+//! envelope and the delivered one and are outside this module. The transient
+//! module of `electra-circuit` solves the ringing of the element behind a
+//! source resistance (`BurstResponse`). Burst
 //! patterns that are not a single periodic train — nested theta-burst
 //! patterns, chirped PRF, one-shot bursts — are likewise not
 //! representable here; a theta burst can be approximated by its inner or
