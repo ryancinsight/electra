@@ -521,6 +521,47 @@ fn midpoints(grid: &[f64]) -> Vec<f64> {
     grid.windows(2).map(|w| w[0] * 0.5 + w[1] * 0.5).collect()
 }
 
+/// Zero of `f` in a bracket whose ends have values of opposite sign, by
+/// Chandrupatla's method (Advances in Engineering Software 28, 145, 1997):
+/// inverse quadratic interpolation where the last three points allow it and
+/// bisection elsewhere. The result lies within `tolerance` times its size of a
+/// sign change.
+fn root(
+    [mut a, mut b]: [(f64, f64); 2],
+    tolerance: f64,
+    mut f: impl FnMut(f64) -> Result<f64, BeamError>,
+) -> Result<f64, BeamError> {
+    let mut t = 0.5;
+    for _ in 0..200 {
+        let best = if a.1.abs() < b.1.abs() { a } else { b };
+        // Smallest useful step as a fraction of the bracket.
+        let least = 0.5 * tolerance * best.0.abs() / (b.0 - a.0).abs();
+        if best.1 == 0.0 || least > 0.5 {
+            return Ok(best.0);
+        }
+        let x = a.0 + f64::clamp(t, least, 1.0 - least) * (b.0 - a.0);
+        let new = (x, f(x)?);
+        // `a` is the newest point, `b` the other end and `c` the point left behind.
+        let c = if new.1.signum() == a.1.signum() {
+            a
+        } else {
+            std::mem::replace(&mut b, a)
+        };
+        a = new;
+        let position = (a.0 - b.0) / (c.0 - b.0);
+        let height = (a.1 - b.1) / (c.1 - b.1);
+        let monotone =
+            height * height < position && (1.0 - height) * (1.0 - height) < 1.0 - position;
+        t = if monotone {
+            a.1 / (b.1 - a.1) * c.1 / (b.1 - c.1)
+                + (c.0 - a.0) / (b.0 - a.0) * a.1 / (c.1 - a.1) * b.1 / (c.1 - b.1)
+        } else {
+            0.5
+        };
+    }
+    Ok(0.5 * (a.0 + b.0))
+}
+
 /// Pseudo-time shooting solver of one beam under one drive and tip moment. Only
 /// the tip force changes between solves, so a force search reuses the section
 /// data and the work arrays.
@@ -700,7 +741,7 @@ pub fn solve(
 /// displacement under the drive and tip moment in `load` (whose own
 /// `tip_force` is ignored and treated as zero).
 ///
-/// Found by bracketing and bisection on the tip displacement, each
+/// Found by bracketing the zero of the tip displacement, each
 /// evaluation a full large-deflection solve. The blocked force opposes
 /// the free displacement: it has the opposite sign of the unloaded
 /// response.
@@ -732,12 +773,12 @@ fn free_and_blocked(
     let scale = (shooting.tip_moment.abs() / beam.length)
         .max(beam.section(0.0).flexural_rigidity.into_base() / (beam.length * beam.length) * 1e-3);
     let direction = -free.signum();
-    let mut lo = 0.0_f64;
+    let (mut lo, mut f_lo) = (0.0_f64, free);
     let mut hi = direction * scale;
     let mut f_hi = shooting.tip(hi)?;
     let mut expansions = 0;
     while f_hi.signum() == free.signum() && f_hi != 0.0 {
-        lo = hi;
+        (lo, f_lo) = (hi, f_hi);
         hi *= 4.0;
         f_hi = shooting.tip(hi)?;
         expansions += 1;
@@ -745,24 +786,8 @@ fn free_and_blocked(
             return Err(BeamError::NotBracketed);
         }
     }
-    let mut f_lo = free;
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if (hi - lo).abs() <= 1e-10 * mid.abs() {
-            return Ok((free, mid));
-        }
-        let f_mid = shooting.tip(mid)?;
-        if f_mid == 0.0 {
-            return Ok((free, mid));
-        }
-        if f_mid.signum() == f_lo.signum() {
-            lo = mid;
-            f_lo = f_mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok((free, 0.5 * (lo + hi)))
+    let force = root([(lo, f_lo), (hi, f_hi)], 5e-11, |force| shooting.tip(force))?;
+    Ok((free, force))
 }
 
 /// Peak energy of the bimorph under the drive and tip moment in `load`:
@@ -821,22 +846,10 @@ pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Forc
             return Ok(Force::from_base(probe));
         }
         if d.signum() != prev_d.signum() {
-            let (mut lo, mut hi) = (prev_p, probe);
-            let mut f_lo = prev_d;
-            for _ in 0..200 {
-                let mid = 0.5 * (lo + hi);
-                if hi - lo <= 1e-12 * mid {
-                    return Ok(Force::from_base(mid));
-                }
-                let f_mid = determinant(mid);
-                if f_mid.signum() == f_lo.signum() {
-                    lo = mid;
-                    f_lo = f_mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            return Ok(Force::from_base(0.5 * (lo + hi)));
+            return root([(prev_p, prev_d), (probe, d)], 5e-13, |p| {
+                Ok(determinant(p))
+            })
+            .map(Force::from_base);
         }
         prev_p = probe;
         prev_d = d;
