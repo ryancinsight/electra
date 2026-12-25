@@ -1,6 +1,7 @@
 mod aperture;
+mod attribute;
 use super::{FabricationError, Point, Segment, invalid, snapshot::Names};
-use std::{path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 /// Counts and physical role recovered from one Gerber file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,19 +76,27 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut features = Vec::new();
     let mut profile_segments = Vec::new();
     let mut lines = source.lines();
-    while let Some(raw) = lines.next() {
-        if let Some(declaration) = raw.trim_start().strip_prefix("%AM") {
+    let mut rest = "";
+    while let Some(line) = next_text(rest, &mut lines) {
+        if ended {
+            return Err(invalid(artifact, "command after the end of the file"));
+        }
+        if let Some(declaration) = line.strip_prefix("%AM") {
             aperture::consume(declaration, &mut lines, artifact)?;
+            rest = "";
             continue;
         }
-        let token = raw.trim().trim_matches('%').trim_end_matches('*');
-        if token.is_empty()
-            || token.starts_with("G04")
+        let command = line.trim_start_matches('%');
+        let (token, after) = match command.split_once('*') {
+            Some((token, after)) => (token, after.strip_prefix('%').unwrap_or(after)),
+            None => return Err(invalid(artifact, format!("`{line}` lacks its end `*`"))),
+        };
+        rest = after;
+        if token.starts_with("G04")
             || token.starts_with("TA.")
             || token.starts_with("ADD")
             || token == "LPD"
             || token == "G01"
-            || token.starts_with('D')
         {
             continue;
         }
@@ -96,6 +105,11 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
                 return Err(invalid(artifact, "duplicate file function"));
             }
             function = Some(parse_function(value, artifact)?);
+        } else if token == "TF.FilePolarity,Negative" {
+            return Err(invalid(
+                artifact,
+                "a negative file shows the absence of copper",
+            ));
         } else if token.starts_with("TF.") {
             continue;
         } else if token == "FSLAX46Y46" {
@@ -133,29 +147,45 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             // Other attributes are not kept, so their deletion changes nothing.
             continue;
         } else if let Some(value) = token.strip_prefix("TO.N,") {
-            net = Some(names.share(if value == "N/C" { "" } else { value }));
+            let value = if value == "N/C" { "" } else { value };
+            net = Some(names.share(&attribute(value, artifact)?));
         } else if let Some(value) = token.strip_prefix("TO.P,") {
             let (reference, number) = value
                 .split_once(',')
                 .ok_or_else(|| invalid(artifact, "pad attribute needs reference and number"))?;
-            pin = Some((names.share(reference), names.share(number)));
+            // A third field holds the function of the pin.
+            let number = number.split_once(',').map_or(number, |(number, _)| number);
+            pin = Some((
+                names.share(&attribute(reference, artifact)?),
+                names.share(&attribute(number, artifact)?),
+            ));
+        } else if token.starts_with("TO.") {
+            // Other object attributes are not kept.
+            continue;
         } else if token == "M02" {
             ended = true;
-        } else if token.starts_with('X') || token.starts_with('Y') {
-            let (point, operation) = coordinate(token, current, artifact)?;
-            match operation {
+        } else if token.starts_with(['X', 'Y', 'D']) {
+            let (fields, code) = token.rsplit_once('D').unwrap_or((token, ""));
+            let code = number(code).ok_or_else(|| invalid(artifact, "invalid operation code"))?;
+            if fields.is_empty() && code >= 10 {
+                // An aperture has no effect on positions.
+                continue;
+            }
+            let point = coordinate(fields, current, artifact)?;
+            match code {
                 1 => {
-                    if let Some(start) = current {
-                        if !in_region && let Some(name) = &net {
+                    let start = current
+                        .ok_or_else(|| invalid(artifact, "a line needs a start position"))?;
+                    if !in_region {
+                        if let Some(name) = &net {
                             features.push((name.clone(), start));
                             features.push((name.clone(), point));
                         }
-                        if !in_region {
-                            profile_segments.push(Segment::new(start, point));
-                        }
+                        profile_segments.push(Segment::new(start, point));
                     }
                 }
                 2 => {}
+                3 if in_region => return Err(invalid(artifact, "flash inside a region")),
                 3 => {
                     if let Some((reference, number)) = &pin {
                         pads.push(GerberPad {
@@ -165,7 +195,7 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
                             position: point,
                         });
                     }
-                    if !in_region && let Some(name) = &net {
+                    if let Some(name) = &net {
                         features.push((name.clone(), point));
                     }
                 }
@@ -213,36 +243,51 @@ fn parse_function(value: &str, artifact: &str) -> Result<FileFunction, Fabricati
     Ok(FileFunction::Copper { index })
 }
 
+/// Text up to the end of the line, starting with the next command.
+fn next_text<'a>(rest: &'a str, lines: &mut std::str::Lines<'a>) -> Option<&'a str> {
+    std::iter::once(rest)
+        .chain(lines)
+        .map(str::trim)
+        .find(|text| !text.is_empty() && *text != "%")
+}
+
+fn attribute<'a>(field: &'a str, artifact: &str) -> Result<Cow<'a, str>, FabricationError> {
+    attribute::unescape(field)
+        .ok_or_else(|| invalid(artifact, format!("invalid escape in attribute `{field}`")))
+}
+
+/// Unsigned decimal number without a sign.
+fn number(digits: &str) -> Option<u32> {
+    (digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// Position of an operation. An absent coordinate keeps its last value.
 fn coordinate(
-    token: &str,
+    fields: &str,
     current: Option<Point>,
     artifact: &str,
-) -> Result<(Point, u8), FabricationError> {
-    let operation_at = token
-        .rfind('D')
-        .ok_or_else(|| invalid(artifact, "coordinate lacks an operation"))?;
-    let operation = token[operation_at + 1..]
-        .parse::<u8>()
-        .map_err(|_| invalid(artifact, "invalid coordinate operation"))?;
-    let fields = &token[..operation_at];
-    let x_at = fields.find('X');
-    let y_at = fields.find('Y');
-    if fields.contains('I') || fields.contains('J') {
+) -> Result<Point, FabricationError> {
+    if fields.contains(['I', 'J']) {
         return Err(invalid(
             artifact,
             "circular Gerber interpolation is unsupported",
         ));
     }
-    let x = match (x_at, y_at) {
-        (Some(x), Some(y)) if x < y => Some(&fields[x + 1..y]),
-        (Some(x), None) => Some(&fields[x + 1..]),
-        _ => None,
+    let (x, y) = match (fields.strip_prefix('X'), fields.strip_prefix('Y')) {
+        (Some(rest), _) => rest
+            .split_once('Y')
+            .map_or((Some(rest), None), |(x, y)| (Some(x), Some(y))),
+        (None, y) => (None, y),
     };
-    let y = y_at.map(|index| &fields[index + 1..]);
-    let prior = current.unwrap_or(Point::new(0, 0));
-    let x_nm = x.map_or(Ok(prior.x_nm), |value| fixed(value, artifact))?;
-    let y_nm = y.map_or(Ok(prior.y_nm), |value| fixed(value, artifact))?;
-    Ok((Point::new(x_nm, y_nm), operation))
+    let value = |field: Option<&str>, last: fn(Point) -> i64| match field {
+        Some(digits) => fixed(digits, artifact),
+        None => current
+            .map(last)
+            .ok_or_else(|| invalid(artifact, "operation without a current position")),
+    };
+    Ok(Point::new(value(x, |p| p.x_nm)?, value(y, |p| p.y_nm)?))
 }
 
 fn fixed(value: &str, artifact: &str) -> Result<i64, FabricationError> {
@@ -257,6 +302,93 @@ mod tests {
 
     const PAD_EXAMPLE: &str = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%TO.P,U1,4*%\n%TO.N,Clk3*%\nX5600000Y1200000D03*\nM02*\n";
     const PROFILE_EXAMPLE: &str = "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y-5000000D01*\nX0Y-5000000D01*\nX0Y0D01*\nM02*\n";
+
+    fn refused(source: &str) -> String {
+        match parse(source, "fixture") {
+            Err(FabricationError::Invalid { reason, .. }) => reason,
+            other => panic!("{other:?} from {source}"),
+        }
+    }
+
+    /// Gerber 2016.01 section 4.2: an operation without coordinates acts at the current point.
+    #[test]
+    fn an_operation_without_coordinates_acts_at_the_current_point() {
+        let flash = "X5600000Y1200000D03*";
+        let plain = parse(PAD_EXAMPLE, "plain").unwrap();
+        for bare in ["D03*", "D3*"] {
+            let split = format!("X5600000Y1200000D02*\n{bare}");
+            let layer = parse(&PAD_EXAMPLE.replace(flash, &split), "bare flash").unwrap();
+            assert_eq!(layer, plain);
+        }
+        // Aperture codes start at ten, and selecting one plots nothing.
+        let selected = PAD_EXAMPLE.replace(flash, &format!("D10*\n{flash}\nD123*"));
+        assert_eq!(parse(&selected, "aperture").unwrap(), plain);
+        let dot = "X5600000Y1200000D02*\nD01*";
+        let layer = parse(&PAD_EXAMPLE.replace(flash, dot), "bare draw").unwrap();
+        assert_eq!(layer.features.len(), 2);
+        assert_eq!(layer.features[0], layer.features[1]);
+
+        for code in ["D00", "D04", "D9", "D", "D+3", "D3X"] {
+            let split = format!("X5600000Y1200000D02*\n{code}*");
+            refused(&PAD_EXAMPLE.replace(flash, &split));
+        }
+        // Nothing has set a current point, or one of its two coordinates.
+        for undefined in ["D03*", "D02*", "X5600000D03*", "Y1200000D02*", "X0Y0D01*"] {
+            refused(&PAD_EXAMPLE.replace(flash, undefined));
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_out_without_an_error() {
+        let flash = "X5600000Y1200000D03*";
+        // The file ends at M02.
+        for late in [flash, "G04 late*", "M02*", "%TO.N,VCC*%"] {
+            refused(&format!("{PAD_EXAMPLE}{late}\n"));
+        }
+        assert!(parse(&format!("{PAD_EXAMPLE}\n \n"), "trailing space").is_ok());
+        // Several commands on one line all count.
+        let one_line = PAD_EXAMPLE.replace('\n', "");
+        let expected = parse(PAD_EXAMPLE, "lines").unwrap();
+        assert_eq!(parse(&one_line, "one line").unwrap(), expected);
+        for before in [
+            "G04 comment*",
+            "%ADD10C,0.5*%D10*",
+            "D10*",
+            "%TA.AperFunction,Via*%",
+        ] {
+            let source = PAD_EXAMPLE.replace(flash, &format!("{before}{flash}"));
+            assert_eq!(parse(&source, before).unwrap(), expected);
+        }
+        refused(&PAD_EXAMPLE.replace(flash, "X5600000Y1200000D03"));
+        // A region is a contour, and a flash cannot be a part of one.
+        refused(&PAD_EXAMPLE.replace(flash, &format!("G36*\n{flash}\nG37*")));
+        // The image of a negative file shows where copper is absent.
+        let polarity = |value: &str| format!("%TF.FilePolarity,{value}*%\n{PAD_EXAMPLE}");
+        assert_eq!(parse(&polarity("Positive"), "positive").unwrap(), expected);
+        refused(&polarity("Negative"));
+    }
+
+    /// The characters that end a field or a command are written as escapes.
+    #[test]
+    fn attribute_values_are_unescaped_and_split_first() {
+        let source = PAD_EXAMPLE
+            .replace("TO.P,U1,4", r"TO.P,U\u002C1,4\u002A,CLK\u002CIN")
+            .replace("TO.N,Clk3", r"TO.N,3\u00B5\u0025\u005C\U0001F600");
+        let layer = parse(&source, "escapes").unwrap();
+        assert_eq!(&*layer.pads[0].reference, "U,1");
+        // The third field of a pad is the function of the pin.
+        assert_eq!(&*layer.pads[0].number, "4*");
+        assert_eq!(&*layer.pads[0].net, "3µ%\\😀");
+        // An object attribute that is not used changes nothing.
+        let component = PAD_EXAMPLE.replace("%TO.N", "%TO.C,U1*%\n%TO.N");
+        assert_eq!(
+            parse(&component, "component").unwrap(),
+            parse(PAD_EXAMPLE, "plain").unwrap()
+        );
+        for broken in [r"\u00", r"\uZZZZ", r"\n", r"\", r"\uD800", r"\u+123"] {
+            refused(&PAD_EXAMPLE.replace("Clk3", broken));
+        }
+    }
 
     /// Ucamco 2024.05 section 5.4: a named deletion removes that attribute only.
     #[test]

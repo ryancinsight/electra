@@ -134,3 +134,24 @@ fn rejects_unrepresentable_board_coordinate() {
         Err(FabricationError::Invalid { .. })
     ));
 }
+
+/// A board can store −90° where the placement file says 270°.
+#[test]
+fn rotations_compare_as_directions() {
+    let turn = 3_600_000;
+    for (actual, expected) in [
+        (2_700_000, -900_000),
+        (0, turn),
+        (turn - 1, 0),
+        (-1, 0),
+        (1_800_000, -1_800_000),
+        (1, 0),
+    ] {
+        assert!(same_rotation(actual, expected), "{actual} {expected}");
+        assert!(same_rotation(expected, actual), "{actual} {expected}");
+    }
+    for (actual, expected) in [(2, 0), (900_000, -900_000), (turn - 2, 0)] {
+        assert!(!same_rotation(actual, expected), "{actual} {expected}");
+    }
+    assert!(!same_rotation(i64::MIN, i64::MAX));
+}

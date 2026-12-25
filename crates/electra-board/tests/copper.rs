@@ -1,6 +1,6 @@
 //! Check exact clearance boundaries, layer isolation and ordinary via connectivity.
 use electra_board::{
-    board::NetId,
+    board::{LayerId, NetId, Via, ViaKind},
     geom::{Nm, Point},
     rules::contact::{Conductor, Finding, check},
 };
@@ -128,4 +128,25 @@ fn sweep_preserves_finding_order_and_reports_each_open_once() {
             .filter(|finding| *finding != Finding::Open(NetId(1)))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn a_layer_span_has_one_via_kind_on_any_stack() {
+    let kind = |a, b, layers| Via::classify(LayerId(a), LayerId(b), layers);
+    for (a, b, layers, expected) in [
+        (0, 3, 4, ViaKind::Through),
+        (3, 0, 4, ViaKind::Through),
+        (0, 1, 4, ViaKind::Micro),
+        (2, 3, 4, ViaKind::Micro),
+        (0, 2, 4, ViaKind::Blind),
+        (1, 3, 4, ViaKind::Blind),
+        (1, 2, 4, ViaKind::Buried),
+        (0, 0, 1, ViaKind::Through),
+        // A stack without layers has no last one.
+        (1, 2, 0, ViaKind::Buried),
+        // The count does not wrap at the size of a layer number.
+        (1, 3, 65_540, ViaKind::Buried),
+    ] {
+        assert_eq!(kind(a, b, layers), expected, "{a} {b} {layers}");
+    }
 }

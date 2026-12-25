@@ -76,7 +76,10 @@ impl Rot {
         }
     }
 
-    /// Rotate an offset about the footprint centre.
+    /// Rotate an offset about the footprint centre, counter-clockwise where Y points up.
+    ///
+    /// Y points down in a KiCad board, and this map then turns clockwise. A KiCad footprint at
+    /// 90° puts the offset `(x, y)` at `(y, −x)`, which is [`Rot::R270`] here.
     #[must_use]
     pub fn apply(self, p: crate::geom::Point) -> crate::geom::Point {
         match self {
