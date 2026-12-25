@@ -5,7 +5,7 @@ use electra_circuit::{
 };
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
+const USAGE: &str = "usage: electra {op|dc|tran} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
 
 /// Show on the error stream which line was taken as the title and not as a part.
 pub(super) fn note_title(title: Option<&str>) {
@@ -14,9 +14,11 @@ pub(super) fn note_title(title: Option<&str>) {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) enum Mode {
     OperatingPoint,
     Sweep,
+    Tran,
 }
 
 pub(super) enum Solver {
@@ -45,6 +47,7 @@ impl Request {
         let mode = match args.next().as_deref().and_then(|s| s.to_str()) {
             Some("op") => Mode::OperatingPoint,
             Some("dc") => Mode::Sweep,
+            Some("tran") => Mode::Tran,
             _ => return Err(USAGE.into()),
         };
         let path = args.next().ok_or(USAGE)?.into();

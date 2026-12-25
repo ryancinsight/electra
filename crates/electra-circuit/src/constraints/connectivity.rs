@@ -23,7 +23,10 @@ use crate::{Circuit, Element};
 pub(crate) fn floating_node(c: &Circuit, links: &[[usize; 2]]) -> Option<usize> {
     let mut parents: Vec<_> = (0..c.names.len()).collect();
     for part in &c.parts {
-        if !matches!(part.element, Element::Current { .. }) {
+        if !matches!(
+            part.element,
+            Element::Current { .. } | Element::Capacitor { .. }
+        ) {
             join(&mut parents, part.positive, part.negative);
         }
     }

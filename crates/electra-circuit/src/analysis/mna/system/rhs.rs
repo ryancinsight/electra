@@ -62,6 +62,9 @@ impl System {
                 drive = Drive::Voltage { slot };
             } else if let Element::Voltage { volts } = c.parts[s.part].element {
                 rhs[slot] = (volts / VOLT).into_base();
+            } else if matches!(c.parts[s.part].element, Element::Inductor { .. }) {
+                // An inductor's DC constraint is a zero drop.
+                rhs[slot] = 0.;
             }
         }
         Ok(drive)

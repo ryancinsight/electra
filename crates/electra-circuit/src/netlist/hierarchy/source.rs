@@ -1,5 +1,7 @@
 //! Source ownership and depth-first, file-relative include expansion.
-use super::super::{FileError, ParseError, title::title};
+use super::super::{
+    FileError, LogicalSpan, ParseError, has_continuations, join_continuations, title::title,
+};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -21,6 +23,7 @@ pub(super) struct Span {
 struct File<'a> {
     path: PathBuf,
     text: Cow<'a, str>,
+    logical: Option<Vec<LogicalSpan>>,
 }
 pub(super) struct Deck<'a> {
     files: Vec<File<'a>>,
@@ -30,6 +33,7 @@ struct Cursor {
     file: usize,
     start: usize,
     line: usize,
+    logical_index: usize,
     ended: bool,
     definition: Option<Loc>,
 }
@@ -39,11 +43,25 @@ impl Cursor {
             file,
             start: 0,
             line: 0,
+            logical_index: 0,
             ended: false,
             definition: None,
         }
     }
-    fn next(&mut self, text: &str) -> Option<Span> {
+    fn next(&mut self, file: &File<'_>) -> Option<Span> {
+        if let Some(spans) = &file.logical {
+            let &(line, start, end) = spans.get(self.logical_index)?;
+            self.logical_index += 1;
+            return Some(Span {
+                at: Loc {
+                    file: self.file,
+                    line,
+                },
+                start,
+                end,
+            });
+        }
+        let text = &file.text;
         let tail = text.get(self.start..)?;
         if tail.is_empty() {
             return None;
@@ -74,29 +92,41 @@ impl<'a> Deck<'a> {
         }
     }
     pub fn load(text: &'a str, path: Option<&Path>) -> Result<(Self, Vec<Span>), FileError> {
-        let root = match path {
+        let root_path = match path {
             Some(p) => fs::canonicalize(p).map_err(|e| FileError {
                 path: p.into(),
                 error: ParseError::new(1, e.to_string()),
             })?,
             None => PathBuf::from("<memory>"),
         };
-        let mut index = HashMap::from([(root.clone(), 0)]);
+        let has_title = title(text).is_some();
+        let (root_text, root_logical) = if has_continuations(text) {
+            let (joined, spans) =
+                join_continuations(text, has_title).map_err(|error| FileError {
+                    path: root_path.clone(),
+                    error,
+                })?;
+            (Cow::Owned(joined), Some(spans))
+        } else {
+            (Cow::Borrowed(text), None)
+        };
+        let mut index = HashMap::from([(root_path.clone(), 0)]);
         let mut deck = Self {
             files: vec![File {
-                path: root,
-                text: Cow::Borrowed(text),
+                path: root_path,
+                text: root_text,
+                logical: root_logical,
             }],
         };
         let mut cards = Vec::new();
         let mut root = Cursor::new(0);
-        if title(text).is_some() {
-            root.next(text);
+        if has_title && deck.files[0].logical.is_none() {
+            root.next(&deck.files[0]);
         }
         let mut stack = vec![root];
         let mut active = HashSet::from([0]);
         while let Some(cursor) = stack.last_mut() {
-            let Some(span) = cursor.next(&deck.files[cursor.file].text) else {
+            let Some(span) = cursor.next(&deck.files[cursor.file]) else {
                 if let Some(at) = cursor.definition {
                     return Err(deck.error(at, "missing .ends for subcircuit"));
                 }
@@ -163,11 +193,22 @@ impl<'a> Deck<'a> {
                     let contents = fs::read_to_string(&canonical).map_err(|e| {
                         deck.error(span.at, format!("include {}: {e}", canonical.display()))
                     })?;
+                    let (inc_text, inc_logical) = if has_continuations(&contents) {
+                        let (joined, spans) =
+                            join_continuations(&contents, false).map_err(|error| FileError {
+                                path: canonical.clone(),
+                                error,
+                            })?;
+                        (Cow::Owned(joined), Some(spans))
+                    } else {
+                        (Cow::Owned(contents), None)
+                    };
                     let i = deck.files.len();
                     index.insert(canonical.clone(), i);
                     deck.files.push(File {
                         path: canonical,
-                        text: Cow::Owned(contents),
+                        text: inc_text,
+                        logical: inc_logical,
                     });
                     i
                 };

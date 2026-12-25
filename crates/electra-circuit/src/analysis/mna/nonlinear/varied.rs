@@ -123,6 +123,8 @@ impl<'c, 'm> Varied<'c, 'm> {
                 (Element::Controlled(law), _) => {
                     values.controlled[*law] = nominal.controlled[*law].scaled(factor);
                 }
+                (Element::Capacitor { .. }, Element::Capacitor { .. })
+                | (Element::Inductor { .. }, Element::Inductor { .. }) => {}
                 _ => unreachable!("values keep the kind of each part"),
             }
         }
@@ -200,7 +202,9 @@ impl<'c, 'm> Varied<'c, 'm> {
                         }
                         _ => (),
                     },
-                    Element::Voltage { .. } => (),
+                    Element::Voltage { .. }
+                    | Element::Capacitor { .. }
+                    | Element::Inductor { .. } => (),
                 }
                 if let Some(branch) = self.branches[at] {
                     seed(nodes + branch, branch_unit(branch));
@@ -246,6 +250,7 @@ impl<'c, 'm> Varied<'c, 'm> {
                     relative: 0.,
                     absolute: -through,
                 },
+                (Element::Capacitor { .. }, _) | (Element::Inductor { .. }, _) => Slope::default(),
                 _ => Slope {
                     relative: -through * current,
                     absolute: 0.,

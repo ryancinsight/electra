@@ -96,6 +96,7 @@ impl<'m> NonlinearCircuit<'m> {
             positive: outer,
             negative: inner,
             element: Element::Resistor { branch },
+            waveform: None,
         });
         inner
     }

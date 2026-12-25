@@ -208,6 +208,12 @@ impl<'c, 'm> Study<'c, 'm> {
             }
         };
         for &part in &parts {
+            if matches!(
+                self.net.linear().parts[part].element,
+                Element::Capacitor { .. } | Element::Inductor { .. }
+            ) {
+                return Err(StudyError::Tolerance(names.get(part).to_owned()));
+            }
             // All tolerances of a part together must leave its value on its side of zero.
             let others = self.factors.iter().filter(|f| f.parts.contains(&part));
             let whole = others.map(|f| f.half[0]).sum::<f64>() + half[0];

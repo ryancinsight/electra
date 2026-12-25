@@ -9,10 +9,63 @@ mod hierarchy;
 mod number;
 mod title;
 mod value;
+pub(crate) mod waveform;
 
-use crate::Circuit;
+use crate::{Circuit, TranSpec};
 pub use error::{FileError, ParseError};
 use std::{fs, path::Path};
+
+/// Check whether `text` contains any SPICE `+` continuation lines.
+pub(super) fn has_continuations(text: &str) -> bool {
+    text.lines().any(|raw| raw.trim_start().starts_with('+'))
+}
+
+/// `(first_line_1based, start_byte, end_byte)` of a joined logical line.
+pub(super) type LogicalSpan = (usize, usize, usize);
+
+/// Join SPICE `+` continuation lines into a contiguous buffer and return
+/// `(joined, spans)` where each span is `(first_line_1based, start_byte, end_byte)`.
+///
+/// Blank lines and `*` comment lines are skipped so a `+` continuation cannot
+/// attach to a title or comment; a `+` with no preceding card fails closed on
+/// its physical line.
+pub(super) fn join_continuations(
+    text: &str,
+    skip_first_title: bool,
+) -> Result<(String, Vec<LogicalSpan>), ParseError> {
+    let mut joined = String::with_capacity(text.len());
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        if skip_first_title && line == 1 {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Some(rest) = raw.trim_start().strip_prefix('+') {
+            let Some((_, _, end)) = spans.last_mut() else {
+                return Err(ParseError::new(
+                    line,
+                    "continuation line without a preceding card",
+                ));
+            };
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                joined.push(' ');
+                joined.push_str(rest);
+                *end = joined.len();
+            }
+        } else {
+            let start = joined.len();
+            joined.push_str(trimmed);
+            let end = joined.len();
+            spans.push((line, start, end));
+        }
+    }
+    Ok((joined, spans))
+}
 
 fn needs_elaboration(text: &str) -> bool {
     text.lines().any(|raw| {
@@ -30,12 +83,14 @@ fn needs_elaboration(text: &str) -> bool {
 }
 
 /// Parse an in-memory netlist, with case-insensitive names and globally shared node zero.
-/// Supports R/I/V/E/G/F/H, .op, .dc, .end, .subckt/.ends, X instances and typed .param cards.
+/// Supports R/C/L/I/V/E/G/F/H, .op, .dc, .tran, .control/.endc, .end, .subckt/.ends, X instances and typed .param cards.
+/// At DC a capacitor is an open circuit and an inductor an ideal short.
 /// Part values are in base SI units and accept decimal or scientific notation with
-/// optional SPICE scale factors. Blank lines and whole-line `*` comments are accepted.
+/// optional SPICE scale factors. Blank lines and whole-line `*` comments are accepted,
+/// and lines starting with `+` continue the preceding card.
 /// The first line can be a title: see [`Circuit::title`]. A V or I card also takes the
-/// SPICE form `[DC value] [AC magnitude [degrees]]`. Its AC part has no effect here, and
-/// its DC value is zero when only the AC part is given.
+/// SPICE form `[DC value] [SIN|PULSE|PWL(...)] [AC magnitude [degrees]]`. Its AC part has no effect here, and
+/// its DC value is the waveform at t = 0 (or zero when only the AC part is given).
 /// Use [`parse_file`] for relative includes.
 pub fn parse(text: &str) -> Result<Circuit, ParseError> {
     if needs_elaboration(text) {

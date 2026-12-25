@@ -69,10 +69,13 @@ pub(super) fn voltage(part: &Part, index: usize, excitation: Excitation) -> Elec
     {
         return applied;
     }
-    let Element::Voltage { volts, .. } = part.element else {
-        unreachable!()
-    };
-    volts
+    match part.element {
+        Element::Voltage { volts, .. } => volts,
+        // At DC an inductor is an ideal short: a zero-volt constraint whose
+        // branch current the solver reports.
+        Element::Inductor { .. } => ElectricPotential::default(),
+        _ => unreachable!(),
+    }
 }
 
 pub(super) fn injections(

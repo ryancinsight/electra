@@ -17,7 +17,9 @@ impl Part {
                 Some((swept, SourceValue::Current(value))) if swept == index => value,
                 _ => amperes,
             }),
-            Element::Voltage { .. } | Element::Controlled(_) => None,
+            // At DC a capacitor is an open circuit and carries no current.
+            Element::Capacitor { .. } => Some(ElectricCurrent::default()),
+            Element::Voltage { .. } | Element::Controlled(_) | Element::Inductor { .. } => None,
         }
     }
 }

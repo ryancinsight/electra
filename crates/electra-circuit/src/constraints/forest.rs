@@ -1,5 +1,5 @@
-use super::{VoltageError, connectivity::join, cycles};
-use crate::{Element, Part, Resistor};
+use super::{VoltageError, connectivity::join, cycles, ideal_volts};
+use crate::{Part, Resistor};
 use electra_network::Branch;
 
 #[derive(Debug)]
@@ -27,7 +27,7 @@ impl Forest {
         // Select tree edges in deck order so that diagnostics identify the card
         // which closes a cycle even if BFS would visit its endpoints earlier.
         for (index, p) in parts.iter().enumerate() {
-            if matches!(p.element, Element::Voltage { .. }) {
+            if ideal_volts(p.element).is_some() {
                 if !join(&mut links, p.positive, p.negative) {
                     chords.push(index);
                 } else {
