@@ -94,7 +94,8 @@ impl System {
                 limit: max_order,
             });
         }
-        if !c.requires_mna()
+        // A controlled source can fix the voltage of a node without a path to it.
+        if c.controlled.is_empty()
             && let Some(n) = constraints::floating_node(c, links)
         {
             return Err(MnaError::Floating(n));
