@@ -31,7 +31,7 @@ use crate::{ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalI
 /// assert!((lost - 0.05 * point.current.into_base()).abs() < 1e-12);
 /// assert!(point.current.into_base() > 1.);
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiodeModel {
     junction: JunctionDiode,
     series: f64,
@@ -96,7 +96,7 @@ impl DiodeModel {
     pub(crate) fn junction(&self) -> Self {
         Self {
             series: 0.,
-            ..*self
+            ..self.clone()
         }
     }
 

@@ -4,7 +4,7 @@ use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 
 /// Ideal Shockley junction at a fixed temperature. Series resistance and dynamic charge are excluded.
 /// [`JunctionDiode::with_breakdown`] adds the reverse breakdown.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JunctionDiode {
     saturation: f64,
     slope_voltage: f64,
@@ -13,7 +13,7 @@ pub struct JunctionDiode {
 }
 
 /// Reverse current `exp((-v - origin) / slope) - rest` in ampere. It is zero at zero volts.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Breakdown {
     origin: f64,
     slope: f64,

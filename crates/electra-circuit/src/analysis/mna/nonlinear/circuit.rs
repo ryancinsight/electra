@@ -169,7 +169,7 @@ impl Open<'_> {
             }
             ([inner, cathode], model.junction())
         } else {
-            ([anode, cathode], *model)
+            ([anode, cathode], model.clone())
         };
         self.diodes.push(Placed {
             nodes,
