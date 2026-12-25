@@ -1,0 +1,65 @@
+Gummel-Poon transistor with every effect of the model, at two temperatures
+* The data of the part hold at 50 C. Rows of gummel-poon.dat: temperature, then the inner
+* junction voltages, terminal currents, conductances, capacitances and the base conductance
+* that ngspice reports for the device.
+VB b 0 0.7
+VC c 0 1
+Q1 c b 0 real
+.model real NPN(IS=2e-15 BF=120 NF=1.02 VAF=80 IKF=0.05 ISE=1e-13 NE=1.6
++ BR=3 NR=1.01 VAR=12 IKR=0.02 ISC=5e-13 NC=1.8 RB=40 RBM=6 IRB=1e-4 RE=0.4 RC=1.5
++ CJE=20p VJE=0.75 MJE=0.35 TF=400p XTF=2 VTF=3 ITF=0.1 CJC=8p VJC=0.6 MJC=0.4 XCJC=0.7
++ TR=30n FC=0.5 XTB=1.5 EG=1.17 XTI=3.2 TNOM=50)
+.options gmin=1e-20 reltol=1e-9 abstol=1e-18 vntol=1e-12
+.control
+set numdgt=16
+set wr_singlescale
+setplot const
+let k = 0
+let celsius = vector(72)
+let vbe = vector(72)
+let vbc = vector(72)
+let ic = vector(72)
+let ib = vector(72)
+let gm = vector(72)
+let gpi = vector(72)
+let gmu = vector(72)
+let go = vector(72)
+let cpi = vector(72)
+let cmu = vector(72)
+let cbx = vector(72)
+let gx = vector(72)
+foreach t -40 27 110
+  set temp = $t
+  foreach collector 0.05 0.4 3 12
+    * Reach each collector voltage without base current, then raise the base voltage.
+    alter VB dc = 0
+    alter VC dc = $collector
+    op
+    destroy
+    foreach base 0.35 0.5 0.65 0.75 0.9 1.2
+      alter VB dc = $base
+      ac lin 1 1k 1k
+      let const.celsius[const.k] = $t
+      let const.vbe[const.k] = @q1[vbe]
+      let const.vbc[const.k] = @q1[vbc]
+      let const.ic[const.k] = @q1[ic]
+      let const.ib[const.k] = @q1[ib]
+      let const.gm[const.k] = @q1[gm]
+      let const.gpi[const.k] = @q1[gpi]
+      let const.gmu[const.k] = @q1[gmu]
+      let const.go[const.k] = @q1[go]
+      let const.cpi[const.k] = @q1[cpi]
+      let const.cmu[const.k] = @q1[cmu]
+      let const.cbx[const.k] = @q1[cbx]
+      let const.gx[const.k] = @q1[gx]
+      let const.k = const.k + 1
+      destroy
+    end
+  end
+end
+setplot const
+setscale celsius
+wrdata gummel-poon.dat vbe vbc ic ib gm gpi gmu go cpi cmu cbx gx
+quit
+.endc
+.end

@@ -1,0 +1,24 @@
+Gate charge of a power MOSFET that switches 20 A at 48 V
+* The data of the part hold at 60 C and it runs at 27 C. A current of 1 mA charges the gate.
+* The drain waits at the supply until the channel carries the load. Rows of gate-charge.dat: time, gate and drain voltage.
+VDD bus 0 48
+IL bus d 20
+D1 d bus clamp
+IG 0 g PWL(0 0 1n 1m)
+RG g 0 1T
+VM d dm 0
+M1 dm g 0 part
+.model clamp D(IS=1e-6 N=0.02)
+.model part VDMOS(VTO=3.1 KP=45 LAMBDA=0.015 THETA=0.03 MTRIODE=0.7 KSUBTHRES=0.12
++ RD=6m RS=2m RG=0 IS=4e-12 N=1.08 CGDMAX=2.4n CGDMIN=0.06n A=0.35 CGS=3.1n
++ CJO=1.9n VJ=0.75 M=0.42 FC=0.5 TCVTH=6m MU=-1.4 TEXP0=1.7 TNOM=60)
+.options reltol=1e-6 abstol=1e-9 vntol=1e-8 chgtol=1e-16 method=gear
+.control
+set numdgt=12
+set wr_singlescale
+tran 2.5u 80u 0 0.02u
+linearize v(g) v(d)
+wrdata gate-charge.dat v(g) v(d)
+quit
+.endc
+.end
