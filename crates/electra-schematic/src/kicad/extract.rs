@@ -4,7 +4,7 @@ use super::{
     bus::{self, Aliases},
     connect::{Nets, uses},
     sexpr::invalid,
-    sheet::{Point, Scope, Sheet},
+    sheet::{PinType, Point, Scope, Sheet},
 };
 use std::collections::BTreeMap;
 use std::io::Result;
@@ -21,6 +21,8 @@ pub struct ExtractedPin {
     pub x_mm: f64,
     /// World Y coordinate in millimetres.
     pub y_mm: f64,
+    /// Electrical type of the pin.
+    pub kind: PinType,
     /// Resolved net name connected to this pin.
     pub net: String,
 }
@@ -48,6 +50,10 @@ pub struct ExtractedSymbol {
     pub unit: u32,
     /// The symbol or its sheet is excluded from simulation.
     pub excluded_from_sim: bool,
+    /// The symbol and its sheets take part in the bill of materials.
+    pub in_bom: bool,
+    /// The symbol or its sheet is marked as not to be fitted ("do not populate").
+    pub dnp: bool,
     /// The symbol only names a net, as a supply or ground symbol does.
     pub power: bool,
     /// Resolved pins belonging to this placed symbol.
@@ -331,12 +337,14 @@ fn extract(
             pins.push(ExtractedPin {
                 number: pin.number.clone(),
                 name: pin.name.clone(),
+                kind: pin.kind,
                 x_mm,
                 y_mm,
                 net,
             });
         }
         let symbol = part.symbol;
+        let flags = symbol.flags.within(uses[part.scope].flags);
         let property = |name: &str| symbol.properties.get(name).cloned();
         let (x_mm, y_mm) = symbol.at.millimetres();
         out.symbols.push(ExtractedSymbol {
@@ -349,7 +357,9 @@ fn extract(
             y_mm,
             rotation_deg: symbol.rotation,
             unit: part.unit,
-            excluded_from_sim: symbol.excluded || uses[part.scope].excluded,
+            excluded_from_sim: flags.no_simulation,
+            in_bom: !flags.no_order,
+            dnp: flags.not_fitted,
             power: part.power,
             pins,
         });
@@ -408,7 +418,7 @@ fn extract(
                     .collect(),
             }
         }));
-        if !one.excluded {
+        if !one.flags.no_simulation {
             out.texts.extend(sheet.texts.iter().cloned());
         }
     }

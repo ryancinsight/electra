@@ -2,7 +2,7 @@
 //!
 //! The rules were also compared with 23 netlists and 100 boards of the KiCad test data, which are
 //! not part of this repository.
-use electra_schematic::kicad::{Document, ExtractedSchematic, extract_hierarchy};
+use electra_schematic::kicad::{Document, ExtractedSchematic, PinType, extract_hierarchy};
 use std::fmt::Write;
 
 /// Drawings of a resistor, a diode, power symbols and a part with two units.
@@ -481,4 +481,70 @@ fn a_file_that_names_itself_in_another_way_is_a_cycle() {
     });
     assert!(read.unwrap_err().to_string().contains("cyclic"));
     assert_eq!(loads, 1);
+}
+
+#[test]
+fn a_part_says_whether_it_is_fitted_and_ordered() {
+    let flags = |sheet: &ExtractedSchematic, reference: &str| {
+        let part = sheet
+            .symbols
+            .iter()
+            .find(|s| s.reference.ends_with(reference));
+        let part = part.unwrap();
+        [part.excluded_from_sim, part.in_bom, part.dnp]
+    };
+    let parts = part("R", "R1", "1k", "0 0 0", "")
+        + &part(
+            "R",
+            "R2",
+            "1k",
+            "10 0 0",
+            "(in_bom yes) (on_board yes) (dnp no)",
+        )
+        + &part("R", "R3", "1k", "20 0 0", "(in_bom no) (dnp yes)");
+    let one = extract(&parts);
+    assert_eq!(flags(&one, "R1"), [false, true, false]);
+    assert_eq!(flags(&one, "R2"), [false, true, false]);
+    assert_eq!(flags(&one, "R3"), [false, false, true]);
+
+    // The flags of a sheet count for all that is in it.
+    let sheet = "(sheet (at 0 0) (uuid \"s\") (dnp yes) (in_bom no) \
+                 (property \"Sheetname\" \"Child\") (property \"Sheetfile\" \"child.kicad_sch\"))";
+    let text = file(&(parts + sheet));
+    let root = Document::parse(&text).unwrap();
+    let child = file(&part("R", "R9", "1k", "0 0 0", "(in_bom yes)"));
+    let whole = extract_hierarchy(&root, &mut |_| Ok(child.clone())).unwrap();
+    assert_eq!(flags(&whole, "R1"), [false, true, false]);
+    assert_eq!(flags(&whole, "R9"), [false, false, true]);
+}
+
+#[test]
+fn pins_have_their_electrical_type() {
+    let sheet =
+        extract(&(part("AMP", "U1", "x", "0 0 0", "") + &part("DUAL", "U2", "x", "50 0 0", "")));
+    let kinds = |reference: &str| -> Vec<(&str, PinType)> {
+        let part = sheet.symbols.iter().find(|s| s.reference == reference);
+        let pins = part.unwrap().pins.iter();
+        pins.map(|pin| (pin.number.as_str(), pin.kind)).collect()
+    };
+    let amplifier = [
+        ("3", PinType::Input),
+        ("2", PinType::Input),
+        ("1", PinType::Output),
+    ];
+    assert_eq!(kinds("U1"), amplifier);
+    assert_eq!(
+        kinds("U2"),
+        [("8", PinType::PowerInput), ("1", PinType::Output)]
+    );
+
+    let text = file("").replace("(pin input", "(pin inward");
+    let error = Document::parse(&text)
+        .unwrap()
+        .extract_schematic()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unknown pin type 'inward'"),
+        "{error}"
+    );
 }

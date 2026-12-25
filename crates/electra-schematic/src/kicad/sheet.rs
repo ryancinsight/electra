@@ -26,6 +26,56 @@ pub(super) enum Power {
     Local,
 }
 
+/// Electrical type of a symbol pin, as the library states it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinType {
+    /// Takes a signal.
+    Input,
+    /// Drives a signal.
+    Output,
+    /// Does both.
+    Bidirectional,
+    /// Drives a signal or lets go of it.
+    TriState,
+    /// Part without a direction, such as a resistor.
+    Passive,
+    /// Not joined inside the part.
+    Free,
+    /// The library states no type.
+    #[default]
+    Unspecified,
+    /// Takes a supply or ground.
+    PowerInput,
+    /// Delivers a supply.
+    PowerOutput,
+    /// Only pulls low.
+    OpenCollector,
+    /// Only pulls high.
+    OpenEmitter,
+    /// Must stay open.
+    NoConnect,
+}
+
+impl PinType {
+    fn read(name: &str) -> Result<Self> {
+        Ok(match name {
+            "input" => Self::Input,
+            "output" => Self::Output,
+            "bidirectional" => Self::Bidirectional,
+            "tri_state" => Self::TriState,
+            "passive" => Self::Passive,
+            "free" => Self::Free,
+            "unspecified" => Self::Unspecified,
+            "power_in" => Self::PowerInput,
+            "power_out" => Self::PowerOutput,
+            "open_collector" => Self::OpenCollector,
+            "open_emitter" => Self::OpenEmitter,
+            "no_connect" => Self::NoConnect,
+            other => return Err(invalid(&format!("unknown pin type '{other}'"))),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct LibPin {
     /// Unit and body style, where zero stands for all.
@@ -33,9 +83,7 @@ pub(super) struct LibPin {
     style: u32,
     pub number: String,
     pub name: String,
-    pub power_input: bool,
-    /// A pin that never connects.
-    pub unconnected: bool,
+    pub kind: PinType,
     pub hidden: bool,
     at: Point,
 }
@@ -70,8 +118,37 @@ pub(super) struct Symbol {
     mirror: Option<char>,
     pub unit: u32,
     style: u32,
-    pub excluded: bool,
+    pub flags: Flags,
     pub instances: Vec<Instance>,
+}
+
+/// What a symbol or a sheet takes no part in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Flags {
+    pub no_simulation: bool,
+    pub no_order: bool,
+    pub not_fitted: bool,
+}
+
+impl Flags {
+    /// Take one of the flags from a list.
+    fn read(&mut self, tag: &str, inner: &str) -> Result<()> {
+        match tag {
+            "exclude_from_sim" => self.no_simulation = flag(inner)?,
+            "in_bom" => self.no_order = !flag(inner)?,
+            "dnp" => self.not_fitted = flag(inner)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    /// The flags of an object in a sheet with flags of its own.
+    pub fn within(self, sheet: Self) -> Self {
+        Self {
+            no_simulation: self.no_simulation || sheet.no_simulation,
+            no_order: self.no_order || sheet.no_order,
+            not_fitted: self.not_fitted || sheet.not_fitted,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +177,7 @@ pub(super) struct Child {
     pub name: String,
     pub file: String,
     pub uuid: String,
-    pub excluded: bool,
+    pub flags: Flags,
     pub pins: Vec<SheetPin>,
 }
 
@@ -256,14 +333,13 @@ fn segments(body: &str, out: &mut Vec<[Point; 2]>) -> Result<()> {
 }
 
 fn lib_pin(mut body: &str, [unit, style]: [u32; 2]) -> Result<LibPin> {
-    let kind = text(&mut body, "a pin type")?;
+    let kind = PinType::read(&text(&mut body, "a pin type")?)?;
     let mut pin = LibPin {
         unit,
         style,
         number: String::new(),
         name: String::new(),
-        power_input: kind == "power_in",
-        unconnected: kind == "no_connect",
+        kind,
         hidden: false,
         at: Point::default(),
     };
@@ -392,13 +468,12 @@ fn placed(body: &str) -> Result<Symbol> {
             }
             "unit" => symbol.unit = real(&mut inner)? as u32,
             "convert" | "body_style" => symbol.style = real(&mut inner)? as u32,
-            "exclude_from_sim" => symbol.excluded = flag(inner)?,
             "property" => {
                 let (key, value) = property(inner)?;
                 symbol.properties.insert(key, value);
             }
             "instances" => instances(inner, &mut symbol.instances)?,
-            _ => {}
+            _ => symbol.flags.read(tag, inner)?,
         }
         Ok(())
     })?;
@@ -410,7 +485,6 @@ fn child(body: &str) -> Result<Child> {
     lists(body, |tag, mut inner| {
         match tag {
             "uuid" => child.uuid = text(&mut inner, "a UUID")?,
-            "exclude_from_sim" => child.excluded = flag(inner)?,
             "property" => match property(inner)? {
                 (key, value) if key == "Sheetname" || key == "Sheet name" => child.name = value,
                 (key, value) if key == "Sheetfile" || key == "Sheet file" => child.file = value,
@@ -432,7 +506,7 @@ fn child(body: &str) -> Result<Child> {
                     at: place.ok_or_else(|| invalid("a sheet pin has no position"))?,
                 });
             }
-            _ => {}
+            _ => child.flags.read(tag, inner)?,
         }
         Ok(())
     })?;
