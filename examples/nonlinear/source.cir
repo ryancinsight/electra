@@ -1,0 +1,18 @@
+Common-source stage with a power MOSFET behind large resistances
+* Rows of source-ac.dat: frequency, real and imaginary parts of the drain and gate voltage.
+VDD supply 0 20
+VIN in 0 DC 4 AC 1
+RG in gate 50
+RD supply drain 10
+M1 drain gate 0 part
+.model part VDMOS(VTO=3 KP=2 MTRIODE=0.8 LAMBDA=0.01 THETA=0.03 RD=1 RS=0.5 KSUBTHRES=0.1
++ CGS=1n CGDMAX=1n CGDMIN=50p A=0.4 CJO=800p IS=10p N=1.1 VJ=0.8 M=0.5 RB=2 TT=80n)
+.options gmin=1e-12 reltol=1e-10 abstol=1e-16 vntol=1e-13 itl1=500
+.control
+set numdgt=12
+set wr_singlescale
+ac dec 2 1k 10g
+wrdata source-ac.dat vr(drain) vi(drain) vr(gate) vi(gate)
+quit
+.endc
+.end

@@ -81,7 +81,7 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 
 `electra_circuit::semiconductor` has typed diode, Gummel–Poon, level 1 MOSFET and power MOSFET models with their conductances and charges over temperature, and the reverse recovery and gate charge figures of a data sheet. They are compared with ngspice 42. [Models, limits and comparison](docs/semiconductor-models.md)
 
-`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves DC bias and transfer curves by Newton's method, operating-point small-signal AC sweeps (`small_signal`), and charge-conserving companion transients (`transient` / `transient_with`). Semiconductor device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
+`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves DC bias and transfer curves by Newton's method, the response to small signals over frequency (`small_signal`), and transients with the charges of the devices and a limited error per step (`transient`). Semiconductor device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
 
 `electra_circuit::tolerance::Study` runs seeded Monte Carlo, corner, extreme-value and sensitivity analyses of the DC values of these circuits. [Tolerance analysis](docs/circuit-tolerance.md)
 

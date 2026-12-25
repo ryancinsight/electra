@@ -1,9 +1,11 @@
 //! Terminal currents of each device and the limits of one Newton step.
 //!
 //! Voltages are to the last terminal and in SI base units.
-use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, PowerMosfet};
+use crate::ElectricPotential;
+use crate::semiconductor::{Bipolar, Channel, DiodeModel, Mosfet, PowerMosfet};
 
-/// Currents into the terminals and their derivatives, by terminal and then by voltage.
+/// Currents into the terminals, or charges on them, and their derivatives, by terminal and
+/// then by voltage.
 #[derive(Clone, Copy)]
 pub(super) struct Load<const N: usize> {
     pub current: [f64; N],
@@ -18,6 +20,7 @@ impl<const N: usize> Load<N> {
 
     /// Add a current from one terminal to another. Each control is a conductance and the
     /// pair of terminals whose voltage it multiplies.
+    #[inline]
     fn branch<const C: usize>(
         &mut self,
         [from, to]: [usize; 2],
@@ -34,13 +37,24 @@ impl<const N: usize> Load<N> {
         }
     }
 
+    /// Add another load `factor` times.
+    #[inline]
+    pub fn add(&mut self, factor: f64, other: &Self) {
+        let ours = self.slope.iter_mut().flatten().chain(&mut self.current);
+        let theirs = other.slope.iter().flatten().chain(&other.current);
+        for (to, from) in ours.zip(theirs) {
+            *to += factor * from;
+        }
+    }
+
+    #[inline]
     pub fn is_finite(&self) -> bool {
         let slopes = self.slope.iter().flatten();
         self.current.iter().chain(slopes).all(|x| x.is_finite())
     }
 }
 
-/// Static model of a device with `N` terminals.
+/// Model of a device with `N` terminals.
 pub(super) trait Model<const N: usize> {
     /// Pairs of terminals that direct current can connect.
     const PATHS: &'static [[usize; 2]];
@@ -50,6 +64,10 @@ pub(super) trait Model<const N: usize> {
 
     /// Currents at terminal voltages, or `None` outside the range of the model.
     fn load(&self, volts: &[f64; N]) -> Option<Load<N>>;
+    /// Charges on the terminals, or `None` outside the range of the model. A charge behind
+    /// a series resistance has no value at the terminals, so such a model must be opened
+    /// into its inner parts first.
+    fn stored(&self, volts: &[f64; N]) -> Option<Load<N>>;
     /// Voltages for the first linearization of a circuit at rest.
     fn start(&self) -> [f64; N];
     /// Voltages closer to the last linearization at `old`, where a step to `new` leaves
@@ -57,6 +75,7 @@ pub(super) trait Model<const N: usize> {
     fn limit(&self, new: [f64; N], old: &[f64; N]) -> [f64; N];
 
     /// Currents with the conductance `shunt` beside each junction.
+    #[inline]
     fn shunted(&self, volts: &[f64; N], shunt: f64) -> Option<Load<N>> {
         let mut load = self.load(volts)?;
         for &pair in Self::JUNCTIONS {
@@ -64,6 +83,24 @@ pub(super) trait Model<const N: usize> {
             load.branch(pair, current, [(pair, shunt)]);
         }
         load.is_finite().then_some(load)
+    }
+}
+
+impl<M: Model<N>, const N: usize> Model<N> for &M {
+    const PATHS: &'static [[usize; 2]] = M::PATHS;
+    const JUNCTIONS: &'static [[usize; 2]] = M::JUNCTIONS;
+
+    fn load(&self, volts: &[f64; N]) -> Option<Load<N>> {
+        (**self).load(volts)
+    }
+    fn stored(&self, volts: &[f64; N]) -> Option<Load<N>> {
+        (**self).stored(volts)
+    }
+    fn start(&self) -> [f64; N] {
+        (**self).start()
+    }
+    fn limit(&self, new: [f64; N], old: &[f64; N]) -> [f64; N] {
+        (**self).limit(new, old)
     }
 }
 
@@ -76,8 +113,12 @@ fn critical([slope, scale]: [f64; 2]) -> f64 {
 /// current of the linearization, and not its voltage, is close to the solution, so the
 /// step goes with the logarithm. This is the usual limit of circuit simulators.
 fn junction(new: f64, old: f64, law: [f64; 2]) -> f64 {
-    let (slope, critical) = (law[0], critical(law));
-    if new <= critical || (new - old).abs() <= 2. * slope {
+    let slope = law[0];
+    if (new - old).abs() <= 2. * slope {
+        return new;
+    }
+    let critical = critical(law);
+    if new <= critical {
         return new;
     }
     if old > 0. {
@@ -140,6 +181,18 @@ impl Model<2> for DiodeModel {
         load.branch([0, 1], current, [([0, 1], conductance)]);
         Some(load)
     }
+    fn stored(&self, volts: &[f64; 2]) -> Option<Load<2>> {
+        let mut load = Load::ZERO;
+        if self.stores() {
+            if self.series().into_base() != 0. {
+                return None;
+            }
+            let q = self.charge(ElectricPotential::from_base(volts[0]))?;
+            let slope = q.capacitance.into_base();
+            load.branch([0, 1], q.charge.into_base(), [([0, 1], slope)]);
+        }
+        Some(load)
+    }
     fn start(&self) -> [f64; 2] {
         [critical(self.exponential()), 0.]
     }
@@ -158,7 +211,7 @@ impl DiodeModel {
         };
         let argument = |v: f64| shift.map_or(v, |shift| -v - shift);
         // The junction takes less voltage than the terminals and changes by less.
-        if argument(new) <= critical(law) || (new - old).abs() <= 2. * law[0] {
+        if (new - old).abs() <= 2. * law[0] || argument(new) <= critical(law) {
             return new;
         }
         let across = |v| self.across(v).unwrap_or(v);
@@ -202,6 +255,28 @@ impl Model<4> for Bipolar {
                     ([2, 0], bend * by_bc),
                 ],
             );
+        }
+        Some(load)
+    }
+    fn stored(&self, volts: &[f64; 4]) -> Option<Load<4>> {
+        let volt = ElectricPotential::from_base;
+        let [vbe, vbc] = [volts[2], volts[2] - volts[0]].map(volt);
+        let (inner, outer) = (
+            self.charge(vbe, vbc)?,
+            self.outer_charge(volt(volts[1] - volts[0]))?,
+        );
+        let mut load = Load::ZERO;
+        load.branch(
+            [2, 3],
+            inner.emitter.charge.into_base(),
+            [
+                ([2, 3], inner.emitter.capacitance.into_base()),
+                ([2, 0], inner.emitter_transfer.into_base()),
+            ],
+        );
+        for (pair, q) in [([2, 0], inner.collector), ([1, 0], outer)] {
+            let slope = q.capacitance.into_base();
+            load.branch(pair, q.charge.into_base(), [(pair, slope)]);
         }
         Some(load)
     }
@@ -250,6 +325,10 @@ impl Model<4> for Mosfet {
         load.branch([2, 0], drain, [([2, 0], drain_slope)]);
         Some(load)
     }
+    /// The model has no charges.
+    fn stored(&self, _: &[f64; 4]) -> Option<Load<4>> {
+        Some(Load::ZERO)
+    }
     fn start(&self) -> [f64; 4] {
         [0.; 4]
     }
@@ -282,6 +361,44 @@ impl Model<3> for PowerMosfet {
         load.branch([0, 2], current, [([1, 2], gm), ([0, 2], gds)]);
         Some(load)
     }
+    /// The charges lie between the inner nodes and those of the body diode.
+    fn stored(&self, _: &[f64; 3]) -> Option<Load<3>> {
+        None
+    }
+    fn start(&self) -> [f64; 3] {
+        [0.; 3]
+    }
+    fn limit(&self, new: [f64; 3], old: &[f64; 3]) -> [f64; 3] {
+        let mut volts = Model::limit(self.channel(), new, old);
+        let sign = self.channel().sign();
+        if sign * volts[0] < 0. {
+            volts[0] = -sign * self.body().limited(-sign * volts[0], -sign * old[0]);
+        }
+        volts
+    }
+}
+
+/// Inner drain, gate, inner source.
+impl Model<3> for Channel {
+    const PATHS: &'static [[usize; 2]] = &[[0, 2]];
+    const JUNCTIONS: &'static [[usize; 2]] = &[];
+
+    fn load(&self, volts: &[f64; 3]) -> Option<Load<3>> {
+        let [current, gm, gds] = self.evaluate(volts[1], volts[0]);
+        let mut load = Load::ZERO;
+        load.branch([0, 2], current, [([1, 2], gm), ([0, 2], gds)]);
+        Some(load)
+    }
+    fn stored(&self, volts: &[f64; 3]) -> Option<Load<3>> {
+        let mut load = Load::ZERO;
+        for (pair, (charge, slope)) in [
+            ([1, 2], self.gate_source(volts[1])),
+            ([1, 0], self.gate_drain(volts[1] - volts[0])),
+        ] {
+            load.branch(pair, charge, [(pair, slope)]);
+        }
+        load.is_finite().then_some(load)
+    }
     fn start(&self) -> [f64; 3] {
         [0.; 3]
     }
@@ -290,9 +407,6 @@ impl Model<3> for PowerMosfet {
         let mut v = new.map(|v| sign * v);
         let last = old.map(|v| sign * v);
         [v[0], v[1]] = channel([v[0], v[1]], [last[0], last[1]], self.threshold());
-        if v[0] < 0. {
-            v[0] = -self.body().limited(-v[0], -last[0]);
-        }
         v.map(|v| sign * v)
     }
 }
@@ -334,7 +448,9 @@ mod tests {
     }
 
     use crate::semiconductor::*;
-    use crate::{Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance};
+    use crate::{
+        Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
+    };
 
     fn room() -> ThermodynamicTemperature {
         ThermodynamicTemperature::from_base(300.)
@@ -415,6 +531,89 @@ mod tests {
                 &PowerMosfet::new(&spec, diode(3e-3), room()).unwrap(),
                 &points,
             );
+        }
+    }
+
+    /// The charges of a device add up to none, and their slopes are their derivatives.
+    fn check_charges<const N: usize>(model: &impl Model<N>, points: &[[f64; N]]) {
+        for point in points {
+            let stored = model.stored(point).unwrap();
+            let scale = stored
+                .slope
+                .iter()
+                .flatten()
+                .fold(0_f64, |m, c| c.abs().max(m));
+            let size: f64 = stored.current.iter().map(|q| q.abs()).sum();
+            assert!(scale > 0.);
+            assert!(stored.current.iter().sum::<f64>().abs() <= 1e-15 * size);
+            for j in 0..N - 1 {
+                let h = 1e-5;
+                let at = |d: f64| {
+                    let mut volts = *point;
+                    volts[j] += d;
+                    model.stored(&volts).unwrap().current
+                };
+                let (up, down) = (at(h), at(-h));
+                for k in 0..N {
+                    let slope = (up[k] - down[k]) / (2. * h);
+                    let error = (slope - stored.slope[k][j]).abs();
+                    assert!(error <= 1e-5 * scale, "{point:?} {k} {j}: {slope} {error}");
+                }
+            }
+            for row in stored.slope {
+                assert!(row.iter().sum::<f64>().abs() <= 1e-14 * scale);
+            }
+        }
+    }
+
+    #[test]
+    fn capacitances_are_derivatives_of_charges() {
+        let (volt, number) = (ElectricPotential::from_base, Dimensionless::from_base);
+        let (farad, second) = (Capacitance::from_base, Time::from_base);
+        let layer = |c: f64| DepletionSpec {
+            zero_bias: farad(c),
+            built_in: volt(0.7),
+            grading: number(0.4),
+            ..Default::default()
+        };
+        let charged = |series: f64| {
+            let part = diode(series).with_depletion(Depletion::new(&layer(1e-10)).unwrap());
+            part.with_transit(second(5e-9)).unwrap()
+        };
+        check_charges(&charged(0.), &[[-9., 0.], [0.1, 0.], [0.6, 0.]]);
+        // Behind a resistance the charge has no value at the terminals.
+        assert!(charged(0.5).stored(&[0.1, 0.]).is_none());
+        assert_eq!(diode(0.5).stored(&[0.1, 0.]).unwrap().current, [0.; 2]);
+        for polarity in [Polarity::N, Polarity::P] {
+            let sign = if polarity == Polarity::N { 1. } else { -1. };
+            let spec = BipolarSpec {
+                polarity,
+                saturation: ElectricCurrent::from_base(1e-14),
+                depletion: [layer(8e-12), layer(4e-12)],
+                inner_collector: number(0.6),
+                transit: [second(3e-10), second(5e-8)],
+                transit_growth: number(3.),
+                transit_voltage: volt(4.),
+                transit_current: ElectricCurrent::from_base(0.02),
+                ..Default::default()
+            };
+            let points = [
+                [5., 0.7, 0.68, 0.],
+                [0.1, 0.75, 0.7, 0.],
+                [3., -1., -1.1, 0.],
+            ];
+            let points = points.map(|p| p.map(|v| sign * v));
+            check_charges(&Bipolar::new(&spec, room()).unwrap(), &points);
+            let spec = PowerMosfetSpec {
+                polarity,
+                gate_source: farad(1e-9),
+                gate_drain: [farad(5e-11), farad(2e-9)],
+                ..Default::default()
+            };
+            let part = PowerMosfet::new(&spec, charged(0.1), room()).unwrap();
+            let points = [[40., 5., 0.], [1., 3., 0.], [-0.5, 10., 0.]];
+            check_charges(part.channel(), &points.map(|p| p.map(|v| sign * v)));
+            assert!(part.stored(&[0.; 3]).is_none());
         }
     }
 

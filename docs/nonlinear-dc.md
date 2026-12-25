@@ -1,6 +1,6 @@
 # Nonlinear DC, small-signal AC and transient analysis
 
-`nonlinear::NonlinearCircuit` connects diodes and transistors to the nodes of a parsed deck and solves the DC bias, transfer curves, operating-point small-signal AC frequency sweeps, and companion transient waveforms. The [device models](semiconductor-models.md) come from `electra_circuit::semiconductor`. Decks do not parse `.model`, `D`, `Q` or `M` cards yet, so semiconductor instances are added in Rust while linear `R`, `C`, `L`, `V`, `I`, controlled sources and transient waveforms (`SIN`, `PULSE`, `PWL`) come from `parse`.
+`nonlinear::NonlinearCircuit` connects diodes and transistors to the nodes of a parsed deck and solves the DC bias, transfer curves, the small-signal response over frequency and transients. The [device models](semiconductor-models.md) come from `electra_circuit::semiconductor`. Decks do not parse `.model`, `D`, `Q` or `M` cards yet, so semiconductor instances are added in Rust while linear `R`, `C`, `L`, `V`, `I`, controlled sources and transient waveforms (`SIN`, `PULSE`, `PWL`) come from `parse`.
 
 ```rust
 let mut stage = NonlinearCircuit::new(parse(deck)?);
@@ -49,14 +49,44 @@ A square grid of 0.1 Ω resistors with a diode of 0.2 Ω from every node to the 
 
 ngspice 42 took 36 s for the grid of 10,000 nodes on the same two-core machine, as long as Electra for 1,600 nodes and about a quarter of its time for 100. Its default tolerances are 1e-3, against 1e-10 here.
 
-## Small-signal AC and companion transient analysis
+## Charges
 
-- **Small-signal AC (`NonlinearCircuit::small_signal`)**: linearizes conductances and differential charges (`DiodeModel` depletion and transit capacitance including the series-resistance pole, `Bipolar` `C_be`, `C_trans`, `C_bc` inner/outer, and `PowerMosfet` `C_gs`, `C_gd`, `C_ds`) together with linear `R`, `C`, `L` and controlled sources at the converged DC operating point. Complex MNA frequency sweeps verify physical KCL and branch-voltage residuals (`crates/electra-circuit/tests/small_signal_ac.rs`).
-- **Companion transient (`NonlinearCircuit::transient` and `transient_with`)**: integrates linear `C`/`L` and semiconductor depletion/transit charges via charge-conserving Backward Euler (at discontinuous waveform jumps) and Trapezoidal steps with Newton-Raphson damping/continuation, reusing `direct::sparse::Replay` and checking KCL and branch-voltage residuals (`crates/electra-circuit/tests/nonlinear_transient.rs`).
+`small_signal`, `transient`, `transient_with` and `transient_within` also use the charges of the models: depletion layers and transit times of diodes and bipolar transistors, and the gate and body diode charges of power MOSFETs. They solve a network with a node behind each series resistance of a diode or power MOSFET, because the charges lie there. The operating point comes from the network without these nodes. `Mosfet` has no charges; connect its capacitances as parts.
+
+- **Frequency response.** The slopes of all currents and charges at the operating point give `(G + jωC) x = b`. It is solved as a real system of twice the size with the sparse factor of the DC analysis, and refined until every node and source passes its check. `sweep` keeps one order of elimination.
+- **Transients.** Charges and fluxes follow TR-BDF2, a trapezoidal stage and a second backward one with one common matrix. The method is of second order and damps stiff parts, so nothing rings after a diode turns off. Each stage is a DC problem with the charges as conductances and current sources, and passes the same checks. What a step takes off a charge at one terminal arrives at the other, at any step size.
+- **Steps.** The error of a step follows from the third derivative of every charge, and the circuit itself turns it into errors of the voltages and of the currents of inductors and voltage sources. `TransientAccuracy` limits them, by default to 1e-4 of the largest value so far, 1 µV and 1 nA. Steps end at each output and at each corner of a source. After a corner two short implicit steps find the new currents. They also carry a circuit without charges over a jump of its state, such as that of a latch.
+
+The decks are in [`examples/nonlinear`](../examples/nonlinear) and the tests in [`nonlinear_dynamic.rs`](../crates/electra-circuit/tests/nonlinear_dynamic.rs). The references of ngspice 42 have steps of 2 ns, 25 ps, 1 ps and 5 ps. With half of that they still move by 9e-8, 5e-5, 2e-7 and 5e-4 V.
+
+| Circuit | Largest difference at the default accuracy | With 1e-7 |
+| --- | --- | --- |
+| Rectifier, 10 V at 10 kHz, diode with 200 ns transit time | 4e-4 V | 6e-6 V |
+| Common-emitter stage, 100 mV pulse of 10 ns edges | 2.3e-3 V | 6e-5 V |
+| CMOS inverter with 1 pF, 2 ns edges | 2.0e-3 V | 2.3e-5 V |
+| Power MOSFET that switches 48 V with an inductive load and diode recovery | 0.63 V on edges of 48 V in 60 ns, 0.10 A | 0.019 V, 3e-3 A |
+| Common-emitter stage, 10 Hz to 10 GHz | 1e-10, relative | |
+| Power MOSFET behind large resistances, 1 kHz to 10 GHz | 1e-12, relative | |
+
+ngspice leaves the slopes of a base resistance with `RBM` out of its AC matrix, although its DC result has them. The deck has a constant resistance for that reason; with `RBM=8 IRB=40u` the difference is 0.2 %, and this response is the derivative of the DC result.
+
+A pulse on a line of 100 inductors and 100 reverse-biased diodes, whose edge steepens on the way (`transient_profile`), 200 outputs of 1 ns on the same two-core machine:
+
+| | Largest error at three nodes | Best time |
+| --- | ---: | ---: |
+| `relative` 1e-3 | 0.14 V | 79 ms |
+| Default, 1e-4 | 0.040 V | 111 ms |
+| `relative` 1e-5 | 0.013 V | 224 ms |
+| ngspice 42, default | 2.1 V | 17 ms |
+| ngspice 42, `reltol=1e-5 trtol=1` | 0.083 V | 63 ms |
+
+The error is the difference from a run with 1e-8. Both programs take about the same time for the same error. The steps need no memory after the first one; only the outputs do.
 
 ## Limits
 
 - Several solutions give the one that the iteration reaches first, which can be an unstable one. There is no way yet to prescribe a start.
 - An ideal junction directly across a source of several volts has no finite current. Give it its series resistance.
 - `leakage` puts 1 pS beside each junction, as GMIN does in SPICE. Zero gives the bare models.
-- Charges take no part in a DC operating-point or sweep analysis (`operating_point`, `dc_sweep`); use `small_signal` or `transient` when reactive or stored-charge effects are required.
+- The accuracy applies to each step. Errors add up in circuits that ring for long, so tighten it there.
+- Every source of `small_signal` starts at zero; the `AC` value of a card is not read.
+- No start values for a transient other than the operating point.

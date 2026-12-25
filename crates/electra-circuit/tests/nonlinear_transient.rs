@@ -1,13 +1,15 @@
-//! Nonlinear companion transient tests against linear baselines, analytical rectifiers,
-//! RC-diode discharge curves, MOSFET gate plateau, and BJT switching transients.
-use electra_circuit::nonlinear::{NewtonOptions, NonlinearCircuit, NonlinearError};
+//! Transients of circuits with devices against closed forms and against the same circuit
+//! drawn in another way. `nonlinear_dynamic.rs` compares them with ngspice.
+use electra_circuit::nonlinear::{
+    NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy,
+};
 use electra_circuit::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, Depletion, DepletionSpec, DiodeModel, JunctionDiode,
     Polarity, PowerMosfet, PowerMosfetSpec, ThermodynamicTemperature,
 };
 use electra_circuit::{
-    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
-    TranError, TranSpec, Transient, parse,
+    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, MnaError,
+    Time, TranError, TranSpec, Transient, parse,
 };
 
 fn volt(v: f64) -> ElectricPotential {
@@ -64,38 +66,46 @@ fn amps_at(run: &Transient, t: f64, part: &str) -> f64 {
         .into_base()
 }
 
+/// A voltage that jumps onto a resonant circuit. The state before the jump and at it knows
+/// nothing of the new voltage, and the ringing after it follows its closed form.
 #[test]
-fn linear_rlc_ringdown_matches_linear_transient_solver() {
-    // NonlinearCircuit without semiconductors reproduces Circuit::transient identically on RLC ringdown.
+fn a_jump_rings_a_resonant_circuit() {
     let deck = "\
-Vin in 0 PULSE(0 10 0 1u 1u 50u 100u)
-R1 in a 20
+Vin in 0 PWL(0 0 10u 0 10u 10)
+R1 in a 5
 L1 a out 100u
 C1 out 0 1u
-.tran 1u 100u";
-    let lin = parse(deck).unwrap().transient().unwrap();
-    let nl = NonlinearCircuit::new(parse(deck).unwrap())
-        .transient(NewtonOptions::default())
-        .unwrap();
-
-    assert_eq!(lin.samples.len(), nl.samples.len());
-    for (a, b) in lin.samples.iter().zip(&nl.samples) {
-        assert!((a.time.into_base() - b.time.into_base()).abs() < 1e-15);
-        for (va, vb) in a.volts.iter().zip(&b.volts) {
-            assert!(
-                (va.1.into_base() - vb.1.into_base()).abs() < 1e-11,
-                "t={}: lin={} nl={}",
-                a.time.into_base(),
-                va.1.into_base(),
-                vb.1.into_base()
-            );
+.tran 1u 200u";
+    let net = NonlinearCircuit::new(parse(deck).unwrap());
+    let spec = parse(deck).unwrap().tran_spec().unwrap();
+    let decay = 5. / 200e-6;
+    let angular = (1e10_f64 - decay * decay).sqrt();
+    for (relative, limit) in [(1e-3, 1e-2), (1e-5, 2e-3), (1e-7, 2e-4)] {
+        let accuracy = TransientAccuracy {
+            relative: Dimensionless::from_base(relative),
+            ..Default::default()
+        };
+        let run = net
+            .transient_within(spec, NewtonOptions::default(), accuracy)
+            .unwrap();
+        assert_eq!(run.samples.len(), 201);
+        assert_eq!(volts_at(&run, 9e-6, "in"), 0.);
+        assert!((volts_at(&run, 10e-6, "in") - 10.).abs() < 1e-12);
+        let mut worst = 0_f64;
+        for sample in &run.samples {
+            let t = sample.time.into_base();
+            let after = (t - 10e-6).max(0.);
+            let (sin, cos) = (angular * after).sin_cos();
+            let left = 10. * (-decay * after).exp();
+            let step = if t < 9.5e-6 { 0. } else { 10. };
+            let out = step - step / 10. * left * (cos + decay / angular * sin);
+            let current = left * sin / (angular * 100e-6);
+            worst = worst.max((volts_at(&run, t, "out") - out).abs());
+            // The resonance has an impedance of 10 ohm.
+            worst = worst.max(10. * (amps_at(&run, t, "L1") - current).abs());
         }
-        for (ia, ib) in a.amperes.iter().zip(&b.amperes) {
-            assert!((ia.1.into_base() - ib.1.into_base()).abs() < 1e-12);
-        }
+        assert!(worst < limit, "{relative} {worst}");
     }
-    assert!(nl.residual_amperes.into_base() < 1e-12);
-    assert!(nl.residual_volts.into_base() < 1e-12);
 }
 
 #[test]
@@ -341,6 +351,29 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
         net.transient_with(bad_spec, NewtonOptions::default())
             .is_err()
     );
+
+    // An accuracy without an absolute part leaves a voltage of zero no error at all.
+    let spec = TranSpec {
+        step: 1e-6,
+        stop: 1e-3,
+        start: 0.,
+        max_step: None,
+    };
+    for accuracy in [
+        TransientAccuracy {
+            voltage_absolute: volt(0.),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            relative: Dimensionless::from_base(f64::NAN),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            net.transient_within(spec, NewtonOptions::default(), accuracy),
+            Err(NonlinearError::Linear(MnaError::InvalidOptions))
+        ));
+    }
 
     // 4. Budget exhaustion fails closed with Convergence.
     let mut net_hard =
