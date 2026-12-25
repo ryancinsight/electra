@@ -1,28 +1,70 @@
 use super::Supernodes;
-use crate::analysis::dc::{Excitation, Point, voltage};
-use crate::analysis::excitation::CurrentSum;
+use crate::analysis::dc::{Excitation, NetworkSolution, voltage};
+use crate::analysis::excitation::{CurrentSum, PotentialSum};
 use crate::{Circuit, DcResult, ElectricCurrent, ElectricPotential, SolveError, SolveOptions};
 
 impl Supernodes<'_> {
-    pub(in crate::analysis::dc) fn project(
+    /// Set each original node voltage from the potential of its group, with one rounding.
+    pub(in crate::analysis::dc) fn round(
+        &self,
+        solution: &NetworkSolution<'_>,
+        output: &mut DcResult<'_>,
+    ) {
+        let nodes = self.forest.group.iter().zip(&self.offsets.values);
+        for ((_, v), (&group, &offset)) in output.volts.iter_mut().zip(nodes) {
+            *v = solution.point.potentials[group] + offset;
+        }
+    }
+
+    /// Set each original node to its offset from a root at zero, without loss.
+    pub(in crate::analysis::dc) fn start(&mut self, output: &mut DcResult<'_>) {
+        for ((_, v), &offset) in output.volts.iter_mut().zip(&self.offsets.values) {
+            *v = offset;
+        }
+        self.low.fill(ElectricPotential::default());
+    }
+
+    /// Add the potential of each group to its nodes, and keep what the rounding leaves out.
+    pub(in crate::analysis::dc) fn add(
+        &mut self,
+        solution: &NetworkSolution<'_>,
+        output: &mut DcResult<'_>,
+    ) {
+        let nodes = self.forest.group.iter().zip(&mut self.low);
+        for ((_, v), (&group, low)) in output.volts.iter_mut().zip(nodes) {
+            let mut sum = PotentialSum::from(*v);
+            for part in solution.potential(group) {
+                sum.add(part);
+            }
+            sum.add(*low);
+            [*v, *low] = sum.parts();
+        }
+    }
+
+    /// Find the original currents. `SPLIT` adds the second parts of the voltages to the drops.
+    /// Returns whether every root conserves current. If not, `missing` holds the difference.
+    pub(in crate::analysis::dc) fn balance<const SPLIT: bool>(
         &mut self,
         c: &Circuit,
-        point: &Point,
         excitation: Excitation,
         options: SolveOptions,
         output: &mut DcResult<'_>,
-    ) -> Result<Option<ElectricCurrent>, SolveError> {
-        for (node, (_, v)) in output.volts.iter_mut().enumerate() {
-            *v = point.potentials[self.forest.group[node]] + self.offsets.values[node];
-            if !v.as_base().is_finite() {
-                return Err(SolveError::Arithmetic);
-            }
+    ) -> Result<bool, SolveError> {
+        if output.volts.iter().any(|(_, v)| !v.as_base().is_finite()) {
+            return Err(SolveError::Arithmetic);
         }
         self.imbalance.fill(CurrentSum::default());
         for (index, ((_, out), p)) in output.amperes.iter_mut().zip(&c.parts).enumerate() {
             if let Some(current) = p.passive_current(
                 c,
-                |a, b| output.volts[a].1 - output.volts[b].1,
+                |a, b| {
+                    let drop = output.volts[a].1 - output.volts[b].1;
+                    if SPLIT {
+                        drop + (self.low[a] - self.low[b])
+                    } else {
+                        drop
+                    }
+                },
                 index,
                 excitation,
             ) {
@@ -68,28 +110,28 @@ impl Supernodes<'_> {
             }
         }
         output.residual_amperes = max;
-        output.sweeps = point.sweeps;
         if max <= options.absolute {
-            return Ok(None);
+            return Ok(true);
         }
-        self.scale.fill(ElectricCurrent::default());
+        // Collect the scales in the same storage first.
+        self.missing.fill(ElectricCurrent::default());
         for (p, &(_, current)) in c.parts.iter().zip(&output.amperes) {
             for node in [p.positive, p.negative] {
                 let group = self.forest.group[node];
                 if self.forest.roots[group] == node {
-                    self.scale[group] += current.abs();
+                    self.missing[group] += current.abs();
                 }
             }
         }
         let mut accepted = true;
         for (group, &root) in self.forest.roots.iter().enumerate().skip(1) {
-            let scale = self.scale[group];
+            let (scale, leaving) = (self.missing[group], self.imbalance[root].value());
             if !scale.as_base().is_finite() {
                 return Err(SolveError::Arithmetic);
             }
-            accepted &=
-                self.imbalance[root].value().abs() <= options.absolute + scale * options.relative;
+            accepted &= leaving.abs() <= options.absolute + scale * options.relative;
+            self.missing[group] = -leaving;
         }
-        Ok((!accepted).then_some(max))
+        Ok(accepted)
     }
 }

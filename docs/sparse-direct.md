@@ -37,7 +37,7 @@ The check used 1,500 random circuits of 2 to 7 nodes above ground with resistors
 
 Three more sets of the same kind gave a largest error of 1.1e-8, and 4 of their 3,409 solvable circuits were rejected by the rank check described below. The remaining error comes from rounding each conductance, which very high gains can amplify.
 
-A later set of 600 random passive circuits, with resistors from 10 µΩ to 100 MΩ and one or two voltage sources, compares the reduced solver before and after its change to conjugate gradients. Gauss–Seidel solved 458 and conjugate gradients solve 549. The direct solver solves all 600. The rest fail because the current through a very small resistance cannot be checked to 1e-12 A from node voltages that are rounded to one number.
+A later set of 600 random passive circuits, with resistors from 10 µΩ to 100 MΩ and one or two voltage sources, compares the reduced solver before and after its change to conjugate gradients. Gauss–Seidel solved 458. The conjugate gradients solve all 600, as the direct solver does, because they keep the digits below the rounding of each node voltage. The reduced solver stops at the current tolerance, so its results are less exact: its largest voltage error is 3.4e-7 of the largest voltage, and that of the direct solver is 1.6e-10.
 
 Tests repeat four of these circuits against their exact solutions.
 
