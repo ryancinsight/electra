@@ -287,11 +287,16 @@ fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<F
         Passive::Inductor => "inductors",
     };
     let message = format!(
-        "The {what} in {} with the same ratings have {} values: {}.",
+        "The {what} in {} with the same {} have {} values: {}.",
         if group.footprint.is_empty() {
             "an unnamed footprint"
         } else {
             group.footprint
+        },
+        if group.kind == Passive::Capacitor && group.spec.voltage.is_none() {
+            "voltage"
+        } else {
+            "ratings"
         },
         values.len(),
         list(&mut values.iter().copied()),

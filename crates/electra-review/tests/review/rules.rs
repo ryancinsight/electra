@@ -529,9 +529,9 @@ fn one_value_on_several_lines_is_brought_together() {
     assert_eq!(found[0].advice, "Use '4k7' for all of them.");
 
     // A field that only one of them has can name another part.
-    let odd = |order: [usize; 2]| {
+    let odd = |field, order: [usize; 2]| {
         let part = |sheet: Sheet, k: usize| {
-            let fields = [("Footprint", R0402), ("LCSC", "C99999")];
+            let fields = [("Footprint", R0402), (field, "C99999")];
             let [r, a, b] = ["R", "A", "B"].map(|name| format!("{name}{k}"));
             let pins = [("1", "~", a.as_str()), ("2", "~", b.as_str())];
             sheet.part(&r, ["10K", "10k"][k], &fields[..2 - k], &pins)
@@ -539,7 +539,9 @@ fn one_value_on_several_lines_is_brought_together() {
         part(part(sheet(), order[0]), order[1]).check(rule, "")
     };
     for order in [[0, 1], [1, 0]] {
-        assert_eq!(odd(order)[0].verdict, Verdict::Review);
+        for field in ["LCSC", "Datasheet", "Description"] {
+            assert_eq!(odd(field, order)[0].verdict, Verdict::Review, "{field}");
+        }
     }
 
     // The better part replaces the plain one, and that needs a look at the price.
