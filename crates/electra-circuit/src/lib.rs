@@ -12,11 +12,15 @@ pub mod tolerance;
 pub mod transient;
 use aequitas::systems::si::dimensions;
 pub use aequitas::systems::si::quantities::{
-    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
+    ElectricalImpedance, Inductance, Time,
 };
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::mna::{direct, nonlinear};
-pub use analysis::{DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
+pub use analysis::{
+    DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange, TranError,
+    TranSample, TranSpec, Transient,
+};
 use electra_network::Branch;
 /// Electrical convergence limits measured in amperes and dimensionless relative error.
 /// ```compile_fail
@@ -29,18 +33,23 @@ pub type SolveError = electra_network::Error<dimensions::ElectricCurrent>;
 pub use netlist::ac::{AcDeck, AcSystem, parse_ac};
 pub use netlist::{FileError, ParseError, parse, parse_file};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Element {
     Controlled(usize),
     Resistor { branch: usize },
     Current { amperes: ElectricCurrent },
     Voltage { volts: ElectricPotential },
+    Capacitor { farads: Capacitance },
+    Inductor { henries: Inductance },
 }
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Part {
     positive: usize,
     negative: usize,
     element: Element,
+    /// Index into `Circuit::waveforms` for a SIN, PULSE or PWL specification on
+    /// an independent source. Kept as an index so `Part` stays `Copy`.
+    waveform: Option<usize>,
 }
 
 type Resistor = Branch<dimensions::ElectricConductance>;
@@ -53,9 +62,11 @@ pub struct Circuit {
     part_names: names::Names,
     constraints: constraints::Constraints,
     sweep: Option<analysis::sweep::SweepPlan>,
+    tran: Option<analysis::tran::TranSpec>,
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<device::Controlled>,
+    waveforms: Vec<netlist::waveform::Waveform>,
 }
 
 impl Circuit {
@@ -70,14 +81,40 @@ impl Circuit {
         self.title.as_deref()
     }
 
+    /// Transient analysis specification from the deck's `.tran` directive or
+    /// `.control` `tran` command, if any.
+    pub fn tran_spec(&self) -> Option<TranSpec> {
+        self.tran
+    }
+
     /// Whether DC analysis requires the general modified nodal solver.
     pub fn requires_mna(&self) -> bool {
         !self.controlled.is_empty()
+            || self
+                .parts
+                .iter()
+                .any(|p| matches!(p.element, Element::Inductor { .. }))
+    }
+
+    /// The parts with their values and without names, for a solver that changes the values.
+    fn values(&self) -> Self {
+        Self {
+            title: None,
+            names: names::Names::default(),
+            part_names: names::Names::default(),
+            constraints: constraints::Constraints::General,
+            sweep: None,
+            tran: None,
+            branches: self.branches.clone(),
+            parts: self.parts.clone(),
+            controlled: self.controlled.clone(),
+            waveforms: Vec::new(),
+        }
     }
 
     fn voltage_output(&self, part: &Part) -> bool {
         match part.element {
-            Element::Voltage { .. } => true,
+            Element::Voltage { .. } | Element::Inductor { .. } => true,
             Element::Controlled(i) => self.controlled[i].voltage_output(),
             _ => false,
         }

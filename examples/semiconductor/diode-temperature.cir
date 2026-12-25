@@ -1,0 +1,26 @@
+Electra nominal junction temperature sweep at fixed current and voltage
+Iload 0 a 1m
+D1 a 0 silicon
+Vbias b 0 0.45
+D2 b 0 silicon
+D3 b 0 custom
+VC c 0 1
+VB base 0 0.55
+VE e 0 0
+Q1 c base e ideal
+.model ideal NPN(IS=1e-14 BF=100 BR=2 TNOM=27 EG=1.11 XTI=3)
+.model silicon D(IS=1e-14 N=1 TNOM=27 EG=1.11 XTI=3)
+.model custom D(IS=2e-12 N=1.6 TNOM=40 EG=0.69 XTI=2)
+.options gmin=1e-24 reltol=1e-10 abstol=1e-24 vntol=1e-13
+.control
+save v(a) @d1[gd] @d2[id] @d2[gd] @d3[id] @d3[gd] i(VC) i(VB) i(VE)
+dc temp -35 125 20
+set wr_singlescale
+set numdgt=16
+let ic = -i(VC)
+let ib = -i(VB)
+let ie = -i(VE)
+wrdata diode-temperature.dat v(a) @d1[gd] @d2[id] @d2[gd] @d3[id] @d3[gd] ic ib ie
+quit
+.endc
+.end

@@ -65,9 +65,16 @@ impl Pattern {
         })
     }
 
+    /// Set every entry to zero and expect the first stamp again.
+    pub fn clear(&mut self) {
+        self.values.fill(0.);
+        self.next = 0;
+    }
+
     /// Keep the stamps so far for every later matrix.
     pub fn hold(&mut self) {
-        self.held = (self.values.clone(), self.next);
+        self.held.0.clone_from(&self.values);
+        self.held.1 = self.next;
     }
 
     /// Return to the stamps that were held and expect the first one after them.
@@ -89,7 +96,7 @@ impl Pattern {
     }
 
     /// The entries that are not zero.
-    pub fn rows(&self) -> Result<Rows, MnaError> {
+    pub(in crate::analysis::mna) fn rows(&self) -> Result<Rows, MnaError> {
         let order = self.ends.len() - 1;
         let mut ends = filled(order + 1, 0_usize)?;
         let mut entries = Vec::new();
@@ -118,6 +125,32 @@ pub(in crate::analysis) struct Replay {
     value: [Vec<f64>; 2],
     pivots: Vec<f64>,
     work: Vec<f64>,
+}
+
+impl Clone for Replay {
+    fn clone(&self) -> Self {
+        Self {
+            steps: self.steps.clone(),
+            place: self.place.clone(),
+            ends: self.ends.clone(),
+            index: [self.index[0].clone(), self.index[1].clone()],
+            value: [self.value[0].clone(), self.value[1].clone()],
+            pivots: self.pivots.clone(),
+            work: self.work.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.steps.clone_from(&source.steps);
+        self.place.clone_from(&source.place);
+        self.ends.clone_from(&source.ends);
+        self.index[0].clone_from(&source.index[0]);
+        self.index[1].clone_from(&source.index[1]);
+        self.value[0].clone_from(&source.value[0]);
+        self.value[1].clone_from(&source.value[1]);
+        self.pivots.clone_from(&source.pivots);
+        self.work.clone_from(&source.work);
+    }
 }
 
 impl Replay {
@@ -253,6 +286,33 @@ impl Replay {
         }
     }
 
+    /// `y` with `transpose(A) y = c`.
+    pub fn solve_transpose(&mut self, c: &[f64], y: &mut [f64]) {
+        let work = &mut self.work;
+        let entries = |part: usize, at: usize| {
+            let range = self.ends[at][part]..self.ends[at + 1][part];
+            let index = self.index[part][range.clone()].iter();
+            index.zip(&self.value[part][range])
+        };
+        for (value, step) in work.iter_mut().zip(&self.steps) {
+            *value = c[step[1] as usize];
+        }
+        for at in 0..self.steps.len() {
+            let lead = work[at] / self.pivots[at];
+            work[at] = lead;
+            for (&k, v) in entries(1, at) {
+                work[k as usize] -= v * lead;
+            }
+        }
+        for (at, step) in self.steps.iter().enumerate().rev() {
+            let lead = work[at];
+            y[step[0] as usize] = lead;
+            for (&k, v) in entries(0, at) {
+                work[k as usize] -= v * lead;
+            }
+        }
+    }
+
     /// Number of entries in both factors besides the pivots.
     #[cfg(test)]
     fn entries(&self) -> usize {
@@ -319,6 +379,17 @@ mod tests {
             .collect()
     }
 
+    fn transposed(a: &Pattern, x: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.; x.len()];
+        for (row, x) in x.iter().enumerate() {
+            let (columns, values) = a.row(row);
+            for (&j, v) in columns.iter().zip(values) {
+                out[j as usize] += v * x;
+            }
+        }
+        out
+    }
+
     #[test]
     fn new_values_solve_with_the_first_order() {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
@@ -332,6 +403,10 @@ mod tests {
                 let want: Vec<f64> = (0..order).map(|_| draw(&mut seed) - 0.5).collect();
                 let mut got = vec![0.; order];
                 factor.solve(&product(&a, &want), &mut got);
+                for (got, want) in got.iter().zip(&want) {
+                    assert!((got - want).abs() < 1e-10, "{side} {got} {want}");
+                }
+                factor.solve_transpose(&transposed(&a, &want), &mut got);
                 for (got, want) in got.iter().zip(&want) {
                     assert!((got - want).abs() < 1e-10, "{side} {got} {want}");
                 }

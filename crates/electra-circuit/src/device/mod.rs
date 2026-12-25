@@ -17,6 +17,16 @@ impl Controlled {
         matches!(self, Self::VoltageGain(..) | Self::Transresistance(..))
     }
 
+    /// The same law with its coefficient multiplied by a factor.
+    pub fn scaled(self, factor: f64) -> Self {
+        match self {
+            Self::VoltageGain(pair, k) => Self::VoltageGain(pair, k * factor),
+            Self::Transconductance(pair, g) => Self::Transconductance(pair, g * factor),
+            Self::CurrentGain(s, k) => Self::CurrentGain(s, k * factor),
+            Self::Transresistance(s, r) => Self::Transresistance(s, r * factor),
+        }
+    }
+
     pub fn response(
         self,
         drop: impl Fn(usize, usize) -> ElectricPotential,

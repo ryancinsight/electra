@@ -494,14 +494,14 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.9.21"
+version = "0.10.0"
 dependencies = [
  "aequitas 0.14.0",
 ]
 
 [[package]]
 name = "electra-board-field"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "aequitas 0.14.0",
  "electra-ac",

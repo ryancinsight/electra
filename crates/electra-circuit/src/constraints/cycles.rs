@@ -2,8 +2,9 @@
 use super::{
     error::{VoltageError, VoltageFault},
     forest::TreeEdge,
+    ideal_volts,
 };
-use crate::{ElectricPotential, Element, Part};
+use crate::{ElectricPotential, Part};
 
 pub(super) fn diagnose(
     n: usize,
@@ -19,9 +20,7 @@ pub(super) fn diagnose(
     }
     for &index in chords {
         let part = &parts[index];
-        let Element::Voltage { volts } = part.element else {
-            unreachable!()
-        };
+        let volts = ideal_volts(part.element).expect("cycle chord is a voltage-defined branch");
         let (mut a, mut b) = (part.positive, part.negative);
         // Parallel sources assert the very same difference. Equality needs no summation tolerance.
         let direct = parent[a]
@@ -29,12 +28,7 @@ pub(super) fn diagnose(
             .or_else(|| parent[b].filter(|e| e.parent == a));
         if let Some(edge) = direct {
             let p = &parts[edge.source];
-            let Element::Voltage {
-                volts: reference, ..
-            } = p.element
-            else {
-                unreachable!()
-            };
+            let reference = ideal_volts(p.element).expect("tree edge is a voltage-defined branch");
             let implied = p.step_to(a, reference);
             if implied != volts {
                 return VoltageError {
@@ -59,9 +53,7 @@ pub(super) fn diagnose(
             let node = if side_a { &mut a } else { &mut b };
             let edge = parent[*node].expect("cycle endpoints have the same tree root");
             let p = &parts[edge.source];
-            let Element::Voltage { volts, .. } = p.element else {
-                unreachable!()
-            };
+            let volts = ideal_volts(p.element).expect("tree edge is a voltage-defined branch");
             let step = p.step_to(*node, volts);
             let term = if side_a { step } else { -step };
             let next = sum + term;

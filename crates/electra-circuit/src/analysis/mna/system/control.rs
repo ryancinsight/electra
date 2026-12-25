@@ -41,7 +41,11 @@ pub(super) struct Couplings {
 }
 
 impl Controlled {
-    fn unit_response(self, branches: &[(usize, ElectricCurrent)]) -> Result<SourceValue, MnaError> {
+    /// Output for one unit of its input. `unit` gives the current unit of a sensed branch.
+    fn unit_response(
+        self,
+        unit: impl Fn(usize) -> ElectricCurrent,
+    ) -> Result<SourceValue, MnaError> {
         let (response, active) = match self {
             Self::VoltageGain([a, b], _) if a == b => {
                 (SourceValue::Voltage(Default::default()), false)
@@ -51,12 +55,8 @@ impl Controlled {
             }
             Self::VoltageGain(_, k) => (SourceValue::Voltage(VOLT * k), k.into_base() != 0.),
             Self::Transconductance(_, g) => (SourceValue::Current(g * VOLT), g.into_base() != 0.),
-            Self::CurrentGain(s, k) => {
-                (SourceValue::Current(branches[s].1 * k), k.into_base() != 0.)
-            }
-            Self::Transresistance(s, r) => {
-                (SourceValue::Voltage(r * branches[s].1), r.into_base() != 0.)
-            }
+            Self::CurrentGain(s, k) => (SourceValue::Current(unit(s) * k), k.into_base() != 0.),
+            Self::Transresistance(s, r) => (SourceValue::Voltage(r * unit(s)), r.into_base() != 0.),
         };
         let value = match response {
             SourceValue::Voltage(v) => v.into_base(),
@@ -97,7 +97,7 @@ impl Couplings {
             _ => None,
         });
         for (p, law) in controls {
-            if let SourceValue::Current(i) = law.unit_response(branches)? {
+            if let SourceValue::Current(i) = law.unit_response(|s| branches[s].1)? {
                 for n in [p.positive, p.negative] {
                     if n != 0 {
                         units[n] = units[n].max(unit_for(i));
@@ -110,21 +110,34 @@ impl Couplings {
                 *u = ElectricCurrent::from_base(1.);
             }
         }
+        result.fill(c, units, |s| branches[s].1)?;
+        Ok(result)
+    }
+
+    /// Compute every term again from the gains of the circuit.
+    pub fn fill(
+        &mut self,
+        c: &Circuit,
+        units: &[ElectricCurrent],
+        unit: impl Fn(usize) -> ElectricCurrent,
+    ) -> Result<(), MnaError> {
+        self.currents.clear();
+        self.voltages.clear();
         let mut branch = 0;
         for p in &c.parts {
             if let Element::Controlled(i) = p.element {
                 let law = c.controlled[i];
                 let signal = law.signal(units.len());
-                match law.unit_response(branches)? {
+                match law.unit_response(&unit)? {
                     SourceValue::Current(i) if i == ElectricCurrent::default() => (),
                     SourceValue::Voltage(v) if v == Default::default() => (),
-                    SourceValue::Current(i) => result
+                    SourceValue::Current(i) => self
                         .currents
                         .push((Stamp::new(p.positive, p.negative, i, units)?, signal)),
                     SourceValue::Voltage(v) => {
                         let gain = (v / VOLT).into_base();
                         let unit = power_of_two(gain.abs()).max(1.);
-                        result.voltages.push(VoltageControl {
+                        self.voltages.push(VoltageControl {
                             row: units.len() + branch,
                             signal,
                             output_weight: 1. / unit,
@@ -135,6 +148,6 @@ impl Couplings {
             }
             branch += usize::from(c.voltage_output(p));
         }
-        Ok(result)
+        Ok(())
     }
 }

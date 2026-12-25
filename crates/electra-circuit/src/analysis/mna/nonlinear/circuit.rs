@@ -1,10 +1,12 @@
 //! Connection of devices to the nodes of a linear circuit.
 use super::device::Model;
 use super::solve::Session;
-use super::{NewtonOptions, NonlinearError, NonlinearPoint};
+use super::{NewtonOptions, NonlinearError, NonlinearPoint, SmallSignal, tran};
 use crate::names::Names;
 use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, PowerMosfet};
-use crate::{Circuit, ElectricalImpedance, Element, Part, Resistor};
+use crate::{
+    Circuit, ElectricalImpedance, Element, Part, Resistor, TranError, TranSpec, Transient,
+};
 use std::collections::{HashMap, HashSet};
 
 /// A device with the node of each terminal.
@@ -53,6 +55,11 @@ impl<'m> NonlinearCircuit<'m> {
         }
     }
 
+    /// The linear parts, with those that devices have added.
+    pub(crate) fn linear(&self) -> &Circuit {
+        &self.circuit
+    }
+
     fn node(&mut self, name: &str) -> usize {
         let fresh = self.circuit.names.len();
         let node = *self.nodes.entry(name.to_ascii_lowercase()).or_insert(fresh);
@@ -91,6 +98,7 @@ impl<'m> NonlinearCircuit<'m> {
             positive: outer,
             negative: inner,
             element: Element::Resistor { branch },
+            waveform: None,
         });
         inner
     }
@@ -186,5 +194,31 @@ impl<'m> NonlinearCircuit<'m> {
         let mut session = Session::new(self, options, None)?;
         session.run(None)?;
         Ok(session.point)
+    }
+
+    /// Linearize the circuit at its DC operating point for small-signal AC frequency analysis.
+    pub fn small_signal(
+        &self,
+        options: NewtonOptions,
+    ) -> Result<SmallSignal<'_, 'm>, NonlinearError> {
+        SmallSignal::new(self, options)
+    }
+
+    /// Run a transient simulation using the deck's `.tran` or `.control tran` directive.
+    pub fn transient(&self, options: NewtonOptions) -> Result<Transient, NonlinearError> {
+        let spec = self
+            .circuit
+            .tran
+            .ok_or(NonlinearError::Transient(TranError::MissingDirective))?;
+        tran::run(self, spec, options)
+    }
+
+    /// Run a transient simulation with an explicit [`TranSpec`].
+    pub fn transient_with(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+    ) -> Result<Transient, NonlinearError> {
+        tran::run(self, spec, options)
     }
 }

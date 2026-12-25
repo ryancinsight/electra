@@ -5,38 +5,11 @@
 use electra_circuit::nonlinear::{NewtonOptions, NonlinearCircuit, NonlinearError};
 use electra_circuit::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, DiodeModel, JunctionDiode, Mosfet, MosfetSpec, PerVolt,
-    Polarity, PowerMosfet, PowerMosfetSpec, SaturationLaw,
+    Polarity, PowerMosfet, PowerMosfetSpec,
 };
-use electra_circuit::{
-    Circuit, ElectricConductance, LinearSweep, MnaError, SourceValue, SweepRange, parse,
-};
+use electra_circuit::{ElectricConductance, LinearSweep, MnaError, SourceValue, SweepRange, parse};
 mod ngspice;
-use ngspice::{ampere, kelvin, number, ohm, volt};
-
-/// Default transistor whose data hold at the temperature that ngspice sees as 27 °C.
-fn room() -> BipolarSpec {
-    BipolarSpec {
-        law: SaturationLaw {
-            reference: kelvin(27.),
-            ..SaturationLaw::silicon()
-        },
-        ..Default::default()
-    }
-}
-
-/// Linear parts of an ngspice deck, with its sweep.
-fn linear(deck: &str) -> Circuit {
-    let cards = deck.lines().skip(1).filter(|line| {
-        let kind = line.as_bytes().first().map(u8::to_ascii_uppercase);
-        kind.is_some_and(|kind| b"RVIE".contains(&kind))
-    });
-    let sweep = deck.lines().find(|line| line.starts_with("dc ")).unwrap();
-    parse(&format!(
-        "{}\n.{sweep}",
-        cards.collect::<Vec<_>>().join("\n")
-    ))
-    .unwrap()
-}
+use ngspice::{ampere, amplifier, kelvin, linear, number, ohm, room, volt};
 
 /// Run the sweep of a deck and return the largest difference for each column. A column is
 /// the voltage of a node or the current of a source.
@@ -102,34 +75,7 @@ fn below<const N: usize>(worst: [f64; N], limits: [f64; N]) {
 
 #[test]
 fn two_stage_amplifier() {
-    let small = BipolarSpec {
-        saturation: ampere(6.7e-15),
-        gain: [number(416.), number(0.74)],
-        emission: [number(1.01), number(1.)],
-        early: [volt(74.), volt(20.)],
-        knee: [ampere(67e-3), ampere(0.1)],
-        leakage: [ampere(6.7e-15), ampere(2e-12)],
-        leakage_emission: [number(1.26), number(1.9)],
-        base_resistance: [ohm(30.), ohm(8.)],
-        collector_resistance: ohm(1.),
-        emitter_resistance: ohm(0.2),
-        ..room()
-    };
-    let large = BipolarSpec {
-        polarity: Polarity::P,
-        saturation: ampere(1.4e-15),
-        gain: [number(200.), number(4.98)],
-        early: [volt(116.), volt(30.)],
-        knee: [ampere(80e-3), ampere(f64::INFINITY)],
-        leakage: [ampere(1e-15), ampere(0.)],
-        leakage_emission: [number(1.36), number(2.)],
-        base_resistance: [ohm(10.), ohm(3.)],
-        crowding: ampere(50e-6),
-        collector_resistance: ohm(2.5),
-        emitter_resistance: ohm(0.1),
-        ..room()
-    };
-    let [small, large] = [small, large].map(|spec| Bipolar::new(&spec, kelvin(27.)).unwrap());
+    let [small, large] = amplifier().map(|spec| Bipolar::new(&spec, kelvin(27.)).unwrap());
     let mut net = NonlinearCircuit::new(linear(deck!("amplifier", ".cir")));
     net.bipolar("Q1", ["mid", "base", "lead"], &small).unwrap();
     net.bipolar("Q2", ["out", "mid", "top"], &large).unwrap();

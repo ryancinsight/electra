@@ -58,11 +58,18 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, Fabri
         if line.is_empty() {
             continue;
         }
+        // A percent sign is a common end mark.
+        if ended && line != "%" {
+            return Err(invalid(artifact, "command after the end of the file"));
+        }
         if let Some(comment) = line.strip_prefix(';') {
             if comment.trim() == "FORMAT={-:-/ absolute / metric / decimal}" {
                 decimal_format = true;
             }
             if let Some(value) = comment.trim().strip_prefix("#@! TF.FileFunction,") {
+                if plating.is_some() {
+                    return Err(invalid(artifact, "duplicate drill file function"));
+                }
                 plating = Some(if value.starts_with("Plated,") {
                     Plating::Plated
                 } else if value.starts_with("NonPlated,") {
@@ -163,6 +170,25 @@ mod tests {
                 .hole_count,
             2
         );
+    }
+
+    #[test]
+    fn nothing_follows_the_end_and_a_number_has_one_sign() {
+        for (from, to) in [
+            ("M30\n", "M30\nX1.0Y1.0\n"),
+            ("M30\n", "M30\n; note\n"),
+            ("X9.01Y3.3375", "X-+9.01Y3.3375"),
+            ("X9.01Y3.3375", "X+-9.01Y3.3375"),
+            ("PTH\n", "PTH\n; #@! TF.FileFunction,NonPlated,1,4,NPTH\n"),
+        ] {
+            let source = XNC_EXAMPLE.replace(from, to);
+            assert!(parse(&source, "fixture").is_err(), "{to}");
+        }
+        let signed = XNC_EXAMPLE.replace("X9.01Y3.3375", "X+9.01Y-3.3375");
+        let holes = parse(&signed, "signs").unwrap();
+        assert_eq!(holes[0].position, Point::new(9_010_000, -3_337_500));
+        // Some writers close the file with a percent sign.
+        assert!(parse(&format!("{XNC_EXAMPLE}%\n \n"), "end mark").is_ok());
     }
 
     #[test]

@@ -76,7 +76,12 @@ pub(crate) fn parse_placements(
                 format!("unsupported placement header `{line}`"),
             ));
         } else {
-            let fields = line.split_whitespace().collect::<Vec<_>>();
+            let mut fields = line.split_whitespace().collect::<Vec<_>>();
+            // The columns are padded with spaces, so an empty value leaves no field. The board
+            // snapshot requires every other name.
+            if fields.len() == 6 {
+                fields.insert(1, "");
+            }
             if fields.len() != 7 || !header {
                 return Err(invalid(
                     artifact,
@@ -217,6 +222,24 @@ mod tests {
     use super::*;
 
     const POS: &str = "### Printed by KiCad version 9.0.2\n## Unit = mm, Angle = deg.\n## Side : All\n# Ref Val Package PosX PosY Rot Side\nJ3 Dual Dual 32.0000 -18.0000 90.0000 bottom\n## End\n";
+
+    /// KiCad pads its columns with spaces, so an empty value leaves no field.
+    #[test]
+    fn a_row_without_a_value_keeps_its_other_fields() {
+        let named = parse_placements(POS, "placement.pos").unwrap();
+        let empty = POS.replace("J3 Dual Dual", "J3      Dual");
+        let empty = parse_placements(&empty, "placement.pos").unwrap();
+        assert_eq!(empty[0].value, "");
+        let restored = Placement {
+            value: "Dual".to_owned(),
+            ..empty[0].clone()
+        };
+        assert_eq!(restored, named[0]);
+        for fields in ["J3", "J3 Dual Dual Dual"] {
+            let row = POS.replace("J3 Dual Dual", fields);
+            assert!(parse_placements(&row, "placement.pos").is_err());
+        }
+    }
 
     #[test]
     fn rejects_wrong_units_side_and_bom_quantity() {

@@ -62,7 +62,7 @@ fn trace(geometry: Geometry, bom: [Part; 2]) -> Vec<Complex64> {
         )
         .expect("invariant: enumerated parts are passive")
     });
-    let bank = CapacitorBank::new(&branches);
+    let bank = CapacitorBank::of(&branches);
     GRID.map(|hz| {
         let frequency = Frequency::from_base(hz);
         let PortImpedance::Finite(bank) = bank
@@ -103,26 +103,22 @@ fn barrel(outer: f64, plating: f64, hz: f64) -> Complex64 {
 }
 
 fn independent(geometry: Geometry, bom: [Part; 2], hz: f64) -> Complex64 {
-    // Outer circle minus inner circle of the barrel.
-    let bore = geometry.0 - 2.0 * 20e-6;
-    let copper = std::f64::consts::FRAC_PI_4 * (geometry.0 * geometry.0 - bore * bore);
-    let resistance = 2.0 * RHO * 1.6e-3 / copper;
     let inductance =
         1.256_637_061_27e-6 / std::f64::consts::PI * 1.6e-3 * (geometry.1 / geometry.0).acosh();
     let omega = std::f64::consts::TAU * hz;
+    let copper = barrel(0.5 * geometry.0, 20e-6, hz) * (2. * 1.6e-3);
     let admittance = bom.into_iter().fold(Complex64::default(), |sum, part| {
         let z = Complex64::new(
-            part.1 + resistance,
-            omega * (part.2 + inductance) - (omega * part.0).recip(),
+            part.1 + copper.re,
+            omega * (part.2 + inductance) + copper.im - (omega * part.0).recip(),
         );
         let norm = z.re * z.re + z.im * z.im;
         sum + Complex64::new(z.re / norm, -z.im / norm)
     });
     let norm = admittance.re * admittance.re + admittance.im * admittance.im;
-    let feed = barrel(0.5 * geometry.0, 20e-6, hz) * (2. * 1.6e-3);
     Complex64::new(
-        admittance.re / norm + feed.re,
-        -admittance.im / norm + feed.im + omega * inductance,
+        admittance.re / norm + copper.re,
+        -admittance.im / norm + copper.im + omega * inductance,
     )
 }
 

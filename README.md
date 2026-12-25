@@ -1,6 +1,6 @@
 # Electra
 
-Electra is the Atlas project for electronic circuit simulation and PCB design. The headless solver supports linear DC resistor networks with independent sources and all four linear controlled-source families. The 0.2 roadmap increments add DC transfer sweeps, floating voltage sources, zero-volt current probes, typed hierarchical subcircuits and full modified nodal analysis for feedback circuits to the DC foundation. The 0.3 work includes loaded RC ladder response, resistor thermal noise, capacitor-bank input impedance with ESR and ESL, and coupled-winding and ideal-transformer response. The 0.4 work adds typed RC and RL transient steps. The v1 target is a native schematic-to-simulation-to-fabrication workflow with KiCad file interchange.
+Electra is the Atlas project for electronic circuit simulation and PCB design. The headless solver supports linear DC resistor networks with independent sources and all four linear controlled-source families. The 0.2 roadmap increments add DC transfer sweeps, floating voltage sources, zero-volt current probes, typed hierarchical subcircuits and full modified nodal analysis for feedback circuits to the DC foundation. The 0.3 work includes loaded RC ladder response, resistor thermal noise, capacitor-bank input impedance with ESR and ESL, and coupled-winding and ideal-transformer response. The 0.4 work adds typed RC/RL/RLC transient steps, switched-linear event-driven circuits (`transient::circuit`), and `.tran` / `electra tran` integration with `C`, `L` and `SIN`/`PULSE`/`PWL` waveforms. The v1 target is a native schematic-to-simulation-to-fabrication workflow with KiCad file interchange.
 
 Workspace 0.6.0 adds a Windows schematic editor with hierarchical channels, electrical rule checks, shared DC simulation and typed voltage/current plots. [Native editor guide](docs/native-editor.md)
 
@@ -81,7 +81,9 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 
 `electra_circuit::semiconductor` has typed diode, Gummel–Poon, level 1 MOSFET and power MOSFET models with their conductances and charges over temperature, and the reverse recovery and gate charge figures of a data sheet. They are compared with ngspice 42. [Models, limits and comparison](docs/semiconductor-models.md)
 
-`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves the DC bias and transfer curves by Newton's method. Device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
+`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves DC bias and transfer curves by Newton's method, operating-point small-signal AC sweeps (`small_signal`), and charge-conserving companion transients (`transient` / `transient_with`). Semiconductor device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
+
+`electra_circuit::tolerance::Study` runs seeded Monte Carlo, corner, extreme-value and sensitivity analyses of the DC values of these circuits. [Tolerance analysis](docs/circuit-tolerance.md)
 
 ## Conductor and dielectric loss
 

@@ -2,7 +2,7 @@
 use std::hash::{Hash, Hasher};
 
 /// Names in one allocation, addressed by position.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Names {
     text: String,
     ends: Vec<usize>,

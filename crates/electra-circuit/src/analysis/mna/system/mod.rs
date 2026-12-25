@@ -158,6 +158,26 @@ impl System {
         })
     }
 
+    /// Take new values of the same parts. Rows and branches keep their units.
+    pub fn refresh(&mut self, c: &Circuit) -> Result<(), MnaError> {
+        for (stamp, r) in self.resistors.iter_mut().zip(&c.branches) {
+            *stamp = Stamp::new(r.from, r.to, r.conductance * VOLT, &self.units)?;
+        }
+        let sources = &self.sources;
+        self.controls
+            .fill(c, &self.units, |s| sources[s].current_unit)
+    }
+
+    /// Weight of the output voltage in the row of a voltage-defined branch, which is not one
+    /// for a controlled source of high gain.
+    pub fn output_weight(&self, branch: usize) -> f64 {
+        let row = self.node_count() + branch;
+        let controls = &self.controls.voltages;
+        controls
+            .binary_search_by_key(&row, |v| v.row)
+            .map_or(1., |at| controls[at].output_weight)
+    }
+
     pub fn node_count(&self) -> usize {
         self.units.len()
     }

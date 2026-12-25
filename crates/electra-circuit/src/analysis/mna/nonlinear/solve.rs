@@ -2,11 +2,11 @@
 use super::circuit::{NonlinearCircuit, Placed};
 use super::device::{Load, Model};
 use super::{NewtonOptions, NonlinearError, NonlinearPoint};
-use crate::analysis::excitation::Excitation;
+use crate::analysis::excitation::{CurrentSum, Excitation};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::mna::system::{Refined, rank};
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
-use crate::{ElectricConductance, ElectricCurrent};
+use crate::{Circuit, ElectricConductance, ElectricCurrent};
 use athena_core::LinearOperator;
 
 /// Linear solutions of one attempt without a continuation.
@@ -36,8 +36,8 @@ impl<const N: usize> State<N> {
 }
 
 /// Everything that a step of Newton's method changes.
-struct Iterate {
-    x: Refined,
+pub(super) struct Iterate {
+    pub x: Refined,
     /// Whether the devices have a linearization yet.
     warm: bool,
     diodes: Vec<State<2>>,
@@ -198,17 +198,25 @@ enum Stop {
 
 pub(super) struct Session<'c, 'm> {
     net: &'c NonlinearCircuit<'m>,
-    system: System,
+    /// Values that replace those of the circuit, with the memory to assemble them.
+    pub values: Option<(Circuit, Vec<CurrentSum>)>,
+    pub system: System,
     drive: Drive,
     /// Right-hand side with the sources at full value, and scaled for a stage.
     rhs: [Vec<f64>; 2],
-    now: Iterate,
+    pub now: Iterate,
     /// The iterate before the present point.
     before: Iterate,
+    /// Reusable scratch iterate for `settle` and `rise` continuation stages.
+    saved: Iterate,
     /// Voltages that a stage holds the nodes at.
     held: Vec<f64>,
     matrix: Pattern,
-    factor: Option<Replay>,
+    pub factor: Option<Replay>,
+    /// Conductance that holds the nodes in the matrix of `factor`.
+    factored: Option<f64>,
+    /// Whether a matrix has needed another pivot order than the first one.
+    pub reordered: bool,
     residual: Vec<f64>,
     step: Vec<f64>,
     balance: Vec<Balance>,
@@ -268,13 +276,17 @@ impl<'c, 'm> Session<'c, 'm> {
         };
         Ok(Self {
             net,
+            values: None,
             drive,
             rhs: [rhs.clone(), rhs],
             before: rest.clone(),
+            saved: rest.clone(),
             now: rest,
             held: vec![0.; order],
             matrix,
             factor: None,
+            factored: None,
+            reordered: false,
             residual: vec![0.; order],
             step: vec![0.; order],
             balance: vec![Balance::default(); nodes],
@@ -289,6 +301,24 @@ impl<'c, 'm> Session<'c, 'm> {
             },
             system,
         })
+    }
+
+    /// Assemble the linear parts again from `values`.
+    pub fn refresh(&mut self, refresh_rhs: bool) -> Result<(), MnaError> {
+        let Some((circuit, sums)) = &mut self.values else {
+            return Ok(());
+        };
+        self.system.refresh(circuit)?;
+        self.factored = None;
+        let matrix = &mut self.matrix;
+        matrix.clear();
+        self.system.coefficients(|_, _, value| matrix.add(value));
+        matrix.hold();
+        if refresh_rhs {
+            self.system
+                .rhs_with(circuit, None, &mut self.rhs[0], sums)?;
+        }
+        Ok(())
     }
 
     pub fn run(&mut self, excitation: Excitation) -> Result<(), NonlinearError> {
@@ -333,15 +363,15 @@ impl<'c, 'm> Session<'c, 'm> {
     /// at the threshold of a trigger.
     fn settle(&mut self, excitation: Excitation) -> Result<(), Stop> {
         let [mut hold, most, least] = HOLDS;
-        let mut solved = self.before.clone();
-        self.now.clone_from(&solved);
+        self.saved.clone_from(&self.before);
+        self.now.clone_from(&self.saved);
         while hold > least {
-            self.held.copy_from_slice(&solved.x.head);
+            self.held.copy_from_slice(&self.saved.x.head);
             let start = self.used;
             let stage = Stage { sources: 1., hold };
             match self.newton(stage, STAGE, None) {
                 Ok(()) => {
-                    solved.clone_from(&self.now);
+                    self.saved.clone_from(&self.now);
                     hold *= match self.used - start {
                         0..=6 => 0.1,
                         7..=12 => 0.3,
@@ -349,7 +379,7 @@ impl<'c, 'm> Session<'c, 'm> {
                     };
                 }
                 Err(Stop::Lost(error)) => {
-                    self.now.clone_from(&solved);
+                    self.now.clone_from(&self.saved);
                     hold *= 8.;
                     if hold > most {
                         return Err(Stop::Lost(error));
@@ -375,7 +405,7 @@ impl<'c, 'm> Session<'c, 'm> {
             STAGE,
             None,
         )?;
-        let mut solved = self.now.clone();
+        self.saved.clone_from(&self.now);
         loop {
             let next: f64 = f64::min(at + step, 1.);
             let result = if next == 1. {
@@ -392,10 +422,10 @@ impl<'c, 'm> Session<'c, 'm> {
                 Ok(()) => {
                     at = next;
                     step *= 1.5;
-                    solved.clone_from(&self.now);
+                    self.saved.clone_from(&self.now);
                 }
                 Err(Stop::Lost(error)) => {
-                    self.now.clone_from(&solved);
+                    self.now.clone_from(&self.saved);
                     step *= 0.25;
                     if step < STEPS[1] {
                         return Err(Stop::Lost(error));
@@ -431,7 +461,9 @@ impl<'c, 'm> Session<'c, 'm> {
             self.solve(stage).map_err(|e| match e {
                 // Without controlled sources only a conductance beyond all others, as of an
                 // ideal junction far above its forward voltage, makes the rows dependent.
-                MnaError::RankDeficient if !self.system.controlled => Stop::Lost(None),
+                MnaError::RankDeficient if self.net.circuit.controlled.is_empty() => {
+                    Stop::Lost(None)
+                }
                 other => Stop::Lost(Some(other)),
             })?;
             let size = Refined::size(&self.step);
@@ -508,6 +540,16 @@ impl<'c, 'm> Session<'c, 'm> {
                 }
             }
         });
+        self.step[0] = 0.;
+        // Without devices the matrix of the last iteration still holds.
+        if net.ends.len() == 1
+            && self.factored == Some(stage.hold)
+            && let Some(factor) = &mut self.factor
+        {
+            factor.solve(&self.residual[1..], &mut self.step[1..]);
+            return Ok(());
+        }
+        self.factored = None;
         let matrix = &mut self.matrix;
         matrix.restore();
         for _ in 1..system.node_count() {
@@ -523,9 +565,12 @@ impl<'c, 'm> Session<'c, 'm> {
         };
         let factor = match factor {
             Some(factor) => factor,
-            None => Replay::new(matrix)?,
+            None => {
+                self.reordered = true;
+                Replay::new(matrix)?
+            }
         };
-        self.step[0] = 0.;
+        self.factored = Some(stage.hold);
         self.factor
             .insert(factor)
             .solve(&self.residual[1..], &mut self.step[1..]);
@@ -536,8 +581,9 @@ impl<'c, 'm> Session<'c, 'm> {
     fn check(&mut self, excitation: Excitation) -> Result<(), MnaError> {
         let (net, now) = (self.net, &self.now);
         let x = &now.x;
+        let circuit = self.values.as_ref().map_or(&net.circuit, |v| &v.0);
         self.point.linear.project(
-            &net.circuit,
+            circuit,
             &self.system,
             &x.head,
             |a, b| x.difference(a, b),
@@ -557,7 +603,7 @@ impl<'c, 'm> Session<'c, 'm> {
 
     /// Controlled sources can satisfy every equation without a unique solution.
     fn unique(&self) -> Result<(), MnaError> {
-        if self.system.controlled {
+        if !self.net.circuit.controlled.is_empty() {
             rank::independent(self.matrix.rows()?).map(drop)
         } else {
             Ok(())
