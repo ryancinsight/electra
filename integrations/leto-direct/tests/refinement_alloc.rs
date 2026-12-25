@@ -1,6 +1,6 @@
 //! Counting-allocator and KCL convergence tests for AC refinement caching (P1)
 //! and constant-allocation switching-time Newton solves (P5).
-use electra_ac::{Complex64, Frequency};
+use electra_ac::Frequency;
 use electra_circuit::{
     ElectricCurrent, ElectricPotential, ElectricalImpedance, parse, parse_ac,
     transient::{
@@ -111,7 +111,7 @@ fn prepared_ac_refinement_and_timing_newton_steps_perform_zero_per_round_allocat
 
         let mut prepared = ac::Prepared::new(&deck, f).unwrap();
         let system = deck.assemble(f).unwrap();
-        let currents: Vec<Complex64> = system.currents().map(|i| i.into_base()).collect();
+        let currents: Vec<_> = system.currents().collect();
         let mut volts: Vec<_> = deck
             .boundary()
             .iter()
