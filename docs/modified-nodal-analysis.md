@@ -46,7 +46,7 @@ The Python reference assembles a full matrix in exact rational arithmetic, solve
 | Nominal operating point | 2,368 | 4.796e−12 V | 4.992e−13 A | 0 |
 | Five-point transfer | 11,840 | 4.832e−12 V | 5.007e−13 A | 0 |
 
-Both flat and hierarchical decks met the probe gate at default and qualification settings. The gate is 1e−9 relative plus 1e−10 V or 1e−12 A absolute. Comparisons include CLI rounding. The reduced solver also passed at the qualification settings. At default settings it exceeded the same per-probe gate for 12 bias probes and 61 sweep probes per encoding.
+Both flat and hierarchical decks met the probe gate at default and qualification settings. The gate is 1e−9 relative plus 1e−10 V or 1e−12 A absolute. Comparisons include CLI rounding. The reduced solver passes at both settings too.
 
 Singular-case checks cover a floating component with zero excitation and incompatible or redundant ideal-source loops. A budget-limited run on a nonsingular divider reports Krylov termination. GMRES performs no LU pivot selections. Direct factorization and pivot diagnostics are tracked separately on the [checklist](checklist.md#v02).
 

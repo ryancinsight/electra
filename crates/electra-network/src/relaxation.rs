@@ -27,11 +27,24 @@ pub fn sweep<T: Copy, P, G, F, N>(
     Quantity<T, F>: Add<Output = Quantity<T, F>> + Div<Quantity<T, G>, Output = Quantity<T, P>>,
     N: IntoIterator<Item = (usize, Quantity<T, G>)>,
 {
+    sweep_with(potentials, rows, |potential| potential);
+}
+
+/// The sweep, with a last step on each new potential.
+pub(crate) fn sweep_with<T: Copy, P, G, F, N>(
+    potentials: &mut [Quantity<T, P>],
+    rows: impl IntoIterator<Item = RelaxationRow<G, F, N, T>>,
+    finish: impl Fn(Quantity<T, P>) -> Quantity<T, P>,
+) where
+    Quantity<T, G>: Mul<Quantity<T, P>, Output = Quantity<T, F>>,
+    Quantity<T, F>: Add<Output = Quantity<T, F>> + Div<Quantity<T, G>, Output = Quantity<T, P>>,
+    N: IntoIterator<Item = (usize, Quantity<T, G>)>,
+{
     for row in rows {
         let sum = row
             .neighbours
             .into_iter()
             .fold(row.source, |s, (j, g)| s + g * potentials[j]);
-        potentials[row.node] = sum / row.diagonal;
+        potentials[row.node] = finish(sum / row.diagonal);
     }
 }
