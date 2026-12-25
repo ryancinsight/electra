@@ -1,65 +1,108 @@
-//! Map the remaining sparse rows into Leto's bounded real pivoted LU.
+//! Map the remaining sparse rows into Leto's bounded real pivoted LU or a complex band.
 mod band;
 mod ordering;
 use super::Row;
-use crate::{PivotedLu, ac::block};
-use electra_ac::{Complex64, ElectricPotential};
+use crate::{
+    PivotedLu,
+    ac::{MOST_KEPT, block},
+};
+use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use std::error::Error;
 
+/// Factor of one connected part of the remaining rows.
+pub(super) struct Block {
+    /// Rows in the order of the factor.
+    nodes: Vec<usize>,
+    factor: Factor,
+}
+
+enum Factor {
+    Dense(PivotedLu),
+    Band(band::Factor),
+}
+
+/// Factor and solve each part. The parts are returned while `kept`, the count of their numbers,
+/// is below its bound.
 pub(super) fn solve(
     rows: &[Option<Row>],
+    currents: &[PhasorSum],
     free: &[usize],
     volts: &mut [ElectricPotential<Complex64>],
     limit: usize,
-) -> Result<(), Box<dyn Error>> {
+    kept: &mut usize,
+) -> Result<Option<Vec<Block>>, Box<dyn Error>> {
     let mut slots = vec![usize::MAX; rows.len()];
     let mut nodes = Vec::new();
+    let mut blocks = Some(Vec::new());
     for start in 0..rows.len() {
         if rows[start].is_none() || slots[start] != usize::MAX {
             continue;
         }
         ordering::visit(rows, start, &mut slots, &mut nodes);
-        if nodes.len() <= limit {
-            solve_block(rows, free, volts, &slots, &nodes)?;
+        let (factor, size) = if nodes.len() <= limit {
+            let order = 2 * nodes.len();
+            (Factor::Dense(dense(rows, &slots, &nodes)?), order * order)
         } else {
-            band::solve(rows, free, volts, &mut slots, &mut nodes)?;
+            let band = band::Factor::new(rows, &mut slots, &mut nodes)?;
+            let size = band.size();
+            (Factor::Band(band), size)
+        };
+        let block = Block {
+            nodes: std::mem::take(&mut nodes),
+            factor,
+        };
+        block.solve(currents, free, volts)?;
+        if *kept >= MOST_KEPT {
+            blocks = None;
+        }
+        if let Some(blocks) = &mut blocks {
+            *kept += size;
+            blocks.push(block);
         }
     }
-    Ok(())
+    Ok(blocks)
 }
 
-fn solve_block(
+impl Block {
+    pub(super) fn solve(
+        &self,
+        currents: &[PhasorSum],
+        free: &[usize],
+        volts: &mut [ElectricPotential<Complex64>],
+    ) -> Result<(), Box<dyn Error>> {
+        let totals = self.nodes.iter().map(|&node| currents[node].total());
+        match &self.factor {
+            Factor::Dense(lu) => {
+                let rhs: Vec<_> = totals.flat_map(|z| [z.re, z.im]).collect();
+                block::solve_pairs(lu, &rhs, |slot| free[self.nodes[slot]], volts)
+            }
+            Factor::Band(band) => {
+                let mut x: Vec<_> = totals.collect();
+                band.solve(&mut x)?;
+                for (&node, value) in self.nodes.iter().zip(x) {
+                    volts[free[node]] = ElectricPotential::from_base(value);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn dense(
     rows: &[Option<Row>],
-    free: &[usize],
-    volts: &mut [ElectricPotential<Complex64>],
     slots: &[usize],
     nodes: &[usize],
-) -> Result<(), Box<dyn Error>> {
-    let count = nodes.len();
-    let order = count * 2;
+) -> Result<PivotedLu, Box<dyn Error>> {
+    let order = nodes.len() * 2;
     let mut matrix = vec![0.; order * order];
-    let mut rhs = vec![0.; order];
-    for &node in nodes {
+    for (i, &node) in nodes.iter().enumerate() {
         let row = rows[node].as_ref().unwrap();
-        let i = slots[node];
         let d = row.diagonal.total();
         block::put(&mut matrix, order, i, i, d.re, d.im);
         for (&j, entry) in &row.edges {
             let z = entry.total();
             block::put(&mut matrix, order, i, slots[j], z.re, z.im);
         }
-        let b = row.rhs.total();
-        rhs[2 * i] = b.re;
-        rhs[2 * i + 1] = b.im;
     }
-    let mut x = vec![0.; order];
-    PivotedLu::from_values(order, matrix)?.solve(&rhs, &mut x)?;
-    for &node in nodes {
-        let i = 2 * slots[node];
-        if !x[i].is_finite() || !x[i + 1].is_finite() {
-            return Err("nonfinite AC core solution".into());
-        }
-        volts[free[node]] = ElectricPotential::from_base(Complex64::new(x[i], x[i + 1]));
-    }
-    Ok(())
+    Ok(PivotedLu::from_values(order, matrix)?)
 }

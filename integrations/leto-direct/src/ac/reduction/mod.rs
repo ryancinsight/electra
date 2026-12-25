@@ -9,7 +9,7 @@ use super::{
 };
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use electra_circuit::AcSystem;
-use recovery::{Recovery, Step};
+use recovery::{Link, Step};
 use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
@@ -18,10 +18,63 @@ use std::{
 #[derive(Default)]
 struct Row {
     diagonal: PhasorSum,
-    rhs: PhasorSum,
     edges: BTreeMap<usize, PhasorSum>,
 }
 
+pub(super) struct Factor {
+    scales: Vec<f64>,
+    steps: Vec<Step>,
+    cores: Vec<core::Block>,
+}
+
+impl Factor {
+    pub(super) fn solve(
+        &self,
+        currents: &[Complex64],
+        free: &[usize],
+        volts: &mut [ElectricPotential<Complex64>],
+    ) -> Result<(), Box<dyn Error>> {
+        let currents = forward(&self.scales, &self.steps, currents, free, volts)?;
+        for core in &self.cores {
+            core.solve(&currents, free, volts)?;
+        }
+        recover(&self.steps, &currents, free, volts)
+    }
+}
+
+/// Scale the currents of the rows and take them through the elimination.
+fn forward(
+    scales: &[f64],
+    steps: &[Step],
+    currents: &[Complex64],
+    free: &[usize],
+    volts: &mut [ElectricPotential<Complex64>],
+) -> Result<Vec<PhasorSum>, Box<dyn Error>> {
+    let mut sums = vec![PhasorSum::default(); free.len()];
+    for ((sum, &scale), &node) in sums.iter_mut().zip(scales).zip(free) {
+        let z = currents[node];
+        sum.add(Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?));
+    }
+    for step in steps {
+        step.forward(&mut sums, free, volts)?;
+    }
+    Ok(sums)
+}
+
+fn recover(
+    steps: &[Step],
+    currents: &[PhasorSum],
+    free: &[usize],
+    volts: &mut [ElectricPotential<Complex64>],
+) -> Result<(), Box<dyn Error>> {
+    for step in steps.iter().rev() {
+        step.recover(currents, free, volts)?;
+    }
+    Ok(())
+}
+
+/// Factor and solve one component. `kept` counts the numbers in the dense and band cores that
+/// stay in memory. Returns `None` if they reach their bound.
 pub(super) fn solve(
     system: &AcSystem,
     currents: &[Complex64],
@@ -29,8 +82,10 @@ pub(super) fn solve(
     slots: &[usize],
     volts: &mut [ElectricPotential<Complex64>],
     limit: usize,
-) -> Result<(), Box<dyn Error>> {
+    kept: &mut usize,
+) -> Result<Option<Factor>, Box<dyn Error>> {
     let mut rows = Vec::with_capacity(free.len());
+    let mut scales = Vec::with_capacity(free.len());
     let mut queue = VecDeque::new();
     for (slot, &node) in free.iter().enumerate() {
         let mut row = Row::default();
@@ -38,7 +93,7 @@ pub(super) fn solve(
         let normalize = |z: Complex64| -> Result<Complex64, Box<dyn Error>> {
             Ok(Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?))
         };
-        row.rhs.add(normalize(currents[node])?);
+        scales.push(scale);
         for (other, y) in system.row(node) {
             let value = normalize(y.into_base())?;
             if node == other {
@@ -78,8 +133,7 @@ pub(super) fn solve(
                     && rows[j].as_ref().unwrap().edges[&i].total() != Complex64::default()
             })
         {
-            let step = constraint::eliminate(i, &mut rows, &mut queue, free, volts)?;
-            steps.push(step);
+            steps.push(constraint::eliminate(i, &mut rows, &mut queue));
             remaining -= 2;
             continue;
         }
@@ -98,41 +152,49 @@ pub(super) fn solve(
             continue;
         }
         let row = rows[i].take().unwrap();
-        let mut edges = [None; 2];
-        for (dst, (&j, y)) in edges.iter_mut().zip(&row.edges) {
-            *dst = Some((j, y.total()));
+        let mut links = [None; 2];
+        for (link, (&j, y)) in links.iter_mut().zip(&row.edges) {
+            let incoming = rows[j].as_mut().unwrap().edges.remove(&i).unwrap().total();
+            *link = Some(Link {
+                slot: j,
+                out: y.total(),
+                factor: quotient(incoming, pivot)?,
+            });
         }
-        let rhs = row.rhs.total();
-        for &(j, _) in edges.iter().flatten() {
+        for &Link {
+            slot: j, factor, ..
+        } in links.iter().flatten()
+        {
             let neighbor = rows[j].as_mut().unwrap();
-            let incoming = neighbor.edges.remove(&i).unwrap().total();
-            let multiplier = quotient(incoming, pivot)?;
-            neighbor.rhs.add(-multiplier * rhs);
-            for &(k, y) in edges.iter().flatten() {
+            for &Link { slot: k, out, .. } in links.iter().flatten() {
                 let target = if j == k {
                     &mut neighbor.diagonal
                 } else {
                     neighbor.edges.entry(k).or_default()
                 };
-                target.add(-multiplier * y);
+                target.add(-factor * out);
             }
             requeue(j, neighbor, &mut queue);
         }
         remaining -= 1;
-        steps.push(Recovery::Scalar(Step {
+        steps.push(Step::Scalar {
             slot: i,
-            diagonal: pivot,
-            rhs,
-            edges,
-        }));
+            pivot,
+            links,
+        });
     }
-    if remaining > 0 {
-        core::solve(&rows, free, volts, limit)?;
-    }
-    for step in steps.into_iter().rev() {
-        step.apply(free, volts)?;
-    }
-    Ok(())
+    let sums = forward(&scales, &steps, currents, free, volts)?;
+    let cores = if remaining > 0 {
+        core::solve(&rows, &sums, free, volts, limit, kept)?
+    } else {
+        Some(Vec::new())
+    };
+    recover(&steps, &sums, free, volts)?;
+    Ok(cores.map(|cores| Factor {
+        scales,
+        steps,
+        cores,
+    }))
 }
 
 // A bounded-degree neighbor may now admit a stable leaf row interchange.

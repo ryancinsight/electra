@@ -18,6 +18,10 @@ impl Matrix {
         }
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn offset(&self, row: usize, column: usize) -> usize {
         debug_assert!(column + self.width >= row && column <= row + 2 * self.width);
         row * self.stride + (column + self.width - row)

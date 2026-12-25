@@ -1,4 +1,5 @@
 //! A componentwise backward-error check on the original complex equations.
+use super::SETTLED;
 use electra_ac::{Complex64, ElectricCurrent, ElectricPotential, Frequency, PhasorSum};
 use electra_circuit::{AcDeck, AcSystem};
 use std::error::Error;
@@ -58,6 +59,8 @@ pub(super) fn currents(
 pub(super) struct Balance {
     /// Injection that each free node still lacks. Zero at prescribed nodes.
     pub(super) missing: Vec<Complex64>,
+    /// Whether each node needs no correction.
+    pub(super) settled: Vec<bool>,
     /// Largest imbalance in amperes.
     pub(super) worst: f64,
     /// Largest imbalance relative to the tolerance of its node.
@@ -84,6 +87,7 @@ pub(super) fn physical(
         }
     })?;
     let (mut worst, mut error, mut failed) = (0_f64, 0_f64, None);
+    let mut settled = Vec::with_capacity(rows.len());
     let missing = rows
         .into_iter()
         .enumerate()
@@ -95,6 +99,7 @@ pub(super) fn physical(
             if !passes && failed.is_none() {
                 failed = Some((i, imbalance));
             }
+            settled.push(imbalance <= SETTLED * tolerance);
             worst = worst.max(imbalance);
             error = error.max(imbalance / tolerance);
             -outflow
@@ -102,6 +107,7 @@ pub(super) fn physical(
         .collect();
     Ok(Balance {
         missing,
+        settled,
         worst,
         error,
         failed,

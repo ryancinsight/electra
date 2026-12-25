@@ -11,71 +11,89 @@ use std::error::Error;
 struct Row {
     parent: Option<usize>,
     to_parent: Complex64,
+    /// Coefficient of this node in the row of its parent, then the multiplier that removes it.
     from_parent: Complex64,
     diagonal: PhasorSum,
-    rhs: PhasorSum,
+    scale: f64,
 }
 
-pub(super) fn try_solve(
-    system: &AcSystem,
-    currents: &[Complex64],
-    free: &[usize],
-    slots: &[usize],
-    volts: &mut [ElectricPotential<Complex64>],
-) -> Result<bool, Box<dyn Error>> {
-    let mut rows = vec![Row::default(); free.len()];
-    for (r, &i) in free.iter().enumerate() {
-        let scale = row_scale(system, i)?;
-        let normalize = |z: Complex64| -> Result<Complex64, Box<dyn Error>> {
-            Ok(Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?))
-        };
-        rows[r].rhs.add(normalize(currents[i])?);
-        for (j, y) in system.row(i) {
-            let c = slots[j];
-            let value = normalize(y.into_base())?;
-            match c.cmp(&r) {
-                std::cmp::Ordering::Equal => rows[r].diagonal.add(value),
-                std::cmp::Ordering::Less => {
-                    if rows[r].parent.replace(c).is_some() {
-                        return Ok(false);
+/// Eliminated rows. Each one depends on its parent only.
+pub(super) struct Factor(Vec<Row>);
+
+impl Factor {
+    /// `None` if the component is no tree or a pivot is too small for this order.
+    pub(super) fn new(
+        system: &AcSystem,
+        free: &[usize],
+        slots: &[usize],
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let mut rows = vec![Row::default(); free.len()];
+        for (r, &i) in free.iter().enumerate() {
+            let scale = row_scale(system, i)?;
+            rows[r].scale = scale;
+            for (j, y) in system.row(i) {
+                let c = slots[j];
+                let z = y.into_base();
+                let value = Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?);
+                match c.cmp(&r) {
+                    std::cmp::Ordering::Equal => rows[r].diagonal.add(value),
+                    std::cmp::Ordering::Less => {
+                        if rows[r].parent.replace(c).is_some() {
+                            return Ok(None);
+                        }
+                        rows[r].to_parent = value;
                     }
-                    rows[r].to_parent = value;
+                    std::cmp::Ordering::Greater => rows[c].from_parent = value,
                 }
-                std::cmp::Ordering::Greater => rows[c].from_parent = value,
             }
         }
-    }
-    for r in (1..rows.len()).rev() {
-        let row = rows[r];
-        let p = row
-            .parent
-            .expect("each non-root traversal node has an earlier neighbor");
-        let diagonal = row.diagonal.total();
-        if !pivot::accepts(diagonal, [row.from_parent]) {
-            return Ok(false);
+        for r in (1..rows.len()).rev() {
+            let row = rows[r];
+            let p = row
+                .parent
+                .expect("each non-root traversal node has an earlier neighbor");
+            let diagonal = row.diagonal.total();
+            if !pivot::accepts(diagonal, [row.from_parent]) {
+                return Ok(None);
+            }
+            let Ok(multiplier) = quotient(row.from_parent, diagonal) else {
+                return Ok(None);
+            };
+            rows[r].from_parent = multiplier;
+            rows[p].diagonal.add(-multiplier * row.to_parent);
         }
-        let Ok(multiplier) = quotient(row.from_parent, diagonal) else {
-            return Ok(false);
-        };
-        rows[p].diagonal.add(-multiplier * row.to_parent);
-        rows[p].rhs.add(-multiplier * row.rhs.total());
+        // A zero/nonfinite reduced root cannot be back-substituted.
+        Ok(pivot::accepts(rows[0].diagonal.total(), []).then_some(Self(rows)))
     }
-    // A zero/nonfinite reduced root cannot be back-substituted. Do not
-    // commit any voltages before checking the last pivot.
-    if !pivot::accepts(rows[0].diagonal.total(), []) {
-        return Ok(false);
-    }
-    for (r, row) in rows.iter().enumerate() {
-        let mut rhs = row.rhs;
-        if let Some(p) = row.parent {
-            rhs.add(-row.to_parent * volts[free[p]].into_base());
+
+    /// An error leaves some voltages changed. Recovery can fail for this order of the rows only.
+    pub(super) fn solve(
+        &self,
+        currents: &[Complex64],
+        free: &[usize],
+        volts: &mut [ElectricPotential<Complex64>],
+    ) -> Result<(), Box<dyn Error>> {
+        let mut sums = vec![PhasorSum::default(); free.len()];
+        for ((sum, row), &i) in sums.iter_mut().zip(&self.0).zip(free) {
+            let z = currents[i];
+            sum.add(Complex64::new(
+                scaled(z.re, row.scale)?,
+                scaled(z.im, row.scale)?,
+            ));
         }
-        let Ok(voltage) = quotient(rhs.total(), row.diagonal.total()) else {
-            // Recovery can fail for this ordering too. Reduction rebuilds
-            // from the original system and replaces every free voltage.
-            return Ok(false);
-        };
-        volts[free[r]] = ElectricPotential::from_base(voltage);
+        for (r, row) in self.0.iter().enumerate().rev() {
+            if let Some(p) = row.parent {
+                let share = -row.from_parent * sums[r].total();
+                sums[p].add(share);
+            }
+        }
+        for ((row, mut rhs), &i) in self.0.iter().zip(sums).zip(free) {
+            if let Some(p) = row.parent {
+                rhs.add(-row.to_parent * volts[free[p]].into_base());
+            }
+            let voltage = quotient(rhs.total(), row.diagonal.total())?;
+            volts[i] = ElectricPotential::from_base(voltage);
+        }
+        Ok(())
     }
-    Ok(true)
 }

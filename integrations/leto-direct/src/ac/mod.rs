@@ -7,12 +7,20 @@ mod residual;
 mod scaling;
 mod tree;
 use super::PivotedLu;
+use components::Components;
 use electra_ac::{Complex64, ElectricCurrent, ElectricPotential, Frequency};
 use electra_circuit::{AcDeck, AcSystem, direct::DirectFactor};
 use std::error::Error;
 
 /// Corrections for one frequency. Each one gains several digits, so two are usually enough.
 const MOST_CORRECTIONS: usize = 4;
+
+/// Largest component with a dense factor. Each voltage has two real unknowns.
+const DENSE_LIMIT: usize = PivotedLu::MAX_ORDER / 2;
+
+/// Numbers in dense and band factors that stay in memory for a correction, 32 MiB. A component
+/// beyond that is factored again.
+const MOST_KEPT: usize = 1 << 22;
 
 /// Part of the current tolerance that needs no further correction.
 const SETTLED: f64 = 1e-3;
@@ -58,27 +66,41 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
         .map(|v| v.unwrap_or_default())
         .collect();
     let injected: Vec<_> = system.currents().map(|i| i.into_base()).collect();
-    solve_components(deck, &system, &injected, &mut volts)?;
-    residual::check(&system, &injected, &volts)?;
+    let components = Components::new(deck, &system, DENSE_LIMIT)?;
+    let mut kept = 0;
+    let mut factors = Vec::new();
+    for free in components.iter() {
+        let slots = &components.slots;
+        factors.push(factor(
+            &system, &injected, free, slots, &mut volts, &mut kept,
+        )?);
+    }
     let mut low = Vec::new();
     let mut balance = residual::physical(deck, frequency, &volts, &low)?;
     for _ in 0..MOST_CORRECTIONS {
         if balance.error <= SETTLED {
             break;
         }
-        let mut correction = vec![ElectricPotential::default(); volts.len()];
-        solve_components(deck, &system, &balance.missing, &mut correction)?;
-        low.resize(volts.len(), ElectricPotential::default());
         let (mut better, mut rest) = (volts.clone(), low.clone());
-        for ((high, low), step) in better.iter_mut().zip(&mut rest).zip(correction) {
-            (*high, *low) = two_sum(*high, *low + step);
-        }
-        let next = residual::physical(deck, frequency, &better, &rest)?;
+        rest.resize(volts.len(), ElectricPotential::default());
+        // A correction outside the number range is no better than none.
+        let Ok(next) = correct(
+            &system,
+            &components,
+            &factors,
+            &balance,
+            &mut better,
+            &mut rest,
+        )
+        .and_then(|()| residual::physical(deck, frequency, &better, &rest)) else {
+            break;
+        };
         if next.error >= balance.error {
             break;
         }
         (volts, low, balance) = (better, rest, next);
     }
+    residual::check(&system, &injected, &volts)?;
     if let Some((node, imbalance)) = balance.failed {
         return Err(format!(
             "physical AC KCL failed at {} ({imbalance} A)",
@@ -91,6 +113,73 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
         residual: ElectricCurrent::from_base(balance.worst),
         low,
     })
+}
+
+/// Matrix of one component after elimination, for any number of currents.
+enum Factor {
+    Dense(block::Factor),
+    Tree(tree::Factor),
+    Reduced(reduction::Factor),
+}
+
+/// Factor one component and solve its voltages. `kept` counts the numbers of the dense and band
+/// factors in memory. Returns `None` once they reach their bound.
+fn factor(
+    system: &AcSystem,
+    currents: &[Complex64],
+    free: &[usize],
+    slots: &[usize],
+    volts: &mut [ElectricPotential<Complex64>],
+    kept: &mut usize,
+) -> Result<Option<Factor>, Box<dyn Error>> {
+    if free.len() <= DENSE_LIMIT {
+        let factor = block::Factor::new(system, free, slots)?;
+        factor.solve(currents, free, volts)?;
+        return Ok((*kept < MOST_KEPT).then(|| {
+            *kept += (2 * free.len()).pow(2);
+            Factor::Dense(factor)
+        }));
+    }
+    if let Some(factor) = tree::Factor::new(system, free, slots)?
+        && factor.solve(currents, free, volts).is_ok()
+    {
+        return Ok(Some(Factor::Tree(factor)));
+    }
+    let factor = reduction::solve(system, currents, free, slots, volts, DENSE_LIMIT, kept)?;
+    Ok(factor.map(Factor::Reduced))
+}
+
+/// Add the voltages that the missing currents cause to `high` and `low`.
+fn correct(
+    system: &AcSystem,
+    components: &Components,
+    factors: &[Option<Factor>],
+    balance: &residual::Balance,
+    high: &mut [ElectricPotential<Complex64>],
+    low: &mut [ElectricPotential<Complex64>],
+) -> Result<(), Box<dyn Error>> {
+    let mut step = vec![ElectricPotential::default(); high.len()];
+    let missing = &balance.missing;
+    // Keep no factor that is made again.
+    let mut full = MOST_KEPT;
+    for (free, known) in components.iter().zip(factors) {
+        if free.iter().all(|&node| balance.settled[node]) {
+            continue;
+        }
+        match known {
+            Some(Factor::Dense(factor)) => factor.solve(missing, free, &mut step)?,
+            Some(Factor::Tree(factor)) => factor.solve(missing, free, &mut step)?,
+            Some(Factor::Reduced(factor)) => factor.solve(missing, free, &mut step)?,
+            None => {
+                let slots = &components.slots;
+                factor(system, missing, free, slots, &mut step, &mut full)?;
+            }
+        }
+        for &node in free {
+            (high[node], low[node]) = two_sum(high[node], low[node] + step[node]);
+        }
+    }
+    Ok(())
 }
 
 /// The rounded sum and its rounding error, for both quadratures.
@@ -111,33 +200,75 @@ fn two_sum(
     )
 }
 
-/// Solve every free voltage for the given nodal currents. Prescribed entries stay as they are.
-fn solve_components(
-    deck: &AcDeck,
-    system: &AcSystem,
-    currents: &[Complex64],
-    volts: &mut [ElectricPotential<Complex64>],
-) -> Result<(), Box<dyn Error>> {
-    let dense_limit = PivotedLu::MAX_ORDER / 2;
-    components::visit(deck, system, dense_limit, |free, slots| {
-        if free.len() > dense_limit {
-            if !tree::try_solve(system, currents, free, slots, volts)? {
-                reduction::solve(system, currents, free, slots, volts, dense_limit)?;
-            }
-            return Ok(());
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write;
 
-        let block::Block { matrix, rhs } = block::Block::new(system, currents, free, slots)?;
-        let order = 2 * free.len();
-        let factor = PivotedLu::from_values(order, matrix)?;
-        let mut x = vec![0.; order];
-        factor.solve(&rhs, &mut x)?;
-        for (pair, &node) in x.chunks_exact(2).zip(free) {
-            if !pair[0].is_finite() || !pair[1].is_finite() {
-                return Err("nonfinite AC voltage".into());
-            }
-            volts[node] = ElectricPotential::from_base(Complex64::new(pair[0], pair[1]));
+    /// A component beyond the memory bound is factored again, with the same digits.
+    #[test]
+    fn a_kept_factor_corrects_like_a_new_one() {
+        let ladder = |nodes: usize| {
+            (1..nodes).fold(String::new(), |mut deck, i| {
+                writeln!(deck, "R{i} n{} n{i} {}\nC{i} n{i} 0 1u", i - 1, 1 + i % 3).unwrap();
+                deck
+            })
+        };
+        let mut mesh = String::new();
+        for (x, y) in (0..30).flat_map(|x| (0..6).map(move |y| (x, y))) {
+            let r = [1e-3, 0.1, 2.][(x + 2 * y) % 3];
+            writeln!(mesh, "Ra{x}_{y} n{x}_{y} n{}_{y} {r}", x + 1).unwrap();
+            writeln!(
+                mesh,
+                "Lb{x}_{y} n{x}_{y} n{x}_{} 1u\nC{x}_{y} n{x}_{y} 0 1n",
+                y + 1
+            )
+            .unwrap();
         }
-        Ok(())
-    })
+        for (kind, deck, drive) in [
+            ("dense", ladder(100), "n0"),
+            ("tree", ladder(300), "n0"),
+            ("ring", format!("{}Rc n299 n0 2\n", ladder(300)), "n0"),
+            ("mesh", mesh, "n0_0"),
+        ] {
+            let deck = format!("Vin in 0 AC 1\nRin in {drive} 1m\n{deck}");
+            let deck = electra_circuit::parse_ac(&deck).unwrap();
+            let frequency = Frequency::from_base(1e4);
+            let system = deck.assemble(frequency).unwrap();
+            let components = Components::new(&deck, &system, DENSE_LIMIT).unwrap();
+            let currents: Vec<_> = system.currents().map(|i| i.into_base()).collect();
+            let start: Vec<_> = deck
+                .boundary()
+                .iter()
+                .map(|v| v.unwrap_or_default())
+                .collect();
+            let run = |mut kept: usize| {
+                let mut volts = start.clone();
+                let slots = &components.slots;
+                let factors: Vec<_> = components
+                    .iter()
+                    .map(|free| {
+                        factor(&system, &currents, free, slots, &mut volts, &mut kept).unwrap()
+                    })
+                    .collect();
+                let mut low = vec![ElectricPotential::default(); volts.len()];
+                let mut balance = residual::physical(&deck, frequency, &volts, &low).unwrap();
+                balance.settled.fill(false);
+                correct(
+                    &system,
+                    &components,
+                    &factors,
+                    &balance,
+                    &mut volts,
+                    &mut low,
+                )
+                .unwrap();
+                (factors[0].is_some(), volts, low)
+            };
+            let (reused, again) = (run(0), run(MOST_KEPT));
+            assert!(reused.0, "{kind}");
+            assert_eq!(again.0, kind == "tree", "{kind}");
+            assert_eq!((reused.1, reused.2), (again.1, again.2), "{kind}");
+        }
+    }
 }
