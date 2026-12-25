@@ -829,6 +829,10 @@ fn zone(body: &str, names: &mut Names) -> Result<Option<(KicadZone, Option<&'sta
         // An area for the placement of parts is no copper.
         zone.keepout.get_or_insert_default();
     }
+    if zone.keepout.is_some() {
+        // An area without copper loses none.
+        omitted = None;
+    }
     // The keepout of a library footprint can name more layers than the board has.
     if let Some(error) = unknown.filter(|_| zone.keepout.is_none()) {
         return Err(error);

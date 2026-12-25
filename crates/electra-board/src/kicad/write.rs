@@ -26,13 +26,13 @@ fn outline(points: &[Point]) -> String {
     format!("(pts {})", points.join(" "))
 }
 
-fn rings(rings: KicadRings) -> &'static str {
-    match rings {
+fn rings(rings: KicadRings) -> Result<&'static str> {
+    Ok(match rings {
         KicadRings::All => "",
         KicadRings::Connected => " (remove_unused_layers yes) (keep_end_layers no)",
         KicadRings::ConnectedAndEnds => " (remove_unused_layers yes) (keep_end_layers yes)",
-        KicadRings::Ends => " (start_end_only yes)",
-    }
+        KicadRings::Ends => return Err(invalid("KiCad 9 has no rings at the ends of a hole only")),
+    })
 }
 
 impl KicadPcb {
@@ -40,8 +40,8 @@ impl KicadPcb {
     /// 10 reads too. The fills of the zones are as KiCad made them. A new fill takes the defaults
     /// of KiCad for what a [`KicadZone`](super::KicadZone) does not hold, such as round corners.
     ///
-    /// Fails if this would lose copper that [`omitted`](Self::omitted) lists, and for a layer
-    /// that is not declared. Drawings on other layers are not part of a [`KicadPcb`].
+    /// Fails if this would lose copper that [`omitted`](Self::omitted) lists, for rings that
+    /// KiCad 9 does not know ([`KicadRings::Ends`]), and for a layer that is not declared. Drawings on other layers are not part of a [`KicadPcb`].
     pub fn write(&self, out: &mut impl Write) -> Result<()> {
         if let Some(first) = self.omitted.first() {
             return Err(invalid(&format!(
@@ -134,7 +134,7 @@ impl KicadPcb {
                     quote(&pad.number),
                     pad.rotation_deg,
                     layers.join(" "),
-                    rings(pad.rings),
+                    rings(pad.rings)?,
                 )?;
             }
             writeln!(out, "  )")?;
@@ -177,7 +177,7 @@ impl KicadPcb {
                 mm(via.drill),
                 layer(via.from)?,
                 layer(via.to)?,
-                rings(via.rings),
+                rings(via.rings)?,
                 via.net
             )?;
         }

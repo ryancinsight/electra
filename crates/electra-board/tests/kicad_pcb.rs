@@ -379,6 +379,13 @@ fn rings_and_the_settings_of_a_fill_are_kept() {
     let text = std::str::from_utf8(&out).unwrap();
     // KiCad 9 draws a border around fills without this.
     assert!(text.contains("(filled_areas_thickness no) (fill yes "));
+    let ends =
+        with("(via (at 1 1) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\") (start_end_only yes))");
+    assert_eq!(ends.vias[1].rings, KicadRings::Ends);
+    assert!(ends.write(&mut Vec::new()).is_err());
+    let area = "(zone (net \"\") (layer \"F.Cu\") (keepout (tracks allowed)) (fill (mode hatch)) \
+                (polygon (pts (xy 0 0) (xy 9 0) (xy 0 9))))";
+    assert!(with(area).omitted.is_empty());
     let border = KicadPcb::parse(&text.replace("(filled_areas_thickness no)", "")).unwrap();
     assert!(
         border
