@@ -1,4 +1,5 @@
-//! Headless AC analysis of RC ladders, thermal noise, capacitor banks and coupled windings.
+//! Headless AC analysis of RC ladders, thermal noise, capacitor banks, coupled windings,
+//! lines with skin effect and dielectric loss, and piezoelectric ports.
 //!
 //! ```
 //! use electra_ac::{Capacitance, ElectricConductance, ElectricalImpedance, Frequency, RcLadder, Stage};
@@ -10,6 +11,8 @@
 //! assert!((point.magnitude().into_base() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-14);
 //! # Ok::<(), electra_ac::AcError>(())
 //! ```
+pub mod conductor;
+pub mod dielectric;
 mod error;
 pub mod interconnect;
 mod ladder;

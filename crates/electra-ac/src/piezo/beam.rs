@@ -34,21 +34,30 @@
 //! (YI)(L) phi'(L) = M_0 + M_p(L) E(L).
 //! ```
 //!
-//! The nonlinear boundary-value problem is solved exactly as in the
-//! source papers: the loads are ramped in pseudo-time steps, each step
-//! solves the linearised problem for the slope increment `Dphi`,
+//! With `n = (YI) phi' - M_p E`, the moment without its piezoelectric part, the
+//! problem needs no derivative of the piezoelectric moment:
 //!
 //! ```text
-//! d/ds [ (YI) Dphi' ] - P sin(phi) Dphi = -DP cos phi + d/ds [ D(M_p E) ],
-//! Dphi(0) = 0,   (YI)(L) Dphi'(L) = DM_0 + D(M_p(L) E(L)),
+//! phi' = (n + M_p E) / (YI),   n' = -P cos phi,   phi(0) = 0,   n(L) = M_0
+//! x' = cos phi,                w' = sin phi
 //! ```
 //!
-//! by shooting: `Dphi = u + c v` with `u`, `v` initial-value problems
-//! (particular with unit forcing data zeroed, homogeneous with unit
-//! initial moment) integrated with classical fourth-order Runge–Kutta,
-//! and `c` chosen to meet the tip-moment condition. Centreline
-//! coordinates follow from `x' = cos phi`, `w' = sin phi` by Simpson
-//! quadrature, as in the papers.
+//! The solver applies Newton's method to the state at all stations at once. Classical
+//! fourth-order Runge–Kutta carries the state and its exact derivative over each
+//! interval, and one sweep from the tip with one back to the clamp solves for the
+//! correction. Both sweeps are stable however strong the load is, unlike shooting from
+//! the clamp, whose errors grow like `exp(L sqrt(P / YI))`.
+//!
+//! Loads are raised from zero in as few increments as they need. The backward sweep
+//! also gives the second variation of the energy, and only stable equilibria are
+//! accepted. A step that is unstable, does not settle or turns the tip by more than
+//! 1.5 radians is halved. The solver thus follows the stable branch from the straight
+//! beam. Where this branch folds back and a real beam would snap, it returns
+//! [`BeamError::Config`], or a stable equilibrium beyond the fold if one lies within
+//! 1.5 radians.
+//!
+//! The source papers ramp the load through linearised increments instead, which leaves
+//! an error of first order in the increment.
 //!
 //! # Electrical drive: voltage is not field
 //!
@@ -86,8 +95,8 @@
 
 use aequitas::systems::si::quantities::{
     Angle, BeamFlexuralRigidity, ElasticModulus, ElectricDipoleMoment, ElectricFieldStrength,
-    ElectricPotential, Energy, Force, Length, LengthPerElectricPotential, SecondMomentOfArea,
-    Torque,
+    ElectricPotential, Energy, Force, Length, LengthPerElectricPotential, Permittivity,
+    SecondMomentOfArea, Torque,
 };
 use core::fmt;
 
@@ -95,7 +104,7 @@ use core::fmt;
 /// in a bimorph beam evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeamError {
-    /// A length, thickness, width or modulus is not finite and positive
+    /// A length, thickness, width or material constant is not finite and positive
     /// (the substrate may have zero thickness; see
     /// [`BimorphSpec::substrate_root`]).
     Geometry,
@@ -103,10 +112,11 @@ pub enum BeamError {
     Taper,
     /// A load or drive value is not finite.
     Load,
-    /// The solver grid or load-step count is unusable.
+    /// The solver grid or load-step count is unusable, the grid is too coarse for the
+    /// load, or the load increments do not suffice to follow the beam to this load.
     Config,
-    /// The blocked-force search could not bracket a sign change of the
-    /// tip displacement.
+    /// Not returned any more: the blocked force is solved directly instead of
+    /// bracketed.
     NotBracketed,
     /// No buckling sign change was found in the scanned load range.
     BucklingNotFound,
@@ -120,7 +130,9 @@ impl fmt::Display for BeamError {
             Self::Geometry => "beam geometry and moduli must be finite and positive",
             Self::Taper => "taper values must be finite and positive",
             Self::Load => "beam loads must be finite",
-            Self::Config => "solver stations must be even and at least 4, load steps at least 1",
+            Self::Config => {
+                "solver stations must be even and at least 4, load steps at least 1, both enough for the load"
+            }
             Self::NotBracketed => "blocked-force search did not bracket a root",
             Self::BucklingNotFound => "no buckling load found in the scanned range",
             Self::DynamicRange => "beam arithmetic exceeded the numeric range",
@@ -253,6 +265,8 @@ pub struct Bimorph {
     substrate_root: f64,
     piezo_taper: Taper,
     substrate_taper: Taper,
+    /// `k^2 / (1 - k^2)` of the layers, zero while their permittivity is unknown.
+    stiffening: f64,
 }
 
 impl Bimorph {
@@ -268,6 +282,7 @@ impl Bimorph {
             substrate_root: spec.substrate_root.into_base(),
             piezo_taper: spec.piezo_taper,
             substrate_taper: spec.substrate_taper,
+            stiffening: 0.,
         };
         let positive = |v: f64| v.is_finite() && v > 0.0;
         if !positive(beam.length)
@@ -288,9 +303,39 @@ impl Bimorph {
         Ok(beam)
     }
 
+    /// The same beam with the permittivity of its piezoelectric layers at constant
+    /// stress.
+    ///
+    /// The electrodes fix the mean field of a layer. Bending strains one side of the
+    /// layer more than the other, and the field varies across it to keep the electric
+    /// displacement uniform. This stiffens each layer against bending about its own
+    /// middle by `1 / (1 - k^2)` with `k^2 = d_31^2 Y_p / eps`. The source papers take
+    /// the field as uniform. For two bare layers with `k^2 = 0.15` the rigidity rises
+    /// by 4 %.
+    pub fn with_permittivity(mut self, permittivity: Permittivity) -> Result<Self, BeamError> {
+        let coupling =
+            self.d31 * self.d31 * self.piezo_modulus.into_base() / permittivity.into_base();
+        if !(coupling > 0. && coupling < 1.) {
+            return Err(BeamError::Geometry);
+        }
+        self.stiffening = coupling / (1. - coupling);
+        Ok(self)
+    }
+
     /// Beam length.
     pub fn length(&self) -> Length {
         Length::from_base(self.length)
+    }
+
+    /// Beam width.
+    pub fn width(&self) -> Length {
+        Length::from_base(self.width)
+    }
+
+    /// Permittivity of the layers at constant strain along the beam, in F/m, for the
+    /// permittivity at constant stress.
+    pub(super) fn clamped_permittivity(&self, free: Permittivity) -> f64 {
+        free.into_base() - self.d31 * self.d31 * self.piezo_modulus.into_base()
     }
 
     /// Piezoelectric layer thickness at normalised station `s_bar`.
@@ -313,7 +358,8 @@ impl Bimorph {
         // Second moments of area about the shared neutral axis.
         let substrate = SecondMomentOfArea::from_base(self.width * ts.powi(3) / 12.0);
         let piezo = SecondMomentOfArea::from_base(
-            self.width * (tp.powi(3) / 6.0 + tp * (ts + tp).powi(2) / 2.0),
+            self.width
+                * (tp.powi(3) / 6.0 * (1.0 + self.stiffening) + tp * (ts + tp).powi(2) / 2.0),
         );
         // Each layer pushes with Y d31 E b tp at the arm (ts + tp) / 2.
         let moment = self.piezo_modulus.into_base() * self.width * self.d31 * tp * (ts + tp);
@@ -384,15 +430,17 @@ impl BeamLoad {
     }
 }
 
-/// Numerical controls for the pseudo-time shooting solver.
+/// Numerical controls of the solver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolverConfig {
     /// Number of arc-length intervals (stations are `intervals + 1`).
-    /// Must be even (Simpson quadrature) and at least 4.
+    /// Must be even and at least 4. The error falls with its fourth power
+    /// where the thickness is smooth.
     pub intervals: usize,
-    /// Number of pseudo-time load increments. The source papers use
-    /// 100; accuracy depends on the increment size, so raise this for
-    /// strongly deflected cases.
+    /// Largest number of load increments, with those that had to be halved. The
+    /// solver chooses the increments from the load alone and brings each into
+    /// equilibrium. A load that needs more of them than this returns
+    /// [`BeamError::Config`].
     pub load_steps: usize,
 }
 
@@ -432,12 +480,38 @@ pub struct StationSample {
 pub struct BeamSolution {
     stations: Vec<StationSample>,
     length: f64,
+    /// Loads at the tip, which give the bending moment at every station.
+    tip_force: f64,
+    tip_moment: f64,
 }
 
 impl BeamSolution {
     /// Centreline stations from clamped end to free end.
     pub fn stations(&self) -> &[StationSample] {
         &self.stations
+    }
+
+    /// Integral over the arc of a function of the normalised station and the moment of
+    /// the tip loads there, by Simpson's rule.
+    pub(super) fn integrate(&self, mut value: impl FnMut(f64, f64) -> f64) -> f64 {
+        let last = self.stations.len() - 1;
+        let tip = self.tip_horizontal().into_base();
+        let sum: f64 = self
+            .stations
+            .iter()
+            .enumerate()
+            .map(|(i, station)| {
+                let weight = match i {
+                    0 => 1.,
+                    _ if i == last => 1.,
+                    _ if i % 2 == 1 => 4.,
+                    _ => 2.,
+                };
+                let moment = self.tip_moment + self.tip_force * (tip - station.x.into_base());
+                weight * value(i as f64 / last as f64, moment)
+            })
+            .sum();
+        sum * self.length / (3. * last as f64)
     }
 
     /// Vertical tip displacement (the free displacement when the only
@@ -464,61 +538,21 @@ impl BeamSolution {
     }
 }
 
-/// Station-grid section data for one solve: rigidity, the piezoelectric
-/// moment distribution `Q(s) = M_p(s) E(s)` and its arc-length
-/// derivative, all at the `intervals + 1` stations.
-struct Grid {
-    yi: Vec<f64>,
-    q: Vec<f64>,
-    dq: Vec<f64>,
-}
-
-impl Grid {
-    fn build(beam: &Bimorph, drive: ElectricalDrive, intervals: usize) -> Grid {
-        let n = intervals + 1;
-        let h_bar = 1.0 / intervals as f64;
-        let mut yi = Vec::with_capacity(n);
-        let mut q = Vec::with_capacity(n);
-        for i in 0..n {
-            let s_bar = i as f64 * h_bar;
+/// Compliance `1 / (YI)` and piezoelectric moment `M_p E` at every station and
+/// halfway between neighbouring stations.
+fn sections(beam: &Bimorph, drive: ElectricalDrive, intervals: usize) -> Vec<[f64; 2]> {
+    let last = 2 * intervals;
+    (0..=last)
+        .map(|i| {
+            let s_bar = i as f64 / last as f64;
             let section = beam.section(s_bar);
-            yi.push(section.flexural_rigidity.into_base());
             let field = drive.field_at(beam.piezo_thickness(s_bar));
-            q.push(section.piezo_moment_per_field.moment(field).into_base());
-        }
-        // Fourth-order centred differences of Q over arc length; the
-        // moment distribution of a tapered bimorph is smooth, and its
-        // gradient is a genuine distributed load in the governing
-        // equation, so it is computed to the grid's full order.
-        let h = beam.length / intervals as f64;
-        let mut dq = vec![0.0; n];
-        for i in 0..n {
-            dq[i] = match i {
-                0 => {
-                    (-25.0 * q[0] + 48.0 * q[1] - 36.0 * q[2] + 16.0 * q[3] - 3.0 * q[4])
-                        / (12.0 * h)
-                }
-                1 => (-3.0 * q[0] - 10.0 * q[1] + 18.0 * q[2] - 6.0 * q[3] + q[4]) / (12.0 * h),
-                _ if i == n - 2 => {
-                    (3.0 * q[n - 1] + 10.0 * q[n - 2] - 18.0 * q[n - 3] + 6.0 * q[n - 4] - q[n - 5])
-                        / (12.0 * h)
-                }
-                _ if i == n - 1 => {
-                    (25.0 * q[n - 1] - 48.0 * q[n - 2] + 36.0 * q[n - 3] - 16.0 * q[n - 4]
-                        + 3.0 * q[n - 5])
-                        / (12.0 * h)
-                }
-                _ => (q[i - 2] - 8.0 * q[i - 1] + 8.0 * q[i + 1] - q[i + 2]) / (12.0 * h),
-            };
-        }
-        Grid { yi, q, dq }
-    }
-}
-
-/// Values of a station-grid function halfway between neighbouring stations, by
-/// linear interpolation.
-fn midpoints(grid: &[f64]) -> Vec<f64> {
-    grid.windows(2).map(|w| w[0] * 0.5 + w[1] * 0.5).collect()
+            [
+                section.flexural_rigidity.into_base().recip(),
+                section.piezo_moment_per_field.moment(field).into_base(),
+            ]
+        })
+        .collect()
 }
 
 /// Zero of `f` in a bracket whose ends have values of opposite sign, by
@@ -562,178 +596,343 @@ fn root(
     Ok(0.5 * (a.0 + b.0))
 }
 
-/// Pseudo-time shooting solver of one beam under one drive and tip moment. Only
-/// the tip force changes between solves, so a force search reuses the section
-/// data and the work arrays.
-struct Shooting {
-    config: SolverConfig,
-    /// Arc length between stations.
-    h: f64,
-    /// Rigidity at the stations and between them.
-    yi: Vec<f64>,
-    yi_mid: Vec<f64>,
-    /// Increment of the distributed load per pseudo-time step.
-    dq: Vec<f64>,
-    dq_mid: Vec<f64>,
-    /// Boundary value of the internal moment at the tip, `M_0 + Q(L)`.
-    tip_moment: f64,
-    /// Shape of the last solve.
-    phi: Vec<f64>,
-    sin: Vec<f64>,
-    cos: Vec<f64>,
-    /// Particular and homogeneous slope increments of the present step.
-    increment: Vec<[f64; 2]>,
+/// Slope and moment `n` at one station, and the elimination of its Newton correction:
+/// `d_n = r d_phi + g` here and `d_phi = a d_phi + b` at the next station.
+///
+/// Single precision is enough for a correction, because the residuals of the next sweep
+/// are in double precision. The last correction is below 1e-7 radians, so its rounding
+/// lies below that of the state.
+#[derive(Clone, Copy, Default)]
+struct Node {
+    phi: f64,
+    n: f64,
+    r: f32,
+    g: f32,
+    a: f32,
+    b: f32,
 }
 
-impl Shooting {
+/// Loads during a solution.
+#[derive(Clone, Copy)]
+struct Loads {
+    /// Fraction of the drive and the tip moment.
+    level: f64,
+    force: f64,
+}
+
+/// Outcome of a backward sweep.
+struct Sweep {
+    /// Tip displacement after the correction, and its derivative to the tip force.
+    tip: f64,
+    compliance: f64,
+    /// Negative directions of the second variation of the energy.
+    unstable: u32,
+}
+
+/// Condition at the tip while the drive and the tip moment rise.
+#[derive(Clone, Copy)]
+enum Tip {
+    /// The given force rises in proportion.
+    Loaded(f64),
+    /// The vertical displacement stays zero. The force follows from the solution.
+    Held,
+}
+
+/// Loads and tip displacement of an equilibrium.
+#[derive(Clone, Copy)]
+struct Reached {
+    loads: Loads,
+    tip: f64,
+}
+
+/// Newton solver of one beam under one drive and tip moment.
+struct Equilibrium {
+    config: SolverConfig,
+    h: f64,
+    sections: Vec<[f64; 2]>,
+    nodes: Vec<Node>,
+    /// External moment at the tip.
+    tip_moment: f64,
+    /// Rotation of a linear beam by the drive and tip moment, and per tip force.
+    turn: [f64; 2],
+}
+
+impl Equilibrium {
     fn new(beam: &Bimorph, load: &BeamLoad, config: &SolverConfig) -> Result<Self, BeamError> {
         config.validate()?;
         load.validate()?;
-        let n = config.intervals + 1;
-        let Grid { yi, q, mut dq } = Grid::build(beam, load.drive, config.intervals);
-        let steps = config.load_steps as f64;
-        dq.iter_mut().for_each(|v| *v /= steps);
+        let sections = sections(beam, load.drive, config.intervals);
+        let tip_moment = load.tip_moment.into_base();
+        let h = beam.length / config.intervals as f64;
+        let mut turn = [0.; 2];
+        for (i, [c, q]) in sections.iter().enumerate() {
+            let step = if i == 0 || i + 1 == sections.len() {
+                0.25
+            } else {
+                0.5
+            };
+            turn[0] += step * h * c * (tip_moment.abs() + q.abs());
+            turn[1] += step * h * c * (beam.length - 0.5 * h * i as f64);
+        }
         Ok(Self {
             config: *config,
-            h: beam.length / config.intervals as f64,
-            yi_mid: midpoints(&yi),
-            yi,
-            dq_mid: midpoints(&dq),
-            dq,
-            tip_moment: load.tip_moment.into_base() + q[n - 1],
-            phi: vec![0.; n],
-            sin: vec![0.; n],
-            cos: vec![1.; n],
-            increment: vec![[0.; 2]; n],
+            h,
+            nodes: vec![Node::default(); config.intervals + 1],
+            sections,
+            tip_moment,
+            turn,
         })
     }
 
-    /// Ramp all loads together from zero to the tip force `force`.
-    fn solve(&mut self, force: f64) -> Result<(), BeamError> {
-        if !force.is_finite() {
-            return Err(BeamError::Load);
-        }
-        self.phi.fill(0.);
-        self.sin.fill(0.);
-        self.cos.fill(1.);
-        let h = self.h;
-        let steps = self.config.load_steps as f64;
-        let dp = force / steps;
-        let dm_tip = self.tip_moment / steps;
-        for step in 0..self.config.load_steps {
-            // Current (pre-increment) tip force of this pseudo-time step.
-            let p_now = force * step as f64 / steps;
-            // Integrate the particular and homogeneous shooting systems together,
-            // slopes `a` and moments `m`:
-            // a' = m / (YI), m' = P sin(phi) a - DP cos(phi) + DQ' (particular only).
-            let bend = |m: [f64; 2], yi: f64| m.map(|m| m / yi);
-            let turn = |a: [f64; 2], sin: f64, cos: f64, dq: f64| {
-                let pull = p_now * sin;
-                [pull * a[0] - dp * cos + dq, pull * a[1]]
-            };
-            let ahead = |x: [f64; 2], h: f64, k: [f64; 2]| [x[0] + h * k[0], x[1] + h * k[1]];
-            let mut a = [0.; 2];
-            // The homogeneous system carries unit initial moment.
-            let mut m = [0., 1.];
-            for i in 0..self.config.intervals {
-                let (sin, cos) = (&self.sin[i..i + 2], &self.cos[i..i + 2]);
-                let (yi, dq) = (&self.yi[i..i + 2], &self.dq[i..i + 2]);
-                let (yi_mid, dq_mid) = (self.yi_mid[i], self.dq_mid[i]);
-                let sin_mid = sin[0] * 0.5 + sin[1] * 0.5;
-                let cos_mid = cos[0] * 0.5 + cos[1] * 0.5;
-                let (a1, m1) = (bend(m, yi[0]), turn(a, sin[0], cos[0], dq[0]));
-                let (at, mt) = (ahead(a, 0.5 * h, a1), ahead(m, 0.5 * h, m1));
-                let (a2, m2) = (bend(mt, yi_mid), turn(at, sin_mid, cos_mid, dq_mid));
-                let (at, mt) = (ahead(a, 0.5 * h, a2), ahead(m, 0.5 * h, m2));
-                let (a3, m3) = (bend(mt, yi_mid), turn(at, sin_mid, cos_mid, dq_mid));
-                let (at, mt) = (ahead(a, h, a3), ahead(m, h, m3));
-                let (a4, m4) = (bend(mt, yi[1]), turn(at, sin[1], cos[1], dq[1]));
-                for j in 0..2 {
-                    a[j] += h / 6.0 * (a1[j] + 2.0 * a2[j] + 2.0 * a3[j] + a4[j]);
-                    m[j] += h / 6.0 * (m1[j] + 2.0 * m2[j] + 2.0 * m3[j] + m4[j]);
+    /// Runge–Kutta step over interval `i`. The first row holds the slope, the moment and
+    /// the rise `w` over the interval, the others their derivatives with respect to the
+    /// slope and the moment at its start and, in a fourth row, to the tip force.
+    fn step<const ROWS: usize>(&self, i: usize, loads: Loads) -> [[f64; 3]; ROWS] {
+        let Loads { level, force } = loads;
+        let slope = |y: &[[f64; 3]; ROWS], [c, q]: [f64; 2]| -> [[f64; 3]; ROWS] {
+            let (sin, cos) = y[0][0].sin_cos();
+            std::array::from_fn(|row| {
+                let [phi, n, _] = y[row];
+                if row == 0 {
+                    return [(n + level * q) * c, -force * cos, sin];
                 }
-                self.increment[i + 1] = a;
+                let pull = if row == 3 { cos } else { 0. };
+                [n * c, force * sin * phi - pull, cos * phi]
+            })
+        };
+        let ahead = |y: &[[f64; 3]; ROWS], h: f64, k: &[[f64; 3]; ROWS]| -> [[f64; 3]; ROWS] {
+            std::array::from_fn(|row| std::array::from_fn(|j| y[row][j] + h * k[row][j]))
+        };
+        let node = &self.nodes[i];
+        let mut y = [[0.; 3]; ROWS];
+        y[0] = [node.phi, node.n, 0.];
+        for (row, start) in y.iter_mut().skip(1).zip([[1., 0., 0.], [0., 1., 0.]]) {
+            *row = start;
+        }
+        let (h, section) = (self.h, &self.sections[2 * i..2 * i + 3]);
+        let k1 = slope(&y, section[0]);
+        let k2 = slope(&ahead(&y, 0.5 * h, &k1), section[1]);
+        let k3 = slope(&ahead(&y, 0.5 * h, &k2), section[1]);
+        let k4 = slope(&ahead(&y, h, &k3), section[2]);
+        std::array::from_fn(|row| {
+            std::array::from_fn(|j| {
+                y[row][j] + h / 6. * (k1[row][j] + 2. * (k2[row][j] + k3[row][j]) + k4[row][j])
+            })
+        })
+    }
+
+    /// Eliminate the correction of every station from the tip to the clamp. Three rows
+    /// leave out the derivative to the force.
+    fn sweep<const ROWS: usize>(&mut self, loads: Loads) -> Sweep {
+        let last = self.config.intervals;
+        let (mut r, mut g) = (0., loads.level * self.tip_moment - self.nodes[last].n);
+        (self.nodes[last].r, self.nodes[last].g) = (0., g as f32);
+        // Moment correction per force, and the rise from here to the tip as
+        // `per_slope * d_phi + tip + compliance * d_force`.
+        let mut g_force = 0.;
+        let (mut per_slope, mut tip, mut compliance) = (0., 0., 0.);
+        let mut unstable = 0;
+        for i in (0..last).rev() {
+            let rows = self.step::<ROWS>(i, loads);
+            let (end, by_phi, by_n) = (rows[0], rows[1], rows[2]);
+            let by_force = rows.get(3).copied().unwrap_or_default();
+            let gap = [end[0] - self.nodes[i + 1].phi, end[1] - self.nodes[i + 1].n];
+            // A positive pivot means that no beam from here to the tip has a neutral
+            // rotation (Jacobi's condition).
+            let pivot = by_n[1] - r * by_n[0];
+            unstable += u32::from(pivot <= 0.);
+            let inverse = pivot.recip();
+            g = (r * gap[0] + g - gap[1]) * inverse;
+            g_force = (r * by_force[0] + g_force - by_force[1]) * inverse;
+            r = (r * by_phi[0] - by_phi[1]) * inverse;
+            let a = by_phi[0] + by_n[0] * r;
+            let b = by_n[0] * g + gap[0];
+            let b_force = by_n[0] * g_force + by_force[0];
+            tip += end[2] + by_n[2] * g + per_slope * b;
+            compliance += by_force[2] + by_n[2] * g_force + per_slope * b_force;
+            per_slope = by_phi[2] + by_n[2] * r + per_slope * a;
+            let node = &mut self.nodes[i];
+            (node.r, node.g, node.a, node.b) = (r as f32, g as f32, a as f32, b as f32);
+        }
+        Sweep {
+            tip,
+            compliance,
+            unstable,
+        }
+    }
+
+    /// Apply the correction from the clamp to the tip and return the largest rotation.
+    fn correct(&mut self) -> f64 {
+        let (mut turn, mut largest) = (0., 0_f64);
+        for node in &mut self.nodes {
+            node.phi += turn;
+            node.n += f64::from(node.r) * turn + f64::from(node.g);
+            // `f64::max` would drop a NaN.
+            if turn.abs() > largest || turn.is_nan() {
+                largest = turn.abs();
             }
-            if !a.iter().chain(&m).all(|v| v.is_finite()) {
-                return Err(BeamError::DynamicRange);
-            }
-            // Shooting constant from the tip-moment increment; at a
-            // conjugate point the homogeneous moment vanishes at the tip
-            // and the papers' guard (c = 0) is applied.
-            let c = if m[1].abs() > 1e-12 * (1.0 + m[0].abs()) {
-                (dm_tip - m[0]) / m[1]
+            turn = f64::from(node.a) * turn + f64::from(node.b);
+        }
+        largest
+    }
+
+    /// Newton iteration at one load from the present state, until a correction rotates no
+    /// station by more than `tolerance`. The remaining error is of second order in it.
+    /// For a held tip the force is adjusted. Returns `None` if the iteration does not
+    /// settle at a stable equilibrium.
+    fn balance(&mut self, mut loads: Loads, held: bool, tolerance: f64) -> Option<Reached> {
+        for _ in 0..12 {
+            let sweep = if held {
+                self.sweep::<4>(loads)
             } else {
-                0.0
+                self.sweep::<3>(loads)
             };
-            for (((phi, sin), cos), [u, v]) in self
-                .phi
-                .iter_mut()
-                .zip(&mut self.sin)
-                .zip(&mut self.cos)
-                .zip(&self.increment)
-            {
-                *phi += u + c * v;
-                (*sin, *cos) = phi.sin_cos();
+            // Holding the tip suppresses one unstable direction, which shows as a
+            // negative compliance against the force.
+            let stable =
+                sweep.unstable == 0 || (held && sweep.unstable == 1 && sweep.compliance < 0.);
+            let mut turn = self.correct();
+            if !stable || !turn.is_finite() {
+                return None;
+            }
+            if held {
+                let change = -sweep.tip / sweep.compliance;
+                loads.force += change;
+                turn = turn.max((change * self.turn[1]).abs());
+            }
+            if turn <= tolerance {
+                return Some(Reached {
+                    loads,
+                    tip: sweep.tip,
+                });
             }
         }
-        Ok(())
+        None
     }
 
-    /// Centreline coordinates by cumulative Simpson quadrature: over each
-    /// double interval the quadratic interpolant of cos/sin(phi) gives both the
-    /// mid-station integral `h (5 f0 + 8 f1 - f2) / 12` and the full Simpson
-    /// panel `h (f0 + 4 f1 + f2) / 3`. Reports every station after the clamp and
-    /// returns the vertical tip displacement.
-    fn trace(&self, mut station: impl FnMut(usize, f64, f64)) -> f64 {
-        let h = self.h;
-        let (mut x, mut w) = (0.0_f64, 0.0_f64);
-        for i in (0..self.config.intervals).step_by(2) {
-            let (c0, c1, c2) = (self.cos[i], self.cos[i + 1], self.cos[i + 2]);
-            let (s0, s1, s2) = (self.sin[i], self.sin[i + 1], self.sin[i + 2]);
-            x += h / 12.0 * (5.0 * c0 + 8.0 * c1 - c2);
-            w += h / 12.0 * (5.0 * s0 + 8.0 * s1 - s2);
-            station(i + 1, x, w);
-            x += h / 12.0 * (-c0 + 8.0 * c1 + 5.0 * c2);
-            w += h / 12.0 * (-s0 + 8.0 * s1 + 5.0 * s2);
-            station(i + 2, x, w);
+    /// Follow the beam from the straight state to the full drive and tip moment.
+    fn solve(&mut self, tip: Tip) -> Result<Reached, BeamError> {
+        self.nodes.fill(Node::default());
+        let held = matches!(tip, Tip::Held);
+        // Force at the full drive. For a held tip small deflection gives the first estimate.
+        let mut force = match tip {
+            Tip::Loaded(force) => force,
+            Tip::Held => {
+                let free = self.sweep::<4>(Loads {
+                    level: 1.,
+                    force: 0.,
+                });
+                -free.tip / free.compliance
+            }
+        };
+        let bend = self.turn[0];
+        let turn = bend + force.abs() * self.turn[1];
+        if !turn.is_finite() {
+            return Err(BeamError::DynamicRange);
         }
-        w
+        // A moment turns the tip in proportion, a force ever less.
+        let largest = (0.9 * MAX_TURN / bend).min(1.);
+        let (mut done, mut size) = (0., largest.min(MAX_TURN / turn));
+        // Slopes and moments of the last equilibrium, empty for the straight beam.
+        let mut saved: Vec<[f64; 2]> = Vec::new();
+        for _ in 0..self.config.load_steps {
+            let level = if done + size < 1. { done + size } else { 1. };
+            let loads = Loads {
+                level,
+                force: level * force,
+            };
+            let tolerance = if level == 1. { 1e-7 } else { 1e-3 };
+            let found = self.balance(loads, held, tolerance);
+            let before = saved.last().map_or(0., |state| state[0]);
+            let phi = self.nodes[self.config.intervals].phi;
+            match found {
+                Some(found) if (phi - before).abs() <= MAX_TURN => {
+                    if level == 1. {
+                        return if self.resolves(found.loads.force) {
+                            Ok(found)
+                        } else {
+                            Err(BeamError::Config)
+                        };
+                    }
+                    if held {
+                        force = found.loads.force / level;
+                    }
+                    done = level;
+                    size = (2. * size).min(largest);
+                    saved.clear();
+                    saved.extend(self.nodes.iter().map(|node| [node.phi, node.n]));
+                }
+                _ => {
+                    size *= 0.5;
+                    for (i, node) in self.nodes.iter_mut().enumerate() {
+                        [node.phi, node.n] = saved.get(i).copied().unwrap_or_default();
+                    }
+                }
+            }
+        }
+        Err(BeamError::Config)
     }
 
-    /// Vertical tip displacement under the tip force `force`.
-    fn tip(&mut self, force: f64) -> Result<f64, BeamError> {
-        self.solve(force)?;
-        Ok(self.trace(|_, _, _| ()))
+    /// Whether the grid resolves the decay length `sqrt(YI / P)` of the deformation.
+    fn resolves(&self, force: f64) -> bool {
+        let softest = self.sections.iter().fold(0_f64, |top, s| top.max(s[0]));
+        self.h * self.h * force.abs() * softest < 1.
+    }
+
+    /// Shape of the beam in the present state. The stations take the storage of the nodes.
+    fn into_stations(self, loads: Loads) -> Vec<StationSample> {
+        let (h, mut x, mut w) = (self.h, 0., 0.);
+        let sections = self.sections;
+        let sample = |(i, node): (usize, Node)| {
+            let station = StationSample {
+                s: Length::from_base(i as f64 * h),
+                x: Length::from_base(x),
+                w: Length::from_base(w),
+                slope: Angle::from_base(node.phi),
+            };
+            let Some(section) = sections.get(2 * i..2 * i + 3) else {
+                return station;
+            };
+            let slope = |phi: f64, n: f64, [c, q]: [f64; 2]| {
+                let (sin, cos) = phi.sin_cos();
+                [(n + loads.level * q) * c, -loads.force * cos, sin, cos]
+            };
+            let ahead = |h: f64, k: [f64; 4]| (node.phi + h * k[0], node.n + h * k[1]);
+            let k1 = slope(node.phi, node.n, section[0]);
+            let (phi, n) = ahead(0.5 * h, k1);
+            let k2 = slope(phi, n, section[1]);
+            let (phi, n) = ahead(0.5 * h, k2);
+            let k3 = slope(phi, n, section[1]);
+            let (phi, n) = ahead(h, k3);
+            let k4 = slope(phi, n, section[2]);
+            w += h / 6. * (k1[2] + 2. * (k2[2] + k3[2]) + k4[2]);
+            x += h / 6. * (k1[3] + 2. * (k2[3] + k3[3]) + k4[3]);
+            station
+        };
+        self.nodes.into_iter().enumerate().map(sample).collect()
     }
 }
 
-/// Solve the large-deflection response of `beam` under `load` with the
-/// pseudo-time shooting method of the module documentation.
-///
-/// All load components ramp together from zero in
-/// `config.load_steps` equal increments (the papers' scheme); the
-/// linearised increment problem at each step is solved by shooting with
-/// fourth-order Runge–Kutta integration over `config.intervals`
-/// arc-length intervals.
+/// Largest rotation of the tip in one load increment, in radians.
+const MAX_TURN: f64 = 1.5;
+
+/// Solve the large-deflection response of `beam` under `load` as described in the
+/// module documentation. The result is a stable equilibrium under the whole load, to
+/// the accuracy of the grid.
 pub fn solve(
     beam: &Bimorph,
     load: &BeamLoad,
     config: &SolverConfig,
 ) -> Result<BeamSolution, BeamError> {
-    let mut shooting = Shooting::new(beam, load, config)?;
-    shooting.solve(load.tip_force.into_base())?;
-    let sample = |i: usize, x: f64, w: f64| StationSample {
-        s: Length::from_base(i as f64 * shooting.h),
-        x: Length::from_base(x),
-        w: Length::from_base(w),
-        slope: Angle::from_base(shooting.phi[i]),
-    };
-    let mut stations = Vec::with_capacity(config.intervals + 1);
-    stations.push(sample(0, 0., 0.));
-    shooting.trace(|i, x, w| stations.push(sample(i, x, w)));
+    let mut equilibrium = Equilibrium::new(beam, load, config)?;
+    let loads = equilibrium
+        .solve(Tip::Loaded(load.tip_force.into_base()))?
+        .loads;
     Ok(BeamSolution {
-        stations,
         length: beam.length,
+        tip_force: loads.force,
+        tip_moment: equilibrium.tip_moment,
+        stations: equilibrium.into_stations(loads),
     })
 }
 
@@ -741,53 +940,21 @@ pub fn solve(
 /// displacement under the drive and tip moment in `load` (whose own
 /// `tip_force` is ignored and treated as zero).
 ///
-/// Found by bracketing the zero of the tip displacement, each
-/// evaluation a full large-deflection solve. The blocked force opposes
-/// the free displacement: it has the opposite sign of the unloaded
-/// response.
+/// The tip stays at zero displacement while the drive rises, and the force
+/// is solved together with the shape. It opposes the free displacement: it
+/// has the opposite sign of the unloaded response. A drive that would turn
+/// the free tip by more than about half a turn has several such shapes. The
+/// result belongs to the one that the held beam reaches, or is
+/// [`BeamError::Config`] where that beam would snap.
 pub fn blocked_force(
     beam: &Bimorph,
     load: &BeamLoad,
     config: &SolverConfig,
 ) -> Result<Force, BeamError> {
-    free_and_blocked(beam, load, config).map(|(_, blocked)| Force::from_base(blocked))
-}
-
-/// Free tip displacement and blocked force in SI base units.
-fn free_and_blocked(
-    beam: &Bimorph,
-    load: &BeamLoad,
-    config: &SolverConfig,
-) -> Result<(f64, f64), BeamError> {
-    let load = BeamLoad {
-        tip_force: Force::from_base(0.0),
-        ..*load
-    };
-    let mut shooting = Shooting::new(beam, &load, config)?;
-    let free = shooting.tip(0.0)?;
-    if free == 0.0 {
-        return Ok((free, 0.0));
-    }
-    // Force scale of the problem: the drive moment acting over the span,
-    // with the elastic tip-load scale as a floor.
-    let scale = (shooting.tip_moment.abs() / beam.length)
-        .max(beam.section(0.0).flexural_rigidity.into_base() / (beam.length * beam.length) * 1e-3);
-    let direction = -free.signum();
-    let (mut lo, mut f_lo) = (0.0_f64, free);
-    let mut hi = direction * scale;
-    let mut f_hi = shooting.tip(hi)?;
-    let mut expansions = 0;
-    while f_hi.signum() == free.signum() && f_hi != 0.0 {
-        (lo, f_lo) = (hi, f_hi);
-        hi *= 4.0;
-        f_hi = shooting.tip(hi)?;
-        expansions += 1;
-        if expansions > 40 || !hi.is_finite() {
-            return Err(BeamError::NotBracketed);
-        }
-    }
-    let force = root([(lo, f_lo), (hi, f_hi)], 5e-11, |force| shooting.tip(force))?;
-    Ok((free, force))
+    let mut equilibrium = Equilibrium::new(beam, load, config)?;
+    let blocked = equilibrium.solve(Tip::Held)?;
+    // A beam without drive gives a zero without sign.
+    Ok(Force::from_base(blocked.loads.force + 0.))
 }
 
 /// Peak energy of the bimorph under the drive and tip moment in `load`:
@@ -798,8 +965,12 @@ pub fn peak_energy(
     load: &BeamLoad,
     config: &SolverConfig,
 ) -> Result<Energy, BeamError> {
-    let (free, blocked) = free_and_blocked(beam, load, config)?;
-    Ok(Energy::from_base(0.5 * (blocked * free).abs()))
+    let mut equilibrium = Equilibrium::new(beam, load, config)?;
+    let free = equilibrium.solve(Tip::Loaded(0.))?;
+    let blocked = equilibrium.solve(Tip::Held)?;
+    Ok(Energy::from_base(
+        0.5 * (blocked.loads.force * free.tip).abs(),
+    ))
 }
 
 /// Critical axial (buckling) load of the cantilever under a compressive
@@ -814,25 +985,23 @@ pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Forc
     config.validate()?;
     let intervals = config.intervals;
     let h = beam.length / intervals as f64;
-    let grid = Grid::build(beam, ElectricalDrive::Off, intervals);
-    let yi_mid = midpoints(&grid.yi);
+    let sections = sections(beam, ElectricalDrive::Off, intervals);
     // Determinant: integrate v' = m/(YI), m' = -P v with v(0) = 0,
     // m(0) = 1; a buckling load has m(L) = 0.
     let determinant = |p: f64| -> f64 {
         let (mut v, mut m) = (0.0_f64, 1.0_f64);
-        for (yi, &middle) in grid.yi.windows(2).zip(&yi_mid) {
-            let rhs = |v: f64, m: f64, yi: f64| (m / yi, -p * v);
-            let (a1, b1) = rhs(v, m, yi[0]);
-            let (a2, b2) = rhs(v + 0.5 * h * a1, m + 0.5 * h * b1, middle);
-            let (a3, b3) = rhs(v + 0.5 * h * a2, m + 0.5 * h * b2, middle);
-            let (a4, b4) = rhs(v + h * a3, m + h * b3, yi[1]);
+        for section in sections.windows(3).step_by(2) {
+            let rhs = |v: f64, m: f64, [c, _]: [f64; 2]| (m * c, -p * v);
+            let (a1, b1) = rhs(v, m, section[0]);
+            let (a2, b2) = rhs(v + 0.5 * h * a1, m + 0.5 * h * b1, section[1]);
+            let (a3, b3) = rhs(v + 0.5 * h * a2, m + 0.5 * h * b2, section[1]);
+            let (a4, b4) = rhs(v + h * a3, m + h * b3, section[2]);
             v += h / 6.0 * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
             m += h / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
         }
         m
     };
-    let root_rigidity = grid.yi[0];
-    let scale = root_rigidity / (beam.length * beam.length);
+    let scale = (sections[0][0] * beam.length * beam.length).recip();
     let mut prev_p = scale * 1e-6;
     let mut prev_d = determinant(prev_p);
     let mut probe = prev_p;

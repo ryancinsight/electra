@@ -77,13 +77,17 @@ Sweep a 1 mH primary and 4 mH secondary with coupling 0.97 and a 47 Ω load. The
 cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 1 100000000 101 0.001 0.004 0.97 47
 ```
 
+## Conductor and dielectric loss
+
+The library gives the exact skin effect of round wires and tubes, the eddy-current loss of a wire in a transverse field, a causal dielectric loss tangent, and coaxial cables and capacitors built from them. [Equations, limits and verification](docs/conductor-loss.md)
+
 ## Packages and ownership
 
 | Package | Responsibility |
 | --- | --- |
 | `electra-network` | Generic two-terminal stamps with fixed-end elimination, ordered relaxation sweeps, anchored linear-network solving and conservation diagnostics. The stamp and sweep monomorphize for the caller’s scalar and storage iterator. |
 | `electra-circuit` | Electrical netlist parsing, SI conventions, independent source constraints, branch currents, DC analysis and the `electra` binary. |
-| `electra-ac` | RC ladder, thermal-noise, capacitor-bank and transformer models with streaming AC sweeps. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
+| `electra-ac` | RC ladder, thermal-noise, capacitor-bank, transformer, lossy conductor and line models with streaming AC sweeps. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
 
 The workspace crates use Aequitas for dimensional arithmetic. For example, a node voltage multiplied by a branch current produces a value of type `Power`, and a voltage-valued current tolerance fails compilation. The current toolchain floor is Rust 1.95. With dependencies cached, the workspace builds offline. The locked graph has no third-party direct dependencies and three inherited third-party package versions through Aequitas/Eunomia. See the [architecture and dependency policy](docs/architecture.md).
 
