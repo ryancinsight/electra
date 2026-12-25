@@ -22,9 +22,6 @@ const MOST_CORRECTIONS: usize = 4;
 /// Largest component with a dense factor. Each voltage has two real unknowns.
 const DENSE_LIMIT: usize = PivotedLu::MAX_ORDER / 2;
 
-/// A smaller dense block takes so little time that its factor is not worth its memory.
-const LEAST_KEPT: usize = 32;
-
 /// Real numbers in the kept factors, 128 MiB. A component beyond that is factored again.
 const MOST_KEPT: usize = 1 << 24;
 
@@ -76,7 +73,7 @@ impl ComponentFactor {
     /// Size in real numbers.
     fn size(&self) -> usize {
         match self {
-            Self::Dense(b) => b.order().pow(2),
+            Self::Dense(b) => b.size(),
             Self::Tree(t) => t.size(),
             Self::Reduction(r) => r.size(),
         }
@@ -138,6 +135,8 @@ pub struct Prepared {
     factors: Vec<ComponentFactor>,
     scratch: SolverScratch,
     nodes: usize,
+    /// Real numbers in the factors that `keep` added.
+    kept: usize,
 }
 
 impl Prepared {
@@ -171,6 +170,7 @@ impl Prepared {
             factors,
             scratch,
             nodes: deck.nodes().len(),
+            kept: 0,
         })
     }
 
@@ -237,16 +237,14 @@ impl Prepared {
             factors: Vec::new(),
             scratch: SolverScratch::new(&[]),
             nodes: deck.nodes().len(),
+            kept: 0,
         };
         let unknown = deck.boundary().iter().filter(|v| v.is_none()).count();
         components::visit(deck, system, DENSE_LIMIT, |free, slots| {
             let factor = prepared.solve_component(system, currents, free, slots, volts)?;
             let keep = match &factor {
                 ComponentFactor::Tree(tree) => tree.in_doubt(volts),
-                ComponentFactor::Dense(_) if free.len() < LEAST_KEPT => false,
-                ComponentFactor::Dense(_) => {
-                    residual::in_doubt(system, free.iter().copied(), volts)
-                }
+                ComponentFactor::Dense(block) => block.in_doubt(system, volts),
                 // The rows that a single component replaces took more memory than its factor.
                 ComponentFactor::Reduction(reduced) => {
                     free.len() == unknown || reduced.in_doubt(system, volts)
@@ -261,8 +259,8 @@ impl Prepared {
     }
 
     fn keep(&mut self, factor: ComponentFactor) {
-        let kept: usize = self.factors.iter().map(ComponentFactor::size).sum();
-        if kept < MOST_KEPT {
+        if self.kept < MOST_KEPT {
+            self.kept += factor.size() + size_of::<ComponentFactor>() / size_of::<f64>();
             self.factors.push(factor);
         }
     }
@@ -350,7 +348,7 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
         .map(|v| v.unwrap_or_default())
         .collect();
     let injected = |i| {
-        let current = system.currents().nth(i);
+        let current = system.current(i);
         current.expect("valid node").into_base()
     };
     let mut prepared = Prepared::prepare_and_solve(deck, &system, injected, &mut volts)?;
@@ -463,14 +461,14 @@ mod tests {
             };
             let run = |deck: &AcDeck| {
                 let (system, mut volts) = (deck.assemble(frequency).unwrap(), start(deck));
-                let currents = |i| system.currents().nth(i).unwrap().into_base();
+                let currents = |i| system.current(i).unwrap().into_base();
                 Prepared::prepare_and_solve(deck, &system, currents, &mut volts).unwrap()
             };
             assert!(run(&deck(nodes, ring, "1")).factors.is_empty(), "{nodes}");
 
             let stiff = deck(nodes, ring, "1u");
             let (mut kept, system) = (run(&stiff), stiff.assemble(frequency).unwrap());
-            assert_eq!(kept.factors.len(), if nodes < 32 { 0 } else { 2 });
+            assert_eq!(kept.factors.len(), 2, "{nodes}");
             let currents: Vec<_> = system.currents().collect();
             let settled = vec![false; currents.len()];
             let mut solved = [(); 2].map(|()| start(&stiff));
