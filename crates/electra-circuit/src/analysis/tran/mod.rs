@@ -11,7 +11,8 @@ mod solve;
 mod start;
 mod system;
 
-pub(crate) use drive::collect_breakpoints;
+pub(crate) use drive::Intervals;
+pub(crate) use solve::Probes;
 pub use solve::{TranError, TranSample, Transient};
 
 use crate::Time;

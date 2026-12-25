@@ -32,13 +32,15 @@ pub struct TranSample {
 }
 
 /// Names of what a run reports, which its samples share.
-struct Probes {
+pub(crate) struct Probes {
     nodes: Vec<Arc<str>>,
     branches: Vec<Arc<str>>,
+    /// Part of each branch.
+    pub parts: Vec<usize>,
 }
 
 impl Probes {
-    fn new(circuit: &Circuit) -> Self {
+    pub fn new(circuit: &Circuit) -> Self {
         let parts = circuit.parts.iter().enumerate();
         let parts = parts.filter(|(_, part)| circuit.voltage_output(part));
         let parts: Vec<usize> = parts.map(|(at, _)| at).collect();
@@ -46,11 +48,12 @@ impl Probes {
         Self {
             nodes: circuit.names.iter().map(Arc::from).collect(),
             branches: parts.iter().map(name).collect(),
+            parts,
         }
     }
 
     /// Sample of the potentials in volt, the reference first, and the currents in ampere.
-    fn sample(
+    pub fn sample(
         &self,
         t: f64,
         volts: impl Iterator<Item = f64>,

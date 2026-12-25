@@ -129,13 +129,19 @@ fn a_jump_rings_faster_than_the_outputs() {
 /// current after the jump is that of the resistor again.
 #[test]
 fn a_jump_across_a_capacitor_leaves_no_current_behind() {
-    let deck = "V1 a 0 PWL(0 1 1u 1 1u 5)\nR1 a 0 1k\nC1 a 0 1n\n.tran 500n 2u";
-    let net = NonlinearCircuit::new(parse(deck).unwrap());
-    let run = net.transient(NewtonOptions::default()).unwrap();
+    let deck = "V1 a 0 PWL(0 1 1u 1 1u 5)\nR1 a 0 1k\nC1 a 0 1n\n.tran 500n";
+    let run = |stop: &str| {
+        let net = NonlinearCircuit::new(parse(&format!("{deck} {stop}")).unwrap());
+        net.transient(NewtonOptions::default()).unwrap()
+    };
+    let whole = run("2u");
     for (t, want) in [(5e-7, -1e-3), (1e-6, -5e-3), (1.5e-6, -5e-3), (2e-6, -5e-3)] {
-        let got = amps_at(&run, t, "V1");
+        let got = amps_at(&whole, t, "V1");
         assert!((got - want).abs() < 1e-9, "{t} {got}");
     }
+    // The same holds for a jump at the last output.
+    let got = amps_at(&run("1u"), 1e-6, "V1");
+    assert!((got + 5e-3).abs() < 1e-9, "{got}");
 }
 
 #[test]

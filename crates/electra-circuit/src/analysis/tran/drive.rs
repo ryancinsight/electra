@@ -9,12 +9,12 @@ use crate::{
 pub(super) const SAME: f64 = 1e-9;
 
 /// Smooth intervals of all waveforms of a circuit, one after the other.
-pub(super) struct Intervals<'c> {
+pub(crate) struct Intervals<'c> {
     waveforms: &'c [Waveform],
     defaults: Defaults,
     /// Corners closer than this count as one.
     pub tolerance: f64,
-    pub pieces: Vec<Piece>,
+    pub(super) pieces: Vec<Piece>,
     /// End of the present interval. It begins at zero, before any step of a source there.
     pub end: f64,
 }
@@ -123,21 +123,4 @@ impl Drive {
             }
         }
     }
-}
-
-/// Corners of the waveforms inside `(0, stop)` in order, and whether a source jumps there.
-pub(crate) fn collect_breakpoints(
-    circuit: &Circuit,
-    stop: f64,
-    defaults: Defaults,
-    tol: f64,
-) -> Vec<(f64, bool)> {
-    let mut intervals = Intervals::new(&circuit.waveforms, defaults, tol);
-    let mut list = Vec::new();
-    intervals.enter();
-    while intervals.end < stop - tol {
-        let corner = intervals.end;
-        list.push((corner, intervals.enter()));
-    }
-    list
 }

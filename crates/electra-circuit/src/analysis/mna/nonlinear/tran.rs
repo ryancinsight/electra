@@ -10,7 +10,7 @@ use super::circuit::Open;
 use super::solve::{Iterate, Motion, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
-use crate::analysis::tran::{Seconds, TranSample, TranSpec, Transient, collect_breakpoints};
+use crate::analysis::tran::{Intervals, Probes, Seconds, TranSample, TranSpec, Transient};
 use crate::device::Controlled;
 use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
@@ -547,15 +547,17 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
     }
 
-    fn sample(&self, circuit: &Circuit, t: f64) -> TranSample {
+    fn sample(&self, probes: &Probes, t: f64) -> TranSample {
         let branches = &self.session.point.linear.probes.amperes;
-        sample(circuit, t, &self.volts[0], |part| {
+        let ampere = |&part: &usize| {
             let store = self.stores.binary_search_by_key(&part, |store| store.part);
             match store.map(|k| (k, self.stores[k].size)) {
                 Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
                 _ => branches[part].1.into_base(),
             }
-        })
+        };
+        let volts = self.volts[0].iter().copied();
+        probes.sample(t, volts, probes.parts.iter().map(ampere))
     }
 
     /// Integrate from `t` to `to`. If a source jumps there, stop with its value before.
@@ -618,36 +620,53 @@ struct Target {
     jump: bool,
 }
 
-/// Outputs and corners in their order, with those that are closer than `close` as one.
-fn targets(circuit: &Circuit, spec: Seconds, defaults: Defaults, close: f64) -> Vec<Target> {
-    let outputs = (spec.stop / spec.step * (1. + 1e-12)).floor() as u64;
-    let grid = (1..=outputs).map(|k| (k as f64 * spec.step).min(spec.stop));
-    let rest = (spec.stop - outputs as f64 * spec.step > close).then_some(spec.stop);
-    let outputs = grid.chain(rest).map(|at| Target {
-        at,
-        output: true,
-        corner: false,
-        jump: false,
-    });
-    let corners = collect_breakpoints(circuit, spec.stop, defaults, close);
-    let corners = corners.into_iter().map(|(at, jump)| Target {
-        at,
-        output: false,
-        corner: true,
-        jump,
-    });
-    let mut all: Vec<Target> = outputs.chain(corners).collect();
-    all.sort_by(|a, b| a.at.total_cmp(&b.at));
-    all.dedup_by(|next, last| {
-        let same = next.at - last.at <= close;
-        if same {
-            last.output |= next.output;
-            last.corner |= next.corner;
-            last.jump |= next.jump;
+/// Outputs and corners in their order, with those that are closer than the tolerance of the
+/// corners as one.
+struct Targets<'c> {
+    corners: Intervals<'c>,
+    step: f64,
+    stop: f64,
+    /// Number of the next output and of the last one, which is at `stop`.
+    next: u64,
+    last: u64,
+}
+
+impl<'c> Targets<'c> {
+    fn new(circuit: &'c Circuit, spec: Seconds, defaults: Defaults, close: f64) -> Self {
+        let mut corners = Intervals::new(&circuit.waveforms, defaults, close);
+        corners.enter();
+        Self {
+            corners,
+            step: spec.step,
+            stop: spec.stop,
+            next: 1,
+            last: ((spec.stop - close) / spec.step).ceil().max(1.) as u64,
         }
-        same
-    });
-    all
+    }
+}
+
+impl Iterator for Targets<'_> {
+    type Item = Target;
+
+    fn next(&mut self) -> Option<Target> {
+        if self.next > self.last {
+            return None;
+        }
+        let output = if self.next == self.last {
+            self.stop
+        } else {
+            self.next as f64 * self.step
+        };
+        let (end, close) = (self.corners.end, self.corners.tolerance);
+        let (reached, corner) = (output <= end + close, end <= output + close);
+        self.next += u64::from(reached);
+        Some(Target {
+            at: if reached { output } else { end },
+            output: reached,
+            corner,
+            jump: corner && self.corners.enter(),
+        })
+    }
 }
 
 /// Integrate from the operating point with the sources at their values for time zero.
@@ -683,9 +702,11 @@ pub(super) fn run(
     let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
     let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
 
+    let probes = Probes::new(circuit);
     let mut samples = Vec::new();
     if spec.start == 0. {
-        samples.push(sample(circuit, 0., &volts, |part| amperes[part]));
+        let amperes = probes.parts.iter().map(|&part| amperes[part]);
+        samples.push(probes.sample(0., volts.iter().copied(), amperes));
     }
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     let longest = longest(spec);
@@ -699,10 +720,10 @@ pub(super) fn run(
     let mut owed = None;
     let mut take = |at: f64, course: &Integrator| {
         if at >= spec.start - LEAST * longest {
-            samples.push(course.sample(circuit, at));
+            samples.push(course.sample(&probes, at));
         }
     };
-    for target in targets(circuit, spec, defaults, LEAST * longest) {
+    for target in Targets::new(circuit, spec, defaults, course.least) {
         let mut go = || {
             if std::mem::replace(&mut corner, target.corner) {
                 t = course.restart(t, target.at - t)?;
@@ -720,6 +741,12 @@ pub(super) fn run(
             take(target.at, &course);
         }
     }
+    if let Some(at) = owed {
+        course
+            .restart(at, longest)
+            .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
+        take(at, &course);
+    }
     Ok(Transient {
         step: Time::from_base(longest),
         samples,
@@ -728,21 +755,28 @@ pub(super) fn run(
     })
 }
 
-/// Potentials of the nodes of the circuit and currents of its voltage-defined branches.
-fn sample(circuit: &Circuit, t: f64, volts: &[f64], amperes: impl Fn(usize) -> f64) -> TranSample {
-    let volts = circuit.names.iter().zip(volts);
-    let branches = circuit.parts.iter().enumerate();
-    let branches = branches.filter(|(_, part)| circuit.voltage_output(part));
-    TranSample {
-        time: Time::from_base(t),
-        volts: volts
-            .map(|(name, v)| (name.into(), ElectricPotential::from_base(*v)))
-            .collect(),
-        amperes: branches
-            .map(|(at, _)| {
-                let current = ElectricCurrent::from_base(amperes(at));
-                (circuit.part_names.get(at).into(), current)
-            })
-            .collect(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every edge of a long pulse train is a target, up to one at the last output.
+    #[test]
+    fn no_corner_is_left_out() {
+        let deck = "V1 a 0 PULSE(0 1 0 100n 100n 400n 1u)\nR1 a 0 1\n.tran 1m 60m";
+        let circuit = crate::parse(deck).unwrap();
+        let spec = circuit.tran.unwrap().seconds();
+        let defaults = Defaults {
+            edge: spec.step,
+            span: spec.stop,
+        };
+        let (mut corners, mut outputs, mut before) = (0, 0, 0.);
+        for target in Targets::new(&circuit, spec, defaults, 1e-12) {
+            assert!(target.at > before && !target.jump);
+            before = target.at;
+            corners += usize::from(target.corner);
+            outputs += usize::from(target.output);
+        }
+        assert_eq!((corners, outputs), (4 * 60_000, 60));
+        assert_eq!(before, 60e-3);
     }
 }
