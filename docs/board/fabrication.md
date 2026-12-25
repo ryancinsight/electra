@@ -62,6 +62,21 @@ of straight `Edge.Cuts` segments. Arcs, Bézier curves, circles, and polygons
 are rejected before export. Round plated and non-plated holes are supported;
 slotted holes are rejected rather than approximated.
 
+The Gerber reader takes every command into account or refuses the file:
+
+- An operation without coordinates (`D03*`) acts at the current point, which starts
+  at the origin.
+- One line can hold several commands. Only an aperture macro (`%AM…*%`) must end its
+  line.
+- `%TO.N*%`, `%TO.P*%` and `%TD*%` clear the attributes that they name.
+- A command after `M02` (or after `M30` in a drill file), a flash inside a region,
+  an operation code from 4 to 9, and a negative copper file are errors.
+- Net, reference and pad attributes are decoded from their `\uXXXX` escapes. A third
+  field of the pad attribute is the pin function and is not compared.
+
+A placement row without a value has an empty value. Rotations compare as directions,
+so −90° equals 270°.
+
 ## Coordinates and precision
 
 The package uses the saved board's absolute origin. KiCad board coordinates

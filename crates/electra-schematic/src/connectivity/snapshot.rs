@@ -26,7 +26,7 @@ impl Schematic {
     /// Write a canonical native snapshot in occurrence and pin order.
     /// Buffer file-backed writers to amortize small writes.
     pub fn write_connectivity(&self, mut output: impl Write) -> io::Result<()> {
-        let version = if !self.sheets.is_empty() || !self.buses.is_empty() {
+        let version = if self.sheets.len() > 0 || !self.buses.is_empty() {
             V4
         } else if !self.models.is_empty() {
             V3

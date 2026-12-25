@@ -95,7 +95,7 @@ impl Schematic {
         for id in block.pins.keys() {
             root.insert(instances[&id.instance]);
         }
-        for (inner, parts) in &block.sheets {
+        for (inner, parts) in block.sheets.iter() {
             let scope = format!("{path}/{inner}");
             if scope.len() > usize::from(u16::MAX) {
                 return Err(PlacementError::InvalidPath);
@@ -132,7 +132,7 @@ impl Schematic {
             buses.insert(name, placed);
         }
         for (path, parts) in sheets {
-            self.sheets.entry(path).or_default().extend(parts);
+            self.sheets.add(path, parts);
         }
         if let Some(used) = &mut self.used {
             used.add(buses.values().flatten().copied());
@@ -180,10 +180,7 @@ impl Schematic {
             pin: u32::MAX,
         };
         if self.pins.range(start..=end).next().is_none() {
-            self.sheets.retain(|_, parts| {
-                parts.remove(&id.instance);
-                !parts.is_empty()
-            });
+            self.sheets.remove(id.instance);
         }
         Some(removed)
     }
