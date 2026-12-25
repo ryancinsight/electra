@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/electra-network", "crates/electra-circuit", "crates/electra-ac", "crates/electra-schematic", "crates/electra-board", "crates/electra-board-field"]
+members = ["crates/electra-network", "crates/electra-circuit", "crates/electra-ac", "crates/electra-schematic", "crates/electra-board", "crates/electra-board-field", "crates/electra-review"]
 default-members = ["crates/electra-network", "crates/electra-circuit"]
 resolver = "3"
 

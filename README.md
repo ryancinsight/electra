@@ -6,6 +6,8 @@ Workspace 0.6.0 adds a Windows schematic editor with hierarchical channels, elec
 
 Electra can edit a four-layer KiCad board from its schematic pin identities and check its copper, drill and differential-pair margins. [Board editor guide](docs/board/editor.md)
 
+Electra can review a KiCad schematic for parts beyond their ratings, missing pull-ups and clamps, and needless variety of parts, and says what each finding rests on. [Design review guide](docs/design-review.md)
+
 Run `python3 scripts/v1-progress.py` to see the workspace version and completed acceptance checks for every milestone through 1.0. Each check has equal weight in the count. The [backlog](backlog.md) defines scope and release dependencies, and the [checklist](docs/checklist.md) records qualification evidence.
 
 ```sh
