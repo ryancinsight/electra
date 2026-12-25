@@ -2,8 +2,9 @@
 pub mod contact;
 use crate::{
     board::{NetId, Track},
-    geom::Nm,
+    geom::{Nm, length_from_nm},
 };
+use aequitas::systems::si::quantities::Length;
 /// Capture and layout share the identifier independently of the constraint's display name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConstraintId(pub u64);
@@ -19,15 +20,15 @@ pub struct PairRule {
     /// Maximum absolute length difference.
     pub skew: Nm,
 }
-/// Measured centreline lengths and signed margins in nanometres.
+/// Measured centreline lengths and signed margins.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PairMargins {
     /// Positive then negative member lengths.
-    pub lengths: [f64; 2],
+    pub lengths: [Length; 2],
     /// Maximum allowed length minus the longer measured member.
-    pub length: f64,
+    pub length: Length,
     /// Allowed skew minus the absolute length difference.
-    pub skew: f64,
+    pub skew: Length,
 }
 /// Accumulated centreline lengths for exactly one rule.
 pub struct PairSweep<'a> {
@@ -61,7 +62,7 @@ impl PairSweep<'_> {
     /// Add one routed segment. Segments on unrelated nets have no effect.
     pub fn segment(&mut self, net: NetId, a: crate::geom::Point, b: crate::geom::Point) {
         if let Some(i) = self.rule.nets.iter().position(|n| *n == net) {
-            self.lengths[i] += a.euclid(b);
+            self.lengths[i] += a.euclid_nm(b);
         }
     }
     /// Return signed margins. An unrouted conductor is an error.
@@ -71,9 +72,9 @@ impl PairSweep<'_> {
             return Err("unrouted pair member");
         }
         Ok(PairMargins {
-            lengths,
-            length: self.rule.length.0 as f64 - lengths[0].max(lengths[1]),
-            skew: self.rule.skew.0 as f64 - (lengths[0] - lengths[1]).abs(),
+            lengths: lengths.map(length_from_nm),
+            length: length_from_nm(self.rule.length.0 as f64 - lengths[0].max(lengths[1])),
+            skew: length_from_nm(self.rule.skew.0 as f64 - (lengths[0] - lengths[1]).abs()),
         })
     }
 }

@@ -109,10 +109,16 @@ fn closed_edge_traversal_handles_short_and_explicitly_closed_outlines() {
     }
     assert_eq!(distance_to_polygon_boundary(interior, &[]), None);
     assert_eq!(distance_to_polygon_boundary(interior, &[a]), None);
-    assert_eq!(distance_to_polygon_boundary(interior, &[a, b]), Some(2.0));
+    assert_eq!(
+        distance_to_polygon_boundary(interior, &[a, b]),
+        Some(Nm(2).length())
+    );
 
     let closed = [a, b, p(6, 6), p(0, 6), a];
     assert!(segment_in_polygon(interior, p(4, 4), &closed));
     assert!(!segment_in_polygon(interior, p(0, 3), &closed));
-    assert_eq!(distance_to_polygon_boundary(p(1, 3), &closed), Some(1.0));
+    assert_eq!(
+        distance_to_polygon_boundary(p(1, 3), &closed),
+        Some(Nm(1).length())
+    );
 }
