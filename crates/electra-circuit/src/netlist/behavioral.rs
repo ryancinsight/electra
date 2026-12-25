@@ -1,41 +1,31 @@
-//! Zero-dependency behavioral source (`B`) expression compiler and forward-mode AD evaluator.
+//! Behavioral source (`B`) expressions with exact derivatives by forward differentiation.
 //!
-//! Supports `V(node)`, differential `V(a, b)`, numeric literals with SI suffixes, `.param`
-//! substitution at compile time, unary `+ -`, binary `+ - * / ^ **`, and functions
-//! `abs`, `sqrt`, `exp`, `ln`, `log`, `log10`, `sin`, `cos`, `tan`, `tanh`, `sinh`, `cosh`,
-//! `atan`, `min`, `max`, `pow`, `pwr`, `uramp`, `u`, and `if(cond, a, b)`.
-use super::{expr::Params, number::magnitude};
+//! [`super::expr`] reads the text. Beside its operators, there are `V(node)`, differential
+//! `V(a, b)`, `.param` values, and the functions `abs`, `sqrt`, `exp`, `ln`, `log`, `log10`,
+//! `sin`, `cos`, `tan`, `tanh`, `sinh`, `cosh`, `atan`, `floor`, `ceil`, `nint`, `sgn`, `min`,
+//! `max`, `pow`, `pwr`, `uramp`, `u`, and `if(cond, a, b)`.
+use super::expr::{self, Algebra, Operator, Params};
 use std::collections::HashMap;
 
-const MAX_DEPTH: usize = 64;
+/// Largest number of operations in one expression.
+const MOST: usize = 100_000;
 
-/// Compiled AST node in a behavioral expression.
-#[derive(Clone, Debug)]
-enum Node {
-    Const(f64),
-    /// Index into [`BehavioralExpr::nodes`] (value of `V(name)`).
-    Voltage(usize),
-    Neg(Box<Node>),
-    Binary(BinOp, Box<Node>, Box<Node>),
-    Unary(UnaryFn, Box<Node>),
-    MinMax(bool, Box<Node>, Box<Node>),
-    If(Box<Node>, Box<Node>, Box<Node>),
-}
-
+/// Operation on a stack of values, in the order of evaluation.
 #[derive(Clone, Copy, Debug)]
-enum BinOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Pow,
-    Pwr,
-    Gt,
-    Lt,
-    Ge,
-    Le,
-    Eq,
-    Ne,
+enum Op {
+    Const(f64),
+    /// Place in [`BehavioralExpr::node_names`] of the node whose voltage counts.
+    Voltage(usize),
+    Neg,
+    Binary(Operator),
+    /// Power of the magnitude, with the sign of the base.
+    SignedPower,
+    Unary(UnaryFn),
+    MinMax(bool),
+    /// Take a condition, and leave out so many operations if it is zero.
+    Unless(usize),
+    /// Leave out so many operations.
+    Skip(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,32 +44,171 @@ enum UnaryFn {
     Atan,
     Uramp,
     UnitStep,
+    Floor,
+    Ceil,
+    Nint,
+    Sgn,
+    Not,
 }
 
-/// Dual-number evaluation value + gradient vector over the expression's distinct control nodes.
-struct Dual {
-    val: f64,
-    grad: Vec<f64>,
+/// Values with their slopes over the distinct control nodes of an expression.
+struct Stack {
+    values: Vec<f64>,
+    /// One row of `width` slopes for each value.
+    slopes: Vec<f64>,
+    width: usize,
 }
 
-impl Dual {
-    fn constant(val: f64, n: usize) -> Self {
+impl Stack {
+    fn new(height: usize, width: usize) -> Self {
         Self {
-            val,
-            grad: vec![0.; n],
+            values: Vec::with_capacity(height),
+            slopes: Vec::with_capacity(height * width),
+            width,
         }
     }
-    fn variable(idx: usize, val: f64, n: usize) -> Self {
-        let mut grad = vec![0.; n];
-        grad[idx] = 1.;
-        Self { val, grad }
+
+    fn push(&mut self, value: f64, node: Option<usize>) {
+        self.values.push(value);
+        let row = self.slopes.len();
+        self.slopes.resize(row + self.width, 0.);
+        if let Some(node) = node.filter(|node| *node < self.width) {
+            self.slopes[row + node] = 1.;
+        }
     }
+
+    /// Take the last value away with its slopes.
+    fn pop(&mut self) -> f64 {
+        self.slopes.truncate(self.slopes.len() - self.width);
+        self.values.pop().expect("an operation has its operands")
+    }
+
+    /// Replace the last value by a function of it with the slope `slope`.
+    fn map(&mut self, value: f64, slope: f64) {
+        *self
+            .values
+            .last_mut()
+            .expect("an operation has its operand") = value;
+        let row = self.slopes.len() - self.width;
+        self.slopes[row..].iter_mut().for_each(|s| *s *= slope);
+    }
+
+    /// Replace the last two values by a function of them with the slopes `a` and `b`.
+    fn merge(&mut self, value: f64, [a, b]: [f64; 2]) {
+        let end = self.slopes.len();
+        let (front, last) = self.slopes.split_at_mut(end - self.width);
+        let own = front.len() - self.width;
+        for (own, last) in front[own..].iter_mut().zip(last) {
+            // A step has no slope, also where that of its operands is beyond all numbers.
+            *own = if a == 0. && b == 0. {
+                0.
+            } else {
+                a * *own + b * *last
+            };
+        }
+        self.pop();
+        *self
+            .values
+            .last_mut()
+            .expect("an operation has its operands") = value;
+    }
+
+    fn last_two(&self) -> [f64; 2] {
+        *self
+            .values
+            .last_chunk()
+            .expect("an operation has its operands")
+    }
+
+    /// Run operations on this stack. `None` if one of them has no finite value.
+    fn run(&mut self, ops: &[Op], volts: &[f64]) -> Option<()> {
+        let mut at = 0;
+        while let Some(op) = ops.get(at) {
+            at += 1;
+            match *op {
+                Op::Const(value) => self.push(value, None),
+                Op::Voltage(node) => self.push(volts[node], Some(node)),
+                Op::Neg => self.map(-*self.values.last()?, -1.),
+                Op::Unary(function) => {
+                    let (value, slope) = function.apply(*self.values.last()?)?;
+                    self.map(value, slope);
+                }
+                Op::Binary(operator) => {
+                    let (value, slopes) = binary(operator, self.last_two())?;
+                    self.merge(value, slopes);
+                }
+                Op::SignedPower => {
+                    // As in the B source of ngspice, the result has the sign of the base.
+                    let [base, power] = self.last_two();
+                    let size = base.abs();
+                    let value = size.powf(power).copysign(base);
+                    let slope = power * size.powf(power - 1.);
+                    let other = if size > 0. { value * size.ln() } else { 0. };
+                    if !(value.is_finite() && slope.is_finite()) {
+                        return None;
+                    }
+                    self.merge(value, [slope, other]);
+                }
+                Op::MinMax(largest) => {
+                    let [a, b] = self.last_two();
+                    let first = if largest { a >= b } else { a <= b };
+                    if !first {
+                        let end = self.slopes.len();
+                        let own = end - 2 * self.width;
+                        self.slopes.copy_within(end - self.width.., own);
+                    }
+                    self.pop();
+                    *self.values.last_mut()? = if first { a } else { b };
+                }
+                Op::Unless(count) => {
+                    if self.pop() == 0. {
+                        at += count;
+                    }
+                }
+                Op::Skip(count) => at += count,
+            }
+        }
+        Some(())
+    }
+}
+
+/// Value of an operator, and its slopes over both operands.
+fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
+    let (value, slopes) = match operator {
+        Operator::Add => (a + b, [1., 1.]),
+        Operator::Sub => (a - b, [1., -1.]),
+        Operator::Mul => (a * b, [b, a]),
+        Operator::Div => {
+            if b == 0. {
+                return None;
+            }
+            let value = a / b;
+            (value, [1. / b, -value / b])
+        }
+        Operator::Pow => {
+            let value = a.powf(b);
+            let slope = if a != 0. {
+                b * a.powf(b - 1.)
+            } else if b > 1. {
+                0.
+            } else if b == 1. {
+                1.
+            } else {
+                return None;
+            };
+            (value, [slope, if a > 0. { value * a.ln() } else { 0. }])
+        }
+        _ => (f64::from(operator.test(a, b)?), [0., 0.]),
+    };
+    value.is_finite().then_some((value, slopes))
 }
 
 /// Compiled behavioral source expression referencing node voltages `V(node)` / `V(a, b)`.
 #[derive(Clone, Debug)]
 pub struct BehavioralExpr {
-    root: Node,
+    ops: Vec<Op>,
+    /// Largest number of values on the stack.
+    height: usize,
     /// Distinct referenced node names (ASCII lowercase).
     node_names: Vec<String>,
 }
@@ -92,34 +221,21 @@ impl BehavioralExpr {
     }
 
     /// Compile a behavioral source RHS expression, substituting `.param` values from `params`.
-    pub(crate) fn parse_with_params(source: &str, params: &Params) -> Result<Self, String> {
-        let trimmed = source.trim();
-        let inner = trimmed
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-            .unwrap_or(trimmed);
-        if inner.trim().is_empty() {
+    pub(crate) fn parse_with_params(source: &str, params: &Params<'_>) -> Result<Self, String> {
+        if source.trim().is_empty() {
             return Err("behavioral expression is empty".into());
         }
-        let mut node_names = Vec::new();
-        let mut node_map = HashMap::new();
-        let mut parser = Parser {
-            src: inner.as_bytes(),
-            pos: 0,
+        let mut program = Program {
             params,
-            node_names: &mut node_names,
-            node_map: &mut node_map,
-            depth: 0,
+            names: Vec::new(),
+            known: HashMap::new(),
         };
-        let root = parser.parse_cmp()?;
-        parser.skip_ws();
-        if parser.pos != parser.src.len() {
-            let tail = std::str::from_utf8(&parser.src[parser.pos..]).unwrap_or("");
-            return Err(format!(
-                "unexpected trailing text '{tail}' in behavioral expression"
-            ));
-        }
-        Ok(Self { root, node_names })
+        let ops = expr::parse(source, &mut program)?.ops;
+        Ok(Self {
+            height: height(&ops),
+            ops,
+            node_names: program.names,
+        })
     }
 
     /// Distinct node names referenced by `V(...)` in this expression, in control order.
@@ -142,23 +258,11 @@ impl BehavioralExpr {
             });
             remap[i] = idx;
         }
-        fn apply(node: &mut Node, remap: &[usize]) {
-            match node {
-                Node::Const(_) => {}
-                Node::Voltage(idx) => *idx = remap[*idx],
-                Node::Neg(a) | Node::Unary(_, a) => apply(a, remap),
-                Node::Binary(_, a, b) | Node::MinMax(_, a, b) => {
-                    apply(a, remap);
-                    apply(b, remap);
-                }
-                Node::If(c, a, b) => {
-                    apply(c, remap);
-                    apply(a, remap);
-                    apply(b, remap);
-                }
+        for op in &mut self.ops {
+            if let Op::Voltage(node) = op {
+                *node = remap[*node];
             }
         }
-        apply(&mut self.root, &remap);
         self.node_names = new_names;
     }
 
@@ -166,22 +270,26 @@ impl BehavioralExpr {
     ///
     /// Returns `None` if evaluation encounters a non-finite value or invalid domain.
     pub fn eval_with_grad(&self, control_volts: &[f64]) -> Option<(f64, Vec<f64>)> {
-        let n = self.node_names.len();
-        if control_volts.len() != n {
+        let (value, slopes) = self.run(control_volts, self.node_names.len())?;
+        slopes
+            .iter()
+            .all(|slope| slope.is_finite())
+            .then_some((value, slopes))
+    }
+
+    /// Evaluate the expression value without its gradient.
+    pub fn eval(&self, control_volts: &[f64]) -> Option<f64> {
+        self.run(control_volts, 0).map(|(value, _)| value)
+    }
+
+    fn run(&self, control_volts: &[f64], width: usize) -> Option<(f64, Vec<f64>)> {
+        if control_volts.len() != self.node_names.len() {
             return None;
         }
-        let d = eval_node(&self.root, control_volts, n)?;
-        (d.val.is_finite() && d.grad.iter().all(|g| g.is_finite())).then_some((d.val, d.grad))
-    }
-
-    /// Evaluate the expression value without gradient allocation overhead.
-    pub fn eval(&self, control_volts: &[f64]) -> Option<f64> {
-        self.eval_with_grad(control_volts).map(|(v, _)| v)
-    }
-
-    /// Format the AST back into a SPICE expression string (for rewritten subcircuit emission).
-    pub(crate) fn format_expr(&self) -> String {
-        fmt_node(&self.root, &self.node_names)
+        let mut stack = Stack::new(self.height, width);
+        stack.run(&self.ops, control_volts)?;
+        let value = *stack.values.last()?;
+        value.is_finite().then_some((value, stack.slopes))
     }
 }
 
@@ -194,561 +302,292 @@ pub enum BehavioralSource {
     Voltage(BehavioralExpr),
 }
 
-fn eval_node(node: &Node, volts: &[f64], n: usize) -> Option<Dual> {
-    match node {
-        Node::Const(c) => Some(Dual::constant(*c, n)),
-        Node::Voltage(idx) => Some(Dual::variable(*idx, volts[*idx], n)),
-        Node::Neg(a) => {
-            let mut d = eval_node(a, volts, n)?;
-            d.val = -d.val;
-            for g in &mut d.grad {
-                *g = -*g;
-            }
-            Some(d)
-        }
-        Node::Binary(op, a, b) => {
-            let da = eval_node(a, volts, n)?;
-            let db = eval_node(b, volts, n)?;
-            let mut grad = vec![0.; n];
-            let val = match op {
-                BinOp::Add => {
-                    for ((g, &ga), &gb) in grad.iter_mut().zip(&da.grad).zip(&db.grad) {
-                        *g = ga + gb;
-                    }
-                    da.val + db.val
-                }
-                BinOp::Sub => {
-                    for ((g, &ga), &gb) in grad.iter_mut().zip(&da.grad).zip(&db.grad) {
-                        *g = ga - gb;
-                    }
-                    da.val - db.val
-                }
-                BinOp::Mul => {
-                    for ((g, &ga), &gb) in grad.iter_mut().zip(&da.grad).zip(&db.grad) {
-                        *g = ga * db.val + da.val * gb;
-                    }
-                    da.val * db.val
-                }
-                BinOp::Div => {
-                    if db.val == 0. {
-                        return None;
-                    }
-                    let inv = 1. / db.val;
-                    let inv2 = inv * inv;
-                    for ((g, &ga), &gb) in grad.iter_mut().zip(&da.grad).zip(&db.grad) {
-                        *g = (ga * db.val - da.val * gb) * inv2;
-                    }
-                    da.val * inv
-                }
-                BinOp::Pow => {
-                    let v = da.val.powf(db.val);
-                    if !v.is_finite() {
-                        return None;
-                    }
-                    let df_da = if da.val == 0. {
-                        if db.val > 1. {
-                            0.
-                        } else if db.val == 1. {
-                            1.
-                        } else {
-                            return None;
-                        }
-                    } else {
-                        db.val * da.val.powf(db.val - 1.)
-                    };
-                    let df_db = if da.val > 0. { v * da.val.ln() } else { 0. };
-                    for ((g, &ga), &gb) in grad.iter_mut().zip(&da.grad).zip(&db.grad) {
-                        *g = df_da * ga + df_db * gb;
-                    }
-                    v
-                }
-                BinOp::Pwr => {
-                    let abs_a = da.val.abs();
-                    let v = abs_a.powf(db.val);
-                    if !v.is_finite() {
-                        return None;
-                    }
-                    let df_da = if abs_a == 0. {
-                        0.
-                    } else {
-                        da.val.signum() * db.val * abs_a.powf(db.val - 1.)
-                    };
-                    let df_db = if abs_a > 0. { v * abs_a.ln() } else { 0. };
-                    for ((g, &ga), &gb) in grad.iter_mut().zip(&da.grad).zip(&db.grad) {
-                        *g = df_da * ga + df_db * gb;
-                    }
-                    v
-                }
-                BinOp::Gt => f64::from(da.val > db.val),
-                BinOp::Lt => f64::from(da.val < db.val),
-                BinOp::Ge => f64::from(da.val >= db.val),
-                BinOp::Le => f64::from(da.val <= db.val),
-                BinOp::Eq => f64::from(da.val == db.val),
-                BinOp::Ne => f64::from(da.val != db.val),
-            };
-            val.is_finite().then_some(Dual { val, grad })
-        }
-        Node::Unary(func, a) => {
-            let mut d = eval_node(a, volts, n)?;
-            let x = d.val;
-            let (val, deriv) = match func {
-                UnaryFn::Abs => (x.abs(), if x >= 0. { 1. } else { -1. }),
-                UnaryFn::Sqrt => {
-                    if x < 0. {
-                        return None;
-                    }
-                    let r = x.sqrt();
-                    let der = if r > 0. { 0.5 / r } else { 0. };
-                    (r, der)
-                }
-                UnaryFn::Exp => {
-                    let e = x.exp();
-                    (e, e)
-                }
-                UnaryFn::Ln => {
-                    if x <= 0. {
-                        return None;
-                    }
-                    (x.ln(), 1. / x)
-                }
-                UnaryFn::Log10 => {
-                    if x <= 0. {
-                        return None;
-                    }
-                    (x.log10(), 1. / (x * std::f64::consts::LN_10))
-                }
-                UnaryFn::Sin => (x.sin(), x.cos()),
-                UnaryFn::Cos => (x.cos(), -x.sin()),
-                UnaryFn::Tan => {
-                    let c = x.cos();
-                    if c == 0. {
-                        return None;
-                    }
-                    (x.tan(), 1. / (c * c))
-                }
-                UnaryFn::Tanh => {
-                    let th = x.tanh();
-                    (th, 1. - th * th)
-                }
-                UnaryFn::Sinh => (x.sinh(), x.cosh()),
-                UnaryFn::Cosh => (x.cosh(), x.sinh()),
-                UnaryFn::Atan => (x.atan(), 1. / (1. + x * x)),
-                UnaryFn::Uramp => {
-                    if x > 0. {
-                        (x, 1.)
-                    } else {
-                        (0., 0.)
-                    }
-                }
-                UnaryFn::UnitStep => (if x > 0. { 1. } else { 0. }, 0.),
-            };
-            if !val.is_finite() || !deriv.is_finite() {
-                return None;
-            }
-            for g in &mut d.grad {
-                *g *= deriv;
-            }
-            d.val = val;
-            Some(d)
-        }
-        Node::MinMax(is_max, a, b) => {
-            let da = eval_node(a, volts, n)?;
-            let db = eval_node(b, volts, n)?;
-            let pick_a = if *is_max {
-                da.val >= db.val
-            } else {
-                da.val <= db.val
-            };
-            Some(if pick_a { da } else { db })
-        }
-        Node::If(c, a, b) => {
-            let dc = eval_node(c, volts, n)?;
-            if dc.val > 0.5 {
-                eval_node(a, volts, n)
-            } else {
-                eval_node(b, volts, n)
+/// Largest number of values that operations leave on the stack.
+fn height(ops: &[Op]) -> usize {
+    let (mut now, mut most) = (0_usize, 0);
+    for op in ops {
+        match op {
+            Op::Const(_) | Op::Voltage(_) => now += 1,
+            Op::Neg | Op::Unary(_) => {}
+            // Of two branches one leaves its value.
+            Op::Binary(_) | Op::SignedPower | Op::MinMax(_) | Op::Unless(_) | Op::Skip(_) => {
+                now -= 1
             }
         }
+        most = most.max(now);
     }
+    most
 }
 
-fn fmt_node(node: &Node, names: &[String]) -> String {
-    match node {
-        Node::Const(c) => format!("{c}"),
-        Node::Voltage(i) => format!("V({})", names[*i]),
-        Node::Neg(a) => format!("(-{})", fmt_node(a, names)),
-        Node::Binary(op, a, b) => {
-            let sa = fmt_node(a, names);
-            let sb = fmt_node(b, names);
-            match op {
-                BinOp::Add => format!("({sa}+{sb})"),
-                BinOp::Sub => format!("({sa}-{sb})"),
-                BinOp::Mul => format!("({sa}*{sb})"),
-                BinOp::Div => format!("({sa}/{sb})"),
-                BinOp::Pow => format!("pow({sa},{sb})"),
-                BinOp::Pwr => format!("pwr({sa},{sb})"),
-                BinOp::Gt => format!("({sa}>{sb})"),
-                BinOp::Lt => format!("({sa}<{sb})"),
-                BinOp::Ge => format!("({sa}>={sb})"),
-                BinOp::Le => format!("({sa}<={sb})"),
-                BinOp::Eq => format!("({sa}=={sb})"),
-                BinOp::Ne => format!("({sa}!={sb})"),
+impl UnaryFn {
+    /// Value and slope, if both are finite.
+    fn apply(self, x: f64) -> Option<(f64, f64)> {
+        let (value, slope) = match self {
+            UnaryFn::Abs => (x.abs(), if x >= 0. { 1. } else { -1. }),
+            UnaryFn::Sqrt => {
+                if x < 0. {
+                    return None;
+                }
+                let r = x.sqrt();
+                let der = if r > 0. { 0.5 / r } else { 0. };
+                (r, der)
             }
-        }
-        Node::Unary(func, a) => {
-            let name = match func {
-                UnaryFn::Abs => "abs",
-                UnaryFn::Sqrt => "sqrt",
-                UnaryFn::Exp => "exp",
-                UnaryFn::Ln => "ln",
-                UnaryFn::Log10 => "log10",
-                UnaryFn::Sin => "sin",
-                UnaryFn::Cos => "cos",
-                UnaryFn::Tan => "tan",
-                UnaryFn::Tanh => "tanh",
-                UnaryFn::Sinh => "sinh",
-                UnaryFn::Cosh => "cosh",
-                UnaryFn::Atan => "atan",
-                UnaryFn::Uramp => "uramp",
-                UnaryFn::UnitStep => "u",
-            };
-            format!("{name}({})", fmt_node(a, names))
-        }
-        Node::MinMax(is_max, a, b) => {
-            let name = if *is_max { "max" } else { "min" };
-            format!("{name}({},{})", fmt_node(a, names), fmt_node(b, names))
-        }
-        Node::If(c, a, b) => format!(
-            "if({},{},{})",
-            fmt_node(c, names),
-            fmt_node(a, names),
-            fmt_node(b, names)
-        ),
-    }
-}
-
-struct Parser<'a> {
-    src: &'a [u8],
-    pos: usize,
-    params: &'a Params,
-    node_names: &'a mut Vec<String>,
-    node_map: &'a mut HashMap<String, usize>,
-    depth: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    fn intern_node(&mut self, name: &str) -> Node {
-        let key = name.trim().to_ascii_lowercase();
-        let canonical = if key == "gnd" { "0".to_owned() } else { key };
-        if canonical == "0" {
-            return Node::Const(0.);
-        }
-        let idx = *self.node_map.entry(canonical.clone()).or_insert_with(|| {
-            let id = self.node_names.len();
-            self.node_names.push(canonical);
-            id
-        });
-        Node::Voltage(idx)
-    }
-
-    fn parse_cmp(&mut self) -> Result<Node, String> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            self.skip_ws();
-            let op = match (self.peek(), self.src.get(self.pos + 1).copied()) {
-                (Some(b'>'), Some(b'=')) => {
-                    self.pos += 2;
-                    BinOp::Ge
-                }
-                (Some(b'<'), Some(b'=')) => {
-                    self.pos += 2;
-                    BinOp::Le
-                }
-                (Some(b'='), Some(b'=')) => {
-                    self.pos += 2;
-                    BinOp::Eq
-                }
-                (Some(b'!'), Some(b'=')) => {
-                    self.pos += 2;
-                    BinOp::Ne
-                }
-                (Some(b'>'), _) => {
-                    self.pos += 1;
-                    BinOp::Gt
-                }
-                (Some(b'<'), _) => {
-                    self.pos += 1;
-                    BinOp::Lt
-                }
-                _ => break,
-            };
-            let rhs = self.parse_add()?;
-            lhs = Node::Binary(op, Box::new(lhs), Box::new(rhs));
-        }
-        Ok(lhs)
-    }
-
-    fn parse_add(&mut self) -> Result<Node, String> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err("behavioral expression depth exceeded".into());
-        }
-        let mut lhs = self.parse_mul()?;
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'+') => {
-                    self.pos += 1;
-                    let rhs = self.parse_mul()?;
-                    lhs = Node::Binary(BinOp::Add, Box::new(lhs), Box::new(rhs));
-                }
-                Some(b'-') => {
-                    self.pos += 1;
-                    let rhs = self.parse_mul()?;
-                    lhs = Node::Binary(BinOp::Sub, Box::new(lhs), Box::new(rhs));
-                }
-                _ => break,
+            UnaryFn::Exp => {
+                let e = x.exp();
+                (e, e)
             }
-        }
-        self.depth -= 1;
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Result<Node, String> {
-        let mut lhs = self.parse_unary()?;
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'*') if self.src.get(self.pos + 1) != Some(&b'*') => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    lhs = Node::Binary(BinOp::Mul, Box::new(lhs), Box::new(rhs));
+            UnaryFn::Ln => {
+                if x <= 0. {
+                    return None;
                 }
-                Some(b'/') => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    lhs = Node::Binary(BinOp::Div, Box::new(lhs), Box::new(rhs));
-                }
-                _ => break,
+                (x.ln(), 1. / x)
             }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_unary(&mut self) -> Result<Node, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(b'-') => {
-                self.pos += 1;
-                let inner = self.parse_unary()?;
-                Ok(Node::Neg(Box::new(inner)))
-            }
-            _ => self.parse_pow(),
-        }
-    }
-
-    fn parse_pow(&mut self) -> Result<Node, String> {
-        let base = self.parse_primary()?;
-        self.skip_ws();
-        if self.peek() == Some(b'^') {
-            self.pos += 1;
-            let exp = self.parse_unary()?;
-            return Ok(Node::Binary(BinOp::Pow, Box::new(base), Box::new(exp)));
-        }
-        if self.peek() == Some(b'*') && self.src.get(self.pos + 1) == Some(&b'*') {
-            self.pos += 2;
-            let exp = self.parse_unary()?;
-            return Ok(Node::Binary(BinOp::Pow, Box::new(base), Box::new(exp)));
-        }
-        Ok(base)
-    }
-
-    fn parse_primary(&mut self) -> Result<Node, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'(') => {
-                self.pos += 1;
-                let node = self.parse_cmp()?;
-                self.skip_ws();
-                if self.peek() != Some(b')') {
-                    return Err("unterminated '(' in behavioral expression".into());
+            UnaryFn::Log10 => {
+                if x <= 0. {
+                    return None;
                 }
-                self.pos += 1;
-                Ok(node)
+                (x.log10(), 1. / (x * std::f64::consts::LN_10))
             }
-            Some(b) if b.is_ascii_digit() || b == b'.' => {
-                let start = self.pos;
-                while let Some(c) = self.peek() {
-                    let is_exp_sign = (c == b'+' || c == b'-')
-                        && self.pos > start
-                        && matches!(self.src[self.pos - 1], b'e' | b'E');
-                    if c.is_ascii_alphanumeric() || c == b'.' || is_exp_sign {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+            UnaryFn::Sin => (x.sin(), x.cos()),
+            UnaryFn::Cos => (x.cos(), -x.sin()),
+            UnaryFn::Tan => {
+                let c = x.cos();
+                if c == 0. {
+                    return None;
                 }
-                let tok = std::str::from_utf8(&self.src[start..self.pos])
-                    .map_err(|_| "invalid numeric literal".to_owned())?;
-                let val = magnitude(tok)
-                    .ok_or_else(|| format!("invalid number '{tok}' in behavioral expression"))?;
-                Ok(Node::Const(val))
+                (x.tan(), 1. / (c * c))
             }
-            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-                let start = self.pos;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let ident = std::str::from_utf8(&self.src[start..self.pos])
-                    .map_err(|_| "invalid identifier".to_owned())?
-                    .to_ascii_lowercase();
-                self.skip_ws();
-                if self.peek() == Some(b'(') {
-                    if ident == "v" {
-                        return self.parse_voltage_ref();
-                    }
-                    self.pos += 1;
-                    let mut args = Vec::new();
-                    self.skip_ws();
-                    if self.peek() != Some(b')') {
-                        loop {
-                            args.push(self.parse_cmp()?);
-                            self.skip_ws();
-                            match self.peek() {
-                                Some(b',') => self.pos += 1,
-                                Some(b')') => break,
-                                _ => {
-                                    return Err(format!(
-                                        "expected ',' or ')' in call to '{ident}'"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    self.pos += 1;
-                    return build_call(&ident, args);
-                }
-                match ident.as_str() {
-                    "pi" => Ok(Node::Const(std::f64::consts::PI)),
-                    "e" => Ok(Node::Const(std::f64::consts::E)),
-                    _ => {
-                        let val = self.params.eval(&ident)?;
-                        Ok(Node::Const(val))
-                    }
+            UnaryFn::Tanh => {
+                let th = x.tanh();
+                (th, 1. - th * th)
+            }
+            UnaryFn::Sinh => (x.sinh(), x.cosh()),
+            UnaryFn::Cosh => (x.cosh(), x.sinh()),
+            UnaryFn::Atan => (x.atan(), 1. / (1. + x * x)),
+            UnaryFn::Uramp => {
+                if x > 0. {
+                    (x, 1.)
+                } else {
+                    (0., 0.)
                 }
             }
-            other => Err(format!(
-                "unexpected character {:?} in behavioral expression",
-                other.map(|b| b as char)
-            )),
-        }
-    }
-
-    fn parse_voltage_ref(&mut self) -> Result<Node, String> {
-        self.pos += 1; // skip '('
-        let mut names = Vec::with_capacity(2);
-        loop {
-            self.skip_ws();
-            let start = self.pos;
-            while let Some(c) = self.peek() {
-                if c.is_ascii_whitespace() || c == b',' || c == b')' {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if self.pos == start {
-                return Err("expected node name inside V(...)".into());
-            }
-            let name = std::str::from_utf8(&self.src[start..self.pos])
-                .map_err(|_| "invalid node name in V(...)".to_owned())?
-                .to_owned();
-            names.push(name);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b')') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err("unterminated V(...) reference".into()),
-            }
-        }
-        match names.as_slice() {
-            [a] => Ok(self.intern_node(a)),
-            [a, b] => {
-                let na = self.intern_node(a);
-                let nb = self.intern_node(b);
-                Ok(Node::Binary(BinOp::Sub, Box::new(na), Box::new(nb)))
-            }
-            _ => Err("V(...) expects 1 or 2 node names".into()),
-        }
-    }
-}
-
-fn build_call(name: &str, mut args: Vec<Node>) -> Result<Node, String> {
-    let unary = |f: UnaryFn, args: &mut Vec<Node>| -> Result<Node, String> {
-        if args.len() != 1 {
-            return Err(format!("{name} expects 1 argument"));
-        }
-        Ok(Node::Unary(f, Box::new(args.pop().unwrap())))
-    };
-    let binary =
-        |op: fn(Box<Node>, Box<Node>) -> Node, args: &mut Vec<Node>| -> Result<Node, String> {
-            if args.len() != 2 {
-                return Err(format!("{name} expects 2 arguments"));
-            }
-            let b = Box::new(args.pop().unwrap());
-            let a = Box::new(args.pop().unwrap());
-            Ok(op(a, b))
+            // As in ngspice, the step has half of its height at zero.
+            UnaryFn::UnitStep => (0.5 * (1. + sign(x)), 0.),
+            UnaryFn::Floor => (x.floor(), 0.),
+            UnaryFn::Ceil => (x.ceil(), 0.),
+            UnaryFn::Nint => (x.round_ties_even(), 0.),
+            UnaryFn::Sgn => (sign(x), 0.),
+            UnaryFn::Not => (f64::from(x == 0.), 0.),
         };
-    match name {
-        "abs" => unary(UnaryFn::Abs, &mut args),
-        "sqrt" => unary(UnaryFn::Sqrt, &mut args),
-        "exp" => unary(UnaryFn::Exp, &mut args),
-        "ln" | "log" => unary(UnaryFn::Ln, &mut args),
-        "log10" => unary(UnaryFn::Log10, &mut args),
-        "sin" => unary(UnaryFn::Sin, &mut args),
-        "cos" => unary(UnaryFn::Cos, &mut args),
-        "tan" => unary(UnaryFn::Tan, &mut args),
-        "tanh" => unary(UnaryFn::Tanh, &mut args),
-        "sinh" => unary(UnaryFn::Sinh, &mut args),
-        "cosh" => unary(UnaryFn::Cosh, &mut args),
-        "atan" => unary(UnaryFn::Atan, &mut args),
-        "uramp" => unary(UnaryFn::Uramp, &mut args),
-        "u" => unary(UnaryFn::UnitStep, &mut args),
-        "min" => binary(|a, b| Node::MinMax(false, a, b), &mut args),
-        "max" => binary(|a, b| Node::MinMax(true, a, b), &mut args),
-        "pow" => binary(|a, b| Node::Binary(BinOp::Pow, a, b), &mut args),
-        "pwr" => binary(|a, b| Node::Binary(BinOp::Pwr, a, b), &mut args),
-        "if" => {
-            if args.len() != 3 {
-                return Err("if expects 3 arguments: if(cond, a, b)".into());
-            }
-            let b = Box::new(args.pop().unwrap());
-            let a = Box::new(args.pop().unwrap());
-            let c = Box::new(args.pop().unwrap());
-            Ok(Node::If(c, a, b))
-        }
-        _ => Err(format!("unknown behavioral function '{name}'")),
+        (value.is_finite() && slope.is_finite()).then_some((value, slope))
     }
+}
+
+fn sign(x: f64) -> f64 {
+    if x == 0. { 0. } else { x.signum() }
+}
+
+/// Writes the operations of an expression.
+struct Program<'p> {
+    params: &'p Params<'p>,
+    names: Vec<String>,
+    known: HashMap<String, usize>,
+}
+
+/// Operations that leave one value.
+struct Branch {
+    ops: Vec<Op>,
+    /// The value can never be below zero.
+    positive: bool,
+}
+
+impl Branch {
+    fn constant(value: f64) -> Self {
+        Self {
+            ops: vec![Op::Const(value)],
+            positive: value >= 0.,
+        }
+    }
+
+    /// The value, if it does not depend on a voltage.
+    fn value(&self) -> Option<f64> {
+        match self.ops[..] {
+            [Op::Const(value)] => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Put another branch behind this one, and an operation on both.
+    fn with(
+        mut self,
+        others: impl IntoIterator<Item = Self>,
+        op: Op,
+        positive: bool,
+    ) -> Result<Self, String> {
+        let mut constant = self.value().is_some();
+        for other in others {
+            constant &= other.value().is_some();
+            self.ops.extend(other.ops);
+        }
+        self.ops.push(op);
+        self.positive = positive;
+        self.settled(constant)
+    }
+
+    /// Operations on constants have one value. One without a value stays, and counts only where
+    /// a condition selects it.
+    fn settled(self, constant: bool) -> Result<Self, String> {
+        if self.ops.len() > MOST {
+            return Err("a behavioral expression has too many operations".into());
+        }
+        if constant {
+            let mut stack = Stack::new(3, 0);
+            if stack.run(&self.ops, &[]).is_some() {
+                return Ok(Self::constant(stack.values[0]));
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl Algebra for Program<'_> {
+    type Value = Branch;
+    const VOLTAGES: bool = true;
+
+    fn number(&mut self, value: f64) -> Branch {
+        Branch::constant(value)
+    }
+
+    fn name(&mut self, name: &str) -> Result<Branch, String> {
+        self.params.value(name).map(Branch::constant)
+    }
+
+    fn voltage(&mut self, node: &str) -> Branch {
+        let name = node.to_ascii_lowercase();
+        if name == "0" || name == "gnd" {
+            return Branch::constant(0.);
+        }
+        let place = *self.known.entry(name).or_insert_with_key(|name| {
+            self.names.push(name.clone());
+            self.names.len() - 1
+        });
+        Branch {
+            ops: vec![Op::Voltage(place)],
+            positive: false,
+        }
+    }
+
+    fn negate(&mut self, mut value: Branch) -> Branch {
+        if let Some(value) = value.value() {
+            return Branch::constant(-value);
+        }
+        value.ops.push(Op::Neg);
+        value.positive = false;
+        value
+    }
+
+    fn not(&mut self, value: Branch) -> Result<Branch, String> {
+        value.with([], Op::Unary(UnaryFn::Not), false)
+    }
+
+    fn binary(&mut self, operator: Operator, a: Branch, b: Branch) -> Result<Branch, String> {
+        let positive = match operator {
+            Operator::Add | Operator::Mul | Operator::Div => a.positive && b.positive,
+            Operator::Pow => {
+                check_power(&a, &b)?;
+                a.positive || b.value() != Some(1.)
+            }
+            _ => false,
+        };
+        a.with([b], Op::Binary(operator), positive)
+    }
+
+    fn choose(&mut self, [mut condition, mut yes, no]: [Branch; 3]) -> Result<Branch, String> {
+        let constant = [&condition, &yes, &no]
+            .iter()
+            .all(|branch| branch.value().is_some());
+        yes.ops.push(Op::Skip(no.ops.len()));
+        condition.ops.push(Op::Unless(yes.ops.len()));
+        condition.ops.extend(yes.ops);
+        condition.ops.extend(no.ops);
+        condition.positive = false;
+        condition.settled(constant)
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Branch>) -> Result<Branch, String> {
+        fn exact<const N: usize>(name: &str, args: Vec<Branch>) -> Result<[Branch; N], String> {
+            let wrong = |_| {
+                format!(
+                    "{name} expects {N} argument{}",
+                    if N == 1 { "" } else { "s" }
+                )
+            };
+            args.try_into().map_err(wrong)
+        }
+        let function = match name {
+            "min" | "max" => {
+                let [a, b] = exact(name, args)?;
+                return a.with([b], Op::MinMax(name == "max"), false);
+            }
+            "pow" => {
+                let [a, b] = exact(name, args)?;
+                return self.binary(Operator::Pow, a, b);
+            }
+            "pwr" => {
+                let [a, b] = exact(name, args)?;
+                return a.with([b], Op::SignedPower, false);
+            }
+            "if" => return self.choose(exact(name, args)?),
+            "abs" => UnaryFn::Abs,
+            "sqrt" => UnaryFn::Sqrt,
+            "exp" => UnaryFn::Exp,
+            "ln" | "log" => UnaryFn::Ln,
+            "log10" => UnaryFn::Log10,
+            "sin" => UnaryFn::Sin,
+            "cos" => UnaryFn::Cos,
+            "tan" => UnaryFn::Tan,
+            "tanh" => UnaryFn::Tanh,
+            "sinh" => UnaryFn::Sinh,
+            "cosh" => UnaryFn::Cosh,
+            "atan" => UnaryFn::Atan,
+            "uramp" => UnaryFn::Uramp,
+            "u" => UnaryFn::UnitStep,
+            "floor" => UnaryFn::Floor,
+            "ceil" => UnaryFn::Ceil,
+            "nint" => UnaryFn::Nint,
+            "sgn" => UnaryFn::Sgn,
+            _ => return Err(format!("unknown behavioral function '{name}'")),
+        };
+        let positive = matches!(
+            function,
+            UnaryFn::Abs
+                | UnaryFn::Sqrt
+                | UnaryFn::Exp
+                | UnaryFn::Cosh
+                | UnaryFn::Uramp
+                | UnaryFn::UnitStep
+        );
+        let [value] = exact(name, args)?;
+        value.with([], Op::Unary(function), positive)
+    }
+}
+
+/// Refuse `base ^ exponent` where simulators disagree on it.
+///
+/// For a negative base ngspice raises the magnitude and others keep the sign, so the base
+/// must not become negative, or the exponent must be an even number.
+fn check_power(base: &Branch, exponent: &Branch) -> Result<(), String> {
+    let settled = exponent
+        .value()
+        .is_some_and(|value| value % 2. == 0. || value == 1.);
+    if !settled && !base.positive {
+        return Err(
+            "a base that can be negative needs an even exponent, pwr(x, y), which keeps the \
+             sign, or abs(x)^y"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -776,5 +615,106 @@ mod tests {
                 grad[i]
             );
         }
+    }
+
+    #[test]
+    fn powers_follow_ngspice_or_are_refused() {
+        let value = |text: &str| BehavioralExpr::parse(text).unwrap().eval(&[-2.]).unwrap();
+        assert_eq!(value("V(a)^2"), 4.);
+        assert_eq!(value("-V(a)^2"), -4.);
+        assert_eq!(value("pwr(V(a), 3)"), -8.);
+        assert_eq!(value("abs(V(a))^3"), 8.);
+        assert_eq!(value("2^V(a)"), 0.25);
+        assert_eq!(value("(V(a)+1)^-2"), 1.);
+        assert_eq!(value("pow(V(a)+1, 2*-1)"), 1.);
+        let slope = BehavioralExpr::parse("pwr(V(a), 3)").unwrap();
+        assert_eq!(slope.eval_with_grad(&[-2.]).unwrap().1, [12.]);
+        for text in ["V(a)^3", "V(a)^2^3", "pow(V(a), 0.5)", "V(a)^V(a)"] {
+            assert!(BehavioralExpr::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_operation_has_the_slope_of_its_value() {
+        // Away from the corners, the difference of two values close by gives the slope.
+        let at = [0.7, -1.3, 2.9];
+        for text in [
+            "V(a)+V(b)",
+            "V(a)-V(b)",
+            "V(a)*V(b)*V(c)",
+            "V(a)/V(b)",
+            "V(b)/(V(a)*V(c))",
+            "-V(b)",
+            "V(b)^2",
+            "abs(V(b))^V(c)",
+            "pwr(V(b),V(c))",
+            "min(V(a)*2,V(c))",
+            "min(V(c),V(a)*2)",
+            "max(V(a)*2,V(c)*3)",
+            "max(V(c)*3,V(a)*2)",
+            "abs(V(b))+sqrt(V(c))+exp(V(a))+ln(V(c))+log10(V(a))",
+            "sin(V(a))*cos(V(b))+tan(V(a))",
+            "tanh(V(b))+sinh(V(a))-cosh(V(b))+atan(V(c))",
+            "uramp(V(b))+uramp(V(c))*V(a)",
+            "u(V(a))+floor(V(b))+ceil(V(c))+nint(V(a))+sgn(V(b))",
+            "V(b)?V(a)*V(c):V(c)",
+            "(V(a)>V(c))?V(a)*V(c):V(b)*V(c)",
+            "if(V(a)<V(c),if(V(b)>0,V(a),V(b)^2),V(c))*V(a)",
+            "!(V(a)>1)*V(c)+(V(a)>1||V(c)>1)*V(b)",
+        ] {
+            let read = BehavioralExpr::parse(text).unwrap();
+            let volts: Vec<f64> = read
+                .node_names()
+                .iter()
+                .map(|name| at[usize::from(name.as_bytes()[0] - b'a')])
+                .collect();
+            let (value, slopes) = read.eval_with_grad(&volts).unwrap();
+            assert_eq!(read.eval(&volts), Some(value), "{text}");
+            for (k, slope) in slopes.iter().enumerate() {
+                let beside = |step: f64| {
+                    let mut volts = volts.clone();
+                    volts[k] += step;
+                    read.eval(&volts).unwrap()
+                };
+                let near = (beside(1e-6) - beside(-1e-6)) / 2e-6;
+                assert!(
+                    (slope - near).abs() < 1e-7 * (1. + near.abs()),
+                    "{text}: {slope} {near}"
+                );
+            }
+        }
+        // A step of a value whose slope overflows still has none.
+        let step = BehavioralExpr::parse("(V(a)*exp(709)*1e10)>0").unwrap();
+        assert_eq!(step.eval_with_grad(&[1e-200]), Some((1., vec![0.])));
+    }
+
+    /// Values of ngspice 42.
+    #[test]
+    fn operators_and_steps_follow_ngspice() {
+        let value = |text: &str| {
+            let read = BehavioralExpr::parse(text).unwrap();
+            read.eval(&[4., 1.][..read.node_names().len()]).unwrap()
+        };
+        for (text, want) in [
+            ("V(a)>3?V(a)*2:0", 8.),
+            ("(V(a)>3)&&(V(b)>5)", 0.),
+            ("V(a)>3?1:2+5", 1.),
+            ("1+2>2", 1.),
+            ("V(a)>5?1:V(a)>3?2:3", 2.),
+            ("V(a)>5||V(b)>0", 1.),
+            ("!V(a)", 0.),
+            ("u(0)+u(1)", 1.5),
+            ("floor(-1.5)+ceil(-1.5)+sgn(-3)+nint(2.5)", -2.),
+            ("-V(a)^2", -16.),
+        ] {
+            assert_eq!(value(text), want, "{text}");
+        }
+        // The evaluation needs no more room on the call stack for a longer expression.
+        let long = vec!["V(a)"; 30_000].join("+");
+        assert_eq!(value(&long), 120_000.);
+        let read = BehavioralExpr::parse(&long).unwrap();
+        assert_eq!(read.eval_with_grad(&[4.]), Some((120_000., vec![30_000.])));
+        assert_eq!(read.height, 2);
+        assert!(BehavioralExpr::parse(&vec!["V(a)"; 200_000].join("+")).is_err());
     }
 }

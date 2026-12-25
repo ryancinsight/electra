@@ -23,7 +23,7 @@ pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
 }
 
 fn parse(text: &str) -> Result<AcDeck, ParseError> {
-    let mut ids = HashMap::from([(Folded("0"), 0)]);
+    let mut ids = HashMap::from([(Folded("0"), 0), (Folded("gnd"), 0)]);
     let mut devices = HashSet::new();
     let title = title(text);
     let mut deck = AcDeck {

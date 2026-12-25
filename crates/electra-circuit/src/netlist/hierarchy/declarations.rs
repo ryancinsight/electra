@@ -40,7 +40,10 @@ impl<'a> Block<'a> {
                 declare(&mut block.params, word)?;
             } else {
                 identifier(word)?;
-                if word == "0" || block.pins.iter().any(|p| p.eq_ignore_ascii_case(word)) {
+                if word == "0"
+                    || word.eq_ignore_ascii_case("gnd")
+                    || block.pins.iter().any(|p| p.eq_ignore_ascii_case(word))
+                {
                     return Err(format!("{name}: duplicate or ground formal pin {word}"));
                 }
                 block.pins.push(word);

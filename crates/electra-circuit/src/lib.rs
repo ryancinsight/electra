@@ -37,7 +37,8 @@ pub type SolveError = electra_network::Error<dimensions::ElectricCurrent>;
 pub use netlist::ac::{AcDeck, AcSystem, parse_ac};
 pub use netlist::{
     BehavioralExpr, BehavioralSource, FileError, NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint,
-    ParseError, looks_nonlinear, parse, parse_file, parse_nonlinear, parse_nonlinear_file,
+    ParseError, file_looks_nonlinear, looks_nonlinear, parse, parse_file, parse_nonlinear,
+    parse_nonlinear_file,
 };
 pub use raw::{RawData, RawFile, RawPlotKind, RawVariable};
 

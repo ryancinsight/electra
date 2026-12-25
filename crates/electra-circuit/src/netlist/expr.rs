@@ -1,105 +1,535 @@
-//! Zero-dependency SPICE arithmetic expression parser and evaluator.
+//! SPICE arithmetic, as numbers for `.param` and `{expr}` and as a list of operations for `B` sources.
 //!
-//! Supports `.param name=expr` definitions and `{expr}` substitutions with
-//! binary `+ - * / ^ **`, unary `+ -`, parentheses, SI suffixes
-//! (`T G MEG K M U N P F` via [`super::number::magnitude`]), constants `pi` and `e`,
-//! functions `abs sqrt exp ln log log10 sin cos tan min max pow pwr`, and
-//! case-insensitive parameter references with cycle detection.
+//! One parser reads both, generic over what it builds: `?:`, `|| &&`, comparisons,
+//! `+ - * / ^ **`, signs, `!`, parentheses or braces, calls, names, and numbers with a scale
+//! (`T G MEG K M U N P F` via [`super::number::magnitude`]). As in SPICE, letters after a
+//! number that are no scale are its unit, and `log` is natural.
+//!
+//! Simulators disagree on a negative base and on the order of `a^b^c`: ngspice takes the
+//! magnitude of the base and works from the left. Both are errors here.
 use super::number::magnitude;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+/// Deepest nesting of parentheses and calls, and longest chain of parameters used before
+/// they are defined.
 const MAX_DEPTH: usize = 64;
 
-/// Parameter table holding raw expression strings keyed by ASCII-lowercase name.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Params {
-    entries: HashMap<String, String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Operator {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+    Eq,
+    Ne,
+    And,
+    Or,
 }
 
-impl Params {
-    /// Insert or replace a parameter definition.
-    pub fn insert(&mut self, name: &str, expr: &str) {
-        self.entries
-            .insert(name.to_ascii_lowercase(), expr.trim().to_owned());
+impl Operator {
+    /// Value of a comparison or a logical operator. `None` for arithmetic.
+    pub fn test(self, a: f64, b: f64) -> Option<bool> {
+        Some(match self {
+            Self::Gt => a > b,
+            Self::Lt => a < b,
+            Self::Ge => a >= b,
+            Self::Le => a <= b,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::And => a != 0. && b != 0.,
+            Self::Or => a != 0. || b != 0.,
+            _ => return None,
+        })
+    }
+}
+
+/// What the parser builds from an expression.
+pub(super) trait Algebra {
+    type Value;
+    /// Whether `V(node)` and `V(a, b)` are voltages.
+    const VOLTAGES: bool;
+
+    fn number(&mut self, value: f64) -> Self::Value;
+    fn name(&mut self, name: &str) -> Result<Self::Value, String>;
+    fn voltage(&mut self, node: &str) -> Self::Value;
+    fn negate(&mut self, value: Self::Value) -> Self::Value;
+    fn not(&mut self, value: Self::Value) -> Result<Self::Value, String>;
+    fn binary(
+        &mut self,
+        operator: Operator,
+        a: Self::Value,
+        b: Self::Value,
+    ) -> Result<Self::Value, String>;
+    fn choose(&mut self, options: [Self::Value; 3]) -> Result<Self::Value, String>;
+    fn call(&mut self, name: &str, args: Vec<Self::Value>) -> Result<Self::Value, String>;
+}
+
+/// Read a whole expression.
+pub(super) fn parse<A: Algebra>(source: &str, algebra: &mut A) -> Result<A::Value, String> {
+    let mut parser = Parser {
+        source,
+        at: 0,
+        depth: 0,
+        algebra,
+    };
+    let value = parser.choice()?;
+    match parser.rest() {
+        "" => Ok(value),
+        rest => Err(format!("unexpected text '{rest}' in an expression")),
+    }
+}
+
+struct Parser<'s, 'a, A> {
+    source: &'s str,
+    at: usize,
+    depth: usize,
+    algebra: &'a mut A,
+}
+
+impl<'s, A: Algebra> Parser<'s, '_, A> {
+    /// Text that is left, without the space before it.
+    fn rest(&mut self) -> &'s str {
+        let rest = self.source[self.at..].trim_start();
+        self.at = self.source.len() - rest.len();
+        rest
     }
 
-    /// Parse one or more `name=expr` assignments from a `.param` card body.
+    fn take(&mut self, token: &str) -> bool {
+        let found = self.rest().starts_with(token);
+        if found {
+            self.at += token.len();
+        }
+        found
+    }
+
+    /// First of the operators that comes next.
+    fn operator(&mut self, known: &[(&str, Operator)]) -> Option<Operator> {
+        let found = known.iter().find(|(token, _)| self.take(token));
+        found.map(|(_, operator)| *operator)
+    }
+
+    /// Read what stands inside parentheses, a call or a branch.
+    fn nested(&mut self) -> Result<A::Value, String> {
+        if self.depth == MAX_DEPTH {
+            return Err("an expression is nested too deeply".into());
+        }
+        self.depth += 1;
+        let value = self.choice()?;
+        self.depth -= 1;
+        Ok(value)
+    }
+
+    fn choice(&mut self) -> Result<A::Value, String> {
+        let condition = self.either()?;
+        if !self.take("?") {
+            return Ok(condition);
+        }
+        let yes = self.nested()?;
+        if !self.take(":") {
+            return Err("expected ':' after '?'".into());
+        }
+        let no = self.nested()?;
+        self.algebra.choose([condition, yes, no])
+    }
+
+    fn chain(
+        &mut self,
+        known: &[(&str, Operator)],
+        operand: fn(&mut Self) -> Result<A::Value, String>,
+    ) -> Result<A::Value, String> {
+        let mut value = operand(self)?;
+        while let Some(operator) = self.operator(known) {
+            let right = operand(self)?;
+            value = self.algebra.binary(operator, value, right)?;
+        }
+        Ok(value)
+    }
+
+    fn either(&mut self) -> Result<A::Value, String> {
+        self.chain(&[("||", Operator::Or)], Self::both)
+    }
+
+    fn both(&mut self) -> Result<A::Value, String> {
+        self.chain(&[("&&", Operator::And)], Self::comparison)
+    }
+
+    fn comparison(&mut self) -> Result<A::Value, String> {
+        let known = [
+            (">=", Operator::Ge),
+            ("<=", Operator::Le),
+            ("==", Operator::Eq),
+            ("!=", Operator::Ne),
+            (">", Operator::Gt),
+            ("<", Operator::Lt),
+        ];
+        self.chain(&known, Self::sum)
+    }
+
+    fn sum(&mut self) -> Result<A::Value, String> {
+        self.chain(&[("+", Operator::Add), ("-", Operator::Sub)], Self::product)
+    }
+
+    fn product(&mut self) -> Result<A::Value, String> {
+        // `power` has read any `**`.
+        self.chain(&[("*", Operator::Mul), ("/", Operator::Div)], Self::signed)
+    }
+
+    fn signed(&mut self) -> Result<A::Value, String> {
+        if self.take("!") {
+            let value = self.primary()?;
+            return self.algebra.not(value);
+        }
+        let negative = self.sign();
+        let value = self.power()?;
+        Ok(self.with_sign(negative, value))
+    }
+
+    /// Whether the signs that come next make a value negative.
+    fn sign(&mut self) -> bool {
+        let mut negative = false;
+        loop {
+            if self.take("-") {
+                negative = !negative;
+            } else if !self.take("+") {
+                return negative;
+            }
+        }
+    }
+
+    fn with_sign(&mut self, negative: bool, value: A::Value) -> A::Value {
+        if negative {
+            self.algebra.negate(value)
+        } else {
+            value
+        }
+    }
+
+    fn power(&mut self) -> Result<A::Value, String> {
+        let power = [("^", Operator::Pow), ("**", Operator::Pow)];
+        let base = self.primary()?;
+        if self.operator(&power).is_none() {
+            return Ok(base);
+        }
+        let negative = self.sign();
+        let exponent = self.primary()?;
+        if self.operator(&power).is_some() {
+            return Err("put parentheses into a repeated power".into());
+        }
+        let exponent = self.with_sign(negative, exponent);
+        self.algebra.binary(Operator::Pow, base, exponent)
+    }
+
+    fn primary(&mut self) -> Result<A::Value, String> {
+        for (open, close) in [("(", ")"), ("{", "}")] {
+            if self.take(open) {
+                let value = self.nested()?;
+                return if self.take(close) {
+                    Ok(value)
+                } else {
+                    Err(format!("expected '{close}' in an expression"))
+                };
+            }
+        }
+        let rest = self.rest();
+        match rest.chars().next() {
+            Some('0'..='9' | '.') => {
+                let mut before = ' ';
+                let end = rest.find(|c: char| {
+                    let exponent = matches!(c, '+' | '-') && matches!(before, 'e' | 'E');
+                    before = c;
+                    !(c.is_ascii_alphanumeric() || c == '.' || exponent)
+                });
+                let token = &rest[..end.unwrap_or(rest.len())];
+                self.at += token.len();
+                let value = number(token)
+                    .ok_or_else(|| format!("invalid number '{token}' in an expression"))?;
+                Ok(self.algebra.number(value))
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "_$".contains(c)));
+                let name = &rest[..end.unwrap_or(rest.len())];
+                self.at += name.len();
+                let name = name.to_ascii_lowercase();
+                if !self.take("(") {
+                    self.algebra.name(&name)
+                } else if A::VOLTAGES && name == "v" {
+                    self.voltage()
+                } else {
+                    self.call(&name)
+                }
+            }
+            Some(other) => Err(format!("unexpected character '{other}' in an expression")),
+            None => Err("unexpected end of an expression".into()),
+        }
+    }
+
+    fn call(&mut self, name: &str) -> Result<A::Value, String> {
+        let mut args = Vec::new();
+        while !self.take(")") {
+            if !args.is_empty() && !self.take(",") {
+                return Err(format!("expected ',' or ')' in the call of '{name}'"));
+            }
+            args.push(self.nested()?);
+        }
+        self.algebra.call(name, args)
+    }
+
+    /// Nodes of `V(a)` or `V(a, b)`, whose names can hold any other character.
+    fn voltage(&mut self) -> Result<A::Value, String> {
+        let inside = self
+            .rest()
+            .split_once(')')
+            .ok_or("expected ')' after V(")?
+            .0;
+        self.at += inside.len() + 1;
+        let nodes: Vec<&str> = inside.split(',').map(str::trim).collect();
+        if nodes
+            .iter()
+            .any(|n| n.is_empty() || n.contains(char::is_whitespace))
+        {
+            return Err(format!("V({inside}) expects one or two nodes"));
+        }
+        match nodes[..] {
+            [node] => Ok(self.algebra.voltage(node)),
+            [a, b] => {
+                let [a, b] = [a, b].map(|node| self.algebra.voltage(node));
+                self.algebra.binary(Operator::Sub, a, b)
+            }
+            _ => Err(format!("V({inside}) expects one or two nodes")),
+        }
+    }
+}
+
+/// A number with a scale and, after it, the letters of a unit.
+fn number(token: &str) -> Option<f64> {
+    let letters = token.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    (letters.len()..=token.len())
+        .rev()
+        .find_map(|end| magnitude(&token[..end]))
+}
+
+/// Arithmetic on numbers, with the source of its names. An error only counts in the branch that
+/// a condition selects.
+struct Numbers<F>(F);
+
+impl<F: FnMut(&str) -> Result<f64, String>> Algebra for Numbers<F> {
+    type Value = Result<f64, String>;
+    const VOLTAGES: bool = false;
+
+    fn number(&mut self, value: f64) -> Self::Value {
+        Ok(value)
+    }
+
+    fn name(&mut self, name: &str) -> Result<Self::Value, String> {
+        Ok((self.0)(name))
+    }
+
+    fn voltage(&mut self, node: &str) -> Self::Value {
+        Err(format!("V({node}) is no number"))
+    }
+
+    fn negate(&mut self, value: Self::Value) -> Self::Value {
+        value.map(|value| -value)
+    }
+
+    fn not(&mut self, value: Self::Value) -> Result<Self::Value, String> {
+        Ok(value.map(|value| f64::from(value == 0.)))
+    }
+
+    fn binary(
+        &mut self,
+        operator: Operator,
+        a: Self::Value,
+        b: Self::Value,
+    ) -> Result<Self::Value, String> {
+        let (a, b) = match (a, b) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        };
+        Ok(match operator {
+            Operator::Add => Ok(a + b),
+            Operator::Sub => Ok(a - b),
+            Operator::Mul => Ok(a * b),
+            Operator::Div if b == 0. => Err("division by zero in an expression".into()),
+            Operator::Div => Ok(a / b),
+            Operator::Pow if a < 0. && b % 2. != 0. => {
+                Err("a negative base needs pow(x, y) or pwr(x, y)".into())
+            }
+            Operator::Pow => Ok(a.powf(b)),
+            _ => Ok(f64::from(operator.test(a, b).unwrap_or_default())),
+        })
+    }
+
+    fn choose(&mut self, [condition, yes, no]: [Self::Value; 3]) -> Result<Self::Value, String> {
+        Ok(condition.and_then(|condition| if condition != 0. { yes } else { no }))
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Self::Value>) -> Result<Self::Value, String> {
+        let args: Result<Vec<f64>, String> = args.into_iter().collect();
+        Ok(args.and_then(|args| eval_func(name, &args)))
+    }
+}
+
+fn evaluate(text: &str, names: impl FnMut(&str) -> Result<f64, String>) -> Result<f64, String> {
+    let value = parse(text, &mut Numbers(names))??;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(format!("'{text}' has no finite value"))
+    }
+}
+
+/// Text inside the braces of `{expr}`, or a text without braces.
+fn unbraced(token: &str) -> &str {
+    let token = token.trim();
+    let inner = token.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
+    inner.unwrap_or(token)
+}
+
+/// Parameters `name=expression` in the order of a deck, with lowercase names.
+pub(crate) type Definitions = Vec<(String, String)>;
+
+/// Read the assignments of a `.param` card.
+///
+/// Expressions may be wrapped in `{...}` or unbraced; whitespace inside `{...}` or `(...)` is
+/// preserved.
+pub(crate) fn definitions(body: &str) -> Result<Definitions, String> {
+    let mut found = Vec::new();
+    let mut rest = body.trim();
+    if rest.is_empty() {
+        return Err(".param expects at least one name=value assignment".into());
+    }
+    while !rest.is_empty() {
+        let (name, tail) = rest
+            .split_once('=')
+            .ok_or_else(|| format!(".param: expected name=value, got '{rest}'"))?;
+        let name = name.trim();
+        let valid = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        if name.is_empty() || !name.chars().all(valid) {
+            return Err(format!(".param: invalid parameter name '{name}'"));
+        }
+        if tail.trim().is_empty() {
+            return Err(format!(".param: missing value for '{name}'"));
+        }
+        let (value, tail) = take_param_value(tail.trim_start())?;
+        found.push((name.to_ascii_lowercase(), value.into()));
+        rest = tail.trim_start();
+    }
+    Ok(found)
+}
+
+/// Values of the parameters of a scope. A name that it lacks has the value of the scope that
+/// uses it, as in ngspice.
+#[derive(Debug, Default)]
+pub(crate) struct Params<'o> {
+    values: HashMap<String, f64>,
+    outer: Option<&'o Params<'o>>,
+}
+
+impl<'o> Params<'o> {
+    /// Evaluate each definition once. The values in `given` replace those of the definitions,
+    /// and of two definitions of a name the last one holds. The only definition of a name can
+    /// use this name for the value of the outer scope.
     ///
-    /// Expressions may be wrapped in `{...}` or unbraced; whitespace inside
-    /// `{...}` or `(...)` is preserved.
-    pub fn parse_card(&mut self, body: &str) -> Result<(), String> {
-        let mut rest = body.trim();
-        if rest.is_empty() {
-            return Err(".param expects at least one name=value assignment".into());
+    /// An error comes with the place of its definition in `entries`.
+    pub fn new(
+        outer: Option<&'o Self>,
+        given: HashMap<String, f64>,
+        entries: &[(String, String)],
+    ) -> Result<Self, (usize, String)> {
+        let places = entries.iter().enumerate();
+        let mut scope = Resolver {
+            entries,
+            places: places.map(|(at, (name, _))| (&**name, at)).collect(),
+            open: Vec::new(),
+            params: Self {
+                values: given,
+                outer,
+            },
+        };
+        for (at, (name, _)) in entries.iter().enumerate() {
+            scope.resolve(name).map_err(|message| (at, message))?;
         }
-        while !rest.is_empty() {
-            let eq = rest
-                .find('=')
-                .ok_or_else(|| format!(".param: expected name=value, got '{rest}'"))?;
-            let name = rest[..eq].trim();
-            if name.is_empty()
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-            {
-                return Err(format!(".param: invalid parameter name '{name}'"));
+        Ok(scope.params)
+    }
+
+    fn get(&self, name: &str) -> Result<f64, String> {
+        let mut scope = Some(self);
+        while let Some(params) = scope {
+            if let Some(value) = params.values.get(name) {
+                return Ok(*value);
             }
-            rest = rest[eq + 1..].trim_start();
-            if rest.is_empty() {
-                return Err(format!(".param: missing value for '{name}'"));
-            }
-            let (value, tail) = take_param_value(rest)?;
-            self.insert(name, value);
-            rest = tail.trim_start();
+            scope = params.outer;
         }
-        Ok(())
+        // A deck can give the names of the constants to its own parameters.
+        match name {
+            "pi" => Ok(std::f64::consts::PI),
+            "e" => Ok(std::f64::consts::E),
+            _ => Err(format!("unknown parameter '{name}'")),
+        }
     }
 
     /// Evaluate a token that may be a `{expr}`, a bare parameter name, or a literal number.
     pub fn eval_token(&self, token: &str) -> Result<f64, String> {
-        let trimmed = token.trim();
-        if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            return self.eval(inner);
-        }
-        if let Some(val) = magnitude(trimmed) {
-            return Ok(val);
-        }
-        self.eval(trimmed)
+        self.eval(unbraced(token))
     }
 
-    /// Evaluate an expression string with cycle detection and recursion cap.
+    /// Evaluate an expression.
     pub fn eval(&self, expr: &str) -> Result<f64, String> {
-        let mut visiting = HashSet::new();
-        self.eval_inner(expr, &mut visiting, 0)
+        evaluate(expr, |name| self.get(name))
     }
 
-    fn eval_inner(
-        &self,
-        expr: &str,
-        visiting: &mut HashSet<String>,
-        depth: usize,
-    ) -> Result<f64, String> {
-        if depth > MAX_DEPTH {
-            return Err("expression recursion depth exceeded".into());
+    /// Value of a name for an expression that is no number, such as that of a `B` source.
+    pub(super) fn value(&self, name: &str) -> Result<f64, String> {
+        self.get(name)
+    }
+}
+
+/// A scope whose definitions can use later ones.
+struct Resolver<'e, 'o> {
+    entries: &'e [(String, String)],
+    /// Place of the definition that holds for each name.
+    places: HashMap<&'e str, usize>,
+    /// Definitions that wait for the value of another one.
+    open: Vec<usize>,
+    params: Params<'o>,
+}
+
+impl Resolver<'_, '_> {
+    fn resolve(&mut self, name: &str) -> Result<f64, String> {
+        if let Some(value) = self.params.values.get(name) {
+            return Ok(*value);
         }
-        let mut parser = Parser {
-            src: expr.as_bytes(),
-            pos: 0,
-            params: self,
-            visiting,
-            depth,
+        let Some(&at) = self.places.get(name) else {
+            return self.params.get(name);
         };
-        let value = parser.parse_add()?;
-        parser.skip_ws();
-        if parser.pos != parser.src.len() {
-            let tail = std::str::from_utf8(&parser.src[parser.pos..]).unwrap_or("");
-            return Err(format!("unexpected trailing expression text '{tail}'"));
+        if self.open.last() == Some(&at)
+            && let Some(outer) = self.params.outer
+            && self
+                .entries
+                .iter()
+                .filter(|(known, _)| known == name)
+                .count()
+                == 1
+        {
+            return outer.get(name);
         }
-        if !value.is_finite() {
-            return Err(format!(
-                "expression '{expr}' evaluated to a non-finite value"
-            ));
+        if self.open.contains(&at) {
+            return Err(format!("cyclic definition of parameter '{name}'"));
         }
+        if self.open.len() == MAX_DEPTH {
+            return Err("too many parameters are used before their definition".into());
+        }
+        self.open.push(at);
+        let (name, text) = &self.entries[at];
+        let value = evaluate(unbraced(text), |name| self.resolve(name))?;
+        self.open.pop();
+        self.params.values.insert(name.clone(), value);
         Ok(value)
     }
 }
@@ -142,230 +572,6 @@ fn take_param_value(s: &str) -> Result<(&str, &str), String> {
     Ok((&s[..i], &s[i..]))
 }
 
-struct Parser<'a> {
-    src: &'a [u8],
-    pos: usize,
-    params: &'a Params,
-    visiting: &'a mut HashSet<String>,
-    depth: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    fn parse_add(&mut self) -> Result<f64, String> {
-        let mut val = self.parse_mul()?;
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'+') => {
-                    self.pos += 1;
-                    val += self.parse_mul()?;
-                }
-                Some(b'-') => {
-                    self.pos += 1;
-                    val -= self.parse_mul()?;
-                }
-                _ => break,
-            }
-        }
-        Ok(val)
-    }
-
-    fn parse_mul(&mut self) -> Result<f64, String> {
-        let mut val = self.parse_unary()?;
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'*') => {
-                    // `**` is exponentiation, handled in parse_pow.
-                    if self.src.get(self.pos + 1) == Some(&b'*') {
-                        break;
-                    }
-                    self.pos += 1;
-                    val *= self.parse_unary()?;
-                }
-                Some(b'/') => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    if rhs == 0. {
-                        return Err("division by zero in expression".into());
-                    }
-                    val /= rhs;
-                }
-                _ => break,
-            }
-        }
-        Ok(val)
-    }
-
-    fn parse_unary(&mut self) -> Result<f64, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(b'-') => {
-                self.pos += 1;
-                Ok(-self.parse_unary()?)
-            }
-            _ => self.parse_pow(),
-        }
-    }
-
-    fn parse_pow(&mut self) -> Result<f64, String> {
-        let base = self.parse_primary()?;
-        self.skip_ws();
-        let is_pow = match self.peek() {
-            Some(b'^') => {
-                self.pos += 1;
-                true
-            }
-            Some(b'*') if self.src.get(self.pos + 1) == Some(&b'*') => {
-                self.pos += 2;
-                true
-            }
-            _ => false,
-        };
-        if is_pow {
-            let exp = self.parse_unary()?;
-            Ok(base.powf(exp))
-        } else {
-            Ok(base)
-        }
-    }
-
-    fn parse_primary(&mut self) -> Result<f64, String> {
-        self.skip_ws();
-        if self.depth > MAX_DEPTH {
-            return Err("expression recursion depth exceeded".into());
-        }
-        match self.peek() {
-            Some(b'(') => {
-                self.pos += 1;
-                self.depth += 1;
-                let v = self.parse_add()?;
-                self.depth -= 1;
-                self.skip_ws();
-                if self.peek() != Some(b')') {
-                    return Err("unterminated '(' in expression".into());
-                }
-                self.pos += 1;
-                Ok(v)
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                self.depth += 1;
-                let v = self.parse_add()?;
-                self.depth -= 1;
-                self.skip_ws();
-                if self.peek() != Some(b'}') {
-                    return Err("unterminated '{' in expression".into());
-                }
-                self.pos += 1;
-                Ok(v)
-            }
-            Some(b'0'..=b'9' | b'.') => self.parse_number(),
-            Some(c) if c.is_ascii_alphabetic() || c == b'_' => self.parse_ident_or_call(),
-            Some(other) => Err(format!(
-                "unexpected character '{}' in expression",
-                other as char
-            )),
-            None => Err("unexpected end of expression".into()),
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<f64, String> {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || b == b'.' {
-                // Handle signed exponent inside scientific notation, e.g. 1e-3 or 2.5E+6.
-                if (b == b'e' || b == b'E')
-                    && matches!(self.src.get(self.pos + 1), Some(b'+' | b'-'))
-                {
-                    self.pos += 2;
-                    while self.peek().is_some_and(|d| d.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                    // Consume any trailing suffix letters (e.g. rarely `1e-3u`).
-                    while self.peek().is_some_and(|d| d.is_ascii_alphabetic()) {
-                        self.pos += 1;
-                    }
-                    break;
-                }
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let token = std::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in number".to_owned())?;
-        magnitude(token).ok_or_else(|| format!("invalid number '{token}' in expression"))
-    }
-
-    fn parse_ident_or_call(&mut self) -> Result<f64, String> {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let ident = std::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in identifier".to_owned())?
-            .to_ascii_lowercase();
-        self.skip_ws();
-        if self.peek() == Some(b'(') {
-            self.pos += 1;
-            let mut args = Vec::new();
-            self.skip_ws();
-            if self.peek() != Some(b')') {
-                loop {
-                    self.depth += 1;
-                    let arg = self.parse_add()?;
-                    self.depth -= 1;
-                    args.push(arg);
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b')') => break,
-                        _ => return Err(format!("expected ',' or ')' in call to '{ident}'")),
-                    }
-                }
-            }
-            if self.peek() != Some(b')') {
-                return Err(format!("unterminated call to '{ident}'"));
-            }
-            self.pos += 1;
-            return eval_func(&ident, &args);
-        }
-        match ident.as_str() {
-            "pi" => return Ok(std::f64::consts::PI),
-            "e" => return Ok(std::f64::consts::E),
-            _ => {}
-        }
-        let Some(def) = self.params.entries.get(&ident) else {
-            return Err(format!("unknown parameter '{ident}'"));
-        };
-        if !self.visiting.insert(ident.clone()) {
-            return Err(format!("cyclic parameter definition involving '{ident}'"));
-        }
-        let result = self.params.eval_inner(def, self.visiting, self.depth + 1);
-        self.visiting.remove(&ident);
-        result
-    }
-}
-
 fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
     let one = |f: fn(f64) -> f64| -> Result<f64, String> {
         if args.len() != 1 {
@@ -403,6 +609,18 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
         "sin" => one(f64::sin),
         "cos" => one(f64::cos),
         "tan" => one(f64::tan),
+        "asin" | "arcsin" => one(f64::asin),
+        "acos" | "arccos" => one(f64::acos),
+        "atan" | "arctan" => one(f64::atan),
+        "sinh" => one(f64::sinh),
+        "cosh" => one(f64::cosh),
+        "tanh" => one(f64::tanh),
+        "sqr" => one(|x| x * x),
+        "int" => one(f64::trunc),
+        "floor" => one(f64::floor),
+        "ceil" => one(f64::ceil),
+        "nint" => one(f64::round_ties_even),
+        "sgn" => one(|x| if x == 0. { 0. } else { x.signum() }),
         "min" => two(f64::min),
         "max" => two(f64::max),
         "pow" => two(f64::powf),
@@ -418,7 +636,11 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Params;
+    use super::{Params, definitions};
+
+    fn scope(card: &str) -> Params<'static> {
+        Params::new(None, Default::default(), &definitions(card).unwrap()).unwrap()
+    }
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() <= 1e-12 * (1. + b.abs()), "{a} vs {b}");
@@ -426,9 +648,7 @@ mod tests {
 
     #[test]
     fn evaluates_arithmetic_suffixes_and_functions() {
-        let mut p = Params::default();
-        p.parse_card("r0=1k r1={r0 * 2 + 500} fc={1 / (2 * pi * r0 * 1u)}")
-            .unwrap();
+        let p = scope("r1={r0 * 2 + 500} r0=1k fc={1 / (2 * pi * r0 * 1u)}");
         close(p.eval_token("{r1}").unwrap(), 2500.);
         close(
             p.eval_token("{fc}").unwrap(),
@@ -444,14 +664,72 @@ mod tests {
     }
 
     #[test]
+    fn reads_units_and_leaves_no_power_to_convention() {
+        let p = scope("supply=9V load=2.5kOhm e=5 w = 10um");
+        for (text, want) in [
+            ("supply", 9.),
+            ("load", 2500.),
+            ("e", 5.),
+            ("w", 1e-5),
+            ("-2^2", -4.),
+            ("(-2)^2", 4.),
+            ("2^-1", 0.5),
+            ("(2^3)^2", 64.),
+            ("pow(-2, 3)", -8.),
+            ("pwr(-3, 3)", 27.),
+            ("sqr(3) + int(-2.7) + sgn(-3)", 6.),
+            ("1>2?3:4", 4.),
+            ("5>6?1:2>1?8:9", 8.),
+            ("2<3==1", 1.),
+            ("1||0&&0", 1.),
+            ("!0+1", 2.),
+            ("nint(2.5)", 2.),
+            ("--+-3", -3.),
+            ("0>0 ? 1/0 : 2", 2.),
+        ] {
+            close(p.eval(text).unwrap(), want);
+        }
+        for text in ["2^3^2", "2**3**2", "(-2)^3", "(-8)^(1/3)"] {
+            assert!(p.eval(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
     fn rejects_cycles_and_bad_expressions() {
-        let mut p = Params::default();
-        p.parse_card("a={b+1} b={a+1}").unwrap();
-        assert!(p.eval_token("{a}").unwrap_err().contains("cyclic"));
+        let cyclic = |card: &str| {
+            let read = Params::new(None, Default::default(), &definitions(card).unwrap());
+            read.unwrap_err()
+        };
+        assert!(cyclic("a={b+1} b={a+1}").1.contains("cyclic"));
+        assert_eq!(cyclic("a=1 b={b+1}").0, 1);
+        let p = Params::default();
         assert!(p.eval("1/0").is_err());
         assert!(p.eval("sqrt(-1)").is_err());
         assert!(p.eval("ln(0)").is_err());
         assert!(p.eval("unknown_fn(1)").is_err());
         assert!(p.eval("missing_param").is_err());
+    }
+
+    #[test]
+    fn evaluates_each_definition_once_and_nests_scopes() {
+        // Text in place of values would take 2^60 steps.
+        let mut card = String::from("p0=1");
+        for i in 1..=60 {
+            card += &format!(" p{i}={{p{0}+p{0}}}", i - 1);
+        }
+        let outer = scope(&card);
+        close(outer.eval("p60").unwrap(), 2_f64.powi(60));
+        let given = [("w".to_owned(), 4.)].into();
+        let entries = definitions("w=1 p0={p0*3} d={2*w}").unwrap();
+        let inner = Params::new(Some(&outer), given, &entries).unwrap();
+        for (text, want) in [("w", 4.), ("p0", 3.), ("d", 8.), ("p1", 2.)] {
+            close(inner.eval(text).unwrap(), want);
+        }
+        let deep = "(".repeat(200_000);
+        assert!(outer.eval(&deep).is_err());
+        close(
+            outer.eval(&format!("{}1", "-".repeat(200_000))).unwrap(),
+            1.,
+        );
     }
 }

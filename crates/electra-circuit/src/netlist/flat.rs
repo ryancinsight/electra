@@ -12,7 +12,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let title = title(text);
     let deck = Cards::read(text, title.is_some())?;
     let mut builder = Builder::new();
-    let mut nodes = HashMap::from([(Folded("0"), 0)]);
+    let mut nodes = HashMap::from([(Folded("0"), 0), (Folded("gnd"), 0)]);
     let mut names = HashSet::with_capacity(deck.iter().count());
     let mut ended = false;
     let mut requests = Requests::new();
