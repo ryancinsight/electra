@@ -275,3 +275,142 @@ fn unreachable_conditions_and_invalid_input_are_reported() {
         TimingError::Mode(ModeError::Singular)
     );
 }
+
+/// An interval that must end at zero does not stop the others, also without a spare unknown.
+#[test]
+fn a_zero_interval_leaves_the_other_times_free() {
+    // The start already swings to the answer, so the hold before it must vanish.
+    let (still, ring) = (hold(0., 0.), swing(0., 0.));
+    let stages = [Stage::<2, 2>::free(&still, 0), Stage::free(&ring, 1)];
+    let (start, quarter) = ([40., 1.], (L * C).sqrt());
+    let end = ring.over(seconds(quarter)).unwrap().apply(&start).unwrap();
+    let conditions = [
+        at(2, [1., 0.], -end[0], 40.),
+        at(2, [0., 1.], -end[1], 40. / (L / C).sqrt()),
+    ];
+    let pattern = Pattern {
+        stages: &stages,
+        start: Start::Given(start),
+    };
+    for (first, second) in [(0., 0.95), (0., 1.), (0.02, 0.9), (0.3, 1.2), (0.5, 0.5)] {
+        let guess = [first, second].map(|x| seconds(x * quarter));
+        let found = pattern.solve(&conditions, guess, options()).unwrap();
+        close(found.unknowns[0].into_base(), 0., 1e-9 * quarter);
+        close(found.unknowns[1].into_base(), quarter, 1e-9 * quarter);
+        // The times that come back are valid start values.
+        let again = pattern.solve(&conditions, found.unknowns, options());
+        assert!(again.is_ok());
+    }
+}
+
+/// A repeated condition and one that already holds do not disturb the search.
+#[test]
+fn conditions_may_repeat_each_other() {
+    let ramp = LinearMode::new([[0., 0.], [0., 0.]], [1e6, 0.]).unwrap();
+    let stages = [Stage::<2, 3>::free(&ramp, 0)];
+    let pattern = Pattern {
+        stages: &stages,
+        start: Start::Given([0., 0.3]),
+    };
+    let wide = TimingOptions {
+        reach: seconds(1.),
+        ..options()
+    };
+    let conditions = [
+        at(1, [1., 0.], -3., 1.),
+        at(1, [-2., 0.], 6., 1.),
+        at(1, [0., 1.], -(0.1 + 0.2), 1.),
+    ];
+    let guess = [1e-6, 0., 0.].map(seconds);
+    let found = pattern.solve(&conditions, guess, wide).unwrap();
+    close(found.unknowns[0].into_base(), 3e-6, 1e-17);
+    // One step is enough for a linear output, and it counts.
+    let one = TimingOptions {
+        iterations: 1,
+        ..wide
+    };
+    assert!(pattern.solve(&conditions, guess, one).is_ok());
+}
+
+#[test]
+fn invalid_intervals_are_refused() {
+    let ramp = LinearMode::new([[0.]], [1e6]).unwrap();
+    let good = Stage::<1, 1>::free(&ramp, 0);
+    for bad in [
+        Stage::fixed(&ramp, seconds(f64::NAN)),
+        Stage::new(&ramp, seconds(0.), [f64::NAN]),
+        good.clearing(1),
+    ] {
+        let stages = [bad, good];
+        let found = Pattern {
+            stages: &stages,
+            start: Start::Given([0.]),
+        }
+        .solve(&[at(2, [1.], -3., 1.)], [seconds(1e-6)], options());
+        assert_eq!(found.unwrap_err(), TimingError::Input);
+    }
+}
+
+/// A ring without loss that a source drives for a whole number of its periods grows without
+/// limit, so it has no periodic state.
+#[test]
+fn a_drive_at_resonance_without_loss_is_singular() {
+    let (up, down) = (swing(40., 0.), swing(-40., 0.));
+    let half = seconds(PI * (L * C).sqrt());
+    let stages = [Stage::<2, 1>::free(&up, 0), Stage::fixed(&down, half)];
+    let found = Pattern {
+        stages: &stages,
+        start: Start::Periodic {
+            periodicity: Periodicity::Full,
+            sums: [false; 2],
+        },
+    }
+    .solve(&[at(1, [0., 1.], 0., 1.)], [half], options());
+    assert_eq!(found.unwrap_err(), TimingError::Mode(ModeError::Singular));
+}
+
+/// Cases in which intervals are zero at the start or at the answer, and a condition that holds
+/// for all times.
+#[test]
+fn zero_intervals_are_held_and_released() {
+    let ramp = |a: f64, b: f64| LinearMode::new([[0.; 2]; 2], [a * 1e6, b * 1e6]).unwrap();
+    let wide = TimingOptions {
+        reach: seconds(1.),
+        ..options()
+    };
+    // From two zero intervals, one has to grow.
+    let (first, second) = (ramp(1., 0.), ramp(1., 1.));
+    let stages = [Stage::<2, 2>::free(&first, 0), Stage::free(&second, 1)];
+    let found = Pattern {
+        stages: &stages,
+        start: Start::Given([0., 0.]),
+    }
+    .solve(
+        &[at(2, [1., 0.], -0.187, 1.), at(2, [0., 1.], -0.187, 1.)],
+        [seconds(0.); 2],
+        wide,
+    )
+    .unwrap();
+    close(found.unknowns[0].into_base(), 0., 1e-17);
+    close(found.unknowns[1].into_base(), 0.187e-6, 1e-17);
+    // The interval that is held first is not the one that must be zero in the end.
+    let modes = [ramp(-0.74, -0.53), ramp(0.91, 0.57), ramp(0.30, 0.77)];
+    let answer = [3.8e-9, 429.2e-9, 0.];
+    let end: [f64; 2] = std::array::from_fn(|i| {
+        let rate = [[-0.74e6, 0.91e6, 0.30e6], [-0.53e6, 0.57e6, 0.77e6]][i];
+        rate.iter().zip(&answer).map(|(r, t)| r * t).sum()
+    });
+    let stages: [Stage<'_, 2, 3>; 3] = std::array::from_fn(|k| Stage::free(&modes[k], k));
+    let found = Pattern {
+        stages: &stages,
+        start: Start::Given([0., 0.]),
+    }
+    .solve(
+        &[at(3, [1., 0.], -end[0], 1.), at(3, [0., 1.], -end[1], 1.)],
+        [41.9e-9, 10.0e-9, 765.7e-9].map(seconds),
+        wide,
+    )
+    .unwrap();
+    assert!(found.residual <= 1e-11);
+    assert!(found.durations.iter().all(|d| d.into_base() >= 0.));
+}

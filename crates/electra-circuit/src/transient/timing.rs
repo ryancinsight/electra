@@ -9,7 +9,7 @@
 //! state moves with every duration. Both slopes are exact, so no difference quotient enters
 //! and the slopes are returned with the solution. They are what a controller needs to
 //! correct the times from a measured miss.
-use super::{LinearMode, ModeError, Periodicity, StateMap, Time};
+use super::{LinearMode, ModeError, Periodicity, StateMap, Time, switched::dot};
 use std::fmt;
 
 /// One interval of a pattern. Its duration is a constant plus shares of the unknowns.
@@ -51,7 +51,9 @@ impl<'a, const N: usize, const U: usize> Stage<'a, N, U> {
     }
 
     /// Set state `index` to zero at the start of the interval. Use it for the current of an
-    /// inductor whose path opens there. The energy it held is lost.
+    /// inductor whose path opens there. The energy it held is lost. A condition at that
+    /// boundary, and the state returned for it, see the value before it is cleared.
+    /// [`Pattern::solve`] refuses an index that is not below `N`.
     pub fn clearing(mut self, index: usize) -> Self {
         self.cleared = Some(index);
         self
@@ -59,6 +61,19 @@ impl<'a, const N: usize, const U: usize> Stage<'a, N, U> {
 
     fn duration(&self, unknowns: &[f64; U]) -> f64 {
         self.constant + dot(&self.shares, unknowns)
+    }
+
+    /// Largest duration that counts as zero at these unknowns.
+    fn rounding(&self, unknowns: &[f64; U]) -> f64 {
+        let terms = self.shares.iter().zip(unknowns).map(|(s, u)| (s * u).abs());
+        let whole = unknowns.iter().fold(0_f64, |a, u| a.max(u.abs()));
+        64. * f64::EPSILON * terms.fold(self.constant.abs().max(whole), f64::max)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.constant.is_finite()
+            && self.shares.iter().all(|s| s.is_finite())
+            && self.cleared.is_none_or(|index| index < N)
     }
 }
 
@@ -71,7 +86,9 @@ pub struct Condition<const N: usize> {
     pub weight: [f64; N],
     /// Constant part of the output.
     pub offset: f64,
-    /// Size of the output that counts as one in the residual.
+    /// Size of the output that counts as one in the residual. Choose it near the values that
+    /// occur, such as the supply voltage: a condition whose slope is a billion times below
+    /// that of another one is taken as constant.
     pub scale: f64,
 }
 
@@ -164,12 +181,12 @@ pub struct Pattern<'a, const N: usize, const U: usize> {
     pub start: Start<N>,
 }
 
+/// Reusable scratch storage for evaluating a pattern at given durations.
 struct Trial<const N: usize> {
     states: Vec<[f64; N]>,
     maps: Vec<StateMap<N>>,
     closure: Option<Factor<N>>,
     residuals: Vec<f64>,
-    norm: f64,
 }
 
 impl<const N: usize> Trial<N> {
@@ -179,8 +196,16 @@ impl<const N: usize> Trial<N> {
             maps: Vec::with_capacity(stage_count),
             closure: None,
             residuals: Vec::with_capacity(condition_count),
-            norm: 0.,
         }
+    }
+
+    fn largest(&self) -> f64 {
+        self.residuals.iter().fold(0_f64, |a, v| a.max(v.abs()))
+    }
+
+    /// What a step must lower: the sum of the squares.
+    fn merit(&self) -> f64 {
+        self.residuals.iter().map(|v| v * v).sum()
     }
 }
 
@@ -189,7 +214,8 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
     ///
     /// With fewer conditions than unknowns each step is the smallest change of the times that
     /// meets the linearized conditions. No interval gets a negative duration: one that would
-    /// is held at zero, and the other times move.
+    /// is held at zero, and the other times move as close to the conditions as they can.
+    /// Conditions that repeat each other are allowed.
     pub fn solve(
         &self,
         conditions: &[Condition<N>],
@@ -199,6 +225,7 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
         let mut u = guess.map(Time::into_base);
         let reach = options.reach.into_base();
         let valid = !self.stages.is_empty()
+            && self.stages.iter().all(Stage::is_valid)
             && conditions.len() <= U
             && u.iter().all(|v| v.is_finite())
             && reach.is_finite()
@@ -215,53 +242,57 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
         if !valid {
             return Err(TimingError::Input);
         }
-        if self.stages.iter().any(|s| s.duration(&u) < 0.) {
+        if self.stages.iter().any(|s| s.duration(&u) < -s.rounding(&u)) {
             return Err(TimingError::Duration);
         }
         let mut trial = Trial::with_capacity(self.stages.len(), conditions.len());
         self.trial_into(conditions, &u, &mut trial)?;
         let mut slopes = vec![[0.; U]; conditions.len()];
         let mut candidate = None;
-        for _ in 0..=options.iterations {
+        for left in (0..=options.iterations).rev() {
             self.slopes_into(conditions, &trial, &mut slopes);
-            if trial.norm <= options.tolerance {
+            if trial.largest() <= options.tolerance {
                 return Ok(self.timed(u, trial, slopes));
             }
-            let Some(change) = self.step(&u, &slopes, &trial.residuals) else {
+            if left == 0 {
                 break;
-            };
+            }
+            let change = self.step(&u, &slopes, &trial.residuals);
+            let largest = change.iter().fold(0_f64, |a, v| a.max(v.abs()));
+            if largest == 0. || !largest.is_finite() {
+                break;
+            }
             let candidate_buf = candidate
                 .get_or_insert_with(|| Trial::with_capacity(self.stages.len(), conditions.len()));
-            let largest = change.iter().fold(0_f64, |a, v| a.max(v.abs()));
-            let mut part = (reach / largest).min(1.);
-            let accepted = loop {
+            let whole = (reach / largest).min(1.);
+            let mut part = whole;
+            let better = loop {
                 let next: [f64; U] = std::array::from_fn(|k| u[k] + part * change[k]);
                 if let Some(next) = self.allowed(next, &u)
                     && self.trial_into(conditions, &next, candidate_buf).is_ok()
-                    && candidate_buf.norm < trial.norm
+                    && candidate_buf.merit() < trial.merit()
                 {
                     break Some(next);
                 }
                 part *= 0.5;
-                if part < 1e-6 {
+                if part < 1e-6 * whole {
                     break None;
                 }
             };
-            let Some(next) = accepted else { break };
+            let Some(next) = better else { break };
             u = next;
             std::mem::swap(&mut trial, candidate_buf);
         }
-        Err(TimingError::Stalled(trial.norm))
+        Err(TimingError::Stalled(trial.largest()))
     }
 
     /// The part of the way from `from` to `to` on which no interval is negative.
     fn allowed(&self, to: [f64; U], from: &[f64; U]) -> Option<[f64; U]> {
         let mut part = 1_f64;
-        // A zero interval that is held may move by the rounding of the step.
-        let rounding = zero(from);
         for stage in self.stages {
             let (a, b) = (stage.duration(from), stage.duration(&to));
-            if b < -rounding && b < a {
+            // A zero interval that is held may move by the rounding of the step.
+            if b < -stage.rounding(from).max(stage.rounding(&to)) && b < a {
                 part = part.min(a.max(0.) / (a - b));
             }
         }
@@ -292,8 +323,7 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
                     .iter()
                     .fold(out.maps[0], |chain, map| chain.then(map));
                 let factor = Factor::closure(&whole, periodicity, sums)?;
-                let source = std::array::from_fn(|i| if sums[i] { 0. } else { whole.gamma[i] });
-                (factor.solve(source), Some(factor))
+                (factor.solve(factor.masked(whole.gamma)), Some(factor))
             }
         };
         out.states.clear();
@@ -303,17 +333,14 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
             out.states.push(next);
         }
         out.residuals.clear();
-        let mut norm = 0_f64;
         for c in conditions {
             let r = c.value(&out.states[c.after]);
-            norm = norm.max(r.abs());
+            if !r.is_finite() {
+                return Err(TimingError::Mode(ModeError::Range));
+            }
             out.residuals.push(r);
         }
-        if !norm.is_finite() {
-            return Err(TimingError::Mode(ModeError::Range));
-        }
         out.closure = closure;
-        out.norm = norm;
         Ok(())
     }
 
@@ -362,37 +389,88 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
         tangent
     }
 
-    /// Smallest change that meets the linearized conditions and shortens no zero interval.
-    fn step(&self, u: &[f64; U], slopes: &[[f64; U]], residuals: &[f64]) -> Option<[f64; U]> {
-        let mut rows = [[0.; U]; U];
-        let mut goal = [0.; U];
-        let base_len = slopes.len();
-        rows[..base_len].copy_from_slice(slopes);
-        for (g, &r) in goal[..base_len].iter_mut().zip(residuals) {
-            *g = -r;
+    /// Smallest change that comes closest to the linearized conditions and shortens no zero
+    /// interval.
+    fn step(&self, u: &[f64; U], slopes: &[[f64; U]], residuals: &[f64]) -> [f64; U] {
+        // Part of a change that counts as rounding.
+        const SMALL: f64 = 1e-12;
+        let length = |v: &[f64; U]| dot(v, v).sqrt();
+        let zero_count = self
+            .stages
+            .iter()
+            .filter(|s| s.duration(u) <= s.rounding(u) && s.shares != [0.; U])
+            .count();
+        if zero_count == 0 {
+            return least_change(slopes, residuals, &[]);
         }
-        let mut len = base_len;
-        let zero = zero(u);
-        loop {
-            let change = least_change(&rows[..len], &goal[..len])?;
-            let blocked = self.stages.iter().find(|stage| {
-                stage.duration(u) <= zero
-                    && dot(&stage.shares, &change) < 0.
-                    && !rows[base_len..len].contains(&stage.shares)
-            });
-            match blocked {
-                Some(stage) if len < U => {
-                    rows[len] = stage.shares;
-                    goal[len] = 0.;
-                    len += 1;
+        let along = |share: &[f64; U], change: &[f64; U]| {
+            let part = dot(share, change);
+            if part.abs() <= SMALL * length(change) {
+                0.
+            } else {
+                part
+            }
+        };
+        // Active set: hold the interval that would shorten most, and release one that would
+        // grow if it were free. Since `dot(share, change) < 0` requires `share` outside
+        // `span(held)`, `held_len` never exceeds `U`.
+        let mut held = [[0.; U]; U];
+        let mut held_len = 0usize;
+        for _ in 0..4 * (zero_count + 1) {
+            let active = &held[..held_len];
+            let change = least_change(slopes, residuals, active);
+            let worst = self
+                .stages
+                .iter()
+                .filter(|s| s.duration(u) <= s.rounding(u) && s.shares != [0.; U])
+                .map(|s| s.shares.map(|v| v / length(&s.shares)))
+                .filter(|share| !active.contains(share))
+                .min_by(|a, b| along(a, &change).total_cmp(&along(b, &change)));
+            if let Some(share) = worst
+                && along(&share, &change) < 0.
+                && held_len < U
+            {
+                held[held_len] = share;
+                held_len += 1;
+                continue;
+            }
+            let growing = (0..held_len).find(|&j| {
+                let mut others = [[0.; U]; U];
+                let mut k = 0;
+                for (i, &h) in active.iter().enumerate() {
+                    if i != j {
+                        others[k] = h;
+                        k += 1;
+                    }
                 }
-                Some(_) => return None,
-                None => return Some(change),
+                along(&active[j], &least_change(slopes, residuals, &others[..k])) > 0.
+            });
+            match growing {
+                Some(j) => {
+                    held.copy_within((j + 1)..held_len, j);
+                    held_len -= 1;
+                }
+                None => return change,
             }
         }
+        // Fallback: freeze all zero-duration share directions (at most `U` independent ones).
+        let mut all_held = [[0.; U]; U];
+        let mut all_len = 0;
+        for s in self
+            .stages
+            .iter()
+            .filter(|s| s.duration(u) <= s.rounding(u) && s.shares != [0.; U])
+        {
+            if all_len < U {
+                all_held[all_len] = s.shares.map(|v| v / length(&s.shares));
+                all_len += 1;
+            }
+        }
+        least_change(slopes, residuals, &all_held[..all_len])
     }
 
     fn timed(&self, u: [f64; U], trial: Trial<N>, slopes: Vec<[f64; U]>) -> Timed<N, U> {
+        let residual = trial.largest();
         Timed {
             unknowns: u.map(Time::from_base),
             durations: self
@@ -400,20 +478,11 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
                 .iter()
                 .map(|s| Time::from_base(s.duration(&u).max(0.)))
                 .collect(),
+            residual,
             states: trial.states,
-            residual: trial.norm,
             slopes,
         }
     }
-}
-
-fn dot<const M: usize>(a: &[f64; M], b: &[f64; M]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-/// Duration that counts as zero beside the unknowns `u`.
-fn zero<const U: usize>(u: &[f64; U]) -> f64 {
-    64. * f64::EPSILON * u.iter().fold(0_f64, |a, v| a.max(v.abs()))
 }
 
 fn clear<const N: usize>(index: usize) -> StateMap<N> {
@@ -442,9 +511,11 @@ impl<const N: usize> Factor<N> {
         periodicity: Periodicity,
         sums: [bool; N],
     ) -> Result<Self, ModeError> {
-        let shift = match periodicity {
-            Periodicity::Full => 0.,
-            Periodicity::HalfWave => -2.,
+        // `s I - M` with `M = I + delta`: the terms of the diagonal add up to `whole` before they
+        // cancel.
+        let (shift, whole) = match periodicity {
+            Periodicity::Full => (0., 1.),
+            Periodicity::HalfWave => (-2., 2.),
         };
         let mut lu: [[f64; N]; N] = std::array::from_fn(|i| {
             std::array::from_fn(|j| {
@@ -464,7 +535,7 @@ impl<const N: usize> Factor<N> {
                 if sums[i] {
                     unit
                 } else {
-                    shift.abs() * unit + map.delta[i][j].abs()
+                    whole * unit + map.delta[i][j].abs()
                 }
             })
         });
@@ -531,45 +602,126 @@ impl<const N: usize> Factor<N> {
     }
 }
 
-/// Shortest `x` with `rows x = goal`, by Gram-Schmidt with a second pass. Every row is
-/// first scaled to length one. A row that depends on the others is dropped if its goal
-/// agrees with them and is an error otherwise.
-fn least_change<const U: usize>(rows: &[[f64; U]], goal: &[f64]) -> Option<[f64; U]> {
-    let mut basis = [([0.; U], 0.); U];
-    let mut basis_len = 0;
-    for (row, &g) in rows.iter().zip(goal) {
-        let length = dot(row, row).sqrt();
-        if length == 0. {
-            if g == 0. {
-                continue;
-            }
-            return None;
-        }
-        let (mut v, mut c) = (row.map(|a| a / length), g / length);
-        for _ in 0..2 {
-            for (b, bc) in &basis[..basis_len] {
-                let along = dot(b, &v);
-                for (a, e) in v.iter_mut().zip(b) {
-                    *a -= along * e;
-                }
-                c -= along * bc;
+/// Part of `v` that is orthogonal to the unit vectors `basis`, and its length. Two passes keep
+/// it orthogonal to rounding.
+fn rest<const U: usize>(mut v: [f64; U], basis: &[[f64; U]]) -> ([f64; U], f64) {
+    for _ in 0..2 {
+        for b in basis {
+            let along = dot(b, &v);
+            for (a, e) in v.iter_mut().zip(b) {
+                *a -= along * e;
             }
         }
-        let left = dot(&v, &v).sqrt();
-        if left < 1e-12 {
-            if c.abs() <= 1e-9 * (g / length).abs() {
-                continue;
-            }
-            return None;
-        }
-        basis[basis_len] = (v.map(|a| a / left), c / left);
-        basis_len += 1;
     }
+    (v, dot(&v, &v).sqrt())
+}
+
+/// Shortest `x` that makes `rows x + residuals` smallest and is orthogonal to every vector of
+/// `held`. Uses fixed stack storage (`residuals.len() <= U`) for zero heap allocation per step.
+fn least_change<const U: usize>(
+    rows: &[[f64; U]],
+    residuals: &[f64],
+    held: &[[f64; U]],
+) -> [f64; U] {
+    // A vector that keeps less than this part of its length depends on the others.
+    const DEPENDENT: f64 = 1e-12;
+    // A condition with a slope below this part of the steepest one does not answer to the
+    // times: its slope is rounding.
+    const FLAT: f64 = 1e-9;
+
+    let m = residuals.len();
+    let mut basis = [[0.; U]; U];
+    let mut basis_len = 0usize;
+    for vector in held {
+        let (v, left) = rest(*vector, &basis[..basis_len]);
+        if left > DEPENDENT * dot(vector, vector).sqrt() && basis_len < U {
+            basis[basis_len] = v.map(|a| a / left);
+            basis_len += 1;
+        }
+    }
+    // Directions in which the conditions change, the clearest one first.
+    let start = basis_len;
+    let steepest = rows.iter().fold(0_f64, |a, r| a.max(dot(r, r).sqrt()));
+    let mut open = [([0.; U], 0_f64); U];
+    let mut open_len = 0usize;
+    for r in rows {
+        let length = dot(r, r).sqrt();
+        if length > FLAT * steepest && open_len < U {
+            open[open_len] = (*r, length);
+            open_len += 1;
+        }
+    }
+    while open_len > 0 && basis_len < U {
+        let (at, v, left) = open[..open_len]
+            .iter()
+            .enumerate()
+            .map(|(i, (row, length))| {
+                let (v, left) = rest(row.map(|a| a / length), &basis[..basis_len]);
+                (i, v, left)
+            })
+            .fold(
+                (0, [0.; U], 0.),
+                |best, next| if next.2 > best.2 { next } else { best },
+            );
+        if left <= DEPENDENT {
+            break;
+        }
+        basis[basis_len] = v.map(|a| a / left);
+        basis_len += 1;
+        open_len -= 1;
+        open[at] = open[open_len];
+    }
+
+    // Least squares in these directions: orthogonal columns `rows b`, solved from the last.
+    let mut columns = [[0.; U]; U];
+    let mut upper = [[0.; U]; U];
+    let mut goal = [0.; U];
+    for (dst, &r) in goal[..m].iter_mut().zip(residuals) {
+        *dst = -r;
+    }
+    let mut along = [0.; U];
+    let mut cols_len = 0usize;
+    let product = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+
+    for b in &basis[start..basis_len] {
+        let mut column = [0.; U];
+        for (dst, r) in column[..m].iter_mut().zip(rows) {
+            *dst = dot(r, b);
+        }
+        let mut factors = [0.; U];
+        for _ in 0..2 {
+            for (q, f) in columns[..cols_len].iter().zip(&mut factors[..cols_len]) {
+                let c = product(&q[..m], &column[..m]);
+                *f += c;
+                for (a, &e) in column[..m].iter_mut().zip(&q[..m]) {
+                    *a -= c * e;
+                }
+            }
+        }
+        let length = product(&column[..m], &column[..m]).sqrt();
+        for a in &mut column[..m] {
+            *a /= length;
+        }
+        factors[cols_len] = length;
+        let c = product(&column[..m], &goal[..m]);
+        for (g, &e) in goal[..m].iter_mut().zip(&column[..m]) {
+            *g -= c * e;
+        }
+        along[cols_len] = c;
+        columns[cols_len] = column;
+        upper[cols_len] = factors;
+        cols_len += 1;
+    }
+
     let mut x = [0.; U];
-    for (b, c) in &basis[..basis_len] {
-        for (a, e) in x.iter_mut().zip(b) {
+    for k in (0..cols_len).rev() {
+        let c = along[k] / upper[k][k];
+        for (i, value) in along.iter_mut().enumerate().take(k) {
+            *value -= upper[k][i] * c;
+        }
+        for (a, e) in x.iter_mut().zip(&basis[start + k]) {
             *a += c * e;
         }
     }
-    x.iter().all(|v| v.is_finite()).then_some(x)
+    x
 }
