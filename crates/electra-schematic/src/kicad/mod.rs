@@ -1,12 +1,17 @@
 //! Lossless KiCad 9 and 10 property editing and native connectivity extraction.
 //! Source text owns all unmodeled fields. Schematic symbols are addressed by UUID
 //! and library symbols by entry name.
+mod bus;
+mod connect;
 mod extract;
 mod sexpr;
+mod sheet;
+mod spice;
+pub use bus::expand_bus_name;
 pub use extract::{
     ExtractedBus, ExtractedJunction, ExtractedLabel, ExtractedNet, ExtractedPin,
     ExtractedSchematic, ExtractedSheetPin, ExtractedSheetRef, ExtractedSymbol, ExtractedWire,
-    expand_bus_name, extract_hierarchy, extract_hierarchy_from_path,
+    extract_hierarchy, extract_hierarchy_from_path,
 };
 use sexpr::{field, invalid, next, split};
 use std::io::{Result, Write};
@@ -14,9 +19,9 @@ use std::io::{Result, Write};
 /// Supported KiCad file schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Schematic dated 20250114 (KiCad 9) or 2026YYYYMMDD (KiCad 10).
+    /// Schematic dated from 20250114 (KiCad 9) to 20260306 (KiCad 10).
     Schematic,
-    /// Symbol library dated 20241209 (KiCad 9) or 2026YYYYMMDD (KiCad 10).
+    /// Symbol library dated from 20241209 (KiCad 9) to 20251024 (KiCad 10).
     Symbols,
 }
 /// A validated root and version, borrowing the entire original document.
@@ -28,15 +33,10 @@ pub struct Document<'a> {
     kind: Kind,
 }
 
-fn is_kicad_10_date(v: &str) -> bool {
-    v.len() == 8 && v.starts_with("2026") && v.bytes().all(|b| b.is_ascii_digit()) && {
-        let month = &v[4..6];
-        let day = &v[6..8];
-        let m: u32 = month.parse().unwrap_or(0);
-        let d: u32 = day.parse().unwrap_or(0);
-        (1..=12).contains(&m) && (1..=31).contains(&d)
-    }
-}
+/// Schema dates of KiCad 9.0 and of KiCad 10.0. Files of the versions between them hold a part
+/// of what 10.0 can hold. Later ones can hold what this reader does not know.
+const SCHEMATICS: [u32; 2] = [20_250_114, 20_260_306];
+const LIBRARIES: [u32; 2] = [20_241_209, 20_251_024];
 
 fn quoted(value: &str) -> Result<String> {
     if value.chars().any(char::is_control) {
@@ -51,27 +51,27 @@ fn quoted(value: &str) -> Result<String> {
 impl<'a> Document<'a> {
     /// Validate the root, balanced expressions, quoted strings and schema version.
     pub fn parse(source: &'a str) -> Result<Self> {
-        let mut tail = source;
+        let mut tail = source.strip_prefix('\u{feff}').unwrap_or(source);
         let root = next(&mut tail)?.ok_or_else(|| invalid("empty document"))?;
         if next(&mut tail)?.is_some() {
             return Err(invalid("trailing data"));
         }
         let (tag, body) = split(root)?;
-        let (kind, k9_version) = match tag {
-            "kicad_sch" => (Kind::Schematic, "20250114"),
-            "kicad_symbol_lib" => (Kind::Symbols, "20241209"),
+        let (kind, [first, last]) = match tag {
+            "kicad_sch" => (Kind::Schematic, SCHEMATICS),
+            "kicad_symbol_lib" => (Kind::Symbols, LIBRARIES),
             _ => return Err(invalid("unsupported KiCad document")),
         };
         let version = field(body, "version")?
             .map(str::trim)
-            .ok_or_else(|| invalid("unsupported KiCad version"))?;
-        let major = if version == k9_version {
-            9
-        } else if is_kicad_10_date(version) {
-            10
-        } else {
-            return Err(invalid("unsupported KiCad version"));
-        };
+            .ok_or_else(|| invalid("the KiCad document has no version"))?;
+        let date = version.parse::<u32>().unwrap_or(0);
+        if version.len() != 8 || !(first..=last).contains(&date) {
+            return Err(invalid(&format!(
+                "KiCad version '{version}' is not supported, expected {first} to {last}"
+            )));
+        }
+        let major = if date == first { 9 } else { 10 };
         Ok(Self {
             source,
             body,
