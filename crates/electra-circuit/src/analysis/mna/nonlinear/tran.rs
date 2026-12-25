@@ -10,7 +10,9 @@ use super::circuit::Open;
 use super::solve::{Iterate, Motion, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
-use crate::analysis::tran::{Intervals, Probes, Seconds, TranSample, TranSpec, Transient};
+use crate::analysis::tran::{
+    Intervals, Probes, Seconds, TranError, TranSample, TranSpec, Transient,
+};
 use crate::device::Controlled;
 use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
@@ -46,9 +48,6 @@ const EULER: [f64; 3] = [0.5, 0., -0.5];
 const RESTART: [f64; 2] = [1e-7, 1e-4];
 /// First step after a corner over the longest one that Euler's method could take there.
 const FIRST: f64 = 10.;
-/// Finest accuracy: relative, in volt and in ampere. What Newton's method leaves over is not
-/// far below it.
-const FINEST: [f64; 3] = [1e-10, 1e-12, 1e-15];
 /// Least step over the longest one. Times closer than that are the same.
 const LEAST: f64 = 1e-9;
 
@@ -71,15 +70,27 @@ impl TransientAccuracy {
         current_absolute: ElectricCurrent::from_base(1e-12),
     };
 
-    pub(in crate::analysis) fn validate(self) -> Result<[f64; 3], MnaError> {
-        let sizes = [
+    /// 1e-10, 1 pV and 1 fA, the least that a run accepts. What Newton's method leaves over is
+    /// not far below it.
+    pub const FINEST: Self = Self {
+        relative: Dimensionless::from_base(1e-10),
+        voltage_absolute: ElectricPotential::from_base(1e-12),
+        current_absolute: ElectricCurrent::from_base(1e-15),
+    };
+
+    fn sizes(self) -> [f64; 3] {
+        [
             self.relative.into_base(),
             self.voltage_absolute.into_base(),
             self.current_absolute.into_base(),
-        ];
-        let mut pairs = sizes.iter().zip(FINEST);
+        ]
+    }
+
+    pub(in crate::analysis) fn validate(self) -> Result<[f64; 3], TranError> {
+        let sizes = self.sizes();
+        let mut pairs = sizes.iter().zip(Self::FINEST.sizes());
         let valid = pairs.all(|(size, least)| size.is_finite() && *size >= least);
-        valid.then_some(sizes).ok_or(MnaError::InvalidOptions)
+        valid.then_some(sizes).ok_or(TranError::Accuracy)
     }
 }
 
@@ -669,16 +680,21 @@ struct Targets<'c> {
 }
 
 impl<'c> Targets<'c> {
-    fn new(circuit: &'c Circuit, spec: Seconds, defaults: Defaults, close: f64) -> Self {
-        let mut corners = Intervals::new(&circuit.waveforms, defaults, close);
+    fn new(
+        circuit: &'c Circuit,
+        spec: Seconds,
+        defaults: Defaults,
+        close: f64,
+    ) -> Result<Self, TranError> {
+        let mut corners = Intervals::new(circuit, defaults, close)?;
         corners.enter();
-        Self {
+        Ok(Self {
             corners,
             step: spec.step,
             stop: spec.stop,
             next: 1,
             last: ((spec.stop - close) / spec.step).ceil().max(1.) as u64,
-        }
+        })
     }
 }
 
@@ -760,7 +776,7 @@ pub(super) fn run(
             samples.push(course.sample(&probes, at));
         }
     };
-    for target in Targets::new(circuit, spec, defaults, course.least) {
+    for target in Targets::new(circuit, spec, defaults, course.least)? {
         let mut go = || {
             if std::mem::replace(&mut corner, target.corner) {
                 t = course.restart(t, target.at - t)?;
@@ -807,7 +823,7 @@ mod tests {
             span: spec.stop,
         };
         let (mut corners, mut outputs, mut before) = (0, 0, 0.);
-        for target in Targets::new(&circuit, spec, defaults, 1e-12) {
+        for target in Targets::new(&circuit, spec, defaults, 1e-12).unwrap() {
             assert!(target.at > before && !target.jump);
             before = target.at;
             corners += usize::from(target.corner);

@@ -19,7 +19,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9d3de224411dfa8748443c096de82a673a875611ce6e506381d4e777651bba3"
 dependencies = [
- "eunomia 0.13.15",
+ "eunomia 0.13.16",
  "typenum",
 ]
 
@@ -49,7 +49,7 @@ version = "0.12.4"
 dependencies = [
  "aequitas 0.14.0",
  "electra-network",
- "eunomia 0.13.15",
+ "eunomia 0.13.16",
 ]
 
 [[package]]
@@ -80,9 +80,9 @@ dependencies = [
 
 [[package]]
 name = "eunomia"
-version = "0.13.15"
+version = "0.13.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e389f0989e37f1de02f7f484c5a38982b06e81e234f4cc684149a6bfc2ba5aad"
+checksum = "4e1d99f33c419a61f16a0d3a90a1c65130fcc745a85c793bf94f79bd2ee6538c"
 dependencies = [
  "bytemuck",
  "libm",
