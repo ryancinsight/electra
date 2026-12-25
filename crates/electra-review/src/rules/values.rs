@@ -55,15 +55,19 @@ fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             continue;
         };
         if freedom(subject, part, nominal).is_some() {
-            // An unrated capacitor suits the voltage of its own place, and no more is known.
-            let volts = match part.spec.voltage {
+            // An unrated capacitor suits the voltage of its own place, and no more is known. Two
+            // supplies of unknown voltage can differ.
+            let place = match part.spec.voltage {
                 None if part.kind == Kind::Passive(Passive::Capacitor) => {
-                    let across = part.ends().and_then(|ends| subject.across(ends));
-                    across.map(|(volts, _)| volts)
+                    part.ends().map(|mut ends| {
+                        ends.sort_unstable();
+                        let volts = subject.across(ends).map(|(volts, _)| volts);
+                        (volts, volts.is_none().then_some(ends))
+                    })
                 }
                 _ => None,
             };
-            groups.add((Grade::of(part), volts), id);
+            groups.add((Grade::of(part), place), id);
         }
     }
     for ((grade, _), parts) in &groups.0 {
@@ -287,11 +291,16 @@ fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<F
         Passive::Inductor => "inductors",
     };
     let message = format!(
-        "The {what} in {} with the same ratings have {} values: {}.",
+        "The {what} in {} with the same {} have {} values: {}.",
         if group.footprint.is_empty() {
             "an unnamed footprint"
         } else {
             group.footprint
+        },
+        if group.kind == Passive::Capacitor && group.spec.voltage.is_none() {
+            "voltage"
+        } else {
+            "ratings"
         },
         values.len(),
         list(&mut values.iter().copied()),

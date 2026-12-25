@@ -529,9 +529,9 @@ fn one_value_on_several_lines_is_brought_together() {
     assert_eq!(found[0].advice, "Use '4k7' for all of them.");
 
     // A field that only one of them has can name another part.
-    let odd = |order: [usize; 2]| {
+    let odd = |field, order: [usize; 2]| {
         let part = |sheet: Sheet, k: usize| {
-            let fields = [("Footprint", R0402), ("LCSC", "C99999")];
+            let fields = [("Footprint", R0402), (field, "C99999")];
             let [r, a, b] = ["R", "A", "B"].map(|name| format!("{name}{k}"));
             let pins = [("1", "~", a.as_str()), ("2", "~", b.as_str())];
             sheet.part(&r, ["10K", "10k"][k], &fields[..2 - k], &pins)
@@ -539,7 +539,9 @@ fn one_value_on_several_lines_is_brought_together() {
         part(part(sheet(), order[0]), order[1]).check(rule, "")
     };
     for order in [[0, 1], [1, 0]] {
-        assert_eq!(odd(order)[0].verdict, Verdict::Review);
+        for field in ["LCSC", "Datasheet", "Description"] {
+            assert_eq!(odd(field, order)[0].verdict, Verdict::Review, "{field}");
+        }
     }
 
     // The better part replaces the plain one, and that needs a look at the price.
@@ -728,14 +730,16 @@ fn close_pull_ups_move_to_a_common_value() {
     let fixed = pulls(&["10k", "12k"]).two("R9", "12k", R0402, ["X", "Y"]);
     assert_eq!(fixed.check(rule, "")[0].parts, ["R0"]);
     // Unrated capacitors only compare at the same voltage.
-    let bypass = |supply| {
+    let bypass = |supplies: [&str; 2]| {
         sheet()
-            .two("C1", "100n", C0402, ["+3V3", "GND"])
-            .two("C2", "68n", C0402, [supply, "GND"])
+            .two("C1", "100n", C0402, [supplies[0], "GND"])
+            .two("C2", "68n", C0402, [supplies[1], "GND"])
             .check(rule, "")
             .len()
     };
-    assert_eq!((bypass("+3V3"), bypass("+24V")), (1, 0));
+    let same = [["+3V3", "+3V3"], ["+3V3", "3V3_SYS"], ["VCC", "VCC"]];
+    assert_eq!(same.map(bypass), [1, 1, 1]);
+    assert_eq!([["+3V3", "+24V"], ["VIN", "VCC"]].map(bypass), [0, 0]);
     // A better part holds its place for a reason, and so does one with another word.
     assert!(pulls(&["10k 1% 1/4W", "12k"]).check(rule, "").is_empty());
     assert!(pulls(&["10k 0.1%", "12k 5%"]).check(rule, "").is_empty());

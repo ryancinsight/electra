@@ -141,15 +141,7 @@ fn alike(a: &Part, b: &Part) -> bool {
     // These describe the drawing, or are compared on their own.
     let aside = |name: &str| {
         let name = name.to_ascii_lowercase();
-        [
-            "reference",
-            "value",
-            "val",
-            "footprint",
-            "datasheet",
-            "description",
-        ]
-        .contains(&name.as_str())
+        ["reference", "value", "val", "footprint"].contains(&name.as_str())
             || ["ki_", "sim.", "electra."]
                 .iter()
                 .any(|front| name.starts_with(front))
