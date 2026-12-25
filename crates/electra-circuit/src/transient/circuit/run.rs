@@ -187,8 +187,8 @@ impl<'a, const STATES: usize> Phases<'a, STATES> {
         let bucket_count = (capacity * 2).max(16).next_power_of_two();
         Self {
             circuit,
-            keys: Vec::with_capacity(capacity),
-            known: Vec::with_capacity(capacity),
+            keys: Vec::new(),
+            known: Vec::new(),
             buckets: vec![0; bucket_count],
             capacity,
             clock: 0,

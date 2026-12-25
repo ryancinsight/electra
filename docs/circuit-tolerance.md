@@ -29,7 +29,7 @@ let within = samples.share(tap, [volt(5.98), volt(6.02)]);
 
 `extremes` goes to the corner that the slopes point to and repeats this there. It is exact while each slope keeps its sign over the tolerances. `corners` settles any doubt. `extremes` names no corner where the nominal value is the extreme.
 
-Every sample is a full solution that passes the checks of each node and source. Samples start from the nominal solution and its pivot order, or from resting devices if that fails, and each draw has its own random numbers. A seed therefore gives the same bits for any number of processors, and a longer run continues a shorter one.
+Every sample is a full solution that passes the checks of each node and source. Samples start from the nominal solution and its pivot order, or from resting devices if that fails, and each draw has its own random numbers. A seed therefore gives the same bits for any number of processors, and a longer run continues a shorter one. A circuit with several operating points, such as a latch, stays at the one next to its nominal solution.
 
 ## Verification
 
