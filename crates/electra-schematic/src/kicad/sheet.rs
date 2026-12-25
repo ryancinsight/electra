@@ -27,7 +27,7 @@ pub(super) enum Power {
 }
 
 /// Electrical type of a symbol pin, as the library states it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinType {
     /// Takes a signal.
     Input,
@@ -42,7 +42,6 @@ pub enum PinType {
     /// Not joined inside the part.
     Free,
     /// The library states no type.
-    #[default]
     Unspecified,
     /// Takes a supply or ground.
     PowerInput,
@@ -70,10 +69,18 @@ impl PinType {
             "power_out" => Self::PowerOutput,
             "open_collector" => Self::OpenCollector,
             "open_emitter" => Self::OpenEmitter,
-            "no_connect" => Self::NoConnect,
+            // The second name is that of older files.
+            "no_connect" | "unconnected" => Self::NoConnect,
             other => return Err(invalid(&format!("unknown pin type '{other}'"))),
         })
     }
+}
+
+/// What a pin is used for.
+#[derive(Clone, Debug)]
+pub(super) struct Function {
+    pub name: String,
+    pub kind: PinType,
 }
 
 #[derive(Clone, Debug)]
@@ -82,10 +89,27 @@ pub(super) struct LibPin {
     unit: u32,
     style: u32,
     pub number: String,
-    pub name: String,
-    pub kind: PinType,
+    base: Function,
+    /// Other functions, of which a placed symbol can choose one.
+    alternates: Vec<Function>,
     pub hidden: bool,
     at: Point,
+}
+
+impl LibPin {
+    /// The function that a placed symbol has chosen by its name.
+    fn function(&self, chosen: Option<&str>) -> Result<&Function> {
+        match chosen {
+            None | Some("") => Ok(&self.base),
+            Some(name) if name == self.base.name => Ok(&self.base),
+            Some(name) => {
+                let mut others = self.alternates.iter();
+                others.find(|other| other.name == name).ok_or_else(|| {
+                    invalid(&format!("pin {} has no function '{name}'", self.number))
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,6 +142,8 @@ pub(super) struct Symbol {
     mirror: Option<char>,
     pub unit: u32,
     style: u32,
+    /// Numbers of the pins with another function than the first, and its name.
+    functions: Vec<(String, String)>,
     pub flags: Flags,
     pub instances: Vec<Instance>,
 }
@@ -127,6 +153,7 @@ pub(super) struct Symbol {
 pub(super) struct Flags {
     pub no_simulation: bool,
     pub no_order: bool,
+    pub no_board: bool,
     pub not_fitted: bool,
 }
 
@@ -136,6 +163,7 @@ impl Flags {
         match tag {
             "exclude_from_sim" => self.no_simulation = flag(inner)?,
             "in_bom" => self.no_order = !flag(inner)?,
+            "on_board" => self.no_board = !flag(inner)?,
             "dnp" => self.not_fitted = flag(inner)?,
             _ => {}
         }
@@ -146,6 +174,7 @@ impl Flags {
         Self {
             no_simulation: self.no_simulation || sheet.no_simulation,
             no_order: self.no_order || sheet.no_order,
+            no_board: self.no_board || sheet.no_board,
             not_fitted: self.not_fitted || sheet.not_fitted,
         }
     }
@@ -338,8 +367,11 @@ fn lib_pin(mut body: &str, [unit, style]: [u32; 2]) -> Result<LibPin> {
         unit,
         style,
         number: String::new(),
-        name: String::new(),
-        kind,
+        base: Function {
+            name: String::new(),
+            kind,
+        },
+        alternates: Vec::new(),
         hidden: false,
         at: Point::default(),
     };
@@ -351,7 +383,11 @@ fn lib_pin(mut body: &str, [unit, style]: [u32; 2]) -> Result<LibPin> {
         match tag {
             "at" => pin.at = at(inner)?.0,
             "number" => pin.number = text(&mut inner, "a pin number")?,
-            "name" => pin.name = text(&mut inner, "a pin name")?,
+            "name" => pin.base.name = text(&mut inner, "a pin name")?,
+            "alternate" => pin.alternates.push(Function {
+                name: text(&mut inner, "the name of a pin function")?,
+                kind: PinType::read(&text(&mut inner, "a pin type")?)?,
+            }),
             "hide" => pin.hidden = flag(inner)?,
             _ => {}
         }
@@ -473,6 +509,16 @@ fn placed(body: &str) -> Result<Symbol> {
                 symbol.properties.insert(key, value);
             }
             "instances" => instances(inner, &mut symbol.instances)?,
+            "pin" => {
+                let number = text(&mut inner, "a pin number")?;
+                lists(inner, |tag, mut inner| {
+                    if tag == "alternate" {
+                        let name = text(&mut inner, "the name of a pin function")?;
+                        symbol.functions.push((number.clone(), name));
+                    }
+                    Ok(())
+                })?;
+            }
             _ => symbol.flags.read(tag, inner)?,
         }
         Ok(())
@@ -624,12 +670,12 @@ impl Sheet {
 }
 
 impl Symbol {
-    /// Pins of one unit with their positions on the sheet.
+    /// Pins of one unit with their functions and their positions on the sheet.
     pub fn pins<'l>(
         &self,
         drawing: &'l LibSymbol,
         unit: u32,
-    ) -> Result<impl Iterator<Item = (&'l LibPin, Point)> + use<'l>> {
+    ) -> Result<impl Iterator<Item = Result<(&'l LibPin, &'l Function, Point)>>> {
         let (style, origin, mirror) = (self.style, self.at, self.mirror);
         let quarter = self.rotation.rem_euclid(360.) / 90.;
         if quarter.fract() != 0. {
@@ -655,7 +701,10 @@ impl Symbol {
                 x: origin.x + x,
                 y: origin.y + y,
             };
-            (pin, at)
+            let mut functions = self.functions.iter();
+            let chosen = functions.find(|(number, _)| *number == pin.number);
+            let function = pin.function(chosen.map(|(_, name)| name.as_str()))?;
+            Ok((pin, function, at))
         };
         let own = move |pin: &&LibPin| {
             (pin.unit == 0 || pin.unit == unit) && (pin.style == 0 || pin.style == style)
