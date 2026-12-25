@@ -38,13 +38,16 @@ impl ShuntSection {
         let (rect, plane) = (track.rect(), plane.rect());
         let relative = relative_permittivity.into_base();
         let [height] = Self::gaps([(plane, rect)], relative)?;
-        // The energy in the dielectric is the relative sensitivity to its permittivity.
+        // The energy in the dielectric is the relative sensitivity to its permittivity. The
+        // image series needs one that is not below 1, so the difference of second order takes
+        // both of its steps upwards.
         let step = 1e-4;
-        let cases = [1., relative, relative * (1. + step), relative * (1. - step)];
-        let images = Microstrip::new(height, cases);
-        let [vacuum, filled, more, less] =
+        let raised = [1., 2.].map(|steps| relative * (1. + steps * step));
+        let images = Microstrip::new(height, [1., relative, raised[0], raised[1]]);
+        let [vacuum, filled, once, twice] =
             charge(rect.width, rect.thickness, height, &images).ok_or(TraceError::DynamicRange)?;
-        Self::assemble(vacuum, filled, (more - less) / (2. * step * filled))
+        let rise = 4. * (once - filled) - (twice - filled);
+        Self::assemble(vacuum, filled, rise / (2. * step * filled))
     }
 
     /// Track inside a homogeneous dielectric between two wide planes.

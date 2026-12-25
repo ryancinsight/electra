@@ -1,12 +1,10 @@
 //! Pinned board/coupon comparison with an independent rectangular oracle.
 use electra_ac::{
     Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, Length, PortImpedance,
+    conductor::{Metal, Resistivity},
     pdn::CapacitorBank,
 };
-use electra_board_field::{
-    pdn::{PdnError, ViaPair, placed_capacitor},
-    rail::Resistivity,
-};
+use electra_board_field::pdn::{PdnError, ViaPair, placed_capacitor};
 
 const GRID: [f64; 13] = [
     10e3, 20e3, 50e3, 100e3, 200e3, 500e3, 1e6, 2e6, 5e6, 10e6, 20e6, 50e6, 100e6,
@@ -37,13 +35,16 @@ const RANKING: [&str; 9] = [
     "moderate/bulk-local", "compact/bulk-local", "fixed/bulk-local",
     "fixed/wideband", "moderate/wideband", "compact/wideband",
     "fixed/midband", "moderate/midband", "compact/midband"];
+fn copper(rho: f64) -> Metal {
+    Metal::from_resistivity(Resistivity::from_base(rho)).expect("invariant: rho is positive")
+}
 fn via(geometry: Geometry) -> ViaPair {
     ViaPair::new(
         Length::from_base(1.6e-3),
         Length::from_base(geometry.0),
         Length::from_base(20e-6),
         Length::from_base(geometry.1),
-        Resistivity::from_base(RHO),
+        copper(RHO),
     )
     .expect("invariant: pinned coupon geometry is valid")
 }
@@ -79,6 +80,28 @@ fn trace(geometry: Geometry, bom: [Part; 2]) -> Vec<Complex64> {
     .into()
 }
 
+/// Impedance per length of a barrel for a current that returns outside.
+///
+/// Runge–Kutta steps follow the field from the bore, where nothing crosses the surface:
+/// `E' = jωμH` and `(r H)' = r σ E`, with the current `2π r H`.
+fn barrel(outer: f64, plating: f64, hz: f64) -> Complex64 {
+    let steps = 400;
+    let h = plating / f64::from(steps);
+    let turn = Complex64::new(0., std::f64::consts::TAU * hz * 1.256_637_061_27e-6);
+    let slope = |r: f64, [field, flow]: [Complex64; 2]| [turn * flow / r, field * (r / RHO)];
+    let mut state = [Complex64::new(1., 0.), Complex64::default()];
+    for step in 0..steps {
+        let r = outer - plating + h * f64::from(step);
+        let shifted = |k: [Complex64; 2], h: f64| [state[0] + k[0] * h, state[1] + k[1] * h];
+        let a = slope(r, state);
+        let b = slope(r + 0.5 * h, shifted(a, 0.5 * h));
+        let c = slope(r + 0.5 * h, shifted(b, 0.5 * h));
+        let d = slope(r + h, shifted(c, h));
+        state = [0, 1].map(|i| state[i] + (a[i] + (b[i] + c[i]) * 2. + d[i]) * (h / 6.));
+    }
+    state[0] / (state[1] * std::f64::consts::TAU)
+}
+
 fn independent(geometry: Geometry, bom: [Part; 2], hz: f64) -> Complex64 {
     // Outer circle minus inner circle of the barrel.
     let bore = geometry.0 - 2.0 * 20e-6;
@@ -96,9 +119,10 @@ fn independent(geometry: Geometry, bom: [Part; 2], hz: f64) -> Complex64 {
         sum + Complex64::new(z.re / norm, -z.im / norm)
     });
     let norm = admittance.re * admittance.re + admittance.im * admittance.im;
+    let feed = barrel(0.5 * geometry.0, 20e-6, hz) * (2. * 1.6e-3);
     Complex64::new(
-        admittance.re / norm + resistance,
-        -admittance.im / norm + omega * inductance,
+        admittance.re / norm + feed.re,
+        -admittance.im / norm + feed.im + omega * inductance,
     )
 }
 
@@ -119,11 +143,11 @@ fn fixed_vias_and_joint_candidates_share_one_complete_minimax_search() {
                 let scale = expected.re.abs().max(expected.im.abs());
                 assert!(scale > 0.0, "{name} nonzero oracle at {hz} Hz");
                 assert!(
-                    (actual.re - expected.re).abs() <= 64.0 * f64::EPSILON * scale,
+                    (actual.re - expected.re).abs() <= 1e-9 * scale,
                     "{name} real at {hz} Hz"
                 );
                 assert!(
-                    (actual.im - expected.im).abs() <= 64.0 * f64::EPSILON * scale,
+                    (actual.im - expected.im).abs() <= 1e-9 * scale,
                     "{name} imaginary at {hz} Hz"
                 );
             }
@@ -159,18 +183,35 @@ fn fixed_vias_and_joint_candidates_share_one_complete_minimax_search() {
     assert!(evaluated.iter().all(|result| result.2 > 0.0));
 }
 
+/// Both parts of the feed against the integration alone, where the skin effect is strong.
+#[test]
+fn fast_current_leaves_the_inside_of_the_plating() {
+    let geometry = GEOMETRIES[0];
+    let resistance = |hz: f64| {
+        let z = via(geometry).impedance(Frequency::from_base(hz)).unwrap();
+        let exact = barrel(0.5 * geometry.0, 20e-6, hz) * (2. * 1.6e-3);
+        let external =
+            1.256_637_061_27e-6 / std::f64::consts::PI * 1.6e-3 * (geometry.1 / geometry.0).acosh();
+        let inside = z.into_base().im - std::f64::consts::TAU * hz * external;
+        assert!(
+            (z.into_base().re / exact.re - 1.).abs() < 1e-7,
+            "{hz} {z:?}"
+        );
+        assert!(
+            (inside / exact.im - 1.).abs() < 1e-7,
+            "{hz} {inside} {exact}"
+        );
+        z.into_base().re
+    };
+    let ratio = resistance(100e6) / resistance(10e3);
+    assert!(ratio > 2.5 && ratio < 3.1, "{ratio}");
+}
+
 #[test]
 fn rejects_nonphysical_geometry_components_and_feed_range() {
     let length = Length::from_base;
-    let pair = |h, d, t, p, rho| {
-        ViaPair::new(
-            length(h),
-            length(d),
-            length(t),
-            length(p),
-            Resistivity::from_base(rho),
-        )
-    };
+    let pair =
+        |h, d, t, p, rho| ViaPair::new(length(h), length(d), length(t), length(p), copper(rho));
     assert_eq!(
         error(pair(1e-3, 0.2e-3, 0.0, 0.5e-3, RHO)),
         PdnError::Geometry

@@ -1,9 +1,9 @@
 //! Track cross sections against references from unrelated methods.
-use electra_ac::{Dimensionless, Frequency, Length};
-use electra_board_field::{
-    rail::Resistivity,
-    trace::{Bar, SeriesLoop, ShuntSection, TraceError},
+use electra_ac::{
+    Dimensionless, Frequency, Length, MagneticPermeability,
+    conductor::{Metal, Resistivity},
 };
+use electra_board_field::trace::{Bar, SeriesLoop, ShuntSection, TraceError};
 
 /// Values that `scripts/verify-trace-reference.py` recomputes.
 const REFERENCES: &str = include_str!("fixtures/trace.csv");
@@ -21,8 +21,8 @@ fn bar(bottom_um: f64, width_um: f64, thickness_um: f64) -> Bar {
 }
 
 fn series(track: Bar, planes: &[Bar], highest: f64) -> Result<SeriesLoop, TraceError> {
-    let (rho, highest) = (Resistivity::from_base(RHO), Frequency::from_base(highest));
-    SeriesLoop::new(track, planes, rho, highest)
+    let copper = Metal::from_resistivity(Resistivity::from_base(RHO)).unwrap();
+    SeriesLoop::new(track, planes, copper, Frequency::from_base(highest))
 }
 
 fn relative(actual: f64, expected: f64) -> f64 {
@@ -183,9 +183,38 @@ fn a_route_becomes_a_passive_line_with_the_expected_impedance() {
     assert!(relative(delay, 5.919_8e-10) < 5e-4, "{delay}");
 }
 
+/// The share is the relative rise of the capacitance with the permittivity, also at 1, where
+/// the substrate is air.
+#[test]
+fn the_dielectric_holds_a_share_of_the_electric_energy_at_any_permittivity() {
+    let (track, plane) = (bar(235., 380., 35.), bar(0., 10_000., 35.));
+    let section = |relative| {
+        ShuntSection::microstrip(track, plane, Dimensionless::from_base(relative)).unwrap()
+    };
+    let capacitance = |relative| section(relative).capacitance_per_length.into_base();
+    let mut last = 0.;
+    for relative in [1., 1. + 1e-9, 1.00005, 1.0001, 1.01, 1.1, 2., 10., 1e3] {
+        let share = section(relative).filling.into_base();
+        assert!(share > 0. && share < 1., "{relative} {share}");
+        assert!(share > last - 1e-7, "{relative} {share} {last}");
+        last = share;
+        // The same share from sections that are a hundred times further apart.
+        let ratio = capacitance(1.02 * relative) / capacitance(1.01 * relative);
+        let coarse = ratio.ln() / (1.02f64 / 1.01).ln();
+        let near = section(1.015 * relative).filling.into_base();
+        assert!((near - coarse).abs() < 1e-5, "{relative} {near} {coarse}");
+    }
+}
+
 #[test]
 fn rejects_impossible_cross_sections() {
     let (track, plane) = (bar(235., 500., 35.), bar(0., 10_000., 35.));
+    let copper = Metal::from_resistivity(Resistivity::from_base(RHO)).unwrap();
+    let iron = Metal::magnetic(copper.conductivity(), MagneticPermeability::from_base(1e-3));
+    assert_eq!(
+        SeriesLoop::new(track, &[plane], iron.unwrap(), Frequency::from_base(1e6)).unwrap_err(),
+        TraceError::Magnetic
+    );
     assert_eq!(series(track, &[], 1e6).unwrap_err(), TraceError::Geometry);
     assert_eq!(
         series(track, &[bar(0., 0., 35.)], 1e6).unwrap_err(),

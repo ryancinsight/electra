@@ -12,7 +12,7 @@
 
 ## Series impedance
 
-`SeriesLoop::new` divides every conductor into filaments of uniform current, finer near the surfaces. The filaments obey `ρJ + jωA = E`, with the logarithmic vector potential of all the current. Skin effect, proximity effect and the spreading of the return current in a finite plane follow from this one equation. Any number of return bars is allowed, for example two planes or an equally wide track below.
+`SeriesLoop::new` takes the conductor as an `electra_ac::conductor::Metal`, for example `Metal::annealed_copper` at the temperature of the board. It divides every conductor into filaments of uniform current, finer near the surfaces. The filaments obey `ρJ + jωA = E`, with the logarithmic vector potential of all the current. Skin effect, proximity effect and the spreading of the return current in a finite plane follow from this one equation. Any number of return bars is allowed, for example two planes or an equally wide track below.
 
 The filament equations are diagonalized once into decaying current patterns, each a resistor in series with an inductor. A further frequency costs one sum over the patterns.
 
@@ -41,7 +41,7 @@ These are processor times of a release build for the track above on a two-core x
 | Capacitance of four thick striplines | Exact Schwarz–Christoffel map | 0.0013 % |
 | Capacitance of seven microstrips, relative permittivity 1 to 1,000 | Finite volumes, extrapolated from two meshes | 0.033 % |
 
-Each loop is solved with its own frequency as the highest one, where the filaments are as coarse as they get. The six cross sections include tracks 3 mm wide and 105 µm thick, and 10 mm wide and 35 µm thick. Other mesh pairs move the finite-volume references by less than 0.1 %, so most of the listed difference can come from the references.
+Each loop is solved with its own frequency as the highest one, where the filaments are as coarse as they get. The six cross sections include tracks 3 mm wide and 105 µm thick, and 10 mm wide and 35 µm thick. Other mesh pairs move the finite-volume references by less than 0.1 %, so most of the listed difference can come from the references. A separate check of 34 other sections found at most 0.21 % in resistance and 0.11 % in inductance. Expect 0.2 % in general.
 
 ```sh
 cargo test --locked -p electra-board-field --test trace
@@ -53,5 +53,6 @@ python3 scripts/verify-trace-reference.py --meshes 1 2
 - The bars are centred on one vertical axis and separated vertically. Coplanar returns and coupled pairs need a cross section without this symmetry.
 - The route is uniform. Bends, vias and pads are not included.
 - The fields are quasi-static. The model has no dispersion and no radiation.
+- All bars have the same metal, with the permeability of vacuum.
 - Copper is smooth. Foil roughness raises the loss when the skin depth is close to the roughness.
 - The dielectric loss is of first order in the loss tangent.

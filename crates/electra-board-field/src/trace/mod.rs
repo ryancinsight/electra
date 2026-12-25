@@ -9,8 +9,10 @@ mod mesh;
 mod modes;
 mod shunt;
 
-use crate::rail::Resistivity;
-use electra_ac::{Complex64, ElectricalImpedance, Frequency, Length, MagneticPermeability};
+use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
+use electra_ac::{
+    Complex64, ElectricalImpedance, Frequency, Length, MagneticPermeability, conductor::Metal,
+};
 use kernel::coupling;
 use mesh::{Rect, half_cells};
 pub use shunt::ShuntSection;
@@ -20,7 +22,7 @@ use std::f64::consts::{PI, TAU};
 const MOST_CELLS: usize = 2_000;
 
 /// Vacuum permeability in H/m.
-const MU: f64 = *aequitas::systems::si::constants::VACUUM_PERMEABILITY.as_base();
+const MU: f64 = *VACUUM_PERMEABILITY.as_base();
 
 /// Resistance per route length in Ω/m.
 pub type ResistancePerLength = <ElectricalImpedance as std::ops::Div<Length>>::Output;
@@ -56,6 +58,8 @@ pub enum TraceError {
     /// Every dimension and material value must be finite and in its physical range, and a
     /// loop needs one return at least.
     Geometry,
+    /// The metal must have the permeability of vacuum.
+    Magnetic,
     /// Two bars touch or share a height.
     Overlap,
     /// The highest frequency needs more filaments than one solve can hold.
@@ -68,6 +72,7 @@ impl std::fmt::Display for TraceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Geometry => "cross-section dimensions or material values are out of range",
+            Self::Magnetic => "the cross-section model needs a nonmagnetic metal",
             Self::Overlap => "conductors must be separated vertically",
             Self::Resolution => "the highest frequency is too high for this cross section",
             Self::DynamicRange => "trace impedance calculation exceeded the numeric range",
@@ -102,8 +107,8 @@ struct Mode {
 /// comes from the same integrals and shows how large it is, so [`at`](Self::at) removes it.
 ///
 /// ```
-/// use electra_ac::{Frequency, Length};
-/// use electra_board_field::{copper::Material, trace::{Bar, SeriesLoop}};
+/// use electra_ac::{Frequency, Length, ThermodynamicTemperature, conductor::Metal};
+/// use electra_board_field::trace::{Bar, SeriesLoop};
 ///
 /// let bar = |bottom, width| Bar {
 ///     bottom: Length::from_base(bottom),
@@ -112,12 +117,12 @@ struct Mode {
 /// };
 /// // A 0.5 mm track 0.2 mm above a 10 mm wide plane.
 /// let (track, plane) = (bar(235e-6, 0.5e-3), bar(0., 10e-3));
-/// let (rho, _) = Material::ANNEALED_COPPER.at(electra_ac::ThermodynamicTemperature::from_base(293.15)).unwrap();
-/// let route = SeriesLoop::new(track, &[plane], rho, Frequency::from_base(10e6))?;
+/// let copper = Metal::annealed_copper(ThermodynamicTemperature::from_base(293.15))?;
+/// let route = SeriesLoop::new(track, &[plane], copper, Frequency::from_base(10e6))?;
 /// let direct = route.at(Frequency::default()).unwrap().resistance;
 /// let pulsed = route.at(Frequency::from_base(2e6)).unwrap().resistance;
 /// assert!(pulsed.into_base() > 1.3 * direct.into_base());
-/// # Ok::<(), electra_board_field::trace::TraceError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct SeriesLoop {
@@ -132,10 +137,14 @@ impl SeriesLoop {
     pub fn new(
         signal: Bar,
         returns: &[Bar],
-        resistivity: Resistivity,
+        metal: Metal,
         highest: Frequency,
     ) -> Result<Self, TraceError> {
-        let (rho, highest) = (resistivity.into_base(), highest.into_base());
+        if metal.permeability() != VACUUM_PERMEABILITY {
+            return Err(TraceError::Magnetic);
+        }
+        let highest = highest.into_base();
+        let rho = metal.conductivity().into_base().recip();
         let rects: Vec<_> = std::iter::once(&signal)
             .chain(returns)
             .map(Bar::rect)
