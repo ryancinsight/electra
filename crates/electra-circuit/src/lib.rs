@@ -7,6 +7,7 @@ mod constraints;
 mod device;
 mod names;
 mod netlist;
+pub mod raw;
 pub mod semiconductor;
 pub mod tolerance;
 pub mod transient;
@@ -18,8 +19,10 @@ pub use aequitas::systems::si::quantities::{
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
-    AcSpec, AcSweepKind, DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError,
-    SweepRange, TranError, TranSample, TranSpec, Transient,
+    AcSpec, AcSweepKind, CornerResult, CornerSpec, DcResult, DcSample, DcSweep, LinearSweep,
+    MonteCarloResult, MonteCarloSpec, NodeStats, ParamDistribution, SensitivityEntry, SourceValue,
+    SweepError, SweepRange, TranError, TranSample, TranSpec, Transient, corner_analysis,
+    dc_sensitivity, monte_carlo,
 };
 pub use electra_ac::Frequency;
 use electra_network::Branch;
@@ -33,9 +36,10 @@ pub type SolveOptions = electra_network::SolveOptions<dimensions::ElectricCurren
 pub type SolveError = electra_network::Error<dimensions::ElectricCurrent>;
 pub use netlist::ac::{AcDeck, AcSystem, parse_ac};
 pub use netlist::{
-    FileError, NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, ParseError, looks_nonlinear,
-    parse, parse_file, parse_nonlinear, parse_nonlinear_file,
+    BehavioralExpr, BehavioralSource, FileError, NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint,
+    ParseError, looks_nonlinear, parse, parse_file, parse_nonlinear, parse_nonlinear_file,
 };
+pub use raw::{RawData, RawFile, RawPlotKind, RawVariable};
 
 #[derive(Clone, Copy, Debug)]
 enum Element {

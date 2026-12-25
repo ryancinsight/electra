@@ -98,7 +98,7 @@ fn source_cards_take_the_constant_part() {
         "AC 1 junk",
         "9A",
         "DC 9 AC 1A",
-        "SFFM(0 1)",
+        "TRNOISE(1 1n)",
         "SIN(0)",
     ] {
         let error = parse(&format!("V1 in 0 {card}\n{DIVIDER}")).unwrap_err();

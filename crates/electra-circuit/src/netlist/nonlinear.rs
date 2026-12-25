@@ -1,10 +1,17 @@
 //! SPICE nonlinear deck parser supporting `.model`, `D`, `Q`, `M`, `.param`, `{expr}`,
 //! `.temp`, `.ac`, `.options`, and ngspice-compatible `.control` blocks.
-use super::{Cards, FileError, ParseError, expr::Params, flat, number::magnitude, title};
+use super::{
+    Cards, FileError, ParseError,
+    behavioral::{BehavioralExpr, BehavioralSource},
+    expr::Params,
+    flat,
+    number::magnitude,
+    title,
+};
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
-    AcExcitation, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint, SmallSignal,
-    SmallSignalPoint, TransientAccuracy,
+    AcExcitation, HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NonlinearCircuit,
+    NonlinearError, NonlinearPoint, SmallSignal, SmallSignalPoint, TransientAccuracy,
 };
 use crate::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, Depletion, DepletionSpec, DiodeModel, JunctionDiode, Mosfet,
@@ -17,10 +24,11 @@ use crate::{
 use electra_ac::Complex64;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const ROOM_K: f64 = 300.15;
 const CELSIUS_OFFSET: f64 = 273.15;
+const MAX_SUBCKT_DEPTH: usize = 32;
 
 #[derive(Clone, Debug)]
 enum ModelKind {
@@ -54,6 +62,11 @@ enum DeviceSpec {
         nodes: [String; 4],
         model: usize,
     },
+    Behavioral {
+        name: String,
+        nodes: [String; 2],
+        source: BehavioralSource,
+    },
 }
 
 /// Parsed SPICE deck with semiconductor models, `.param` expressions, `.temp`, `.ac`, `.tran`,
@@ -74,17 +87,18 @@ pub struct NonlinearDeck {
 
 /// Parse a SPICE nonlinear deck from text.
 pub fn parse_nonlinear(text: &str) -> Result<NonlinearDeck, ParseError> {
-    NonlinearDeck::parse(text)
+    NonlinearDeck::parse_with_base(text, None)
 }
 
-/// Parse a SPICE nonlinear deck from a file path.
+/// Parse a SPICE nonlinear deck from a file path, resolving `.include` relative to it.
 pub fn parse_nonlinear_file(path: impl AsRef<Path>) -> Result<NonlinearDeck, FileError> {
     let path = path.as_ref();
     let text = fs::read_to_string(path).map_err(|err| FileError {
         path: path.to_path_buf(),
         error: ParseError::new(1, err.to_string()),
     })?;
-    NonlinearDeck::parse(&text).map_err(|error| FileError {
+    let base_dir = path.parent();
+    NonlinearDeck::parse_with_base(&text, base_dir).map_err(|error| FileError {
         path: path.to_path_buf(),
         error,
     })
@@ -109,7 +123,7 @@ fn nonlinear_title(text: &str) -> Option<&str> {
     None
 }
 
-/// Whether a deck contains cards handled only by [`parse_nonlinear`] (`.model`, `D`/`Q`/`M`,
+/// Whether a deck contains cards handled only by [`parse_nonlinear`] (`.model`, `D`/`Q`/`M`/`B`,
 /// `.options`, `.param`, `.temp`, or `.ac`).
 pub fn looks_nonlinear(text: &str) -> bool {
     let skip_first = nonlinear_title(text).is_some();
@@ -161,20 +175,579 @@ pub fn looks_nonlinear(text: &str) -> bool {
         }
         if !head.starts_with('.')
             && !head.starts_with('+')
-            && let Some(b'D' | b'Q' | b'M') = head.as_bytes().first().map(u8::to_ascii_uppercase)
+            && let Some(b'D' | b'Q' | b'M' | b'B') =
+                head.as_bytes().first().map(u8::to_ascii_uppercase)
         {
             has_nonlinear = true;
         }
     }
-    !has_hierarchy && (has_nonlinear || has_param)
+    has_nonlinear || (!has_hierarchy && has_param)
+}
+
+#[derive(Clone, Debug)]
+struct SubcktDef {
+    ports: Vec<String>,
+    params: Vec<(String, String)>,
+    body: Vec<(usize, String)>,
+    subckts: HashMap<String, SubcktDef>,
+}
+
+fn strip_quotes(s: &str) -> &str {
+    s.trim()
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| {
+            s.trim()
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+        })
+        .unwrap_or(s.trim())
+}
+
+fn expand_includes(
+    text: &str,
+    base_dir: Option<&Path>,
+    skip_title: bool,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Result<String, ParseError> {
+    if depth > MAX_SUBCKT_DEPTH {
+        return Err(ParseError::new(1, ".include recursion depth exceeded"));
+    }
+    let mut out = String::with_capacity(text.len());
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if skip_title && idx == 0 {
+            continue;
+        }
+        let code = super::code(raw);
+        if let Some(rest) = strip_directive(code, ".include") {
+            let target = strip_quotes(rest);
+            if target.is_empty() {
+                return Err(ParseError::new(line_no, ".include expects a file path"));
+            }
+            let path = match base_dir {
+                Some(dir) => dir.join(target),
+                None => PathBuf::from(target),
+            };
+            let canon = fs::canonicalize(&path)
+                .map_err(|e| ParseError::new(line_no, format!(".include '{target}': {e}")))?;
+            if !visited.insert(canon.clone()) {
+                return Err(ParseError::new(
+                    line_no,
+                    format!("cyclic .include '{target}'"),
+                ));
+            }
+            let included = fs::read_to_string(&canon)
+                .map_err(|e| ParseError::new(line_no, format!(".include '{target}': {e}")))?;
+            let nested = expand_includes(&included, canon.parent(), false, visited, depth + 1)?;
+            visited.remove(&canon);
+            out.push_str(&nested);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(raw);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn needs_subckt_expansion(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let t = super::code(raw);
+        if t.is_empty() || t.starts_with('*') {
+            return false;
+        }
+        let Some(head) = t.split_whitespace().next() else {
+            return false;
+        };
+        head.eq_ignore_ascii_case(".subckt")
+            || head.eq_ignore_ascii_case(".include")
+            || (!head.starts_with('.')
+                && !head.starts_with('+')
+                && head.as_bytes().first().map(u8::to_ascii_uppercase) == Some(b'X'))
+    })
+}
+
+type SubcktHeader = (String, Vec<String>, Vec<(String, String)>);
+type SubcktScope = (Vec<(usize, String)>, HashMap<String, SubcktDef>);
+
+struct FlattenCtx<'a> {
+    prefix: &'a str,
+    port_map: &'a HashMap<String, String>,
+    model_map: &'a HashMap<String, String>,
+    env_params: &'a Params,
+    depth: usize,
+}
+
+fn parse_subckt_header(rest: &str) -> Result<SubcktHeader, String> {
+    let mut tokens = rest.split_whitespace().peekable();
+    let name = tokens
+        .next()
+        .ok_or_else(|| ".subckt expects a name".to_owned())?
+        .to_ascii_lowercase();
+    let mut ports = Vec::new();
+    let mut params = Vec::new();
+    let mut in_params = false;
+    for tok in tokens {
+        if tok.eq_ignore_ascii_case("params:") {
+            in_params = true;
+            continue;
+        }
+        if let Some((k, v)) = tok.split_once('=') {
+            params.push((k.to_ascii_lowercase(), strip_braces(v).to_owned()));
+            in_params = true;
+        } else if !in_params {
+            ports.push(tok.to_ascii_lowercase());
+        } else {
+            return Err(format!(".subckt '{name}': unexpected token '{tok}'"));
+        }
+    }
+    Ok((name, ports, params))
+}
+
+fn strip_braces(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(t)
+}
+
+fn is_global_node(node: &str) -> bool {
+    node == "0" || node.eq_ignore_ascii_case("gnd")
+}
+
+fn map_subckt_node(node: &str, prefix: &str, port_map: &HashMap<String, String>) -> String {
+    let low = node.to_ascii_lowercase();
+    if is_global_node(&low) {
+        return "0".to_owned();
+    }
+    if let Some(mapped) = port_map.get(&low) {
+        return mapped.clone();
+    }
+    format!("{prefix}/{node}")
+}
+
+fn collect_subckts(cards: &[(usize, String)]) -> Result<SubcktScope, ParseError> {
+    let mut top = Vec::new();
+    let mut defs = HashMap::new();
+    let mut i = 0usize;
+    while i < cards.len() {
+        let (line, ref card) = cards[i];
+        if let Some(rest) = strip_directive(card, ".subckt") {
+            let (name, ports, params) =
+                parse_subckt_header(rest).map_err(|m| ParseError::new(line, m))?;
+            let mut inner = Vec::new();
+            let mut depth = 1usize;
+            i += 1;
+            while i < cards.len() {
+                let (cl, ref ccard) = cards[i];
+                if strip_directive(ccard, ".subckt").is_some() {
+                    depth += 1;
+                    inner.push((cl, ccard.clone()));
+                } else if strip_directive(ccard, ".ends").is_some()
+                    || ccard.eq_ignore_ascii_case(".ends")
+                {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                    inner.push((cl, ccard.clone()));
+                } else {
+                    inner.push((cl, ccard.clone()));
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return Err(ParseError::new(
+                    line,
+                    format!("unterminated .subckt '{name}'"),
+                ));
+            }
+            let (body, subckts) = collect_subckts(&inner)?;
+            defs.insert(
+                name,
+                SubcktDef {
+                    ports,
+                    params,
+                    body,
+                    subckts,
+                },
+            );
+            continue;
+        }
+        top.push((line, card.clone()));
+        i += 1;
+    }
+    Ok((top, defs))
+}
+
+fn flatten_subckts(
+    cards: &[(usize, String)],
+    defs_stack: &[&HashMap<String, SubcktDef>],
+    ctx: &FlattenCtx<'_>,
+    out: &mut Vec<String>,
+) -> Result<(), ParseError> {
+    let FlattenCtx {
+        prefix,
+        port_map,
+        model_map,
+        env_params,
+        depth,
+    } = *ctx;
+    if depth > MAX_SUBCKT_DEPTH {
+        return Err(ParseError::new(1, "subcircuit recursion depth exceeded"));
+    }
+    // Collect local `.model` and `.param` declarations inside this scope first.
+    let mut local_models = model_map.clone();
+    let mut local_params = env_params.clone();
+    for (line, card) in cards {
+        if let Some(rest) = strip_directive(card, ".param") {
+            local_params
+                .parse_card(rest)
+                .map_err(|m| ParseError::new(*line, m))?;
+        } else if let Some(rest) = strip_directive(card, ".model")
+            && let Some(mname) = rest.split_whitespace().next()
+        {
+            let scoped = if prefix.is_empty() {
+                mname.to_owned()
+            } else {
+                format!("{prefix}/{mname}")
+            };
+            local_models.insert(mname.to_ascii_lowercase(), scoped);
+        }
+    }
+    let scope_name = |name: &str| -> String {
+        if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        }
+    };
+    let map_node = |n: &str| -> String {
+        if prefix.is_empty() {
+            n.to_owned()
+        } else {
+            map_subckt_node(n, prefix, port_map)
+        }
+    };
+    let map_model = |m: &str| -> String {
+        local_models
+            .get(&m.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| m.to_owned())
+    };
+    for &(line, ref card) in cards {
+        if card.eq_ignore_ascii_case(".end")
+            || card.eq_ignore_ascii_case(".control")
+            || card.eq_ignore_ascii_case(".endc")
+        {
+            out.push(card.clone());
+            continue;
+        }
+        if strip_directive(card, ".param").is_some() {
+            if prefix.is_empty() {
+                out.push(card.clone());
+            }
+            continue;
+        }
+        if let Some(rest) = strip_directive(card, ".model") {
+            let mut words = rest.split_whitespace();
+            let Some(mname) = words.next() else {
+                return Err(ParseError::new(line, ".model expects a name"));
+            };
+            let remainder: String = words.collect::<Vec<_>>().join(" ");
+            let scoped = map_model(mname);
+            out.push(format!(".model {scoped} {remainder}"));
+            continue;
+        }
+        if card.starts_with('.') {
+            out.push(card.clone());
+            continue;
+        }
+        let words: Vec<&str> = card.split_whitespace().collect();
+        let Some(&name) = words.first() else {
+            continue;
+        };
+        let lead = name.as_bytes()[0].to_ascii_uppercase();
+        if lead == b'X' {
+            // Split positional nodes + subckt name from trailing `k=v` overrides.
+            let mut pos_args = Vec::new();
+            let mut overrides = Vec::new();
+            let mut saw_param = false;
+            for &tok in &words[1..] {
+                if tok.eq_ignore_ascii_case("params:") {
+                    saw_param = true;
+                    continue;
+                }
+                if let Some((k, v)) = tok.split_once('=') {
+                    let val = local_params
+                        .eval_token(v)
+                        .map_err(|m| ParseError::new(line, m))?;
+                    overrides.push((k.to_ascii_lowercase(), val));
+                    saw_param = true;
+                } else if !saw_param {
+                    pos_args.push(tok);
+                } else {
+                    return Err(ParseError::new(
+                        line,
+                        format!("{name}: unexpected token '{tok}'"),
+                    ));
+                }
+            }
+            let Some(&sub_name_raw) = pos_args.last() else {
+                return Err(ParseError::new(
+                    line,
+                    format!("{name}: missing subckt name"),
+                ));
+            };
+            let sub_key = sub_name_raw.to_ascii_lowercase();
+            let def = defs_stack
+                .iter()
+                .rev()
+                .find_map(|m| m.get(&sub_key))
+                .ok_or_else(|| {
+                    ParseError::new(line, format!("{name}: unknown subcircuit '{sub_name_raw}'"))
+                })?;
+            let call_nodes = &pos_args[..pos_args.len() - 1];
+            if call_nodes.len() != def.ports.len() {
+                return Err(ParseError::new(
+                    line,
+                    format!(
+                        "{name}: expected {} port(s) for '{sub_name_raw}', got {}",
+                        def.ports.len(),
+                        call_nodes.len()
+                    ),
+                ));
+            }
+            let mut child_ports = HashMap::new();
+            for (formal, &actual) in def.ports.iter().zip(call_nodes) {
+                child_ports.insert(formal.clone(), map_node(actual));
+            }
+            let mut child_params = local_params.clone();
+            for (pk, pv) in &def.params {
+                child_params.insert(pk, pv);
+            }
+            for (ok, ov) in overrides {
+                child_params.insert(&ok, &format!("{ov}"));
+            }
+            let child_prefix = scope_name(name);
+            let mut child_stack = defs_stack.to_vec();
+            child_stack.push(&def.subckts);
+            let child_ctx = FlattenCtx {
+                prefix: &child_prefix,
+                port_map: &child_ports,
+                model_map: &local_models,
+                env_params: &child_params,
+                depth: depth + 1,
+            };
+            flatten_subckts(&def.body, &child_stack, &child_ctx, out)?;
+            continue;
+        }
+        if prefix.is_empty() {
+            out.push(card.clone());
+            continue;
+        }
+        let scoped_name = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            let clean_prefix = prefix.replace('/', "_");
+            format!("{}_{clean_prefix}_{}", &name[..1], &name[1..])
+        };
+        match lead {
+            b'R' | b'C' | b'L' if words.len() >= 4 => {
+                let val = local_params
+                    .eval_token(words[3])
+                    .map_err(|m| ParseError::new(line, m))?;
+                let extra = words[4..].join(" ");
+                out.push(
+                    format!(
+                        "{scoped_name} {} {} {val} {extra}",
+                        map_node(words[1]),
+                        map_node(words[2])
+                    )
+                    .trim_end()
+                    .to_owned(),
+                );
+            }
+            b'D' if words.len() >= 4 => {
+                let rest = if let Some(a) = words.get(4) {
+                    let av = local_params
+                        .eval_token(a)
+                        .map_err(|m| ParseError::new(line, m))?;
+                    format!(" {av}")
+                } else {
+                    String::new()
+                };
+                out.push(format!(
+                    "{scoped_name} {} {} {}{rest}",
+                    map_node(words[1]),
+                    map_node(words[2]),
+                    map_model(words[3])
+                ));
+            }
+            b'Q' if words.len() >= 5 => {
+                let n1 = map_node(words[1]);
+                let n2 = map_node(words[2]);
+                let n3 = map_node(words[3]);
+                if local_models.contains_key(&words[4].to_ascii_lowercase()) {
+                    let rest = if let Some(a) = words.get(5) {
+                        let av = local_params
+                            .eval_token(a)
+                            .map_err(|m| ParseError::new(line, m))?;
+                        format!(" {av}")
+                    } else {
+                        String::new()
+                    };
+                    out.push(format!(
+                        "{scoped_name} {n1} {n2} {n3} {}{rest}",
+                        map_model(words[4])
+                    ));
+                } else if words.len() >= 6 {
+                    out.push(format!(
+                        "{scoped_name} {n1} {n2} {n3} {} {}",
+                        map_node(words[4]),
+                        map_model(words[5])
+                    ));
+                } else {
+                    out.push(format!(
+                        "{scoped_name} {n1} {n2} {n3} {}",
+                        map_model(words[4])
+                    ));
+                }
+            }
+            b'M' if words.len() >= 6 => {
+                let mut rest_parts = Vec::new();
+                for &tok in &words[6..] {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        let ev = local_params
+                            .eval_token(v)
+                            .map_err(|m| ParseError::new(line, m))?;
+                        rest_parts.push(format!("{k}={ev}"));
+                    } else {
+                        rest_parts.push(tok.to_owned());
+                    }
+                }
+                let tail = if rest_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", rest_parts.join(" "))
+                };
+                out.push(format!(
+                    "{scoped_name} {} {} {} {} {}{tail}",
+                    map_node(words[1]),
+                    map_node(words[2]),
+                    map_node(words[3]),
+                    map_node(words[4]),
+                    map_model(words[5])
+                ));
+            }
+            b'B' if words.len() >= 4 => {
+                let rhs_joined = words[3..].join(" ");
+                let (kind_ch, expr_s) =
+                    parse_behavioral_rhs(&rhs_joined).map_err(|m| ParseError::new(line, m))?;
+                let mut expr = BehavioralExpr::parse_with_params(expr_s, &local_params)
+                    .map_err(|m| ParseError::new(line, m))?;
+                expr.rewrite_nodes(|n| map_node(n));
+                out.push(format!(
+                    "{scoped_name} {} {} {kind_ch}={}",
+                    map_node(words[1]),
+                    map_node(words[2]),
+                    expr.format_expr()
+                ));
+            }
+            b'V' | b'I' if words.len() >= 4 => {
+                let mut rewritten_args = Vec::new();
+                for &tok in &words[3..] {
+                    if tok.contains('{') {
+                        let v = local_params
+                            .eval_token(tok)
+                            .map_err(|m| ParseError::new(line, m))?;
+                        rewritten_args.push(format!("{v}"));
+                    } else {
+                        rewritten_args.push(tok.to_owned());
+                    }
+                }
+                out.push(format!(
+                    "{scoped_name} {} {} {}",
+                    map_node(words[1]),
+                    map_node(words[2]),
+                    rewritten_args.join(" ")
+                ));
+            }
+            b'E' | b'G' if words.len() >= 6 => {
+                let val = local_params
+                    .eval_token(words[5])
+                    .map_err(|m| ParseError::new(line, m))?;
+                out.push(format!(
+                    "{scoped_name} {} {} {} {} {val}",
+                    map_node(words[1]),
+                    map_node(words[2]),
+                    map_node(words[3]),
+                    map_node(words[4])
+                ));
+            }
+            _ => {
+                out.push(format!("{scoped_name} {}", words[1..].join(" ")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_behavioral_rhs(rhs: &str) -> Result<(char, &str), String> {
+    let trimmed = rhs.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("I=")
+        .or_else(|| trimmed.strip_prefix("i="))
+    {
+        Ok(('I', rest))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("V=")
+        .or_else(|| trimmed.strip_prefix("v="))
+    {
+        Ok(('V', rest))
+    } else {
+        Err("behavioral source B expects I=<expr> or V=<expr>".into())
+    }
 }
 
 impl NonlinearDeck {
-    /// Parse a SPICE deck containing linear cards, semiconductor `.model`/`D`/`Q`/`M` cards,
-    /// `.param`/`{expr}`, `.temp`, `.ac`, `.tran`, `.dc`, `.options`, and `.control` blocks.
+    /// Parse a SPICE deck containing linear cards, semiconductor `.model`/`D`/`Q`/`M`/`B` cards,
+    /// `.subckt`/`.ends`/`X`, `.param`/`{expr}`, `.temp`, `.ac`, `.tran`, `.dc`, `.options`, and `.control` blocks.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        let deck_title = nonlinear_title(text);
-        let cards = Cards::read(text, deck_title.is_some())?;
+        Self::parse_with_base(text, None)
+    }
+
+    fn parse_with_base(text: &str, base_dir: Option<&Path>) -> Result<Self, ParseError> {
+        let orig_title = nonlinear_title(text);
+        let mut visited = HashSet::new();
+        let expanded_includes =
+            expand_includes(text, base_dir, orig_title.is_some(), &mut visited, 0)?;
+        let deck_title = orig_title;
+        let working_text = if needs_subckt_expansion(&expanded_includes) {
+            let raw_cards = Cards::read(&expanded_includes, false)?;
+            let list: Vec<(usize, String)> =
+                raw_cards.iter().map(|(l, s)| (l, s.to_owned())).collect();
+            let (top, defs) = collect_subckts(&list)?;
+            let mut flat_lines = Vec::new();
+            let empty_ports = HashMap::new();
+            let empty_models = HashMap::new();
+            let empty_params = Params::default();
+            let root_ctx = FlattenCtx {
+                prefix: "",
+                port_map: &empty_ports,
+                model_map: &empty_models,
+                env_params: &empty_params,
+                depth: 0,
+            };
+            flatten_subckts(&top, &[&defs], &root_ctx, &mut flat_lines)?;
+            flat_lines.join("\n")
+        } else {
+            expanded_includes
+        };
+        let cards = Cards::read(&working_text, false)?;
 
         let mut params = Params::default();
         let mut models: HashMap<String, RawModel> = HashMap::new();
@@ -344,7 +917,7 @@ impl NonlinearDeck {
             let rest: Vec<String> = words.map(str::to_owned).collect();
             let kind = name.as_bytes()[0].to_ascii_uppercase();
             match kind {
-                b'D' | b'Q' | b'M' => {
+                b'D' | b'Q' | b'M' | b'B' => {
                     pending_devices.push((line, name.to_owned(), rest));
                 }
                 b'V' | b'I' => {
@@ -513,6 +1086,26 @@ impl NonlinearDeck {
                         model: idx,
                     });
                 }
+                b'B' => {
+                    if args.len() < 3 {
+                        return Err(err(format!(
+                            "{name}: expected Bname n+ n- I=<expr>|V=<expr>"
+                        )));
+                    }
+                    let rhs_joined = args[2..].join(" ");
+                    let (kind_ch, expr_s) = parse_behavioral_rhs(&rhs_joined).map_err(err)?;
+                    let expr = BehavioralExpr::parse_with_params(expr_s, &params).map_err(err)?;
+                    let source = if kind_ch == 'I' {
+                        BehavioralSource::Current(expr)
+                    } else {
+                        BehavioralSource::Voltage(expr)
+                    };
+                    devices.push(DeviceSpec::Behavioral {
+                        name,
+                        nodes: [args[0].clone(), args[1].clone()],
+                        source,
+                    });
+                }
                 _ => unreachable!(),
             }
         }
@@ -585,6 +1178,18 @@ impl NonlinearDeck {
                         &self.mosfets[*model],
                     )?;
                 }
+                DeviceSpec::Behavioral {
+                    name,
+                    nodes,
+                    source,
+                } => match source {
+                    BehavioralSource::Current(expr) => {
+                        net.behavioral_current(name, [&nodes[0], &nodes[1]], expr.clone())?;
+                    }
+                    BehavioralSource::Voltage(expr) => {
+                        net.behavioral_voltage(name, [&nodes[0], &nodes[1]], expr.clone())?;
+                    }
+                },
             }
         }
         Ok(net)
@@ -640,6 +1245,16 @@ impl NonlinearDeck {
         let missing = NonlinearError::Transient(crate::analysis::tran::TranError::MissingDirective);
         let spec = self.tran.ok_or(missing)?;
         net.transient_within(spec, options, accuracy)
+    }
+
+    /// Execute a single-tone multi-harmonic balance solve on this deck.
+    pub fn harmonic_balance(
+        &self,
+        spec: &HarmonicBalanceSpec,
+        options: NewtonOptions,
+    ) -> Result<HarmonicBalancePoint, NonlinearError> {
+        let net = self.build()?;
+        net.harmonic_balance(spec, options)
     }
 }
 
