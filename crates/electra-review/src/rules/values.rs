@@ -54,10 +54,18 @@ fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             continue;
         };
         if freedom(subject, part, nominal).is_some() {
-            groups.add(Grade::of(part), id);
+            // An unrated capacitor suits the voltage of its own place, and no more is known.
+            let volts = match part.spec.voltage {
+                None if part.kind == Kind::Passive(Passive::Capacitor) => {
+                    let across = part.ends().and_then(|ends| subject.across(ends));
+                    across.map(|(volts, _)| volts)
+                }
+                _ => None,
+            };
+            groups.add((Grade::of(part), volts), id);
         }
     }
-    for (grade, parts) in &groups.0 {
+    for ((grade, _), parts) in &groups.0 {
         if let Some(grade) = grade {
             let place = |id: &PartId| {
                 let part = subject.design.part(*id);
@@ -338,11 +346,11 @@ fn odd(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         // Capacitors of a few picofarads come in steps of a tenth, and shunts in round numbers.
         let (known, small) = match kind {
             Passive::Resistor => (Series::of(value).is_some(), value < 1.),
-            Passive::Capacitor => (Series::E24.contains(value), value < 10e-12),
+            Passive::Capacitor => (Series::of(value).is_some(), value < 10e-12),
             // Power inductors have values of their own.
             Passive::Inductor => continue,
         };
-        if known || special || small {
+        if known || special || small || part.varies() {
             continue;
         }
         found.add(nominal, id);

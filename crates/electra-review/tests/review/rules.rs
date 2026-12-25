@@ -114,7 +114,7 @@ fn names_that_look_like_supplies_are_signals() {
             .check(rule, "")
     };
     assert_eq!(to("GND").len(), 1);
-    for net in ["P1.0", "SPI1.0", "MOTOR_SW", "VIN+"] {
+    for net in ["P1.0", "SPI1.0", "MOTOR_SW", "VIN+", "24V-", "GND_FAULT"] {
         assert!(to(net).is_empty(), "{net}");
     }
     // A converter switches this one, whatever its name.
@@ -225,6 +225,28 @@ fn a_bus_needs_one_pull_up_of_the_right_size() {
         ["SDA", "+3V3"],
     );
     assert!(alone.check(rule, "").is_empty());
+    // The resistors on the supply that belong to other lines do not count.
+    let mut fast = sheet().two("R9", "220", R0402, ["+3V3", "LED"]);
+    for line in ["SDA", "SCL"] {
+        let [mcu, other, pull] = ["U1", "U2", "R1"].map(|part| format!("{part}{line}"));
+        fast = fast
+            .part(&mcu, "MCU", &[], &[("1", "IO", line)])
+            .part(&other, "Sensor", &[], &[("1", "IO", line)])
+            .two(&pull, "330", R0402, ["+3V3", line]);
+    }
+    let plus = "net SDA clock 1M capacitance 100p\nnet SCL clock 1M capacitance 100p";
+    assert!(fast.check(rule, plus).is_empty());
+    let both = fast.check(rule, "net SDA clock 400k\nnet SCL clock 400k");
+    assert_eq!((both.len(), both[0].parts.len()), (2, 1));
+    // Two supplies are a fault, and a weak second resistor is none.
+    let split = bus(&[("R1", "4k7")]).two("R2", "4k7", R0402, ["+5V", "I2C_SDA"]);
+    let split = split.check(rule, "");
+    assert!(
+        split[0].message.contains("to +3V3 and to +5V"),
+        "{}",
+        split[0].message
+    );
+    assert!(check(&[("R1", "4k7"), ("R2", "100k")], "").is_empty());
     // One that is drawn and not fitted is left out on purpose.
     assert!(check(&[("R1", "4k7 DNP")], "").is_empty());
 
@@ -313,6 +335,21 @@ fn a_supply_pin_needs_a_capacitor() {
             .check(rule, "")
             .is_empty()
     );
+    for reference in ["C1A", "C101B", "C12_A", "C1_CH1", "CA1", "BC1"] {
+        let held = circuit().two(reference, "100n", C0402, ["+5V", "GND"]);
+        assert!(held.check(rule, "").is_empty(), "{reference}");
+    }
+    // The ground of a circuit can have any name.
+    let pins = [("14", "VCC", "+5V"), ("7", "GND", "COM")];
+    let floating = sheet().part("U1", "74HC00", &[], &pins).part(
+        "J1",
+        "Power",
+        &[],
+        &[("1", "~", "+5V"), ("2", "~", "COM")],
+    );
+    assert_eq!(floating.check(rule, "").len(), 1);
+    let held = floating.two("C1", "100n", C0402, ["+5V", "COM"]);
+    assert!(held.check(rule, "").is_empty());
     // Whether a module holds its own is not known.
     assert_eq!(circuit().check(rule, "")[0].verdict, Verdict::Review);
     // The type of a pin tells a supply whose name does not.
@@ -396,6 +433,25 @@ fn a_switched_coil_needs_a_clamp() {
             .two("R1", "100", R0402, ["COIL", "SNUB"])
             .two("C1", "100n", C0402, ["SNUB", "GND"]);
     assert!(snubber.check(rule, "").is_empty());
+    // The library tells a motor from a circuit that drives one and from a plug.
+    let on = |name, reference| {
+        let coil = [("1", "~", "+12V"), ("2", "~", "COIL")];
+        let gate = [("1", "G", "DRIVE"), ("2", "S", "GND"), ("3", "D", "COIL")];
+        sheet()
+            .draw(name)
+            .part(reference, "x", &[], &coil)
+            .part("Q1", "2N7002", &[], &gate)
+            .check(rule, "")
+            .len()
+    };
+    assert_eq!(
+        (on("Motor:Motor_DC", "M1"), on("Lib:RELAY_5V", "RY1")),
+        (1, 1)
+    );
+    assert_eq!(
+        (on("Lib:JST_MOTOR", "J1"), on("Driver_Motor:DRV8825", "U1")),
+        (0, 0)
+    );
     // A driver circuit has its own clamps.
     let driver = sheet()
         .part(
@@ -484,6 +540,46 @@ fn parts_that_differ_in_words_or_numbers_stay_apart() {
     assert_eq!(two("L", ["10uH 3A", "3A 10uH"], l), 1);
     assert_eq!(two("C", ["100nF X2 275VAC", "100nF"], C0805), 0);
     assert_eq!(two("R", ["10k NTC", "10k"], R0402), 0);
+    // The better dielectric can replace the worse one, and is no other way to write it.
+    for (better, worse) in [
+        ("X7R", "X7T"),
+        ("X7R", "X7S"),
+        ("C0G", "U2J"),
+        ("X8R", "X7R"),
+    ] {
+        for order in [[better, worse, worse], [worse, better, better]] {
+            let mut sheet = sheet();
+            for (k, kind) in order.into_iter().enumerate() {
+                let [c, a, b] = [format!("C{k}"), format!("A{k}"), format!("B{k}")];
+                let value = format!("2.2uF 100V {kind}");
+                sheet = sheet.two(&c, &value, C0805, [&a, &b]);
+            }
+            let found = sheet.check(rule, "");
+            assert_eq!(found[0].verdict, Verdict::Review);
+            assert!(found[0].advice.contains(better), "{}", found[0].advice);
+        }
+    }
+    // The drawing tells a thermistor.
+    let thermistor = sheet()
+        .draw("Device:Thermistor_NTC")
+        .two("R1", "10K", R0402, ["A", "B"])
+        .two("R2", "10k", R0402, ["C", "D"])
+        .two("R3", "10k", R0402, ["E", "F"]);
+    assert!(thermistor.check(rule, "").is_empty());
+    // A rating in a field that is not read keeps parts apart, and so does a special drawing.
+    let field = |[(a, rated), (b, other)]: [(&str, &str); 2]| {
+        let part = |sheet: Sheet, reference, value, rated, nets: [&str; 2]| {
+            let fields = [("Footprint", l), ("Current", rated)];
+            let pins = [("1", "~", nets[0]), ("2", "~", nets[1])];
+            sheet.part(reference, value, &fields, &pins)
+        };
+        let first = part(sheet(), "L1", a, rated, ["A", "B"]);
+        part(first, "L2", b, other, ["C", "D"])
+            .check(rule, "")
+            .len()
+    };
+    assert_eq!(field([("10uH", "3A"), ("10 uH", "0.5A")]), 0);
+    assert_eq!(field([("10uH", "3A"), ("10 uH", "3A")]), 1);
 
     let numbered = |[a, b]: [(&str, &str); 2]| {
         let part = |sheet: Sheet, reference, (value, number), nets: [&str; 2]| {
@@ -500,6 +596,28 @@ fn parts_that_differ_in_words_or_numbers_stay_apart() {
     };
     // Two part numbers without ratings can stand for anything.
     assert!(numbered([("100n", "XYZ-1"), ("100n", "XYZ-2")]).is_empty());
+    let one = |value, number, footprint| {
+        let fields = [("Footprint", footprint), ("MPN", number)];
+        let numbered = sheet().part("X1", "", &[], &[]).part(
+            "R1",
+            value,
+            &fields,
+            &[("1", "~", "A"), ("2", "~", "B")],
+        );
+        numbered
+            .two("R2", value, footprint, ["C", "D"])
+            .two("R3", value, footprint, ["E", "F"])
+            .check(rule, "")
+    };
+    // The number can stand for more than the value says, so only its part can replace others.
+    for (value, number) in [("10k", "ERA-2AEB103X"), ("0R", "PMR03EZPJ000")] {
+        let found = one(value, number, R0402);
+        assert_eq!(found[0].verdict, Verdict::Review);
+        assert_eq!(
+            found[0].advice,
+            format!("Use '{value}' [{number}] for all of them.")
+        );
+    }
     let known = numbered([("100n 50V X7R", "XYZ-1"), ("100n 16V X7R", "XYZ-2")]);
     assert_eq!((known.len(), known[0].verdict), (1, Verdict::Review));
     assert_eq!(
@@ -528,6 +646,21 @@ fn resistors_change_their_size_only_if_the_load_is_proven() {
     assert!(hidden.check(rule, "").is_empty());
     assert_eq!(hidden.check(rule, "net MOTORS voltage 5").len(), 1);
     assert!(hidden.check(rule, "net MOTORS voltage 48").is_empty());
+    let driver = sizes("+5V", "10k").draw("Driver_Motor:DRV8825").part(
+        "U1",
+        "DRV8825",
+        &[],
+        &[("1", "VMA!power_in", "VMOT")],
+    );
+    assert!(driver.check(rule, "").is_empty());
+    for (reference, pin) in [
+        ("U1", "VIN!input"),
+        ("U1", "VOUT!power_out"),
+        ("VR1", "IN!power_in"),
+    ] {
+        let hidden = sizes("+5V", "10k").part(reference, "x", &[], &[("1", pin, "RAW")]);
+        assert!(hidden.check(rule, "").is_empty(), "{reference} {pin}");
+    }
 }
 
 /// Pull-up resistors at the inputs of a circuit.
@@ -557,6 +690,15 @@ fn close_pull_ups_move_to_a_common_value() {
     // A value in use elsewhere stays on the list, so to move away from it saves nothing.
     let fixed = pulls(&["10k", "12k"]).two("R9", "12k", R0402, ["X", "Y"]);
     assert_eq!(fixed.check(rule, "")[0].parts, ["R0"]);
+    // Unrated capacitors only compare at the same voltage.
+    let bypass = |supply| {
+        sheet()
+            .two("C1", "100n", C0402, ["+3V3", "GND"])
+            .two("C2", "68n", C0402, [supply, "GND"])
+            .check(rule, "")
+            .len()
+    };
+    assert_eq!((bypass("+3V3"), bypass("+24V")), (1, 0));
     // A better part holds its place for a reason, and so does one with another word.
     assert!(pulls(&["10k 1% 1/4W", "12k"]).check(rule, "").is_empty());
     assert!(pulls(&["10k 0.1%", "12k 5%"]).check(rule, "").is_empty());
@@ -640,6 +782,18 @@ fn a_pair_that_one_part_replaces_is_found() {
             .two("R1", "53k6 1%", R0402, ["A", "M"])
             .two("R2", "49.9 1%", R0402, ["M", "B"]);
     assert!(inject.check(rule, "").is_empty());
+    // One part does not do what a special one is there for.
+    for pair in [
+        ["10k NTC", "22k"],
+        ["1k5", "10k NTC"],
+        ["10R fusible", "4R7"],
+    ] {
+        let special =
+            sheet()
+                .two("R1", pair[0], R0402, ["A", "B"])
+                .two("R2", pair[1], R0402, ["A", "B"]);
+        assert!(special.check(rule, "").is_empty(), "{pair:?}");
+    }
     // A tap in the middle makes a divider.
     let tapped = series(true).part("U1", "ADC", &[], &[("1", "IN", "M")]);
     assert!(tapped.check(rule, "").is_empty());
@@ -694,5 +848,8 @@ fn a_value_that_nobody_makes_is_found() {
     }
     let c = |value| sheet().two("C1", value, C0402, ["A", "B"]).check(rule, "");
     assert_eq!(c("50nF").len(), 1);
-    assert!(c("5pF").is_empty() && c("47nF").is_empty() && c("51pF").is_empty());
+    for value in ["5pF", "47nF", "51pF", "102nF", "191pF", "825pF"] {
+        assert!(c(value).is_empty(), "{value}");
+    }
+    assert!(r("5.3k NTC").is_empty());
 }

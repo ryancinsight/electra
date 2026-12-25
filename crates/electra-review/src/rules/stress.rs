@@ -102,7 +102,8 @@ fn loaded<'a>(subject: &Subject<'a>, kind: Passive) -> Groups<Loaded<'a>> {
         let Some((found, _)) = part.passive() else {
             continue;
         };
-        let Some(mut ends) = part.ends().filter(|_| found == kind) else {
+        // The heat of a thermistor is not that of its resistance when it is cold.
+        let Some(mut ends) = part.ends().filter(|_| found == kind && !part.varies()) else {
             continue;
         };
         ends.sort_unstable();

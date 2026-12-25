@@ -57,36 +57,86 @@ impl Nominal {
     }
 }
 
-/// Insulator of a capacitor, with the best one for a stable value last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Ceramic of a capacitor by its EIA code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dielectric {
-    /// Class 2 ceramic that loses most of its value with voltage and temperature: Y5V, Z5U.
-    HighLoss,
-    /// Class 2 ceramic to 85 °C: X5R.
+    /// Class 2, +22 % and -82 % from -30 °C to 85 °C.
+    Y5v,
+    /// Class 2, +22 % and -56 % from -30 °C to 85 °C.
+    Y5u,
+    /// Class 2, +22 % and -56 % from 10 °C to 85 °C.
+    Z5u,
+    /// Class 2, 15 % to 85 °C.
     X5r,
-    /// Class 2 ceramic to 105 °C: X6S and X6T.
+    /// Class 2, 22 % to 105 °C.
     X6s,
-    /// Class 2 ceramic to 125 °C and more: X7R, X7S, X7T, X8R and X8L.
+    /// Class 2, +22 % and -33 % to 105 °C.
+    X6t,
+    /// Class 2, 15 % to 125 °C.
     X7r,
-    /// Class 1 ceramic: C0G, also written NP0, and U2J.
+    /// Class 2, 22 % to 125 °C.
+    X7s,
+    /// Class 2, +22 % and -33 % to 125 °C.
+    X7t,
+    /// Class 2, +22 % and -56 % to 125 °C.
+    X7u,
+    /// Class 2, 15 % to 150 °C.
+    X8r,
+    /// Class 2, +15 % and -40 % to 150 °C.
+    X8l,
+    /// Class 1 with -750 ppm/K, 7.5 % to 125 °C.
+    U2j,
+    /// Class 1 with 30 ppm/K, also written NP0, 0.3 % to 125 °C.
     C0g,
 }
 
+/// Name, dielectric, temperature range in °C and largest change of the value in it in percent.
+const DIELECTRICS: [(&str, Dielectric, [i16; 2], f32); 17] = [
+    ("Y5V", Dielectric::Y5v, [-30, 85], 82.),
+    ("Y5U", Dielectric::Y5u, [-30, 85], 56.),
+    ("Z5U", Dielectric::Z5u, [10, 85], 56.),
+    ("X5R", Dielectric::X5r, [-55, 85], 15.),
+    ("X6S", Dielectric::X6s, [-55, 105], 22.),
+    ("X6T", Dielectric::X6t, [-55, 105], 33.),
+    ("X7R", Dielectric::X7r, [-55, 125], 15.),
+    ("X7S", Dielectric::X7s, [-55, 125], 22.),
+    ("X7T", Dielectric::X7t, [-55, 125], 33.),
+    ("X7U", Dielectric::X7u, [-55, 125], 56.),
+    ("X8R", Dielectric::X8r, [-55, 150], 15.),
+    ("X8L", Dielectric::X8l, [-55, 150], 40.),
+    ("U2J", Dielectric::U2j, [-55, 125], 7.5),
+    ("C0G", Dielectric::C0g, [-55, 125], 0.3),
+    ("COG", Dielectric::C0g, [-55, 125], 0.3),
+    ("NP0", Dielectric::C0g, [-55, 125], 0.3),
+    ("NPO", Dielectric::C0g, [-55, 125], 0.3),
+];
+
 impl Dielectric {
     pub(super) fn parse(text: &str) -> Option<Self> {
-        Some(match text.to_ascii_uppercase().as_str() {
-            "Y5V" | "Z5U" | "Y5U" => Self::HighLoss,
-            "X5R" => Self::X5r,
-            "X6S" | "X6T" => Self::X6s,
-            "X7R" | "X7S" | "X7T" | "X7U" | "X8R" | "X8L" => Self::X7r,
-            "C0G" | "COG" | "NP0" | "NPO" | "U2J" => Self::C0g,
-            _ => return None,
-        })
+        let named = |row: &&(&str, Self, _, _)| text.eq_ignore_ascii_case(row.0);
+        DIELECTRICS.iter().find(named).map(|row| row.1)
+    }
+    /// Place in a part number that spells out a dielectric.
+    pub(super) fn spelled(upper: &str) -> Option<(usize, Self)> {
+        let named = DIELECTRICS.iter().filter(|row| row.0.len() == 3);
+        named
+            .filter_map(|row| Some((upper.find(row.0)?, row.1)))
+            .next()
     }
     /// Whether the value falls with the voltage across it.
     #[must_use]
     pub fn loses_value(self) -> bool {
-        self != Self::C0g
+        !matches!(self, Self::C0g | Self::U2j)
+    }
+    /// Whether a capacitor with this dielectric keeps its value at least as well as one with
+    /// `other`, over at least the same temperatures.
+    #[must_use]
+    pub fn covers(self, other: Self) -> bool {
+        let row = |kind| DIELECTRICS.iter().find(|row| row.1 == kind);
+        let (Some(own), Some(needed)) = (row(self), row(other)) else {
+            return false;
+        };
+        own.2[0] <= needed.2[0] && own.2[1] >= needed.2[1] && own.3 <= needed.3
     }
 }
 
@@ -241,6 +291,14 @@ impl Spec {
             spec.construction = construction(&spec, &value, footprint);
         }
         let mut rest: Vec<String> = rest.iter().map(|word| word.to_ascii_uppercase()).collect();
+        // Fields that rate the part in another way count like words of the value.
+        rest.extend(fields.iter().filter_map(|(name, text)| {
+            let name = name.to_ascii_uppercase();
+            let rates = OTHER_RATINGS.iter().any(|word| name.contains(word));
+            let states = text.contains(|c: char| c.is_ascii_alphanumeric());
+            let read = Dielectric::parse(text.trim()).is_some();
+            (rates && states && !read).then(|| format!("{name}={}", text.to_ascii_uppercase()))
+        }));
         rest.sort_unstable();
         (spec, rest)
     }
@@ -270,10 +328,28 @@ impl Spec {
             && holds(self.tolerance, other.tolerance, |a, b| a <= b)
             && holds(self.voltage, other.voltage, |a, b| a >= b)
             && holds(self.power, other.power, |a, b| a >= b)
-            && holds(self.dielectric, other.dielectric, |a, b| a >= b)
+            && holds(self.dielectric, other.dielectric, Dielectric::covers)
             && holds(self.construction, other.construction, |a, b| a == b)
     }
 }
+
+/// Words in the names of fields with a rating that [`Spec`] does not hold.
+const OTHER_RATINGS: [&str; 14] = [
+    "CURRENT",
+    "IRMS",
+    "ISAT",
+    "DCR",
+    "ESR",
+    "RIPPLE",
+    "TEMP",
+    "TCR",
+    "GRADE",
+    "MATERIAL",
+    "IMPEDANCE",
+    "COMPOSITION",
+    "TECHNOLOGY",
+    "PULSE",
+];
 
 /// Words of the fields with one of some names, in any case.
 fn texts(
@@ -293,8 +369,8 @@ fn texts(
 
 /// Take the nominal value out of the words of a value text.
 ///
-/// A number with a unit or a prefix goes before a bare one. A bare number that is the size code
-/// of a chip counts only if it stands alone. The value is unknown if two words could be it, or if
+/// A number with a unit or a prefix goes before a bare one, and the size code of a chip is no
+/// value. The value is unknown if two words could be it, or if
 /// a word that is left looks like a unit that could not be read.
 fn take_nominal(kind: Passive, words: &mut Vec<&str>) -> Option<Nominal> {
     let found: Vec<(usize, Nominal, bool)> = words
@@ -306,9 +382,8 @@ fn take_nominal(kind: Passive, words: &mut Vec<&str>) -> Option<Nominal> {
     let bare: Vec<_> = found
         .iter()
         .filter(|(at, _, named)| {
-            let code = Chip::imperial(words[*at]).is_some();
-            let alone = found.len() == 1 && !words[*at].starts_with('0');
-            !named && (!code || alone)
+            // A size code alone is no value.
+            !named && Chip::imperial(words[*at]).is_none()
         })
         .collect();
     let (at, value) = match (&named[..], &bare[..]) {
@@ -320,6 +395,10 @@ fn take_nominal(kind: Passive, words: &mut Vec<&str>) -> Option<Nominal> {
                     || lower.contains("meg")
                     || lower.contains("kilo")
                     || word.contains(['Ω', '\u{2126}'])
+                    || word
+                        .strip_suffix(['k', 'K', 'm', 'M', 'R'])
+                        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+                        && *word != "R"
             };
             if words.iter().any(unit) {
                 return None;
@@ -329,7 +408,9 @@ fn take_nominal(kind: Passive, words: &mut Vec<&str>) -> Option<Nominal> {
         _ => return None,
     };
     words.remove(at);
-    Some(value)
+    // `4 k 7` can be 4 kΩ or 4.7 kΩ.
+    let digit = |word: &&str| word.len() == 1 && word.bytes().all(|b| b.is_ascii_digit());
+    (kind != Passive::Resistor || !words.iter().any(digit)).then_some(value)
 }
 
 /// Construction from what the dielectric, the text and the footprint say.
@@ -429,8 +510,12 @@ fn strip_unit<'a>(word: &'a str, units: &[&str]) -> Option<&'a str> {
 }
 
 /// A number with a decimal point or comma, and only digits beside it. `10,000` is refused, since
-/// it can be ten or ten thousand.
+/// it can be ten or ten thousand, and so is `0710`, which is a piece of a part number.
 fn decimal(text: &str) -> Option<String> {
+    let mut front = text.bytes();
+    if front.next() == Some(b'0') && front.next().is_some_and(|b| b.is_ascii_digit()) {
+        return None;
+    }
     if let Some((whole, part)) = text.split_once(',')
         && part.len() == 3
         && !whole.trim_start_matches('0').is_empty()
@@ -509,6 +594,10 @@ fn nominal(kind: Passive, word: &str) -> Option<(Nominal, bool)> {
             Nominal::Resistance(ElectricalImpedance::from_base(value)),
             true,
         ));
+    }
+    // In capitals this is a milliohm in one list and a megohm in another.
+    if word.contains("MOHM") {
+        return None;
     }
     let stated = strip_unit(word, units).or_else(|| {
         // `10E` is ten ohms in many lists. `4E7` can be 4.7 or a power of ten.
@@ -621,7 +710,8 @@ mod tests {
             ("47/5W", 47.),
             ("1/4W 47k", 47e3),
             ("0,047", 0.047),
-            ("1210", 1210.),
+            ("1200", 1200.),
+            ("R_470_0402", 470.),
             ("10k-1%", 10e3),
         ] {
             assert_eq!(r(text), Some(ohms), "{text}");
@@ -643,6 +733,13 @@ mod tests {
             "0402",
             "10k 22k",
             "1/4W",
+            "1206",
+            "4 k 7",
+            "5 MOHM",
+            "10MOHM",
+            "RC0603JR-07100R",
+            "RC0402FR-0710K",
+            "100 0603 K",
         ] {
             assert_eq!(r(text), None, "{text}");
         }
@@ -731,6 +828,9 @@ mod tests {
         );
         assert_eq!(rest(Passive::Resistor, "10k NTC"), ["NTC"]);
         assert_eq!(rest(Passive::Resistor, "R_0R_22.4A_0603"), ["22.4A"]);
+        let fields = [("Rated Current".to_owned(), "3 A".to_owned())].into();
+        let (_, words) = Spec::read(Passive::Inductor, "10uH", &fields, "");
+        assert_eq!(words, ["RATED CURRENT=3 A"]);
         for text in ["C_10u_25V_0603", "CC0402_100NF_16V_10%_X7R", "0.1 uF / 50V"] {
             assert!(rest(Passive::Capacitor, text).is_empty(), "{text}");
         }
@@ -744,6 +844,23 @@ mod tests {
         assert!(c("100n 50V X7R").covers(&c("0.1uF")));
         assert!(!c("100n").covers(&c("100n 16V")));
         assert!(!c("100n 50V X5R").covers(&c("100n 16V X7R")));
+        for (better, worse) in [
+            ("X7R", "X7S"),
+            ("X7S", "X7T"),
+            ("X8R", "X7R"),
+            ("C0G", "U2J"),
+            ("U2J", "X7R"),
+            ("X5R", "Y5V"),
+        ] {
+            let [better, worse] = [better, worse].map(|name| Dielectric::parse(name).unwrap());
+            assert!(
+                better.covers(worse) && !worse.covers(better),
+                "{better:?} {worse:?}"
+            );
+        }
+        // One lasts at a higher temperature, the other keeps its value better.
+        let [hot, steady] = [Dielectric::X8r, Dielectric::C0g];
+        assert!(!hot.covers(steady) && !steady.covers(hot));
         assert!(!c("100n 50V").covers(&c("47n")));
     }
 }

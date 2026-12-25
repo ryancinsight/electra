@@ -19,11 +19,14 @@ fn local(name: &str) -> &str {
 }
 
 /// Whether a net is a reference: node `0` of the netlist, or a ground by its name.
-pub(super) fn ground(name: &str) -> bool {
+pub(crate) fn ground(name: &str) -> bool {
     let upper = local(name).to_ascii_uppercase();
     let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).collect();
     // `GND_SENSE` and `GND_DET` read a ground.
-    let reads = ["SENSE", "SNS", "DET", "EN", "FB", "LIFT", "OK", "SW"];
+    let reads = [
+        "SENSE", "SNS", "DET", "EN", "FB", "LIFT", "OK", "SW", "FAULT", "FLT", "TEMP", "CTRL",
+        "MON", "ALERT",
+    ];
     let reference = |word: &&str| {
         let front = ["GND", "VSS"].iter().any(|front| word.starts_with(front));
         front && word.len() <= 6
@@ -36,6 +39,10 @@ pub(super) fn ground(name: &str) -> bool {
 /// What a name says about a supply: `None` for a signal, and else the voltage if it holds one.
 pub(super) fn supply(name: &str) -> Option<Option<ElectricPotential>> {
     let upper = local(name).to_ascii_uppercase();
+    // `24V-` is mostly the return of `24V+`, and nothing says which of them is a ground.
+    if upper.ends_with('-') {
+        return None;
+    }
     let sign = if upper.starts_with('-') { -1. } else { 1. };
     let signed = upper.starts_with(['+', '-']);
     let bare = if signed { &upper[1..] } else { upper.as_str() };
@@ -51,7 +58,8 @@ pub(super) fn supply(name: &str) -> Option<Option<ElectricPotential>> {
         return if bare.starts_with(|c: char| c.is_ascii_digit()) {
             Some(None)
         } else {
-            supply(bare)
+            // `-VCC_5V` and `-V12V`.
+            supply(bare).map(|volts| volts.map(|volts| if sign < 0. { -volts } else { volts }))
         };
     }
     let front = PREFIXES
@@ -183,6 +191,8 @@ mod tests {
             ("VEE_-5V", -5.),
             ("VEE-5V", -5.),
             ("VCC_-5V", -5.),
+            ("-VCC_5V", -5.),
+            ("-V12V", -12.),
             ("Power/+1.2V", 1.2),
         ] {
             assert_eq!(volts(name), Some(value), "{name}");
@@ -227,6 +237,8 @@ mod tests {
             "-",
             "+IN",
             "VIN+",
+            "24V-",
+            "12V-",
             "VIN-",
             "VIN_P",
             "VIN_SENSE",
@@ -273,6 +285,8 @@ mod tests {
             "VCC_5.0",
             "Sheet/0",
             "GND_SENSE",
+            "GND_FAULT",
+            "CHASSIS_TEMP",
             "D0",
             "10V",
         ] {

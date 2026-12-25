@@ -110,8 +110,8 @@ fn covers(subject: &Subject<'_>, own: &Line<'_>, other: &Line<'_>) -> bool {
     if a.remarks != b.remarks {
         return false;
     }
-    // Two part numbers compare only by ratings that both state.
-    if a.number.is_some() && b.number.is_some() && a.number != b.number && !(rated(a) && rated(b)) {
+    // What a part number stands for is only known if the ratings are.
+    if b.number.is_some() && a.number != b.number && !(rated(a) && rated(b)) {
         return false;
     }
     if a.footprint == b.footprint {
@@ -134,6 +134,34 @@ fn covers(subject: &Subject<'_>, own: &Line<'_>, other: &Line<'_>) -> bool {
         && own.parts.len() > other.parts.len()
         && a.spec.covers(&needed)
         && carries(subject, a)
+}
+
+/// Whether two parts differ in nothing but the way to write their value.
+fn alike(a: &Part, b: &Part) -> bool {
+    // These describe the drawing, or are compared on their own.
+    let aside = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        [
+            "reference",
+            "value",
+            "val",
+            "footprint",
+            "datasheet",
+            "description",
+        ]
+        .contains(&name.as_str())
+            || ["ki_", "sim.", "electra."]
+                .iter()
+                .any(|front| name.starts_with(front))
+    };
+    let agree = |(name, text): (&String, &String)| {
+        aside(name) || b.fields.get(name).is_none_or(|other| other == text)
+    };
+    a.spec == b.spec
+        && a.footprint == b.footprint
+        && a.number == b.number
+        // One number is one part. Without it the drawings have to be the same as well.
+        && (a.number.is_some() || a.symbol == b.symbol && a.fields.iter().all(agree))
 }
 
 /// Whether the schematic or the part number states what sets one part of a value apart from
@@ -182,11 +210,7 @@ fn finding(subject: &Subject<'_>, open: &[Line<'_>], set: &[usize], target: usiz
         .iter()
         .any(|line| line.like.spec.chip != keep.like.spec.chip);
     // Anything but another way to write the same part is a better part.
-    let same = moved.iter().all(|line| {
-        line.like.spec == keep.like.spec
-            && line.like.footprint == keep.like.footprint
-            && line.like.number == keep.like.number
-    });
+    let same = moved.iter().all(|line| alike(line.like, keep.like));
     let parts: Vec<PartId> = set
         .iter()
         .flat_map(|k| open[*k].parts.iter().copied())
@@ -237,7 +261,7 @@ fn finding(subject: &Subject<'_>, open: &[Line<'_>], set: &[usize], target: usiz
             usual
         };
         finding = finding
-            .because("largest voltage between two supplies", span, basis)
+            .because("largest voltage between two known supplies", span, basis)
             .because("largest possible power", most, Basis::Calculated)
             .because("rated power of the kept part", rated, rating);
     }

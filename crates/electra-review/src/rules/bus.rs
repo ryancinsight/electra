@@ -48,12 +48,9 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         if done.contains(&net) || !line(&subject.design.net(net).name) {
             continue;
         }
-        let whole = subject.joined(net, ElectricalImpedance::from_base(IN_LINE));
-        // A supply in the set means that a small resistor is the pull-up. Leave it out.
-        let whole: Vec<NetId> = whole
-            .into_iter()
-            .filter(|n| !subject.is_supply(*n))
-            .collect();
+        // A small resistor to a supply is the pull-up, and what else is on the supply is not.
+        let limit = ElectricalImpedance::from_base(IN_LINE);
+        let whole = subject.joined(net, limit, |net| subject.is_supply(net));
         out.extend(bus(subject, &whole));
         done.extend(whole);
     }
@@ -123,6 +120,9 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
     }
     let total = ElectricalImpedance::from_base(siemens.recip());
     let supply = pulls[0].1;
+    if let Some(finding) = split(subject, nets, &pulls) {
+        return Some(finding);
+    }
     let mut least = None;
     if pulls.iter().all(|(_, net, _)| *net == supply)
         && let Some((range, basis)) = subject.volts(supply)
@@ -136,10 +136,20 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
     if let Some(finding) = slow(subject, nets, &parts, devices.len(), total, least) {
         return Some(finding);
     }
-    if pulls.len() > 1 {
+    // One that is much weaker than the strongest has another job, such as a level at the start.
+    let strongest = pulls
+        .iter()
+        .map(|(.., r)| r.into_base())
+        .fold(f64::INFINITY, f64::min);
+    let parts: Vec<PartId> = pulls
+        .iter()
+        .filter(|(.., r)| r.into_base() < 10. * strongest)
+        .map(|(id, ..)| *id)
+        .collect();
+    if parts.len() > 1 {
         let message = format!(
             "{name} has {} pull-up resistors, {}, together {}.",
-            pulls.len(),
+            parts.len(),
             some(subject.design, &parts),
             Measure::from(total)
         );
@@ -157,13 +167,52 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
                 .because("all in parallel", total, Basis::Calculated)
                 .gain(
                     "parts",
-                    Measure::count(pulls.len()),
+                    Measure::count(parts.len()),
                     Measure::count(1),
                     Basis::Schematic,
                 ),
         );
     }
     None
+}
+
+/// Finding for a line with pull-ups to supplies of different voltages.
+fn split(
+    subject: &Subject<'_>,
+    nets: &[NetId],
+    pulls: &[(PartId, NetId, ElectricalImpedance)],
+) -> Option<Finding> {
+    let most = |net: NetId| subject.volts(net).map(|(range, basis)| (range[1], basis));
+    let (_, first, _) = pulls[0];
+    let (low, low_basis) = most(first)?;
+    let (other, (high, high_basis)) = pulls[1..].iter().find_map(|(_, net, _)| {
+        let found = most(*net)?;
+        (found.0 != low).then_some((*net, found))
+    })?;
+    let name = |net: NetId| &subject.design.net(net).name;
+    let message = format!(
+        "{} has pull-up resistors to {} and to {}, which have different voltages.",
+        name(nets[0]),
+        name(first),
+        name(other),
+    );
+    let advice = "Pull the line to the supply of the device that stands the least, or put a level \
+                  shifter between the two."
+        .to_owned();
+    let parts: Vec<PartId> = pulls.iter().map(|(id, ..)| *id).collect();
+    let finding = subject.finding(
+        &PULL_UP,
+        (Level::Warning, Verdict::Found),
+        &parts,
+        nets,
+        message,
+        advice,
+    );
+    Some(
+        finding
+            .because(format!("voltage of {}", name(first)), low, low_basis)
+            .because(format!("voltage of {}", name(other)), high, high_basis),
+    )
 }
 
 /// Whether the line has a pull-up that is drawn and not fitted. Its author knows then that the

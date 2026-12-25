@@ -1,6 +1,6 @@
 //! Supplies without a capacitor.
 use super::{Rule, Source, Subject, some};
-use crate::design::rail::{input_pin, supply_pin};
+use crate::design::rail::{ground, input_pin, supply_pin};
 use crate::design::{Kind, NetId, Pin};
 use crate::finding::{Aim, Finding, Level, Verdict};
 use aequitas::systems::si::quantities::ElectricalImpedance;
@@ -42,13 +42,21 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         if fed.is_empty() {
             continue;
         }
+        // The net at the ground pin of a circuit is its ground, whatever its name.
+        let returns: Vec<NetId> = fed
+            .iter()
+            .flat_map(|id| &subject.design.part(*id).pins)
+            .filter(|pin| ground(&pin.name) && pin.net != net)
+            .map(|pin| pin.net)
+            .collect();
         // A link or a small resistor does not part a circuit from its capacitor.
-        let whole = subject.joined(net, ElectricalImpedance::from_base(1.));
+        let whole = subject.joined(net, ElectricalImpedance::from_base(1.), |_| false);
         let held = whole.iter().any(|net| {
             subject.design.on(*net).any(|(_, part, _)| {
                 part.stores()
                     && part.pins.iter().any(|pin| {
                         subject.is_ground(pin.net)
+                            || returns.contains(&pin.net)
                             || !whole.contains(&pin.net) && subject.is_supply(pin.net)
                     })
             })
