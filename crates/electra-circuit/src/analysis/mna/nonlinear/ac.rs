@@ -38,6 +38,8 @@ pub(super) struct Stamp {
     pub steady: f64,
     /// Part that grows with the angular frequency.
     pub moving: f64,
+    /// What rounding took from the sums of both.
+    pub rest: [f64; 2],
 }
 
 /// Linear equations of a circuit around its DC operating point.
@@ -427,18 +429,32 @@ fn merged(mut stamps: Vec<(usize, usize, [f64; 2])>) -> Vec<Stamp> {
         let (row, column) = (row as u32, column as u32);
         match out.last_mut() {
             Some(last) if (last.row, last.column) == (row, column) => {
-                last.steady += g;
-                last.moving += c;
+                for ((sum, rest), part) in [&mut last.steady, &mut last.moving]
+                    .into_iter()
+                    .zip(&mut last.rest)
+                    .zip([g, c])
+                {
+                    let (high, low) = two_sum(*sum, part);
+                    (*sum, *rest) = (high, *rest + low);
+                }
             }
             _ => out.push(Stamp {
                 row,
                 column,
                 steady: g,
                 moving: c,
+                rest: [0.; 2],
             }),
         }
     }
     out
+}
+
+/// Sum of two numbers and its rounding, exactly (Knuth).
+pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let part = sum - a;
+    (sum, (a - (sum - part)) + (b - part))
 }
 
 pub(super) fn position<'a>(mut names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {

@@ -1,8 +1,13 @@
 //! Pole-zero analysis: the values of `s` where the determinant of `G + s C` is zero.
 //!
-//! Elimination tells how many there are, and a simultaneous Newton iteration on the equations of
-//! the circuit gives each its own relative accuracy. No step compares values of different units.
-use super::{MnaError, NonlinearError, SmallSignal, ac::position};
+//! Elimination tells how many there are, and gives equations without what does not move. One form
+//! keeps the digits of the fast roots, and that for `1 / s` those of the slow ones. Eigenvalues of
+//! both are refined by a simultaneous Newton iteration. No step compares values of different
+//! units.
+use super::{
+    MnaError, NonlinearError, SmallSignal,
+    ac::{position, two_sum},
+};
 use crate::Element;
 use electra_ac::Complex64;
 use std::f64::consts::TAU;
@@ -55,6 +60,10 @@ impl SmallSignal<'_, '_> {
     /// The poles are those of the whole circuit. One that the input does not reach or the output
     /// does not show is also a zero. The matrices are dense, which suits some hundred unknowns.
     ///
+    /// Equal roots of a group of `k` are only known to the `k`-th root of the rounding. A zero that
+    /// needs values of different parts to cancel, such as that of a balanced bridge, can remain as
+    /// one at a very high frequency if their rounded values do not cancel.
+    ///
     /// Fails if the output does not depend on the input.
     pub fn pole_zero(&self, spec: &PoleZeroSpec) -> Result<PoleZeroResult, NonlinearError> {
         let circuit = &self.net.net.circuit;
@@ -94,17 +103,33 @@ impl SmallSignal<'_, '_> {
             ),
         ];
 
+        // Both ends at one node are no input or output.
+        let apart = |ends: [(usize, f64); 2]| {
+            let differ = ends[0].0 != ends[1].0;
+            ends.into_iter().filter(move |(at, _)| differ && *at != 0)
+        };
+
         // The equations with a last row for the output and a last column for the input.
         let mut full = Pencil::new(m + 1);
         for st in &self.stamps {
             let place = (st.row as usize - 1, st.column as usize - 1);
-            full.add(place, [st.steady, st.moving]);
+            let [steady, moving] =
+                [(st.steady, st.rest[0]), (st.moving, st.rest[1])].map(|(v, r)| Tracked::new(v, r));
+            full.set(place, steady, moving);
         }
-        for (row, value) in input.into_iter().filter(|(row, _)| *row != 0) {
-            full.add((row - 1, m), [-value / rows[row], 0.]);
+        for (row, value) in apart(input) {
+            full.set(
+                (row - 1, m),
+                Tracked::new(-value / rows[row], 0.),
+                Tracked::default(),
+            );
         }
-        for (column, value) in output.into_iter().filter(|(column, _)| *column != 0) {
-            full.add((m, column - 1), [value * columns[column], 0.]);
+        for (column, value) in apart(output) {
+            full.set(
+                (m, column - 1),
+                Tracked::new(value * columns[column], 0.),
+                Tracked::default(),
+            );
         }
         let network = full.leading(m);
 
@@ -137,97 +162,178 @@ impl SmallSignal<'_, '_> {
 const ZERO: Complex64 = Complex64::new(0., 0.);
 const ONE: Complex64 = Complex64::new(1., 0.);
 
-/// Square matrix by rows whose entries hold their value and the largest value that a sum on the
-/// way to it had. A result below the rounding of this is zero, whatever the unit of its row
-/// and column.
+/// Sum of two numbers whose second is below the rounding of the first.
+#[derive(Clone, Copy, Default)]
+struct Wide(f64, f64);
+
+impl Wide {
+    fn sum(a: f64, b: f64) -> Self {
+        let (high, low) = two_sum(a, b);
+        Self(high, low)
+    }
+
+    fn minus(self, by: Self) -> Self {
+        let high = Self::sum(self.0, -by.0);
+        let low = Self::sum(self.1, -by.1);
+        let sum = Self::sum(high.0, high.1 + low.0);
+        Self::sum(sum.0, sum.1 + low.1)
+    }
+
+    fn times(self, by: Self) -> Self {
+        let high = self.0 * by.0;
+        let low = self.0.mul_add(by.0, -high) + (self.0 * by.1 + self.1 * by.0);
+        Self::sum(high, low)
+    }
+
+    fn over(self, by: Self) -> Self {
+        let first = Self(self.0 / by.0, 0.);
+        let rest = self.minus(by.times(first));
+        let second = Self(rest.0 / by.0, 0.);
+        let rest = rest.minus(by.times(second));
+        let sum = Self::sum(first.0, second.0);
+        Self::sum(sum.0, sum.1 + rest.0 / by.0)
+    }
+}
+
+/// A value, and the largest value that a sum on the way to it had. A result below the rounding
+/// of this is zero, whatever its unit.
+///
+/// The parts of a node cancel exactly in its row. Twice the digits tell this from a small part
+/// beside a large one.
+#[derive(Clone, Copy, Default)]
 struct Tracked {
-    entries: Vec<[f64; 2]>,
-    n: usize,
+    value: Wide,
+    size: f64,
 }
 
 impl Tracked {
-    fn at(&self, row: usize, column: usize) -> f64 {
-        self.entries[row * self.n + column][0]
+    fn new(value: f64, rest: f64) -> Self {
+        Self {
+            value: Wide::sum(value, rest),
+            size: value.abs(),
+        }
     }
 
-    /// Subtract a multiple of the value `by`.
-    fn subtract(&mut self, row: usize, column: usize, share: [f64; 2], by: [f64; 2]) {
-        let entry = &mut self.entries[row * self.n + column];
-        let size = entry[1]
-            .max((share[0] * by[1]).abs())
-            .max((share[1] * by[0]).abs());
-        let value = entry[0] - share[0] * by[0];
-        let rounding = 16. * self.n as f64 * f64::EPSILON * size;
-        *entry = [if value.abs() <= rounding { 0. } else { value }, size];
+    fn is_zero(self) -> bool {
+        self.value.0 == 0.
+    }
+
+    /// Scale by a power of two.
+    fn scaled(self, factor: f64) -> Self {
+        Self {
+            value: Wide(self.value.0 * factor, self.value.1 * factor),
+            size: self.size * factor,
+        }
+    }
+
+    fn over(self, by: Self) -> Self {
+        let value = self.value.over(by.value);
+        Self {
+            value,
+            size: (self.size.max(value.0.abs() * by.size) / by.value.0).abs(),
+        }
+    }
+
+    /// Subtract a product in a matrix of `n` rows.
+    fn subtract(&mut self, n: usize, a: Self, b: Self) {
+        let value = self.value.minus(a.value.times(b.value));
+        let products = (a.value.0.abs() * b.size).max(a.size * b.value.0.abs());
+        let size = self.size.max(products);
+        let rounding = 256. * n as f64 * f64::EPSILON * f64::EPSILON * size;
+        // What is zero has no rounding that could hide a later small value.
+        *self = if value.0.abs() <= rounding {
+            Self::default()
+        } else {
+            Self { value, size }
+        };
     }
 }
 
-/// Ratio of two values with their sizes.
-fn ratio([a, size_a]: [f64; 2], [b, size_b]: [f64; 2]) -> [f64; 2] {
-    let ratio = a / b;
-    [ratio, (size_a / b).abs().max((ratio * size_b / b).abs())]
-}
-
-/// Matrices of `G + s C`.
+/// Matrices of `G + s C`, by rows.
+#[derive(Clone)]
 struct Pencil {
     n: usize,
-    /// Entries of `G` and `C` by rows.
-    entries: Vec<[f64; 2]>,
+    steady: Vec<Tracked>,
+    moving: Vec<Tracked>,
 }
 
 impl Pencil {
     fn new(n: usize) -> Self {
         Self {
             n,
-            entries: vec![[0.; 2]; n * n],
+            steady: vec![Tracked::default(); n * n],
+            moving: vec![Tracked::default(); n * n],
         }
     }
 
-    fn add(&mut self, (row, column): (usize, usize), [steady, moving]: [f64; 2]) {
-        let entry = &mut self.entries[row * self.n + column];
-        entry[0] += steady;
-        entry[1] += moving;
+    fn set(&mut self, (row, column): (usize, usize), steady: Tracked, moving: Tracked) {
+        let at = row * self.n + column;
+        (self.steady[at], self.moving[at]) = (steady, moving);
     }
 
     /// The first rows and columns.
     fn leading(&self, n: usize) -> Self {
-        let rows = self.entries.chunks_exact(self.n).take(n);
+        let every: Vec<usize> = (0..n).collect();
+        self.part(&every, &every)
+    }
+
+    /// Some rows and columns, in this order.
+    fn part(&self, rows: &[usize], columns: &[usize]) -> Self {
+        let take = |matrix: &[Tracked]| {
+            let places = rows
+                .iter()
+                .flat_map(|row| columns.iter().map(move |column| row * self.n + column));
+            places.map(|at| matrix[at]).collect()
+        };
         Self {
-            n,
-            entries: rows.flat_map(|row| row[..n].iter().copied()).collect(),
+            n: rows.len(),
+            steady: take(&self.steady),
+            moving: take(&self.moving),
         }
     }
 
-    /// Factors, powers of two, that bring the largest entry of each row and column close to
-    /// one, with a unit of time that makes both matrices alike.
+    /// The same equations for `1 / s`.
+    fn turned(self) -> Self {
+        Self {
+            n: self.n,
+            steady: self.moving,
+            moving: self.steady,
+        }
+    }
+
+    /// Equations with factors, powers of two, that bring the largest entry of each row and
+    /// column close to one, and a unit of `s` that makes both matrices alike. `None` with an
+    /// empty row or column.
     fn scaled(&self) -> Option<(Self, f64)> {
-        let mean = |k: usize| {
-            let logs = self.entries.iter().map(|entry| entry[k].abs().log2());
+        let mean = |matrix: &[Tracked]| {
+            let logs = matrix.iter().map(|entry| entry.value.0.abs().log2());
             let (sum, count) = logs
                 .filter(|log| log.is_finite())
                 .fold((0., 0.), |(sum, count), log| (sum + log, count + 1.));
             if count > 0. { sum / count } else { 0. }
         };
-        let rate = (mean(0) - mean(1)).round().exp2();
-        let mut scaled = Self {
-            n: self.n,
-            entries: self.entries.iter().map(|[g, c]| [*g, c * rate]).collect(),
-        };
+        let rate = (mean(&self.steady) - mean(&self.moving)).round().exp2();
+        let mut scaled = self.clone();
+        for entry in &mut scaled.moving {
+            *entry = entry.scaled(rate);
+        }
         let n = self.n;
         for _ in 0..4 {
             for by_row in [true, false] {
                 for line in 0..n {
                     let places = (0..n).map(|k| if by_row { line * n + k } else { k * n + line });
                     let largest = places.clone().fold(0_f64, |largest, at| {
-                        let [g, c] = scaled.entries[at];
-                        largest.max(g.abs()).max(c.abs())
+                        let [g, c] = [&scaled.steady, &scaled.moving].map(|m| m[at].value.0.abs());
+                        largest.max(g).max(c)
                     });
                     if largest == 0. {
                         return None;
                     }
                     let factor = (-0.5 * largest.log2()).round().exp2();
                     for at in places {
-                        scaled.entries[at] = scaled.entries[at].map(|v| v * factor);
+                        for matrix in [&mut scaled.steady, &mut scaled.moving] {
+                            matrix[at] = matrix[at].scaled(factor);
+                        }
                     }
                 }
             }
@@ -235,84 +341,86 @@ impl Pencil {
         Some((scaled, rate))
     }
 
-    /// The matrix `A` whose eigenvalues are the finite roots, by elimination of what does not
-    /// move. `None` if the determinant is zero for every `s`.
-    fn standard(&self) -> Option<(usize, Vec<f64>)> {
-        let mut n = self.n;
-        let part = |k: usize| Tracked {
-            entries: self.entries.iter().map(|e| [e[k], e[k].abs()]).collect(),
-            n: self.n,
-        };
-        let [mut g, mut c] = [part(0), part(1)];
+    /// Equations with the same finite roots whose `C` is triangular and not singular, by
+    /// elimination of what does not move. `None` if the determinant is zero for every `s`.
+    fn reduced(mut self) -> Option<Self> {
+        let size = self.n;
+        let [g, c] = [&mut self.steady, &mut self.moving];
         // Rows and columns that are left, in any order.
-        let mut rows: Vec<usize> = (0..n).collect();
+        let mut rows: Vec<usize> = (0..size).collect();
         let mut columns = rows.clone();
         loop {
             // Rows of C become steps. The multipliers are at most one.
             let mut rank = 0;
             for &column in &columns {
-                let pivot = (rank..n)
-                    .max_by(|&a, &b| {
-                        let size = |at: usize| c.at(rows[at], column).abs();
-                        size(a).total_cmp(&size(b))
-                    })
-                    .filter(|&at| c.at(rows[at], column) != 0.);
+                let weight = |at: usize| c[rows[at] * size + column].value.0.abs();
+                let pivot = (rank..rows.len())
+                    .max_by(|&a, &b| weight(a).total_cmp(&weight(b)))
+                    .filter(|&at| weight(at) != 0.);
                 let Some(pivot) = pivot else { continue };
                 rows.swap(rank, pivot);
-                let top = rows[rank];
-                for &row in &rows[rank + 1..] {
-                    if c.at(row, column) == 0. {
+                let top = rows[rank] * size;
+                for row in rows[rank + 1..].iter().map(|row| row * size) {
+                    if c[row + column].is_zero() {
                         continue;
                     }
-                    let [below, above] = [row, top].map(|row| c.entries[row * self.n + column]);
-                    let share = ratio(below, above);
+                    let share = c[row + column].over(c[top + column]);
                     for &k in &columns {
-                        let by = c.entries[top * self.n + k];
-                        c.subtract(row, k, share, by);
-                        let by = g.entries[top * self.n + k];
-                        g.subtract(row, k, share, by);
+                        for matrix in [&mut *g, &mut *c] {
+                            let by = matrix[top + k];
+                            matrix[row + k].subtract(size, share, by);
+                        }
                     }
-                    c.entries[row * self.n + column] = [0.; 2];
+                    c[row + column] = Tracked::default();
                 }
                 rank += 1;
             }
-            if rank == n {
+            if rank == rows.len() {
                 break;
             }
             // A row without C ties one unknown to the others at every s.
-            while n > rank {
-                n -= 1;
-                let row = rows.swap_remove(n);
+            for row in rows.split_off(rank) {
+                let tie = g[row * size..][..size].to_vec();
+                let weight = |at: usize| tie[columns[at]].value.0.abs();
                 let at = (0..columns.len())
-                    .max_by(|&a, &b| {
-                        let size = |at: usize| g.at(row, columns[at]).abs();
-                        size(a).total_cmp(&size(b))
-                    })
-                    .filter(|&at| g.at(row, columns[at]) != 0.)?;
+                    .max_by(|&a, &b| weight(a).total_cmp(&weight(b)))
+                    .filter(|&at| weight(at) != 0.)?;
                 let gone = columns.swap_remove(at);
-                let tie = g.entries[row * self.n..][..self.n].to_vec();
-                for &other in &rows {
-                    for matrix in [&mut g, &mut c] {
-                        let share = ratio(matrix.entries[other * self.n + gone], tie[gone]);
-                        if share[0] != 0. {
+                // The rows that wait for their turn are left out too.
+                for other in (0..size)
+                    .filter(|other| *other != row)
+                    .map(|row| row * size)
+                {
+                    for matrix in [&mut *g, &mut *c] {
+                        if !matrix[other + gone].is_zero() {
+                            let share = matrix[other + gone].over(tie[gone]);
                             for &k in &columns {
-                                matrix.subtract(other, k, share, tie[k]);
+                                matrix[other + k].subtract(size, share, tie[k]);
                             }
                         }
                     }
                 }
             }
         }
-        // C is upper triangular in this order of its rows.
+        Some(self.part(&rows, &columns))
+    }
+
+    /// Eigenvalues of [`reduced`](Self::reduced) equations, from the smallest to the largest.
+    fn eigenvalues(&self) -> Option<Vec<Complex64>> {
+        let n = self.n;
+        // A = -C⁻¹ G.
         let mut a = vec![0.; n * n];
-        for (column, &from) in columns.iter().enumerate() {
-            for at in (0..n).rev() {
-                let rest = (at + 1..n).map(|k| c.at(rows[at], columns[k]) * a[k * n + column]);
-                let sum = g.at(rows[at], from) + rest.sum::<f64>();
-                a[at * n + column] = -sum / c.at(rows[at], columns[at]);
+        for column in 0..n {
+            for row in (0..n).rev() {
+                let c = &self.moving[row * n..][..n];
+                let rest = (row + 1..n).map(|k| c[k].value.0 * a[k * n + column]);
+                let sum = self.steady[row * n + column].value.0 + rest.sum::<f64>();
+                a[row * n + column] = -sum / c[row].value.0;
             }
         }
-        Some((n, a))
+        let mut found = electra_ac::vector_fit::real_eigenvalues(n, &mut a)?;
+        found.sort_by(|a, b| a.norm().total_cmp(&b.norm()));
+        Some(found)
     }
 
     /// All finite values of `s` where the determinant is zero. `None` if it is zero for every
@@ -321,83 +429,97 @@ impl Pencil {
         let Some((scaled, rate)) = self.scaled() else {
             return Ok(None);
         };
-        let Some((n, mut a)) = scaled.standard() else {
+        // Turned equations lose the roots at zero, and turned again only have the others.
+        let Some(finite) = scaled.reduced() else {
             return Ok(None);
         };
-        // The roots at zero are those that 1/s does not have.
-        let swapped = Self {
-            n: self.n,
-            entries: scaled.entries.iter().map(|&[g, c]| [c, g]).collect(),
-        };
-        let reached = swapped.standard().ok_or(MnaError::Arithmetic)?.0;
-        let origin = self.n - reached;
-        let mut starts =
-            electra_ac::vector_fit::real_eigenvalues(n, &mut a).ok_or(MnaError::Arithmetic)?;
-        starts.sort_by(|a, b| a.norm().total_cmp(&b.norm()));
-        let mut roots = scaled.refined(origin, starts.split_off(origin.min(n)))?;
-        roots.extend(std::iter::repeat_n(ZERO, origin));
-        Ok(Some(roots.into_iter().map(|root| root * rate).collect()))
+        let with_origin = finite.n;
+        let slow = finite.turned().reduced().ok_or(MnaError::Arithmetic)?;
+        let fast = slow.clone().turned().reduced();
+        let fast = fast
+            .filter(|fast| fast.n == slow.n)
+            .ok_or(MnaError::Arithmetic)?;
+        let count = fast.n;
+        let mut roots = vec![ZERO; with_origin - count];
+        if count > 0 {
+            let large = fast.eigenvalues().ok_or(MnaError::Arithmetic)?;
+            let small = slow.eigenvalues().ok_or(MnaError::Arithmetic)?;
+            let small: Vec<Complex64> = small.iter().rev().map(|&v| ONE / v).collect();
+            // An error of the largest eigenvalue reaches all of its matrix, so each half of the
+            // range has its own.
+            let spread = (large[count - 1].norm() / small[0].norm()).sqrt();
+            let middle = small[0].norm() * spread;
+            let mut split = small.iter().filter(|root| root.norm() <= middle).count();
+            if split > 0 && split < count && small[split] == small[split - 1].conj() {
+                split += 1;
+            }
+            let trust = (1e3 * f64::EPSILON * spread).max(0.1);
+            let starts = [&small[..split], &large[split..]].concat();
+            let turned: Vec<Complex64> = starts.iter().map(|&root| ONE / root).collect();
+            let below = slow.refined(&turned, 0..split, trust);
+            let above = fast.refined(&starts, split..count, trust);
+            roots.extend(paired(below).into_iter().map(|root| ONE / root));
+            roots.extend(paired(above));
+        }
+        let roots: Vec<Complex64> = roots.into_iter().map(|root| root * rate).collect();
+        let number = |root: &Complex64| root.re.is_finite() && root.im.is_finite();
+        if !roots.iter().all(number) {
+            return Err(MnaError::Arithmetic.into());
+        }
+        Ok(Some(roots))
     }
 
-    /// Roots beside `origin` ones at zero, from first values, by Newton steps that leave out the
-    /// other roots (Ehrlich and Aberth).
+    /// A range of the roots, from first values of all, by Newton steps that leave out the other
+    /// roots (Ehrlich and Aberth). One that does not settle within a share `trust` of its first
+    /// value keeps this value.
     fn refined(
         &self,
-        origin: usize,
-        mut roots: Vec<Complex64>,
-    ) -> Result<Vec<Complex64>, NonlinearError> {
-        for (at, root) in roots.iter_mut().enumerate() {
-            if *root == ZERO {
-                *root = -ONE;
-            }
-            // Equal values would never part, and real ones would never become a pair.
-            *root *= Complex64::from_polar(1. + 1e-4 * at as f64, 1e-4 * (at + 1) as f64);
-        }
+        starts: &[Complex64],
+        range: std::ops::Range<usize>,
+        trust: f64,
+    ) -> Vec<Complex64> {
+        // Equal values would never part.
+        let apart = |(at, start): (usize, &Complex64)| {
+            start * Complex64::new(1. + 1e-10 * at as f64, 1e-10 * (at + 1) as f64)
+        };
+        let mut roots: Vec<Complex64> = starts.iter().enumerate().map(apart).collect();
         let mut last = vec![f64::INFINITY; roots.len()];
-        for _ in 0..200 {
-            let mut busy = false;
-            for at in 0..roots.len() {
-                if last[at] <= 4. * f64::EPSILON {
-                    continue;
-                }
+        let mut settled = vec![false; roots.len()];
+        let mut left: Vec<usize> = range.clone().collect();
+        for _ in 0..40 {
+            left.retain(|&at| {
                 let root = roots[at];
                 let Some(slope) = self.logarithmic_slope(root) else {
-                    last[at] = 0.;
-                    continue;
+                    return false;
                 };
                 let others = roots.iter().enumerate().filter(|(other, _)| *other != at);
                 let others: Complex64 = others.map(|(_, other)| ONE / (root - other)).sum();
-                let step = ONE / (slope - ONE / root * origin as f64 - others);
-                if !(step.re.is_finite() && step.im.is_finite()) {
-                    last[at] = 0.;
-                    continue;
+                let next = root - ONE / (slope - others);
+                let size = (next - root).norm() / root.norm();
+                let change = (next - starts[at]).norm() / starts[at].norm();
+                if change.is_nan() || change > trust {
+                    return false;
                 }
-                roots[at] -= step;
-                let size = step.norm() / root.norm().max(roots[at].norm());
-                // Steps that do not shrink any more are the rounding of a close group.
-                last[at] = if size < 1e-9 && size >= 0.5 * last[at] {
-                    0.
-                } else {
-                    size
-                };
-                busy |= last[at] > 4. * f64::EPSILON;
-            }
-            if !busy {
+                roots[at] = next;
+                // Steps that do not shrink any more are the rounding.
+                settled[at] = size <= 4. * f64::EPSILON || size < 1e-9 && size >= 0.5 * last[at];
+                last[at] = size;
+                !settled[at]
+            });
+            if left.is_empty() {
                 break;
             }
         }
-        // Roots that coincide are only known to the square root of the rounding, or less.
-        if last.iter().any(|&size| size > 1e-4) {
-            return Err(MnaError::Arithmetic.into());
-        }
-        Ok(paired(roots))
+        range
+            .map(|at| if settled[at] { roots[at] } else { starts[at] })
+            .collect()
     }
 
     /// Derivative of the logarithm of the determinant, `Σ 1 / (s - root)`. `None` at a root.
     fn logarithmic_slope(&self, s: Complex64) -> Option<Complex64> {
-        let entries = self.entries.iter();
+        let entries = self.steady.iter().zip(&self.moving);
         let mut matrix: Vec<Dual> = entries
-            .map(|&[g, c]| Dual([s * c + g, Complex64::from(c)]))
+            .map(|(g, c)| Dual([s * c.value.0 + g.value.0, Complex64::from(c.value.0)]))
             .collect();
         let order = factor(self.n, &mut matrix, |v| v.0[0].norm())?.0;
         let pivots = order.iter().enumerate();
@@ -408,7 +530,7 @@ impl Pencil {
     /// Logarithm of the size of the determinant of `G`, and its sign.
     fn steady_determinant(&self) -> [f64; 2] {
         let n = self.n;
-        let mut matrix: Vec<f64> = self.entries.iter().map(|entry| entry[0]).collect();
+        let mut matrix: Vec<f64> = self.steady.iter().map(|entry| entry.value.0).collect();
         let Some((order, odd)) = factor(n, &mut matrix, |v| v.abs()) else {
             return [f64::NEG_INFINITY, 1.];
         };

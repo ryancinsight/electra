@@ -394,6 +394,9 @@ fn every_device_adds_its_noise() {
         output_noise(&deck, "V1", "a").output_psd_v2_hz
     };
     let [solved, opened] = [diode(""), diode("CJO=1f")];
+    let stores = "V1 in 0 0.9\nR1 in a 100\nD1 a 0 DM\n.model DM D(IS=1e-14 RS=50 CJO=1f)\n.end\n";
+    let labels = output_noise(stores, "V1", "a").contributions;
+    assert!(labels.iter().any(|(label, _)| label == "D1:rs_th"));
     assert!((solved / opened - 1.).abs() < 1e-6, "{solved} {opened}");
 }
 
@@ -444,4 +447,68 @@ fn a_power_mosfet_has_the_noise_of_its_channel_and_leads() {
         (channel / expected - 1.).abs() < 1e-3,
         "{channel} {expected}"
     );
+}
+
+/// Networks with large parts beside small ones. The values are exact, from rational arithmetic.
+#[test]
+fn small_parts_beside_large_ones_keep_their_roots() {
+    let check = |deck: &str, output: &str, poles: &[[f64; 2]], zeros: &[[f64; 2]]| {
+        let found = poles_and_zeros(deck, output);
+        for (found, exact) in found.iter().zip([poles, zeros]) {
+            assert_eq!(found.len(), exact.len(), "{found:?}");
+            for [re, im] in exact {
+                let exact = electra_ac::Complex64::new(*re, *im);
+                let near = |v: &electra_ac::Complex64| (*v - exact).norm() <= 1e-5 * exact.norm();
+                assert!(found.iter().any(near), "{exact:?} {found:?}");
+            }
+        }
+    };
+    check(
+        "V1 1 0 0\nR2 2 1 22.1k\nR3 3 1 3045\nR4 4 3 1546k\nLx0 4 0 2.801n\nLx1 2 0 2.957u\n\
+         Rx2 2 0 448.2\nCx3 2 0 2.011p\nCx4 1 2 465u\n.end\n",
+        "4",
+        &[[-5.53033e14, 0.], [-2.44774, 26967.9], [-2.44774, -26967.9]],
+        &[[0., 0.], [-2.44774, 26967.9], [-2.44774, -26967.9]],
+    );
+    check(
+        "V1 1 0 0\nR2 2 1 80.04k\nR3 3 2 46.63k\nR4 4 1 9614\nR5 5 3 11.26k\nLx0 0 3 85.59n\n\
+         Lx1 2 0 52.18u\nCx2 0 1 494.1n\n.end\n",
+        "5",
+        &[[-1.48093e12, 0.], [-5.643e8, 0.]],
+        &[[0., 0.], [0., 0.]],
+    );
+    // Ten nearly equal stages behind ideal buffers.
+    let mut deck = String::from("V1 b0 0 0\n");
+    let mut poles = Vec::new();
+    for i in 1..=10 {
+        let r = 1000. + f64::from(i);
+        poles.push([-1e9 / r, 0.]);
+        let card = format!(
+            "R{i} b{} a{i} {r}\nC{i} a{i} 0 1n\nE{i} b{i} 0 a{i} 0 1\n",
+            i - 1
+        );
+        deck.push_str(&card);
+    }
+    let found = poles_and_zeros(&deck, "b10")[0].clone();
+    assert_eq!(found.len(), 10);
+    for ([exact, _], found) in poles.iter().zip(&found) {
+        assert!((found.re / exact - 1.).abs() < 1e-9 && found.im == 0.);
+    }
+}
+
+#[test]
+fn a_long_ladder_has_all_its_poles() {
+    // Equal stages have the poles -(2 - 2 cos((2k - 1) π / (2n + 1))) / RC.
+    let n = 40;
+    let mut deck = String::from("V1 n0 0 0\n");
+    for i in 1..=n {
+        deck.push_str(&format!("R{i} n{} n{i} 1k\nC{i} n{i} 0 1n\n", i - 1));
+    }
+    let [poles, zeros] = poles_and_zeros(&deck, &format!("n{n}"));
+    assert_eq!((poles.len(), zeros.len()), (n, 0));
+    for (k, pole) in poles.iter().rev().enumerate() {
+        let angle = (2 * k + 1) as f64 * std::f64::consts::PI / (2 * n + 1) as f64;
+        let exact = -1e6 * (2. - 2. * angle.cos());
+        assert!((pole.re / exact - 1.).abs() < 1e-9, "{pole:?} {exact}");
+    }
 }

@@ -102,17 +102,42 @@ impl SmallSignal<'_, '_> {
         let four_kt = 4. * K_B * temp;
         let two_q = 2. * Q_E;
 
+        // Devices keep their order when they are opened. The diodes of power MOSFETs follow.
+        let closed = &self.net.net;
+        let name = |at: usize| {
+            let device = closed.ends.partition_point(|end| *end < at);
+            closed.names.get(device)
+        };
+        let power = || closed.power_mosfets.iter().map(|p| p.at);
+        // Opening gives these leads a node, in this order.
+        let ohmic = |r: electra_ac::ElectricalImpedance| r.into_base() != 0.;
+        let charged = |d: &crate::semiconductor::DiodeModel| d.stores() && ohmic(d.series());
+        let diodes = closed.diodes.iter().filter(|d| charged(d.model));
+        let mut leads =
+            diodes
+                .map(|d| (d.at, "rs_th"))
+                .chain(closed.power_mosfets.iter().flat_map(|p| {
+                    [
+                        (ohmic(p.model.source_resistance()), "source_th"),
+                        (ohmic(p.model.drain_resistance()), "drain_th"),
+                        (charged(p.model.body()), "body_th"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(present, what)| present.then_some((p.at, what)))
+                }));
+
         // 1. Linear resistors (including lead resistances of opened devices).
         for (idx, part) in open.circuit.parts.iter().enumerate() {
             if let Element::Resistor { branch } = part.element {
                 let g = open.circuit.branches[branch].conductance.into_base();
+                let raw_name = open.circuit.part_names.get(idx);
+                let label = if raw_name.is_empty() {
+                    let (at, what) = leads.next().ok_or(MnaError::Arithmetic)?;
+                    format!("{}:{what}", name(at))
+                } else {
+                    raw_name.to_owned()
+                };
                 if g > 0. {
-                    let raw_name = open.circuit.part_names.get(idx);
-                    let label = if raw_name.is_empty() {
-                        format!("R_inner_{idx}")
-                    } else {
-                        raw_name.to_owned()
-                    };
                     sources.push(NoiseSource {
                         label,
                         a: part.positive,
@@ -122,13 +147,6 @@ impl SmallSignal<'_, '_> {
                 }
             }
         }
-        // Devices keep their order when they are opened. The diodes of power MOSFETs follow.
-        let closed = &self.net.net;
-        let name = |at: usize| {
-            let device = closed.ends.partition_point(|end| *end < at);
-            closed.names.get(device)
-        };
-        let power = || closed.power_mosfets.iter().map(|p| p.at);
         let mut add = |at: usize, what: &str, [a, b]: [usize; 2], psd_a2_hz: f64| {
             if psd_a2_hz > 0. && a != b {
                 sources.push(NoiseSource {
