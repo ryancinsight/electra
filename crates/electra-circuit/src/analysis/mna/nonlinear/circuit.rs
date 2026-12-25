@@ -1,7 +1,7 @@
 //! Connection of devices to the nodes of a linear circuit.
 use super::device::Model;
 use super::solve::Session;
-use super::{NewtonOptions, NonlinearError, NonlinearPoint};
+use super::{NewtonOptions, NonlinearError, NonlinearPoint, SmallSignal};
 use crate::names::Names;
 use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, PowerMosfet};
 use crate::{Circuit, ElectricalImpedance, Element, Part, Resistor};
@@ -192,5 +192,13 @@ impl<'m> NonlinearCircuit<'m> {
         let mut session = Session::new(self, options, None)?;
         session.run(None)?;
         Ok(session.point)
+    }
+
+    /// Linearize the circuit at its DC operating point for small-signal AC frequency analysis.
+    pub fn small_signal(
+        &self,
+        options: NewtonOptions,
+    ) -> Result<SmallSignal<'_, 'm>, NonlinearError> {
+        SmallSignal::new(self, options)
     }
 }

@@ -456,7 +456,9 @@ impl<'c, 'm> Session<'c, 'm> {
             self.solve(stage).map_err(|e| match e {
                 // Without controlled sources only a conductance beyond all others, as of an
                 // ideal junction far above its forward voltage, makes the rows dependent.
-                MnaError::RankDeficient if !self.system.controlled => Stop::Lost(None),
+                MnaError::RankDeficient if self.net.circuit.controlled.is_empty() => {
+                    Stop::Lost(None)
+                }
                 other => Stop::Lost(Some(other)),
             })?;
             let size = Refined::size(&self.step);
@@ -596,7 +598,7 @@ impl<'c, 'm> Session<'c, 'm> {
 
     /// Controlled sources can satisfy every equation without a unique solution.
     fn unique(&self) -> Result<(), MnaError> {
-        if self.system.controlled {
+        if !self.net.circuit.controlled.is_empty() {
             rank::independent(self.matrix.rows()?).map(drop)
         } else {
             Ok(())
