@@ -260,7 +260,9 @@ Rload out 0 2k";
     // `extremes` starts its search from nominal `x=0` (round 0) and retains the smallest seen value,
     // which here is the interior minimum `nom_v < c_low`, while `ext_high` reaches `c_high`.
     assert!((ext_low.value - nom_v).abs() < volt(1e-9));
+    assert_eq!(ext_low.upper, None);
     assert!((ext_high.value - c_high).abs() < volt(1e-9));
+    assert!(ext_high.upper.is_some());
 }
 
 #[test]

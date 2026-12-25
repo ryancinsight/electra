@@ -46,6 +46,15 @@ pub(super) struct Iterate {
     power_mosfets: Vec<State<3>>,
 }
 
+impl Iterate {
+    /// Every voltage and current at zero, with the devices at their first linearization.
+    fn rest(&mut self) {
+        self.x.head.fill(0.);
+        self.x.restart();
+        self.warm = false;
+    }
+}
+
 impl Clone for Iterate {
     fn clone(&self) -> Self {
         Self {
@@ -391,11 +400,15 @@ impl<'c, 'm> Session<'c, 'm> {
         self.newton(Stage::END, ATTEMPT, excitation)
     }
 
+    /// Forget the last solution and its pivot order.
+    pub fn rest(&mut self) {
+        self.now.rest();
+        self.factor = None;
+    }
+
     /// Raise all sources together from zero, where every voltage and current is zero.
     fn rise(&mut self, excitation: Excitation) -> Result<(), Stop> {
-        self.now.x.head.fill(0.);
-        self.now.x.restart();
-        self.now.warm = false;
+        self.now.rest();
         let (mut at, mut step) = (0., STEPS[0]);
         self.newton(
             Stage {

@@ -50,8 +50,6 @@ impl<'c, 'm> Varied<'c, 'm> {
         let sums = vec![CurrentSum::default(); circuit.names.len()];
         session.values = Some((circuit.values(), sums));
         session.run(None)?;
-        session.reordered = false;
-        let nominal_factor = session.factor.clone();
         let mut next = 0;
         let branches = circuit.parts.iter().map(|part| {
             circuit.voltage_output(part).then(|| {
@@ -60,15 +58,33 @@ impl<'c, 'm> Varied<'c, 'm> {
             })
         });
         let order = session.system.dimension() - 1;
-        Ok(Self {
+        let mut varied = Self {
             net,
             branches: branches.collect(),
             factors: vec![1.; circuit.parts.len()],
             start: session.now.clone(),
-            nominal_factor,
+            nominal_factor: None,
             adjoint: [vec![0.; order], vec![0.; order]],
             session,
-        })
+        };
+        varied.reorder()?;
+        varied.nominal_factor = varied.session.factor.clone();
+        Ok(varied)
+    }
+
+    /// Solve the nominal circuit from its solution, with the pivot order that suits it there.
+    ///
+    /// The first solution came from the resting devices and can have another order. The bits
+    /// of a variation follow from this order, so it has to be the same one every time.
+    fn reorder(&mut self) -> Result<(), NonlinearError> {
+        let sources_changed =
+            self.set((0..self.net.circuit.parts.len()).map(|part| (part, [1., 0.])));
+        self.session.refresh(sources_changed)?;
+        self.session.factor = None;
+        self.session.now.clone_from(&self.start);
+        self.session.run(None)?;
+        self.session.reordered = false;
+        Ok(())
     }
 
     /// The last solution.
@@ -90,19 +106,25 @@ impl<'c, 'm> Varied<'c, 'm> {
         &mut self,
         changes: impl Iterator<Item = (usize, [f64; 2])>,
     ) -> Result<(), NonlinearError> {
-        if self.session.reordered {
+        if self.session.reordered || self.session.factor.is_none() {
             // Restore the pivot order of the nominal circuit without re-solving nominal.
             match (&mut self.session.factor, &self.nominal_factor) {
                 (Some(dst), Some(src)) => dst.clone_from(src),
                 (dst, Some(src)) => *dst = Some(src.clone()),
-                _ => self.session.factor = None,
+                _ => self.reorder()?,
             }
             self.session.reordered = false;
         }
         let sources_changed = self.set(changes);
         self.session.refresh(sources_changed)?;
         self.session.now.clone_from(&self.start);
-        self.session.run(None)
+        let Err(lost) = self.session.run(None) else {
+            return Ok(());
+        };
+        // The solution can lie closer to the resting devices than to the nominal solution.
+        self.session.rest();
+        self.session.reordered = true;
+        self.session.run(None).map_err(|_| lost)
     }
 
     fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) -> bool {
