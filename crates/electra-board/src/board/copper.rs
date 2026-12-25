@@ -150,9 +150,9 @@ impl Via {
     #[must_use]
     pub fn classify(from: LayerId, to: LayerId, nlayers: usize) -> ViaKind {
         let (lo, hi) = (from.0.min(to.0), from.0.max(to.0));
-        let last = (nlayers - 1) as u16;
-        let touches_outer = lo == 0 || hi == last;
-        if lo == 0 && hi == last {
+        let reaches_last = usize::from(hi) + 1 == nlayers;
+        let touches_outer = lo == 0 || reaches_last;
+        if lo == 0 && reaches_last {
             ViaKind::Through
         } else if hi - lo == 1 && touches_outer {
             ViaKind::Micro
