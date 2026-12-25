@@ -324,3 +324,50 @@ fn version_2_keywords_without_support_are_refused() {
     assert!(TouchstoneNP::parse(&text("[Matrix Format] Full"), 0).is_ok());
     assert!(TouchstoneNP::parse(&text("[Mixed-Mode Order] S1"), 0).is_err());
 }
+
+/// Version 2 files as the format describes them, and what must not be read from them.
+#[test]
+fn version_2_sections_are_read_or_refused() {
+    use electra_ac::touchstone::{MatrixFormat, TouchstoneNP};
+    let read = |text: &str| TouchstoneNP::parse(text, 0);
+    let good = "\u{feff}! made elsewhere\n[Version] 2.0\n# GHz S RI R 50\n[Number of Ports] 2\n\
+        [Two-Port Data Order] 12_21\n[Number of Frequencies] 1\n[Reference] 50\n75\n\
+        [Begin Information]\n[Manufacturer] Acme\n[Reference] 10 20\nany text\n\
+        [End Information]\n[Network Data]\n1 .1 0 .2 0 .3 0 .4 0\n\
+        [Noise Data]\n1 .5 .3 20 .2\n[End]\n";
+    let network = read(good).unwrap();
+    assert_eq!(network.references[1].into_base(), 75.);
+    let real: Vec<f64> = network.points[0].1.iter().map(|z| z.re).collect();
+    assert_eq!(real, [0.1, 0.2, 0.3, 0.4]);
+    for (from, to) in [
+        ("[Two-Port Data Order] 12_21\n", ""),
+        ("[Network Data]\n1", "[Network Data] 1"),
+        ("[Reference] 50\n75", "[Reference] 50"),
+        ("1 .5 .3 20 .2", "1 .5 .3 20"),
+        ("[Noise Data]", "# MHz S MA R 75\n[Noise Data]"),
+        ("[Begin Information]", "stray"),
+        ("[Number of Ports] 2", "[Number of Ports] 20000"),
+        (
+            "[Number of Ports] 2",
+            "[Number of Ports] 18446744073709551615",
+        ),
+    ] {
+        let text = good.replace(from, to);
+        assert_ne!(text, good);
+        // A second option line has no effect, and is no error.
+        assert_eq!(read(&text).is_ok(), from == "[Noise Data]", "{to}");
+    }
+    assert_eq!(
+        read(&good.replace("[Noise Data]", "# MHz S MA R 75\n[Noise Data]")).unwrap(),
+        network
+    );
+    let mut out = Vec::new();
+    let half = network.write_v2(FreqUnit::Hz, DataFormat::Ri, MatrixFormat::Upper, &mut out);
+    assert!(half.is_err() && out.is_empty());
+    let huge = Touchstone1P {
+        reference: ElectricalImpedance::from_base(50.),
+        points: vec![(Frequency::from_base(1.), Complex64::new(1.5e308, 1.5e308))],
+    };
+    assert!(huge.write(FreqUnit::Hz, DataFormat::Ma, &mut out).is_err());
+    assert!(huge.write(FreqUnit::Hz, DataFormat::Ri, &mut out).is_ok());
+}
