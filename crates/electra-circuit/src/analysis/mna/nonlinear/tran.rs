@@ -10,7 +10,7 @@ use super::circuit::Open;
 use super::solve::{Iterate, Motion, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
-use crate::analysis::tran::{TranSample, TranSpec, Transient, collect_breakpoints};
+use crate::analysis::tran::{Intervals, Probes, Seconds, TranSample, TranSpec, Transient};
 use crate::device::Controlled;
 use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
@@ -37,9 +37,18 @@ const ERROR: [f64; 3] = {
         all / (1. - MIDDLE),
     ]
 };
-/// Least and largest length of a step that finds the flows after a corner of a source, over
+/// Rounding of a charge over the numbers that it comes from.
+const ROUNDING: f64 = 4. * f64::EPSILON;
+/// Weights of the flows in the error of an Euler step, which is half their change.
+const EULER: [f64; 3] = [0.5, 0., -0.5];
+/// Least and largest length of a first try of a step that finds the flows after a corner of a source, over
 /// the next interval. Between them it is the relative accuracy.
 const RESTART: [f64; 2] = [1e-7, 1e-4];
+/// First step after a corner over the longest one that Euler's method could take there.
+const FIRST: f64 = 10.;
+/// Finest accuracy: relative, in volt and in ampere. What Newton's method leaves over is not
+/// far below it.
+const FINEST: [f64; 3] = [1e-10, 1e-12, 1e-15];
 /// Least step over the longest one. Times closer than that are the same.
 const LEAST: f64 = 1e-9;
 
@@ -55,14 +64,21 @@ impl Default for TransientAccuracy {
 }
 
 impl TransientAccuracy {
-    fn validate(self) -> Result<[f64; 3], MnaError> {
+    /// 1e-7, 1 nV and 1 pA, for circuits without devices.
+    pub const LINEAR: Self = Self {
+        relative: Dimensionless::from_base(1e-7),
+        voltage_absolute: ElectricPotential::from_base(1e-9),
+        current_absolute: ElectricCurrent::from_base(1e-12),
+    };
+
+    pub(in crate::analysis) fn validate(self) -> Result<[f64; 3], MnaError> {
         let sizes = [
             self.relative.into_base(),
             self.voltage_absolute.into_base(),
             self.current_absolute.into_base(),
         ];
-        let valid = sizes.iter().all(|s| s.is_finite()) && sizes[0] >= 0.;
-        let valid = valid && sizes[1] > 0. && sizes[2] > 0.;
+        let mut pairs = sizes.iter().zip(FINEST);
+        let valid = pairs.all(|(size, least)| size.is_finite() && *size >= least);
         valid.then_some(sizes).ok_or(MnaError::InvalidOptions)
     }
 }
@@ -196,20 +212,25 @@ enum Formula {
 }
 
 /// Charges, or their derivatives over time, at the start, the middle and the end of a step.
-/// The linear stores come first and the device terminals after them.
+/// The linear stores come first and the charges of the devices after them.
 type Track = [Vec<f64>; 3];
 
 struct Integrator<'n, 'm, 'w> {
     session: Session<'n, 'm, DiodeModel, Channel>,
-    /// The last accepted solution.
-    kept: Iterate,
+    /// The last accepted solution, and the one before a [`restart`](Self::restart).
+    kept: [Iterate; 2],
     stores: Vec<Store>,
     waves: Vec<Wave<'w>>,
     defaults: Defaults,
-    /// Node of each device terminal.
-    terminals: Vec<usize>,
+    /// Nodes at both ends of each charge.
+    ends: Vec<[usize; 2]>,
     charge: Track,
     flow: Track,
+    /// Rounding of each charge, the largest one so far. That of a flux does not matter,
+    /// because the flow of an inductor is its voltage.
+    grain: Vec<f64>,
+    /// Rounding of the flows at the three places of a step over that of their charges, in 1/s.
+    rough: [f64; 3],
     /// Part of the change of each charge in a stage that the past gives. The rest times the
     /// rate is the flow.
     known: Vec<f64>,
@@ -236,7 +257,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         stores: Vec<Store>,
         waves: Vec<Wave<'w>>,
         [volts, amperes]: [&[f64]; 2],
-        spec: TranSpec,
+        spec: Seconds,
         options: NewtonOptions,
         accuracy: [f64; 3],
     ) -> Result<Self, NonlinearError> {
@@ -244,11 +265,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let mut session = Session::new(net, options, None)?;
         let sums = vec![CurrentSum::default(); net.circuit.names.len()];
         session.values = Some((net.circuit.values(), sums));
-        let terminals: Vec<usize> = net.terminals().collect();
+        let mut ends: Vec<[usize; 2]> = stores.iter().map(|store| store.nodes).collect();
+        ends.extend(net.stores());
         let rate = RATE / longest;
         session.motion = Some(Motion {
             rate,
-            past: vec![0.; terminals.len()],
+            past: vec![0.; ends.len() - stores.len()],
             size: 0.,
             brevity: 1.,
         });
@@ -261,14 +283,14 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 Size::Inductor(l) => l.into_base() * amperes[store.part],
             }
         });
-        let start: Vec<f64> = linear.chain(session.stored()).collect();
+        let start: Vec<f64> = linear.chain(session.stored().map(|[q, _]| q)).collect();
         let rest = vec![0.; start.len()];
         let peaks = [
             head.iter().map(|v| v.abs()).collect(),
             stores.iter().map(|s| amperes[s.part].abs()).collect(),
         ];
         Ok(Self {
-            kept: session.now.clone(),
+            kept: [session.now.clone(), session.now.clone()],
             session,
             stores,
             waves,
@@ -276,7 +298,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 edge: spec.step,
                 span: spec.stop,
             },
-            terminals,
+            ends,
+            grain: rest.clone(),
+            rough: [0.; 3],
             flow: [rest.clone(), rest.clone(), rest.clone()],
             charge: [start, rest.clone(), rest.clone()],
             known: rest,
@@ -352,15 +376,24 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             (charge[k], change[k]) = match store.size {
                 Size::Capacitor(c) => {
                     let q = c.into_base() * across;
+                    self.grain[k] = self.grain[k].max(ROUNDING * q.abs());
                     (q, rate * ((q - first[k]) - self.known[k]))
                 }
                 Size::Inductor(_) => (first[k] + (self.known[k] + across / rate), across),
             };
         }
-        for (k, q) in session.stored().enumerate() {
+        for (k, [q, grain]) in session.stored().enumerate() {
             let k = linear + k;
             charge[k] = q;
             change[k] = rate * ((q - first[k]) - self.known[k]);
+            self.grain[k] = self.grain[k].max(ROUNDING * grain);
+        }
+        // Each charge in the formula brings its rounding, and the first flow its own.
+        let [start, middle, end] = &mut self.rough;
+        match formula {
+            Formula::Euler => *end = 2. * rate,
+            Formula::Trapezoid => *middle = 2. * rate + *start,
+            Formula::Backward => *end = 2. * (1. + AHEAD) * rate,
         }
         Ok(())
     }
@@ -386,30 +419,35 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         middle.copy_from_slice(&now.x.head);
         line(now, start, middle, (1. - MIDDLE) / MIDDLE);
         self.stage(Formula::Backward, end, rate, false)?;
-        Ok(self.error())
+        Ok(self.error(ERROR))
     }
 
     /// Largest error of a potential or branch current over its allowance.
     ///
-    /// The third derivative of every charge gives its error. The circuit turns the currents
-    /// that would correct them into changes of the voltages, which takes the stiff parts out.
-    fn error(&mut self) -> f64 {
-        let linear = self.stores.len();
+    /// The flows with these weights give the error of every charge, times the rate. The
+    /// circuit turns the currents that would correct them into changes of the voltages, which
+    /// takes the stiff parts out. A flow is a small difference of charges times the rate, so
+    /// what their rounding can make in a short step is no error.
+    fn error(&mut self, weights: [f64; 3]) -> f64 {
         let [start, middle, end] = &self.flow;
-        let error = |k: usize| ERROR[0] * start[k] + ERROR[1] * middle[k] + ERROR[2] * end[k];
+        let sizes = weights.iter().zip(self.rough);
+        let rough: f64 = sizes.map(|(weight, rough)| weight.abs() * rough).sum();
+        let error = |k: usize| {
+            let error = weights[0] * start[k] + weights[1] * middle[k] + weights[2] * end[k];
+            let left = error.abs() - rough * self.grain[k];
+            // This keeps what is not a number.
+            if left < 0. { 0. } else { left.copysign(error) }
+        };
         let rate = self.rate;
-        let through = |k: usize, store: &Store| match store.size {
-            Size::Capacitor(_) => error(k),
-            Size::Inductor(l) => -error(k) / (rate * l.into_base()),
+        let through = |k: usize| match self.stores.get(k).map(|store| store.size) {
+            Some(Size::Inductor(l)) => -error(k) / (rate * l.into_base()),
+            _ => error(k),
         };
         self.session.respond(|leave| {
-            for (k, store) in self.stores.iter().enumerate() {
-                let current = through(k, store);
-                leave(store.nodes[0], current);
-                leave(store.nodes[1], -current);
-            }
-            for (j, &node) in self.terminals.iter().enumerate() {
-                leave(node, error(linear + j));
+            for (k, &[from, to]) in self.ends.iter().enumerate() {
+                let current = through(k);
+                leave(from, current);
+                leave(to, -current);
             }
         });
         let change = &self.session.step;
@@ -425,14 +463,17 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let units = units.map(|source| ampere / source.current_unit.into_base());
         let nodes = self.session.system.node_count();
         let allowed = std::iter::repeat_n(volt, nodes).chain(units);
-        for ((change, peak), allowed) in change.iter().zip(&self.peaks[0]).zip(allowed).skip(1) {
-            meet(*change, allowed, *peak);
+        let head = &self.session.now.x.head;
+        let peaks = self.peaks[0].iter().zip(head).map(|(p, x)| p.max(x.abs()));
+        for ((change, peak), allowed) in change.iter().zip(peaks).zip(allowed).skip(1) {
+            meet(*change, allowed, peak);
         }
         for (k, (store, peak)) in self.stores.iter().zip(&self.peaks[1]).enumerate() {
             if let Size::Inductor(l) = store.size {
                 let [a, b] = store.nodes;
                 let by_drop = (change[a] - change[b]) / (rate * l.into_base());
-                meet(by_drop + through(k, store), ampere, *peak);
+                let present = (self.charge[2][k] / l.into_base()).abs();
+                meet(by_drop + through(k), ampere, peak.max(present));
             }
         }
         worst
@@ -442,9 +483,15 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn accept(&mut self) {
         self.charge.swap(0, 2);
         self.flow.swap(0, 2);
-        self.kept.clone_from(&self.session.now);
+        self.rough.swap(0, 2);
+        self.kept[0].clone_from(&self.session.now);
+        self.volts[0].copy_from_slice(&self.session.now.x.head);
+    }
+
+    /// Take the sizes and what is left over at the last accepted solution into the largest
+    /// ones so far.
+    fn record(&mut self) {
         let head = &self.session.now.x.head;
-        self.volts[0].copy_from_slice(head);
         for (peak, v) in self.peaks[0].iter_mut().zip(head) {
             *peak = peak.max(v.abs());
         }
@@ -460,32 +507,94 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     }
 
     /// Find the flows after a corner or jump of a source at `t`, before the interval `rest`.
+    /// Returns the time that this has taken the solution to.
     ///
-    /// The first of two short implicit steps settles the voltages that jump. The second one
-    /// starts from their new values, so its flows are those after the jump.
-    fn restart(&mut self, mut t: f64, rest: f64) -> Result<f64, NonlinearError> {
+    /// The first of three short implicit steps settles the voltages that jump, where a
+    /// current can have an impulse. The second one starts from their new values, so its flows
+    /// are those after the jump. Their change over the third one gives its error, and with too
+    /// large an error, as of a ring that is faster than the steps, shorter ones start again.
+    fn restart(&mut self, t: f64, rest: f64) -> Result<f64, NonlinearError> {
+        // Keep the start in the places of the middle, which these steps do not have.
+        self.tail = None;
+        self.keep_start(true);
         let part = self.accuracy[0].clamp(RESTART[0], RESTART[1]);
-        let h = (part * rest.min(self.longest))
+        let mut h = (part * rest.min(self.longest))
             .max(self.least)
             .min(0.25 * rest);
-        for _ in 0..2 {
-            t += h;
-            self.stage(Formula::Euler, t, h.recip(), true)?;
-            self.accept();
-        }
-        self.tail = None;
-        Ok(t)
+        // Last length whose steps had a solution, and whether that one has to do because
+        // shorter ones had none.
+        let (mut solved, mut settled) = (None, false);
+        let least = self.least;
+        let ratio = loop {
+            let shorter = |factor: f64| (factor * h).max(least);
+            h = match (self.settle(t, h), solved) {
+                (Ok(ratio), _) if ratio <= 1. || h <= least || settled => break ratio,
+                (Ok(ratio), _) => {
+                    solved = Some(h);
+                    shorter((0.9 / ratio.sqrt()).max(0.05))
+                }
+                (Err(error), _) if settled => return Err(error),
+                (Err(_), Some(longer)) => {
+                    settled = true;
+                    longer
+                }
+                (Err(error), None) if h <= least => return Err(error),
+                (Err(_), None) => shorter(0.05),
+            };
+            self.keep_start(false);
+        };
+        self.record();
+        // A longer step may not see the same ring any more, because it damps it at once.
+        let next = FIRST * h * (0.9 / ratio.sqrt());
+        self.size = self.size.min(next).max(h);
+        Ok(h.mul_add(3., t))
     }
 
-    fn sample(&self, circuit: &Circuit, t: f64) -> TranSample {
+    /// Three Euler steps of length `h` from `t`. Returns the error of the last one over the
+    /// accuracy.
+    fn settle(&mut self, t: f64, h: f64) -> Result<f64, NonlinearError> {
+        for k in [1., 2.] {
+            self.stage(Formula::Euler, h.mul_add(k, t), h.recip(), true)?;
+            self.accept();
+        }
+        self.stage(Formula::Euler, h.mul_add(3., t), h.recip(), true)?;
+        let ratio = self.error(EULER);
+        self.accept();
+        Ok(ratio)
+    }
+
+    /// Keep the start of a step in the places of its middle, or go back to it.
+    fn keep_start(&mut self, keep: bool) {
+        fn copy<T: Clone>(pair: &mut [T], keep: bool) {
+            if let [start, spare, ..] = pair {
+                if keep {
+                    spare.clone_from(start);
+                } else {
+                    start.clone_from(spare);
+                }
+            }
+        }
+        for track in [&mut self.charge[..], &mut self.flow, &mut self.volts] {
+            copy(track, keep);
+        }
+        copy(&mut self.rough, keep);
+        copy(&mut self.kept, keep);
+        if !keep {
+            self.session.now.clone_from(&self.kept[0]);
+        }
+    }
+
+    fn sample(&self, probes: &Probes, t: f64) -> TranSample {
         let branches = &self.session.point.linear.probes.amperes;
-        sample(circuit, t, &self.volts[0], |part| {
+        let ampere = |&part: &usize| {
             let store = self.stores.binary_search_by_key(&part, |store| store.part);
             match store.map(|k| (k, self.stores[k].size)) {
                 Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
                 _ => branches[part].1.into_base(),
             }
-        })
+        };
+        let volts = self.volts[0].iter().copied();
+        probes.sample(t, volts, probes.parts.iter().map(ampere))
     }
 
     /// Integrate from `t` to `to`. If a source jumps there, stop with its value before.
@@ -505,6 +614,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             let factor = match self.step(*t, h, end) {
                 Ok(ratio) if ratio <= 1. => {
                     self.accept();
+                    self.record();
                     self.tail = Some((1. - MIDDLE) * h);
                     *t = next;
                     let growth = (0.9 / ratio.cbrt()).min(4.);
@@ -520,13 +630,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 _ => 0.1,
             };
             self.tail = None;
-            self.session.now.clone_from(&self.kept);
+            self.session.now.clone_from(&self.kept[0]);
             self.size = factor * h;
             if self.size < self.least {
                 // The state jumps by itself, as that of a trigger does at its threshold.
-                let at = *t;
-                *t = self.restart(at, rest)?;
-                self.size = *t - at;
+                self.size = self.longest;
+                *t = self.restart(*t, rest)?;
             }
         }
         Ok(())
@@ -534,7 +643,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
 }
 
 /// Longest step: a whole fraction of the time between two outputs.
-fn longest(spec: TranSpec) -> f64 {
+fn longest(spec: Seconds) -> f64 {
     let ratio = spec.step / spec.internal_step();
     spec.step / (ratio * (1. - 1e-12)).ceil().max(1.)
 }
@@ -548,36 +657,53 @@ struct Target {
     jump: bool,
 }
 
-/// Outputs and corners in their order, with those that are closer than `close` as one.
-fn targets(circuit: &Circuit, spec: TranSpec, defaults: Defaults, close: f64) -> Vec<Target> {
-    let outputs = (spec.stop / spec.step * (1. + 1e-12)).floor() as u64;
-    let grid = (1..=outputs).map(|k| (k as f64 * spec.step).min(spec.stop));
-    let rest = (spec.stop - outputs as f64 * spec.step > close).then_some(spec.stop);
-    let outputs = grid.chain(rest).map(|at| Target {
-        at,
-        output: true,
-        corner: false,
-        jump: false,
-    });
-    let corners = collect_breakpoints(circuit, spec.stop, defaults, close);
-    let corners = corners.into_iter().map(|(at, jump)| Target {
-        at,
-        output: false,
-        corner: true,
-        jump,
-    });
-    let mut all: Vec<Target> = outputs.chain(corners).collect();
-    all.sort_by(|a, b| a.at.total_cmp(&b.at));
-    all.dedup_by(|next, last| {
-        let same = next.at - last.at <= close;
-        if same {
-            last.output |= next.output;
-            last.corner |= next.corner;
-            last.jump |= next.jump;
+/// Outputs and corners in their order, with those that are closer than the tolerance of the
+/// corners as one.
+struct Targets<'c> {
+    corners: Intervals<'c>,
+    step: f64,
+    stop: f64,
+    /// Number of the next output and of the last one, which is at `stop`.
+    next: u64,
+    last: u64,
+}
+
+impl<'c> Targets<'c> {
+    fn new(circuit: &'c Circuit, spec: Seconds, defaults: Defaults, close: f64) -> Self {
+        let mut corners = Intervals::new(&circuit.waveforms, defaults, close);
+        corners.enter();
+        Self {
+            corners,
+            step: spec.step,
+            stop: spec.stop,
+            next: 1,
+            last: ((spec.stop - close) / spec.step).ceil().max(1.) as u64,
         }
-        same
-    });
-    all
+    }
+}
+
+impl Iterator for Targets<'_> {
+    type Item = Target;
+
+    fn next(&mut self) -> Option<Target> {
+        if self.next > self.last {
+            return None;
+        }
+        let output = if self.next == self.last {
+            self.stop
+        } else {
+            self.next as f64 * self.step
+        };
+        let (end, close) = (self.corners.end, self.corners.tolerance);
+        let (reached, corner) = (output <= end + close, end <= output + close);
+        self.next += u64::from(reached);
+        Some(Target {
+            at: if reached { output } else { end },
+            output: reached,
+            corner,
+            jump: corner && self.corners.enter(),
+        })
+    }
 }
 
 /// Integrate from the operating point with the sources at their values for time zero.
@@ -587,6 +713,7 @@ pub(super) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<Transient, NonlinearError> {
+    let spec = spec.seconds();
     let sizes = [spec.step, spec.stop, spec.internal_step()];
     if !(sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start)) {
         return Err(MnaError::InvalidOptions.into());
@@ -612,9 +739,11 @@ pub(super) fn run(
     let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
     let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
 
+    let probes = Probes::new(circuit);
     let mut samples = Vec::new();
     if spec.start == 0. {
-        samples.push(sample(circuit, 0., &volts, |part| amperes[part]));
+        let amperes = probes.parts.iter().map(|&part| amperes[part]);
+        samples.push(probes.sample(0., volts.iter().copied(), amperes));
     }
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     let longest = longest(spec);
@@ -628,10 +757,10 @@ pub(super) fn run(
     let mut owed = None;
     let mut take = |at: f64, course: &Integrator| {
         if at >= spec.start - LEAST * longest {
-            samples.push(course.sample(circuit, at));
+            samples.push(course.sample(&probes, at));
         }
     };
-    for target in targets(circuit, spec, defaults, LEAST * longest) {
+    for target in Targets::new(circuit, spec, defaults, course.least) {
         let mut go = || {
             if std::mem::replace(&mut corner, target.corner) {
                 t = course.restart(t, target.at - t)?;
@@ -649,6 +778,12 @@ pub(super) fn run(
             take(target.at, &course);
         }
     }
+    if let Some(at) = owed {
+        course
+            .restart(at, longest)
+            .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
+        take(at, &course);
+    }
     Ok(Transient {
         step: Time::from_base(longest),
         samples,
@@ -657,21 +792,28 @@ pub(super) fn run(
     })
 }
 
-/// Potentials of the nodes of the circuit and currents of its voltage-defined branches.
-fn sample(circuit: &Circuit, t: f64, volts: &[f64], amperes: impl Fn(usize) -> f64) -> TranSample {
-    let volts = circuit.names.iter().zip(volts);
-    let branches = circuit.parts.iter().enumerate();
-    let branches = branches.filter(|(_, part)| circuit.voltage_output(part));
-    TranSample {
-        time: Time::from_base(t),
-        volts: volts
-            .map(|(name, v)| (name.into(), ElectricPotential::from_base(*v)))
-            .collect(),
-        amperes: branches
-            .map(|(at, _)| {
-                let current = ElectricCurrent::from_base(amperes(at));
-                (circuit.part_names.get(at).into(), current)
-            })
-            .collect(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every edge of a long pulse train is a target, up to one at the last output.
+    #[test]
+    fn no_corner_is_left_out() {
+        let deck = "V1 a 0 PULSE(0 1 0 100n 100n 400n 1u)\nR1 a 0 1\n.tran 1m 60m";
+        let circuit = crate::parse(deck).unwrap();
+        let spec = circuit.tran.unwrap().seconds();
+        let defaults = Defaults {
+            edge: spec.step,
+            span: spec.stop,
+        };
+        let (mut corners, mut outputs, mut before) = (0, 0, 0.);
+        for target in Targets::new(&circuit, spec, defaults, 1e-12) {
+            assert!(target.at > before && !target.jump);
+            before = target.at;
+            corners += usize::from(target.corner);
+            outputs += usize::from(target.output);
+        }
+        assert_eq!((corners, outputs), (4 * 60_000, 60));
+        assert_eq!(before, 60e-3);
     }
 }

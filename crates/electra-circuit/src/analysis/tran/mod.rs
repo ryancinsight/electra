@@ -5,28 +5,48 @@
 //! (the command wins when both appear, as the executed one). This module
 //! is the checked spec; [`crate::Circuit::transient`] runs it.
 
-mod lu;
+mod drive;
+mod scheme;
 mod solve;
+mod start;
 mod system;
 
-pub(crate) use solve::collect_breakpoints;
+pub(crate) use drive::Intervals;
+pub(crate) use solve::Probes;
 pub use solve::{TranError, TranSample, Transient};
 
-/// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request, in seconds.
+use crate::Time;
+
+/// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request.
 ///
-/// The solver steps at the internal step — TMAX when given, TSTEP
-/// otherwise — subdivided so output points land exactly on solver steps,
-/// and reports the step it actually took.
+/// The solver meets every multiple of TSTEP, or of the largest equal part of it that does
+/// not exceed TMAX, and takes smaller steps where the error asks for them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TranSpec {
     /// The print (output) step.
-    pub step: f64,
+    pub step: Time,
     /// The stop time; the run starts at t = 0.
-    pub stop: f64,
+    pub stop: Time,
     /// The first reported time; earlier steps are computed, not reported.
-    pub start: f64,
+    pub start: Time,
     /// The maximum internal step, when the deck bounds it.
-    pub max_step: Option<f64>,
+    pub max_step: Option<Time>,
+}
+
+/// The same request in seconds.
+#[derive(Clone, Copy)]
+pub(crate) struct Seconds {
+    pub step: f64,
+    pub stop: f64,
+    pub start: f64,
+    pub max_step: f64,
+}
+
+impl Seconds {
+    /// The step the solver takes before output subdivision.
+    pub fn internal_step(self) -> f64 {
+        self.max_step
+    }
 }
 
 impl TranSpec {
@@ -53,16 +73,25 @@ impl TranSpec {
             return Err(".tran maximum step must be positive".into());
         }
         Ok(Self {
-            step,
-            stop,
-            start,
-            max_step,
+            step: Time::from_base(step),
+            stop: Time::from_base(stop),
+            start: Time::from_base(start),
+            max_step: max_step.map(Time::from_base),
         })
     }
 
-    /// The step the solver takes before output subdivision.
+    /// The largest step that the request allows.
     #[must_use]
-    pub fn internal_step(&self) -> f64 {
+    pub fn internal_step(&self) -> Time {
         self.max_step.unwrap_or(self.step)
+    }
+
+    pub(crate) fn seconds(self) -> Seconds {
+        Seconds {
+            step: self.step.into_base(),
+            stop: self.stop.into_base(),
+            start: self.start.into_base(),
+            max_step: self.internal_step().into_base(),
+        }
     }
 }

@@ -2,10 +2,12 @@
 pub(crate) mod ac_matrix;
 use electra_circuit::{
     Dimensionless, ElectricCurrent, ElectricPotential, MnaOptions, SolveOptions,
+    nonlinear::TransientAccuracy,
 };
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str = "usage: electra {op|dc|tran} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]";
+const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]
+       electra tran FILE [--atol-amps A] [--atol-volts V] [--rtol R]";
 
 /// Show on the error stream which line was taken as the title and not as a part.
 pub(super) fn note_title(title: Option<&str>) {
@@ -105,6 +107,19 @@ pub(super) struct Settings {
     iterations: Option<usize>,
 }
 impl Settings {
+    /// Accuracy of a step, which takes the tolerances of the command line.
+    pub fn accuracy(&self) -> Result<TransientAccuracy, Box<dyn std::error::Error>> {
+        if self.solver.is_some() || self.budget.is_some() || self.iterations.is_some() {
+            return Err("a transient analysis takes no solver and no iteration budget".into());
+        }
+        let defaults = TransientAccuracy::LINEAR;
+        Ok(TransientAccuracy {
+            voltage_absolute: self.volts.unwrap_or(defaults.voltage_absolute),
+            current_absolute: self.absolute.unwrap_or(defaults.current_absolute),
+            relative: self.relative.unwrap_or(defaults.relative),
+        })
+    }
+
     pub fn select(self, controlled: bool) -> Result<Solver, Box<dyn std::error::Error>> {
         let Self {
             solver,

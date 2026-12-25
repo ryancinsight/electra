@@ -1,6 +1,6 @@
 //! Source ownership and depth-first, file-relative include expansion.
 use super::super::{
-    FileError, LogicalSpan, ParseError, has_continuations, join_continuations, title::title,
+    FileError, LogicalSpan, ParseError, code, has_continuations, join_continuations, title::title,
 };
 use std::{
     borrow::Cow,
@@ -83,7 +83,7 @@ impl Cursor {
 
 impl<'a> Deck<'a> {
     pub fn text(&self, s: Span) -> &str {
-        self.files[s.at.file].text[s.start..s.end].trim()
+        code(&self.files[s.at.file].text[s.start..s.end])
     }
     pub fn error(&self, at: Loc, message: impl Into<String>) -> FileError {
         FileError {

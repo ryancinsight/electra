@@ -63,9 +63,9 @@ fn compare<const N: usize, const M: usize>(
 ) -> [f64; N] {
     let reference: Vec<[f64; M]> = rows(reference).collect();
     let spec = TranSpec {
-        step: reference[1][0],
-        stop: reference[reference.len() - 1][0],
-        start: 0.,
+        step: electra_circuit::Time::from_base(reference[1][0]),
+        stop: electra_circuit::Time::from_base(reference[reference.len() - 1][0]),
+        start: electra_circuit::Time::from_base(0.),
         max_step: None,
     };
     let run = net
@@ -171,10 +171,10 @@ fn emitter_stage_in_short_steps() {
     let mut net = NonlinearCircuit::new(linear(deck!("emitter.cir")));
     net.bipolar("Q1", ["out", "base", "lead"], &part).unwrap();
     let spec = TranSpec {
-        step: 20e-9,
-        stop: 2e-6,
-        start: 1.5e-6,
-        max_step: Some(1.25e-9),
+        step: electra_circuit::Time::from_base(20e-9),
+        stop: electra_circuit::Time::from_base(2e-6),
+        start: electra_circuit::Time::from_base(1.5e-6),
+        max_step: Some(electra_circuit::Time::from_base(1.25e-9)),
     };
     let run = net.transient_with(spec, newton(1e-15)).unwrap();
     assert_eq!(run.samples.len(), 26);
@@ -326,9 +326,9 @@ LL supply tap 20u
 M tap gate 0
 D tap supply";
     let spec = TranSpec {
-        step: 20e-9,
-        stop: 1.4e-6,
-        start: 0.,
+        step: electra_circuit::Time::from_base(20e-9),
+        stop: electra_circuit::Time::from_base(1.4e-6),
+        start: electra_circuit::Time::from_base(0.),
         max_step: None,
     };
     let runs = [(Polarity::N, 1.), (Polarity::P, -1.)].map(|(polarity, sign)| {
@@ -379,6 +379,81 @@ fn a_junction_keeps_the_charge_that_it_gets() {
     for v in volts[..2].iter().chain(&volts[9..]) {
         assert!(v.abs() < 1e-5, "{v}");
     }
+}
+
+/// Only resistors of 10 MΩ hold this transistor. In the short steps after the jump the
+/// rounding of its gate charge, taken as a current into them, would be volts.
+#[test]
+fn a_large_gate_on_high_resistances() {
+    let body = diode([1e-12, 1.1], 0., layer(0., 1., 0.5), 0.);
+    let spec = PowerMosfetSpec {
+        threshold: volt(3.),
+        gain: ChannelGain::from_base(20.),
+        gate_source: farad(20e-9),
+        gate_drain: [farad(0.6e-9), farad(20e-9)],
+        gate_drain_slope: PerVolt::from_base(0.4),
+        drain_resistance: ohm(5e-3),
+        source_resistance: ohm(2e-3),
+        ..Default::default()
+    };
+    let part = PowerMosfet::new(&spec, body, kelvin(27.)).unwrap();
+    let deck = "\
+V1 a 0 PULSE(0 5 250n 0 0 1 2)
+R1 a b 1
+C1 b 0 1p
+VG p 0 SIN(10 5 1MEG)
+RG p g 10MEG
+VD q 0 5
+RD q d 10MEG
+RS s 0 10MEG
+.tran 100n 500n";
+    let mut net = NonlinearCircuit::new(parse(deck).unwrap());
+    net.power_mosfet("M1", ["d", "g", "s"], &part).unwrap();
+    let run = net.transient(NewtonOptions::default()).unwrap();
+    // The channel conducts and the charge hardly changes, so the three terminals move
+    // together. The sum of the currents in the resistors is zero.
+    let nodes = column(&run, "p")
+        .zip(column(&run, "g"))
+        .zip(column(&run, "s"));
+    for ((p, g), s) in nodes {
+        assert!((g - s - 7.5).abs() < 1e-4, "{g} {s}");
+        assert!((s - (p - 2.5) / 3.).abs() < 1e-4, "{p} {s}");
+    }
+    let last = |name| column(&run, name).last().unwrap();
+    assert!((last("b") - 5.).abs() < 1e-6);
+}
+
+/// The gate of a transistor whose drain is its source is a capacitor on two resistors. A
+/// random circuit with one lost its solution after a jump at a fine accuracy.
+#[test]
+fn a_gate_as_a_capacitor_at_a_fine_accuracy() {
+    let body = diode([1e-12, 1.1], 0., layer(40e-12, 1., 0.5), 0.);
+    let spec = PowerMosfetSpec {
+        threshold: volt(1.7),
+        gain: ChannelGain::from_base(2.),
+        gate_source: farad(3e-9),
+        gate_drain: [farad(70e-12), farad(1.1e-9)],
+        gate_drain_slope: PerVolt::from_base(0.2),
+        drain_resistance: ohm(10e-3),
+        source_resistance: ohm(10e-3),
+        ..Default::default()
+    };
+    let part = PowerMosfet::new(&spec, body, kelvin(27.)).unwrap();
+    let deck = "\
+V1 a 0 PULSE(-10.4 -6.8 100n 0 0 300n 700n)
+R1 s a 3k
+RG g 0 154k
+.tran 20n 400n";
+    let mut net = NonlinearCircuit::new(parse(deck).unwrap());
+    net.power_mosfet("M1", ["s", "g", "s"], &part).unwrap();
+    let spec = parse(deck).unwrap().tran_spec().unwrap();
+    let run = net
+        .transient_within(spec, NewtonOptions::default(), within(1e-7))
+        .unwrap();
+    // 4 nF take the jump of 3.6 V through both resistors.
+    let charged = 3.6 * 154. / 157.;
+    let gate = column(&run, "g").nth(6).unwrap();
+    assert!((gate - charged).abs() < 1e-3, "{gate}");
 }
 
 /// Without any charge the state of a latch jumps while its input creeps. It does so at the

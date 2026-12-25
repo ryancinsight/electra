@@ -1,19 +1,22 @@
 //! Time-domain specifications of independent sources: SIN, PULSE and PWL.
 //!
 //! A waveform is carried by a V or I card next to its DC value, which is
-//! the explicit `DC` value when given and the waveform's value at t = 0
-//! otherwise. DC analyses see only the DC value; the transient analysis
-//! evaluates the waveform. The semantics follow ngspice: SIN holds its
-//! phase value before the delay, PULSE repeats with its period after the
-//! delay, and PWL interpolates linearly, holding the end values outside
-//! the tabulated range and stepping at repeated time points.
-use super::number::magnitude;
+//! the explicit `DC` value when given and the waveform's value before t = 0
+//! otherwise. DC analyses see only the DC value. A transient analysis follows the
+//! waveform as a chain of smooth [`Piece`]s, which meet at its corners.
+//!
+//! The shapes are those of ngspice: SIN holds its phase value before the delay, PULSE
+//! repeats with its period after the delay, a period that ends inside the pulse cuts it
+//! off, and PWL interpolates linearly and holds its end values outside the table. A
+//! zero that a card states is taken as written: a zero rise is a step and a zero width
+//! no plateau, where ngspice puts the print step and the stop time in its place. Two PWL
+//! points at one time are a step too.
+use super::{number::magnitude, value::Unit};
 use std::f64::consts::TAU;
 
-/// Fallbacks for waveform parameters a deck may omit, supplied by the
-/// evaluating analysis. ngspice defaults PULSE rise/fall times to the
-/// print step and the period (and the SIN frequency's span) to the stop
-/// time. Evaluation at t = 0 never depends on either fallback.
+/// Values of the parameters that a deck may omit, supplied by the evaluating analysis.
+/// As in ngspice, PULSE edges take the print step, and its width and period and one cycle
+/// of SIN the stop time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Defaults {
     /// Default PULSE rise and fall time.
@@ -23,9 +26,79 @@ pub(crate) struct Defaults {
 }
 
 impl Defaults {
-    /// Fallbacks for the parse-time value at t = 0, which is independent
-    /// of them; the span only has to be finite and positive.
+    /// For the value before t = 0 where no analysis is known. Only a waveform with a
+    /// negative delay that omits a parameter depends on them.
     pub const PARSE: Self = Self { edge: 0., span: 1. };
+}
+
+/// A waveform between two of its corners. Its formula holds beyond them as well, so a
+/// solver can take the values on both sides of a step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Piece {
+    Constant(f64),
+    /// Straight line through two points of time and value.
+    Line([f64; 2], [f64; 2]),
+    /// Damped sine from `start` on, with the angles in radians.
+    Sine {
+        offset: f64,
+        amplitude: f64,
+        speed: f64,
+        phase: f64,
+        damping: f64,
+        start: f64,
+    },
+}
+
+impl Piece {
+    /// Value at a time in seconds.
+    pub fn at(&self, t: f64) -> f64 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Line([t0, v0], [t1, v1]) => v0 + (v1 - v0) * ((t - t0) / (t1 - t0)),
+            Self::Sine {
+                offset,
+                amplitude,
+                speed,
+                phase,
+                damping,
+                start,
+            } => {
+                let t = t - start;
+                offset + amplitude * (speed * t + phase).sin() * (-t * damping).exp()
+            }
+        }
+    }
+
+    /// Bound on the magnitude of the value.
+    pub fn size(&self) -> f64 {
+        match *self {
+            Self::Constant(value) => value.abs(),
+            Self::Line([_, v0], [_, v1]) => v0.abs().max(v1.abs()),
+            Self::Sine {
+                offset, amplitude, ..
+            } => offset.abs() + amplitude.abs(),
+        }
+    }
+
+    /// Change of the value per second.
+    pub fn slope(&self, t: f64) -> f64 {
+        match *self {
+            Self::Constant(_) => 0.,
+            Self::Line([t0, v0], [t1, v1]) => (v1 - v0) / (t1 - t0),
+            Self::Sine {
+                amplitude,
+                speed,
+                phase,
+                damping,
+                start,
+                ..
+            } => {
+                let t = t - start;
+                let (sin, cos) = (speed * t + phase).sin_cos();
+                amplitude * (speed * cos - damping * sin) * (-t * damping).exp()
+            }
+        }
+    }
 }
 
 /// A parsed SIN, PULSE or PWL specification, in base SI units.
@@ -71,75 +144,118 @@ pub(crate) enum Waveform {
     },
 }
 
+const KINDS: [&str; 3] = ["SIN", "PULSE", "PWL"];
+
+/// The kind of specification that a token opens, and the rest of the token.
+fn kind(token: &str) -> Option<(&'static str, &str)> {
+    KINDS.into_iter().find_map(|kind| {
+        let (head, rest) = token.split_at_checked(kind.len())?;
+        let opens = head.eq_ignore_ascii_case(kind) && (rest.is_empty() || rest.starts_with('('));
+        opens.then_some((kind, rest))
+    })
+}
+
 /// Whether a token opens a waveform specification.
 pub(super) fn opens(token: &str) -> bool {
-    ["SIN(", "PULSE(", "PWL("].iter().any(|f| {
-        token
-            .get(..f.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(f))
-    })
+    kind(token).is_some()
+}
+
+/// What an argument measures, which tells the unit that can follow it.
+#[derive(Clone, Copy)]
+enum Quantity {
+    /// The output of the source.
+    Level,
+    Time,
+    Frequency,
+    /// A damping or an angle, as a bare number.
+    Number,
+}
+
+impl Quantity {
+    fn read(self, token: &str, level: Unit) -> Option<f64> {
+        match self {
+            Self::Level => level.number(token).ok(),
+            Self::Time => Unit::Second.number(token).ok(),
+            Self::Frequency => {
+                let (number, unit) = token.split_at_checked(token.len().saturating_sub(2))?;
+                let named = unit.eq_ignore_ascii_case("hz");
+                magnitude(if named { number } else { token })
+            }
+            Self::Number => magnitude(token),
+        }
+    }
 }
 
 impl Waveform {
     /// Parse a specification at the head of `tokens`, returning the
-    /// waveform and the number of tokens it spans. Parentheses may be
-    /// surrounded by spaces inside the argument list.
-    pub fn parse(name: &str, tokens: &[&str]) -> Result<(Self, usize), String> {
-        let head = tokens[0];
-        let open = head.find('(').expect("waveform opening checked by caller");
-        let kind = head[..open].to_ascii_uppercase();
-        let mut joined = String::new();
-        let mut used = 0;
-        for (i, token) in tokens.iter().enumerate() {
-            if i > 0 {
-                joined.push(' ');
-            }
-            joined.push_str(token);
-            used = i + 1;
-            if token.contains(')') {
+    /// waveform and the number of tokens it spans. The parentheses can stand apart from the
+    /// name and the arguments, or be left out. `level` is the unit of the source.
+    pub(super) fn parse(tokens: &[&str], level: Unit) -> Result<(Self, usize), String> {
+        let (kind, rest) = kind(tokens[0]).ok_or("expected SIN, PULSE or PWL")?;
+        let mut fields = (0..).zip(std::iter::once(rest).chain(tokens[1..].iter().copied()));
+        let mut next = fields.find(|(_, field)| !field.is_empty());
+        let mut opening = next.is_some_and(|(_, field)| field.starts_with('('));
+        let enclosed = opening;
+        let (mut args, mut used, mut closed) = (Vec::new(), 1, !enclosed);
+        while let Some((at, mut field)) = next {
+            let number = |c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ',');
+            if !enclosed && !field.starts_with(number) {
                 break;
             }
-        }
-        if !joined.ends_with(')') {
-            return Err(format!("{name}: unterminated {kind} specification"));
-        }
-        let inner = &joined[open + 1..joined.len() - 1];
-        if inner.contains(['(', ')']) {
-            return Err(format!("{name}: malformed {kind} specification"));
-        }
-        let mut args = Vec::new();
-        for token in inner.split(|c: char| c == ',' || c.is_whitespace()) {
-            if token.is_empty() {
-                continue;
+            used = at + 1;
+            if std::mem::take(&mut opening) {
+                field = &field[1..];
             }
-            let value = magnitude(token)
-                .ok_or_else(|| format!("{name}: invalid {kind} argument '{token}'"))?;
-            args.push(value);
+            if enclosed && let Some(inner) = field.strip_suffix(')') {
+                (field, closed) = (inner, true);
+            }
+            if field.contains(['(', ')']) {
+                return Err(format!("malformed {kind} specification"));
+            }
+            for token in field.split(',').filter(|token| !token.is_empty()) {
+                let quantity = match (kind, args.len()) {
+                    ("SIN" | "PULSE", 0 | 1) => Quantity::Level,
+                    ("SIN", 2) => Quantity::Frequency,
+                    ("SIN", 3) | ("PULSE", _) => Quantity::Time,
+                    ("SIN", _) => Quantity::Number,
+                    (_, count) if count % 2 == 0 => Quantity::Time,
+                    _ => Quantity::Level,
+                };
+                let value = quantity
+                    .read(token, level)
+                    .ok_or_else(|| format!("invalid {kind} argument '{token}'"))?;
+                args.push(value);
+            }
+            if enclosed && closed {
+                break;
+            }
+            next = fields.next();
         }
-        let waveform = match kind.as_str() {
-            "SIN" => Self::sin(name, &args)?,
-            "PULSE" => Self::pulse(name, &args)?,
-            _ => Self::pwl(name, &args)?,
+        if !closed {
+            return Err(format!("unterminated {kind} specification"));
+        }
+        let waveform = match kind {
+            "SIN" => Self::sin(&args)?,
+            "PULSE" => Self::pulse(&args)?,
+            _ => Self::pwl(&args)?,
         };
         Ok((waveform, used))
     }
 
-    fn sin(name: &str, args: &[f64]) -> Result<Self, String> {
+    fn sin(args: &[f64]) -> Result<Self, String> {
         if !(2..=6).contains(&args.len()) {
-            return Err(format!(
-                "{name}: SIN expects offset and amplitude, then optional frequency, delay, damping and phase"
-            ));
+            return Err("SIN expects offset and amplitude, then optional frequency, delay, damping and phase".into());
         }
         let get = |i: usize| args.get(i).copied();
         if let Some(f) = get(2)
             && f < 0.
         {
-            return Err(format!("{name}: SIN frequency must be nonnegative"));
+            return Err("SIN frequency must be nonnegative".into());
         }
         if let Some(d) = get(4)
             && d < 0.
         {
-            return Err(format!("{name}: SIN damping must be nonnegative"));
+            return Err("SIN damping must be nonnegative".into());
         }
         Ok(Self::Sin {
             offset: args[0],
@@ -151,24 +267,22 @@ impl Waveform {
         })
     }
 
-    fn pulse(name: &str, args: &[f64]) -> Result<Self, String> {
+    fn pulse(args: &[f64]) -> Result<Self, String> {
         if !(2..=7).contains(&args.len()) {
-            return Err(format!(
-                "{name}: PULSE expects off and on levels, then optional delay, rise, fall, width and period"
-            ));
+            return Err("PULSE expects off and on levels, then optional delay, rise, fall, width and period".into());
         }
         let get = |i: usize| args.get(i).copied();
         for (i, what) in [(3, "rise"), (4, "fall"), (5, "width")] {
             if let Some(v) = get(i)
                 && v < 0.
             {
-                return Err(format!("{name}: PULSE {what} must be nonnegative"));
+                return Err(format!("PULSE {what} must be nonnegative"));
             }
         }
         if let Some(p) = get(6)
             && p <= 0.
         {
-            return Err(format!("{name}: PULSE period must be positive"));
+            return Err("PULSE period must be positive".into());
         }
         Ok(Self::Pulse {
             off: args[0],
@@ -181,21 +295,30 @@ impl Waveform {
         })
     }
 
-    fn pwl(name: &str, args: &[f64]) -> Result<Self, String> {
+    fn pwl(args: &[f64]) -> Result<Self, String> {
         if args.len() < 2 || !args.len().is_multiple_of(2) {
-            return Err(format!(
-                "{name}: PWL expects at least one (time, value) pair"
-            ));
+            return Err("PWL expects at least one (time, value) pair".into());
         }
         let points: Vec<(f64, f64)> = args.chunks_exact(2).map(|p| (p[0], p[1])).collect();
         if points.windows(2).any(|w| w[1].0 < w[0].0) {
-            return Err(format!("{name}: PWL times must not decrease"));
+            return Err("PWL times must not decrease".into());
         }
         Ok(Self::Pwl { points })
     }
 
-    /// The waveform's value at time `t` in seconds.
+    /// Value before t = 0, from which a circuit starts.
+    pub fn start(&self, defaults: Defaults) -> f64 {
+        self.piece(0., true, defaults).at(0.)
+    }
+
+    /// Value at a time in seconds. At a step after t = 0 it is the later one.
     pub fn at(&self, t: f64, defaults: Defaults) -> f64 {
+        self.piece(t, t <= 0., defaults).at(t)
+    }
+
+    /// The piece at a time, which at a corner is the one that ends there if `before`.
+    pub fn piece(&self, t: f64, before: bool, defaults: Defaults) -> Piece {
+        let past = |time: f64, end: f64| if before { time > end } else { time >= end };
         match *self {
             Self::Sin {
                 offset,
@@ -206,67 +329,106 @@ impl Waveform {
                 phase,
             } => {
                 let phase = phase.to_radians();
-                if t < delay {
-                    offset + amplitude * phase.sin()
+                if past(t, delay) {
+                    Piece::Sine {
+                        offset,
+                        amplitude,
+                        speed: TAU * frequency.unwrap_or_else(|| defaults.span.recip()),
+                        phase,
+                        damping,
+                        start: delay,
+                    }
                 } else {
-                    let frequency = frequency.unwrap_or_else(|| defaults.span.recip());
-                    offset
-                        + amplitude
-                            * (TAU * frequency * (t - delay) + phase).sin()
-                            * (-(t - delay) * damping).exp()
+                    Piece::Constant(offset + amplitude * phase.sin())
                 }
             }
-            Self::Pulse {
-                off,
-                on,
-                delay,
-                rise,
-                fall,
-                width,
-                period,
-            } => {
-                let period = period.unwrap_or(defaults.span);
-                let tau = t - delay;
-                if tau < 0. || period <= 0. {
-                    return off;
+            Self::Pulse { off, on, delay, .. } => {
+                if !past(t, delay) {
+                    return Piece::Constant(off);
                 }
-                let tau = tau % period;
-                let rise = rise.unwrap_or(defaults.edge);
-                let fall = fall.unwrap_or(defaults.edge);
-                let width = width.unwrap_or(defaults.span);
-                if rise > 0. && tau < rise {
-                    off + (on - off) * (tau / rise)
-                } else if tau < rise + width {
-                    on
-                } else if fall > 0. && tau < rise + width + fall {
-                    on + (off - on) * ((tau - rise - width) / fall)
+                let mut start = self.cycle(t, defaults);
+                let corners = self.corners(defaults);
+                if !past(t, start) {
+                    start -= corners[4];
+                }
+                let [_, top, bend, bottom, _] = corners.map(|corner| start + corner);
+                if !past(t, top) {
+                    Piece::Line([start, off], [top, on])
+                } else if !past(t, bend) {
+                    Piece::Constant(on)
+                } else if !past(t, bottom) {
+                    Piece::Line([bend, on], [bottom, off])
                 } else {
-                    off
+                    Piece::Constant(off)
                 }
             }
             Self::Pwl { ref points } => {
-                if t <= points[0].0 {
-                    return points[0].1;
+                // A binary search keeps the long tables of sampled decks cheap.
+                let next = points.partition_point(|&(time, _)| past(t, time));
+                match (next.checked_sub(1).map(|i| points[i]), points.get(next)) {
+                    (Some((t0, v0)), Some(&(t1, v1))) => Piece::Line([t0, v0], [t1, v1]),
+                    (Some((_, end)), None) | (None, Some(&(_, end))) => Piece::Constant(end),
+                    (None, None) => Piece::Constant(0.),
                 }
-                // The last point at or before t: the segment start, or
-                // the stepped-to value at a repeated time. Binary search
-                // keeps the 42k-point tables of sampled decks cheap at
-                // every solver step.
-                let i = points.partition_point(|&(time, _)| time <= t) - 1;
-                if i + 1 == points.len() {
-                    return points[i].1;
-                }
-                let (t0, v0) = points[i];
-                let (t1, v1) = points[i + 1];
-                v0 + (v1 - v0) * ((t - t0) / (t1 - t0))
             }
         }
+    }
+
+    /// First corner after `t`, or infinity.
+    pub fn corner(&self, t: f64, defaults: Defaults) -> f64 {
+        match *self {
+            Self::Sin { delay, .. } if delay > t => delay,
+            Self::Sin { .. } => f64::INFINITY,
+            Self::Pulse { delay, .. } if delay > t => delay,
+            Self::Pulse { .. } => {
+                let start = self.cycle(t, defaults);
+                let corners = self.corners(defaults);
+                let period = corners[4];
+                // Those of the next cycle count when rounding puts `t` at the end of one.
+                let mut later = [start, start + period].into_iter().flat_map(|start| {
+                    let inside = corners.into_iter().filter(move |&corner| corner <= period);
+                    inside.map(move |corner| start + corner)
+                });
+                later.find(|&corner| corner > t).unwrap_or(f64::INFINITY)
+            }
+            Self::Pwl { ref points } => points
+                .get(points.partition_point(|&(time, _)| time <= t))
+                .map_or(f64::INFINITY, |&(time, _)| time),
+        }
+    }
+
+    /// Times of the corners of a pulse after the start of its cycle, the period last. Those
+    /// beyond the period do not occur.
+    fn corners(&self, defaults: Defaults) -> [f64; 5] {
+        let Self::Pulse {
+            rise,
+            fall,
+            width,
+            period,
+            ..
+        } = *self
+        else {
+            return [f64::INFINITY; 5];
+        };
+        let top = rise.unwrap_or(defaults.edge);
+        let bend = top + width.unwrap_or(defaults.span);
+        let bottom = bend + fall.unwrap_or(defaults.edge);
+        [0., top, bend, bottom, period.unwrap_or(defaults.span)]
+    }
+
+    /// Start of the pulse cycle that holds `t`, up to rounding.
+    fn cycle(&self, t: f64, defaults: Defaults) -> f64 {
+        let Self::Pulse { delay, period, .. } = *self else {
+            return 0.;
+        };
+        let period = period.unwrap_or(defaults.span);
+        delay + ((t - delay) / period).floor() * period
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Defaults, Waveform};
+    use super::{Defaults, Unit, Waveform};
 
     const D: Defaults = Defaults {
         edge: 1e-6,
@@ -275,7 +437,7 @@ mod tests {
 
     fn parse(text: &str) -> Waveform {
         let tokens: Vec<&str> = text.split_whitespace().collect();
-        Waveform::parse("V1", &tokens).unwrap().0
+        Waveform::parse(&tokens, Unit::Volt).unwrap().0
     }
 
     fn close(actual: f64, expected: f64) {

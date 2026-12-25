@@ -5,7 +5,7 @@ use electra_network::{CompactEntry, IndexedRowCursors};
 
 /// Coefficients by row. The rows hold repeated stamps until they are merged.
 #[derive(Clone)]
-pub(in crate::analysis::mna) struct Rows {
+pub(in crate::analysis) struct Rows {
     /// End of each row in `entries`, after a leading zero.
     ends: Vec<usize>,
     entries: Vec<CompactEntry>,
@@ -62,6 +62,30 @@ impl Rows {
             (rest, start) = (after, end);
             row
         })
+    }
+
+    /// Subtract the product with `x` from `out`.
+    pub fn subtract(&self, x: &[f64], out: &mut [f64]) {
+        self.add_multiple(-1., x, out);
+    }
+
+    /// Add a multiple of the product with `x` to `out`.
+    pub fn add_multiple(&self, factor: f64, x: &[f64], out: &mut [f64]) {
+        for (row, out) in self.iter().zip(out) {
+            let terms = row.iter().map(|e| e.value() * x[e.index() as usize]);
+            *out += factor * terms.sum::<f64>();
+        }
+    }
+
+    /// Subtract the product with `x` from `out` and add the sizes of its terms to `sizes`.
+    pub fn subtract_sized(&self, x: &[f64], out: &mut [f64], sizes: &mut [f64]) {
+        for ((row, out), size) in self.iter().zip(out).zip(sizes) {
+            for entry in row {
+                let term = entry.value() * x[entry.index() as usize];
+                *out -= term;
+                *size += term.abs();
+            }
+        }
     }
 
     pub fn entries(&self) -> &[CompactEntry] {

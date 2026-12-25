@@ -11,7 +11,7 @@ pub(super) use eliminate::{Line, THRESHOLD};
 pub(in crate::analysis::mna) use factors::Factors;
 pub(super) use factors::{Part, Pivot};
 pub(in crate::analysis) use replay::{Pattern, Replay};
-pub(in crate::analysis::mna) use rows::Rows;
+pub(in crate::analysis) use rows::Rows;
 pub(super) use rows::filled;
 
 /// Sparse factor for resistive networks with sources of any supported kind.

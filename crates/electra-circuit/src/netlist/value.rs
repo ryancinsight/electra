@@ -60,6 +60,16 @@ impl Unit {
     }
     /// Split a token that ends in the symbol of a unit.
     fn labelled(token: &str) -> Option<(&str, Self)> {
+        // The plural would read as a time in seconds.
+        let plural = token
+            .len()
+            .checked_sub(4)
+            .and_then(|at| token.split_at_checked(at));
+        if let Some((number, unit)) = plural
+            && unit.eq_ignore_ascii_case("ohms")
+        {
+            return Some((number, Self::Ohm));
+        }
         [
             Self::Ohm,
             Self::Volt,

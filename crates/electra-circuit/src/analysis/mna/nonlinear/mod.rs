@@ -74,11 +74,11 @@ impl Default for NewtonOptions {
 /// [`NewtonOptions`] limits the residual of the equations at each instant instead.
 #[derive(Clone, Copy, Debug)]
 pub struct TransientAccuracy {
-    /// Error over the largest size that the voltage or current has had so far.
+    /// Error over the largest size that the voltage or current has had so far, at least 1e-10.
     pub relative: Dimensionless,
-    /// Further allowance for each voltage, above zero.
+    /// Further allowance for each voltage, at least 1 pV.
     pub voltage_absolute: ElectricPotential,
-    /// Further allowance for each current, above zero.
+    /// Further allowance for each current, at least 1 fA.
     pub current_absolute: ElectricCurrent,
 }
 

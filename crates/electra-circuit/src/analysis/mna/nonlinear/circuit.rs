@@ -19,6 +19,13 @@ pub(super) struct Placed<M, const N: usize> {
     pub at: usize,
 }
 
+impl<M, const N: usize> Placed<M, N> {
+    /// Nodes of pairs of terminals.
+    fn ends(&self, pairs: &'static [[usize; 2]]) -> impl Iterator<Item = [usize; 2]> {
+        pairs.iter().map(|pair| pair.map(|k| self.nodes[k]))
+    }
+}
+
 /// Linear parts and devices, with `D` as the model of a diode and `P` as that of a power
 /// MOSFET.
 pub(super) struct Network<'m, D, P> {
@@ -46,17 +53,6 @@ impl<D, P> Network<'_, D, P> {
             && self.bipolars.is_empty()
             && self.mosfets.is_empty()
             && self.power_mosfets.is_empty()
-    }
-
-    /// Node of every device terminal, by kind of device.
-    pub fn terminals(&self) -> impl Iterator<Item = usize> {
-        fn of<M, const N: usize>(devices: &[Placed<M, N>]) -> impl Iterator<Item = usize> {
-            devices.iter().flat_map(|device| device.nodes)
-        }
-        of(&self.diodes)
-            .chain(of(&self.bipolars))
-            .chain(of(&self.mosfets))
-            .chain(of(&self.power_mosfets))
     }
 
     /// Node behind a lead resistance, or the outer node without one.
@@ -88,17 +84,26 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
         fn of<M: Model<N>, const N: usize>(
             devices: &[Placed<M, N>],
         ) -> impl Iterator<Item = [usize; 2]> {
-            let pairs = |d: &Placed<M, N>| {
-                let nodes = d.nodes;
-                M::PATHS.iter().map(move |pair| pair.map(|k| nodes[k]))
-            };
-            devices.iter().flat_map(pairs)
+            devices.iter().flat_map(|device| device.ends(M::PATHS))
         }
         of(&self.diodes)
             .chain(of(&self.bipolars))
             .chain(of(&self.mosfets))
             .chain(of(&self.power_mosfets))
             .collect()
+    }
+
+    /// Nodes at both ends of every charge in a device, by kind of device.
+    pub fn stores(&self) -> impl Iterator<Item = [usize; 2]> {
+        fn of<M: Model<N>, const N: usize>(
+            devices: &[Placed<M, N>],
+        ) -> impl Iterator<Item = [usize; 2]> {
+            devices.iter().flat_map(|device| device.ends(M::STORES))
+        }
+        of(&self.diodes)
+            .chain(of(&self.bipolars))
+            .chain(of(&self.mosfets))
+            .chain(of(&self.power_mosfets))
     }
 }
 
@@ -349,7 +354,7 @@ impl<'m> NonlinearCircuit<'m> {
     /// Steps end at every output and at every corner of a source. They are at most as long as
     /// the print step or the maximum step of `spec`, which [`Transient::step`] returns, and
     /// shorter where the accuracy or Newton's method asks for it. At a jump of a source the
-    /// output is the one after it.
+    /// output is the one after it, up to 3e-4 of a print step later.
     ///
     /// `max_iterations` counts for the start and for each stage of a step.
     pub fn transient_within(

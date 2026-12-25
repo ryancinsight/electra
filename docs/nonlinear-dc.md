@@ -55,7 +55,7 @@ ngspice 42 took 36 s for the grid of 10,000 nodes on the same two-core machine, 
 
 - **Frequency response.** The slopes of all currents and charges at the operating point give `(G + jωC) x = b`. It is solved as a real system of twice the size with the sparse factor of the DC analysis, and refined until every node and source passes its check. `sweep` keeps one order of elimination.
 - **Transients.** Charges and fluxes follow TR-BDF2, a trapezoidal stage and a second backward one with one common matrix. The method is of second order and damps stiff parts, so nothing rings after a diode turns off. Each stage is a DC problem with the charges as conductances and current sources, and passes the same checks. What a step takes off a charge at one terminal arrives at the other, at any step size.
-- **Steps.** The error of a step follows from the third derivative of every charge, and the circuit itself turns it into errors of the voltages and of the currents of inductors and voltage sources. `TransientAccuracy` limits them, by default to 1e-4 of the largest value so far, 1 µV and 1 nA. Steps end at each output and at each corner of a source. After a corner two short implicit steps find the new currents. They also carry a circuit without charges over a jump of its state, such as that of a latch.
+- **Steps.** The error of a step follows from the third derivative of every charge, and the circuit itself turns it into errors of the voltages and of the currents of inductors and voltage sources. `TransientAccuracy` limits them, by default to 1e-4 of the largest value so far, 1 µV and 1 nA. Steps end at each output and at each corner of a source. After a corner three short implicit steps find the new currents. They have an error limit too and get shorter for a ring that starts there, so they hardly damp it up to about 3,000 periods between two outputs. An output exactly on a jump shows the circuit after these three steps, up to 3e-4 of a print step later. The rounding of a charge does not count as an error. They also carry a circuit without charges over a jump of its state, such as that of a latch.
 
 The decks are in [`examples/nonlinear`](../examples/nonlinear) and the tests in [`nonlinear_dynamic.rs`](../crates/electra-circuit/tests/nonlinear_dynamic.rs). The references of ngspice 42 have steps of 2 ns, 25 ps, 1 ps and 5 ps. With half of that they still move by 9e-8, 5e-5, 2e-7 and 5e-4 V.
 
@@ -74,9 +74,9 @@ A pulse on a line of 100 inductors and 100 reverse-biased diodes, whose edge ste
 
 | | Largest error at three nodes | Best time |
 | --- | ---: | ---: |
-| `relative` 1e-3 | 0.14 V | 79 ms |
-| Default, 1e-4 | 0.040 V | 111 ms |
-| `relative` 1e-5 | 0.013 V | 224 ms |
+| `relative` 1e-3 | 0.14 V | 73 ms |
+| Default, 1e-4 | 0.041 V | 105 ms |
+| `relative` 1e-5 | 0.013 V | 157 ms |
 | ngspice 42, default | 2.1 V | 17 ms |
 | ngspice 42, `reltol=1e-5 trtol=1` | 0.083 V | 63 ms |
 
@@ -87,6 +87,7 @@ The error is the difference from a run with 1e-8. Both programs take about the s
 - Several solutions give the one that the iteration reaches first, which can be an unstable one. There is no way yet to prescribe a start.
 - An ideal junction directly across a source of several volts has no finite current. Give it its series resistance.
 - `leakage` puts 1 pS beside each junction, as GMIN does in SPICE. Zero gives the bare models.
-- The accuracy applies to each step. Errors add up in circuits that ring for long, so tighten it there.
+- The accuracy applies to each step, so errors add up. A ring loses 0.6 to 0.9 times `relative` of its largest amplitude in each period. At the default this is 0.6 % after 100 periods, 22 % after 3,000 and all of it after some 15,000. Its frequency is 7e-4 too low at the default, an error that falls with the power 2/3 of `relative`. For linear circuits that ring for long, use the [switched solver](switched-linear.md). It propagates the exact solution between switching events and damps nothing. Its diodes have a constant forward voltage and no recovery.
+- The finest accuracy is 1e-10, 1 pV and 1 fA. Finer ones are refused, because the rounding would then decide the steps.
 - Every source of `small_signal` starts at zero; the `AC` value of a card is not read.
 - No start values for a transient other than the operating point.

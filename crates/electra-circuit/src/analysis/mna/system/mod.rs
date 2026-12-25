@@ -67,13 +67,13 @@ impl Stamp {
     }
 }
 
-pub(super) struct Source {
+pub(in crate::analysis) struct Source {
     pub part: usize,
     pub current_unit: ElectricCurrent,
     stamp: Stamp,
 }
 
-pub(super) struct System {
+pub(in crate::analysis) struct System {
     resistors: Vec<Stamp>,
     pub sources: Vec<Source>,
     units: Vec<ElectricCurrent>,

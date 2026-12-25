@@ -219,9 +219,9 @@ fn every_random_circuit_follows_its_sources() {
         ..Default::default()
     };
     let spec = TranSpec {
-        step: 50e-9,
-        stop: 1e-6,
-        start: 0.,
+        step: electra_circuit::Time::from_base(50e-9),
+        stop: electra_circuit::Time::from_base(1e-6),
+        start: electra_circuit::Time::from_base(0.),
         max_step: None,
     };
     for (count, size) in [(15, [6, 3]), (5, [12, 10])] {

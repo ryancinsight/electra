@@ -67,11 +67,11 @@ impl<'a> Device<'a> {
             _ => Input::Independent,
         };
         if matches!(kind, b'V' | b'I') {
-            let source = Source::read(name, words, unit).map_err(|e| format!("{name}: {e}"))?;
+            let source = Source::read(words, unit).map_err(|e| format!("{name}: {e}"))?;
             let magnitude = if let Some(level) = source.level {
                 Magnitude::Token(level)
             } else if let Some(ref waveform) = source.waveform {
-                Magnitude::Value(waveform.at(0., Defaults::PARSE))
+                Magnitude::Value(waveform.start(Defaults::PARSE))
             } else {
                 Magnitude::Token("0")
             };
@@ -109,11 +109,7 @@ pub(super) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    pub fn read(
-        name: &str,
-        words: std::str::SplitWhitespace<'a>,
-        unit: Unit,
-    ) -> Result<Self, String> {
+    pub fn read(words: std::str::SplitWhitespace<'a>, unit: Unit) -> Result<Self, String> {
         let tokens: Vec<&'a str> = words.collect();
         let mut source = Self {
             level: None,
@@ -141,7 +137,7 @@ impl<'a> Source<'a> {
                 continue;
             }
             if opens(word) {
-                let (parsed, used) = Waveform::parse(name, &tokens[at..])?;
+                let (parsed, used) = Waveform::parse(&tokens[at..], unit)?;
                 if source.waveform.replace(parsed).is_some() {
                     return Err("duplicate waveform specification".into());
                 }

@@ -1,4 +1,4 @@
-//! Time fixed-step `.tran` transient runs on 1,000-node RC and 500-section RLC ladders over 1,000 steps.
+//! Time `.tran` runs on 1,000-node RC and 500-section RLC ladders over 1,000 steps.
 //! Usage: tran_profile [rc|rlc|all] [STEPS]
 use electra_circuit::parse;
 use std::{env, error::Error, fmt::Write, time::Instant};

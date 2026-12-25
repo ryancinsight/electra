@@ -96,7 +96,7 @@ impl Pattern {
     }
 
     /// The entries that are not zero.
-    pub(in crate::analysis::mna) fn rows(&self) -> Result<Rows, MnaError> {
+    pub fn rows(&self) -> Result<Rows, MnaError> {
         let order = self.ends.len() - 1;
         let mut ends = filled(order + 1, 0_usize)?;
         let mut entries = Vec::new();

@@ -12,10 +12,7 @@ pub(super) fn prescribe(
     boundary: &mut [Option<ElectricPotential<Complex64>>],
 ) -> Result<(), ParseError> {
     let error = |s| ParseError::new(line, s);
-    let source = Source::read("V", fields, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
-    if source.waveform.is_some() {
-        return Err(error("AC deck sources do not take transient waveforms"));
-    }
+    let source = Source::read(fields, Unit::Volt).map_err(|e| ParseError::new(line, e))?;
     let Some((amplitude, phase)) = source.phasor else {
         return Err(error("expected AC magnitude [phase_degrees]"));
     };
