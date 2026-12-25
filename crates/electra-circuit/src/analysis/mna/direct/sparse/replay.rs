@@ -4,7 +4,7 @@
 //! pivots, so they need neither an ordering nor memory. A pivot that has become too small
 //! for its row starts over with a new order.
 use super::{Factors, Rows, eliminate, rows::allocation, rows::filled};
-use crate::MnaError;
+use crate::{MnaError, analysis::mna::power_of_two};
 use electra_network::CompactEntry;
 
 /// Least pivot of a replayed row over its largest entry. The first order asks for 0.1.
@@ -90,30 +90,32 @@ impl Pattern {
         self.next += 1;
     }
 
-    /// Maximum absolute value in `row`, or `None` if any entry is non-finite.
-    pub(in crate::analysis) fn row_max(&self, row: usize) -> Option<f64> {
-        let range = self.ends[row]..self.ends[row + 1];
-        let mut max_abs = 0_f64;
-        for &value in &self.values[range] {
-            let a = value.abs();
-            if !a.is_finite() {
-                return None;
+    /// Multiply rows and columns by powers of two that bring the largest entry of each close
+    /// to one, and keep these in `rows` and `columns`. Rounding does not enter.
+    ///
+    /// The test of a pivot compares it with its row. It cannot tell a small pivot from
+    /// rounding if the row is large only because another unknown has a small unit.
+    pub fn balance(&mut self, rows: &mut [f64], columns: &mut [f64]) {
+        let inverse = |size: f64| {
+            if size > 0. {
+                power_of_two(size).recip()
+            } else {
+                1.
             }
-            max_abs = max_abs.max(a);
+        };
+        columns.fill(0.);
+        for (ends, factor) in self.ends.windows(2).zip(&mut *rows) {
+            let entries = &mut self.values[ends[0]..ends[1]];
+            *factor = inverse(entries.iter().fold(0., |most, v| v.abs().max(most)));
+            for (value, &column) in entries.iter_mut().zip(&self.columns[ends[0]..ends[1]]) {
+                *value *= *factor;
+                let most = &mut columns[column as usize];
+                *most = most.max(value.abs());
+            }
         }
-        Some(max_abs)
-    }
-
-    /// Multiply every entry in each `row` by `scales[row]`.
-    pub(in crate::analysis) fn scale_rows(&mut self, scales: &[f64]) {
-        for (row, &scale) in scales.iter().enumerate() {
-            if scale == 1. {
-                continue;
-            }
-            let range = self.ends[row]..self.ends[row + 1];
-            for value in &mut self.values[range] {
-                *value *= scale;
-            }
+        columns.iter_mut().for_each(|size| *size = inverse(*size));
+        for (value, &column) in self.values.iter_mut().zip(&self.columns) {
+            *value *= columns[column as usize];
         }
     }
 
@@ -123,7 +125,7 @@ impl Pattern {
     }
 
     /// The entries that are not zero.
-    pub(in crate::analysis::mna) fn rows(&self) -> Result<Rows, MnaError> {
+    pub fn rows(&self) -> Result<Rows, MnaError> {
         let order = self.ends.len() - 1;
         let mut ends = filled(order + 1, 0_usize)?;
         let mut entries = Vec::new();

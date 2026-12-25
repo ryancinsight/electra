@@ -1,6 +1,8 @@
-//! Nonlinear companion transient tests against linear baselines, analytical rectifiers,
-//! RC-diode discharge curves, MOSFET gate plateau, and BJT switching transients.
-use electra_circuit::nonlinear::{NewtonOptions, NonlinearCircuit, NonlinearError};
+//! Transients of circuits with devices against closed forms and against the same circuit
+//! drawn in another way. `nonlinear_dynamic.rs` compares them with ngspice.
+use electra_circuit::nonlinear::{
+    NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy,
+};
 use electra_circuit::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, Depletion, DepletionSpec, DiodeModel, JunctionDiode,
     Polarity, PowerMosfet, PowerMosfetSpec, ThermodynamicTemperature,
@@ -64,38 +66,82 @@ fn amps_at(run: &Transient, t: f64, part: &str) -> f64 {
         .into_base()
 }
 
+/// A voltage that jumps onto a resonant circuit. The state before the jump and at it knows
+/// nothing of the new voltage, and the ringing after it follows its closed form.
 #[test]
-fn linear_rlc_ringdown_matches_linear_transient_solver() {
-    // NonlinearCircuit without semiconductors reproduces Circuit::transient identically on RLC ringdown.
+fn a_jump_rings_a_resonant_circuit() {
     let deck = "\
-Vin in 0 PULSE(0 10 0 1u 1u 50u 100u)
-R1 in a 20
+Vin in 0 PWL(0 0 10u 0 10u 10)
+R1 in a 5
 L1 a out 100u
 C1 out 0 1u
-.tran 1u 100u";
-    let lin = parse(deck).unwrap().transient().unwrap();
-    let nl = NonlinearCircuit::new(parse(deck).unwrap())
-        .transient(NewtonOptions::default())
-        .unwrap();
-
-    assert_eq!(lin.samples.len(), nl.samples.len());
-    for (a, b) in lin.samples.iter().zip(&nl.samples) {
-        assert!((a.time.into_base() - b.time.into_base()).abs() < 1e-15);
-        for (va, vb) in a.volts.iter().zip(&b.volts) {
-            assert!(
-                (va.1.into_base() - vb.1.into_base()).abs() < 1e-11,
-                "t={}: lin={} nl={}",
-                a.time.into_base(),
-                va.1.into_base(),
-                vb.1.into_base()
-            );
+.tran 1u 200u";
+    let net = NonlinearCircuit::new(parse(deck).unwrap());
+    let spec = parse(deck).unwrap().tran_spec().unwrap();
+    let decay = 5. / 200e-6;
+    let angular = (1e10_f64 - decay * decay).sqrt();
+    for (relative, limit) in [(1e-3, 1e-2), (1e-5, 2e-3), (1e-7, 2e-4)] {
+        let accuracy = TransientAccuracy {
+            relative: Dimensionless::from_base(relative),
+            ..Default::default()
+        };
+        let run = net
+            .transient_within(spec, NewtonOptions::default(), accuracy)
+            .unwrap();
+        assert_eq!(run.samples.len(), 201);
+        assert_eq!(volts_at(&run, 9e-6, "in"), 0.);
+        assert!((volts_at(&run, 10e-6, "in") - 10.).abs() < 1e-12);
+        let mut worst = 0_f64;
+        for sample in &run.samples {
+            let t = sample.time.into_base();
+            let after = (t - 10e-6).max(0.);
+            let (sin, cos) = (angular * after).sin_cos();
+            let left = 10. * (-decay * after).exp();
+            let step = if t < 9.5e-6 { 0. } else { 10. };
+            let out = step - step / 10. * left * (cos + decay / angular * sin);
+            let current = left * sin / (angular * 100e-6);
+            worst = worst.max((volts_at(&run, t, "out") - out).abs());
+            // The resonance has an impedance of 10 ohm.
+            worst = worst.max(10. * (amps_at(&run, t, "L1") - current).abs());
         }
-        for (ia, ib) in a.amperes.iter().zip(&b.amperes) {
-            assert!((ia.1.into_base() - ib.1.into_base()).abs() < 1e-12);
-        }
+        assert!(worst < limit, "{relative} {worst}");
     }
-    assert!(nl.residual_amperes.into_base() < 1e-12);
-    assert!(nl.residual_volts.into_base() < 1e-12);
+}
+
+/// The jump comes in the middle of an output interval that is a thousand periods long. The
+/// short steps after it must not damp the ring, and those that follow must not miss it.
+#[test]
+fn a_jump_rings_faster_than_the_outputs() {
+    let (l, angular) = (1e-6, std::f64::consts::TAU * 1e9);
+    let (r, c) = (angular * l / 1e6, (angular * angular * l).recip());
+    let deck = format!(
+        "V1 in 0 PWL(0 0 500n 0 500n 1)\nR1 in a {r:e}\nL1 a b {l:e}\nC1 b 0 {c:e}\n.tran 1u 1u"
+    );
+    let net = NonlinearCircuit::new(parse(&deck).unwrap());
+    let run = net.transient(NewtonOptions::default()).unwrap();
+    let ring = 1. - volts_at(&run, 1e-6, "b");
+    let amplitude = ring.hypot(angular * l * amps_at(&run, 1e-6, "L1"));
+    // The resistance leaves 0.998, and the steps take 6e-5 in each of 500 periods.
+    assert!((0.95..0.998).contains(&amplitude), "{amplitude}");
+}
+
+/// The charge that jumps onto a capacitor at a source is an impulse of its current. The
+/// current after the jump is that of the resistor again.
+#[test]
+fn a_jump_across_a_capacitor_leaves_no_current_behind() {
+    let deck = "V1 a 0 PWL(0 1 1u 1 1u 5)\nR1 a 0 1k\nC1 a 0 1n\n.tran 500n";
+    let run = |stop: &str| {
+        let net = NonlinearCircuit::new(parse(&format!("{deck} {stop}")).unwrap());
+        net.transient(NewtonOptions::default()).unwrap()
+    };
+    let whole = run("2u");
+    for (t, want) in [(5e-7, -1e-3), (1e-6, -5e-3), (1.5e-6, -5e-3), (2e-6, -5e-3)] {
+        let got = amps_at(&whole, t, "V1");
+        assert!((got - want).abs() < 1e-9, "{t} {got}");
+    }
+    // The same holds for a jump at the last output.
+    let got = amps_at(&run("1u"), 1e-6, "V1");
+    assert!((got + 5e-3).abs() < 1e-9, "{got}");
 }
 
 #[test]
@@ -331,32 +377,61 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
     ));
 
     // 3. Invalid TranSpec via transient_with.
-    for bad_spec in [
-        TranSpec {
-            step: Time::from_base(-1e-6),
-            stop: Time::from_base(1e-3),
-            start: Time::from_base(0.),
-            max_step: None,
-        },
-        TranSpec {
-            step: Time::from_base(1e-6),
-            stop: Time::from_base(1e-3),
-            start: Time::from_base(1e-3),
-            max_step: None,
-        },
-        TranSpec {
-            step: Time::from_base(1e-6),
-            stop: Time::from_base(1e-3),
-            start: Time::from_base(0.),
-            max_step: Some(Time::from_base(0.)),
-        },
+    for (step, start, max_step) in [
+        (-1e-6, 0., None),
+        (1e-6, 1e-3, None),
+        (1e-6, 0., Some(0.)),
+        (f64::NAN, 0., None),
     ] {
+        let bad_spec = TranSpec {
+            step: Time::from_base(step),
+            stop: Time::from_base(1e-3),
+            start: Time::from_base(start),
+            max_step: max_step.map(Time::from_base),
+        };
         assert!(
             net.transient_with(bad_spec, NewtonOptions::default())
                 .is_err(),
             "{bad_spec:?}"
         );
     }
+
+    // Such small errors are below the rounding, so no step would pass.
+    let spec = TranSpec {
+        step: Time::from_base(1e-6),
+        stop: Time::from_base(1e-3),
+        start: Time::from_base(0.),
+        max_step: None,
+    };
+    for accuracy in [
+        TransientAccuracy {
+            voltage_absolute: volt(1e-300),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            current_absolute: amp(0.),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            relative: Dimensionless::from_base(1e-13),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            relative: Dimensionless::from_base(f64::NAN),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            net.transient_within(spec, NewtonOptions::default(), accuracy),
+            Err(NonlinearError::Transient(TranError::Accuracy))
+        ));
+    }
+
+    let fast = parse("V1 a 0 PULSE(0 5 0 0 0 1f 2f)\nR1 a 0 1\n.tran 1u 1u").unwrap();
+    assert!(matches!(
+        NonlinearCircuit::new(fast).transient(NewtonOptions::default()),
+        Err(NonlinearError::Transient(TranError::Period(name))) if *name == *"V1"
+    ));
 
     // 4. Budget exhaustion fails closed with Convergence.
     let mut net_hard =

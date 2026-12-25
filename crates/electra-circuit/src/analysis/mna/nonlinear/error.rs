@@ -1,5 +1,5 @@
 use super::MnaError;
-use crate::{SourceValue, TranError};
+use crate::{SourceValue, Time, TranError};
 use std::fmt;
 
 /// Failure to build or solve a nonlinear circuit.
@@ -21,8 +21,10 @@ pub enum NonlinearError {
     Point(SourceValue, Box<NonlinearError>),
     /// Invalid or unknown independent source specified for an excitation.
     Source(String),
-    /// Failure during nonlinear transient integration.
+    /// Transient analysis that could not begin.
     Transient(TranError),
+    /// Failure at one instant of a transient analysis.
+    Instant(Time, Box<NonlinearError>),
 }
 
 impl fmt::Display for NonlinearError {
@@ -37,6 +39,7 @@ impl fmt::Display for NonlinearError {
             Self::Point(value, e) => write!(f, "sweep failed at {value}: {e}"),
             Self::Source(msg) => f.write_str(msg),
             Self::Transient(e) => e.fmt(f),
+            Self::Instant(t, e) => write!(f, "transient failed at {} s: {e}", t.into_base()),
         }
     }
 }
@@ -45,7 +48,7 @@ impl std::error::Error for NonlinearError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Linear(e) => Some(e),
-            Self::Point(_, e) => Some(e),
+            Self::Point(_, e) | Self::Instant(_, e) => Some(e),
             Self::Transient(e) => Some(e),
             _ => None,
         }

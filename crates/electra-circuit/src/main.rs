@@ -1,7 +1,7 @@
 //! Command-line DC operating-point, transfer and transient analysis.
 mod cli;
 use cli::{Mode, Request, Solver};
-use electra_circuit::{DcResult, direct::SparseLu};
+use electra_circuit::{DcResult, Transient, direct::SparseLu};
 use std::{
     env,
     io::{self, Write},
@@ -44,6 +44,27 @@ fn write_direct(out: &mut impl Write, result: &electra_circuit::MnaPoint<'_>) ->
     write_mna(out, result, format_args!("sparse LU"))
 }
 
+fn write_transient(out: &mut impl Write, run: &Transient) -> io::Result<()> {
+    writeln!(
+        out,
+        "# transient: {} samples, step {:.9e} s",
+        run.samples.len(),
+        run.step.into_base()
+    )?;
+    for sample in &run.samples {
+        let t = sample.time.into_base();
+        for (name, volts) in &sample.volts {
+            let volts = volts.into_base();
+            writeln!(out, "t = {t:.9e} s; V({name}) = {volts:.9e} V")?;
+        }
+        for (name, amperes) in &sample.amperes {
+            let amperes = amperes.into_base();
+            writeln!(out, "t = {t:.9e} s; I({name}) = {amperes:.9e} A")?;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "ac-matrix") {
@@ -56,78 +77,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let circuit = electra_circuit::parse_file(request.path)?;
     cli::note_title(circuit.title());
     let mut out = io::BufWriter::new(io::stdout().lock());
-    if request.mode == Mode::Tran {
-        // The transient runs the deck's own .tran request; the DC solver
-        // selection does not apply to it.
-        let run = circuit.transient()?;
-        writeln!(
-            out,
-            "# transient: {} samples, step {:.9e} s",
-            run.samples.len(),
-            run.step.into_base()
-        )?;
-        for sample in &run.samples {
-            let t = sample.time.into_base();
-            for (name, volts) in &sample.volts {
-                writeln!(
-                    out,
-                    "t = {t:.9e} s; V({name}) = {:.9e} V",
-                    volts.into_base()
-                )?;
+    let settings = request.settings;
+    match request.mode {
+        Mode::Tran => write_transient(&mut out, &circuit.transient_within(settings.accuracy()?)?)?,
+        Mode::OperatingPoint => match settings.select(circuit.requires_mna())? {
+            Solver::Reduced(options) => write_point(&mut out, &circuit.operating_point(options)?)?,
+            Solver::Mna(options) => write_krylov(&mut out, &circuit.operating_point_mna(options)?)?,
+            Solver::Direct(options) => write_direct(
+                &mut out,
+                &circuit.operating_point_direct::<SparseLu>(options)?,
+            )?,
+        },
+        Mode::Sweep => match settings.select(circuit.requires_mna())? {
+            Solver::Reduced(options) => {
+                let mut sweep = circuit.dc_sweep(options)?;
+                let name = sweep.source_name();
+                while let Some(sample) = sweep.next_point()? {
+                    writeln!(out, "{name} = {}", sample.excitation)?;
+                    write_point(&mut out, sample.result)?;
+                }
             }
-            for (name, amperes) in &sample.amperes {
-                writeln!(
-                    out,
-                    "t = {t:.9e} s; I({name}) = {:.9e} A",
-                    amperes.into_base()
-                )?;
+            Solver::Mna(options) => {
+                let mut sweep = circuit.dc_sweep_mna(options)?;
+                let name = sweep.source_name();
+                while let Some(sample) = sweep.next_point()? {
+                    writeln!(out, "{name} = {}", sample.excitation)?;
+                    write_krylov(&mut out, sample.result)?;
+                }
             }
-        }
-        out.flush()?;
-        return Ok(());
+            Solver::Direct(options) => {
+                let mut sweep = circuit.dc_sweep_direct::<SparseLu>(options)?;
+                let name = sweep.source_name();
+                while let Some(sample) = sweep.next_point()? {
+                    writeln!(out, "{name} = {}", sample.excitation)?;
+                    write_direct(&mut out, sample.result)?;
+                }
+            }
+        },
     }
-    match (
-        request.mode,
-        request.settings.select(circuit.requires_mna())?,
-    ) {
-        (Mode::Tran, _) => unreachable!("tran mode returns before solver selection"),
-        (Mode::OperatingPoint, Solver::Reduced(options)) => {
-            write_point(&mut out, &circuit.operating_point(options)?)?
-        }
-        (Mode::Sweep, Solver::Reduced(options)) => {
-            let mut sweep = circuit.dc_sweep(options)?;
-            let name = sweep.source_name();
-            while let Some(sample) = sweep.next_point()? {
-                writeln!(out, "{name} = {}", sample.excitation)?;
-                write_point(&mut out, sample.result)?;
-            }
-        }
-        (Mode::OperatingPoint, Solver::Mna(options)) => {
-            write_krylov(&mut out, &circuit.operating_point_mna(options)?)?
-        }
-        (Mode::Sweep, Solver::Mna(options)) => {
-            let mut sweep = circuit.dc_sweep_mna(options)?;
-            let name = sweep.source_name();
-            while let Some(sample) = sweep.next_point()? {
-                writeln!(out, "{name} = {}", sample.excitation)?;
-                write_krylov(&mut out, sample.result)?;
-            }
-        }
-        (Mode::OperatingPoint, Solver::Direct(options)) => write_direct(
-            &mut out,
-            &circuit.operating_point_direct::<SparseLu>(options)?,
-        )?,
-        (Mode::Sweep, Solver::Direct(options)) => {
-            let mut sweep = circuit.dc_sweep_direct::<SparseLu>(options)?;
-            let name = sweep.source_name();
-            while let Some(sample) = sweep.next_point()? {
-                writeln!(out, "{name} = {}", sample.excitation)?;
-                write_direct(&mut out, sample.result)?;
-            }
-        }
-    }
-    out.flush()?;
-    Ok(())
+    Ok(out.flush()?)
 }
 fn main() -> ExitCode {
     match run() {

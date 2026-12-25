@@ -62,9 +62,10 @@ pub fn room() -> BipolarSpec {
 
 /// Linear parts of an ngspice deck, with its sweep if it has one.
 pub fn linear(deck: &str) -> Circuit {
-    let cards = deck.lines().skip(1).filter(|line| {
+    let cards = deck.lines().skip(1).take_while(|line| *line != ".control");
+    let cards = cards.filter(|line| {
         let kind = line.as_bytes().first().map(u8::to_ascii_uppercase);
-        kind.is_some_and(|kind| b"RVIE".contains(&kind))
+        kind.is_some_and(|kind| b"RCLVIE".contains(&kind))
     });
     let sweep = deck.lines().find(|line| line.starts_with("dc "));
     let sweep = sweep.map_or(String::new(), |sweep| format!(".{sweep}"));

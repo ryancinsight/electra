@@ -1,9 +1,11 @@
 //! Solutions of one circuit with other values of its linear parts.
+use super::circuit::Closed;
 use super::solve::{Iterate, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint};
 use crate::analysis::excitation::CurrentSum;
 use crate::analysis::mna::direct::sparse::Replay;
 use crate::device::Controlled;
+use crate::semiconductor::{DiodeModel, PowerMosfet};
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element};
 use athena_core::LinearOperator;
 
@@ -28,8 +30,8 @@ pub(crate) struct Slope {
 /// Solver that starts every variation from the nominal solution, so that its result does
 /// not depend on the variations before it.
 pub(crate) struct Varied<'c, 'm> {
-    net: &'c NonlinearCircuit<'m>,
-    session: Session<'c, 'm>,
+    net: &'c Closed<'m>,
+    session: Session<'c, 'm, &'m DiodeModel, &'m PowerMosfet>,
     start: Iterate,
     nominal_factor: Option<Replay>,
     /// Voltage-defined branch of each part that has one.
@@ -45,6 +47,7 @@ impl<'c, 'm> Varied<'c, 'm> {
         net: &'c NonlinearCircuit<'m>,
         options: NewtonOptions,
     ) -> Result<Self, NonlinearError> {
+        let net = &net.net;
         let circuit = &net.circuit;
         let mut session = Session::new(net, options, None)?;
         let sums = vec![CurrentSum::default(); circuit.names.len()];
@@ -77,9 +80,7 @@ impl<'c, 'm> Varied<'c, 'm> {
     /// The first solution came from the resting devices and can have another order. The bits
     /// of a variation follow from this order, so it has to be the same one every time.
     fn reorder(&mut self) -> Result<(), NonlinearError> {
-        let sources_changed =
-            self.set((0..self.net.circuit.parts.len()).map(|part| (part, [1., 0.])));
-        self.session.refresh(sources_changed)?;
+        self.set((0..self.net.circuit.parts.len()).map(|part| (part, [1., 0.])))?;
         self.session.factor = None;
         self.session.now.clone_from(&self.start);
         self.session.run(None)?;
@@ -115,8 +116,7 @@ impl<'c, 'm> Varied<'c, 'm> {
             }
             self.session.reordered = false;
         }
-        let sources_changed = self.set(changes);
-        self.session.refresh(sources_changed)?;
+        self.set(changes)?;
         self.session.now.clone_from(&self.start);
         let Err(lost) = self.session.run(None) else {
             return Ok(());
@@ -127,9 +127,10 @@ impl<'c, 'm> Varied<'c, 'm> {
         self.session.run(None).map_err(|_| lost)
     }
 
-    fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) -> bool {
+    /// Take the changes into the equations.
+    fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) -> Result<(), MnaError> {
         let Some((values, _)) = &mut self.session.values else {
-            return false;
+            return Ok(());
         };
         let nominal = &self.net.circuit;
         let mut sources_changed = false;
@@ -157,7 +158,11 @@ impl<'c, 'm> Varied<'c, 'm> {
                 _ => unreachable!("values keep the kind of each part"),
             }
         }
-        sources_changed
+        self.session.refresh_matrix()?;
+        if sources_changed {
+            self.session.refresh_sources()?;
+        }
+        Ok(())
     }
 
     /// Derivatives of an output at the last solution, by one solution of the transposed

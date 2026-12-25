@@ -1,420 +1,346 @@
-//! Trapezoidal companion system assembly for the transient solver.
+//! Equations `C x' + G x = s` of a circuit and the factors of its implicit steps.
+//!
+//! `G` is the normalized system of the DC analyses. A capacitor or an inductor adds its
+//! value to `C` in the rows of that system. An unknown is the potential of a node or the
+//! current of a branch with a defined voltage; it is stored if `C` has an entry in its
+//! column. Rows and columns leave out the reference.
+use super::{TranError, scheme::GAMMA, ties::Ties};
+use crate::{
+    Circuit, Element, MnaError, MnaOptions,
+    analysis::mna::{
+        System,
+        direct::sparse::{Pattern, Replay, Rows},
+    },
+    constraints::Groups,
+};
 
-use super::solve::TranError;
-use crate::analysis::mna::direct::sparse::Pattern;
-use crate::{Circuit, Element, Part, device::Controlled, netlist::waveform::Defaults};
+/// Largest number of factors that are kept. A run mostly returns to a few step sizes.
+const KEPT: usize = 8;
+/// Relative difference of steps that is rounding of the time.
+const ROUNDING: f64 = 1e-9;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Method {
-    Trapezoidal,
-    BackwardEuler,
+struct Factor {
+    step: f64,
+    lu: Replay,
+    /// Factors of the rows and of the columns of the matrix that `lu` holds.
+    scales: [Vec<f64>; 2],
+    used: u64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct Step {
-    pub(super) h: f64,
-    pub(super) method: Method,
+impl Factor {
+    /// `x` for a right-hand side, which gets the scales of the rows.
+    fn solve(&mut self, rhs: &mut [f64], x: &mut [f64]) {
+        let [rows, columns] = &self.scales;
+        rhs.iter_mut().zip(rows).for_each(|(b, row)| *b *= row);
+        self.lu.solve(rhs, x);
+        x.iter_mut()
+            .zip(columns)
+            .for_each(|(x, column)| *x *= column);
+    }
 }
 
-impl Step {
-    fn scale(self) -> f64 {
-        match self.method {
-            Method::Trapezoidal => 2. / self.h,
-            Method::BackwardEuler => 1. / self.h,
+pub(super) struct Equations {
+    pub conduction: Rows,
+    pub storage: Rows,
+    /// One for a stored unknown and zero for any other.
+    pub stored: Vec<f64>,
+    /// Unknowns whose difference is the voltage of a capacitor or the current of an inductor.
+    /// The second one lies outside for the reference and for an inductor.
+    pub stores: Vec<[usize; 2]>,
+    /// Volt or ampere for one unit of each unknown and of each row.
+    pub units: Vec<f64>,
+    rows: Vec<f64>,
+    /// Number of unknowns that are potentials.
+    pub nodes: usize,
+    /// Whether a capacitor or an inductor can take its rate from a source and not from the
+    /// state: a loop of capacitors and voltage sources, or a cut of inductors and current
+    /// sources.
+    pub implied: bool,
+    ties: Ties,
+    /// Holds the entries of `G` in the rows and columns of `ties`; those of `C` follow for
+    /// each step.
+    matrix: Pattern,
+    stamps: Vec<f64>,
+    /// `C` in the rows and columns of `ties`.
+    tied: Rows,
+    factors: Vec<Factor>,
+    clock: u64,
+    /// Scales of the matrix, and scratch space for a scaled right-hand side.
+    scales: [Vec<f64>; 2],
+    scaled: Vec<f64>,
+    /// Remainder of a solution and its correction.
+    remainder: [Vec<f64>; 2],
+}
+
+/// Visit the entries of `C` by row and column.
+fn store(circuit: &Circuit, system: &System, mut emit: impl FnMut(usize, usize, f64)) {
+    let nodes = system.node_count() - 1;
+    let mut branches = (nodes..).zip(&system.sources).peekable();
+    for (index, part) in circuit.parts.iter().enumerate() {
+        let branch = branches.next_if(|(_, source)| source.part == index);
+        match (part.element, branch) {
+            (Element::Capacitor { farads }, _) => {
+                let ends = [(part.positive, 1.), (part.negative, -1.)];
+                for (row, sign) in ends.into_iter().filter(|end| end.0 != 0) {
+                    let share = sign * farads.into_base() / system.unit(row);
+                    for (column, sign) in ends.into_iter().filter(|end| end.0 != 0) {
+                        emit(row - 1, column - 1, sign * share);
+                    }
+                }
+            }
+            (Element::Inductor { henries }, Some((row, source))) => {
+                emit(
+                    row,
+                    row,
+                    -henries.into_base() * source.current_unit.into_base(),
+                );
+            }
+            _ => (),
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct State {
-    pub(super) volts: f64,
-    pub(super) amperes: f64,
+/// `G` and `C`.
+fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Rows, Rows), MnaError> {
+    let mut conduction = Pattern::new(order, |add| {
+        system.coefficients(|row, column, _| add(row - 1, column - 1));
+    })?;
+    system.coefficients(|_, _, value| conduction.add(value));
+    let mut storage = Pattern::new(order, |add| {
+        store(circuit, system, |row, column, _| add(row, column));
+    })?;
+    store(circuit, system, |_, _, value| storage.add(value));
+    Ok((conduction.rows()?, storage.rows()?))
 }
 
-pub(super) fn node(node: usize) -> Option<usize> {
-    (node != 0).then(|| node - 1)
-}
-
-pub(super) struct System {
-    /// Branch (voltage-defined) part indices, in deck order.
-    pub(super) branches: Vec<usize>,
-    /// Branch slot index per part index (`usize::MAX` when not voltage-defined).
-    branch_of_part: Vec<usize>,
-    pub(super) nodes: usize,
-}
-
-impl System {
-    pub(super) fn new(circuit: &Circuit) -> Self {
-        let mut branches = Vec::new();
-        let mut branch_of_part = vec![usize::MAX; circuit.parts.len()];
+impl Equations {
+    pub fn new(circuit: &Circuit, system: &System) -> Result<Self, TranError> {
+        let nodes = system.node_count() - 1;
+        let order = nodes + system.sources.len();
+        let (conduction, storage) = split(circuit, system, order)?;
+        let ties = Ties::new(circuit, system, order);
+        let entries = ties.conduction(system);
+        let kept = |row, column| ties.keeps(row) && ties.keeps(column);
+        let mut stamps = Vec::new();
+        let mut matrix = Pattern::new(order, |add| {
+            entries
+                .iter()
+                .for_each(|&(row, column, _)| add(row, column));
+            store(circuit, system, |row, column, value| {
+                if kept(row, column) {
+                    add(row, column);
+                    stamps.push(value);
+                }
+            });
+        })?;
+        entries.iter().for_each(|_| matrix.add(0.));
+        stamps.iter().for_each(|&value| matrix.add(value));
+        let tied = matrix.rows()?;
+        matrix.clear();
+        entries.iter().for_each(|&(.., value)| matrix.add(value));
+        matrix.hold();
+        let mut stored = vec![0.; order];
+        store(circuit, system, |_, column, _| stored[column] = 1.);
+        let mut branches = (nodes..).zip(&system.sources).peekable();
+        let mut stores = Vec::new();
         for (index, part) in circuit.parts.iter().enumerate() {
-            if circuit.voltage_output(part) {
-                branch_of_part[index] = branches.len();
-                branches.push(index);
+            let branch = branches.next_if(|(_, source)| source.part == index);
+            match (part.element, branch) {
+                (Element::Capacitor { .. }, _) => {
+                    // The number of the reference wraps to the largest one.
+                    let ends = [part.positive, part.negative];
+                    stores.push(ends.map(|node| node.wrapping_sub(1)));
+                }
+                (Element::Inductor { .. }, Some((column, _))) => {
+                    stores.push([column, usize::MAX]);
+                }
+                _ => (),
             }
         }
-        Self {
-            branches,
-            branch_of_part,
-            nodes: circuit.names.len() - 1,
+        let branch_units = system.sources.iter().map(|s| s.current_unit.into_base());
+        let potential = std::iter::repeat_n(1., nodes);
+        let currents = (1..=nodes).map(|node| system.unit(node));
+        let drops = (0..system.sources.len()).map(|branch| system.output_weight(branch).recip());
+        Ok(Self {
+            conduction,
+            storage,
+            stored,
+            stores,
+            units: potential.chain(branch_units).collect(),
+            rows: currents.chain(drops).collect(),
+            nodes,
+            implied: implied(circuit),
+            ties,
+            matrix,
+            stamps,
+            tied,
+            factors: Vec::new(),
+            clock: 0,
+            scales: [vec![1.; order], vec![1.; order]],
+            scaled: vec![0.; order],
+            remainder: [vec![0.; order], vec![0.; order]],
+        })
+    }
+
+    pub fn order(&self) -> usize {
+        self.stored.len()
+    }
+
+    /// Position of the factor for the implicit stages of a step, and the step that it was
+    /// made for, which differs from the given one by rounding at most.
+    pub fn prepare(&mut self, step: f64) -> Result<(usize, f64), TranError> {
+        self.clock += 1;
+        let known = |f: &Factor| (f.step - step).abs() <= ROUNDING * step;
+        let at = match self.factors.iter().position(known) {
+            Some(at) => at,
+            None => self.make(step)?,
+        };
+        let factor = &mut self.factors[at];
+        factor.used = self.clock;
+        Ok((at, factor.step))
+    }
+
+    /// Make the factor for a new step in place of the one that was not used for longest.
+    fn make(&mut self, step: f64) -> Result<usize, TranError> {
+        self.matrix.restore();
+        for value in &self.stamps {
+            self.matrix.add(value / (GAMMA * step));
+        }
+        let [rows, columns] = &mut self.scales;
+        self.matrix.balance(rows, columns);
+        if self.factors.len() < KEPT {
+            let lu = match self.factors.last() {
+                Some(other) => other.lu.clone(),
+                None => Replay::new(&self.matrix)?,
+            };
+            self.factors.push(Factor {
+                step,
+                lu,
+                scales: self.scales.clone(),
+                used: 0,
+            });
+        }
+        let ages = self.factors.iter().map(|f| f.used).enumerate();
+        let at = ages.min_by_key(|age| age.1).map_or(0, |age| age.0);
+        let factor = &mut self.factors[at];
+        // No step matches until the values are complete.
+        factor.step = f64::NAN;
+        if !factor.lu.refresh(&self.matrix) {
+            factor.lu = Replay::new(&self.matrix)?;
+        }
+        factor.scales.clone_from(&self.scales);
+        factor.step = step;
+        Ok(at)
+    }
+
+    /// Solve `(G + C / (GAMMA * step)) x = rhs` with a prepared factor.
+    pub fn solve(&mut self, factor: usize, rhs: &[f64], x: &mut [f64]) {
+        self.scaled.copy_from_slice(rhs);
+        self.ties.gather(&mut self.scaled);
+        self.factors[factor].solve(&mut self.scaled, x);
+        self.ties.spread(x);
+    }
+
+    /// Solve as [`Self::solve`] and correct the solution once. Returns whether the correction
+    /// was small, so that what is left of the error no longer matters.
+    pub fn solve_closely(&mut self, factor: usize, rhs: &[f64], x: &mut [f64]) -> bool {
+        /// Largest correction of a potential or current over the largest one of its kind.
+        const SMALL: f64 = 1e-4;
+        let [rest, change] = &mut self.remainder;
+        let factor = &mut self.factors[factor];
+        rest.copy_from_slice(rhs);
+        self.ties.gather(rest);
+        factor.solve(rest, x);
+        change.copy_from_slice(x);
+        self.ties.spread(change);
+        rest.copy_from_slice(rhs);
+        self.conduction.subtract(change, rest);
+        self.ties.gather(rest);
+        let rate = (GAMMA * factor.step).recip();
+        self.tied.add_multiple(-rate, x, rest);
+        factor.solve(rest, change);
+        x.iter_mut().zip(&*change).for_each(|(x, d)| *x += *d);
+        let largest = |v: &[f64]| v.iter().fold(0_f64, |most, v| most.max(v.abs()));
+        let small = {
+            let (x, change) = (x.split_at(self.nodes), change.split_at(self.nodes));
+            largest(change.0) <= SMALL * largest(x.0) && largest(change.1) <= SMALL * largest(x.1)
+        };
+        self.ties.spread(x);
+        small
+    }
+
+    /// Set `out` to a multiple of `x`, with zero for the unknowns that are not stored.
+    pub fn take_stored(&self, out: &mut [f64], factor: f64, x: &[f64]) {
+        for ((out, x), stored) in out.iter_mut().zip(x).zip(&self.stored) {
+            *out = factor * x * stored;
         }
     }
 
-    pub(super) fn dim(&self) -> usize {
-        self.nodes + self.branches.len()
-    }
-
-    #[inline]
-    pub(super) fn branch(&self, part: usize) -> usize {
-        self.nodes + self.branch_of_part[part]
-    }
-}
-
-fn emit_conductance(x: usize, y: usize, g: f64, emit: &mut impl FnMut(usize, usize, f64)) {
-    if let Some(i) = node(x) {
-        emit(i, i, g);
-        if let Some(j) = node(y) {
-            emit(i, j, -g);
+    /// Add a multiple of the stored unknowns of `x` to `sum`.
+    pub fn add_stored(&self, sum: &mut [f64], factor: f64, x: &[f64]) {
+        for ((sum, x), stored) in sum.iter_mut().zip(x).zip(&self.stored) {
+            *sum += factor * x * stored;
         }
     }
-    if let Some(j) = node(y) {
-        emit(j, j, g);
-        if let Some(i) = node(x) {
-            emit(j, i, -g);
-        }
-    }
-}
 
-fn visit_matrix(
-    circuit: &Circuit,
-    system: &System,
-    step: Option<Step>,
-    mut emit: impl FnMut(usize, usize, f64),
-) {
-    for (index, part) in circuit.parts.iter().enumerate() {
-        let (x, y) = (part.positive, part.negative);
-        match part.element {
-            Element::Resistor { branch } => {
-                let g = circuit.branches[branch].conductance.into_base();
-                emit_conductance(x, y, g, &mut emit);
-            }
-            Element::Capacitor { farads } => {
-                let g = step.map_or(0., |s| s.scale() * farads.into_base());
-                emit_conductance(x, y, g, &mut emit);
-            }
-            Element::Voltage { .. } | Element::Inductor { .. } => {
-                let row = system.branch(index);
-                if let Some(i) = node(x) {
-                    emit(row, i, 1.);
-                    emit(i, row, 1.);
-                }
-                if let Some(j) = node(y) {
-                    emit(row, j, -1.);
-                    emit(j, row, -1.);
-                }
-                if let Element::Inductor { henries } = &part.element {
-                    let r = step.map_or(0., |s| -s.scale() * henries.into_base());
-                    emit(row, row, r);
-                }
-            }
-            Element::Current { .. } => {}
-            Element::Controlled(law) => {
-                let law = circuit.controlled[law];
-                match law {
-                    Controlled::VoltageGain([c, d], gain) => {
-                        let row = system.branch(index);
-                        if let Some(i) = node(x) {
-                            emit(row, i, 1.);
-                            emit(i, row, 1.);
-                        }
-                        if let Some(j) = node(y) {
-                            emit(row, j, -1.);
-                            emit(j, row, -1.);
-                        }
-                        if let Some(i) = node(c) {
-                            emit(row, i, -gain.into_base());
-                        }
-                        if let Some(j) = node(d) {
-                            emit(row, j, gain.into_base());
-                        }
-                    }
-                    Controlled::Transresistance(source, ohms) => {
-                        let row = system.branch(index);
-                        if let Some(i) = node(x) {
-                            emit(row, i, 1.);
-                            emit(i, row, 1.);
-                        }
-                        if let Some(j) = node(y) {
-                            emit(row, j, -1.);
-                            emit(j, row, -1.);
-                        }
-                        emit(row, system.nodes + source, -ohms.into_base());
-                    }
-                    Controlled::Transconductance([c, d], siemens) => {
-                        let g = siemens.into_base();
-                        if let Some(i) = node(x) {
-                            if let Some(k) = node(c) {
-                                emit(i, k, g);
-                            }
-                            if let Some(k) = node(d) {
-                                emit(i, k, -g);
-                            }
-                        }
-                        if let Some(j) = node(y) {
-                            if let Some(k) = node(c) {
-                                emit(j, k, -g);
-                            }
-                            if let Some(k) = node(d) {
-                                emit(j, k, g);
-                            }
-                        }
-                    }
-                    Controlled::CurrentGain(source, gain) => {
-                        let column = system.nodes + source;
-                        if let Some(i) = node(x) {
-                            emit(i, column, gain.into_base());
-                        }
-                        if let Some(j) = node(y) {
-                            emit(j, column, -gain.into_base());
-                        }
-                    }
-                }
-            }
+    /// Overwrite `out`, which holds the sources, with what `x` and its slope leave of them.
+    /// Returns the largest remainder of a node in ampere and of a branch in volt, and
+    /// whether every equation passes. `sizes` is scratch space.
+    pub fn balance(
+        &self,
+        x: &[f64],
+        slope: Option<&[f64]>,
+        out: &mut [f64],
+        sizes: &mut [f64],
+        limits: MnaOptions,
+    ) -> ([f64; 2], bool) {
+        for (size, value) in sizes.iter_mut().zip(&*out) {
+            *size = value.abs();
         }
-    }
-}
-
-/// Build the shared sparsity pattern covering DC, trapezoidal, and backward-Euler systems.
-pub(super) fn pattern(circuit: &Circuit, system: &System) -> Result<Pattern, TranError> {
-    Pattern::new(system.dim(), |add| {
-        visit_matrix(circuit, system, None, |row, col, _| add(row, col));
-    })
-    .map_err(|_| TranError::Singular)
-}
-
-/// Stamp numeric values into `pattern` for `step` (`None` = DC, `Some` = companion).
-pub(super) fn stamp_values(
-    circuit: &Circuit,
-    system: &System,
-    step: Option<Step>,
-    pattern: &mut Pattern,
-) {
-    pattern.clear();
-    visit_matrix(circuit, system, step, |_, _, value| pattern.add(value));
-}
-
-/// Fill `rhs` at time `t`: independent sources at their value at `t`,
-/// plus companion history terms in a stepped system.
-pub(super) fn excite_into(
-    circuit: &Circuit,
-    system: &System,
-    step: Option<Step>,
-    t: f64,
-    states: &[State],
-    defaults: Defaults,
-    rhs: &mut [f64],
-) {
-    rhs.fill(0.);
-    let inject = |rhs: &mut [f64], x: usize, y: usize, current: f64| {
-        if let Some(i) = node(x) {
-            rhs[i] -= current;
+        self.conduction.subtract_sized(x, out, sizes);
+        if let Some(slope) = slope {
+            self.storage.subtract_sized(slope, out, sizes);
         }
-        if let Some(j) = node(y) {
-            rhs[j] += current;
+        let absolute = [
+            limits.current_absolute.into_base(),
+            limits.voltage_absolute.into_base(),
+        ];
+        let relative = limits.relative.into_base();
+        let (mut worst, mut passes) = ([0_f64; 2], true);
+        for (row, ((rest, size), unit)) in out.iter().zip(sizes).zip(&self.rows).enumerate() {
+            let kind = usize::from(row >= self.nodes);
+            let rest = rest.abs() * unit;
+            worst[kind] = worst[kind].max(rest);
+            passes &= rest <= absolute[kind] + relative * *size * unit;
         }
-    };
-    for (index, part) in circuit.parts.iter().enumerate() {
-        let (x, y) = (part.positive, part.negative);
-        match part.element {
-            Element::Voltage { .. } => {
-                rhs[system.branch(index)] = source(circuit, part, t, defaults);
-            }
-            Element::Current { .. } => {
-                let current = source(circuit, part, t, defaults);
-                inject(rhs, x, y, current);
-            }
-            Element::Capacitor { farads } => {
-                if let Some(step) = step {
-                    let state = states[index];
-                    let g = step.scale() * farads.into_base();
-                    let history = match step.method {
-                        Method::Trapezoidal => g * state.volts + state.amperes,
-                        Method::BackwardEuler => g * state.volts,
-                    };
-                    // i_next = g·v_next − history, so the Norton source
-                    // in parallel with the companion conductance carries
-                    // −history from the first terminal to the second.
-                    inject(rhs, x, y, -history);
-                }
-            }
-            Element::Inductor { henries } => {
-                if let Some(step) = step {
-                    let state = states[index];
-                    let r = step.scale() * henries.into_base();
-                    rhs[system.branch(index)] = match step.method {
-                        Method::Trapezoidal => -(r * state.amperes + state.volts),
-                        Method::BackwardEuler => -(r * state.amperes),
-                    };
-                }
-            }
-            _ => {}
-        }
+        (worst, passes)
     }
 }
 
-/// Physical KCL current residual and branch-voltage residual for a solved vector `x`.
-/// Returns `(max_kcl, max_branch, passed)` where `passed` checks against MNA physical tolerances.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn residual_into(
-    circuit: &Circuit,
-    system: &System,
-    step: Option<Step>,
-    t: f64,
-    states: &[State],
-    defaults: Defaults,
-    x: &[f64],
-    i_abs: f64,
-    v_abs: f64,
-    rel: f64,
-    kcl: &mut [f64],
-    incident: &mut [f64],
-) -> (f64, f64, bool) {
-    let nodes = system.nodes;
-    kcl.fill(0.);
-    incident.fill(0.);
-    let mut add_node = |n: usize, current: f64| {
-        if let Some(i) = node(n) {
-            kcl[i] += current;
-            incident[i] += current.abs();
-        }
-    };
-    let v_at = |n: usize| -> f64 { node(n).map_or(0., |i| x[i]) };
-    let mut max_v = 0_f64;
-    let mut ok = true;
-
-    for (index, part) in circuit.parts.iter().enumerate() {
-        let (p, n) = (part.positive, part.negative);
-        let dv = v_at(p) - v_at(n);
-        match part.element {
-            Element::Resistor { branch } => {
-                let i = dv * circuit.branches[branch].conductance.into_base();
-                add_node(p, i);
-                add_node(n, -i);
-            }
-            Element::Capacitor { farads } => {
-                if let Some(step) = step {
-                    let g = step.scale() * farads.into_base();
-                    let state = states[index];
-                    let history = match step.method {
-                        Method::Trapezoidal => g * state.volts + state.amperes,
-                        Method::BackwardEuler => g * state.volts,
-                    };
-                    let i = g * dv - history;
-                    add_node(p, i);
-                    add_node(n, -i);
-                }
-            }
-            Element::Current { .. } => {
-                let i = source(circuit, part, t, defaults);
-                add_node(p, i);
-                add_node(n, -i);
-            }
-            Element::Voltage { .. } => {
-                let i_b = x[system.branch(index)];
-                add_node(p, i_b);
-                add_node(n, -i_b);
-                let target = source(circuit, part, t, defaults);
-                let err = (dv - target).abs();
-                let scale = v_at(p).abs() + v_at(n).abs() + target.abs();
-                max_v = max_v.max(err);
-                if err > v_abs + rel * scale {
-                    ok = false;
-                }
-            }
-            Element::Inductor { henries } => {
-                let i_b = x[system.branch(index)];
-                add_node(p, i_b);
-                add_node(n, -i_b);
-                let (target, scale_extra) = if let Some(step) = step {
-                    let state = states[index];
-                    let r = step.scale() * henries.into_base();
-                    let t_val = match step.method {
-                        Method::Trapezoidal => r * (i_b - state.amperes) - state.volts,
-                        Method::BackwardEuler => r * (i_b - state.amperes),
-                    };
-                    (
-                        t_val,
-                        r * (i_b.abs() + state.amperes.abs()) + state.volts.abs(),
-                    )
-                } else {
-                    (0., 0.)
-                };
-                let err = (dv - target).abs();
-                let scale = v_at(p).abs() + v_at(n).abs() + scale_extra;
-                max_v = max_v.max(err);
-                if err > v_abs + rel * scale {
-                    ok = false;
-                }
-            }
-            Element::Controlled(law) => match circuit.controlled[law] {
-                Controlled::VoltageGain([c, d], gain) => {
-                    let i_b = x[system.branch(index)];
-                    add_node(p, i_b);
-                    add_node(n, -i_b);
-                    let target = gain.into_base() * (v_at(c) - v_at(d));
-                    let err = (dv - target).abs();
-                    let scale = v_at(p).abs() + v_at(n).abs() + target.abs();
-                    max_v = max_v.max(err);
-                    if err > v_abs + rel * scale {
-                        ok = false;
-                    }
-                }
-                Controlled::Transresistance(src, ohms) => {
-                    let i_b = x[system.branch(index)];
-                    add_node(p, i_b);
-                    add_node(n, -i_b);
-                    let target = ohms.into_base() * x[nodes + src];
-                    let err = (dv - target).abs();
-                    let scale = v_at(p).abs() + v_at(n).abs() + target.abs();
-                    max_v = max_v.max(err);
-                    if err > v_abs + rel * scale {
-                        ok = false;
-                    }
-                }
-                Controlled::Transconductance([c, d], g) => {
-                    let i = g.into_base() * (v_at(c) - v_at(d));
-                    add_node(p, i);
-                    add_node(n, -i);
-                }
-                Controlled::CurrentGain(src, gain) => {
-                    let i = gain.into_base() * x[nodes + src];
-                    add_node(p, i);
-                    add_node(n, -i);
-                }
-            },
-        }
-    }
-
-    let mut max_i = 0_f64;
-    for (r, inc) in kcl.iter().zip(incident.iter()) {
-        let r = r.abs();
-        max_i = max_i.max(r);
-        if r > i_abs + rel * inc {
-            ok = false;
-        }
-    }
-    (max_i, max_v, ok)
+/// Voltage or current of a storing part, from the unknowns.
+pub(super) fn across([a, b]: [usize; 2], x: &[f64]) -> f64 {
+    x.get(a).unwrap_or(&0.) - x.get(b).unwrap_or(&0.)
 }
 
-/// A source's value at time `t`: its waveform when it carries one, its
-/// DC value otherwise.
-pub(super) fn source(circuit: &Circuit, part: &Part, t: f64, defaults: Defaults) -> f64 {
-    if let Some(waveform) = part.waveform {
-        return circuit.waveforms[waveform].at(t, defaults);
+/// See [`Equations::implied`]. True for every circuit that has such a loop or cut, and for
+/// some others.
+fn implied(circuit: &Circuit) -> bool {
+    if !circuit.controlled.is_empty() {
+        return true;
     }
-    match part.element {
-        Element::Voltage { volts } => volts.into_base(),
-        Element::Current { amperes } => amperes.into_base(),
-        _ => 0.,
+    let mut loops = Groups::new(circuit, |e| matches!(e, Element::Voltage { .. }));
+    let capacitors = circuit
+        .parts
+        .iter()
+        .filter(|p| matches!(p.element, Element::Capacitor { .. }));
+    if capacitors
+        .map(|p| loops.join(p.positive, p.negative))
+        .any(|joined| !joined)
+    {
+        return true;
     }
+    let mut cuts = Groups::new(circuit, |e| {
+        !matches!(e, Element::Inductor { .. } | Element::Current { .. })
+    });
+    (1..circuit.names.len()).any(|node| cuts.join(0, node))
 }

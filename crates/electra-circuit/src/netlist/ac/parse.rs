@@ -2,6 +2,7 @@ use super::{AcDeck, ParseError};
 use crate::{
     names::Folded,
     netlist::{
+        Cards,
         number::magnitude,
         title::{hint, title},
         value::Unit,
@@ -13,8 +14,8 @@ use electra_ac::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Parse flat R/C/L cards and ground-referenced `Vname p n [DC value] AC magnitude
-/// [degrees]` sources. The DC value has no effect. The first line can be a title, by the
+/// Parse flat R/C/L cards and ground-referenced `Vname p n [DC value] [waveform] AC
+/// magnitude [degrees]` sources. The DC value and the waveform have no effect. The first line can be a title, by the
 /// rule of [`Circuit::title`](crate::Circuit::title). Node and element names are ASCII case-insensitive. Values accept
 /// the same SI scale factors as DC decks. Frequency is supplied at assembly.
 pub fn parse_ac(text: &str) -> Result<AcDeck, ParseError> {
@@ -32,14 +33,10 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
         branches: Vec::new(),
     };
     let mut ended = false;
-    for (index, raw) in text.lines().enumerate().skip(usize::from(title.is_some())) {
-        let line = index + 1;
+    for (line, card) in Cards::read(text, title.is_some())?.iter() {
         let error = |s| ParseError::new(line, s);
-        let mut fields = raw.split_whitespace();
+        let mut fields = card.split_whitespace();
         let Some(name) = fields.next() else { continue };
-        if name.starts_with('*') {
-            continue;
-        }
         if ended {
             return Err(error("unexpected content after .end"));
         }

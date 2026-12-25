@@ -1,7 +1,7 @@
 //! C and L cards in DC decks: a capacitor is an open circuit at DC and an
 //! inductor an ideal short whose current the MNA solvers report.
 use electra_circuit::{
-    Dimensionless, ElectricCurrent,
+    Dimensionless, ElectricCurrent, MnaError,
     direct::SparseLu,
     nonlinear::NonlinearCircuit,
     parse,
@@ -108,6 +108,26 @@ fn capacitor_only_node_fails_closed_on_both_paths() {
             .operating_point_direct::<SparseLu>(Default::default())
             .is_err()
     );
+}
+
+/// The inductor asks for the general solver, which names the open node as the reduced one does.
+#[test]
+fn an_open_node_beside_an_inductor_is_named() {
+    let deck = "V1 in 0 5\nR1 in a 10\nL1 a 0 1m\nC1 a b 1u\nC2 b 0 1u";
+    let circuit = parse(deck).unwrap();
+    let error = circuit.operating_point_direct::<SparseLu>(Default::default());
+    assert!(matches!(error, Err(MnaError::Floating(3))));
+}
+
+#[test]
+fn a_transient_deck_can_hold_a_loop_of_inductors_without_dc_currents() {
+    let deck = "V1 in 0 5\nR1 in a 10\nL1 a 0 1m\nL2 a 0 2m\n.tran 1u 10u";
+    let circuit = parse(deck).unwrap();
+    let error = circuit.operating_point_direct::<SparseLu>(Default::default());
+    assert!(matches!(error, Err(MnaError::RankDeficient)));
+    circuit.transient().unwrap();
+    // Two sources at one node have no solution over time either.
+    assert!(parse(&format!("{deck}\nV2 in 0 5")).is_err());
 }
 
 #[test]

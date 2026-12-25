@@ -5,8 +5,8 @@ use crate::{ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalI
 
 /// Junction with the series resistance and the stored charge of a real diode.
 ///
-/// The charge is that of the depletion layer plus the transit time times the junction
-/// current, which is the charge-control model of SPICE. High injection, conductivity
+/// The charge is that of the depletion layer plus the transit time times the forward current
+/// of the junction, which is the charge-control model of SPICE. High injection, conductivity
 /// modulation of the series resistance and the tail of a recovery are excluded.
 /// All parts must hold at the same temperature. A breakdown of the junction acts behind the
 /// series resistance and stores no charge.
@@ -31,6 +31,7 @@ use crate::{ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalI
 /// assert!((lost - 0.05 * point.current.into_base()).abs() < 1e-12);
 /// assert!(point.current.into_base() > 1.);
 /// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiodeModel {
     junction: JunctionDiode,
     series: f64,
@@ -84,6 +85,19 @@ impl DiodeModel {
             current: ElectricCurrent::from_base(current),
             conductance: ElectricConductance::from_base(conductance),
         })
+    }
+
+    /// Whether the junction stores charge at any voltage.
+    pub(crate) fn stores(&self) -> bool {
+        self.transit != 0. || self.depletion.is_some_and(|layer| layer.stores())
+    }
+
+    /// The junction and its charge without the series resistance.
+    pub(crate) fn junction(&self) -> Self {
+        Self {
+            series: 0.,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn exponential(&self) -> [f64; 2] {

@@ -9,7 +9,7 @@ pub enum MnaError {
     InvalidOptions,
     /// An unanchored passive or voltage-source component.
     Floating(usize),
-    /// Controlled-source equations did not establish a unique numerical operating point.
+    /// Controlled sources or a loop of inductors leave no unique numerical operating point.
     RankDeficient,
     /// Unrepresentable physical or normalized result.
     Arithmetic,
@@ -65,7 +65,7 @@ impl fmt::Display for MnaError {
             Self::InvalidOptions => f.write_str("invalid MNA tolerances or iteration budget"),
             Self::Floating(n) => write!(f, "floating component containing node {n}"),
             Self::RankDeficient => {
-                f.write_str("controlled-source system is singular or numerically rank deficient")
+                f.write_str("the equations are singular or numerically rank deficient")
             }
             Self::Arithmetic => f.write_str("non-finite or unrepresentable MNA result"),
             Self::DirectOrder { order, limit } => write!(

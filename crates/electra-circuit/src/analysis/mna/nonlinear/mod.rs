@@ -67,6 +67,21 @@ impl Default for NewtonOptions {
     }
 }
 
+/// Allowed error of each step of a transient analysis.
+///
+/// It applies to every node voltage and to the currents of inductors and voltage sources. The errors of many steps add up,
+/// so the result can be off by more, mostly in circuits that ring for long.
+/// [`NewtonOptions`] limits the residual of the equations at each instant instead.
+#[derive(Clone, Copy, Debug)]
+pub struct TransientAccuracy {
+    /// Error over the largest size that the voltage or current has had so far, at least 1e-10.
+    pub relative: Dimensionless,
+    /// Further allowance for each voltage, at least 1 pV.
+    pub voltage_absolute: ElectricPotential,
+    /// Further allowance for each current, at least 1 fA.
+    pub current_absolute: ElectricCurrent,
+}
+
 /// Checked solution of a nonlinear circuit.
 #[derive(Debug)]
 pub struct NonlinearPoint<'a> {
