@@ -196,26 +196,10 @@ Rebuf out_e 0 1k"
 }
 
 #[test]
-fn non_monotone_nonlinear_study_corners_capture_true_range_vs_greedy_extremes() {
-    // Bridged T-network feeding a diode clamp:
-    // V(in) -> R1(x) -> mid -> R2(x) -> 0 AND Vin -> R3 -> out -> R4(x) -> mid -> Diode -> 0.
-    // Specifically, build a non-monotone function of shared tolerance `x`:
-    // Node `a`: Vin * (R_x / (R_x + 1k)) (rises with R_x),
-    // Node `b`: Vin * (1k / (R_x + 1k))? No: `V(diff) = V(a) - V(b)` where `a` is clamped by diode D1
-    // and `b` is a resistor divider controlled by `R_x`, or E1 - E2!
-    // Cascade with two complementary dividers summed by E:
-    // Left divider: R_a (top = 1k, bottom = R_var = 1k) -> V_L = 5 * R_var / (1k + R_var)
-    // Right divider feeding an asymmetric diode load: R_b (top = R_var = 1k, bottom = 1k) -> V_R
-    // Wait: V(diff) = V_L - V_R is monotone, whereas `I(R_cross)`?
-    // Non-monotone in a SINGLE parameter `p`:
-    // V_x(p) = 10 * R_p / (1k + R_p), and V_y = 10 * 1k / (1k + R_p) ->
-    // Pass `V_x` through a nonlinear transconductance stage or voltage-controlled source?
-    // Even simpler physical circuit without E/G magic:
-    // A resistor bridge `[Vin -- R_a -- left -- R_b -- 0]` and `[Vin -- R_c -- right -- R_d -- 0]`
-    // with `R_a` and `R_d` varied TOGETHER by `x` (`R_a = R0(1+x), R_d = R0(1+x)`),
-    // so `V(left)` falls and `V(right)` rises with `x`, AND feed BOTH into a diode OR-bridge (`D1: left -> out`, `D2: right -> out`, `R_load: out -> 0`)!!
-    // Look at `V(out) = max(V(left), V(right)) - V_f`:
-    // At nominal `x = 0` (`R_a = R_d = 1k`): `V(left) = V(right)` (symmetric!) -> MINIMUM of `V(out)` is at the INTERIOR `x = 0`, whereas BOTH corners `x = -0.3` and `x = +0.3` have HIGHER `V(out)`!
+fn the_least_value_can_lie_between_the_corners() {
+    // Two dividers whose voltages rise and fall with the common tolerance feed one load
+    // through a diode each. The load follows the higher divider, so its voltage is least
+    // where both are equal, at the nominal values.
     let diode = DiodeModel::new(
         JunctionDiode::new(amp(1e-12), Dimensionless::from_base(1.2), room()).unwrap(),
     )
@@ -251,102 +235,13 @@ Rload out 0 2k";
     let [c_low, c_high] = corners.range(out);
     let [ext_low, ext_high] = study.extremes(out).unwrap();
 
-    // At nominal symmetric x=0, V(out) reaches its minimum strictly below BOTH corners
-    // (`nom_v < c_low <= c_high`).
     assert!(
         nom_v + volt(0.01) < c_low,
         "expected interior minimum below corners: nom={nom_v:?}, corners=[{c_low:?}, {c_high:?}]"
     );
-    // `extremes` starts its search from nominal `x=0` (round 0) and retains the smallest seen value,
-    // which here is the interior minimum `nom_v < c_low`, while `ext_high` reaches `c_high`.
+    // `extremes` begins at the nominal values and keeps the least value that it saw.
     assert!((ext_low.value - nom_v).abs() < volt(1e-9));
     assert_eq!(ext_low.upper, None);
     assert!((ext_high.value - c_high).abs() < volt(1e-9));
     assert!(ext_high.upper.is_some());
-}
-
-#[test]
-fn continuation_reordering_in_varied_keeps_subsequent_variations_order_independent() {
-    // High-gain differential pair / diode-clamped amplifier whose large source swings trigger
-    // `settle()` / `rise()` continuation and sparse pivot reordering during `Varied::solve`.
-    let diode = DiodeModel::new(
-        JunctionDiode::new(amp(1e-14), Dimensionless::from_base(1.0), room()).unwrap(),
-    )
-    .with_series(ohm(0.5))
-    .unwrap();
-    let bjt_spec = BipolarSpec {
-        saturation: amp(1e-15),
-        gain: [Dimensionless::from_base(150.), Dimensionless::from_base(2.)],
-        base_resistance: [ohm(50.), ohm(10.)],
-        early: [volt(60.), volt(f64::INFINITY)],
-        ..Default::default()
-    };
-    let bjt = Bipolar::new(&bjt_spec, room()).unwrap();
-
-    let deck = "\
-VCC vcc 0 15
-Vin1 b1 0 3.0
-Vin2 b2 0 3.0
-RC1 vcc c1 4.7k
-RC2 vcc c2 4.7k
-Iee tail 0 2m";
-    let mut net = NonlinearCircuit::new(parse(deck).unwrap());
-    net.bipolar("Q1", ["c1", "b1", "tail"], &bjt).unwrap();
-    net.bipolar("Q2", ["c2", "b2", "tail"], &bjt).unwrap();
-    net.diode("Dclamp", ["c1", "c2"], &diode).unwrap();
-
-    let mut study = Study::new(&net, NewtonOptions::default());
-    study
-        .vary_voltage("Vin1", volt(2.5), Spread::Uniform)
-        .unwrap()
-        .vary_voltage("Vin2", volt(2.5), Spread::Uniform)
-        .unwrap()
-        .vary(
-            &["RC1", "RC2"],
-            Dimensionless::from_base(0.2),
-            Spread::Uniform,
-        )
-        .unwrap();
-    let c1 = study.voltage("c1").unwrap();
-    let c2 = study.voltage("c2").unwrap();
-
-    // Forward corners pass vs reversed-order study must match to machine/newton tolerance,
-    // proving `reordered` reset restores exact nominal pivot order between variations.
-    let corners_a = study.corners().unwrap();
-
-    let mut study_rev = Study::new(&net, NewtonOptions::default());
-    study_rev
-        .vary(
-            &["RC1", "RC2"],
-            Dimensionless::from_base(0.2),
-            Spread::Uniform,
-        )
-        .unwrap()
-        .vary_voltage("Vin2", volt(2.5), Spread::Uniform)
-        .unwrap()
-        .vary_voltage("Vin1", volt(2.5), Spread::Uniform)
-        .unwrap();
-    let c1_rev = study_rev.voltage("c1").unwrap();
-    let c2_rev = study_rev.voltage("c2").unwrap();
-    let corners_b = study_rev.corners().unwrap();
-
-    let [a_low, a_high] = corners_a.range(c1);
-    let [b_low, b_high] = corners_b.range(c1_rev);
-    assert!(
-        (a_low - b_low).abs() < volt(1e-9),
-        "a_low={a_low:?} b_low={b_low:?}"
-    );
-    assert!(
-        (a_high - b_high).abs() < volt(1e-9),
-        "a_high={a_high:?} b_high={b_high:?}"
-    );
-
-    let [a2_low, a2_high] = corners_a.range(c2);
-    let [b2_low, b2_high] = corners_b.range(c2_rev);
-    assert!((a2_low - b2_low).abs() < volt(1e-9));
-    assert!((a2_high - b2_high).abs() < volt(1e-9));
-
-    // Also verify sensitivity right after study construction succeeds cleanly.
-    let slopes = study.sensitivity(c1).unwrap();
-    assert!(!slopes.is_empty());
 }

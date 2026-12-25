@@ -48,8 +48,6 @@ const CLOSED: f64 = 1e-9;
 const EXACT: f64 = 1e-14;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
-/// Maximum outer iterations in [`Run::periodic`] so non-periodic circuits fail closed.
-const MAX_OUTER: usize = 512;
 
 /// Apply `I + m` after `I + delta`.
 fn then<const N: usize>(delta: &mut Matrix<N>, m: &Matrix<N>) {
@@ -73,7 +71,8 @@ struct Lap<'a, const N: usize> {
 }
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
-    /// Periodic state of a gate pattern, searched from `start`.
+    /// Periodic state of a gate pattern, searched from `start` and, if the circuit cannot run
+    /// on from there, from rest.
     ///
     /// Each step solves for the start state with the sensitivity of the end state,
     /// including the shift of every diode and current-limit event. Close to the
@@ -103,29 +102,36 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         if period.into_base().is_nan() || period.into_base() <= 0. {
             return Err(CircuitError::Periodic);
         }
-        let mut x = start;
-        let mut lap = self.lap(pattern, x)?;
+        // The given start can leave a current without a path that the orbit does not have.
+        // Every circuit can start from rest.
+        let rest = [0.; STATES];
+        let mut rested = start == rest;
+        // Refuses a start that is no state at all.
+        self.restart(start)?;
+        let (mut x, mut lap) = match self.lap(pattern, start) {
+            Err(_) if !rested => {
+                rested = true;
+                (rest, self.lap(pattern, rest)?)
+            }
+            lap => (start, lap?),
+        };
         let mut free = 1;
-        let mut tried_rest = false;
-        for _ in 0..MAX_OUTER {
+        loop {
             if lap.closure <= EXACT {
                 break;
             }
-            let residual: [f64; STATES] = std::array::from_fn(|i| lap.end[i] - x[i]);
-            let scale: [f64; STATES] =
-                std::array::from_fn(|i| x[i].abs().max(lap.end[i].abs()).max(1e-12));
             // (I - J) dx = x(T) - x(0), with J - I in `delta`.
             let flat: Vec<f64> = lap.delta.iter().flatten().map(|v| -v).collect();
             let step = Factor::new(flat, STATES).map(|factor| {
-                let mut rhs: Vec<[f64; 1]> = residual.iter().map(|&r| [r]).collect();
+                let mut rhs: Vec<[f64; 1]> = (0..STATES).map(|i| [lap.end[i] - x[i]]).collect();
                 factor.solve(&mut rhs);
-                std::array::from_fn::<f64, STATES, _>(|i| rhs[i][0])
+                rhs
             });
             let mut next = None;
             if let Some(step) = step {
                 let mut part = 1.;
-                for _ in 0..8 {
-                    let trial = std::array::from_fn(|i| x[i] + part * step[i]);
+                for _ in 0..6 {
+                    let trial = std::array::from_fn(|i| x[i] + part * step[i][0]);
                     // A trial state far from the orbit may have no solution of its own.
                     if let Ok(l) = self.lap(pattern, trial)
                         && l.closure < 0.9 * lap.closure
@@ -136,38 +142,24 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     part *= 0.5;
                 }
             }
-            if next.is_none() && lap.closure > CLOSED {
-                next = self.damped_step(pattern, &x, &lap, &residual, &scale);
-            }
             (x, lap) = match next {
                 Some(next) => next,
                 None if lap.closure <= CLOSED => break,
                 None if free > LONGEST => break,
                 // Far from the orbit the events change from lap to lap. Let the
-                // circuit settle by itself, longer each time. If settling enters an
-                // invalid transient basin from a displaced start, try rest once.
-                None => {
-                    let settled = (|| -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
-                        self.restart(lap.end)?;
-                        for _ in 1..free {
-                            for (gates, time) in pattern {
-                                self.advance(gates, *time, |_| {})?;
-                            }
-                        }
-                        let end = *self.state();
-                        Ok((end, self.lap(pattern, end)?))
-                    })();
-                    free *= 2;
-                    match settled {
-                        Ok(pair) => pair,
-                        Err(_) if !tried_rest => {
-                            tried_rest = true;
-                            let rest = [0.; STATES];
-                            (rest, self.lap(pattern, rest)?)
-                        }
-                        Err(e) => return Err(e),
+                // circuit settle by itself, longer each time. Steps that only seem to
+                // help in between do not shorten it again.
+                None => match self.settled(pattern, lap.end, free) {
+                    Ok(next) => {
+                        free *= 2;
+                        next
                     }
-                }
+                    Err(_) if !rested => {
+                        rested = true;
+                        (rest, self.lap(pattern, rest)?)
+                    }
+                    Err(error) => return Err(error),
+                },
             };
         }
         if lap.closure > CLOSED {
@@ -180,61 +172,21 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         })
     }
 
-    /// Scaled Levenberg-Marquardt step `(A^T A + lambda I) d = A^T r` for
-    /// poorly conditioned Jacobians or displaced starts near mode boundaries.
-    fn damped_step(
+    /// Run `laps` periods from `start`. Returns the last one with its start.
+    fn settled(
         &mut self,
         pattern: &[(Conduction, Time)],
-        x: &[f64; STATES],
-        lap: &Lap<'a, STATES>,
-        residual: &[f64; STATES],
-        scale: &[f64; STATES],
-    ) -> Option<([f64; STATES], Lap<'a, STATES>)> {
-        let mut a_hat = [[0.; STATES]; STATES];
-        let mut r_hat = [0.; STATES];
-        for i in 0..STATES {
-            r_hat[i] = residual[i] / scale[i];
-            for j in 0..STATES {
-                a_hat[i][j] = (-lap.delta[i][j]) * (scale[j] / scale[i]);
+        start: [f64; STATES],
+        laps: u32,
+    ) -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
+        self.restart(start)?;
+        for _ in 1..laps {
+            for (gates, time) in pattern {
+                self.advance(gates, *time, |_| {})?;
             }
         }
-        let mut ata = [[0.; STATES]; STATES];
-        let mut atr = [0.; STATES];
-        for i in 0..STATES {
-            for k in 0..STATES {
-                atr[i] += a_hat[k][i] * r_hat[k];
-                for j in 0..STATES {
-                    ata[i][j] += a_hat[k][i] * a_hat[k][j];
-                }
-            }
-        }
-        for lambda in [1e-6, 1e-3, 1e-1, 1., 10., 100.] {
-            let mut m = ata;
-            for (i, row) in m.iter_mut().enumerate() {
-                row[i] += lambda;
-            }
-            let flat: Vec<f64> = m.iter().flatten().copied().collect();
-            let Some(factor) = Factor::new(flat, STATES) else {
-                continue;
-            };
-            let mut rhs: Vec<[f64; 1]> = atr.iter().map(|&v| [v]).collect();
-            factor.solve(&mut rhs);
-            let dx: [f64; STATES] = std::array::from_fn(|j| rhs[j][0] * scale[j]);
-            if !dx.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let mut part = 1.;
-            for _ in 0..4 {
-                let trial = std::array::from_fn(|i| x[i] + part * dx[i]);
-                if let Ok(l) = self.lap(pattern, trial)
-                    && l.closure < 0.9 * lap.closure
-                {
-                    return Some((trial, l));
-                }
-                part *= 0.5;
-            }
-        }
-        None
+        let end = *self.state();
+        Ok((end, self.lap(pattern, end)?))
     }
 
     /// Run the pattern once from `start`.

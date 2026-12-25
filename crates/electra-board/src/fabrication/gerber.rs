@@ -254,7 +254,7 @@ fn next_text<'a>(rest: &'a str, lines: &mut std::str::Lines<'a>) -> Option<&'a s
     std::iter::once(rest)
         .chain(lines)
         .map(str::trim)
-        .find(|text| !text.trim_matches('%').is_empty())
+        .find(|text| text.bytes().any(|byte| byte != b'%'))
 }
 
 fn attribute<'a>(field: &'a str, artifact: &str) -> Result<Cow<'a, str>, FabricationError> {
