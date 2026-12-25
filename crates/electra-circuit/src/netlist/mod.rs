@@ -4,15 +4,21 @@ mod builder;
 mod control;
 mod device;
 mod error;
+mod expr;
 mod flat;
 mod hierarchy;
-mod number;
+mod nonlinear;
+pub(crate) mod number;
 mod title;
 mod value;
 pub(crate) mod waveform;
 
 use crate::Circuit;
 pub use error::{FileError, ParseError};
+pub use nonlinear::{
+    NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, looks_nonlinear, parse_nonlinear,
+    parse_nonlinear_file,
+};
 use std::{fs, path::Path};
 
 /// Check whether `text` contains any SPICE `+` continuation lines.

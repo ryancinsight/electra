@@ -1,4 +1,8 @@
-//! KiCad object identity and validation.
+//! KiCad object identity, validation, and native `.kicad_pcb` parsing/export.
+mod pcb;
+pub use pcb::{
+    KicadFootprint, KicadLayer, KicadNet, KicadPad, KicadPcb, KicadSegment, KicadVia, KicadZone,
+};
 /// Format an emission sequence number using the driver's deterministic UUID convention.
 pub fn sequence_uuid(sequence: u64) -> String {
     format!("00000000-0000-0000-0000-{sequence:012x}")

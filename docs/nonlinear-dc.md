@@ -1,6 +1,6 @@
 # Nonlinear DC, small-signal AC and transient analysis
 
-`nonlinear::NonlinearCircuit` connects diodes and transistors to the nodes of a parsed deck and solves the DC bias, transfer curves, the small-signal response over frequency and transients. The [device models](semiconductor-models.md) come from `electra_circuit::semiconductor`. Decks do not parse `.model`, `D`, `Q` or `M` cards yet, so semiconductor instances are added in Rust while linear `R`, `C`, `L`, `V`, `I`, controlled sources and transient waveforms (`SIN`, `PULSE`, `PWL`) come from `parse`.
+`nonlinear::NonlinearCircuit` connects diodes and transistors to the nodes of a parsed deck and solves the DC bias, transfer curves, the small-signal response over frequency and transients. The [device models](semiconductor-models.md) come from `electra_circuit::semiconductor`. Decks can be loaded directly with `parse_nonlinear` / `parse_nonlinear_file` (supporting `.model` for `D`/`NPN`/`PNP`/`NMOS`/`PMOS`, `D`/`Q`/`M` instances, `.param`/`{expr}`, `.temp`, `.ac`, `.dc`, `.tran`, `.options`, `AC` source phasors, `EXP`/`SIN`/`PULSE`/`PWL` waveforms, and `.control`/`.endc`), or constructed in Rust by adding semiconductor instances to a linear deck from `parse`. The CLI `electra ac FILE` runs `.ac` sweeps and emits CSV (`freq_Hz,node,real_V,imag_V,mag_V,phase_deg`); `op`, `dc`, and `tran` auto-route nonlinear decks through `parse_nonlinear` when `looks_nonlinear` matches.
 
 ```rust
 let mut stage = NonlinearCircuit::new(parse(deck)?);
@@ -21,7 +21,7 @@ Emitter and collector resistances of a transistor are resistors with inner nodes
 
 ## Comparison with ngspice 42
 
-The decks are in [`examples/nonlinear`](../examples/nonlinear). The [tests](../crates/electra-circuit/tests/nonlinear_dc.rs) read the linear cards from the same files.
+The decks are in [`examples/nonlinear`](../examples/nonlinear). Both [`nonlinear_dc.rs`](../crates/electra-circuit/tests/nonlinear_dc.rs) (programmatic models) and [`spice_nonlinear_decks.rs`](../crates/electra-circuit/tests/spice_nonlinear_decks.rs) (unmodified `.cir` decks parsed via `parse_nonlinear`, including `.param`, `{expr}`, `.temp`, `.ac`, `EXP`, and CLI paths) validate against the ngspice 42 reference `.dat` files.
 
 | Circuit | Points | Largest difference |
 | --- | ---: | --- |
@@ -89,5 +89,5 @@ The error is the difference from a run with 1e-8. Both programs take about the s
 - `leakage` puts 1 pS beside each junction, as GMIN does in SPICE. Zero gives the bare models.
 - The accuracy applies to each step, so errors add up. A ring loses 0.6 to 0.9 times `relative` of its largest amplitude in each period. At the default this is 0.6 % after 100 periods, 22 % after 3,000 and all of it after some 15,000. Its frequency is 7e-4 too low at the default, an error that falls with the power 2/3 of `relative`. For linear circuits that ring for long, use the [switched solver](switched-linear.md). It propagates the exact solution between switching events and damps nothing. Its diodes have a constant forward voltage and no recovery.
 - The finest accuracy is 1e-10, 1 pV and 1 fA. Finer ones are refused, because the rounding would then decide the steps.
-- Every source of `small_signal` starts at zero; the `AC` value of a card is not read.
+- `parse_nonlinear` reads `AC mag [phase_deg]` phasors on `V`/`I` cards for `.ac` sweeps (`AcSpec` / `AcSweepKind`); programmatic `small_signal` calls pass explicit `AcExcitation` values.
 - No start values for a transient other than the operating point.

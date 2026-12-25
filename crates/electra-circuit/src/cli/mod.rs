@@ -7,7 +7,7 @@ use electra_circuit::{
 use std::{ffi::OsString, path::PathBuf};
 
 const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]
-       electra tran FILE [--atol-amps A] [--atol-volts V] [--rtol R]";
+       electra {ac|tran} FILE [--atol-amps A] [--atol-volts V] [--rtol R]";
 
 /// Show on the error stream which line was taken as the title and not as a part.
 pub(super) fn note_title(title: Option<&str>) {
@@ -20,6 +20,7 @@ pub(super) fn note_title(title: Option<&str>) {
 pub(super) enum Mode {
     OperatingPoint,
     Sweep,
+    Ac,
     Tran,
 }
 
@@ -49,6 +50,7 @@ impl Request {
         let mode = match args.next().as_deref().and_then(|s| s.to_str()) {
             Some("op") => Mode::OperatingPoint,
             Some("dc") => Mode::Sweep,
+            Some("ac") => Mode::Ac,
             Some("tran") => Mode::Tran,
             _ => return Err(USAGE.into()),
         };
@@ -107,6 +109,26 @@ pub(super) struct Settings {
     iterations: Option<usize>,
 }
 impl Settings {
+    /// Override `NewtonOptions` with any command-line tolerances supplied by the user.
+    pub fn newton_options(
+        &self,
+        mut base: electra_circuit::nonlinear::NewtonOptions,
+    ) -> electra_circuit::nonlinear::NewtonOptions {
+        if let Some(v) = self.absolute {
+            base.current_absolute = v;
+        }
+        if let Some(v) = self.volts {
+            base.voltage_absolute = v;
+        }
+        if let Some(v) = self.relative {
+            base.relative = v;
+        }
+        if let Some(v) = self.iterations {
+            base.max_iterations = v;
+        }
+        base
+    }
+
     /// Accuracy of a step, which takes the tolerances of the command line.
     pub fn accuracy(&self) -> Result<TransientAccuracy, Box<dyn std::error::Error>> {
         if self.solver.is_some() || self.budget.is_some() || self.iterations.is_some() {

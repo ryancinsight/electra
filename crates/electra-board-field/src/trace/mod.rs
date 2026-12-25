@@ -4,12 +4,14 @@
 //! `ρ J + jω A = E` in every conductor, with the logarithmic vector potential of all of the
 //! current. Skin effect, proximity effect and the spreading of the return current in a finite
 //! plane are therefore one solution, without an assumed current profile.
+mod coupled;
 mod kernel;
 mod mesh;
 mod modes;
 mod shunt;
 
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
+pub use coupled::CoupledShunt;
 use electra_ac::{
     Complex64, ElectricalImpedance, Frequency, Length, MagneticPermeability, conductor::Metal,
 };

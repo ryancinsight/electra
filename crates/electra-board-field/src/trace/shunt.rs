@@ -10,7 +10,7 @@ use electra_ac::{
 };
 use std::f64::consts::{PI, TAU};
 
-const EPSILON: f64 = *aequitas::systems::si::constants::VACUUM_PERMITTIVITY.as_base();
+pub(super) const EPSILON: f64 = *aequitas::systems::si::constants::VACUUM_PERMITTIVITY.as_base();
 
 /// Quasi-static field of a rectangular track with ideal planes much wider than the track.
 ///
@@ -67,7 +67,7 @@ impl ShuntSection {
     }
 
     /// Clear height of each pair, given as the lower and the upper bar.
-    fn gaps<const N: usize>(
+    pub(super) fn gaps<const N: usize>(
         pairs: [(Rect, Rect); N],
         relative: f64,
     ) -> Result<[f64; N], TraceError> {
@@ -82,7 +82,7 @@ impl ShuntSection {
         Ok(gaps.map(Option::unwrap_or_default))
     }
 
-    fn assemble(vacuum: f64, filled: f64, filling: f64) -> Result<Self, TraceError> {
+    pub(super) fn assemble(vacuum: f64, filled: f64, filling: f64) -> Result<Self, TraceError> {
         let (capacitance, inductance) = (EPSILON * filled, MU / vacuum);
         if !positive(capacitance) || !positive(inductance) || !filling.is_finite() {
             return Err(TraceError::DynamicRange);
@@ -135,7 +135,7 @@ impl ShuntSection {
 /// Potential of a line charge `1` with all its images, as `-Σ weight ln r`.
 ///
 /// `N` problems that differ in the weights only share the integrals over the images.
-trait Images<const N: usize> {
+pub(super) trait Images<const N: usize> {
     /// Visit the height and the weights of every image of a charge at height `y`.
     fn visit(&self, y: f64, image: impl FnMut(f64, [f64; N]));
 
@@ -146,7 +146,7 @@ trait Images<const N: usize> {
 }
 
 /// Plane at height zero under a substrate, with observer and charge in the air above it.
-struct Microstrip<const N: usize> {
+pub(super) struct Microstrip<const N: usize> {
     height: f64,
     /// `(1 − ε)/(1 + ε)` for each permittivity.
     reflection: [f64; N],
@@ -162,7 +162,7 @@ impl<const N: usize> Microstrip<N> {
     /// image `n` a weight `(k² − 1) kⁿ`. These weights alternate, so the acceleration by Cohen,
     /// Rodriguez Villegas and Zagier (Experimental Mathematics 9, 2000, algorithm 1) sums the
     /// series from its first terms, with an error near `(3 + √8)` to the power of their number.
-    fn new(height: f64, relative_permittivity: [f64; N]) -> Self {
+    pub(super) fn new(height: f64, relative_permittivity: [f64; N]) -> Self {
         let reflection = relative_permittivity.map(|e| (1. - e) / (1. + e));
         let growth = (3. + 8_f64.sqrt()).powi(IMAGES as i32);
         let whole = 0.5 * (growth + growth.recip());
@@ -192,8 +192,8 @@ impl<const N: usize> Images<N> for Microstrip<N> {
 }
 
 /// Homogeneous dielectric between planes at heights zero and `spacing`.
-struct Stripline {
-    spacing: f64,
+pub(super) struct Stripline {
+    pub(super) spacing: f64,
 }
 
 impl Stripline {
@@ -240,15 +240,15 @@ impl Images<1> for Stripline {
 
 /// A straight piece of the track surface with uniform charge.
 #[derive(Clone, Copy)]
-struct Panel {
-    centre: [f64; 2],
-    half: f64,
-    upright: bool,
+pub(super) struct Panel {
+    pub(super) centre: [f64; 2],
+    pub(super) half: f64,
+    pub(super) upright: bool,
 }
 
 impl Panel {
     /// Integral of `ln r` over the panel, shifted to an image height.
-    fn log_integral(&self, x: f64, y: f64) -> f64 {
+    pub(super) fn log_integral(&self, x: f64, y: f64) -> f64 {
         let [cx, cy] = self.centre;
         let (along, across) = if self.upright {
             (cy - y, cx - x)
@@ -339,7 +339,7 @@ fn charge<const N: usize>(
 }
 
 /// Gaussian elimination with partial pivoting on rows that end with the right-hand side.
-fn solve(n: usize, rows: &mut [f64]) -> Option<Vec<f64>> {
+pub(super) fn solve(n: usize, rows: &mut [f64]) -> Option<Vec<f64>> {
     let stride = n + 1;
     for k in 0..n {
         let pivot = (k..n).max_by(|&a, &b| {

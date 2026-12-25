@@ -1,22 +1,40 @@
-//! Lossless KiCad 9 property editing. Source text owns all unmodeled fields.
-//! Schematic symbols are addressed by UUID and library symbols by entry name.
+//! Lossless KiCad 9 and 10 property editing and native connectivity extraction.
+//! Source text owns all unmodeled fields. Schematic symbols are addressed by UUID
+//! and library symbols by entry name.
+mod extract;
 mod sexpr;
+pub use extract::{
+    ExtractedJunction, ExtractedLabel, ExtractedNet, ExtractedPin, ExtractedSchematic,
+    ExtractedSymbol, ExtractedWire,
+};
 use sexpr::{field, invalid, next, split};
 use std::io::{Result, Write};
 
 /// Supported KiCad file schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Schematic dated 20250114.
+    /// Schematic dated 20250114 (KiCad 9) or 2026YYYYMMDD (KiCad 10).
     Schematic,
-    /// Symbol library dated 20241209.
+    /// Symbol library dated 20241209 (KiCad 9) or 2026YYYYMMDD (KiCad 10).
     Symbols,
 }
 /// A validated root and version, borrowing the entire original document.
 pub struct Document<'a> {
     source: &'a str,
     body: &'a str,
+    version: &'a str,
+    major: u8,
     kind: Kind,
+}
+
+fn is_kicad_10_date(v: &str) -> bool {
+    v.len() == 8 && v.starts_with("2026") && v.bytes().all(|b| b.is_ascii_digit()) && {
+        let month = &v[4..6];
+        let day = &v[6..8];
+        let m: u32 = month.parse().unwrap_or(0);
+        let d: u32 = day.parse().unwrap_or(0);
+        (1..=12).contains(&m) && (1..=31).contains(&d)
+    }
 }
 
 fn quoted(value: &str) -> Result<String> {
@@ -38,19 +56,42 @@ impl<'a> Document<'a> {
             return Err(invalid("trailing data"));
         }
         let (tag, body) = split(root)?;
-        let (kind, version) = match tag {
+        let (kind, k9_version) = match tag {
             "kicad_sch" => (Kind::Schematic, "20250114"),
             "kicad_symbol_lib" => (Kind::Symbols, "20241209"),
             _ => return Err(invalid("unsupported KiCad document")),
         };
-        if field(body, "version")?.map(str::trim) != Some(version) {
+        let version = field(body, "version")?
+            .map(str::trim)
+            .ok_or_else(|| invalid("unsupported KiCad version"))?;
+        let major = if version == k9_version {
+            9
+        } else if is_kicad_10_date(version) {
+            10
+        } else {
             return Err(invalid("unsupported KiCad version"));
-        }
-        Ok(Self { source, body, kind })
+        };
+        Ok(Self {
+            source,
+            body,
+            version,
+            major,
+            kind,
+        })
     }
     /// Recognized interchange schema.
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Raw schema version date string from the file header.
+    pub fn version(&self) -> &str {
+        self.version
+    }
+
+    /// Detected KiCad major version (`9` or `10`).
+    pub fn major_version(&self) -> u8 {
+        self.major
     }
 
     /// Write an exact copy, including unknown fields.

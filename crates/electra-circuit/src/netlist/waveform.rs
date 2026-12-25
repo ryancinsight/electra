@@ -1,4 +1,4 @@
-//! Time-domain specifications of independent sources: SIN, PULSE and PWL.
+//! Time-domain specifications of independent sources: SIN, PULSE, EXP and PWL.
 //!
 //! A waveform is carried by a V or I card next to its DC value, which is
 //! the explicit `DC` value when given and the waveform's value before t = 0
@@ -47,6 +47,16 @@ pub(crate) enum Piece {
         damping: f64,
         start: f64,
     },
+    /// Rising exponential from `td1` with time constant `tau1`, optionally followed
+    /// by a falling exponential from `td2` with time constant `tau2`.
+    Exp {
+        initial: f64,
+        pulsed: f64,
+        td1: f64,
+        tau1: f64,
+        td2: f64,
+        tau2: Option<f64>,
+    },
 }
 
 impl Piece {
@@ -66,6 +76,31 @@ impl Piece {
                 let t = t - start;
                 offset + amplitude * (speed * t + phase).sin() * (-t * damping).exp()
             }
+            Self::Exp {
+                initial,
+                pulsed,
+                td1,
+                tau1,
+                td2,
+                tau2,
+            } => {
+                let rise = if tau1 > 0. {
+                    (pulsed - initial) * (1. - (-(t - td1) / tau1).exp())
+                } else {
+                    pulsed - initial
+                };
+                match tau2 {
+                    None => initial + rise,
+                    Some(tau2) => {
+                        let fall = if tau2 > 0. {
+                            (initial - pulsed) * (1. - (-(t - td2) / tau2).exp())
+                        } else {
+                            initial - pulsed
+                        };
+                        initial + rise + fall
+                    }
+                }
+            }
         }
     }
 
@@ -77,6 +112,9 @@ impl Piece {
             Self::Sine {
                 offset, amplitude, ..
             } => offset.abs() + amplitude.abs(),
+            Self::Exp {
+                initial, pulsed, ..
+            } => initial.abs().max(pulsed.abs()),
         }
     }
 
@@ -96,6 +134,27 @@ impl Piece {
                 let t = t - start;
                 let (sin, cos) = (speed * t + phase).sin_cos();
                 amplitude * (speed * cos - damping * sin) * (-t * damping).exp()
+            }
+            Self::Exp {
+                initial,
+                pulsed,
+                td1,
+                tau1,
+                td2,
+                tau2,
+            } => {
+                let rise = if tau1 > 0. {
+                    (pulsed - initial) / tau1 * (-(t - td1) / tau1).exp()
+                } else {
+                    0.
+                };
+                let fall = match tau2 {
+                    Some(tau2) if tau2 > 0. => {
+                        (initial - pulsed) / tau2 * (-(t - td2) / tau2).exp()
+                    }
+                    _ => 0.,
+                };
+                rise + fall
             }
         }
     }
@@ -137,6 +196,21 @@ pub(crate) enum Waveform {
         /// Repetition period. Without one the pulse comes once.
         period: Option<f64>,
     },
+    /// `EXP(initial pulsed [td1 [tau1 [td2 [tau2]]]]])`.
+    Exp {
+        /// Initial level before `td1`.
+        initial: f64,
+        /// Pulsed target level.
+        pulsed: f64,
+        /// Rise delay time.
+        rise_delay: f64,
+        /// Rise time constant, or [`Defaults::edge`].
+        rise_tau: Option<f64>,
+        /// Fall delay time, or `rise_delay + Defaults::edge`.
+        fall_delay: Option<f64>,
+        /// Fall time constant, or [`Defaults::edge`].
+        fall_tau: Option<f64>,
+    },
     /// `PWL(t0 v0 t1 v1 ...)` with non-decreasing times.
     Pwl {
         /// Tabulated (time, value) points.
@@ -144,7 +218,7 @@ pub(crate) enum Waveform {
     },
 }
 
-const KINDS: [&str; 3] = ["SIN", "PULSE", "PWL"];
+const KINDS: [&str; 4] = ["SIN", "PULSE", "EXP", "PWL"];
 
 /// The kind of specification that a token opens, and the rest of the token.
 fn kind(token: &str) -> Option<(&'static str, &str)> {
@@ -191,7 +265,7 @@ impl Waveform {
     /// waveform and the number of tokens it spans. The parentheses can stand apart from the
     /// name and the arguments, or be left out. `level` is the unit of the source.
     pub(super) fn parse(tokens: &[&str], level: Unit) -> Result<(Self, usize), String> {
-        let (kind, rest) = kind(tokens[0]).ok_or("expected SIN, PULSE or PWL")?;
+        let (kind, rest) = kind(tokens[0]).ok_or("expected SIN, PULSE, EXP or PWL")?;
         let mut fields = (0..).zip(std::iter::once(rest).chain(tokens[1..].iter().copied()));
         let mut next = fields.find(|(_, field)| !field.is_empty());
         let mut opening = next.is_some_and(|(_, field)| field.starts_with('('));
@@ -214,9 +288,9 @@ impl Waveform {
             }
             for token in field.split(',').filter(|token| !token.is_empty()) {
                 let quantity = match (kind, args.len()) {
-                    ("SIN" | "PULSE", 0 | 1) => Quantity::Level,
+                    ("SIN" | "PULSE" | "EXP", 0 | 1) => Quantity::Level,
                     ("SIN", 2) => Quantity::Frequency,
-                    ("SIN", 3) | ("PULSE", _) => Quantity::Time,
+                    ("SIN", 3) | ("PULSE" | "EXP", _) => Quantity::Time,
                     ("SIN", _) => Quantity::Number,
                     (_, count) if count % 2 == 0 => Quantity::Time,
                     _ => Quantity::Level,
@@ -237,6 +311,7 @@ impl Waveform {
         let waveform = match kind {
             "SIN" => Self::sin(&args)?,
             "PULSE" => Self::pulse(&args)?,
+            "EXP" => Self::exp(&args)?,
             _ => Self::pwl(&args)?,
         };
         Ok((waveform, used))
@@ -292,6 +367,37 @@ impl Waveform {
             fall: get(4),
             width: get(5),
             period: get(6),
+        })
+    }
+
+    fn exp(args: &[f64]) -> Result<Self, String> {
+        if !(2..=6).contains(&args.len()) {
+            return Err(
+                "EXP expects initial and pulsed levels, then optional td1, tau1, td2 and tau2"
+                    .into(),
+            );
+        }
+        let get = |i: usize| args.get(i).copied();
+        for (i, what) in [(3, "tau1"), (5, "tau2")] {
+            if let Some(v) = get(i)
+                && v < 0.
+            {
+                return Err(format!("EXP {what} must be nonnegative"));
+            }
+        }
+        let td1 = get(2).unwrap_or(0.);
+        if let Some(td2) = get(4)
+            && td2 < td1
+        {
+            return Err("EXP td2 must not precede td1".into());
+        }
+        Ok(Self::Exp {
+            initial: args[0],
+            pulsed: args[1],
+            rise_delay: td1,
+            rise_tau: get(3),
+            fall_delay: get(4),
+            fall_tau: get(5),
         })
     }
 
@@ -362,6 +468,40 @@ impl Waveform {
                     Piece::Constant(off)
                 }
             }
+            Self::Exp {
+                initial,
+                pulsed,
+                rise_delay,
+                rise_tau,
+                fall_delay,
+                fall_tau,
+            } => {
+                let td1 = rise_delay;
+                let tau1 = rise_tau.unwrap_or(defaults.edge);
+                let td2 = fall_delay.unwrap_or(td1 + defaults.edge);
+                let tau2 = fall_tau.unwrap_or(defaults.edge);
+                if !past(t, td1) {
+                    Piece::Constant(initial)
+                } else if !past(t, td2) {
+                    Piece::Exp {
+                        initial,
+                        pulsed,
+                        td1,
+                        tau1,
+                        td2,
+                        tau2: None,
+                    }
+                } else {
+                    Piece::Exp {
+                        initial,
+                        pulsed,
+                        td1,
+                        tau1,
+                        td2,
+                        tau2: Some(tau2),
+                    }
+                }
+            }
             Self::Pwl { ref points } => {
                 // A binary search keeps the long tables of sampled decks cheap.
                 let next = points.partition_point(|&(time, _)| past(t, time));
@@ -398,6 +538,20 @@ impl Waveform {
                     inside.map(move |corner| start + corner)
                 });
                 later.find(|&corner| corner > t).unwrap_or(f64::INFINITY)
+            }
+            Self::Exp {
+                rise_delay,
+                fall_delay,
+                ..
+            } => {
+                let td2 = fall_delay.unwrap_or(rise_delay + defaults.edge);
+                if rise_delay > t {
+                    rise_delay
+                } else if td2 > t {
+                    td2
+                } else {
+                    f64::INFINITY
+                }
             }
             Self::Pwl { ref points } => points
                 .get(points.partition_point(|&(time, _)| time <= t))
@@ -507,5 +661,21 @@ mod tests {
         assert_eq!(w.corner(0.02, D), f64::INFINITY);
         let open = parse("PULSE(0 1)");
         close(open.at(0.2, D), 1.);
+    }
+
+    #[test]
+    fn exp_follows_ngspice_rise_and_fall() {
+        let w = parse("EXP(0 5 1m 2m 6m 3m)");
+        close(w.at(0., D), 0.);
+        close(w.at(1e-3, D), 0.);
+        let v_rise = 5. * (1. - (-2e-3_f64 / 2e-3).exp());
+        close(w.at(3e-3, D), v_rise);
+        let t = 8e-3_f64;
+        let v_fall =
+            5. * (1. - (-(t - 1e-3) / 2e-3).exp()) - 5. * (1. - (-(t - 6e-3) / 3e-3).exp());
+        close(w.at(t, D), v_fall);
+        assert_eq!(w.corner(0., D), 1e-3);
+        assert_eq!(w.corner(1e-3, D), 6e-3);
+        assert_eq!(w.corner(6e-3, D), f64::INFINITY);
     }
 }

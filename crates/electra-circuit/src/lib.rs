@@ -18,9 +18,10 @@ pub use aequitas::systems::si::quantities::{
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
-    DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange, TranError,
-    TranSample, TranSpec, Transient,
+    AcSpec, AcSweepKind, DcResult, DcSample, DcSweep, LinearSweep, SourceValue, SweepError,
+    SweepRange, TranError, TranSample, TranSpec, Transient,
 };
+pub use electra_ac::Frequency;
 use electra_network::Branch;
 /// Electrical convergence limits measured in amperes and dimensionless relative error.
 /// ```compile_fail
@@ -31,7 +32,10 @@ pub type SolveOptions = electra_network::SolveOptions<dimensions::ElectricCurren
 /// Electrical solver failure with a current-valued residual on nonconvergence.
 pub type SolveError = electra_network::Error<dimensions::ElectricCurrent>;
 pub use netlist::ac::{AcDeck, AcSystem, parse_ac};
-pub use netlist::{FileError, ParseError, parse, parse_file};
+pub use netlist::{
+    FileError, NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, ParseError, looks_nonlinear,
+    parse, parse_file, parse_nonlinear, parse_nonlinear_file,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Element {

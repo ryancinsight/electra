@@ -24,6 +24,7 @@ mod port;
 mod response;
 mod summation;
 mod sweep;
+pub mod touchstone;
 pub use summation::PhasorSum;
 
 pub use aequitas::systems::si::quantities::{
