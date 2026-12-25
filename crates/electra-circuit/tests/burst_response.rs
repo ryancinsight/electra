@@ -93,6 +93,15 @@ fn delivered_figures_match_two_engines() {
     };
     for (burst, shape, square, peak, ring) in [
         (1e-2, EnvelopeShape::Rectangular, 0.69, 0.95, 7.2e-3),
+        (
+            1e-2,
+            EnvelopeShape::LinearRamp {
+                ramp: seconds(2e-3),
+            },
+            0.68,
+            0.89,
+            6.1e-3,
+        ),
         (1e-2, hann(2e-3), 0.67, 0.90, 6.1e-3),
         (1e-2, hann(5e-3), 0.60, 0.68, 4.2e-3),
         (1e-3, half, 0.098, 0.137, 1.0e-3),
