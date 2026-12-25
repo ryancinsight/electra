@@ -33,6 +33,7 @@ pub use model::DiodeModel;
 pub use mosfet::{Mosfet, MosfetPoint, MosfetSpec};
 pub use nmos::{LongChannelNmos, NmosPoint};
 pub use npn::{Npn, NpnPoint};
+pub(crate) use power::Channel;
 pub use power::{PowerMosfet, PowerMosfetCharge, PowerMosfetPoint, PowerMosfetSpec};
 pub use recovery::{CurrentSlope, Recovery, TurnOff};
 pub use temperature::SaturationLaw;

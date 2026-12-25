@@ -1,5 +1,5 @@
 //! Newton's method on the normalized equations.
-use super::circuit::{NonlinearCircuit, Placed};
+use super::circuit::{Network, Placed};
 use super::device::{Load, Model};
 use super::{NewtonOptions, NonlinearError, NonlinearPoint};
 use crate::analysis::excitation::{CurrentSum, Excitation};
@@ -11,6 +11,9 @@ use athena_core::LinearOperator;
 
 /// Linear solutions of one attempt without a continuation.
 const ATTEMPT: usize = 60;
+/// Correction after which a step of a time integration ends with a check, over the largest
+/// unknown. The error left is of the order of its square.
+const CLOSE: f64 = 1e-6;
 /// Linear solutions for one step of a continuation.
 const STAGE: usize = 40;
 /// Largest step that can be rounding: over the largest unknown, and in volt.
@@ -26,13 +29,29 @@ const HOLDS: [f64; 3] = [10., 1e9, 1e-13];
 struct State<const N: usize> {
     volts: [f64; N],
     load: Load<N>,
+    /// Charges on the terminals, zero without a [`Motion`].
+    stored: [f64; N],
 }
 
 impl<const N: usize> State<N> {
     const REST: Self = Self {
         volts: [0.; N],
         load: Load::ZERO,
+        stored: [0.; N],
     };
+}
+
+/// Currents of the charges of the devices in one step of a time integration.
+pub(super) struct Motion {
+    /// Current for each unit of charge, in 1/s.
+    pub rate: f64,
+    /// What the charges at earlier times take off that current, by device terminal.
+    pub past: Vec<f64>,
+    /// Sum of the sizes of these currents and of those of the linear parts.
+    pub size: f64,
+    /// Longest step over the present one. What is left over at a node lasts only for the
+    /// step, so for the same charge it may be larger by this factor.
+    pub brevity: f64,
 }
 
 /// Everything that a step of Newton's method changes.
@@ -68,21 +87,38 @@ impl Clone for Iterate {
     }
 }
 
+#[inline]
 fn volts<const N: usize>(x: &Refined, nodes: [usize; N]) -> [f64; N] {
-    nodes.map(|node| x.difference(node, nodes[N - 1]))
+    let mut volts = [0.; N];
+    for (volts, node) in volts.iter_mut().zip(nodes) {
+        *volts = x.difference(node, nodes[N - 1]);
+    }
+    volts
 }
 
 /// Linearize devices at the present voltages, or closer to the last linearization.
 /// Returns whether all took the present voltages, or `None` outside the range of a model.
+/// `rate` is the current for each unit of charge, if the charges take part.
 fn linearize<M: Model<N>, const N: usize>(
-    devices: &[Placed<'_, M, N>],
+    devices: &[Placed<M, N>],
     states: &mut [State<N>],
     x: &Refined,
     warm: bool,
     leakage: f64,
+    rate: Option<f64>,
 ) -> Option<bool> {
     let mut exact = true;
     for (device, state) in devices.iter().zip(states) {
+        let evaluate = |volts: &[f64; N]| {
+            let mut load = device.model.shunted(volts, leakage)?;
+            let mut stored = [0.; N];
+            if let Some(rate) = rate {
+                let charges = device.model.stored(volts)?;
+                load.add(rate, &charges);
+                stored = charges.current;
+            }
+            load.is_finite().then_some((load, stored))
+        };
         let present = volts(x, device.nodes);
         let mut target = if warm {
             device.model.limit(present, &state.volts)
@@ -90,9 +126,9 @@ fn linearize<M: Model<N>, const N: usize>(
             device.model.start()
         };
         let mut halvings = 0;
-        let load = loop {
-            if let Some(load) = device.model.shunted(&target, leakage) {
-                break load;
+        let (load, stored) = loop {
+            if let Some(found) = evaluate(&target) {
+                break found;
             }
             // Outside the range of the model, such as an overflow of its exponential.
             halvings += 1;
@@ -107,6 +143,7 @@ fn linearize<M: Model<N>, const N: usize>(
         *state = State {
             volts: target,
             load,
+            stored,
         };
     }
     Some(exact)
@@ -114,7 +151,7 @@ fn linearize<M: Model<N>, const N: usize>(
 
 /// Currents of the linearized devices at the present voltages, by node.
 fn currents<const N: usize, M>(
-    devices: &[Placed<'_, M, N>],
+    devices: &[Placed<M, N>],
     states: &[State<N>],
     x: &Refined,
     add: &mut dyn FnMut(usize, f64),
@@ -137,8 +174,18 @@ fn currents<const N: usize, M>(
     }
 }
 
+/// Currents that the charges at earlier times take off those of [`currents`]. They stay
+/// apart, so that the checks know from which sizes a small difference comes.
+fn past<D, P>(net: &Network<'_, D, P>, motion: &Option<Motion>, add: &mut dyn FnMut(usize, f64)) {
+    if let Some(motion) = motion {
+        for (node, past) in net.terminals().zip(&motion.past) {
+            add(node, -past);
+        }
+    }
+}
+
 /// Row and column nodes of every slope, in the order of [`stamp`].
-fn places<const N: usize, M>(devices: &[Placed<'_, M, N>], add: &mut dyn FnMut(usize, usize)) {
+fn places<const N: usize, M>(devices: &[Placed<M, N>], add: &mut dyn FnMut(usize, usize)) {
     for device in devices {
         for row in device.nodes {
             for column in device.nodes {
@@ -151,7 +198,7 @@ fn places<const N: usize, M>(devices: &[Placed<'_, M, N>], add: &mut dyn FnMut(u
 }
 
 fn stamp<const N: usize, M>(
-    devices: &[Placed<'_, M, N>],
+    devices: &[Placed<M, N>],
     states: &[State<N>],
     system: &System,
     matrix: &mut Pattern,
@@ -196,8 +243,8 @@ enum Stop {
     Lost(Option<MnaError>),
 }
 
-pub(super) struct Session<'c, 'm> {
-    net: &'c NonlinearCircuit<'m>,
+pub(super) struct Session<'c, 'm, D, P> {
+    net: &'c Network<'m, D, P>,
     /// Values that replace those of the circuit, with the memory to assemble them.
     pub values: Option<(Circuit, Vec<CurrentSum>)>,
     pub system: System,
@@ -223,12 +270,14 @@ pub(super) struct Session<'c, 'm> {
     limits: MnaOptions,
     leakage: f64,
     used: usize,
+    /// Currents of the charges. Without it the solutions are those of direct current.
+    pub motion: Option<Motion>,
     pub point: NonlinearPoint<'c>,
 }
 
-impl<'c, 'm> Session<'c, 'm> {
+impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     pub fn new(
-        net: &'c NonlinearCircuit<'m>,
+        net: &'c Network<'m, D, P>,
         options: NewtonOptions,
         swept: Option<usize>,
     ) -> Result<Self, NonlinearError> {
@@ -293,6 +342,7 @@ impl<'c, 'm> Session<'c, 'm> {
             limits,
             leakage,
             used: 0,
+            motion: None,
             point: NonlinearPoint {
                 linear: MnaPoint::new(circuit),
                 names: &net.names,
@@ -303,22 +353,94 @@ impl<'c, 'm> Session<'c, 'm> {
         })
     }
 
-    /// Assemble the linear parts again from `values`.
-    pub fn refresh(&mut self, refresh_rhs: bool) -> Result<(), MnaError> {
-        let Some((circuit, sums)) = &mut self.values else {
-            return Ok(());
-        };
-        self.system.refresh(circuit)?;
-        self.factored = None;
-        let matrix = &mut self.matrix;
-        matrix.clear();
-        self.system.coefficients(|_, _, value| matrix.add(value));
-        matrix.hold();
-        if refresh_rhs {
+    /// Assemble the matrix of the linear parts again from `values`.
+    pub fn refresh_matrix(&mut self) -> Result<(), MnaError> {
+        if let Some((circuit, _)) = &self.values {
+            self.system.refresh(circuit)?;
+            self.factored = None;
+            let matrix = &mut self.matrix;
+            matrix.clear();
+            self.system.coefficients(|_, _, value| matrix.add(value));
+            matrix.hold();
+        }
+        Ok(())
+    }
+
+    /// Assemble the independent sources again from `values`.
+    pub fn refresh_sources(&mut self) -> Result<(), MnaError> {
+        if let Some((circuit, sums)) = &mut self.values {
             self.system
                 .rhs_with(circuit, None, &mut self.rhs[0], sums)?;
         }
         Ok(())
+    }
+
+    /// Take the potentials of a known solution, with every device linearized there. Returns
+    /// `None` outside the range of a model.
+    pub fn place(&mut self, potentials: &[f64]) -> Option<()> {
+        fn at<const N: usize, M>(d: &[Placed<M, N>], states: &mut [State<N>], x: &Refined) {
+            for (device, state) in d.iter().zip(states) {
+                state.volts = volts(x, device.nodes);
+            }
+        }
+        let (net, now) = (self.net, &mut self.now);
+        now.x.head.fill(0.);
+        now.x.head[..potentials.len()].copy_from_slice(potentials);
+        now.x.restart();
+        at(&net.diodes, &mut now.diodes, &now.x);
+        at(&net.bipolars, &mut now.bipolars, &now.x);
+        at(&net.mosfets, &mut now.mosfets, &now.x);
+        at(&net.power_mosfets, &mut now.power_mosfets, &now.x);
+        now.warm = true;
+        self.linearize().map(drop)
+    }
+
+    /// Charges on the device terminals at the last solution, in the order of the past of a
+    /// [`Motion`].
+    pub fn stored(&self) -> impl Iterator<Item = f64> {
+        fn of<const N: usize>(states: &[State<N>]) -> impl Iterator<Item = f64> {
+            states.iter().flat_map(|state| state.stored)
+        }
+        of(&self.now.diodes)
+            .chain(of(&self.now.bipolars))
+            .chain(of(&self.now.mosfets))
+            .chain(of(&self.now.power_mosfets))
+    }
+
+    /// One solution from the present iterate. With `detour` the nodes may move in steps if
+    /// Newton's method alone does not converge.
+    pub fn advance(&mut self, detour: bool) -> Result<(), NonlinearError> {
+        self.used = 0;
+        if detour {
+            self.before.clone_from(&self.now);
+        }
+        let result = match self.newton(Stage::END, ATTEMPT, None) {
+            Err(Stop::Lost(_)) if detour => self.settle(None),
+            other => other,
+        };
+        self.finish(result)
+    }
+
+    /// Change of the unknowns for small currents that leave the nodes, by the last matrix.
+    pub fn respond(&mut self, leaving: impl FnOnce(&mut dyn FnMut(usize, f64))) -> &[f64] {
+        let Self {
+            system,
+            residual,
+            step,
+            factor,
+            ..
+        } = self;
+        residual.fill(0.);
+        leaving(&mut |node, current| {
+            if node != 0 {
+                residual[node] -= current / system.unit(node);
+            }
+        });
+        step.fill(0.);
+        if let Some(factor) = factor {
+            factor.solve(&residual[1..], &mut step[1..]);
+        }
+        step
     }
 
     pub fn run(&mut self, excitation: Excitation) -> Result<(), NonlinearError> {
@@ -327,15 +449,19 @@ impl<'c, 'm> Session<'c, 'm> {
         }
         self.used = 0;
         let result = self.search(excitation);
+        self.finish(result)?;
+        self.report();
+        Ok(())
+    }
+
+    fn finish(&mut self, result: Result<(), Stop>) -> Result<(), NonlinearError> {
         self.point.linear.iterations = self.used;
         result.map_err(|stop| match stop {
             Stop::Lost(Some(error)) => error.into(),
             Stop::Lost(None) | Stop::Budget => NonlinearError::Convergence {
                 iterations: self.used,
             },
-        })?;
-        self.report();
-        Ok(())
+        })
     }
 
     /// Newton's method from the last solution, then with nodes that move in steps, and at
@@ -451,6 +577,8 @@ impl<'c, 'm> Session<'c, 'm> {
         }
         let mut previous = f64::INFINITY;
         let mut failed = None;
+        // Whether the last correction was so small that the next iterate only needs a check.
+        let mut close = false;
         let [part, floor] = NOISE;
         for _ in 0..attempts {
             if self.used == self.limits.max_iterations {
@@ -458,6 +586,12 @@ impl<'c, 'm> Session<'c, 'm> {
             }
             self.used += 1;
             let exact = self.linearize().ok_or(Stop::Lost(None))?;
+            if close && exact {
+                match self.check(excitation) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => failed = Some(error),
+                }
+            }
             self.solve(stage).map_err(|e| match e {
                 // Without controlled sources only a conductance beyond all others, as of an
                 // ideal junction far above its forward voltage, makes the rows dependent.
@@ -492,6 +626,10 @@ impl<'c, 'm> Session<'c, 'm> {
             } else {
                 previous = f64::INFINITY;
             }
+            close = last
+                && exact
+                && self.motion.is_some()
+                && size <= CLOSE * Refined::size(&self.now.x.head);
             if !self.now.x.correct(&self.step) {
                 return Err(Stop::Lost(None));
             }
@@ -508,11 +646,12 @@ impl<'c, 'm> Session<'c, 'm> {
             mosfets,
             power_mosfets,
         } = &mut self.now;
-        let (net, leakage) = (self.net, self.leakage);
-        let exact = linearize(&net.diodes, diodes, x, *warm, leakage)?
-            & linearize(&net.bipolars, bipolars, x, *warm, leakage)?
-            & linearize(&net.mosfets, mosfets, x, *warm, leakage)?
-            & linearize(&net.power_mosfets, power_mosfets, x, *warm, leakage)?;
+        let (net, started, leak) = (self.net, *warm, self.leakage);
+        let rate = self.motion.as_ref().map(|motion| motion.rate);
+        let exact = linearize(&net.diodes, diodes, x, started, leak, rate)?
+            & linearize(&net.bipolars, bipolars, x, started, leak, rate)?
+            & linearize(&net.mosfets, mosfets, x, started, leak, rate)?
+            & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?;
         *warm = true;
         Some(exact)
     }
@@ -520,7 +659,11 @@ impl<'c, 'm> Session<'c, 'm> {
     /// Solve for the step from the present unknowns to those of the linearized circuit.
     fn solve(&mut self, stage: Stage) -> Result<(), MnaError> {
         let Self {
-            net, system, now, ..
+            net,
+            system,
+            now,
+            motion,
+            ..
         } = self;
         let (x, held) = (&now.x, &self.held);
         system.residual(x, &self.rhs[1], &mut self.residual, &mut self.step, |out| {
@@ -533,6 +676,7 @@ impl<'c, 'm> Session<'c, 'm> {
             currents(&net.bipolars, &now.bipolars, x, &mut add);
             currents(&net.mosfets, &now.mosfets, x, &mut add);
             currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
+            past(net, motion, &mut add);
             if stage.hold != 0. {
                 let volts = x.head[..system.node_count()].iter().zip(held);
                 for (node, (v, held)) in volts.enumerate().skip(1) {
@@ -542,7 +686,7 @@ impl<'c, 'm> Session<'c, 'm> {
         });
         self.step[0] = 0.;
         // Without devices the matrix of the last iteration still holds.
-        if net.ends.len() == 1
+        if net.is_linear()
             && self.factored == Some(stage.hold)
             && let Some(factor) = &mut self.factor
         {
@@ -581,6 +725,10 @@ impl<'c, 'm> Session<'c, 'm> {
     fn check(&mut self, excitation: Excitation) -> Result<(), MnaError> {
         let (net, now) = (self.net, &self.now);
         let x = &now.x;
+        let mut limits = self.limits;
+        if let Some(motion) = &self.motion {
+            limits.current_absolute *= motion.brevity;
+        }
         let circuit = self.values.as_ref().map_or(&net.circuit, |v| &v.0);
         self.point.linear.project(
             circuit,
@@ -588,7 +736,7 @@ impl<'c, 'm> Session<'c, 'm> {
             &x.head,
             |a, b| x.difference(a, b),
             excitation,
-            self.limits,
+            limits,
             &mut self.balance,
             |out| {
                 let mut add =
@@ -597,13 +745,23 @@ impl<'c, 'm> Session<'c, 'm> {
                 currents(&net.bipolars, &now.bipolars, x, &mut add);
                 currents(&net.mosfets, &now.mosfets, x, &mut add);
                 currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
+                past(net, &self.motion, &mut add);
+                if let Some(motion) = &self.motion {
+                    // The reference has no equation of its own. It takes what is left over at
+                    // all other nodes, so all currents decide how much that may be.
+                    add(0, motion.size);
+                    add(0, -motion.size);
+                }
             },
         )
     }
 
     /// Controlled sources can satisfy every equation without a unique solution.
+    ///
+    /// The test costs more than a factor. The steps of a time integration start from an
+    /// operating point that has passed it, and rely on the pivots from there on.
     fn unique(&self) -> Result<(), MnaError> {
-        if !self.net.circuit.controlled.is_empty() {
+        if !self.net.circuit.controlled.is_empty() && self.motion.is_none() {
             rank::independent(self.matrix.rows()?).map(drop)
         } else {
             Ok(())
