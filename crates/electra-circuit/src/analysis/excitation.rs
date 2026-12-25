@@ -1,14 +1,23 @@
 //! Physical source orientation and prescribed nodal injections shared by both DC solvers.
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element, Part, SourceValue};
+use aequitas::Quantity;
+use std::ops::{Add, AddAssign, Sub};
 
+/// A sum and the rounding error of its additions.
 #[derive(Default, Clone, Copy)]
-pub(super) struct CurrentSum {
-    sum: ElectricCurrent,
-    correction: ElectricCurrent,
+pub(super) struct Sum<Q> {
+    sum: Q,
+    correction: Q,
 }
-impl CurrentSum {
+pub(super) type CurrentSum = Sum<ElectricCurrent>;
+pub(super) type PotentialSum = Sum<ElectricPotential>;
+
+impl<D> Sum<Quantity<f64, D>>
+where
+    Quantity<f64, D>: Add<Output = Quantity<f64, D>> + AddAssign + Sub<Output = Quantity<f64, D>>,
+{
     // Neumaier compensation preserves small currents between cancelling sources.
-    pub fn add(&mut self, x: ElectricCurrent) {
+    pub fn add(&mut self, x: Quantity<f64, D>) {
         let next = self.sum + x;
         self.correction += if self.sum.abs() >= x.abs() {
             (self.sum - next) + x
@@ -17,6 +26,27 @@ impl CurrentSum {
         };
         self.sum = next;
     }
+    pub fn value(self) -> Quantity<f64, D> {
+        self.sum + self.correction
+    }
+    /// The rounded sum and the part that its rounding leaves out.
+    pub fn parts(self) -> [Quantity<f64, D>; 2] {
+        let mut rounded = Self::from(self.sum);
+        rounded.add(self.correction);
+        [rounded.sum, rounded.correction]
+    }
+}
+
+impl<D> From<Quantity<f64, D>> for Sum<Quantity<f64, D>> {
+    fn from(sum: Quantity<f64, D>) -> Self {
+        Self {
+            sum,
+            correction: Quantity::default(),
+        }
+    }
+}
+
+impl CurrentSum {
     pub fn checked(self) -> Result<ElectricCurrent, crate::SolveError> {
         let current = self.value();
         if current.as_base().is_finite() {
@@ -28,9 +58,6 @@ impl CurrentSum {
     pub fn with(mut self, delta: ElectricCurrent) -> ElectricCurrent {
         self.add(delta);
         self.value()
-    }
-    pub fn value(self) -> ElectricCurrent {
-        self.sum + self.correction
     }
 }
 

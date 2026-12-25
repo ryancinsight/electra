@@ -8,7 +8,7 @@ use crate::{
     SourceValue, constraints::Constraints,
 };
 use aequitas::systems::si::dimensions;
-use electra_network::{OperatingPoint, PreparedNetwork};
+use electra_network::{PreparedNetwork, Solution};
 use supernode::Supernodes;
 
 type ElectricalNetwork<'a> = PreparedNetwork<
@@ -17,7 +17,7 @@ type ElectricalNetwork<'a> = PreparedNetwork<
     dimensions::ElectricConductance,
     dimensions::ElectricCurrent,
 >;
-type Point = OperatingPoint<dimensions::ElectricPotential, dimensions::ElectricCurrent>;
+type NetworkSolution<'s> = Solution<'s, dimensions::ElectricPotential, dimensions::ElectricCurrent>;
 struct CurrentPorts {
     a: usize,
     b: usize,
@@ -103,15 +103,80 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        if let Some(s) = &mut self.coupled {
-            self.network
-                .solve_checked(&self.fixed, &self.rhs, options, |point| {
-                    s.project(self.circuit, point, excitation, options, &mut self.output)
-                })?;
-        } else {
-            let point = self.network.solve(&self.fixed, &self.rhs, options)?;
-            self.output.grounded(self.circuit, point, excitation);
+        if self.coupled.is_some() {
+            return self.reduced(excitation, options);
         }
+        self.network.solve(&self.fixed, &self.rhs, options)?;
+        self.output
+            .grounded(self.circuit, &self.network.solution(), excitation);
         Ok(())
+    }
+
+    /// Solve the network of the source groups, and correct it until every node of the original
+    /// circuit conserves current.
+    ///
+    /// The equivalent excitations are products of a conductance and a source voltage. Next to a
+    /// stiff resistor their rounding alone can exceed the tolerance of the original currents.
+    /// The currents that are then missing at the groups excite a correction.
+    fn reduced(&mut self, excitation: Excitation, options: SolveOptions) -> Result<(), SolveError> {
+        let (Some(groups), output) = (&mut self.coupled, &mut self.output) else {
+            return Err(SolveError::InvalidInput);
+        };
+        output.sweeps = 0;
+        let mut best = ElectricCurrent::from_base(f64::INFINITY);
+        let mut stalled = 0;
+        loop {
+            let used = output.sweeps;
+            let remaining = SolveOptions {
+                max_sweeps: options.max_sweeps - used,
+                ..options
+            };
+            let excited = if used == 0 {
+                &self.rhs
+            } else {
+                &groups.missing
+            };
+            let solved = self.network.solve(&self.fixed, excited, remaining);
+            output.sweeps += solved.map_err(|error| after(used, error))?.sweeps;
+            let solution = self.network.solution();
+            if used == 0 {
+                // Most circuits pass with rounded voltages, which take less work.
+                if solution.is_rounded() {
+                    groups.round(&solution, output);
+                    if groups.balance::<false>(self.circuit, excitation, options, output)? {
+                        return Ok(());
+                    }
+                }
+                groups.start(output);
+            }
+            groups.add(&solution, output);
+            if groups.balance::<true>(self.circuit, excitation, options, output)? {
+                return Ok(());
+            }
+            let imbalance = output.residual_amperes;
+            stalled = if imbalance < best { 0 } else { stalled + 1 };
+            best = best.min(imbalance);
+            // Two rounds without a gain show that rounding keeps the rest.
+            if stalled == 2 || output.sweeps == options.max_sweeps {
+                return Err(SolveError::NoConvergence {
+                    sweeps: output.sweeps,
+                    max_residual: imbalance,
+                });
+            }
+        }
+    }
+}
+
+/// Count the sweeps of earlier rounds in an error.
+fn after(used: usize, error: SolveError) -> SolveError {
+    match error {
+        SolveError::NoConvergence {
+            sweeps,
+            max_residual,
+        } => SolveError::NoConvergence {
+            sweeps: used + sweeps,
+            max_residual,
+        },
+        other => other,
     }
 }
