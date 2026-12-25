@@ -14,7 +14,7 @@ const MOST: usize = 100_000;
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Const(f64),
-    /// Index into [`BehavioralExpr::nodes`] (value of `V(name)`).
+    /// Place in [`BehavioralExpr::node_names`] of the node whose voltage counts.
     Voltage(usize),
     Neg,
     Binary(Operator),
@@ -99,7 +99,12 @@ impl Stack {
         let (front, last) = self.slopes.split_at_mut(end - self.width);
         let own = front.len() - self.width;
         for (own, last) in front[own..].iter_mut().zip(last) {
-            *own = a * *own + b * *last;
+            // A step has no slope, also where that of its operands is beyond all numbers.
+            *own = if a == 0. && b == 0. {
+                0.
+            } else {
+                a * *own + b * *last
+            };
         }
         self.pop();
         *self
@@ -627,6 +632,60 @@ mod tests {
         for text in ["V(a)^3", "V(a)^2^3", "pow(V(a), 0.5)", "V(a)^V(a)"] {
             assert!(BehavioralExpr::parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn every_operation_has_the_slope_of_its_value() {
+        // Away from the corners, the difference of two values close by gives the slope.
+        let at = [0.7, -1.3, 2.9];
+        for text in [
+            "V(a)+V(b)",
+            "V(a)-V(b)",
+            "V(a)*V(b)*V(c)",
+            "V(a)/V(b)",
+            "V(b)/(V(a)*V(c))",
+            "-V(b)",
+            "V(b)^2",
+            "abs(V(b))^V(c)",
+            "pwr(V(b),V(c))",
+            "min(V(a)*2,V(c))",
+            "min(V(c),V(a)*2)",
+            "max(V(a)*2,V(c)*3)",
+            "max(V(c)*3,V(a)*2)",
+            "abs(V(b))+sqrt(V(c))+exp(V(a))+ln(V(c))+log10(V(a))",
+            "sin(V(a))*cos(V(b))+tan(V(a))",
+            "tanh(V(b))+sinh(V(a))-cosh(V(b))+atan(V(c))",
+            "uramp(V(b))+uramp(V(c))*V(a)",
+            "u(V(a))+floor(V(b))+ceil(V(c))+nint(V(a))+sgn(V(b))",
+            "V(b)?V(a)*V(c):V(c)",
+            "(V(a)>V(c))?V(a)*V(c):V(b)*V(c)",
+            "if(V(a)<V(c),if(V(b)>0,V(a),V(b)^2),V(c))*V(a)",
+            "!(V(a)>1)*V(c)+(V(a)>1||V(c)>1)*V(b)",
+        ] {
+            let read = BehavioralExpr::parse(text).unwrap();
+            let volts: Vec<f64> = read
+                .node_names()
+                .iter()
+                .map(|name| at[usize::from(name.as_bytes()[0] - b'a')])
+                .collect();
+            let (value, slopes) = read.eval_with_grad(&volts).unwrap();
+            assert_eq!(read.eval(&volts), Some(value), "{text}");
+            for (k, slope) in slopes.iter().enumerate() {
+                let beside = |step: f64| {
+                    let mut volts = volts.clone();
+                    volts[k] += step;
+                    read.eval(&volts).unwrap()
+                };
+                let near = (beside(1e-6) - beside(-1e-6)) / 2e-6;
+                assert!(
+                    (slope - near).abs() < 1e-7 * (1. + near.abs()),
+                    "{text}: {slope} {near}"
+                );
+            }
+        }
+        // A step of a value whose slope overflows still has none.
+        let step = BehavioralExpr::parse("(V(a)*exp(709)*1e10)>0").unwrap();
+        assert_eq!(step.eval_with_grad(&[1e-200]), Some((1., vec![0.])));
     }
 
     /// Values of ngspice 42.
