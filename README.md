@@ -81,6 +81,8 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 
 The library gives the exact skin effect of round wires and tubes, the eddy-current loss of a wire in a transverse field, a causal dielectric loss tangent, and coaxial cables and capacitors built from them. [Equations, limits and verification](docs/conductor-loss.md)
 
+Windings of round wire, foil and litz wire have their resistance and leakage over frequency, cores their loss for any flux waveform. Inductors and transformers combine both with winding capacitance. [Models, limits and verification](docs/winding-loss.md)
+
 ## Packages and ownership
 
 | Package | Responsibility |
