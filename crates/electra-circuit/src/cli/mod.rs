@@ -113,7 +113,10 @@ impl Settings {
     pub fn newton_options(
         &self,
         mut base: electra_circuit::nonlinear::NewtonOptions,
-    ) -> electra_circuit::nonlinear::NewtonOptions {
+    ) -> Result<electra_circuit::nonlinear::NewtonOptions, Box<dyn std::error::Error>> {
+        if self.solver.is_some() || self.budget.is_some() {
+            return Err("a deck with devices, .temp, .options, .ac or arithmetic takes no --solver and no --max-sweeps".into());
+        }
         if let Some(v) = self.absolute {
             base.current_absolute = v;
         }
@@ -126,7 +129,7 @@ impl Settings {
         if let Some(v) = self.iterations {
             base.max_iterations = v;
         }
-        base
+        Ok(base)
     }
 
     /// Accuracy of a step, which takes the tolerances of the command line.

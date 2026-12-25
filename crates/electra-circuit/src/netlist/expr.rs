@@ -3,8 +3,12 @@
 //! Supports `.param name=expr` definitions and `{expr}` substitutions with
 //! binary `+ - * / ^ **`, unary `+ -`, parentheses, SI suffixes
 //! (`T G MEG K M U N P F` via [`super::number::magnitude`]), constants `pi` and `e`,
-//! functions `abs sqrt exp ln log log10 sin cos tan min max pow pwr`, and
-//! case-insensitive parameter references with cycle detection.
+//! functions `abs sgn int floor ceil sqr sqrt exp ln log log10 sin cos tan asin acos atan sinh
+//! cosh tanh min max pow pwr`, and case-insensitive parameter references with cycle detection.
+//! As in SPICE, letters after a number that are no scale are its unit, and `log` is natural.
+//!
+//! Simulators disagree on a negative base and on the order of `a^b^c`: ngspice takes the
+//! magnitude of the base and works from the left. Both are errors here.
 use super::number::magnitude;
 use std::collections::{HashMap, HashSet};
 
@@ -60,9 +64,6 @@ impl Params {
         let trimmed = token.trim();
         if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             return self.eval(inner);
-        }
-        if let Some(val) = magnitude(trimmed) {
-            return Ok(val);
         }
         self.eval(trimmed)
     }
@@ -140,6 +141,14 @@ fn take_param_value(s: &str) -> Result<(&str, &str), String> {
         return Err(".param: unterminated '('".into());
     }
     Ok((&s[..i], &s[i..]))
+}
+
+/// A number with a scale and, after it, the letters of a unit.
+fn number(token: &str) -> Option<f64> {
+    let letters = token.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    (letters.len()..=token.len())
+        .rev()
+        .find_map(|end| magnitude(&token[..end]))
 }
 
 struct Parser<'a> {
@@ -237,10 +246,33 @@ impl<'a> Parser<'a> {
             _ => false,
         };
         if is_pow {
-            let exp = self.parse_unary()?;
+            let exp = self.parse_exponent()?;
+            self.skip_ws();
+            if self.peek() == Some(b'^') || self.src[self.pos..].starts_with(b"**") {
+                return Err("put parentheses into a repeated power".into());
+            }
+            if base < 0. && exp % 2. != 0. {
+                return Err("a negative base needs pow(x, y) or pwr(x, y)".into());
+            }
             Ok(base.powf(exp))
         } else {
             Ok(base)
+        }
+    }
+
+    /// A signed operand of a power.
+    fn parse_exponent(&mut self) -> Result<f64, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'-') => {
+                self.pos += 1;
+                Ok(-self.parse_primary()?)
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_primary()
+            }
+            _ => self.parse_primary(),
         }
     }
 
@@ -309,7 +341,7 @@ impl<'a> Parser<'a> {
         }
         let token = std::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| "invalid UTF-8 in number".to_owned())?;
-        magnitude(token).ok_or_else(|| format!("invalid number '{token}' in expression"))
+        number(token).ok_or_else(|| format!("invalid number '{token}' in expression"))
     }
 
     fn parse_ident_or_call(&mut self) -> Result<f64, String> {
@@ -349,13 +381,13 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return eval_func(&ident, &args);
         }
-        match ident.as_str() {
-            "pi" => return Ok(std::f64::consts::PI),
-            "e" => return Ok(std::f64::consts::E),
-            _ => {}
-        }
+        // A deck can give the names of the constants to its own parameters.
         let Some(def) = self.params.entries.get(&ident) else {
-            return Err(format!("unknown parameter '{ident}'"));
+            return match ident.as_str() {
+                "pi" => Ok(std::f64::consts::PI),
+                "e" => Ok(std::f64::consts::E),
+                _ => Err(format!("unknown parameter '{ident}'")),
+            };
         };
         if !self.visiting.insert(ident.clone()) {
             return Err(format!("cyclic parameter definition involving '{ident}'"));
@@ -403,6 +435,17 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
         "sin" => one(f64::sin),
         "cos" => one(f64::cos),
         "tan" => one(f64::tan),
+        "asin" | "arcsin" => one(f64::asin),
+        "acos" | "arccos" => one(f64::acos),
+        "atan" | "arctan" => one(f64::atan),
+        "sinh" => one(f64::sinh),
+        "cosh" => one(f64::cosh),
+        "tanh" => one(f64::tanh),
+        "sqr" => one(|x| x * x),
+        "int" => one(f64::trunc),
+        "floor" => one(f64::floor),
+        "ceil" => one(f64::ceil),
+        "sgn" => one(|x| if x == 0. { 0. } else { x.signum() }),
         "min" => two(f64::min),
         "max" => two(f64::max),
         "pow" => two(f64::powf),
@@ -441,6 +484,30 @@ mod tests {
         close(p.eval("1e-3 + 2meg * 1n").unwrap(), 0.003);
         close(p.eval("min(5, -2) * -3").unwrap(), 6.);
         close(p.eval("exp(0)").unwrap(), 1.);
+    }
+
+    #[test]
+    fn reads_units_and_leaves_no_power_to_convention() {
+        let mut p = Params::default();
+        p.parse_card("supply=9V load=2.5kOhm e=5 w = 10um").unwrap();
+        for (text, want) in [
+            ("supply", 9.),
+            ("load", 2500.),
+            ("e", 5.),
+            ("w", 1e-5),
+            ("-2^2", -4.),
+            ("(-2)^2", 4.),
+            ("2^-1", 0.5),
+            ("(2^3)^2", 64.),
+            ("pow(-2, 3)", -8.),
+            ("pwr(-3, 3)", 27.),
+            ("sqr(3) + int(-2.7) + sgn(-3)", 6.),
+        ] {
+            close(p.eval(text).unwrap(), want);
+        }
+        for text in ["2^3^2", "2**3**2", "(-2)^3", "(-8)^(1/3)"] {
+            assert!(p.eval(text).is_err(), "{text}");
+        }
     }
 
     #[test]

@@ -123,7 +123,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if request.mode == Mode::Ac || electra_circuit::looks_nonlinear(&raw_text) {
         let deck = electra_circuit::parse_nonlinear(&raw_text)?;
         cli::note_title(deck.title());
-        let opts = settings.newton_options(deck.options());
+        let opts = settings.newton_options(deck.options())?;
         match request.mode {
             Mode::Ac => write_ac_sweep(&mut out, &deck.ac_sweep(opts)?)?,
             Mode::OperatingPoint => {

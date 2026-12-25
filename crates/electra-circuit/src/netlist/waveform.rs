@@ -112,9 +112,12 @@ impl Piece {
             Self::Sine {
                 offset, amplitude, ..
             } => offset.abs() + amplitude.abs(),
+            // A fall much faster than the rise passes the initial level by up to the swing.
             Self::Exp {
                 initial, pulsed, ..
-            } => initial.abs().max(pulsed.abs()),
+            } => pulsed
+                .abs()
+                .max(initial.abs().max((2. * initial - pulsed).abs())),
         }
     }
 
@@ -202,8 +205,9 @@ pub(crate) enum Waveform {
         initial: f64,
         /// Pulsed target level.
         pulsed: f64,
-        /// Rise delay time.
-        rise_delay: f64,
+        /// Rise delay time, or [`Defaults::edge`], which ngspice takes in place of the zero
+        /// of its manual.
+        rise_delay: Option<f64>,
         /// Rise time constant, or [`Defaults::edge`].
         rise_tau: Option<f64>,
         /// Fall delay time, or `rise_delay + Defaults::edge`.
@@ -385,8 +389,8 @@ impl Waveform {
                 return Err(format!("EXP {what} must be nonnegative"));
             }
         }
-        let td1 = get(2).unwrap_or(0.);
-        if let Some(td2) = get(4)
+        let td1 = get(2);
+        if let (Some(td1), Some(td2)) = (td1, get(4))
             && td2 < td1
         {
             return Err("EXP td2 must not precede td1".into());
@@ -476,7 +480,7 @@ impl Waveform {
                 fall_delay,
                 fall_tau,
             } => {
-                let td1 = rise_delay;
+                let td1 = rise_delay.unwrap_or(defaults.edge);
                 let tau1 = rise_tau.unwrap_or(defaults.edge);
                 let td2 = fall_delay.unwrap_or(td1 + defaults.edge);
                 let tau2 = fall_tau.unwrap_or(defaults.edge);
@@ -544,9 +548,10 @@ impl Waveform {
                 fall_delay,
                 ..
             } => {
-                let td2 = fall_delay.unwrap_or(rise_delay + defaults.edge);
-                if rise_delay > t {
-                    rise_delay
+                let td1 = rise_delay.unwrap_or(defaults.edge);
+                let td2 = fall_delay.unwrap_or(td1 + defaults.edge);
+                if td1 > t {
+                    td1
                 } else if td2 > t {
                     td2
                 } else {
@@ -677,5 +682,18 @@ mod tests {
         assert_eq!(w.corner(0., D), 1e-3);
         assert_eq!(w.corner(1e-3, D), 6e-3);
         assert_eq!(w.corner(6e-3, D), f64::INFINITY);
+    }
+
+    #[test]
+    fn omitted_exp_times_and_a_fast_fall() {
+        let w = parse("EXP(0 5)");
+        // The rise begins one edge after zero, as in ngspice, and the fall one edge later.
+        close(w.at(1e-6, D), 0.);
+        close(w.at(2e-6, D), 5. * (1. - (-1_f64).exp()));
+        assert_eq!((w.corner(0., D), w.corner(1e-6, D)), (1e-6, 2e-6));
+        let fast = parse("EXP(1 5 0 20 3 .1)");
+        let low = fast.at(4., D);
+        assert!(low < -2., "{low}");
+        assert!(fast.piece(4., false, D).size() >= low.abs());
     }
 }

@@ -295,3 +295,295 @@ fn cli_runs_ac_sweep_and_nonlinear_operating_point() {
     assert!(text.contains("V(a) = "));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Decks with a node and its voltage from ngspice 42.
+const REFERENCES: [(&str, &str, f64); 24] = [
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm\n.model dm D (IS = 2e-14 N = 1.2)\n",
+        "d",
+        0.8091023183548,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u\n.model mn NMOS(VTO=1 UO=600 TOX=20n)\n",
+        "x",
+        2.928113717248,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u\n.model mn NMOS(VTO=1 KP=5e-5 RD=5k RS=500)\n",
+        "x",
+        4.390189223049,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u\n.model mn NMOS(VTO=1 KP=5e-5 LD=0.2u)\n",
+        "x",
+        3.33333332999,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u NRD=50 NRS=20\n.model mn NMOS(VTO=1 KP=5e-5 RSH=30)\n",
+        "x",
+        4.35133164888,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u M=3\n.model mn NMOS(VTO=1 KP=5e-5 RD=1k RS=100 GAMMA=.4)\n",
+        "x",
+        2.432991597127,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u\n.model mn NMOS(VTO=1 KP=5e-5 GAMMA=.4)\n.temp 110\n",
+        "x",
+        4.208197279061,
+    ),
+    (
+        "t\nV1 b 0 5\nR1 b x 1k\nM1 0 0 0 x mn W=10u L=1u AD=100p\n.model mn NMOS(VTO=1 JS=1e-4)\n",
+        "x",
+        0.6750664715364,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u\n.model mn NMOS(KP=5e-5 TOX=20n NSUB=1e16 VTO=.9 GAMMA=.3 PHI=.7)\n",
+        "x",
+        3.897499996093,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 3\nVb b 0 -2\nRd d x 1k\nM1 x g 0 b mn W=10u L=1u\n.model mn NMOS(VTO=1 KP=5e-5 GAMMA=.5 PHI=.7 LAMBDA=.02)\n",
+        "x",
+        4.307686058813,
+    ),
+    (
+        "t\nVd d 0 5\nVg g 0 2\nRd x 0 10k\nM1 x g d d mp W=10u L=1u\n.model mp PMOS(VTO=-1 KP=2e-5 GAMMA=.5 LAMBDA=.02)\n",
+        "x",
+        3.659969946171,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm m=3\n.model dm D(IS=2e-14 RS=20)\n",
+        "d",
+        0.6754816185588,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm area=3\n.model dm D(IS=2e-14 RS=20)\n",
+        "d",
+        0.6754816185588,
+    ),
+    (
+        "t\nV1 in 0 -10\nR1 in d 1k\nD1 d 0 dm area=4\n.model dm D(IS=2e-14 RS=20 BV=5.1 IBV=5m)\n",
+        "d",
+        -5.12421186098,
+    ),
+    (
+        "t\nV1 in 0 -40\nR1 in d 1k\nD1 d 0 dm m=4\n.model dm D(IS=2e-14 RS=20 BV=5.1 IBV=5m)\n",
+        "d",
+        -5.28830590896,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm\n.model dm D(IS=2e-14 N=1.5)\n.options temp=85\n",
+        "d",
+        0.9741040861404,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm\n.model dm D(IS=2e-14 N=1.5)\n.options tnom=50\n",
+        "d",
+        1.093385494763,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm dtemp=30\n.model dm D(IS=2e-14)\n.temp 40\n",
+        "d",
+        0.6013793014143,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm temp=85\n.model dm D(IS=2e-14)\n",
+        "d",
+        0.5753667729507,
+    ),
+    (
+        "t\nVc c 0 5\nVb b 0 .75\nRb b x 1k\nRc c y 1k\nQ1 y x 0 qn\n.model qn NPN(IS=1e-15 BF=120 VAF=0 IKF=0)\n",
+        "y",
+        2.965442635963,
+    ),
+    (
+        "t\nVc c 0 5\nVb b 0 .75\nRb b x 1k\nRc c y 1k\nQ1 y x 0 0 qn 3\n.model qn NPN(IS=1e-15 BF=120)\n",
+        "y",
+        1.360578795058,
+    ),
+    (
+        "t\nVc c 0 5\nVb b 0 .75\nRb b x 1k\nRc c y 1k\nQ1 y x 0 qn area=2 m=3\n.model qn NPN(IS=1e-15 BF=120 IKF=10m RE=5 RB=100 RC=10)\n",
+        "y",
+        0.7297315012251,
+    ),
+    (
+        "t\nVc c 0 -5\nVb b 0 -.75\nRb b x 1k\nRc c y 1k\nQ1 y x 0 qn 2\n.model qn PNP(IS=1e-15 BF=120 VAF=50)\n.temp -40\n",
+        "y",
+        -4.92902901134,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm\n.model dm D(IS=2e-14)\n.control\noption temp=85\nop\nprint all\n.endc\n",
+        "d",
+        0.5753668,
+    ),
+];
+
+fn volts(text: &str, node: &str) -> f64 {
+    let deck = parse_nonlinear(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    let point = deck.operating_point(deck.options()).unwrap();
+    let found = point.volts.iter().find(|(name, _)| name.as_ref() == node);
+    found.unwrap().1.into_base()
+}
+
+#[test]
+fn model_and_instance_parameters_match_ngspice() {
+    for (text, node, want) in REFERENCES {
+        let got = volts(text, node);
+        // The default tolerances of ngspice allow a relative error of 1e-3.
+        assert!(
+            (got - want).abs() < 1e-4 * want.abs().max(1.),
+            "{text}: {got} vs {want}"
+        );
+    }
+    // Four parts in parallel leave v = 5 - 4v + v² in the linear region.
+    let four = "t\nVd d 0 5\nVg g 0 3\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u M=4\n\
+                .model mn NMOS(VTO=1 KP=5e-5)";
+    assert!((volts(four, "x") - 0.5 * (5. - 5_f64.sqrt())).abs() < 1e-7);
+}
+
+/// A statement without a counterpart in the models must not be left out in silence.
+#[test]
+fn unsupported_statements_are_refused_with_their_line() {
+    let deck = |instance: &str, model: &str, more: &str| {
+        format!(
+            "Refusals\n\nVd d 0 5\nRd d x 1k\n{instance}\n.model part {model}\n{more}\n.op\n.end"
+        )
+    };
+    let diode = |model: &str| deck("D1 x 0 part", model, "");
+    let mos = |tail: &str, model: &str| deck(&format!("M1 x d 0 0 part {tail}"), model, "");
+    let cases = [
+        (diode("D(IS=1e-14 IKF=0.1)"), 5, "'ikf'"),
+        (diode("D(IS=1e-14 ISR=1n)"), 5, "'isr'"),
+        (diode("D(IS=1e-14 TRS1=1m)"), 5, "'trs1'"),
+        (diode("D(IS=1e-14 IS=2e-14)"), 6, "duplicate"),
+        (diode("D(IS=1e-14 N)"), 6, "'N'"),
+        (diode("NPN(IS=1e-14)"), 5, "another kind"),
+        (diode("NJF(BETA=1m)"), 6, "'NJF'"),
+        (mos("W=1u L=1u", "NMOS(LEVEL=3)"), 5, "LEVEL=3"),
+        (mos("W=1u L=1u", "NMOS(TOX=20n NSUB=1e16)"), 5, "NSUB"),
+        (mos("W=1u L=1u", "NMOS(LD=1u)"), 5, "effective L"),
+        (mos("W=1u X=2", "NMOS(VTO=1)"), 5, "'x'"),
+        (mos("off fast", "NMOS(VTO=1)"), 5, "'fast'"),
+        (
+            deck("D1 x 0 part", "D", ".model part D(IS=1p)"),
+            7,
+            "duplicate",
+        ),
+        (deck("D1 x 0 part", "D", ".options scale=1u"), 7, "'scale'"),
+        (deck("D1 x 0 part", "D", ".temp 20\n.temp 30"), 8, "twice"),
+        (
+            deck("D1 x 0 part", "D", ".dc Vd 0 1 1\n.dc Vd 0 2 1"),
+            8,
+            "one analysis",
+        ),
+        (
+            deck("D1 x 0 part", "D", ".control\nalter Vd 2\nop\n.endc"),
+            8,
+            "'alter'",
+        ),
+        (
+            deck("D1 x 0 part", "D", ".control\nset temp=50\n.endc"),
+            8,
+            "temperature",
+        ),
+        ("t\nV1 a 0 1\n.control\nop".into(), 3, "unterminated"),
+        (deck("D1 x 0 part", "D", "R9 x 0 1k tc1=1m"), 7, "R9"),
+        (deck("D1 x 0 part", "D", "V9 y 0 {2^3^2}"), 7, "parentheses"),
+    ];
+    for (text, line, word) in cases {
+        let Err(error) = parse_nonlinear(&text) else {
+            panic!("accepted: {text}");
+        };
+        assert!(
+            error.message.contains(word) && error.line == line,
+            "{error}: {text}"
+        );
+    }
+}
+
+/// A charge outside the model spoils an analysis in time or frequency, but no DC result.
+#[test]
+fn a_missing_charge_only_allows_dc() {
+    let text = "t\nVd d 0 5\nVg g 0 3 AC 1\nRd d x 1k\nM1 x g 0 0 mn W=10u L=1u\n\
+                .model mn NMOS(VTO=1 KP=5e-5 CGDO=1n)\n.ac dec 1 1k 1k\n.tran 1u 5u";
+    let deck = parse_nonlinear(text).unwrap();
+    assert!(volts(text, "x") > 0.);
+    let options = NewtonOptions::default();
+    let ac = deck.ac_sweep(options).err().unwrap().to_string();
+    let tran = deck.transient(options, TransientAccuracy::LINEAR);
+    assert!(ac.contains("'cgdo'"), "{ac}");
+    assert!(tran.err().unwrap().to_string().contains("'cgdo'"));
+    // Without an excitation every answer would be zero.
+    let silent = parse_nonlinear("t\nV1 a 0 1\nR1 a 0 1\n.ac dec 1 1 10").unwrap();
+    let error = silent.ac_sweep(options).err().unwrap().to_string();
+    assert!(error.contains("AC part"), "{error}");
+}
+
+#[test]
+fn junction_capacitances_follow_the_temperature() {
+    let text = "t\nV1 in 0 DC -2 AC 1\nR1 in out 10k\nD1 out 0 dm area=2\n\
+                .model dm D(IS=2e-14 CJO=50p VJ=.8 M=.4 TT=5n)\n.temp 100\n.ac lin 1 100k 100k";
+    let deck = parse_nonlinear(text).unwrap();
+    let points = deck.ac_sweep(deck.options()).unwrap();
+    let out = points[0]
+        .volts
+        .iter()
+        .find(|(name, _)| name.as_ref() == "out");
+    let out = out.unwrap().1.into_base();
+    // ngspice 42
+    let want = electra_ac::Complex64::new(0.8685519749861, -0.3378896758168);
+    assert!((out - want).norm() < 1e-7, "{out:?}");
+}
+
+#[test]
+fn sweeps_have_the_points_of_ngspice() {
+    let frequencies = |sweep: &str| -> Vec<f64> {
+        let text = format!("t\nV1 a 0 AC 1\nR1 a 0 1\n.ac {sweep}");
+        let spec = parse_nonlinear(&text).unwrap().ac_spec().unwrap();
+        spec.frequencies()
+            .into_iter()
+            .map(Frequency::into_base)
+            .collect()
+    };
+    for (sweep, count, second, last) in [
+        ("dec 3 1k 70k", 6, 2.338_943e3, 7e4),
+        ("dec 10 1k 999.99k", 30, 1.268_960_566e3, 9.9999e5),
+        ("dec 10 10 10k", 31, 12.589_254, 1e4),
+        ("oct 2 1k 7k", 6, 1.414_213_562e3, 5.656_854_249e3),
+        ("lin 5 1k 9k", 5, 3e3, 9e3),
+    ] {
+        let found = frequencies(sweep);
+        assert_eq!(found.len(), count, "{sweep}");
+        assert!(
+            (found[1] / second - 1.).abs() < 1e-6,
+            "{sweep}: {}",
+            found[1]
+        );
+        assert!((found[count - 1] / last - 1.).abs() < 1e-9, "{sweep}");
+    }
+    // A sweep is never cut short.
+    assert!(parse_nonlinear("t\nV1 a 0 AC 1\nR1 a 0 1\n.ac dec 1meg 1 1g").is_err());
+}
+
+#[test]
+fn only_decks_beyond_the_linear_reader_leave_it() {
+    use electra_circuit::looks_nonlinear;
+    let deck = |cards: &str| format!("t\nV1 in 0 {{supply}}\nR1 in 0 1k\n{cards}\n.op\n.end");
+    assert!(!looks_nonlinear(&deck(".param supply=9V")));
+    assert!(!looks_nonlinear(&deck(".param supply=-1.5e-3V")));
+    for cards in [
+        ".param supply=9",
+        ".param supply = 9V",
+        ".param supply={3*3}",
+        ".param supply=2*4.5",
+        ".param supply=9V\nR2 in 0 {2*3}",
+        ".param supply=9V\nD1 0 in d\n.model d D",
+    ] {
+        let text = deck(cards);
+        assert!(looks_nonlinear(&text), "{cards}");
+        let volts = volts(&text, "in");
+        assert!((volts - 9.).abs() < 1e-12, "{cards}: {volts}");
+    }
+}

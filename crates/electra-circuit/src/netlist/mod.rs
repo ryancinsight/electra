@@ -7,6 +7,7 @@ mod error;
 mod expr;
 mod flat;
 mod hierarchy;
+mod model;
 mod nonlinear;
 pub(crate) mod number;
 mod title;
