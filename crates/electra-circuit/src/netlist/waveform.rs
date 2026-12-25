@@ -1,4 +1,4 @@
-//! Time-domain specifications of independent sources: SIN, PULSE, EXP and PWL.
+//! Time-domain specifications of independent sources: SIN, PULSE, EXP, SFFM, AM and PWL.
 //!
 //! A waveform is carried by a V or I card next to its DC value, which is
 //! the explicit `DC` value when given and the waveform's value before t = 0
@@ -57,6 +57,26 @@ pub(crate) enum Piece {
         td2: f64,
         tau2: Option<f64>,
     },
+    /// Single-frequency FM: `vo + va * sin(wc*t + pc + mdi*sin(ws*t + ps))`.
+    Sffm {
+        offset: f64,
+        amplitude: f64,
+        carrier_omega: f64,
+        mod_index: f64,
+        signal_omega: f64,
+        carrier_phase: f64,
+        signal_phase: f64,
+    },
+    /// Amplitude modulation from `delay`: `sa * (oc + sin(wm*u + pm)) * sin(wc*u + pc)`.
+    Am {
+        amplitude: f64,
+        offset: f64,
+        mod_omega: f64,
+        carrier_omega: f64,
+        delay: f64,
+        carrier_phase: f64,
+        mod_phase: f64,
+    },
 }
 
 impl Piece {
@@ -101,6 +121,34 @@ impl Piece {
                     }
                 }
             }
+            Self::Sffm {
+                offset,
+                amplitude,
+                carrier_omega,
+                mod_index,
+                signal_omega,
+                carrier_phase,
+                signal_phase,
+            } => {
+                let mod_angle = signal_omega * t + signal_phase;
+                offset
+                    + amplitude
+                        * (carrier_omega * t + carrier_phase + mod_index * mod_angle.sin()).sin()
+            }
+            Self::Am {
+                amplitude,
+                offset,
+                mod_omega,
+                carrier_omega,
+                delay,
+                carrier_phase,
+                mod_phase,
+            } => {
+                let u = t - delay;
+                let m = offset + (mod_omega * u + mod_phase).sin();
+                let c = (carrier_omega * u + carrier_phase).sin();
+                amplitude * m * c
+            }
         }
     }
 
@@ -118,6 +166,12 @@ impl Piece {
             } => pulsed
                 .abs()
                 .max(initial.abs().max((2. * initial - pulsed).abs())),
+            Self::Sffm {
+                offset, amplitude, ..
+            } => offset.abs() + amplitude.abs(),
+            Self::Am {
+                amplitude, offset, ..
+            } => amplitude.abs() * (offset.abs() + 1.),
         }
     }
 
@@ -159,11 +213,39 @@ impl Piece {
                 };
                 rise + fall
             }
+            Self::Sffm {
+                amplitude,
+                carrier_omega,
+                mod_index,
+                signal_omega,
+                carrier_phase,
+                signal_phase,
+                ..
+            } => {
+                let (mod_sin, mod_cos) = (signal_omega * t + signal_phase).sin_cos();
+                let carrier_arg = carrier_omega * t + carrier_phase + mod_index * mod_sin;
+                amplitude * carrier_arg.cos() * (carrier_omega + mod_index * signal_omega * mod_cos)
+            }
+            Self::Am {
+                amplitude,
+                offset,
+                mod_omega,
+                carrier_omega,
+                delay,
+                carrier_phase,
+                mod_phase,
+            } => {
+                let u = t - delay;
+                let (m_sin, m_cos) = (mod_omega * u + mod_phase).sin_cos();
+                let (c_sin, c_cos) = (carrier_omega * u + carrier_phase).sin_cos();
+                let m = offset + m_sin;
+                amplitude * (mod_omega * m_cos * c_sin + m * carrier_omega * c_cos)
+            }
         }
     }
 }
 
-/// A parsed SIN, PULSE or PWL specification, in base SI units.
+/// A parsed SIN, PULSE, EXP, SFFM, AM or PWL specification, in base SI units.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Waveform {
     /// `SIN(offset amplitude [frequency [delay [damping [phase]]]]])`,
@@ -215,6 +297,40 @@ pub(crate) enum Waveform {
         /// Fall time constant, or [`Defaults::edge`].
         fall_tau: Option<f64>,
     },
+    /// `SFFM(vo va [fc [mdi [fs [phasec [phases]]]]])`, phases in degrees.
+    Sffm {
+        /// Constant offset.
+        offset: f64,
+        /// Carrier amplitude.
+        amplitude: f64,
+        /// Carrier frequency, or one cycle per [`Defaults::span`].
+        carrier_frequency: Option<f64>,
+        /// Modulation index.
+        mod_index: f64,
+        /// Signal frequency, or one cycle per [`Defaults::span`].
+        signal_frequency: Option<f64>,
+        /// Carrier phase in degrees.
+        carrier_phase: f64,
+        /// Signal phase in degrees.
+        signal_phase: f64,
+    },
+    /// `AM(sa oc fm fc [td [phasec [phasem]]])`, phases in degrees.
+    Am {
+        /// Carrier amplitude.
+        amplitude: f64,
+        /// Modulating offset.
+        offset: f64,
+        /// Modulating frequency.
+        mod_frequency: f64,
+        /// Carrier frequency.
+        carrier_frequency: f64,
+        /// Delay before modulation starts.
+        delay: f64,
+        /// Carrier phase in degrees.
+        carrier_phase: f64,
+        /// Modulating phase in degrees.
+        mod_phase: f64,
+    },
     /// `PWL(t0 v0 t1 v1 ...)` with non-decreasing times.
     Pwl {
         /// Tabulated (time, value) points.
@@ -222,7 +338,7 @@ pub(crate) enum Waveform {
     },
 }
 
-const KINDS: [&str; 4] = ["SIN", "PULSE", "EXP", "PWL"];
+const KINDS: [&str; 6] = ["SIN", "PULSE", "EXP", "SFFM", "AM", "PWL"];
 
 /// The kind of specification that a token opens, and the rest of the token.
 fn kind(token: &str) -> Option<(&'static str, &str)> {
@@ -269,7 +385,7 @@ impl Waveform {
     /// waveform and the number of tokens it spans. The parentheses can stand apart from the
     /// name and the arguments, or be left out. `level` is the unit of the source.
     pub(super) fn parse(tokens: &[&str], level: Unit) -> Result<(Self, usize), String> {
-        let (kind, rest) = kind(tokens[0]).ok_or("expected SIN, PULSE, EXP or PWL")?;
+        let (kind, rest) = kind(tokens[0]).ok_or("expected SIN, PULSE, EXP, SFFM, AM or PWL")?;
         let mut fields = (0..).zip(std::iter::once(rest).chain(tokens[1..].iter().copied()));
         let mut next = fields.find(|(_, field)| !field.is_empty());
         let mut opening = next.is_some_and(|(_, field)| field.starts_with('('));
@@ -292,7 +408,13 @@ impl Waveform {
             }
             for token in field.split(',').filter(|token| !token.is_empty()) {
                 let quantity = match (kind, args.len()) {
-                    ("SIN" | "PULSE" | "EXP", 0 | 1) => Quantity::Level,
+                    ("SIN" | "PULSE" | "EXP" | "SFFM", 0 | 1) => Quantity::Level,
+                    ("AM", 0) => Quantity::Level,
+                    ("AM", 2 | 3) => Quantity::Frequency,
+                    ("AM", 4) => Quantity::Time,
+                    ("AM", _) => Quantity::Number,
+                    ("SFFM", 2 | 4) => Quantity::Frequency,
+                    ("SFFM", _) => Quantity::Number,
                     ("SIN", 2) => Quantity::Frequency,
                     ("SIN", 3) | ("PULSE" | "EXP", _) => Quantity::Time,
                     ("SIN", _) => Quantity::Number,
@@ -316,6 +438,8 @@ impl Waveform {
             "SIN" => Self::sin(&args)?,
             "PULSE" => Self::pulse(&args)?,
             "EXP" => Self::exp(&args)?,
+            "SFFM" => Self::sffm(&args)?,
+            "AM" => Self::am(&args)?,
             _ => Self::pwl(&args)?,
         };
         Ok((waveform, used))
@@ -402,6 +526,55 @@ impl Waveform {
             rise_tau: get(3),
             fall_delay: get(4),
             fall_tau: get(5),
+        })
+    }
+
+    fn sffm(args: &[f64]) -> Result<Self, String> {
+        if !(2..=7).contains(&args.len()) {
+            return Err(
+                "SFFM expects offset and amplitude, then optional fc, mdi, fs, phasec and phases"
+                    .into(),
+            );
+        }
+        let get = |i: usize| args.get(i).copied();
+        for (i, what) in [(2, "fc"), (4, "fs")] {
+            if let Some(v) = get(i)
+                && v < 0.
+            {
+                return Err(format!("SFFM {what} must be nonnegative"));
+            }
+        }
+        Ok(Self::Sffm {
+            offset: args[0],
+            amplitude: args[1],
+            carrier_frequency: get(2),
+            mod_index: get(3).unwrap_or(0.),
+            signal_frequency: get(4),
+            carrier_phase: get(5).unwrap_or(0.),
+            signal_phase: get(6).unwrap_or(0.),
+        })
+    }
+
+    fn am(args: &[f64]) -> Result<Self, String> {
+        if !(4..=7).contains(&args.len()) {
+            return Err("AM expects sa, oc, fm and fc, then optional td, phasec and phasem".into());
+        }
+        if args[2] < 0. || args[3] < 0. {
+            return Err("AM frequencies must be nonnegative".into());
+        }
+        // The phases of ngspice 42 differ from its manual: the last one serves both waves.
+        if args.iter().skip(5).any(|&phase| phase != 0.) {
+            return Err("AM phases are not supported, because simulators disagree on them".into());
+        }
+        let get = |i: usize| args.get(i).copied();
+        Ok(Self::Am {
+            amplitude: args[0],
+            offset: args[1],
+            mod_frequency: args[2],
+            carrier_frequency: args[3],
+            delay: get(4).unwrap_or(0.),
+            carrier_phase: get(5).unwrap_or(0.),
+            mod_phase: get(6).unwrap_or(0.),
         })
     }
 
@@ -506,6 +679,46 @@ impl Waveform {
                     }
                 }
             }
+            Self::Sffm {
+                offset,
+                amplitude,
+                carrier_frequency,
+                mod_index,
+                signal_frequency,
+                carrier_phase,
+                signal_phase,
+            } => Piece::Sffm {
+                offset,
+                amplitude,
+                carrier_omega: TAU * carrier_frequency.unwrap_or_else(|| defaults.span.recip()),
+                mod_index,
+                signal_omega: TAU * signal_frequency.unwrap_or_else(|| defaults.span.recip()),
+                carrier_phase: carrier_phase.to_radians(),
+                signal_phase: signal_phase.to_radians(),
+            },
+            Self::Am {
+                amplitude,
+                offset,
+                mod_frequency,
+                carrier_frequency,
+                delay,
+                carrier_phase,
+                mod_phase,
+            } => {
+                if past(t, delay) {
+                    Piece::Am {
+                        amplitude,
+                        offset,
+                        mod_omega: TAU * mod_frequency,
+                        carrier_omega: TAU * carrier_frequency,
+                        delay,
+                        carrier_phase: carrier_phase.to_radians(),
+                        mod_phase: mod_phase.to_radians(),
+                    }
+                } else {
+                    Piece::Constant(0.)
+                }
+            }
             Self::Pwl { ref points } => {
                 // A binary search keeps the long tables of sampled decks cheap.
                 let next = points.partition_point(|&(time, _)| past(t, time));
@@ -558,6 +771,9 @@ impl Waveform {
                     f64::INFINITY
                 }
             }
+            Self::Sffm { .. } => f64::INFINITY,
+            Self::Am { delay, .. } if delay > t => delay,
+            Self::Am { .. } => f64::INFINITY,
             Self::Pwl { ref points } => points
                 .get(points.partition_point(|&(time, _)| time <= t))
                 .map_or(f64::INFINITY, |&(time, _)| time),
@@ -695,5 +911,39 @@ mod tests {
         let low = fast.at(4., D);
         assert!(low < -2., "{low}");
         assert!(fast.piece(4., false, D).size() >= low.abs());
+    }
+
+    #[test]
+    fn sffm_and_am_match_analytic_values_and_slopes() {
+        let sffm = parse("SFFM(0.5 2 1k 1.5 100 30 45)");
+        let wc = std::f64::consts::TAU * 1e3;
+        let ws = std::f64::consts::TAU * 100.;
+        let pc = 30_f64.to_radians();
+        let ps = 45_f64.to_radians();
+        let t = 1.2e-3_f64;
+        let want = 0.5 + 2. * (wc * t + pc + 1.5 * (ws * t + ps).sin()).sin();
+        close(sffm.at(t, D), want);
+        let h = 1e-8;
+        let fd = (sffm.at(t + h, D) - sffm.at(t - h, D)) / (2. * h);
+        let slope = sffm.piece(t, false, D).slope(t);
+        assert!(
+            (fd - slope).abs() <= 1e-3 * slope.abs().max(1.),
+            "{fd} vs {slope}"
+        );
+
+        let am = parse("AM(2 1 100 1k 1m 0 0)");
+        close(am.at(0.5e-3, D), 0.);
+        assert_eq!(am.corner(0., D), 1e-3);
+        assert_eq!(am.corner(1e-3, D), f64::INFINITY);
+        let t_am = 1.25e-3_f64;
+        let u = t_am - 1e-3;
+        let want_am = 2. * (1. + (ws * u).sin()) * (wc * u).sin();
+        close(am.at(t_am, D), want_am);
+        let fd_am = (am.at(t_am + h, D) - am.at(t_am - h, D)) / (2. * h);
+        let slope_am = am.piece(t_am, false, D).slope(t_am);
+        assert!(
+            (fd_am - slope_am).abs() <= 1e-3 * slope_am.abs().max(1.),
+            "{fd_am} vs {slope_am}"
+        );
     }
 }

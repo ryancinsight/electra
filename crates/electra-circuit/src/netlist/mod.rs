@@ -1,10 +1,11 @@
 //! Read linear DC decks and elaborate typed, hierarchical designs.
 pub(crate) mod ac;
+pub(crate) mod behavioral;
 mod builder;
 mod control;
 mod device;
 mod error;
-mod expr;
+pub(crate) mod expr;
 mod flat;
 mod hierarchy;
 mod model;
@@ -15,6 +16,7 @@ mod value;
 pub(crate) mod waveform;
 
 use crate::Circuit;
+pub use behavioral::{BehavioralExpr, BehavioralSource};
 pub use error::{FileError, ParseError};
 pub use nonlinear::{
     NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, looks_nonlinear, parse_nonlinear,

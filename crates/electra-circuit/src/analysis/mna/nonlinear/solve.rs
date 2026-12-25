@@ -1,5 +1,5 @@
 //! Newton's method on the normalized equations.
-use super::circuit::{Network, Placed};
+use super::circuit::{Network, Placed, PlacedBehavioral};
 use super::device::{Load, Model};
 use super::{NewtonOptions, NonlinearError, NonlinearPoint};
 use crate::analysis::excitation::{CurrentSum, Excitation};
@@ -55,6 +55,24 @@ pub(super) struct Motion {
     pub brevity: f64,
 }
 
+/// Last linearization of a behavioral current source.
+#[derive(Clone)]
+struct BehavioralState {
+    volts: Vec<f64>,
+    current: f64,
+    grad: Vec<f64>,
+}
+
+impl BehavioralState {
+    fn rest(controls: usize) -> Self {
+        Self {
+            volts: vec![0.; controls],
+            current: 0.,
+            grad: vec![0.; controls],
+        }
+    }
+}
+
 /// Everything that a step of Newton's method changes.
 pub(super) struct Iterate {
     pub x: Refined,
@@ -64,6 +82,7 @@ pub(super) struct Iterate {
     bipolars: Vec<State<4>>,
     mosfets: Vec<State<4>>,
     power_mosfets: Vec<State<3>>,
+    behaviorals: Vec<BehavioralState>,
 }
 
 impl Iterate {
@@ -94,6 +113,7 @@ impl Clone for Iterate {
             bipolars: self.bipolars.clone(),
             mosfets: self.mosfets.clone(),
             power_mosfets: self.power_mosfets.clone(),
+            behaviorals: self.behaviorals.clone(),
         }
     }
     /// Copy without new memory. The derived method would allocate.
@@ -104,6 +124,11 @@ impl Clone for Iterate {
         self.bipolars.copy_from_slice(&source.bipolars);
         self.mosfets.copy_from_slice(&source.mosfets);
         self.power_mosfets.copy_from_slice(&source.power_mosfets);
+        for (dst, src) in self.behaviorals.iter_mut().zip(&source.behaviorals) {
+            dst.volts.copy_from_slice(&src.volts);
+            dst.current = src.current;
+            dst.grad.copy_from_slice(&src.grad);
+        }
     }
 }
 
@@ -263,6 +288,98 @@ fn stamp<const N: usize, M>(
     }
 }
 
+fn linearize_behaviorals(
+    devices: &[PlacedBehavioral],
+    states: &mut [BehavioralState],
+    x: &Refined,
+    warm: bool,
+) -> Option<bool> {
+    let mut exact = true;
+    for (dev, state) in devices.iter().zip(states) {
+        let present: Vec<f64> = if warm {
+            dev.controls.iter().map(|&n| x.difference(n, 0)).collect()
+        } else {
+            vec![0.; dev.controls.len()]
+        };
+        let mut target = present.clone();
+        let mut halvings = 0;
+        let (current, grad) = loop {
+            if let Some(res) = dev.expr.eval_with_grad(&target) {
+                break res;
+            }
+            if !warm {
+                // An expression such as ln(V(a)) has no value at rest. The source then stays
+                // off until the first solution gives its voltages.
+                exact = false;
+                break (0., vec![0.; dev.controls.len()]);
+            }
+            halvings += 1;
+            if halvings > 60 {
+                return None;
+            }
+            for (t, &old) in target.iter_mut().zip(&state.volts) {
+                *t = 0.5 * *t + 0.5 * old;
+            }
+        };
+        exact &= target == present;
+        state.volts = target;
+        state.current = current;
+        state.grad = grad;
+    }
+    Some(exact)
+}
+
+fn currents_behaviorals(
+    devices: &[PlacedBehavioral],
+    states: &[BehavioralState],
+    x: &Refined,
+    add: &mut dyn FnMut(usize, f64),
+) {
+    for (dev, state) in devices.iter().zip(states) {
+        let mut i = state.current;
+        for ((&node, &g), &v0) in dev.controls.iter().zip(&state.grad).zip(&state.volts) {
+            i += g * (x.difference(node, 0) - v0);
+        }
+        add(dev.plus, i);
+        add(dev.minus, -i);
+    }
+}
+
+fn places_behaviorals(devices: &[PlacedBehavioral], add: &mut dyn FnMut(usize, usize)) {
+    for dev in devices {
+        for row in [dev.plus, dev.minus] {
+            if row != 0 {
+                for &col in &dev.controls {
+                    if col != 0 {
+                        add(row - 1, col - 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn stamp_behaviorals(
+    devices: &[PlacedBehavioral],
+    states: &[BehavioralState],
+    system: &System,
+    matrix: &mut Pattern,
+) {
+    for (dev, state) in devices.iter().zip(states) {
+        for (row, sign) in [(dev.plus, 1.), (dev.minus, -1.)] {
+            if row == 0 {
+                continue;
+            }
+            let unit = system.unit(row);
+            for (&col, &g) in dev.controls.iter().zip(&state.grad) {
+                if col != 0 {
+                    matrix.add(sign * g / unit);
+                }
+            }
+        }
+    }
+}
+
 /// Point on the way from a circuit that is easy to solve to the one in question.
 #[derive(Clone, Copy)]
 struct Stage {
@@ -356,6 +473,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             places(&net.bipolars, &mut add);
             places(&net.mosfets, &mut add);
             places(&net.power_mosfets, &mut add);
+            places_behaviorals(&net.behaviorals, &mut add);
         })?;
         system.coefficients(|_, _, value| matrix.add(value));
         matrix.hold();
@@ -367,6 +485,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             bipolars: vec![State::REST; net.bipolars.len()],
             mosfets: vec![State::REST; net.mosfets.len()],
             power_mosfets: vec![State::REST; net.power_mosfets.len()],
+            behaviorals: net
+                .behaviorals
+                .iter()
+                .map(|b| BehavioralState::rest(b.controls.len()))
+                .collect(),
         };
         Ok(Self {
             net,
@@ -688,13 +811,15 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             bipolars,
             mosfets,
             power_mosfets,
+            behaviorals,
         } = &mut self.now;
         let (net, started, leak) = (self.net, *warm, self.leakage);
         let rate = self.motion.as_ref().map(|motion| motion.rate);
         let exact = linearize(&net.diodes, diodes, x, started, leak, rate)?
             & linearize(&net.bipolars, bipolars, x, started, leak, rate)?
             & linearize(&net.mosfets, mosfets, x, started, leak, rate)?
-            & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?;
+            & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?
+            & linearize_behaviorals(&net.behaviorals, behaviorals, x, started)?;
         *warm = true;
         Some(exact)
     }
@@ -719,6 +844,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             currents(&net.bipolars, &now.bipolars, x, &mut add);
             currents(&net.mosfets, &now.mosfets, x, &mut add);
             currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
+            currents_behaviorals(&net.behaviorals, &now.behaviorals, x, &mut add);
             flows(net, now, motion, &mut add);
             if stage.hold != 0. {
                 let volts = x.head[..system.node_count()].iter().zip(held);
@@ -746,6 +872,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         stamp(&net.bipolars, &now.bipolars, system, matrix);
         stamp(&net.mosfets, &now.mosfets, system, matrix);
         stamp(&net.power_mosfets, &now.power_mosfets, system, matrix);
+        stamp_behaviorals(&net.behaviorals, &now.behaviorals, system, matrix);
         let factor = match self.factor.take() {
             Some(mut factor) => factor.refresh(matrix).then_some(factor),
             None => None,
@@ -788,6 +915,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 currents(&net.bipolars, &now.bipolars, x, &mut add);
                 currents(&net.mosfets, &now.mosfets, x, &mut add);
                 currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
+                currents_behaviorals(&net.behaviorals, &now.behaviorals, x, &mut add);
                 flows(net, now, &self.motion, &mut add);
                 if let Some(motion) = &self.motion {
                     // The reference has no equation of its own. It takes what is left over at
@@ -804,7 +932,9 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// The test costs more than a factor. The steps of a time integration start from an
     /// operating point that has passed it, and rely on the pivots from there on.
     fn unique(&self) -> Result<(), MnaError> {
-        if !self.net.circuit.controlled.is_empty() && self.motion.is_none() {
+        if (!self.net.circuit.controlled.is_empty() || !self.net.behaviorals.is_empty())
+            && self.motion.is_none()
+        {
             rank::independent(self.matrix.rows()?).map(drop)
         } else {
             Ok(())
@@ -834,6 +964,9 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         }
         for (d, s) in net.power_mosfets.iter().zip(&now.power_mosfets) {
             set(d.at, &s.load.current);
+        }
+        for (d, s) in net.behaviorals.iter().zip(&now.behaviorals) {
+            set(d.at, &[s.current, -s.current]);
         }
     }
 }

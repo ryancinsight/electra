@@ -6,8 +6,8 @@ use electra_circuit::{
 };
 use std::{ffi::OsString, path::PathBuf};
 
-const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)]
-       electra {ac|tran} FILE [--atol-amps A] [--atol-volts V] [--rtol R]";
+const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)] [--raw OUT.raw]
+       electra {ac|tran} FILE [--atol-amps A] [--atol-volts V] [--rtol R] [--raw OUT.raw]";
 
 /// Show on the error stream which line was taken as the title and not as a part.
 pub(super) fn note_title(title: Option<&str>) {
@@ -40,6 +40,7 @@ enum Kind {
 pub(super) struct Request {
     pub mode: Mode,
     pub path: PathBuf,
+    pub raw_out: Option<PathBuf>,
     pub settings: Settings,
 }
 
@@ -56,7 +57,7 @@ impl Request {
         };
         let path = args.next().ok_or(USAGE)?.into();
         let (mut absolute, mut relative, mut budget) = (None, None, None);
-        let (mut solver, mut volts, mut iterations) = (None, None, None);
+        let (mut solver, mut volts, mut iterations, mut raw_out) = (None, None, None, None);
         while let Some(flag) = args.next() {
             let value = args.next().ok_or(USAGE)?;
             let value = value.to_str().ok_or(USAGE)?;
@@ -82,12 +83,14 @@ impl Request {
                     relative = Some(Dimensionless::from_base(value.parse()?))
                 }
                 Some("--max-sweeps") if budget.is_none() => budget = Some(value.parse()?),
+                Some("--raw") if raw_out.is_none() => raw_out = Some(PathBuf::from(value)),
                 _ => return Err(USAGE.into()),
             }
         }
         Ok(Self {
             mode,
             path,
+            raw_out,
             settings: Settings {
                 solver,
                 absolute,

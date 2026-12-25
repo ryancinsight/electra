@@ -25,6 +25,7 @@ mod response;
 mod summation;
 mod sweep;
 pub mod touchstone;
+pub mod vector_fit;
 pub use summation::PhasorSum;
 
 pub use aequitas::systems::si::quantities::{

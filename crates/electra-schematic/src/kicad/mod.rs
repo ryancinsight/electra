@@ -4,8 +4,9 @@
 mod extract;
 mod sexpr;
 pub use extract::{
-    ExtractedJunction, ExtractedLabel, ExtractedNet, ExtractedPin, ExtractedSchematic,
-    ExtractedSymbol, ExtractedWire,
+    ExtractedBus, ExtractedJunction, ExtractedLabel, ExtractedNet, ExtractedPin,
+    ExtractedSchematic, ExtractedSheetPin, ExtractedSheetRef, ExtractedSymbol, ExtractedWire,
+    expand_bus_name, extract_hierarchy, extract_hierarchy_from_path,
 };
 use sexpr::{field, invalid, next, split};
 use std::io::{Result, Write};

@@ -1,12 +1,16 @@
 //! Connection of devices to the nodes of a linear circuit.
 use super::device::Model;
 use super::solve::Session;
-use super::{NewtonOptions, NonlinearError, NonlinearPoint, SmallSignal, TransientAccuracy, tran};
+use super::{
+    HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NonlinearError, NonlinearPoint,
+    SmallSignal, TransientAccuracy, hb, tran,
+};
 use crate::names::Names;
+use crate::netlist::behavioral::BehavioralExpr;
 use crate::semiconductor::{Bipolar, Channel, DiodeModel, Mosfet, PowerMosfet};
 use crate::{
-    Circuit, ElectricPotential, ElectricalImpedance, Element, Part, Resistor, TranError, TranSpec,
-    Transient,
+    Circuit, Dimensionless, ElectricPotential, ElectricalImpedance, Element, Part, Resistor,
+    TranError, TranSpec, Transient, device::Controlled,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +30,16 @@ impl<M, const N: usize> Placed<M, N> {
     }
 }
 
+/// A placed behavioral current source `I(plus -> minus) = expr(V(controls))`.
+#[derive(Clone)]
+pub(super) struct PlacedBehavioral {
+    pub plus: usize,
+    pub minus: usize,
+    pub controls: Vec<usize>,
+    pub expr: BehavioralExpr,
+    pub at: usize,
+}
+
 /// Linear parts and devices, with `D` as the model of a diode and `P` as that of a power
 /// MOSFET.
 pub(super) struct Network<'m, D, P> {
@@ -37,6 +51,7 @@ pub(super) struct Network<'m, D, P> {
     pub bipolars: Vec<Placed<&'m Bipolar, 4>>,
     pub mosfets: Vec<Placed<&'m Mosfet, 4>>,
     pub power_mosfets: Vec<Placed<P, 3>>,
+    pub behaviorals: Vec<PlacedBehavioral>,
 }
 
 /// Network whose models solve their series resistances themselves. This is the quickest way
@@ -53,6 +68,7 @@ impl<D, P> Network<'_, D, P> {
             && self.bipolars.is_empty()
             && self.mosfets.is_empty()
             && self.power_mosfets.is_empty()
+            && self.behaviorals.is_empty()
     }
 
     /// Node behind a lead resistance, or the outer node without one.
@@ -90,6 +106,7 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(of(&self.bipolars))
             .chain(of(&self.mosfets))
             .chain(of(&self.power_mosfets))
+            .chain(self.behaviorals.iter().map(|b| [b.plus, b.minus]))
             .collect()
     }
 
@@ -124,6 +141,7 @@ impl<'m> Closed<'m> {
             bipolars: self.bipolars.clone(),
             mosfets: self.mosfets.clone(),
             power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
+            behaviorals: self.behaviorals.clone(),
         };
         let mut volts = volts.to_vec();
         for d in &self.diodes {
@@ -205,7 +223,10 @@ impl<'m> NonlinearCircuit<'m> {
         let labels = circuit.part_names.iter();
         Self {
             labels: labels.map(str::to_ascii_lowercase).collect(),
-            nodes: nodes.map(|(at, n)| (n.to_ascii_lowercase(), at)).collect(),
+            nodes: nodes
+                .map(|(at, n)| (n.to_ascii_lowercase(), at))
+                .chain([("gnd".into(), 0)])
+                .collect(),
             net: Network {
                 circuit,
                 names: Names::default(),
@@ -214,6 +235,7 @@ impl<'m> NonlinearCircuit<'m> {
                 bipolars: Vec::new(),
                 mosfets: Vec::new(),
                 power_mosfets: Vec::new(),
+                behaviorals: Vec::new(),
             },
         }
     }
@@ -312,6 +334,79 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(())
     }
 
+    /// Connect a behavioral current source `I(plus -> minus) = expr(V(...))`.
+    pub fn behavioral_current(
+        &mut self,
+        name: &str,
+        [plus, minus]: [&str; 2],
+        expr: BehavioralExpr,
+    ) -> Result<(), NonlinearError> {
+        let at = self.name(name, 2)?;
+        let plus = self.node(plus);
+        let minus = self.node(minus);
+        let controls = expr.node_names().iter().map(|n| self.node(n)).collect();
+        self.net.behaviorals.push(PlacedBehavioral {
+            plus,
+            minus,
+            controls,
+            expr,
+            at,
+        });
+        Ok(())
+    }
+
+    /// Connect a behavioral voltage source `V(plus, minus) = expr(V(...))`.
+    ///
+    /// Implemented via an internal auxiliary node `{name}#aux` with a `1 Ω` shunt resistor
+    /// driven by the behavioral expression and buffered to `[plus, minus]` through a unity-gain
+    /// linear VCVS, keeping the exact Jacobian across DC, AC, transient, and harmonic balance.
+    pub fn behavioral_voltage(
+        &mut self,
+        name: &str,
+        [plus, minus]: [&str; 2],
+        expr: BehavioralExpr,
+    ) -> Result<(), NonlinearError> {
+        let at = self.name(name, 2)?;
+        let plus = self.node(plus);
+        let minus = self.node(minus);
+        let controls: Vec<usize> = expr.node_names().iter().map(|n| self.node(n)).collect();
+        let aux = self.net.circuit.names.push(name, "#aux");
+        let branch = self.net.circuit.branches.len();
+        self.net.circuit.branches.push(Resistor {
+            from: aux,
+            to: 0,
+            conductance: crate::ElectricConductance::from_base(1.),
+        });
+        self.net.circuit.part_names.push(name, "#load");
+        self.net.circuit.parts.push(Part {
+            positive: aux,
+            negative: 0,
+            element: Element::Resistor { branch },
+            waveform: None,
+        });
+        let ctrl_idx = self.net.circuit.controlled.len();
+        self.net.circuit.controlled.push(Controlled::VoltageGain(
+            [aux, 0],
+            Dimensionless::from_base(1.),
+        ));
+        self.net.circuit.part_names.push(name, "#buf");
+        self.net.circuit.parts.push(Part {
+            positive: plus,
+            negative: minus,
+            element: Element::Controlled(ctrl_idx),
+            waveform: None,
+        });
+        // Current flowing 0 -> aux injects +expr(v) into aux, so V(aux) = expr(v).
+        self.net.behaviorals.push(PlacedBehavioral {
+            plus: 0,
+            minus: aux,
+            controls,
+            expr,
+            at,
+        });
+        Ok(())
+    }
+
     /// Solve the DC bias with every source at its value in the deck.
     ///
     /// A circuit with several solutions, such as a flip-flop, gives the one that the
@@ -364,5 +459,14 @@ impl<'m> NonlinearCircuit<'m> {
         accuracy: TransientAccuracy,
     ) -> Result<Transient, NonlinearError> {
         tran::run(self, spec, options, accuracy)
+    }
+
+    /// Solve single-tone multi-harmonic balance (periodic steady-state and THD).
+    pub fn harmonic_balance(
+        &self,
+        spec: &HarmonicBalanceSpec,
+        options: NewtonOptions,
+    ) -> Result<HarmonicBalancePoint, NonlinearError> {
+        hb::run(self, spec, options)
     }
 }

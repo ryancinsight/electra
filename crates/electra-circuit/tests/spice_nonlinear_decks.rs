@@ -297,7 +297,52 @@ fn cli_runs_ac_sweep_and_nonlinear_operating_point() {
 }
 
 /// Decks with a node and its voltage from ngspice 42.
-const REFERENCES: [(&str, &str, f64); 24] = [
+const REFERENCES: [(&str, &str, f64); 33] = [
+    (
+        "t\n.subckt inv in out vdd params: wn=10u rl=10k\nM1 out in 0 0 mn W={wn} L=1u M=2\nRl vdd out {rl*2}\nRf mid out 1k\nRg mid 0 100k\n.model mn NMOS(VTO=1 KP=5e-5 RD=100)\n.ends\nVd d 0 5\nVi i 0 2\nX1 i a d inv\nX2 a b d inv wn=20u rl={2*3k}\n",
+        "a",
+        0.2811244402288,
+    ),
+    (
+        "t\n.param k=2\n.subckt outer a b\n.subckt inner p q r=1k\nR1 p q {r*k}\nD1 q 0 dx\n.ends\nX1 a m inner r=500\nX2 m b inner\nQ1 b m 0 qx\n.model dx D(IS=1e-12 N=2)\n.ends\n.model qx NPN(IS=1e-15)\nV1 in 0 5\nX9 in out outer\nRo out 0 10k\n",
+        "out",
+        0.01917408565346,
+    ),
+    (
+        "t\n.model dm D(IS=1e-9)\n.subckt s a\nD1 a 0 dm\n.model dm D(IS=1e-15)\n.ends\nV1 in 0 5\nR1 in x 1k\nX1 x s\nR2 in y 1k\nD1 y 0 dm\n",
+        "x",
+        0.7520895684191,
+    ),
+    (
+        "t\n.subckt s a b\nV1 a m 0\nR1 m 0 1k\nF1 b 0 V1 2\nE1 z 0 a 0 3\nR3 z b 1k\nR4 b 0 1k\n.ends\nVin in 0 5\nX1 in out s\nRo out 0 10k\n",
+        "out",
+        2.380952380952,
+    ),
+    (
+        "t\nV1 in gnd 9\nR1 in out 1k\nR2 out GND 2k\nR3 out 0 1meg\n",
+        "out",
+        5.99600266489,
+    ),
+    (
+        "t\nV1 in 0 5\nR1 in out 1k\nD1 out gnd dm\n.model dm D(IS=2e-14)\n",
+        "out",
+        0.6750694734674,
+    ),
+    (
+        "t\nV1 in 0 1.3\nR1 in 0 1k\nB1 out 0 V=2*V(in)^2+sin(V(in))\nR2 out 0 1k\nB2 0 o2 I=1m*tanh(V(in,out))\nR3 o2 0 1k\nB3 o3 0 V=exp(-V(in))+sqrt(V(in))+log(V(in))+abs(-V(in))\nR4 o3 0 1k\n",
+        "o3",
+        2.975071482601,
+    ),
+    (
+        "t\nV1 in 0 2\nR1 in 0 1k\nB1 out 0 V=log(V(in))+ln(V(in))+log10(V(in))\nR2 out 0 1k\n",
+        "out",
+        1.687324356784,
+    ),
+    (
+        "t\n.param g=3m\nV1 in 0 2\nR1 in 0 1k\nB1 0 out I={g}*V(in)\nR2 out 0 1k\n",
+        "out",
+        6.0,
+    ),
     (
         "t\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm\n.model dm D (IS = 2e-14 N = 1.2)\n",
         "d",
@@ -586,4 +631,57 @@ fn only_decks_beyond_the_linear_reader_leave_it() {
         let volts = volts(&text, "in");
         assert!((volts - 9.).abs() < 1e-12, "{cards}: {volts}");
     }
+}
+
+/// Subcircuits take the rules of the deck: nothing in them is left out in silence, and an
+/// error names the line of its card.
+#[test]
+fn subcircuits_refuse_what_the_deck_refuses() {
+    let deck = |body: &str, call: &str| {
+        format!("Scopes\n.subckt s a b r=1k\n{body}\n.ends\nV1 in 0 1\n{call}\nR9 out 0 1k")
+    };
+    for (body, call, line, word) in [
+        ("R1 a b {q}", "X1 in out s", 3, "'q'"),
+        (
+            "D1 a b part\n.model part D(IKF=1)",
+            "X1 in out s",
+            3,
+            "'ikf'",
+        ),
+        ("R1 a b {r} tc1=1", "X1 in out s", 3, "R_X1_1"),
+        (".temp 50", "X1 in out s", 3, "'.temp'"),
+        ("R1 a b {r}", "X1 in out s q=2", 6, "'q'"),
+        ("R1 a b {r}", "X1 in s", 6, "2 ports"),
+        ("R1 a b {r}", "X1 in out t", 6, "'t'"),
+        ("X1 a b s", "X1 in out s", 3, "nested"),
+        ("R1 a b {r}\nR1 a b {r}", "X1 in out s", 4, "duplicate"),
+        ("B1 a b I=V(a)^3", "X1 in out s", 3, "even exponent"),
+    ] {
+        let text = deck(body, call);
+        let error = parse_nonlinear(&format!("{text}\n.temp 27")).err();
+        let error = error.unwrap_or_else(|| panic!("accepted: {text}"));
+        assert!(
+            error.message.contains(word) && error.line == line,
+            "{error}: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_error_in_an_included_file_names_both_lines() {
+    let folder = std::env::temp_dir().join(format!("electra-include-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let root = folder.join("root.cir");
+    std::fs::write(&root, "Root\nV1 in 0 1\n.include 'part.inc'\nD1 in 0 dm").unwrap();
+    let write = |text: &str| std::fs::write(folder.join("part.inc"), text).unwrap();
+    write("* models\n.model dm D(IS=1f\n+ N=1 Q=2)");
+    let first = electra_circuit::parse_nonlinear_file(&root).err().unwrap();
+    write(".include root.cir");
+    let cycle = electra_circuit::parse_nonlinear_file(&root).err().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // The use of the model is what fails, on the line of the device.
+    assert_eq!(first.error.line, 4);
+    assert!(first.error.message.contains("'q'"), "{first}");
+    assert_eq!(cycle.error.line, 3);
+    assert!(cycle.error.message.contains("part.inc:1: "), "{cycle}");
 }

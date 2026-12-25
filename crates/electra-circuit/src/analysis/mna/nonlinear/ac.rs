@@ -4,7 +4,7 @@
 //! point. Together with the linear parts they form `(G + jωC) x = b`. The real and the
 //! imaginary part of each unknown are two unknowns of a real system, so the sparse factor of
 //! the other analyses solves it, and every frequency of a sweep keeps the first pivot order.
-use super::circuit::Placed;
+use super::circuit::{Placed, PlacedBehavioral};
 use super::device::Model;
 use super::{
     MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint,
@@ -99,6 +99,22 @@ fn stamp_devices<M: Model<N>, const N: usize>(
     Some(())
 }
 
+fn stamp_behaviorals(
+    devices: &[PlacedBehavioral],
+    volts: &[f64],
+    add: &mut dyn FnMut(usize, usize, [f64; 2]),
+) -> Option<()> {
+    for dev in devices {
+        let ctrl_v: Vec<f64> = dev.controls.iter().map(|&n| volts[n]).collect();
+        let (_, grad) = dev.expr.eval_with_grad(&ctrl_v)?;
+        for (&col, &g) in dev.controls.iter().zip(&grad) {
+            add(dev.plus, col, [g, 0.]);
+            add(dev.minus, col, [-g, 0.]);
+        }
+    }
+    Some(())
+}
+
 /// Equations of one circuit at changing frequencies.
 struct Work {
     matrix: Pattern,
@@ -172,6 +188,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.power_mosfets, &volts, leakage, &mut add))
+            .and_then(|()| stamp_behaviorals(&open.behaviorals, &volts, &mut add))
             .ok_or(MnaError::Arithmetic)?;
         Ok(Self {
             net,

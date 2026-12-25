@@ -127,3 +127,66 @@ fn rejects_malformed_touchstone_inputs() {
         Err(TouchstoneError::MalformedData)
     );
 }
+
+#[test]
+fn touchstone_v2_nport_triangular_passivity_and_z_y_inversion() {
+    use electra_ac::touchstone::{MatrixFormat, TouchstoneNP};
+
+    // Symmetric passive 3-port resistive star/divider written in v2.0 Lower and Upper formats.
+    let z0 = ElectricalImpedance::from_base(50.);
+    let s3 = vec![
+        Complex64::new(0.2, -0.05),
+        Complex64::new(0.4, 0.1),
+        Complex64::new(0.35, -0.1),
+        Complex64::new(0.4, 0.1),
+        Complex64::new(0.15, 0.05),
+        Complex64::new(0.3, 0.05),
+        Complex64::new(0.35, -0.1),
+        Complex64::new(0.3, 0.05),
+        Complex64::new(0.1, -0.02),
+    ];
+    let net = TouchstoneNP {
+        ports: 3,
+        references: vec![z0, ElectricalImpedance::from_base(75.), z0],
+        points: vec![(Frequency::from_base(1e9), s3.clone())],
+    };
+    assert!(net.is_passive(1e-12));
+    assert!(net.max_reciprocity_error() < 1e-15);
+
+    for mf in [MatrixFormat::Full, MatrixFormat::Lower, MatrixFormat::Upper] {
+        let mut buf = Vec::new();
+        net.write_v2(FreqUnit::GHz, DataFormat::Ri, mf, &mut buf)
+            .unwrap();
+        let reparsed = TouchstoneNP::parse(std::str::from_utf8(&buf).unwrap(), 0).unwrap();
+        assert_eq!(reparsed.ports, 3);
+        assert_eq!(reparsed.references.len(), 3);
+        assert!((reparsed.references[1].into_base() - 75.).abs() < 1e-12);
+        for (a, b) in net.points[0].1.iter().zip(&reparsed.points[0].1) {
+            close_c(*a, *b, 1e-12);
+        }
+    }
+
+    // Verify Z * Y = I.
+    let z = &net.to_z_parameters().unwrap()[0].1;
+    let y = &net.to_y_parameters().unwrap()[0].1;
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut sum = Complex64::new(0., 0.);
+            for k in 0..3 {
+                sum += z[i * 3 + k] * y[k * 3 + j];
+            }
+            let want = Complex64::new(if i == j { 1. } else { 0. }, 0.);
+            close_c(sum, want, 1e-12);
+        }
+    }
+
+    // Active 3-port fails passivity check.
+    let mut bad = s3;
+    bad[0] = Complex64::new(1.5, 0.);
+    let active = TouchstoneNP {
+        ports: 3,
+        references: vec![z0; 3],
+        points: vec![(Frequency::from_base(1e9), bad)],
+    };
+    assert!(!active.is_passive(1e-6));
+}

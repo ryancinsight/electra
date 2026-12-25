@@ -105,3 +105,100 @@ fn extracts_connectivity_and_exports_spice_netlist() {
     assert!(spice.contains("C1 out 0 1u\n"), "{spice}");
     assert!(spice.ends_with(".end\n"));
 }
+
+#[test]
+fn expands_buses_and_flattens_hierarchical_sheets_with_cycle_rejection() {
+    use electra_schematic::kicad::{expand_bus_name, extract_hierarchy};
+
+    assert_eq!(
+        expand_bus_name("DATA[0..3]"),
+        vec!["DATA0", "DATA1", "DATA2", "DATA3"]
+    );
+    assert_eq!(
+        expand_bus_name("ADDR[2..0]"),
+        vec!["ADDR2", "ADDR1", "ADDR0"]
+    );
+    assert_eq!(expand_bus_name("SPI{CLK,MOSI}"), vec!["SPICLK", "SPIMOSI"]);
+    assert_eq!(expand_bus_name("VIN"), vec!["VIN"]);
+
+    let root = r##"(kicad_sch
+  (version 20250114)
+  (lib_symbols
+    (symbol "Device:R"
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))
+      )
+    )
+  )
+  (wire (pts (xy 10 10) (xy 20 10)))
+  (bus (pts (xy 10 20) (xy 20 20)))
+  (label "SIG_IN" (at 10 10 0))
+  (global_label "VDD" (at 10 30 0))
+  (label "DATA[0..1]" (at 10 20 0))
+  (symbol (lib_id "Device:R") (at 10 13.81 0) (uuid "00000000-0000-0000-0000-000000000010")
+    (property "Reference" "R1")
+    (property "Value" "1k")
+  )
+  (sheet (at 20 10) (size 10 15) (uuid "00000000-0000-0000-0000-000000000020")
+    (property "Sheetname" "Filter")
+    (property "Sheetfile" "filter.kicad_sch")
+    (pin "IN" input (at 20 10 180))
+    (pin "BUS[0..1]" input (at 20 20 180))
+  )
+)
+"##;
+    let child = r##"(kicad_sch
+  (version 20260201)
+  (lib_symbols
+    (symbol "Device:R"
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))
+      )
+    )
+    (symbol "power:GND"
+      (symbol "GND_0_1"
+        (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1"))
+      )
+    )
+  )
+  (wire (pts (xy 10 10) (xy 20 10)))
+  (hierarchical_label "IN" (at 10 10 0))
+  (symbol (lib_id "Device:R") (at 20 13.81 0) (uuid "00000000-0000-0000-0000-000000000030")
+    (property "Reference" "R2")
+    (property "Value" "2k")
+  )
+  (symbol (lib_id "power:GND") (at 20 17.62 0) (uuid "00000000-0000-0000-0000-000000000031")
+    (property "Reference" "#PWR1")
+    (property "Value" "GND")
+  )
+)
+"##;
+    let root_doc = Document::parse(root).unwrap();
+    let flat = extract_hierarchy(&root_doc, &mut |file| {
+        assert_eq!(file, "filter.kicad_sch");
+        Ok(child.to_owned())
+    })
+    .unwrap();
+    let r2 = flat
+        .symbols
+        .iter()
+        .find(|s| s.reference == "Filter/R2")
+        .unwrap();
+    assert_eq!(r2.pins[0].net, "SIG_IN");
+    assert_eq!(r2.pins[1].net, "0");
+    let spice = flat.to_spice_netlist();
+    assert!(spice.contains("R_Filter_2 SIG_IN 0 2k\n"), "{spice}");
+
+    // Cyclic sheet reference must fail closed.
+    let cyclic = r##"(kicad_sch
+  (version 20250114)
+  (sheet (at 0 0) (size 10 10) (uuid "00000000-0000-0000-0000-000000000099")
+    (property "Sheetname" "Loop")
+    (property "Sheetfile" "loop.kicad_sch")
+  )
+)"##;
+    let cyclic_doc = Document::parse(cyclic).unwrap();
+    assert!(extract_hierarchy(&cyclic_doc, &mut |_| Ok(cyclic.to_owned())).is_err());
+}

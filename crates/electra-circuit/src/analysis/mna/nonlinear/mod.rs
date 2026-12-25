@@ -25,6 +25,7 @@ mod ac;
 mod circuit;
 mod device;
 mod error;
+mod hb;
 mod solve;
 mod sweep;
 mod tran;
@@ -35,6 +36,7 @@ use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotenti
 pub use ac::{AcExcitation, SmallSignal, SmallSignalPoint};
 pub use circuit::NonlinearCircuit;
 pub use error::NonlinearError;
+pub use hb::{HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation};
 pub use sweep::{NonlinearSample, NonlinearSweep};
 pub(crate) use varied::{Output, Slope, Varied};
 
