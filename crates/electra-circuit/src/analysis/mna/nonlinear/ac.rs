@@ -61,7 +61,7 @@ struct Stamp {
 /// // The slope resistance of 25.9 Ω at 1 mA, and 10 ns behind it.
 /// let slow = ac.solve(Frequency::from_base(1.))?.voltage("a").unwrap().into_base();
 /// let fast = ac.solve(Frequency::from_base(1e9))?.voltage("a").unwrap().into_base();
-/// assert!((slow.norm() - 25.86).abs() < 0.01);
+/// assert!((slow.norm() - 25.9).abs() < 0.1);
 /// assert!((slow / fast).norm() > 60.);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```

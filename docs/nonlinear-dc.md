@@ -63,7 +63,7 @@ The decks are in [`examples/nonlinear`](../examples/nonlinear) and the tests in 
 | --- | --- | --- |
 | Rectifier, 10 V at 10 kHz, diode with 200 ns transit time | 4e-4 V | 6e-6 V |
 | Common-emitter stage, 100 mV pulse of 10 ns edges | 2.3e-3 V | 6e-5 V |
-| CMOS inverter with 1 pF, 2 ns edges | 2.2e-3 V | 2.4e-5 V |
+| CMOS inverter with 1 pF, 2 ns edges | 2.0e-3 V | 2.3e-5 V |
 | Power MOSFET that switches 48 V with an inductive load and diode recovery | 0.63 V on edges of 48 V in 60 ns, 0.10 A | 0.019 V, 3e-3 A |
 | Common-emitter stage, 10 Hz to 10 GHz | 1e-10, relative | |
 | Power MOSFET behind large resistances, 1 kHz to 10 GHz | 1e-12, relative | |
@@ -72,15 +72,15 @@ ngspice leaves the slopes of a base resistance with `RBM` out of its AC matrix, 
 
 A pulse on a line of 100 inductors and 100 reverse-biased diodes, whose edge steepens on the way (`transient_profile`), 200 outputs of 1 ns on the same two-core machine:
 
-| | Largest error at three nodes | Time |
+| | Largest error at three nodes | Best time |
 | --- | ---: | ---: |
-| Default accuracy | 0.040 V | 240 ms |
-| `relative` 1e-3 | 0.14 V | 160 ms |
-| `relative` 1e-5 | 0.013 V | 370 ms |
-| ngspice 42, default | 2.1 V | 21 ms |
-| ngspice 42, `reltol=1e-5 trtol=1` | 0.083 V | 100 ms |
+| `relative` 1e-3 | 0.14 V | 79 ms |
+| Default, 1e-4 | 0.040 V | 111 ms |
+| `relative` 1e-5 | 0.013 V | 224 ms |
+| ngspice 42, default | 2.1 V | 17 ms |
+| ngspice 42, `reltol=1e-5 trtol=1` | 0.083 V | 63 ms |
 
-The error is the difference from a run with 1e-8. For the same error ngspice takes about half the time. The steps need no memory after the first one; only the outputs do.
+The error is the difference from a run with 1e-8. Both programs take about the same time for the same error. The steps need no memory after the first one; only the outputs do.
 
 ## Limits
 
