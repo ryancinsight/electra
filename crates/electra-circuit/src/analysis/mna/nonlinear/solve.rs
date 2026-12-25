@@ -29,15 +29,16 @@ const HOLDS: [f64; 3] = [10., 1e9, 1e-13];
 struct State<const N: usize> {
     volts: [f64; N],
     load: Load<N>,
-    /// Charges on the terminals, zero without a [`Motion`].
-    stored: [f64; N],
+    /// Charge of each pair of terminals and the size for its rounding, zero without a
+    /// [`Motion`].
+    stored: [[f64; 2]; N],
 }
 
 impl<const N: usize> State<N> {
     const REST: Self = Self {
         volts: [0.; N],
         load: Load::ZERO,
-        stored: [0.; N],
+        stored: [[0.; 2]; N],
     };
 }
 
@@ -45,7 +46,7 @@ impl<const N: usize> State<N> {
 pub(super) struct Motion {
     /// Current for each unit of charge, in 1/s.
     pub rate: f64,
-    /// What the charges at earlier times take off that current, by device terminal.
+    /// What the charges at earlier times take off that current, by charge of a device.
     pub past: Vec<f64>,
     /// Sum of the sizes of these currents and of those of the linear parts.
     pub size: f64,
@@ -66,6 +67,16 @@ pub(super) struct Iterate {
 }
 
 impl Iterate {
+    fn stored<D: Model<2>, P: Model<3>>(
+        &self,
+        net: &Network<'_, D, P>,
+    ) -> impl Iterator<Item = [f64; 2]> {
+        charges(&net.diodes, &self.diodes)
+            .chain(charges(&net.bipolars, &self.bipolars))
+            .chain(charges(&net.mosfets, &self.mosfets))
+            .chain(charges(&net.power_mosfets, &self.power_mosfets))
+    }
+
     /// Every voltage and current at zero, with the devices at their first linearization.
     fn rest(&mut self) {
         self.x.head.fill(0.);
@@ -120,11 +131,17 @@ fn linearize<M: Model<N>, const N: usize>(
     for (device, state) in devices.iter().zip(states) {
         let evaluate = |volts: &[f64; N]| {
             let mut load = device.model.shunted(volts, leakage)?;
-            let mut stored = [0.; N];
+            let mut stored = [[0.; 2]; N];
             if let Some(rate) = rate {
-                let charges = device.model.stored(volts)?;
-                load.add(rate, &charges);
-                stored = charges.current;
+                let found = device.model.stored(volts)?;
+                let slopes = load.slope.iter_mut().flatten();
+                for (slope, capacitance) in slopes.zip(found.slope.iter().flatten()) {
+                    *slope += rate * capacitance;
+                }
+                let charges = found.charge.iter().zip(found.grain);
+                for (to, (charge, grain)) in stored.iter_mut().zip(charges) {
+                    *to = [*charge, grain];
+                }
             }
             load.is_finite().then_some((load, stored))
         };
@@ -183,12 +200,31 @@ fn currents<const N: usize, M>(
     }
 }
 
-/// Currents that the charges at earlier times take off those of [`currents`]. They stay
-/// apart, so that the checks know from which sizes a small difference comes.
-fn past<D, P>(net: &Network<'_, D, P>, motion: &Option<Motion>, add: &mut dyn FnMut(usize, f64)) {
+/// Charges of devices with the sizes for their rounding.
+fn charges<M: Model<N>, const N: usize>(
+    _: &[Placed<M, N>],
+    states: &[State<N>],
+) -> impl Iterator<Item = [f64; 2]> {
+    let used = |state: &State<N>| state.stored.into_iter().take(M::STORES.len());
+    states.iter().flat_map(used)
+}
+
+/// Currents of the charges at the last linearization, by node. Each goes to both ends as one
+/// number. The past stays apart, so that the checks know from which sizes a small difference
+/// comes.
+fn flows<D: Model<2>, P: Model<3>>(
+    net: &Network<'_, D, P>,
+    now: &Iterate,
+    motion: &Option<Motion>,
+    add: &mut dyn FnMut(usize, f64),
+) {
     if let Some(motion) = motion {
-        for (node, past) in net.terminals().zip(&motion.past) {
-            add(node, -past);
+        for (([from, to], [charge, _]), past) in net.stores().zip(now.stored(net)).zip(&motion.past)
+        {
+            for current in [motion.rate * charge, -past] {
+                add(from, current);
+                add(to, -current);
+            }
         }
     }
 }
@@ -404,16 +440,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.linearize().map(drop)
     }
 
-    /// Charges on the device terminals at the last solution, in the order of the past of a
-    /// [`Motion`].
-    pub fn stored(&self) -> impl Iterator<Item = f64> {
-        fn of<const N: usize>(states: &[State<N>]) -> impl Iterator<Item = f64> {
-            states.iter().flat_map(|state| state.stored)
-        }
-        of(&self.now.diodes)
-            .chain(of(&self.now.bipolars))
-            .chain(of(&self.now.mosfets))
-            .chain(of(&self.now.power_mosfets))
+    /// Charges of the devices at the last solution, each with the size of the numbers that it
+    /// comes from, in the order of the past of a [`Motion`].
+    pub fn stored(&self) -> impl Iterator<Item = [f64; 2]> {
+        self.now.stored(self.net)
     }
 
     /// One solution from the present iterate. With `detour` the nodes may move in steps if
@@ -689,7 +719,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             currents(&net.bipolars, &now.bipolars, x, &mut add);
             currents(&net.mosfets, &now.mosfets, x, &mut add);
             currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
-            past(net, motion, &mut add);
+            flows(net, now, motion, &mut add);
             if stage.hold != 0. {
                 let volts = x.head[..system.node_count()].iter().zip(held);
                 for (node, (v, held)) in volts.enumerate().skip(1) {
@@ -758,7 +788,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 currents(&net.bipolars, &now.bipolars, x, &mut add);
                 currents(&net.mosfets, &now.mosfets, x, &mut add);
                 currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
-                past(net, &self.motion, &mut add);
+                flows(net, now, &self.motion, &mut add);
                 if let Some(motion) = &self.motion {
                     // The reference has no equation of its own. It takes what is left over at
                     // all other nodes, so all currents decide how much that may be.

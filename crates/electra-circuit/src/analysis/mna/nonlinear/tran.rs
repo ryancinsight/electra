@@ -37,6 +37,8 @@ const ERROR: [f64; 3] = {
         all / (1. - MIDDLE),
     ]
 };
+/// Rounding of a charge over the numbers that it comes from.
+const ROUNDING: f64 = 4. * f64::EPSILON;
 /// Weights of the flows in the error of an Euler step, which is half their change.
 const EULER: [f64; 3] = [0.5, 0., -0.5];
 /// Least and largest length of a first try of a step that finds the flows after a corner of a source, over
@@ -210,7 +212,7 @@ enum Formula {
 }
 
 /// Charges, or their derivatives over time, at the start, the middle and the end of a step.
-/// The linear stores come first and the device terminals after them.
+/// The linear stores come first and the charges of the devices after them.
 type Track = [Vec<f64>; 3];
 
 struct Integrator<'n, 'm, 'w> {
@@ -220,10 +222,15 @@ struct Integrator<'n, 'm, 'w> {
     stores: Vec<Store>,
     waves: Vec<Wave<'w>>,
     defaults: Defaults,
-    /// Node of each device terminal.
-    terminals: Vec<usize>,
+    /// Nodes at both ends of each charge.
+    ends: Vec<[usize; 2]>,
     charge: Track,
     flow: Track,
+    /// Rounding of each charge, the largest one so far. That of a flux does not matter,
+    /// because the flow of an inductor is its voltage.
+    grain: Vec<f64>,
+    /// Rounding of the flows at the three places of a step over that of their charges, in 1/s.
+    rough: [f64; 3],
     /// Part of the change of each charge in a stage that the past gives. The rest times the
     /// rate is the flow.
     known: Vec<f64>,
@@ -258,11 +265,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let mut session = Session::new(net, options, None)?;
         let sums = vec![CurrentSum::default(); net.circuit.names.len()];
         session.values = Some((net.circuit.values(), sums));
-        let terminals: Vec<usize> = net.terminals().collect();
+        let mut ends: Vec<[usize; 2]> = stores.iter().map(|store| store.nodes).collect();
+        ends.extend(net.stores());
         let rate = RATE / longest;
         session.motion = Some(Motion {
             rate,
-            past: vec![0.; terminals.len()],
+            past: vec![0.; ends.len() - stores.len()],
             size: 0.,
             brevity: 1.,
         });
@@ -275,7 +283,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 Size::Inductor(l) => l.into_base() * amperes[store.part],
             }
         });
-        let start: Vec<f64> = linear.chain(session.stored()).collect();
+        let start: Vec<f64> = linear.chain(session.stored().map(|[q, _]| q)).collect();
         let rest = vec![0.; start.len()];
         let peaks = [
             head.iter().map(|v| v.abs()).collect(),
@@ -290,7 +298,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 edge: spec.step,
                 span: spec.stop,
             },
-            terminals,
+            ends,
+            grain: rest.clone(),
+            rough: [0.; 3],
             flow: [rest.clone(), rest.clone(), rest.clone()],
             charge: [start, rest.clone(), rest.clone()],
             known: rest,
@@ -366,15 +376,24 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             (charge[k], change[k]) = match store.size {
                 Size::Capacitor(c) => {
                     let q = c.into_base() * across;
+                    self.grain[k] = self.grain[k].max(ROUNDING * q.abs());
                     (q, rate * ((q - first[k]) - self.known[k]))
                 }
                 Size::Inductor(_) => (first[k] + (self.known[k] + across / rate), across),
             };
         }
-        for (k, q) in session.stored().enumerate() {
+        for (k, [q, grain]) in session.stored().enumerate() {
             let k = linear + k;
             charge[k] = q;
             change[k] = rate * ((q - first[k]) - self.known[k]);
+            self.grain[k] = self.grain[k].max(ROUNDING * grain);
+        }
+        // Each charge in the formula brings its rounding, and the first flow its own.
+        let [start, middle, end] = &mut self.rough;
+        match formula {
+            Formula::Euler => *end = 2. * rate,
+            Formula::Trapezoid => *middle = 2. * rate + *start,
+            Formula::Backward => *end = 2. * (1. + AHEAD) * rate,
         }
         Ok(())
     }
@@ -407,24 +426,28 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     ///
     /// The flows with these weights give the error of every charge, times the rate. The
     /// circuit turns the currents that would correct them into changes of the voltages, which
-    /// takes the stiff parts out.
+    /// takes the stiff parts out. A flow is a small difference of charges times the rate, so
+    /// what their rounding can make in a short step is no error.
     fn error(&mut self, weights: [f64; 3]) -> f64 {
-        let linear = self.stores.len();
         let [start, middle, end] = &self.flow;
-        let error = |k: usize| weights[0] * start[k] + weights[1] * middle[k] + weights[2] * end[k];
+        let sizes = weights.iter().zip(self.rough);
+        let rough: f64 = sizes.map(|(weight, rough)| weight.abs() * rough).sum();
+        let error = |k: usize| {
+            let error = weights[0] * start[k] + weights[1] * middle[k] + weights[2] * end[k];
+            let left = error.abs() - rough * self.grain[k];
+            // This keeps what is not a number.
+            if left < 0. { 0. } else { left.copysign(error) }
+        };
         let rate = self.rate;
-        let through = |k: usize, store: &Store| match store.size {
-            Size::Capacitor(_) => error(k),
-            Size::Inductor(l) => -error(k) / (rate * l.into_base()),
+        let through = |k: usize| match self.stores.get(k).map(|store| store.size) {
+            Some(Size::Inductor(l)) => -error(k) / (rate * l.into_base()),
+            _ => error(k),
         };
         self.session.respond(|leave| {
-            for (k, store) in self.stores.iter().enumerate() {
-                let current = through(k, store);
-                leave(store.nodes[0], current);
-                leave(store.nodes[1], -current);
-            }
-            for (j, &node) in self.terminals.iter().enumerate() {
-                leave(node, error(linear + j));
+            for (k, &[from, to]) in self.ends.iter().enumerate() {
+                let current = through(k);
+                leave(from, current);
+                leave(to, -current);
             }
         });
         let change = &self.session.step;
@@ -450,7 +473,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 let [a, b] = store.nodes;
                 let by_drop = (change[a] - change[b]) / (rate * l.into_base());
                 let present = (self.charge[2][k] / l.into_base()).abs();
-                meet(by_drop + through(k, store), ampere, peak.max(present));
+                meet(by_drop + through(k), ampere, peak.max(present));
             }
         }
         worst
@@ -460,6 +483,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn accept(&mut self) {
         self.charge.swap(0, 2);
         self.flow.swap(0, 2);
+        self.rough.swap(0, 2);
         self.kept[0].clone_from(&self.session.now);
         self.volts[0].copy_from_slice(&self.session.now.x.head);
     }
@@ -497,14 +521,26 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let mut h = (part * rest.min(self.longest))
             .max(self.least)
             .min(0.25 * rest);
+        // Last length whose steps had a solution, and whether that one has to do because
+        // shorter ones had none.
+        let (mut solved, mut settled) = (None, false);
+        let least = self.least;
         let ratio = loop {
-            let factor = match self.settle(t, h) {
-                Ok(ratio) if ratio <= 1. || h <= self.least => break ratio,
-                Ok(ratio) if ratio.is_finite() => (0.9 / ratio.sqrt()).max(0.05),
-                Err(error) if h <= self.least => return Err(error),
-                _ => 0.05,
+            let shorter = |factor: f64| (factor * h).max(least);
+            h = match (self.settle(t, h), solved) {
+                (Ok(ratio), _) if ratio <= 1. || h <= least || settled => break ratio,
+                (Ok(ratio), _) => {
+                    solved = Some(h);
+                    shorter((0.9 / ratio.sqrt()).max(0.05))
+                }
+                (Err(error), _) if settled => return Err(error),
+                (Err(_), Some(longer)) => {
+                    settled = true;
+                    longer
+                }
+                (Err(error), None) if h <= least => return Err(error),
+                (Err(_), None) => shorter(0.05),
             };
-            h = (factor * h).max(self.least);
             self.keep_start(false);
         };
         self.record();
@@ -541,6 +577,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         for track in [&mut self.charge[..], &mut self.flow, &mut self.volts] {
             copy(track, keep);
         }
+        copy(&mut self.rough, keep);
         copy(&mut self.kept, keep);
         if !keep {
             self.session.now.clone_from(&self.kept[0]);
