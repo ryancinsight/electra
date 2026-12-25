@@ -2,6 +2,7 @@
 use super::solve::{Iterate, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint};
 use crate::analysis::excitation::CurrentSum;
+use crate::analysis::mna::direct::sparse::Replay;
 use crate::device::Controlled;
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element};
 use athena_core::LinearOperator;
@@ -30,6 +31,7 @@ pub(crate) struct Varied<'c, 'm> {
     net: &'c NonlinearCircuit<'m>,
     session: Session<'c, 'm>,
     start: Iterate,
+    nominal_factor: Option<Replay>,
     /// Voltage-defined branch of each part that has one.
     branches: Vec<Option<usize>>,
     /// Present factor on the nominal value of each part.
@@ -49,6 +51,7 @@ impl<'c, 'm> Varied<'c, 'm> {
         session.values = Some((circuit.values(), sums));
         session.run(None)?;
         session.reordered = false;
+        let nominal_factor = session.factor.clone();
         let mut next = 0;
         let branches = circuit.parts.iter().map(|part| {
             circuit.voltage_output(part).then(|| {
@@ -62,6 +65,7 @@ impl<'c, 'm> Varied<'c, 'm> {
             branches: branches.collect(),
             factors: vec![1.; circuit.parts.len()],
             start: session.now.clone(),
+            nominal_factor,
             adjoint: [vec![0.; order], vec![0.; order]],
             session,
         })
@@ -87,25 +91,26 @@ impl<'c, 'm> Varied<'c, 'm> {
         changes: impl Iterator<Item = (usize, [f64; 2])>,
     ) -> Result<(), NonlinearError> {
         if self.session.reordered {
-            // Go back to the pivot order of the nominal circuit.
-            self.set((0..self.net.circuit.parts.len()).map(|part| (part, [1., 0.])));
-            self.session.refresh()?;
-            self.session.factor = None;
-            self.session.now.clone_from(&self.start);
-            self.session.run(None)?;
+            // Restore the pivot order of the nominal circuit without re-solving nominal.
+            match (&mut self.session.factor, &self.nominal_factor) {
+                (Some(dst), Some(src)) => dst.clone_from(src),
+                (dst, Some(src)) => *dst = Some(src.clone()),
+                _ => self.session.factor = None,
+            }
             self.session.reordered = false;
         }
-        self.set(changes);
-        self.session.refresh()?;
+        let sources_changed = self.set(changes);
+        self.session.refresh(sources_changed)?;
         self.session.now.clone_from(&self.start);
         self.session.run(None)
     }
 
-    fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) {
+    fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) -> bool {
         let Some((values, _)) = &mut self.session.values else {
-            return;
+            return false;
         };
         let nominal = &self.net.circuit;
+        let mut sources_changed = false;
         for (at, [factor, sum]) in changes {
             self.factors[at] = factor;
             let part = &mut values.parts[at];
@@ -116,9 +121,11 @@ impl<'c, 'm> Varied<'c, 'm> {
                 }
                 (Element::Voltage { volts }, Element::Voltage { volts: from }) => {
                     *volts = *from * factor + ElectricPotential::from_base(sum);
+                    sources_changed = true;
                 }
                 (Element::Current { amperes }, Element::Current { amperes: from }) => {
                     *amperes = *from * factor + ElectricCurrent::from_base(sum);
+                    sources_changed = true;
                 }
                 (Element::Controlled(law), _) => {
                     values.controlled[*law] = nominal.controlled[*law].scaled(factor);
@@ -128,6 +135,7 @@ impl<'c, 'm> Varied<'c, 'm> {
                 _ => unreachable!("values keep the kind of each part"),
             }
         }
+        sources_changed
     }
 
     /// Derivatives of an output at the last solution, by one solution of the transposed

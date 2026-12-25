@@ -1,7 +1,8 @@
 //! Trapezoidal companion system assembly for the transient solver.
 
+use super::solve::TranError;
+use crate::analysis::mna::direct::sparse::Pattern;
 use crate::{Circuit, Element, Part, device::Controlled, netlist::waveform::Defaults};
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Method {
@@ -9,7 +10,7 @@ pub(super) enum Method {
     BackwardEuler,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Step {
     pub(super) h: f64,
     pub(super) method: Method,
@@ -37,27 +38,24 @@ pub(super) fn node(node: usize) -> Option<usize> {
 pub(super) struct System {
     /// Branch (voltage-defined) part indices, in deck order.
     pub(super) branches: Vec<usize>,
-    pub(super) slot: HashMap<usize, usize>,
+    /// Branch slot index per part index (`usize::MAX` when not voltage-defined).
+    branch_of_part: Vec<usize>,
     pub(super) nodes: usize,
 }
 
 impl System {
     pub(super) fn new(circuit: &Circuit) -> Self {
-        let branches: Vec<usize> = circuit
-            .parts
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| circuit.voltage_output(part))
-            .map(|(index, _)| index)
-            .collect();
-        let slot = branches
-            .iter()
-            .enumerate()
-            .map(|(slot, &part)| (part, slot))
-            .collect();
+        let mut branches = Vec::new();
+        let mut branch_of_part = vec![usize::MAX; circuit.parts.len()];
+        for (index, part) in circuit.parts.iter().enumerate() {
+            if circuit.voltage_output(part) {
+                branch_of_part[index] = branches.len();
+                branches.push(index);
+            }
+        }
         Self {
             branches,
-            slot,
+            branch_of_part,
             nodes: circuit.names.len() - 1,
         }
     }
@@ -66,54 +64,57 @@ impl System {
         self.nodes + self.branches.len()
     }
 
+    #[inline]
     pub(super) fn branch(&self, part: usize) -> usize {
-        self.nodes + self.slot[&part]
+        self.nodes + self.branch_of_part[part]
     }
 }
 
-/// Assemble the constant system matrix. `step` is `None` for the DC
-/// initial system (capacitors open, inductors ideal shorts) and
-/// `Some(step)` for the companion system at `(h, method)`.
-pub(super) fn assemble(circuit: &Circuit, system: &System, step: Option<Step>) -> Vec<Vec<f64>> {
-    let mut a = vec![vec![0.; system.dim()]; system.dim()];
-    let conductance = |a: &mut Vec<Vec<f64>>, x: usize, y: usize, g: f64| {
-        if let Some(i) = node(x) {
-            a[i][i] += g;
-            if let Some(j) = node(y) {
-                a[i][j] -= g;
-            }
-        }
+fn emit_conductance(x: usize, y: usize, g: f64, emit: &mut impl FnMut(usize, usize, f64)) {
+    if let Some(i) = node(x) {
+        emit(i, i, g);
         if let Some(j) = node(y) {
-            a[j][j] += g;
-            if let Some(i) = node(x) {
-                a[j][i] -= g;
-            }
+            emit(i, j, -g);
         }
-    };
+    }
+    if let Some(j) = node(y) {
+        emit(j, j, g);
+        if let Some(i) = node(x) {
+            emit(j, i, -g);
+        }
+    }
+}
+
+fn visit_matrix(
+    circuit: &Circuit,
+    system: &System,
+    step: Option<Step>,
+    mut emit: impl FnMut(usize, usize, f64),
+) {
     for (index, part) in circuit.parts.iter().enumerate() {
         let (x, y) = (part.positive, part.negative);
         match part.element {
             Element::Resistor { branch } => {
                 let g = circuit.branches[branch].conductance.into_base();
-                conductance(&mut a, x, y, g);
+                emit_conductance(x, y, g, &mut emit);
             }
             Element::Capacitor { farads } => {
-                if let Some(step) = step {
-                    conductance(&mut a, x, y, step.scale() * farads.into_base());
-                }
+                let g = step.map_or(0., |s| s.scale() * farads.into_base());
+                emit_conductance(x, y, g, &mut emit);
             }
             Element::Voltage { .. } | Element::Inductor { .. } => {
                 let row = system.branch(index);
                 if let Some(i) = node(x) {
-                    a[row][i] += 1.;
-                    a[i][row] += 1.;
+                    emit(row, i, 1.);
+                    emit(i, row, 1.);
                 }
                 if let Some(j) = node(y) {
-                    a[row][j] -= 1.;
-                    a[j][row] -= 1.;
+                    emit(row, j, -1.);
+                    emit(j, row, -1.);
                 }
-                if let (Element::Inductor { henries }, Some(step)) = (&part.element, step) {
-                    a[row][row] -= step.scale() * henries.into_base();
+                if let Element::Inductor { henries } = &part.element {
+                    let r = step.map_or(0., |s| -s.scale() * henries.into_base());
+                    emit(row, row, r);
                 }
             }
             Element::Current { .. } => {}
@@ -123,79 +124,98 @@ pub(super) fn assemble(circuit: &Circuit, system: &System, step: Option<Step>) -
                     Controlled::VoltageGain([c, d], gain) => {
                         let row = system.branch(index);
                         if let Some(i) = node(x) {
-                            a[row][i] += 1.;
-                            a[i][row] += 1.;
+                            emit(row, i, 1.);
+                            emit(i, row, 1.);
                         }
                         if let Some(j) = node(y) {
-                            a[row][j] -= 1.;
-                            a[j][row] -= 1.;
+                            emit(row, j, -1.);
+                            emit(j, row, -1.);
                         }
                         if let Some(i) = node(c) {
-                            a[row][i] -= gain.into_base();
+                            emit(row, i, -gain.into_base());
                         }
                         if let Some(j) = node(d) {
-                            a[row][j] += gain.into_base();
+                            emit(row, j, gain.into_base());
                         }
                     }
                     Controlled::Transresistance(source, ohms) => {
                         let row = system.branch(index);
                         if let Some(i) = node(x) {
-                            a[row][i] += 1.;
-                            a[i][row] += 1.;
+                            emit(row, i, 1.);
+                            emit(i, row, 1.);
                         }
                         if let Some(j) = node(y) {
-                            a[row][j] -= 1.;
-                            a[j][row] -= 1.;
+                            emit(row, j, -1.);
+                            emit(j, row, -1.);
                         }
-                        a[row][system.nodes + source] -= ohms.into_base();
+                        emit(row, system.nodes + source, -ohms.into_base());
                     }
                     Controlled::Transconductance([c, d], siemens) => {
                         let g = siemens.into_base();
                         if let Some(i) = node(x) {
                             if let Some(k) = node(c) {
-                                a[i][k] += g;
+                                emit(i, k, g);
                             }
                             if let Some(k) = node(d) {
-                                a[i][k] -= g;
+                                emit(i, k, -g);
                             }
                         }
                         if let Some(j) = node(y) {
                             if let Some(k) = node(c) {
-                                a[j][k] -= g;
+                                emit(j, k, -g);
                             }
                             if let Some(k) = node(d) {
-                                a[j][k] += g;
+                                emit(j, k, g);
                             }
                         }
                     }
                     Controlled::CurrentGain(source, gain) => {
                         let column = system.nodes + source;
                         if let Some(i) = node(x) {
-                            a[i][column] += gain.into_base();
+                            emit(i, column, gain.into_base());
                         }
                         if let Some(j) = node(y) {
-                            a[j][column] -= gain.into_base();
+                            emit(j, column, -gain.into_base());
                         }
                     }
                 }
             }
         }
     }
-    a
 }
 
-/// The right-hand side at time `t`: independent sources at their value
-/// at `t`, plus companion history terms in a stepped system.
-pub(super) fn excite(
+/// Build the shared sparsity pattern covering DC, trapezoidal, and backward-Euler systems.
+pub(super) fn pattern(circuit: &Circuit, system: &System) -> Result<Pattern, TranError> {
+    Pattern::new(system.dim(), |add| {
+        visit_matrix(circuit, system, None, |row, col, _| add(row, col));
+    })
+    .map_err(|_| TranError::Singular)
+}
+
+/// Stamp numeric values into `pattern` for `step` (`None` = DC, `Some` = companion).
+pub(super) fn stamp_values(
+    circuit: &Circuit,
+    system: &System,
+    step: Option<Step>,
+    pattern: &mut Pattern,
+) {
+    pattern.clear();
+    visit_matrix(circuit, system, step, |_, _, value| pattern.add(value));
+}
+
+/// Fill `rhs` at time `t`: independent sources at their value at `t`,
+/// plus companion history terms in a stepped system.
+pub(super) fn excite_into(
     circuit: &Circuit,
     system: &System,
     step: Option<Step>,
     t: f64,
     states: &[State],
     defaults: Defaults,
-) -> Vec<f64> {
-    let mut rhs = vec![0.; system.dim()];
-    let inject = |rhs: &mut Vec<f64>, x: usize, y: usize, current: f64| {
+    rhs: &mut [f64],
+) {
+    rhs.fill(0.);
+    let inject = |rhs: &mut [f64], x: usize, y: usize, current: f64| {
         if let Some(i) = node(x) {
             rhs[i] -= current;
         }
@@ -211,7 +231,7 @@ pub(super) fn excite(
             }
             Element::Current { .. } => {
                 let current = source(circuit, part, t, defaults);
-                inject(&mut rhs, x, y, current);
+                inject(rhs, x, y, current);
             }
             Element::Capacitor { farads } => {
                 if let Some(step) = step {
@@ -224,7 +244,7 @@ pub(super) fn excite(
                     // i_next = g·v_next − history, so the Norton source
                     // in parallel with the companion conductance carries
                     // −history from the first terminal to the second.
-                    inject(&mut rhs, x, y, -history);
+                    inject(rhs, x, y, -history);
                 }
             }
             Element::Inductor { henries } => {
@@ -240,13 +260,12 @@ pub(super) fn excite(
             _ => {}
         }
     }
-    rhs
 }
 
 /// Physical KCL current residual and branch-voltage residual for a solved vector `x`.
 /// Returns `(max_kcl, max_branch, passed)` where `passed` checks against MNA physical tolerances.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn residual(
+pub(super) fn residual_into(
     circuit: &Circuit,
     system: &System,
     step: Option<Step>,
@@ -257,10 +276,12 @@ pub(super) fn residual(
     i_abs: f64,
     v_abs: f64,
     rel: f64,
+    kcl: &mut [f64],
+    incident: &mut [f64],
 ) -> (f64, f64, bool) {
     let nodes = system.nodes;
-    let mut kcl = vec![0.; nodes];
-    let mut incident = vec![0.; nodes];
+    kcl.fill(0.);
+    incident.fill(0.);
     let mut add_node = |n: usize, current: f64| {
         if let Some(i) = node(n) {
             kcl[i] += current;
@@ -375,7 +396,7 @@ pub(super) fn residual(
     }
 
     let mut max_i = 0_f64;
-    for (r, inc) in kcl.into_iter().zip(incident) {
+    for (r, inc) in kcl.iter().zip(incident.iter()) {
         let r = r.abs();
         max_i = max_i.max(r);
         if r > i_abs + rel * inc {

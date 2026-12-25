@@ -22,7 +22,7 @@
 
 use super::{
     lu::Lu,
-    system::{Method, State, Step, System, assemble, excite, residual},
+    system::{Method, State, Step, System, excite_into, pattern, residual_into, stamp_values},
 };
 use crate::{
     Circuit, ElectricCurrent, ElectricPotential, Element, MnaOptions, Part,
@@ -205,6 +205,26 @@ pub(crate) fn collect_breakpoints(
     merged
 }
 
+struct Workspace {
+    rhs: Vec<f64>,
+    x: Vec<f64>,
+    next: Vec<f64>,
+    kcl: Vec<f64>,
+    incident: Vec<f64>,
+}
+
+impl Workspace {
+    fn new(dim: usize, nodes: usize) -> Self {
+        Self {
+            rhs: vec![0.; dim],
+            x: vec![0.; dim],
+            next: vec![0.; dim],
+            kcl: vec![0.; nodes],
+            incident: vec![0.; nodes],
+        }
+    }
+}
+
 impl Circuit {
     /// Run the deck's `.tran` request by trapezoidal (with Backward-Euler
     /// discontinuity alignment) integration. See the module documentation for the regime.
@@ -220,17 +240,33 @@ impl Circuit {
         let v_abs = limits.voltage_absolute.into_base();
         let rel = limits.relative.into_base();
 
+        let dim = system.dim();
         let mut states = vec![State::default(); self.parts.len()];
+        let mut ws = Workspace::new(dim, system.nodes);
+        let mut sparse_pattern = pattern(self, &system)?;
+        stamp_values(self, &system, None, &mut sparse_pattern);
         // Initial state: the DC operating point at the t = 0 source
         // values, with capacitor voltages and inductor currents read
         // from it.
-        let dc = Lu::factor(assemble(self, &system, None))?;
-        let mut x = dc.solve(excite(self, &system, None, 0., &states, defaults));
-        if x.iter().any(|v| !v.is_finite()) {
+        let mut dc = Lu::factor(dim, &sparse_pattern)?;
+        excite_into(self, &system, None, 0., &states, defaults, &mut ws.rhs);
+        dc.solve_into(&ws.rhs, &mut ws.x);
+        if ws.x.iter().any(|v| !v.is_finite()) {
             return Err(TranError::NonFinite { step: 0 });
         }
-        let (mut worst_i, mut worst_v, dc_ok) = residual(
-            self, &system, None, 0., &states, defaults, &x, i_abs, v_abs, rel,
+        let (mut worst_i, mut worst_v, dc_ok) = residual_into(
+            self,
+            &system,
+            None,
+            0.,
+            &states,
+            defaults,
+            &ws.x,
+            i_abs,
+            v_abs,
+            rel,
+            &mut ws.kcl,
+            &mut ws.incident,
         );
         if !dc_ok {
             return Err(TranError::Residual { step: 0 });
@@ -238,17 +274,17 @@ impl Circuit {
         for (index, part) in self.parts.iter().enumerate() {
             match part.element {
                 Element::Capacitor { .. } => {
-                    states[index].volts = drop_of(&x, part);
+                    states[index].volts = drop_of(&ws.x, part);
                 }
                 Element::Inductor { .. } => {
-                    states[index].amperes = x[system.branch(index)];
+                    states[index].amperes = ws.x[system.branch(index)];
                 }
                 _ => {}
             }
         }
         let mut samples = Vec::new();
         if spec.start == 0. {
-            samples.push(sample(self, &system, 0., &x));
+            samples.push(sample(self, &system, 0., &ws.x));
         }
 
         let ratio = spec.step / spec.internal_step();
@@ -258,38 +294,42 @@ impl Circuit {
             h,
             method: Method::Trapezoidal,
         };
-        let lu = Lu::factor(assemble(self, &system, Some(trap_step)))?;
+        stamp_values(self, &system, Some(trap_step), &mut sparse_pattern);
+        let mut lu = Lu::factor(dim, &sparse_pattern)?;
+        let mut sub_lu: Option<(Step, Lu)> = None;
         let full = (spec.stop / h).floor() as u64;
         let tol = 1e-12 * h;
         let breakpoints = collect_breakpoints(self, spec.stop, defaults, tol);
         let mut bp_idx = 0usize;
         let mut step_index = 0u64;
 
-        let step_to = |factor: &Lu,
+        let step_to = |factor: &mut Lu,
                        step: Step,
                        t: f64,
                        idx: u64,
                        states: &mut [State],
-                       x: &mut Vec<f64>,
+                       ws: &mut Workspace,
                        worst_i: &mut f64,
                        worst_v: &mut f64|
          -> Result<(), TranError> {
-            let rhs = excite(self, &system, Some(step), t, states, defaults);
-            let next = factor.solve(rhs);
-            if next.iter().any(|v| !v.is_finite()) {
+            excite_into(self, &system, Some(step), t, states, defaults, &mut ws.rhs);
+            factor.solve_into(&ws.rhs, &mut ws.next);
+            if ws.next.iter().any(|v| !v.is_finite()) {
                 return Err(TranError::NonFinite { step: idx });
             }
-            let (ri, rv, ok) = residual(
+            let (ri, rv, ok) = residual_into(
                 self,
                 &system,
                 Some(step),
                 t,
                 states,
                 defaults,
-                &next,
+                &ws.next,
                 i_abs,
                 v_abs,
                 rel,
+                &mut ws.kcl,
+                &mut ws.incident,
             );
             *worst_i = worst_i.max(ri);
             *worst_v = worst_v.max(rv);
@@ -297,7 +337,7 @@ impl Circuit {
                 return Err(TranError::Residual { step: idx });
             }
             for (index, part) in self.parts.iter().enumerate() {
-                let across = drop_of(&next, part);
+                let across = drop_of(&ws.next, part);
                 match part.element {
                     Element::Capacitor { farads } => {
                         let g = match step.method {
@@ -313,14 +353,43 @@ impl Circuit {
                         states[index].volts = across;
                     }
                     Element::Inductor { .. } => {
-                        states[index].amperes = next[system.branch(index)];
+                        states[index].amperes = ws.next[system.branch(index)];
                         states[index].volts = across;
                     }
                     _ => {}
                 }
             }
-            *x = next;
+            std::mem::swap(&mut ws.x, &mut ws.next);
             Ok(())
+        };
+
+        let mut step_sub = |step: Step,
+                            t: f64,
+                            idx: u64,
+                            states: &mut [State],
+                            ws: &mut Workspace,
+                            worst_i: &mut f64,
+                            worst_v: &mut f64|
+         -> Result<(), TranError> {
+            let factor = match &mut sub_lu {
+                Some((cached, factor))
+                    if cached.method == step.method && (cached.h - step.h).abs() <= tol =>
+                {
+                    factor
+                }
+                Some((cached, factor)) => {
+                    stamp_values(self, &system, Some(step), &mut sparse_pattern);
+                    factor.refresh_or_refactor(&sparse_pattern)?;
+                    *cached = step;
+                    factor
+                }
+                None => {
+                    stamp_values(self, &system, Some(step), &mut sparse_pattern);
+                    let factor = Lu::factor(dim, &sparse_pattern)?;
+                    &mut sub_lu.insert((step, factor)).1
+                }
+            };
+            step_to(factor, step, t, idx, states, ws, worst_i, worst_v)
         };
 
         let mut t_curr = 0_f64;
@@ -335,12 +404,12 @@ impl Circuit {
                 step_index += 1;
                 if !disc && (dt - h).abs() <= tol {
                     step_to(
-                        &lu,
+                        &mut lu,
                         trap_step,
                         t_bp,
                         step_index,
                         &mut states,
-                        &mut x,
+                        &mut ws,
                         &mut worst_i,
                         &mut worst_v,
                     )?;
@@ -353,14 +422,12 @@ impl Circuit {
                             Method::Trapezoidal
                         },
                     };
-                    let sub_lu = Lu::factor(assemble(self, &system, Some(step)))?;
-                    step_to(
-                        &sub_lu,
+                    step_sub(
                         step,
                         t_bp,
                         step_index,
                         &mut states,
-                        &mut x,
+                        &mut ws,
                         &mut worst_i,
                         &mut worst_v,
                     )?;
@@ -372,12 +439,12 @@ impl Circuit {
                 step_index += 1;
                 if (dt - h).abs() <= tol {
                     step_to(
-                        &lu,
+                        &mut lu,
                         trap_step,
                         t_target,
                         step_index,
                         &mut states,
-                        &mut x,
+                        &mut ws,
                         &mut worst_i,
                         &mut worst_v,
                     )?;
@@ -386,14 +453,12 @@ impl Circuit {
                         h: dt,
                         method: Method::Trapezoidal,
                     };
-                    let sub_lu = Lu::factor(assemble(self, &system, Some(step)))?;
-                    step_to(
-                        &sub_lu,
+                    step_sub(
                         step,
                         t_target,
                         step_index,
                         &mut states,
-                        &mut x,
+                        &mut ws,
                         &mut worst_i,
                         &mut worst_v,
                     )?;
@@ -401,7 +466,7 @@ impl Circuit {
                 t_curr = t_target;
             }
             if record && t_target >= spec.start {
-                samples.push(sample(self, &system, t_target, &x));
+                samples.push(sample(self, &system, t_target, &ws.x));
             }
             Ok(())
         };

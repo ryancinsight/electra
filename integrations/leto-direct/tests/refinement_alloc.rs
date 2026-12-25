@@ -2,12 +2,17 @@
 //! and constant-allocation switching-time Newton solves (P5).
 use electra_ac::{Complex64, Frequency};
 use electra_circuit::{
-    parse_ac,
-    transient::{Condition, LinearMode, Pattern, Periodicity, Stage, Start, Time, TimingOptions},
+    ElectricCurrent, ElectricPotential, ElectricalImpedance, parse, parse_ac,
+    transient::{
+        Capacitance, Condition, Inductance, LinearMode, Pattern, Periodicity, Stage, Start, Time,
+        TimingOptions,
+        circuit::{CapacitanceCurve, GROUND, InductanceCurve, SwitchedNetlist},
+    },
 };
 use electra_leto_direct::ac;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    fmt::Write,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -205,5 +210,80 @@ fn prepared_ac_refinement_and_timing_newton_steps_perform_zero_per_round_allocat
     assert!(
         calls_1step <= calls_many,
         "unexpected extra allocations: 1step={calls_1step}, many={calls_many}"
+    );
+
+    // Verify P2 Circuit::transient performs 0 heap allocations per internal timestep.
+    let rc_deck = |stop: &str| {
+        let mut d = String::from("V1 n0 0 SIN(0 5 1k)\n");
+        for i in 0..200 {
+            writeln!(d, "R{i} n{i} n{} 100", i + 1).unwrap();
+            writeln!(d, "C{i} n{} 0 10n", i + 1).unwrap();
+        }
+        writeln!(d, ".tran {stop} {stop} 0 1u").unwrap();
+        parse(&d).unwrap()
+    };
+    let rc_100 = rc_deck("100u");
+    let rc_500 = rc_deck("500u");
+    let (calls_100, bytes_100, tr_100) = count_allocs(|| rc_100.transient().unwrap());
+    let (calls_500, bytes_500, tr_500) = count_allocs(|| rc_500.transient().unwrap());
+    assert_eq!(tr_100.samples.len(), 2);
+    assert_eq!(tr_500.samples.len(), 2);
+    assert_eq!(
+        (calls_100, bytes_100),
+        (calls_500, bytes_500),
+        "per-step transient allocations detected: 100u=({calls_100}, {bytes_100}), 500u=({calls_500}, {bytes_500})"
+    );
+
+    // Verify P6 steady-state switched-circuit intervals perform 0 heap allocations once phases are cached.
+    let ohm = ElectricalImpedance::from_base;
+    let volt = ElectricPotential::from_base;
+    let amp = ElectricCurrent::from_base;
+    let farad = Capacitance::from_base;
+    let henry = Inductance::from_base;
+    let sec = Time::from_base;
+    let mut snet = SwitchedNetlist::new();
+    let (rail, node, out) = (snet.node(), snet.node(), snet.node());
+    snet.voltage(rail, GROUND, volt(24.)).unwrap();
+    let high_sw = snet.switch(rail, node, ohm(0.05)).unwrap();
+    snet.diode(node, rail, volt(0.7), ohm(0.05)).unwrap();
+    let low_sw = snet.switch(node, GROUND, ohm(0.05)).unwrap();
+    snet.diode(GROUND, node, volt(0.7), ohm(0.05)).unwrap();
+    let curve = CapacitanceCurve::tabulated(
+        &[
+            (volt(0.), farad(2e-9)),
+            (volt(5.), farad(5e-10)),
+            (volt(24.), farad(1e-10)),
+        ],
+        8,
+    )
+    .unwrap();
+    snet.nonlinear_capacitor(rail, node, &curve).unwrap();
+    snet.nonlinear_capacitor(node, GROUND, &curve).unwrap();
+    let core = InductanceCurve::saturating(henry(4e-6), henry(5e-7), amp(1.), amp(20.), 8).unwrap();
+    snet.nonlinear_inductor(node, out, &core).unwrap();
+    snet.capacitor(out, GROUND, farad(1e-7)).unwrap();
+    snet.resistor(out, GROUND, ohm(5.)).unwrap();
+    let scircuit = snet.prepare::<3>().unwrap();
+    let spattern = [
+        (scircuit.gates(&[high_sw]), sec(400e-9)),
+        (scircuit.gates(&[]), sec(50e-9)),
+        (scircuit.gates(&[low_sw]), sec(500e-9)),
+        (scircuit.gates(&[]), sec(50e-9)),
+    ];
+    let mut srun = scircuit.run([12., 12., 0.]).unwrap();
+    for (gates, dt) in spattern.iter().cycle().take(40) {
+        srun.advance(gates, *dt, |_| {}).unwrap();
+    }
+    let (scalls, sbytes, sres) = count_allocs(|| {
+        for (gates, dt) in spattern.iter().cycle().take(80) {
+            srun.advance(gates, *dt, |_| {})?;
+        }
+        Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
+    });
+    sres.unwrap();
+    assert_eq!(
+        (scalls, sbytes),
+        (0, 0),
+        "steady-state switched advance allocated {scalls} times ({sbytes} bytes)"
     );
 }
