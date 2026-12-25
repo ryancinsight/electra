@@ -5,11 +5,14 @@ use std::fmt::Write;
 /// Schematic under construction.
 #[derive(Default)]
 pub struct Sheet {
-    symbols: String,
+    /// Name and pins of each drawing. Parts with the same ones share it.
+    symbols: Vec<[String; 2]>,
     placed: String,
     count: usize,
     /// Flags of KiCad for the next part, such as `(dnp yes)`.
     flags: String,
+    /// Name of the drawing of the next part.
+    drawing: String,
 }
 
 impl Sheet {
@@ -23,22 +26,17 @@ impl Sheet {
     ) -> Self {
         let at = self.count;
         self.count += 1;
-        let symbol = format!("S{at}");
-        write!(
-            self.symbols,
-            "(symbol \"T:{symbol}\" (symbol \"{symbol}_1_1\""
-        )
-        .unwrap();
         let flags = std::mem::take(&mut self.flags);
         let [x, y] = [100. * (at % 50) as f64, 200. * (at / 50) as f64];
         let mut labels = String::new();
+        let mut drawing = [std::mem::take(&mut self.drawing), String::new()];
         for (k, (number, name, net)) in pins.iter().enumerate() {
             let down = 2.54 * k as f64;
             // A name can end with the electrical type of the pin, as in `VCC!power_in`.
             let (name, kind) = name.split_once('!').unwrap_or((name, "passive"));
             // The y axis of a symbol points up, and that of the sheet down.
             write!(
-                self.symbols,
+                drawing[1],
                 "(pin {kind} line (at 0 {} 0) (length 0) (name \"{name}\") (number \"{number}\"))",
                 -down
             )
@@ -52,11 +50,16 @@ impl Sheet {
                 .unwrap();
             }
         }
-        self.symbols.push_str("))\n");
+        let known = self.symbols.iter().position(|other| *other == drawing);
+        let symbol = known.unwrap_or_else(|| {
+            self.symbols.push(drawing);
+            self.symbols.len() - 1
+        });
         write!(
             self.placed,
-            "(symbol (lib_id \"T:{symbol}\") (at {x} {y} 0) (unit 1) {flags} (uuid \"u{at}\")
-             (property \"Reference\" \"{reference}\" (at 0 0 0)) (property \"Value\" \"{value}\" (at 0 0 0))"
+            "(symbol (lib_id \"{}S{symbol}\") (at {x} {y} 0) (unit 1) {flags} (uuid \"u{at}\")
+             (property \"Reference\" \"{reference}\" (at 0 0 0)) (property \"Value\" \"{value}\" (at 0 0 0))",
+            self.symbols[symbol][0]
         )
         .unwrap();
         for (name, text) in fields {
@@ -73,6 +76,12 @@ impl Sheet {
         self
     }
 
+    /// Set the library and name of the drawing of the next part, to which a number is added.
+    pub fn draw(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.drawing);
+        self
+    }
+
     /// Two-pin part.
     pub fn two(self, reference: &str, value: &str, footprint: &str, [a, b]: [&str; 2]) -> Self {
         let footprint = [("Footprint", footprint)];
@@ -85,10 +94,19 @@ impl Sheet {
     }
 
     pub fn text(&self) -> String {
+        let mut symbols = String::new();
+        for (at, [name, pins]) in self.symbols.iter().enumerate() {
+            let unit = name.rsplit(':').next().unwrap_or_default();
+            writeln!(
+                symbols,
+                "(symbol \"{name}S{at}\" (symbol \"{unit}S{at}_1_1\" {pins}))"
+            )
+            .unwrap();
+        }
         format!(
             "(kicad_sch (version 20250114) (generator \"test\") (uuid \"root\") (paper \"A0\")
-             (lib_symbols {}) {})",
-            self.symbols, self.placed
+             (lib_symbols {symbols}) {})",
+            self.placed
         )
     }
 

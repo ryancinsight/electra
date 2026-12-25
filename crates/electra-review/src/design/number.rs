@@ -1,5 +1,5 @@
 //! Dielectric and rated voltage in the part numbers of ceramic capacitors.
-use super::Dielectric::{self, C0g, X5r, X6s, X7r};
+use super::Dielectric::{self, C0g, U2j, X5r, X6s, X7r, X7s, X7t};
 
 /// Two-letter voltage codes that Murata, TDK and others share.
 const CODES: [(&str, f64); 15] = [
@@ -32,7 +32,10 @@ pub(super) fn ceramic(number: &str) -> (Option<Dielectric>, Option<f64>) {
             "5C" => Some(C0g),
             "R6" => Some(X5r),
             "C8" => Some(X6s),
-            "R7" | "C7" | "D7" => Some(X7r),
+            "R7" => Some(X7r),
+            "C7" => Some(X7s),
+            "D7" => Some(X7t),
+            "7U" => Some(U2j),
             _ => None,
         };
         return (dielectric, code(at(8, 2)));
@@ -41,7 +44,7 @@ pub(super) fn ceramic(number: &str) -> (Option<Dielectric>, Option<f64>) {
         upper
             .strip_prefix(front)
             .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-    }) && let Some((place, dielectric)) = named(&upper)
+    }) && let Some((place, dielectric)) = Dielectric::spelled(&upper)
     {
         // C 1608 X5R 1E 106 M: size, dielectric, voltage, value, tolerance.
         return (Some(dielectric), code(at(place + 3, 2)));
@@ -91,7 +94,7 @@ pub(super) fn ceramic(number: &str) -> (Option<Dielectric>, Option<f64>) {
     }
     if at(0, 2) == "CC"
         && digits(at(2, 4))
-        && let Some((place, dielectric)) = named(&upper)
+        && let Some((place, dielectric)) = Dielectric::spelled(&upper)
     {
         // CC 0402 K R X7R 7 BB 104: size, tolerance, packing, dielectric, voltage, value.
         let volts = match at(place + 3, 1) {
@@ -107,15 +110,6 @@ pub(super) fn ceramic(number: &str) -> (Option<Dielectric>, Option<f64>) {
         return (Some(dielectric), volts);
     }
     (None, None)
-}
-
-/// Place and kind of a dielectric that a number spells out.
-fn named(upper: &str) -> Option<(usize, Dielectric)> {
-    [
-        "C0G", "NP0", "NPO", "X5R", "X6S", "X7R", "X7S", "X7T", "X8R", "X8L",
-    ]
-    .into_iter()
-    .find_map(|name| Some((upper.find(name)?, Dielectric::parse(name)?)))
 }
 
 #[cfg(test)]

@@ -15,13 +15,14 @@ use std::path::Path;
 pub struct ExtractedPin {
     /// Pin number (e.g. `"1"`, `"2"`, `"A"`).
     pub number: String,
-    /// Pin name (e.g. `"~"`, `"IN"`, `"C"`).
+    /// Pin name (e.g. `"~"`, `"IN"`, `"C"`), which is that of the alternate function if the symbol
+    /// has chosen one.
     pub name: String,
     /// World X coordinate in millimetres.
     pub x_mm: f64,
     /// World Y coordinate in millimetres.
     pub y_mm: f64,
-    /// Electrical type of the pin.
+    /// Electrical type of the pin in the same function.
     pub kind: PinType,
     /// Resolved net name connected to this pin.
     pub net: String,
@@ -50,9 +51,15 @@ pub struct ExtractedSymbol {
     pub unit: u32,
     /// The symbol or its sheet is excluded from simulation.
     pub excluded_from_sim: bool,
-    /// The symbol and its sheets take part in the bill of materials.
+    /// The symbol and its sheets take part in the bill of materials. KiCad never lists a power
+    /// symbol, whatever this says.
     pub in_bom: bool,
+    /// The symbol and its sheets take part in the board.
+    pub on_board: bool,
     /// The symbol or its sheet is marked as not to be fitted ("do not populate").
+    ///
+    /// This and the flags above are those of one unit in the base design. KiCad keeps the units
+    /// of a part alike, but a file can differ. Design variants are not read.
     pub dnp: bool,
     /// The symbol only names a net, as a supply or ground symbol does.
     pub power: bool,
@@ -359,6 +366,7 @@ fn extract(
             unit: part.unit,
             excluded_from_sim: flags.no_simulation,
             in_bom: !flags.no_order,
+            on_board: !flags.no_board,
             dnp: flags.not_fitted,
             power: part.power,
             pins,

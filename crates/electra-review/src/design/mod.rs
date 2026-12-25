@@ -85,6 +85,14 @@ pub struct Part {
 }
 
 impl Pin {
+    /// Whether a supply other than ground can be on it: it takes one, delivers one, or its name
+    /// is mostly that of a supply input.
+    pub(crate) fn supplies(&self) -> bool {
+        self.feeds()
+            || self.kind == PinType::PowerOutput && !rail::ground(&self.name)
+            || rail::input_pin(&self.name)
+    }
+
     /// Whether it takes a supply other than ground.
     #[must_use]
     pub fn feeds(&self) -> bool {
@@ -323,6 +331,11 @@ impl Part {
         let letters = &self.reference[..letters.unwrap_or(self.reference.len())];
         let two = self.pins.len() == 2;
         let symbol = self.symbol.to_ascii_uppercase();
+        let (library, drawn) = symbol.rsplit_once(':').unwrap_or(("", &symbol));
+        // `Driver_Motor` holds circuits, and `JST_MOTOR` is a plug.
+        let coil = ["RELAY", "MOTOR"]
+            .iter()
+            .any(|kind| library == *kind || drawn.starts_with(kind));
         let named = |names: &[&str]| {
             let known = |pin: &Pin| names.iter().any(|name| pin.name.eq_ignore_ascii_case(name));
             self.pins.iter().any(known)
@@ -331,8 +344,7 @@ impl Part {
             || named(&["B", "BASE"]) && named(&["E", "EMITTER"]);
         self.kind = match letters.to_ascii_uppercase().as_str() {
             // Older designs use letters such as K for connectors, and M is a motor or a transistor.
-            _ if symbol.starts_with("CONN") || symbol.contains(":CONN") => Kind::Connector,
-            _ if symbol.contains("RELAY") || symbol.contains("MOTOR") => Kind::Actuator,
+            _ if drawn.starts_with("CONN") => Kind::Connector,
             "R" if two => Kind::Passive(Passive::Resistor),
             "C" if two => Kind::Passive(Passive::Capacitor),
             "L" if two => Kind::Passive(Passive::Inductor),
@@ -341,6 +353,7 @@ impl Part {
             // T is a transformer as well.
             "T" | "M" | "TR" if switches => Kind::Transistor,
             "U" | "IC" | "A" => Kind::Integrated,
+            _ if coil => Kind::Actuator,
             "J" | "P" | "CN" | "CON" | "X" | "JP" | "SJ" => Kind::Connector,
             "TP" | "H" | "MH" => Kind::Point,
             "S" | "SW" | "PB" => Kind::Switch,
@@ -367,6 +380,11 @@ impl Part {
             {
                 self.spec.complete(number);
             }
+            // The drawing can tell a thermistor whose value does not.
+            if SPECIAL.iter().any(|kind| drawn.contains(kind)) {
+                self.remarks.push(drawn.to_owned());
+                self.remarks.sort_unstable();
+            }
         }
         let says = |text: &str| {
             text.split(|c: char| !c.is_ascii_alphanumeric())
@@ -383,16 +401,50 @@ impl Part {
         self.ordered &= !self.absent;
     }
 
-    /// Whether the letters of its reference are those of a capacitor of any kind, also one with
-    /// more than two pins.
+    /// Whether its value follows the temperature or the voltage.
+    pub(crate) fn varies(&self) -> bool {
+        let words = ["NTC", "PTC", "THERMISTOR", "VARISTOR", "PHOTO"];
+        self.remarks
+            .iter()
+            .any(|remark| words.iter().any(|word| remark.contains(word)))
+    }
+
+    /// Whether it is a capacitor of any kind, also one with more than two pins.
     pub(crate) fn stores(&self) -> bool {
-        let letters = self
-            .reference
-            .trim_end_matches(|c: char| !c.is_ascii_alphabetic());
-        let known = ["C", "EC", "CE", "CP", "CX", "CY", "CB"];
-        !self.absent && known.iter().any(|name| letters.eq_ignore_ascii_case(name))
+        let digits = self.reference.find(|c: char| !c.is_ascii_alphabetic());
+        let letters = &self.reference[..digits.unwrap_or(self.reference.len())];
+        let known = [
+            "C", "EC", "CE", "CP", "CX", "CY", "CB", "CA", "BC", "TC", "PC",
+        ];
+        let drawn = self
+            .symbol
+            .rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        !self.absent
+            && (self.kind == Kind::Passive(Passive::Capacitor)
+                || known.iter().any(|name| letters.eq_ignore_ascii_case(name))
+                || drawn == "C"
+                || drawn.starts_with("C_")
+                || drawn.starts_with("CAP"))
     }
 }
+
+/// Words in the names of drawings of passive parts that are more than their value.
+const SPECIAL: [&str; 11] = [
+    "THERMISTOR",
+    "NTC",
+    "PTC",
+    "VARISTOR",
+    "POTENTIOMETER",
+    "VARIABLE",
+    "TRIM",
+    "PHOTO",
+    "FUSE",
+    "FERRITE",
+    "SHUNT",
+];
 
 /// Text without the marks of KiCad for bars, subscripts and superscripts.
 fn plain(name: &str) -> String {

@@ -13,6 +13,7 @@ use crate::conditions::Conditions;
 use crate::design::{Design, Kind, NetId, Nominal, Part, PartId, Passive, Pin, Role, Spec};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use aequitas::systems::si::quantities::{ElectricPotential, ElectricalImpedance};
+use electra_schematic::kicad::PinType;
 
 /// Publication behind a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +103,7 @@ impl<'a> Subject<'a> {
     }
 
     /// Largest voltage between any two supplies, if that of every supply is known. A net is a
-    /// supply by its name, by a stated voltage, or because it feeds a supply pin.
+    /// supply by its name, by a stated voltage, or because of a supply pin on it.
     pub fn span(&self) -> Option<(ElectricPotential, Basis)> {
         let zero = ElectricPotential::from_base(0.);
         let mut ends = [zero; 2];
@@ -115,9 +116,13 @@ impl<'a> Subject<'a> {
                     basis = from;
                 }
             } else {
-                let feeds =
-                    |(_, part, pin): (_, &Part, &Pin)| part.kind == Kind::Integrated && pin.feeds();
-                if self.is_supply(net) || self.design.on(net).any(feeds) {
+                // The type of a pin counts on any part, and its name on a circuit.
+                let supplied = |(_, part, pin): (_, &Part, &Pin)| match part.kind {
+                    Kind::Integrated => pin.supplies(),
+                    _ => matches!(pin.kind, PinType::PowerInput | PinType::PowerOutput),
+                };
+                if self.is_supply(net) || !self.is_ground(net) && self.design.on(net).any(supplied)
+                {
                     return None;
                 }
             }
@@ -147,8 +152,14 @@ impl<'a> Subject<'a> {
         self.is_ground(a) && self.is_supply(b) || self.is_ground(b) && self.is_supply(a)
     }
 
-    /// Nets joined to one by resistors of at most `limit`, the net itself first.
-    pub fn joined(&self, net: NetId, limit: ElectricalImpedance) -> Vec<NetId> {
+    /// Nets joined to one by resistors of at most `limit`, the net itself first. The search ends
+    /// at ground and at each net that `ends` names, and leaves them out.
+    pub fn joined(
+        &self,
+        net: NetId,
+        limit: ElectricalImpedance,
+        ends: impl Fn(NetId) -> bool,
+    ) -> Vec<NetId> {
         let mut found = vec![net];
         let mut at = 0;
         while at < found.len() {
@@ -158,8 +169,8 @@ impl<'a> Subject<'a> {
                 };
                 let Some([a, b]) = part.ends() else { continue };
                 let next = if a == found[at] { b } else { a };
-                // Ground joins everything, so the search ends there.
-                if value <= limit && !self.is_ground(next) && !found.contains(&next) {
+                let open = !self.is_ground(next) && !ends(next) && !found.contains(&next);
+                if value <= limit && open {
                     found.push(next);
                 }
             }
