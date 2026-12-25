@@ -1,12 +1,12 @@
 //! Power circuits whose loss another circuit avoids. Both are solved, and the gain is stated.
 use super::{Rule, Source, Subject, some};
 use crate::design::rail::switch_pin;
-use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive, Role};
+use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive, Pin, Role};
 use crate::finding::{Aim, Basis, Evidence, Finding, Level, Verdict};
 use crate::measure::Measure;
 use aequitas::systems::si::quantities::{
-    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
-    Inductance, Power, Time,
+    Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Inductance,
+    Power, Time,
 };
 use electra_circuit::transient::power::{
     Converter, ConverterPoint, PowerSwitch, Rectifier, Topology,
@@ -95,18 +95,21 @@ fn transistors(load: ElectricCurrent) -> [PowerSwitch; 2] {
         gate: aequitas::systems::si::quantities::ElectricCharge::from_base(5e-9 / share),
     })
 }
-const SWITCHES: Basis = Basis::Assumed(
-    "switches of 120 mΩ and 70 mΩ up to 3 A as in the TPS54325 of TI SLYT358, 5 nC for each gate, \
-     edges of 10 ns and dead times of 20 ns",
+const USUAL: Basis = Basis::Assumed(
+    "switches of 120 mΩ and 70 mΩ as in the TPS54325 of TI SLYT358, and above 3 A less in \
+     proportion, 5 nC at 5 V for each gate, edges of 10 ns, dead times of 20 ns in body diodes of \
+     0.7 V, a winding that loses 2 % of the output, and 1 mA for the control",
 );
+/// Switching frequency of a common converter.
+const COMMON: f64 = 500e3;
 
 /// Converter with usual parts for its voltages and current.
 fn usual(
     topology: Topology,
     [input, output]: [ElectricPotential; 2],
     load: ElectricCurrent,
+    frequency: Frequency,
 ) -> Converter {
-    let frequency = Frequency::from_base(500e3);
     let [v, o] = [input, output].map(ElectricPotential::into_base);
     // An inductor for a ripple of 30 % of its current.
     let (across, share, current) = match topology {
@@ -137,18 +140,23 @@ fn usual(
     }
 }
 
-/// First pin with one of some names, in any case.
+/// Net of the pin with one of some names, in any case. The first name that a pin has counts.
 fn pin(part: &Part, names: &[&str]) -> Option<NetId> {
-    let named = |pin: &&crate::design::Pin| {
-        // `VIN1` and `VIN_2` are the same input as `VIN`.
-        let name = pin
-            .name
-            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
-        names.iter().any(|n| name.eq_ignore_ascii_case(n))
+    // `VIN1` and `VIN_2` are the same input as `VIN`.
+    let bare = |pin: &Pin| {
+        pin.name
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '_')
+            .to_owned()
     };
-    part.pins.iter().find(named).map(|pin| pin.net)
+    names.iter().find_map(|name| {
+        let mut pins = part.pins.iter();
+        pins.find(|pin| bare(pin).eq_ignore_ascii_case(name))
+            .map(|pin| pin.net)
+    })
 }
-const INPUTS: [&str; 6] = ["VIN", "IN", "VI", "PVIN", "VCC", "VDD"];
+/// Names of the input of a converter, the surest first. `VCC` is often the output of its own
+/// regulator.
+const INPUTS: [&str; 6] = ["VIN", "PVIN", "IN", "VI", "VCC", "VDD"];
 
 /// Net of the first pin that a converter switches.
 fn swing(part: &Part) -> Option<NetId> {
@@ -157,13 +165,13 @@ fn swing(part: &Part) -> Option<NetId> {
 }
 
 /// Beginnings of the names of linear regulators.
-const LINEAR_PARTS: [&str; 60] = [
-    "78", "LM78", "UA78", "L78", "MC78", "LM79", "L79", "LM317", "LM1117", "LM1084", "LM1085",
-    "LM1086", "LM2937", "LM2940", "LP29", "LP38", "LP39", "LP59", "TPS7", "TLV70", "TLV71",
-    "TLV73", "TLV74", "TLV75", "TLV76", "TLV1117", "AP2112", "AP2114", "AP2127", "AP2204", "AP72",
-    "AP73", "AP1117", "AZ1117", "AMS1117", "LD1117", "LD39", "LDL1", "LDK", "MIC52", "MIC53",
-    "MIC55", "MIC29", "MCP170", "MCP182", "XC62", "HT73", "HT75", "RT90", "RT91", "ME6211",
-    "NCP1117", "NCP730", "ADP15", "ADP17", "LT176", "LT1963", "LT30", "SPX3819", "NCP114",
+const LINEAR_PARTS: [&str; 59] = [
+    "LM78", "UA78", "L78", "MC78", "LM79", "L79", "LM317", "LM1117", "LM1084", "LM1085", "LM1086",
+    "LM2937", "LM2940", "LP29", "LP38", "LP39", "LP59", "TPS7", "TLV70", "TLV71", "TLV73", "TLV74",
+    "TLV75", "TLV76", "TLV1117", "AP2112", "AP2114", "AP2127", "AP2204", "AP72", "AP73", "AP1117",
+    "AZ1117", "AMS1117", "LD1117", "LD39", "LDL1", "LDK", "MIC52", "MIC53", "MIC55", "MIC29",
+    "MCP170", "MCP182", "XC62", "HT73", "HT75", "RT90", "RT91", "ME6211", "NCP1117", "NCP730",
+    "ADP15", "ADP17", "LT176", "LT1963", "LT30", "SPX3819", "NCP114",
 ];
 
 /// Input and output of a part that is known as a linear regulator.
@@ -174,10 +182,16 @@ fn regulator(part: &Part) -> Option<[NetId; 2]> {
     let symbol = part.symbol.to_ascii_uppercase();
     let (library, name) = symbol.rsplit_once(':').unwrap_or(("", &symbol));
     let value = part.value.to_ascii_uppercase();
-    let known = library.contains("LINEAR")
+    // `7805`, `78L05` and `78M05`, but not the switching `78SR`.
+    let plain = |text: &str| {
+        let rest = text.strip_prefix("78");
+        rest.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || "LMT".contains(c)))
+    };
+    // `Linear_Technology` is a maker of converters as well.
+    let known = library.contains("REGULATOR") && library.contains("LINEAR")
         || [name, &value]
             .iter()
-            .any(|text| LINEAR_PARTS.iter().any(|front| text.starts_with(front)));
+            .any(|text| plain(text) || LINEAR_PARTS.iter().any(|front| text.starts_with(front)));
     // A pin of a switching part shows that the name misleads.
     let switches = swing(part).is_some() || pin(part, &["BOOT", "BST", "CB", "RT/CLK"]).is_some();
     let ends = [
@@ -209,7 +223,13 @@ struct Open {
 
 impl Open {
     /// Ask for the current of a net. `limit` is the one at which the part turns [`HOT`] into heat.
-    fn current(&mut self, subject: &Subject<'_>, part: PartId, net: NetId, limit: ElectricCurrent) {
+    fn current(
+        &mut self,
+        subject: &Subject<'_>,
+        part: PartId,
+        net: NetId,
+        (limit, basis): (ElectricCurrent, Basis),
+    ) {
         self.ask(subject, part, net, "current 0.5A");
         self.evidence.push(Evidence {
             what: format!(
@@ -219,7 +239,7 @@ impl Open {
                 Measure::from(Power::from_base(HOT)),
             ),
             value: Some(limit.into()),
-            basis: Basis::Calculated,
+            basis,
         });
     }
 
@@ -310,6 +330,13 @@ fn linear(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         let Some([input, output]) = regulator(part) else {
             continue;
         };
+        // Two on one output share the current in a way that the schematic does not state.
+        let beside = subject.design.on(output).any(|(other, like, _)| {
+            other != id && regulator(like).is_some_and(|[_, own]| own == output)
+        });
+        if beside {
+            continue;
+        }
         let (Some((from, from_basis)), Some((to, to_basis))) =
             (subject.volts(input), subject.volts(output))
         else {
@@ -322,11 +349,13 @@ fn linear(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         }
         let step = high - low;
         let Some(load) = current(subject, output) else {
-            open.current(subject, id, output, Power::from_base(HOT) / step);
+            let limit = Power::from_base(HOT) / step;
+            open.current(subject, id, output, (limit, Basis::Calculated));
             continue;
         };
         let before: Power = step * load;
-        let converter = usual(Topology::Buck, [high, low], load);
+        let frequency = Frequency::from_base(COMMON);
+        let converter = usual(Topology::Buck, [high, low], load, frequency);
         let Ok(point) = converter.steady() else {
             continue;
         };
@@ -377,11 +406,7 @@ fn linear(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                 converter.inductance,
                 Basis::Assumed("ripple of 30 % at 500 kHz"),
             )
-            .because(
-                "heat in the switches of the converter",
-                point.control + point.rectifier + point.switching,
-                SWITCHES,
-            );
+            .because("all losses of the converter", point.loss(), USUAL);
         out.push(compared(finding, before, point.loss(), low * load));
     }
     out.extend(open.finding(
@@ -442,18 +467,56 @@ impl Junction {
         .then_some(Self::Silicon)
     }
 
-    /// Forward voltage and resistance for a part that suits its current.
-    fn model(self, load: ElectricCurrent) -> (ElectricPotential, ElectricalImpedance, Basis) {
+    /// Forward voltage at the onset and its rise up to 3 A, or to a larger current for a larger
+    /// part.
+    fn volts(self) -> ([f64; 2], Basis) {
         // At 3 A the Schottky has the 0.5 V that SLYT358 gives for the B340A.
-        let share = 3_f64.max(load.into_base());
-        let (drop, why) = match self {
+        let (onset, why) = match self {
             Self::Schottky => (
                 0.35,
-                "Schottky diode with 0.35 V, and 0.5 V at 3 A as the B340A of TI SLYT358",
+                "Schottky diode with 0.35 V, and 0.5 V at 3 A as the B340A of TI SLYT358 or at the \
+                 load of a larger one",
             ),
-            Self::Silicon => (0.75, "silicon diode with 0.75 V, and 0.9 V at 3 A"),
+            Self::Silicon => (
+                0.75,
+                "silicon diode with 0.75 V, and 0.9 V at 3 A or at the load of a larger one",
+            ),
         };
-        (volt(drop), ohm(0.15 / share), Basis::Assumed(why))
+        ([onset, 0.15], Basis::Assumed(why))
+    }
+
+    /// Forward voltage and resistance for a part that suits its current.
+    fn model(self, load: ElectricCurrent) -> (ElectricPotential, ElectricalImpedance, Basis) {
+        let ([onset, rise], basis) = self.volts();
+        (volt(onset), ohm(rise / load.into_base().max(3.)), basis)
+    }
+
+    /// Current at which the diode turns `heat` into heat.
+    fn limit(self, heat: f64) -> (ElectricCurrent, Basis) {
+        let ([onset, rise], basis) = self.volts();
+        // onset I + (rise / 3 A) I² = heat, and onset + rise beyond 3 A.
+        let slope = rise / 3.;
+        let small = ((onset * onset + 4. * slope * heat).sqrt() - onset) / (2. * slope);
+        let current = if small <= 3. {
+            small
+        } else {
+            heat / (onset + rise)
+        };
+        (ElectricCurrent::from_base(current), basis)
+    }
+}
+
+/// Current at which a diode turns [`HOT`] into heat if it conducts for a share of the time, with
+/// its stated forward voltage if there is one.
+fn hot(
+    junction: Junction,
+    stated: Option<ElectricPotential>,
+    share: f64,
+) -> (ElectricCurrent, Basis) {
+    let heat = HOT / share;
+    match stated {
+        Some(drop) => (Power::from_base(heat) / drop, Basis::Calculated),
+        None => junction.limit(heat),
     }
 }
 
@@ -504,6 +567,15 @@ fn stages(subject: &Subject<'_>) -> Vec<Stage> {
         let ([(coil, far)], [(diode, [anode, cathode])]) = (&coils[..], &diodes[..]) else {
             continue;
         };
+        // A transistor beside the diode is the synchronous one, and the diode helps it.
+        let other = if *anode == swing { *cathode } else { *anode };
+        let synchronous = design.on(swing).any(|(_, like, _)| {
+            like.kind == Kind::Transistor && like.pins.iter().any(|pin| pin.net == other)
+        });
+        if synchronous {
+            continue;
+        }
+        let supply = pin(part, &INPUTS);
         let stage = |topology, input, output| Stage {
             circuit: id,
             diode: *diode,
@@ -513,10 +585,12 @@ fn stages(subject: &Subject<'_>) -> Vec<Stage> {
             output,
         };
         if *cathode == swing && subject.is_ground(*anode) {
-            if let Some(input) = pin(part, &INPUTS) {
+            if let Some(input) = supply {
                 found.push(stage(Topology::Buck, input, *far));
             }
-        } else if *anode == swing && !subject.is_ground(*cathode) {
+        } else if *anode == swing && !subject.is_ground(*cathode) && supply != Some(*cathode) {
+            // With the cathode on its own input, the circuit switches the low side of a step-down
+            // converter.
             found.push(stage(Topology::Boost, *far, *cathode));
         }
     }
@@ -557,32 +631,31 @@ fn rectifier(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             .part(&diode.reference)
             .and_then(|part| part.drop);
         let Some(load) = current(subject, stage.output) else {
-            let (drop, _, _) = junction.model(ElectricCurrent::from_base(1.));
-            let mean = Dimensionless::from_base(match stage.topology {
+            let mean = match stage.topology {
                 Topology::Buck => share,
                 // The whole load passes the diode of a boost.
                 Topology::Boost => 1.,
-            });
+            };
             open.current(
                 subject,
                 stage.diode,
                 stage.output,
-                Power::from_base(HOT) / (stated.unwrap_or(drop) * mean),
+                hot(junction, stated, mean),
             );
             continue;
         };
-        let mut present = usual(stage.topology, [input, output], load);
         let stated_frequency = subject
             .conditions
             .part(&design.part(stage.circuit).reference)
             .and_then(|part| part.frequency);
-        let frequency_basis = match stated_frequency {
-            Some(frequency) => {
-                present.frequency = frequency;
-                Basis::Conditions
-            }
-            None => Basis::Assumed("a common value"),
+        let (frequency, frequency_basis) = match stated_frequency {
+            Some(frequency) => (frequency, Basis::Conditions),
+            None => (
+                Frequency::from_base(COMMON),
+                Basis::Assumed("a common value"),
+            ),
         };
+        let mut present = usual(stage.topology, [input, output], load, frequency);
         let mut inductance_basis = Basis::Assumed("ripple of 30 %");
         if let Some(Nominal::Inductance(value)) = design.part(stage.coil).spec.nominal {
             present.inductance = value;
@@ -610,9 +683,13 @@ fn rectifier(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                 .because("inductance", present.inductance, inductance_basis)
                 .because("switching frequency", present.frequency, frequency_basis)
                 .because(
-                    "heat in the synchronous transistor",
-                    after.rectifier,
-                    SWITCHES,
+                    "all losses with a synchronous transistor",
+                    after.loss(),
+                    USUAL,
+                )
+                .assuming(
+                    "the converter has no synchronous transistor inside",
+                    "the schematic does not show the inside",
                 ),
         );
     }
@@ -620,8 +697,8 @@ fn rectifier(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         subject,
         &DIODE,
         [
-            "rectifies in a converter without a synchronous transistor",
-            "rectify in converters without a synchronous transistor",
+            "rectifies for a converter, and the schematic shows no synchronous transistor",
+            "rectify for converters, and the schematic shows no synchronous transistors",
         ],
     ));
 }
@@ -657,7 +734,7 @@ fn replaced(
     compared(finding, before.loss(), after.loss(), before.delivered)
 }
 
-/// Whether a net gives or takes a supply: by its name, or because it has a power input on it.
+/// Whether a net gives or takes a supply: by its name, or because a regulator takes it.
 fn supplies(subject: &Subject<'_>, net: NetId) -> bool {
     match subject.design.net(net).role {
         Role::Supply(_) => true,
@@ -669,6 +746,56 @@ fn supplies(subject: &Subject<'_>, net: NetId) -> bool {
     }
 }
 
+/// Whether a net without the name of a supply brings one from a connector. A signal goes to a
+/// circuit, a transistor or a resistor as well.
+fn plugged(subject: &Subject<'_>, net: NetId) -> bool {
+    let kinds = || subject.design.on(net).map(|(_, part, _)| part.kind);
+    let other = |kind| {
+        matches!(
+            kind,
+            Kind::Integrated
+                | Kind::Transistor
+                | Kind::Switch
+                | Kind::Actuator
+                | Kind::Passive(Passive::Resistor | Passive::Inductor)
+        )
+    };
+    kinds().any(|kind| kind == Kind::Connector) && !kinds().any(other)
+}
+
+/// Whether a diode from `anode` to `cathode` can carry the current of a supply.
+fn forward(subject: &Subject<'_>, id: PartId, [anode, cathode]: [NetId; 2]) -> bool {
+    let design = subject.design;
+    if subject.is_ground(anode)
+        || !supplies(subject, cathode)
+        || !(supplies(subject, anode) || plugged(subject, anode))
+    {
+        return false;
+    }
+    // From a lower supply to a higher one it only protects.
+    let volts = |net| subject.volts(net).map(|(range, _)| range);
+    if let (Some(from), Some(to)) = (volts(anode), volts(cathode))
+        && from[1] < to[0]
+    {
+        return false;
+    }
+    // From the output of a regulator back to its input it takes over when the input falls.
+    let back = design
+        .on(anode)
+        .any(|(_, like, _)| regulator(like) == Some([cathode, anode]));
+    // At an inductor or a switched node the diode is a part of a converter.
+    let converts = |net| {
+        design.on(net).any(|(_, like, pin)| {
+            like.kind == Kind::Passive(Passive::Inductor) || switch_pin(&pin.name)
+        })
+    };
+    // Two in parallel share the current in a way that the schematic does not state.
+    let beside = design
+        .on(anode)
+        .any(|(other, like, _)| other != id && poles(like) == Some([anode, cathode]));
+    !(back || beside || converts(anode) || converts(cathode))
+}
+
 fn series(subject: &Subject<'_>, out: &mut Vec<Finding>) {
     let design = subject.design;
     let mut open = Open::default();
@@ -676,37 +803,15 @@ fn series(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         let (Some([anode, cathode]), Some(junction)) = (poles(part), Junction::of(part)) else {
             continue;
         };
-        let fed = design
-            .on(anode)
-            .any(|(_, like, _)| like.kind == Kind::Connector);
-        // At an inductor the diode is a part of a converter.
-        let coil = |net: NetId| {
-            design
-                .on(net)
-                .any(|(_, like, _)| like.kind == Kind::Passive(Passive::Inductor))
-        };
-        let switched = |net: NetId| design.on(net).any(|(_, _, pin)| switch_pin(&pin.name));
-        if subject.is_ground(anode)
-            || !supplies(subject, cathode)
-            || !(supplies(subject, anode) || fed)
-            || [anode, cathode]
-                .into_iter()
-                .any(|net| coil(net) || switched(net))
-        {
+        if !forward(subject, id, [anode, cathode]) {
             continue;
         }
         let stated = subject
             .conditions
             .part(&part.reference)
             .and_then(|p| p.drop);
-        let Some(load) = current(subject, cathode).or_else(|| current(subject, anode)) else {
-            let (drop, _, _) = junction.model(ElectricCurrent::from_base(1.));
-            open.current(
-                subject,
-                id,
-                cathode,
-                Power::from_base(HOT) / stated.unwrap_or(drop),
-            );
+        let Some(load) = current(subject, cathode) else {
+            open.current(subject, id, cathode, hot(junction, stated, 1.));
             continue;
         };
         let (drop, basis) = match stated {
@@ -723,7 +828,7 @@ fn series(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             continue;
         }
         let message = format!(
-            "{} carries the {} of {} and turns {} into heat.",
+            "{} carries the {} of {} while it feeds it, and turns {} into heat.",
             part.reference,
             Measure::from(load),
             design.net(cathode).name,

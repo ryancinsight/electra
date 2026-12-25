@@ -227,3 +227,231 @@ fn a_diode_in_a_supply_is_compared_with_an_ideal_one() {
         assert!(protected(value).check(rule, "").is_empty(), "{value}");
     }
 }
+
+/// Parts of a rule's findings.
+fn parts(sheet: &Sheet, rule: &str, conditions: &str) -> Vec<Vec<String>> {
+    let found = sheet.check(rule, conditions);
+    found.into_iter().map(|finding| finding.parts).collect()
+}
+
+#[test]
+fn a_diode_that_carries_no_supply_is_left_alone() {
+    let rule = "series-diode";
+    let with = |sheet: Sheet, value: &str, anode: &str, cathode: &str| {
+        let pins = [("1", "K", cathode), ("2", "A", anode)];
+        sheet.part("D1", value, &[], &pins)
+    };
+    // Over a regulator it conducts only when the input falls, also without voltages in the names.
+    let over = with(regulator(), "1N4007", "+5V", "+12V");
+    assert!(over.check(rule, "net +12V current 1A").is_empty());
+    let pins = [("1", "ADJ", "ADJ"), ("2", "VO", "VOUT"), ("3", "VI", "VCC")];
+    let adjustable = Sheet::default().part("U1", "LM317", &[], &pins);
+    let over = with(adjustable, "1N4007", "VDD", "VCC");
+    let named = over.check(rule, "net VCC current 1A").len();
+    let pins = [("1", "ADJ", "ADJ"), ("2", "VO", "VDD"), ("3", "VI", "VCC")];
+    let adjustable = Sheet::default().part("U1", "LM317", &[], &pins);
+    let back = with(adjustable, "1N4007", "VDD", "VCC");
+    assert_eq!(
+        (named, back.check(rule, "net VCC current 1A").len()),
+        (1, 0)
+    );
+    // It takes over the current of a coil outside of the board.
+    let load = Sheet::default()
+        .part(
+            "J1",
+            "Valve",
+            &[],
+            &[("1", "~", "+24V"), ("2", "~", "DRAIN")],
+        )
+        .part(
+            "Q1",
+            "AO3400",
+            &[],
+            &[("1", "G", "G1"), ("2", "S", "GND"), ("3", "D", "DRAIN")],
+        );
+    let wheel = with(load, "SS34", "DRAIN", "+24V");
+    assert!(wheel.check(rule, "net +24V current 3A").is_empty());
+    // It holds a signal from a connector.
+    let signal = Sheet::default()
+        .part("J1", "Sensor", &[], &[("1", "~", "SENSE")])
+        .part("U1", "MCU", &[], &[("1", "PA1", "SENSE")]);
+    let clamp = with(signal, "BAT54", "SENSE", "+3V3");
+    assert!(clamp.check(rule, "net +3V3 current 1A").is_empty());
+}
+
+#[test]
+fn only_a_stated_current_of_the_fed_supply_counts() {
+    let rule = "series-diode";
+    // Two in parallel share it.
+    let pins = [("1", "K", "+12V"), ("2", "A", "PLUG")];
+    let twice = protected("SS34").part("D2", "SS34", &[], &pins);
+    assert!(twice.check(rule, "net +12V current 6A").is_empty());
+    // That of the net before it can go to other places.
+    let sheet = Sheet::default().part("D1", "SS34", &[], &[("1", "K", "VSYS"), ("2", "A", "VBUS")]);
+    let asked = sheet.check(rule, "net VBUS current 2A");
+    assert_eq!(asked[0].verdict, Verdict::Open);
+    assert!(
+        asked[0].advice.contains("net VSYS current"),
+        "{}",
+        asked[0].advice
+    );
+    // One of two sources feeds at a time.
+    let other = [("1", "K", "+12V"), ("2", "A", "VBAT")];
+    let either = protected("SS34").part("D2", "SS34", &[], &other);
+    let found = either.check(rule, "net +12V current 2A");
+    assert_eq!(found.len(), 2);
+    assert!(
+        found[0].message.contains("while it feeds it"),
+        "{}",
+        found[0].message
+    );
+}
+
+#[test]
+fn a_synchronous_transistor_beside_the_diode_is_seen() {
+    let rule = "diode-rectifier";
+    let sheet = |low: [&str; 2]| {
+        let pins = [("1", "G", "LG"), ("2", "S", low[1]), ("3", "D", low[0])];
+        buck("+5V").part("Q2", "AO4406", &[], &pins)
+    };
+    let current = "net +5V current 5A";
+    assert!(sheet(["SW", "GND"]).check(rule, current).is_empty());
+    let found = sheet(["X", "GND"]).check(rule, current);
+    assert_eq!(found.len(), 1);
+    // The inside of the circuit is not in the drawing.
+    assert!(found[0].evidence.iter().any(|fact| fact.value.is_none()));
+    let asked = buck("+5V").check(rule, "");
+    assert!(
+        asked[0].message.contains("the schematic shows no"),
+        "{}",
+        asked[0].message
+    );
+}
+
+#[test]
+fn the_input_of_a_converter_is_the_pin_with_the_surest_name() {
+    let rule = "diode-rectifier";
+    let pins = [("7", "VCC", "+9V"), ("8", "VIN", "+48V"), ("1", "SW", "SW")];
+    let sheet = Sheet::default()
+        .part("U1", "LM5576", &[], &pins)
+        .part("D1", "B560C", &[], &[("1", "K", "SW"), ("2", "A", "GND")])
+        .two("L1", "33uH", "L_Coil", ["SW", "+5V"]);
+    let found = sheet.check(rule, "net +5V current 3A");
+    assert_eq!(found[0].evidence[0].value.unwrap().value(), 48.);
+}
+
+#[test]
+fn a_switch_on_the_low_side_is_no_step_up_converter() {
+    let pins = [("1", "SW", "SW"), ("5", "VIN", "+24V")];
+    let sheet = Sheet::default()
+        .part("U1", "PT4115", &[], &pins)
+        .part("D1", "SS24", &[], &[("1", "K", "+24V"), ("2", "A", "SW")])
+        .two("L1", "47uH", "L_Coil", ["LEDN", "SW"]);
+    let conditions = "net +24V current 1A\nnet LEDN voltage 14";
+    assert!(sheet.check("diode-rectifier", conditions).is_empty());
+}
+
+#[test]
+fn an_unknown_coil_suits_the_stated_frequency() {
+    let pins = [("2", "VIN", "+24V"), ("8", "PH", "SW")];
+    let sheet = Sheet::default()
+        .part("U1", "LM2576", &[], &pins)
+        .part("D1", "SB540", &[], &[("1", "K", "SW"), ("2", "A", "GND")])
+        .two("L1", "COIL", "L_Coil", ["SW", "+5V"]);
+    let found = sheet.check(
+        "diode-rectifier",
+        "net +5V current 3A\npart U1 frequency 52kHz",
+    );
+    // 5 V (1 - 5/24) / (0.3 x 3 A x 52 kHz).
+    let fact = found[0]
+        .evidence
+        .iter()
+        .find(|fact| fact.what == "inductance");
+    let henry = fact.unwrap().value.unwrap().value();
+    assert!((henry - 84.58e-6).abs() < 0.01e-6, "{henry}");
+    let [before, after] = gain(&found[0], 0);
+    assert!(
+        (before - 1.773).abs() < 0.01 && (after - 1.106).abs() < 0.01,
+        "{before} {after}"
+    );
+}
+
+#[test]
+fn the_current_that_matters_follows_from_the_same_diode() {
+    let ampere = |finding: &Finding| finding.evidence[0].value.unwrap().value();
+    let at = |value| {
+        let found = protected(value).check("series-diode", "");
+        assert!(matches!(found[0].evidence[0].basis, Basis::Assumed(_)));
+        ampere(&found[0])
+    };
+    // 0.35 I + 0.05 I² = 0.5 and 0.75 I + 0.05 I² = 0.5.
+    let root = |onset: f64| ((onset * onset + 0.1_f64).sqrt() - onset) / 0.1;
+    assert!((at("SS34") - root(0.35)).abs() < 1e-9 && (at("1N4007") - root(0.75)).abs() < 1e-9);
+    // With this current the rule reports that heat.
+    let conditions = format!("net +12V current {}A", at("SS34"));
+    let found = protected("SS34").check("series-diode", &conditions);
+    assert!((gain(&found[0], 0)[0] - 0.5).abs() < 1e-6);
+    let stated = protected("SS34").check("series-diode", "part D1 drop 0.5V");
+    assert_eq!(
+        (ampere(&stated[0]), &stated[0].evidence[0].basis),
+        (1., &Basis::Calculated)
+    );
+}
+
+#[test]
+fn the_name_of_a_maker_makes_no_linear_regulator() {
+    let rule = "linear-regulator-loss";
+    let pins = [("1", "VIN", "+12V"), ("3", "VOUT", "+3V3")];
+    let part = |library, value| {
+        let sheet = Sheet::default().draw(library).part("U1", value, &[], &pins);
+        parts(&sheet, rule, "net +3V3 current 2A").len()
+    };
+    assert_eq!(part("Linear_Technology:LTM8063", "LTM8063"), 0);
+    assert_eq!(part("Lib:78SR", "78SR-3.3"), 0);
+    assert_eq!(part("Regulator_Linear:X", "X"), 1);
+    assert_eq!(part("Lib:X", "78M33"), 1);
+    // Two regulators on one output share its current.
+    let twice = Sheet::default()
+        .part("U1", "78M33", &[], &pins)
+        .part("U2", "78M33", &[], &pins);
+    assert!(twice.check(rule, "net +3V3 current 2A").is_empty());
+}
+
+#[test]
+fn every_part_of_the_alternative_is_in_the_evidence() {
+    let found = regulator().check("linear-regulator-loss", "net +5V current 0.5A");
+    let [_, after] = gain(&found[0], 0);
+    let fact = found[0].evidence.last().unwrap();
+    assert_eq!(fact.value.unwrap().value(), after);
+    let Basis::Assumed(why) = fact.basis else {
+        panic!("{fact:?}")
+    };
+    for part in [
+        "120 mΩ",
+        "above 3 A",
+        "5 V",
+        "10 ns",
+        "20 ns",
+        "0.7 V",
+        "2 %",
+        "1 mA",
+    ] {
+        assert!(why.contains(part), "{part}");
+    }
+}
+
+#[test]
+fn a_part_that_is_not_there_is_named() {
+    let conditions = "part U7 frequency 1MHz\npart U1 frequency 1MHz"
+        .parse()
+        .unwrap();
+    let report = electra_review::review(&buck("+5V").design(), &conditions);
+    assert_eq!(report.unknown_parts, ["U7"]);
+    let mut sarif = Vec::new();
+    report.write_sarif("a.kicad_sch", &mut sarif).unwrap();
+    assert!(
+        String::from_utf8(sarif)
+            .unwrap()
+            .contains("name the part U7")
+    );
+}
