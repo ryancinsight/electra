@@ -339,7 +339,7 @@ pub struct Run<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     state: [f64; STATES],
     /// Largest terms that added up in each state so far.
-    reach: [f64; STATES],
+    pub(super) reach: [f64; STATES],
     /// Rounding error of each state: the largest so far.
     noise: [f64; STATES],
     phases: Phases<'a, STATES>,
@@ -448,6 +448,19 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         &self.state
     }
 
+    /// Largest value of each state for twice a stored energy.
+    fn largest(&self, twice: f64) -> [f64; STATES] {
+        let inverse = &self.circuit.least.metric.inverse;
+        std::array::from_fn(|i| (twice * inverse[i][i]).max(0.).sqrt())
+    }
+
+    /// Largest value that each state could take with the energy that any one has reached.
+    pub(super) fn within_reach(&self) -> [f64; STATES] {
+        let inverse = &self.circuit.least.metric.inverse;
+        let twice = (0..STATES).map(|i| self.reach[i].powi(2) / inverse[i][i]);
+        self.largest(twice.fold(0., f64::max))
+    }
+
     /// Start again from a state.
     pub fn restart(&mut self, state: [f64; STATES]) -> Result<(), CircuitError> {
         if !state.iter().all(|v| v.is_finite()) {
@@ -457,9 +470,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         // with a state that was computed before.
         let twice = 2. * self.circuit.stored_energy(&state).into_base();
         let twice = twice.max(self.circuit.square(&state));
-        let inverse = &self.circuit.least.metric.inverse;
         self.state = state;
-        self.reach = std::array::from_fn(|i| (twice * inverse[i][i]).max(0.).sqrt());
+        self.reach = self.largest(twice);
         self.noise = self.reach.map(|v| relative::<STATES>() * v);
         Ok(())
     }
