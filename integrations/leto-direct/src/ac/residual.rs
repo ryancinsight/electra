@@ -39,71 +39,97 @@ pub(super) fn currents(
     frequency: Frequency,
     high: &Volts,
     low: &Volts,
+    small: &mut Vec<ElectricCurrent<Complex64>>,
     mut visit: impl FnMut(usize, [usize; 2], ElectricCurrent<Complex64>),
 ) -> Result<(), Box<dyn Error>> {
     if low.is_empty() {
         return Ok(deck.branch_currents(frequency, high, visit)?);
     }
-    let mut small = Vec::new();
+    small.clear();
     deck.branch_currents(frequency, low, |_, _, amps| small.push(amps))?;
-    let mut small = small.into_iter();
+    let mut index = 0;
     deck.branch_currents(frequency, high, |line, ends, amps| {
-        let rest = small.next().expect("both visits see every branch");
+        let rest = small[index];
+        index += 1;
         visit(line, ends, amps + rest);
     })?;
     Ok(())
 }
 
-/// Current balance of the original branches at the free nodes.
+pub(super) struct ResidualScratch {
+    pub(super) rows: Vec<(PhasorSum, f64)>,
+    pub(super) small: Vec<ElectricCurrent<Complex64>>,
+}
+
+impl ResidualScratch {
+    pub(super) fn new(node_count: usize) -> Self {
+        Self {
+            rows: vec![(PhasorSum::default(), 0.); node_count],
+            small: Vec::new(),
+        }
+    }
+}
+
+/// Summary of the current balance of the original branches at the free nodes.
 pub(super) struct Balance {
-    /// Injection that each free node still lacks. Zero at prescribed nodes.
-    pub(super) missing: Vec<Complex64>,
     /// Largest imbalance in amperes.
     pub(super) worst: f64,
     /// Largest imbalance relative to the tolerance of its node.
     pub(super) error: f64,
     /// First node beyond the tolerance, with its imbalance.
     pub(super) failed: Option<(usize, f64)>,
+    /// Number of branches visited.
+    pub(super) branches: usize,
 }
 
-pub(super) fn physical(
+pub(super) fn physical_into(
     deck: &AcDeck,
     frequency: Frequency,
     high: &Volts,
     low: &Volts,
+    scratch: &mut ResidualScratch,
+    missing_out: &mut [Complex64],
 ) -> Result<Balance, Box<dyn Error>> {
-    let mut rows = vec![(PhasorSum::default(), 0.); high.len()];
-    currents(deck, frequency, high, low, |_, [from, to], amps| {
-        let z = amps.into_base();
-        let magnitude = z.re.hypot(z.im);
-        for (i, signed) in [(from, z), (to, -z)] {
-            if deck.boundary()[i].is_none() {
-                rows[i].0.add(signed);
-                rows[i].1 += magnitude;
+    if scratch.rows.len() != high.len() {
+        scratch.rows.resize(high.len(), (PhasorSum::default(), 0.));
+    }
+    scratch.rows.fill((PhasorSum::default(), 0.));
+    let mut branches = 0;
+    currents(
+        deck,
+        frequency,
+        high,
+        low,
+        &mut scratch.small,
+        |_, [from, to], amps| {
+            branches += 1;
+            let z = amps.into_base();
+            let magnitude = z.re.hypot(z.im);
+            for (i, signed) in [(from, z), (to, -z)] {
+                if deck.boundary()[i].is_none() {
+                    scratch.rows[i].0.add(signed);
+                    scratch.rows[i].1 += magnitude;
+                }
             }
-        }
-    })?;
+        },
+    )?;
     let (mut worst, mut error, mut failed) = (0_f64, 0_f64, None);
-    let missing = rows
-        .into_iter()
-        .enumerate()
-        .map(|(i, (sum, scale))| {
-            let outflow = sum.total();
-            let imbalance = outflow.re.hypot(outflow.im);
-            let tolerance = 1e-12 + 1e-10 * scale;
-            let passes = scale.is_finite() && imbalance <= tolerance;
-            if !passes && failed.is_none() {
-                failed = Some((i, imbalance));
-            }
-            worst = worst.max(imbalance);
-            error = error.max(imbalance / tolerance);
-            -outflow
-        })
-        .collect();
+    for (i, ((sum, scale), dst)) in scratch.rows.iter().zip(missing_out.iter_mut()).enumerate() {
+        let outflow = sum.total();
+        let imbalance = outflow.re.hypot(outflow.im);
+        let tolerance = 1e-12 + 1e-10 * *scale;
+        let passes = scale.is_finite() && imbalance <= tolerance;
+        if !passes && failed.is_none() {
+            failed = Some((i, imbalance));
+        }
+        worst = worst.max(imbalance);
+        error = error.max(imbalance / tolerance);
+        *dst = -outflow;
+    }
     Ok(Balance {
-        missing,
         worst,
         error,
         failed,
+        branches,
     })
 }

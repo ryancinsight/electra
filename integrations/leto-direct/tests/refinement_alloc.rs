@@ -1,0 +1,209 @@
+//! Counting-allocator and KCL convergence tests for AC refinement caching (P1)
+//! and constant-allocation switching-time Newton solves (P5).
+use electra_ac::{Complex64, Frequency};
+use electra_circuit::{
+    parse_ac,
+    transient::{Condition, LinearMode, Pattern, Periodicity, Stage, Start, Time, TimingOptions},
+};
+use electra_leto_direct::ac;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct CountingAlloc;
+
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+fn count_allocs<T>(f: impl FnOnce() -> T) -> (usize, usize, T) {
+    let c0 = ALLOC_CALLS.load(Ordering::Relaxed);
+    let b0 = ALLOC_BYTES.load(Ordering::Relaxed);
+    let out = std::hint::black_box(f());
+    let c1 = ALLOC_CALLS.load(Ordering::Relaxed);
+    let b1 = ALLOC_BYTES.load(Ordering::Relaxed);
+    (c1 - c0, b1 - b0, out)
+}
+
+fn stiff_dense_deck() -> String {
+    let mut text = String::from("V1 in 0 AC 1\nCstiff in n0 1\n");
+    for i in 0..100 {
+        text.push_str(&format!("R{i} n{i} n{} 1\nRg{i} n{i} 0 1k\n", i + 1));
+    }
+    text.push_str("Rclose n100 n0 1\n");
+    text
+}
+
+fn stiff_tree_deck() -> String {
+    let mut text = String::from("V1 in 0 AC 1\nCstiff in n0 1\n");
+    for i in 0..200 {
+        text.push_str(&format!("R{i} n{i} n{} 1\nRg{i} n{i} 0 1k\n", i + 1));
+    }
+    text
+}
+
+fn stiff_ring_deck() -> String {
+    let mut text = stiff_tree_deck();
+    text.push_str("Rclose n200 n0 1\n");
+    text
+}
+
+fn stiff_reduction_core_deck() -> String {
+    let mut text = String::from(
+        "V1 drive 0 AC 1\nCstiff drive a 1\nRin drive a 4\nRac a c 2\nRbc b c 3\n\
+         Rad a d 5\nRbd b d 7\nRcd c d 9\nRload b 0 1\nCload d 0 0.1\n",
+    );
+    let mut last = String::from("a");
+    for i in 1..=150 {
+        let next = if i == 150 {
+            "b".to_owned()
+        } else {
+            format!("n{i}")
+        };
+        text.push_str(&format!("Rs{i} {last} {next} 1\n"));
+        last = next;
+    }
+    text
+}
+
+#[test]
+fn prepared_ac_refinement_and_timing_newton_steps_perform_zero_per_round_allocations() {
+    let f = Frequency::from_base(1e8);
+    for (label, text) in [
+        ("dense100", stiff_dense_deck()),
+        ("tree201", stiff_tree_deck()),
+        ("ring201", stiff_ring_deck()),
+        ("core150", stiff_reduction_core_deck()),
+    ] {
+        let deck = parse_ac(&text).unwrap();
+        let point = ac::solve(&deck, f).unwrap();
+        assert!(
+            point.residual.into_base() < 1e-14,
+            "{label} residual {:e}",
+            point.residual.into_base()
+        );
+
+        let mut prepared = ac::Prepared::new(&deck, f).unwrap();
+        let system = deck.assemble(f).unwrap();
+        let currents: Vec<Complex64> = system.currents().map(|i| i.into_base()).collect();
+        let mut volts: Vec<_> = deck
+            .boundary()
+            .iter()
+            .map(|v| v.unwrap_or_default())
+            .collect();
+
+        // Warmup once, then assert strictly zero heap allocations on repeated solves.
+        prepared.solve_currents(&currents, &mut volts).unwrap();
+        for round in 0..4 {
+            let (calls, bytes, res) =
+                count_allocs(|| prepared.solve_currents(&currents, &mut volts));
+            res.unwrap();
+            assert_eq!(
+                (calls, bytes),
+                (0, 0),
+                "{label} round {round} allocated {calls} times ({bytes} bytes)"
+            );
+        }
+    }
+
+    // Verify P5 Pattern::solve performs zero per-iteration allocations across Newton steps.
+    let l = 470e-9_f64;
+    let c = 580e-12_f64;
+    let bridge = |held: bool| -> LinearMode<3> {
+        let (load, on, wire) = (2e3, 0.1, 1.);
+        let g = if held { 1. / on } else { 0. };
+        LinearMode::new(
+            [
+                [-(g + 1. / load) / c, -1. / c, 0.],
+                [1. / l, -wire / l, 0.],
+                [-g, 0., 0.],
+            ],
+            [g * 40. / c, 0., g * 40.],
+        )
+        .unwrap()
+    };
+    let (held, open) = (bridge(true), bridge(false));
+    let stages = [
+        Stage::<3, 2>::new(&held, Time::from_base(250e-9), [-1., -1.]),
+        Stage::free(&open, 0),
+        Stage::free(&held, 1),
+    ];
+    let pattern = Pattern {
+        stages: &stages,
+        start: Start::Periodic {
+            periodicity: Periodicity::HalfWave,
+            sums: [false, false, true],
+        },
+    };
+    let conditions = [
+        Condition {
+            after: 2,
+            weight: [1., 0., 0.],
+            offset: 40.,
+            scale: 40.,
+        },
+        Condition {
+            after: 3,
+            weight: [0., 1., 0.],
+            offset: 0.,
+            scale: 1.,
+        },
+    ];
+    let (calls_1step, _, res_1step) = count_allocs(|| {
+        pattern
+            .solve(
+                &conditions,
+                [Time::from_base(12e-9), Time::from_base(30e-9)],
+                TimingOptions {
+                    tolerance: 1e9,
+                    iterations: 1,
+                    reach: Time::from_base(20e-9),
+                },
+            )
+            .unwrap()
+    });
+    let (calls_many, _, timed) = count_allocs(|| {
+        pattern
+            .solve(
+                &conditions,
+                [Time::from_base(12e-9), Time::from_base(30e-9)],
+                TimingOptions {
+                    tolerance: 1e-11,
+                    iterations: 40,
+                    reach: Time::from_base(20e-9),
+                },
+            )
+            .unwrap()
+    });
+    assert!(res_1step.residual > 1e-3);
+    assert!(timed.residual <= 1e-11);
+    assert_eq!(
+        calls_many, 8,
+        "expected fixed 8 workspace/output allocations, got {calls_many}"
+    );
+    assert!(
+        calls_1step <= calls_many,
+        "unexpected extra allocations: 1step={calls_1step}, many={calls_many}"
+    );
+}
