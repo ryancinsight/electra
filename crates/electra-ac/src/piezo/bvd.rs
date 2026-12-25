@@ -7,7 +7,7 @@ use crate::{
 use std::f64::consts::TAU;
 
 /// Series resistance, inductance and capacitance of one motional mode.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MotionalBranch {
     /// Mechanical and radiation loss.
     pub resistance: ElectricalImpedance,

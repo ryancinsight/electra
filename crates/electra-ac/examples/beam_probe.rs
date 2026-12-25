@@ -112,7 +112,7 @@ fn main() {
     let d2 = tapered(Taper::Uniform, Taper::Linear { tip_ratio: 0.5 });
     let pcr2 = critical_axial_load(&d2, &cfg(200, 100)).unwrap();
     println!(
-        "Tapered buckling: {:.8} (ref 1571.9002212660278)",
+        "Tapered buckling: {:.8} (ref 11.1091803763)",
         pcr2.into_base()
     );
 }
