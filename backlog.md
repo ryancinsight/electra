@@ -7,6 +7,14 @@
 
 Electra Circuit gains `transient::Pattern`, which finds the durations of a switching pattern for conditions on the state, such as arrival at zero voltage with zero current, from a given or a periodic start. It returns the exact slopes for a controller. Not yet released. [Switching times](docs/switched-linear.md#switching-times)
 
+Electra Circuit 0.15.0, AC 0.12.4, Network 0.12.1, Board 0.10.0, Board Field 0.13.0 and Schematic 0.9.22 add detail to the models and release the reviews of all crates.
+
+- Circuit: capacitors that depend on their voltage and inductors that saturate in the exact switched-circuit solver, also as the output capacitance of a power transistor; diode, Gummel–Poon, level 1 and power MOSFET models with charges, breakdown and reverse recovery; Newton's method for DC bias and transfer curves with these devices; Monte Carlo, corner, extreme and sensitivity analysis; burst responses and switching times. Resonant circuits run in half the instructions and a fifth of the allocations. Breaking: Athena Core 0.8 is part of `MnaError`. [Switched networks](docs/switched-linear.md) · [Devices](docs/semiconductor-models.md) · [Nonlinear DC](docs/nonlinear-dc.md) · [Tolerances](docs/circuit-tolerance.md)
+- AC: skin and proximity effect of wires, tubes, foil and litz, causal dielectric loss, lossy coaxial cable, core loss, inductor and transformer with parasitics; an exact bimorph solver and the bimorph as sensor and circuit element. [Conductors](docs/conductor-loss.md) · [Windings](docs/winding-loss.md)
+- Network: conjugate gradients solve long rails and planes that used to fail, and `solution` keeps the digits that one number cannot hold.
+- Board and Board Field: track resistance and inductance from DC to the skin limit, thick microstrip and stripline, vias with their skin effect. Breaking: board distances are Aequitas lengths, copper is a `Metal`, and placed capacitors have their own branch type. [Tracks](docs/field/trace.md)
+- Schematic: sheets are indexed, so lookups in large projects no longer scan them.
+
 Electra AC 0.12.3 publishes the uniform line without cancellation (#203) and the move to Eunomia 0.13.15, which had landed after 0.12.2 was released.
 
 Electra Circuit 0.14.1 stores the sparse direct factor in a few flat arrays, which lowers its peak heap by 10 to 50 % and shortens long sweeps, with bit-identical results. [Measurements](docs/sparse-direct.md#cost)
