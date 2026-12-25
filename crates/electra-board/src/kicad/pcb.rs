@@ -1,117 +1,10 @@
-//! Native Rust `.kicad_pcb` S-expression parser, writer, and `Board<S>` converter (KiCad 9 and 10).
+//! KiCad 9 and 10 boards and their conversion to a [`Board`].
+use super::{curve, sexpr::invalid};
 use crate::board::{Board, LayerId, NetClassKind, NetId, Pad, Track, Via, Zone, ZoneFill};
 use crate::geom::{Nm, Point};
 use aequitas::systems::si::quantities::Length;
 use std::collections::BTreeMap;
-use std::io::{Error, ErrorKind, Result, Write};
-
-fn invalid(msg: &str) -> Error {
-    Error::new(ErrorKind::InvalidData, msg)
-}
-
-fn is_kicad_10_date(v: &str) -> bool {
-    v.len() == 8 && v.starts_with("2026") && v.bytes().all(|b| b.is_ascii_digit()) && {
-        let m: u32 = v[4..6].parse().unwrap_or(0);
-        let d: u32 = v[6..8].parse().unwrap_or(0);
-        (1..=12).contains(&m) && (1..=31).contains(&d)
-    }
-}
-
-fn next<'a>(tail: &mut &'a str) -> Result<Option<&'a str>> {
-    let source = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if source.is_empty() {
-        *tail = source;
-        return Ok(None);
-    }
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    loop {
-        match bytes[i] {
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| invalid("unexpected closing parenthesis"))?;
-                i += 1;
-            }
-            b'"' => {
-                i += 1;
-                loop {
-                    match bytes.get(i) {
-                        Some(b'\\') => i += 2,
-                        Some(b'"') => {
-                            i += 1;
-                            break;
-                        }
-                        Some(_) => i += 1,
-                        None => return Err(invalid("unterminated string")),
-                    }
-                }
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                i += 1;
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && !b"()\"".contains(&bytes[i])
-                {
-                    i += 1;
-                }
-            }
-        }
-        if depth == 0 {
-            break;
-        }
-        if i >= bytes.len() {
-            return Err(invalid("unterminated expression"));
-        }
-    }
-    *tail = &source[i..];
-    Ok(Some(&source[..i]))
-}
-
-fn split(expr: &str) -> Result<(&str, &str)> {
-    let mut inner = expr
-        .strip_prefix('(')
-        .and_then(|v| v.strip_suffix(')'))
-        .ok_or_else(|| invalid("expected list"))?;
-    let tag = next(&mut inner)?.ok_or_else(|| invalid("missing list tag"))?;
-    Ok((tag, inner))
-}
-
-fn unquote(tok: &str) -> String {
-    let inner = tok
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(tok);
-    inner.replace("\\\"", "\"").replace("\\\\", "\\")
-}
-
-fn parse_point(body: &str) -> Result<(Point, f64)> {
-    let mut tail = body;
-    let x = next(&mut tail)?
-        .ok_or_else(|| invalid("missing x coordinate"))?
-        .parse::<f64>()
-        .map_err(|_| invalid("invalid x coordinate"))?;
-    let y = next(&mut tail)?
-        .ok_or_else(|| invalid("missing y coordinate"))?
-        .parse::<f64>()
-        .map_err(|_| invalid("invalid y coordinate"))?;
-    let rot = next(&mut tail)?
-        .and_then(|t| t.parse::<f64>().ok())
-        .unwrap_or(0.);
-    Ok((Point::new(Nm::from_mm(x), Nm::from_mm(y)), rot))
-}
-
-fn parse_nm(tok: &str) -> Result<Nm> {
-    tok.parse::<f64>()
-        .map(Nm::from_mm)
-        .map_err(|_| invalid("invalid millimetre value"))
-}
+use std::io::Result;
 
 /// Layer entry in a `.kicad_pcb` stackup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,15 +26,74 @@ pub struct KicadNet {
     pub name: String,
 }
 
+/// How a pad connects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KicadPadKind {
+    /// Copper of a surface-mounted part.
+    Smd,
+    /// Copper around a plated hole.
+    Through,
+    /// Hole without plating, which has no net.
+    Hole,
+    /// Contact of an edge connector.
+    Contact,
+}
+
+/// Outline of the copper of a pad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KicadPadShape {
+    /// Circle with the width of the pad as its diameter.
+    Circle,
+    /// Rectangle.
+    Rect,
+    /// Rectangle with half circles at its short ends.
+    Oval,
+    /// Rectangle whose sides are shorter at one end by these differences.
+    Trapezoid(Nm, Nm),
+    /// Rectangle with rounded corners. The radius is this share of the short side.
+    RoundRect(f64),
+    /// Rounded rectangle with some corners cut off, or a shape of several drawings. Only the
+    /// size of its main part is known here.
+    Other,
+}
+
+/// Layers on which a plated hole has a ring of copper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KicadRings {
+    /// Every layer of the hole.
+    #[default]
+    All,
+    /// Layers where copper connects.
+    Connected,
+    /// Layers where copper connects, and the two ends.
+    ConnectedAndEnds,
+    /// The two ends.
+    Ends,
+}
+
 /// Footprint pad entry in board coordinates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KicadPad {
     /// Pad number.
     pub number: String,
+    /// How the pad connects.
+    pub kind: KicadPadKind,
+    /// Outline of the copper.
+    pub shape: KicadPadShape,
     /// Pad position in integer nanometres.
     pub pos: Point,
-    /// Copper layer names touched by this pad.
+    /// Angle of the pad on the board in degrees.
+    pub rotation_deg: f64,
+    /// Width and height before the rotation.
+    pub size: [Nm; 2],
+    /// Width and height of the hole.
+    pub drill: Option<[Nm; 2]>,
+    /// Centre of the copper from the position of the pad, before the rotation.
+    pub offset: Point,
+    /// Layer names of this pad as the file states them, such as `*.Cu`.
     pub layers: Vec<String>,
+    /// Which of the layers have a ring around a plated hole.
+    pub rings: KicadRings,
     /// Assigned KiCad net id (`0` if unconnected).
     pub net: u32,
 }
@@ -178,9 +130,41 @@ pub struct KicadSegment {
     pub net: u32,
 }
 
+/// Routed copper arc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KicadArc {
+    /// Start point in integer nanometres.
+    pub start: Point,
+    /// A point of the arc between its ends.
+    pub mid: Point,
+    /// End point in integer nanometres.
+    pub end: Point,
+    /// Trace width.
+    pub width: Nm,
+    /// Copper layer ordinal.
+    pub layer: u16,
+    /// KiCad net id.
+    pub net: u32,
+}
+
+/// Construction of a via as its file states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KicadViaKind {
+    /// From one outer layer to the other.
+    Through,
+    /// Blind, or buried in a file of KiCad 9.
+    Blind,
+    /// Buried.
+    Buried,
+    /// Drilled by laser.
+    Micro,
+}
+
 /// Routed via.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KicadVia {
+    /// Construction.
+    pub kind: KicadViaKind,
     /// Via centre.
     pub pos: Point,
     /// Outer copper diameter.
@@ -191,429 +175,165 @@ pub struct KicadVia {
     pub from: u16,
     /// Ending copper layer ordinal.
     pub to: u16,
+    /// Which layers from the one to the other have a ring.
+    pub rings: KicadRings,
     /// KiCad net id.
     pub net: u32,
 }
 
-/// Copper pour zone polygon.
+/// Objects that an area keeps out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KicadKeepout {
+    /// Tracks.
+    pub tracks: bool,
+    /// Vias.
+    pub vias: bool,
+    /// Pads.
+    pub pads: bool,
+    /// Copper zones.
+    pub zones: bool,
+    /// Footprints.
+    pub footprints: bool,
+}
+
+/// How a zone connects to the pads of its net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KicadConnection {
+    /// Spokes over a gap.
+    #[default]
+    Thermal,
+    /// Spokes to pads with a hole, and full contact to other pads.
+    ThermalAtHoles,
+    /// Full contact.
+    Solid,
+    /// No contact.
+    None,
+}
+
+/// Copper pour zone, or an area that keeps objects out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KicadZone {
     /// KiCad net id.
     pub net: u32,
-    /// Copper layer ordinal.
-    pub layer: u16,
+    /// Copper layer ordinals.
+    pub layers: Vec<u16>,
     /// Outline vertices in integer nanometres.
     pub vertices: Vec<Point>,
+    /// Outlines of areas that the zone leaves out.
+    pub holes: Vec<Vec<Point>>,
+    /// A zone fills before those of lower priority.
+    pub priority: u32,
+    /// What an area without copper of its own keeps out. `None` for a copper zone.
+    pub keepout: Option<KicadKeepout>,
+    /// How the zone connects to pads.
+    pub connection: KicadConnection,
+    /// Distance to other nets, if the file states it.
+    pub clearance: Option<Nm>,
+    /// Smallest width of the fill, if the file states it.
+    pub min_thickness: Option<Nm>,
+    /// Gap and width of the spokes, if the file states them.
+    pub thermal: Option<[Nm; 2]>,
+    /// Copper that KiCad filled, with its layer.
+    pub fills: Vec<(u16, Vec<Point>)>,
 }
 
 /// Parsed native representation of a KiCad 9 or 10 `.kicad_pcb` board.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KicadPcb {
-    /// Schema version string (e.g. `"20241229"` or `"20260201"`).
+    /// Schema version string (e.g. `"20241229"` or `"20260206"`).
     pub version: String,
     /// Major KiCad format version (`9` or `10`).
     pub major_version: u8,
     /// Declared board layers.
     pub layers: Vec<KicadLayer>,
-    /// Declared nets.
+    /// Nets. KiCad 10 names them only where they are used, so they have numbers from here.
     pub nets: Vec<KicadNet>,
     /// Placed footprints.
     pub footprints: Vec<KicadFootprint>,
-    /// Routed copper track segments.
+    /// Routed copper track segments, and lines that are drawn on copper.
     pub segments: Vec<KicadSegment>,
+    /// Routed copper arcs, and arcs that are drawn on copper.
+    pub arcs: Vec<KicadArc>,
     /// Routed vias.
     pub vias: Vec<KicadVia>,
-    /// Copper zones.
+    /// Copper zones and keepout areas.
     pub zones: Vec<KicadZone>,
-    /// `Edge.Cuts` outline vertices `(start, end)` segments.
+    /// `Edge.Cuts` outline as segments `(start, end)`, of the board and of its footprints. The
+    /// pieces of a curve are within 1 µm of it.
     pub outline: Vec<(Point, Point)>,
+    /// Copper of the file that has no place here, such as text on a copper layer. A check of the
+    /// board does not see it.
+    pub omitted: Vec<String>,
+}
+
+/// Place of a copper layer in the stack, from its name.
+fn depth(name: &str) -> Option<u32> {
+    match name.strip_suffix(".Cu")? {
+        "F" => Some(0),
+        "B" => Some(u32::MAX),
+        inner => inner.strip_prefix("In")?.parse().ok().filter(|n| *n > 0),
+    }
 }
 
 impl KicadPcb {
-    /// Parse a KiCad 9 (`20241229`) or KiCad 10 (`2026YYYYMMDD`) `.kicad_pcb` S-expression.
-    pub fn parse(source: &str) -> Result<Self> {
-        let mut tail = source;
-        let root = next(&mut tail)?.ok_or_else(|| invalid("empty .kicad_pcb"))?;
-        if next(&mut tail)?.is_some() {
-            return Err(invalid("trailing data in .kicad_pcb"));
-        }
-        let (tag, body) = split(root)?;
-        if tag != "kicad_pcb" {
-            return Err(invalid("expected kicad_pcb root"));
-        }
-        let mut version = String::new();
-        let mut layers = Vec::new();
-        let mut layer_by_name: BTreeMap<String, u16> = BTreeMap::new();
-        let mut nets = Vec::new();
-        let mut footprints = Vec::new();
-        let mut segments = Vec::new();
-        let mut vias = Vec::new();
-        let mut zones = Vec::new();
-        let mut outline = Vec::new();
-
-        let mut cur = body;
-        while let Some(node) = next(&mut cur)? {
-            if !node.starts_with('(') {
-                continue;
-            }
-            let (ntag, mut nbody) = split(node)?;
-            match ntag {
-                "version" => {
-                    if let Some(tok) = next(&mut nbody)? {
-                        version = tok.to_owned();
-                    }
-                }
-                "layers" => {
-                    let mut lt = nbody;
-                    while let Some(entry) = next(&mut lt)? {
-                        if !entry.starts_with('(') {
-                            continue;
-                        }
-                        let (ord_s, mut ebody) = split(entry)?;
-                        if let Ok(ordinal) = ord_s.parse::<u16>() {
-                            let name = next(&mut ebody)?.map(unquote).unwrap_or_default();
-                            let kind = next(&mut ebody)?.map(unquote).unwrap_or_default();
-                            layer_by_name.insert(name.clone(), ordinal);
-                            layers.push(KicadLayer {
-                                ordinal,
-                                name,
-                                kind,
-                            });
-                        }
-                    }
-                }
-                "net" => {
-                    let id = next(&mut nbody)?
-                        .ok_or_else(|| invalid("missing net id"))?
-                        .parse::<u32>()
-                        .map_err(|_| invalid("invalid net id"))?;
-                    let name = next(&mut nbody)?.map(unquote).unwrap_or_default();
-                    nets.push(KicadNet { id, name });
-                }
-                "footprint" => {
-                    let lib_id = next(&mut nbody)?.map(unquote).unwrap_or_default();
-                    let mut pos = Point::new(Nm(0), Nm(0));
-                    let mut rotation_deg = 0.;
-                    let mut layer = "F.Cu".to_owned();
-                    let mut reference = None;
-                    let mut pads = Vec::new();
-                    let mut ft = nbody;
-                    while let Some(child) = next(&mut ft)? {
-                        if !child.starts_with('(') {
-                            continue;
-                        }
-                        let (ctag, mut cbody) = split(child)?;
-                        match ctag {
-                            "at" => {
-                                let (p, r) = parse_point(cbody)?;
-                                pos = p;
-                                rotation_deg = r;
-                            }
-                            "layer" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    layer = unquote(tok);
-                                }
-                            }
-                            "property" => {
-                                if let (Some(k), Some(v)) = (next(&mut cbody)?, next(&mut cbody)?)
-                                    && unquote(k) == "Reference"
-                                {
-                                    reference = Some(unquote(v));
-                                }
-                            }
-                            "pad" => {
-                                let number = next(&mut cbody)?.map(unquote).unwrap_or_default();
-                                let _shape_kind = next(&mut cbody)?;
-                                let _shape = next(&mut cbody)?;
-                                let mut p_local = Point::new(Nm(0), Nm(0));
-                                let mut p_layers = Vec::new();
-                                let mut p_net = 0u32;
-                                let mut pt = cbody;
-                                while let Some(pc) = next(&mut pt)? {
-                                    if !pc.starts_with('(') {
-                                        continue;
-                                    }
-                                    let (ptag, mut pbody) = split(pc)?;
-                                    match ptag {
-                                        "at" => {
-                                            p_local = parse_point(pbody)?.0;
-                                        }
-                                        "layers" => {
-                                            while let Some(l) = next(&mut pbody)? {
-                                                p_layers.push(unquote(l));
-                                            }
-                                        }
-                                        "net" => {
-                                            if let Some(nid) = next(&mut pbody)? {
-                                                p_net = nid.parse().unwrap_or(0);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                let (s, c) = rotation_deg.to_radians().sin_cos();
-                                let lx = p_local.x.to_mm();
-                                let ly = p_local.y.to_mm();
-                                let wx = pos.x.to_mm() + lx * c + ly * s;
-                                let wy = pos.y.to_mm() - lx * s + ly * c;
-                                pads.push(KicadPad {
-                                    number,
-                                    pos: Point::new(Nm::from_mm(wx), Nm::from_mm(wy)),
-                                    layers: p_layers,
-                                    net: p_net,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    footprints.push(KicadFootprint {
-                        lib_id,
-                        pos,
-                        rotation_deg,
-                        layer,
-                        reference,
-                        pads,
-                    });
-                }
-                "segment" => {
-                    let (mut start, mut end) = (Point::new(Nm(0), Nm(0)), Point::new(Nm(0), Nm(0)));
-                    let mut width = Nm(0);
-                    let mut layer_name = String::new();
-                    let mut net = 0u32;
-                    let mut st = nbody;
-                    while let Some(child) = next(&mut st)? {
-                        if !child.starts_with('(') {
-                            continue;
-                        }
-                        let (ctag, mut cbody) = split(child)?;
-                        match ctag {
-                            "start" => start = parse_point(cbody)?.0,
-                            "end" => end = parse_point(cbody)?.0,
-                            "width" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    width = parse_nm(tok)?;
-                                }
-                            }
-                            "layer" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    layer_name = unquote(tok);
-                                }
-                            }
-                            "net" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    net = tok.parse().unwrap_or(0);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let layer = layer_by_name.get(&layer_name).copied().unwrap_or(0);
-                    segments.push(KicadSegment {
-                        start,
-                        end,
-                        width,
-                        layer,
-                        net,
-                    });
-                }
-                "via" => {
-                    let mut pos = Point::new(Nm(0), Nm(0));
-                    let (mut size, mut drill) = (Nm(0), Nm(0));
-                    let (mut from, mut to) = (0u16, 31u16);
-                    let mut net = 0u32;
-                    let mut vt = nbody;
-                    while let Some(child) = next(&mut vt)? {
-                        if !child.starts_with('(') {
-                            continue;
-                        }
-                        let (ctag, mut cbody) = split(child)?;
-                        match ctag {
-                            "at" => pos = parse_point(cbody)?.0,
-                            "size" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    size = parse_nm(tok)?;
-                                }
-                            }
-                            "drill" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    drill = parse_nm(tok)?;
-                                }
-                            }
-                            "layers" => {
-                                if let Some(l1) = next(&mut cbody)? {
-                                    from = layer_by_name.get(&unquote(l1)).copied().unwrap_or(0);
-                                }
-                                if let Some(l2) = next(&mut cbody)? {
-                                    to = layer_by_name.get(&unquote(l2)).copied().unwrap_or(31);
-                                }
-                            }
-                            "net" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    net = tok.parse().unwrap_or(0);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    vias.push(KicadVia {
-                        pos,
-                        size,
-                        drill,
-                        from,
-                        to,
-                        net,
-                    });
-                }
-                "zone" => {
-                    let mut net = 0u32;
-                    let mut layer_name = String::new();
-                    let mut vertices = Vec::new();
-                    let mut zt = nbody;
-                    while let Some(child) = next(&mut zt)? {
-                        if !child.starts_with('(') {
-                            continue;
-                        }
-                        let (ctag, mut cbody) = split(child)?;
-                        match ctag {
-                            "net" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    net = tok.parse().unwrap_or(0);
-                                }
-                            }
-                            "layer" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    layer_name = unquote(tok);
-                                }
-                            }
-                            "polygon" => {
-                                let mut pt_body = cbody;
-                                while let Some(pc) = next(&mut pt_body)? {
-                                    if !pc.starts_with('(') {
-                                        continue;
-                                    }
-                                    let (ptag, mut pts) = split(pc)?;
-                                    if ptag == "pts" {
-                                        while let Some(xy) = next(&mut pts)? {
-                                            if !xy.starts_with('(') {
-                                                continue;
-                                            }
-                                            let (xtag, xbody) = split(xy)?;
-                                            if xtag == "xy" {
-                                                vertices.push(parse_point(xbody)?.0);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let layer = layer_by_name.get(&layer_name).copied().unwrap_or(0);
-                    zones.push(KicadZone {
-                        net,
-                        layer,
-                        vertices,
-                    });
-                }
-                "gr_line" => {
-                    let (mut start, mut end) = (Point::new(Nm(0), Nm(0)), Point::new(Nm(0), Nm(0)));
-                    let mut layer_name = String::new();
-                    let mut gt = nbody;
-                    while let Some(child) = next(&mut gt)? {
-                        if !child.starts_with('(') {
-                            continue;
-                        }
-                        let (ctag, mut cbody) = split(child)?;
-                        match ctag {
-                            "start" => start = parse_point(cbody)?.0,
-                            "end" => end = parse_point(cbody)?.0,
-                            "layer" => {
-                                if let Some(tok) = next(&mut cbody)? {
-                                    layer_name = unquote(tok);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if layer_name == "Edge.Cuts" {
-                        outline.push((start, end));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let major_version = if version == "20241229" {
-            9
-        } else if is_kicad_10_date(&version) {
-            10
-        } else {
-            return Err(invalid("unsupported .kicad_pcb version"));
-        };
-
-        Ok(Self {
-            version,
-            major_version,
-            layers,
-            nets,
-            footprints,
-            segments,
-            vias,
-            zones,
-            outline,
-        })
+    /// Copper layers from the front to the back.
+    fn copper(&self) -> Vec<&KicadLayer> {
+        let mut copper: Vec<_> = self
+            .layers
+            .iter()
+            .filter(|l| depth(&l.name).is_some())
+            .collect();
+        // The numbers of the layers do not follow the stack: the back is 2, and inner ones are
+        // 4, 6 and so on.
+        copper.sort_by_key(|layer| depth(&layer.name));
+        copper
     }
 
-    /// Copper layer count (layers classified as `"signal"`, `"power"`, or `"mixed"`).
+    /// Number of copper layers.
     #[must_use]
     pub fn copper_layer_count(&self) -> usize {
-        self.layers
-            .iter()
-            .filter(|l| matches!(l.kind.as_str(), "signal" | "power" | "mixed"))
-            .count()
+        self.copper().len()
     }
 
     /// Bounding width and height of the `Edge.Cuts` outline as Aequitas [`Length`] values.
     #[must_use]
     pub fn outline_size(&self) -> Option<(Length, Length)> {
-        let mut iter = self.outline.iter().flat_map(|&(a, b)| [a, b]);
-        let first = iter.next()?;
-        let (mut min_x, mut max_x) = (first.x.0, first.x.0);
-        let (mut min_y, mut max_y) = (first.y.0, first.y.0);
-        for p in iter {
-            min_x = min_x.min(p.x.0);
-            max_x = max_x.max(p.x.0);
-            min_y = min_y.min(p.y.0);
-            max_y = max_y.max(p.y.0);
-        }
-        Some((Nm(max_x - min_x).length(), Nm(max_y - min_y).length()))
+        let points = || self.outline.iter().flat_map(|&(a, b)| [a, b]);
+        let span = |axis: fn(Point) -> i64| {
+            let low = points().map(axis).min()?;
+            Some(Nm(points().map(axis).max()? - low).length())
+        };
+        Some((span(|p| p.x.0)?, span(|p| p.y.0)?))
     }
 
-    /// Convert this parsed board into an [`electra_board::board::Board`](Board) ready for native DRC.
-    #[must_use]
-    pub fn to_board<S>(&self, spec: S) -> Board<S> {
+    /// Convert this parsed board into a [`Board`] ready for native DRC.
+    ///
+    /// Arcs become segments within 1 µm. Holes without copper, pads without a copper layer and
+    /// keepout areas have no place in a [`Board`] and are left out, and so is what
+    /// [`omitted`](Self::omitted) lists. Copper without a net gets one of its own, with an empty
+    /// name, so that a check finds where it touches other nets. Pads and vias have copper on all
+    /// layers of their hole, also where KiCad removes a [ring](KicadRings). Zones with
+    /// [`KicadConnection::Solid`] are solid, and others have thermal relief.
+    ///
+    /// Fails for a zone with cutouts, and for a layer or net that is not declared.
+    pub fn to_board<S>(&self, spec: S) -> Result<Board<S>> {
         let mut board = Board::new(spec);
-        let mut copper_layers: Vec<&KicadLayer> = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.kind.as_str(), "signal" | "power" | "mixed"))
-            .collect();
-        copper_layers.sort_by_key(|l| l.ordinal);
-        let mut ord_to_idx: BTreeMap<u16, LayerId> = BTreeMap::new();
-        let mut name_to_idx: BTreeMap<&str, LayerId> = BTreeMap::new();
-        for (idx, l) in copper_layers.iter().enumerate() {
-            let lid = LayerId(idx as u16);
-            ord_to_idx.insert(l.ordinal, lid);
-            name_to_idx.insert(l.name.as_str(), lid);
+        let copper = self.copper();
+        let count = u16::try_from(copper.len()).map_err(|_| invalid("too many copper layers"))?;
+        let mut by_ordinal: BTreeMap<u16, LayerId> = BTreeMap::new();
+        let mut by_name: BTreeMap<&str, LayerId> = BTreeMap::new();
+        for (layer, id) in copper.iter().zip((0..count).map(LayerId)) {
+            by_ordinal.insert(layer.ordinal, id);
+            by_name.insert(&layer.name, id);
         }
-        let nlayers = copper_layers.len().max(2) as u16;
+        let layer = |ordinal: u16| {
+            let found = by_ordinal.get(&ordinal).copied();
+            found.ok_or_else(|| invalid(&format!("copper on the undeclared layer {ordinal}")))
+        };
 
-        let mut net_map: BTreeMap<u32, NetId> = BTreeMap::new();
-        for kn in &self.nets {
-            if kn.id == 0 {
-                continue;
-            }
-            let upper = kn.name.to_ascii_uppercase();
+        let mut nets: BTreeMap<u32, NetId> = BTreeMap::new();
+        for net in self.nets.iter().filter(|net| net.id != 0) {
+            let upper = net.name.to_ascii_uppercase();
             let class = if upper.contains("GND") || upper == "0" || upper.contains("VSS") {
                 NetClassKind::Ground
             } else if upper.contains("VCC") || upper.contains("VDD") || upper.contains("3V3") {
@@ -621,183 +341,97 @@ impl KicadPcb {
             } else {
                 NetClassKind::Signal
             };
-            net_map.insert(kn.id, board.add_net(kn.name.clone(), class));
+            nets.insert(net.id, board.add_net(net.name.clone(), class));
         }
-
-        for fp in &self.footprints {
-            for kp in &fp.pads {
-                let mut layers = Vec::new();
-                for ln in &kp.layers {
-                    if ln == "*.Cu" {
-                        for i in 0..nlayers {
-                            layers.push(LayerId(i));
-                        }
-                    } else if let Some(&lid) = name_to_idx.get(ln.as_str()) {
-                        layers.push(lid);
-                    }
-                }
-                if layers.is_empty() {
-                    layers.push(LayerId(0));
-                }
-                board.add_pad(Pad {
-                    pos: kp.pos,
-                    layers,
-                    net: net_map.get(&kp.net).copied(),
-                });
-            }
+        let loose = self.segments.iter().any(|s| s.net == 0)
+            || self.arcs.iter().any(|a| a.net == 0)
+            || self.vias.iter().any(|v| v.net == 0)
+            || self.zones.iter().any(|z| z.net == 0 && z.keepout.is_none());
+        if loose {
+            nets.insert(0, board.add_net(String::new(), NetClassKind::Signal));
         }
-
-        for seg in &self.segments {
-            if let Some(&net) = net_map.get(&seg.net) {
-                let layer = ord_to_idx.get(&seg.layer).copied().unwrap_or(LayerId(0));
-                board.tracks.push(Track {
-                    start: seg.start,
-                    end: seg.end,
-                    width: seg.width,
-                    layer,
-                    net,
-                });
-            }
-        }
-
-        for via in &self.vias {
-            if let Some(&net) = net_map.get(&via.net) {
-                let from = ord_to_idx.get(&via.from).copied().unwrap_or(LayerId(0));
-                let to = ord_to_idx
-                    .get(&via.to)
-                    .copied()
-                    .unwrap_or(LayerId(nlayers - 1));
-                let kind = Via::classify(from, to, nlayers as usize);
-                board.vias.push(Via {
-                    pos: via.pos,
-                    drill: via.drill,
-                    diameter: via.size,
-                    net,
-                    from,
-                    to,
-                    kind,
-                    filled: false,
-                });
-            }
-        }
-
-        for zone in &self.zones {
-            if let Some(&net) = net_map.get(&zone.net) {
-                let layer = ord_to_idx.get(&zone.layer).copied().unwrap_or(LayerId(0));
-                board.zones.push(Zone {
-                    layer,
-                    net,
-                    polygon: zone.vertices.clone(),
-                    fill: ZoneFill::ThermalRelief,
-                });
-            }
-        }
-
-        board
-    }
-
-    /// Serialize this board as a valid KiCad S-expression `.kicad_pcb` document.
-    pub fn write(&self, out: &mut impl Write) -> Result<()> {
-        let layer_name = |ord: u16| -> &str {
-            self.layers
-                .iter()
-                .find(|l| l.ordinal == ord)
-                .map_or("F.Cu", |l| l.name.as_str())
+        let net = |id: u32| {
+            let found = nets.get(&id).copied();
+            found.ok_or_else(|| invalid(&format!("copper on the undeclared net {id}")))
         };
-        writeln!(
-            out,
-            "(kicad_pcb (version {}) (generator \"electra\")",
-            self.version
-        )?;
-        writeln!(out, "  (layers")?;
-        for l in &self.layers {
-            writeln!(out, "    ({} \"{}\" {})", l.ordinal, l.name, l.kind)?;
-        }
-        writeln!(out, "  )")?;
-        for n in &self.nets {
-            writeln!(out, "  (net {} \"{}\")", n.id, n.name)?;
-        }
-        for fp in &self.footprints {
-            writeln!(
-                out,
-                "  (footprint \"{}\" (layer \"{}\")",
-                fp.lib_id, fp.layer
-            )?;
-            writeln!(
-                out,
-                "    (at {} {} {})",
-                fp.pos.x.to_mm(),
-                fp.pos.y.to_mm(),
-                fp.rotation_deg
-            )?;
-            if let Some(ref r) = fp.reference {
-                writeln!(out, "    (property \"Reference\" \"{r}\")")?;
+
+        for pad in self.footprints.iter().flat_map(|f| &f.pads) {
+            let drill = pad.drill.unwrap_or_default();
+            let bare = (0..2).all(|k| pad.size[k] <= drill[k]);
+            if pad.kind == KicadPadKind::Hole && bare {
+                continue;
             }
-            let (s, c) = fp.rotation_deg.to_radians().sin_cos();
-            for pad in &fp.pads {
-                let dx = pad.pos.x.to_mm() - fp.pos.x.to_mm();
-                let dy = pad.pos.y.to_mm() - fp.pos.y.to_mm();
-                let lx = dx * c - dy * s;
-                let ly = dx * s + dy * c;
-                let ls: Vec<String> = pad.layers.iter().map(|s| format!("\"{s}\"")).collect();
-                writeln!(
-                    out,
-                    "    (pad \"{}\" smd rect (at {lx} {ly}) (layers {}) (net {} \"\"))",
-                    pad.number,
-                    ls.join(" "),
-                    pad.net
-                )?;
+            let mut layers = Vec::new();
+            for name in &pad.layers {
+                match name.as_str() {
+                    "*.Cu" => layers.extend((0..count).map(LayerId)),
+                    "F&B.Cu" => layers.extend([LayerId(0), LayerId(count.saturating_sub(1))]),
+                    name => layers.extend(by_name.get(name)),
+                }
             }
-            writeln!(out, "  )")?;
+            layers.sort_unstable();
+            layers.dedup();
+            if layers.is_empty() {
+                continue;
+            }
+            board.add_pad(Pad {
+                pos: pad.pos,
+                layers,
+                net: (pad.net != 0).then(|| net(pad.net)).transpose()?,
+            });
         }
-        for seg in &self.segments {
-            writeln!(
-                out,
-                "  (segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net {}))",
-                seg.start.x.to_mm(),
-                seg.start.y.to_mm(),
-                seg.end.x.to_mm(),
-                seg.end.y.to_mm(),
-                seg.width.to_mm(),
-                layer_name(seg.layer),
-                seg.net
-            )?;
+
+        for segment in &self.segments {
+            board.tracks.push(Track {
+                start: segment.start,
+                end: segment.end,
+                width: segment.width,
+                layer: layer(segment.layer)?,
+                net: net(segment.net)?,
+            });
+        }
+        for arc in &self.arcs {
+            let (layer, net) = (layer(arc.layer)?, net(arc.net)?);
+            for ends in curve::arc(arc.start, arc.mid, arc.end).windows(2) {
+                board.tracks.push(Track {
+                    start: ends[0],
+                    end: ends[1],
+                    width: arc.width,
+                    layer,
+                    net,
+                });
+            }
         }
         for via in &self.vias {
-            writeln!(
-                out,
-                "  (via (at {} {}) (size {}) (drill {}) (layers \"{}\" \"{}\") (net {}))",
-                via.pos.x.to_mm(),
-                via.pos.y.to_mm(),
-                via.size.to_mm(),
-                via.drill.to_mm(),
-                layer_name(via.from),
-                layer_name(via.to),
-                via.net
-            )?;
+            let (from, to) = (layer(via.from)?, layer(via.to)?);
+            board.vias.push(Via {
+                pos: via.pos,
+                drill: via.drill,
+                diameter: via.size,
+                net: net(via.net)?,
+                from,
+                to,
+                kind: Via::classify(from, to, usize::from(count)),
+                filled: false,
+            });
         }
-        for zone in &self.zones {
-            writeln!(
-                out,
-                "  (zone (net {}) (layer \"{}\") (polygon (pts",
-                zone.net,
-                layer_name(zone.layer)
-            )?;
-            for v in &zone.vertices {
-                writeln!(out, "    (xy {} {})", v.x.to_mm(), v.y.to_mm())?;
+        for zone in self.zones.iter().filter(|zone| zone.keepout.is_none()) {
+            if !zone.holes.is_empty() {
+                return Err(invalid("a zone with cutouts is not supported"));
             }
-            writeln!(out, "  )))")?;
+            let fill = match zone.connection {
+                KicadConnection::Solid => ZoneFill::Solid,
+                _ => ZoneFill::ThermalRelief,
+            };
+            for &ordinal in &zone.layers {
+                board.zones.push(Zone {
+                    layer: layer(ordinal)?,
+                    net: net(zone.net)?,
+                    polygon: zone.vertices.clone(),
+                    fill,
+                });
+            }
         }
-        for &(a, b) in &self.outline {
-            writeln!(
-                out,
-                "  (gr_line (start {} {}) (end {} {}) (layer \"Edge.Cuts\"))",
-                a.x.to_mm(),
-                a.y.to_mm(),
-                b.x.to_mm(),
-                b.y.to_mm()
-            )?;
-        }
-        writeln!(out, ")")
+        Ok(board)
     }
 }
