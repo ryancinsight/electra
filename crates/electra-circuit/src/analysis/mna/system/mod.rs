@@ -18,7 +18,7 @@ pub(super) const VOLT: ElectricPotential = ElectricPotential::from_base(1.);
 /// Rows are divided by powers of two only. The division is then exact, and a part puts
 /// the same current into both of its nodes. With any other unit the two rows round it
 /// differently, and the difference leaks into nodes of high impedance.
-fn power_of_two(size: f64) -> f64 {
+pub(in crate::analysis) fn power_of_two(size: f64) -> f64 {
     if size.is_normal() {
         f64::from_bits(size.to_bits() & f64::INFINITY.to_bits())
     } else {
@@ -67,13 +67,13 @@ impl Stamp {
     }
 }
 
-pub(super) struct Source {
+pub(in crate::analysis) struct Source {
     pub part: usize,
     pub current_unit: ElectricCurrent,
     stamp: Stamp,
 }
 
-pub(super) struct System {
+pub(in crate::analysis) struct System {
     resistors: Vec<Stamp>,
     pub sources: Vec<Source>,
     units: Vec<ElectricCurrent>,
@@ -94,7 +94,8 @@ impl System {
                 limit: max_order,
             });
         }
-        if !c.requires_mna()
+        // A controlled source can fix the voltage of a node without a path to it.
+        if c.controlled.is_empty()
             && let Some(n) = constraints::floating_node(c, links)
         {
             return Err(MnaError::Floating(n));

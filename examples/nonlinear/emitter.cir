@@ -1,0 +1,31 @@
+Common-emitter stage, frequency response and pulse
+* Rows of emitter-ac.dat: frequency, real and imaginary parts of three voltages.
+* Rows of emitter-pulse.dat: time, node voltages and supply current.
+VCC supply 0 12
+VIN in 0 DC 0 AC 1 PULSE(0 0.1 200n 10n 10n 1u 4u)
+RS in left 600
+C1 left base 1u
+R1 supply base 47k
+R2 base 0 10k
+RC supply out 2.2k
+RE lead 0 470
+C2 lead 0 10u
+RL out 0 10k
+CL out 0 20p
+Q1 out base lead part
+* The base resistance is constant, because ngspice leaves its slopes out of the frequency response.
+.model part NPN(IS=6.7f BF=300 NF=1.01 VAF=74 IKF=67m ISE=6.7f NE=1.26 BR=0.74 VAR=20 IKR=0.1
++ ISC=2p NC=1.9 RB=30 RC=1 RE=0.2 CJE=8p VJE=0.75 MJE=0.33 CJC=4p VJC=0.6 MJC=0.35
++ XCJC=0.6 FC=0.5 TF=300p XTF=4 VTF=3 ITF=50m TR=60n)
+.options gmin=1e-15 reltol=1e-6 abstol=1e-12 vntol=1e-9 chgtol=1e-14 trtol=1e6 itl4=200
+.control
+set numdgt=12
+set wr_singlescale
+ac dec 2 10 10g
+wrdata emitter-ac.dat vr(out) vi(out) vr(base) vi(base) vr(lead) vi(lead)
+tran 20n 2u 0 25p
+linearize v(base) v(lead) v(out) i(VCC)
+wrdata emitter-pulse.dat v(base) v(lead) v(out) i(VCC)
+quit
+.endc
+.end

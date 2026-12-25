@@ -1,5 +1,5 @@
 /// Accept a finite base-unit magnitude with one optional SPICE scale factor.
-/// ASCII M is milli. Mega is spelled meg. Trailing unit text is rejected.
+/// ASCII M is milli. Mega is spelled meg, and mil is a thousandth of an inch. Trailing unit text is rejected.
 pub(crate) fn magnitude(token: &str) -> Option<f64> {
     let numeric = token.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let suffix = &token[numeric.len()..];
@@ -8,6 +8,7 @@ pub(crate) fn magnitude(token: &str) -> Option<f64> {
         [b't' | b'T'] => 1e12,
         [b'g' | b'G'] => 1e9,
         s if s.eq_ignore_ascii_case(b"meg") => 1e6,
+        s if s.eq_ignore_ascii_case(b"mil") => 25.4e-6,
         [b'k' | b'K'] => 1e3,
         [b'm' | b'M'] => 1e-3,
         [b'u' | b'U'] => 1e-6,

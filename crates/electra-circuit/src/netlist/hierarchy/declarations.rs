@@ -1,11 +1,11 @@
 use super::{
     parameters::{Parameter, declare, identifier},
-    source::{Deck, Loc, Span},
+    source::{Deck, Span},
 };
 use crate::{
     TranSpec,
     names::Folded,
-    netlist::{FileError, control},
+    netlist::{FileError, control::Requests},
 };
 use std::collections::HashMap;
 
@@ -56,7 +56,6 @@ pub(super) struct Definitions<'a> {
     pub ids: HashMap<Folded<'a>, usize>,
     pub sweep: Option<Span>,
     pub tran: Option<TranSpec>,
-    pub control_tran: Option<TranSpec>,
 }
 impl<'a> Definitions<'a> {
     pub fn read(deck: &'a Deck, cards: Vec<Span>) -> Result<Self, FileError> {
@@ -65,34 +64,20 @@ impl<'a> Definitions<'a> {
             ids: HashMap::new(),
             sweep: None,
             tran: None,
-            control_tran: None,
         };
         let mut scope = 0;
-        let mut in_control = false;
-        let mut last_loc = Loc { file: 0, line: 1 };
+        let mut requests = Requests::new();
         for span in cards {
-            last_loc = span.at;
-            let mut words = deck.text(span).split_whitespace();
-            let word = words.next().unwrap();
+            let card = deck.text(span);
             let err = |msg: String| deck.error(span.at, msg);
-            if in_control {
-                if deck.text(span).eq_ignore_ascii_case(".endc") {
-                    in_control = false;
-                    continue;
+            if requests.read(card, span).map_err(err)? {
+                if scope != 0 {
+                    return Err(err(format!("{card}: an analysis requires root scope")));
                 }
-                if word.eq_ignore_ascii_case("tran") {
-                    let values: Vec<&str> = words.collect();
-                    let spec = control::tran_spec(span.at.line, &values)
-                        .map_err(|e| deck.error(span.at, e.message))?;
-                    if d.control_tran.replace(spec).is_some() {
-                        return Err(err("duplicate tran command in .control".into()));
-                    }
-                    continue;
-                }
-                return Err(err(format!(
-                    "unsupported control command '{word}': only tran is supported"
-                )));
+                continue;
             }
+            let mut words = card.split_whitespace();
+            let Some(word) = words.next() else { continue };
             if word.eq_ignore_ascii_case(".subckt") {
                 let b = Block::header(words).map_err(err)?;
                 scope = d.blocks.len();
@@ -117,43 +102,14 @@ impl<'a> Definitions<'a> {
                 for token in words {
                     declare(&mut d.blocks[scope].params, token).map_err(err)?;
                 }
-            } else if word.eq_ignore_ascii_case(".dc")
-                || word.eq_ignore_ascii_case(".op")
-                || word.eq_ignore_ascii_case(".tran")
-                || word.eq_ignore_ascii_case(".control")
-            {
-                if scope != 0 {
-                    return Err(err(format!("{word} requires root scope")));
-                }
-                if word.eq_ignore_ascii_case(".dc") {
-                    if d.sweep.replace(span).is_some() {
-                        return Err(err("duplicate .dc directive".into()));
-                    }
-                } else if word.eq_ignore_ascii_case(".tran") {
-                    let values: Vec<&str> = words.collect();
-                    let spec = control::tran_spec(span.at.line, &values)
-                        .map_err(|e| deck.error(span.at, e.message))?;
-                    if d.tran.replace(spec).is_some() {
-                        return Err(err("duplicate .tran directive".into()));
-                    }
-                } else if word.eq_ignore_ascii_case(".control") {
-                    if words.next().is_some() {
-                        return Err(err("unexpected fields after .control".into()));
-                    }
-                    in_control = true;
-                } else if words.next().is_some() {
-                    return Err(err("unexpected fields after .op".into()));
-                }
             } else {
                 d.blocks[scope].cards.push(span);
             }
         }
-        if in_control {
-            return Err(deck.error(
-                last_loc,
-                "unterminated .control block (missing .endc)".to_owned(),
-            ));
-        }
+        d.sweep = requests.sweep;
+        d.tran = requests
+            .transient()
+            .map_err(|(span, message)| deck.error(span.at, message))?;
         Ok(d)
     }
 }

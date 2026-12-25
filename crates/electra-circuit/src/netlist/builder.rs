@@ -146,8 +146,11 @@ impl Builder {
         });
         Ok(())
     }
+    /// Check the whole circuit. `transient` tells that the deck asks for a transient
+    /// analysis, which can start and follow the currents of a loop of inductors.
     pub fn finish<E>(
         mut self,
+        transient: bool,
         empty: impl FnOnce() -> E,
         locate: impl Fn(&str, String) -> E,
     ) -> Result<Circuit, E> {
@@ -165,7 +168,7 @@ impl Builder {
                 .iter()
                 .any(|p| matches!(p.element, Element::Inductor { .. }));
         let constraints = if requires_mna {
-            Constraints::general(self.nodes.len(), &self.parts)
+            Constraints::general(self.nodes.len(), &self.parts, !transient)
         } else {
             Constraints::compile(self.nodes.len(), &self.parts, &self.branches)
         }

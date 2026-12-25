@@ -136,6 +136,10 @@ impl Depletion {
         })
     }
 
+    pub(super) fn stores(&self) -> bool {
+        self.zero_bias != 0.
+    }
+
     /// Charge and capacitance at a forward voltage.
     pub(super) fn evaluate(&self, voltage: f64) -> (f64, f64) {
         if self.zero_bias == 0. {
@@ -145,6 +149,11 @@ impl Depletion {
         let u = voltage / self.built_in;
         // Both integrals vanish at zero, so neither may lose digits there.
         let below = |u: f64| {
+            if m == 0.5 {
+                // Twice the quotient is the integral, also without a difference near zero.
+                let root = (1. - u).sqrt();
+                return (2. * u / (1. + root), root.recip());
+            }
             let log = (-u).ln_1p();
             let charge = if m == 1. {
                 -log

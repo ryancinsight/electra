@@ -2,6 +2,7 @@
 use super::solve::Session;
 use super::{NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint};
 use crate::analysis::{mna::sweep::Cursor, sweep::SweepPlan};
+use crate::semiconductor::{DiodeModel, PowerMosfet};
 use crate::{MnaError, SourceValue, SweepError, SweepRange};
 
 /// One point of a nonlinear transfer curve.
@@ -15,7 +16,7 @@ pub struct NonlinearSample<'p, 'c> {
 /// Streaming transfer curve. Each point starts from the solution of the last one and takes
 /// its pivot order and buffers.
 pub struct NonlinearSweep<'c, 'm> {
-    session: Session<'c, 'm>,
+    session: Session<'c, 'm, &'m DiodeModel, &'m PowerMosfet>,
     cursor: Cursor,
     name: &'c str,
 }
@@ -27,7 +28,7 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
     ) -> Result<NonlinearSweep<'_, 'm>, NonlinearError> {
         let missing = MnaError::Sweep(SweepError::MissingDirective);
-        self.sweep(self.circuit.sweep.ok_or(missing)?, options)
+        self.sweep(self.net.circuit.sweep.ok_or(missing)?, options)
     }
 
     /// Sweep a named independent source over a typed range.
@@ -37,7 +38,11 @@ impl<'m> NonlinearCircuit<'m> {
         range: SweepRange,
         options: NewtonOptions,
     ) -> Result<NonlinearSweep<'_, 'm>, NonlinearError> {
-        let plan = self.circuit.plan(name, range).map_err(MnaError::Sweep)?;
+        let plan = self
+            .net
+            .circuit
+            .plan(name, range)
+            .map_err(MnaError::Sweep)?;
         self.sweep(plan, options)
     }
 
@@ -47,8 +52,8 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
     ) -> Result<NonlinearSweep<'_, 'm>, NonlinearError> {
         Ok(NonlinearSweep {
-            session: Session::new(self, options, Some(plan.source))?,
-            name: self.circuit.part_names.get(plan.source),
+            session: Session::new(&self.net, options, Some(plan.source))?,
+            name: self.net.circuit.part_names.get(plan.source),
             cursor: Cursor::new(plan),
         })
     }

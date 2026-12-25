@@ -106,6 +106,30 @@ fn source_cards_take_the_constant_part() {
     }
 }
 
+/// The values are those that ngspice 42 prints. There `1F` is a femto and `1M` a milli too.
+#[test]
+fn scale_factors_and_units_read_as_in_spice() {
+    for (value, ohms) in [
+        ("1MEGohm", 1e6),
+        ("1Mohm", 1e-3),
+        ("1mil", 25.4e-6),
+        ("5ohms", 5.),
+        ("10Kohms", 1e4),
+        ("1g", 1e9),
+        ("1e3k", 1e6),
+        ("1F", 1e-15),
+    ] {
+        let circuit = parse(&format!("I1 0 a 1\nR1 a 0 {value}")).unwrap();
+        assert!((volts(&circuit, "a") / ohms - 1.).abs() < 1e-12, "{value}");
+    }
+    for value in ["2k5", "1kk", "5s", "5volts"] {
+        assert!(
+            parse(&format!("I1 0 a 1\nR1 a 0 {value}")).is_err(),
+            "{value}"
+        );
+    }
+}
+
 #[test]
 fn hierarchical_decks_take_titles_and_source_forms() {
     let deck = "Two level divider\n.param supply=9V\n.subckt divider in out\nRa in out 1k\n\
@@ -148,6 +172,11 @@ fn ac_decks_take_titles_and_ignore_the_constant_part() {
     assert_eq!(deck.title(), Some("RC filter"));
     assert_eq!(deck.nodes(), ["0", "in", "out"]);
     let drive = deck.boundary()[1].unwrap().into_base();
+    assert_eq!(drive, Complex64::new(0., 2.));
+    // The same card can serve the transient analysis, and can go on in the next line.
+    let deck =
+        parse_ac("RC filter\nVin in 0 SIN(0 1 1k)\n+ AC 2 90 ; drive\nR1 in out 1k\nC1 out 0 1n");
+    let drive = deck.unwrap().boundary()[1].unwrap().into_base();
     assert_eq!(drive, Complex64::new(0., 2.));
     for (card, line) in [("DC 5", 2), ("DC x AC 1", 2), ("AC 1 5 5", 2)] {
         let error = parse_ac(&format!("RC filter\nVin in 0 {card}\nR1 in 0 1")).unwrap_err();

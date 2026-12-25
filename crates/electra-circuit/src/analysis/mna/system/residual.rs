@@ -71,7 +71,7 @@ impl System {
     /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors. `attached`
     /// reports further terms by row, which are subtracted as well.
     /// Returns whether any equation has a remainder.
-    pub fn residual(
+    pub(in crate::analysis::mna) fn residual(
         &self,
         x: &Refined,
         rhs: &[f64],

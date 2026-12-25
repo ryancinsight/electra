@@ -415,6 +415,9 @@ fn failures_name_their_cause() {
     let mut open = net("V1 a 0 1");
     open.mosfet("M1", ["a", "gate", "0", "0"], &part).unwrap();
     assert!(matches!(solve(&open), Some(NonlinearError::Floating(node)) if node == "gate"));
+    // An inductor elsewhere does not hide a node that only a capacitor reaches.
+    let apart = net("V1 a 0 1\nR1 a b 1k\nL1 b 0 1m\nC1 b gate 1n");
+    assert!(matches!(solve(&apart), Some(NonlinearError::Floating(node)) if node == "gate"));
 
     // No finite current satisfies an ideal junction with 30 V across it.
     let mut shorted = net("V1 a 0 30");

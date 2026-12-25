@@ -25,6 +25,13 @@ pub(in crate::analysis::mna) fn verify(system: &System) -> Result<(), MnaError> 
     independent(Rows::new(system)?).map(drop)
 }
 
+impl System {
+    /// Test that the equations are independent.
+    pub(in crate::analysis) fn verify(&self) -> Result<(), MnaError> {
+        verify(self)
+    }
+}
+
 /// Factors of a matrix whose rows are independent, with each column multiplied by `scale`.
 pub(in crate::analysis::mna) struct Independent {
     pub factors: Factors,

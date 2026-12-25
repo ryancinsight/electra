@@ -1,0 +1,19 @@
+Half-wave rectifier with the charges of its diode
+* Rows of rectifier.dat: time, voltages before and behind the diode, source current.
+VIN in 0 SIN(0 10 10k)
+RIN in a 2
+RL out 0 200
+CL out 0 2u
+D1 a out part
+.model part D(IS=2n N=1.7 RS=0.05 CJO=300p VJ=0.7 M=0.45 FC=0.5 TT=200n)
+* The steps are short enough that their length and not a tolerance sets the error.
+.options gmin=1e-12 reltol=1e-8 abstol=1e-15 vntol=1e-11 chgtol=1e-14 trtol=1e6 itl4=200
+.control
+set numdgt=12
+set wr_singlescale
+tran 2u 200u 0 2n
+linearize v(a) v(out) i(VIN)
+wrdata rectifier.dat v(a) v(out) i(VIN)
+quit
+.endc
+.end

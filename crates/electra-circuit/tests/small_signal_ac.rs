@@ -423,29 +423,19 @@ fn small_signal_rejects_invalid_sources_frequencies_and_dc_singularities() {
         Err(NonlinearError::Linear(MnaError::InvalidOptions))
     ));
 
-    // Zero-frequency singular system (floating gate at f = 0 when leakage = 0 and capacitor isolates AC)
-    // vs non-singular when f > 0:
-    // A cutoff MOSFET (`Vgs = 0 < Vth = 2`) biased through C_in = 1uF with `leakage = 0` has
-    // zero DC conductance on `mid`? No, parse rejects floating nodes at DC unless resistor or junction exists!
-    // Instead, an ideal transformer / controlled feedback or V1 + L1 in series? Wait: with R_leak = 0:
-    // A cutoff PowerMosfet (`Vth = 2`) across drain-source with `gds = 0`, `body` zero-current? Wait: diode has g = Is/Vt > 0.
-    // A lateral `Mosfet` with `gate=0, drain=out, source=0, bulk=0` and `C_c` across `in -> out`, `leakage = 0`:
-    // at `Vgs = 0 < Vth`, `gds = 0, gm = 0` and junction diode at `V=0`? Wait: Mosfet junction also has Is/Vt > 0!
-    // What IS non-singular at `f > 0` and singular at `f = 0`?
-    // A Gyrator / VCCS cancellation! Two equal-and-opposite transconductances G1 = +1m, G2 = -1m with C1 across it:
-    // at `f = 0`, net conductance is 0 -> RankDeficient, while at `f > 0`, j*w*C gives nonzero diagonal!
+    // Two transconductances that cancel leave a node without any conductance, so there is
+    // no operating point to linearize.
     let deck_gy = "\
 Vin in 0 0
 C1 in out 1u
 G1 out 0 out 0 1m
 G2 0 out out 0 1m";
     let net_gy = NonlinearCircuit::new(parse(deck_gy).unwrap());
-    // Wait: at DC, operating_point ALSO solves `G1 + G2` with `MnaError::RankDeficient`!
     assert!(matches!(
         net_gy.small_signal(NewtonOptions::default()),
         Err(NonlinearError::Linear(MnaError::RankDeficient))
     ));
-    // Valid inductor circuit: `I1 0 a 1m`, `L1 a 0 1m`, `R1 a 0 1k` at f = 1 kHz:
+    // An inductor is a short at the operating point and an impedance above it.
     let net_rl = NonlinearCircuit::new(parse("V1 a 0 0\nR1 a b 10\nL1 b 0 1m").unwrap());
     let ac_rl = net_rl
         .small_signal(NewtonOptions::default())
@@ -462,4 +452,91 @@ G2 0 out out 0 1m";
         .unwrap()
         .into_base();
     assert!((got_il - want_il).norm() < 1e-12);
+}
+
+#[test]
+fn sparse_sweep_reuses_factors_from_dc_through_ac_on_nonlinear_ladder() {
+    use std::fmt::Write;
+
+    let sections = 80;
+    let mut deck = String::from("V1 n0 0 1.2\n");
+    for i in 0..sections {
+        writeln!(deck, "R{i} n{i} n{} 100", i + 1).unwrap();
+        writeln!(deck, "C{i} n{} 0 10n", i + 1).unwrap();
+    }
+    writeln!(deck, "RL n{sections} 0 10k").unwrap();
+
+    let j = JunctionDiode::new(amp(1e-14), Dimensionless::from_base(1.0), temp_room()).unwrap();
+    let layer = Depletion::new(&DepletionSpec {
+        zero_bias: farad(4e-12),
+        built_in: volt(0.75),
+        grading: Dimensionless::from_base(0.33),
+        ..Default::default()
+    })
+    .unwrap();
+    let d_model = DiodeModel::new(j)
+        .with_series(ohm(2.5))
+        .unwrap()
+        .with_depletion(layer);
+
+    let out_node = format!("n{sections}");
+    let mut net = NonlinearCircuit::new(parse(&deck).unwrap());
+    net.diode("D1", ["n40", "0"], &d_model).unwrap();
+    net.diode("D2", [&out_node, "0"], &d_model).unwrap();
+
+    let mut study = Study::new(&net, NewtonOptions::default());
+    let out = study.voltage(&out_node).unwrap();
+    let dc_dv_dv1 = study
+        .sensitivity(out)
+        .unwrap()
+        .iter()
+        .find(|s| s.part == "V1")
+        .unwrap()
+        .change
+        .into_base()
+        / 1.2;
+
+    let ac = net
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source("V1", ac_v(1., 0.))
+        .unwrap();
+    let freqs = [hz(0.), hz(1e2), hz(1e3), hz(1e4), hz(1e5), hz(1e6)];
+    let points = ac.sweep(freqs).unwrap();
+    assert_eq!(points.len(), freqs.len());
+
+    let v0 = points[0].voltage(&out_node).unwrap().into_base();
+    assert!(v0.im.abs() < 1e-14);
+    assert!(
+        (v0.re - dc_dv_dv1).abs() < 1e-9,
+        "DC gain mismatch: ac={} dc={}",
+        v0.re,
+        dc_dv_dv1
+    );
+
+    let mut prev_mag = v0.norm();
+    for pt in &points {
+        assert!(
+            pt.residual_amperes().into_base() < 1e-12,
+            "f={} Hz residual_i={}",
+            pt.frequency().into_base(),
+            pt.residual_amperes().into_base()
+        );
+        assert!(
+            pt.residual_volts().into_base() < 1e-12,
+            "f={} Hz residual_v={}",
+            pt.frequency().into_base(),
+            pt.residual_volts().into_base()
+        );
+        let mag = pt.voltage(&out_node).unwrap().into_base().norm();
+        assert!(
+            mag <= prev_mag + 1e-12,
+            "expected monotonic ladder attenuation at f={}: {} > {}",
+            pt.frequency().into_base(),
+            mag,
+            prev_mag
+        );
+        prev_mag = mag;
+    }
+    assert!(prev_mag < 1e-6 * v0.norm());
 }

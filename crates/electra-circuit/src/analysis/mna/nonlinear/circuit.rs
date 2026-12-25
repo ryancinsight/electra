@@ -1,83 +1,58 @@
 //! Connection of devices to the nodes of a linear circuit.
 use super::device::Model;
 use super::solve::Session;
-use super::{NewtonOptions, NonlinearError, NonlinearPoint, SmallSignal, tran};
+use super::{NewtonOptions, NonlinearError, NonlinearPoint, SmallSignal, TransientAccuracy, tran};
 use crate::names::Names;
-use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, PowerMosfet};
+use crate::semiconductor::{Bipolar, Channel, DiodeModel, Mosfet, PowerMosfet};
 use crate::{
-    Circuit, ElectricalImpedance, Element, Part, Resistor, TranError, TranSpec, Transient,
+    Circuit, ElectricPotential, ElectricalImpedance, Element, Part, Resistor, TranError, TranSpec,
+    Transient,
 };
 use std::collections::{HashMap, HashSet};
 
 /// A device with the node of each terminal.
-pub(super) struct Placed<'m, M, const N: usize> {
+#[derive(Clone, Copy)]
+pub(super) struct Placed<M, const N: usize> {
     pub nodes: [usize; N],
-    pub model: &'m M,
+    pub model: M,
     /// First of its terminals in the list of all device currents.
     pub at: usize,
 }
 
-/// Linear circuit with semiconductor devices.
-///
-/// The devices borrow their models, so many of them can share one. Terminals connect to
-/// the nodes of the deck by name, without regard to ASCII case; a name that the deck does
-/// not have makes a new node.
-pub struct NonlinearCircuit<'m> {
-    pub(super) circuit: Circuit,
-    nodes: HashMap<String, usize>,
-    /// Names of all parts and devices.
-    labels: HashSet<String>,
-    pub(super) names: Names,
-    /// End of the terminals of each device, after a leading zero.
-    pub(super) ends: Vec<usize>,
-    pub(super) diodes: Vec<Placed<'m, DiodeModel, 2>>,
-    pub(super) bipolars: Vec<Placed<'m, Bipolar, 4>>,
-    pub(super) mosfets: Vec<Placed<'m, Mosfet, 4>>,
-    pub(super) power_mosfets: Vec<Placed<'m, PowerMosfet, 3>>,
+impl<M, const N: usize> Placed<M, N> {
+    /// Nodes of pairs of terminals.
+    fn ends(&self, pairs: &'static [[usize; 2]]) -> impl Iterator<Item = [usize; 2]> {
+        pairs.iter().map(|pair| pair.map(|k| self.nodes[k]))
+    }
 }
 
-impl<'m> NonlinearCircuit<'m> {
-    /// Start from the linear parts of a circuit.
-    #[must_use]
-    pub fn new(circuit: Circuit) -> Self {
-        let nodes = circuit.names.iter().enumerate();
-        let labels = circuit.part_names.iter();
-        Self {
-            labels: labels.map(str::to_ascii_lowercase).collect(),
-            nodes: nodes.map(|(at, n)| (n.to_ascii_lowercase(), at)).collect(),
-            circuit,
-            names: Names::default(),
-            ends: vec![0],
-            diodes: Vec::new(),
-            bipolars: Vec::new(),
-            mosfets: Vec::new(),
-            power_mosfets: Vec::new(),
-        }
-    }
+/// Linear parts and devices, with `D` as the model of a diode and `P` as that of a power
+/// MOSFET.
+pub(super) struct Network<'m, D, P> {
+    pub circuit: Circuit,
+    pub names: Names,
+    /// End of the terminals of each device, after a leading zero.
+    pub ends: Vec<usize>,
+    pub diodes: Vec<Placed<D, 2>>,
+    pub bipolars: Vec<Placed<&'m Bipolar, 4>>,
+    pub mosfets: Vec<Placed<&'m Mosfet, 4>>,
+    pub power_mosfets: Vec<Placed<P, 3>>,
+}
 
-    /// The linear parts, with those that devices have added.
-    pub(crate) fn linear(&self) -> &Circuit {
-        &self.circuit
-    }
+/// Network whose models solve their series resistances themselves. This is the quickest way
+/// to the direct currents.
+pub(super) type Closed<'m> = Network<'m, &'m DiodeModel, &'m PowerMosfet>;
 
-    fn node(&mut self, name: &str) -> usize {
-        let fresh = self.circuit.names.len();
-        let node = *self.nodes.entry(name.to_ascii_lowercase()).or_insert(fresh);
-        if node == fresh {
-            self.circuit.names.push("", name);
-        }
-        node
-    }
+/// Network with a node behind each series resistance that lies before a charge.
+pub(super) type Open<'m> = Network<'m, DiodeModel, Channel>;
 
-    /// Reserve a name and return the position of the first terminal current.
-    fn name(&mut self, name: &str, terminals: usize) -> Result<usize, NonlinearError> {
-        if !self.labels.insert(name.to_ascii_lowercase()) {
-            return Err(NonlinearError::DuplicateName(name.to_owned()));
-        }
-        self.names.push("", name);
-        let at = self.ends[self.ends.len() - 1];
-        self.ends.push(at + terminals);
-        Ok(at)
+impl<D, P> Network<'_, D, P> {
+    /// Whether there are no devices.
+    pub fn is_linear(&self) -> bool {
+        self.diodes.is_empty()
+            && self.bipolars.is_empty()
+            && self.mosfets.is_empty()
+            && self.power_mosfets.is_empty()
     }
 
     /// Node behind a lead resistance, or the outer node without one.
@@ -85,8 +60,7 @@ impl<'m> NonlinearCircuit<'m> {
         if r == ElectricalImpedance::default() {
             return outer;
         }
-        let inner = self.circuit.names.len();
-        self.circuit.names.push(name, part);
+        let inner = self.circuit.names.push(name, part);
         let branch = self.circuit.branches.len();
         self.circuit.branches.push(Resistor {
             from: outer,
@@ -102,6 +76,172 @@ impl<'m> NonlinearCircuit<'m> {
         });
         inner
     }
+}
+
+impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
+    /// Pairs of nodes that a device can connect for direct current.
+    pub fn paths(&self) -> Vec<[usize; 2]> {
+        fn of<M: Model<N>, const N: usize>(
+            devices: &[Placed<M, N>],
+        ) -> impl Iterator<Item = [usize; 2]> {
+            devices.iter().flat_map(|device| device.ends(M::PATHS))
+        }
+        of(&self.diodes)
+            .chain(of(&self.bipolars))
+            .chain(of(&self.mosfets))
+            .chain(of(&self.power_mosfets))
+            .collect()
+    }
+
+    /// Nodes at both ends of every charge in a device, by kind of device.
+    pub fn stores(&self) -> impl Iterator<Item = [usize; 2]> {
+        fn of<M: Model<N>, const N: usize>(
+            devices: &[Placed<M, N>],
+        ) -> impl Iterator<Item = [usize; 2]> {
+            devices.iter().flat_map(|device| device.ends(M::STORES))
+        }
+        of(&self.diodes)
+            .chain(of(&self.bipolars))
+            .chain(of(&self.mosfets))
+            .chain(of(&self.power_mosfets))
+    }
+}
+
+impl<'m> Closed<'m> {
+    /// The same network for analyses that store charge, and the potentials of its nodes for
+    /// those of this one. The nodes and parts of this network come first and keep their
+    /// places. Returns `None` for potentials outside the range of a model.
+    pub fn open(&self, volts: &[f64]) -> Option<(Open<'m>, Vec<f64>)> {
+        let mut open = Network {
+            circuit: Circuit {
+                names: self.circuit.names.clone(),
+                part_names: self.circuit.part_names.clone(),
+                ..self.circuit.values()
+            },
+            names: Names::default(),
+            ends: vec![0],
+            diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
+            bipolars: self.bipolars.clone(),
+            mosfets: self.mosfets.clone(),
+            power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
+        };
+        let mut volts = volts.to_vec();
+        for d in &self.diodes {
+            open.charged_diode(d.nodes, d.model, &mut volts)?;
+        }
+        for p in &self.power_mosfets {
+            let [drain, gate, source] = p.nodes;
+            let across = |a: usize, b: usize| ElectricPotential::from_base(volts[a] - volts[b]);
+            let point = p.model.at(across(gate, source), across(drain, source))?;
+            let [vgs, vds] = point.channel.map(|v| v.into_base());
+            let inner_source = open.lead("", "", source, p.model.source_resistance());
+            if inner_source != source {
+                volts.push(volts[gate] - vgs);
+            }
+            let inner_drain = open.lead("", "", drain, p.model.drain_resistance());
+            if inner_drain != drain {
+                volts.push(volts[inner_source] + vds);
+            }
+            let model = *p.model.channel();
+            open.power_mosfets.push(Placed {
+                nodes: [inner_drain, gate, inner_source],
+                model,
+                at: 0,
+            });
+            let body = if model.sign() > 0. {
+                [source, drain]
+            } else {
+                [drain, source]
+            };
+            open.charged_diode(body, p.model.body(), &mut volts)?;
+        }
+        Some((open, volts))
+    }
+}
+
+impl Open<'_> {
+    fn charged_diode(
+        &mut self,
+        [anode, cathode]: [usize; 2],
+        model: &DiodeModel,
+        volts: &mut Vec<f64>,
+    ) -> Option<()> {
+        let (nodes, model) = if model.stores() {
+            let inner = self.lead("", "", anode, model.series());
+            if inner != anode {
+                let across = model.across(volts[anode] - volts[cathode])?;
+                volts.push(volts[cathode] + across);
+            }
+            ([inner, cathode], model.junction())
+        } else {
+            ([anode, cathode], model.clone())
+        };
+        self.diodes.push(Placed {
+            nodes,
+            model,
+            at: 0,
+        });
+        Some(())
+    }
+}
+
+/// Linear circuit with semiconductor devices.
+///
+/// The devices borrow their models, so many of them can share one. Terminals connect to
+/// the nodes of the deck by name, without regard to ASCII case; a name that the deck does
+/// not have makes a new node.
+pub struct NonlinearCircuit<'m> {
+    pub(super) net: Closed<'m>,
+    nodes: HashMap<String, usize>,
+    /// Names of all parts and devices.
+    labels: HashSet<String>,
+}
+
+impl<'m> NonlinearCircuit<'m> {
+    /// Start from the linear parts of a circuit.
+    #[must_use]
+    pub fn new(circuit: Circuit) -> Self {
+        let nodes = circuit.names.iter().enumerate();
+        let labels = circuit.part_names.iter();
+        Self {
+            labels: labels.map(str::to_ascii_lowercase).collect(),
+            nodes: nodes.map(|(at, n)| (n.to_ascii_lowercase(), at)).collect(),
+            net: Network {
+                circuit,
+                names: Names::default(),
+                ends: vec![0],
+                diodes: Vec::new(),
+                bipolars: Vec::new(),
+                mosfets: Vec::new(),
+                power_mosfets: Vec::new(),
+            },
+        }
+    }
+
+    /// The linear parts, with those that devices have added.
+    pub(crate) fn linear(&self) -> &Circuit {
+        &self.net.circuit
+    }
+
+    fn node(&mut self, name: &str) -> usize {
+        let fresh = self.net.circuit.names.len();
+        let node = *self.nodes.entry(name.to_ascii_lowercase()).or_insert(fresh);
+        if node == fresh {
+            self.net.circuit.names.push("", name);
+        }
+        node
+    }
+
+    /// Reserve a name and return the position of the first terminal current.
+    fn name(&mut self, name: &str, terminals: usize) -> Result<usize, NonlinearError> {
+        if !self.labels.insert(name.to_ascii_lowercase()) {
+            return Err(NonlinearError::DuplicateName(name.to_owned()));
+        }
+        self.net.names.push("", name);
+        let at = self.net.ends[self.net.ends.len() - 1];
+        self.net.ends.push(at + terminals);
+        Ok(at)
+    }
 
     /// Connect a diode from anode to cathode.
     pub fn diode(
@@ -112,7 +252,7 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<(), NonlinearError> {
         let at = self.name(name, 2)?;
         let nodes = [self.node(anode), self.node(cathode)];
-        self.diodes.push(Placed { nodes, model, at });
+        self.net.diodes.push(Placed { nodes, model, at });
         Ok(())
     }
 
@@ -126,17 +266,21 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<(), NonlinearError> {
         let at = self.name(name, 3)?;
         let outer = [self.node(collector), self.node(base), self.node(emitter)];
-        let collector = self.lead(name, "#collector", outer[0], model.collector_resistance());
-        let emitter = self.lead(name, "#emitter", outer[2], model.emitter_resistance());
+        let collector = self
+            .net
+            .lead(name, "#collector", outer[0], model.collector_resistance());
+        let emitter = self
+            .net
+            .lead(name, "#emitter", outer[2], model.emitter_resistance());
         let inner = if model.base_resistance() == ElectricalImpedance::default() {
             outer[1]
         } else {
-            let inner = self.circuit.names.len();
-            self.circuit.names.push(name, "#base");
+            let inner = self.net.circuit.names.len();
+            self.net.circuit.names.push(name, "#base");
             inner
         };
         let nodes = [collector, outer[1], inner, emitter];
-        self.bipolars.push(Placed { nodes, model, at });
+        self.net.bipolars.push(Placed { nodes, model, at });
         Ok(())
     }
 
@@ -151,7 +295,7 @@ impl<'m> NonlinearCircuit<'m> {
         let (drain, gate) = (self.node(drain), self.node(gate));
         let (source, bulk) = (self.node(source), self.node(bulk));
         let nodes = [drain, gate, bulk, source];
-        self.mosfets.push(Placed { nodes, model, at });
+        self.net.mosfets.push(Placed { nodes, model, at });
         Ok(())
     }
 
@@ -164,23 +308,8 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<(), NonlinearError> {
         let at = self.name(name, 3)?;
         let nodes = [self.node(drain), self.node(gate), self.node(source)];
-        self.power_mosfets.push(Placed { nodes, model, at });
+        self.net.power_mosfets.push(Placed { nodes, model, at });
         Ok(())
-    }
-
-    /// Pairs of nodes that a device can connect for direct current.
-    pub(super) fn paths(&self) -> Vec<[usize; 2]> {
-        fn of<'a, M: Model<N>, const N: usize>(
-            devices: &'a [Placed<'_, M, N>],
-        ) -> impl Iterator<Item = [usize; 2]> + 'a {
-            let pairs = |d: &'a Placed<'_, M, N>| M::PATHS.iter().map(|p| p.map(|k| d.nodes[k]));
-            devices.iter().flat_map(pairs)
-        }
-        of(&self.diodes)
-            .chain(of(&self.bipolars))
-            .chain(of(&self.mosfets))
-            .chain(of(&self.power_mosfets))
-            .collect()
     }
 
     /// Solve the DC bias with every source at its value in the deck.
@@ -191,12 +320,12 @@ impl<'m> NonlinearCircuit<'m> {
         &self,
         options: NewtonOptions,
     ) -> Result<NonlinearPoint<'_>, NonlinearError> {
-        let mut session = Session::new(self, options, None)?;
+        let mut session = Session::new(&self.net, options, None)?;
         session.run(None)?;
         Ok(session.point)
     }
 
-    /// Linearize the circuit at its DC operating point for small-signal AC frequency analysis.
+    /// Linearize the circuit at its DC operating point, for its response to small signals.
     pub fn small_signal(
         &self,
         options: NewtonOptions,
@@ -204,21 +333,36 @@ impl<'m> NonlinearCircuit<'m> {
         SmallSignal::new(self, options)
     }
 
-    /// Run a transient simulation using the deck's `.tran` or `.control tran` directive.
+    /// Run the transient analysis of the `.tran` card with the default accuracy.
     pub fn transient(&self, options: NewtonOptions) -> Result<Transient, NonlinearError> {
-        let spec = self
-            .circuit
-            .tran
-            .ok_or(NonlinearError::Transient(TranError::MissingDirective))?;
-        tran::run(self, spec, options)
+        let missing = NonlinearError::Transient(TranError::MissingDirective);
+        self.transient_with(self.net.circuit.tran.ok_or(missing)?, options)
     }
 
-    /// Run a transient simulation with an explicit [`TranSpec`].
+    /// Run a transient analysis with the default accuracy.
     pub fn transient_with(
         &self,
         spec: TranSpec,
         options: NewtonOptions,
     ) -> Result<Transient, NonlinearError> {
-        tran::run(self, spec, options)
+        self.transient_within(spec, options, TransientAccuracy::default())
+    }
+
+    /// Run a transient analysis that keeps the error of each step within `accuracy`.
+    ///
+    /// It starts from the operating point with the sources at their values for time zero.
+    /// Steps end at every output and at every corner of a source. They are at most as long as
+    /// the print step or the maximum step of `spec`, which [`Transient::step`] returns, and
+    /// shorter where the accuracy or Newton's method asks for it. At a jump of a source the
+    /// output is the one after it, up to 3e-4 of a print step later.
+    ///
+    /// `max_iterations` counts for the start and for each stage of a step.
+    pub fn transient_within(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<Transient, NonlinearError> {
+        tran::run(self, spec, options, accuracy)
     }
 }

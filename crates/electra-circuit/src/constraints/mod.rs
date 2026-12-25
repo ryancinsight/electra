@@ -1,6 +1,6 @@
 //! Compile independent voltage constraints once, retaining original node and part identities.
 mod connectivity;
-pub(crate) use connectivity::floating_node;
+pub(crate) use connectivity::{Groups, floating_node};
 mod cycles;
 mod error;
 pub(crate) use error::VoltageError;
@@ -26,11 +26,13 @@ pub(super) fn ideal_volts(element: Element) -> Option<ElectricPotential> {
 
 impl Constraints {
     /// Only independent ideal-source loops need a parse-time diagnostic on the MNA path.
-    /// Keep the reduced topology out of controlled-source decks.
-    pub fn general(nodes: usize, parts: &[Part]) -> Result<Self, VoltageError> {
+    /// Keep the reduced topology out of controlled-source decks. A loop with an inductor has
+    /// currents over time, but no unique ones at DC, where `shorts` counts it as a fault.
+    pub fn general(nodes: usize, parts: &[Part], shorts: bool) -> Result<Self, VoltageError> {
         let mut links: Vec<_> = (0..nodes).collect();
         for p in parts {
-            if ideal_volts(p.element).is_some()
+            let short = shorts && matches!(p.element, Element::Inductor { .. });
+            if (short || matches!(p.element, Element::Voltage { .. }))
                 && !connectivity::join(&mut links, p.positive, p.negative)
             {
                 return Forest::compile(nodes, parts, &[]).map(|_| Self::General);

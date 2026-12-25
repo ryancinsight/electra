@@ -14,7 +14,7 @@ pub(in crate::analysis::mna) enum Drive {
     },
 }
 impl System {
-    pub fn rhs(
+    pub(in crate::analysis::mna) fn rhs(
         &self,
         c: &Circuit,
         swept: Option<usize>,
@@ -25,7 +25,7 @@ impl System {
     }
 
     /// Right-hand side with the memory for the sums of the injected currents.
-    pub fn rhs_with(
+    pub(in crate::analysis::mna) fn rhs_with(
         &self,
         c: &Circuit,
         swept: Option<usize>,
