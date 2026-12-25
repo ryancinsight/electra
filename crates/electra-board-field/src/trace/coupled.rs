@@ -4,8 +4,11 @@ use super::{
     shunt::{Stripline, charges},
 };
 use electra_ac::{
-    Dimensionless, ElectricalImpedance, Frequency, Length, Time, conductor::Metal,
-    interconnect::Line,
+    Capacitance, Complex64, Dimensionless, ElectricConductance, ElectricalImpedance, Frequency,
+    Inductance, Length, Time,
+    conductor::Metal,
+    interconnect::{Line, TwoPort},
+    touchstone::TouchstoneNP,
 };
 
 /// Signs of the mirror image in the even and the odd mode.
@@ -193,4 +196,94 @@ impl CoupledShunt {
             0.5 * ((to - te) / tr).clamp(-1., 1.),
         ))
     }
+
+    /// Scattering parameters of the pair without losses, with ports 1 and 2 at the ends of the
+    /// first track and ports 3 and 4 at those of the second, port 3 beside port 1.
+    pub fn to_touchstone_4p(
+        &self,
+        length: Length,
+        frequencies: &[Frequency],
+        reference: ElectricalImpedance,
+    ) -> Result<TouchstoneNP, TraceError> {
+        let l = length.into_base();
+        if !l.is_finite() || l < 0. {
+            return Err(TraceError::Geometry);
+        }
+        let line = |mode: &ShuntSection| {
+            Line::new(
+                ElectricalImpedance::default(),
+                Inductance::from_base(mode.external_inductance_per_length.into_base() * l),
+                ElectricConductance::default(),
+                Capacitance::from_base(mode.capacitance_per_length.into_base() * l),
+            )
+            .ok_or(TraceError::DynamicRange)
+        };
+        let pair = CoupledLine {
+            even: line(&self.even)?,
+            odd: line(&self.odd)?,
+        };
+        scattering(frequencies, reference, |_| Ok(pair))
+    }
+
+    /// Scattering parameters of the pair with the losses of its conductors and its dielectric.
+    /// The ports are those of [`to_touchstone_4p`](Self::to_touchstone_4p).
+    ///
+    /// `series` must describe the same pair and planes, and resolve every frequency.
+    pub fn to_lossy_touchstone_4p(
+        &self,
+        series: &CoupledSeries,
+        loss_tangent: Dimensionless,
+        length: Length,
+        frequencies: &[Frequency],
+        reference: ElectricalImpedance,
+    ) -> Result<TouchstoneNP, TraceError> {
+        scattering(frequencies, reference, |frequency| {
+            self.line(series, loss_tangent, length, frequency)
+                .ok_or(TraceError::Resolution)
+        })
+    }
+}
+
+/// Table of four ports from the lines of both modes.
+fn scattering(
+    frequencies: &[Frequency],
+    reference: ElectricalImpedance,
+    line: impl Fn(Frequency) -> Result<CoupledLine, TraceError>,
+) -> Result<TouchstoneNP, TraceError> {
+    if frequencies.is_empty() {
+        return Err(TraceError::Geometry);
+    }
+    let point = |&frequency: &Frequency| {
+        let line = line(frequency)?;
+        let mode = |mode: Line| {
+            mode.at(frequency, reference)
+                .ok_or(TraceError::DynamicRange)
+        };
+        Ok((frequency, four_ports(mode(line.even)?, mode(line.odd)?)))
+    };
+    Ok(TouchstoneNP {
+        ports: 4,
+        references: vec![reference; 4],
+        points: frequencies.iter().map(point).collect::<Result<_, _>>()?,
+    })
+}
+
+/// Scattering matrix of both tracks by rows. Half of the sum of the modes is on the same track,
+/// and half of their difference is on the other.
+fn four_ports(even: TwoPort, odd: TwoPort) -> Vec<Complex64> {
+    let near = [
+        (even.reflection + odd.reflection) * 0.5,
+        (even.transmission + odd.transmission) * 0.5,
+    ];
+    let far = [
+        (even.reflection - odd.reflection) * 0.5,
+        (even.transmission - odd.transmission) * 0.5,
+    ];
+    let ports = (0..4).flat_map(|row| (0..4).map(move |column| (row, column)));
+    ports
+        .map(|(row, column)| {
+            let track = if row / 2 == column / 2 { near } else { far };
+            track[(row + column) % 2]
+        })
+        .collect()
 }

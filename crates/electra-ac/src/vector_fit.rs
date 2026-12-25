@@ -612,8 +612,9 @@ fn solve_least_squares(m: usize, n: usize, a: &mut [f64], b: &mut [f64]) -> Opti
     x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
-/// All eigenvalues of a real `n × n` matrix via Hessenberg reduction + Francis double-shift QR.
-fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
+/// Compute all eigenvalues of a real `n × n` matrix via Hessenberg reduction and
+/// Francis implicit double-shift QR iteration.
+pub fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
     if n == 0 {
         return Some(Vec::new());
     }

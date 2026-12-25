@@ -227,3 +227,116 @@ fn microstrip_ordering_negative_fext_and_monotonic_coupling() {
         "zero rise time must fail"
     );
 }
+
+#[test]
+fn end_to_end_si_pipeline_4p_touchstone_v2_vector_fit_and_eye() {
+    use electra_ac::{
+        ElectricalImpedance, Frequency, ThermodynamicTemperature,
+        conductor::Metal,
+        eye::{EyeSpec, analyze_rational_channel},
+        touchstone::{DataFormat, FreqUnit, MatrixFormat, TouchstoneNP},
+        vector_fit::{VectorFitOptions, fit_rational},
+    };
+
+    let plane = bar(0., 10., 0.035);
+    let track = bar(0.235, 0.35, 0.035);
+    let er = Dimensionless::from_base(4.3);
+    let coupled = CoupledShunt::microstrip(track, Length::from_base(0.25e-3), plane, er).unwrap();
+    let copper = Metal::annealed_copper(ThermodynamicTemperature::from_base(293.15)).unwrap();
+    let spacing = Length::from_base(0.25e-3);
+    let series =
+        CoupledSeries::new(track, spacing, &[plane], copper, Frequency::from_base(5e9)).unwrap();
+
+    let freqs: Vec<Frequency> = (0..60)
+        .map(|i| Frequency::from_base(10e6 * 10_f64.powf(2.5 * (i as f64) / 59.)))
+        .collect();
+    let z0 = ElectricalImpedance::from_base(50.);
+    let s4p = coupled
+        .to_lossy_touchstone_4p(
+            &series,
+            Dimensionless::from_base(0.02),
+            Length::from_base(0.03),
+            &freqs,
+            z0,
+        )
+        .unwrap();
+    assert!(s4p.is_passive(1e-9), "4-port coupled trace must be passive");
+    assert!(s4p.max_reciprocity_error() < 1e-14);
+
+    // Round-trip through Touchstone v2.0 Lower triangular format.
+    let mut buf = Vec::new();
+    s4p.write_v2(FreqUnit::GHz, DataFormat::Ri, MatrixFormat::Lower, &mut buf)
+        .unwrap();
+    let reparsed = TouchstoneNP::parse(std::str::from_utf8(&buf).unwrap(), 0).unwrap();
+    assert_eq!(reparsed.ports, 4);
+    assert_eq!(reparsed.points.len(), freqs.len());
+
+    // Fit rational macromodel to thru transmission S21 and verify open statistical eye.
+    let s21_samples: Vec<_> = reparsed
+        .points
+        .iter()
+        .map(|(f, mat)| (*f, mat[4]))
+        .collect();
+    let fit = fit_rational(
+        &s21_samples,
+        VectorFitOptions {
+            order: 6,
+            iterations: 8,
+            relax: true,
+            enforce_stability: true,
+            fit_constant: true,
+            fit_proportional: false,
+        },
+    )
+    .unwrap();
+    assert!(fit.is_stable());
+    let eye = analyze_rational_channel(
+        &fit,
+        &EyeSpec {
+            bit_rate: Frequency::from_base(1e9),
+            swing: electra_ac::ElectricPotential::from_base(1.0),
+            rms_noise: electra_ac::ElectricPotential::from_base(0.01),
+            target_ber: Dimensionless::from_base(1e-6),
+            samples_per_ui: 24,
+            pre_cursors: 2,
+            post_cursors: 6,
+        },
+    )
+    .unwrap();
+    assert!(eye.main_cursor.into_base() > 0.3, "{eye:?}");
+    assert!(eye.statistical_height.into_base() > 0.1, "{eye:?}");
+}
+
+/// The magnetic field couples about as much as the electric one, so the inductance of each mode
+/// has to reach the ports. With little loss they meet the lines without any.
+#[test]
+fn the_four_port_with_losses_keeps_the_coupling_of_both_fields() {
+    let (plane, track) = (bar(0., 10., 0.035), bar(0.235, 0.35, 0.035));
+    let gap = Length::from_base(0.25e-3);
+    let unity = Dimensionless::from_base(4.3);
+    let highest = Frequency::from_base(2e9);
+    let pair = CoupledShunt::microstrip(track, gap, plane, unity).unwrap();
+    let series = CoupledSeries::new(track, gap, &[plane], copper(), highest).unwrap();
+    let (length, reference) = (
+        Length::from_base(0.03),
+        electra_ac::ElectricalImpedance::from_base(50.),
+    );
+    let points = [0.5e9, 1e9, 2e9].map(Frequency::from_base);
+    let ideal = pair.to_touchstone_4p(length, &points, reference).unwrap();
+    let lossy = pair
+        .to_lossy_touchstone_4p(
+            &series,
+            Dimensionless::default(),
+            length,
+            &points,
+            reference,
+        )
+        .unwrap();
+    for ((_, ideal), (_, lossy)) in ideal.points.iter().zip(&lossy.points) {
+        // To the near end and to the far end of the other track.
+        for port in [8, 12] {
+            let error = (lossy[port] - ideal[port]).norm() / ideal[port].norm();
+            assert!(error < 0.04, "{port} {} {}", ideal[port], lossy[port]);
+        }
+    }
+}

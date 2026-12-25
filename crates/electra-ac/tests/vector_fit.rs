@@ -89,3 +89,55 @@ fn fits_lossy_transmission_line_s21_stably() {
         model.rms_error
     );
 }
+
+#[test]
+fn real_eigenvalues_handles_real_conjugate_and_companion_matrices() {
+    use electra_ac::vector_fit::real_eigenvalues;
+
+    // Diagonal + 2x2 rotation block: eigenvalues 3, -7, -2 +/- 5j.
+    let mut m = vec![
+        3., 0., 0., 0., 0., -7., 0., 0., 0., 0., -2., 5., 0., 0., -5., -2.,
+    ];
+    let mut eigs = real_eigenvalues(4, &mut m).unwrap();
+    eigs.sort_by(|a, b| a.re.total_cmp(&b.re).then_with(|| a.im.total_cmp(&b.im)));
+    let want = [
+        Complex64::new(-7., 0.),
+        Complex64::new(-2., -5.),
+        Complex64::new(-2., 5.),
+        Complex64::new(3., 0.),
+    ];
+    for (a, b) in eigs.iter().zip(&want) {
+        assert!(
+            (a.re - b.re).abs() < 1e-11 && (a.im - b.im).abs() < 1e-11,
+            "{eigs:?}"
+        );
+    }
+
+    // 10x10 Frobenius companion matrix for (s - 1)(s - 2)...(s - 10).
+    let n = 10usize;
+    let mut coeffs = vec![1.0_f64];
+    for r in 1..=n {
+        let mut next = vec![0.0_f64; coeffs.len() + 1];
+        for (i, &c) in coeffs.iter().enumerate() {
+            next[i] -= (r as f64) * c;
+            next[i + 1] += c;
+        }
+        coeffs = next;
+    }
+    let mut comp = vec![0.0_f64; n * n];
+    for i in 1..n {
+        comp[i * n + (i - 1)] = 1.;
+    }
+    for i in 0..n {
+        comp[i * n + (n - 1)] = -coeffs[i];
+    }
+    let mut roots = real_eigenvalues(n, &mut comp).unwrap();
+    roots.sort_by(|a, b| a.re.total_cmp(&b.re));
+    for (k, z) in roots.iter().enumerate() {
+        let expected = (k + 1) as f64;
+        assert!(
+            (z.re - expected).abs() < 1e-5 && z.im.abs() < 1e-5,
+            "{roots:?}"
+        );
+    }
+}
