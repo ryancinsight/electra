@@ -485,10 +485,15 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         let (caps, rows) = (self.tree.len(), &network.rows);
         let lead = self.parts.nodes + self.parts.voltages.len();
         // Capacitor voltages follow the tree currents, inductor currents the last rows.
-        let mut slope = rows.weight[lead..lead + caps].to_vec();
-        let mut drive = rows.offset[lead..lead + caps].to_vec();
-        stored.charge.solve(&mut slope);
-        stored.charge.solve(&mut drive);
+        let (slope, drive) = if caps > 0 {
+            let mut slope = rows.weight[lead..lead + caps].to_vec();
+            let mut drive = rows.offset[lead..lead + caps].to_vec();
+            stored.charge.solve(&mut slope);
+            stored.charge.solve(&mut drive);
+            (slope, drive)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let coils = lead + caps;
         let state = std::array::from_fn(|i| match i.checked_sub(caps) {
             None => slope[i],
@@ -500,11 +505,12 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         });
         let mode = LinearMode::new(state, constant)?;
         let ends = self.ends(&conduction.pieces);
-        let probes = ends
-            .iter()
-            .chain(&network.guards)
-            .map(|guard| guard.output.probe(&mode, &stored, &network.excess))
-            .collect();
+        let mut probes = Vec::with_capacity(ends.len() + network.guards.len());
+        probes.extend(
+            ends.iter()
+                .chain(&network.guards)
+                .map(|guard| guard.output.probe(&mode, &stored, &network.excess)),
+        );
         Ok(Phase {
             circuit: self,
             conduction: conduction.clone(),

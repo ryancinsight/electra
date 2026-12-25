@@ -58,7 +58,7 @@ pub enum TraceError {
     /// Every dimension and material value must be finite and in its physical range, and a
     /// loop needs one return at least.
     Geometry,
-    /// The metal must have the permeability of vacuum.
+    /// The permeability of the metal must be that of vacuum to within 0.01 %, as for copper.
     Magnetic,
     /// Two bars touch or share a height.
     Overlap,
@@ -140,7 +140,8 @@ impl SeriesLoop {
         metal: Metal,
         highest: Frequency,
     ) -> Result<Self, TraceError> {
-        if metal.permeability() != VACUUM_PERMEABILITY {
+        // Copper differs by 6e-6, and the rounded vacuum value of older data by less.
+        if (metal.permeability().into_base() / MU - 1.).abs() > 1e-4 {
             return Err(TraceError::Magnetic);
         }
         let highest = highest.into_base();
@@ -165,11 +166,21 @@ impl SeriesLoop {
         if !positive(skin) {
             return Err(TraceError::DynamicRange);
         }
-        let signal_cells = half_cells(&rects, 0, skin);
-        let split = signal_cells.len();
-        let mut cells = signal_cells;
-        for index in 1..rects.len() {
-            cells.extend(half_cells(&rects, index, skin));
+        let mut cells = half_cells(&rects, 0, skin);
+        let split = cells.len();
+        if returns.len() == 1 {
+            let rest = half_cells(&rects, 1, skin);
+            cells.reserve_exact(rest.len());
+            cells.extend(rest);
+        } else {
+            let extra: Vec<_> = (1..rects.len())
+                .map(|index| half_cells(&rects, index, skin))
+                .collect();
+            let add: usize = extra.iter().map(Vec::len).sum();
+            cells.reserve_exact(add);
+            for part in extra {
+                cells.extend(part);
+            }
         }
         if cells.len() > MOST_CELLS {
             return Err(TraceError::Resolution);
@@ -179,24 +190,25 @@ impl SeriesLoop {
         let span = |f: fn(&Rect) -> f64| rects.iter().map(f).fold(f64::MIN, f64::max);
         let height = span(Rect::top) + span(|r| -r.bottom);
         let reference = (2. * span(|r| r.width).hypot(height)).ln();
-        let conductance: Vec<_> = cells.iter().map(|c| (c.area() / rho).sqrt()).collect();
+        let mut return_group: Vec<_> = cells.iter().map(|c| (c.area() / rho).sqrt()).collect();
         let n = cells.len();
         let mut matrix = vec![0.; n * n];
         for i in 0..n {
-            for j in 0..=i {
-                let direct = coupling(&cells[i], &cells[j]);
-                let mirrored = coupling(&cells[i], &cells[j].mirrored());
+            let g_i = return_group[i];
+            let cell_i = &cells[i];
+            let row = &mut matrix[i * n..];
+            for j in i..n {
+                let direct = coupling(cell_i, &cells[j]);
+                let mirrored = coupling(cell_i, &cells[j].mirrored());
                 let value = MU / TAU * (2. * reference - direct - mirrored);
-                let value = value * conductance[i] * conductance[j];
-                matrix[i * n + j] = value;
-                matrix[j * n + i] = value;
+                row[j] = value * g_i * return_group[j];
             }
         }
-        let part = |signal: bool| {
-            let own = |(i, &g): (usize, &f64)| if (i < split) == signal { g } else { 0. };
-            conductance.iter().enumerate().map(own).collect::<Vec<_>>()
-        };
-        let groups = [part(true), part(false)];
+        drop(cells);
+        let mut signal_group = vec![0.; n];
+        signal_group[..split].copy_from_slice(&return_group[..split]);
+        return_group[..split].fill(0.);
+        let groups = [signal_group, return_group];
         let coarse = Modes::new(
             n / 4,
             merged(n, &matrix),
@@ -228,15 +240,20 @@ impl SeriesLoop {
     }
 }
 
-/// Matrix of the mesh that joins each run of four equal cells, in the same scaling.
+/// Upper-triangle matrix of the mesh that joins each run of four equal cells, in the same scaling.
 fn merged(n: usize, matrix: &[f64]) -> Vec<f64> {
-    let mut coarse = vec![0.; n * n / 16];
-    for (i, row) in matrix.chunks_exact(n).enumerate() {
-        for (sum, run) in coarse[i / 4 * (n / 4)..]
-            .iter_mut()
-            .zip(row.chunks_exact(4))
-        {
-            *sum += 0.25 * run.iter().sum::<f64>();
+    let m = n / 4;
+    let mut coarse = vec![0.; m * m];
+    for (r, row) in matrix.chunks_exact(n).enumerate() {
+        let bi = r / 4;
+        let coarse_row = &mut coarse[bi * m..];
+        let mut diag_sum = row[r];
+        for &v in &row[r + 1..((bi + 1) * 4).min(n)] {
+            diag_sum += 2. * v;
+        }
+        coarse_row[bi] += 0.25 * diag_sum;
+        for (bj, run) in row[(bi + 1) * 4..].chunks_exact(4).enumerate() {
+            coarse_row[bi + 1 + bj] += 0.25 * run.iter().sum::<f64>();
         }
     }
     coarse
@@ -256,15 +273,12 @@ struct Modes(Vec<Mode>);
 impl Modes {
     /// Diagonalize the scaled inductance matrix for the current of the signal and of the return.
     fn new(n: usize, mut matrix: Vec<f64>, groups: [Vec<f64>; 2]) -> Result<Self, TraceError> {
-        let modes: Vec<_> = modes::spectrum(n, &mut matrix, groups)
-            .ok_or(TraceError::DynamicRange)?
-            .into_iter()
+        let modes = modes::spectrum_map(n, &mut matrix, groups, |decay, [s, r]| Mode {
+            decay,
             // The left half carries the same current as the right half.
-            .map(|(decay, [s, r])| Mode {
-                decay,
-                weight: [2. * s * s, 2. * s * r, 2. * r * r],
-            })
-            .collect();
+            weight: [2. * s * s, 2. * s * r, 2. * r * r],
+        })
+        .ok_or(TraceError::DynamicRange)?;
         let valid = |m: &Mode| positive(m.decay) && m.weight.iter().all(|w| w.is_finite());
         if modes.iter().all(valid) {
             Ok(Self(modes))

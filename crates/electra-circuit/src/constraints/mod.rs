@@ -16,13 +16,21 @@ pub(crate) enum Constraints {
     General,
 }
 
+pub(super) fn ideal_volts(element: Element) -> Option<ElectricPotential> {
+    match element {
+        Element::Voltage { volts } => Some(volts),
+        Element::Inductor { .. } => Some(ElectricPotential::default()),
+        _ => None,
+    }
+}
+
 impl Constraints {
     /// Only independent ideal-source loops need a parse-time diagnostic on the MNA path.
     /// Keep the reduced topology out of controlled-source decks.
     pub fn general(nodes: usize, parts: &[Part]) -> Result<Self, VoltageError> {
         let mut links: Vec<_> = (0..nodes).collect();
         for p in parts {
-            if matches!(p.element, Element::Voltage { .. })
+            if ideal_volts(p.element).is_some()
                 && !connectivity::join(&mut links, p.positive, p.negative)
             {
                 return Forest::compile(nodes, parts, &[]).map(|_| Self::General);

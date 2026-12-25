@@ -4,7 +4,7 @@ mod front;
 mod kernel;
 mod order;
 mod session;
-pub(super) mod sparse;
+pub(in crate::analysis) mod sparse;
 mod sweep;
 
 use super::{MnaError, MnaOptions, MnaPoint, System};

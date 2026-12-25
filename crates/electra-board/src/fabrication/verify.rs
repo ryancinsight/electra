@@ -411,7 +411,7 @@ fn compare_assembly(package: &Package, expected: &BoardSnapshot, differences: &m
                 && actual.reference == component.reference
                 && actual.value == token(&component.value)
                 && actual.footprint == token(&component.footprint)
-                && actual.rotation_units.abs_diff(component.rotation_units) <= 1
+                && same_rotation(actual.rotation_units, component.rotation_units)
                 && actual.side == component.side
         });
         if let Some(index) = found {
@@ -431,6 +431,12 @@ fn compare_assembly(package: &Package, expected: &BoardSnapshot, differences: &m
 
 fn board_point(point: Point) -> Point {
     Point::new(point.x_nm, -point.y_nm)
+}
+/// Whether two angles in 0.0001° point the same way to within one unit.
+fn same_rotation(a: i64, b: i64) -> bool {
+    const TURN: i64 = 3_600_000;
+    let apart = (a.rem_euclid(TURN) - b.rem_euclid(TURN)).rem_euclid(TURN);
+    apart.min(TURN - apart) <= 1
 }
 fn token(value: &str) -> String {
     value.replace(' ', "_")

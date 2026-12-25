@@ -37,6 +37,14 @@ pub(super) struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub fn new(c: &'a Circuit, swept: Option<usize>) -> Result<Self, SolveError> {
+        // The reduced solver has no branch unknown for an inductor's ideal
+        // short; fail closed instead of dropping it (see Circuit::requires_mna).
+        if c.parts
+            .iter()
+            .any(|p| matches!(p.element, Element::Inductor { .. }))
+        {
+            return Err(SolveError::InvalidInput);
+        }
         let (fixed, branches, rhs, coupled) = match &c.constraints {
             Constraints::General => return Err(SolveError::InvalidInput),
             Constraints::Grounded(fixed) => (

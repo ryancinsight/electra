@@ -1,0 +1,234 @@
+//! Regressions and fail-closed checks for switched-linear zero-drop diodes and periodic steady state.
+use electra_circuit::{
+    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    transient::{
+        Capacitance, Inductance, Time,
+        circuit::{CircuitError, GROUND, SwitchedNetlist},
+    },
+};
+
+fn ohm(v: f64) -> ElectricalImpedance {
+    ElectricalImpedance::from_base(v)
+}
+fn volt(v: f64) -> ElectricPotential {
+    ElectricPotential::from_base(v)
+}
+fn amp(v: f64) -> ElectricCurrent {
+    ElectricCurrent::from_base(v)
+}
+fn farad(v: f64) -> Capacitance {
+    Capacitance::from_base(v)
+}
+fn henry(v: f64) -> Inductance {
+    Inductance::from_base(v)
+}
+fn sec(v: f64) -> Time {
+    Time::from_base(v)
+}
+
+#[test]
+fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
+    // 1. Two zero-drop diodes in antiparallel across a resting RC-RC node at 0 V, 10 V, and ULP-perturbed equilibrium.
+    for v_init in [0., 10., 10. + 1e-14, 10. - 1e-14] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, a, b] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(10.)).unwrap();
+        net.resistor(bus, a, ohm(100.)).unwrap();
+        net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+        net.diode(a, b, volt(0.), ohm(0.01)).unwrap();
+        net.diode(b, a, volt(0.), ohm(0.02)).unwrap();
+        net.capacitor(b, GROUND, farad(1e-9)).unwrap();
+        let c = net.prepare::<2>().unwrap();
+        let mut run = c.run([v_init, v_init]).unwrap();
+        let mut events = 0usize;
+        run.advance(&c.gates(&[]), sec(1e-2), |_| events += 1)
+            .unwrap();
+        assert_eq!(events, 1, "expected single settled step at v_init={v_init}");
+        let tol = if v_init == 0. { 1e-9 } else { 1e-12 };
+        for v in run.state() {
+            assert!(
+                (v - 10.).abs() < tol,
+                "v_init={v_init} state={:?}",
+                run.state()
+            );
+        }
+    }
+
+    // 2. Two series zero-drop diodes meeting at a node without storage, at rest at 0 V and 12 V.
+    for (v1, v2) in [(0., 0.), (5., 5.), (12., 12.)] {
+        let mut net = SwitchedNetlist::new();
+        let [a, b, c_n] = [(); 3].map(|()| net.node());
+        net.capacitor(a, GROUND, farad(1e-6)).unwrap();
+        net.diode(a, b, volt(0.), ohm(0.1)).unwrap();
+        net.diode(b, c_n, volt(0.), ohm(0.2)).unwrap();
+        net.capacitor(c_n, GROUND, farad(1e-6)).unwrap();
+        let c = net.prepare::<2>().unwrap();
+        let mut run = c.run([v1, v2]).unwrap();
+        let mut events = 0usize;
+        run.advance(&c.gates(&[]), sec(1e-3), |_| events += 1)
+            .unwrap();
+        assert_eq!(events, 1);
+        assert!((run.state()[0] - v1).abs() < 1e-12);
+        assert!((run.state()[1] - v2).abs() < 1e-12);
+    }
+
+    // 3. Full bridge of four zero-drop diodes on an idle secondary winding while primary operates.
+    {
+        let mut net = SwitchedNetlist::new();
+        let [rail, swing, hot, a, b, plus] = [(); 6].map(|()| net.node());
+        net.voltage(rail, GROUND, volt(51.3)).unwrap();
+        let high = net
+            .limited_switch(rail, swing, ohm(5e-3), amp(0.703))
+            .unwrap();
+        net.capacitor(swing, hot, farad(0.318e-6)).unwrap();
+        let l1 = net.inductor(hot, GROUND, henry(7.66e-6)).unwrap();
+        let l2 = net.inductor(a, b, henry(2.26e-6)).unwrap();
+        net.couple(l1, l2, Dimensionless::from_base(0.356)).unwrap();
+        for (p, n, on) in [
+            (a, plus, 0.028),
+            (b, plus, 0.0037),
+            (GROUND, a, 0.108),
+            (GROUND, b, 0.218),
+        ] {
+            net.diode(p, n, volt(0.), ohm(on)).unwrap();
+        }
+        net.capacitor(plus, GROUND, farad(0.229e-6)).unwrap();
+        net.resistor(plus, GROUND, ohm(41.9)).unwrap();
+        let c = net.prepare::<4>().unwrap();
+        let off = c.advance(&c.gates(&[]), [0.; 4], sec(20e-6)).unwrap();
+        for s in off {
+            assert!(s.abs() < 1e-12);
+        }
+        c.advance(&c.gates(&[high]), [0.; 4], sec(20e-6)).unwrap();
+    }
+
+    // 4. Two zero-drop diodes clamped around an inductor/capacitor reaching post-pulse zero rest.
+    {
+        let mut net = SwitchedNetlist::new();
+        let [bus, a, b] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(10.)).unwrap();
+        let sw = net.switch(bus, a, ohm(0.01)).unwrap();
+        net.inductor(a, b, henry(1e-6)).unwrap();
+        net.diode(GROUND, a, volt(0.), ohm(0.05)).unwrap();
+        net.diode(b, GROUND, volt(0.), ohm(0.05)).unwrap();
+        net.capacitor(b, GROUND, farad(1e-6)).unwrap();
+        let c = net.prepare::<2>().unwrap();
+        let mut run = c.run([0., 0.]).unwrap();
+        run.advance(&c.gates(&[sw]), sec(1e-6), |_| {}).unwrap();
+        run.advance(&c.gates(&[]), sec(1e-3), |_| {}).unwrap();
+        for s in run.state() {
+            assert!(s.abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn genuine_excessive_switching_and_interrupted_current_fail_closed() {
+    // Undamped high-frequency LC oscillator with antiparallel zero-drop diodes:
+    // ~159 MHz ring over 1 ms exceeds MAX_EVENTS (4096) legitimately and must return Events.
+    let mut net = SwitchedNetlist::new();
+    let [a, b] = [(); 2].map(|()| net.node());
+    net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+    net.inductor(b, GROUND, henry(1e-9)).unwrap();
+    net.diode(a, b, volt(0.), ohm(1e-3)).unwrap();
+    net.diode(b, a, volt(0.), ohm(1e-3)).unwrap();
+    let c = net.prepare::<2>().unwrap();
+    let err = c.advance(&c.gates(&[]), [5., 0.], sec(1e-3)).unwrap_err();
+    assert_eq!(err, CircuitError::Events);
+
+    // Opening a live inductor with no freewheeling path must fail closed with InterruptedCurrent.
+    let mut net = SwitchedNetlist::new();
+    let [bus, a] = [(); 2].map(|()| net.node());
+    net.voltage(bus, GROUND, volt(10.)).unwrap();
+    let sw = net.switch(bus, a, ohm(0.1)).unwrap();
+    net.inductor(a, GROUND, henry(1e-3)).unwrap();
+    let c = net.prepare::<1>().unwrap();
+    let mut run = c.run([0.]).unwrap();
+    run.advance(&c.gates(&[sw]), sec(1e-4), |_| {}).unwrap();
+    let err = run.advance(&c.gates(&[]), sec(1e-4), |_| {}).unwrap_err();
+    assert_eq!(err, CircuitError::InterruptedCurrent);
+}
+
+#[test]
+fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
+    // Slow-RC buck converter (tau = 0.2 s, T = 10 us -> 20,000 periods/tau):
+    // all starts including displaced negative/high-voltage states converge to the same fixed point.
+    {
+        let mut net = SwitchedNetlist::new();
+        let (bus, swing, out) = (net.node(), net.node(), net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let gate = net.switch(bus, swing, ohm(1e-3)).unwrap();
+        net.diode(GROUND, swing, volt(0.7), ohm(1e-3)).unwrap();
+        net.inductor(swing, out, henry(20e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(200e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(1000.)).unwrap();
+        let c = net.prepare::<2>().unwrap();
+        let pattern = [(c.gates(&[gate]), sec(2.5e-6)), (c.gates(&[]), sec(7.5e-6))];
+        let reference = c.periodic(&pattern, [0., 0.]).unwrap();
+        for start in [[5., 0.], [100., 50.], [-2., 0.]] {
+            let orbit = c.periodic(&pattern, start).unwrap();
+            assert!(orbit.closure() < 1e-9);
+            for (got, want) in orbit.intervals()[0]
+                .start
+                .iter()
+                .zip(reference.intervals()[0].start)
+            {
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "start={start:?} got={got} want={want}"
+                );
+            }
+        }
+    }
+
+    // Flyback converter with coupled transformer and RCD clamp: converges from displaced starts.
+    {
+        let mut net = SwitchedNetlist::new();
+        let (bus, drain, hot, out, clamp) =
+            (net.node(), net.node(), net.node(), net.node(), net.node());
+        net.voltage(bus, GROUND, volt(24.)).unwrap();
+        let primary = net.inductor(bus, drain, henry(50e-6)).unwrap();
+        let secondary = net.inductor(GROUND, hot, henry(200e-6)).unwrap();
+        net.couple(primary, secondary, Dimensionless::from_base(0.995))
+            .unwrap();
+        let gate = net.switch(drain, GROUND, ohm(5e-3)).unwrap();
+        net.diode(hot, out, volt(0.7), ohm(0.02)).unwrap();
+        net.diode(drain, clamp, volt(0.7), ohm(0.05)).unwrap();
+        net.capacitor(clamp, GROUND, farad(1e-6)).unwrap();
+        net.resistor(clamp, bus, ohm(500.)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(50.)).unwrap();
+        let c = net.prepare::<4>().unwrap();
+        let pattern = [(c.gates(&[gate]), sec(5e-6)), (c.gates(&[]), sec(5e-6))];
+        let reference = c.periodic(&pattern, [0., 0., 0., 0.]).unwrap();
+        for start in [[10., 10., 0., 0.], [24., 48., 1., 0.], [100., 100., 0., 0.]] {
+            let orbit = c.periodic(&pattern, start).unwrap();
+            assert!(orbit.closure() < 1e-9);
+            for (got, want) in orbit.intervals()[0]
+                .start
+                .iter()
+                .zip(reference.intervals()[0].start)
+            {
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "start={start:?} got={got} want={want}"
+                );
+            }
+        }
+    }
+
+    // Fail-closed: an ideal voltage source directly across an inductor ramps current forever
+    // (`Phi = I`, `b != 0`), so no periodic orbit exists and `periodic` returns `CircuitError::Periodic`.
+    {
+        let mut net = SwitchedNetlist::new();
+        let bus = net.node();
+        net.voltage(bus, GROUND, volt(5.)).unwrap();
+        net.inductor(bus, GROUND, henry(1e-3)).unwrap();
+        let c = net.prepare::<1>().unwrap();
+        let pattern = [(c.gates(&[]), sec(1e-5))];
+        let Err(err) = c.periodic(&pattern, [0.]) else {
+            panic!("ramping inductor across ideal source must not converge to a periodic orbit");
+        };
+        assert_eq!(err, CircuitError::Periodic);
+    }
+}

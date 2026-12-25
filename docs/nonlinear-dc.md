@@ -1,6 +1,6 @@
-# Nonlinear DC analysis
+# Nonlinear DC, small-signal AC and transient analysis
 
-`nonlinear::NonlinearCircuit` connects diodes and transistors to the nodes of a parsed deck and solves the DC bias or a transfer curve. The [device models](semiconductor-models.md) come from `electra_circuit::semiconductor`. Decks have no device cards yet, so the devices are added in Rust.
+`nonlinear::NonlinearCircuit` connects diodes and transistors to the nodes of a parsed deck and solves the DC bias, transfer curves, operating-point small-signal AC frequency sweeps, and companion transient waveforms. The [device models](semiconductor-models.md) come from `electra_circuit::semiconductor`. Decks do not parse `.model`, `D`, `Q` or `M` cards yet, so semiconductor instances are added in Rust while linear `R`, `C`, `L`, `V`, `I`, controlled sources and transient waveforms (`SIN`, `PULSE`, `PWL`) come from `parse`.
 
 ```rust
 let mut stage = NonlinearCircuit::new(parse(deck)?);
@@ -49,9 +49,14 @@ A square grid of 0.1 Ω resistors with a diode of 0.2 Ω from every node to the 
 
 ngspice 42 took 36 s for the grid of 10,000 nodes on the same two-core machine, and about as long as Electra for the small ones. Its default tolerances are 1e-3, against 1e-10 here.
 
+## Small-signal AC and companion transient analysis
+
+- **Small-signal AC (`NonlinearCircuit::small_signal`)**: linearizes conductances and differential charges (`DiodeModel` depletion and transit capacitance including the series-resistance pole, `Bipolar` `C_be`, `C_trans`, `C_bc` inner/outer, and `PowerMosfet` `C_gs`, `C_gd`, `C_ds`) together with linear `R`, `C`, `L` and controlled sources at the converged DC operating point. Complex MNA frequency sweeps verify physical KCL and branch-voltage residuals (`crates/electra-circuit/tests/small_signal_ac.rs`).
+- **Companion transient (`NonlinearCircuit::transient` and `transient_with`)**: integrates linear `C`/`L` and semiconductor depletion/transit charges via charge-conserving Backward Euler (at discontinuous waveform jumps) and Trapezoidal steps with Newton-Raphson damping/continuation, reusing `direct::sparse::Replay` and checking KCL and branch-voltage residuals (`crates/electra-circuit/tests/nonlinear_transient.rs`).
+
 ## Limits
 
 - Several solutions give the one that the iteration reaches first, which can be an unstable one. There is no way yet to prescribe a start.
 - An ideal junction directly across a source of several volts has no finite current. Give it its series resistance.
 - `leakage` puts 1 pS beside each junction, as GMIN does in SPICE. Zero gives the bare models.
-- Charges take no part in a DC analysis. Small-signal and transient analysis of these circuits are not available.
+- Charges take no part in a DC operating-point or sweep analysis (`operating_point`, `dc_sweep`); use `small_signal` or `transient` when reactive or stored-charge effects are required.

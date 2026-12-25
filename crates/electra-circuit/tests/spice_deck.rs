@@ -39,7 +39,7 @@ fn a_faulty_card_on_the_first_line_is_reported() {
         "Rload in out 1kk",
         "Rload in out {load}",
         "Cload in out -.5u",
-        ".tran 1n 1u",
+        ".ac dec 10 1 1k",
         "Rload out gnd",
         "Vin a b AC",
         "+ goes on",
@@ -77,6 +77,8 @@ fn source_cards_take_the_constant_part() {
         ("AC 1 90 DC 9", 9.),
         ("9000mV", 9.),
         ("AC 1", 0.),
+        ("SIN(0 1 1k)", 0.),
+        ("DC 0 PULSE(0 5 0 1n 1n 1u 2u)", 0.),
     ] {
         let circuit = parse(&format!("V1 in 0 {card}\n{DIVIDER}")).unwrap();
         assert!((volts(&circuit, "in") - want).abs() < 1e-12, "{card}");
@@ -96,8 +98,8 @@ fn source_cards_take_the_constant_part() {
         "AC 1 junk",
         "9A",
         "DC 9 AC 1A",
-        "SIN(0 1 1k)",
-        "DC 0 PULSE(0 5 0 1n 1n 1u 2u)",
+        "EXP(0 1)",
+        "SIN(0)",
     ] {
         let error = parse(&format!("V1 in 0 {card}\n{DIVIDER}")).unwrap_err();
         assert_eq!(error.line, 1, "{card}");

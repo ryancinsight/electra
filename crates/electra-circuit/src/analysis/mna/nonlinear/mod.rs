@@ -21,15 +21,18 @@
 //! assert!((1.9e-3..2.4e-3).contains(&collector.into_base()));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+mod ac;
 mod circuit;
 mod device;
 mod error;
 mod solve;
 mod sweep;
+mod tran;
 mod varied;
 
 use super::{MnaError, MnaOptions, MnaPoint};
 use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
+pub use ac::{AcExcitation, SmallSignal, SmallSignalPoint};
 pub use circuit::NonlinearCircuit;
 pub use error::NonlinearError;
 pub use sweep::{NonlinearSample, NonlinearSweep};

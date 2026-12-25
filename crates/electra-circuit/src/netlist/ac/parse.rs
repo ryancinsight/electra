@@ -76,6 +76,12 @@ fn parse(text: &str) -> Result<AcDeck, ParseError> {
             (b'R', Some(token)) => Unit::Ohm
                 .number(token)
                 .map_err(|e| ParseError::new(line, e))?,
+            (b'C', Some(token)) => Unit::Farad
+                .number(token)
+                .map_err(|e| ParseError::new(line, e))?,
+            (b'L', Some(token)) => Unit::Henry
+                .number(token)
+                .map_err(|e| ParseError::new(line, e))?,
             _ => value(token, line)?,
         };
         let element = match kind {

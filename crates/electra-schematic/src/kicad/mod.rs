@@ -60,6 +60,11 @@ impl<'a> Document<'a> {
 
     /// Replace one existing quoted property on one symbol. All other bytes
     /// pass through unchanged. Ambiguous selectors fail before writing.
+    ///
+    /// KiCad reads the `Reference` of a placed symbol from its sheet instance and not from the
+    /// property. With one instance, both change. The edit fails if the symbol has several, as on
+    /// a sheet that is used more than once or with an old instance of another project, and if
+    /// its instance table is empty.
     pub fn write_property(
         &self,
         id: &str,
@@ -88,7 +93,8 @@ impl<'a> Document<'a> {
                 return Err(invalid("ambiguous symbol"));
             }
         }
-        let mut body = symbol.ok_or_else(|| invalid("symbol not found"))?;
+        let properties = symbol.ok_or_else(|| invalid("symbol not found"))?;
+        let mut body = properties;
         let mut target = None;
         while let Some(node) = next(&mut body)? {
             if !node.starts_with('(') {
@@ -105,9 +111,34 @@ impl<'a> Document<'a> {
             }
         }
         let token = target.ok_or_else(|| invalid("property not found"))?;
-        let start = token.as_ptr() as usize - self.source.as_ptr() as usize;
-        out.write_all(&self.source.as_bytes()[..start])?;
-        out.write_all(replacement.as_bytes())?;
-        out.write_all(&self.source.as_bytes()[start + token.len()..])
+        let mut tokens = vec![token];
+        if self.kind == Kind::Schematic && key == "\"Reference\"" {
+            tokens.extend(instance_reference(properties)?);
+        }
+        tokens.sort_by_key(|token| token.as_ptr());
+        let mut done = 0;
+        for token in tokens {
+            let start = token.as_ptr() as usize - self.source.as_ptr() as usize;
+            out.write_all(&self.source.as_bytes()[done..start])?;
+            out.write_all(replacement.as_bytes())?;
+            done = start + token.len();
+        }
+        out.write_all(&self.source.as_bytes()[done..])
     }
+}
+
+/// Quoted reference in the only instance of a placed symbol, if it has an instance table.
+fn instance_reference(symbol: &str) -> Result<Option<&str>> {
+    let Some(mut scope) = field(symbol, "instances")? else {
+        return Ok(None);
+    };
+    for tag in ["project", "path", "reference"] {
+        scope = field(scope, tag)
+            .map_err(|_| invalid("the symbol has several instances"))?
+            .ok_or_else(|| invalid("the symbol instance has no reference"))?;
+    }
+    next(&mut scope)?
+        .filter(|token| token.starts_with('"'))
+        .map(Some)
+        .ok_or_else(|| invalid("expected quoted reference"))
 }

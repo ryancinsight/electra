@@ -1,20 +1,28 @@
-//! Row equilibration and real representation of complex admittance rows.
+//! Row equilibration and cached dense real LU blocks for complex admittance components.
+use super::scaling::{row_scale, scaled};
+use crate::PivotedLu;
+use electra_ac::{Complex64, ElectricPotential};
 use electra_circuit::AcSystem;
 use std::error::Error;
 
-pub(super) struct Block {
-    pub matrix: Vec<f64>,
-    pub rhs: Vec<f64>,
+pub(super) struct DenseBlock {
+    free: Vec<usize>,
+    scales: Vec<f64>,
+    factor: PivotedLu,
 }
 
-use super::scaling::{row_scale, scaled};
-impl Block {
-    pub fn new(system: &AcSystem, free: &[usize], slots: &[usize]) -> Result<Self, Box<dyn Error>> {
+impl DenseBlock {
+    pub fn prepare(
+        system: &AcSystem,
+        free: Vec<usize>,
+        slots: &[usize],
+    ) -> Result<Self, Box<dyn Error>> {
         let order = 2 * free.len();
         let mut matrix = vec![0.; order * order];
-        let mut rhs = vec![0.; order];
+        let mut scales = Vec::with_capacity(free.len());
         for (r, &i) in free.iter().enumerate() {
             let scale = row_scale(system, i)?;
+            scales.push(scale);
             for (j, y) in system.row(i) {
                 let c = slots[j];
                 let z = y.into_base();
@@ -22,15 +30,47 @@ impl Block {
                 let b = scaled(z.im, scale)?;
                 put(&mut matrix, order, r, c, a, b);
             }
-            let z = system
-                .currents()
-                .nth(i)
-                .expect("valid original node")
-                .into_base();
+        }
+        let factor = PivotedLu::from_values(order, matrix)?;
+        Ok(Self {
+            free,
+            scales,
+            factor,
+        })
+    }
+
+    pub fn order(&self) -> usize {
+        2 * self.free.len()
+    }
+
+    pub fn free(&self) -> &[usize] {
+        &self.free
+    }
+
+    pub fn solve_into(
+        &self,
+        currents: &[Complex64],
+        volts: &mut [ElectricPotential<Complex64>],
+        rhs: &mut [f64],
+        x: &mut [f64],
+    ) -> Result<(), Box<dyn Error>> {
+        let order = self.order();
+        debug_assert!(rhs.len() >= order && x.len() >= order);
+        let rhs = &mut rhs[..order];
+        let x = &mut x[..order];
+        for (r, (&i, &scale)) in self.free.iter().zip(&self.scales).enumerate() {
+            let z = currents[i];
             rhs[2 * r] = scaled(z.re, scale)?;
             rhs[2 * r + 1] = scaled(z.im, scale)?;
         }
-        Ok(Self { matrix, rhs })
+        self.factor.solve(rhs, x)?;
+        for (pair, &node) in x.chunks_exact(2).zip(&self.free) {
+            if !pair[0].is_finite() || !pair[1].is_finite() {
+                return Err("nonfinite AC voltage".into());
+            }
+            volts[node] = ElectricPotential::from_base(Complex64::new(pair[0], pair[1]));
+        }
+        Ok(())
     }
 }
 

@@ -67,6 +67,7 @@ impl<'a> Expansion<'a> {
                     nodes: [a, b],
                     value,
                     input,
+                    waveform,
                 } => {
                     let a = self.node(*a, base, model.nodes[*a]);
                     let b = self.node(*b, base, model.nodes[*b]);
@@ -85,6 +86,7 @@ impl<'a> Expansion<'a> {
                             b,
                             input,
                             value.get(&self.params[params..]),
+                            waveform.clone(),
                         )
                         .map_err(|msg| deck.error(card.at, msg))?;
                 }

@@ -1,6 +1,21 @@
 use super::{ParseError, number::magnitude};
-use crate::{Circuit, Element, LinearSweep, SweepError, SweepRange, analysis::sweep::SweepPlan};
+use crate::{
+    Circuit, Element, LinearSweep, SweepError, SweepRange, TranSpec, analysis::sweep::SweepPlan,
+};
 use aequitas::Quantity;
+
+/// Parse the values after a `.tran` head (or a `tran` control command)
+/// into a checked spec.
+pub(super) fn tran_spec(line: usize, values: &[&str]) -> Result<TranSpec, ParseError> {
+    let err = |message: String| ParseError::new(line, message);
+    let mut numbers = Vec::with_capacity(values.len());
+    for token in values {
+        numbers.push(
+            magnitude(token).ok_or_else(|| err(format!(".tran: invalid time value '{token}'")))?,
+        );
+    }
+    TranSpec::from_values(&numbers).map_err(err)
+}
 
 pub(super) fn parse_card(
     circuit: &Circuit,

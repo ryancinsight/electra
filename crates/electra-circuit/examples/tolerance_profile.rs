@@ -1,9 +1,15 @@
-//! Time a Monte Carlo run of a square resistor grid in which every resistor varies.
-//! Usage: tolerance_profile SIDE DRAWS [decks]. With `decks` each draw reads a new deck and
-//! solves it on its own, which is the only way without a study.
+//! Time Monte Carlo runs of a resistor grid and a nonlinear BJT/diode chain.
+//! Usage:
+//!   tolerance_profile SIDE DRAWS [decks]
+//!   tolerance_profile bjt DRAWS
 use electra_circuit::nonlinear::NonlinearCircuit;
+use electra_circuit::semiconductor::{
+    Bipolar, BipolarSpec, DiodeModel, JunctionDiode, ThermodynamicTemperature,
+};
 use electra_circuit::tolerance::{Spread, Study};
-use electra_circuit::{Dimensionless, direct::SparseLu, parse};
+use electra_circuit::{
+    Dimensionless, ElectricCurrent, ElectricalImpedance, direct::SparseLu, parse,
+};
 use std::{env, error::Error, fmt::Write, time::Instant};
 
 /// Deck of the grid with a factor on each resistor, and the number of resistors.
@@ -28,10 +34,53 @@ fn grid(side: usize, mut factor: impl FnMut() -> f64) -> Result<(String, usize),
     Ok((deck, count))
 }
 
+fn run_bjt_study(draws: usize) -> Result<(), Box<dyn Error>> {
+    let deck = "VCC vcc 0 12\nVIN in 0 0.7\nR1 vcc c 1k\nRB in b 10k\nRE e 0 100\n";
+    let bjt_spec = BipolarSpec {
+        saturation: ElectricCurrent::from_base(1e-14),
+        ..Default::default()
+    };
+    let temp = ThermodynamicTemperature::from_base(300.15);
+    let bjt = Bipolar::new(&bjt_spec, temp).ok_or("bjt")?;
+    let diode = DiodeModel::new(
+        JunctionDiode::new(
+            ElectricCurrent::from_base(1e-12),
+            Dimensionless::from_base(1.5),
+            temp,
+        )
+        .ok_or("diode")?,
+    )
+    .with_series(ElectricalImpedance::from_base(0.5))
+    .ok_or("series")?;
+
+    let mut net = NonlinearCircuit::new(parse(deck)?);
+    net.bipolar("Q1", ["c", "b", "e"], &bjt)?;
+    net.diode("D1", ["c", "e"], &diode)?;
+
+    let mut study = Study::new(&net, Default::default());
+    study.vary(&["VIN"], Dimensionless::from_base(0.99), Spread::Uniform)?;
+    study.vary(&["RB"], Dimensionless::from_base(0.95), Spread::Uniform)?;
+    study.vary(&["R1"], Dimensionless::from_base(0.95), Spread::Uniform)?;
+    let probe = study.voltage("c")?;
+
+    let start = Instant::now();
+    let samples = study.monte_carlo(1, draws)?;
+    println!(
+        "bjt+diode ({draws} draws, wide pivot-reordering swing): {:.1} us per draw, mean V(c)={:.6} V",
+        per_draw(start, draws),
+        samples.mean(probe).into_base()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
-    let side: usize = args.next().ok_or("side of the grid")?.parse()?;
+    let first = args.next().ok_or("side of the grid or `bjt`")?;
     let draws: usize = args.next().ok_or("number of draws")?.parse()?;
+    if first == "bjt" {
+        return run_bjt_study(draws);
+    }
+    let side: usize = first.parse()?;
     let corner = format!("n{0}_{0}", side - 1);
     let (deck, count) = grid(side, || 1.)?;
     let mean = if args.next().is_some() {
