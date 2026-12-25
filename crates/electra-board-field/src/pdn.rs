@@ -2,7 +2,7 @@
 use electra_ac::{
     Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance, Length,
     conductor::{ConductorError, ImpedancePerLength, Metal, RoundWire, Tube},
-    pdn::{BankError, SeriesCapacitor},
+    pdn::{BankError, CapacitorBranch, SeriesCapacitor},
 };
 
 use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
@@ -158,36 +158,62 @@ impl ViaPair {
     }
 }
 
-/// Add one dedicated power/return via pair to a capacitor's ESR and ESL.
+/// A capacitor in series with its own power/return via pair, as a branch of a
+/// [`CapacitorBank`](electra_ac::pdn::CapacitorBank).
 ///
-/// Both are constant in [`SeriesCapacitor`], so the via pair adds the resistance of uniform
-/// current and the inductance of the field outside its copper.
+/// The branch has the skin effect of the vias at every frequency. Any other branch type can
+/// take the place of the capacitor, such as one with dielectric loss:
+///
+/// ```
+/// use electra_ac::{Capacitance, Dimensionless, ElectricalImpedance, Frequency, Inductance, Length};
+/// use electra_ac::{ThermodynamicTemperature, conductor::Metal, dielectric::DielectricLoss, pdn::*};
+/// use electra_board_field::pdn::{PlacedCapacitor, ViaPair};
+/// let (hz, mm) = (Frequency::from_base, |v: f64| Length::from_base(v * 1e-3));
+/// let copper = Metal::annealed_copper(ThermodynamicTemperature::from_base(293.15))?;
+/// let vias = ViaPair::new(mm(1.6), mm(0.2), mm(0.02), mm(1.), copper)?;
+/// let part = SeriesCapacitor::new(Capacitance::from_base(100e-9),
+///     ElectricalImpedance::from_base(0.01), Inductance::from_base(0.5e-9))?;
+/// let loss = DielectricLoss::new(Dimensionless::from_base(0.015), hz(1e3), [hz(1.), hz(1e10)])?;
+/// let branches = [PlacedCapacitor::new(DissipativeCapacitor::new(part, loss), vias)];
+/// let port = CapacitorBank::of(&branches).at(hz(1e8))?;
+/// # assert!(matches!(port, PortImpedance::Finite(z) if z.into_base().re > 0.023));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedCapacitor<B = SeriesCapacitor> {
+    part: B,
+    vias: ViaPair,
+}
+
+impl<B: CapacitorBranch> PlacedCapacitor<B> {
+    /// Connect a capacitor through a via pair of its own.
+    pub fn new(part: B, vias: ViaPair) -> Self {
+        Self { part, vias }
+    }
+}
+
+impl<B: CapacitorBranch> CapacitorBranch for PlacedCapacitor<B> {
+    fn impedance(self, frequency: Frequency) -> Result<ElectricalImpedance<Complex64>, BankError> {
+        let vias = self.vias.impedance(frequency);
+        Ok(self.part.impedance(frequency)? + vias.map_err(|_| BankError::DynamicRange)?)
+    }
+}
+
+/// Connect a capacitor with constant ESR and ESL through a via pair of its own.
+///
+/// Values so large that the constant part of the vias vanishes beside them are an error.
 pub fn placed_capacitor(
     capacitance: Capacitance,
     component_esr: ElectricalImpedance,
     component_esl: Inductance,
     connection: ViaPair,
-) -> Result<SeriesCapacitor, PdnError> {
-    SeriesCapacitor::new(capacitance, component_esr, component_esl)
+) -> Result<PlacedCapacitor, PdnError> {
+    let part = SeriesCapacitor::new(capacitance, component_esr, component_esl)
         .map_err(|_| PdnError::Component)?;
-    let resistance = component_esr.into_base() + connection.resistance.into_base();
-    let inductance = component_esl.into_base() + connection.inductance.into_base();
-    if !resistance.is_finite()
-        || !inductance.is_finite()
-        || resistance == component_esr.into_base()
-        || inductance == component_esl.into_base()
+    if component_esr + connection.resistance == component_esr
+        || component_esl + connection.inductance == component_esl
     {
         return Err(PdnError::DynamicRange);
     }
-    SeriesCapacitor::new(
-        capacitance,
-        ElectricalImpedance::from_base(resistance),
-        Inductance::from_base(inductance),
-    )
-    .map_err(|error| match error {
-        BankError::DynamicRange | BankError::Frequency => PdnError::DynamicRange,
-        BankError::Capacitance | BankError::Resistance | BankError::Inductance => {
-            PdnError::Component
-        }
-    })
+    Ok(PlacedCapacitor::new(part, connection))
 }

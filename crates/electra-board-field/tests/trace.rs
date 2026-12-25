@@ -215,6 +215,12 @@ fn rejects_impossible_cross_sections() {
         SeriesLoop::new(track, &[plane], iron.unwrap(), Frequency::from_base(1e6)).unwrap_err(),
         TraceError::Magnetic
     );
+    // Copper is slightly diamagnetic, and older tables round the vacuum value.
+    for permeability in [0.999_994 * 1.256_637_061_27e-6, 4e-7 * std::f64::consts::PI] {
+        let near = MagneticPermeability::from_base(permeability);
+        let metal = Metal::magnetic(copper.conductivity(), near).unwrap();
+        assert!(SeriesLoop::new(track, &[plane], metal, Frequency::from_base(1e6)).is_ok());
+    }
     assert_eq!(series(track, &[], 1e6).unwrap_err(), TraceError::Geometry);
     assert_eq!(
         series(track, &[bar(0., 0., 35.)], 1e6).unwrap_err(),
