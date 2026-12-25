@@ -435,6 +435,10 @@ impl CapacitanceCurve {
         pieces: usize,
     ) -> Result<Self, CircuitError> {
         let peak = peak.into_base();
+        // The other sign turns the body diode on.
+        if part.channel().sign() * peak <= 0. {
+            return Err(CircuitError::Component);
+        }
         let range = [peak.min(0.), peak.max(0.)].map(ElectricPotential::from_base);
         Self::fitted(range, pieces, |v| {
             let charge = |point: Option<ChargePoint>| point.map(|p| p.charge.into_base());

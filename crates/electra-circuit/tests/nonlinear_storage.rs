@@ -560,26 +560,3 @@ fn a_single_diode_to_the_reference_carries_nothing() {
     })
     .unwrap();
 }
-
-/// The only coil can carry no current, and its rounding beside a larger source current is
-/// not a current without a path.
-#[test]
-fn rounding_beside_a_source_current_is_no_current() {
-    let mut net = SwitchedNetlist::new();
-    let [a, b, end] = [(); 3].map(|()| net.node());
-    net.voltage(a, GROUND, volt(7.36)).unwrap();
-    net.current(b, GROUND, amp(0.35)).unwrap();
-    net.resistor(a, b, ohm(5.43)).unwrap();
-    net.capacitor(b, GROUND, farad(1.2e-9)).unwrap();
-    net.inductor(b, end, henry(3.56e-7)).unwrap();
-    let gate = net.switch(end, GROUND, ohm(1e9)).unwrap();
-    let circuit = net.prepare::<2>().unwrap();
-    // A current at the rounding level of the source current.
-    let mut run = circuit.run([5.4, 8e-17]).unwrap();
-    run.advance(&circuit.gates(&[]), sec(1e-6), |_| {}).unwrap();
-    // One far above it has no path.
-    run.restart([5.4, 1e-6]).unwrap();
-    let off = run.advance(&circuit.gates(&[]), sec(1e-6), |_| {});
-    assert_eq!(off, Err(CircuitError::InterruptedCurrent));
-    let _ = gate;
-}

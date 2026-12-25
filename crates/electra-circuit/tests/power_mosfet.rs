@@ -384,5 +384,13 @@ fn output_curve_holds_the_charges_of_the_part() {
             "{got:e} F against {want:e} F at {v} V"
         );
     }
-    assert!(CapacitanceCurve::output(&part, volt(f64::NAN), 20).is_err());
+    let channel = PowerMosfetSpec {
+        polarity: Polarity::P,
+        ..spec(true)
+    };
+    let mirrored = PowerMosfet::new(&channel, body(t, 3e-3), t).unwrap();
+    for (part, peak) in [(&part, f64::NAN), (&part, -60.), (&mirrored, 60.)] {
+        assert!(CapacitanceCurve::output(part, volt(peak), 20).is_err());
+    }
+    assert!(CapacitanceCurve::output(&mirrored, volt(-60.), 20).is_ok());
 }

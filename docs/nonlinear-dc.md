@@ -47,7 +47,7 @@ A square grid of 0.1 Ω resistors with a diode of 0.2 Ω from every node to the 
 | 1,600 | 1,130 ms | 220 ms |
 | 10,000 | 11,100 ms | 3,570 ms |
 
-ngspice 42 took 36 s for the grid of 10,000 nodes on the same two-core machine, as long as Electra for 1,600 nodes and about a quarter of its time for 100. Its default tolerances are 1e-3, against 1e-10 here.
+ngspice 42 took 36 s for the grid of 10,000 nodes on the same two-core machine, somewhat longer than Electra for 1,600 nodes and about 40 % of its time for 100. Its default tolerances are 1e-3, against 1e-10 here.
 
 ## Charges
 
