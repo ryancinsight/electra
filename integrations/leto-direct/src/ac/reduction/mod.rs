@@ -4,7 +4,7 @@ mod core;
 mod recovery;
 mod row_pivot;
 use super::{
-    pivot,
+    pivot, residual,
     scaling::{quotient, row_scale, scaled},
 };
 use core::CoreBlock;
@@ -110,12 +110,34 @@ impl ReductionFactor {
         &self.free
     }
 
+    /// Size in real numbers, without the edges of the few rows that changed places.
+    pub(super) fn size(&self) -> usize {
+        let core: usize = self.core.iter().map(CoreBlock::size).sum();
+        let row = 2 + (size_of::<ForwardOp>() + size_of::<Recovery>()) / size_of::<f64>();
+        core + self.free.len() * row
+    }
+
     pub(super) fn max_dense_order(&self) -> usize {
         self.max_dense_order
     }
 
     pub(super) fn max_band_order(&self) -> usize {
         self.max_band_order
+    }
+
+    /// Whether the rounding of the voltages can matter for a node.
+    pub(super) fn in_doubt(
+        &self,
+        system: &AcSystem,
+        volts: &[ElectricPotential<Complex64>],
+    ) -> bool {
+        let changed = self.recovery.iter().filter_map(Recovery::changed).flatten();
+        let core = self.core.iter().flat_map(CoreBlock::nodes).copied();
+        let others = changed.chain(core).map(|slot| self.free[slot]);
+        self.recovery
+            .iter()
+            .any(|step| step.in_doubt(&self.free, &self.scales, volts))
+            || residual::in_doubt(system, others, volts)
     }
 
     pub(super) fn prepare(
@@ -245,7 +267,7 @@ impl ReductionFactor {
 
     pub(super) fn solve_into(
         &self,
-        currents: &[Complex64],
+        currents: impl Fn(usize) -> Complex64,
         volts: &mut [ElectricPotential<Complex64>],
         rhs_buf: &mut [PhasorSum],
         dense_rhs: &mut [f64],
@@ -257,7 +279,7 @@ impl ReductionFactor {
         let rhs_buf = &mut rhs_buf[..n];
         for ((dst, &node), &scale) in rhs_buf.iter_mut().zip(&self.free).zip(&self.scales) {
             *dst = PhasorSum::default();
-            let z = currents[node];
+            let z = currents(node);
             dst.add(Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?));
         }
         for op in &self.forward {

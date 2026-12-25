@@ -49,7 +49,7 @@ impl DenseBlock {
 
     pub fn solve_into(
         &self,
-        currents: &[Complex64],
+        currents: impl Fn(usize) -> Complex64,
         volts: &mut [ElectricPotential<Complex64>],
         rhs: &mut [f64],
         x: &mut [f64],
@@ -59,7 +59,7 @@ impl DenseBlock {
         let rhs = &mut rhs[..order];
         let x = &mut x[..order];
         for (r, (&i, &scale)) in self.free.iter().zip(&self.scales).enumerate() {
-            let z = currents[i];
+            let z = currents(i);
             rhs[2 * r] = scaled(z.re, scale)?;
             rhs[2 * r + 1] = scaled(z.im, scale)?;
         }

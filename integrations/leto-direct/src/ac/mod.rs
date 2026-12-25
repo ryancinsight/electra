@@ -19,6 +19,15 @@ use tree::TreeFactor;
 /// Corrections for one frequency. Each one gains several digits, so two are usually enough.
 const MOST_CORRECTIONS: usize = 4;
 
+/// Largest component with a dense factor. Each voltage has two real unknowns.
+const DENSE_LIMIT: usize = PivotedLu::MAX_ORDER / 2;
+
+/// A smaller dense block takes so little time that its factor is not worth its memory.
+const LEAST_KEPT: usize = 32;
+
+/// Real numbers in the kept factors, 128 MiB. A component beyond that is factored again.
+const MOST_KEPT: usize = 1 << 24;
+
 /// Part of the current tolerance that needs no further correction.
 const SETTLED: f64 = 1e-3;
 
@@ -61,6 +70,15 @@ impl ComponentFactor {
             Self::Dense(b) => b.free(),
             Self::Tree(t) => t.free(),
             Self::Reduction(r) => r.free(),
+        }
+    }
+
+    /// Size in real numbers.
+    fn size(&self) -> usize {
+        match self {
+            Self::Dense(b) => b.order().pow(2),
+            Self::Tree(t) => t.size(),
+            Self::Reduction(r) => r.size(),
         }
     }
 }
@@ -119,16 +137,16 @@ impl SolverScratch {
 pub struct Prepared {
     factors: Vec<ComponentFactor>,
     scratch: SolverScratch,
+    nodes: usize,
 }
 
 impl Prepared {
     /// Assemble and factor the admittance system of `deck` at `frequency`.
     pub fn new(deck: &AcDeck, frequency: Frequency) -> Result<Self, Box<dyn Error>> {
         let system = deck.assemble(frequency)?;
-        let dense_limit = PivotedLu::MAX_ORDER / 2;
         let mut factors = Vec::new();
-        components::visit(deck, &system, dense_limit, |free, slots| {
-            if free.len() > dense_limit {
+        components::visit(deck, &system, DENSE_LIMIT, |free, slots| {
+            if free.len() > DENSE_LIMIT {
                 if let Some(tree) = TreeFactor::try_prepare(&system, free, slots)? {
                     factors.push(ComponentFactor::Tree(tree));
                 } else {
@@ -136,7 +154,7 @@ impl Prepared {
                         &system,
                         free,
                         slots,
-                        dense_limit,
+                        DENSE_LIMIT,
                     )?));
                 }
                 return Ok(());
@@ -149,22 +167,30 @@ impl Prepared {
             Ok(())
         })?;
         let scratch = SolverScratch::new(&factors);
-        Ok(Self { factors, scratch })
+        Ok(Self {
+            factors,
+            scratch,
+            nodes: deck.nodes().len(),
+        })
     }
 
     /// Solve for free-node voltages given `currents`, reusing cached factors and scratch buffers.
-    /// Prescribed entries in `volts` are left untouched.
+    /// Both slices have one entry for each node of the deck. Prescribed entries in `volts` are
+    /// left untouched.
     pub fn solve_currents(
         &mut self,
-        currents: &[Complex64],
+        currents: &[ElectricCurrent<Complex64>],
         volts: &mut [ElectricPotential<Complex64>],
     ) -> Result<(), Box<dyn Error>> {
-        self.solve_selected(currents, volts, None)
+        if [currents.len(), volts.len()] != [self.nodes; 2] {
+            return Err("AC solve needs one current and one voltage for each node".into());
+        }
+        self.solve_selected(|i| currents[i].into_base(), volts, None)
     }
 
     fn solve_selected(
         &mut self,
-        currents: &[Complex64],
+        currents: impl Fn(usize) -> Complex64 + Copy,
         volts: &mut [ElectricPotential<Complex64>],
         settled: Option<&[bool]>,
     ) -> Result<(), Box<dyn Error>> {
@@ -199,54 +225,112 @@ impl Prepared {
         Ok(())
     }
 
+    /// Factor and solve each component, and keep the factors that a correction is likely to
+    /// need. A deck that balances at once then has only one factor in memory at a time.
     fn prepare_and_solve(
         deck: &AcDeck,
         system: &AcSystem,
-        currents: &[Complex64],
+        currents: impl Fn(usize) -> Complex64 + Copy,
         volts: &mut [ElectricPotential<Complex64>],
     ) -> Result<Self, Box<dyn Error>> {
-        let dense_limit = PivotedLu::MAX_ORDER / 2;
-        let mut factors = Vec::new();
-        let mut scratch = SolverScratch {
-            phasor_rhs: Vec::new(),
-            dense_rhs: Vec::new(),
-            dense_x: Vec::new(),
-            band_rhs: Vec::new(),
+        let mut prepared = Self {
+            factors: Vec::new(),
+            scratch: SolverScratch::new(&[]),
+            nodes: deck.nodes().len(),
         };
-        components::visit(deck, system, dense_limit, |free, slots| {
-            if free.len() > dense_limit {
-                if let Some(tree) = TreeFactor::try_prepare(system, free, slots)? {
-                    scratch.ensure(tree.len(), 0, 0);
-                    if tree.solve_into(currents, volts, &mut scratch.phasor_rhs)? {
-                        factors.push(ComponentFactor::Tree(tree));
-                        return Ok(());
-                    }
+        let unknown = deck.boundary().iter().filter(|v| v.is_none()).count();
+        components::visit(deck, system, DENSE_LIMIT, |free, slots| {
+            let factor = prepared.solve_component(system, currents, free, slots, volts)?;
+            let keep = match &factor {
+                ComponentFactor::Tree(tree) => tree.in_doubt(volts),
+                ComponentFactor::Dense(_) if free.len() < LEAST_KEPT => false,
+                ComponentFactor::Dense(_) => {
+                    residual::in_doubt(system, free.iter().copied(), volts)
                 }
-                let red = ReductionFactor::prepare(system, free, slots, dense_limit)?;
-                scratch.ensure(red.free_len(), red.max_dense_order(), red.max_band_order());
-                red.solve_into(
-                    currents,
-                    volts,
-                    &mut scratch.phasor_rhs,
-                    &mut scratch.dense_rhs,
-                    &mut scratch.dense_x,
-                    &mut scratch.band_rhs,
-                )?;
-                factors.push(ComponentFactor::Reduction(red));
-                return Ok(());
+                // The rows that a single component replaces took more memory than its factor.
+                ComponentFactor::Reduction(reduced) => {
+                    free.len() == unknown || reduced.in_doubt(system, volts)
+                }
+            };
+            if keep {
+                prepared.keep(factor);
             }
-            let block = DenseBlock::prepare(system, free.to_vec(), slots)?;
-            scratch.ensure(0, block.order(), 0);
-            block.solve_into(
-                currents,
-                volts,
-                &mut scratch.dense_rhs,
-                &mut scratch.dense_x,
-            )?;
-            factors.push(ComponentFactor::Dense(block));
             Ok(())
         })?;
-        Ok(Self { factors, scratch })
+        Ok(prepared)
+    }
+
+    fn keep(&mut self, factor: ComponentFactor) {
+        let kept: usize = self.factors.iter().map(ComponentFactor::size).sum();
+        if kept < MOST_KEPT {
+            self.factors.push(factor);
+        }
+    }
+
+    /// Solve each component with an unsettled node. A component that was not kept is factored
+    /// again, and kept if there is room.
+    fn correct(
+        &mut self,
+        deck: &AcDeck,
+        system: &AcSystem,
+        currents: impl Fn(usize) -> Complex64 + Copy,
+        volts: &mut [ElectricPotential<Complex64>],
+        settled: &[bool],
+    ) -> Result<(), Box<dyn Error>> {
+        self.solve_selected(currents, volts, Some(settled))?;
+        let mut open: Vec<_> = settled.iter().map(|settled| !settled).collect();
+        for &node in self.factors.iter().flat_map(ComponentFactor::free) {
+            open[node] = false;
+        }
+        if !open.contains(&true) {
+            return Ok(());
+        }
+        components::visit(deck, system, DENSE_LIMIT, |free, slots| {
+            if free.iter().any(|&node| open[node]) {
+                let factor = self.solve_component(system, currents, free, slots, volts)?;
+                self.keep(factor);
+            }
+            Ok(())
+        })
+    }
+
+    fn solve_component(
+        &mut self,
+        system: &AcSystem,
+        currents: impl Fn(usize) -> Complex64 + Copy,
+        free: &[usize],
+        slots: &[usize],
+        volts: &mut [ElectricPotential<Complex64>],
+    ) -> Result<ComponentFactor, Box<dyn Error>> {
+        let scratch = &mut self.scratch;
+        if free.len() <= DENSE_LIMIT {
+            let block = DenseBlock::prepare(system, free.to_vec(), slots)?;
+            scratch.ensure(0, block.order(), 0);
+            let (rhs, x) = (&mut scratch.dense_rhs, &mut scratch.dense_x);
+            block.solve_into(currents, volts, rhs, x)?;
+            return Ok(ComponentFactor::Dense(block));
+        }
+        if let Some(tree) = TreeFactor::try_prepare(system, free, slots)? {
+            scratch.ensure(tree.len(), 0, 0);
+            if tree.solve_into(currents, volts, &mut scratch.phasor_rhs)? {
+                return Ok(ComponentFactor::Tree(tree));
+            }
+        }
+        let reduced = ReductionFactor::prepare(system, free, slots, DENSE_LIMIT)?;
+        scratch.ensure(
+            reduced.free_len(),
+            reduced.max_dense_order(),
+            reduced.max_band_order(),
+        );
+        reduced.solve_into(
+            currents,
+            volts,
+            &mut scratch.phasor_rhs,
+            &mut scratch.dense_rhs,
+            &mut scratch.dense_x,
+            &mut scratch.band_rhs,
+        )?;
+        Ok(ComponentFactor::Reduction(reduced))
     }
 }
 
@@ -265,33 +349,34 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
         .iter()
         .map(|v| v.unwrap_or_default())
         .collect();
-    let injected: Vec<_> = system.currents().map(|i| i.into_base()).collect();
-    let mut prepared = Prepared::prepare_and_solve(deck, &system, &injected, &mut volts)?;
+    let injected = |i| {
+        let current = system.currents().nth(i);
+        current.expect("valid node").into_base()
+    };
+    let mut prepared = Prepared::prepare_and_solve(deck, &system, injected, &mut volts)?;
     let mut low = Vec::new();
     let mut res_scratch = ResidualScratch::new(n);
-    let mut missing = vec![Complex64::default(); n];
-    let mut balance = residual::physical_into(
-        deck,
-        frequency,
-        &volts,
-        &low,
-        &mut res_scratch,
-        &mut missing,
-    )?;
+    let mut balance = residual::physical_into(deck, frequency, &volts, &low, &mut res_scratch)?;
     if balance.error > SETTLED {
+        let mut missing = vec![Complex64::default(); n];
         let mut correction = vec![ElectricPotential::default(); n];
         low.resize(n, ElectricPotential::default());
         let mut better = vec![ElectricPotential::default(); n];
         let mut rest = vec![ElectricPotential::default(); n];
-        let mut next_missing = vec![Complex64::default(); n];
         res_scratch.small.reserve(balance.branches);
         for _ in 0..MOST_CORRECTIONS {
             if balance.error <= SETTLED {
                 break;
             }
+            for (missing, (outflow, _)) in missing.iter_mut().zip(&res_scratch.rows) {
+                *missing = -outflow.total();
+            }
+            let currents = |i: usize| missing[i];
+            let settled = &res_scratch.settled;
             correction.fill(ElectricPotential::default());
+            // A correction outside the number range is no better than none.
             if prepared
-                .solve_selected(&missing, &mut correction, Some(&res_scratch.settled))
+                .correct(deck, &system, currents, &mut correction, settled)
                 .is_err()
             {
                 break;
@@ -301,14 +386,9 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
             for ((high, low_part), &step) in better.iter_mut().zip(&mut rest).zip(&correction) {
                 (*high, *low_part) = two_sum(*high, *low_part + step);
             }
-            let Ok(next) = residual::physical_into(
-                deck,
-                frequency,
-                &better,
-                &rest,
-                &mut res_scratch,
-                &mut next_missing,
-            ) else {
+            let Ok(next) =
+                residual::physical_into(deck, frequency, &better, &rest, &mut res_scratch)
+            else {
                 break;
             };
             if next.error >= balance.error {
@@ -316,11 +396,10 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
             }
             std::mem::swap(&mut volts, &mut better);
             std::mem::swap(&mut low, &mut rest);
-            std::mem::swap(&mut missing, &mut next_missing);
             balance = next;
         }
     }
-    residual::check(&system, &injected, &volts)?;
+    residual::check(&system, &volts, &mut res_scratch.rows)?;
     if let Some((node, imbalance)) = balance.failed {
         return Err(format!(
             "physical AC KCL failed at {} ({imbalance} A)",
@@ -351,4 +430,59 @@ fn two_sum(
         ElectricPotential::from_base(Complex64::new(re, im)),
         ElectricPotential::from_base(Complex64::new(re_low, im_low)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write;
+
+    /// Two ladders on one supply through `link`, closed to rings or not.
+    fn deck(nodes: usize, ring: bool, link: &str) -> AcDeck {
+        let mut text = String::from("V in 0 AC 1\n");
+        for p in ["a", "b"] {
+            writeln!(text, "R{p}in in {p}0 {link}").unwrap();
+            for i in 1..nodes {
+                let r = 1 + i % 3;
+                writeln!(text, "R{p}{i} {p}{} {p}{i} {r}\nG{p}{i} {p}{i} 0 1u", i - 1).unwrap();
+            }
+            if ring {
+                writeln!(text, "R{p}x {p}{} {p}0 2", nodes - 1).unwrap();
+            }
+        }
+        electra_circuit::parse_ac(&text.replace('G', "C")).unwrap()
+    }
+
+    #[test]
+    fn only_likely_corrections_keep_a_factor_and_a_new_one_gives_the_same_digits() {
+        let frequency = Frequency::from_base(1e4);
+        for (nodes, ring) in [(20, false), (100, false), (300, false), (300, true)] {
+            let start = |deck: &AcDeck| -> Vec<_> {
+                let volts = deck.boundary().iter();
+                volts.map(|v| v.unwrap_or_default()).collect()
+            };
+            let run = |deck: &AcDeck| {
+                let (system, mut volts) = (deck.assemble(frequency).unwrap(), start(deck));
+                let currents = |i| system.currents().nth(i).unwrap().into_base();
+                Prepared::prepare_and_solve(deck, &system, currents, &mut volts).unwrap()
+            };
+            assert!(run(&deck(nodes, ring, "1")).factors.is_empty(), "{nodes}");
+
+            let stiff = deck(nodes, ring, "1u");
+            let (mut kept, system) = (run(&stiff), stiff.assemble(frequency).unwrap());
+            assert_eq!(kept.factors.len(), if nodes < 32 { 0 } else { 2 });
+            let currents: Vec<_> = system.currents().collect();
+            let settled = vec![false; currents.len()];
+            let mut solved = [(); 2].map(|()| start(&stiff));
+            for volts in &mut solved {
+                let at = |i: usize| currents[i].into_base();
+                let result = kept.correct(&stiff, &system, at, volts, &settled);
+                result.unwrap();
+                assert_eq!(kept.factors.len(), 2, "{nodes}");
+                kept.factors.clear();
+            }
+            assert_eq!(solved[0], solved[1], "{nodes}");
+            assert!(kept.solve_currents(&currents[1..], &mut solved[0]).is_err());
+        }
+    }
 }

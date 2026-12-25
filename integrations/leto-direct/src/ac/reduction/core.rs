@@ -16,6 +16,21 @@ pub(super) enum CoreBlock {
 }
 
 impl CoreBlock {
+    pub(super) fn nodes(&self) -> &[usize] {
+        match self {
+            Self::Dense { nodes, .. } => nodes,
+            Self::Band(band) => band.nodes(),
+        }
+    }
+
+    /// Size in real numbers.
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Self::Dense { .. } => self.dense_order().pow(2),
+            Self::Band(band) => band.size(),
+        }
+    }
+
     pub(super) fn dense_order(&self) -> usize {
         match self {
             Self::Dense { nodes, .. } => nodes.len() * 2,
