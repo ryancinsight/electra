@@ -75,8 +75,10 @@ struct Factor {
     spread: Spread,
 }
 
-/// Quantity that a study watches, with the dimension `D`. It belongs to the study that
-/// returned it.
+/// Quantity that a study watches, with the dimension `D`.
+///
+/// It belongs to the study that returned it and to the samples that this study takes
+/// afterwards. Samples and studies panic for a probe that they do not have.
 pub struct Probe<D> {
     index: usize,
     dimension: PhantomData<fn() -> D>,
@@ -345,9 +347,11 @@ impl<'c, 'm> Study<'c, 'm> {
                 }
             }
             let (value, settings) = best.unwrap_or_default();
+            // The search starts at zero and puts every tolerance at an end at once.
+            let nominal = settings.iter().all(|s| *s == 0.);
             Ok(Extreme {
                 value: Quantity::from_base(value),
-                upper: settings.into_iter().map(|s| s > 0.).collect(),
+                upper: (!nominal).then(|| settings.into_iter().map(|s| s > 0.).collect()),
             })
         };
         Ok([search(-1.)?, search(1.)?])
@@ -461,10 +465,12 @@ pub struct Extreme<D> {
     /// Value of the probe.
     pub value: Quantity<f64, D>,
     /// Whether each tolerance is at its upper end, in the order in which they were added.
-    pub upper: Vec<bool>,
+    /// `None` if no corner that the search saw goes beyond the nominal value.
+    pub upper: Option<Vec<bool>>,
 }
 
-/// Values of all probes for each sample.
+/// Values for each sample of the probes that the study had. The methods panic for a probe
+/// that the study got later.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Samples {
     width: usize,
@@ -473,6 +479,10 @@ pub struct Samples {
 
 impl Samples {
     fn raw<D>(&self, probe: Probe<D>) -> impl ExactSizeIterator<Item = f64> + '_ {
+        assert!(
+            probe.index < self.width,
+            "the study got this probe after it took the samples"
+        );
         let values = self.values.iter().skip(probe.index);
         values.step_by(self.width.max(1)).copied()
     }
