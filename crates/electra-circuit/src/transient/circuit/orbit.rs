@@ -48,12 +48,13 @@ const CLOSED: f64 = 1e-9;
 const EXACT: f64 = 1e-14;
 /// Rounding of a state over a period, relative to the largest value that its energy allows.
 const ROUNDING: f64 = 1e-13;
-/// Part of a change that a state has to lose over a period, or it counts as one that keeps every
-/// change. Rounding is far below.
-const KEPT: f64 = 1e-10;
-/// Change of such a state over a period that is only rounding, relative to the largest value
-/// that the energy of the circuit allows it.
-const STILL: f64 = 2e-15;
+/// Rest of a sum, relative to its largest term, that counts as rounding.
+const REST: f64 = 1e-9;
+/// Change of a state that keeps every change which is only rounding, relative to the largest
+/// value that the energy of the circuit allows it, and to the largest term of the sum.
+const STILL: [f64; 2] = [2e-15, 1e-14];
+/// Longest step in the same units. A longer one divides by rounding that `REST` missed.
+const LEAP: f64 = 1e10;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -80,27 +81,57 @@ struct Lap<'a, const N: usize> {
     sizes: [[f64; N]; 2],
 }
 
+/// Entry of an elimination with the largest term that added up in it.
+#[derive(Clone, Copy)]
+struct Entry {
+    value: f64,
+    term: f64,
+}
+
+impl Entry {
+    fn new(value: f64) -> Self {
+        Self {
+            value,
+            term: value.abs(),
+        }
+    }
+    fn subtract(&mut self, factor: f64, other: &Self) {
+        self.value -= factor * other.value;
+        self.term = self.term.max((factor * other.term).abs());
+    }
+    /// Zero if only the rounding of larger terms is left. An entry that is small by itself is
+    /// exact.
+    fn size(&self) -> f64 {
+        if self.value.abs() <= REST * self.term {
+            0.
+        } else {
+            self.value.abs()
+        }
+    }
+}
+
 impl<const N: usize> Lap<'_, N> {
     /// Newton's step to the state that comes back after a period, (I - J) dx = x(T) - x(0).
     ///
     /// Some directions keep every change, such as the voltage of a capacitor without a path or
-    /// the current of coils in a loop, and `I - J` is singular but for its rounding. They stay
-    /// where they are if nothing moves them. If something does, no state comes back and there
-    /// is no step.
+    /// the current of coils across a source, and `I - J` is singular but for its rounding. They
+    /// stay where they are if nothing moves them. If something does, no state comes back and
+    /// there is no step.
     fn step(&self, start: &[f64; N]) -> Option<[f64; N]> {
         // The energy bounds each entry of J by one in these units.
         let unit = &self.sizes[1];
-        let mut rows: [([f64; N], f64); N] = std::array::from_fn(|i| {
-            let row = std::array::from_fn(|j| -self.delta[i][j] * (unit[j] / unit[i]));
-            (row, (self.end[i] - start[i]) / unit[i])
+        let mut rows: [([Entry; N], Entry); N] = std::array::from_fn(|i| {
+            let row = |j: usize| Entry::new(-self.delta[i][j] * (unit[j] / unit[i]));
+            let right = Entry::new((self.end[i] - start[i]) / unit[i]);
+            (std::array::from_fn(row), right)
         });
         let mut order: [usize; N] = std::array::from_fn(|i| i);
         let mut rank = 0;
         while rank < N {
             let places = (rank..N).flat_map(|i| (rank..N).map(move |j| (i, j)));
-            let size = |&(i, j): &(usize, usize)| rows[i].0[order[j]].abs();
+            let size = |&(i, j): &(usize, usize)| rows[i].0[order[j]].size();
             let (i, j) = places.max_by(|a, b| size(a).total_cmp(&size(b)))?;
-            if size(&(i, j)) <= KEPT {
+            if size(&(i, j)) == 0. {
                 break;
             }
             rows.swap(rank, i);
@@ -108,24 +139,26 @@ impl<const N: usize> Lap<'_, N> {
             let (pivot, right) = rows[rank];
             let column = order[rank];
             for (row, b) in &mut rows[rank + 1..] {
-                let factor = row[column] / pivot[column];
-                row.iter_mut()
-                    .zip(&pivot)
-                    .for_each(|(a, p)| *a -= factor * p);
-                *b -= factor * right;
+                let factor = row[column].value / pivot[column].value;
+                for (entry, above) in row.iter_mut().zip(&pivot) {
+                    entry.subtract(factor, above);
+                }
+                b.subtract(factor, &right);
             }
             rank += 1;
         }
-        if !rows[rank..].iter().all(|(_, b)| b.abs() <= STILL) {
+        let still = |b: &Entry| b.value.abs() <= STILL[0].max(STILL[1] * b.term);
+        if !rows[rank..].iter().all(|(_, b)| still(b)) {
             return None;
         }
         let mut step = [0.; N];
         for k in (0..rank).rev() {
             let (row, b) = &rows[k];
-            let known: f64 = order[k + 1..rank].iter().map(|&j| row[j] * step[j]).sum();
-            step[order[k]] = (b - known) / row[order[k]];
+            let known = order[k + 1..rank].iter().map(|&j| row[j].value * step[j]);
+            step[order[k]] = (b.value - known.sum::<f64>()) / row[order[k]].value;
         }
-        Some(std::array::from_fn(|i| step[i] * unit[i]))
+        let near = step.iter().all(|s| s.abs() <= LEAP);
+        near.then(|| std::array::from_fn(|i| step[i] * unit[i]))
     }
 
     /// Largest change over the period. States of rounding count by the size of the others.
@@ -153,10 +186,6 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// including the shift of every diode and current-limit event. Close to the
     /// solution the error squares each step, however slowly the circuit itself
     /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`].
-    ///
-    /// A state that settles more slowly than in about 1e10 periods counts as one that keeps
-    /// its value. The search leaves it where it is if its change over a period is only
-    /// rounding, and otherwise returns `Periodic`.
     pub fn periodic(
         &self,
         pattern: &[(Conduction, Time)],
