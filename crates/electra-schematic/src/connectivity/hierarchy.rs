@@ -5,14 +5,11 @@ use std::collections::BTreeSet;
 impl Schematic {
     /// Sheet containing a component. Root-level components have no enclosing sheet.
     pub fn sheet_of(&self, component: u64) -> Option<&str> {
-        self.sheets
-            .iter()
-            .find(|(_, parts)| parts.contains(&component))
-            .map(|(path, _)| path.as_str())
+        self.sheets.of(component)
     }
     /// Components on the named sheet in persistent ID order.
     pub fn sheet_parts(&self, path: &str) -> impl Iterator<Item = u64> + '_ {
-        self.sheets.get(path).into_iter().flatten().copied()
+        self.sheets.parts(path).into_iter().flatten().copied()
     }
     /// Define an ordered logical bus. Lane order is significant; lanes must be distinct.
     /// Nets may be declared before wiring, as for net labels.

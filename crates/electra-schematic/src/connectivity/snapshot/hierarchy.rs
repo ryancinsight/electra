@@ -32,7 +32,7 @@ fn read_name(input: &mut impl Read) -> io::Result<String> {
 }
 pub(super) fn write(model: &Schematic, out: &mut impl Write) -> io::Result<()> {
     count(out, model.sheets.len())?;
-    for (path, parts) in &model.sheets {
+    for (path, parts) in model.sheets.iter() {
         name(out, path)?;
         count(out, parts.len())?;
         for id in parts {
@@ -54,7 +54,6 @@ pub(super) fn write(model: &Schematic, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 pub(super) fn read(model: &mut Schematic, input: &mut impl Read) -> io::Result<()> {
-    let mut assigned = BTreeSet::new();
     for _ in 0..u64::from_le_bytes(read_bytes(input)?) {
         let path = read_name(input)?;
         let mut parts = BTreeSet::new();
@@ -64,7 +63,8 @@ pub(super) fn read(model: &mut Schematic, input: &mut impl Read) -> io::Result<(
         }
         for _ in 0..size {
             let instance = u64::from_le_bytes(read_bytes(input)?);
-            if !assigned.insert(instance)
+            if !parts.insert(instance)
+                || model.sheets.of(instance).is_some()
                 || model
                     .pins
                     .range(
@@ -78,9 +78,8 @@ pub(super) fn read(model: &mut Schematic, input: &mut impl Read) -> io::Result<(
             {
                 return Err(invalid("duplicate or missing sheet component"));
             }
-            parts.insert(instance);
         }
-        if model.sheets.insert(path, parts).is_some() {
+        if !model.sheets.add(path, parts) {
             return Err(invalid("duplicate sheet record"));
         }
     }

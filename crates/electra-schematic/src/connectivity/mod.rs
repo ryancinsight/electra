@@ -10,6 +10,7 @@ pub use package::{PackageFinding, PinMap};
 mod labels;
 mod nets;
 mod rules;
+mod sheets;
 mod snapshot;
 pub use rules::Diagnostic;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -53,7 +54,7 @@ pub struct Schematic {
     pins: BTreeMap<PinId, Pin>,
     models: BTreeMap<u64, std::sync::Arc<ModelBinding>>,
     labels: BTreeMap<NetId, String>,
-    sheets: BTreeMap<String, std::collections::BTreeSet<u64>>,
+    sheets: sheets::Sheets,
     buses: BTreeMap<String, Vec<NetId>>,
     /// Built by the first placement that needs it, then kept up to date.
     used: Option<nets::UsedNets>,
