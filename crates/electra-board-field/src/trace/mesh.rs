@@ -1,17 +1,48 @@
 //! Filaments graded towards the surfaces where the current gathers.
 use super::{kernel::Cell, positive};
 
-/// A rectangle centred on the vertical axis, in metres.
+/// The part of a conductor to the right of the vertical axis of symmetry, in metres.
 #[derive(Clone, Copy)]
 pub(super) struct Rect {
     pub(super) bottom: f64,
-    pub(super) width: f64,
+    /// Zero for a conductor that crosses the axis, which has no edge there.
+    pub(super) left: f64,
+    pub(super) right: f64,
     pub(super) thickness: f64,
 }
 
 impl Rect {
     pub(super) fn is_valid(&self) -> bool {
-        self.bottom.is_finite() && positive(self.width) && positive(self.thickness)
+        self.bottom.is_finite()
+            && self.left >= 0.
+            && positive(self.right - self.left)
+            && positive(self.right)
+            && positive(self.thickness)
+    }
+
+    /// Width of the whole conductor.
+    pub(super) fn width(&self) -> f64 {
+        if self.left > 0. {
+            self.right - self.left
+        } else {
+            2. * self.right
+        }
+    }
+
+    /// The same conductor moved to the right, with `gap` between it and its mirror image.
+    pub(super) fn beside(self, gap: f64) -> Self {
+        let left = 0.5 * gap;
+        Self {
+            left,
+            right: left + self.width(),
+            ..self
+        }
+    }
+
+    /// Positions of the vertical edges.
+    pub(super) fn edges(&self) -> impl Iterator<Item = f64> {
+        let left = (self.left > 0.).then_some(self.left);
+        left.into_iter().chain([self.right])
     }
 
     pub(super) fn top(&self) -> f64 {
@@ -58,19 +89,19 @@ const SURFACE: f64 = 0.8;
 /// Growth of a joined cell for each unit of distance from the surface.
 const GROWTH: f64 = 0.8;
 
-/// Cells of the right half of one rectangle. `skin` is the least depth to resolve.
+/// Cells of one conductor to the right of the axis. `skin` is the least depth to resolve.
 ///
 /// Each run of four equal cells makes up one joined cell of twice the size.
-pub(super) fn half_cells(rects: &[Rect], index: usize, skin: f64) -> Vec<Cell> {
+pub(super) fn cells(rects: &[Rect], index: usize, skin: f64) -> Vec<Cell> {
     let rect = rects[index];
     let surface = SURFACE * skin;
-    let mut across = vec![(0.5 * rect.width, surface)];
+    let mut across: Vec<_> = rect.edges().map(|x| (x - rect.left, surface)).collect();
     for facing in rects {
         if let Some(gap) = rect.gap(facing) {
-            across.push((0.5 * facing.width, 0.25 * gap));
+            across.extend(facing.edges().map(|x| (x - rect.left, 0.25 * gap)));
         }
     }
-    let columns = divide(0.5 * rect.width, GROWTH, &across);
+    let columns = divide(rect.right - rect.left, GROWTH, &across);
     let rows = divide(
         rect.thickness,
         GROWTH,
@@ -79,7 +110,10 @@ pub(super) fn half_cells(rects: &[Rect], index: usize, skin: f64) -> Vec<Cell> {
     let mut cells = Vec::with_capacity(4 * (columns.len() - 1) * (rows.len() - 1));
     for y in rows.windows(2) {
         for x in columns.windows(2) {
-            let centre = [0.5 * (x[0] + x[1]), rect.bottom + 0.5 * (y[0] + y[1])];
+            let centre = [
+                rect.left + 0.5 * (x[0] + x[1]),
+                rect.bottom + 0.5 * (y[0] + y[1]),
+            ];
             let half = [0.25 * (x[1] - x[0]), 0.25 * (y[1] - y[0])];
             for [right, up] in [[-1., -1.], [1., -1.], [-1., 1.], [1., 1.]] {
                 cells.push(Cell {

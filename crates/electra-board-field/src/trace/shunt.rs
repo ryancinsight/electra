@@ -12,6 +12,11 @@ use std::f64::consts::{PI, TAU};
 
 pub(super) const EPSILON: f64 = *aequitas::systems::si::constants::VACUUM_PERMITTIVITY.as_base();
 
+/// Relative step of the permittivity. The energy in the dielectric is the relative sensitivity to
+/// it. The image series needs a permittivity that is not below 1, so the difference of second
+/// order takes both of its steps upwards.
+const STEP: f64 = 1e-4;
+
 /// Quasi-static field of a rectangular track with ideal planes much wider than the track.
 ///
 /// The surface charge solves the integral equation of the thick conductor. The planes and the
@@ -38,16 +43,30 @@ impl ShuntSection {
         let (rect, plane) = (track.rect(), plane.rect());
         let relative = relative_permittivity.into_base();
         let [height] = Self::gaps([(plane, rect)], relative)?;
-        // The energy in the dielectric is the relative sensitivity to its permittivity. The
-        // image series needs one that is not below 1, so the difference of second order takes
-        // both of its steps upwards.
-        let step = 1e-4;
-        let raised = [1., 2.].map(|steps| relative * (1. + steps * step));
+        let [half] = Self::over_plane(rect, height, relative, [1.])?;
+        Self::on_substrate(half.map(|charge| 2. * charge))
+    }
+
+    /// Charges per volt on the part of a track right of the axis, for each sign of the charge
+    /// of its mirror image.
+    pub(super) fn over_plane<const M: usize>(
+        rect: Rect,
+        height: f64,
+        relative: f64,
+        signs: [f64; M],
+    ) -> Result<[[f64; 4]; M], TraceError> {
+        let raised = [1., 2.].map(|steps| relative * (1. + steps * STEP));
         let images = Microstrip::new(height, [1., relative, raised[0], raised[1]]);
-        let [vacuum, filled, once, twice] =
-            charge(rect.width, rect.thickness, height, &images).ok_or(TraceError::DynamicRange)?;
+        charges(rect, height, &images, signs).ok_or(TraceError::DynamicRange)
+    }
+
+    /// Section with the charges in vacuum, on the substrate, and with its permittivity raised by
+    /// one and two steps.
+    pub(super) fn on_substrate(
+        [vacuum, filled, once, twice]: [f64; 4],
+    ) -> Result<Self, TraceError> {
         let rise = 4. * (once - filled) - (twice - filled);
-        Self::assemble(vacuum, filled, rise / (2. * step * filled))
+        Self::assemble(vacuum, filled, rise / (2. * STEP * filled))
     }
 
     /// Track inside a homogeneous dielectric between two wide planes.
@@ -61,9 +80,9 @@ impl ShuntSection {
         let relative = relative_permittivity.into_base();
         let [below, above] = Self::gaps([(lower, rect), (rect, upper)], relative)?;
         let spacing = below + rect.thickness + above;
-        let [vacuum] = charge(rect.width, rect.thickness, below, &Stripline { spacing })
-            .ok_or(TraceError::DynamicRange)?;
-        Self::assemble(vacuum, vacuum * relative, 1.)
+        let [[half]] =
+            charges(rect, below, &Stripline { spacing }, [1.]).ok_or(TraceError::DynamicRange)?;
+        Self::assemble(2. * half, 2. * half * relative, 1.)
     }
 
     /// Clear height of each pair, given as the lower and the upper bar.
@@ -108,7 +127,10 @@ impl ShuntSection {
         Time::from_base(product.sqrt() * length.into_base())
     }
 
-    /// Lossy line of the route at one frequency, with the series part of `series`.
+    /// Lossy line of the route at one frequency, with the series part of `series`, which must
+    /// describe the same track and planes. For a pair, use [`CoupledShunt::line`].
+    ///
+    /// [`CoupledShunt::line`]: super::CoupledShunt::line
     ///
     /// The dielectric loss is of first order in the loss tangent. `None` for a frequency
     /// that `series` does not resolve, or a value outside its physical range.
@@ -139,14 +161,19 @@ pub(super) trait Images<const N: usize> {
     /// Visit the height and the weights of every image of a charge at height `y`.
     fn visit(&self, y: f64, image: impl FnMut(f64, [f64; N]));
 
-    /// Smooth part that the visited images leave out.
+    /// Smooth part that the visited images leave out, for a charge at a horizontal offset.
     fn remainder(&self, _offset: f64, _observer: f64, _source: f64) -> f64 {
         0.
+    }
+
+    /// Distance over which the remainder changes. `None` if there is no remainder.
+    fn scale(&self) -> Option<f64> {
+        None
     }
 }
 
 /// Plane at height zero under a substrate, with observer and charge in the air above it.
-pub(super) struct Microstrip<const N: usize> {
+struct Microstrip<const N: usize> {
     height: f64,
     /// `(1 − ε)/(1 + ε)` for each permittivity.
     reflection: [f64; N],
@@ -162,7 +189,7 @@ impl<const N: usize> Microstrip<N> {
     /// image `n` a weight `(k² − 1) kⁿ`. These weights alternate, so the acceleration by Cohen,
     /// Rodriguez Villegas and Zagier (Experimental Mathematics 9, 2000, algorithm 1) sums the
     /// series from its first terms, with an error near `(3 + √8)` to the power of their number.
-    pub(super) fn new(height: f64, relative_permittivity: [f64; N]) -> Self {
+    fn new(height: f64, relative_permittivity: [f64; N]) -> Self {
         let reflection = relative_permittivity.map(|e| (1. - e) / (1. + e));
         let growth = (3. + 8_f64.sqrt()).powi(IMAGES as i32);
         let whole = 0.5 * (growth + growth.recip());
@@ -209,6 +236,10 @@ impl Images<1> for Stripline {
         }
     }
 
+    fn scale(&self) -> Option<f64> {
+        Some(self.spacing)
+    }
+
     fn remainder(&self, offset: f64, observer: f64, source: f64) -> f64 {
         let decay = (-PI * offset.abs() / self.spacing).exp();
         // Closed form of the full image series, with the growing factor cancelled.
@@ -240,15 +271,57 @@ impl Images<1> for Stripline {
 
 /// A straight piece of the track surface with uniform charge.
 #[derive(Clone, Copy)]
-pub(super) struct Panel {
-    pub(super) centre: [f64; 2],
-    pub(super) half: f64,
-    pub(super) upright: bool,
+struct Panel {
+    centre: [f64; 2],
+    half: f64,
+    upright: bool,
 }
 
+/// Planes on both sides screen a charge by `exp(-π)` for each spacing of the planes. Nothing of
+/// it is left at this many.
+const REACH: f64 = 12.;
+
 impl Panel {
+    /// The part of the panel within a horizontal distance of an observer.
+    fn within(self, reach: f64, x: f64) -> Option<Self> {
+        let offset = self.centre[0] - x;
+        let half = if self.upright { 0. } else { self.half };
+        if offset.abs() + half <= reach {
+            return Some(self);
+        }
+        let (low, high) = ((offset - half).max(-reach), (offset + half).min(reach));
+        (high > low).then(|| Self {
+            centre: [x + 0.5 * (low + high), self.centre[1]],
+            half: 0.5 * (high - low),
+            ..self
+        })
+    }
+
+    /// Integral of the remainder over the panel, by the three-point Gauss rule on pieces no
+    /// longer than half of its scale, or by its middle where the panel is short.
+    fn remainder<const N: usize>(&self, images: &impl Images<N>, scale: f64, at: [f64; 2]) -> f64 {
+        // The rest hardly bends over a hundredth of its scale.
+        if self.half < 5e-3 * scale {
+            let offset = self.centre[0] - at[0];
+            return 2. * self.half * images.remainder(offset, at[1], self.centre[1]);
+        }
+        let pieces = (4. * self.half / scale).ceil().max(1.);
+        let half = self.half / pieces;
+        let far = 0.6_f64.sqrt();
+        let mut sum = 0.;
+        for piece in 0..pieces as usize {
+            let middle = (2. * piece as f64 + 1.) * half - self.half;
+            for (node, weight) in [(-far, 5. / 9.), (0., 8. / 9.), (far, 5. / 9.)] {
+                let mut source = self.centre;
+                source[usize::from(self.upright)] += middle + node * half;
+                sum += weight * images.remainder(source[0] - at[0], at[1], source[1]);
+            }
+        }
+        half * sum
+    }
+
     /// Integral of `ln r` over the panel, shifted to an image height.
-    pub(super) fn log_integral(&self, x: f64, y: f64) -> f64 {
+    fn log_integral(&self, x: f64, y: f64) -> f64 {
         let [cx, cy] = self.centre;
         let (along, across) = if self.upright {
             (cy - y, cx - x)
@@ -271,24 +344,28 @@ impl Panel {
     }
 }
 
-/// Charge per volt over the full track, in units of the permittivity.
-fn charge<const N: usize>(
-    width: f64,
-    thickness: f64,
+/// Charge per volt on the part of a track right of the axis, in units of the permittivity.
+///
+/// One row for each sign of the charge of the mirror image.
+pub(super) fn charges<const N: usize, const M: usize>(
+    track: Rect,
     bottom: f64,
     images: &impl Images<N>,
-) -> Option<[f64; N]> {
+    signs: [f64; M],
+) -> Option<[[f64; N]; M]> {
     // Charge gathers at the corners. Geometric panels follow it.
-    let corner = 1e-3 * width.min(thickness);
-    let across = divide(0.5 * width, 0.4, &[(0.5 * width, corner)]);
+    let thickness = track.thickness;
+    let corner = 1e-3 * track.width().min(thickness);
+    let edges: Vec<_> = track.edges().map(|x| (x - track.left, corner)).collect();
+    let across = divide(track.right - track.left, 0.4, &edges);
     let upward = divide(thickness, 0.4, &[(0., corner), (thickness, corner)]);
     let middle = |pair: &[f64]| (0.5 * (pair[0] + pair[1]), 0.5 * (pair[1] - pair[0]));
-    let mut panels = Vec::with_capacity(2 * across.len() + upward.len());
+    let mut panels = Vec::with_capacity(2 * (across.len() + upward.len()));
     for pair in across.windows(2) {
         let (x, half) = middle(pair);
         for y in [bottom, bottom + thickness] {
             panels.push(Panel {
-                centre: [x, y],
+                centre: [track.left + x, y],
                 half,
                 upright: false,
             });
@@ -296,50 +373,65 @@ fn charge<const N: usize>(
     }
     for pair in upward.windows(2) {
         let (y, half) = middle(pair);
-        panels.push(Panel {
-            centre: [0.5 * width, bottom + y],
-            half,
-            upright: true,
-        });
+        for x in track.edges() {
+            panels.push(Panel {
+                centre: [x, bottom + y],
+                half,
+                upright: true,
+            });
+        }
     }
     let n = panels.len();
+    let scale = images.scale();
+    let reach = scale.map_or(f64::INFINITY, |scale| REACH * scale);
+    // Potential of a panel at a point, for each problem.
+    let potential = |panel: &Panel, x: f64, y: f64| {
+        let mut sums = [0.; N];
+        let Some(panel) = panel.within(reach, x) else {
+            return sums;
+        };
+        images.visit(y, |height, weights| {
+            // Moving the observer to its images is the same as moving the charge.
+            let integral = panel.log_integral(x, height);
+            for (sum, weight) in sums.iter_mut().zip(weights) {
+                *sum -= weight * integral;
+            }
+        });
+        if let Some(scale) = scale {
+            let rest = panel.remainder(images, scale, [x, y]);
+            sums = sums.map(|sum| sum + rest);
+        }
+        sums
+    };
     // Potential of each panel and its mirror at every panel centre, equal to one volt.
-    let mut systems = [(); N].map(|()| vec![0.; n * (n + 1)]);
+    let mut systems = [[(); N]; M].map(|row| row.map(|()| vec![0.; n * (n + 1)]));
     for i in 0..n {
         let [x, y] = panels[i].centre;
         for (j, panel) in panels.iter().enumerate() {
-            let [px, py] = panel.centre;
-            let mut sums = [0.; N];
-            for side in [1., -1.] {
-                images.visit(y, |height, weights| {
-                    // Moving the observer to its images is the same as moving the charge.
-                    let integral = panel.log_integral(side * x, height);
-                    for (sum, weight) in sums.iter_mut().zip(weights) {
-                        *sum -= weight * integral;
-                    }
-                });
-                let rest = 2. * panel.half * images.remainder(px - side * x, y, py);
-                sums = sums.map(|sum| sum + rest);
-            }
-            for (rows, sum) in systems.iter_mut().zip(sums) {
-                rows[i * (n + 1) + j] = sum / TAU;
+            let direct = potential(panel, x, y);
+            let mirrored = potential(panel, -x, y);
+            for (systems, sign) in systems.iter_mut().zip(signs) {
+                for (k, rows) in systems.iter_mut().enumerate() {
+                    rows[i * (n + 1) + j] = (direct[k] + sign * mirrored[k]) / TAU;
+                }
             }
         }
-        for rows in &mut systems {
+        for rows in systems.iter_mut().flatten() {
             rows[i * (n + 1) + n] = 1.;
         }
     }
-    let mut charges = [0.; N];
-    for (charge, rows) in charges.iter_mut().zip(&mut systems) {
+    let mut charges = [[0.; N]; M];
+    let targets = charges.iter_mut().flatten();
+    for (charge, rows) in targets.zip(systems.iter_mut().flatten()) {
         let density = solve(n, rows)?;
         let shares = panels.iter().zip(density);
-        *charge = shares.map(|(panel, q)| 4. * panel.half * q).sum();
+        *charge = shares.map(|(panel, q)| 2. * panel.half * q).sum();
     }
     Some(charges)
 }
 
 /// Gaussian elimination with partial pivoting on rows that end with the right-hand side.
-pub(super) fn solve(n: usize, rows: &mut [f64]) -> Option<Vec<f64>> {
+fn solve(n: usize, rows: &mut [f64]) -> Option<Vec<f64>> {
     let stride = n + 1;
     for k in 0..n {
         let pivot = (k..n).max_by(|&a, &b| {
