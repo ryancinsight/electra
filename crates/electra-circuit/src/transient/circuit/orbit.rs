@@ -55,6 +55,8 @@ const REST: f64 = 1e-9;
 const STILL: [f64; 2] = [2e-15, 1e-14];
 /// Longest step in the same units. A longer one divides by rounding that `REST` missed.
 const LEAP: f64 = 1e10;
+/// Largest number of steps between two enclosing states.
+const HALVINGS: usize = 200;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -223,6 +225,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             lap => (start, lap?),
         };
+        if STATES == 1 && lap.closure > EXACT {
+            (x, lap) = self.enclosed(pattern, x, lap)?;
+        }
         let mut free = 1;
         loop {
             if lap.closure <= EXACT {
@@ -274,6 +279,64 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             intervals: lap.intervals,
             period,
         })
+    }
+
+    /// Periodic state of a circuit with one state, or the closest that was found.
+    ///
+    /// Two histories of one state can meet and never cross, so the state after a period rises
+    /// with that before it. A change upwards and one downwards then enclose the periodic state.
+    /// Newton's step goes there in between, and half of the way where it does not help, as at
+    /// the events of a current that ends within a dead time.
+    fn enclosed(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        mut x: [f64; STATES],
+        mut lap: Lap<'a, STATES>,
+    ) -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
+        // The largest state that rises and the smallest that falls.
+        let mut ends = [f64::NEG_INFINITY, f64::INFINITY];
+        let mut place = |x: f64, lap: &Lap<'a, STATES>| {
+            ends[usize::from(lap.end[0] < x)] = x;
+            ends
+        };
+        let mut around = place(x[0], &lap);
+        // Go beyond the solution, further each time. A state that keeps every change has none.
+        let mut reach = 1.;
+        while !(around[1] - around[0]).is_finite() {
+            let Some(step) = lap.step(&x) else {
+                return Ok((x, lap));
+            };
+            reach *= 2.;
+            let trial = [x[0] + reach * step[0]; STATES];
+            let Ok(next) = self.lap(pattern, trial) else {
+                return Ok((x, lap));
+            };
+            if next.closure <= EXACT || trial == x {
+                return Ok((trial, next));
+            }
+            around = place(trial[0], &next);
+            (x, lap) = (trial, next);
+        }
+        let mut last = around[1] - around[0];
+        for _ in 0..HALVINGS {
+            if lap.closure <= EXACT {
+                break;
+            }
+            let [low, high] = around;
+            let step = lap.step(&x).map_or(f64::INFINITY, |step| step[0]);
+            let newton = x[0] + step;
+            // Each step has to be shorter than half of the one before.
+            let helps = low < newton && newton < high && step.abs() < 0.5 * last;
+            let next = if helps { newton } else { 0.5 * (low + high) };
+            if next == low || next == high {
+                break;
+            }
+            last = (next - x[0]).abs();
+            x = [next; STATES];
+            lap = self.lap(pattern, x)?;
+            around = place(next, &lap);
+        }
+        Ok((x, lap))
     }
 
     /// Run `laps` periods from `start`. Returns the last one with its start.

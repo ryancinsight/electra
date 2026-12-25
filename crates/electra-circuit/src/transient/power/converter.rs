@@ -1,6 +1,7 @@
 //! Losses of a step-down or step-up converter in its steady state.
 use super::super::circuit::{
-    CircuitError, Conduction, Element, GROUND, Orbit, SwitchedCircuit, SwitchedNetlist,
+    Capacitor, CircuitError, Conduction, Element, GROUND, Inductor, Orbit, SwitchedCircuit,
+    SwitchedNetlist,
 };
 use super::{
     Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Inductance, Time,
@@ -40,7 +41,7 @@ pub enum Rectifier {
     Synchronous {
         /// The transistor.
         switch: PowerSwitch,
-        /// Forward voltage of the body diode of both transistors.
+        /// Forward voltage of the body diode of both transistors, which have 10 mΩ in series.
         body: ElectricPotential,
         /// Time in which both transistors are off, before and after each closing.
         dead: Time,
@@ -68,7 +69,8 @@ pub struct Converter {
     pub capacitance: Capacitance,
     /// Control switch.
     pub control: PowerSwitch,
-    /// Rise and fall time of the control switch, in which it carries current and voltage together.
+    /// Rise and fall time of the switched node, in which a transistor carries current and
+    /// voltage together.
     pub edge: Time,
     /// Second switch or diode.
     pub rectifier: Rectifier,
@@ -120,7 +122,8 @@ pub struct ConverterPoint {
     pub rectifier: Power,
     /// Heat in the winding.
     pub winding: Power,
-    /// Heat of the edges of the control switch.
+    /// Heat of the edges, in the control switch or, for a current that flows back, in the second
+    /// one.
     pub switching: Power,
     /// Power for the gates.
     pub gates: Power,
@@ -141,10 +144,14 @@ impl ConverterPoint {
     }
 }
 
-/// Resistance of a body diode, small against its forward voltage.
+/// Resistance of a body diode.
 const BODY: f64 = 10e-3;
-/// Accepted relative error of the delivered power.
+/// Accepted error of the load current, relative to itself or, with a synchronous transistor, to
+/// the ripple of the inductor if that is larger.
 const HELD: f64 = 1e-8;
+/// Time constant of the output in periods beyond which it counts as constant. Its ripple is then
+/// below 1e-5 of the voltage, and the change over one period is too small to find the voltage by.
+const SLOW: f64 = 1e5;
 /// Largest number of trial duty cycles.
 const TRIALS: usize = 80;
 
@@ -155,6 +162,9 @@ struct Parts {
     rectifier: [Option<Element>; 3],
     winding: Element,
     coil: Element,
+    /// The output capacitor, unless the output is held.
+    output: Option<Capacitor>,
+    inductor: Inductor,
     gates: [super::super::circuit::Switch; 2],
     synchronous: bool,
 }
@@ -166,8 +176,9 @@ impl Converter {
     /// voltages, also where the inductor current stops with a diode or turns around with a
     /// transistor. The edges are not simulated: each one costs half of the product of its time,
     /// the switched voltage and the inductor current at that instant. The reverse recovery of a
-    /// diode and the output capacitance of a transistor are left out, so a real converter loses
-    /// a little more.
+    /// diode, the output capacitance of a transistor, the core and alternating-current losses of
+    /// the inductor and the series resistance of the capacitors are left out, so a real converter
+    /// loses more.
     ///
     /// ```
     /// use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency};
@@ -200,49 +211,67 @@ impl Converter {
     /// ```
     pub fn steady(&self) -> Result<ConverterPoint, ConverterError> {
         self.check()?;
-        let (net, parts) = self.netlist()?;
-        let circuit = net.prepare::<2>()?;
+        let constant = self.output * self.capacitance / self.load * self.frequency;
+        // The states are the inductor current and, if it moves, the output voltage.
+        if constant.into_base() > SLOW {
+            self.search::<1>()
+        } else {
+            self.search::<2>()
+        }
+    }
+
+    fn search<const STATES: usize>(&self) -> Result<ConverterPoint, ConverterError> {
+        let held = STATES == 1;
+        let (net, parts) = self.netlist(held)?;
+        let circuit = net.prepare::<STATES>()?;
         let mut run = circuit.run(circuit.rest())?;
         let wanted = (self.output * self.load).into_base();
-        let mut start = circuit.rest();
+        let [low, high] = self.range(held);
+        let first = self.guess().ok_or(ConverterError::Duty)?;
+        let mut start = self.start(&circuit, &parts, first)?;
         // Excess of the delivered power at a duty cycle, and the period itself.
-        let mut trial = |duty: f64| -> Result<(f64, Orbit<'_, 2>), ConverterError> {
+        let mut trial = |duty: f64| -> Result<(f64, Orbit<'_, STATES>), ConverterError> {
             let orbit = run.periodic(&self.pattern(&circuit, &parts, duty), start)?;
             start = orbit.intervals()[0].start;
             Ok((orbit.power(parts.load)?.into_base() / wanted - 1., orbit))
         };
-        let [mut low, mut high] = self.range();
-        let mut below = trial(low)?.0;
-        if below > 0. {
-            return Err(ConverterError::Duty);
-        }
-        let mut duty = self.guess().clamp(low, high);
-        let mut above = None;
-        let mut rose = None;
+        let mut duty = first.clamp(low, high);
+        let close = match self.rectifier {
+            Rectifier::Diode { .. } => HELD,
+            // A current that is much larger than the load can swing to and fro here, and its
+            // rounding is all that is left of a small load.
+            Rectifier::Synchronous { .. } => {
+                HELD * (self.ripple(duty) / self.load).into_base().max(1.)
+            }
+        };
+        // The closest duty cycles with too little and too much power, and their excess.
+        let mut ends: [Option<(f64, f64)>; 2] = [None; 2];
+        let mut reach = 1.;
         for _ in 0..TRIALS {
             let (excess, orbit) = trial(duty)?;
-            if excess.abs() <= HELD {
+            if excess.abs() <= close {
                 return self.point(duty, &orbit, &parts);
             }
+            let side = usize::from(excess > 0.);
             // Of an end that stays twice only half of its excess counts, so that the straight
             // line between the ends does not hold on to it (Illinois method).
-            let stays = rose == Some(excess > 0.);
-            rose = Some(excess > 0.);
-            if excess > 0. {
-                (high, above) = (duty, Some(excess));
-                if stays {
-                    below *= 0.5;
-                }
-            } else {
-                (low, below) = (duty, excess);
-                if stays {
-                    above = above.map(|excess: f64| 0.5 * excess);
-                }
+            if ends[side].is_some()
+                && let Some((_, other)) = &mut ends[1 - side]
+            {
+                *other *= 0.5;
             }
-            duty = match above {
-                Some(above) => low - below * (high - low) / (above - below),
-                None if high - low < 1e-6 => break,
-                None => 0.5 * (low + high),
+            ends[side] = Some((duty, excess));
+            duty = if let [Some((low, below)), Some((high, above))] = ends {
+                low - below * (high - low) / (above - below)
+            } else {
+                if duty == [high, low][side] {
+                    break;
+                }
+                // The power follows the square of the duty cycle, or of its rest in a step-up
+                // converter. Go further each time until the solution lies between two trials.
+                let step = excess * duty.min(1. - duty) * reach;
+                reach *= 2.;
+                (duty - step.clamp(-0.5 * (1. - duty), 0.5 * duty)).clamp(low, high)
             };
         }
         Err(ConverterError::Duty)
@@ -287,7 +316,7 @@ impl Converter {
             && rectifier
             && main.into_iter().all(positive)
             && other.into_iter().all(not_negative);
-        let [low, high] = self.range();
+        let [low, high] = self.range(false);
         if fine && low < high {
             Ok(())
         } else {
@@ -303,47 +332,117 @@ impl Converter {
         }
     }
 
-    /// Smallest and largest duty cycle to try. The output rises over all of this range.
-    fn range(&self) -> [f64; 2] {
+    /// Forward voltage and resistance of the rectifier.
+    fn second(&self) -> [f64; 2] {
+        match self.rectifier {
+            Rectifier::Diode { drop, on } => [drop.into_base(), on.into_base()],
+            Rectifier::Synchronous { switch, .. } => [0., switch.on.into_base()],
+        }
+    }
+
+    /// Smallest and largest duty cycle to try. The delivered power rises over all of this range,
+    /// with the load as a resistor or, if the output is held, as a voltage.
+    fn range(&self, held: bool) -> [f64; 2] {
         let most = 1. - 1e-6 - 2. * self.dead();
         let peak = match self.topology {
             Topology::Buck => most,
             Topology::Boost => {
-                // With the resistance r in the way of the inductor current, the output is
-                // V x / (x² + r/R) for x = 1 - D, which is largest at x = sqrt(r/R).
-                let on = match self.rectifier {
-                    Rectifier::Diode { on, .. } => on,
-                    Rectifier::Synchronous { switch, .. } => switch.on,
+                // For x = 1 - D and a load R the output is (V x - d x²) / (x² + b x / R + a / R),
+                // with the forward voltage d. Into an output U the current is
+                // (V x - (U + d) x²) / (a + b x). Each is largest where its derivative is zero.
+                let [drop, on] = self.second();
+                let input = self.input.into_base();
+                let control = self.control.on.into_base();
+                let conductance = (self.load / self.output).into_base();
+                let [a, b] = [self.winding.into_base() + control, on - control];
+                let [square, half, rest] = if held {
+                    let output = self.output.into_base() + drop;
+                    [output * b, output * a, input * a]
+                } else {
+                    let [a, b] = [a * conductance, b * conductance];
+                    [input + drop * b, drop * a, input * a]
                 };
-                let way = self.winding + self.control.on.max(on);
-                1. - (way * self.load / self.output).into_base().sqrt()
+                1. - rest / (half + (half * half + square * rest).sqrt())
             }
         };
-        [1e-6, most.min(peak)]
+        [1e-9, most.min(peak)]
     }
 
-    /// Duty cycle in continuous conduction, from the mean voltage of the inductor.
-    fn guess(&self) -> f64 {
-        let [input, output] = [self.input, self.output].map(ElectricPotential::into_base);
-        let load = self.load.into_base();
-        let (drop, on) = match self.rectifier {
-            Rectifier::Diode { drop, on } => (drop.into_base(), on.into_base()),
-            Rectifier::Synchronous { switch, .. } => (0., switch.on.into_base()),
-        };
+    /// Duty cycle from the mean voltage of the inductor, or in discontinuous conduction from the
+    /// charge of one current pulse. `None` if the resistances leave too little voltage.
+    fn guess(&self) -> Option<f64> {
+        let [input, output, load] = [
+            self.input.into_base(),
+            self.output.into_base(),
+            self.load.into_base(),
+        ];
         let [control, winding] =
             [self.control.on, self.winding].map(ElectricalImpedance::into_base);
-        match self.topology {
-            Topology::Buck => {
-                (output + load * (winding + on) + drop) / (input - load * (control - on) + drop)
-            }
+        let [drop, on] = self.second();
+        let high = output + drop;
+        // Current for a duty cycle of one half that begins and ends at zero.
+        let pulse = 2. * (self.inductance.into_base() * self.frequency.into_base()) * load;
+        let (steady, broken) = match self.topology {
+            Topology::Buck => (
+                (high + load * (winding + on)) / (input + drop - load * (control - on)),
+                (pulse * high / ((input - output) * (input + drop))).sqrt(),
+            ),
             Topology::Boost => {
-                let current = load * output / input;
-                1. - (input - current * winding) / (output + drop + current * (on - control))
+                // high x² - (V - I (on - control)) x + I (winding + control) = 0 for x = 1 - D,
+                // of which the larger x has the smaller loss.
+                let middle = input - load * (on - control);
+                let root = middle * middle - 4. * high * load * (winding + control);
+                if root < 0. || middle <= 0. {
+                    return None;
+                }
+                (
+                    1. - (middle + root.sqrt()) / (2. * high),
+                    (pulse * (high - input)).sqrt() / input,
+                )
             }
-        }
+        };
+        let duty = match self.rectifier {
+            // A diode ends the current at zero. Then a shorter pulse is enough.
+            Rectifier::Diode { .. } => steady.min(broken),
+            Rectifier::Synchronous { .. } => steady,
+        };
+        (duty > 0. && duty < 1.).then_some(duty)
     }
 
-    fn netlist(&self) -> Result<(SwitchedNetlist, Parts), CircuitError> {
+    /// Rise of the inductor current while the control switch is on.
+    fn ripple(&self, duty: f64) -> ElectricCurrent {
+        let across = match self.topology {
+            Topology::Buck => self.input - self.output,
+            Topology::Boost => self.input,
+        };
+        across * Dimensionless::from_base(duty) / (self.inductance * self.frequency)
+    }
+
+    /// State at the beginning of a period with this duty cycle: the voltage of the output, and
+    /// the inductor current less half of its ripple.
+    fn start<const STATES: usize>(
+        &self,
+        circuit: &SwitchedCircuit<STATES>,
+        parts: &Parts,
+        duty: f64,
+    ) -> Result<[f64; STATES], CircuitError> {
+        let mean = match self.topology {
+            Topology::Buck => self.load,
+            Topology::Boost => self.load / Dimensionless::from_base(1. - duty),
+        };
+        let mut least = mean - self.ripple(duty) * Dimensionless::from_base(0.5);
+        if matches!(self.rectifier, Rectifier::Diode { .. }) {
+            least = least.max(ElectricCurrent::default());
+        }
+        let mut state = circuit.rest();
+        if let Some(output) = parts.output {
+            circuit.set_voltage(&mut state, output, self.output)?;
+        }
+        circuit.set_current(&mut state, parts.inductor, least)?;
+        Ok(state)
+    }
+
+    fn netlist(&self, held: bool) -> Result<(SwitchedNetlist, Parts), CircuitError> {
         let mut net = SwitchedNetlist::new();
         let [bus, swing, after, out] = std::array::from_fn(|_| net.node());
         net.voltage(bus, GROUND, self.input)?;
@@ -377,23 +476,30 @@ impl Converter {
         };
         let coil = net.inductor(enter, after, self.inductance)?;
         let winding = net.resistor(after, leave, self.winding)?;
-        net.capacitor(out, GROUND, self.capacitance)?;
-        let load = net.resistor(out, GROUND, self.output / self.load)?;
+        let (output, load) = if held {
+            (None, net.voltage(out, GROUND, self.output)?.into())
+        } else {
+            let store = net.capacitor(out, GROUND, self.capacitance)?;
+            let load = net.resistor(out, GROUND, self.output / self.load)?;
+            (Some(store), load.into())
+        };
         let parts = Parts {
-            load: load.into(),
+            load,
             control: control.into(),
             rectifier,
             winding: winding.into(),
             coil: coil.into(),
+            output,
+            inductor: coil,
             gates: [control, second_gate],
             synchronous,
         };
         Ok((net, parts))
     }
 
-    fn pattern(
+    fn pattern<const STATES: usize>(
         &self,
-        circuit: &SwitchedCircuit<2>,
+        circuit: &SwitchedCircuit<STATES>,
         parts: &Parts,
         duty: f64,
     ) -> Vec<(Conduction, Time)> {
@@ -416,10 +522,10 @@ impl Converter {
         pattern
     }
 
-    fn point(
+    fn point<const STATES: usize>(
         &self,
         duty: f64,
-        orbit: &Orbit<'_, 2>,
+        orbit: &Orbit<'_, STATES>,
         parts: &Parts,
     ) -> Result<ConverterPoint, ConverterError> {
         let mut ends = [f64::INFINITY, f64::NEG_INFINITY];
@@ -443,8 +549,9 @@ impl Converter {
             Topology::Buck => self.input,
             Topology::Boost => self.output,
         };
-        // A current that flows back turns the node over by itself, so that edge costs nothing.
-        let [closing, opening] = opened.map(|i| ElectricCurrent::from_base(i.max(0.)));
+        // A current that flows back turns the node over for one transistor, and the other one then
+        // carries it at the full voltage.
+        let [closing, opening] = opened.map(|i| ElectricCurrent::from_base(i.abs()));
         let energy: Energy =
             swing * (closing + opening) * self.edge * Dimensionless::from_base(0.5);
         let mut gate = self.control.gate;

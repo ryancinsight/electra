@@ -80,13 +80,7 @@ fn continuous_conduction_follows_the_triangle() {
     close(0.5 * (least + most), 2., 1e-3);
     triangle(&step_down, &point);
 
-    let step_up = Converter {
-        topology: Topology::Boost,
-        input: volt(5.),
-        output: volt(12.),
-        load: ampere(0.8),
-        ..buck(1.)
-    };
+    let step_up = boost(0.8);
     let point = step_up.steady().unwrap();
     close(point.delivered.into_base(), 9.6, 1e-7);
     triangle(&step_up, &point);
@@ -132,6 +126,106 @@ fn discontinuous_conduction_has_the_duty_of_the_closed_form() {
     assert!(point.inductor[0].into_base().abs() < 1e-9);
 }
 
+/// Step-up converter from 5 V to 12 V with a diode.
+fn boost(load: f64) -> Converter {
+    Converter {
+        topology: Topology::Boost,
+        input: volt(5.),
+        output: volt(12.),
+        ..buck(load)
+    }
+}
+
+#[test]
+fn a_light_load_has_the_duty_of_its_current_pulse() {
+    // The pulse takes the charge I / f to the output: D = sqrt(2 L f I (V + d - V_in)) / V_in for
+    // a step-up converter, and with V_in - V and V_in + d in the place of V_in for a step-down one.
+    for load in [30e-3, 10e-3, 1e-3, 1e-5, 1e-7] {
+        let pulse = 2. * 10e-6 * 500e3 * load;
+        let up = boost(load).steady().unwrap();
+        close(up.duty.into_base(), (pulse * 7.4).sqrt() / 5., 5e-3);
+        close(up.delivered.into_base(), 12. * load, 1e-7);
+        let down = buck(load).steady().unwrap();
+        close(
+            down.duty.into_base(),
+            (pulse * 3.7 / (8.7 * 12.4)).sqrt(),
+            5e-3,
+        );
+        assert!(up.inductor[0].into_base().abs() < 1e-9);
+    }
+}
+
+#[test]
+fn every_load_that_the_resistances_allow_is_found() {
+    // Two cases close to the largest output of a step-up converter, with a rectifier of much more
+    // resistance than the switch.
+    let far = Converter {
+        input: volt(12.),
+        output: volt(400.),
+        inductance: Inductance::from_base(100e-6),
+        control: switch(0.01),
+        winding: ohm(0.02),
+        rectifier: Rectifier::Diode {
+            drop: volt(0.),
+            on: ohm(1.),
+        },
+        ..boost(0.5)
+    };
+    close(far.steady().unwrap().duty.into_base(), 0.9726, 1e-3);
+    // The largest load current of the mean model is V_in² / (4 V (r_L + r)) without a
+    // difference between the two resistances.
+    let limit = |load| {
+        let mut converter = boost(load);
+        converter.control = switch(0.05);
+        converter.winding = ohm(0.05);
+        converter.rectifier = Rectifier::Diode {
+            drop: volt(0.),
+            on: ohm(0.05),
+        };
+        converter.steady().map(|_| ())
+    };
+    let most = 25. / (4. * 12. * 0.1);
+    assert_eq!(limit(0.98 * most), Ok(()));
+    assert_eq!(limit(1.02 * most), Err(ConverterError::Duty));
+    // Ratios, loads and inductors over several decades, with both rectifiers.
+    let both = [
+        Rectifier::Diode {
+            drop: volt(0.5),
+            on: ohm(0.02),
+        },
+        Rectifier::Synchronous {
+            switch: switch(0.02),
+            body: volt(0.7),
+            dead: Time::from_base(20e-9),
+        },
+    ];
+    for rectifier in both {
+        for k in 0..240 {
+            let part = |n: usize, of: usize| ((k / n) % of) as f64;
+            let load = 2e-3 * 10_f64.powf(part(1, 4));
+            let ratio = [0.1, 0.4, 0.8, 1.3, 3.][(k / 4) % 5];
+            let converter = Converter {
+                topology: if ratio < 1. {
+                    Topology::Buck
+                } else {
+                    Topology::Boost
+                },
+                output: volt(12. * ratio),
+                inductance: Inductance::from_base(1e-6 * 10_f64.powf(part(20, 3))),
+                capacitance: Capacitance::from_base(10e-6 * 10_f64.powf(part(60, 4))),
+                rectifier,
+                winding: ohm(0.01),
+                control: switch(0.02),
+                ..buck(load)
+            };
+            let point = converter.steady().map_err(|e| (e, converter)).unwrap();
+            let [least, most] = point.inductor.map(ElectricCurrent::into_base);
+            let size = ((most - least) / load).max(1.);
+            close(point.delivered.into_base(), 12. * ratio * load, 1e-7 * size);
+        }
+    }
+}
+
 #[test]
 fn a_synchronous_switch_carries_the_current_and_its_body_diode_the_dead_times() {
     let mut converter = buck(2.);
@@ -170,6 +264,21 @@ fn edges_gates_and_control_add_their_share() {
         point.switching.into_base(),
         0.5 * 12. * 4. * 20e-9 * 500e3,
         1e-3,
+    );
+    // With a current that flows back at one edge, the sum of both amounts counts.
+    let mut light = converter;
+    light.load = ampere(0.05);
+    light.rectifier = Rectifier::Synchronous {
+        switch: switch(0.04),
+        body: volt(0.7),
+        dead: Time::default(),
+    };
+    let turned = light.steady().unwrap();
+    let [least, most] = turned.inductor.map(ElectricCurrent::into_base);
+    close(
+        turned.switching.into_base(),
+        0.5 * 12. * (most - least) * 20e-9 * 500e3,
+        1e-6,
     );
     close(point.gates.into_base(), 10e-9 * 5. * 500e3, 1e-12);
     close(point.quiescent.into_base(), 0.012, 1e-12);
