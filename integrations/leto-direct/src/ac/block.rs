@@ -43,6 +43,10 @@ impl DenseBlock {
         2 * self.free.len()
     }
 
+    pub fn free(&self) -> &[usize] {
+        &self.free
+    }
+
     pub fn solve_into(
         &self,
         currents: &[Complex64],

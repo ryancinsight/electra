@@ -106,6 +106,10 @@ impl ReductionFactor {
         self.free.len()
     }
 
+    pub(super) fn free(&self) -> &[usize] {
+        &self.free
+    }
+
     pub(super) fn max_dense_order(&self) -> usize {
         self.max_dense_order
     }

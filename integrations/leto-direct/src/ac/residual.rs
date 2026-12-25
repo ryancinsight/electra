@@ -58,6 +58,7 @@ pub(super) fn currents(
 
 pub(super) struct ResidualScratch {
     pub(super) rows: Vec<(PhasorSum, f64)>,
+    pub(super) settled: Vec<bool>,
     pub(super) small: Vec<ElectricCurrent<Complex64>>,
 }
 
@@ -65,6 +66,7 @@ impl ResidualScratch {
     pub(super) fn new(node_count: usize) -> Self {
         Self {
             rows: vec![(PhasorSum::default(), 0.); node_count],
+            settled: vec![false; node_count],
             small: Vec::new(),
         }
     }
@@ -92,8 +94,10 @@ pub(super) fn physical_into(
 ) -> Result<Balance, Box<dyn Error>> {
     if scratch.rows.len() != high.len() {
         scratch.rows.resize(high.len(), (PhasorSum::default(), 0.));
+        scratch.settled.resize(high.len(), false);
     }
     scratch.rows.fill((PhasorSum::default(), 0.));
+    scratch.settled.fill(false);
     let mut branches = 0;
     currents(
         deck,
@@ -122,6 +126,7 @@ pub(super) fn physical_into(
         if !passes && failed.is_none() {
             failed = Some((i, imbalance));
         }
+        scratch.settled[i] = scale.is_finite() && imbalance <= super::SETTLED * tolerance;
         worst = worst.max(imbalance);
         error = error.max(imbalance / tolerance);
         *dst = -outflow;

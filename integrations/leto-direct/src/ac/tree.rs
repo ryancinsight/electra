@@ -34,6 +34,10 @@ impl TreeFactor {
         self.free.len()
     }
 
+    pub fn free(&self) -> &[usize] {
+        &self.free
+    }
+
     pub fn try_prepare(
         system: &AcSystem,
         free: &[usize],

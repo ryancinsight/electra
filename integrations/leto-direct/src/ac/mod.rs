@@ -55,6 +55,16 @@ enum ComponentFactor {
     Reduction(ReductionFactor),
 }
 
+impl ComponentFactor {
+    fn free(&self) -> &[usize] {
+        match self {
+            Self::Dense(b) => b.free(),
+            Self::Tree(t) => t.free(),
+            Self::Reduction(r) => r.free(),
+        }
+    }
+}
+
 struct SolverScratch {
     phasor_rhs: Vec<PhasorSum>,
     dense_rhs: Vec<f64>,
@@ -149,7 +159,21 @@ impl Prepared {
         currents: &[Complex64],
         volts: &mut [ElectricPotential<Complex64>],
     ) -> Result<(), Box<dyn Error>> {
+        self.solve_selected(currents, volts, None)
+    }
+
+    fn solve_selected(
+        &mut self,
+        currents: &[Complex64],
+        volts: &mut [ElectricPotential<Complex64>],
+        settled: Option<&[bool]>,
+    ) -> Result<(), Box<dyn Error>> {
         for factor in &self.factors {
+            if let Some(settled) = settled
+                && factor.free().iter().all(|&node| settled[node])
+            {
+                continue;
+            }
             match factor {
                 ComponentFactor::Dense(b) => b.solve_into(
                     currents,
@@ -243,7 +267,6 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
         .collect();
     let injected: Vec<_> = system.currents().map(|i| i.into_base()).collect();
     let mut prepared = Prepared::prepare_and_solve(deck, &system, &injected, &mut volts)?;
-    residual::check(&system, &injected, &volts)?;
     let mut low = Vec::new();
     let mut res_scratch = ResidualScratch::new(n);
     let mut missing = vec![Complex64::default(); n];
@@ -267,20 +290,27 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
                 break;
             }
             correction.fill(ElectricPotential::default());
-            prepared.solve_currents(&missing, &mut correction)?;
+            if prepared
+                .solve_selected(&missing, &mut correction, Some(&res_scratch.settled))
+                .is_err()
+            {
+                break;
+            }
             better.copy_from_slice(&volts);
             rest.copy_from_slice(&low);
             for ((high, low_part), &step) in better.iter_mut().zip(&mut rest).zip(&correction) {
                 (*high, *low_part) = two_sum(*high, *low_part + step);
             }
-            let next = residual::physical_into(
+            let Ok(next) = residual::physical_into(
                 deck,
                 frequency,
                 &better,
                 &rest,
                 &mut res_scratch,
                 &mut next_missing,
-            )?;
+            ) else {
+                break;
+            };
             if next.error >= balance.error {
                 break;
             }
@@ -290,6 +320,7 @@ pub fn solve(deck: &AcDeck, frequency: Frequency) -> Result<AcPoint, Box<dyn Err
             balance = next;
         }
     }
+    residual::check(&system, &injected, &volts)?;
     if let Some((node, imbalance)) = balance.failed {
         return Err(format!(
             "physical AC KCL failed at {} ({imbalance} A)",

@@ -201,6 +201,46 @@ fn large_components_refine_stiff_links_too() {
     }
 }
 
+/// The first voltages miss the balance of a node with a very small current. The correction
+/// repairs them, so the check comes after it. The references have 50 digits before rounding.
+#[test]
+fn the_balance_of_a_small_node_is_checked_after_the_correction() {
+    let deck = parse_ac(
+        "V in 0 AC 1\nL1 a 0 8.55176n\nL2 b a 1.19164u\nL3 b 0 27.6348u\nR4 c b 24.9313\n\
+         R5 c 0 0.171975m\nC6 d c 1.76646n\nR7 e d 2438.29\nR8 e in 0.432424m",
+    )
+    .unwrap();
+    let point = solve(&deck, Frequency::from_base(499.6e3)).unwrap();
+    for (node, re, im) in [
+        ("a", 5.024095151193936e-12, 7.16587842768763e-11),
+        ("b", 7.051036981766229e-10, 1.0056910205703212e-8),
+        ("c", 7.014675890751001e-8, 5.188260998927956e-9),
+        ("d", 0.005440679958434629, -0.07355955963207964),
+        ("e", 0.9999998236176816, -1.3045582507872088e-8),
+    ] {
+        let index = deck.nodes().iter().position(|n| n == node).unwrap();
+        near(point.volts[index].into_base(), Complex64::new(re, im));
+    }
+}
+
+/// The voltages fade by a factor of 1,000 in each section. The rest that a correction adds at
+/// the far end is below the number range, and the first result must stay.
+#[test]
+fn a_correction_outside_the_number_range_keeps_the_first_result() {
+    use std::fmt::Write;
+    let sections = 104;
+    let mut text = String::from("V in 0 AC 1\nRlink in a0 10u\nR0 a0 0 1\n");
+    for i in 0..sections {
+        writeln!(text, "Rs{i} a{i} a{} 1k\nRp{i} a{} 0 1", i + 1, i + 1).unwrap();
+    }
+    let point = solve(&parse_ac(&text).unwrap(), Frequency::from_base(50.)).unwrap();
+    let load = (0..sections).fold(1., |shunt: f64, _| 1. + (1000. + shunt.recip()).recip());
+    near(
+        point.volts[2].into_base(),
+        Complex64::from(1. / (1. + 1e-5 * load)),
+    );
+}
+
 #[test]
 fn original_branch_current_readback_keeps_direction_and_source_line() {
     let deck = parse_ac("V1 in 0 AC 1 90\nR1 in out 1\nL1 out 0 1").unwrap();
