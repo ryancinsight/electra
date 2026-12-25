@@ -1,4 +1,4 @@
-//! SPICE arithmetic, as numbers for `.param` and `{expr}` and as a tree for `B` sources.
+//! SPICE arithmetic, as numbers for `.param` and `{expr}` and as a list of operations for `B` sources.
 //!
 //! One parser reads both, generic over what it builds: `?:`, `|| &&`, comparisons,
 //! `+ - * / ^ **`, signs, `!`, parentheses or braces, calls, names, and numbers with a scale
