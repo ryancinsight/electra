@@ -96,9 +96,10 @@ fn transistors(load: ElectricCurrent) -> [PowerSwitch; 2] {
     })
 }
 const USUAL: Basis = Basis::Assumed(
-    "switches of 120 mΩ and 70 mΩ as in the TPS54325 of TI SLYT358, and above 3 A less in \
-     proportion, 5 nC at 5 V for each gate, edges of 10 ns, dead times of 20 ns in body diodes of \
-     0.7 V, a winding that loses 2 % of the output, and 1 mA for the control",
+    "switches of 120 mΩ and 70 mΩ as in the TPS54325 of TI SLYT358, with 5 nC at 5 V for each \
+     gate, and above 3 A with less resistance and more charge in proportion, edges of 10 ns, dead \
+     times of 20 ns in body diodes of 0.7 V, a winding that loses 2 % of the output, and 1 mA for \
+     the control",
 );
 /// Switching frequency of a common converter.
 const COMMON: f64 = 500e3;
@@ -567,15 +568,24 @@ fn stages(subject: &Subject<'_>) -> Vec<Stage> {
         let ([(coil, far)], [(diode, [anode, cathode])]) = (&coils[..], &diodes[..]) else {
             continue;
         };
-        // A transistor beside the diode is the synchronous one, and the diode helps it.
-        let other = if *anode == swing { *cathode } else { *anode };
+        let Some(supply) = pin(part, &INPUTS) else {
+            continue;
+        };
+        // The control switch of a step-down converter joins the input, and the synchronous one of
+        // a step-up converter the output. The other one can have a resistor to ground.
+        let down = *cathode == swing;
         let synchronous = design.on(swing).any(|(_, like, _)| {
-            like.kind == Kind::Transistor && like.pins.iter().any(|pin| pin.net == other)
+            let joins = |net| like.pins.iter().any(|pin| pin.net == net);
+            let second = if down {
+                !joins(supply)
+            } else {
+                joins(*cathode)
+            };
+            like.kind == Kind::Transistor && second
         });
         if synchronous {
             continue;
         }
-        let supply = pin(part, &INPUTS);
         let stage = |topology, input, output| Stage {
             circuit: id,
             diode: *diode,
@@ -584,11 +594,9 @@ fn stages(subject: &Subject<'_>) -> Vec<Stage> {
             input,
             output,
         };
-        if *cathode == swing && subject.is_ground(*anode) {
-            if let Some(input) = supply {
-                found.push(stage(Topology::Buck, input, *far));
-            }
-        } else if *anode == swing && !subject.is_ground(*cathode) && supply != Some(*cathode) {
+        if down && subject.is_ground(*anode) {
+            found.push(stage(Topology::Buck, supply, *far));
+        } else if *anode == swing && !subject.is_ground(*cathode) && supply != *cathode {
             // With the cathode on its own input, the circuit switches the low side of a step-down
             // converter.
             found.push(stage(Topology::Boost, *far, *cathode));
@@ -688,6 +696,10 @@ fn rectifier(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                     USUAL,
                 )
                 .assuming(
+                    "all other parts are the same usual ones in both",
+                    "the schematic does not state those of the present converter",
+                )
+                .assuming(
                     "the converter has no synchronous transistor inside",
                     "the schematic does not show the inside",
                 ),
@@ -760,7 +772,8 @@ fn plugged(subject: &Subject<'_>, net: NetId) -> bool {
                 | Kind::Passive(Passive::Resistor | Passive::Inductor)
         )
     };
-    kinds().any(|kind| kind == Kind::Connector) && !kinds().any(other)
+    // One that joins two connectors only passes the board.
+    kinds().filter(|kind| *kind == Kind::Connector).count() == 1 && !kinds().any(other)
 }
 
 /// Whether a diode from `anode` to `cathode` can carry the current of a supply.
@@ -779,21 +792,29 @@ fn forward(subject: &Subject<'_>, id: PartId, [anode, cathode]: [NetId; 2]) -> b
     {
         return false;
     }
-    // From the output of a regulator back to its input it takes over when the input falls.
-    let back = design
-        .on(anode)
-        .any(|(_, like, _)| regulator(like) == Some([cathode, anode]));
+    // Another part between the two nets carries or controls the current: a regulator whose input
+    // falls before its output, a transistor, a link, or a second diode that takes a share.
+    let carries = |part: &Part, pin: &Pin| {
+        // The gate only controls, as that of a transistor which parts a battery from a plug.
+        part.kind != Kind::Transistor
+            || !["G", "GATE", "B", "BASE"]
+                .iter()
+                .any(|name| pin.name.eq_ignore_ascii_case(name))
+    };
+    let beside = design.on(anode).any(|(other, like, own)| {
+        let far = |pin: &Pin| pin.net == cathode && carries(like, pin);
+        other != id
+            && like.kind != Kind::Passive(Passive::Capacitor)
+            && carries(like, own)
+            && like.pins.iter().any(far)
+    });
     // At an inductor or a switched node the diode is a part of a converter.
     let converts = |net| {
         design.on(net).any(|(_, like, pin)| {
             like.kind == Kind::Passive(Passive::Inductor) || switch_pin(&pin.name)
         })
     };
-    // Two in parallel share the current in a way that the schematic does not state.
-    let beside = design
-        .on(anode)
-        .any(|(other, like, _)| other != id && poles(like) == Some([anode, cathode]));
-    !(back || beside || converts(anode) || converts(cathode))
+    !(beside || converts(anode) || converts(cathode))
 }
 
 fn series(subject: &Subject<'_>, out: &mut Vec<Finding>) {

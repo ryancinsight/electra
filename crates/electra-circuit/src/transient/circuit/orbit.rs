@@ -57,6 +57,8 @@ const STILL: [f64; 2] = [2e-15, 1e-14];
 const LEAP: f64 = 1e10;
 /// Largest number of steps between two enclosing states.
 const HALVINGS: usize = 200;
+/// Share of the way before a periodic state at which it is tested to be the first one.
+const PROBE: f64 = 1e-3;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -281,62 +283,82 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         })
     }
 
-    /// Periodic state of a circuit with one state, or the closest that was found.
+    /// Periodic state that a circuit with one state reaches from `x`, or the closest that was
+    /// found.
     ///
     /// Two histories of one state can meet and never cross, so the state after a period rises
-    /// with that before it. A change upwards and one downwards then enclose the periodic state.
-    /// Newton's step goes there in between, and half of the way where it does not help, as at
-    /// the events of a current that ends within a dead time.
+    /// with that before it. From a state that moves one way, the circuit then settles at the
+    /// first one ahead that does not. Newton's step goes there between a state that moves and one
+    /// that does not, and half of the way where it does not help, as at the events of a current
+    /// that ends within a dead time.
+    ///
+    /// Beyond the first there can be more periodic states, such as every voltage of a capacitor
+    /// behind a diode that no longer conducts.
     fn enclosed(
         &mut self,
         pattern: &[(Conduction, Time)],
         mut x: [f64; STATES],
         mut lap: Lap<'a, STATES>,
     ) -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
-        // The largest state that rises and the smallest that falls.
-        let mut ends = [f64::NEG_INFINITY, f64::INFINITY];
-        let mut place = |x: f64, lap: &Lap<'a, STATES>| {
-            ends[usize::from(lap.end[0] < x)] = x;
-            ends
-        };
-        let mut around = place(x[0], &lap);
-        // Go beyond the solution, further each time. A state that keeps every change has none.
+        let up = lap.end[0] > x[0];
+        // The last state that moves, and the first known one that does not.
+        let mut near = x[0];
+        let mut far: Option<f64> = None;
         let mut reach = 1.;
-        while !(around[1] - around[0]).is_finite() {
-            let Some(step) = lap.step(&x) else {
-                return Ok((x, lap));
-            };
-            reach *= 2.;
-            let trial = [x[0] + reach * step[0]; STATES];
-            let Ok(next) = self.lap(pattern, trial) else {
-                return Ok((x, lap));
-            };
-            if next.closure <= EXACT || trial == x {
-                return Ok((trial, next));
-            }
-            around = place(trial[0], &next);
-            (x, lap) = (trial, next);
-        }
-        let mut last = around[1] - around[0];
+        let mut last = f64::INFINITY;
+        // The closest state that is known to be periodic.
+        let mut found = None;
         for _ in 0..HALVINGS {
-            if lap.closure <= EXACT {
+            let next = match (far, &found) {
+                // Just before the first periodic state the circuit moves, and straight to it.
+                (Some(far), Some((state, _))) if x == *state => far - PROBE * (far - near),
+                (Some(far), _) => {
+                    let newton = lap.step(&x).map(|step| x[0] + step[0]);
+                    let apart = |next: f64| (next - far).abs() > PROBE * (far - near).abs();
+                    if found.is_some() && x[0] == near && newton.is_some_and(|next| !apart(next)) {
+                        break;
+                    }
+                    // Each step has to be shorter than half of the one before.
+                    let helps = |next: &f64| {
+                        (near.min(far)..near.max(far)).contains(next)
+                            && (next - x[0]).abs() < 0.5 * last
+                    };
+                    newton.filter(helps).unwrap_or(0.5 * (near + far))
+                }
+                // Go beyond the solution, further each time. A state that keeps every change has
+                // none.
+                (None, _) => {
+                    let Some(step) = lap.step(&x) else { break };
+                    let next = x[0] + reach * step[0];
+                    reach *= 2.;
+                    next
+                }
+            };
+            if next == near || Some(next) == far {
                 break;
             }
-            let [low, high] = around;
-            let step = lap.step(&x).map_or(f64::INFINITY, |step| step[0]);
-            let newton = x[0] + step;
-            // Each step has to be shorter than half of the one before.
-            let helps = low < newton && newton < high && step.abs() < 0.5 * last;
-            let next = if helps { newton } else { 0.5 * (low + high) };
-            if next == low || next == high {
-                break;
-            }
+            let trial = [next; STATES];
+            let new = match self.lap(pattern, trial) {
+                Ok(new) => new,
+                // Too far for the circuit to run.
+                Err(_) if far.is_none() => break,
+                Err(error) => return Err(error),
+            };
             last = (next - x[0]).abs();
-            x = [next; STATES];
-            lap = self.lap(pattern, x)?;
-            around = place(next, &lap);
+            x = trial;
+            let closed = new.closure <= EXACT;
+            if !closed && (new.end[0] > next) == up {
+                near = next;
+            } else {
+                far = Some(next);
+            }
+            if closed {
+                found = Some((x, new));
+            } else {
+                lap = new;
+            }
         }
-        Ok((x, lap))
+        Ok(found.unwrap_or((x, lap)))
     }
 
     /// Run `laps` periods from `start`. Returns the last one with its start.

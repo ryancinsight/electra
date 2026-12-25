@@ -156,6 +156,35 @@ fn a_light_load_has_the_duty_of_its_current_pulse() {
 }
 
 #[test]
+fn a_ripple_beyond_the_load_moves_the_output() {
+    // The load is far too small to discharge the output, and the inductor swings by 2.4 A. The
+    // losses of an independent solver at two loads.
+    let gated = |on| PowerSwitch {
+        on: ohm(on),
+        gate: aequitas::systems::si::quantities::ElectricCharge::from_base(5e-9),
+    };
+    let heat = |load| {
+        let converter = Converter {
+            load: ampere(load),
+            frequency: Frequency::from_base(100e3),
+            capacitance: Capacitance::from_base(10e-6),
+            control: gated(0.12),
+            edge: Time::from_base(10e-9),
+            drive: volt(5.),
+            rectifier: Rectifier::Synchronous {
+                switch: gated(0.07),
+                body: volt(0.7),
+                dead: Time::from_base(20e-9),
+            },
+            ..buck(1.)
+        };
+        converter.steady().unwrap().loss().into_base()
+    };
+    close(heat(33.7e-6), 79.13e-3, 2e-3);
+    close(heat(32.3e-6), 79.18e-3, 2e-3);
+}
+
+#[test]
 fn every_load_that_the_resistances_allow_is_found() {
     // Two cases close to the largest output of a step-up converter, with a rectifier of much more
     // resistance than the switch.
@@ -265,21 +294,26 @@ fn edges_gates_and_control_add_their_share() {
         0.5 * 12. * 4. * 20e-9 * 500e3,
         1e-3,
     );
-    // With a current that flows back at one edge, the sum of both amounts counts.
-    let mut light = converter;
-    light.load = ampere(0.05);
-    light.rectifier = Rectifier::Synchronous {
-        switch: switch(0.04),
-        body: volt(0.7),
-        dead: Time::default(),
-    };
-    let turned = light.steady().unwrap();
-    let [least, most] = turned.inductor.map(ElectricCurrent::into_base);
-    close(
-        turned.switching.into_base(),
-        0.5 * 12. * (most - least) * 20e-9 * 500e3,
-        1e-6,
-    );
+    // A current that flows back costs the edge at which the second transistor opens, also if it
+    // has changed or ended when the control switch closes.
+    for (dead, inductance) in [(0., 10e-6), (50e-9, 1e-6), (50e-9, 10e-6)] {
+        let mut light = converter;
+        light.load = ampere(0.01);
+        light.inductance = Inductance::from_base(inductance);
+        light.rectifier = Rectifier::Synchronous {
+            switch: switch(0.04),
+            body: volt(0.7),
+            dead: Time::from_base(dead),
+        };
+        let turned = light.steady().unwrap();
+        let [least, most] = turned.inductor.map(ElectricCurrent::into_base);
+        assert!(least < 0. && most > 0.);
+        close(
+            turned.switching.into_base(),
+            0.5 * 12. * (most - least) * 20e-9 * 500e3,
+            1e-6,
+        );
+    }
     close(point.gates.into_base(), 10e-9 * 5. * 500e3, 1e-12);
     close(point.quiescent.into_base(), 0.012, 1e-12);
     let sum = 6.6 / (6.6 + point.loss().into_base());

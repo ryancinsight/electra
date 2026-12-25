@@ -33,9 +33,9 @@ A finding is `found` if stated facts and named limits decide it, `review` if it 
 
 ## Power circuits and their alternatives
 
-The three `modernization` rules know the circuit from the schematic and need the load current from you. Without it they ask, and state the current at which the part turns half a watt into heat. A diode is left out if it only protects, clamps a signal, takes over the current of a coil, or shares its current with another one. With it they compare the present circuit with the alternative, and report a saving of 0.2 W or more. One of more than 1 W is a warning.
+The three `modernization` rules know the circuit from the schematic and need the load current from you. Without it they ask, and state the current at which the part turns half a watt into heat. A diode is left out if it only protects, clamps a signal or takes over the current of a coil, or if another part joins the same two nets. With it they compare the present circuit with the alternative, and report a saving of 0.2 W or more. One of more than 1 W is a warning.
 
-Converters are solved in their steady state with [`transient::power::Converter`](switched-linear.md#converter-losses). It finds the duty cycle that delivers the load, and takes the heat of each part from the exact currents of a period. The alternative has usual parts, and the finding lists them: switches of 120 mΩ and 70 mΩ, and above 3 A less in proportion, 5 nC at 5 V for each gate, edges of 10 ns, dead times of 20 ns, 500 kHz, an inductor for 30 % ripple whose winding loses 2 % of the output, and 1 mA for the control. The inductor and the frequency of the present converter are used where they are known. These numbers show the size of a gain. They do not replace the data sheet of the part that you choose.
+Converters are solved in their steady state with [`transient::power::Converter`](switched-linear.md#converter-losses). It finds the duty cycle that delivers the load, and takes the heat of each part from the exact currents of a period. The alternative has usual parts, and the finding lists them: switches of 120 mΩ and 70 mΩ with 5 nC at 5 V for each gate, and above 3 A less resistance and more charge in proportion, edges of 10 ns, dead times of 20 ns, 500 kHz, an inductor for 30 % ripple whose winding loses 2 % of the output, and 1 mA for the control. The inductor and the frequency of the present converter are used where they are known, and its other parts are the same usual ones, so that only the rectifier differs. These numbers show the size of a gain. They do not replace the data sheet of the part that you choose.
 
 For example, one of the open boards below has a 24 V input, a TPS54560 with a B560C diode and an 8.2 µH inductor for 5 V. For assumed loads of 2 A at 5 V and 0.4 A at 3.3 V the review gives these figures.
 
@@ -91,7 +91,7 @@ The rules ran on 64 schematics with 7,613 parts: the demo projects of KiCad 9 an
 | `redundant-parts` | 4 | 2 | 2, a pair that can be there to trim, and a load of 2 Ω beside its resistor |
 | `odd-value` | 6 | 6 | |
 
-The power rules asked for the current of 12 linear regulators, 9 converters with a diode and 11 diodes in a supply. All of them are what the rule takes them for.
+The power rules asked for the current of 12 linear regulators, 9 converters with a diode and 9 diodes in a supply. All of them are what the rule takes them for.
 
 The rules were changed while these designs were read, so the counts say how the rules do on what they were tuned with, and not what a new design will give. `capacitor-voltage`, `resistor-load`, `i2c-pull-up` and `coil-without-clamp` found nothing in them and are only covered by the tests. The largest design has 1,507 parts and 21 MB of files, and takes about 0.25 s, nearly all of it to read them.
 

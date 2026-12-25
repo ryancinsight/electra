@@ -55,7 +55,8 @@ pub struct Converter {
     pub topology: Topology,
     /// Input voltage.
     pub input: ElectricPotential,
-    /// Output voltage that the control holds.
+    /// Output voltage that the control holds. With a ripple this is its effective value, so that
+    /// the load takes its power.
     pub output: ElectricPotential,
     /// Load current.
     pub load: ElectricCurrent,
@@ -149,8 +150,9 @@ const BODY: f64 = 10e-3;
 /// Accepted error of the load current, relative to itself or, with a synchronous transistor, to
 /// the ripple of the inductor if that is larger.
 const HELD: f64 = 1e-8;
-/// Time constant of the output in periods beyond which it counts as constant. Its ripple is then
-/// below 1e-5 of the voltage, and the change over one period is too small to find the voltage by.
+/// Periods in which the largest current through the output capacitor would empty it, beyond which
+/// the output counts as constant. Its ripple is then below 1e-5 of the voltage, and the change
+/// over one period is too small to find the voltage by.
 const SLOW: f64 = 1e5;
 /// Largest number of trial duty cycles.
 const TRIALS: usize = 80;
@@ -211,23 +213,24 @@ impl Converter {
     /// ```
     pub fn steady(&self) -> Result<ConverterPoint, ConverterError> {
         self.check()?;
-        let constant = self.output * self.capacitance / self.load * self.frequency;
+        let first = self.guess().ok_or(ConverterError::Duty)?;
+        let moved = self.load.max(self.circulating(first));
+        let constant = self.output * self.capacitance / moved * self.frequency;
         // The states are the inductor current and, if it moves, the output voltage.
         if constant.into_base() > SLOW {
-            self.search::<1>()
+            self.search::<1>(first)
         } else {
-            self.search::<2>()
+            self.search::<2>(first)
         }
     }
 
-    fn search<const STATES: usize>(&self) -> Result<ConverterPoint, ConverterError> {
+    fn search<const STATES: usize>(&self, first: f64) -> Result<ConverterPoint, ConverterError> {
         let held = STATES == 1;
         let (net, parts) = self.netlist(held)?;
         let circuit = net.prepare::<STATES>()?;
         let mut run = circuit.run(circuit.rest())?;
         let wanted = (self.output * self.load).into_base();
         let [low, high] = self.range(held);
-        let first = self.guess().ok_or(ConverterError::Duty)?;
         let mut start = self.start(&circuit, &parts, first)?;
         // Excess of the delivered power at a duty cycle, and the period itself.
         let mut trial = |duty: f64| -> Result<(f64, Orbit<'_, STATES>), ConverterError> {
@@ -236,14 +239,8 @@ impl Converter {
             Ok((orbit.power(parts.load)?.into_base() / wanted - 1., orbit))
         };
         let mut duty = first.clamp(low, high);
-        let close = match self.rectifier {
-            Rectifier::Diode { .. } => HELD,
-            // A current that is much larger than the load can swing to and fro here, and its
-            // rounding is all that is left of a small load.
-            Rectifier::Synchronous { .. } => {
-                HELD * (self.ripple(duty) / self.load).into_base().max(1.)
-            }
-        };
+        // The rounding of a circulating current is all that is left of a much smaller load.
+        let close = HELD * (self.circulating(first) / self.load).into_base().max(1.);
         // The closest duty cycles with too little and too much power, and their excess.
         let mut ends: [Option<(f64, f64)>; 2] = [None; 2];
         let mut reach = 1.;
@@ -409,6 +406,15 @@ impl Converter {
         (duty > 0. && duty < 1.).then_some(duty)
     }
 
+    /// Current that swings to and fro beside the load: the ripple of the inductor, which a diode
+    /// cuts off at zero and a synchronous transistor does not.
+    fn circulating(&self, duty: f64) -> ElectricCurrent {
+        match self.rectifier {
+            Rectifier::Diode { .. } => ElectricCurrent::default(),
+            Rectifier::Synchronous { .. } => self.ripple(duty),
+        }
+    }
+
     /// Rise of the inductor current while the control switch is on.
     fn ripple(&self, duty: f64) -> ElectricCurrent {
         let across = match self.topology {
@@ -529,8 +535,11 @@ impl Converter {
         parts: &Parts,
     ) -> Result<ConverterPoint, ConverterError> {
         let mut ends = [f64::INFINITY, f64::NEG_INFINITY];
-        let mut opened = [0.; 2];
-        let on = duty / self.frequency.into_base();
+        // Currents where the control switch closes and opens, and where the second one does.
+        let period = self.frequency.into_base().recip();
+        let dead = self.dead() * period;
+        let gates = [0., duty * period, duty * period + dead, period - dead];
+        let mut currents = [0.; 4];
         let mut elapsed = 0.;
         for (k, interval) in orbit.intervals().iter().enumerate() {
             let current = interval.phase.current(parts.coil)?;
@@ -538,20 +547,33 @@ impl Converter {
             let last = current.at(&interval.state(interval.duration)?).into_base();
             ends = [ends[0].min(first).min(last), ends[1].max(first).max(last)];
             if k == 0 {
-                opened[0] = first;
+                currents = [first; 4];
             }
             elapsed += interval.duration.into_base();
-            if elapsed <= on * (1. + 1e-9) {
-                opened[1] = last;
+            for (at, current) in gates.iter().zip(&mut currents).skip(1) {
+                if elapsed <= at + 1e-9 * period {
+                    *current = last;
+                }
             }
         }
+        // A positive current costs an edge of the control switch. One that flows back turns the
+        // node over when the second transistor opens, and falls to it when that closes.
+        let [close, open, second_closes, second_opens] = currents;
+        let closing = if second_opens < 0. {
+            -second_opens
+        } else {
+            close.max(0.)
+        };
+        let opening = if open > 0. {
+            open
+        } else {
+            (-second_closes).max(0.)
+        };
+        let [closing, opening] = [closing, opening].map(ElectricCurrent::from_base);
         let swing = match self.topology {
             Topology::Buck => self.input,
             Topology::Boost => self.output,
         };
-        // A current that flows back turns the node over for one transistor, and the other one then
-        // carries it at the full voltage.
-        let [closing, opening] = opened.map(|i| ElectricCurrent::from_base(i.abs()));
         let energy: Energy =
             swing * (closing + opening) * self.edge * Dimensionless::from_base(0.5);
         let mut gate = self.control.gate;

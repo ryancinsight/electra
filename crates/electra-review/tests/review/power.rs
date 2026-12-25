@@ -271,6 +271,39 @@ fn a_diode_that_carries_no_supply_is_left_alone() {
         );
     let wheel = with(load, "SS34", "DRAIN", "+24V");
     assert!(wheel.check(rule, "net +24V current 3A").is_empty());
+    // Another part joins the same nets.
+    let pmos = [("1", "G", "G1"), ("2", "S", "+12V"), ("3", "D", "PLUG")];
+    let ends = [("1", "~", "+12V"), ("2", "~", "PLUG")];
+    let regulator = [
+        ("1", "IN", "+12V"),
+        ("2", "GND", "GND"),
+        ("3", "OUT", "PLUG"),
+    ];
+    let current = "net +12V current 5A";
+    assert_eq!(protected("SS54").check(rule, current).len(), 1);
+    for (reference, value, pins) in [
+        ("Q1", "AO4407", &pmos[..]),
+        ("JP1", "Jumper", &ends[..]),
+        ("R1", "0R", &ends[..]),
+        ("U1", "TLE4275", &regulator[..]),
+    ] {
+        let sheet = protected("SS54").part(reference, value, &[], pins);
+        assert!(sheet.check(rule, current).is_empty(), "{reference}");
+    }
+    // The gate of a transistor that parts another supply carries none, and neither does a
+    // capacitor across the diode.
+    let other = [("1", "G", "VBUS"), ("2", "S", "+12V"), ("3", "D", "VBAT")];
+    let usb = with(Sheet::default(), "SS54", "VBUS", "+12V");
+    let sheet = usb.part("Q1", "AO3407", &[], &other);
+    assert_eq!(sheet.check(rule, current).len(), 1);
+    let sheet = protected("SS54").part("C1", "1n", &[], &ends);
+    assert_eq!(sheet.check(rule, current).len(), 1);
+    // A line between two plugs only passes the board.
+    let line = Sheet::default()
+        .part("J1", "A", &[], &[("1", "~", "LINE")])
+        .part("J2", "B", &[], &[("1", "~", "LINE")]);
+    let line = with(line, "BAT54", "LINE", "+3V3");
+    assert!(line.check(rule, "net +3V3 current 1A").is_empty());
     // It holds a signal from a connector.
     let signal = Sheet::default()
         .part("J1", "Sensor", &[], &[("1", "~", "SENSE")])
@@ -318,6 +351,12 @@ fn a_synchronous_transistor_beside_the_diode_is_seen() {
     assert!(sheet(["SW", "GND"]).check(rule, current).is_empty());
     let found = sheet(["X", "GND"]).check(rule, current);
     assert_eq!(found.len(), 1);
+    // A resistor below it senses the current.
+    assert!(sheet(["SW", "CS"]).check(rule, current).is_empty());
+    // The control switch outside joins the input.
+    let high = [("1", "G", "HG"), ("2", "S", "SW"), ("3", "D", "+12V")];
+    let outside = buck("+5V").part("Q1", "AO4406", &[], &high);
+    assert_eq!(outside.check(rule, current).len(), 1);
     // The inside of the circuit is not in the drawing.
     assert!(found[0].evidence.iter().any(|fact| fact.value.is_none()));
     let asked = buck("+5V").check(rule, "");
@@ -348,6 +387,13 @@ fn a_switch_on_the_low_side_is_no_step_up_converter() {
         .part("D1", "SS24", &[], &[("1", "K", "+24V"), ("2", "A", "SW")])
         .two("L1", "47uH", "L_Coil", ["LEDN", "SW"]);
     let conditions = "net +24V current 1A\nnet LEDN voltage 14";
+    assert!(sheet.check("diode-rectifier", conditions).is_empty());
+    // Its supply pin can have a name that is not known.
+    let pins = [("1", "SW", "SW"), ("5", "VBAT", "+24V")];
+    let sheet = Sheet::default()
+        .part("U1", "CAT4201", &[], &pins)
+        .part("D1", "SS24", &[], &[("1", "K", "+24V"), ("2", "A", "SW")])
+        .two("L1", "22uH", "L_Coil", ["LEDN", "SW"]);
     assert!(sheet.check("diode-rectifier", conditions).is_empty());
 }
 

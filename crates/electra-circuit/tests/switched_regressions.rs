@@ -3,7 +3,7 @@ use electra_circuit::{
     Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     transient::{
         Capacitance, Inductance, Time,
-        circuit::{CircuitError, GROUND, SwitchedNetlist},
+        circuit::{CircuitError, Conduction, GROUND, SwitchedCircuit, SwitchedNetlist},
     },
 };
 
@@ -366,5 +366,76 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
             panic!("ramping inductor across ideal source must not converge to a periodic orbit");
         };
         assert_eq!(err, CircuitError::Periodic);
+    }
+}
+
+/// State after many periods from a start, by running them all.
+fn settled(circuit: &SwitchedCircuit<1>, pattern: &[(Conduction, Time)], start: f64) -> f64 {
+    let mut run = circuit.run([start]).unwrap();
+    for _ in 0..20_000 {
+        let before = run.state()[0];
+        for (gates, time) in pattern {
+            run.advance(gates, *time, |_| {}).unwrap();
+        }
+        if (run.state()[0] - before).abs() <= 1e-12 * before.abs() {
+            break;
+        }
+    }
+    run.state()[0]
+}
+
+#[test]
+fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
+    // A diode charges a capacitor that nothing discharges, so every voltage above the peak comes
+    // back as well. 12 V behind 1 ohm and across 1 kiloohm leave 11.988 V, less 0.5 V.
+    let mut net = SwitchedNetlist::new();
+    let [bus, node, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(12.)).unwrap();
+    let gate = net.switch(bus, node, ohm(1.)).unwrap();
+    net.resistor(node, GROUND, ohm(1e3)).unwrap();
+    net.diode(node, out, volt(0.5), ohm(0.1)).unwrap();
+    net.capacitor(out, GROUND, farad(1e-6)).unwrap();
+    let c = net.prepare::<1>().unwrap();
+    let pattern = [(c.gates(&[gate]), sec(1e-6)), (c.gates(&[]), sec(1e-6))];
+    let peak = 12e3 / 1001. - 0.5;
+    for (start, end) in [(0., peak), (5., peak), (peak - 1e-3, peak), (20., 20.)] {
+        let orbit = c.periodic(&pattern, [start]).unwrap();
+        let state = orbit.intervals()[0].start[0];
+        assert!(
+            (state - end).abs() < 1e-9,
+            "from {start}: {state} is not {end}"
+        );
+    }
+
+    // With a second diode to a lower and a higher level, from both sides and over many values.
+    for k in 0..48_u32 {
+        let part = |n: u32, of: u32| f64::from((k / n) % of);
+        let mut net = SwitchedNetlist::new();
+        let [bus, node, out, low] = std::array::from_fn(|_| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        net.voltage(low, GROUND, volt(3. + 5. * part(1, 4)))
+            .unwrap();
+        let gate = net.switch(bus, node, ohm(1.)).unwrap();
+        net.resistor(node, GROUND, ohm(100.)).unwrap();
+        net.diode(node, out, volt(0.5), ohm(0.1 + 5. * part(4, 3)))
+            .unwrap();
+        net.diode(out, low, volt(0.3), ohm(0.5 + part(12, 2)))
+            .unwrap();
+        net.capacitor(out, GROUND, farad(1e-6)).unwrap();
+        let c = net.prepare::<1>().unwrap();
+        let share = 0.2 + 0.5 * part(24, 2);
+        let pattern = [
+            (c.gates(&[gate]), sec(share * 2e-6)),
+            (c.gates(&[]), sec((1. - share) * 2e-6)),
+        ];
+        for start in [0., 4., 40.] {
+            let orbit = c.periodic(&pattern, [start]).unwrap();
+            let state = orbit.intervals()[0].start[0];
+            let end = settled(&c, &pattern, start);
+            assert!(
+                (state - end).abs() < 1e-3 * end,
+                "{k} from {start}: {state} is not {end}"
+            );
+        }
     }
 }
