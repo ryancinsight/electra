@@ -685,3 +685,137 @@ fn an_error_in_an_included_file_names_both_lines() {
     assert_eq!(cycle.error.line, 3);
     assert!(cycle.error.message.contains("part.inc:1: "), "{cycle}");
 }
+
+/// Voltages of ngspice 42. Values of parameters come from the instance, but models from the
+/// place of the definition.
+#[test]
+fn scopes_and_expressions_follow_ngspice() {
+    let fed = |cards: &str| format!("t\nV1 v 0 5\nR0 v d 1k\n{cards}\n.op\n.end\n");
+    for (cards, want) in [
+        (
+            ".param k=1 m={k*1k}\n.subckt s a\n.param k=4\nR1 a 0 {m}\n.ends\nX1 d s",
+            2.5,
+        ),
+        (
+            ".param k=1\n.subckt s a\nR1 a 0 {k*1k}\n.ends\n.subckt t a\n.param k=4\nX1 a s\n.ends\nX1 d t",
+            4.,
+        ),
+        (
+            ".subckt s a k=2\n.param k=4\nR1 a 0 {k*1k}\n.ends\nX1 d s k=7",
+            4.375,
+        ),
+        (
+            ".subckt s a k=2\n.param k=4\nR1 a 0 {k*1k}\n.ends\nX1 d s",
+            4.,
+        ),
+        (
+            ".subckt s a c={r * 2} r=1\nR1 a 0 {c*1k}\n.ends\nX1 d s r=3",
+            30. / 7.,
+        ),
+        (
+            ".param w=3\n.subckt s a w={w}\nR1 a 0 {w*1k}\n.ends\nX1 d s",
+            3.75,
+        ),
+        (
+            ".param k=2\n.subckt s a\n.param k={k*2}\nR1 a 0 {k*1k}\n.ends\nX1 d s",
+            4.,
+        ),
+        (".subckt s a gnd\nR1 a gnd 1k\n.ends\nX1 d 0 s", 2.5),
+        (
+            ".model dm D(IS=1e-9)\n.subckt s a\nD1 a 0 dm\n.ends\n.subckt t a\n\
+             .model dm D(IS=1e-15)\nX1 a s\n.ends\nX1 d t",
+            0.396_828_2,
+        ),
+        (
+            "M1 d g 0 0 mn W=10u L=1u\nVg g 0 3\n.model mn NMOS(VTO=1 KP=5e-5 RSH=300)",
+            4.220_245_9,
+        ),
+    ] {
+        let found = volts(&fed(cards), "d");
+        assert!((found - want).abs() < 1e-5, "{cards}: {found} {want}");
+    }
+    // IBV holds the leakage of the junction, which is large for a Schottky diode.
+    for (model, volt) in [
+        (
+            "IS=31.7u RS=.051 N=1.373 BV=40 IBV=1m EG=.69 XTI=2",
+            -40.229_55,
+        ),
+        ("IS=1e-9 BV=20 IBV=1p NBV=3", -21.355_68),
+    ] {
+        let deck = format!("t\nV1 v 0 -60\nR0 v d 1k\nD1 d 0 dm\n.model dm D({model})\n.end\n");
+        let found = volts(&deck, "d");
+        assert!((found - volt).abs() < 2e-4, "{model}: {found}");
+    }
+    let long = vec!["V(a)"; 70].join("+");
+    for (source, want) in [
+        ("V={g}^2*V(a)", 9.),
+        ("V=(V(a)+1)^-2+pow(V(a)+1,-2)+(V(a)+1)^(g+1)", 0.75),
+        ("V={V(a)*2}", 2.),
+        ("V=V(a)>3?1:u(0)", 0.5),
+        (&format!("V={long}"), 70.),
+    ] {
+        let source = format!(".param g=-3\nVa a 0 1\nB1 q 0 {source}\nR1 q 0 1k");
+        let inside = format!(
+            "t\n.param g=-3\nVa a 0 1\n.subckt s a q\nB1 q 0 {}\n.ends\nX1 a q s\nR1 q 0 1k\n",
+            source
+                .split("B1 q 0 ")
+                .nth(1)
+                .unwrap()
+                .split('\n')
+                .next()
+                .unwrap()
+        );
+        for deck in [format!("t\n{source}\n"), inside] {
+            let found = volts(&deck, "q");
+            assert!((found - want).abs() < 1e-9, "{deck}: {found}");
+        }
+    }
+}
+
+#[test]
+fn hostile_and_ambiguous_decks_end_with_an_error() {
+    let deck =
+        |cards: &str| format!("t\nV1 v 0 5\nR0 v d 1k\nD1 d 0 dm\n.model dm D\n{cards}\n.end\n");
+    let mut nest = String::from(".subckt s0 a\nR1 a 0 1k\n.ends\n");
+    for i in 1..=30 {
+        let j = i - 1;
+        nest += &format!(".subckt s{i} a\nXa a s{j}\nXb a s{j}\n.ends\n");
+    }
+    for (cards, message) in [
+        (nest + "X1 d s30", "more than"),
+        (
+            ".temp 27\n.{10000} \u{e9}\u{e9}".into(),
+            "unsupported directive",
+        ),
+        (
+            format!("R1 d 0 {{{}1k}}", "(".repeat(200_000)),
+            "nested too deeply",
+        ),
+        (
+            "M1 d g 0 0 mn\nR1 M1#drain 0 1k\n.model mn NMOS(RD=1)".into(),
+            "inside a part",
+        ),
+        (
+            ".subckt s a gnd\nR1 a gnd 1\n.ends\nX1 d v s".into(),
+            "is ground",
+        ),
+        (
+            ".param k=3\n.subckt s a k=2\n.param k={k*2}\nR1 a 0 {k}\n.ends\nX1 d s".into(),
+            "cyclic",
+        ),
+        (
+            "D2 d 0 bad\n.model bad D(FOO=1)".into(),
+            "model at line 7: parameter 'foo'",
+        ),
+        (
+            ".subckt s a\nD1 a 0 own\n.ends\n.subckt t a\n.model own D\nX1 a s\n.ends\nX1 d t"
+                .into(),
+            "unknown model 'own'",
+        ),
+    ] {
+        let error = parse_nonlinear(&deck(&cards)).map(|_| ()).unwrap_err();
+        assert!(error.to_string().contains(message), "{message}: {error}");
+    }
+    let signs = format!("R1 d 0 {{{}1k}}", "-".repeat(200_000));
+    assert!(parse_nonlinear(&deck(&signs)).is_ok());
+}

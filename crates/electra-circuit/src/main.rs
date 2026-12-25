@@ -120,8 +120,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     let settings = request.settings;
     let raw_out = request.raw_out;
-    let raw_text = std::fs::read_to_string(&request.path)?;
-    if request.mode == Mode::Ac || electra_circuit::looks_nonlinear(&raw_text) {
+    if request.mode == Mode::Ac || electra_circuit::file_looks_nonlinear(&request.path)? {
         let deck = electra_circuit::parse_nonlinear_file(&request.path)?;
         let title = deck.title().unwrap_or("electra");
         cli::note_title(deck.title());

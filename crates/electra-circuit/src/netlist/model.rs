@@ -31,16 +31,18 @@ const INERT: [&str; 13] = [
 ];
 
 /// Assignments `name=value` of a card. Each must be read before [`Fields::finish`].
-struct Fields {
-    entries: Vec<(String, String)>,
+pub(super) struct Fields {
+    entries: Vec<(String, f64)>,
     read: RefCell<Vec<bool>>,
 }
 
 impl Fields {
-    fn new(words: impl Iterator<Item = impl AsRef<str>>) -> Result<Self, String> {
-        let mut entries: Vec<(String, String)> = Vec::new();
+    pub fn new<'w>(
+        words: impl Iterator<Item = &'w str>,
+        params: &Params<'_>,
+    ) -> Result<Self, String> {
+        let mut entries: Vec<(String, f64)> = Vec::new();
         for word in words {
-            let word = word.as_ref();
             let (name, value) = word
                 .split_once('=')
                 .filter(|(name, value)| !name.is_empty() && !value.is_empty())
@@ -49,23 +51,21 @@ impl Fields {
             if entries.iter().any(|(known, _)| *known == name) {
                 return Err(format!("duplicate parameter '{name}'"));
             }
-            entries.push((name, value.into()));
+            let value = params.eval_token(value);
+            let value = value.map_err(|e| format!("{name}: {e}"))?;
+            entries.push((name, value));
         }
         let read = RefCell::new(vec![false; entries.len()]);
         Ok(Self { entries, read })
     }
 
     /// Value under any of its names, of which a card may give one.
-    fn find(&self, names: &[&str], params: &Params) -> Result<Option<f64>, String> {
+    fn find(&self, names: &[&str]) -> Result<Option<f64>, String> {
         let mut found = None;
         for (at, (name, value)) in self.entries.iter().enumerate() {
             if names.contains(&name.as_str()) {
                 self.read.borrow_mut()[at] = true;
-                let value = params.eval_token(value);
-                if found
-                    .replace(value.map_err(|e| format!("{name}: {e}"))?)
-                    .is_some()
-                {
+                if found.replace(*value).is_some() {
                     return Err(format!("'{name}' is given under two names"));
                 }
             }
@@ -87,15 +87,42 @@ impl Fields {
     }
 }
 
+/// Words of a device card after its model.
+pub(super) struct Arguments {
+    /// An area that stands without a name.
+    area: Option<f64>,
+    fields: Fields,
+}
+
+impl Arguments {
+    /// Read the words with the parameters of the scope of the device.
+    pub fn read(words: &[&str], kind: Kind, params: &Params<'_>) -> Result<Self, String> {
+        // `off` only guides the first guess of a solver, which finds the same operating point
+        // without it.
+        let mut words = words.iter().copied();
+        let mut words = words
+            .by_ref()
+            .filter(|w| !w.eq_ignore_ascii_case("off"))
+            .peekable();
+        let bare = !matches!(kind, Kind::Mosfet(_));
+        let area = words.next_if(|word| bare && !word.contains('='));
+        Ok(Self {
+            area: area.map(|token| params.eval_token(token)).transpose()?,
+            fields: Fields::new(words, params)?,
+        })
+    }
+}
+
 /// An unread `.model` card.
 pub(super) struct Card {
     pub kind: Kind,
+    /// Line of the deck or of an included file.
+    place: String,
     fields: Fields,
 }
 
 /// Conditions that an instance card and the deck give to a model.
-pub(super) struct Setting<'p> {
-    pub params: &'p Params,
+pub(super) struct Setting {
     /// Temperature of the deck and the reference of models that state none, in kelvin.
     pub kelvin: [f64; 2],
 }
@@ -108,13 +135,11 @@ struct Instance {
     parallel: f64,
 }
 
-impl Setting<'_> {
-    /// Read the common fields of an instance. `area` is one that stands without a name.
-    fn instance(&self, fields: &Fields, area: Option<&str>) -> Result<Instance, String> {
-        let get = |names: &[&str]| fields.find(names, self.params);
-        let bare = area
-            .map(|token| self.params.eval_token(token))
-            .transpose()?;
+impl Setting {
+    /// Read the common fields of an instance.
+    fn instance(&self, Arguments { area, fields }: &Arguments) -> Result<Instance, String> {
+        let get = |names: &[&str]| fields.find(names);
+        let bare = *area;
         let named = get(&["area"])?;
         if bare.is_some() && named.is_some() {
             return Err("the area is given twice".into());
@@ -149,7 +174,7 @@ pub(super) type Uncharged = Option<&'static str>;
 
 impl Card {
     /// Read `name kind(field=value ...)`, with or without parentheses and commas.
-    pub fn read(rest: &str) -> Result<(String, Self), String> {
+    pub fn read(rest: &str, params: &Params<'_>, place: String) -> Result<(String, Self), String> {
         let text = rest.replace(['(', ')', ','], " ");
         let mut words = text.split_whitespace();
         let name = words.next().ok_or("expected a model name")?;
@@ -162,49 +187,57 @@ impl Card {
             "pmos" => Kind::Mosfet(Polarity::P),
             _ => return Err(format!("model type '{kind}' is not supported")),
         };
-        let fields = Fields::new(words)?;
-        Ok((name.to_ascii_lowercase(), Self { kind, fields }))
+        let fields = Fields::new(words, params)?;
+        let card = Self {
+            kind,
+            place,
+            fields,
+        };
+        Ok((name.to_ascii_lowercase(), card))
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        let left = self.fields.finish();
+        left.map_err(|e| format!("model at {}: {e}", self.place))
     }
 
     /// Mark the parameters without an effect as read, and refuse another model level.
-    fn level(&self, params: &Params) -> Result<(), String> {
+    fn level(&self) -> Result<(), String> {
         for (at, (name, _)) in self.fields.entries.iter().enumerate() {
             if INERT.contains(&name.as_str()) {
                 self.fields.read.borrow_mut()[at] = true;
             }
         }
-        match self.fields.find(&["level"], params)? {
+        match self.fields.find(&["level"])? {
             Some(level) if level != 1. => Err(format!("LEVEL={level} is not supported")),
             _ => Ok(()),
         }
     }
 
     /// First of the parameters that is not zero.
-    fn charge(&self, names: &[&'static str], params: &Params) -> Result<Uncharged, String> {
+    fn charge(&self, names: &[&'static str]) -> Result<Uncharged, String> {
         let mut first = None;
         for name in names {
-            if self.fields.find(&[name], params)?.is_some_and(|v| v != 0.) {
+            if self.fields.find(&[name])?.is_some_and(|v| v != 0.) {
                 first = first.or(Some(*name));
             }
         }
         Ok(first)
     }
 
-    fn reference(&self, setting: &Setting<'_>) -> Result<ThermodynamicTemperature, String> {
-        let celsius = self.fields.find(&["tnom", "tref"], setting.params)?;
+    fn reference(&self, setting: &Setting) -> Result<ThermodynamicTemperature, String> {
+        let celsius = self.fields.find(&["tnom", "tref"])?;
         let kelvin = celsius.map_or(setting.kelvin[1], |celsius| celsius + CELSIUS_OFFSET);
         Ok(ThermodynamicTemperature::from_base(kelvin))
     }
 
-    pub fn diode(&self, args: &[&str], setting: &Setting<'_>) -> Result<DiodeModel, String> {
-        self.level(setting.params)?;
-        let (area, rest) = positional(args);
-        let fields = Fields::new(rest)?;
-        let instance = setting.instance(&fields, area)?;
-        fields.finish()?;
+    pub fn diode(&self, args: &Arguments, setting: &Setting) -> Result<DiodeModel, String> {
+        self.level()?;
+        let instance = setting.instance(args)?;
+        args.fields.finish()?;
         let (scale, temperature) = (instance.scale, instance.temperature);
         let get = |names: &[&str], default: f64| {
-            let value = self.fields.find(names, setting.params);
+            let value = self.fields.find(names);
             value.map(|value| value.unwrap_or(default))
         };
         let reference = self.reference(setting)?;
@@ -222,12 +255,35 @@ impl Card {
         )
         .ok_or("IS, N, EG, XTI or the temperature is out of range")?;
         let (current, slope) = (get(&["ibv"], 1e-3)?, get(&["nbv"], emission)?);
-        if let Some(voltage) = self.fields.find(&["bv"], setting.params)? {
+        // SPICE reads zero as the absence of these effects of the diode. Others are refused.
+        for name in ["ikf", "ik", "ikr", "isr"] {
+            if self
+                .fields
+                .entries
+                .iter()
+                .any(|(known, value)| known == name && *value == 0.)
+            {
+                self.fields.find(&[name])?;
+            }
+        }
+        if let Some(voltage) = self.fields.find(&["bv"])? {
+            // As in ngspice, IBV belongs to a part of any area, and holds the leakage of the
+            // junction multiplied by BV over the thermal voltage. What is left at BV is the
+            // current of the breakdown, which is at least the saturation current.
+            let leakage = junction.saturation().into_base();
+            let thermal = junction.thermal_voltage().into_base();
+            let ratio = (current * instance.parallel / leakage).max(voltage / thermal);
+            let mut share = 1. + ratio;
+            for _ in 0..25 {
+                share = 1. + ratio - (voltage - slope * thermal * share.ln()) / thermal;
+            }
+            if ratio * thermal <= voltage {
+                share = 1.;
+            }
             junction = junction
                 .with_breakdown(
                     ElectricPotential::from_base(voltage),
-                    // As in ngspice, IBV belongs to a part of any area.
-                    ElectricCurrent::from_base(current * instance.parallel),
+                    ElectricCurrent::from_base(leakage * share),
                     Dimensionless::from_base(slope),
                 )
                 .ok_or("BV, IBV or NBV is out of range")?;
@@ -249,24 +305,22 @@ impl Card {
             .with_depletion(layer)
             .with_transit(Time::from_base(get(&["tt"], 0.)?))
             .ok_or("TT is out of range")?;
-        self.fields.finish()?;
+        self.finish()?;
         Ok(model)
     }
 
     pub fn bipolar(
         &self,
         polarity: Polarity,
-        args: &[&str],
-        setting: &Setting<'_>,
+        args: &Arguments,
+        setting: &Setting,
     ) -> Result<(Bipolar, Uncharged), String> {
-        self.level(setting.params)?;
-        let (area, rest) = positional(args);
-        let fields = Fields::new(rest)?;
-        let instance = setting.instance(&fields, area)?;
-        fields.finish()?;
+        self.level()?;
+        let instance = setting.instance(args)?;
+        args.fields.finish()?;
         let scale = instance.scale;
         let get = |names: &[&str], default: f64| {
-            let value = self.fields.find(names, setting.params);
+            let value = self.fields.find(names);
             value.map(|value| value.unwrap_or(default))
         };
         // SPICE reads zero as the absence of these effects.
@@ -323,12 +377,12 @@ impl Card {
                 exponent: num(get(&["xti"], 3.)?),
             },
         };
-        let uncharged = self.charge(&["cjs", "ccs", "ptf"], setting.params)?;
+        let uncharged = self.charge(&["cjs", "ccs", "ptf"])?;
         // The shape of a substrate capacitance has no effect of its own.
         for names in [["vjs", "ps"], ["mjs", "ms"]] {
-            self.fields.find(&names, setting.params)?;
+            self.fields.find(&names)?;
         }
-        self.fields.finish()?;
+        self.finish()?;
         let model =
             Bipolar::new(&spec, instance.temperature).ok_or("a parameter is out of range")?;
         Ok((model, uncharged))
@@ -337,33 +391,30 @@ impl Card {
     pub fn mosfet(
         &self,
         polarity: Polarity,
-        args: &[&str],
-        setting: &Setting<'_>,
+        args: &Arguments,
+        setting: &Setting,
     ) -> Result<(MosfetParts, Uncharged), String> {
-        self.level(setting.params)?;
-        let find = |names: &[&str]| self.fields.find(names, setting.params);
+        self.level()?;
+        let find = |names: &[&str]| self.fields.find(names);
         let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
-        let fields = Fields::new(args.iter().filter(|word| !guides(word)))?;
-        let instance = setting.instance(&fields, None)?;
+        let instance = setting.instance(args)?;
+        let fields = &args.fields;
         let size = |name: &str| {
             let model = get(&[name], 1e-4)?;
-            let value = fields.find(&[name], setting.params)?.unwrap_or(model);
+            let value = fields.find(&[name])?.unwrap_or(model);
             Ok::<_, String>(value)
         };
         let (width, length) = (size("w")?, size("l")? - 2. * get(&["ld"], 0.)?);
         if !(width.is_finite() && width > 0. && length.is_finite() && length > 0.) {
             return Err("W and the effective L must be positive".into());
         }
-        let area = |name: &str| {
-            fields
-                .find(&[name], setting.params)
-                .map(|v| v.unwrap_or(0.))
-        };
-        let areas = [area("as")?, area("ad")?];
-        let squares = [area("nrd")?, area("nrs")?];
+        let own = |name: &str, default: f64| fields.find(&[name]).map(|v| v.unwrap_or(default));
+        let areas = [own("as", 0.)?, own("ad", 0.)?];
+        // As in ngspice, a part without a statement has one square at each end.
+        let squares = [own("nrd", 1.)?, own("nrs", 1.)?];
         // The perimeters scale only a sidewall capacitance, which is refused below.
         for name in ["pd", "ps"] {
-            area(name)?;
+            own(name, 0.)?;
         }
         fields.finish()?;
 
@@ -423,28 +474,13 @@ impl Card {
             reference: self.reference(setting)?,
         };
         let charges = ["tox", "cgso", "cgdo", "cgbo", "cbd", "cbs", "cj", "cjsw"];
-        let uncharged = self.charge(&charges, setting.params)?;
+        let uncharged = self.charge(&charges)?;
         for name in ["pb", "mj", "mjsw", "fc"] {
             find(&[name])?;
         }
-        self.fields.finish()?;
+        self.finish()?;
         let model =
             Mosfet::new(&spec, instance.temperature).ok_or("a parameter is out of range")?;
         Ok((MosfetParts { model, series }, uncharged))
     }
-}
-
-/// Whether a word only guides the first guess of a solver, which finds the same operating
-/// point without it.
-fn guides(word: &str) -> bool {
-    word.eq_ignore_ascii_case("off")
-}
-
-/// Split an area without a name from the named fields.
-fn positional<'a>(args: &'a [&'a str]) -> (Option<&'a str>, impl Iterator<Item = &'a &'a str>) {
-    let area = args
-        .first()
-        .filter(|word| !word.contains('=') && !guides(word));
-    let rest = args[usize::from(area.is_some())..].iter();
-    (area.copied(), rest.filter(|word| !guides(word)))
 }

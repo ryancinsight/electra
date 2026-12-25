@@ -1,0 +1,16 @@
+t
+Vd d 0 5
+V1 in 0 PULSE(0 5 1u 50n 50n 3u 8u)
+Rd d out 10k
+M1 out in 0 0 mn W=10u L=1u
+C1 out 0 20p
+.model mn NMOS(VTO=1 KP=5e-5 RD=200 RS=50)
+.options reltol=1e-7 abstol=1e-14 vntol=1e-10 trtol=1
+.control
+set numdgt=12
+set wr_singlescale
+tran .1u 10u 0 2n
+linearize v(in) v(out)
+wrdata n.dat v(in) v(out)
+.endc
+.end

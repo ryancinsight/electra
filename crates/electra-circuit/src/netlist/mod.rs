@@ -19,8 +19,8 @@ use crate::Circuit;
 pub use behavioral::{BehavioralExpr, BehavioralSource};
 pub use error::{FileError, ParseError};
 pub use nonlinear::{
-    NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, looks_nonlinear, parse_nonlinear,
-    parse_nonlinear_file,
+    NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, file_looks_nonlinear, looks_nonlinear,
+    parse_nonlinear, parse_nonlinear_file,
 };
 use std::{fs, path::Path};
 

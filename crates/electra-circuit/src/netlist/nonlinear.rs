@@ -7,9 +7,9 @@ use super::{
     Cards, FileError, ParseError,
     behavioral::{BehavioralExpr, BehavioralSource},
     device::Source,
-    expr::Params,
+    expr::{self, Params},
     flat,
-    model::{Card, Kind, MosfetParts, Setting, Uncharged},
+    model::{Arguments, Card, Kind, MosfetParts, Setting},
     title,
     value::{Unit, Value},
 };
@@ -27,11 +27,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const ROOM_K: f64 = 300.15;
 const CELSIUS_OFFSET: f64 = 273.15;
 /// Deepest nesting of files and of subcircuits.
 const MAX_DEPTH: usize = 32;
+/// Most parts and instances of a flat deck.
+const MAX_PARTS: usize = 500_000;
 
 /// A device with its nodes and its place in the list of models of its kind.
 enum DeviceSpec {
@@ -139,10 +142,27 @@ fn computes(card: &str) -> bool {
 /// `.options`, `.temp`, `.ac`, arithmetic or parameters without a unit.
 pub fn looks_nonlinear(text: &str) -> bool {
     let titled = nonlinear_title(text).is_some();
+    cards_look_nonlinear(text.lines().skip(usize::from(titled)).map(super::code))
+}
+
+/// Whether only [`parse_nonlinear_file`] reads a deck with the files that it includes, see
+/// [`looks_nonlinear`].
+pub fn file_looks_nonlinear(path: impl AsRef<Path>) -> std::io::Result<bool> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)?;
+    let mut lines = Vec::new();
+    let mut open: Vec<PathBuf> = fs::canonicalize(path).into_iter().collect();
+    let titled = nonlinear_title(&text).is_some();
+    // Both readers report a file that is missing or includes itself.
+    let whole = gather(&text, titled, Some(path), None, &mut open, &mut lines);
+    Ok(looks_nonlinear(&text)
+        || whole.is_ok() && cards_look_nonlinear(lines.iter().map(|line| &*line.text)))
+}
+
+fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
     let mut in_control = false;
     let mut found = false;
-    for raw in text.lines().skip(usize::from(titled)) {
-        let card = super::code(raw);
+    for card in cards {
         let Some(head) = card.split_whitespace().next() else {
             continue;
         };
@@ -187,6 +207,9 @@ const COMMANDS: [&str; 20] = [
     "listing",
     "version",
 ];
+
+/// Directives that show or store results.
+const SHOWS: [&str; 5] = [".print", ".plot", ".save", ".probe", ".width"];
 
 /// Options of the numerical methods of SPICE, which have no counterpart in these solvers.
 const METHOD_OPTIONS: [&str; 26] = [
@@ -236,7 +259,7 @@ impl Settings {
         Ok(())
     }
 
-    fn read(&mut self, rest: &str, params: &Params) -> Result<(), String> {
+    fn read(&mut self, rest: &str, params: &Params<'_>) -> Result<(), String> {
         for word in rest.split_whitespace() {
             let (name, value) = word
                 .split_once('=')
@@ -298,6 +321,14 @@ struct Origin {
 }
 
 impl Origin {
+    /// Name of the line for a message about another one.
+    fn place(&self) -> String {
+        match self.file.trim_end_matches([':', ' ']) {
+            "" => format!("line {}", self.line),
+            inside => inside.into(),
+        }
+    }
+
     fn error(&self, message: impl std::fmt::Display) -> ParseError {
         ParseError::new(self.line, format!("{}{message}", self.file))
     }
@@ -363,9 +394,10 @@ fn gather(
 /// Definition of a subcircuit, with those inside it.
 #[derive(Debug)]
 struct Subcircuit {
+    origin: Origin,
     ports: Vec<String>,
     /// Defaults of its parameters.
-    defaults: Vec<(String, String)>,
+    defaults: expr::Definitions,
     body: Vec<Line>,
     inner: Definitions,
 }
@@ -382,8 +414,8 @@ fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
             continue;
         };
         let header = tighten(header);
-        let mut words = header
-            .split_whitespace()
+        let mut words = fields(&header)
+            .into_iter()
             .filter(|word| !word.eq_ignore_ascii_case("params:"));
         let name = words
             .next()
@@ -392,18 +424,19 @@ fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
         let (mut ports, mut defaults) = (Vec::new(), Vec::new());
         for word in words {
             match word.split_once('=') {
-                Some((name, value)) => defaults.push((name.to_ascii_lowercase(), value.into())),
+                Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+                    defaults.push((name.to_ascii_lowercase(), value.into()));
+                }
+                Some(_) => return Err(line.origin.error(format!("unexpected field '{word}'"))),
                 None if defaults.is_empty() => ports.push(word.to_ascii_lowercase()),
                 None => return Err(line.origin.error(format!("unexpected field '{word}'"))),
             }
         }
         let distinct: HashSet<&String> = ports.iter().collect();
-        if distinct.len() != ports.len() || ports.iter().any(|port| ground(port)) {
-            return Err(line
-                .origin
-                .error("the ports must be distinct and not ground"));
+        if distinct.len() != ports.len() {
+            return Err(line.origin.error("the ports must be distinct"));
         }
-        let (mut body, mut depth) = (Vec::new(), 1);
+        let (origin, mut body, mut depth) = (line.origin, Vec::new(), 1);
         for inner in lines.by_ref() {
             if strip_directive(&inner.text, ".subckt").is_some() {
                 depth += 1;
@@ -416,17 +449,18 @@ fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
             body.push(inner);
         }
         if depth != 0 {
-            return Err(line.origin.error(format!("unterminated .subckt '{name}'")));
+            return Err(origin.error(format!("unterminated .subckt '{name}'")));
         }
         let (body, inner) = define(body)?;
         let definition = Subcircuit {
+            origin: origin.clone(),
             ports,
             defaults,
             body,
             inner,
         };
         if found.insert(name.clone(), definition).is_some() {
-            return Err(line.origin.error(format!("duplicate subcircuit '{name}'")));
+            return Err(origin.error(format!("duplicate subcircuit '{name}'")));
         }
     }
     Ok((rest, found))
@@ -436,30 +470,28 @@ fn ground(node: &str) -> bool {
     node == "0" || node.eq_ignore_ascii_case("gnd")
 }
 
+/// What one level of nested definitions declares.
+#[derive(Clone)]
+struct Level<'d> {
+    definitions: &'d Definitions,
+    /// Full name of every model.
+    models: Rc<HashMap<String, String>>,
+}
+
 /// Names that are valid in the deck or in one instance of a subcircuit.
-struct Scope<'d> {
+///
+/// Subcircuits and models come from the place of the definition, but values of parameters
+/// from the instance, as in ngspice.
+struct Scope<'d, 'o> {
     /// Path of the instance, empty for the deck.
     path: String,
     ports: HashMap<String, String>,
-    /// Full name of every model that is visible here.
-    models: HashMap<String, String>,
-    params: Params,
-    /// Definitions from the outermost to the innermost.
-    definitions: Vec<&'d Definitions>,
+    params: Params<'o>,
+    /// From the outermost level to the innermost.
+    levels: Vec<Level<'d>>,
 }
 
-impl Scope<'_> {
-    fn node(&self, name: &str) -> String {
-        if self.path.is_empty() {
-            return name.into();
-        }
-        if ground(name) {
-            return "0".into();
-        }
-        let port = self.ports.get(&name.to_ascii_lowercase()).cloned();
-        port.unwrap_or_else(|| format!("{}/{name}", self.path))
-    }
-
+impl Scope<'_, '_> {
     /// Full name of a part. Its first letter must stay the first, because it tells its kind.
     fn part(&self, name: &str) -> String {
         if self.path.is_empty() {
@@ -472,70 +504,16 @@ impl Scope<'_> {
     }
 
     fn model(&self, name: &str) -> Option<&String> {
-        self.models.get(&name.to_ascii_lowercase())
-    }
-
-    /// Put the full names into a card.
-    fn qualify(&self, card: &str) -> Result<String, String> {
-        let mut words: Vec<String> = card.split_whitespace().map(Into::into).collect();
-        let kind = words[0].as_bytes()[0].to_ascii_uppercase();
-        let nodes = match kind {
-            b'K' => 0,
-            b'Q' => 3,
-            b'M' | b'E' | b'G' => 4,
-            _ => 2,
-        };
-        words[0] = self.part(&words[0]);
-        for word in words.iter_mut().skip(1).take(nodes) {
-            *word = self.node(word);
-        }
-        let Some(rest) = words.get_mut(nodes + 1..) else {
-            // The reader of the part reports what is missing.
-            return Ok(words.join(" "));
-        };
-        match kind {
-            b'D' | b'M' | b'Q' => {
-                // A substrate node stands before the model of a bipolar transistor.
-                let substrate = kind == b'Q'
-                    && rest.first().is_some_and(|word| self.model(word).is_none())
-                    && rest.get(1).is_some_and(|word| self.model(word).is_some());
-                if substrate {
-                    rest[0] = self.node(&rest[0]);
-                }
-                if let Some(word) = rest.get_mut(usize::from(substrate))
-                    && let Some(model) = self.model(word)
-                {
-                    *word = model.clone();
-                }
-            }
-            b'F' | b'H' => {
-                if let Some(word) = rest.first_mut() {
-                    *word = self.part(word);
-                }
-            }
-            b'K' => {
-                for word in rest.iter_mut().take(2) {
-                    *word = self.part(word);
-                }
-            }
-            b'B' => {
-                let (kind, source) = behavioral(&rest.join(" "), &self.params)?;
-                let mut expression = source;
-                if !self.path.is_empty() {
-                    expression.rewrite_nodes(|node| self.node(node));
-                }
-                let text = format!("{kind}={}", expression.format_expr());
-                words.truncate(nodes + 1);
-                words.push(text);
-            }
-            _ => {}
-        }
-        Ok(words.join(" "))
+        let name = name.to_ascii_lowercase();
+        self.levels
+            .iter()
+            .rev()
+            .find_map(|level| level.models.get(&name))
     }
 }
 
 /// Read `I=expression` or `V=expression`.
-fn behavioral(text: &str, params: &Params) -> Result<(char, BehavioralExpr), String> {
+fn behavioral(text: &str, params: &Params<'_>) -> Result<(char, BehavioralExpr), String> {
     let (kind, expression) = text
         .split_once('=')
         .ok_or("a B source expects I=expression or V=expression")?;
@@ -548,7 +526,7 @@ fn behavioral(text: &str, params: &Params) -> Result<(char, BehavioralExpr), Str
 }
 
 /// Put the values of `{expr}` in place, and remove the space around `=`.
-fn expand(card: &str, params: &Params) -> Result<String, String> {
+fn expand(card: &str, params: &Params<'_>) -> Result<String, String> {
     let mut out = String::with_capacity(card.len());
     let mut rest = card;
     while let Some(open) = rest.find('{') {
@@ -569,6 +547,25 @@ fn expand(card: &str, params: &Params) -> Result<String, String> {
     }
     out.push_str(rest);
     Ok(tighten(&out))
+}
+
+/// Fields of a card. Those in braces can hold spaces.
+fn fields(card: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut found) = (0_usize, None, Vec::new());
+    for (at, c) in card.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if c.is_whitespace() && depth == 0 {
+            found.extend(start.take().map(|start| &card[start..at]));
+        } else {
+            start.get_or_insert(at);
+        }
+    }
+    found.extend(start.map(|start| &card[start..]));
+    found
 }
 
 /// Remove the space around `=`.
@@ -600,107 +597,262 @@ fn excitation(kind: u8, words: &str) -> Result<Option<AcExcitation>, String> {
     }))
 }
 
-/// Cards of the parts, which wait for the temperatures of the whole deck.
+/// A device card whose model waits for the temperatures of the whole deck.
+struct Device {
+    origin: Origin,
+    name: String,
+    nodes: Vec<String>,
+    model: String,
+    arguments: Arguments,
+}
+
+/// Parts of the flat deck.
 #[derive(Default)]
 struct Parts {
     models: HashMap<String, Card>,
-    devices: Vec<Line>,
+    devices: Vec<Device>,
+    behavioral: Vec<DeviceSpec>,
     linear: Vec<Line>,
     sources: Vec<(Box<str>, AcExcitation)>,
     names: HashSet<String>,
+    instances: usize,
+    /// Nodes of the deck that could have the name of an inner node, and the inner nodes.
+    written: HashSet<String>,
+    inner: HashSet<String>,
 }
 
 impl Parts {
-    /// Read the models and parameters of a scope, which can stand after their use.
-    fn open(&mut self, scope: &mut Scope<'_>, lines: &[Line]) -> Result<(), ParseError> {
+    /// Parameters of a scope, each of which can stand after its use.
+    fn params<'o>(
+        outer: Option<&'o Params<'o>>,
+        given: HashMap<String, f64>,
+        lines: &[Line],
+    ) -> Result<Params<'o>, ParseError> {
+        let (mut entries, mut origins) = (Vec::new(), Vec::new());
         for Line { origin, text } in lines {
             if let Some(rest) = strip_directive(text, ".param") {
-                scope.params.parse_card(rest).map_err(|e| origin.error(e))?;
+                entries.extend(expr::definitions(rest).map_err(|e| origin.error(e))?);
+                origins.resize(entries.len(), origin);
             }
         }
-        let mut own = HashSet::new();
+        Params::new(outer, given, &entries)
+            .map_err(|(at, e)| origins[at].error(format!("parameter '{}': {e}", entries[at].0)))
+    }
+
+    /// Read the models of a scope. Gives their full names.
+    fn declare(
+        &mut self,
+        path: &str,
+        params: &Params<'_>,
+        lines: &[Line],
+    ) -> Result<Rc<HashMap<String, String>>, ParseError> {
+        let mut own = HashMap::new();
         for Line { origin, text } in lines {
             let Some(rest) = strip_directive(text, ".model") else {
                 continue;
             };
-            let read = expand(rest, &scope.params).and_then(|rest| Card::read(&rest));
+            let read = expand(rest, params).and_then(|r| Card::read(&r, params, origin.place()));
             let (name, card) = read.map_err(|e| origin.error(format!(".model: {e}")))?;
-            if !own.insert(name.clone()) {
-                return Err(origin.error(format!("duplicate model '{name}'")));
-            }
-            let full = if scope.path.is_empty() {
+            let full = if path.is_empty() {
                 name.clone()
             } else {
-                format!("{}/{name}", scope.path).to_ascii_lowercase()
+                format!("{path}/{name}").to_ascii_lowercase()
             };
-            scope.models.insert(name, full.clone());
-            self.models.insert(full, card);
+            if self.models.insert(full.clone(), card).is_some() {
+                return Err(origin.error(format!("duplicate model '{full}'")));
+            }
+            own.insert(name, full);
         }
-        Ok(())
+        Ok(Rc::new(own))
+    }
+
+    /// Full name of a node.
+    fn node(&mut self, scope: &Scope<'_, '_>, name: &str) -> String {
+        if scope.path.is_empty() {
+            if name.contains(['/', '#']) {
+                self.written.insert(name.to_ascii_lowercase());
+            }
+            return name.into();
+        }
+        if ground(name) {
+            return "0".into();
+        }
+        if let Some(outer) = scope.ports.get(&name.to_ascii_lowercase()) {
+            return outer.clone();
+        }
+        let full = format!("{}/{name}", scope.path);
+        self.inner.insert(full.to_ascii_lowercase());
+        full
+    }
+
+    /// Refuse a node of the deck with the name of one inside a subcircuit or a transistor,
+    /// because the two would be joined.
+    fn separate(&self) -> Result<(), ParseError> {
+        match self.written.intersection(&self.inner).next() {
+            Some(node) => Err(ParseError::new(
+                1,
+                format!("node '{node}' has the name of a node inside a part"),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Place a part, or all parts of a subcircuit.
     fn place(
         &mut self,
-        scope: &Scope<'_>,
+        scope: &Scope<'_, '_>,
         origin: &Origin,
         text: &str,
         depth: usize,
     ) -> Result<(), ParseError> {
         let err = |message: String| origin.error(message);
-        let card = expand(text, &scope.params).map_err(err)?;
-        let label = card.split_whitespace().next().unwrap_or("");
+        self.instances += 1;
+        if self.instances > MAX_PARTS {
+            return Err(err(format!("the deck has more than {MAX_PARTS} parts")));
+        }
+        // The braces of a B source belong to its expression.
+        let card = if text.starts_with(['B', 'b']) {
+            Ok(tighten(text))
+        } else {
+            expand(text, &scope.params)
+        };
+        let card = card.map_err(err)?;
+        let words: Vec<&str> = card.split_whitespace().collect();
+        let label = *words.first().ok_or_else(|| err("expected a part".into()))?;
         if label.starts_with('.') {
             return Err(err(format!("unsupported directive '{label}'")));
         }
         if label.starts_with(['X', 'x']) {
-            return self.instance(scope, origin, &card, depth);
+            return self.instance(scope, origin, &words, depth);
         }
-        let named = |e: String| err(format!("{label}: {e}"));
-        let card = scope.qualify(&card).map_err(named)?;
-        let (name, rest) = card.split_once(char::is_whitespace).unwrap_or((&card, ""));
+        let name = scope.part(label);
         if !self.names.insert(name.to_ascii_lowercase()) {
             return Err(err(format!("duplicate element name '{name}'")));
         }
+        self.part(scope, origin, &name, &words[1..])
+            .map_err(|e| err(format!("{name}: {e}")))
+    }
+
+    fn part(
+        &mut self,
+        scope: &Scope<'_, '_>,
+        origin: &Origin,
+        name: &str,
+        words: &[&str],
+    ) -> Result<(), String> {
         let kind = name.as_bytes()[0].to_ascii_uppercase();
+        let count = match kind {
+            b'K' => 0,
+            b'Q' => 3,
+            b'M' | b'E' | b'G' => 4,
+            _ => 2,
+        };
+        let count = count.min(words.len());
+        let (nodes, rest) = words.split_at(count);
+        let mut nodes: Vec<String> = nodes.iter().map(|node| self.node(scope, node)).collect();
+        match kind {
+            b'B' => {
+                let nodes = nodes
+                    .try_into()
+                    .map_err(|_| "expected Bname n+ n- I=expression or V=expression")?;
+                let (kind, mut expression) = behavioral(&rest.join(" "), &scope.params)?;
+                expression.rewrite_nodes(|node| self.node(scope, node));
+                self.behavioral.push(DeviceSpec::Behavioral {
+                    name: name.into(),
+                    nodes,
+                    source: if kind == 'I' {
+                        BehavioralSource::Current(expression)
+                    } else {
+                        BehavioralSource::Voltage(expression)
+                    },
+                });
+                return Ok(());
+            }
+            b'D' | b'Q' | b'M' => {
+                let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
+                // A substrate node stands before the model of a bipolar transistor. It carries
+                // no direct current.
+                let substrate = kind == b'Q' && known(0).is_none() && known(1).is_some();
+                let at = usize::from(substrate);
+                let Some(word) = rest.get(at) else {
+                    return Err(match kind {
+                        b'D' => "expected Dname anode cathode model [area]",
+                        b'Q' => "expected Qname c b e [substrate] model [area]",
+                        _ => "expected Mname d g s b model [W=...] [L=...]",
+                    }
+                    .into());
+                };
+                let model = known(at).ok_or_else(|| format!("unknown model '{word}'"))?;
+                let found = self.models[model].kind;
+                let fits = match found {
+                    Kind::Diode => kind == b'D',
+                    Kind::Bipolar(_) => kind == b'Q',
+                    Kind::Mosfet(_) => kind == b'M',
+                };
+                if !fits {
+                    return Err(format!("model '{word}' is of another kind"));
+                }
+                self.devices.push(Device {
+                    origin: origin.clone(),
+                    name: name.into(),
+                    nodes,
+                    model: model.clone(),
+                    arguments: Arguments::read(&rest[at + 1..], found, &scope.params)?,
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+        // The branches that F, H and K name are parts of the same scope.
+        let branches = match kind {
+            b'F' | b'H' => 1,
+            b'K' => 2,
+            _ => 0,
+        };
+        nodes.extend(rest.iter().enumerate().map(|(at, word)| {
+            if at < branches {
+                scope.part(word)
+            } else {
+                (*word).into()
+            }
+        }));
+        let rest = nodes.join(" ");
         if matches!(kind, b'V' | b'I') {
-            let found = excitation(kind, rest).map_err(named)?;
+            let found = excitation(kind, &rest)?;
             self.sources.extend(found.map(|found| (name.into(), found)));
         }
-        let line = Line {
+        // The reader of the linear part reports what is missing.
+        self.linear.push(Line {
             origin: origin.clone(),
-            text: card,
-        };
-        if matches!(kind, b'D' | b'Q' | b'M' | b'B') {
-            self.devices.push(line);
-        } else {
-            self.linear.push(line);
-        }
+            text: format!("{name} {rest}"),
+        });
         Ok(())
     }
 
     /// Place an instance `Xname node ... subcircuit [name=value ...]`.
     fn instance(
         &mut self,
-        scope: &Scope<'_>,
+        scope: &Scope<'_, '_>,
         origin: &Origin,
-        card: &str,
+        words: &[&str],
         depth: usize,
     ) -> Result<(), ParseError> {
-        let mut words = card
-            .split_whitespace()
-            .filter(|word| !word.eq_ignore_ascii_case("params:"));
-        let name = words.next().unwrap_or("");
+        let name = words[0];
         let err = |message: String| origin.error(format!("{name}: {message}"));
         if depth >= MAX_DEPTH {
             return Err(err("the subcircuits are nested too deeply".into()));
         }
-        let (mut nodes, mut values) = (Vec::new(), Vec::new());
-        for word in words {
+        let (mut nodes, mut values) = (Vec::new(), HashMap::new());
+        for &word in &words[1..] {
+            if word.eq_ignore_ascii_case("params:") {
+                continue;
+            }
             match word.split_once('=') {
                 Some((name, value)) => {
                     let value = scope.params.eval_token(value).map_err(err)?;
-                    values.push((name.to_ascii_lowercase(), value));
+                    if values.insert(name.to_ascii_lowercase(), value).is_some() {
+                        return Err(err(format!("'{name}' is given twice")));
+                    }
                 }
                 None if values.is_empty() => nodes.push(word),
                 None => return Err(err(format!("unexpected field '{word}'"))),
@@ -710,9 +862,9 @@ impl Parts {
             .pop()
             .ok_or_else(|| err("expected a subcircuit".into()))?;
         let key = kind.to_ascii_lowercase();
-        let known = (0..scope.definitions.len()).rev();
+        let known = scope.levels.iter().enumerate().rev();
         let found = known
-            .filter_map(|at| Some((at, scope.definitions[at].get(&key)?)))
+            .filter_map(|(at, level)| Some((at, level.definitions.get(&key)?)))
             .next();
         let (at, definition) = found.ok_or_else(|| err(format!("unknown subcircuit '{kind}'")))?;
         if nodes.len() != definition.ports.len() {
@@ -721,34 +873,47 @@ impl Parts {
                 "'{kind}' has {want} ports, but {got} nodes are given"
             )));
         }
-        let mut params = scope.params.clone();
-        for (name, value) in &definition.defaults {
-            params.insert(name, value.trim_start_matches('{').trim_end_matches('}'));
-        }
-        for (name, value) in values {
-            if !definition.defaults.iter().any(|(known, _)| *known == name) {
-                return Err(err(format!("'{kind}' has no parameter '{name}'")));
+        let mut ports = HashMap::new();
+        for (port, node) in definition.ports.iter().zip(&nodes) {
+            let outer = self.node(scope, node);
+            if ground(port) && !ground(&outer) {
+                return Err(err(format!(
+                    "port '{port}' is ground, but not node '{node}'"
+                )));
             }
-            params.insert(&name, &format!("{value:e}"));
+            ports.insert(port.clone(), outer);
         }
-        let mut definitions = scope.definitions[..=at].to_vec();
-        definitions.push(&definition.inner);
+        let declared = |name: &String| definition.defaults.iter().any(|(known, _)| known == name);
+        if let Some(name) = values.keys().find(|name| !declared(name)) {
+            return Err(err(format!("'{kind}' has no parameter '{name}'")));
+        }
+        // The values of the instance have precedence over the body, which has it over the
+        // defaults.
+        let header = Params::new(Some(&scope.params), values.clone(), &definition.defaults);
+        let header = header.map_err(|(at, e)| {
+            let parameter = &definition.defaults[at].0;
+            definition
+                .origin
+                .error(format!("parameter '{parameter}': {e}"))
+        })?;
+        let header = header.header();
+        let params = Self::params(Some(&header), values, &definition.body)?;
         let path = if scope.path.is_empty() {
             name.to_owned()
         } else {
             format!("{}/{name}", scope.path)
         };
-        let ports = definition.ports.iter().cloned();
-        let mut inside = Scope {
+        let mut levels = scope.levels[..=at].to_vec();
+        levels.push(Level {
+            definitions: &definition.inner,
+            models: self.declare(&path, &params, &definition.body)?,
+        });
+        let inside = Scope {
             path,
-            ports: ports
-                .zip(nodes.iter().map(|node| scope.node(node)))
-                .collect(),
-            models: scope.models.clone(),
+            ports,
             params,
-            definitions,
+            levels,
         };
-        self.open(&mut inside, &definition.body)?;
         for Line { origin, text } in &definition.body {
             let declares = |name| strip_directive(text, name).is_some();
             if !declares(".param") && !declares(".model") {
@@ -756,14 +921,6 @@ impl Parts {
             }
         }
         Ok(())
-    }
-
-    /// Model that a device names, of the kind that `pick` accepts.
-    fn model<T>(&self, name: &str, pick: impl Fn(Kind) -> Option<T>) -> Result<(&Card, T), String> {
-        let card = self.models.get(&name.to_ascii_lowercase());
-        let card = card.ok_or_else(|| format!("unknown model '{name}'"))?;
-        let picked = pick(card.kind).ok_or_else(|| format!("model '{name}' is of another kind"))?;
-        Ok((card, picked))
     }
 }
 
@@ -792,14 +949,17 @@ impl NonlinearDeck {
         )?;
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts::default();
-        let mut scope = Scope {
+        let params = Parts::params(None, HashMap::new(), &lines)?;
+        let models = parts.declare("", &params, &lines)?;
+        let scope = Scope {
             path: String::new(),
             ports: HashMap::new(),
-            models: HashMap::new(),
-            params: Params::default(),
-            definitions: vec![&definitions],
+            params,
+            levels: vec![Level {
+                definitions: &definitions,
+                models,
+            }],
         };
-        parts.open(&mut scope, &lines)?;
         let params = &scope.params;
         let mut settings = Settings {
             solver: NewtonOptions::default(),
@@ -837,12 +997,16 @@ impl NonlinearDeck {
                     continue;
                 }
             }
+            if control.is_none() && SHOWS.iter().any(|directive| is(directive)) {
+                continue;
+            }
             if control.is_none() && !word.starts_with('.') {
                 parts.place(&scope, origin, card, 0)?;
                 continue;
             }
             let card = expand(card, params).map_err(err)?;
-            let rest = card[word.len().min(card.len())..].trim();
+            let (_, rest) = card.split_once(char::is_whitespace).unwrap_or((&card, ""));
+            let rest = rest.trim();
             let inside = control.is_some();
             let request = |name: &str| {
                 if inside {
@@ -899,21 +1063,21 @@ impl NonlinearDeck {
             diodes: Vec::new(),
             bipolars: Vec::new(),
             mosfets: Vec::new(),
-            devices: Vec::new(),
+            devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
         };
-        let setting = Setting { params, kelvin };
+        let setting = Setting { kelvin };
         let mut series = Vec::new();
-        for Line { origin, text } in &parts.devices {
-            let name = text.split_whitespace().next().unwrap_or("");
-            let mut resistors = Vec::new();
-            deck.device(text, &parts, &setting, &mut resistors)
-                .map_err(|e| origin.error(format!("{name}: {e}")))?;
-            series.extend(resistors.into_iter().map(|text| Line {
+        for device in std::mem::take(&mut parts.devices) {
+            let (origin, name) = (device.origin.clone(), device.name.clone());
+            let made = deck.device(device, &mut parts, &setting);
+            let made = made.map_err(|e| origin.error(format!("{name}: {e}")))?;
+            series.extend(made.into_iter().map(|text| Line {
                 origin: origin.clone(),
                 text,
             }));
         }
+        parts.separate()?;
         let mut linear = std::mem::take(&mut parts.linear);
         linear.append(&mut series);
         for (directive, request) in [(".dc", dc), (".tran", tran)] {
@@ -940,102 +1104,72 @@ impl NonlinearDeck {
         Ok(deck)
     }
 
-    /// Read a D, Q, M or B card. The resistances of a MOSFET become cards of their own.
+    /// Build a D, Q or M part. Gives the resistances of a MOSFET as cards of their own.
     fn device(
         &mut self,
-        card: &str,
-        parts: &Parts,
-        setting: &Setting<'_>,
-        series: &mut Vec<String>,
-    ) -> Result<(), String> {
-        let words: Vec<&str> = card.split_whitespace().collect();
-        let (name, args) = (words[0].to_owned(), &words[1..]);
-        let mut note = |found: Uncharged| {
-            if let Some(parameter) = found {
-                self.uncharged.get_or_insert((name.clone(), parameter));
-            }
-        };
-        match name.as_bytes()[0].to_ascii_uppercase() {
-            b'B' => {
-                let [a, b, source @ ..] = args else {
-                    return Err("expected Bname n+ n- I=expression or V=expression".into());
-                };
-                let (kind, expression) = behavioral(&source.join(" "), setting.params)?;
-                let source = if kind == 'I' {
-                    BehavioralSource::Current(expression)
-                } else {
-                    BehavioralSource::Voltage(expression)
-                };
-                let nodes = [a, b].map(|node| node.to_string());
-                self.devices.push(DeviceSpec::Behavioral {
-                    name,
-                    nodes,
-                    source,
+        device: Device,
+        parts: &mut Parts,
+        setting: &Setting,
+    ) -> Result<Vec<String>, String> {
+        let Device {
+            name,
+            mut nodes,
+            model,
+            arguments,
+            ..
+        } = device;
+        let missing = |_| "a node is missing".to_owned();
+        let mut series = Vec::new();
+        let card = &parts.models[&model];
+        let uncharged = match card.kind {
+            Kind::Diode => {
+                self.diodes.push(card.diode(&arguments, setting)?);
+                self.devices.push(DeviceSpec::Diode {
+                    name: name.clone(),
+                    nodes: nodes.try_into().map_err(missing)?,
+                    model: self.diodes.len() - 1,
                 });
+                None
             }
-            b'D' => {
-                let [a, b, model, rest @ ..] = args else {
-                    return Err("expected Dname anode cathode model [area]".into());
-                };
-                let (card, ()) = parts.model(model, |kind| (kind == Kind::Diode).then_some(()))?;
-                self.diodes.push(card.diode(rest, setting)?);
-                let nodes = [a, b].map(|node| node.to_string());
-                let model = self.diodes.len() - 1;
-                self.devices.push(DeviceSpec::Diode { name, nodes, model });
-            }
-            b'Q' => {
-                let [c, b, e, rest @ ..] = args else {
-                    return Err("expected Qname c b e [substrate] model [area]".into());
-                };
-                // A substrate node stands before the model. It carries no direct current.
-                let known = |at: usize| {
-                    let word = rest.get(at)?.to_ascii_lowercase();
-                    parts.models.contains_key(&word).then_some(at)
-                };
-                let at = known(0).or_else(|| known(1)).unwrap_or(0);
-                let model = rest.get(at).ok_or("expected a model")?;
-                let (card, polarity) = parts.model(model, |kind| match kind {
-                    Kind::Bipolar(polarity) => Some(polarity),
-                    _ => None,
-                })?;
-                let (model, uncharged) = card.bipolar(polarity, &rest[at + 1..], setting)?;
-                note(uncharged);
+            Kind::Bipolar(polarity) => {
+                let (model, uncharged) = card.bipolar(polarity, &arguments, setting)?;
                 self.bipolars.push(model);
-                let nodes = [c, b, e].map(|node| node.to_string());
-                let model = self.bipolars.len() - 1;
-                self.devices
-                    .push(DeviceSpec::Bipolar { name, nodes, model });
+                self.devices.push(DeviceSpec::Bipolar {
+                    name: name.clone(),
+                    nodes: nodes.try_into().map_err(missing)?,
+                    model: self.bipolars.len() - 1,
+                });
+                uncharged
             }
-            _ => {
-                let [d, g, s, b, model, rest @ ..] = args else {
-                    return Err("expected Mname d g s b model [W=...] [L=...]".into());
-                };
-                let (card, polarity) = parts.model(model, |kind| match kind {
-                    Kind::Mosfet(polarity) => Some(polarity),
-                    _ => None,
-                })?;
+            Kind::Mosfet(polarity) => {
                 let (
                     MosfetParts {
                         model,
                         series: ohms,
                     },
                     uncharged,
-                ) = card.mosfet(polarity, rest, setting)?;
-                note(uncharged);
+                ) = card.mosfet(polarity, &arguments, setting)?;
                 self.mosfets.push(model);
-                let mut nodes = [d, g, s, b].map(|node| node.to_string());
                 for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
                     if ohms > 0. {
                         let inner = format!("{name}#{end}");
                         series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
+                        parts.inner.insert(inner.to_ascii_lowercase());
                         nodes[at] = inner;
                     }
                 }
-                let model = self.mosfets.len() - 1;
-                self.devices.push(DeviceSpec::Mosfet { name, nodes, model });
+                self.devices.push(DeviceSpec::Mosfet {
+                    name: name.clone(),
+                    nodes: nodes.try_into().map_err(missing)?,
+                    model: self.mosfets.len() - 1,
+                });
+                uncharged
             }
+        };
+        if let Some(parameter) = uncharged {
+            self.uncharged.get_or_insert((name, parameter));
         }
-        Ok(())
+        Ok(series)
     }
 
     /// Refuse an analysis in time or frequency for a model without its charges.

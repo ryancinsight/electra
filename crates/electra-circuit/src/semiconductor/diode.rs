@@ -114,6 +114,14 @@ impl JunctionDiode {
             (current, exponential / b.slope)
         })
     }
+    /// Saturation current.
+    pub(crate) fn saturation(&self) -> ElectricCurrent {
+        ElectricCurrent::from_base(self.saturation)
+    }
+    /// Thermal voltage at the temperature of the junction.
+    pub(crate) fn thermal_voltage(&self) -> ElectricPotential {
+        ElectricPotential::from_base(self.thermal)
+    }
     fn transport(&self, voltage: ElectricPotential) -> Option<(f64, f64, f64)> {
         let v = voltage.into_base();
         if !v.is_finite() {
