@@ -41,14 +41,14 @@ A later set of 600 random passive circuits, with resistors from 10 µΩ to 100 M
 
 Tests repeat four of these circuits against their exact solutions.
 
-Elapsed CLI times on a two-core Linux machine:
+Elapsed CLI times on a two-core x86-64 Linux machine, as the median of five runs, or one run for GMRES. They include reading the deck and printing every probe. The grids have 4.8 mΩ between neighbours and a 1 mA draw at every node, fed at one corner. The chain has 10 Ω segments and 10 kΩ to ground at every node.
 
 | Circuit | Reduced | GMRES | Sparse direct |
 |---|---|---|---|
-| Grid, 2,500 nodes | 0.02 s | stagnates after 1.6 s | 0.02 s |
-| Grid, 22,500 nodes | 0.5 s | over 60 s | 0.2 s |
-| Grid, 90,000 nodes | 3.8 s | over 60 s | 1.2 s |
-| Chain, 100,000 nodes | 1.3 s | stagnates | 0.53 s |
+| Grid, 2,500 nodes | 0.013 s | stagnates after 1.5 s | 0.012 s |
+| Grid, 22,500 nodes | 0.24 s | iteration limit after 34 s | 0.12 s |
+| Grid, 90,000 nodes | 1.8 s | over 60 s | 1.3 s |
+| Chain, 100,000 nodes | 1.4 s | stagnates after 16 s | 0.57 s |
 
 ## Cost
 

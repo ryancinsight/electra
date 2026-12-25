@@ -569,3 +569,34 @@ fn a_potential_that_fades_along_a_chain_ends_at_zero() {
     assert!(count < 20, "{count}");
     assert_eq!(point.potentials[nodes - 1].into_base(), 0.);
 }
+
+/// Products of two fluxes leave the number range long before the fluxes do.
+#[test]
+fn a_chain_converges_at_any_representable_potential() {
+    let nodes = 201;
+    let edges: Vec<_> = (0..nodes - 1)
+        .map(|i| conductor(i, i + 1, uneven(i)))
+        .collect();
+    let resistance: f64 = (0..nodes - 1).map(|i| 1. / uneven(i)).sum();
+    let loads = vec![ElectricCurrent::default(); nodes];
+    let strict = SolveOptions {
+        absolute: ElectricCurrent::default(),
+        ..Default::default()
+    };
+    let mut sweeps = None;
+    for volts in [1., 1e-290, 1e-200, 1e-160, 1e160, 1e200, 1e300] {
+        let mut fixed = vec![None; nodes];
+        fixed[0] = Some(ElectricPotential::from_base(volts));
+        fixed[nodes - 1] = Some(ElectricPotential::default());
+        let point = solve(&fixed, &loads, &edges, strict).unwrap();
+        let current = point.reactions[0].into_base();
+        assert!((current / volts * resistance - 1.).abs() < 1e-9, "{volts}");
+        // The method is linear, so the size of the source does not change its progress.
+        let first = *sweeps.get_or_insert(point.sweeps);
+        assert!(
+            point.sweeps.abs_diff(first) <= 2,
+            "{volts} {}",
+            point.sweeps
+        );
+    }
+}
