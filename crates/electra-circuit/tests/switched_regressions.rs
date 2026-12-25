@@ -189,7 +189,7 @@ fn a_state_of_rounding_does_not_hide_a_period() {
 /// their value is long.
 #[test]
 fn filters_behind_a_converter_do_not_hide_its_period() {
-    for filter in [1e-3, 0.1, 10.] {
+    for filter in [1e-3, 0.1, 10., 1e5] {
         let mut net = SwitchedNetlist::new();
         let [bus, swing, out] = [(); 3].map(|()| net.node());
         net.voltage(bus, GROUND, volt(12.)).unwrap();
