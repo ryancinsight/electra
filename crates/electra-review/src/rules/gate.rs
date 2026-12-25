@@ -110,14 +110,29 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         let advice = "Add a resistor of 10 kΩ to 100 kΩ from the gate to the source.".to_owned();
         let mut parts = vec![id];
         parts.extend(drivers);
-        out.push(subject.finding(
-            &FLOATING,
-            (Level::Warning, Verdict::Review),
-            &parts,
-            &[net],
-            message,
-            advice,
-        ));
+        let (what, why) = if driver.kind == Kind::Connector {
+            (
+                "the board gets its supply while nothing drives the connector",
+                "the schematic does not say what is plugged in",
+            )
+        } else {
+            (
+                "the port has no pull resistor from the start",
+                "most ports are open until the program sets them",
+            )
+        };
+        out.push(
+            subject
+                .finding(
+                    &FLOATING,
+                    (Level::Warning, Verdict::Review),
+                    &parts,
+                    &[net],
+                    message,
+                    advice,
+                )
+                .assuming(what, why),
+        );
     }
 }
 

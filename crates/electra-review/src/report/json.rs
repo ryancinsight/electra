@@ -64,6 +64,11 @@ impl<'a, W: Write> Json<'a, W> {
         }
     }
 
+    pub fn flag(&mut self, name: &str, value: bool) -> Result<()> {
+        self.key(name)?;
+        write!(self.out, "{value}")
+    }
+
     pub fn texts(&mut self, name: &str, values: &[impl AsRef<str>]) -> Result<()> {
         self.nest(name, ARRAY, |json| {
             values
@@ -108,7 +113,9 @@ pub(super) fn facts<W: Write>(json: &mut Json<'_, W>, finding: &Finding) -> Resu
         finding.evidence.iter().try_for_each(|fact| {
             json.nest("", OBJECT, |json| {
                 json.text("what", &fact.what)?;
-                measure(json, "measure", fact.value)?;
+                if let Some(value) = fact.value {
+                    measure(json, "measure", value)?;
+                }
                 basis(json, &fact.basis)
             })
         })

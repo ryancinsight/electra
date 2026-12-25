@@ -1,5 +1,5 @@
 //! Two parts where one does.
-use super::{Rule, Subject, shown, some};
+use super::{Grade, Rule, Subject, shown, some};
 use crate::design::{NetId, Nominal, Part, PartId, Passive};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use crate::measure::Measure;
@@ -52,8 +52,8 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                     known.kind == kind
                         && known.joint == joint
                         && (0..2).all(|k| {
-                            known.like[k].spec == like[k].spec
-                                && known.like[k].footprint == like[k].footprint
+                            known.like[k].spec.nominal == like[k].spec.nominal
+                                && Grade::of(known.like[k]) == Grade::of(like[k])
                         })
                 };
                 match found.iter_mut().find(same) {
@@ -227,6 +227,14 @@ fn finding(subject: &Subject<'_>, pairs: &Pairs<'_>) -> Option<Finding> {
         message,
         advice,
     );
+    finding = finding.assuming(
+        if blocks {
+            "both only block a steady voltage"
+        } else {
+            "the pair shares no load and trims no value"
+        },
+        "the schematic does not say why there are two",
+    );
     if !blocks {
         finding = finding
             .because(
@@ -255,27 +263,26 @@ fn finding(subject: &Subject<'_>, pairs: &Pairs<'_>) -> Option<Finding> {
 
 /// Order lines of the pair's values and of the single value, before and after the change.
 fn lines(subject: &Subject<'_>, pairs: &Pairs<'_>, one: f64) -> [usize; 2] {
-    let held = |value: f64, footprint: &str, outside: bool| {
+    let single = (one, Grade::of(pairs.like[0]));
+    let of = |part: &Part| part.spec.nominal.map_or(0., Nominal::base);
+    let mut lines = vec![single];
+    for part in pairs.like {
+        let line = (of(part), Grade::of(part));
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    let held = |line: &(f64, Option<Grade<'_>>), outside: bool| {
         subject.design.numbered().any(|(id, part)| {
-            part.passive()
-                .is_some_and(|(kind, v)| kind == pairs.kind && v.base() == value)
-                && part.footprint == footprint
+            part.ordered
+                && (of(part), Grade::of(part)) == *line
                 && !(outside && pairs.all.iter().any(|(ids, _)| ids.contains(&id)))
         })
     };
-    let mut lines: Vec<(f64, &str)> = Vec::new();
-    for part in pairs.like {
-        if let Some(value) = part.spec.nominal {
-            lines.push((value.base(), &part.footprint));
-        }
-    }
-    lines.push((one, &pairs.like[0].footprint));
-    lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
-    lines.dedup();
-    let before = lines.iter().filter(|(v, f)| held(*v, f, false)).count();
+    let before = lines.iter().filter(|line| held(line, false)).count();
     let after = lines
         .iter()
-        .filter(|(v, f)| held(*v, f, true) || (*v, *f) == (one, pairs.like[0].footprint.as_str()))
+        .filter(|line| **line == single || held(line, true))
         .count();
     [before, after]
 }
