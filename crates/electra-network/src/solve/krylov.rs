@@ -1,6 +1,10 @@
 //! Conjugate gradients on the free nodes, preconditioned by a symmetric Gauss–Seidel sweep.
-use super::{Si, topology::Topology};
+use super::{Si, flush, topology::Topology};
 use std::ops::{Add, Div, Mul};
+
+/// Fall of the error energy after which rounding dominates the recurrence. Its square root
+/// is the fall of the residual, about fifteen digits.
+const SPENT: f64 = 1e-30;
 
 /// Work vectors with one entry for each node. Entries of prescribed nodes stay zero.
 pub(super) struct Krylov<P, F> {
@@ -22,7 +26,8 @@ impl<P, F> Krylov<P, F> {
         }
     }
 
-    /// Reduce the residual until `done` accepts it, and add the correction to `low`.
+    /// Reduce the residual until `done` accepts it or its digits are spent, and add the
+    /// correction to `low`.
     ///
     /// Returns the number of sweeps, at most `budget`. The recurrence of the residual drifts
     /// from the physical one by rounding, so the caller checks the branches afterwards.
@@ -38,16 +43,21 @@ impl<P, F> Krylov<P, F> {
         Si<G>: Mul<Si<P>, Output = Si<F>>,
         Si<F>: Add<Output = Si<F>> + Div<Si<G>, Output = Si<P>>,
     {
-        let mut previous = f64::INFINITY;
+        let (mut previous, mut first) = (f64::INFINITY, None);
         self.direction.fill(Si::default());
+        // The rows write their own nodes only, so prescribed nodes stay zero.
+        flux.fill(Si::default());
         for count in 1..=budget {
             // From a zero start, one sweep in each direction is a symmetric positive operator.
             self.relaxed.fill(Si::default());
             graph.sweep(&mut self.relaxed, &self.residual);
             graph.sweep_back(&mut self.relaxed, &self.residual);
             let energy = dot(&self.residual, &self.relaxed);
+            if energy <= SPENT * *first.get_or_insert(energy) {
+                return count;
+            }
             for (p, z) in self.direction.iter_mut().zip(&self.relaxed) {
-                *p = Si::from_base(z.as_base() + energy / previous * p.as_base());
+                *p = flush(Si::from_base(z.as_base() + energy / previous * p.as_base()));
             }
             previous = energy;
             graph.outflow(&self.direction, flux);

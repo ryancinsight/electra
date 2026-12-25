@@ -40,14 +40,19 @@ impl<F> SolveOptions<F> {
 }
 
 /// A solution that passed conservation at every free node.
+///
+/// Conservation holds for the full digits of the solution. The potentials here are rounded to
+/// one number each. Next to a large conductance, a difference of two of them can be too coarse
+/// for the flux. [`PreparedNetwork::solution`](crate::PreparedNetwork::solution) has the digits
+/// that the rounding leaves out.
 #[derive(Debug)]
 pub struct OperatingPoint<P, F> {
-    /// Potential at each node in caller order.
+    /// Rounded potential at each node in caller order.
     pub potentials: Vec<Si<P>>,
     /// Supply injection needed at each fixed node in addition to specified injections.
     /// Entries for free nodes are zero.
     pub reactions: Vec<Si<F>>,
-    /// Largest absolute imbalance at a free node.
+    /// Largest absolute imbalance at a free node, before the potentials are rounded.
     pub max_residual: Si<F>,
     /// Sweep number at acceptance, including reused independent candidates.
     pub sweeps: usize,

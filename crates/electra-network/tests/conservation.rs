@@ -241,13 +241,26 @@ fn independent_network_preserves_physical_and_callback_residuals() {
         relative: Default::default(),
         max_sweeps: 32,
     };
-    // The rounded free potential equals its prescribed neighbour, so no
-    // branch flux can balance the 1 A injection.
+    // The rounded free potential equals its prescribed neighbour, so the drop that carries the
+    // injected 1 A is in the second part only.
+    let short = SolveOptions {
+        max_sweeps: 1,
+        ..strict
+    };
     assert!(matches!(
-        network.solve_checked(&fixed, &rhs, strict, |_| panic!("physical check failed")),
-        Err(Error::NoConvergence { sweeps: 32, max_residual })
+        network.solve_checked(&fixed, &rhs, short, |_| panic!("physical check failed")),
+        Err(Error::NoConvergence { sweeps: 1, max_residual })
             if max_residual.into_base() == 1.0
     ));
+    let point = network.solve(&fixed, &rhs, strict).unwrap();
+    assert_eq!(
+        point.potentials,
+        [1e16; 2].map(ElectricPotential::from_base)
+    );
+    assert_eq!(point.reactions[0].into_base(), -1.0);
+    let solution = network.solution();
+    assert!(!solution.is_rounded());
+    assert_eq!(solution.drop(1, 0).into_base(), 1.0);
 
     let options = SolveOptions {
         absolute: ElectricCurrent::from_base(1.0),
@@ -420,4 +433,139 @@ fn a_caller_can_ask_a_coupled_network_for_a_smaller_residual() {
     let refused =
         network.solve_checked(&fixed, &loads, loose, |point| Ok(Some(point.max_residual)));
     assert!(matches!(refused, Err(Error::NoConvergence { sweeps, .. }) if sweeps < 10_000));
+}
+
+/// Conductances from 1 S to 1.9 S in no particular order.
+fn uneven(i: usize) -> f64 {
+    1. + (i * 7 % 10) as f64 / 10.
+}
+
+/// Without an absolute tolerance, nothing but the flux through a node says when to stop. It is
+/// not known at the start, and in a dead end it is zero.
+#[test]
+fn a_long_chain_and_a_dead_end_converge_without_an_absolute_tolerance() {
+    let strict = SolveOptions {
+        absolute: ElectricCurrent::default(),
+        ..Default::default()
+    };
+    let nodes = 1_001;
+    let edges: Vec<_> = (0..nodes - 1)
+        .map(|i| conductor(i, i + 1, uneven(i)))
+        .collect();
+    let loads = vec![ElectricCurrent::default(); nodes];
+    for volts in [1., 1e6] {
+        let mut fixed = vec![None; nodes];
+        fixed[0] = Some(ElectricPotential::from_base(volts));
+        fixed[nodes - 1] = Some(ElectricPotential::default());
+        let point = solve(&fixed, &loads, &edges, strict).unwrap();
+        assert!(point.sweeps < nodes, "{}", point.sweeps);
+        let resistance: f64 = (0..nodes - 1).map(|i| 1. / uneven(i)).sum();
+        let current = point.reactions[0].into_base();
+        assert!((current * resistance / volts - 1.).abs() < 1e-9);
+    }
+
+    // Nodes 3 to 5 hang on node 2, and nothing flows into them.
+    let edges = [(0, 2), (2, 1), (2, 3), (3, 4), (4, 5), (3, 5)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (from, to))| conductor(from, to, uneven(i)))
+        .collect::<Vec<_>>();
+    let mut fixed = [None; 6];
+    fixed[0] = Some(ElectricPotential::from_base(0.3));
+    fixed[1] = Some(ElectricPotential::from_base(-0.7));
+    let point = solve(&fixed, &[ElectricCurrent::default(); 6], &edges, strict).unwrap();
+    assert!(point.sweeps < 20, "{}", point.sweeps);
+    for node in 3..6 {
+        assert_eq!(point.potentials[node], point.potentials[2]);
+    }
+}
+
+/// Flux that is missing at a node when each branch takes the drop of the solution.
+fn missing(
+    solution: &electra_network::Solution<
+        '_,
+        dimensions::ElectricPotential,
+        dimensions::ElectricCurrent,
+    >,
+    edges: &[Branch<dimensions::ElectricConductance>],
+    loads: &[ElectricCurrent],
+    node: usize,
+) -> (f64, f64) {
+    let mut sum = -loads[node].into_base();
+    let mut scale = sum.abs();
+    for edge in edges {
+        let flux = (edge.conductance * solution.drop(edge.from, edge.to)).into_base();
+        for (end, sign) in [(edge.from, 1.), (edge.to, -1.)] {
+            if end == node {
+                sum += sign * flux;
+                scale += flux.abs();
+            }
+        }
+    }
+    (sum.abs(), scale)
+}
+
+/// Between two high potentials, the drop that carries the current can be below their rounding.
+#[test]
+fn the_solution_keeps_drops_that_its_rounded_potentials_lose() {
+    // Node 2 sits on 100 V through 10 kS. In the first network it is alone, and in the second
+    // it feeds a chain of strong and weak links.
+    let alone = vec![conductor(0, 2, 1e8), conductor(2, 1, 1e-8)];
+    let mut chain = vec![conductor(0, 2, 1e4), conductor(2, 1, 1e-4)];
+    for node in 3..12 {
+        let g = if node % 2 == 0 { 1e4 } else { 3e-4 };
+        chain.push(conductor(node - 1, node, g * uneven(node)));
+        chain.push(conductor(node, 1, 1e-4 * uneven(node)));
+    }
+    for (edges, nodes) in [(alone, 3), (chain, 12)] {
+        let mut fixed = vec![None; nodes];
+        fixed[0] = Some(ElectricPotential::from_base(100.));
+        fixed[1] = Some(ElectricPotential::default());
+        let loads = vec![ElectricCurrent::default(); nodes];
+        let mut network = electra_network::PreparedNetwork::new(&fixed, &edges).unwrap();
+        let options = SolveOptions::default();
+        for _ in 0..2 {
+            network.solve(&fixed, &loads, options).unwrap();
+            let solution = network.solution();
+            assert!(!solution.is_rounded());
+            let (mut lost, point) = (false, solution.point);
+            for node in 2..nodes {
+                let (residual, scale) = missing(&solution, &edges, &loads, node);
+                let limit = 1e-12 + 1e-10 * scale;
+                assert!(residual <= limit, "{node} {residual:e} {limit:e}");
+                let rounded: f64 = edges
+                    .iter()
+                    .filter(|e| e.from == node || e.to == node)
+                    .map(|e| {
+                        let drop = point.potentials[e.from] - point.potentials[e.to];
+                        let sign = if e.from == node { 1. } else { -1. };
+                        sign * (e.conductance * drop).into_base()
+                    })
+                    .sum();
+                lost |= rounded.abs() > limit;
+            }
+            assert!(lost, "{nodes}: the rounded potentials suffice");
+        }
+    }
+}
+
+/// Each node takes about 0.38 of the potential before it, so the supply fades below the number
+/// range after 740 nodes. Subnormal numbers would stay on all others and slow each sweep.
+#[test]
+fn a_potential_that_fades_along_a_chain_ends_at_zero() {
+    let nodes = 3_000;
+    let edges: Vec<_> = (2..nodes)
+        .flat_map(|i| [conductor(i - 1, i, 1.), conductor(i, 0, 1.)])
+        .collect();
+    let mut fixed = vec![None; nodes];
+    fixed[0] = Some(ElectricPotential::default());
+    fixed[1] = Some(ElectricPotential::from_base(1.));
+    let loads = vec![ElectricCurrent::default(); nodes];
+    let point = solve(&fixed, &loads, &edges, Default::default()).unwrap();
+    let ratio = (3. - 5f64.sqrt()) / 2.;
+    assert!((point.potentials[2].into_base() - ratio).abs() < 1e-10);
+    let subnormal = |v: &&ElectricPotential| v.into_base().is_subnormal();
+    let count = point.potentials.iter().filter(subnormal).count();
+    assert!(count < 20, "{count}");
+    assert_eq!(point.potentials[nodes - 1].into_base(), 0.);
 }

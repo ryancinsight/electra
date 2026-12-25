@@ -12,8 +12,45 @@ pub struct PreparedNetwork<'a, P, G, F> {
     point: OperatingPoint<P, F>,
     /// Sum of the flux magnitudes at each node. Independent rows first use it for their RHS.
     scales: Vec<Si<F>>,
-    /// Present if a branch connects two free nodes.
+    /// Present if a branch connects two free nodes. Independent rows make it once, when their
+    /// rounded potentials do not meet a tolerance.
     krylov: Option<Krylov<P, F>>,
+    /// Whether the last solution needs the second part of each potential.
+    split: bool,
+}
+
+/// A solution with the digits that its rounded potentials leave out.
+///
+/// A small drop between two nodes at a high potential can lie below the rounding of both. The
+/// drops and fluxes from here keep it. A difference of two entries of `point.potentials` meets
+/// the tolerance only if [`is_rounded`](Self::is_rounded) returns true.
+pub struct Solution<'s, P, F> {
+    /// Rounded potentials, reactions and the residual of the solution.
+    pub point: &'s OperatingPoint<P, F>,
+    /// Second part of each potential. Empty if the rounded potentials meet the tolerance.
+    low: &'s [Si<P>],
+}
+
+impl<P, F> Solution<'_, P, F>
+where
+    Si<P>: Sub<Output = Si<P>>,
+{
+    /// Potential of one node minus that of another.
+    pub fn drop(&self, from: usize, to: usize) -> Si<P> {
+        let (a, b) = (self.potential(from), self.potential(to));
+        Si::from_base((a[0] - b[0]).as_base() + (a[1] - b[1]).as_base())
+    }
+
+    /// Potential of a node as its rounded value and the part that the rounding leaves out.
+    pub fn potential(&self, node: usize) -> [Si<P>; 2] {
+        let low = self.low.get(node).copied().unwrap_or_default();
+        [self.point.potentials[node], low]
+    }
+
+    /// Whether the rounded potentials alone meet the tolerance.
+    pub fn is_rounded(&self) -> bool {
+        self.low.is_empty()
+    }
 }
 
 impl<'a, P, G, F> PreparedNetwork<'a, P, G, F>
@@ -42,15 +79,29 @@ where
             },
             scales: vec![Si::default(); n],
             krylov,
+            split: false,
         })
+    }
+
+    /// The last solution, with the full digits of its potential drops.
+    pub fn solution(&self) -> Solution<'_, P, F> {
+        let low = self.krylov.as_ref().filter(|_| self.split);
+        Solution {
+            point: &self.point,
+            low: low.map_or(&[], |krylov| &krylov.low),
+        }
     }
 
     pub(super) fn into_point(self) -> OperatingPoint<P, F> {
         self.point
     }
 
-    /// Solve without further allocation. The returned point borrows these buffers
-    /// until the next mutable use. An invalid input or exhausted budget is retryable.
+    /// Solve in the present buffers. The returned point borrows them until the next mutable
+    /// use. An invalid input or exhausted budget is retryable.
+    ///
+    /// Only a network without a branch between two free nodes can allocate here, and only once:
+    /// when its rounded potentials do not meet the tolerance. [`solution`](Self::solution)
+    /// then has the digits that the returned potentials leave out.
     pub fn solve(
         &mut self,
         fixed: &[Option<Si<P>>],
@@ -64,6 +115,8 @@ where
     /// A reduced-system adapter can inspect the reconstructed physical equations.
     /// Return `Ok(None)` to accept or `Ok(Some(residual))` to continue iterating.
     /// An error aborts the solve. The reported residual must be finite and nonnegative.
+    /// The check sees rounded potentials. If it needs small drops between high potentials, use
+    /// [`solution`](Self::solution) after the solve instead.
     /// Independent rows reuse the same physical candidate across sweeps. The check
     /// still sees each conservative candidate with its own sweep number.
     pub fn solve_checked(
@@ -95,14 +148,15 @@ where
         for (out, &value) in self.point.potentials.iter_mut().zip(fixed) {
             *out = value.unwrap_or_default();
         }
-        if self.krylov.is_some() {
-            self.solve_coupled(injections, options, check)
-        } else {
+        self.split = false;
+        if self.topology.is_independent() {
             self.solve_independent(injections, options, check)
+        } else {
+            self.iterate(injections, options, 0, check)
         }
     }
 
-    /// Every row reads prescribed potentials only, so one sweep solves it.
+    /// Every row reads prescribed potentials only, so one sweep solves it up to rounding.
     fn solve_independent(
         &mut self,
         injections: &[Si<F>],
@@ -117,17 +171,15 @@ where
         graph.sweep(&mut point.potentials, &self.scales);
         balance(graph, point, None, injections, &mut self.scales);
         let (converged, residual) = assess(point, &self.scales, &graph.fixed, &options, |_, _| {})?;
+        point.max_residual = residual;
         if !converged {
-            return Err(Error::NoConvergence {
-                sweeps: options.max_sweeps,
-                max_residual: residual,
-            });
+            return self.iterate(injections, options, 1, check);
         }
         // Later sweeps give the same physical result, but the caller's check can change.
         for count in 1..=options.max_sweeps {
             point.max_residual = residual;
             if check_candidate(point, count, &mut check)? {
-                return Ok(point);
+                return Ok(&self.point);
             }
         }
         Err(Error::NoConvergence {
@@ -136,26 +188,46 @@ where
         })
     }
 
-    fn solve_coupled(
+    /// Solve from zero, and correct the solution until every node conserves its flux.
+    fn iterate(
         &mut self,
         injections: &[Si<F>],
         options: SolveOptions<F>,
+        mut sweeps: usize,
         mut check: impl FnMut(&OperatingPoint<P, F>) -> Result<Option<Si<F>>, Error<F>>,
     ) -> Result<&OperatingPoint<P, F>, Error<F>> {
         let (graph, point, scales) = (&self.topology, &mut self.point, &mut self.scales);
-        let krylov = self
-            .krylov
-            .as_mut()
-            .expect("coupled rows have work vectors");
+        let nodes = point.potentials.len();
+        let krylov = self.krylov.get_or_insert_with(|| Krylov::new(nodes));
         krylov.low.fill(Si::default());
-        balance(graph, point, Some(&krylov.low), injections, scales);
-        let missing = &mut krylov.residual;
-        assess(point, scales, &graph.fixed, &options, |node, flux| {
-            missing[node] = flux
-        })?;
+        // From zero, each free node misses its injection and the flux from prescribed nodes.
+        krylov.residual.copy_from_slice(injections);
+        graph.apply_boundary(&point.potentials, &mut krylov.residual);
+        let mut largest = Si::default();
+        let nodes = point.potentials.iter_mut().zip(&mut krylov.residual);
+        for ((potential, missing), &prescribed) in nodes.zip(&graph.fixed) {
+            if prescribed {
+                *missing = Si::default();
+            } else {
+                *potential = Si::default();
+                largest = missing.abs().max(largest);
+            }
+        }
+        // The flux through the free nodes is not known yet. The largest one that enters gives
+        // the first round a goal, and the check after it finds the scale of each node.
+        scales.fill(largest);
+        // Compare the branches with the potentials, and keep the flux that each node misses.
+        let verify = |point: &mut _, krylov: &mut Krylov<P, F>, scales: &mut [_], split| {
+            let Krylov { residual, low, .. } = krylov;
+            let low = if split { Some(low.as_slice()) } else { None };
+            balance(graph, point, low, injections, scales);
+            assess(point, scales, &graph.fixed, &options, |node, flux| {
+                residual[node] = flux;
+            })
+        };
         let mut progress = Progress::default();
-        let (mut sweeps, mut margin) = (0, MARGIN);
-        loop {
+        let mut margin = MARGIN;
+        while sweeps < options.max_sweeps {
             let done = |residual: &[Si<F>]| {
                 residual.iter().zip(scales.iter()).all(|(r, &scale)| {
                     let limit = options.absolute + scale * options.relative;
@@ -167,27 +239,34 @@ where
             for (high, low) in point.potentials.iter_mut().zip(&mut krylov.low) {
                 (*high, *low) = two_sum(*high, *low);
             }
-            balance(graph, point, Some(&krylov.low), injections, scales);
-            let missing = &mut krylov.residual;
-            let (converged, residual) =
-                assess(point, scales, &graph.fixed, &options, |node, flux| {
-                    missing[node] = flux
-                })?;
+            // Rounding is exact at a node without current, so try the rounded potentials first.
+            self.split = false;
+            let (mut converged, mut residual) = verify(point, krylov, scales, false)?;
+            if !converged {
+                self.split = true;
+                (converged, residual) = verify(point, krylov, scales, true)?;
+            }
             point.max_residual = residual;
             if converged {
                 if check_candidate(point, sweeps, &mut check)? {
-                    return Ok(point);
+                    return Ok(&self.point);
                 }
                 // The caller needs a smaller residual than its own tolerance.
                 margin = (margin * 0.01).max(1e-8);
+                if !self.split {
+                    let refused = point.max_residual;
+                    verify(point, krylov, scales, true)?;
+                    point.max_residual = refused;
+                }
             }
-            if sweeps == options.max_sweeps || progress.stalls(converged, point.max_residual) {
-                return Err(Error::NoConvergence {
-                    sweeps,
-                    max_residual: point.max_residual,
-                });
+            if progress.stalls(converged, point.max_residual) {
+                break;
             }
         }
+        Err(Error::NoConvergence {
+            sweeps,
+            max_residual: point.max_residual,
+        })
     }
 }
 

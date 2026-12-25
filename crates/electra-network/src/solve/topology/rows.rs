@@ -1,5 +1,5 @@
 use super::{Index, Neighbour, Si};
-use crate::{Branch, RelaxationRow, sweep};
+use crate::{Branch, RelaxationRow, relaxation::sweep_with, solve::flush, sweep};
 use std::iter::empty;
 use std::ops::{Add, AddAssign, Div, Mul};
 
@@ -88,14 +88,13 @@ impl<G> Topology<'_, G> {
         }
     }
 
-    /// Net flux that potentials drive out of each coupled node. Prescribed nodes count as zero
-    /// and receive zero.
+    /// Net flux that potentials drive out of each free node. Prescribed nodes count as zero,
+    /// and their entries are not written.
     pub fn outflow<P, F>(&self, potentials: &[Si<P>], flux: &mut [Si<F>])
     where
         Si<G>: Mul<Si<P>, Output = Si<F>>,
         Si<F>: Add<Output = Si<F>>,
     {
-        flux.fill(Si::default());
         match &self.storage {
             Storage::Compact(csr) => csr.outflow(potentials, flux),
             Storage::Wide(csr) => csr.outflow(potentials, flux),
@@ -126,7 +125,7 @@ impl<G, I: Index> Csr<G, I> {
                 rows.iter()
                     .map(|row| equation(row.node(), row.conductance(), rhs, empty())),
             ),
-            Rows::Coupled(rows) => sweep(potentials, self.equations(rows, rhs)),
+            Rows::Coupled(rows) => sweep_with(potentials, self.equations(rows, rhs), flush),
         }
     }
 
@@ -149,7 +148,7 @@ impl<G, I: Index> Csr<G, I> {
             let terms = run.iter().map(|entry| (entry.node(), entry.conductance()));
             equation(row.node.position(), row.diagonal, rhs, terms)
         });
-        sweep(potentials, rows);
+        sweep_with(potentials, rows, flush);
     }
 
     fn outflow<P, F>(&self, potentials: &[Si<P>], flux: &mut [Si<F>])
@@ -157,6 +156,11 @@ impl<G, I: Index> Csr<G, I> {
         Si<G>: Mul<Si<P>, Output = Si<F>>,
         Si<F>: Add<Output = Si<F>>,
     {
+        if let Rows::Independent(rows) = &self.rows {
+            for row in rows {
+                flux[row.node()] = row.conductance() * potentials[row.node()];
+            }
+        }
         let mut remaining = self.neighbours.as_slice();
         for row in self.coupled() {
             let (run, tail) = remaining.split_at(row.neighbours.position());
