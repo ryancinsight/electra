@@ -84,7 +84,7 @@ target/release/examples/mna_profile 10000 reduced
 
 ## Provider scope
 
-The providers are `athena-core 0.8.0`, `aequitas 0.14.0` and `eunomia 0.13.15`, with one version of each in the lock. The three inherited third-party versions are `bytemuck 1.25.2`, `libm 0.2.16` and `typenum 1.20.1`. A separate dependency-resolution trial with `athena-leto 0.5.0` added 95 locked packages over the existing lockfile. Electra links only the core recurrence for this milestone. [Dependency policy](architecture.md#atlas-only-dependency-rule)
+The providers are `athena-core 0.8.0`, `aequitas 0.14.0` and `eunomia 0.13.16`, with one version of each in the lock. The three inherited third-party versions are `bytemuck 1.25.2`, `libm 0.2.16` and `typenum 1.20.1`. A separate dependency-resolution trial with `athena-leto 0.5.0` added 95 locked packages over the existing lockfile. Electra links only the core recurrence for this milestone. [Dependency policy](architecture.md#atlas-only-dependency-rule)
 
 The solver uses no preconditioner, and Athena 0.8 then stores no second basis. A sweep of 101 points over 25,000 cells, each with a grounded supply, three resistors and a zero-volt source, peaks at 35.0 MB of heap instead of 51.0 MB. Every node voltage keeps its bits.
 
