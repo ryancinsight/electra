@@ -1,0 +1,22 @@
+CMOS inverter with a loaded output
+* Rows of inverter-pulse.dat: time, gate and output voltage, supply current.
+VDD supply 0 5
+VIN in 0 PULSE(0 5 10n 2n 2n 40n 100n)
+RG in gate 100
+CG gate 0 0.2p
+CM gate out 0.05p
+CL out 0 1p
+MN out gate 0 0 small W=10u L=2u
+MP out gate supply supply large W=20u L=2u
+.model small NMOS(LEVEL=1 VTO=0.8 KP=60u LAMBDA=0.02 GAMMA=0.4 PHI=0.65 IS=1e-15)
+.model large PMOS(LEVEL=1 VTO=-0.9 KP=25u LAMBDA=0.03 GAMMA=0.5 PHI=0.65 IS=1e-15)
+.options gmin=1e-15 reltol=1e-8 abstol=1e-15 vntol=1e-11 chgtol=1e-14 trtol=1e6 itl4=200
+.control
+set numdgt=12
+set wr_singlescale
+tran 1n 100n 0 1p
+linearize v(gate) v(out) i(VDD)
+wrdata inverter-pulse.dat v(gate) v(out) i(VDD)
+quit
+.endc
+.end

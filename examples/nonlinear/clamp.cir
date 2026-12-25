@@ -1,0 +1,27 @@
+Power MOSFET that switches an inductive load with a freewheeling diode
+* Rows of clamp.dat: time, voltages at the gate, the drain and the cathode of the diode, and
+* the currents of the load and of the stray inductance of the diode.
+VDD supply 0 48
+VG drive 0 PULSE(0 12 100n 10n 10n 1.5u 3u)
+RG drive gate 10
+LL supply out 20u
+RL out drain 0.2
+LS drain tap 5n
+LD supply top 10n
+RS top snub 3
+CS snub tap 5n
+D1 tap top fast
+M1 tap gate 0 part
+.model fast D(IS=10n N=1.8 RS=10m CJO=1n VJ=0.7 M=0.45 TT=30n)
+.model part VDMOS(VTO=3 KP=40 MTRIODE=0.8 LAMBDA=0.01 THETA=0.03 RD=8m RS=3m KSUBTHRES=0.1
++ CGS=2n CGDMAX=2n CGDMIN=60p A=0.4 CJO=1.2n IS=10p N=1.1 VJ=0.8 M=0.5 RB=6m TT=80n)
+.options gmin=1e-12 reltol=1e-6 abstol=1e-9 vntol=1e-8 chgtol=1e-15 trtol=1 itl4=500
+.control
+set numdgt=12
+set wr_singlescale
+tran 20n 4u 0 5p
+linearize v(gate) v(tap) v(top) i(LL) i(LD)
+wrdata clamp.dat v(gate) v(tap) v(top) i(LL) i(LD)
+quit
+.endc
+.end
