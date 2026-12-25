@@ -267,7 +267,16 @@ fn the_netlist_has_the_pins_and_values_of_the_model() {
             "Sim.Device:D;Sim.Params:is=1p",
             "D1 0 in __D1\n",
         ),
+        (
+            "D",
+            "D1",
+            "x",
+            "Sim.Device:D;Sim.Pins:2=1 1=2",
+            "D1 0 in __D1\n",
+        ),
         ("R", "V1", "5", "", "V1 in 0 DC 5\n"),
+        ("R", "R1", "2k", "Sim.Pins:1=1 2=2", "R1 in 0 2k\n"),
+        ("R", "V1", "DC 2 AC 1", "", "V1 in 0 DC 2 AC 1 0\n"),
         (
             "R",
             "V1",
@@ -303,6 +312,7 @@ fn a_part_without_a_model_is_an_error() {
     for (reference, value, fields) in [
         ("J1", "Conn", ""),
         ("R1", "LM358", ""),
+        ("R1", "1 000", ""),
         ("R1", "${VALUE}", ""),
         ("R1", "1k", "Sim.Device:R;Sim.Params:r=1k tc1=2"),
         ("U1", "x", "Sim.Device:SW"),
@@ -378,4 +388,94 @@ fn malformed_files_are_errors() {
         let text = file("").replace("20250114", version);
         assert!(Document::parse(&text).is_err(), "{version}");
     }
+}
+
+/// The nodes of a KiCad 6 part follow the numbers of its pins, and not the drawing.
+#[test]
+fn older_fields_count_pins_by_number() {
+    let ends = "(global_label \"p\" (at 10 10 0)) (global_label \"n\" (at 10 12.54 0)) \
+        (global_label \"o\" (at 15.08 10 0))";
+    for (order, card) in [("", "Q1 o n p m\n"), ("3 1 2", "Q1 p o n m\n")] {
+        let fields = format!(
+            "(property \"Spice_Primitive\" \"Q\") (property \"Spice_Model\" \"m\") \
+             (property \"Spice_Node_Sequence\" \"{order}\")"
+        );
+        let sheet = extract(&(part("AMP", "Q1", "x", "10 10 0", &fields) + ends));
+        let text = sheet.to_spice_netlist().unwrap();
+        assert!(text.contains(card), "{card}{text}");
+    }
+}
+
+#[test]
+fn couplings_and_directives_reach_the_netlist() {
+    let texts = "(text \"K1 L1 L2 0.98\" (at 0 0 0)) (text \".probe all\" (at 0 0 0)) \
+        (text \"Keep L1 near\" (at 0 0 0)) (text \".5 mm\" (at 0 0 0))";
+    let text = extract(texts).to_spice_netlist().unwrap();
+    assert_eq!(
+        text,
+        "* Extracted by electra-schematic\nK1 L1 L2 0.98\n.probe all\n.end\n"
+    );
+}
+
+#[test]
+fn two_parts_with_one_reference_are_an_error() {
+    let body = part("R", "R1", "1k", "10 10 0", "") + &part("R", "R1", "1k", "50 10 0", "");
+    assert!(extract(&body).to_spice_netlist().is_err());
+}
+
+#[test]
+fn a_pin_that_never_connects_stays_alone() {
+    let library = LIBRARY.replace(
+        "(pin input line (at 0 0 0)",
+        "(pin no_connect line (at 0 0 0)",
+    );
+    let body = part("AMP", "U1", "x", "20 10 0", "")
+        + &part("R", "R1", "1k", "10 12.54 0", "")
+        + &part("R", "R2", "1k", "30 12.54 0", "")
+        + &wire("(xy 10 10) (xy 20 10)")
+        + &wire("(xy 20 10) (xy 30 10)");
+    let text = file(&body).replace(LIBRARY, &library);
+    let sheet = Document::parse(&text).unwrap().extract_schematic().unwrap();
+    assert_eq!(net(&sheet, "R1.1"), net(&sheet, "R2.1"));
+    assert_ne!(net(&sheet, "R1.1"), net(&sheet, "U1.3"));
+}
+
+#[test]
+fn a_library_tells_the_kind_of_its_model() {
+    let fields = "(property \"Sim.Library\" \"a.lib\") (property \"Sim.Name\" \"x\") \
+        (property \"Sim.Pins\" \"1=K 2=A\")";
+    let body = part("D", "D1", "x", "10 10 0", fields)
+        + "(global_label \"k\" (at 7.46 10 0)) (global_label \"a\" (at 12.54 10 0))";
+    let deck = |library: &'static str| {
+        extract(&body).to_spice_netlist_with(&mut |_: &str| Ok(library.to_owned()))
+    };
+    assert!(deck(".model X D(is=1p)\n").unwrap().contains("D1 a k x\n"));
+    assert!(
+        deck(".subckt x K A\n.ends\n")
+            .unwrap()
+            .contains("XD1 k a x\n")
+    );
+    assert!(deck(".model y D(is=1p)\n").is_err());
+}
+
+#[test]
+fn a_file_that_names_itself_in_another_way_is_a_cycle() {
+    let child = file(
+        "(sheet (at 0 0) (uuid \"c\") (property \"Sheetname\" \"c\") \
+         (property \"Sheetfile\" \"../a/./b.kicad_sch\"))",
+    );
+    let root = file(
+        "(sheet (at 0 0) (uuid \"c\") (property \"Sheetname\" \"c\") \
+         (property \"Sheetfile\" \"a\\\\b.kicad_sch\"))",
+    );
+    let root = format!("\u{feff}{root}");
+    let document = Document::parse(&root).unwrap();
+    let mut loads = 0;
+    let read = extract_hierarchy(&document, &mut |name| {
+        assert_eq!(name, "a/b.kicad_sch");
+        loads += 1;
+        Ok(child.clone())
+    });
+    assert!(read.unwrap_err().to_string().contains("cyclic"));
+    assert_eq!(loads, 1);
 }

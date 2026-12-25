@@ -10,12 +10,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Result;
 
-/// Directives of a schematic text that go into the netlist.
-const DIRECTIVES: [&str; 22] = [
-    "ac", "control", "dc", "four", "func", "global", "ic", "include", "lib", "meas", "model",
-    "nodeset", "noise", "op", "option", "options", "param", "print", "save", "subckt", "temp",
-    "tran",
+/// Directives by which KiCad knows a text that belongs to the netlist.
+const DIRECTIVES: [&str; 38] = [
+    "ac", "control", "csparam", "disto", "dc", "else", "elseif", "end", "endc", "endif", "ends",
+    "four", "func", "global", "ic", "if", "include", "lib", "meas", "model", "nodeset", "noise",
+    "op", "options", "param", "plot", "print", "probe", "pz", "save", "sens", "sp", "subckt",
+    "temp", "tf", "title", "tran", "width",
 ];
+
+/// Whether a line of a text is a directive, or couples two inductors.
+fn directive(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let first = words.next().unwrap_or("").to_ascii_lowercase();
+    if let Some(name) = first.strip_prefix('.') {
+        return DIRECTIVES.contains(&name) || name == "option";
+    }
+    let mut inductor = || {
+        words
+            .next()
+            .is_some_and(|word| word.starts_with(['L', 'l']))
+    };
+    first.starts_with('k') && inductor() && inductor() && words.next().is_some()
+}
 
 /// A part with the pins of all of its units.
 struct Part<'s> {
@@ -57,6 +73,7 @@ impl ExtractedSchematic {
     ) -> Result<String> {
         let mut parts: Vec<Part<'_>> = Vec::new();
         let mut known: HashMap<&str, usize> = HashMap::new();
+        let mut units = HashSet::new();
         for symbol in self.symbols.iter().filter(|symbol| simulated(symbol)) {
             let place = *known.entry(&symbol.reference).or_insert_with(|| {
                 parts.push(Part {
@@ -69,6 +86,18 @@ impl ExtractedSchematic {
                 parts.len() - 1
             });
             let part = &mut parts[place];
+            if !units.insert((&symbol.reference, symbol.unit)) {
+                return Err(invalid(&format!(
+                    "{}: two parts have this reference",
+                    symbol.reference
+                )));
+            }
+            if part.fields.get("Value") != symbol.properties.get("Value") {
+                return Err(invalid(&format!(
+                    "{}: its units differ in value",
+                    symbol.reference
+                )));
+            }
             for (name, own) in &symbol.properties {
                 if name == "Sim.Pins" {
                     if !part.maps.contains(&own.as_str()) {
@@ -118,16 +147,15 @@ impl ExtractedSchematic {
         out.push_str(&deck.models);
         out.push_str(&deck.parts);
         for text in &self.texts {
-            let directive = |line: &str| {
-                let word = line.split_whitespace().next().unwrap_or("");
-                let name = word.strip_prefix('.').unwrap_or("").to_ascii_lowercase();
-                DIRECTIVES.contains(&name.as_str())
-            };
             if text.lines().any(directive) {
-                for line in text
-                    .lines()
-                    .filter(|l| !l.trim().eq_ignore_ascii_case(".end"))
-                {
+                let own = |line: &&str| {
+                    let word = line.split_whitespace().next().unwrap_or("");
+                    // The deck has its own title and end.
+                    ![".end", ".title"]
+                        .iter()
+                        .any(|name| word.eq_ignore_ascii_case(name))
+                };
+                for line in text.lines().filter(own) {
                     out.push_str(line.trim_end());
                     out.push('\n');
                 }
@@ -229,11 +257,12 @@ fn value(text: &str) -> Option<String> {
         }
     }
     number.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let bare = rest;
     let rest = rest.trim_start();
     let (scale, mut rest) = match rest.chars().next() {
         _ if rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("meg")) => ("Meg", &rest[3..]),
         Some('M') => ("Meg", &rest[1..]),
-        Some(c @ ('µ' | 'μ' | 'u')) => ("u", &rest[c.len_utf8()..]),
+        Some(c @ ('µ' | 'μ' | 'u' | 'U')) => ("u", &rest[c.len_utf8()..]),
         Some('T' | 't') => ("T", &rest[1..]),
         Some('G' | 'g') => ("G", &rest[1..]),
         Some('K' | 'k') => ("k", &rest[1..]),
@@ -248,7 +277,11 @@ fn value(text: &str) -> Option<String> {
     let decimals = &rest[..digits(rest)];
     let mut number = number.to_owned();
     if !decimals.is_empty() {
-        if number.contains(['.', 'e', 'E']) || decimals.contains('.') {
+        // Digits go on only behind a letter, and not behind a space.
+        if number.contains(['.', 'e', 'E'])
+            || decimals.contains('.')
+            || rest.len() == bare.trim_start().len()
+        {
             return None;
         }
         number = format!("{number}.{decimals}");
@@ -330,7 +363,13 @@ impl<'s> Part<'s> {
             }
             return ["1", "2"].iter().map(|n| Ok(&*self.pin(n)?.net)).collect();
         };
-        let place = |name: &str| {
+        // Numbers count the pins of the model.
+        let numbered = assigned
+            .iter()
+            .all(|(m, _)| m.bytes().all(|b| b.is_ascii_digit()));
+        let place = |(at, name): (usize, &&str)| {
+            let counted = (at + 1).to_string();
+            let name: &str = if numbered { &counted } else { name };
             let mut same = assigned
                 .iter()
                 .filter(|(model, _)| model.eq_ignore_ascii_case(name));
@@ -347,7 +386,7 @@ impl<'s> Part<'s> {
                 names.join(", ")
             )));
         }
-        names.iter().map(|name| place(name)).collect()
+        names.iter().enumerate().map(place).collect()
     }
 }
 
@@ -454,7 +493,11 @@ impl Deck<'_> {
         let device = match part.field("Sim.Device")? {
             Some(device) => device.to_ascii_uppercase(),
             None if part.field("Sim.Library")?.is_some() => {
-                return Err(invalid("Sim.Library needs Sim.Device"));
+                let file = part.field("Sim.Library")?.unwrap_or_default();
+                let name = part.field("Sim.Name")?;
+                let name = name.ok_or_else(|| invalid("Sim.Library needs Sim.Name"))?;
+                defined(&library(file)?, name)
+                    .ok_or_else(|| invalid(&format!("the library '{file}' has no '{name}'")))?
             }
             // KiCad infers these from the letters of the reference.
             None => {
@@ -493,8 +536,28 @@ impl Deck<'_> {
             "V" | "I" => {
                 let kind = kind.unwrap_or_else(|| "DC".into());
                 if params.is_empty() && kind == "DC" {
-                    let value = part.field("Value")?.unwrap_or("").to_owned();
-                    params.push(("dc".into(), value));
+                    // A value such as `5`, `DC 5` or `AC 1`.
+                    let mut words = part
+                        .field("Value")?
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .peekable();
+                    while let Some(word) = words.next() {
+                        let part = match word.to_ascii_lowercase().as_str() {
+                            "dc" => "dc",
+                            "ac" => "ac",
+                            _ if params.is_empty() => {
+                                params.push(("dc".into(), word.into()));
+                                continue;
+                            }
+                            _ => return Err(invalid(&format!("'{word}' is no value"))),
+                        };
+                        let value = words.next().unwrap_or("");
+                        params.push((part.into(), value.into()));
+                    }
+                    if params.is_empty() {
+                        return Err(invalid("a source needs its value"));
+                    }
                 }
                 let letter = device.chars().next().unwrap_or('V');
                 self.card(
@@ -621,19 +684,51 @@ impl Deck<'_> {
             self.include(file);
         }
         let nets: Vec<&str> = match part.field("Spice_Node_Sequence")? {
-            None => part.pins.iter().map(|pin| pin.net.as_str()).collect(),
+            None => {
+                let mut pins = part.pins.clone();
+                pins.sort_by_key(|pin| natural(&pin.number));
+                pins.iter().map(|pin| pin.net.as_str()).collect()
+            }
             Some(order) => {
-                let words = order.split([' ', ',', ':']).filter(|word| !word.is_empty());
-                let place = |word: &str| {
-                    let at = word.parse::<usize>().ok()?.checked_sub(1)?;
-                    Some(part.pins.get(at)?.net.as_str())
-                };
-                let nets: Option<Vec<_>> = words.map(place).collect();
-                nets.ok_or_else(|| invalid("Spice_Node_Sequence names a missing pin"))?
+                // The entries are pin numbers.
+                let words = order.split(|c: char| c.is_whitespace() || "{:,;}".contains(c));
+                let words = words.filter(|word| !word.is_empty());
+                let nets: Result<Vec<_>> = words.map(|w| Ok(&*part.pin(w)?.net)).collect();
+                nets?
             }
         };
         self.card(letter, part, &nets, &model)
     }
+}
+
+/// Key that sorts pin 2 before pin 10.
+fn natural(number: &str) -> (String, u64, String) {
+    let letters = number
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(number.len());
+    let (letters, rest) = number.split_at(letters);
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (
+        letters.to_ascii_lowercase(),
+        rest[..end].parse().unwrap_or(0),
+        rest[end..].into(),
+    )
+}
+
+/// Kind of device that a library defines under a name, as a `Sim.Device` field states it.
+fn defined(library: &str, name: &str) -> Option<String> {
+    if ports(library, name).is_some() {
+        return Some("SUBCKT".into());
+    }
+    library.lines().find_map(|line| {
+        let line = line.replace('(', " ");
+        let mut words = line.split_whitespace();
+        let model = words.next()?.eq_ignore_ascii_case(".model")
+            && words.next()?.eq_ignore_ascii_case(name);
+        model.then(|| words.next().map(str::to_ascii_uppercase))?
+    })
 }
 
 /// Ports of a subcircuit in the text of a library.
@@ -697,11 +792,14 @@ mod tests {
             ("-1e-3", "-1e-3"),
             ("1e3k", "1e3k"),
             ("47", "47"),
+            ("1UF", "1u"),
             ("10V", "10"),
         ] {
             assert_eq!(value(text).as_deref(), Some(want), "{text}");
         }
-        for text in ["", "k", "LM358", "4.7k7", "1k 1%", "100n/50V", "--1", "1x"] {
+        for text in [
+            "", "k", "LM358", "4.7k7", "1k 1%", "100n/50V", "--1", "1x", "1 000", "47 0402",
+        ] {
             assert_eq!(value(text), None, "{text}");
         }
     }

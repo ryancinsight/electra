@@ -445,6 +445,16 @@ impl<'a> Nets<'a> {
         }
     }
 
+    /// Join the pins whose numbers belong together.
+    fn link(&mut self, pins: &[Pin], same: impl Fn(&str) -> bool) {
+        let mut found = pins.iter().filter(|pin| same(&pin.number));
+        if let Some(first) = found.next() {
+            for pin in found {
+                self.joined.join(first.node, pin.node);
+            }
+        }
+    }
+
     fn part<'s>(
         &mut self,
         uses: &[Use<'s>],
@@ -466,7 +476,11 @@ impl<'a> Nets<'a> {
         let unit = instance.and_then(|i| i.unit).unwrap_or(symbol.unit);
         let mut pins = Vec::new();
         for (pin, at) in symbol.pins(drawing, unit)? {
-            let node = self.point(wires, at);
+            let node = if pin.unconnected {
+                self.joined.add()
+            } else {
+                self.point(wires, at)
+            };
             if pin.power_input && (drawing.power.is_some() || pin.hidden) {
                 // A hidden supply pin of an ordinary part joins the net of its name.
                 let name = plain(&if drawing.power.is_some() {
@@ -491,20 +505,12 @@ impl<'a> Nets<'a> {
                 node,
             }));
         }
-        let mut link = |same: &dyn Fn(&str) -> bool| {
-            let mut found = pins.iter().filter(|pin| same(&pin.number));
-            if let Some(first) = found.next() {
-                for pin in found {
-                    self.joined.join(first.node, pin.node);
-                }
-            }
-        };
         for group in &drawing.jumpers {
-            link(&|number| group.iter().any(|known| known == number));
+            self.link(&pins, |number| group.iter().any(|known| known == number));
         }
         if drawing.same_number_joins {
             for pin in &pins {
-                link(&|number| number == pin.number);
+                self.link(&pins, |number| number == pin.number);
             }
         }
         Ok(Part {

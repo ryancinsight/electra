@@ -51,7 +51,7 @@ fn quoted(value: &str) -> Result<String> {
 impl<'a> Document<'a> {
     /// Validate the root, balanced expressions, quoted strings and schema version.
     pub fn parse(source: &'a str) -> Result<Self> {
-        let mut tail = source;
+        let mut tail = source.strip_prefix('\u{feff}').unwrap_or(source);
         let root = next(&mut tail)?.ok_or_else(|| invalid("empty document"))?;
         if next(&mut tail)?.is_some() {
             return Err(invalid("trailing data"));

@@ -34,6 +34,8 @@ pub(super) struct LibPin {
     pub number: String,
     pub name: String,
     pub power_input: bool,
+    /// A pin that never connects.
+    pub unconnected: bool,
     pub hidden: bool,
     at: Point,
 }
@@ -261,6 +263,7 @@ fn lib_pin(mut body: &str, [unit, style]: [u32; 2]) -> Result<LibPin> {
         number: String::new(),
         name: String::new(),
         power_input: kind == "power_in",
+        unconnected: kind == "no_connect",
         hidden: false,
         at: Point::default(),
     };
@@ -433,6 +436,8 @@ fn child(body: &str) -> Result<Child> {
         }
         Ok(())
     })?;
+    // Windows separates folders otherwise.
+    child.file = child.file.replace('\\', "/");
     if child.file.is_empty() {
         return Err(invalid("a sheet names no file"));
     }

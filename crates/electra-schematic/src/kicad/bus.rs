@@ -47,13 +47,16 @@ impl Bus {
 
     /// Pairs of places in `self` and `other` that hold the same net when the buses touch.
     pub fn pairs(&self, other: &Self) -> Vec<(usize, usize)> {
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        if !self.vector {
+            for (at, member) in self.members.iter().enumerate() {
+                names.entry(&member.local).or_insert(at);
+            }
+        }
+        let by_place = self.vector || other.vector;
         let place = |(at, member): (usize, &Member)| {
-            let named = || self.members.iter().position(|m| m.local == member.local);
-            let found = if self.vector { None } else { named() };
-            let found = found.or_else(|| {
-                let by_place = self.vector || other.vector;
-                (by_place && at < self.members.len()).then_some(at)
-            })?;
+            let named = names.get(member.local.as_str()).copied();
+            let found = named.or((by_place && at < self.members.len()).then_some(at))?;
             Some((found, at))
         };
         other.members.iter().enumerate().filter_map(place).collect()
@@ -194,6 +197,7 @@ pub fn expand_bus_name(name: &str) -> Vec<String> {
 /// Bus aliases of a `.kicad_pro` file, which is JSON.
 pub(super) fn project_aliases(text: &str) -> Result<Aliases> {
     let bad = || invalid("the project file holds no valid JSON");
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut json = Json { text, at: 0 };
     let mut aliases = Aliases::new();
     // Names of the objects and lists around a value.

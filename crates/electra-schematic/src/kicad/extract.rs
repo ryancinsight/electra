@@ -165,12 +165,24 @@ impl Document<'_> {
     }
 }
 
-/// Position of a file that a sheet names, from the folder of the root file.
+/// Position of a file that a sheet names, from the folder of the root file. One file has one
+/// name, so that a cycle comes back to it.
 fn beside(parent: &str, file: &str) -> String {
-    match parent.rsplit_once('/') {
-        Some((folder, _)) if !file.starts_with('/') => format!("{folder}/{file}"),
-        _ => file.into(),
+    let mut parts: Vec<&str> = Vec::new();
+    let absolute = file.starts_with('/') || file.get(1..3) == Some(":/");
+    if !absolute && let Some((folder, _)) = parent.rsplit_once('/') {
+        parts.extend(folder.split('/'));
     }
+    for part in file.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| !["", ".."].contains(last)) => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// Recursively extract and flatten a multi-sheet KiCad 9/10 schematic hierarchy with bus expansion.
