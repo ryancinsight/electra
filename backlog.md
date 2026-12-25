@@ -5,6 +5,8 @@
 
 **Workspace version: 0.12.0.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
 
+Electra Circuit gains `transient::Pattern`, which finds the durations of a switching pattern for conditions on the state, such as arrival at zero voltage with zero current, from a given or a periodic start. It returns the exact slopes for a controller. Not yet released. [Switching times](docs/switched-linear.md#switching-times)
+
 Electra AC 0.12.3 publishes the uniform line without cancellation (#203) and the move to Eunomia 0.13.15, which had landed after 0.12.2 was released.
 
 Electra Circuit 0.14.1 stores the sparse direct factor in a few flat arrays, which lowers its peak heap by 10 to 50 % and shortens long sweeps, with bit-identical results. [Measurements](docs/sparse-direct.md#cost)

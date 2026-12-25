@@ -63,6 +63,14 @@ For a 5 kHz element with a quality factor of 50, a rectangular burst of 10 ms de
 
 For a circuit built from parts, `run` and `periodic` do this for every diode, current limit and level. A passive network amplifies no error, so the rounding level there grows with the square root of the number of steps.
 
+## Switching times
+
+`crossing` answers when an output changes sign while a mode runs on. A resonant transition asks the opposite question: for which durations does a node arrive at its level with the current that is wanted there? `Pattern::solve` finds them. A pattern is a chain of `Stage`s, each a mode with a constant duration plus shares of the unknowns, so a hold can fill what the other intervals leave of the period. A `Condition` is a linear output that must be zero at a boundary. The pattern starts from a given state, or from the periodic state that belongs to its durations, over the full period or with odd half-wave symmetry. States that only add up, such as the charge taken from a source, are named in `sums` and are left out of the periodic condition; a condition can use them, for example to make the net charge of a capacitor zero.
+
+The search is Newton's method with exact slopes. The end of an interval moves with its duration at the rate `A x + b`, and the periodic state follows from the same maps, so no difference quotient enters. With fewer conditions than unknowns each step is the smallest change of the times. Conditions may repeat each other. An interval never gets a negative duration: it is held at zero and the other times move as close to the conditions as they can. `Timed` returns the durations, the state at every boundary and the slopes, which tell a controller how to correct the times from a measured miss.
+
+Several patterns can meet the same conditions, because a ring reaches a level more than once. The result depends on the start values; take them from the lossless ring and check the durations. At a boundary where `Stage::clearing` sets a state to zero, conditions and returned states see the value before it. `reach` limits the change of an unknown per step.
+
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
@@ -77,6 +85,8 @@ For a circuit built from parts, `run` and `periodic` do this for every diode, cu
 `crates/electra-circuit/tests/switched_circuit.rs` checks circuits built from parts: the piezo part against `piezo_mode`, a loop of three capacitors and a current-limited charge against closed forms, a buck converter in both conduction modes against its conversion ratio, stiff 48 V and 400 V converters against ngspice-42, and a flyback and 25 random circuits against their energy balance. The random circuits also check every diode and current limit at five points of each interval; the energy balance alone does not notice a diode that conducts backwards. `examples/switched/limited-pulser.cir` is a current-limited half bridge with clamp diodes, a series inductor and a two-mode element. Over three periods the voltages and currents stay within 3e-6 of full scale of ngspice-42 with 10 ps gate edges.
 
 `crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
+
+`crates/electra-circuit/tests/switching_times.rs` finds the time of a half swing of an LC node and the two times of a swing that starts with a boost of the inductor current, and compares them with closed forms within 1e-18 s. It checks a periodic transition against `crossing`, the returned slopes against difference quotients, and that spare unknowns change least. It also covers an interval that must vanish, repeated conditions, and the errors for patterns without a solution, with a singular periodic state or with invalid numbers.
 
 `crates/electra-circuit/tests/burst_response.rs` compares burst waveforms, alone and in a train that overlaps, with ngspice-42 within 2e-4 V and 1e-5 A at 50 V drive. It checks the delivered figures against those of ngspice-47 and Xyce 7.10, and a burst that fills its period against the phasor of the AC port.
 

@@ -1,4 +1,4 @@
-use super::{Excitation, Point};
+use super::{Excitation, NetworkSolution};
 use crate::{Circuit, DcResult, ElectricCurrent, ElectricPotential, Element, Part, SourceValue};
 
 impl Part {
@@ -23,18 +23,19 @@ impl Part {
 }
 
 impl DcResult<'_> {
-    pub(super) fn grounded(&mut self, c: &Circuit, point: &Point, excitation: Excitation) {
+    pub(super) fn grounded(
+        &mut self,
+        c: &Circuit,
+        solution: &NetworkSolution<'_>,
+        excitation: Excitation,
+    ) {
+        let point = solution.point;
         for ((_, out), &v) in self.volts.iter_mut().zip(&point.potentials) {
             *out = v;
         }
         for (index, ((_, out), part)) in self.amperes.iter_mut().zip(&c.parts).enumerate() {
             *out = part
-                .passive_current(
-                    c,
-                    |a, b| point.potentials[a] - point.potentials[b],
-                    index,
-                    None,
-                )
+                .passive_current(c, |a, b| solution.drop(a, b), index, None)
                 .unwrap_or_else(|| {
                     if part.negative == 0 {
                         -point.reactions[part.positive]

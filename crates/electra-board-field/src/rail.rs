@@ -1,12 +1,12 @@
 //! Lumped steady-state copper loss with a prescribed constant current.
 use electra_ac::{
-    ElectricCurrent, ElectricPotential, ElectricalImpedance, Length, Power, ReciprocalTemperature,
-    TemperatureDifference,
+    ElectricCurrent, ElectricPotential, Length, Power, ReciprocalTemperature,
+    TemperatureDifference, ThermodynamicTemperature,
+    conductor::{ANNEALED_COPPER_COEFFICIENT, ANNEALED_COPPER_RESISTIVITY, Metal},
 };
 use electra_board::board::Track;
 
-/// Material resistivity in Ω m, at the ambient reference temperature.
-pub type Resistivity = <ElectricalImpedance as std::ops::Mul<Length>>::Output;
+pub use electra_ac::conductor::Resistivity;
 /// Effective path resistance to ambient in K/W.
 pub type ThermalResistance = <TemperatureDifference as std::ops::Div<Power>>::Output;
 
@@ -21,6 +21,21 @@ pub struct RailSample {
     pub rise: TemperatureDifference,
 }
 
+/// Resistivity and temperature coefficient of annealed copper, both referred to the ambient
+/// temperature from which [`solve`] starts.
+///
+/// Returns `None` where the linear law of [`Metal::annealed_copper`] gives no positive
+/// resistivity.
+pub fn annealed_copper(
+    ambient: ThermodynamicTemperature,
+) -> Option<(Resistivity, ReciprocalTemperature)> {
+    let conductivity = Metal::annealed_copper(ambient).ok()?.conductivity();
+    let resistivity = conductivity.into_base().recip();
+    // The rise per kelvin is the same at every temperature.
+    let rise = ANNEALED_COPPER_COEFFICIENT * ANNEALED_COPPER_RESISTIVITY.into_base();
+    Some((Resistivity::from_base(resistivity), rise / resistivity))
+}
+
 /// Solve R(T)=ρl/(wt)·(1+αΔT) and ΔT=θI²R(T) at constant current.
 /// Returns None for invalid geometry, negative loss parameters, or runaway.
 pub fn solve(
@@ -31,9 +46,9 @@ pub fn solve(
     theta: ThermalResistance,
     current: ElectricCurrent,
 ) -> Option<RailSample> {
-    let length = track.start.euclid(track.end) * 1e-9;
-    let width = track.width.to_mm() * 1e-3;
-    let (t, rho, alpha, theta, i) = (
+    let (length, width, t, rho, alpha, theta, i) = (
+        track.start.euclid(track.end).into_base(),
+        track.width.length().into_base(),
         thickness.into_base(),
         resistivity.into_base(),
         alpha.into_base(),

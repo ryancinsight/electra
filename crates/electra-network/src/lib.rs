@@ -8,4 +8,4 @@ mod solve;
 pub use branch::Branch;
 pub use csr::{CompactEntry, IndexedRowCursors, RowCursors, RowOffset};
 pub use relaxation::{RelaxationRow, sweep};
-pub use solve::{Error, OperatingPoint, PreparedNetwork, SolveOptions, solve};
+pub use solve::{Error, OperatingPoint, PreparedNetwork, Solution, SolveOptions, solve};
