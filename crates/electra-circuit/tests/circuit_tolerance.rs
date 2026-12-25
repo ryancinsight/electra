@@ -83,9 +83,9 @@ fn amplifier_slopes_follow_ngspice() {
     let [least, most] = study.extremes(out).unwrap();
     assert!((least.value - low).abs() < volt(1e-9), "{least:?} {low:?}");
     assert!((most.value - high).abs() < volt(1e-9), "{most:?} {high:?}");
-    assert!(least.upper.iter().zip(&most.upper).all(|(a, b)| a != b));
-    let corner = most
-        .upper
+    let [lowest, highest] = [least, most].map(|end| end.upper.unwrap());
+    assert!(lowest.iter().zip(&highest).all(|(a, b)| a != b));
+    let corner = highest
         .iter()
         .rev()
         .fold(0, |n, &up| 2 * n + usize::from(up));
@@ -211,6 +211,71 @@ fn a_seed_fixes_every_sample() {
     let other = study.monte_carlo(8, 50).unwrap();
     assert_ne!(first(&short, out, 50), first(&other, out, 50));
     assert_eq!(study.monte_carlo(7, 0).unwrap().values(out).len(), 0);
+}
+
+/// The bits of a corner do not depend on the corners before it, also where some of them need
+/// another pivot order.
+#[test]
+fn a_corner_does_not_depend_on_those_before() {
+    let junction = JunctionDiode::new(ampere(1e-14), number(1.), kelvin(27.)).unwrap();
+    let model = DiodeModel::new(junction);
+    let decks = [
+        (
+            "V1 in 0 9\nR1 in a 100\nR2 a b 82k\nR3 b c 22\nG1 c b b a 68m",
+            "b",
+        ),
+        (
+            "V1 in 0 4\nR1 in a 6.8k\nR2 a b 1k\nR3 b c 180\nG1 a 0 b 0 680m",
+            "a",
+        ),
+    ];
+    for (deck, anode) in decks {
+        let mut net = NonlinearCircuit::new(parse(deck).unwrap());
+        net.diode("D1", [anode, "0"], &model).unwrap();
+        let corners = |parts: [&str; 4]| {
+            let mut study = Study::new(&net, Default::default());
+            for part in parts {
+                study.vary(&[part], number(0.3), Spread::Uniform).unwrap();
+            }
+            let out = study.voltage("b").unwrap();
+            let mut values: Vec<_> = study.corners().unwrap().values(out).collect();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            values
+        };
+        assert_eq!(
+            corners(["V1", "R1", "R2", "G1"]),
+            corners(["G1", "R2", "R1", "V1"])
+        );
+    }
+}
+
+/// The voltage at the end is x / (1 + x)², which is largest at the nominal x = 1.
+#[test]
+fn the_nominal_value_can_be_an_extreme() {
+    let deck = "V1 a 0 1\nR1 a b 1\nR2 b 0 1\nE1 e 0 b 0 1\nR3 e c 1\nR4 c 0 1";
+    let net = NonlinearCircuit::new(parse(deck).unwrap());
+    let mut study = Study::new(&net, Default::default());
+    study
+        .vary(&["R1", "R4"], number(0.5), Spread::Uniform)
+        .unwrap();
+    let out = study.voltage("c").unwrap();
+    let [least, most] = study.extremes(out).unwrap();
+    assert_eq!(most.upper, None);
+    assert!((most.value - volt(0.25)).abs() < volt(1e-15));
+    let corner = usize::from(least.upper.unwrap()[0]);
+    let corners = study.corners().unwrap();
+    assert_eq!(corners.values(out).nth(corner), Some(least.value));
+}
+
+#[test]
+#[should_panic(expected = "after it took the samples")]
+fn samples_do_not_have_a_later_probe() {
+    let net = NonlinearCircuit::new(parse("V1 in 0 9\nR1 in tap 1k\nR2 tap 0 2k").unwrap());
+    let mut study = Study::new(&net, Default::default());
+    study.voltage("tap").unwrap();
+    let samples = study.monte_carlo(1, 10).unwrap();
+    let supply = study.current("V1").unwrap();
+    let _ = samples.mean(supply);
 }
 
 /// Resistors that move together leave their ratio alone, and tolerances of one part add up.
