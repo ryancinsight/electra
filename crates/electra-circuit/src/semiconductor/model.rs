@@ -1,7 +1,7 @@
 //! Diode with series resistance and stored charge.
 use super::{ChargePoint, Depletion, DiodePoint, JunctionDiode, not_negative, root};
 use crate::transient::Time;
-use crate::{ElectricConductance, ElectricPotential, ElectricalImpedance};
+use crate::{ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance};
 
 /// Junction with the series resistance and the stored charge of a real diode.
 ///
@@ -73,12 +73,46 @@ impl DiodeModel {
 
     /// Part of the terminal voltage across the junction itself.
     pub fn junction_voltage(&self, terminal: ElectricPotential) -> Option<ElectricPotential> {
-        let v = terminal.into_base();
+        self.across(terminal.into_base())
+            .map(ElectricPotential::from_base)
+    }
+
+    /// Current and conductance at the terminals.
+    pub fn at(&self, voltage: ElectricPotential) -> Option<DiodePoint> {
+        let [current, conductance] = self.evaluate(voltage.into_base())?;
+        Some(DiodePoint {
+            current: ElectricCurrent::from_base(current),
+            conductance: ElectricConductance::from_base(conductance),
+        })
+    }
+
+    pub(crate) fn exponential(&self) -> [f64; 2] {
+        self.junction.exponential()
+    }
+
+    pub(crate) fn avalanche(&self) -> Option<([f64; 2], f64)> {
+        self.junction.avalanche()
+    }
+
+    /// Current and conductance of the junction alone.
+    fn inner(&self, junction: f64) -> Option<[f64; 2]> {
+        let point = self.junction.at(ElectricPotential::from_base(junction))?;
+        Some([point.current.into_base(), point.conductance.into_base()])
+    }
+
+    /// Terminal voltage for a junction voltage.
+    pub(crate) fn terminal(&self, junction: f64) -> Option<f64> {
+        let [current, _] = self.inner(junction)?;
+        Some(junction + self.series * current)
+    }
+
+    /// Junction voltage for a terminal voltage.
+    pub(crate) fn across(&self, v: f64) -> Option<f64> {
         if !v.is_finite() {
             return None;
         }
         if self.series == 0. || v == 0. {
-            return Some(terminal);
+            return Some(v);
         }
         // The junction takes the sign of the terminal voltage and at most its size. A forward
         // current is at most v / R, which bounds the junction voltage much closer.
@@ -90,28 +124,19 @@ impl DiodeModel {
         } else {
             ([v, 0.], v)
         };
-        let root = root::rising(bounds, start, |x| {
-            match self.junction.at(ElectricPotential::from_base(x)) {
-                Some(p) => (
-                    (x - v) + self.series * p.current.into_base(),
-                    1. + self.series * p.conductance.into_base(),
-                ),
-                None => (f64::INFINITY.copysign(x), f64::INFINITY),
-            }
-        });
-        Some(ElectricPotential::from_base(root))
+        Some(root::rising(bounds, start, |x| match self.inner(x) {
+            Some([current, conductance]) => (
+                (x - v) + self.series * current,
+                1. + self.series * conductance,
+            ),
+            None => (f64::INFINITY.copysign(x), f64::INFINITY),
+        }))
     }
 
-    /// Current and conductance at the terminals.
-    pub fn at(&self, voltage: ElectricPotential) -> Option<DiodePoint> {
-        let point = self.junction.at(self.junction_voltage(voltage)?)?;
-        let conductance = point.conductance.into_base();
-        Some(DiodePoint {
-            current: point.current,
-            conductance: ElectricConductance::from_base(
-                conductance / self.series.mul_add(conductance, 1.),
-            ),
-        })
+    /// Current and conductance at a terminal voltage.
+    pub(crate) fn evaluate(&self, v: f64) -> Option<[f64; 2]> {
+        let [current, conductance] = self.inner(self.across(v)?)?;
+        Some([current, conductance / self.series.mul_add(conductance, 1.)])
     }
 
     /// Stored charge and capacitance at a voltage across the junction, without the

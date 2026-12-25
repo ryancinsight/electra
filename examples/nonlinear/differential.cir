@@ -1,0 +1,25 @@
+Differential pair with an active load and a current-mirror tail
+* Rows of differential.dat: input voltage, tail, output and supply current.
+VCC supply 0 10
+VEE under 0 -10
+VIN plus 0 0
+RL out 0 200k
+RREF 0 ref 9.1k
+Q1 left plus tail n
+Q2 out 0 tail n
+Q3 left left supply p
+Q4 out left supply p
+Q5 tail ref under n
+Q6 ref ref under n
+.model n NPN(IS=1e-15 BF=150 VAF=90 BR=2 IKF=20m RB=100 RE=1)
+.model p PNP(IS=8e-16 BF=70 VAF=50 BR=3 IKF=8m RC=20)
+* GMIN is small because ngspice also puts it across the substrate junction.
+.options gmin=1e-15 reltol=1e-10 abstol=1e-16 vntol=1e-13 itl1=500 itl2=500
+.control
+set numdgt=16
+set wr_singlescale
+dc VIN -0.12 0.12 0.01
+wrdata differential.dat v(tail) v(out) i(VCC)
+quit
+.endc
+.end

@@ -1,0 +1,19 @@
+Half bridge of power MOSFETs that carries a load current both ways
+* The lower gate is on. Rows of half-bridge.dat: load current, output voltage, supply current.
+VBUS bus 0 48
+VG1 g1 out 0
+VG2 g2 0 10
+IL out 0 0
+M1 bus g1 out part
+M2 out g2 0 part
+.model part VDMOS(VTO=3.1 KP=45 LAMBDA=0.015 THETA=0.03 MTRIODE=0.7 KSUBTHRES=0.12
++ RD=6m RS=2m RG=0 IS=4e-12 N=1.08 RB=3m)
+.options gmin=1e-12 reltol=1e-10 abstol=1e-16 vntol=1e-13 itl1=500 itl2=500
+.control
+set numdgt=16
+set wr_singlescale
+dc IL -400 60 20
+wrdata half-bridge.dat v(out) i(VBUS)
+quit
+.endc
+.end

@@ -202,18 +202,14 @@ impl Mosfet {
         ]
     }
 
-    /// Currents at the gate, drain and bulk voltage, each to the source.
-    pub fn at(
-        &self,
-        vgs: ElectricPotential,
-        vds: ElectricPotential,
-        vbs: ElectricPotential,
-    ) -> Option<MosfetPoint> {
-        let volts = [vgs, vds, vbs].map(|v| self.sign * v.into_base());
+    /// Channel current with its slopes by gate, drain and bulk, then the current and
+    /// conductance of the source and of the drain junction. The voltages are those of the
+    /// gate, drain and bulk to the source.
+    pub(crate) fn evaluate(&self, volts: [f64; 3]) -> Option<[[f64; 4]; 2]> {
         if !volts.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let [gate, drain, bulk] = volts;
+        let [gate, drain, bulk] = volts.map(|v| self.sign * v);
         let [current, gm, gds, gmb] = if drain >= 0. {
             self.forward(gate, drain, bulk)
         } else {
@@ -221,29 +217,50 @@ impl Mosfet {
             let [i, g, d, b] = self.forward(gate - drain, -drain, bulk - drain);
             [-i, -g, g + d + b, -b]
         };
-        let junction = |k: usize, voltage: f64| {
-            let point = match &self.junctions[k] {
-                Some(diode) => diode.at(ElectricPotential::from_base(voltage))?,
-                None => DiodePoint {
-                    current: ElectricCurrent::from_base(0.),
-                    conductance: ElectricConductance::from_base(0.),
-                },
-            };
-            Some(DiodePoint {
-                current: ElectricCurrent::from_base(self.sign * point.current.into_base()),
-                conductance: point.conductance,
-            })
+        let junction = |k: usize, voltage: f64| match &self.junctions[k] {
+            Some(diode) => diode
+                .at(ElectricPotential::from_base(voltage))
+                .map(|p| [self.sign * p.current.into_base(), p.conductance.into_base()]),
+            None => Some([0.; 2]),
         };
-        [current, gm, gds, gmb]
+        let [source, drain] = [junction(0, bulk)?, junction(1, bulk - drain)?];
+        let channel = [self.sign * current, gm, gds, gmb];
+        channel
             .iter()
             .all(|x| x.is_finite())
-            .then_some(())?;
+            .then_some([channel, [source[0], source[1], drain[0], drain[1]]])
+    }
+
+    pub(crate) fn sign(&self) -> f64 {
+        self.sign
+    }
+    pub(crate) fn threshold(&self) -> f64 {
+        self.threshold
+    }
+    /// Exponential of the source or drain junction.
+    pub(crate) fn exponential(&self, end: usize) -> Option<[f64; 2]> {
+        self.junctions[end].as_ref().map(JunctionDiode::exponential)
+    }
+
+    /// Currents at the gate, drain and bulk voltage, each to the source.
+    pub fn at(
+        &self,
+        vgs: ElectricPotential,
+        vds: ElectricPotential,
+        vbs: ElectricPotential,
+    ) -> Option<MosfetPoint> {
+        let [channel, junctions] = self.evaluate([vgs, vds, vbs].map(|v| v.into_base()))?;
+        let slope = ElectricConductance::from_base;
+        let junction = |k: usize| DiodePoint {
+            current: ElectricCurrent::from_base(junctions[2 * k]),
+            conductance: slope(junctions[2 * k + 1]),
+        };
         Some(MosfetPoint {
-            channel: ElectricCurrent::from_base(self.sign * current),
-            gm: ElectricConductance::from_base(gm),
-            gds: ElectricConductance::from_base(gds),
-            gmb: ElectricConductance::from_base(gmb),
-            junctions: [junction(0, bulk)?, junction(1, bulk - drain)?],
+            channel: ElectricCurrent::from_base(channel[0]),
+            gm: slope(channel[1]),
+            gds: slope(channel[2]),
+            gmb: slope(channel[3]),
+            junctions: [junction(0), junction(1)],
         })
     }
 }

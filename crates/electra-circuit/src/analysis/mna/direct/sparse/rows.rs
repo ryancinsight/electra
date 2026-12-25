@@ -45,6 +45,12 @@ impl Rows {
         Ok(Self { ends, entries })
     }
 
+    /// Rows that end in `entries` where `ends` says, after a leading zero.
+    pub fn from_parts(ends: Vec<usize>, entries: Vec<CompactEntry>) -> Self {
+        debug_assert_eq!(ends.last(), Some(&entries.len()));
+        Self { ends, entries }
+    }
+
     pub fn len(&self) -> usize {
         self.ends.len() - 1
     }
