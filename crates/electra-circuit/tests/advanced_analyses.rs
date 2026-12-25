@@ -213,8 +213,9 @@ fn two_tone_hb_matches_analytic_cubic_im3_and_iip3() {
     let a1 = 1.0_f64;
     let a3 = 0.05_f64;
     let amp = 0.2_f64;
-    let deck =
-        format!("V1 in 0 0\nR1 in 0 1k\nB1 out 0 V={a1}*V(in) + {a3}*V(in)^3\nR2 out 0 1k\n.end\n");
+    let deck = format!(
+        "V1 in 0 0\nR1 in 0 1k\nB1 out 0 V={a1}*V(in) + {a3}*pwr(V(in),3)\nR2 out 0 1k\n.end\n"
+    );
     let pt = parse_nonlinear(&deck)
         .unwrap()
         .two_tone_harmonic_balance(

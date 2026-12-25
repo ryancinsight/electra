@@ -84,7 +84,7 @@ impl<'a> Template<'a> {
     ) -> Result<Self, FileError> {
         let mut nodes = NodeTable {
             names: vec!["0"],
-            ids: HashMap::from([(Folded("0"), 0)]),
+            ids: HashMap::from([(Folded("0"), 0), (Folded("gnd"), 0)]),
         };
         for &pin in &block.pins {
             nodes.intern(pin).expect("validated formal pin");

@@ -223,7 +223,10 @@ impl<'m> NonlinearCircuit<'m> {
         let labels = circuit.part_names.iter();
         Self {
             labels: labels.map(str::to_ascii_lowercase).collect(),
-            nodes: nodes.map(|(at, n)| (n.to_ascii_lowercase(), at)).collect(),
+            nodes: nodes
+                .map(|(at, n)| (n.to_ascii_lowercase(), at))
+                .chain([("gnd".into(), 0)])
+                .collect(),
             net: Network {
                 circuit,
                 names: Names::default(),

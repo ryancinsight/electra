@@ -2,6 +2,9 @@
 use crate::netlist::number::magnitude;
 use electra_ac::Frequency;
 
+/// Largest number of points in one sweep.
+const MAX_POINTS: usize = 1_000_000;
+
 /// Spacing of frequencies in a `.ac` sweep, matching SPICE `DEC`, `OCT` and `LIN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcSweepKind {
@@ -60,7 +63,7 @@ impl AcSpec {
             stop: Frequency::from_base(stop),
         };
         if !spec.is_valid() {
-            return Err(".ac: requires finite 0 < fstart <= fstop (or >= 0 for LIN)".into());
+            return Err(".ac needs 0 < first <= last frequency, or 0 <= first for LIN, and at most a million points".into());
         }
         Ok(spec)
     }
@@ -73,7 +76,8 @@ impl AcSpec {
         magnitude(stripped).ok_or_else(|| format!(".ac: invalid frequency '{token}'"))
     }
 
-    /// Whether the specification satisfies domain constraints.
+    /// Whether the specification satisfies domain constraints, among them at most a million
+    /// points.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let f0 = self.start.into_base();
@@ -81,13 +85,14 @@ impl AcSpec {
         if self.points == 0 || !f0.is_finite() || !f1.is_finite() || f1 < f0 {
             return false;
         }
-        match self.kind {
-            AcSweepKind::Decade | AcSweepKind::Octave => f0 > 0.,
-            AcSweepKind::Linear => f0 >= 0.,
-        }
+        let logarithmic = self.kind != AcSweepKind::Linear;
+        (f0 > 0. || f0 == 0. && !logarithmic) && self.count() <= MAX_POINTS
     }
 
     /// Expand the sweep into its sequence of Aequitas [`Frequency`] points.
+    ///
+    /// As in ngspice, the steps of a decade sweep widen a little where that makes the last
+    /// point the stop frequency. An octave sweep keeps its step and can end below it.
     #[must_use]
     pub fn frequencies(&self) -> Vec<Frequency> {
         if !self.is_valid() {
@@ -109,39 +114,29 @@ impl AcSpec {
                     .collect()
             }
             AcSweepKind::Decade => {
-                let factor = 10_f64.powf(1. / self.points as f64);
-                let mut out = Vec::new();
-                let mut k = 0_i32;
-                loop {
-                    let f = f0 * factor.powi(k);
-                    if f > f1 * (1. + 1e-12) {
-                        break;
-                    }
-                    out.push(Frequency::from_base(f.min(f1)));
-                    k += 1;
-                    if out.len() > 100_000 {
-                        break;
-                    }
-                }
-                out
+                let last = self.count() - 1;
+                (0..last)
+                    .map(|k| f0 * (f1 / f0).powf(k as f64 / last as f64))
+                    .chain([f1])
+                    .map(Frequency::from_base)
+                    .collect()
             }
-            AcSweepKind::Octave => {
-                let factor = 2_f64.powf(1. / self.points as f64);
-                let mut out = Vec::new();
-                let mut k = 0_i32;
-                loop {
-                    let f = f0 * factor.powi(k);
-                    if f > f1 * (1. + 1e-12) {
-                        break;
-                    }
-                    out.push(Frequency::from_base(f.min(f1)));
-                    k += 1;
-                    if out.len() > 100_000 {
-                        break;
-                    }
-                }
-                out
-            }
+            AcSweepKind::Octave => (0..self.count())
+                .map(|k| f0 * (k as f64 / self.points as f64).exp2())
+                .map(|f| Frequency::from_base(f.min(f1)))
+                .collect(),
+        }
+    }
+
+    /// Number of points of a sweep between two frequencies.
+    fn count(&self) -> usize {
+        let ratio = self.stop.into_base() / self.start.into_base();
+        // Rounding must not lose a last point that lies on the grid.
+        let steps = |span: f64| (span * self.points as f64 * (1. + 1e-12) + 1e-9) as usize;
+        match self.kind {
+            AcSweepKind::Linear => self.points,
+            AcSweepKind::Decade => steps(ratio.log10()).max(1) + 1,
+            AcSweepKind::Octave => steps(ratio.log2()) + 1,
         }
     }
 }

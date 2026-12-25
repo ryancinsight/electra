@@ -90,4 +90,6 @@ The error is the difference from a run with 1e-8. Both programs take about the s
 - The accuracy applies to each step, so errors add up. A ring loses 0.6 to 0.9 times `relative` of its largest amplitude in each period. At the default this is 0.6 % after 100 periods, 22 % after 3,000 and all of it after some 15,000. Its frequency is 7e-4 too low at the default, an error that falls with the power 2/3 of `relative`. For linear circuits that ring for long, use the [switched solver](switched-linear.md). It propagates the exact solution between switching events and damps nothing. Its diodes have a constant forward voltage and no recovery.
 - The finest accuracy is 1e-10, 1 pV and 1 fA. Finer ones are refused, because the rounding would then decide the steps.
 - `parse_nonlinear` reads `AC mag [phase_deg]` phasors on `V`/`I` cards for `.ac` sweeps (`AcSpec` / `AcSweepKind`); programmatic `small_signal` calls pass explicit `AcExcitation` values.
+- `parse_nonlinear` uses, skips as harmless, or refuses each statement of a deck by name. A model parameter that only stores charge leaves DC analyses available and refuses the others.
+- The command line keeps the linear reader and its `--solver` choice for a deck without devices, `.temp`, `.options`, `.ac` and arithmetic.
 - No start values for a transient other than the operating point.

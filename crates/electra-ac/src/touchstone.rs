@@ -1,4 +1,8 @@
-//! Touchstone v1 (`.s1p` and `.s2p`) scattering-parameter parser, writer, and network checks.
+//! Touchstone (`.s1p`, `.s2p` and `.sNp`) scattering-parameter parser, writer, and network checks.
+//!
+//! Every record begins on a line of its own, as the format requires, so a file with another
+//! number of ports is refused. A frequency of zero is a valid point. The noise parameters that
+//! can follow the network data of a two-port are checked for their form and left out.
 //!
 //! Frequencies and port reference impedances are typed with Aequitas SI quantities
 //! ([`Frequency`] and [`ElectricalImpedance`]).
@@ -30,6 +34,16 @@ impl FreqUnit {
             Self::KHz => 1e3,
             Self::MHz => 1e6,
             Self::GHz => 1e9,
+        }
+    }
+
+    /// Decimal exponent of [`FreqUnit::factor`].
+    const fn exponent(self) -> i32 {
+        match self {
+            Self::Hz => 0,
+            Self::KHz => 3,
+            Self::MHz => 6,
+            Self::GHz => 9,
         }
     }
 
@@ -95,15 +109,15 @@ impl DataFormat {
     }
 
     fn decode(self, a: f64, b: f64) -> Option<Complex64> {
-        if !a.is_finite() || !b.is_finite() {
+        // Zero has a level of minus infinity.
+        let level = self == Self::Db && a == f64::NEG_INFINITY;
+        if !(a.is_finite() || level) || !b.is_finite() {
             return None;
         }
         let z = match self {
             Self::Ri => Complex64::new(a, b),
+            // A negative magnitude turns the angle by half a turn.
             Self::Ma => {
-                if a < 0. {
-                    return None;
-                }
                 let rad = b.to_radians();
                 Complex64::new(a * rad.cos(), a * rad.sin())
             }
@@ -130,7 +144,7 @@ impl DataFormat {
             }
             Self::Db => {
                 let mag = z.re.hypot(z.im);
-                let db = if mag > 0. { 20. * mag.log10() } else { -300. };
+                let db = 20. * mag.log10();
                 let deg = if mag == 0. {
                     0.
                 } else {
@@ -153,8 +167,8 @@ pub enum TouchstoneError {
     InvalidReference,
     /// Data tokens were malformed, non-finite, or did not form complete records.
     MalformedData,
-    /// Frequencies must be finite and strictly positive.
-    NonPositiveFrequency,
+    /// Frequencies must be finite and not negative.
+    NegativeFrequency,
     /// Frequencies must be strictly increasing.
     NonIncreasingFrequency,
     /// No frequency points were present.
@@ -168,7 +182,7 @@ impl fmt::Display for TouchstoneError {
             Self::UnsupportedParameter => "only S parameters are supported",
             Self::InvalidReference => "reference impedance must be finite and positive",
             Self::MalformedData => "malformed Touchstone data",
-            Self::NonPositiveFrequency => "frequency must be finite and positive",
+            Self::NegativeFrequency => "frequency must be finite and not negative",
             Self::NonIncreasingFrequency => "frequencies must be strictly increasing",
             Self::Empty => "Touchstone file contains no frequency points",
         })
@@ -243,27 +257,94 @@ fn parse_option_line(line: &str) -> Result<Options, TouchstoneError> {
     Ok(opts)
 }
 
-fn tokenize(source: &str) -> Result<(Options, Vec<&str>), TouchstoneError> {
+/// Lines without their comments and without the mark that some editors put before a text.
+fn cards(source: &str) -> impl Iterator<Item = &str> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let bare = source
+        .lines()
+        .map(|line| line.split('!').next().unwrap_or("").trim());
+    bare.filter(|card| !card.is_empty())
+}
+
+/// Option line and the fields of every data line of a version 1 file.
+fn tokenize(source: &str) -> Result<(Options, Vec<Vec<&str>>), TouchstoneError> {
     let mut opts = None;
-    let mut tokens = Vec::new();
-    for raw in source.lines() {
-        let stripped = raw.split('!').next().unwrap_or("").trim();
-        if stripped.is_empty() {
-            continue;
-        }
+    let mut lines = Vec::new();
+    for stripped in cards(source) {
         if stripped.starts_with('#') {
-            if opts.is_some() {
-                return Err(TouchstoneError::InvalidOption);
+            // The first option line holds. One after data would change what was read.
+            if opts.is_none() {
+                if !lines.is_empty() {
+                    return Err(TouchstoneError::InvalidOption);
+                }
+                opts = Some(parse_option_line(stripped)?);
             }
-            opts = Some(parse_option_line(stripped)?);
             continue;
         }
         if stripped.starts_with('[') {
             return Err(TouchstoneError::InvalidOption);
         }
-        tokens.extend(stripped.split_ascii_whitespace());
+        lines.push(stripped.split_ascii_whitespace().collect());
     }
-    Ok((opts.unwrap_or_default(), tokens))
+    Ok((opts.unwrap_or_default(), lines))
+}
+
+/// Join the lines of each record of `stride` fields. A record begins and ends with a line.
+///
+/// `noise` tells whether noise parameters can follow, which begin where a line of five fields
+/// does not raise the frequency.
+fn records<'a>(
+    lines: &[Vec<&'a str>],
+    stride: usize,
+    noise: bool,
+) -> Result<Vec<Vec<&'a str>>, TouchstoneError> {
+    let mut found: Vec<Vec<&str>> = Vec::new();
+    let mut open: Vec<&str> = Vec::with_capacity(stride);
+    for (at, line) in lines.iter().enumerate() {
+        if noise
+            && open.is_empty()
+            && line.len() == 5
+            && let Some(last) = found.last()
+        {
+            let first = parse_float(line[0])?;
+            if first <= parse_float(last[0])? {
+                return check_noise(&lines[at..]).map(|()| found);
+            }
+        }
+        // A frequency and pairs begin a record, and only whole pairs continue it.
+        if line.len() % 2 != usize::from(open.is_empty()) {
+            return Err(TouchstoneError::MalformedData);
+        }
+        open.extend(line);
+        if open.len() > stride {
+            return Err(TouchstoneError::MalformedData);
+        }
+        if open.len() == stride {
+            found.push(std::mem::replace(&mut open, Vec::with_capacity(stride)));
+        }
+    }
+    if open.is_empty() {
+        Ok(found)
+    } else {
+        Err(TouchstoneError::MalformedData)
+    }
+}
+
+/// Check the form of the noise parameters, five numbers a line with rising frequencies.
+fn check_noise(lines: &[Vec<&str>]) -> Result<(), TouchstoneError> {
+    let mut before = None;
+    for line in lines {
+        if line.len() != 5 {
+            return Err(TouchstoneError::MalformedData);
+        }
+        let values: Vec<f64> = line
+            .iter()
+            .map(|token| parse_float(token))
+            .collect::<Result<_, _>>()?;
+        check_freq(values[0], before)?;
+        before = Some(values[0]);
+    }
+    Ok(())
 }
 
 fn parse_float(tok: &str) -> Result<f64, TouchstoneError> {
@@ -275,6 +356,100 @@ fn parse_float(tok: &str) -> Result<f64, TouchstoneError> {
         .ok_or(TouchstoneError::MalformedData)
 }
 
+/// Read a number that may be the level of zero.
+fn parse_value(tok: &str) -> Result<f64, TouchstoneError> {
+    tok.parse().map_err(|_| TouchstoneError::MalformedData)
+}
+
+/// Read a frequency in hertz. The unit moves the decimal exponent, which is exact.
+fn parse_frequency(tok: &str, unit: FreqUnit) -> Result<f64, TouchstoneError> {
+    parse_float(tok)?;
+    let (digits, exponent) = tok.split_once(['e', 'E']).unwrap_or((tok, "0"));
+    let exponent: i32 = exponent
+        .parse()
+        .map_err(|_| TouchstoneError::MalformedData)?;
+    let shifted = exponent
+        .checked_add(unit.exponent())
+        .ok_or(TouchstoneError::MalformedData)?;
+    parse_float(&format!("{digits}e{shifted}"))
+}
+
+/// Write a frequency so that [`parse_frequency`] gives the same number.
+fn format_frequency(frequency: Frequency, unit: FreqUnit) -> String {
+    let text = format!("{:e}", frequency.into_base());
+    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let exponent = exponent.parse::<i32>().unwrap_or(0) - unit.exponent();
+    if exponent == 0 {
+        digits.into()
+    } else {
+        format!("{digits}e{exponent}")
+    }
+}
+
+/// Refuse to write what [`TouchstoneNP::parse`] would not read.
+fn check_table<'a>(
+    references: impl IntoIterator<Item = ElectricalImpedance>,
+    ports: usize,
+    points: impl IntoIterator<Item = (Frequency, &'a [Complex64])>,
+    format: DataFormat,
+) -> io::Result<()> {
+    let check = || {
+        let mut count = 0;
+        for reference in references {
+            check_reference(reference)?;
+            count += 1;
+        }
+        if count != ports || ports == 0 {
+            return Err(TouchstoneError::InvalidReference);
+        }
+        let mut before = None;
+        for (frequency, matrix) in points {
+            check_freq(frequency.into_base(), before)?;
+            before = Some(frequency.into_base());
+            // The magnitude of a finite value can leave the range of numbers.
+            let readable = |z: &Complex64| {
+                let (a, b) = format.encode(*z);
+                format.decode(a, b).is_some()
+            };
+            if matrix.len() != ports * ports || !matrix.iter().all(readable) {
+                return Err(TouchstoneError::MalformedData);
+            }
+        }
+        before.map(|_| ()).ok_or(TouchstoneError::Empty)
+    };
+    check().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+fn finite(matrix: &[Complex64]) -> bool {
+    matrix.iter().all(|z| z.re.is_finite() && z.im.is_finite())
+}
+
+fn write_options(
+    out: &mut impl Write,
+    unit: FreqUnit,
+    format: DataFormat,
+    reference: ElectricalImpedance,
+) -> io::Result<()> {
+    let (unit, format) = (unit.as_str(), format.as_str());
+    writeln!(out, "# {unit} S {format} R {}", reference.into_base())
+}
+
+/// Write one record of a frequency and its matrix elements.
+fn write_record<'a>(
+    out: &mut impl Write,
+    frequency: Frequency,
+    unit: FreqUnit,
+    format: DataFormat,
+    elements: impl IntoIterator<Item = &'a Complex64>,
+) -> io::Result<()> {
+    write!(out, "{}", format_frequency(frequency, unit))?;
+    for &z in elements {
+        let (a, b) = format.encode(z);
+        write!(out, " {a} {b}")?;
+    }
+    writeln!(out)
+}
+
 fn check_reference(reference: ElectricalImpedance) -> Result<f64, TouchstoneError> {
     let z0 = reference.into_base();
     (z0.is_finite() && z0 > 0.)
@@ -283,8 +458,8 @@ fn check_reference(reference: ElectricalImpedance) -> Result<f64, TouchstoneErro
 }
 
 fn check_freq(f_hz: f64, prev: Option<f64>) -> Result<Frequency, TouchstoneError> {
-    if !f_hz.is_finite() || f_hz <= 0. {
-        return Err(TouchstoneError::NonPositiveFrequency);
+    if !f_hz.is_finite() || f_hz < 0. {
+        return Err(TouchstoneError::NegativeFrequency);
     }
     if prev.is_some_and(|p| f_hz <= p) {
         return Err(TouchstoneError::NonIncreasingFrequency);
@@ -304,30 +479,10 @@ pub struct Touchstone1P {
 impl Touchstone1P {
     /// Parse a Touchstone v1 `.s1p` document.
     pub fn parse(source: &str) -> Result<Self, TouchstoneError> {
-        let (opts, tokens) = tokenize(source)?;
-        if tokens.is_empty() {
-            return Err(TouchstoneError::Empty);
-        }
-        if !tokens.len().is_multiple_of(3) {
-            return Err(TouchstoneError::MalformedData);
-        }
-        let mut points = Vec::with_capacity(tokens.len() / 3);
-        let mut prev = None;
-        for chunk in tokens.chunks_exact(3) {
-            let f_hz = parse_float(chunk[0])? * opts.freq_unit.factor();
-            let freq = check_freq(f_hz, prev)?;
-            prev = Some(f_hz);
-            let a = parse_float(chunk[1])?;
-            let b = parse_float(chunk[2])?;
-            let s11 = opts
-                .format
-                .decode(a, b)
-                .ok_or(TouchstoneError::MalformedData)?;
-            points.push((freq, s11));
-        }
+        let (reference, points) = parse_v1(source, 1)?;
         Ok(Self {
-            reference: ElectricalImpedance::from_base(opts.reference),
-            points,
+            reference,
+            points: points.into_iter().map(|(f, s)| (f, s[0])).collect(),
         })
     }
 
@@ -377,17 +532,12 @@ impl Touchstone1P {
         format: DataFormat,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        writeln!(
-            out,
-            "# {} S {} R {}",
-            freq_unit.as_str(),
-            format.as_str(),
-            self.reference.into_base()
-        )?;
-        let scale = freq_unit.factor();
-        for &(freq, s11) in &self.points {
-            let (a, b) = format.encode(s11);
-            writeln!(out, "{} {} {}", freq.into_base() / scale, a, b)?;
+        let points = self.points.iter();
+        let points = points.map(|(f, z)| (*f, std::slice::from_ref(z)));
+        check_table([self.reference], 1, points, format)?;
+        write_options(out, freq_unit, format, self.reference)?;
+        for (freq, s11) in &self.points {
+            write_record(out, *freq, freq_unit, format, [s11])?;
         }
         Ok(())
     }
@@ -407,35 +557,11 @@ impl Touchstone2P {
     ///
     /// Follows the Touchstone v1 column order: `freq S11 S21 S12 S22`.
     pub fn parse(source: &str) -> Result<Self, TouchstoneError> {
-        let (opts, tokens) = tokenize(source)?;
-        if tokens.is_empty() {
-            return Err(TouchstoneError::Empty);
-        }
-        if !tokens.len().is_multiple_of(9) {
-            return Err(TouchstoneError::MalformedData);
-        }
-        let mut points = Vec::with_capacity(tokens.len() / 9);
-        let mut prev = None;
-        for chunk in tokens.chunks_exact(9) {
-            let f_hz = parse_float(chunk[0])? * opts.freq_unit.factor();
-            let freq = check_freq(f_hz, prev)?;
-            prev = Some(f_hz);
-            let pair = |i: usize| -> Result<Complex64, TouchstoneError> {
-                let a = parse_float(chunk[i])?;
-                let b = parse_float(chunk[i + 1])?;
-                opts.format
-                    .decode(a, b)
-                    .ok_or(TouchstoneError::MalformedData)
-            };
-            let s11 = pair(1)?;
-            let s21 = pair(3)?;
-            let s12 = pair(5)?;
-            let s22 = pair(7)?;
-            points.push((freq, [[s11, s12], [s21, s22]]));
-        }
+        let (reference, points) = parse_v1(source, 2)?;
+        let square = |s: Vec<Complex64>| [[s[0], s[1]], [s[2], s[3]]];
         Ok(Self {
-            reference: ElectricalImpedance::from_base(opts.reference),
-            points,
+            reference,
+            points: points.into_iter().map(|(f, s)| (f, square(s))).collect(),
         })
     }
 
@@ -472,31 +598,22 @@ impl Touchstone2P {
     #[must_use]
     pub fn is_passive(&self, tol: f64) -> bool {
         let limit = 1. + tol.max(0.);
-        self.points.iter().all(|&(_, s)| {
-            let s11 = s[0][0];
-            let s12 = s[0][1];
-            let s21 = s[1][0];
-            let s22 = s[1][1];
-            let norm_sq = |z: Complex64| z.re * z.re + z.im * z.im;
-            let frob2 = norm_sq(s11) + norm_sq(s12) + norm_sq(s21) + norm_sq(s22);
-            let det = s11 * s22 - s12 * s21;
-            let det2 = norm_sq(det);
-            let disc = (frob2 * frob2 - 4. * det2).max(0.).sqrt();
-            let sigma_max = (0.5 * (frob2 + disc)).sqrt();
-            sigma_max <= limit
+        self.points.iter().all(|(_, [[s11, s12], [s21, s22]])| {
+            // Larger eigenvalue of the Hermitian matrix of S. Its form loses no digits where
+            // both are equal, as for a network without losses.
+            let square = |z: &Complex64| z.re * z.re + z.im * z.im;
+            let (a, d) = (square(s11) + square(s21), square(s12) + square(s22));
+            let c = s11.conj() * *s12 + s21.conj() * *s22;
+            let spread = (0.5 * (a - d)).hypot(c.re.hypot(c.im));
+            (0.5 * (a + d) + spread).sqrt() <= limit
         })
     }
 
-    /// Maximum reciprocity mismatch `|S12 - S21|` across all frequency points.
+    /// Maximum reciprocity mismatch `|S12 - S21|` across all frequency points. Not a number
+    /// if a parameter is none.
     #[must_use]
     pub fn max_reciprocity_error(&self) -> f64 {
-        self.points
-            .iter()
-            .map(|&(_, s)| {
-                let d = s[0][1] - s[1][0];
-                d.re.hypot(d.im)
-            })
-            .fold(0., f64::max)
+        largest(self.points.iter().map(|(_, s)| s[0][1] - s[1][0]))
     }
 
     /// Write a Touchstone v1 `.s2p` document using the standard `freq S11 S21 S12 S22` ordering.
@@ -506,32 +623,16 @@ impl Touchstone2P {
         format: DataFormat,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        writeln!(
-            out,
-            "# {} S {} R {}",
-            freq_unit.as_str(),
-            format.as_str(),
-            self.reference.into_base()
+        let points = self.points.iter();
+        check_table(
+            [self.reference; 2],
+            2,
+            points.map(|(f, z)| (*f, z.as_flattened())),
+            format,
         )?;
-        let scale = freq_unit.factor();
-        for &(freq, s) in &self.points {
-            let (a11, b11) = format.encode(s[0][0]);
-            let (a21, b21) = format.encode(s[1][0]);
-            let (a12, b12) = format.encode(s[0][1]);
-            let (a22, b22) = format.encode(s[1][1]);
-            writeln!(
-                out,
-                "{} {} {} {} {} {} {} {} {}",
-                freq.into_base() / scale,
-                a11,
-                b11,
-                a21,
-                b21,
-                a12,
-                b12,
-                a22,
-                b22
-            )?;
+        write_options(out, freq_unit, format, self.reference)?;
+        for (freq, [[s11, s12], [s21, s22]]) in &self.points {
+            write_record(out, *freq, freq_unit, format, [s11, s21, s12, s22])?;
         }
         Ok(())
     }
@@ -622,10 +723,7 @@ impl TouchstoneNP {
     /// Parse a Touchstone v1 `.sNp` file (using `v1_ports`) or a Touchstone v2.0 file
     /// (whose `[Number of Ports]` header overrides `v1_ports`).
     pub fn parse(source: &str, v1_ports: usize) -> Result<Self, TouchstoneError> {
-        let is_v2 = source.lines().any(|raw| {
-            let s = raw.split('!').next().unwrap_or("").trim();
-            s.starts_with('[') && s.to_ascii_lowercase().starts_with("[version]")
-        });
+        let is_v2 = cards(source).any(|card| card.to_ascii_lowercase().starts_with("[version]"));
         if is_v2 {
             Self::parse_v2(source)
         } else {
@@ -637,146 +735,127 @@ impl TouchstoneNP {
         if ports == 0 {
             return Err(TouchstoneError::InvalidOption);
         }
-        let (opts, tokens) = tokenize(source)?;
-        if tokens.is_empty() {
-            return Err(TouchstoneError::Empty);
-        }
-        let order = TwoPortOrder::S21S12;
-        let points = decode_points(
-            &tokens,
-            ports,
-            opts.freq_unit,
-            opts.format,
-            MatrixFormat::Full,
-            order,
-        )?;
+        let (reference, points) = parse_v1(source, ports)?;
         Ok(Self {
             ports,
-            references: vec![ElectricalImpedance::from_base(opts.reference); ports],
+            references: vec![reference; ports],
             points,
         })
     }
 
     fn parse_v2(source: &str) -> Result<Self, TouchstoneError> {
-        let mut opts = Options::default();
-        let mut seen_opts = false;
+        /// What the lines without a keyword hold.
+        #[derive(PartialEq)]
+        enum Section {
+            Head,
+            Reference,
+            Information,
+            Network,
+            Noise,
+        }
+        let mut opts = None;
         let mut ports: Option<usize> = None;
         let mut expected_freqs: Option<usize> = None;
         let mut matrix_format = MatrixFormat::Full;
-        let mut order = TwoPortOrder::S21S12;
-        let mut refs: Option<Vec<f64>> = None;
-        let mut in_data = false;
-        let mut tokens: Vec<&str> = Vec::new();
-        let mut pending_key: Option<String> = None;
+        let mut order = None;
+        let mut references: Vec<ElectricalImpedance> = Vec::new();
+        let mut section = Section::Head;
+        let mut lines: Vec<Vec<&str>> = Vec::new();
+        let mut noise: Vec<Vec<&str>> = Vec::new();
+        let count = |text: &str| {
+            text.parse::<usize>()
+                .map_err(|_| TouchstoneError::InvalidOption)
+        };
+        let mut refer = |text: &str| {
+            for token in text.split_ascii_whitespace() {
+                let reference = ElectricalImpedance::from_base(parse_float(token)?);
+                check_reference(reference)?;
+                references.push(reference);
+            }
+            Ok::<_, TouchstoneError>(())
+        };
 
-        for raw in source.lines() {
-            let stripped = raw.split('!').next().unwrap_or("").trim();
-            if stripped.is_empty() {
+        for stripped in cards(source) {
+            let keyword = stripped.strip_prefix('[').map(|rest| {
+                let (key, value) = rest.split_once(']').ok_or(TouchstoneError::InvalidOption)?;
+                Ok::<_, TouchstoneError>((key.trim().to_ascii_lowercase(), value.trim()))
+            });
+            if section == Section::Information {
+                if matches!(&keyword, Some(Ok((key, _))) if key == "end information") {
+                    section = Section::Head;
+                }
                 continue;
             }
-            if stripped.starts_with('[') {
-                pending_key = None;
-                let Some(close) = stripped.find(']') else {
-                    return Err(TouchstoneError::InvalidOption);
-                };
-                let key = stripped[1..close].trim().to_ascii_lowercase();
-                let val = stripped[close + 1..].trim();
+            if let Some(keyword) = keyword {
+                let (key, val) = keyword?;
+                let before = std::mem::replace(&mut section, Section::Head);
                 match key.as_str() {
-                    "version" => {
-                        if !val.starts_with("2.") {
-                            return Err(TouchstoneError::InvalidOption);
-                        }
-                    }
-                    "number of ports" => {
-                        let p = val
-                            .parse::<usize>()
-                            .map_err(|_| TouchstoneError::InvalidOption)?;
-                        if p == 0 {
-                            return Err(TouchstoneError::InvalidOption);
-                        }
-                        ports = Some(p);
-                    }
-                    "number of frequencies" => {
-                        expected_freqs = Some(
-                            val.parse::<usize>()
-                                .map_err(|_| TouchstoneError::InvalidOption)?,
-                        );
-                    }
+                    "version" if val.starts_with("2.") => {}
+                    "number of ports" => ports = Some(count(val)?),
+                    "number of frequencies" => expected_freqs = Some(count(val)?),
                     "two-port data order" => {
-                        order = if val == "21_12" {
-                            TwoPortOrder::S21S12
-                        } else if val == "12_21" {
-                            TwoPortOrder::S12S21
-                        } else {
-                            return Err(TouchstoneError::InvalidOption);
-                        };
+                        order = Some(match val {
+                            "21_12" => TwoPortOrder::S21S12,
+                            "12_21" => TwoPortOrder::S12S21,
+                            _ => return Err(TouchstoneError::InvalidOption),
+                        });
                     }
                     "matrix format" => {
                         matrix_format =
                             MatrixFormat::parse(val).ok_or(TouchstoneError::InvalidOption)?;
                     }
                     "reference" => {
-                        if val.is_empty() {
-                            pending_key = Some("reference".to_owned());
-                            refs = Some(Vec::new());
-                        } else {
-                            let mut rv = Vec::new();
-                            for tok in val.split_ascii_whitespace() {
-                                let z = parse_float(tok)?;
-                                if z <= 0. {
-                                    return Err(TouchstoneError::InvalidReference);
-                                }
-                                rv.push(z);
-                            }
-                            refs = Some(rv);
-                        }
+                        refer(val)?;
+                        section = Section::Reference;
                     }
-                    "network data" => in_data = true,
+                    "network data" if val.is_empty() => section = Section::Network,
                     "end" => break,
-                    "number of noise frequencies" | "noise data" => {
-                        in_data = false;
+                    "number of noise frequencies" => {}
+                    "noise data" if val.is_empty() => section = Section::Noise,
+                    "begin information" if before != Section::Network => {
+                        section = Section::Information;
                     }
-                    _ => {}
+                    // Another keyword, such as the order of mixed modes, changes the data.
+                    _ => return Err(TouchstoneError::InvalidOption),
                 }
                 continue;
             }
             if stripped.starts_with('#') {
-                if seen_opts {
-                    return Err(TouchstoneError::InvalidOption);
+                if opts.is_none() {
+                    if !lines.is_empty() {
+                        return Err(TouchstoneError::InvalidOption);
+                    }
+                    opts = Some(parse_option_line(stripped)?);
                 }
-                opts = parse_option_line(stripped)?;
-                seen_opts = true;
                 continue;
             }
-            if in_data {
-                tokens.extend(stripped.split_ascii_whitespace());
-            } else if pending_key.as_deref() == Some("reference") {
-                let rv = refs.get_or_insert_with(Vec::new);
-                for tok in stripped.split_ascii_whitespace() {
-                    let z = parse_float(tok)?;
-                    if z <= 0. {
-                        return Err(TouchstoneError::InvalidReference);
-                    }
-                    rv.push(z);
+            let fields = || stripped.split_ascii_whitespace().collect();
+            match section {
+                Section::Network => lines.push(fields()),
+                Section::Noise => noise.push(fields()),
+                Section::Reference => refer(stripped)?,
+                Section::Head | Section::Information => {
+                    return Err(TouchstoneError::MalformedData);
                 }
             }
         }
 
-        let ports = ports.ok_or(TouchstoneError::InvalidOption)?;
-        let references = match refs {
-            Some(rv) => {
-                if rv.len() != ports {
-                    return Err(TouchstoneError::InvalidReference);
-                }
-                rv.into_iter().map(ElectricalImpedance::from_base).collect()
-            }
-            None => vec![ElectricalImpedance::from_base(opts.reference); ports],
-        };
-        if tokens.is_empty() {
+        let opts = opts.unwrap_or_default();
+        let ports = ports
+            .filter(|ports| *ports > 0)
+            .ok_or(TouchstoneError::InvalidOption)?;
+        if lines.is_empty() {
             return Err(TouchstoneError::Empty);
         }
+        // The format demands the order of a two-port, and files with either exist.
+        let order = match order {
+            Some(order) => order,
+            None if ports == 2 => return Err(TouchstoneError::InvalidOption),
+            None => TwoPortOrder::S21S12,
+        };
+        check_noise(&noise)?;
         let points = decode_points(
-            &tokens,
+            &lines,
             ports,
             opts.freq_unit,
             opts.format,
@@ -787,6 +866,12 @@ impl TouchstoneNP {
             && points.len() != expect
         {
             return Err(TouchstoneError::MalformedData);
+        }
+        if references.is_empty() {
+            // The data have shown that so many ports exist.
+            references = vec![ElectricalImpedance::from_base(opts.reference); ports];
+        } else if references.len() != ports {
+            return Err(TouchstoneError::InvalidReference);
         }
         Ok(Self {
             ports,
@@ -804,14 +889,24 @@ impl TouchstoneNP {
         out: &mut impl Write,
     ) -> io::Result<()> {
         let n = self.ports;
-        writeln!(out, "[Version] 2.0")?;
-        writeln!(
-            out,
-            "# {} S {} R {}",
-            freq_unit.as_str(),
-            format.as_str(),
-            self.references.first().map_or(50., |r| r.into_base())
+        let points = self.points.iter();
+        check_table(
+            self.references.iter().copied(),
+            n,
+            points.map(|(f, z)| (*f, z.as_slice())),
+            format,
         )?;
+        let mirrored = |matrix: &[Complex64]| {
+            (0..n).all(|row| (0..row).all(|col| matrix[row * n + col] == matrix[col * n + row]))
+        };
+        if matrix_format != MatrixFormat::Full && !self.points.iter().all(|(_, z)| mirrored(z)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "half of a matrix cannot hold a network that is not reciprocal",
+            ));
+        }
+        writeln!(out, "[Version] 2.0")?;
+        write_options(out, freq_unit, format, self.references[0])?;
         writeln!(out, "[Number of Ports] {n}")?;
         if n == 2 {
             writeln!(out, "[Two-Port Data Order] 21_12")?;
@@ -826,30 +921,10 @@ impl TouchstoneNP {
             writeln!(out, "[Matrix Format] {}", matrix_format.as_str())?;
         }
         writeln!(out, "[Network Data]")?;
-        let scale = freq_unit.factor();
-        for (freq, mat) in &self.points {
-            write!(out, "{}", freq.into_base() / scale)?;
-            if n == 2 && matrix_format == MatrixFormat::Full {
-                for &(r, c) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let (a, b) = format.encode(mat[r * n + c]);
-                    write!(out, " {a} {b}")?;
-                }
-            } else {
-                for r in 0..n {
-                    for c in 0..n {
-                        let keep = match matrix_format {
-                            MatrixFormat::Full => true,
-                            MatrixFormat::Lower => c <= r,
-                            MatrixFormat::Upper => c >= r,
-                        };
-                        if keep {
-                            let (a, b) = format.encode(mat[r * n + c]);
-                            write!(out, " {a} {b}")?;
-                        }
-                    }
-                }
-            }
-            writeln!(out)?;
+        let places = places(n, matrix_format, TwoPortOrder::S21S12);
+        for (freq, matrix) in &self.points {
+            let element = |&(row, column): &(usize, usize)| &matrix[row * n + column];
+            write_record(out, *freq, freq_unit, format, places.iter().map(element))?;
         }
         writeln!(out, "[End]")
     }
@@ -860,6 +935,9 @@ impl TouchstoneNP {
         let limit_sq = (1. + tol.max(0.)).powi(2);
         let n = self.ports;
         self.points.iter().all(|(_, s)| {
+            if !finite(s) {
+                return false;
+            }
             // Form real symmetric 2N x 2N matrix representing Hermitian S^H S.
             let m = 2 * n;
             let mut h = vec![0.; m * m];
@@ -886,142 +964,133 @@ impl TouchstoneNP {
     #[must_use]
     pub fn max_reciprocity_error(&self) -> f64 {
         let n = self.ports;
-        let mut worst = 0_f64;
-        for (_, s) in &self.points {
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let d = s[i * n + j] - s[j * n + i];
-                    worst = worst.max(d.re.hypot(d.im));
-                }
-            }
-        }
-        worst
+        let pairs = move |i: usize| (i + 1..n).map(move |j| (i * n + j, j * n + i));
+        largest(self.points.iter().flat_map(|(_, s)| {
+            let pairs = (0..n).flat_map(pairs);
+            pairs.map(|(upper, lower)| s[upper] - s[lower])
+        }))
     }
 
     /// Convert scattering parameters to impedance parameters `Z = R^{1/2} (I+S)(I-S)^{-1} R^{1/2}`.
     #[must_use]
     pub fn to_z_parameters(&self) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
-        let n = self.ports;
-        let sq: Vec<f64> = self
-            .references
-            .iter()
-            .map(|r| r.into_base().sqrt())
-            .collect();
-        let mut out = Vec::with_capacity(self.points.len());
-        for (freq, s) in &self.points {
-            let mut a = vec![Complex64::new(0., 0.); n * n];
-            let mut b = vec![Complex64::new(0., 0.); n * n];
-            for i in 0..n {
-                for j in 0..n {
-                    let delta = if i == j { 1. } else { 0. };
-                    a[i * n + j] = Complex64::new(delta, 0.) - s[i * n + j];
-                    b[i * n + j] = Complex64::new(delta, 0.) + s[i * n + j];
-                }
-            }
-            // Solve X (I - S) = (I + S) via transpose: (I - S)^T X^T = (I + S)^T.
-            let mut at = transpose_c(n, &a);
-            let mut bt = transpose_c(n, &b);
-            solve_complex_multi(n, &mut at, &mut bt)?;
-            let mut z = transpose_c(n, &bt);
-            for i in 0..n {
-                for j in 0..n {
-                    z[i * n + j] *= sq[i] * sq[j];
-                }
-            }
-            out.push((*freq, z));
-        }
-        Some(out)
+        self.immittance(1., f64::sqrt)
     }
 
     /// Convert scattering parameters to admittance parameters `Y = R^{-1/2} (I-S)(I+S)^{-1} R^{-1/2}`.
     #[must_use]
     pub fn to_y_parameters(&self) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
+        self.immittance(-1., |r| r.sqrt().recip())
+    }
+
+    /// `D (I + sign S)(I - sign S)^{-1} D` with the diagonal `D` from the references.
+    fn immittance(
+        &self,
+        sign: f64,
+        scale: fn(f64) -> f64,
+    ) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
         let n = self.ports;
-        let inv_sq: Vec<f64> = self
-            .references
-            .iter()
-            .map(|r| r.into_base().sqrt().recip())
-            .collect();
-        let mut out = Vec::with_capacity(self.points.len());
-        for (freq, s) in &self.points {
-            let mut a = vec![Complex64::new(0., 0.); n * n];
-            let mut b = vec![Complex64::new(0., 0.); n * n];
-            for i in 0..n {
-                for j in 0..n {
-                    let delta = if i == j { 1. } else { 0. };
-                    a[i * n + j] = Complex64::new(delta, 0.) + s[i * n + j];
-                    b[i * n + j] = Complex64::new(delta, 0.) - s[i * n + j];
+        let scales = self.references.iter().map(|r| scale(r.into_base()));
+        let scales: Vec<f64> = scales.collect();
+        let convert = |(frequency, s): &(Frequency, Vec<Complex64>)| {
+            let sum = |sign: f64| {
+                let mut sum: Vec<_> = s.iter().map(|z| *z * sign).collect();
+                for port in 0..n {
+                    sum[port * (n + 1)] += Complex64::new(1., 0.);
+                }
+                // X (I - S) = I + S is solved in its transposed form.
+                transpose_c(n, &sum)
+            };
+            let (mut left, mut right) = (sum(-sign), sum(sign));
+            solve_complex_multi(n, &mut left, &mut right)?;
+            let mut result = transpose_c(n, &right);
+            for (row, values) in result.chunks_exact_mut(n).enumerate() {
+                for (value, column) in values.iter_mut().zip(&scales) {
+                    *value *= scales[row] * column;
                 }
             }
-            let mut at = transpose_c(n, &a);
-            let mut bt = transpose_c(n, &b);
-            solve_complex_multi(n, &mut at, &mut bt)?;
-            let mut y = transpose_c(n, &bt);
-            for i in 0..n {
-                for j in 0..n {
-                    y[i * n + j] *= inv_sq[i] * inv_sq[j];
-                }
-            }
-            out.push((*freq, y));
-        }
-        Some(out)
+            Some((*frequency, result))
+        };
+        self.points.iter().map(convert).collect()
     }
 }
 
+/// Largest magnitude, which is not a number if one of them is none.
+fn largest(values: impl Iterator<Item = Complex64>) -> f64 {
+    values.map(|z| z.re.hypot(z.im)).fold(0., |worst, size| {
+        if size.is_nan() || worst.is_nan() {
+            f64::NAN
+        } else {
+            worst.max(size)
+        }
+    })
+}
+
+type Points = Vec<(Frequency, Vec<Complex64>)>;
+
+/// Read a version 1 file as its reference and its matrices in the order of their rows.
+fn parse_v1(source: &str, ports: usize) -> Result<(ElectricalImpedance, Points), TouchstoneError> {
+    let (opts, lines) = tokenize(source)?;
+    if lines.is_empty() {
+        return Err(TouchstoneError::Empty);
+    }
+    let points = decode_points(
+        &lines,
+        ports,
+        opts.freq_unit,
+        opts.format,
+        MatrixFormat::Full,
+        TwoPortOrder::S21S12,
+    )?;
+    Ok((ElectricalImpedance::from_base(opts.reference), points))
+}
+
+/// Row and column of every element of a record, in its order.
+fn places(ports: usize, format: MatrixFormat, order: TwoPortOrder) -> Vec<(usize, usize)> {
+    if ports == 2 && format == MatrixFormat::Full && order == TwoPortOrder::S21S12 {
+        return vec![(0, 0), (1, 0), (0, 1), (1, 1)];
+    }
+    let all = (0..ports).flat_map(|row| (0..ports).map(move |column| (row, column)));
+    all.filter(|(row, column)| match format {
+        MatrixFormat::Full => true,
+        MatrixFormat::Lower => column <= row,
+        MatrixFormat::Upper => column >= row,
+    })
+    .collect()
+}
+
 fn decode_points(
-    tokens: &[&str],
+    lines: &[Vec<&str>],
     ports: usize,
     freq_unit: FreqUnit,
     format: DataFormat,
     matrix_format: MatrixFormat,
     order: TwoPortOrder,
-) -> Result<Vec<(Frequency, Vec<Complex64>)>, TouchstoneError> {
-    let entries = match matrix_format {
-        MatrixFormat::Full => ports * ports,
-        MatrixFormat::Lower | MatrixFormat::Upper => ports * (ports + 1) / 2,
-    };
-    let stride = 1 + 2 * entries;
-    if !tokens.len().is_multiple_of(stride) {
+) -> Result<Points, TouchstoneError> {
+    // A number of ports beyond the data must not reserve memory.
+    let fields: usize = lines.iter().map(Vec::len).sum();
+    if ports.checked_mul(ports).is_none_or(|all| all > fields) {
         return Err(TouchstoneError::MalformedData);
     }
-    let mut points = Vec::with_capacity(tokens.len() / stride);
-    let mut prev = None;
-    for chunk in tokens.chunks_exact(stride) {
-        let f_hz = parse_float(chunk[0])? * freq_unit.factor();
-        let freq = check_freq(f_hz, prev)?;
-        prev = Some(f_hz);
-        let mut mat = vec![Complex64::new(0., 0.); ports * ports];
-        let mut idx = 1usize;
-        let mut next_c = || -> Result<Complex64, TouchstoneError> {
-            let a = parse_float(chunk[idx])?;
-            let b = parse_float(chunk[idx + 1])?;
-            idx += 2;
-            format.decode(a, b).ok_or(TouchstoneError::MalformedData)
-        };
-        if ports == 2 && matrix_format == MatrixFormat::Full && order == TwoPortOrder::S21S12 {
-            mat[0] = next_c()?; // S11
-            mat[2] = next_c()?; // S21
-            mat[1] = next_c()?; // S12
-            mat[3] = next_c()?; // S22
-        } else {
-            for r in 0..ports {
-                for c in 0..ports {
-                    let take = match matrix_format {
-                        MatrixFormat::Full => true,
-                        MatrixFormat::Lower => c <= r,
-                        MatrixFormat::Upper => c >= r,
-                    };
-                    if take {
-                        let z = next_c()?;
-                        mat[r * ports + c] = z;
-                        if matrix_format != MatrixFormat::Full && r != c {
-                            mat[c * ports + r] = z;
-                        }
-                    }
-                }
+    let places = places(ports, matrix_format, order);
+    let records = records(lines, 1 + 2 * places.len(), ports == 2)?;
+    let mut points = Vec::with_capacity(records.len());
+    let mut before = None;
+    for record in records {
+        let frequency = parse_frequency(record[0], freq_unit)?;
+        let point = check_freq(frequency, before)?;
+        before = Some(frequency);
+        let mut matrix = vec![Complex64::new(0., 0.); ports * ports];
+        for (&(row, column), pair) in places.iter().zip(record[1..].chunks_exact(2)) {
+            let value = format
+                .decode(parse_value(pair[0])?, parse_value(pair[1])?)
+                .ok_or(TouchstoneError::MalformedData)?;
+            matrix[row * ports + column] = value;
+            if matrix_format != MatrixFormat::Full {
+                matrix[column * ports + row] = value;
             }
         }
-        points.push((freq, mat));
+        points.push((point, matrix));
     }
     Ok(points)
 }

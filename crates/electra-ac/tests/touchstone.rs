@@ -115,8 +115,8 @@ fn rejects_malformed_touchstone_inputs() {
         Err(TouchstoneError::InvalidReference)
     );
     assert_eq!(
-        Touchstone1P::parse("# GHz S RI R 50\n0 0 0\n"),
-        Err(TouchstoneError::NonPositiveFrequency)
+        Touchstone1P::parse("# GHz S RI R 50\n-1 0 0\n"),
+        Err(TouchstoneError::NegativeFrequency)
     );
     assert_eq!(
         Touchstone1P::parse("# GHz S RI R 50\n2 0 0\n1 0 0\n"),
@@ -189,4 +189,185 @@ fn touchstone_v2_nport_triangular_passivity_and_z_y_inversion() {
         points: vec![(Frequency::from_base(1e9), bad)],
     };
     assert!(!active.is_passive(1e-6));
+}
+
+/// Files that other programs write and that the format allows.
+#[test]
+fn reads_direct_current_noise_and_silence() {
+    let direct = "# GHz S RI R 50\n0 1 0\n1 .5 .1\n";
+    assert_eq!(Touchstone1P::parse(direct).unwrap().points.len(), 2);
+    let noise = "# GHz S MA R 50\n1 .9 0 2 90 .1 0 .5 0\n2 .8 0 2 80 .1 0 .5 0\n\
+                 ! noise\n1 .5 .3 20 .2\n1.5 .6 .3 25 .2\n";
+    let network = Touchstone2P::parse(noise).unwrap();
+    assert_eq!(network.points.len(), 2);
+    let broken = noise.replace("1.5 .6 .3 25 .2", "0.5 .6 .3 25 .2");
+    assert!(Touchstone2P::parse(&broken).is_err());
+    let silent = Touchstone1P::parse("# Hz S DB R 50\n1 -inf 0\n2 -400 0\n").unwrap();
+    assert_eq!(silent.points[0].1, Complex64::new(0., 0.));
+    let mut text = Vec::new();
+    silent
+        .write(FreqUnit::Hz, DataFormat::Db, &mut text)
+        .unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("1 -inf 0"), "{text}");
+    assert_eq!(Touchstone1P::parse(&text).unwrap(), silent);
+    let turned = Touchstone1P::parse("# Hz S MA R 50\n1 -.5 0\n").unwrap();
+    assert_eq!(turned.points[0].1, Complex64::new(-0.5, 0.));
+    // Only the first option line holds.
+    let twice = "# MHz S RI R 75\n# GHz S MA R 50\n1 .5 .1\n";
+    let twice = Touchstone1P::parse(twice).unwrap();
+    assert_eq!(twice.reference.into_base(), 75.);
+    assert_eq!(twice.points[0].0.into_base(), 1e6);
+}
+
+/// A table with another number of ports has as many numbers, but other lines.
+#[test]
+fn refuses_records_that_do_not_begin_a_line() {
+    for text in [
+        "# GHz S RI R 50\n1 .1 .2\n2 .3 .4\n3 .5 .6\n",
+        "# GHz S RI R 50\n1 0 0 1 0 1 0 0 0 2 0 0\n1 0 1 0 0 0\n",
+    ] {
+        let read = Touchstone2P::parse(text);
+        // Three one-port records have the nine fields of a two-port record.
+        assert!(read.is_err(), "{text}: {read:?}");
+    }
+    let late = "1 .5 90\n# MHz S RI R 75\n";
+    assert_eq!(
+        Touchstone1P::parse(late),
+        Err(TouchstoneError::InvalidOption)
+    );
+}
+
+#[test]
+fn a_line_without_losses_is_passive() {
+    let line = Line::new(
+        ElectricalImpedance::from_base(0.),
+        Inductance::from_base(25e-9),
+        ElectricConductance::from_base(0.),
+        Capacitance::from_base(5e-12),
+    )
+    .unwrap();
+    let samples: Vec<_> = (1..=1000)
+        .map(|k| (Frequency::from_base(1e7 * f64::from(k)), line))
+        .collect();
+    let table = Touchstone2P::from_lines(ElectricalImpedance::from_base(50.), &samples).unwrap();
+    assert!(table.is_passive(1e-14));
+    let general = electra_ac::touchstone::TouchstoneNP::from(table);
+    assert!(general.is_passive(1e-13));
+}
+
+#[test]
+fn frequencies_round_trip_exactly() {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut frequency = 0.;
+    let points: Vec<_> = (0..5000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            frequency += (state >> 40) as f64 / 977.;
+            (Frequency::from_base(frequency), Complex64::new(0.1, 0.2))
+        })
+        .chain([1., 2.].map(|step| {
+            let ulp = f64::from_bits(1e12_f64.to_bits() + step as u64);
+            (Frequency::from_base(ulp), Complex64::new(0.1, 0.2))
+        }))
+        .collect();
+    let table = Touchstone1P {
+        reference: ElectricalImpedance::from_base(50.),
+        points,
+    };
+    for unit in [FreqUnit::Hz, FreqUnit::KHz, FreqUnit::MHz, FreqUnit::GHz] {
+        let mut text = Vec::new();
+        table.write(unit, DataFormat::Ri, &mut text).unwrap();
+        let back = Touchstone1P::parse(std::str::from_utf8(&text).unwrap()).unwrap();
+        assert_eq!(back, table);
+    }
+}
+
+#[test]
+fn a_table_without_meaning_is_neither_written_nor_judged_sound() {
+    let nan = Complex64::new(f64::NAN, 0.);
+    let zero = Complex64::new(0., 0.);
+    let table = Touchstone2P {
+        reference: ElectricalImpedance::from_base(50.),
+        points: vec![(Frequency::from_base(1.), [[zero, nan], [zero, zero]])],
+    };
+    assert!(table.max_reciprocity_error().is_nan());
+    assert!(!table.is_passive(1.));
+    let mut out = Vec::new();
+    assert!(table.write(FreqUnit::Hz, DataFormat::Ri, &mut out).is_err());
+    let general = electra_ac::touchstone::TouchstoneNP::from(table);
+    assert!(general.max_reciprocity_error().is_nan());
+    assert!(!general.is_passive(1.));
+    let negative = Touchstone1P {
+        reference: ElectricalImpedance::from_base(-5.),
+        points: vec![(Frequency::from_base(1.), zero)],
+    };
+    assert!(
+        negative
+            .write(FreqUnit::Hz, DataFormat::Ri, &mut out)
+            .is_err()
+    );
+    assert!(out.is_empty());
+}
+
+#[test]
+fn version_2_keywords_without_support_are_refused() {
+    use electra_ac::touchstone::TouchstoneNP;
+    let text = |keyword: &str| {
+        format!(
+            "[Version] 2.0\n# GHz S RI R 50\n[Number of Ports] 1\n{keyword}\n\
+             [Number of Frequencies] 1\n[Network Data]\n1 .1 .2\n[End]\n"
+        )
+    };
+    assert!(TouchstoneNP::parse(&text("[Matrix Format] Full"), 0).is_ok());
+    assert!(TouchstoneNP::parse(&text("[Mixed-Mode Order] S1"), 0).is_err());
+}
+
+/// Version 2 files as the format describes them, and what must not be read from them.
+#[test]
+fn version_2_sections_are_read_or_refused() {
+    use electra_ac::touchstone::{MatrixFormat, TouchstoneNP};
+    let read = |text: &str| TouchstoneNP::parse(text, 0);
+    let good = "\u{feff}! made elsewhere\n[Version] 2.0\n# GHz S RI R 50\n[Number of Ports] 2\n\
+        [Two-Port Data Order] 12_21\n[Number of Frequencies] 1\n[Reference] 50\n75\n\
+        [Begin Information]\n[Manufacturer] Acme\n[Reference] 10 20\nany text\n\
+        [End Information]\n[Network Data]\n1 .1 0 .2 0 .3 0 .4 0\n\
+        [Noise Data]\n1 .5 .3 20 .2\n[End]\n";
+    let network = read(good).unwrap();
+    assert_eq!(network.references[1].into_base(), 75.);
+    let real: Vec<f64> = network.points[0].1.iter().map(|z| z.re).collect();
+    assert_eq!(real, [0.1, 0.2, 0.3, 0.4]);
+    for (from, to) in [
+        ("[Two-Port Data Order] 12_21\n", ""),
+        ("[Network Data]\n1", "[Network Data] 1"),
+        ("[Reference] 50\n75", "[Reference] 50"),
+        ("1 .5 .3 20 .2", "1 .5 .3 20"),
+        ("[Noise Data]", "# MHz S MA R 75\n[Noise Data]"),
+        ("[Begin Information]", "stray"),
+        ("[Number of Ports] 2", "[Number of Ports] 20000"),
+        (
+            "[Number of Ports] 2",
+            "[Number of Ports] 18446744073709551615",
+        ),
+    ] {
+        let text = good.replace(from, to);
+        assert_ne!(text, good);
+        // A second option line has no effect, and is no error.
+        assert_eq!(read(&text).is_ok(), from == "[Noise Data]", "{to}");
+    }
+    assert_eq!(
+        read(&good.replace("[Noise Data]", "# MHz S MA R 75\n[Noise Data]")).unwrap(),
+        network
+    );
+    let mut out = Vec::new();
+    let half = network.write_v2(FreqUnit::Hz, DataFormat::Ri, MatrixFormat::Upper, &mut out);
+    assert!(half.is_err() && out.is_empty());
+    let huge = Touchstone1P {
+        reference: ElectricalImpedance::from_base(50.),
+        points: vec![(Frequency::from_base(1.), Complex64::new(1.5e308, 1.5e308))],
+    };
+    assert!(huge.write(FreqUnit::Hz, DataFormat::Ma, &mut out).is_err());
+    assert!(huge.write(FreqUnit::Hz, DataFormat::Ri, &mut out).is_ok());
 }

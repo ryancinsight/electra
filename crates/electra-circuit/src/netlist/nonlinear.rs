@@ -1,12 +1,17 @@
-//! SPICE nonlinear deck parser supporting `.model`, `D`, `Q`, `M`, `.param`, `{expr}`,
-//! `.temp`, `.ac`, `.options`, and ngspice-compatible `.control` blocks.
+//! SPICE decks with devices: `.model`, `D`, `Q`, `M`, `B`, `.subckt`, `X`, `.include`,
+//! `.param`, `{expr}`, `.temp`, `.ac`, `.options` and the analyses of a `.control` block.
+//!
+//! What a deck states is either used, or known to have no effect on a result, or refused
+//! with its line. Nothing is left out in silence.
 use super::{
     Cards, FileError, ParseError,
     behavioral::{BehavioralExpr, BehavioralSource},
-    expr::Params,
+    device::Source,
+    expr::{self, Params},
     flat,
-    number::magnitude,
+    model::{Arguments, Card, Kind, MosfetParts, Setting},
     title,
+    value::{Unit, Value},
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
@@ -14,39 +19,25 @@ use crate::analysis::mna::nonlinear::{
     NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
     SmallSignal, SmallSignalPoint, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
-use crate::semiconductor::{
-    Bipolar, BipolarSpec, ChannelGain, Depletion, DepletionSpec, DiodeModel, JunctionDiode, Mosfet,
-    MosfetSpec, PerVolt, Polarity, SaturationLaw, ThermodynamicTemperature,
-};
+use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, ThermodynamicTemperature};
 use crate::{
-    Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
-    ElectricalImpedance, Time, TranSpec, Transient,
+    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, TranSpec, Transient,
 };
 use electra_ac::Complex64;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const ROOM_K: f64 = 300.15;
 const CELSIUS_OFFSET: f64 = 273.15;
-const MAX_SUBCKT_DEPTH: usize = 32;
+/// Deepest nesting of files and of subcircuits.
+const MAX_DEPTH: usize = 32;
+/// Most parts and instances of a flat deck.
+const MAX_PARTS: usize = 500_000;
 
-#[derive(Clone, Debug)]
-enum ModelKind {
-    Diode,
-    Npn,
-    Pnp,
-    Nmos,
-    Pmos,
-}
-
-#[derive(Clone, Debug)]
-struct RawModel {
-    line: usize,
-    kind: ModelKind,
-    params: HashMap<String, f64>,
-}
-
+/// A device with its nodes and its place in the list of models of its kind.
 enum DeviceSpec {
     Diode {
         name: String,
@@ -84,22 +75,23 @@ pub struct NonlinearDeck {
     bipolars: Vec<Bipolar>,
     mosfets: Vec<Mosfet>,
     devices: Vec<DeviceSpec>,
+    /// A device and the parameter whose charge its model leaves out.
+    uncharged: Option<(String, &'static str)>,
 }
 
 /// Parse a SPICE nonlinear deck from text.
 pub fn parse_nonlinear(text: &str) -> Result<NonlinearDeck, ParseError> {
-    NonlinearDeck::parse_with_base(text, None)
+    NonlinearDeck::read(text, None)
 }
 
-/// Parse a SPICE nonlinear deck from a file path, resolving `.include` relative to it.
+/// Parse a SPICE nonlinear deck from a file path, which `.include` paths are relative to.
 pub fn parse_nonlinear_file(path: impl AsRef<Path>) -> Result<NonlinearDeck, FileError> {
     let path = path.as_ref();
     let text = fs::read_to_string(path).map_err(|err| FileError {
         path: path.to_path_buf(),
         error: ParseError::new(1, err.to_string()),
     })?;
-    let base_dir = path.parent();
-    NonlinearDeck::parse_with_base(&text, base_dir).map_err(|error| FileError {
+    NonlinearDeck::read(&text, Some(path)).map_err(|error| FileError {
         path: path.to_path_buf(),
         error,
     })
@@ -124,1005 +116,1074 @@ fn nonlinear_title(text: &str) -> Option<&str> {
     None
 }
 
-/// Whether a deck contains cards handled only by [`parse_nonlinear`] (`.model`, `D`/`Q`/`M`/`B`,
-/// `.options`, `.param`, `.temp`, or `.ac`).
-pub fn looks_nonlinear(text: &str) -> bool {
-    let skip_first = nonlinear_title(text).is_some();
-    let mut in_control = false;
-    let mut has_hierarchy = false;
-    let mut has_nonlinear = false;
-    let mut has_param = false;
-    for (idx, raw) in text.lines().enumerate() {
-        if skip_first && idx == 0 {
-            continue;
-        }
-        let trimmed = super::code(raw);
-        if trimmed.is_empty() || trimmed.starts_with('*') {
-            continue;
-        }
-        let Some(head) = trimmed.split_whitespace().next() else {
-            continue;
-        };
-        if head.eq_ignore_ascii_case(".control") {
-            in_control = true;
-            continue;
-        }
-        if head.eq_ignore_ascii_case(".endc") {
-            in_control = false;
-            continue;
-        }
-        if in_control {
-            if head.eq_ignore_ascii_case("ac") {
-                has_nonlinear = true;
-            }
-            continue;
-        }
-        if head.eq_ignore_ascii_case(".include") || head.eq_ignore_ascii_case(".subckt") {
-            has_hierarchy = true;
-            continue;
-        }
-        if head.eq_ignore_ascii_case(".param") {
-            has_param = true;
-            continue;
-        }
-        if head.eq_ignore_ascii_case(".model")
-            || head.eq_ignore_ascii_case(".options")
-            || head.eq_ignore_ascii_case(".option")
-            || head.eq_ignore_ascii_case(".temp")
-            || head.eq_ignore_ascii_case(".ac")
-        {
-            has_nonlinear = true;
-            continue;
-        }
-        if !head.starts_with('.')
-            && !head.starts_with('+')
-            && let Some(b'D' | b'Q' | b'M' | b'B') =
-                head.as_bytes().first().map(u8::to_ascii_uppercase)
-        {
-            has_nonlinear = true;
-        }
-    }
-    has_nonlinear || (!has_hierarchy && has_param)
-}
-
-#[derive(Clone, Debug)]
-struct SubcktDef {
-    ports: Vec<String>,
-    params: Vec<(String, String)>,
-    body: Vec<(usize, String)>,
-    subckts: HashMap<String, SubcktDef>,
-}
-
-fn strip_quotes(s: &str) -> &str {
-    s.trim()
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| {
-            s.trim()
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
+/// Whether a card holds arithmetic or a parameter without a unit, neither of which the typed
+/// `.param` values of the linear reader have.
+fn computes(card: &str) -> bool {
+    let operator = |text: &str| {
+        // The sign of a number or of its exponent is no operator.
+        let mut before = 'e';
+        text.trim().chars().any(|c| {
+            let sign = matches!(c, '+' | '-') && !matches!(before, 'e' | 'E');
+            before = c;
+            sign || matches!(c, '*' | '/' | '^' | '(' | '{')
         })
-        .unwrap_or(s.trim())
+    };
+    let mut braced = card.split('{').skip(1).filter_map(|s| s.split('}').next());
+    let bare = |body: &str| {
+        let words = body.split_whitespace();
+        words.clone().count() == 0
+            || words
+                .map(|word| word.split_once('='))
+                .any(|pair| pair.is_none_or(|(_, value)| Value::literal(value).is_err()))
+    };
+    braced.any(operator) || strip_directive(card, ".param").is_some_and(bare)
 }
 
-fn expand_includes(
+/// Whether only [`parse_nonlinear`] reads a deck: one with `.model`, `D`, `Q`, `M`, `B`,
+/// `.options`, `.temp`, `.ac`, arithmetic or parameters without a unit.
+pub fn looks_nonlinear(text: &str) -> bool {
+    let titled = nonlinear_title(text).is_some();
+    cards_look_nonlinear(text.lines().skip(usize::from(titled)).map(super::code))
+}
+
+/// Whether only [`parse_nonlinear_file`] reads a deck with the files that it includes, see
+/// [`looks_nonlinear`].
+pub fn file_looks_nonlinear(path: impl AsRef<Path>) -> std::io::Result<bool> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)?;
+    let mut lines = Vec::new();
+    let mut open: Vec<PathBuf> = fs::canonicalize(path).into_iter().collect();
+    let titled = nonlinear_title(&text).is_some();
+    // Both readers report a file that is missing or includes itself.
+    let whole = gather(&text, titled, Some(path), None, &mut open, &mut lines);
+    Ok(looks_nonlinear(&text)
+        || whole.is_ok() && cards_look_nonlinear(lines.iter().map(|line| &*line.text)))
+}
+
+fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
+    let mut in_control = false;
+    let mut found = false;
+    for card in cards {
+        let Some(head) = card.split_whitespace().next() else {
+            continue;
+        };
+        let is = |names: &[&str]| names.iter().any(|name| head.eq_ignore_ascii_case(name));
+        if head.starts_with('*') {
+            continue;
+        }
+        if is(&[".control", ".endc"]) {
+            in_control = is(&[".control"]);
+        } else if in_control {
+            found |= is(&["ac", "option", "options"]);
+        } else {
+            found |= is(&[".model", ".options", ".option", ".temp", ".ac"])
+                || head.starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b'])
+                || computes(card);
+        }
+    }
+    found
+}
+
+/// Commands of a `.control` block that show or store results, or start the analyses that
+/// the block or the deck states.
+const COMMANDS: [&str; 20] = [
+    "op",
+    "set",
+    "unset",
+    "wrdata",
+    "write",
+    "save",
+    "let",
+    "plot",
+    "print",
+    "run",
+    "quit",
+    "echo",
+    "end",
+    "linearize",
+    "setplot",
+    "setscale",
+    "destroy",
+    "display",
+    "listing",
+    "version",
+];
+
+/// Directives that show or store results.
+const SHOWS: [&str; 5] = [".print", ".plot", ".save", ".probe", ".width"];
+
+/// Options of the numerical methods of SPICE, which have no counterpart in these solvers.
+const METHOD_OPTIONS: [&str; 26] = [
+    "chgtol",
+    "trtol",
+    "itl3",
+    "itl4",
+    "itl5",
+    "itl6",
+    "method",
+    "maxord",
+    "xmu",
+    "pivtol",
+    "pivrel",
+    "gminsteps",
+    "srcsteps",
+    "numdgt",
+    "noacct",
+    "acct",
+    "list",
+    "node",
+    "nomod",
+    "nopage",
+    "opts",
+    "post",
+    "interp",
+    "savecurrents",
+    "noopiter",
+    "klu",
+];
+
+/// Temperatures and tolerances that `.options` and `.temp` set.
+struct Settings {
+    solver: NewtonOptions,
+    /// Temperature of the circuit and reference of the models in °C.
+    celsius: [Option<f64>; 2],
+}
+
+impl Settings {
+    fn temperature(&mut self, at: usize, celsius: f64) -> Result<(), String> {
+        if !(celsius.is_finite() && celsius > -CELSIUS_OFFSET) {
+            return Err("a temperature must be above -273.15 C".into());
+        }
+        if self.celsius[at].replace(celsius).is_some() {
+            return Err("the temperature is given twice".into());
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, rest: &str, params: &Params<'_>) -> Result<(), String> {
+        for word in rest.split_whitespace() {
+            let (name, value) = word
+                .split_once('=')
+                .map_or((word, None), |(name, value)| (name, Some(value)));
+            let name = name.to_ascii_lowercase();
+            if METHOD_OPTIONS.contains(&name.as_str()) {
+                continue;
+            }
+            let value = value.ok_or_else(|| format!("option '{name}' is not supported"))?;
+            let value = params.eval_token(value)?;
+            if name != "temp" && name != "tnom" && !(value.is_finite() && value > 0.) {
+                return Err(format!("option '{name}' must be positive"));
+            }
+            match name.as_str() {
+                "temp" => self.temperature(0, value)?,
+                "tnom" => self.temperature(1, value)?,
+                "gmin" => self.solver.leakage = ElectricConductance::from_base(value),
+                "reltol" => self.solver.relative = Dimensionless::from_base(value),
+                "abstol" => self.solver.current_absolute = ElectricCurrent::from_base(value),
+                "vntol" => self.solver.voltage_absolute = ElectricPotential::from_base(value),
+                "itl1" | "itl2" => {
+                    self.solver.max_iterations = self.solver.max_iterations.max(value as usize);
+                }
+                _ => return Err(format!("option '{name}' is not supported")),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Requests for one kind of analysis: that of a directive, and that of a `.control` block,
+/// which has precedence.
+#[derive(Default)]
+struct Request([Option<Line>; 2]);
+
+impl Request {
+    fn put(&mut self, control: bool, origin: &Origin, rest: &str) -> Result<(), String> {
+        let line = Line {
+            origin: origin.clone(),
+            text: rest.into(),
+        };
+        if self.0[usize::from(control)].replace(line).is_some() {
+            return Err("one deck can hold one analysis of a kind".into());
+        }
+        Ok(())
+    }
+
+    fn take(self) -> Option<Line> {
+        let [directive, control] = self.0;
+        control.or(directive)
+    }
+}
+
+/// Where a card comes from: a line of the root file, and the place inside an included file.
+#[derive(Clone, Debug)]
+struct Origin {
+    line: usize,
+    file: String,
+}
+
+impl Origin {
+    /// Name of the line for a message about another one.
+    fn place(&self) -> String {
+        match self.file.trim_end_matches([':', ' ']) {
+            "" => format!("line {}", self.line),
+            inside => inside.into(),
+        }
+    }
+
+    fn error(&self, message: impl std::fmt::Display) -> ParseError {
+        ParseError::new(self.line, format!("{}{message}", self.file))
+    }
+}
+
+/// A card without its comment, joined with its continuation lines.
+#[derive(Clone, Debug)]
+struct Line {
+    origin: Origin,
+    text: String,
+}
+
+/// Read the cards of a file and of the files that it includes.
+fn gather(
     text: &str,
-    base_dir: Option<&Path>,
-    skip_title: bool,
-    visited: &mut HashSet<PathBuf>,
-    depth: usize,
-) -> Result<String, ParseError> {
-    if depth > MAX_SUBCKT_DEPTH {
-        return Err(ParseError::new(1, ".include recursion depth exceeded"));
-    }
-    let mut out = String::with_capacity(text.len());
-    for (idx, raw) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        if skip_title && idx == 0 {
-            continue;
-        }
-        let code = super::code(raw);
-        if let Some(rest) = strip_directive(code, ".include") {
-            let target = strip_quotes(rest);
-            if target.is_empty() {
-                return Err(ParseError::new(line_no, ".include expects a file path"));
-            }
-            let path = match base_dir {
-                Some(dir) => dir.join(target),
-                None => PathBuf::from(target),
-            };
-            let canon = fs::canonicalize(&path)
-                .map_err(|e| ParseError::new(line_no, format!(".include '{target}': {e}")))?;
-            if !visited.insert(canon.clone()) {
-                return Err(ParseError::new(
-                    line_no,
-                    format!("cyclic .include '{target}'"),
-                ));
-            }
-            let included = fs::read_to_string(&canon)
-                .map_err(|e| ParseError::new(line_no, format!(".include '{target}': {e}")))?;
-            let nested = expand_includes(&included, canon.parent(), false, visited, depth + 1)?;
-            visited.remove(&canon);
-            out.push_str(&nested);
-            out.push('\n');
-            continue;
-        }
-        out.push_str(raw);
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-fn needs_subckt_expansion(text: &str) -> bool {
-    text.lines().any(|raw| {
-        let t = super::code(raw);
-        if t.is_empty() || t.starts_with('*') {
-            return false;
-        }
-        let Some(head) = t.split_whitespace().next() else {
-            return false;
-        };
-        head.eq_ignore_ascii_case(".subckt")
-            || head.eq_ignore_ascii_case(".include")
-            || (!head.starts_with('.')
-                && !head.starts_with('+')
-                && head.as_bytes().first().map(u8::to_ascii_uppercase) == Some(b'X'))
-    })
-}
-
-type SubcktHeader = (String, Vec<String>, Vec<(String, String)>);
-type SubcktScope = (Vec<(usize, String)>, HashMap<String, SubcktDef>);
-
-struct FlattenCtx<'a> {
-    prefix: &'a str,
-    port_map: &'a HashMap<String, String>,
-    model_map: &'a HashMap<String, String>,
-    env_params: &'a Params,
-    depth: usize,
-}
-
-fn parse_subckt_header(rest: &str) -> Result<SubcktHeader, String> {
-    let mut tokens = rest.split_whitespace().peekable();
-    let name = tokens
-        .next()
-        .ok_or_else(|| ".subckt expects a name".to_owned())?
-        .to_ascii_lowercase();
-    let mut ports = Vec::new();
-    let mut params = Vec::new();
-    let mut in_params = false;
-    for tok in tokens {
-        if tok.eq_ignore_ascii_case("params:") {
-            in_params = true;
-            continue;
-        }
-        if let Some((k, v)) = tok.split_once('=') {
-            params.push((k.to_ascii_lowercase(), strip_braces(v).to_owned()));
-            in_params = true;
-        } else if !in_params {
-            ports.push(tok.to_ascii_lowercase());
-        } else {
-            return Err(format!(".subckt '{name}': unexpected token '{tok}'"));
-        }
-    }
-    Ok((name, ports, params))
-}
-
-fn strip_braces(s: &str) -> &str {
-    let t = s.trim();
-    t.strip_prefix('{')
-        .and_then(|v| v.strip_suffix('}'))
-        .unwrap_or(t)
-}
-
-fn is_global_node(node: &str) -> bool {
-    node == "0" || node.eq_ignore_ascii_case("gnd")
-}
-
-fn map_subckt_node(node: &str, prefix: &str, port_map: &HashMap<String, String>) -> String {
-    let low = node.to_ascii_lowercase();
-    if is_global_node(&low) {
-        return "0".to_owned();
-    }
-    if let Some(mapped) = port_map.get(&low) {
-        return mapped.clone();
-    }
-    format!("{prefix}/{node}")
-}
-
-fn collect_subckts(cards: &[(usize, String)]) -> Result<SubcktScope, ParseError> {
-    let mut top = Vec::new();
-    let mut defs = HashMap::new();
-    let mut i = 0usize;
-    while i < cards.len() {
-        let (line, ref card) = cards[i];
-        if let Some(rest) = strip_directive(card, ".subckt") {
-            let (name, ports, params) =
-                parse_subckt_header(rest).map_err(|m| ParseError::new(line, m))?;
-            let mut inner = Vec::new();
-            let mut depth = 1usize;
-            i += 1;
-            while i < cards.len() {
-                let (cl, ref ccard) = cards[i];
-                if strip_directive(ccard, ".subckt").is_some() {
-                    depth += 1;
-                    inner.push((cl, ccard.clone()));
-                } else if strip_directive(ccard, ".ends").is_some()
-                    || ccard.eq_ignore_ascii_case(".ends")
-                {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                    inner.push((cl, ccard.clone()));
-                } else {
-                    inner.push((cl, ccard.clone()));
-                }
-                i += 1;
-            }
-            if depth != 0 {
-                return Err(ParseError::new(
-                    line,
-                    format!("unterminated .subckt '{name}'"),
-                ));
-            }
-            let (body, subckts) = collect_subckts(&inner)?;
-            defs.insert(
-                name,
-                SubcktDef {
-                    ports,
-                    params,
-                    body,
-                    subckts,
-                },
-            );
-            continue;
-        }
-        top.push((line, card.clone()));
-        i += 1;
-    }
-    Ok((top, defs))
-}
-
-fn flatten_subckts(
-    cards: &[(usize, String)],
-    defs_stack: &[&HashMap<String, SubcktDef>],
-    ctx: &FlattenCtx<'_>,
-    out: &mut Vec<String>,
+    titled: bool,
+    path: Option<&Path>,
+    parent: Option<&Origin>,
+    open: &mut Vec<PathBuf>,
+    out: &mut Vec<Line>,
 ) -> Result<(), ParseError> {
-    let FlattenCtx {
-        prefix,
-        port_map,
-        model_map,
-        env_params,
-        depth,
-    } = *ctx;
-    if depth > MAX_SUBCKT_DEPTH {
-        return Err(ParseError::new(1, "subcircuit recursion depth exceeded"));
-    }
-    // Collect local `.model` and `.param` declarations inside this scope first.
-    let mut local_models = model_map.clone();
-    let mut local_params = env_params.clone();
-    for (line, card) in cards {
-        if let Some(rest) = strip_directive(card, ".param") {
-            local_params
-                .parse_card(rest)
-                .map_err(|m| ParseError::new(*line, m))?;
-        } else if let Some(rest) = strip_directive(card, ".model")
-            && let Some(mname) = rest.split_whitespace().next()
-        {
-            let scoped = if prefix.is_empty() {
-                mname.to_owned()
-            } else {
-                format!("{prefix}/{mname}")
-            };
-            local_models.insert(mname.to_ascii_lowercase(), scoped);
-        }
-    }
-    let scope_name = |name: &str| -> String {
-        if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        }
+    let shown = path.map(|p| p.display().to_string()).unwrap_or_default();
+    // An error inside an included file names the line that includes it, and its own.
+    let origin = |line: usize| match parent {
+        None => Origin {
+            line,
+            file: String::new(),
+        },
+        Some(root) => Origin {
+            line: root.line,
+            file: format!("{shown}:{line}: "),
+        },
     };
-    let map_node = |n: &str| -> String {
-        if prefix.is_empty() {
-            n.to_owned()
-        } else {
-            map_subckt_node(n, prefix, port_map)
-        }
-    };
-    let map_model = |m: &str| -> String {
-        local_models
-            .get(&m.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_else(|| m.to_owned())
-    };
-    for &(line, ref card) in cards {
-        if card.eq_ignore_ascii_case(".end")
-            || card.eq_ignore_ascii_case(".control")
-            || card.eq_ignore_ascii_case(".endc")
-        {
-            out.push(card.clone());
-            continue;
-        }
-        if strip_directive(card, ".param").is_some() {
-            if prefix.is_empty() {
-                out.push(card.clone());
-            }
-            continue;
-        }
-        if let Some(rest) = strip_directive(card, ".model") {
-            let mut words = rest.split_whitespace();
-            let Some(mname) = words.next() else {
-                return Err(ParseError::new(line, ".model expects a name"));
-            };
-            let remainder: String = words.collect::<Vec<_>>().join(" ");
-            let scoped = map_model(mname);
-            out.push(format!(".model {scoped} {remainder}"));
-            continue;
-        }
-        if card.starts_with('.') {
-            out.push(card.clone());
-            continue;
-        }
-        let words: Vec<&str> = card.split_whitespace().collect();
-        let Some(&name) = words.first() else {
+    let cards = Cards::read(text, titled).map_err(|e| origin(e.line).error(e.message))?;
+    for (line, card) in cards.iter() {
+        let origin = origin(line);
+        let Some(name) = strip_directive(card, ".include") else {
+            out.push(Line {
+                origin,
+                text: card.into(),
+            });
             continue;
         };
-        let lead = name.as_bytes()[0].to_ascii_uppercase();
-        if lead == b'X' {
-            // Split positional nodes + subckt name from trailing `k=v` overrides.
-            let mut pos_args = Vec::new();
-            let mut overrides = Vec::new();
-            let mut saw_param = false;
-            for &tok in &words[1..] {
-                if tok.eq_ignore_ascii_case("params:") {
-                    saw_param = true;
-                    continue;
-                }
-                if let Some((k, v)) = tok.split_once('=') {
-                    let val = local_params
-                        .eval_token(v)
-                        .map_err(|m| ParseError::new(line, m))?;
-                    overrides.push((k.to_ascii_lowercase(), val));
-                    saw_param = true;
-                } else if !saw_param {
-                    pos_args.push(tok);
-                } else {
-                    return Err(ParseError::new(
-                        line,
-                        format!("{name}: unexpected token '{tok}'"),
-                    ));
-                }
-            }
-            let Some(&sub_name_raw) = pos_args.last() else {
-                return Err(ParseError::new(
-                    line,
-                    format!("{name}: missing subckt name"),
-                ));
-            };
-            let sub_key = sub_name_raw.to_ascii_lowercase();
-            let def = defs_stack
-                .iter()
-                .rev()
-                .find_map(|m| m.get(&sub_key))
-                .ok_or_else(|| {
-                    ParseError::new(line, format!("{name}: unknown subcircuit '{sub_name_raw}'"))
-                })?;
-            let call_nodes = &pos_args[..pos_args.len() - 1];
-            if call_nodes.len() != def.ports.len() {
-                return Err(ParseError::new(
-                    line,
-                    format!(
-                        "{name}: expected {} port(s) for '{sub_name_raw}', got {}",
-                        def.ports.len(),
-                        call_nodes.len()
-                    ),
-                ));
-            }
-            let mut child_ports = HashMap::new();
-            for (formal, &actual) in def.ports.iter().zip(call_nodes) {
-                child_ports.insert(formal.clone(), map_node(actual));
-            }
-            let mut child_params = local_params.clone();
-            for (pk, pv) in &def.params {
-                child_params.insert(pk, pv);
-            }
-            for (ok, ov) in overrides {
-                child_params.insert(&ok, &format!("{ov}"));
-            }
-            let child_prefix = scope_name(name);
-            let mut child_stack = defs_stack.to_vec();
-            child_stack.push(&def.subckts);
-            let child_ctx = FlattenCtx {
-                prefix: &child_prefix,
-                port_map: &child_ports,
-                model_map: &local_models,
-                env_params: &child_params,
-                depth: depth + 1,
-            };
-            flatten_subckts(&def.body, &child_stack, &child_ctx, out)?;
-            continue;
+        let name = name.trim_matches(['"', '\'']);
+        if name.is_empty() {
+            return Err(origin.error(".include expects a file"));
         }
-        if prefix.is_empty() {
-            out.push(card.clone());
-            continue;
+        let folder = path.and_then(Path::parent);
+        let target = folder.map_or_else(|| PathBuf::from(name), |folder| folder.join(name));
+        let read =
+            fs::canonicalize(&target).and_then(|full| Ok((fs::read_to_string(&full)?, full)));
+        let (text, full) = read.map_err(|e| origin.error(format!(".include '{name}': {e}")))?;
+        if open.contains(&full) || open.len() >= MAX_DEPTH {
+            return Err(origin.error(format!(".include '{name}' includes itself")));
         }
-        let scoped_name = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            let clean_prefix = prefix.replace('/', "_");
-            format!("{}_{clean_prefix}_{}", &name[..1], &name[1..])
-        };
-        match lead {
-            b'R' | b'C' | b'L' if words.len() >= 4 => {
-                let val = local_params
-                    .eval_token(words[3])
-                    .map_err(|m| ParseError::new(line, m))?;
-                let extra = words[4..].join(" ");
-                out.push(
-                    format!(
-                        "{scoped_name} {} {} {val} {extra}",
-                        map_node(words[1]),
-                        map_node(words[2])
-                    )
-                    .trim_end()
-                    .to_owned(),
-                );
-            }
-            b'D' if words.len() >= 4 => {
-                let rest = if let Some(a) = words.get(4) {
-                    let av = local_params
-                        .eval_token(a)
-                        .map_err(|m| ParseError::new(line, m))?;
-                    format!(" {av}")
-                } else {
-                    String::new()
-                };
-                out.push(format!(
-                    "{scoped_name} {} {} {}{rest}",
-                    map_node(words[1]),
-                    map_node(words[2]),
-                    map_model(words[3])
-                ));
-            }
-            b'Q' if words.len() >= 5 => {
-                let n1 = map_node(words[1]);
-                let n2 = map_node(words[2]);
-                let n3 = map_node(words[3]);
-                if local_models.contains_key(&words[4].to_ascii_lowercase()) {
-                    let rest = if let Some(a) = words.get(5) {
-                        let av = local_params
-                            .eval_token(a)
-                            .map_err(|m| ParseError::new(line, m))?;
-                        format!(" {av}")
-                    } else {
-                        String::new()
-                    };
-                    out.push(format!(
-                        "{scoped_name} {n1} {n2} {n3} {}{rest}",
-                        map_model(words[4])
-                    ));
-                } else if words.len() >= 6 {
-                    out.push(format!(
-                        "{scoped_name} {n1} {n2} {n3} {} {}",
-                        map_node(words[4]),
-                        map_model(words[5])
-                    ));
-                } else {
-                    out.push(format!(
-                        "{scoped_name} {n1} {n2} {n3} {}",
-                        map_model(words[4])
-                    ));
-                }
-            }
-            b'M' if words.len() >= 6 => {
-                let mut rest_parts = Vec::new();
-                for &tok in &words[6..] {
-                    if let Some((k, v)) = tok.split_once('=') {
-                        let ev = local_params
-                            .eval_token(v)
-                            .map_err(|m| ParseError::new(line, m))?;
-                        rest_parts.push(format!("{k}={ev}"));
-                    } else {
-                        rest_parts.push(tok.to_owned());
-                    }
-                }
-                let tail = if rest_parts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", rest_parts.join(" "))
-                };
-                out.push(format!(
-                    "{scoped_name} {} {} {} {} {}{tail}",
-                    map_node(words[1]),
-                    map_node(words[2]),
-                    map_node(words[3]),
-                    map_node(words[4]),
-                    map_model(words[5])
-                ));
-            }
-            b'B' if words.len() >= 4 => {
-                let rhs_joined = words[3..].join(" ");
-                let (kind_ch, expr_s) =
-                    parse_behavioral_rhs(&rhs_joined).map_err(|m| ParseError::new(line, m))?;
-                let mut expr = BehavioralExpr::parse_with_params(expr_s, &local_params)
-                    .map_err(|m| ParseError::new(line, m))?;
-                expr.rewrite_nodes(|n| map_node(n));
-                out.push(format!(
-                    "{scoped_name} {} {} {kind_ch}={}",
-                    map_node(words[1]),
-                    map_node(words[2]),
-                    expr.format_expr()
-                ));
-            }
-            b'V' | b'I' if words.len() >= 4 => {
-                let mut rewritten_args = Vec::new();
-                for &tok in &words[3..] {
-                    if tok.contains('{') {
-                        let v = local_params
-                            .eval_token(tok)
-                            .map_err(|m| ParseError::new(line, m))?;
-                        rewritten_args.push(format!("{v}"));
-                    } else {
-                        rewritten_args.push(tok.to_owned());
-                    }
-                }
-                out.push(format!(
-                    "{scoped_name} {} {} {}",
-                    map_node(words[1]),
-                    map_node(words[2]),
-                    rewritten_args.join(" ")
-                ));
-            }
-            b'E' | b'G' if words.len() >= 6 => {
-                let val = local_params
-                    .eval_token(words[5])
-                    .map_err(|m| ParseError::new(line, m))?;
-                out.push(format!(
-                    "{scoped_name} {} {} {} {} {val}",
-                    map_node(words[1]),
-                    map_node(words[2]),
-                    map_node(words[3]),
-                    map_node(words[4])
-                ));
-            }
-            _ => {
-                out.push(format!("{scoped_name} {}", words[1..].join(" ")));
-            }
-        }
+        open.push(full);
+        gather(&text, false, Some(&target), Some(&origin), open, out)?;
+        open.pop();
     }
     Ok(())
 }
 
-fn parse_behavioral_rhs(rhs: &str) -> Result<(char, &str), String> {
-    let trimmed = rhs.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("I=")
-        .or_else(|| trimmed.strip_prefix("i="))
-    {
-        Ok(('I', rest))
-    } else if let Some(rest) = trimmed
-        .strip_prefix("V=")
-        .or_else(|| trimmed.strip_prefix("v="))
-    {
-        Ok(('V', rest))
+/// Definition of a subcircuit, with those inside it.
+#[derive(Debug)]
+struct Subcircuit {
+    origin: Origin,
+    ports: Vec<String>,
+    /// Defaults of its parameters.
+    defaults: expr::Definitions,
+    body: Vec<Line>,
+    inner: Definitions,
+}
+
+type Definitions = HashMap<String, Subcircuit>;
+
+/// Separate the subcircuits of a scope from its other cards.
+fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
+    let (mut rest, mut found) = (Vec::new(), Definitions::new());
+    let mut lines = lines.into_iter();
+    while let Some(line) = lines.next() {
+        let Some(header) = strip_directive(&line.text, ".subckt") else {
+            rest.push(line);
+            continue;
+        };
+        let header = tighten(header);
+        let mut words = fields(&header)
+            .into_iter()
+            .filter(|word| !word.eq_ignore_ascii_case("params:"));
+        let name = words
+            .next()
+            .ok_or_else(|| line.origin.error(".subckt expects a name"))?;
+        let name = name.to_ascii_lowercase();
+        let (mut ports, mut defaults) = (Vec::new(), Vec::new());
+        for word in words {
+            match word.split_once('=') {
+                Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+                    defaults.push((name.to_ascii_lowercase(), value.into()));
+                }
+                Some(_) => return Err(line.origin.error(format!("unexpected field '{word}'"))),
+                None if defaults.is_empty() => ports.push(word.to_ascii_lowercase()),
+                None => return Err(line.origin.error(format!("unexpected field '{word}'"))),
+            }
+        }
+        let distinct: HashSet<&String> = ports.iter().collect();
+        if distinct.len() != ports.len() {
+            return Err(line.origin.error("the ports must be distinct"));
+        }
+        let (origin, mut body, mut depth) = (line.origin, Vec::new(), 1);
+        for inner in lines.by_ref() {
+            if strip_directive(&inner.text, ".subckt").is_some() {
+                depth += 1;
+            } else if strip_directive(&inner.text, ".ends").is_some() {
+                depth -= 1;
+            }
+            if depth == 0 {
+                break;
+            }
+            body.push(inner);
+        }
+        if depth != 0 {
+            return Err(origin.error(format!("unterminated .subckt '{name}'")));
+        }
+        let (body, inner) = define(body)?;
+        let definition = Subcircuit {
+            origin: origin.clone(),
+            ports,
+            defaults,
+            body,
+            inner,
+        };
+        if found.insert(name.clone(), definition).is_some() {
+            return Err(origin.error(format!("duplicate subcircuit '{name}'")));
+        }
+    }
+    Ok((rest, found))
+}
+
+fn ground(node: &str) -> bool {
+    node == "0" || node.eq_ignore_ascii_case("gnd")
+}
+
+/// What one level of nested definitions declares.
+#[derive(Clone)]
+struct Level<'d> {
+    definitions: &'d Definitions,
+    /// Full name of every model.
+    models: Rc<HashMap<String, String>>,
+}
+
+/// Names that are valid in the deck or in one instance of a subcircuit.
+///
+/// Subcircuits and models come from the place of the definition, but values of parameters
+/// from the instance, as in ngspice.
+struct Scope<'d, 'o> {
+    /// Path of the instance, empty for the deck.
+    path: String,
+    ports: HashMap<String, String>,
+    params: Params<'o>,
+    /// From the outermost level to the innermost.
+    levels: Vec<Level<'d>>,
+}
+
+impl Scope<'_, '_> {
+    /// Full name of a part. Its first letter must stay the first, because it tells its kind.
+    fn part(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            return name.into();
+        }
+        match name.split_at_checked(1) {
+            Some((kind, rest)) => format!("{kind}_{}_{rest}", self.path.replace('/', "_")),
+            None => name.into(),
+        }
+    }
+
+    fn model(&self, name: &str) -> Option<&String> {
+        let name = name.to_ascii_lowercase();
+        self.levels
+            .iter()
+            .rev()
+            .find_map(|level| level.models.get(&name))
+    }
+}
+
+/// Read `I=expression` or `V=expression`.
+fn behavioral(text: &str, params: &Params<'_>) -> Result<(char, BehavioralExpr), String> {
+    let (kind, expression) = text
+        .split_once('=')
+        .ok_or("a B source expects I=expression or V=expression")?;
+    let kind = match kind.trim() {
+        "I" | "i" => 'I',
+        "V" | "v" => 'V',
+        other => return Err(format!("a B source has no '{other}'")),
+    };
+    Ok((kind, BehavioralExpr::parse_with_params(expression, params)?))
+}
+
+/// Put the values of `{expr}` in place, and remove the space around `=`.
+fn expand(card: &str, params: &Params<'_>) -> Result<String, String> {
+    let mut out = String::with_capacity(card.len());
+    let mut rest = card;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let mut depth = 0_usize;
+        let close = rest[open..].char_indices().find(|&(_, c)| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let close = open + close.ok_or("unterminated '{'")?.0;
+        let value = params.eval(&rest[open + 1..close])?;
+        write!(out, "{value:e}").map_err(|e| e.to_string())?;
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(tighten(&out))
+}
+
+/// Fields of a card. Those in braces can hold spaces.
+fn fields(card: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut found) = (0_usize, None, Vec::new());
+    for (at, c) in card.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if c.is_whitespace() && depth == 0 {
+            found.extend(start.take().map(|start| &card[start..at]));
+        } else {
+            start.get_or_insert(at);
+        }
+    }
+    found.extend(start.map(|start| &card[start..]));
+    found
+}
+
+/// Remove the space around `=`.
+fn tighten(card: &str) -> String {
+    let parts: Vec<&str> = card.split('=').map(str::trim).collect();
+    parts.join("=")
+}
+
+/// Excitation of the AC part of a V or I card.
+fn excitation(kind: u8, words: &str) -> Result<Option<AcExcitation>, String> {
+    let unit = if kind == b'V' {
+        Unit::Volt
     } else {
-        Err("behavioral source B expects I=<expr> or V=<expr>".into())
+        Unit::Ampere
+    };
+    // The nodes come before the values. The linear reader reports missing ones.
+    let mut fields = words.split_whitespace();
+    let (Some(_), Some(_), Some(_)) = (fields.next(), fields.next(), fields.clone().next()) else {
+        return Ok(None);
+    };
+    Ok(Source::read(fields, unit)?.phasor.map(|(size, degrees)| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let phasor = Complex64::new(size * cos, size * sin);
+        if kind == b'V' {
+            AcExcitation::Voltage(ElectricPotential::from_base(phasor))
+        } else {
+            AcExcitation::Current(ElectricCurrent::from_base(phasor))
+        }
+    }))
+}
+
+/// A device card whose model waits for the temperatures of the whole deck.
+struct Device {
+    origin: Origin,
+    name: String,
+    nodes: Vec<String>,
+    model: String,
+    arguments: Arguments,
+}
+
+/// Parts of the flat deck.
+#[derive(Default)]
+struct Parts {
+    models: HashMap<String, Card>,
+    devices: Vec<Device>,
+    behavioral: Vec<DeviceSpec>,
+    linear: Vec<Line>,
+    sources: Vec<(Box<str>, AcExcitation)>,
+    names: HashSet<String>,
+    instances: usize,
+    /// Nodes of the deck that could have the name of an inner node, and the inner nodes.
+    written: HashMap<String, Origin>,
+    inner: HashSet<String>,
+}
+
+impl Parts {
+    /// Parameters of a scope, each of which can stand after its use. The body of a subcircuit
+    /// has precedence over the defaults of its header, which can use the names of the body.
+    fn params<'o>(
+        outer: Option<&'o Params<'o>>,
+        given: HashMap<String, f64>,
+        header: Option<&Subcircuit>,
+        lines: &[Line],
+    ) -> Result<Params<'o>, ParseError> {
+        let (mut entries, mut origins) = (Vec::new(), Vec::new());
+        if let Some(header) = header {
+            entries.extend(header.defaults.iter().cloned());
+            origins.resize(entries.len(), &header.origin);
+        }
+        for Line { origin, text } in lines {
+            if let Some(rest) = strip_directive(text, ".param") {
+                entries.extend(expr::definitions(rest).map_err(|e| origin.error(e))?);
+                origins.resize(entries.len(), origin);
+            }
+        }
+        Params::new(outer, given, &entries)
+            .map_err(|(at, e)| origins[at].error(format!("parameter '{}': {e}", entries[at].0)))
+    }
+
+    /// Read the models of a scope. Gives their full names.
+    fn declare(
+        &mut self,
+        path: &str,
+        params: &Params<'_>,
+        lines: &[Line],
+    ) -> Result<Rc<HashMap<String, String>>, ParseError> {
+        let mut own = HashMap::new();
+        for Line { origin, text } in lines {
+            let Some(rest) = strip_directive(text, ".model") else {
+                continue;
+            };
+            let read = expand(rest, params).and_then(|r| Card::read(&r, params, origin.place()));
+            let (name, card) = read.map_err(|e| origin.error(format!(".model: {e}")))?;
+            let full = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path}/{name}").to_ascii_lowercase()
+            };
+            if self.models.insert(full.clone(), card).is_some() {
+                return Err(origin.error(format!("duplicate model '{full}'")));
+            }
+            own.insert(name, full);
+        }
+        Ok(Rc::new(own))
+    }
+
+    /// Full name of a node.
+    fn node(&mut self, scope: &Scope<'_, '_>, origin: &Origin, name: &str) -> String {
+        if scope.path.is_empty() {
+            if name.contains(['/', '#']) {
+                let entry = self.written.entry(name.to_ascii_lowercase());
+                entry.or_insert_with(|| origin.clone());
+            }
+            return name.into();
+        }
+        if ground(name) {
+            return "0".into();
+        }
+        if let Some(outer) = scope.ports.get(&name.to_ascii_lowercase()) {
+            return outer.clone();
+        }
+        let full = format!("{}/{name}", scope.path);
+        self.inner.insert(full.to_ascii_lowercase());
+        full
+    }
+
+    /// Refuse a node of the deck with the name of one inside a subcircuit or a transistor,
+    /// because the two would be joined.
+    fn separate(&self) -> Result<(), ParseError> {
+        let mut written = self.written.iter();
+        match written.find(|(node, _)| self.inner.contains(*node)) {
+            Some((node, origin)) => Err(origin.error(format!(
+                "node '{node}' has the name of a node inside a part"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Place a part, or all parts of a subcircuit.
+    fn place(
+        &mut self,
+        scope: &Scope<'_, '_>,
+        origin: &Origin,
+        text: &str,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        let err = |message: String| origin.error(message);
+        self.instances += 1;
+        if self.instances > MAX_PARTS {
+            return Err(err(format!("the deck has more than {MAX_PARTS} parts")));
+        }
+        // The braces of a B source belong to its expression.
+        let card = if text.starts_with(['B', 'b']) {
+            Ok(tighten(text))
+        } else {
+            expand(text, &scope.params)
+        };
+        let card = card.map_err(err)?;
+        let words: Vec<&str> = card.split_whitespace().collect();
+        let label = *words.first().ok_or_else(|| err("expected a part".into()))?;
+        if label.starts_with('.') {
+            return Err(err(format!("unsupported directive '{label}'")));
+        }
+        if label.starts_with(['X', 'x']) {
+            return self.instance(scope, origin, &words, depth);
+        }
+        let name = scope.part(label);
+        if !self.names.insert(name.to_ascii_lowercase()) {
+            return Err(err(format!("duplicate element name '{name}'")));
+        }
+        self.part(scope, origin, &name, &words[1..])
+            .map_err(|e| err(format!("{name}: {e}")))
+    }
+
+    fn part(
+        &mut self,
+        scope: &Scope<'_, '_>,
+        origin: &Origin,
+        name: &str,
+        words: &[&str],
+    ) -> Result<(), String> {
+        let kind = name.as_bytes()[0].to_ascii_uppercase();
+        let count = match kind {
+            b'K' => 0,
+            b'Q' => 3,
+            b'M' | b'E' | b'G' => 4,
+            _ => 2,
+        };
+        let count = count.min(words.len());
+        let (nodes, rest) = words.split_at(count);
+        let mut nodes: Vec<String> = nodes
+            .iter()
+            .map(|node| self.node(scope, origin, node))
+            .collect();
+        match kind {
+            b'B' => {
+                let nodes = nodes
+                    .try_into()
+                    .map_err(|_| "expected Bname n+ n- I=expression or V=expression")?;
+                let (kind, mut expression) = behavioral(&rest.join(" "), &scope.params)?;
+                expression.rewrite_nodes(|node| self.node(scope, origin, node));
+                self.behavioral.push(DeviceSpec::Behavioral {
+                    name: name.into(),
+                    nodes,
+                    source: if kind == 'I' {
+                        BehavioralSource::Current(expression)
+                    } else {
+                        BehavioralSource::Voltage(expression)
+                    },
+                });
+                return Ok(());
+            }
+            b'D' | b'Q' | b'M' => {
+                let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
+                // A substrate node stands before the model of a bipolar transistor. It carries
+                // no direct current.
+                let substrate = kind == b'Q' && known(0).is_none() && known(1).is_some();
+                let at = usize::from(substrate);
+                let Some(word) = rest.get(at) else {
+                    return Err(match kind {
+                        b'D' => "expected Dname anode cathode model [area]",
+                        b'Q' => "expected Qname c b e [substrate] model [area]",
+                        _ => "expected Mname d g s b model [W=...] [L=...]",
+                    }
+                    .into());
+                };
+                let model = known(at).ok_or_else(|| format!("unknown model '{word}'"))?;
+                let found = self.models[model].kind;
+                let fits = match found {
+                    Kind::Diode => kind == b'D',
+                    Kind::Bipolar(_) => kind == b'Q',
+                    Kind::Mosfet(_) => kind == b'M',
+                };
+                if !fits {
+                    return Err(format!("model '{word}' is of another kind"));
+                }
+                self.devices.push(Device {
+                    origin: origin.clone(),
+                    name: name.into(),
+                    nodes,
+                    model: model.clone(),
+                    arguments: Arguments::read(&rest[at + 1..], found, &scope.params)?,
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+        // The branches that F, H and K name are parts of the same scope.
+        let branches = match kind {
+            b'F' | b'H' => 1,
+            b'K' => 2,
+            _ => 0,
+        };
+        nodes.extend(rest.iter().enumerate().map(|(at, word)| {
+            if at < branches {
+                scope.part(word)
+            } else {
+                (*word).into()
+            }
+        }));
+        let rest = nodes.join(" ");
+        if matches!(kind, b'V' | b'I') {
+            let found = excitation(kind, &rest)?;
+            self.sources.extend(found.map(|found| (name.into(), found)));
+        }
+        // The reader of the linear part reports what is missing.
+        self.linear.push(Line {
+            origin: origin.clone(),
+            text: format!("{name} {rest}"),
+        });
+        Ok(())
+    }
+
+    /// Place an instance `Xname node ... subcircuit [name=value ...]`.
+    fn instance(
+        &mut self,
+        scope: &Scope<'_, '_>,
+        origin: &Origin,
+        words: &[&str],
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        let name = words[0];
+        let err = |message: String| origin.error(format!("{name}: {message}"));
+        if depth >= MAX_DEPTH {
+            return Err(err("the subcircuits are nested too deeply".into()));
+        }
+        let (mut nodes, mut values) = (Vec::new(), HashMap::new());
+        for &word in &words[1..] {
+            if word.eq_ignore_ascii_case("params:") {
+                continue;
+            }
+            match word.split_once('=') {
+                Some((name, value)) => {
+                    let value = scope.params.eval_token(value).map_err(err)?;
+                    if values.insert(name.to_ascii_lowercase(), value).is_some() {
+                        return Err(err(format!("'{name}' is given twice")));
+                    }
+                }
+                None if values.is_empty() => nodes.push(word),
+                None => return Err(err(format!("unexpected field '{word}'"))),
+            }
+        }
+        let kind = nodes
+            .pop()
+            .ok_or_else(|| err("expected a subcircuit".into()))?;
+        let key = kind.to_ascii_lowercase();
+        let known = scope.levels.iter().enumerate().rev();
+        let found = known
+            .filter_map(|(at, level)| Some((at, level.definitions.get(&key)?)))
+            .next();
+        let (at, definition) = found.ok_or_else(|| err(format!("unknown subcircuit '{kind}'")))?;
+        if nodes.len() != definition.ports.len() {
+            let (want, got) = (definition.ports.len(), nodes.len());
+            return Err(err(format!(
+                "'{kind}' has {want} ports, but {got} nodes are given"
+            )));
+        }
+        let mut ports = HashMap::new();
+        for (port, node) in definition.ports.iter().zip(&nodes) {
+            let outer = self.node(scope, origin, node);
+            if ground(port) && !ground(&outer) {
+                return Err(err(format!(
+                    "port '{port}' is ground, but not node '{node}'"
+                )));
+            }
+            ports.insert(port.clone(), outer);
+        }
+        let declared = |name: &String| definition.defaults.iter().any(|(known, _)| known == name);
+        if let Some(name) = values.keys().find(|name| !declared(name)) {
+            return Err(err(format!("'{kind}' has no parameter '{name}'")));
+        }
+        let params = Self::params(
+            Some(&scope.params),
+            values,
+            Some(definition),
+            &definition.body,
+        )?;
+        let path = if scope.path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}/{name}", scope.path)
+        };
+        let mut levels = scope.levels[..=at].to_vec();
+        levels.push(Level {
+            definitions: &definition.inner,
+            models: self.declare(&path, &params, &definition.body)?,
+        });
+        let inside = Scope {
+            path,
+            ports,
+            params,
+            levels,
+        };
+        for Line { origin, text } in &definition.body {
+            let declares = |name| strip_directive(text, name).is_some();
+            if !declares(".param") && !declares(".model") {
+                self.place(&inside, origin, text, depth + 1)?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl NonlinearDeck {
-    /// Parse a SPICE deck containing linear cards, semiconductor `.model`/`D`/`Q`/`M`/`B` cards,
-    /// `.subckt`/`.ends`/`X`, `.param`/`{expr}`, `.temp`, `.ac`, `.tran`, `.dc`, `.options`, and `.control` blocks.
+    /// Parse a SPICE deck containing linear cards, `.model`/`D`/`Q`/`M`/`B` cards,
+    /// `.subckt`/`X`, `.include`, `.param`/`{expr}`, `.temp`, `.ac`, `.tran`, `.dc`,
+    /// `.options`, and `.control` blocks.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        Self::parse_with_base(text, None)
+        Self::read(text, None)
     }
 
-    fn parse_with_base(text: &str, base_dir: Option<&Path>) -> Result<Self, ParseError> {
-        let orig_title = nonlinear_title(text);
-        let mut visited = HashSet::new();
-        let expanded_includes =
-            expand_includes(text, base_dir, orig_title.is_some(), &mut visited, 0)?;
-        let deck_title = orig_title;
-        let working_text = if needs_subckt_expansion(&expanded_includes) {
-            let raw_cards = Cards::read(&expanded_includes, false)?;
-            let list: Vec<(usize, String)> =
-                raw_cards.iter().map(|(l, s)| (l, s.to_owned())).collect();
-            let (top, defs) = collect_subckts(&list)?;
-            let mut flat_lines = Vec::new();
-            let empty_ports = HashMap::new();
-            let empty_models = HashMap::new();
-            let empty_params = Params::default();
-            let root_ctx = FlattenCtx {
-                prefix: "",
-                port_map: &empty_ports,
-                model_map: &empty_models,
-                env_params: &empty_params,
-                depth: 0,
-            };
-            flatten_subckts(&top, &[&defs], &root_ctx, &mut flat_lines)?;
-            flat_lines.join("\n")
-        } else {
-            expanded_includes
+    fn read(text: &str, path: Option<&Path>) -> Result<Self, ParseError> {
+        let deck_title = nonlinear_title(text);
+        let mut lines = Vec::new();
+        let mut open: Vec<PathBuf> = path
+            .and_then(|p| fs::canonicalize(p).ok())
+            .into_iter()
+            .collect();
+        gather(
+            text,
+            deck_title.is_some(),
+            path,
+            None,
+            &mut open,
+            &mut lines,
+        )?;
+        let (lines, definitions) = define(lines)?;
+        let mut parts = Parts::default();
+        let params = Parts::params(None, HashMap::new(), None, &lines)?;
+        let models = parts.declare("", &params, &lines)?;
+        let scope = Scope {
+            path: String::new(),
+            ports: HashMap::new(),
+            params,
+            levels: vec![Level {
+                definitions: &definitions,
+                models,
+            }],
         };
-        let cards = Cards::read(&working_text, false)?;
-
-        let mut params = Params::default();
-        let mut models: HashMap<String, RawModel> = HashMap::new();
-        let mut pending_devices: Vec<(usize, String, Vec<String>)> = Vec::new();
-        let mut linear_lines: Vec<String> = Vec::new();
-        let mut ac_sources: Vec<(Box<str>, AcExcitation)> = Vec::new();
-        let mut seen_names: HashSet<String> = HashSet::new();
-
-        let mut temperature = ThermodynamicTemperature::from_base(ROOM_K);
-        let mut options = NewtonOptions::default();
-        let mut ac_directive: Option<AcSpec> = None;
-        let mut ac_control: Option<AcSpec> = None;
-        let mut dc_directive: Option<String> = None;
-        let mut dc_control: Option<String> = None;
-        let mut tran_directive: Option<String> = None;
-        let mut tran_control: Option<String> = None;
-        let mut in_control = false;
+        let params = &scope.params;
+        let mut settings = Settings {
+            solver: NewtonOptions::default(),
+            celsius: [None; 2],
+        };
+        let [mut dc, mut tran, mut ac] = [const { Request([const { None }; 2]) }; 3];
+        let mut control: Option<Origin> = None;
         let mut ended = false;
-
-        // First pass: collect `.param` definitions so forward references in expressions resolve.
-        for (line, card) in cards.iter() {
-            let err = |msg: String| ParseError::new(line, msg);
-            if let Some(rest) = strip_directive(card, ".param") {
-                params.parse_card(rest).map_err(err)?;
-            }
-        }
-
-        // Second pass: classify every card.
-        for (line, card) in cards.iter() {
-            let err = |msg: String| ParseError::new(line, msg);
+        for Line { origin, text: card } in &lines {
+            let err = |message: String| origin.error(message);
             if ended {
-                return Err(ParseError::new(line, "unexpected content after .end"));
+                return Err(err("unexpected content after .end".into()));
             }
-            if card.eq_ignore_ascii_case(".end") {
-                ended = true;
-                continue;
-            }
-            if in_control {
-                let mut words = card.split_whitespace();
-                let Some(word) = words.next() else {
-                    continue;
-                };
-                if word.eq_ignore_ascii_case(".endc") {
-                    in_control = false;
-                    continue;
-                }
-                if word.eq_ignore_ascii_case("dc") {
-                    let evaluated = eval_directive_tokens(words, &params).map_err(err)?;
-                    dc_control = Some(format!(".dc {}", evaluated.join(" ")));
-                    continue;
-                }
-                if word.eq_ignore_ascii_case("tran") {
-                    let evaluated = eval_directive_tokens(words, &params).map_err(err)?;
-                    tran_control = Some(format!(".tran {}", evaluated.join(" ")));
-                    continue;
-                }
-                if word.eq_ignore_ascii_case("ac") {
-                    let evaluated = eval_directive_tokens(words, &params).map_err(err)?;
-                    if evaluated.len() != 4 {
-                        return Err(err(
-                            "ac command expects: ac DEC|OCT|LIN NP FSTART FSTOP".into()
-                        ));
-                    }
-                    ac_control = Some(
-                        AcSpec::from_tokens(
-                            &evaluated[0],
-                            &evaluated[1],
-                            &evaluated[2],
-                            &evaluated[3],
-                        )
-                        .map_err(err)?,
-                    );
-                    continue;
-                }
-                if word.eq_ignore_ascii_case("op")
-                    || word.eq_ignore_ascii_case("set")
-                    || word.eq_ignore_ascii_case("wrdata")
-                    || word.eq_ignore_ascii_case("save")
-                    || word.eq_ignore_ascii_case("let")
-                    || word.eq_ignore_ascii_case("plot")
-                    || word.eq_ignore_ascii_case("print")
-                    || word.eq_ignore_ascii_case("run")
-                    || word.eq_ignore_ascii_case("quit")
-                    || word.eq_ignore_ascii_case("echo")
-                    || word.eq_ignore_ascii_case("alter")
-                    || word.eq_ignore_ascii_case("option")
-                    || word.eq_ignore_ascii_case("options")
-                    || word.eq_ignore_ascii_case("end")
-                {
-                    continue;
-                }
-                return Err(err(format!("unsupported .control command '{word}'")));
-            }
-            if card.eq_ignore_ascii_case(".control") {
-                in_control = true;
-                continue;
-            }
-            if strip_directive(card, ".param").is_some() {
-                continue;
-            }
-            if card.eq_ignore_ascii_case(".op") {
-                continue;
-            }
-            if let Some(rest) = strip_directive(card, ".temp") {
-                let mut words = rest.split_whitespace();
-                let Some(tok) = words.next() else {
-                    return Err(err(".temp expects a temperature in degrees Celsius".into()));
-                };
-                if words.next().is_some() {
-                    return Err(err(".temp expects a single value".into()));
-                }
-                let celsius = params.eval_token(tok).map_err(err)?;
-                let kelvin = celsius + CELSIUS_OFFSET;
-                if !(kelvin.is_finite() && kelvin > 0.) {
-                    return Err(err(".temp must be above absolute zero (-273.15 C)".into()));
-                }
-                temperature = ThermodynamicTemperature::from_base(kelvin);
-                continue;
-            }
-            if let Some(rest) =
-                strip_directive(card, ".options").or_else(|| strip_directive(card, ".option"))
+            if [".param", ".model"]
+                .iter()
+                .any(|name| strip_directive(card, name).is_some())
             {
-                parse_options(rest, &params, &mut options).map_err(err)?;
                 continue;
             }
-            if let Some(rest) = strip_directive(card, ".model") {
-                let (name, raw) = parse_model_card(line, rest, &params).map_err(err)?;
-                models.insert(name, raw);
-                continue;
-            }
-            if let Some(rest) = strip_directive(card, ".dc") {
-                let evaluated =
-                    eval_directive_tokens(rest.split_whitespace(), &params).map_err(err)?;
-                dc_directive = Some(format!(".dc {}", evaluated.join(" ")));
-                continue;
-            }
-            if let Some(rest) = strip_directive(card, ".tran") {
-                let evaluated =
-                    eval_directive_tokens(rest.split_whitespace(), &params).map_err(err)?;
-                tran_directive = Some(format!(".tran {}", evaluated.join(" ")));
-                continue;
-            }
-            if let Some(rest) = strip_directive(card, ".ac") {
-                let evaluated =
-                    eval_directive_tokens(rest.split_whitespace(), &params).map_err(err)?;
-                if evaluated.len() != 4 {
-                    return Err(err(
-                        ".ac directive expects: .ac DEC|OCT|LIN NP FSTART FSTOP".into(),
-                    ));
+            // A command that only shows results can hold braces of its own.
+            let word = card.split_whitespace().next().unwrap_or("");
+            let is = |name: &str| word.eq_ignore_ascii_case(name);
+            if control.is_some() {
+                if is(".endc") {
+                    control = None;
+                    continue;
                 }
-                ac_directive = Some(
-                    AcSpec::from_tokens(&evaluated[0], &evaluated[1], &evaluated[2], &evaluated[3])
-                        .map_err(err)?,
-                );
+                if COMMANDS.iter().any(|command| is(command)) {
+                    let text = card.to_ascii_lowercase();
+                    let mut words = text.split(|c: char| c.is_whitespace() || c == '=');
+                    let set = words.next() == Some("set");
+                    if set && words.any(|word| word == "temp" || word == "tnom") {
+                        return Err(err("set a temperature with .temp or .options".into()));
+                    }
+                    continue;
+                }
+            }
+            if control.is_none() && SHOWS.iter().any(|directive| is(directive)) {
                 continue;
             }
-            let mut words = card.split_whitespace();
-            let Some(name) = words.next() else {
+            if control.is_none() && !word.starts_with('.') {
+                parts.place(&scope, origin, card, 0)?;
                 continue;
+            }
+            let card = expand(card, params).map_err(err)?;
+            let (_, rest) = card.split_once(char::is_whitespace).unwrap_or((&card, ""));
+            let rest = rest.trim();
+            let inside = control.is_some();
+            let request = |name: &str| {
+                if inside {
+                    is(name)
+                } else {
+                    is(&format!(".{name}"))
+                }
             };
-            if name.starts_with('.') {
-                return Err(err(format!("unsupported directive '{name}'")));
-            }
-            if !seen_names.insert(name.to_ascii_lowercase()) {
-                return Err(err("duplicate element name".into()));
-            }
-            let rest: Vec<String> = words.map(str::to_owned).collect();
-            let kind = name.as_bytes()[0].to_ascii_uppercase();
-            match kind {
-                b'D' | b'Q' | b'M' | b'B' => {
-                    pending_devices.push((line, name.to_owned(), rest));
-                }
-                b'V' | b'I' => {
-                    let (rewritten, ac_exc) =
-                        rewrite_source(name, kind, &rest, &params).map_err(err)?;
-                    if let Some(exc) = ac_exc {
-                        ac_sources.push((name.into(), exc));
-                    }
-                    linear_lines.push(rewritten);
-                }
-                _ => {
-                    let rewritten = rewrite_linear(name, &rest, &params).map_err(err)?;
-                    linear_lines.push(rewritten);
-                }
+            if request("dc") {
+                dc.put(inside, origin, rest).map_err(err)?;
+            } else if request("tran") {
+                tran.put(inside, origin, rest).map_err(err)?;
+            } else if request("ac") {
+                ac.put(inside, origin, rest).map_err(err)?;
+            } else if request("options") || request("option") {
+                settings.read(rest, params).map_err(err)?;
+            } else if inside {
+                return Err(err(format!("unsupported .control command '{word}'")));
+            } else if is(".end") && rest.is_empty() {
+                ended = true;
+            } else if is(".control") {
+                control = Some(origin.clone());
+            } else if is(".temp") {
+                let celsius = params.eval_token(rest).map_err(err)?;
+                settings.temperature(0, celsius).map_err(err)?;
+            } else if !(is(".op") && rest.is_empty()) {
+                return Err(err(format!("unsupported directive '{word}'")));
             }
         }
-        if in_control {
-            return Err(ParseError::new(1, "unterminated .control block"));
+        if let Some(origin) = control {
+            return Err(origin.error("unterminated .control block"));
         }
+        let ac = ac.take().map(|Line { origin, text }| {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let [kind, points, start, stop] = words[..] else {
+                let message = ".ac expects DEC|OCT|LIN, points, first and last frequency";
+                return Err(origin.error(message));
+            };
+            AcSpec::from_tokens(kind, points, start, stop).map_err(|e| origin.error(e))
+        });
+        let ac = ac.transpose()?;
 
-        if let Some(dc) = dc_control.or(dc_directive) {
-            linear_lines.push(dc);
-        }
-        if let Some(tran) = tran_control.or(tran_directive) {
-            linear_lines.push(tran);
-        }
-        let mut linear_deck = String::new();
-        if let Some(t) = deck_title {
-            linear_deck.push('*');
-            linear_deck.push(' ');
-            linear_deck.push_str(t);
-            linear_deck.push('\n');
-        }
-        for l in &linear_lines {
-            linear_deck.push_str(l);
-            linear_deck.push('\n');
-        }
-        let parsed_linear = flat::parse(&linear_deck)?;
-        let tran = parsed_linear.tran_spec();
-        let ac = ac_control.or(ac_directive);
-
-        // Third pass: build semiconductor models at the deck's final `.temp`.
-        let mut diodes = Vec::new();
-        let mut bipolars = Vec::new();
-        let mut mosfets = Vec::new();
-        let mut devices = Vec::new();
-
-        for (line, name, args) in pending_devices {
-            let err = |msg: String| ParseError::new(line, msg);
-            let kind = name.as_bytes()[0].to_ascii_uppercase();
-            match kind {
-                b'D' => {
-                    if !(3..=4).contains(&args.len()) {
-                        return Err(err(format!("{name}: expected Dname a b model [area]")));
-                    }
-                    let model_name = args[2].to_ascii_lowercase();
-                    let raw = models
-                        .get(&model_name)
-                        .ok_or_else(|| err(format!("{name}: unknown model '{}'", args[2])))?;
-                    if !matches!(raw.kind, ModelKind::Diode) {
-                        return Err(err(format!(
-                            "{name}: model '{}' is not a diode model",
-                            args[2]
-                        )));
-                    }
-                    let area = if let Some(a) = args.get(3) {
-                        params.eval_token(a).map_err(err)?
-                    } else {
-                        1.
-                    };
-                    if !(area.is_finite() && area > 0.) {
-                        return Err(err(format!("{name}: area must be positive")));
-                    }
-                    let model = build_diode(raw, temperature, area).map_err(err)?;
-                    let idx = diodes.len();
-                    diodes.push(model);
-                    devices.push(DeviceSpec::Diode {
-                        name,
-                        nodes: [args[0].clone(), args[1].clone()],
-                        model: idx,
-                    });
-                }
-                b'Q' => {
-                    if !(4..=5).contains(&args.len()) {
-                        return Err(err(format!(
-                            "{name}: expected Qname c b e [sub] model [area]"
-                        )));
-                    }
-                    // Disambiguate `Qname c b e model`, `Qname c b e model area`, and `Qname c b e sub model`.
-                    let (model_arg, area_arg) =
-                        if models.contains_key(&args[3].to_ascii_lowercase()) {
-                            (args[3].as_str(), args.get(4).map(String::as_str))
-                        } else if args.len() == 5 {
-                            (args[4].as_str(), None)
-                        } else {
-                            return Err(err(format!("{name}: unknown model '{}'", args[3])));
-                        };
-                    let raw = models
-                        .get(&model_arg.to_ascii_lowercase())
-                        .ok_or_else(|| err(format!("{name}: unknown model '{model_arg}'")))?;
-                    let polarity = match raw.kind {
-                        ModelKind::Npn => Polarity::N,
-                        ModelKind::Pnp => Polarity::P,
-                        _ => {
-                            return Err(err(format!(
-                                "{name}: model '{model_arg}' is not an NPN/PNP model"
-                            )));
-                        }
-                    };
-                    let area = if let Some(a) = area_arg {
-                        params.eval_token(a).map_err(err)?
-                    } else {
-                        1.
-                    };
-                    if !(area.is_finite() && area > 0.) {
-                        return Err(err(format!("{name}: area must be positive")));
-                    }
-                    let model = build_bipolar(raw, polarity, temperature, area).map_err(err)?;
-                    let idx = bipolars.len();
-                    bipolars.push(model);
-                    devices.push(DeviceSpec::Bipolar {
-                        name,
-                        nodes: [args[0].clone(), args[1].clone(), args[2].clone()],
-                        model: idx,
-                    });
-                }
-                b'M' => {
-                    if args.len() < 5 {
-                        return Err(err(format!(
-                            "{name}: expected Mname d g s b model [W=...] [L=...]"
-                        )));
-                    }
-                    let model_name = args[4].to_ascii_lowercase();
-                    let raw = models
-                        .get(&model_name)
-                        .ok_or_else(|| err(format!("{name}: unknown model '{}'", args[4])))?;
-                    let polarity = match raw.kind {
-                        ModelKind::Nmos => Polarity::N,
-                        ModelKind::Pmos => Polarity::P,
-                        _ => {
-                            return Err(err(format!(
-                                "{name}: model '{}' is not an NMOS/PMOS model",
-                                args[4]
-                            )));
-                        }
-                    };
-                    let mut inst_params = HashMap::new();
-                    for tok in &args[5..] {
-                        if let Some((k, v)) = tok.split_once('=') {
-                            let val = params.eval_token(v).map_err(err)?;
-                            inst_params.insert(k.to_ascii_lowercase(), val);
-                        }
-                    }
-                    let model =
-                        build_mosfet(raw, polarity, temperature, &inst_params).map_err(err)?;
-                    let idx = mosfets.len();
-                    mosfets.push(model);
-                    devices.push(DeviceSpec::Mosfet {
-                        name,
-                        nodes: [
-                            args[0].clone(),
-                            args[1].clone(),
-                            args[2].clone(),
-                            args[3].clone(),
-                        ],
-                        model: idx,
-                    });
-                }
-                b'B' => {
-                    if args.len() < 3 {
-                        return Err(err(format!(
-                            "{name}: expected Bname n+ n- I=<expr>|V=<expr>"
-                        )));
-                    }
-                    let rhs_joined = args[2..].join(" ");
-                    let (kind_ch, expr_s) = parse_behavioral_rhs(&rhs_joined).map_err(err)?;
-                    let expr = BehavioralExpr::parse_with_params(expr_s, &params).map_err(err)?;
-                    let source = if kind_ch == 'I' {
-                        BehavioralSource::Current(expr)
-                    } else {
-                        BehavioralSource::Voltage(expr)
-                    };
-                    devices.push(DeviceSpec::Behavioral {
-                        name,
-                        nodes: [args[0].clone(), args[1].clone()],
-                        source,
-                    });
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        Ok(Self {
+        let [celsius, reference] = settings.celsius;
+        let kelvin = |celsius: Option<f64>| celsius.map_or(ROOM_K, |c| c + CELSIUS_OFFSET);
+        let kelvin = [kelvin(celsius), kelvin(reference)];
+        let mut deck = Self {
             title: deck_title.map(Into::into),
-            linear_deck,
-            temperature,
+            linear_deck: String::new(),
+            temperature: ThermodynamicTemperature::from_base(kelvin[0]),
             ac,
-            tran,
-            options,
-            ac_sources,
-            diodes,
-            bipolars,
-            mosfets,
-            devices,
+            tran: None,
+            options: settings.solver,
+            ac_sources: Vec::new(),
+            diodes: Vec::new(),
+            bipolars: Vec::new(),
+            mosfets: Vec::new(),
+            devices: std::mem::take(&mut parts.behavioral),
+            uncharged: None,
+        };
+        let setting = Setting { kelvin };
+        let mut series = Vec::new();
+        for device in std::mem::take(&mut parts.devices) {
+            let (origin, name) = (device.origin.clone(), device.name.clone());
+            let made = deck.device(device, &mut parts, &setting);
+            let made = made.map_err(|e| origin.error(format!("{name}: {e}")))?;
+            series.extend(made.into_iter().map(|text| Line {
+                origin: origin.clone(),
+                text,
+            }));
+        }
+        parts.separate()?;
+        let mut linear = std::mem::take(&mut parts.linear);
+        linear.append(&mut series);
+        for (directive, request) in [(".dc", dc), (".tran", tran)] {
+            linear.extend(request.take().map(|Line { origin, text }| Line {
+                origin,
+                text: format!("{directive} {text}"),
+            }));
+        }
+        // The first line is the title. Every other one is a card in the order of `linear`.
+        let mut text = format!("* {}\n", deck_title.unwrap_or(""));
+        for line in &linear {
+            text.push_str(&line.text);
+            text.push('\n');
+        }
+        let read = flat::parse(&text).map_err(|e| {
+            match e.line.checked_sub(2).and_then(|at| linear.get(at)) {
+                Some(card) => card.origin.error(&e.message),
+                None => e,
+            }
+        })?;
+        deck.tran = read.tran_spec();
+        deck.linear_deck = text;
+        deck.ac_sources = parts.sources;
+        Ok(deck)
+    }
+
+    /// Build a D, Q or M part. Gives the resistances of a MOSFET as cards of their own.
+    fn device(
+        &mut self,
+        device: Device,
+        parts: &mut Parts,
+        setting: &Setting,
+    ) -> Result<Vec<String>, String> {
+        let Device {
+            name,
+            mut nodes,
+            model,
+            arguments,
+            ..
+        } = device;
+        let missing = |_| "a node is missing".to_owned();
+        let mut series = Vec::new();
+        let card = &parts.models[&model];
+        let uncharged = match card.kind {
+            Kind::Diode => {
+                self.diodes.push(card.diode(&arguments, setting)?);
+                self.devices.push(DeviceSpec::Diode {
+                    name: name.clone(),
+                    nodes: nodes.try_into().map_err(missing)?,
+                    model: self.diodes.len() - 1,
+                });
+                None
+            }
+            Kind::Bipolar(polarity) => {
+                let (model, uncharged) = card.bipolar(polarity, &arguments, setting)?;
+                self.bipolars.push(model);
+                self.devices.push(DeviceSpec::Bipolar {
+                    name: name.clone(),
+                    nodes: nodes.try_into().map_err(missing)?,
+                    model: self.bipolars.len() - 1,
+                });
+                uncharged
+            }
+            Kind::Mosfet(polarity) => {
+                let (
+                    MosfetParts {
+                        model,
+                        series: ohms,
+                    },
+                    uncharged,
+                ) = card.mosfet(polarity, &arguments, setting)?;
+                self.mosfets.push(model);
+                for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
+                    if ohms > 0. {
+                        let inner = format!("{name}#{end}");
+                        series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
+                        parts.inner.insert(inner.to_ascii_lowercase());
+                        nodes[at] = inner;
+                    }
+                }
+                self.devices.push(DeviceSpec::Mosfet {
+                    name: name.clone(),
+                    nodes: nodes.try_into().map_err(missing)?,
+                    model: self.mosfets.len() - 1,
+                });
+                uncharged
+            }
+        };
+        if let Some(parameter) = uncharged {
+            self.uncharged.get_or_insert((name, parameter));
+        }
+        Ok(series)
+    }
+
+    /// Refuse an analysis in time or frequency for a model without its charges.
+    fn charged(&self) -> Result<(), NonlinearError> {
+        self.uncharged.as_ref().map_or(Ok(()), |(name, parameter)| {
+            Err(NonlinearError::Source(format!(
+                "{name}: the charge of parameter '{parameter}' is not modelled, so only DC analyses hold"
+            )))
         })
     }
 
@@ -1183,14 +1244,17 @@ impl NonlinearDeck {
                     name,
                     nodes,
                     source,
-                } => match source {
-                    BehavioralSource::Current(expr) => {
-                        net.behavioral_current(name, [&nodes[0], &nodes[1]], expr.clone())?;
+                } => {
+                    let nodes = [&*nodes[0], &*nodes[1]];
+                    match source {
+                        BehavioralSource::Current(expression) => {
+                            net.behavioral_current(name, nodes, expression.clone())?;
+                        }
+                        BehavioralSource::Voltage(expression) => {
+                            net.behavioral_voltage(name, nodes, expression.clone())?;
+                        }
                     }
-                    BehavioralSource::Voltage(expr) => {
-                        net.behavioral_voltage(name, [&nodes[0], &nodes[1]], expr.clone())?;
-                    }
-                },
+                }
             }
         }
         Ok(net)
@@ -1213,6 +1277,7 @@ impl NonlinearDeck {
         net: &'c NonlinearCircuit<'c>,
         options: NewtonOptions,
     ) -> Result<SmallSignal<'c, 'c>, NonlinearError> {
+        self.charged()?;
         let mut ac = net.small_signal(options)?;
         for (name, exc) in &self.ac_sources {
             ac.set_source(name, *exc)?;
@@ -1225,6 +1290,9 @@ impl NonlinearDeck {
         let spec = self.ac.ok_or_else(|| {
             NonlinearError::Source("deck carries no .ac directive or ac control command".into())
         })?;
+        if self.ac_sources.is_empty() {
+            return Err(NonlinearError::Source("no source has an AC part".into()));
+        }
         let net = self.build()?;
         let ac = self.configure_small_signal(&net, options)?;
         let freqs = spec.frequencies();
@@ -1242,6 +1310,7 @@ impl NonlinearDeck {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<Transient, NonlinearError> {
+        self.charged()?;
         let net = self.build()?;
         let missing = NonlinearError::Transient(crate::analysis::tran::TranError::MissingDirective);
         let spec = self.tran.ok_or(missing)?;
@@ -1254,6 +1323,7 @@ impl NonlinearDeck {
         spec: &HarmonicBalanceSpec,
         options: NewtonOptions,
     ) -> Result<HarmonicBalancePoint, NonlinearError> {
+        self.charged()?;
         let net = self.build()?;
         net.harmonic_balance(spec, options)
     }
@@ -1369,360 +1439,4 @@ fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
     } else {
         None
     }
-}
-
-fn eval_directive_tokens<'a>(
-    words: impl Iterator<Item = &'a str>,
-    params: &Params,
-) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for tok in words {
-        if tok.starts_with('{') && tok.ends_with('}') {
-            let v = params.eval_token(tok)?;
-            out.push(format!("{v:.17e}"));
-        } else {
-            out.push(tok.to_owned());
-        }
-    }
-    Ok(out)
-}
-
-fn parse_options(rest: &str, params: &Params, opts: &mut NewtonOptions) -> Result<(), String> {
-    for tok in rest.split_whitespace() {
-        let Some((k, v)) = tok.split_once('=') else {
-            continue;
-        };
-        let key = k.to_ascii_lowercase();
-        let val = params.eval_token(v)?;
-        match key.as_str() {
-            "gmin" => opts.leakage = ElectricConductance::from_base(val),
-            "reltol" => opts.relative = Dimensionless::from_base(val),
-            "abstol" => opts.current_absolute = ElectricCurrent::from_base(val),
-            "vntol" => opts.voltage_absolute = ElectricPotential::from_base(val),
-            "itl1" | "itl2" if val.is_finite() && val >= 1. => {
-                opts.max_iterations = opts.max_iterations.max(val as usize);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn parse_model_card(
-    line: usize,
-    rest: &str,
-    params: &Params,
-) -> Result<(String, RawModel), String> {
-    let mut words = rest.split_whitespace();
-    let name = words
-        .next()
-        .ok_or(".model expects a model name")?
-        .to_ascii_lowercase();
-    let after_name = rest
-        .trim_start()
-        .split_once(char::is_whitespace)
-        .ok_or(".model expects a device type (D, NPN, PNP, NMOS, PMOS)")?
-        .1
-        .trim_start();
-    let (kind_str, param_text) = match after_name.find('(') {
-        Some(open) => {
-            let k = after_name[..open].trim();
-            let tail = &after_name[open + 1..];
-            let close = tail.rfind(')').ok_or(".model: unterminated '('")?;
-            (k, tail[..close].trim())
-        }
-        None => match after_name.split_once(char::is_whitespace) {
-            Some((k, p)) => (k.trim(), p.trim()),
-            None => (after_name.trim(), ""),
-        },
-    };
-    let kind = if kind_str.eq_ignore_ascii_case("d") {
-        ModelKind::Diode
-    } else if kind_str.eq_ignore_ascii_case("npn") {
-        ModelKind::Npn
-    } else if kind_str.eq_ignore_ascii_case("pnp") {
-        ModelKind::Pnp
-    } else if kind_str.eq_ignore_ascii_case("nmos") {
-        ModelKind::Nmos
-    } else if kind_str.eq_ignore_ascii_case("pmos") {
-        ModelKind::Pmos
-    } else {
-        return Err(format!(
-            ".model {name}: unsupported device type '{kind_str}'"
-        ));
-    };
-    let mut map = HashMap::new();
-    for tok in param_text.split(|c: char| c.is_whitespace() || c == ',') {
-        if tok.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = tok.split_once('=') else {
-            return Err(format!(".model {name}: expected key=value, got '{tok}'"));
-        };
-        let val = params.eval_token(v)?;
-        map.insert(k.to_ascii_lowercase(), val);
-    }
-    Ok((
-        name,
-        RawModel {
-            line,
-            kind,
-            params: map,
-        },
-    ))
-}
-
-fn rewrite_linear(name: &str, args: &[String], params: &Params) -> Result<String, String> {
-    let mut out = String::from(name);
-    for (i, tok) in args.iter().enumerate() {
-        out.push(' ');
-        if i >= 2 && tok.starts_with('{') && tok.ends_with('}') {
-            let v = params.eval_token(tok)?;
-            out.push_str(&format!("{v:.17e}"));
-        } else {
-            out.push_str(tok);
-        }
-    }
-    Ok(out)
-}
-
-fn rewrite_source(
-    name: &str,
-    kind: u8,
-    args: &[String],
-    params: &Params,
-) -> Result<(String, Option<AcExcitation>), String> {
-    let mut out = String::from(name);
-    let mut ac_exc = None;
-    let mut at = 0usize;
-    // First two tokens are node names.
-    while at < args.len() && at < 2 {
-        out.push(' ');
-        out.push_str(&args[at]);
-        at += 1;
-    }
-    while at < args.len() {
-        let tok = &args[at];
-        if tok.eq_ignore_ascii_case("ac") {
-            out.push(' ');
-            out.push_str(tok);
-            at += 1;
-            let mag_tok = args
-                .get(at)
-                .ok_or_else(|| format!("{name}: expected magnitude after AC"))?;
-            let mag = params.eval_token(mag_tok)?;
-            out.push(' ');
-            out.push_str(&format!("{mag:.17e}"));
-            at += 1;
-            let mut phase = 0_f64;
-            if let Some(p_tok) = args.get(at)
-                && (magnitude(p_tok).is_some() || (p_tok.starts_with('{') && p_tok.ends_with('}')))
-            {
-                phase = params.eval_token(p_tok)?;
-                out.push(' ');
-                out.push_str(&format!("{phase:.17e}"));
-                at += 1;
-            }
-            let (s, c) = phase.to_radians().sin_cos();
-            let z = Complex64::new(mag * c, mag * s);
-            ac_exc = Some(if kind == b'V' {
-                AcExcitation::Voltage(ElectricPotential::from_base(z))
-            } else {
-                AcExcitation::Current(ElectricCurrent::from_base(z))
-            });
-            continue;
-        }
-        out.push(' ');
-        if tok.starts_with('{') && tok.ends_with('}') {
-            let v = params.eval_token(tok)?;
-            out.push_str(&format!("{v:.17e}"));
-        } else {
-            out.push_str(tok);
-        }
-        at += 1;
-    }
-    Ok((out, ac_exc))
-}
-
-fn build_diode(
-    raw: &RawModel,
-    temp: ThermodynamicTemperature,
-    area: f64,
-) -> Result<DiodeModel, String> {
-    let get = |k: &str, d: f64| raw.params.get(k).copied().unwrap_or(d);
-    let is = get("is", 1e-14) * area;
-    let n = get("n", 1.);
-    let rs = get("rs", 0.) / area;
-    let tnom = get("tnom", 27.) + CELSIUS_OFFSET;
-    let eg = get("eg", 1.11);
-    let xti = get("xti", 3.);
-    let law = SaturationLaw {
-        reference: ThermodynamicTemperature::from_base(tnom),
-        gap: ElectricPotential::from_base(eg),
-        exponent: Dimensionless::from_base(xti),
-    };
-    let mut junction = JunctionDiode::at_temperature(
-        ElectricCurrent::from_base(is),
-        Dimensionless::from_base(n),
-        temp,
-        &law,
-    )
-    .ok_or_else(|| format!("line {}: invalid diode parameters", raw.line))?;
-    if let Some(&bv) = raw.params.get("bv") {
-        let ibv = get("ibv", 1e-3) * area;
-        let nbv = get("nbv", n);
-        junction = junction
-            .with_breakdown(
-                ElectricPotential::from_base(bv),
-                ElectricCurrent::from_base(ibv),
-                Dimensionless::from_base(nbv),
-            )
-            .ok_or_else(|| format!("line {}: invalid diode breakdown parameters", raw.line))?;
-    }
-    let mut model = DiodeModel::new(junction)
-        .with_series(ElectricalImpedance::from_base(rs))
-        .ok_or_else(|| format!("line {}: invalid diode series resistance", raw.line))?;
-    let cjo = raw
-        .params
-        .get("cjo")
-        .or_else(|| raw.params.get("cj0"))
-        .copied()
-        .unwrap_or(0.)
-        * area;
-    if cjo > 0. {
-        let dep = Depletion::new(&DepletionSpec {
-            zero_bias: Capacitance::from_base(cjo),
-            built_in: ElectricPotential::from_base(get("vj", 1.)),
-            grading: Dimensionless::from_base(get("m", 0.5)),
-            forward: Dimensionless::from_base(get("fc", 0.5)),
-        })
-        .ok_or_else(|| format!("line {}: invalid diode depletion parameters", raw.line))?;
-        model = model.with_depletion(dep);
-    }
-    let tt = get("tt", 0.);
-    if tt > 0. {
-        model = model
-            .with_transit(Time::from_base(tt))
-            .ok_or_else(|| format!("line {}: invalid diode transit time", raw.line))?;
-    }
-    Ok(model)
-}
-
-fn build_bipolar(
-    raw: &RawModel,
-    polarity: Polarity,
-    temp: ThermodynamicTemperature,
-    area: f64,
-) -> Result<Bipolar, String> {
-    let get = |k: &str, d: f64| raw.params.get(k).copied().unwrap_or(d);
-    let num = Dimensionless::from_base;
-    let amp = ElectricCurrent::from_base;
-    let volt = ElectricPotential::from_base;
-    let ohm = ElectricalImpedance::from_base;
-    let sec = Time::from_base;
-    let farad = Capacitance::from_base;
-    let fc = get("fc", 0.5);
-    let spec = BipolarSpec {
-        polarity,
-        saturation: amp(get("is", 1e-16) * area),
-        gain: [num(get("bf", 100.)), num(get("br", 1.))],
-        emission: [num(get("nf", 1.)), num(get("nr", 1.))],
-        early: [
-            volt(get("vaf", f64::INFINITY)),
-            volt(get("var", f64::INFINITY)),
-        ],
-        knee: [
-            amp(get("ikf", f64::INFINITY) * area),
-            amp(get("ikr", f64::INFINITY) * area),
-        ],
-        roll_off: num(get("nkf", 0.5)),
-        leakage: [amp(get("ise", 0.) * area), amp(get("isc", 0.) * area)],
-        leakage_emission: [num(get("ne", 1.5)), num(get("nc", 2.))],
-        base_resistance: [
-            ohm(get("rb", 0.) / area),
-            ohm(get("rbm", get("rb", 0.)) / area),
-        ],
-        crowding: amp(get("irb", f64::INFINITY) * area),
-        emitter_resistance: ohm(get("re", 0.) / area),
-        collector_resistance: ohm(get("rc", 0.) / area),
-        depletion: [
-            DepletionSpec {
-                zero_bias: farad(get("cje", 0.) * area),
-                built_in: volt(get("vje", 0.75)),
-                grading: num(get("mje", 0.33)),
-                forward: num(fc),
-            },
-            DepletionSpec {
-                zero_bias: farad(get("cjc", 0.) * area),
-                built_in: volt(get("vjc", 0.75)),
-                grading: num(get("mjc", 0.33)),
-                forward: num(fc),
-            },
-        ],
-        inner_collector: num(get("xcjc", 1.)),
-        transit: [sec(get("tf", 0.)), sec(get("tr", 0.))],
-        transit_growth: num(get("xtf", 0.)),
-        transit_voltage: volt(get("vtf", f64::INFINITY)),
-        transit_current: amp(get("itf", 0.) * area),
-        gain_exponent: num(get("xtb", 0.)),
-        law: SaturationLaw {
-            reference: ThermodynamicTemperature::from_base(get("tnom", 27.) + CELSIUS_OFFSET),
-            gap: volt(get("eg", 1.11)),
-            exponent: num(get("xti", 3.)),
-        },
-    };
-    Bipolar::new(&spec, temp)
-        .ok_or_else(|| format!("line {}: invalid bipolar model parameters", raw.line))
-}
-
-fn build_mosfet(
-    raw: &RawModel,
-    polarity: Polarity,
-    temp: ThermodynamicTemperature,
-    inst: &HashMap<String, f64>,
-) -> Result<Mosfet, String> {
-    let get = |k: &str, d: f64| raw.params.get(k).copied().unwrap_or(d);
-    if let Some(&level) = raw.params.get("level")
-        && (level - 1.).abs() > 1e-9
-    {
-        return Err(format!(
-            "line {}: only LEVEL=1 MOSFET models are supported (got LEVEL={level})",
-            raw.line
-        ));
-    }
-    let w = inst.get("w").copied().unwrap_or_else(|| get("w", 100e-6));
-    let l = inst.get("l").copied().unwrap_or_else(|| get("l", 100e-6));
-    if !(w.is_finite() && w > 0. && l.is_finite() && l > 0.) {
-        return Err(format!(
-            "line {}: MOSFET W and L must be positive",
-            raw.line
-        ));
-    }
-    let kp = get("kp", 2e-5);
-    let raw_vto = raw
-        .params
-        .get("vto")
-        .or_else(|| raw.params.get("vt0"))
-        .copied()
-        .unwrap_or(0.);
-    // `MosfetSpec` mirrors P-channel parts to their N-channel image (positive enhancement VTO).
-    let threshold = match polarity {
-        Polarity::N => raw_vto,
-        Polarity::P => -raw_vto,
-    };
-    let gamma = get("gamma", 0.);
-    let is = get("is", 1e-14);
-    let spec = MosfetSpec {
-        polarity,
-        threshold: ElectricPotential::from_base(threshold),
-        gain: ChannelGain::from_base(kp * w / l),
-        modulation: PerVolt::from_base(get("lambda", 0.)),
-        body: ElectricPotential::from_base(gamma * gamma),
-        surface: ElectricPotential::from_base(get("phi", 0.6)),
-        transition: ElectricPotential::from_base(0.),
-        junctions: [ElectricCurrent::from_base(is); 2],
-        reference: ThermodynamicTemperature::from_base(get("tnom", 27.) + CELSIUS_OFFSET),
-    };
-    Mosfet::new(&spec, temp)
-        .ok_or_else(|| format!("line {}: invalid MOSFET model parameters", raw.line))
 }
