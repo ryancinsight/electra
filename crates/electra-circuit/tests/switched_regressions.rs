@@ -189,7 +189,7 @@ fn a_state_of_rounding_does_not_hide_a_period() {
 /// their value is long.
 #[test]
 fn filters_behind_a_converter_do_not_hide_its_period() {
-    for filter in [1e-3, 0.1, 10.] {
+    for filter in [1e-3, 0.1, 10., 1e5] {
         let mut net = SwitchedNetlist::new();
         let [bus, swing, out] = [(); 3].map(|()| net.node());
         net.voltage(bus, GROUND, volt(12.)).unwrap();
@@ -233,8 +233,10 @@ fn a_current_that_grows_for_ever_has_no_period() {
         let gate = net.switch(b, GROUND, ohm(1.)).unwrap();
         let c = net.prepare::<4>().unwrap();
         let pattern = [(c.gates(&[gate]), sec(100e-9)), (c.gates(&[]), sec(off))];
-        let search = c.periodic(&pattern, [0.; 4]);
-        assert!(matches!(search, Err(CircuitError::Periodic)));
+        for start in [[0.; 4], [3., 40., -20., 7.], [0., 2e3, 2e3, 2e3]] {
+            let search = c.periodic(&pattern, start);
+            assert!(matches!(search, Err(CircuitError::Periodic)));
+        }
     }
 }
 
