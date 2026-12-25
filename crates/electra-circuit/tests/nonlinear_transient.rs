@@ -108,6 +108,36 @@ C1 out 0 1u
     }
 }
 
+/// The jump comes in the middle of an output interval that is a thousand periods long. The
+/// short steps after it must not damp the ring, and those that follow must not miss it.
+#[test]
+fn a_jump_rings_faster_than_the_outputs() {
+    let (l, angular) = (1e-6, std::f64::consts::TAU * 1e9);
+    let (r, c) = (angular * l / 1e6, (angular * angular * l).recip());
+    let deck = format!(
+        "V1 in 0 PWL(0 0 500n 0 500n 1)\nR1 in a {r:e}\nL1 a b {l:e}\nC1 b 0 {c:e}\n.tran 1u 1u"
+    );
+    let net = NonlinearCircuit::new(parse(&deck).unwrap());
+    let run = net.transient(NewtonOptions::default()).unwrap();
+    let ring = 1. - volts_at(&run, 1e-6, "b");
+    let amplitude = ring.hypot(angular * l * amps_at(&run, 1e-6, "L1"));
+    // The resistance leaves 0.998, and the steps take 6e-5 in each of 500 periods.
+    assert!((0.95..0.998).contains(&amplitude), "{amplitude}");
+}
+
+/// The charge that jumps onto a capacitor at a source is an impulse of its current. The
+/// current after the jump is that of the resistor again.
+#[test]
+fn a_jump_across_a_capacitor_leaves_no_current_behind() {
+    let deck = "V1 a 0 PWL(0 1 1u 1 1u 5)\nR1 a 0 1k\nC1 a 0 1n\n.tran 500n 2u";
+    let net = NonlinearCircuit::new(parse(deck).unwrap());
+    let run = net.transient(NewtonOptions::default()).unwrap();
+    for (t, want) in [(5e-7, -1e-3), (1e-6, -5e-3), (1.5e-6, -5e-3), (2e-6, -5e-3)] {
+        let got = amps_at(&run, t, "V1");
+        assert!((got - want).abs() < 1e-9, "{t} {got}");
+    }
+}
+
 #[test]
 fn half_wave_rectifier_with_series_resistor_and_junction_charge() {
     // 10 V peak 1 kHz sine -> Diode(IS=1e-9, N=1.5, RS=0.5, Cj0=50p, TT=2n) -> R=1k || C=10u.
@@ -352,7 +382,7 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
             .is_err()
     );
 
-    // An accuracy without an absolute part leaves a voltage of zero no error at all.
+    // Such small errors are below the rounding, so no step would pass.
     let spec = TranSpec {
         step: 1e-6,
         stop: 1e-3,
@@ -361,7 +391,15 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
     };
     for accuracy in [
         TransientAccuracy {
-            voltage_absolute: volt(0.),
+            voltage_absolute: volt(1e-300),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            current_absolute: amp(0.),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            relative: Dimensionless::from_base(1e-13),
             ..Default::default()
         },
         TransientAccuracy {
