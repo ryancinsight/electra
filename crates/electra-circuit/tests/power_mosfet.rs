@@ -358,3 +358,31 @@ fn unphysical_parameters_are_refused() {
     assert!(part.plateau(volt(-48.), ampere(20.)).is_none());
     assert!(part.gate_charge(volt(10.), volt(48.), ampere(0.)).is_none());
 }
+
+/// The output curve of a part in a switched circuit holds the charges of the model.
+#[test]
+fn output_curve_holds_the_charges_of_the_part() {
+    use electra_circuit::transient::circuit::CapacitanceCurve;
+    let t = kelvin(NOMINAL);
+    let part = PowerMosfet::new(&spec(true), body(t, 3e-3), t).unwrap();
+    let curve = CapacitanceCurve::output(&part, volt(60.), 200).unwrap();
+    let total = curve.stored(volt(60.)).into_base();
+    for v in [0.2, 1., 5., 20., 60.] {
+        let charge = |p: Option<electra_circuit::semiconductor::ChargePoint>| p.unwrap();
+        let own = charge(part.drain_source_charge(volt(v)));
+        let gate = charge(part.gate_drain_charge(volt(-v)));
+        let want = own.charge.into_base() - gate.charge.into_base();
+        let got = curve.stored(volt(v)).into_base();
+        assert!(
+            (got - want).abs() < 2e-4 * total,
+            "{got:e} C against {want:e} C at {v} V"
+        );
+        let want = own.capacitance.into_base() + gate.capacitance.into_base();
+        let got = curve.slope(volt(v)).into_base();
+        assert!(
+            (got - want).abs() < 0.06 * want,
+            "{got:e} F against {want:e} F at {v} V"
+        );
+    }
+    assert!(CapacitanceCurve::output(&part, volt(f64::NAN), 20).is_err());
+}

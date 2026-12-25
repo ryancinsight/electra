@@ -1,6 +1,7 @@
 //! States of one mode at many instants.
 use super::{
-    LinearMode, MAX_DOUBLINGS, ModeError, STEP_NORM, StateMap, TERMS, Time, apply, step, sum,
+    LinearMode, MAX_DOUBLINGS, ModeError, STEP_NORM, StateMap, TERMS, Time, apply,
+    crossing::exponent, step, sum,
 };
 use std::{borrow::Cow, sync::OnceLock};
 
@@ -92,7 +93,13 @@ impl<const N: usize> Flow<N> {
         // A span below the step takes one or two steps of the largest half that fits, so
         // the rounding level of the search fits the span. Spans of similar length share it.
         let h = power(total.into_base());
-        let level = (self.step / h).log2() as usize;
+        // Both are powers of two. A span below the normal numbers has no level.
+        let ratio = self.step / h;
+        let level = if ratio.is_finite() {
+            exponent(ratio)
+        } else {
+            0
+        };
         let own = match level.checked_sub(1) {
             Some(k) if k < MAX_DOUBLINGS as usize => Cow::Borrowed(
                 &**self.halves.get_or_init(none)[k].get_or_init(|| Box::new(mode.short(h))),

@@ -1,8 +1,15 @@
 //! Capacitors and inductors whose value depends on their own voltage or current.
 use super::CircuitError;
+use crate::{
+    ElectricPotential,
+    semiconductor::{ChargePoint, PowerMosfet},
+};
 use aequitas::{
     Quantity,
-    systems::si::{dimensions, quantities::Energy},
+    systems::si::{
+        dimensions,
+        quantities::{ElectricCharge, Energy},
+    },
 };
 use std::{cmp::Ordering, collections::BinaryHeap, marker::PhantomData};
 
@@ -381,6 +388,61 @@ impl CapacitanceCurve {
                 }
         };
         Law::fitted(range.map(Quantity::into_base), pieces, &[], charge).map(Self::from_law)
+    }
+}
+
+impl CapacitanceCurve {
+    /// Output capacitance of a power transistor that is held off with its gate at the
+    /// source: the charge of its body diode and of its gate to drain capacitance over the
+    /// voltage from drain to source. Place it from the drain to the source beside the
+    /// switch and the diode.
+    ///
+    /// `peak` is the highest voltage that it blocks, negative for a P-channel part.
+    ///
+    /// ```
+    /// use electra_circuit::{Dimensionless, ElectricCurrent, ElectricPotential};
+    /// use electra_circuit::semiconductor::{
+    ///     Depletion, DepletionSpec, DiodeModel, JunctionDiode, PowerMosfet, PowerMosfetSpec,
+    ///     ThermodynamicTemperature,
+    /// };
+    /// use electra_circuit::transient::{Capacitance, circuit::CapacitanceCurve};
+    ///
+    /// let (volt, farad) = (ElectricPotential::from_base, Capacitance::from_base);
+    /// let (one, room) = (Dimensionless::from_base, ThermodynamicTemperature::from_base(300.15));
+    /// let junction = DepletionSpec {
+    ///     zero_bias: farad(600e-12),
+    ///     built_in: volt(0.8),
+    ///     grading: one(0.45),
+    ///     forward: one(0.5),
+    /// };
+    /// let body = JunctionDiode::new(ElectricCurrent::from_base(1e-12), one(1.), room)
+    ///     .map(DiodeModel::new)
+    ///     .unwrap()
+    ///     .with_depletion(Depletion::new(&junction).unwrap());
+    /// let spec = PowerMosfetSpec {
+    ///     gate_drain: [farad(5e-12), farad(400e-12)],
+    ///     ..Default::default()
+    /// };
+    /// let part = PowerMosfet::new(&spec, body, room).unwrap();
+    /// let curve = CapacitanceCurve::output(&part, volt(100.), 32)?;
+    /// let at = |v| curve.slope(volt(v)).into_base();
+    /// assert!(at(0.) > 5. * at(80.));
+    /// # Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
+    /// ```
+    pub fn output(
+        part: &PowerMosfet,
+        peak: ElectricPotential,
+        pieces: usize,
+    ) -> Result<Self, CircuitError> {
+        let peak = peak.into_base();
+        let range = [peak.min(0.), peak.max(0.)].map(ElectricPotential::from_base);
+        Self::fitted(range, pieces, |v| {
+            let charge = |point: Option<ChargePoint>| point.map(|p| p.charge.into_base());
+            let own = charge(part.drain_source_charge(v));
+            let gate = charge(part.gate_drain_charge(-v));
+            // Not a number is refused with the curve.
+            ElectricCharge::from_base(own.zip(gate).map_or(f64::NAN, |(d, g)| d - g))
+        })
     }
 }
 

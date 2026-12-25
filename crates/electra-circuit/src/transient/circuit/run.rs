@@ -452,8 +452,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     /// Whether an inductor current has no path in a phase.
     fn interrupted(&self, phase: &Phase<'_, STATES>) -> bool {
         // A coil whose current can only be zero still takes up the rounding of others.
-        let coils = &self.reach[self.circuit.tree.len()..];
-        let floor = relative::<STATES>() * coils.iter().fold(0_f64, |a, i| a.max(*i));
+        let coils = self.reach[self.circuit.tree.len()..].iter().copied();
+        let sources = self.circuit.parts.currents.iter();
+        let largest = coils
+            .chain(sources.map(|s| s.value.into_base().abs()))
+            .fold(0_f64, f64::max);
+        let floor = relative::<STATES>() * largest;
         phase.network.excess.iter().any(|(w, d)| {
             let size = weighted(w, &self.reach) + d.abs();
             let noise = weighted(w, &self.noise).clamp(LEFT * size, 10. * LEFT * size);
