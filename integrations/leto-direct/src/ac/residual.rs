@@ -5,24 +5,24 @@ use std::error::Error;
 
 type Volts = [ElectricPotential<Complex64>];
 
+/// Check the assembled equations. `rows` is scratch storage with one entry for each node.
 pub(super) fn check(
     system: &AcSystem,
-    currents: &[Complex64],
     v: &Volts,
+    rows: &mut [(PhasorSum, f64)],
 ) -> Result<(), Box<dyn Error>> {
-    let mut sums = vec![PhasorSum::default(); v.len()];
-    let mut scales = vec![0.; v.len()];
-    for (i, &b) in currents.iter().enumerate() {
-        sums[i].add(-b);
-        scales[i] = b.re.hypot(b.im);
+    for (row, current) in rows.iter_mut().zip(system.currents()) {
+        let b = current.into_base();
+        *row = (PhasorSum::default(), b.re.hypot(b.im));
+        row.0.add(-b);
     }
     for (i, j, y) in system.coefficients() {
         let term = (y * v[j]).into_base();
-        sums[i].add(term);
-        scales[i] += term.re.hypot(term.im);
+        rows[i].0.add(term);
+        rows[i].1 += term.re.hypot(term.im);
     }
 
-    for (sum, scale) in sums.into_iter().zip(scales) {
+    for &(sum, scale) in rows.iter() {
         let r = sum.total();
         let err = r.re.hypot(r.im);
         if !err.is_finite() || !scale.is_finite() || err > 1e-10 * scale {
@@ -56,7 +56,41 @@ pub(super) fn currents(
     Ok(())
 }
 
+/// Cheap magnitude of a complex number, at most √2 times its absolute value.
+pub(super) fn size(z: Complex64) -> f64 {
+    z.re.abs() + z.im.abs()
+}
+
+/// Whether rounded voltages can take a node out of balance, from the sum of the products of its
+/// admittances with the voltages and the sum of its branch currents.
+pub(super) fn loses_digits(products: f64, flow: f64) -> bool {
+    0.5 * f64::EPSILON * products > super::SETTLED * tolerance(flow)
+}
+
+/// Whether that holds for one of the nodes, with the currents of the assembled rows.
+pub(super) fn in_doubt(
+    system: &AcSystem,
+    mut nodes: impl Iterator<Item = usize>,
+    volts: &Volts,
+) -> bool {
+    nodes.any(|i| {
+        let own = volts[i].into_base();
+        let (mut products, mut flow) = (0., 0.);
+        for (j, y) in system.row(i) {
+            let (y, other) = (y.into_base(), volts[j].into_base());
+            products += size(y) * size(other);
+            flow += size(y * (own - other));
+        }
+        loses_digits(products, flow)
+    })
+}
+
+fn tolerance(flow: f64) -> f64 {
+    1e-12 + 1e-10 * flow
+}
+
 pub(super) struct ResidualScratch {
+    /// Sum of the currents out of each free node, and of their magnitudes.
     pub(super) rows: Vec<(PhasorSum, f64)>,
     pub(super) settled: Vec<bool>,
     pub(super) small: Vec<ElectricCurrent<Complex64>>,
@@ -90,7 +124,6 @@ pub(super) fn physical_into(
     high: &Volts,
     low: &Volts,
     scratch: &mut ResidualScratch,
-    missing_out: &mut [Complex64],
 ) -> Result<Balance, Box<dyn Error>> {
     if scratch.rows.len() != high.len() {
         scratch.rows.resize(high.len(), (PhasorSum::default(), 0.));
@@ -118,10 +151,10 @@ pub(super) fn physical_into(
         },
     )?;
     let (mut worst, mut error, mut failed) = (0_f64, 0_f64, None);
-    for (i, ((sum, scale), dst)) in scratch.rows.iter().zip(missing_out.iter_mut()).enumerate() {
+    for (i, (sum, scale)) in scratch.rows.iter().enumerate() {
         let outflow = sum.total();
         let imbalance = outflow.re.hypot(outflow.im);
-        let tolerance = 1e-12 + 1e-10 * *scale;
+        let tolerance = tolerance(*scale);
         let passes = scale.is_finite() && imbalance <= tolerance;
         if !passes && failed.is_none() {
             failed = Some((i, imbalance));
@@ -129,7 +162,6 @@ pub(super) fn physical_into(
         scratch.settled[i] = scale.is_finite() && imbalance <= super::SETTLED * tolerance;
         worst = worst.max(imbalance);
         error = error.max(imbalance / tolerance);
-        *dst = -outflow;
     }
     Ok(Balance {
         worst,

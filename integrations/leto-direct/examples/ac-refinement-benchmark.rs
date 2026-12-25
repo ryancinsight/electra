@@ -1,5 +1,5 @@
 //! Benchmark AC solves and cached refinement-loop RHS solves on stiff bridges.
-use electra_ac::{Complex64, Frequency};
+use electra_ac::Frequency;
 use electra_circuit::parse_ac;
 use electra_leto_direct::ac;
 use std::{
@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let (med, calls, bytes, pt) = measure(2, 7, || ac::solve(&deck, f).unwrap());
         let mut prepared = ac::Prepared::new(&deck, f)?;
         let sys = deck.assemble(f)?;
-        let currents: Vec<Complex64> = sys.currents().map(|i| i.into_base()).collect();
+        let currents: Vec<_> = sys.currents().collect();
         let mut volts: Vec<_> = deck
             .boundary()
             .iter()
