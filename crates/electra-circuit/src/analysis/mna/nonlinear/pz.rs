@@ -1,9 +1,8 @@
 //! Pole-zero analysis: the values of `s` where the determinant of `G + s C` is zero.
 //!
-//! Elimination tells how many there are, and gives equations without what does not move. One form
-//! keeps the digits of the fast roots, and that for `1 / s` those of the slow ones. Eigenvalues of
-//! both are refined by a simultaneous Newton iteration. No step compares values of different
-//! units.
+//! Elimination tells how many there are, and gives equations without what does not move. Their
+//! eigenvalues are first values for a simultaneous Newton iteration. Both work with twice the
+//! digits, and no step compares values of different units.
 use super::{
     MnaError, NonlinearError, SmallSignal,
     ac::{position, two_sum},
@@ -64,7 +63,7 @@ impl SmallSignal<'_, '_> {
     /// needs values of different parts to cancel, such as that of a balanced bridge, can remain as
     /// one at a very high frequency if their rounded values do not cancel.
     ///
-    /// Fails if the output does not depend on the input.
+    /// Fails if the output does not depend on the input, or if a root does not settle.
     pub fn pole_zero(&self, spec: &PoleZeroSpec) -> Result<PoleZeroResult, NonlinearError> {
         let circuit = &self.net.net.circuit;
         let m = self.units[0].len() - 1;
@@ -163,13 +162,17 @@ const ZERO: Complex64 = Complex64::new(0., 0.);
 const ONE: Complex64 = Complex64::new(1., 0.);
 
 /// Sum of two numbers whose second is below the rounding of the first.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Wide(f64, f64);
 
 impl Wide {
     fn sum(a: f64, b: f64) -> Self {
         let (high, low) = two_sum(a, b);
         Self(high, low)
+    }
+
+    fn plus(self, by: Self) -> Self {
+        self.minus(Self(-by.0, -by.1))
     }
 
     fn minus(self, by: Self) -> Self {
@@ -192,6 +195,68 @@ impl Wide {
         let rest = rest.minus(by.times(second));
         let sum = Self::sum(first.0, second.0);
         Self::sum(sum.0, sum.1 + rest.0 / by.0)
+    }
+}
+
+/// Complex number with twice the digits.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Point {
+    re: Wide,
+    im: Wide,
+}
+
+impl Point {
+    /// `s c + g` for real matrices.
+    fn at(s: Complex64, g: Wide, c: Wide) -> Self {
+        let [re, im] = [s.re, s.im].map(|part| Wide(part, 0.).times(c));
+        Self { re: re.plus(g), im }
+    }
+
+    fn real(re: Wide) -> Self {
+        Self {
+            re,
+            im: Wide::default(),
+        }
+    }
+
+    fn norm(self) -> f64 {
+        self.re.0.hypot(self.im.0)
+    }
+}
+
+impl std::ops::Sub for Point {
+    type Output = Self;
+    fn sub(self, by: Self) -> Self {
+        Self {
+            re: self.re.minus(by.re),
+            im: self.im.minus(by.im),
+        }
+    }
+}
+
+impl std::ops::Mul for Point {
+    type Output = Self;
+    fn mul(self, by: Self) -> Self {
+        Self {
+            re: self.re.times(by.re).minus(self.im.times(by.im)),
+            im: self.re.times(by.im).plus(self.im.times(by.re)),
+        }
+    }
+}
+
+impl std::ops::Div for Point {
+    type Output = Self;
+    fn div(self, by: Self) -> Self {
+        let size = by.re.times(by.re).plus(by.im.times(by.im));
+        let turned = Self {
+            re: by.re,
+            im: Wide::default().minus(by.im),
+        };
+        let product = std::ops::Mul::mul(self, turned);
+        Self {
+            re: product.re.over(size),
+            im: product.im.over(size),
+        }
     }
 }
 
@@ -447,19 +512,14 @@ impl Pencil {
             let small: Vec<Complex64> = small.iter().rev().map(|&v| ONE / v).collect();
             // An error of the largest eigenvalue reaches all of its matrix, so each half of the
             // range has its own.
-            let spread = (large[count - 1].norm() / small[0].norm()).sqrt();
-            let middle = small[0].norm() * spread;
+            let middle = (large[count - 1].norm() * small[0].norm()).sqrt();
             let mut split = small.iter().filter(|root| root.norm() <= middle).count();
-            if split > 0 && split < count && small[split] == small[split - 1].conj() {
+            // Both of a pair come from one half.
+            let cut = |at: usize| small[at] == small[at - 1].conj() && small[at].im != 0.;
+            if split > 0 && split < count && cut(split) {
                 split += 1;
             }
-            let trust = (1e3 * f64::EPSILON * spread).max(0.1);
-            let starts = [&small[..split], &large[split..]].concat();
-            let turned: Vec<Complex64> = starts.iter().map(|&root| ONE / root).collect();
-            let below = slow.refined(&turned, 0..split, trust);
-            let above = fast.refined(&starts, split..count, trust);
-            roots.extend(paired(below).into_iter().map(|root| ONE / root));
-            roots.extend(paired(above));
+            roots.extend(fast.refined([&small[..split], &large[split..]].concat())?);
         }
         let roots: Vec<Complex64> = roots.into_iter().map(|root| root * rate).collect();
         let number = |root: &Complex64| root.re.is_finite() && root.im.is_finite();
@@ -469,75 +529,79 @@ impl Pencil {
         Ok(Some(roots))
     }
 
-    /// A range of the roots, from first values of all, by Newton steps that leave out the other
-    /// roots (Ehrlich and Aberth). One that does not settle within a share `trust` of its first
-    /// value keeps this value.
-    fn refined(
-        &self,
-        starts: &[Complex64],
-        range: std::ops::Range<usize>,
-        trust: f64,
-    ) -> Vec<Complex64> {
-        // Equal values would never part.
-        let apart = |(at, start): (usize, &Complex64)| {
-            start * Complex64::new(1. + 1e-10 * at as f64, 1e-10 * (at + 1) as f64)
-        };
-        let mut roots: Vec<Complex64> = starts.iter().enumerate().map(apart).collect();
+    /// All roots from first values, by Newton steps that leave out the other roots (Ehrlich and
+    /// Aberth). Fails if one does not settle.
+    fn refined(&self, mut roots: Vec<Complex64>) -> Result<Vec<Complex64>, NonlinearError> {
+        for (at, root) in roots.iter_mut().enumerate() {
+            // Equal values would never part, and real ones would never become a pair.
+            *root *= Complex64::new(1. + 1e-5 * at as f64, 1e-5 * (at + 1) as f64);
+        }
         let mut last = vec![f64::INFINITY; roots.len()];
-        let mut settled = vec![false; roots.len()];
-        let mut left: Vec<usize> = range.clone().collect();
-        for _ in 0..40 {
+        let mut left: Vec<usize> = (0..roots.len()).collect();
+        for _ in 0..200 {
             left.retain(|&at| {
                 let root = roots[at];
                 let Some(slope) = self.logarithmic_slope(root) else {
+                    // The determinant is zero here.
+                    last[at] = 0.;
                     return false;
                 };
                 let others = roots.iter().enumerate().filter(|(other, _)| *other != at);
                 let others: Complex64 = others.map(|(_, other)| ONE / (root - other)).sum();
                 let next = root - ONE / (slope - others);
-                let size = (next - root).norm() / root.norm();
-                let change = (next - starts[at]).norm() / starts[at].norm();
-                if change.is_nan() || change > trust {
-                    return false;
+                let size = (next - root).norm() / root.norm().max(next.norm());
+                if !size.is_finite() {
+                    // The slope of the others alone. Any other place is better.
+                    roots[at] = root * Complex64::new(1., 0.1);
+                    last[at] = f64::INFINITY;
+                    return true;
                 }
                 roots[at] = next;
                 // Steps that do not shrink any more are the rounding.
-                settled[at] = size <= 4. * f64::EPSILON || size < 1e-9 && size >= 0.5 * last[at];
+                let settled = size <= 4. * f64::EPSILON || size < 1e-9 && size >= 0.5 * last[at];
                 last[at] = size;
-                !settled[at]
+                !settled
             });
             if left.is_empty() {
                 break;
             }
         }
-        range
-            .map(|at| if settled[at] { roots[at] } else { starts[at] })
-            .collect()
+        // The roots of a close group settle slowly, and only to a part of the digits.
+        if last.iter().any(|&size| size > 1e-3) {
+            return Err(MnaError::Arithmetic.into());
+        }
+        Ok(paired(roots))
     }
 
     /// Derivative of the logarithm of the determinant, `Σ 1 / (s - root)`. `None` at a root.
     fn logarithmic_slope(&self, s: Complex64) -> Option<Complex64> {
         let entries = self.steady.iter().zip(&self.moving);
         let mut matrix: Vec<Dual> = entries
-            .map(|(g, c)| Dual([s * c.value.0 + g.value.0, Complex64::from(c.value.0)]))
+            .map(|(g, c)| Dual([Point::at(s, g.value, c.value), Point::real(c.value)]))
             .collect();
         let order = factor(self.n, &mut matrix, |v| v.0[0].norm())?.0;
         let pivots = order.iter().enumerate();
         let pivots = pivots.map(|(at, row)| matrix[row * self.n + at].0);
-        Some(pivots.map(|[value, slope]| slope / value).sum())
+        // Its sign turns with that of the sum.
+        let sum = pivots.fold(Point::default(), |sum, [value, slope]| sum - slope / value);
+        Some(Complex64::new(-sum.re.0, -sum.im.0))
     }
 
     /// Logarithm of the size of the determinant of `G`, and its sign.
     fn steady_determinant(&self) -> [f64; 2] {
         let n = self.n;
-        let mut matrix: Vec<f64> = self.steady.iter().map(|entry| entry.value.0).collect();
-        let Some((order, odd)) = factor(n, &mut matrix, |v| v.abs()) else {
+        let mut matrix: Vec<Point> = self
+            .steady
+            .iter()
+            .map(|entry| Point::real(entry.value))
+            .collect();
+        let Some((order, odd)) = factor(n, &mut matrix, Point::norm) else {
             return [f64::NEG_INFINITY, 1.];
         };
         let pivots = order
             .iter()
             .enumerate()
-            .map(|(at, row)| matrix[row * n + at]);
+            .map(|(at, row)| matrix[row * n + at].re.0);
         pivots.fold([0., if odd { -1. } else { 1. }], |[size, sign], pivot| {
             [size + pivot.abs().ln(), sign * pivot.signum()]
         })
@@ -545,14 +609,8 @@ impl Pencil {
 }
 
 /// A value with its derivative by `s`.
-#[derive(Clone, Copy, PartialEq)]
-struct Dual([Complex64; 2]);
-
-impl Default for Dual {
-    fn default() -> Self {
-        Self([ZERO; 2])
-    }
-}
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Dual([Point; 2]);
 
 impl std::ops::Div for Dual {
     type Output = Self;
@@ -567,14 +625,15 @@ impl std::ops::Mul for Dual {
     type Output = Self;
     fn mul(self, Self([b, db]): Self) -> Self {
         let Self([a, da]) = self;
-        Self([a * b, da * b + a * db])
+        // The rule is d(ab) = da b + a db.
+        Self([a * b, da * b - (Point::default() - a * db)])
     }
 }
 
-impl std::ops::SubAssign for Dual {
-    fn sub_assign(&mut self, Self([b, db]): Self) {
-        self.0[0] -= b;
-        self.0[1] -= db;
+impl std::ops::Sub for Dual {
+    type Output = Self;
+    fn sub(self, Self([b, db]): Self) -> Self {
+        Self([self.0[0] - b, self.0[1] - db])
     }
 }
 
@@ -587,7 +646,7 @@ where
         + PartialEq
         + std::ops::Div<Output = T>
         + std::ops::Mul<Output = T>
-        + std::ops::SubAssign,
+        + std::ops::Sub<Output = T>,
 {
     let largest = |row: &[T]| row.iter().fold(0_f64, |most, v| most.max(size(*v)));
     let rows: Vec<f64> = a.chunks_exact(n).map(largest).collect();
@@ -614,7 +673,7 @@ where
             if row[k] != T::default() {
                 let share = row[k] / pivot;
                 for &(column, value) in &top {
-                    row[column] -= share * value;
+                    row[column] = row[column] - share * value;
                 }
             }
         }

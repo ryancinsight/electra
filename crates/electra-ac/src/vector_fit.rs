@@ -690,7 +690,7 @@ pub fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
         let mut l = high - 1;
         while l > 0 {
             let s = a[(l - 1) * n + (l - 1)].abs() + a[l * n + l].abs();
-            let s = if s == 0. { 1. } else { s };
+            let s = if s == 0. { norm } else { s };
             // An entry that stays is below the rounding of the largest ones.
             let floor = if iter > 30 { f64::EPSILON * norm } else { 0. };
             if a[l * n + (l - 1)].abs() <= (eps * s).max(floor) {
