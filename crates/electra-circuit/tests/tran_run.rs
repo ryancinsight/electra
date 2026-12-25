@@ -1,5 +1,7 @@
-//! Fixed-step trapezoidal transient runs against closed-form solutions.
-use electra_circuit::{TranError, Transient, parse};
+//! Transient runs of linear decks: sources, print steps, controlled sources and limits.
+use electra_circuit::{
+    Dimensionless, MnaError, TranError, TranSample, Transient, nonlinear::TransientAccuracy, parse,
+};
 
 fn simulate(text: &str) -> Transient {
     parse(text).unwrap().transient().unwrap()
@@ -46,15 +48,12 @@ fn rc_charge_follows_the_exponential() {
     // the uncharged state, as a DC source's operating point would
     // start from the charged one.
     let run = simulate("V1 in 0 PULSE(0 5 0 1u 1u 100m 200m)\nR1 in c 1k\nC1 c 0 1u\n.tran 10u 5m");
-    // At one time constant the value sits within the trapezoid
-    // first-step artifact: the stepped input starts with zero
-    // capacitor current, so the first step integrates half the charge
-    // (ngspice's companion model behaves identically). The artifact
-    // decays with the transient itself.
-    assert!((volts(&run, 1e-3, "c") - 5. * (1. - (-1f64).exp())).abs() < 1.2e-2);
-    assert!((volts(&run, 5e-3, "c") - 5. * (1. - (-5f64).exp())).abs() < 1e-3);
+    // Behind the ramp of duration T the charge lags by tau ln((e^{T/tau} - 1) tau / T).
+    let left = |t: f64| (-t / 1e-3).exp() * 1e-3_f64.exp_m1() / 1e-3;
+    assert!((volts(&run, 1e-3, "c") - 5. * (1. - left(1e-3))).abs() < 1e-6);
+    assert!((volts(&run, 5e-3, "c") - 5. * (1. - left(5e-3))).abs() < 1e-6);
     // The source current tracks the resistor current (5 - V(c)) / 1k.
-    assert!((amperes(&run, 1e-3, "V1") + 5e-3 * (-1f64).exp()).abs() < 2e-5);
+    assert!((amperes(&run, 1e-3, "V1") + 5e-3 * left(1e-3)).abs() < 1e-9);
 }
 
 #[test]
@@ -63,8 +62,9 @@ fn rl_current_builds_with_its_time_constant() {
     // inductor's branch current.
     let run =
         simulate("V1 in 0 PULSE(0 10 0 1u 1u 100m 200m)\nR1 in a 10\nL1 a 0 0.1\n.tran 10u 30m");
-    assert!((amperes(&run, 1e-2, "L1") - (1. - (-1f64).exp())).abs() < 1e-3);
-    assert!((amperes(&run, 3e-2, "L1") - (1. - (-3f64).exp())).abs() < 1e-3);
+    let left = |t: f64| (-t / 1e-2).exp() * 1e-4_f64.exp_m1() / 1e-4;
+    assert!((amperes(&run, 1e-2, "L1") - (1. - left(1e-2))).abs() < 1e-6);
+    assert!((amperes(&run, 3e-2, "L1") - (1. - left(3e-2))).abs() < 1e-6);
     assert_eq!(volts(&run, 0., "a"), 0.);
 }
 
@@ -125,15 +125,15 @@ fn missing_directive_and_singular_systems_fail_closed() {
         circuit.transient(),
         Err(TranError::MissingDirective)
     ));
-    // A node tied only to capacitors has no DC operating point.
-    let circuit = parse("V1 in 0 5\nC1 in a 1u\nC2 a 0 1u\n.tran 1u 1m").unwrap();
+    // The gain of one takes the control of the only path to the reference away.
+    let circuit = parse("V1 in 0 5\nR1 in 0 1\nE1 a 0 a 0 1\nR2 a 0 1\n.tran 1u 1m").unwrap();
     assert!(matches!(circuit.transient(), Err(TranError::Singular)));
 }
 
 #[test]
 fn pulse_and_pwl_breakpoints_are_not_skipped_and_discontinuities_do_not_ring() {
     // A 10 us pulse occurring between 1 ms print steps (`TSTEP = 1m`) injects charge Q = I * dt
-    // onto capacitor C; without breakpoint alignment the coarse 1 ms step would miss it entirely!
+    // onto capacitor C; a solver that does not stop at the corners misses it.
     let run =
         simulate("V1 in 0 PULSE(0 10 0.5m 1u 1u 10u 10m)\nR1 in c 1k\nC1 c 0 100u\n.tran 1m 2m");
     // Charge deposited during ~11 us at ~10V/1k = 10mA is Q ~ 110 nC -> V(c) ~ 1.1 mV (nonzero!).
@@ -145,11 +145,9 @@ fn pulse_and_pwl_breakpoints_are_not_skipped_and_discontinuities_do_not_ring() {
     assert!(run.residual_amperes.into_base() < 1e-12);
     assert!(run.residual_volts.into_base() < 1e-12);
 
-    // PWL discontinuous step into an inductor + resistor: Backward Euler on the discontinuous
-    // jump prevents trapezoidal ringing on inductor node voltage `a`.
+    // The jump of the source reaches the resistor through the inductor without ringing.
     let pwl = simulate("V1 in 0 PWL(0 0 1m 0 1m 5 3m 5)\nL1 in a 10m\nR1 a 0 100\n.tran 100u 3m");
-    // At t = 1m: Backward Euler across the 1m jump settles smoothly without alternating +/- overshoot.
-    // Check inductor current monotonicity and node voltage `a` bounded cleanly in [0, 5].
+    // The node voltage rises steadily within [0, 5].
     let mut prev_va = -1e-12;
     for s in &pwl.samples {
         let va = s
@@ -174,4 +172,39 @@ fn pulse_and_pwl_breakpoints_are_not_skipped_and_discontinuities_do_not_ring() {
     }
     assert!(pwl.residual_amperes.into_base() < 1e-12);
     assert!(pwl.residual_volts.into_base() < 1e-12);
+}
+
+#[test]
+fn the_accuracy_sets_the_error() {
+    // Fifty periods without loss.
+    let deck = "I1 0 a PWL(0 0 0 1)\nL1 a 0 10u\nC1 a 0 1u\n.tran 10u 1m";
+    let circuit = parse(deck).unwrap();
+    let error = |relative: f64| {
+        let run = circuit
+            .transient_within(TransientAccuracy {
+                relative: Dimensionless::from_base(relative),
+                ..TransientAccuracy::LINEAR
+            })
+            .unwrap();
+        let speed = (10e-6_f64 * 1e-6).sqrt().recip();
+        let want = |t: f64| (speed * t).sin() / (1e-6 * speed);
+        let error = |s: &TranSample| (s.volts[1].1.into_base() - want(s.time.into_base())).abs();
+        run.samples.iter().map(error).fold(0., f64::max)
+    };
+    let errors = [1e-4, 1e-6, 1e-8].map(error);
+    assert!(
+        errors[1] < 0.03 * errors[0] && errors[2] < 0.03 * errors[1],
+        "{errors:?}"
+    );
+    assert!(errors[2] < 1e-5, "{errors:?}");
+    for relative in [-1., f64::NAN] {
+        let limits = TransientAccuracy {
+            relative: Dimensionless::from_base(relative),
+            ..TransientAccuracy::LINEAR
+        };
+        assert!(matches!(
+            circuit.transient_within(limits),
+            Err(TranError::Equations(MnaError::InvalidOptions))
+        ));
+    }
 }

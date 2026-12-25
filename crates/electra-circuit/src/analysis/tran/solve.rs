@@ -1,36 +1,22 @@
-//! Fixed-step trapezoidal transient integration of a parsed circuit.
+//! Time integration of a linear circuit with control of its error.
 //!
-//! The circuit's `.tran` spec ([`super::TranSpec`]) is stepped at an internal
-//! step no larger than the spec's maximum (or print) step and dividing
-//! the print step, so reported samples land exactly on solver steps; the
-//! step actually taken is reported in the result. Capacitors and
-//! inductors enter through their trapezoidal companion models — a
-//! capacitor as a conductance with a history current source, an inductor
-//! as a branch relation — so the system matrix is constant at a fixed
-//! step and is factored once. Independent sources follow their waveform
-//! specification, or their DC value when they carry none.
-//!
-//! The initial state is the DC operating point at the sources' t = 0
-//! values (capacitor voltages and inductor currents taken from it), not
-//! the sources' DC qualifiers: a `DC 5 SIN(...)` source starts its
-//! transient at the waveform's t = 0 value. The regime is linear
-//! circuits; a singular system (for example a node tied only to a
-//! capacitor) fails closed rather than gmin-stepping. As in SPICE, a
-//! source that steps discontinuously at t = 0 shows the trapezoidal
-//! first-step artifact (the first step integrates from the pre-step
-//! companion current); ramped and sinusoidal starts are unaffected.
-
+//! The run goes from print step to print step and stops at every corner of a source, so
+//! that each step sees smooth sources. The steps between are the interval divided by a
+//! power of two. An embedded solution of lower order measures the error of each step, and
+//! a step whose error exceeds the [`TransientAccuracy`] is repeated with a smaller one.
 use super::{
-    drive::collect_breakpoints,
-    lu::Lu,
-    system::{Method, State, Step, System, excite_into, pattern, residual_into, stamp_values},
+    Seconds,
+    drive::{Drive, Intervals, SAME},
+    scheme::{ERROR, GAMMA, NODES, STAGES, WEIGHTS},
+    start,
+    system::{Equations, across},
 };
 use crate::{
-    Circuit, ElectricCurrent, ElectricPotential, Element, MnaOptions, Part,
+    Circuit, ElectricCurrent, ElectricPotential, Element, MnaError, MnaOptions, Time,
+    analysis::mna::{System, nonlinear::TransientAccuracy},
     netlist::waveform::Defaults,
 };
-use aequitas::systems::si::quantities::Time;
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, sync::Arc};
 
 /// One reported instant of a transient run.
 #[derive(Debug)]
@@ -38,19 +24,59 @@ pub struct TranSample {
     /// The instant, measured from t = 0.
     pub time: Time,
     /// Every named node voltage, reference first.
-    pub volts: Vec<(Box<str>, ElectricPotential)>,
+    pub volts: Vec<(Arc<str>, ElectricPotential)>,
     /// Every voltage-defined branch current (V, L, E and H parts), in
     /// deck order: the current from the part's first terminal to its
     /// second through the part.
-    pub amperes: Vec<(Box<str>, ElectricCurrent)>,
+    pub amperes: Vec<(Arc<str>, ElectricCurrent)>,
+}
+
+/// Names of what a run reports, which its samples share.
+struct Probes {
+    nodes: Vec<Arc<str>>,
+    branches: Vec<Arc<str>>,
+}
+
+impl Probes {
+    fn new(circuit: &Circuit) -> Self {
+        let parts = circuit.parts.iter().enumerate();
+        let parts = parts.filter(|(_, part)| circuit.voltage_output(part));
+        let parts: Vec<usize> = parts.map(|(at, _)| at).collect();
+        let name = |&part: &usize| circuit.part_names.get(part).into();
+        Self {
+            nodes: circuit.names.iter().map(Arc::from).collect(),
+            branches: parts.iter().map(name).collect(),
+        }
+    }
+
+    /// Sample of the potentials in volt, the reference first, and the currents in ampere.
+    fn sample(
+        &self,
+        t: f64,
+        volts: impl Iterator<Item = f64>,
+        amperes: impl Iterator<Item = f64>,
+    ) -> TranSample {
+        let nodes = self.nodes.iter().cloned();
+        let branches = self.branches.iter().cloned();
+        TranSample {
+            time: Time::from_base(t),
+            volts: nodes.zip(volts.map(ElectricPotential::from_base)).collect(),
+            amperes: branches
+                .zip(amperes.map(ElectricCurrent::from_base))
+                .collect(),
+        }
+    }
 }
 
 /// A completed transient run.
 #[derive(Debug)]
 pub struct Transient {
-    /// The internal step the solver actually took.
+    /// Distance of the instants that the solver always meets: the print step, or an equal
+    /// part of it that does not exceed the largest step of the request.
     pub step: Time,
-    /// Samples from the spec's start time through its stop time.
+    /// Samples from the spec's start time through its stop time. The one at t = 0 is the
+    /// start, before any step of a source there. One at a later step of a source shows the
+    /// circuit just after it.
     pub samples: Vec<TranSample>,
     /// Largest physical KCL nodal current residual across all solved instants.
     pub residual_amperes: ElectricCurrent,
@@ -63,8 +89,15 @@ pub struct Transient {
 pub enum TranError {
     /// The deck carries no `.tran` directive or `tran` control command.
     MissingDirective,
+    /// Neither a part with a current nor a capacitor joins this node to the reference.
+    Floating(Box<str>),
+    /// At t = 0 the sources charge this node, which only capacitors join to the reference,
+    /// or raise the current of this inductor in a loop without resistance.
+    Unsteady(Box<str>),
     /// The (initial or companion) system has no unique solution.
     Singular,
+    /// The equations of the circuit could not be formed or factored.
+    Equations(MnaError),
     /// A step produced a non-finite value.
     NonFinite {
         /// The failing step index, counted from t = 0.
@@ -75,6 +108,11 @@ pub enum TranError {
         /// The failing step index, counted from t = 0.
         step: u64,
     },
+    /// No step that the numbers can resolve keeps the error within the accuracy.
+    StepSize {
+        /// Start of the failing step.
+        time: Time,
+    },
 }
 
 impl fmt::Display for TranError {
@@ -83,7 +121,13 @@ impl fmt::Display for TranError {
             Self::MissingDirective => {
                 write!(f, "deck carries no .tran directive or tran control command")
             }
+            Self::Floating(node) => write!(f, "{node}: no part joins this node to the reference"),
+            Self::Unsteady(name) => write!(
+                f,
+                "{name}: the sources at t = 0 leave no steady state to start from"
+            ),
             Self::Singular => write!(f, "transient system is singular"),
+            Self::Equations(error) => error.fmt(f),
             Self::NonFinite { step } => write!(f, "step {step} produced a non-finite value"),
             Self::Residual { step } => {
                 write!(
@@ -91,323 +135,480 @@ impl fmt::Display for TranError {
                     "step {step} failed physical KCL or branch-voltage residual check"
                 )
             }
+            Self::StepSize { time } => write!(
+                f,
+                "no step at t = {:e} s keeps the error within the accuracy",
+                time.as_base()
+            ),
         }
     }
 }
 
-impl Error for TranError {}
-
-fn sample(circuit: &Circuit, system: &System, t: f64, x: &[f64]) -> TranSample {
-    let volts = circuit
-        .names
-        .iter()
-        .enumerate()
-        .map(|(id, name)| {
-            let value = if id == 0 { 0. } else { x[id - 1] };
-            (name.into(), ElectricPotential::from_base(value))
-        })
-        .collect();
-    let amperes = system
-        .branches
-        .iter()
-        .map(|&index| {
-            (
-                circuit.part_names.get(index).into(),
-                ElectricCurrent::from_base(x[system.branch(index)]),
-            )
-        })
-        .collect();
-    TranSample {
-        time: Time::from_base(t),
-        volts,
-        amperes,
+impl Error for TranError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Equations(error) => Some(error),
+            _ => None,
+        }
     }
 }
 
-struct Workspace {
-    rhs: Vec<f64>,
-    x: Vec<f64>,
-    next: Vec<f64>,
-    kcl: Vec<f64>,
-    incident: Vec<f64>,
+impl From<MnaError> for TranError {
+    fn from(error: MnaError) -> Self {
+        match error {
+            MnaError::RankDeficient => Self::Singular,
+            error => Self::Equations(error),
+        }
+    }
 }
 
-impl Workspace {
-    fn new(dim: usize, nodes: usize) -> Self {
-        Self {
-            rhs: vec![0.; dim],
-            x: vec![0.; dim],
-            next: vec![0.; dim],
-            kcl: vec![0.; nodes],
-            incident: vec![0.; nodes],
+/// Part of the expected step that the first trial of a short step after a jump takes.
+const SETTLE: f64 = 1. / 64.;
+/// Parts of the last step after which the circuit follows the rate of a source, in the order
+/// of trial. A longer one is for a circuit whose conductances are lost beside its storage at
+/// a shorter one.
+const SHORT: [f64; 3] = [1. / (1 << 20) as f64, 1. / (1 << 15) as f64, 1. / 1024.];
+/// Largest growth of the step after one that had almost no error.
+const GROWTH: f64 = 16.;
+
+struct Run<'c> {
+    equations: Equations,
+    drive: Drive,
+    intervals: Intervals<'c>,
+    /// Absolute accuracy of each storing part, in the unit of its unknowns, for a step and
+    /// for a jump, and its largest magnitude so far.
+    limits: Vec<([f64; 2], f64)>,
+    /// Relative accuracy of a step and of a jump.
+    relative: [f64; 2],
+    checks: MnaOptions,
+    /// Distance of the instants that are always met.
+    grid: f64,
+    /// Every unknown at the present time, and the same with zero for those not stored.
+    x: Vec<f64>,
+    state: Vec<f64>,
+    /// Slope of the stored unknowns at the present time, then at the stages of a step.
+    slopes: [Vec<f64>; STAGES + 1],
+    /// Unknowns at the end of the step, and scratch space.
+    next: Vec<f64>,
+    reached: Vec<f64>,
+    rhs: Vec<f64>,
+    change: Vec<f64>,
+    residuals: [f64; 2],
+    /// Last step, and the step that its error allows for the next.
+    last: f64,
+    wish: f64,
+    taken: u64,
+    probes: Probes,
+}
+
+impl<'c> Run<'c> {
+    fn new(
+        circuit: &'c Circuit,
+        spec: Seconds,
+        accuracy: TransientAccuracy,
+    ) -> Result<Self, TranError> {
+        // A jump that is not resolved can lose a whole ringing, so it takes the least accuracy
+        // that is known to work.
+        let [step, linear] = [accuracy, TransientAccuracy::LINEAR].map(TransientAccuracy::validate);
+        let (step, linear) = (step?, linear?);
+        let jump: [f64; 3] = std::array::from_fn(|k| step[k].min(linear[k]));
+        let capacitors = circuit.parts.iter();
+        let links: Vec<_> = capacitors
+            .filter(|part| matches!(part.element, Element::Capacitor { .. }))
+            .map(|part| [part.positive, part.negative])
+            .collect();
+        let system =
+            System::new(circuit, u32::MAX as usize, &links).map_err(|error| match error {
+                MnaError::Floating(node) => TranError::Floating(circuit.names.get(node).into()),
+                error => error.into(),
+            })?;
+        let mut equations = Equations::new(circuit, &system)?;
+        let drive = Drive::new(circuit, &system);
+        let ratio = spec.step / spec.internal_step();
+        let grid = spec.step / (ratio * (1. - SAME)).ceil().max(1.);
+        let defaults = Defaults {
+            edge: spec.step,
+            span: spec.stop,
+        };
+        // Late instants are rounded more coarsely than the grid.
+        let near = (SAME * grid).max(16. * f64::EPSILON * spec.stop);
+        let intervals = Intervals::new(&circuit.waveforms, defaults, near);
+        let checks = MnaOptions::default();
+        let order = equations.order();
+        let mut rhs = vec![0.; order];
+        drive.values(&mut rhs, |slot| intervals.pieces[slot].at(0.));
+        let x = start::rest(circuit, &system, &mut equations, &rhs, grid, checks)?;
+        let stores = equations.stores.iter().map(|&ends| {
+            let absolute = [step, jump].map(|accuracy| match equations.units.get(ends[0]) {
+                Some(unit) if ends[0] >= equations.nodes => accuracy[2] / unit,
+                _ => accuracy[1],
+            });
+            (absolute, across(ends, &x).abs())
+        });
+        Ok(Self {
+            limits: stores.collect(),
+            relative: [step[0], jump[0]],
+            checks,
+            grid,
+            state: x
+                .iter()
+                .zip(&equations.stored)
+                .map(|(x, s)| x * s)
+                .collect(),
+            x,
+            slopes: std::array::from_fn(|_| vec![0.; order]),
+            next: vec![0.; order],
+            reached: vec![0.; order],
+            change: vec![0.; order],
+            rhs,
+            residuals: [0.; 2],
+            last: grid,
+            wish: grid,
+            taken: 0,
+            probes: Probes::new(circuit),
+            drive,
+            intervals,
+            equations,
+        })
+    }
+
+    /// Unknowns after `step` from `t` on, in `next`, with their slope as the last one of
+    /// `slopes`. Returns the error of the step over its limit.
+    fn attempt(&mut self, t: f64, step: f64, lu: usize) -> f64 {
+        let equations = &mut self.equations;
+        let rate = (GAMMA * step).recip();
+        let pieces = &self.intervals.pieces;
+        for (stage, (node, weights)) in NODES.into_iter().zip(WEIGHTS).enumerate() {
+            let (known, fresh) = self.slopes.split_at_mut(stage + 1);
+            self.next.copy_from_slice(&self.state);
+            for (slope, weight) in known.iter().zip(weights) {
+                add(&mut self.next, step * weight, slope);
+            }
+            let time = t + node * step;
+            self.drive
+                .values(&mut self.rhs, |slot| pieces[slot].at(time));
+            equations.conduction.subtract(&self.next, &mut self.rhs);
+            equations.solve(lu, &self.rhs, &mut self.change);
+            add(&mut self.next, 1., &self.change);
+            equations.take_stored(&mut fresh[0], rate, &self.change);
+        }
+        self.change.fill(0.);
+        for (slope, weight) in self.slopes.iter().zip(ERROR) {
+            add(&mut self.change, step * weight, slope);
+        }
+        self.over(0)
+    }
+
+    /// Largest error of a storing part over its accuracy: that in `change` for the end of a
+    /// step (0), or that in `reached` for a jump (1).
+    fn over(&self, kind: usize) -> f64 {
+        let errors = [&self.change, &self.reached][kind];
+        let mut worst = 0.;
+        for (&ends, (absolute, peak)) in self.equations.stores.iter().zip(&self.limits) {
+            let error = across(ends, errors).abs();
+            let size = peak.max(across(ends, &self.next).abs());
+            let limit = absolute[kind] + self.relative[kind] * size;
+            if error > worst * limit {
+                worst = error / limit;
+            }
+        }
+        worst
+    }
+
+    /// Find the state and its slope right after a jump of a source at `t`, before the interval
+    /// `rest`.
+    ///
+    /// Four short implicit steps pass the charge that flows at once. They would also pass a
+    /// ringing that is faster than themselves, as if it had died out. Then the result depends
+    /// on their length, so it counts only when half the length gives the same.
+    fn jump(&mut self, t: f64, rest: f64) -> Result<(), TranError> {
+        if self.equations.stores.is_empty() {
+            return self.integrate(t, t);
+        }
+        let rest = rest.min(self.intervals.end - t);
+        let mut short = SETTLE * self.wish.min(rest);
+        loop {
+            if short <= (8. * f64::EPSILON * t).max(f64::MIN_POSITIVE) {
+                return Err(TranError::StepSize {
+                    time: Time::from_base(t),
+                });
+            }
+            for part in [1., 0.5] {
+                std::mem::swap(&mut self.next, &mut self.reached);
+                self.settle(t, part * short)?;
+            }
+            // Now `reached` has the result of the longer steps.
+            add(&mut self.reached, -1., &self.next);
+            if !self.next.iter().all(|x| x.is_finite()) {
+                return Err(TranError::NonFinite {
+                    step: self.taken + 1,
+                });
+            }
+            if self.over(1) <= 1. {
+                break;
+            }
+            short *= 0.125;
+        }
+        std::mem::swap(&mut self.state, &mut self.next);
+        self.slopes.swap(0, STAGES);
+        self.last = self.last.min(short / SETTLE);
+        Ok(())
+    }
+
+    /// Set `next` to the state that four steps of a length from the present one lead back to,
+    /// and the last one of `slopes` to its slope. The first step passes the charge that flows
+    /// at once, and the second one what a source controlled by that current adds.
+    fn settle(&mut self, t: f64, step: f64) -> Result<(), TranError> {
+        let (lu, step) = self.equations.prepare(step / GAMMA)?;
+        let pieces = &self.intervals.pieces;
+        let [_, third, .., slope] = &mut self.slopes;
+        let (next, rhs, change) = (&mut self.next, &mut self.rhs, &mut self.change);
+        next.copy_from_slice(&self.state);
+        for count in 1..=4 {
+            self.drive.values(rhs, |slot| pieces[slot].at(t));
+            self.equations.conduction.subtract(next, rhs);
+            self.equations.solve_closely(lu, rhs, change);
+            self.equations.add_stored(next, 1., change);
+            if count == 3 {
+                self.equations.take_stored(third, 1., change);
+            }
+        }
+        // With changes on a line the four add up to six times the third less twice the
+        // fourth, and the one that ends at the jump is four times the third less three times
+        // the fourth.
+        add(next, -6., third);
+        self.equations.add_stored(next, 2., change);
+        let rate = (GAMMA * step).recip();
+        self.equations.take_stored(slope, -3. * rate, change);
+        add(slope, 4. * rate, third);
+        Ok(())
+    }
+
+    /// Take the result of the last attempt as the present state.
+    fn accept(&mut self, end: f64, step: f64, lu: usize) -> Result<(), TranError> {
+        self.taken += 1;
+        let [.., slope] = &mut self.slopes;
+        let pieces = &self.intervals.pieces;
+        let mut repeated = false;
+        loop {
+            self.drive
+                .values(&mut self.rhs, |slot| pieces[slot].at(end));
+            let (next, rhs) = (&mut self.next, &mut self.rhs);
+            // The solution is complete, so `change` is free for the sizes.
+            let (worst, passes) =
+                self.equations
+                    .balance(next, Some(slope), rhs, &mut self.change, self.checks);
+            if passes {
+                for (most, rest) in self.residuals.iter_mut().zip(worst) {
+                    *most = most.max(rest);
+                }
+                break;
+            }
+            if repeated {
+                return Err(TranError::Residual { step: self.taken });
+            }
+            // One correction removes the rounding of the factors.
+            repeated = true;
+            self.equations.solve(lu, rhs, &mut self.change);
+            add(next, 1., &self.change);
+            self.equations
+                .add_stored(slope, (GAMMA * step).recip(), &self.change);
+        }
+        std::mem::swap(&mut self.x, &mut self.next);
+        self.slopes.swap(0, STAGES);
+        self.equations.take_stored(&mut self.state, 1., &self.x);
+        for (&ends, (_, peak)) in self.equations.stores.iter().zip(&mut self.limits) {
+            *peak = peak.max(across(ends, &self.x).abs());
+        }
+        Ok(())
+    }
+
+    /// Integrate over a smooth interval.
+    fn integrate(&mut self, from: f64, to: f64) -> Result<(), TranError> {
+        if self.equations.stores.is_empty() {
+            // The sources alone determine the circuit at every instant.
+            let (lu, step) = self.equations.prepare(self.grid)?;
+            let pieces = &self.intervals.pieces;
+            self.drive.values(&mut self.rhs, |slot| pieces[slot].at(to));
+            self.equations.solve(lu, &self.rhs, &mut self.next);
+            return self.accept(to, step, lu);
+        }
+        let whole = to - from;
+        let part = |level: i32| whole * 0.5_f64.powi(level);
+        // The position is in steps of the present level.
+        let (mut level, mut at) = (0, 0_u64);
+        while part(level) > self.wish * (1. + SAME) {
+            level += 1;
+        }
+        loop {
+            let t = from + at as f64 * part(level);
+            if level >= 64 || part(level) <= 8. * f64::EPSILON * to {
+                return Err(TranError::StepSize {
+                    time: Time::from_base(t),
+                });
+            }
+            let (lu, step) = self.equations.prepare(part(level))?;
+            let error = self.attempt(t, step, lu);
+            if !(error.is_finite() && self.next.iter().all(|x| x.is_finite())) {
+                return Err(TranError::NonFinite {
+                    step: self.taken + 1,
+                });
+            }
+            // The error grows with the fourth power of the step.
+            let fit = (0.9 * error.powf(-0.25)).min(GROWTH);
+            if error > 1. {
+                let halvings = (-fit.log2()).ceil().clamp(1., 8.) as i32;
+                level += halvings;
+                at = at.checked_shl(halvings as u32).unwrap_or(u64::MAX);
+                continue;
+            }
+            self.accept(t + step, step, lu)?;
+            (self.last, self.wish) = (step, step * fit);
+            at += 1;
+            while level > 0 && at % 2 == 0 && (at == 1 << level || 2. * part(level) <= self.wish) {
+                (level, at) = (level - 1, at / 2);
+            }
+            if level == 0 && at == 1 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Set `next` to the unknowns with the exact rates of the sources.
+    ///
+    /// The rate of a capacitor in a loop of ideal sources follows from the rates of the
+    /// sources, and the last stage has it to second order only. The slopes of all unknowns
+    /// satisfy the differentiated equations. A short implicit step of these brings the slopes
+    /// to the rates of the sources, and a second one those that follow from a second
+    /// derivative. Then the equations themselves give the unknowns, one kind after the other:
+    /// those that sources fix, the stored ones that follow from a rate, and the rest. Each
+    /// takes the rounding of the one before over the step, so that step is a long one.
+    fn imply(&mut self, t: f64) -> Result<(), TranError> {
+        let pieces = &self.intervals.pieces;
+        let (rhs, change) = (&mut self.rhs, &mut self.change);
+        // The slopes of the stages are not in use between two steps.
+        let [now, slope, state, ..] = &mut self.slopes;
+        for (part, longest) in SHORT.into_iter().zip([false, false, true]) {
+            let (lu, step) = match self.equations.prepare(part * self.last) {
+                Err(TranError::Singular) if !longest => continue,
+                result => result?,
+            };
+            slope.copy_from_slice(now);
+            let mut close = true;
+            for time in [t - GAMMA * step, t] {
+                self.drive.rates(rhs, |slot| pieces[slot].slope(time));
+                self.equations.conduction.subtract(slope, rhs);
+                close &= self.equations.solve_closely(lu, rhs, change);
+                self.equations.add_stored(slope, 1., change);
+            }
+            if close {
+                break;
+            }
+        }
+        let (lu, _) = self.equations.prepare(self.last)?;
+        state.copy_from_slice(&self.state);
+        for _ in 0..3 {
+            self.drive.values(rhs, |slot| pieces[slot].at(t));
+            self.equations.conduction.subtract(state, rhs);
+            self.equations.storage.subtract(slope, rhs);
+            self.equations.solve(lu, rhs, change);
+            self.next.copy_from_slice(state);
+            add(&mut self.next, 1., change);
+            self.equations.add_stored(state, 1., change);
+        }
+        Ok(())
+    }
+
+    /// Values at `t`, which the last step reached or where a source has just jumped.
+    fn sample(&mut self, t: f64, jump: bool) -> Result<TranSample, TranError> {
+        let mut unknowns = &self.x;
+        let stores = !self.equations.stores.is_empty();
+        if stores && (jump || self.equations.implied && self.taken > 0) {
+            self.imply(t)?;
+            unknowns = &self.next;
+        }
+        let (volts, currents) = unknowns.split_at(self.equations.nodes);
+        let currents = currents.iter().zip(&self.equations.units[volts.len()..]);
+        let volts = std::iter::once(&0.).chain(volts).copied();
+        let amperes = currents.map(|(i, unit)| i * unit);
+        Ok(self.probes.sample(t, volts, amperes))
+    }
+}
+
+/// Add a multiple of `terms` to `sum`.
+fn add(sum: &mut [f64], factor: f64, terms: &[f64]) {
+    if factor != 0. {
+        for (sum, term) in sum.iter_mut().zip(terms) {
+            *sum += factor * term;
         }
     }
 }
 
 impl Circuit {
-    /// Run the deck's `.tran` request by trapezoidal (with Backward-Euler
-    /// discontinuity alignment) integration. See the module documentation for the regime.
+    /// Run the deck's `.tran` request with the accuracy [`TransientAccuracy::LINEAR`].
+    ///
+    /// The circuit starts at rest with its sources at the values they have before t = 0: a
+    /// `DC 5 SIN(...)` source starts at the waveform and not at 5 V. A node that only
+    /// capacitors join to the rest starts without charge, and a loop of inductors without
+    /// flux.
     pub fn transient(&self) -> Result<Transient, TranError> {
+        self.transient_within(TransientAccuracy::LINEAR)
+    }
+
+    /// Run the deck's `.tran` request with the given accuracy of each step, for the voltages
+    /// of capacitors and the currents of inductors.
+    pub fn transient_within(&self, accuracy: TransientAccuracy) -> Result<Transient, TranError> {
         let spec = self.tran.ok_or(TranError::MissingDirective)?.seconds();
-        let system = System::new(self);
-        let defaults = Defaults {
-            edge: spec.step,
-            span: spec.stop,
-        };
-        let limits = MnaOptions::default();
-        let i_abs = limits.current_absolute.into_base();
-        let v_abs = limits.voltage_absolute.into_base();
-        let rel = limits.relative.into_base();
-
-        let dim = system.dim();
-        let mut states = vec![State::default(); self.parts.len()];
-        let mut ws = Workspace::new(dim, system.nodes);
-        let mut sparse_pattern = pattern(self, &system)?;
-        stamp_values(self, &system, None, &mut sparse_pattern);
-        // Initial state: the DC operating point at the t = 0 source
-        // values, with capacitor voltages and inductor currents read
-        // from it.
-        let mut dc = Lu::factor(dim, &sparse_pattern)?;
-        excite_into(self, &system, None, 0., &states, defaults, &mut ws.rhs);
-        dc.solve_into(&ws.rhs, &mut ws.x);
-        if ws.x.iter().any(|v| !v.is_finite()) {
-            return Err(TranError::NonFinite { step: 0 });
-        }
-        let (mut worst_i, mut worst_v, dc_ok) = residual_into(
-            self,
-            &system,
-            None,
-            0.,
-            &states,
-            defaults,
-            &ws.x,
-            i_abs,
-            v_abs,
-            rel,
-            &mut ws.kcl,
-            &mut ws.incident,
-        );
-        if !dc_ok {
-            return Err(TranError::Residual { step: 0 });
-        }
-        for (index, part) in self.parts.iter().enumerate() {
-            match part.element {
-                Element::Capacitor { .. } => {
-                    states[index].volts = drop_of(&ws.x, part);
-                }
-                Element::Inductor { .. } => {
-                    states[index].amperes = ws.x[system.branch(index)];
-                }
-                _ => {}
-            }
-        }
+        let mut run = Run::new(self, spec, accuracy)?;
+        let grid = run.grid;
+        let near = run.intervals.tolerance;
+        let every = (spec.step / grid).round() as u64;
+        let count = (spec.stop / grid - SAME).ceil().max(1.) as u64;
         let mut samples = Vec::new();
+        let expected = (spec.stop - spec.start) / spec.step + 2.;
+        samples
+            .try_reserve_exact(expected as usize)
+            .map_err(|_| MnaError::Backend("too many samples for the memory"))?;
         if spec.start == 0. {
-            samples.push(sample(self, &system, 0., &ws.x));
+            samples.push(run.sample(0., false)?);
         }
-
-        let ratio = spec.step / spec.internal_step();
-        let per = (ratio - ratio * 1e-12).ceil().max(1.) as u64;
-        let h = spec.step / (per as f64);
-        let trap_step = Step {
-            h,
-            method: Method::Trapezoidal,
+        let goal = |k: u64| {
+            if k < count {
+                k as f64 * grid
+            } else {
+                spec.stop
+            }
         };
-        stamp_values(self, &system, Some(trap_step), &mut sparse_pattern);
-        let mut lu = Lu::factor(dim, &sparse_pattern)?;
-        let mut sub_lu: Option<(Step, Lu)> = None;
-        let full = (spec.stop / h).floor() as u64;
-        let tol = 1e-12 * h;
-        let breakpoints = collect_breakpoints(self, spec.stop, defaults, tol);
-        let mut bp_idx = 0usize;
-        let mut step_index = 0u64;
-
-        let step_to = |factor: &mut Lu,
-                       step: Step,
-                       t: f64,
-                       idx: u64,
-                       states: &mut [State],
-                       ws: &mut Workspace,
-                       worst_i: &mut f64,
-                       worst_v: &mut f64|
-         -> Result<(), TranError> {
-            excite_into(self, &system, Some(step), t, states, defaults, &mut ws.rhs);
-            factor.solve_into(&ws.rhs, &mut ws.next);
-            if ws.next.iter().any(|v| !v.is_finite()) {
-                return Err(TranError::NonFinite { step: idx });
-            }
-            let (ri, rv, ok) = residual_into(
-                self,
-                &system,
-                Some(step),
-                t,
-                states,
-                defaults,
-                &ws.next,
-                i_abs,
-                v_abs,
-                rel,
-                &mut ws.kcl,
-                &mut ws.incident,
-            );
-            *worst_i = worst_i.max(ri);
-            *worst_v = worst_v.max(rv);
-            if !ok {
-                return Err(TranError::Residual { step: idx });
-            }
-            for (index, part) in self.parts.iter().enumerate() {
-                let across = drop_of(&ws.next, part);
-                match part.element {
-                    Element::Capacitor { farads } => {
-                        let g = match step.method {
-                            Method::Trapezoidal => 2. * farads.into_base() / step.h,
-                            Method::BackwardEuler => farads.into_base() / step.h,
-                        };
-                        states[index].amperes = match step.method {
-                            Method::Trapezoidal => {
-                                g * across - (g * states[index].volts + states[index].amperes)
-                            }
-                            Method::BackwardEuler => g * (across - states[index].volts),
-                        };
-                        states[index].volts = across;
-                    }
-                    Element::Inductor { .. } => {
-                        states[index].amperes = ws.next[system.branch(index)];
-                        states[index].volts = across;
-                    }
-                    _ => {}
-                }
-            }
-            std::mem::swap(&mut ws.x, &mut ws.next);
-            Ok(())
-        };
-
-        let mut step_sub = |step: Step,
-                            t: f64,
-                            idx: u64,
-                            states: &mut [State],
-                            ws: &mut Workspace,
-                            worst_i: &mut f64,
-                            worst_v: &mut f64|
-         -> Result<(), TranError> {
-            let factor = match &mut sub_lu {
-                Some((cached, factor))
-                    if cached.method == step.method && (cached.h - step.h).abs() <= tol =>
-                {
-                    factor
-                }
-                Some((cached, factor)) => {
-                    stamp_values(self, &system, Some(step), &mut sparse_pattern);
-                    factor.refresh_or_refactor(&sparse_pattern)?;
-                    *cached = step;
-                    factor
-                }
-                None => {
-                    stamp_values(self, &system, Some(step), &mut sparse_pattern);
-                    let factor = Lu::factor(dim, &sparse_pattern)?;
-                    &mut sub_lu.insert((step, factor)).1
-                }
-            };
-            step_to(factor, step, t, idx, states, ws, worst_i, worst_v)
-        };
-
-        let mut t_curr = 0_f64;
-        let mut advance_to = |t_target: f64, record: bool| -> Result<(), TranError> {
-            while bp_idx < breakpoints.len() && breakpoints[bp_idx].0 <= t_target + tol {
-                let (t_bp, disc) = breakpoints[bp_idx];
-                bp_idx += 1;
-                if t_bp <= t_curr + tol {
-                    continue;
-                }
-                let dt = t_bp - t_curr;
-                step_index += 1;
-                if !disc && (dt - h).abs() <= tol {
-                    step_to(
-                        &mut lu,
-                        trap_step,
-                        t_bp,
-                        step_index,
-                        &mut states,
-                        &mut ws,
-                        &mut worst_i,
-                        &mut worst_v,
-                    )?;
-                } else {
-                    let step = Step {
-                        h: dt,
-                        method: if disc {
-                            Method::BackwardEuler
-                        } else {
-                            Method::Trapezoidal
-                        },
-                    };
-                    step_sub(
-                        step,
-                        t_bp,
-                        step_index,
-                        &mut states,
-                        &mut ws,
-                        &mut worst_i,
-                        &mut worst_v,
-                    )?;
-                }
-                t_curr = t_bp;
-            }
-            let dt = t_target - t_curr;
-            if dt > tol {
-                step_index += 1;
-                if (dt - h).abs() <= tol {
-                    step_to(
-                        &mut lu,
-                        trap_step,
-                        t_target,
-                        step_index,
-                        &mut states,
-                        &mut ws,
-                        &mut worst_i,
-                        &mut worst_v,
-                    )?;
-                } else {
-                    let step = Step {
-                        h: dt,
-                        method: Method::Trapezoidal,
-                    };
-                    step_sub(
-                        step,
-                        t_target,
-                        step_index,
-                        &mut states,
-                        &mut ws,
-                        &mut worst_i,
-                        &mut worst_v,
-                    )?;
-                }
-                t_curr = t_target;
-            }
-            if record && t_target >= spec.start {
-                samples.push(sample(self, &system, t_target, &ws.x));
-            }
-            Ok(())
-        };
-
-        for k in 1..=full {
-            let t = k as f64 * h;
-            advance_to(t, k % per == 0)?;
+        let mut t = 0.;
+        if run.intervals.enter() {
+            run.jump(t, goal(1))?;
         }
-        let remainder = spec.stop - full as f64 * h;
-        if remainder > 1e-9 * h {
-            advance_to(spec.stop, true)?;
+        for k in 1..=count {
+            let (goal, after) = (goal(k), goal(k + 1));
+            while run.intervals.end < goal - near {
+                run.integrate(t, run.intervals.end)?;
+                t = run.intervals.end;
+                if run.intervals.enter() {
+                    run.jump(t, goal - t)?;
+                }
+            }
+            run.integrate(t, goal)?;
+            t = goal;
+            let jump = run.intervals.end <= goal + near && run.intervals.enter();
+            if jump {
+                // At the end there is no interval left, and any length does.
+                run.jump(t, if after > t { after - t } else { grid })?;
+            }
+            if (k == count || k % every == 0) && goal >= spec.start - near {
+                samples.push(run.sample(goal, jump)?);
+            }
         }
+        let [amperes, volts] = run.residuals;
         Ok(Transient {
-            step: Time::from_base(h),
+            step: Time::from_base(grid),
             samples,
-            residual_amperes: ElectricCurrent::from_base(worst_i),
-            residual_volts: ElectricPotential::from_base(worst_v),
+            residual_amperes: ElectricCurrent::from_base(amperes),
+            residual_volts: ElectricPotential::from_base(volts),
         })
     }
-}
-
-fn drop_of(x: &[f64], part: &Part) -> f64 {
-    let at = |node: usize| if node == 0 { 0. } else { x[node - 1] };
-    at(part.positive) - at(part.negative)
 }

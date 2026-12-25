@@ -140,7 +140,11 @@ fn origin(models: &[Template], qualified: &str) -> Loc {
     unreachable!("qualified path ends at a primitive")
 }
 
-pub(super) fn build(models: &[Template], deck: &Deck) -> Result<Circuit, FileError> {
+pub(super) fn build(
+    models: &[Template],
+    deck: &Deck,
+    transient: bool,
+) -> Result<Circuit, FileError> {
     let mut expansion = Expansion {
         builder: Builder::new(),
         stack: Vec::new(),
@@ -166,6 +170,7 @@ pub(super) fn build(models: &[Template], deck: &Deck) -> Result<Circuit, FileErr
         })?;
     expansion.run(deck)?;
     expansion.builder.finish(
+        transient,
         || deck.error(Loc { file: 0, line: 1 }, "empty circuit"),
         |name, reason| deck.error(origin(models, name), format!("{name}: {reason}")),
     )

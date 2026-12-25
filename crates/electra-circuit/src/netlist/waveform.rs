@@ -68,6 +68,37 @@ impl Piece {
             }
         }
     }
+
+    /// Bound on the magnitude of the value.
+    pub fn size(&self) -> f64 {
+        match *self {
+            Self::Constant(value) => value.abs(),
+            Self::Line([_, v0], [_, v1]) => v0.abs().max(v1.abs()),
+            Self::Sine {
+                offset, amplitude, ..
+            } => offset.abs() + amplitude.abs(),
+        }
+    }
+
+    /// Change of the value per second.
+    pub fn slope(&self, t: f64) -> f64 {
+        match *self {
+            Self::Constant(_) => 0.,
+            Self::Line([t0, v0], [t1, v1]) => (v1 - v0) / (t1 - t0),
+            Self::Sine {
+                amplitude,
+                speed,
+                phase,
+                damping,
+                start,
+                ..
+            } => {
+                let t = t - start;
+                let (sin, cos) = (speed * t + phase).sin_cos();
+                amplitude * (speed * cos - damping * sin) * (-t * damping).exp()
+            }
+        }
+    }
 }
 
 /// A parsed SIN, PULSE or PWL specification, in base SI units.

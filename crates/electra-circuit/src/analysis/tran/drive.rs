@@ -1,11 +1,12 @@
 //! Independent sources over time.
 use crate::{
-    Circuit,
+    Circuit, Element,
+    analysis::mna::System,
     netlist::waveform::{Defaults, Piece, Waveform},
 };
 
-/// Relative difference of a value that is no jump.
-const SAME: f64 = 1e-9;
+/// Part of the interval between two instants of the grid below which they are one.
+pub(super) const SAME: f64 = 1e-9;
 
 /// Smooth intervals of all waveforms of a circuit, one after the other.
 pub(super) struct Intervals<'c> {
@@ -46,11 +47,81 @@ impl<'c> Intervals<'c> {
         let mut jump = false;
         for (piece, waveform) in self.pieces.iter_mut().zip(self.waveforms) {
             let next = waveform.piece(inside, false, self.defaults);
-            let (old, new) = (piece.at(begin), next.at(begin));
-            jump |= (new - old).abs() > SAME * old.abs().max(new.abs());
+            let change = next.at(begin) - piece.at(begin);
+            // A steep edge takes the rounding of the time into its value.
+            let steepest = piece.slope(begin).abs().max(next.slope(begin).abs());
+            let rounding = 8. * f64::EPSILON * begin * steepest;
+            jump |= change.abs() > SAME * piece.size().max(next.size()) + rounding;
             *piece = next;
         }
         jump
+    }
+}
+
+/// Right-hand side of the equations: the sources in the units of their rows.
+pub(super) struct Drive {
+    constant: Vec<f64>,
+    /// Slot of the waveform, with the rows it enters and its weight there.
+    moving: Vec<(usize, [(usize, f64); 2])>,
+}
+
+impl Drive {
+    pub fn new(circuit: &Circuit, system: &System) -> Self {
+        let nodes = system.node_count();
+        let mut drive = Self {
+            constant: vec![0.; nodes - 1 + system.sources.len()],
+            moving: Vec::new(),
+        };
+        let mut branches = (nodes - 1..).zip(&system.sources).peekable();
+        for (index, part) in circuit.parts.iter().enumerate() {
+            let branch = branches.next_if(|(_, source)| source.part == index);
+            let (value, rows) = match part.element {
+                Element::Voltage { volts } => {
+                    let row = branch.map_or(0, |(row, _)| row);
+                    (volts.into_base(), [(row, 1.), (row, 0.)])
+                }
+                Element::Current { amperes } => {
+                    // The reference has no row. Its weight is zero.
+                    let row = |node: usize, sign: f64| match node.checked_sub(1) {
+                        Some(row) => (row, sign / system.unit(node)),
+                        None => (0, 0.),
+                    };
+                    let rows = [row(part.positive, -1.), row(part.negative, 1.)];
+                    (amperes.into_base(), rows)
+                }
+                _ => continue,
+            };
+            match part.waveform {
+                Some(slot) => drive.moving.push((slot, rows)),
+                None => {
+                    for (row, weight) in rows {
+                        drive.constant[row] += weight * value;
+                    }
+                }
+            }
+        }
+        drive
+    }
+
+    /// Set `out` to the constant sources and the given values of the others.
+    pub fn values(&self, out: &mut [f64], value: impl Fn(usize) -> f64) {
+        out.copy_from_slice(&self.constant);
+        self.add(out, value);
+    }
+
+    /// Set `out` to the rates of change, which are zero for constant sources.
+    pub fn rates(&self, out: &mut [f64], rate: impl Fn(usize) -> f64) {
+        out.fill(0.);
+        self.add(out, rate);
+    }
+
+    fn add(&self, out: &mut [f64], value: impl Fn(usize) -> f64) {
+        for &(slot, rows) in &self.moving {
+            let value = value(slot);
+            for (row, weight) in rows {
+                out[row] += weight * value;
+            }
+        }
     }
 }
 

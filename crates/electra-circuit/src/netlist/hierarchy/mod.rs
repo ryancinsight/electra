@@ -20,7 +20,7 @@ pub(super) fn parse(text: &str, path: Option<&Path>) -> Result<Circuit, FileErro
         .collect::<Result<Vec<_>, _>>()?;
     drop(definitions);
     link::qualify(&mut models, &deck)?;
-    let mut circuit = expand::build(&models, &deck)?;
+    let mut circuit = expand::build(&models, &deck, tran.is_some())?;
     if let Some(s) = sweep {
         circuit.sweep = Some(
             control::parse_card(&circuit, s.at.line, deck.text(s))

@@ -6,8 +6,9 @@
 //! is the checked spec; [`crate::Circuit::transient`] runs it.
 
 mod drive;
-mod lu;
+mod scheme;
 mod solve;
+mod start;
 mod system;
 
 pub(crate) use drive::collect_breakpoints;
@@ -17,9 +18,8 @@ use crate::Time;
 
 /// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request.
 ///
-/// The solver steps at the internal step — TMAX when given, TSTEP
-/// otherwise — subdivided so output points land exactly on solver steps,
-/// and reports the step it actually took.
+/// The solver meets every multiple of TSTEP, or of the largest equal part of it that does
+/// not exceed TMAX, and takes smaller steps where the error asks for them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TranSpec {
     /// The print (output) step.

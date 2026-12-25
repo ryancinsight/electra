@@ -14,7 +14,8 @@ use linear::Krylov;
 use result::Balance;
 pub use result::MnaPoint;
 pub use sweep::{MnaSample, MnaSweep};
-use system::{Drive, System};
+use system::Drive;
+pub(super) use system::System;
 
 /// Physical residual tolerances and Krylov iteration budget.
 /// ```compile_fail

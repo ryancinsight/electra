@@ -120,6 +120,17 @@ fn an_open_node_beside_an_inductor_is_named() {
 }
 
 #[test]
+fn a_transient_deck_can_hold_a_loop_of_inductors_without_dc_currents() {
+    let deck = "V1 in 0 5\nR1 in a 10\nL1 a 0 1m\nL2 a 0 2m\n.tran 1u 10u";
+    let circuit = parse(deck).unwrap();
+    let error = circuit.operating_point_direct::<SparseLu>(Default::default());
+    assert!(matches!(error, Err(MnaError::RankDeficient)));
+    circuit.transient().unwrap();
+    // Two sources at one node have no solution over time either.
+    assert!(parse(&format!("{deck}\nV2 in 0 5")).is_err());
+}
+
+#[test]
 fn voltage_and_inductor_loops_are_diagnosed_without_panicking() {
     // Incompatible voltage across an ideal inductor short.
     assert!(parse("V1 a 0 5\nL1 a 0 1m").is_err());

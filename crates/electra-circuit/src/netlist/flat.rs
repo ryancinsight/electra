@@ -54,6 +54,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         .map_err(|((line, _), message)| ParseError::new(line, message))?;
     drop((names, nodes));
     let mut circuit = builder.finish(
+        tran.is_some(),
         || ParseError::new(1, "empty circuit"),
         |source, reason| {
             let named = |card: &str| {

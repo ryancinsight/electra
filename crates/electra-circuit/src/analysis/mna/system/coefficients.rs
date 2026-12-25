@@ -18,7 +18,7 @@ impl<F: FnMut(usize, usize, f64)> Equations for Coefficients<F> {
     }
 }
 impl System {
-    pub(in crate::analysis::mna) fn coefficients(&self, visit: impl FnMut(usize, usize, f64)) {
+    pub(in crate::analysis) fn coefficients(&self, visit: impl FnMut(usize, usize, f64)) {
         self.stamp(&mut Coefficients(visit));
     }
 }

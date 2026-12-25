@@ -62,7 +62,14 @@ impl Default for TransientAccuracy {
 }
 
 impl TransientAccuracy {
-    fn validate(self) -> Result<[f64; 3], MnaError> {
+    /// 1e-7, 1 nV and 1 pA, for circuits without devices.
+    pub const LINEAR: Self = Self {
+        relative: Dimensionless::from_base(1e-7),
+        voltage_absolute: ElectricPotential::from_base(1e-9),
+        current_absolute: ElectricCurrent::from_base(1e-12),
+    };
+
+    pub(in crate::analysis) fn validate(self) -> Result<[f64; 3], MnaError> {
         let sizes = [
             self.relative.into_base(),
             self.voltage_absolute.into_base(),
