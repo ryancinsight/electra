@@ -185,6 +185,31 @@ fn a_state_of_rounding_does_not_hide_a_period() {
     assert!(current.abs() < 1e-12 && orbit.closure() < 1e-9);
 }
 
+/// Coils across a constant voltage. Their current grows by 1/3 A per period and nothing limits
+/// it, but rounding lets Newton's step end at a fixed point of 1e13 A.
+#[test]
+fn a_current_that_grows_for_ever_has_no_period() {
+    for (second, third, capacitance, off) in [
+        (1e-6, 1e-6, 3e-9, 100e-9),
+        (1e-6, 1e-6, 3e-9, 300e-9),
+        (2e-6, 3e-6, 1e-9, 100e-9),
+    ] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, a, b] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(5.)).unwrap();
+        net.inductor(bus, a, henry(1e-6)).unwrap();
+        net.inductor(a, b, henry(second)).unwrap();
+        net.inductor(b, GROUND, henry(third)).unwrap();
+        net.capacitor(a, GROUND, farad(capacitance)).unwrap();
+        net.resistor(b, GROUND, ohm(1e3)).unwrap();
+        let gate = net.switch(b, GROUND, ohm(1.)).unwrap();
+        let c = net.prepare::<4>().unwrap();
+        let pattern = [(c.gates(&[gate]), sec(100e-9)), (c.gates(&[]), sec(off))];
+        let search = c.periodic(&pattern, [0.; 4]);
+        assert!(matches!(search, Err(CircuitError::Periodic)));
+    }
+}
+
 #[test]
 fn a_periodic_search_needs_a_finite_start() {
     let mut net = SwitchedNetlist::new();
