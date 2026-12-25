@@ -132,9 +132,19 @@ pub struct MonteCarloResult {
     pub nodes: BTreeMap<String, NodeStats>,
 }
 
-/// Inject `.param` and optional `.temp` overrides into a deck before `.end`.
+/// Inject `.param` and optional `.temp` overrides into a deck before `.end`. A `.temp` of the
+/// deck gives way to an override.
 fn apply_overrides(deck: &str, params: &[(String, f64)], temp_c: Option<f64>) -> String {
     let mut overrides = String::new();
+    let own = |line: &&str| {
+        let word = line.split_whitespace().next();
+        !word.is_some_and(|word| word.eq_ignore_ascii_case(".temp"))
+    };
+    let lines: Vec<&str> = deck
+        .lines()
+        .filter(|l| temp_c.is_none() || own(l))
+        .collect();
+    let deck = lines.join("\n");
     for (k, v) in params {
         let _ = writeln!(overrides, ".param {k}={v:.15e}");
     }
@@ -163,22 +173,17 @@ fn apply_overrides(deck: &str, params: &[(String, f64)], temp_c: Option<f64>) ->
 
 /// Extract the numeric value of a `.param` from the deck text for central-difference perturbation.
 fn find_param_value(deck: &str, target: &str) -> Option<f64> {
-    let mut params = crate::netlist::expr::Params::default();
+    use crate::netlist::expr::{Params, definitions};
+    let mut entries = Vec::new();
     for line in deck.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix(".param")
-            .or_else(|| trimmed.strip_prefix(".PARAM"))
-            && rest.chars().next().is_some_and(char::is_whitespace)
-        {
-            let _ = params.parse_card(rest.trim());
-        } else if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case(".param") {
-            let rest = &trimmed[6..];
-            if rest.chars().next().is_some_and(char::is_whitespace) {
-                let _ = params.parse_card(rest.trim());
-            }
+        let Some((head, rest)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        if head.eq_ignore_ascii_case(".param") {
+            entries.extend(definitions(rest).ok()?);
         }
     }
+    let params = Params::new(None, Default::default(), &entries).ok()?;
     params.eval(target).ok()
 }
 

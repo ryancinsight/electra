@@ -307,6 +307,12 @@ fn linearize_behaviorals(
             if let Some(res) = dev.expr.eval_with_grad(&target) {
                 break res;
             }
+            if !warm {
+                // An expression such as ln(V(a)) has no value at rest. The source then stays
+                // off until the first solution gives its voltages.
+                exact = false;
+                break (0., vec![0.; dev.controls.len()]);
+            }
             halvings += 1;
             if halvings > 60 {
                 return None;
