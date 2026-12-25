@@ -1,6 +1,8 @@
 //! Small-signal AC linearization around a converged nonlinear DC operating point.
 use super::device::Model;
-use super::{MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint};
+use super::{
+    MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint,
+};
 use crate::device::Controlled;
 use crate::{ElectricCurrent, ElectricPotential, Element};
 use electra_ac::{Complex64, Frequency};
@@ -128,7 +130,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             let (x, y) = (part.positive, part.negative);
             match part.element {
                 Element::Resistor { branch } => {
-                    stamp_two(&mut g_mat, x, y, circuit.branches[branch].conductance.into_base());
+                    stamp_two(
+                        &mut g_mat,
+                        x,
+                        y,
+                        circuit.branches[branch].conductance.into_base(),
+                    );
                 }
                 Element::Capacitor { farads } => {
                     stamp_two(&mut c_mat, x, y, farads.into_base());
@@ -226,7 +233,10 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 .ok_or(MnaError::Arithmetic)?
                 .capacitance
                 .into_base();
-            let load = d.model.shunted(&[vd, 0.], leakage).ok_or(MnaError::Arithmetic)?;
+            let load = d
+                .model
+                .shunted(&[vd, 0.], leakage)
+                .ok_or(MnaError::Arithmetic)?;
             if rs == 0. || c_j == 0. {
                 let slope = [&load.slope[0][..], &load.slope[1][..]];
                 stamp_device_g(&mut g_mat, &d.nodes, &slope);
@@ -249,7 +259,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         for bjt in &net.bipolars {
             let [c, b_out, b_in, e] = bjt.nodes;
             let ref_v = node_v(e);
-            let volts = [node_v(c) - ref_v, node_v(b_out) - ref_v, node_v(b_in) - ref_v, 0.];
+            let volts = [
+                node_v(c) - ref_v,
+                node_v(b_out) - ref_v,
+                node_v(b_in) - ref_v,
+                0.,
+            ];
             let load = bjt
                 .model
                 .shunted(&volts, leakage)
@@ -270,14 +285,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 .outer_charge(vbc_outer)
                 .ok_or(MnaError::Arithmetic)?;
             stamp_two(&mut c_mat, b_in, e, q.emitter.capacitance.into_base());
-            stamp_quad(
-                &mut c_mat,
-                b_in,
-                e,
-                b_in,
-                c,
-                q.emitter_transfer.into_base(),
-            );
+            stamp_quad(&mut c_mat, b_in, e, b_in, c, q.emitter_transfer.into_base());
             stamp_two(&mut c_mat, b_in, c, q.collector.capacitance.into_base());
             stamp_two(&mut c_mat, b_out, c, q_out.capacitance.into_base());
         }
@@ -353,21 +361,31 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         excitation: AcExcitation,
     ) -> Result<(), NonlinearError> {
         let index = (0..self.net.circuit.parts.len())
-            .find(|&i| self.net.circuit.part_names.get(i).eq_ignore_ascii_case(name))
+            .find(|&i| {
+                self.net
+                    .circuit
+                    .part_names
+                    .get(i)
+                    .eq_ignore_ascii_case(name)
+            })
             .ok_or_else(|| NonlinearError::Source(format!("unknown AC source {name}")))?;
         let part = &self.net.circuit.parts[index];
         let val = match (&part.element, excitation) {
             (Element::Voltage { .. }, AcExcitation::Voltage(v)) => {
                 let z = v.into_base();
                 if !(z.re.is_finite() && z.im.is_finite()) {
-                    return Err(NonlinearError::Source(format!("non-finite AC voltage on {name}")));
+                    return Err(NonlinearError::Source(format!(
+                        "non-finite AC voltage on {name}"
+                    )));
                 }
                 z
             }
             (Element::Current { .. }, AcExcitation::Current(i)) => {
                 let z = i.into_base();
                 if !(z.re.is_finite() && z.im.is_finite()) {
-                    return Err(NonlinearError::Source(format!("non-finite AC current on {name}")));
+                    return Err(NonlinearError::Source(format!(
+                        "non-finite AC current on {name}"
+                    )));
                 }
                 z
             }
@@ -582,7 +600,9 @@ impl<'a> SmallSignalPoint<'a> {
                 }
             },
             Element::Resistor { branch } => dv * circuit.branches[branch].conductance.into_base(),
-            Element::Capacitor { farads } => dv * Complex64::new(0., self.omega * farads.into_base()),
+            Element::Capacitor { farads } => {
+                dv * Complex64::new(0., self.omega * farads.into_base())
+            }
             Element::Current { .. } => self.parent.ac_sources[index],
         };
         Some(ElectricCurrent::from_base(current))

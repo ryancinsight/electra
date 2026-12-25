@@ -1,9 +1,7 @@
 //! Nonlinear companion transient simulation (Backward Euler and Trapezoidal)
 //! reusing [`direct::sparse::Pattern`] and [`direct::sparse::Replay`].
 use super::device::Model;
-use super::{
-    MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError,
-};
+use super::{MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::tran::{TranError, TranSample, TranSpec, Transient, collect_breakpoints};
 use crate::device::Controlled;
@@ -97,10 +95,7 @@ fn source_at(circuit: &Circuit, part: &Part, t: f64, defaults: Defaults) -> f64 
 }
 
 /// Evaluate bare junction `(current, conductance, charge, capacitance)` for a split `DiodeModel`.
-fn split_diode_eval(
-    model: &crate::semiconductor::DiodeModel,
-    v_j: f64,
-) -> Option<[f64; 4]> {
+fn split_diode_eval(model: &crate::semiconductor::DiodeModel, v_j: f64) -> Option<[f64; 4]> {
     let rs = model.series().into_base();
     let mut v_term = model.terminal(v_j)?;
     // Refine v_term so model.junction_voltage(v_term) == v_j accurately even at very low currents.
@@ -266,7 +261,15 @@ impl<'c, 'm> Solver<'c, 'm> {
         }
 
         let matrix = Pattern::new(order, |add| {
-            Self::visit_pattern(net, total_nodes, &branches, &slot_of_part, &split_diodes, &is_split, add);
+            Self::visit_pattern(
+                net,
+                total_nodes,
+                &branches,
+                &slot_of_part,
+                &split_diodes,
+                &is_split,
+                add,
+            );
         })?;
 
         Ok(Self {
@@ -491,20 +494,25 @@ impl<'c, 'm> Solver<'c, 'm> {
                 }
             }
         };
-        let stamp_quad =
-            |m: &mut Pattern, from: usize, to: usize, cp: usize, cn: usize, g: f64, units: &[f64]| {
-                for (r, sr) in [(from, 1.), (to, -1.)] {
-                    if r == 0 {
-                        continue;
-                    }
-                    let u = units[r];
-                    for (c, sc) in [(cp, 1.), (cn, -1.)] {
-                        if c != 0 {
-                            m.add(sr * sc * g / u);
-                        }
+        let stamp_quad = |m: &mut Pattern,
+                          from: usize,
+                          to: usize,
+                          cp: usize,
+                          cn: usize,
+                          g: f64,
+                          units: &[f64]| {
+            for (r, sr) in [(from, 1.), (to, -1.)] {
+                if r == 0 {
+                    continue;
+                }
+                let u = units[r];
+                for (c, sc) in [(cp, 1.), (cn, -1.)] {
+                    if c != 0 {
+                        m.add(sr * sc * g / u);
                     }
                 }
-            };
+            }
+        };
 
         // 1. Hold diagonals.
         for i in 1..self.total_nodes {
@@ -582,7 +590,11 @@ impl<'c, 'm> Solver<'c, 'm> {
                             Method::Trapezoidal => r * (i_b - st.amperes) - st.volts,
                             Method::BackwardEuler => r * (i_b - st.amperes),
                         };
-                        (r, rhs_val, r * (i_b.abs() + st.amperes.abs()) + st.volts.abs())
+                        (
+                            r,
+                            rhs_val,
+                            r * (i_b.abs() + st.amperes.abs()) + st.volts.abs(),
+                        )
                     } else {
                         (0., 0., 0.)
                     };
@@ -745,15 +757,27 @@ impl<'c, 'm> Solver<'c, 'm> {
                 let prev = self.bipolar_states[idx];
 
                 let iq_be = match step.method {
-                    Method::Trapezoidal => s * (q.emitter.charge.into_base() - prev.emitter.charge) - prev.emitter.current,
-                    Method::BackwardEuler => s * (q.emitter.charge.into_base() - prev.emitter.charge),
+                    Method::Trapezoidal => {
+                        s * (q.emitter.charge.into_base() - prev.emitter.charge)
+                            - prev.emitter.current
+                    }
+                    Method::BackwardEuler => {
+                        s * (q.emitter.charge.into_base() - prev.emitter.charge)
+                    }
                 };
                 let iq_bc = match step.method {
-                    Method::Trapezoidal => s * (q.collector.charge.into_base() - prev.collector.charge) - prev.collector.current,
-                    Method::BackwardEuler => s * (q.collector.charge.into_base() - prev.collector.charge),
+                    Method::Trapezoidal => {
+                        s * (q.collector.charge.into_base() - prev.collector.charge)
+                            - prev.collector.current
+                    }
+                    Method::BackwardEuler => {
+                        s * (q.collector.charge.into_base() - prev.collector.charge)
+                    }
                 };
                 let iq_out = match step.method {
-                    Method::Trapezoidal => s * (q_out.charge.into_base() - prev.outer.charge) - prev.outer.current,
+                    Method::Trapezoidal => {
+                        s * (q_out.charge.into_base() - prev.outer.charge) - prev.outer.current
+                    }
                     Method::BackwardEuler => s * (q_out.charge.into_base() - prev.outer.charge),
                 };
 
@@ -807,7 +831,11 @@ impl<'c, 'm> Solver<'c, 'm> {
 
         // 6. Mosfets (static DC).
         for mos in &self.net.mosfets {
-            let ref_v = if mos.nodes[3] == 0 { 0. } else { x_cand[mos.nodes[3]] };
+            let ref_v = if mos.nodes[3] == 0 {
+                0.
+            } else {
+                x_cand[mos.nodes[3]]
+            };
             let volts = [
                 drop_of(x_cand, mos.nodes[0], 0) - ref_v,
                 drop_of(x_cand, mos.nodes[1], 0) - ref_v,
@@ -851,16 +879,31 @@ impl<'c, 'm> Solver<'c, 'm> {
                 let prev = self.power_mosfet_states[idx];
 
                 let iq_gs = match step.method {
-                    Method::Trapezoidal => s * (q.gate_source.charge.into_base() - prev.gate_source.charge) - prev.gate_source.current,
-                    Method::BackwardEuler => s * (q.gate_source.charge.into_base() - prev.gate_source.charge),
+                    Method::Trapezoidal => {
+                        s * (q.gate_source.charge.into_base() - prev.gate_source.charge)
+                            - prev.gate_source.current
+                    }
+                    Method::BackwardEuler => {
+                        s * (q.gate_source.charge.into_base() - prev.gate_source.charge)
+                    }
                 };
                 let iq_gd = match step.method {
-                    Method::Trapezoidal => s * (q.gate_drain.charge.into_base() - prev.gate_drain.charge) - prev.gate_drain.current,
-                    Method::BackwardEuler => s * (q.gate_drain.charge.into_base() - prev.gate_drain.charge),
+                    Method::Trapezoidal => {
+                        s * (q.gate_drain.charge.into_base() - prev.gate_drain.charge)
+                            - prev.gate_drain.current
+                    }
+                    Method::BackwardEuler => {
+                        s * (q.gate_drain.charge.into_base() - prev.gate_drain.charge)
+                    }
                 };
                 let iq_ds = match step.method {
-                    Method::Trapezoidal => s * (q.drain_source.charge.into_base() - prev.drain_source.charge) - prev.drain_source.current,
-                    Method::BackwardEuler => s * (q.drain_source.charge.into_base() - prev.drain_source.charge),
+                    Method::Trapezoidal => {
+                        s * (q.drain_source.charge.into_base() - prev.drain_source.charge)
+                            - prev.drain_source.current
+                    }
+                    Method::BackwardEuler => {
+                        s * (q.drain_source.charge.into_base() - prev.drain_source.charge)
+                    }
                 };
 
                 // [D=0, G=1, S=2]
@@ -1028,16 +1071,8 @@ impl<'c, 'm> Solver<'c, 'm> {
             let [d, g, s] = pm.nodes;
             let p_ref = if s == 0 { 0. } else { prev[s] };
             let n_ref = if s == 0 { 0. } else { next[s] };
-            let old = [
-                drop_of(prev, d, 0) - p_ref,
-                drop_of(prev, g, 0) - p_ref,
-                0.,
-            ];
-            let new = [
-                drop_of(next, d, 0) - n_ref,
-                drop_of(next, g, 0) - n_ref,
-                0.,
-            ];
+            let old = [drop_of(prev, d, 0) - p_ref, drop_of(prev, g, 0) - p_ref, 0.];
+            let new = [drop_of(next, d, 0) - n_ref, drop_of(next, g, 0) - n_ref, 0.];
             let limited = pm.model.limit(new, &old);
             if limited != new {
                 if d != 0 {
@@ -1088,21 +1123,19 @@ impl<'c, 'm> Solver<'c, 'm> {
 
             let max_dx = dx.iter().fold(0_f64, |m, v| m.max(v.abs()));
             let max_x = x_cur.iter().fold(0_f64, |m, v| m.max(v.abs()));
-            if accepted || (hold != 0. && max_dx <= 1e-6 * max_x + 1e-7) {
-                if hold != 0. {
-                    for j in 0..order {
-                        self.x[j + 1] += dx[j];
-                    }
-                    return Ok((max_i, max_v));
+            if hold != 0. && max_dx <= 1e-6 * max_x + 1e-7 {
+                for (dst, &d) in self.x[1..=order].iter_mut().zip(&dx) {
+                    *dst += d;
                 }
+                return Ok((max_i, max_v));
             }
             if accepted && max_dx <= 1e-9 * max_x + 1e-12 {
                 return Ok((max_i, max_v));
             }
 
             let mut trial = x_cur.clone();
-            for j in 0..order {
-                trial[j + 1] += dx[j];
+            for (dst, &d) in trial[1..=order].iter_mut().zip(&dx) {
+                *dst += d;
             }
             self.limit_step(&mut trial, &x_cur);
 
@@ -1173,12 +1206,14 @@ impl<'c, 'm> Solver<'c, 'm> {
                 }
             }
         }
-        let (ri, rv) = self.newton(step, t, 0., &anchor, 64, &mut used).map_err(|e| match e {
-            NonlinearError::Linear(MnaError::Arithmetic) => {
-                NonlinearError::Transient(TranError::NonFinite { step: step_index })
-            }
-            other => other,
-        })?;
+        let (ri, rv) = self
+            .newton(step, t, 0., &anchor, 64, &mut used)
+            .map_err(|e| match e {
+                NonlinearError::Linear(MnaError::Arithmetic) => {
+                    NonlinearError::Transient(TranError::NonFinite { step: step_index })
+                }
+                other => other,
+            })?;
         self.worst_i = self.worst_i.max(ri);
         self.worst_v = self.worst_v.max(rv);
         Ok(())
@@ -1249,9 +1284,11 @@ impl<'c, 'm> Solver<'c, 'm> {
         for (idx, bjt) in self.net.bipolars.iter().enumerate() {
             let [c, b_out, b_in, e] = bjt.nodes;
             let v_e = if e == 0 { 0. } else { self.x[e] };
-            let vbe = ElectricPotential::from_base((if b_in == 0 { 0. } else { self.x[b_in] }) - v_e);
+            let vbe =
+                ElectricPotential::from_base((if b_in == 0 { 0. } else { self.x[b_in] }) - v_e);
             let vc = if c == 0 { 0. } else { self.x[c] };
-            let vbc = ElectricPotential::from_base((if b_in == 0 { 0. } else { self.x[b_in] }) - vc);
+            let vbc =
+                ElectricPotential::from_base((if b_in == 0 { 0. } else { self.x[b_in] }) - vc);
             let vbc_out =
                 ElectricPotential::from_base((if b_out == 0 { 0. } else { self.x[b_out] }) - vc);
             let q = bjt.model.charge(vbe, vbc).ok_or(MnaError::Arithmetic)?;

@@ -77,7 +77,9 @@ fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
         let mut net = SwitchedNetlist::new();
         let [rail, swing, hot, a, b, plus] = [(); 6].map(|()| net.node());
         net.voltage(rail, GROUND, volt(51.3)).unwrap();
-        let high = net.limited_switch(rail, swing, ohm(5e-3), amp(0.703)).unwrap();
+        let high = net
+            .limited_switch(rail, swing, ohm(5e-3), amp(0.703))
+            .unwrap();
         net.capacitor(swing, hot, farad(0.318e-6)).unwrap();
         let l1 = net.inductor(hot, GROUND, henry(7.66e-6)).unwrap();
         let l2 = net.inductor(a, b, henry(2.26e-6)).unwrap();
@@ -161,10 +163,7 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
         net.capacitor(out, GROUND, farad(200e-6)).unwrap();
         net.resistor(out, GROUND, ohm(1000.)).unwrap();
         let c = net.prepare::<2>().unwrap();
-        let pattern = [
-            (c.gates(&[gate]), sec(2.5e-6)),
-            (c.gates(&[]), sec(7.5e-6)),
-        ];
+        let pattern = [(c.gates(&[gate]), sec(2.5e-6)), (c.gates(&[]), sec(7.5e-6))];
         let reference = c.periodic(&pattern, [0., 0.]).unwrap();
         for start in [[5., 0.], [100., 50.], [-2., 0.]] {
             let orbit = c.periodic(&pattern, start).unwrap();
@@ -200,10 +199,7 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
         net.capacitor(out, GROUND, farad(100e-6)).unwrap();
         net.resistor(out, GROUND, ohm(50.)).unwrap();
         let c = net.prepare::<4>().unwrap();
-        let pattern = [
-            (c.gates(&[gate]), sec(5e-6)),
-            (c.gates(&[]), sec(5e-6)),
-        ];
+        let pattern = [(c.gates(&[gate]), sec(5e-6)), (c.gates(&[]), sec(5e-6))];
         let reference = c.periodic(&pattern, [0., 0., 0., 0.]).unwrap();
         for start in [[10., 10., 0., 0.], [24., 48., 1., 0.], [100., 100., 0., 0.]] {
             let orbit = c.periodic(&pattern, start).unwrap();

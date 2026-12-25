@@ -98,9 +98,8 @@ L1 em 0 10u";
     // 2. DiodeModel with RS > 0 and depletion+transit C_j gives identical complex transfer
     // function to an explicit separate RS resistor + RS=0 diode with the same C_j.
     let rs_val = 25.;
-    let make_j = || {
-        JunctionDiode::new(amp(1e-9), Dimensionless::from_base(1.7), temp_room()).unwrap()
-    };
+    let make_j =
+        || JunctionDiode::new(amp(1e-9), Dimensionless::from_base(1.7), temp_room()).unwrap();
     let layer = Depletion::new(&DepletionSpec {
         zero_bias: farad(40e-12),
         built_in: volt(0.7),
@@ -139,8 +138,18 @@ L1 em 0 10u";
         .unwrap();
 
     for freq in [0., 1e3, 1e6, 25e6, 250e6, 2e9] {
-        let vc = ac_c.solve(hz(freq)).unwrap().voltage("d").unwrap().into_base();
-        let vs = ac_s.solve(hz(freq)).unwrap().voltage("d").unwrap().into_base();
+        let vc = ac_c
+            .solve(hz(freq))
+            .unwrap()
+            .voltage("d")
+            .unwrap()
+            .into_base();
+        let vs = ac_s
+            .solve(hz(freq))
+            .unwrap()
+            .voltage("d")
+            .unwrap()
+            .into_base();
         assert!(
             (vc - vs).norm() < 1e-10,
             "freq={freq}: combined={vc} split={vs}"
@@ -151,7 +160,8 @@ L1 em 0 10u";
 #[test]
 fn rc_diode_pole_cutoff_matches_analytical_frequency_and_phase() {
     // Source -> R_s -> node `out` -> (R_L || C_ext || Diode(with C_j)) -> GND.
-    let junction = JunctionDiode::new(amp(1e-12), Dimensionless::from_base(1.5), temp_room()).unwrap();
+    let junction =
+        JunctionDiode::new(amp(1e-12), Dimensionless::from_base(1.5), temp_room()).unwrap();
     let layer = Depletion::new(&DepletionSpec {
         zero_bias: farad(20e-12),
         built_in: volt(0.8),
@@ -188,7 +198,12 @@ Cext out 0 100p";
     let fc = g_tot / (TAU * c_tot);
     let dc_gain = g_s / g_tot;
 
-    let at_fc = ac.solve(hz(fc)).unwrap().voltage("out").unwrap().into_base();
+    let at_fc = ac
+        .solve(hz(fc))
+        .unwrap()
+        .voltage("out")
+        .unwrap()
+        .into_base();
     // Exact 1-pole transfer at f = fc: dc_gain / (1 + j) = dc_gain * (0.5 - 0.5j)
     let expected_fc = Complex64::new(dc_gain, 0.) / Complex64::new(1., 1.);
     assert!(
@@ -277,32 +292,40 @@ RD vdd d 100";
         let pt = ac.solve(hz(f)).unwrap();
         let got_vg = pt.voltage("g").unwrap().into_base();
         let got_vd = pt.voltage("d").unwrap().into_base();
-        assert!((got_vg - want_vg).norm() < 1e-11, "f={f}: vg {got_vg} {want_vg}");
-        assert!((got_vd - want_vd).norm() < 1e-11, "f={f}: vd {got_vd} {want_vd}");
+        assert!(
+            (got_vg - want_vg).norm() < 1e-11,
+            "f={f}: vg {got_vg} {want_vg}"
+        );
+        assert!(
+            (got_vd - want_vd).norm() < 1e-11,
+            "f={f}: vd {got_vd} {want_vd}"
+        );
     }
 }
 
 #[test]
 fn common_emitter_bipolar_matches_hybrid_pi_and_current_excitation() {
-    let mut spec = BipolarSpec::default();
-    spec.saturation = ElectricCurrent::from_base(1e-14);
-    spec.gain = [Dimensionless::from_base(120.), Dimensionless::from_base(2.)];
-    spec.base_resistance = [ohm(50.), ohm(10.)];
-    spec.depletion = [
-        DepletionSpec {
-            zero_bias: farad(12e-12),
-            built_in: volt(0.75),
-            grading: Dimensionless::from_base(0.33),
-            ..Default::default()
-        },
-        DepletionSpec {
-            zero_bias: farad(4e-12),
-            built_in: volt(0.75),
-            grading: Dimensionless::from_base(0.33),
-            ..Default::default()
-        },
-    ];
-    spec.transit = [Time::from_base(0.4e-9), Time::from_base(8e-9)];
+    let mut spec = BipolarSpec {
+        saturation: ElectricCurrent::from_base(1e-14),
+        gain: [Dimensionless::from_base(120.), Dimensionless::from_base(2.)],
+        base_resistance: [ohm(50.), ohm(10.)],
+        depletion: [
+            DepletionSpec {
+                zero_bias: farad(12e-12),
+                built_in: volt(0.75),
+                grading: Dimensionless::from_base(0.33),
+                ..Default::default()
+            },
+            DepletionSpec {
+                zero_bias: farad(4e-12),
+                built_in: volt(0.75),
+                grading: Dimensionless::from_base(0.33),
+                ..Default::default()
+            },
+        ],
+        transit: [Time::from_base(0.4e-9), Time::from_base(8e-9)],
+        ..Default::default()
+    };
 
     for polarity in [Polarity::N, Polarity::P] {
         spec.polarity = polarity;
@@ -356,8 +379,17 @@ Rsig in 0 1k",
         );
         // Magnitude rolls off monotonically at high frequencies (100 MHz < 1 MHz < midband).
         let mag_mid = mid.voltage("col").unwrap().into_base().norm();
-        let mag_hi = ac.solve(hz(1e8)).unwrap().voltage("col").unwrap().into_base().norm();
-        assert!(mag_hi < 0.5 * mag_mid, "expected HF roll-off: mid={mag_mid} hi={mag_hi}");
+        let mag_hi = ac
+            .solve(hz(1e8))
+            .unwrap()
+            .voltage("col")
+            .unwrap()
+            .into_base()
+            .norm();
+        assert!(
+            mag_hi < 0.5 * mag_mid,
+            "expected HF roll-off: mid={mag_mid} hi={mag_hi}"
+        );
     }
 }
 
@@ -423,6 +455,11 @@ G2 0 out out 0 1m";
     let w = TAU * 1e3;
     let z = Complex64::new(10., w * 1e-3);
     let want_il = Complex64::new(1., 0.) / z;
-    let got_il = ac_rl.solve(hz(1e3)).unwrap().current("L1").unwrap().into_base();
+    let got_il = ac_rl
+        .solve(hz(1e3))
+        .unwrap()
+        .current("L1")
+        .unwrap()
+        .into_base();
     assert!((got_il - want_il).norm() < 1e-12);
 }

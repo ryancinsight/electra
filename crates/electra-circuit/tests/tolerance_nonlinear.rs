@@ -60,7 +60,17 @@ fn sensitivities_match_central_finite_differences_for_all_device_families() {
     let pm = PowerMosfet::new(&pm_spec, pm_body, room()).unwrap();
 
     let build = |vals: [f64; 9]| {
-        let [vcc, r_top, r_bot, r_col, r_em, r_gate, r_drain, r_load, i_bias] = vals;
+        let [
+            vcc,
+            r_top,
+            r_bot,
+            r_col,
+            r_em,
+            r_gate,
+            r_drain,
+            r_load,
+            i_bias,
+        ] = vals;
         let deck = format!(
             "\
 VCC supply 0 {vcc}
@@ -82,7 +92,8 @@ Rebuf out_e 0 1k"
         );
         let mut net = NonlinearCircuit::new(parse(&deck).unwrap());
         net.diode("D1", ["m_bias", "0"], &diode).unwrap();
-        net.bipolar("Q1", ["c_bjt", "b_bjt", "e_bjt"], &bjt).unwrap();
+        net.bipolar("Q1", ["c_bjt", "b_bjt", "e_bjt"], &bjt)
+            .unwrap();
         net.power_mosfet("MP1", ["d_pm", "g_pm", "0"], &pm).unwrap();
         net.mosfet("M1", ["m_d", "m_g", "0", "0"], &mos).unwrap();
         net
@@ -166,7 +177,11 @@ Rebuf out_e 0 1k"
 
     // Fixed C and L work in Varied/corners alongside varied R/V, while varying C or L is refused.
     study
-        .vary(&["Rtop", "Rbot"], Dimensionless::from_base(0.05), Spread::Uniform)
+        .vary(
+            &["Rtop", "Rbot"],
+            Dimensionless::from_base(0.05),
+            Spread::Uniform,
+        )
         .unwrap();
     let corners = study.corners().unwrap();
     assert_eq!(corners.values(out_m).len(), 2);
@@ -219,11 +234,19 @@ Rload out 0 2k";
 
     let mut study = Study::new(&net, NewtonOptions::default());
     study
-        .vary(&["Ra", "Rd"], Dimensionless::from_base(0.3), Spread::Uniform)
+        .vary(
+            &["Ra", "Rd"],
+            Dimensionless::from_base(0.3),
+            Spread::Uniform,
+        )
         .unwrap();
     let out = study.voltage("out").unwrap();
 
-    let nom_v = net.operating_point(NewtonOptions::default()).unwrap().voltage("out").unwrap();
+    let nom_v = net
+        .operating_point(NewtonOptions::default())
+        .unwrap()
+        .voltage("out")
+        .unwrap();
     let corners = study.corners().unwrap();
     let [c_low, c_high] = corners.range(out);
     let [ext_low, ext_high] = study.extremes(out).unwrap();
@@ -276,7 +299,11 @@ Iee tail 0 2m";
         .unwrap()
         .vary_voltage("Vin2", volt(2.5), Spread::Uniform)
         .unwrap()
-        .vary(&["RC1", "RC2"], Dimensionless::from_base(0.2), Spread::Uniform)
+        .vary(
+            &["RC1", "RC2"],
+            Dimensionless::from_base(0.2),
+            Spread::Uniform,
+        )
         .unwrap();
     let c1 = study.voltage("c1").unwrap();
     let c2 = study.voltage("c2").unwrap();
@@ -287,7 +314,11 @@ Iee tail 0 2m";
 
     let mut study_rev = Study::new(&net, NewtonOptions::default());
     study_rev
-        .vary(&["RC1", "RC2"], Dimensionless::from_base(0.2), Spread::Uniform)
+        .vary(
+            &["RC1", "RC2"],
+            Dimensionless::from_base(0.2),
+            Spread::Uniform,
+        )
         .unwrap()
         .vary_voltage("Vin2", volt(2.5), Spread::Uniform)
         .unwrap()
@@ -299,8 +330,14 @@ Iee tail 0 2m";
 
     let [a_low, a_high] = corners_a.range(c1);
     let [b_low, b_high] = corners_b.range(c1_rev);
-    assert!((a_low - b_low).abs() < volt(1e-9), "a_low={a_low:?} b_low={b_low:?}");
-    assert!((a_high - b_high).abs() < volt(1e-9), "a_high={a_high:?} b_high={b_high:?}");
+    assert!(
+        (a_low - b_low).abs() < volt(1e-9),
+        "a_low={a_low:?} b_low={b_low:?}"
+    );
+    assert!(
+        (a_high - b_high).abs() < volt(1e-9),
+        "a_high={a_high:?} b_high={b_high:?}"
+    );
 
     let [a2_low, a2_high] = corners_a.range(c2);
     let [b2_low, b2_high] = corners_b.range(c2_rev);

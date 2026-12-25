@@ -321,7 +321,10 @@ pub(super) fn residual(
                         Method::Trapezoidal => r * (i_b - state.amperes) - state.volts,
                         Method::BackwardEuler => r * (i_b - state.amperes),
                     };
-                    (t_val, r * (i_b.abs() + state.amperes.abs()) + state.volts.abs())
+                    (
+                        t_val,
+                        r * (i_b.abs() + state.amperes.abs()) + state.volts.abs(),
+                    )
                 } else {
                     (0., 0.)
                 };

@@ -4,7 +4,9 @@ use super::solve::Session;
 use super::{NewtonOptions, NonlinearError, NonlinearPoint, SmallSignal, tran};
 use crate::names::Names;
 use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, PowerMosfet};
-use crate::{Circuit, ElectricalImpedance, Element, Part, Resistor, TranError, TranSpec, Transient};
+use crate::{
+    Circuit, ElectricalImpedance, Element, Part, Resistor, TranError, TranSpec, Transient,
+};
 use std::collections::{HashMap, HashSet};
 
 /// A device with the node of each terminal.

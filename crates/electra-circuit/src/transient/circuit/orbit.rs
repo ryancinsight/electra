@@ -112,9 +112,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 break;
             }
             let residual: [f64; STATES] = std::array::from_fn(|i| lap.end[i] - x[i]);
-            let scale: [f64; STATES] = std::array::from_fn(|i| {
-                x[i].abs().max(lap.end[i].abs()).max(1e-12)
-            });
+            let scale: [f64; STATES] =
+                std::array::from_fn(|i| x[i].abs().max(lap.end[i].abs()).max(1e-12));
             // (I - J) dx = x(T) - x(0), with J - I in `delta`.
             let flat: Vec<f64> = lap.delta.iter().flatten().map(|v| -v).collect();
             let step = Factor::new(flat, STATES).map(|factor| {

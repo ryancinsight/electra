@@ -101,7 +101,8 @@ C1 out 0 1u
 #[test]
 fn half_wave_rectifier_with_series_resistor_and_junction_charge() {
     // 10 V peak 1 kHz sine -> Diode(IS=1e-9, N=1.5, RS=0.5, Cj0=50p, TT=2n) -> R=1k || C=10u.
-    let junction = JunctionDiode::new(amp(1e-9), Dimensionless::from_base(1.5), temp_room()).unwrap();
+    let junction =
+        JunctionDiode::new(amp(1e-9), Dimensionless::from_base(1.5), temp_room()).unwrap();
     let layer = Depletion::new(&DepletionSpec {
         zero_bias: farad(50e-12),
         built_in: volt(0.75),
@@ -125,7 +126,11 @@ Cfilt out 0 10u
     net.diode("D1", ["in", "out"], &diode).unwrap();
 
     let run = net.transient(NewtonOptions::default()).unwrap();
-    assert!(run.residual_amperes.into_base() < 1e-9, "residual_amperes={}", run.residual_amperes.into_base());
+    assert!(
+        run.residual_amperes.into_base() < 1e-9,
+        "residual_amperes={}",
+        run.residual_amperes.into_base()
+    );
     assert!(run.residual_volts.into_base() < 1e-11);
 
     // Peak at t = 0.25 ms (`in` = 10 V): `out` reaches ~ 10 - V_f (~9.2..9.5 V).
@@ -146,9 +151,8 @@ Cfilt out 0 10u
 #[test]
 fn rc_diode_charge_and_discharge_matches_split_and_analytical_decay() {
     // Compare DiodeModel(RS=10, Cjo=200p) against explicit R=10 + bare Diode(Cjo=200p) in transient.
-    let make_j = || {
-        JunctionDiode::new(amp(1e-9), Dimensionless::from_base(1.6), temp_room()).unwrap()
-    };
+    let make_j =
+        || JunctionDiode::new(amp(1e-9), Dimensionless::from_base(1.6), temp_room()).unwrap();
     let layer = Depletion::new(&DepletionSpec {
         zero_bias: farad(200e-12),
         built_in: volt(0.7),
@@ -183,8 +187,20 @@ C1 out 0 1n
     let run_e = net_exp.transient(NewtonOptions::default()).unwrap();
     assert_eq!(run_c.samples.len(), run_e.samples.len());
     for (sc, se) in run_c.samples.iter().zip(&run_e.samples) {
-        let vc = sc.volts.iter().find(|(n, _)| n.as_ref() == "out").unwrap().1.into_base();
-        let ve = se.volts.iter().find(|(n, _)| n.as_ref() == "out").unwrap().1.into_base();
+        let vc = sc
+            .volts
+            .iter()
+            .find(|(n, _)| n.as_ref() == "out")
+            .unwrap()
+            .1
+            .into_base();
+        let ve = se
+            .volts
+            .iter()
+            .find(|(n, _)| n.as_ref() == "out")
+            .unwrap()
+            .1
+            .into_base();
         assert!(
             (vc - ve).abs() < 1e-10,
             "t={}: split={vc} explicit={ve}",
@@ -229,7 +245,11 @@ RD vdd d 12
     net.power_mosfet("M1", ["d", "g", "0"], &model).unwrap();
 
     let run = net.transient(NewtonOptions::default()).unwrap();
-    assert!(run.residual_amperes.into_base() < 1e-9, "residual_amperes={}", run.residual_amperes.into_base());
+    assert!(
+        run.residual_amperes.into_base() < 1e-9,
+        "residual_amperes={}",
+        run.residual_amperes.into_base()
+    );
     assert!(run.residual_volts.into_base() < 1e-11);
 
     // Initially off: drain is at VDD = 24 V, gate = 0 V.
@@ -277,7 +297,11 @@ Cext c 0 100p
     net.bipolar("Q1", ["c", "b", "0"], &model).unwrap();
 
     let run = net.transient(NewtonOptions::default()).unwrap();
-    assert!(run.residual_amperes.into_base() < 1e-9, "residual_amperes={}", run.residual_amperes.into_base());
+    assert!(
+        run.residual_amperes.into_base() < 1e-9,
+        "residual_amperes={}",
+        run.residual_amperes.into_base()
+    );
     // Initially cutoff: V(c) ~ 5 V.
     assert!((volts_at(&run, 0., "c") - 5.).abs() < 1e-6);
     // At t = 200 ns (saturated on): V(c) < 0.3 V.
@@ -313,7 +337,10 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
         start: 0.,
         max_step: None,
     };
-    assert!(net.transient_with(bad_spec, NewtonOptions::default()).is_err());
+    assert!(
+        net.transient_with(bad_spec, NewtonOptions::default())
+            .is_err()
+    );
 
     // 4. Budget exhaustion fails closed with Convergence.
     let mut net_hard =

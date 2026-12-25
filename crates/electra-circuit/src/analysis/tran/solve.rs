@@ -85,7 +85,10 @@ impl fmt::Display for TranError {
             Self::Singular => write!(f, "transient system is singular"),
             Self::NonFinite { step } => write!(f, "step {step} produced a non-finite value"),
             Self::Residual { step } => {
-                write!(f, "step {step} failed physical KCL or branch-voltage residual check")
+                write!(
+                    f,
+                    "step {step} failed physical KCL or branch-voltage residual check"
+                )
             }
         }
     }
@@ -226,8 +229,9 @@ impl Circuit {
         if x.iter().any(|v| !v.is_finite()) {
             return Err(TranError::NonFinite { step: 0 });
         }
-        let (mut worst_i, mut worst_v, dc_ok) =
-            residual(self, &system, None, 0., &states, defaults, &x, i_abs, v_abs, rel);
+        let (mut worst_i, mut worst_v, dc_ok) = residual(
+            self, &system, None, 0., &states, defaults, &x, i_abs, v_abs, rel,
+        );
         if !dc_ok {
             return Err(TranError::Residual { step: 0 });
         }
@@ -275,8 +279,18 @@ impl Circuit {
             if next.iter().any(|v| !v.is_finite()) {
                 return Err(TranError::NonFinite { step: idx });
             }
-            let (ri, rv, ok) =
-                residual(self, &system, Some(step), t, states, defaults, &next, i_abs, v_abs, rel);
+            let (ri, rv, ok) = residual(
+                self,
+                &system,
+                Some(step),
+                t,
+                states,
+                defaults,
+                &next,
+                i_abs,
+                v_abs,
+                rel,
+            );
             *worst_i = worst_i.max(ri);
             *worst_v = worst_v.max(rv);
             if !ok {
@@ -320,7 +334,16 @@ impl Circuit {
                 let dt = t_bp - t_curr;
                 step_index += 1;
                 if !disc && (dt - h).abs() <= tol {
-                    step_to(&lu, trap_step, t_bp, step_index, &mut states, &mut x, &mut worst_i, &mut worst_v)?;
+                    step_to(
+                        &lu,
+                        trap_step,
+                        t_bp,
+                        step_index,
+                        &mut states,
+                        &mut x,
+                        &mut worst_i,
+                        &mut worst_v,
+                    )?;
                 } else {
                     let step = Step {
                         h: dt,
@@ -331,7 +354,16 @@ impl Circuit {
                         },
                     };
                     let sub_lu = Lu::factor(assemble(self, &system, Some(step)))?;
-                    step_to(&sub_lu, step, t_bp, step_index, &mut states, &mut x, &mut worst_i, &mut worst_v)?;
+                    step_to(
+                        &sub_lu,
+                        step,
+                        t_bp,
+                        step_index,
+                        &mut states,
+                        &mut x,
+                        &mut worst_i,
+                        &mut worst_v,
+                    )?;
                 }
                 t_curr = t_bp;
             }
@@ -339,14 +371,32 @@ impl Circuit {
             if dt > tol {
                 step_index += 1;
                 if (dt - h).abs() <= tol {
-                    step_to(&lu, trap_step, t_target, step_index, &mut states, &mut x, &mut worst_i, &mut worst_v)?;
+                    step_to(
+                        &lu,
+                        trap_step,
+                        t_target,
+                        step_index,
+                        &mut states,
+                        &mut x,
+                        &mut worst_i,
+                        &mut worst_v,
+                    )?;
                 } else {
                     let step = Step {
                         h: dt,
                         method: Method::Trapezoidal,
                     };
                     let sub_lu = Lu::factor(assemble(self, &system, Some(step)))?;
-                    step_to(&sub_lu, step, t_target, step_index, &mut states, &mut x, &mut worst_i, &mut worst_v)?;
+                    step_to(
+                        &sub_lu,
+                        step,
+                        t_target,
+                        step_index,
+                        &mut states,
+                        &mut x,
+                        &mut worst_i,
+                        &mut worst_v,
+                    )?;
                 }
                 t_curr = t_target;
             }
