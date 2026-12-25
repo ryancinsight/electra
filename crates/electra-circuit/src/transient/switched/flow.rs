@@ -2,7 +2,16 @@
 use super::{
     LinearMode, MAX_DOUBLINGS, ModeError, STEP_NORM, StateMap, TERMS, Time, apply, step, sum,
 };
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
+
+/// Largest power of two up to a value. A value of zero or below the normal numbers stays.
+fn power(value: f64) -> f64 {
+    if value.is_normal() {
+        f64::from_bits(value.to_bits() & (0x7ff << 52))
+    } else {
+        value
+    }
+}
 
 /// Exact maps of a mode over a fixed power-of-two step and its doublings. They do
 /// not depend on a duration, so one set serves every instant: the binary digits of
@@ -10,16 +19,29 @@ use std::sync::OnceLock;
 /// over the rest. A map is made when it is first needed. Event searches use them too.
 pub(in crate::transient) struct Flow<const N: usize> {
     step: f64,
-    maps: Vec<OnceLock<Box<StateMap<N>>>>,
+    maps: Kept<N>,
+    /// Maps over halves of the step, `step / 2^(k + 1)`, for searches of short spans.
+    halves: OnceLock<Kept<N>>,
+}
+/// Maps that are made when they are first needed.
+type Kept<const N: usize> = Box<[OnceLock<Box<StateMap<N>>>; MAX_DOUBLINGS as usize]>;
+fn none<const N: usize>() -> Kept<N> {
+    Box::new([const { OnceLock::new() }; MAX_DOUBLINGS as usize])
 }
 
 impl<const N: usize> Flow<N> {
     pub(in crate::transient) fn new(mode: &LinearMode<N>) -> Self {
-        // Without a finite step the series covers every duration.
-        let step = (STEP_NORM / mode.norm()).log2().floor().exp2();
+        // Without a time constant any step does.
+        let norm = mode.norm();
+        let step = if norm == 0. {
+            1.
+        } else {
+            (STEP_NORM / norm).log2().floor().exp2()
+        };
         Self {
             step,
-            maps: vec![OnceLock::new(); MAX_DOUBLINGS as usize],
+            maps: none(),
+            halves: OnceLock::new(),
         }
     }
 
@@ -57,19 +79,32 @@ impl<const N: usize> Flow<N> {
         total: Time,
     ) -> Result<Ladder<'a, N>, ModeError> {
         let (steps, _) = self.split(total)?;
-        // A span below the step is searched in one step of its own.
-        let (h, short) = if steps == 0 {
-            let h = total.into_base();
-            (h, Some(mode.short(h)))
-        } else {
-            (self.step, None)
+        if steps > 0 {
+            let doublings = (u64::BITS - steps.leading_zeros()).min(MAX_DOUBLINGS - 1);
+            return Ok(Ladder {
+                mode,
+                flow: self,
+                own: None,
+                h: self.step,
+                doublings: doublings as usize,
+            });
+        }
+        // A span below the step takes one or two steps of the largest half that fits, so
+        // the rounding level of the search fits the span. Spans of similar length share it.
+        let h = power(total.into_base());
+        let level = (self.step / h).log2() as usize;
+        let own = match level.checked_sub(1) {
+            Some(k) if k < MAX_DOUBLINGS as usize => Cow::Borrowed(
+                &**self.halves.get_or_init(none)[k].get_or_init(|| Box::new(mode.short(h))),
+            ),
+            _ => Cow::Owned(mode.short(h)),
         };
         Ok(Ladder {
             mode,
             flow: self,
-            short,
+            own: Some(own),
             h,
-            doublings: (u64::BITS - steps.leading_zeros()).min(MAX_DOUBLINGS - 1) as usize,
+            doublings: 0,
         })
     }
 
@@ -138,8 +173,8 @@ impl<const N: usize> Flow<N> {
 pub(in crate::transient) struct Ladder<'a, const N: usize> {
     mode: &'a LinearMode<N>,
     flow: &'a Flow<N>,
-    /// Map over the whole span when that is a single step.
-    short: Option<StateMap<N>>,
+    /// Map over `h` when that is less than the step of the flow.
+    own: Option<Cow<'a, StateMap<N>>>,
     pub(super) h: f64,
     pub(super) doublings: usize,
 }
@@ -150,7 +185,7 @@ impl<const N: usize> Ladder<'_, N> {
         &self.mode.scale
     }
     pub(super) fn map(&self, level: usize) -> &StateMap<N> {
-        match &self.short {
+        match &self.own {
             Some(map) => map,
             None => self.flow.map(self.mode, level),
         }

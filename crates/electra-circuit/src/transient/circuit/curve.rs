@@ -108,10 +108,12 @@ impl Law {
     }
 
     /// Curve through `stored` at the ends of up to `count` pieces of `range`, with
-    /// more pieces where the straight line misses more energy.
+    /// more pieces where the straight line misses more energy. `marks` are rising
+    /// arguments at which the function has to be looked at as well, with its values.
     fn fitted(
         [from, to]: [f64; 2],
         count: usize,
+        marks: &[(f64, f64)],
         mut stored: impl FnMut(f64) -> f64,
     ) -> Result<Self, CircuitError> {
         /// A stretch of the range with its values at five even points.
@@ -121,11 +123,21 @@ impl Law {
             error: f64,
         }
         impl Part {
-            fn new(x: [f64; 5], y: [f64; 5]) -> Self {
+            /// Fails where the function does not rise.
+            fn new(x: [f64; 5], y: [f64; 5], marks: &[(f64, f64)]) -> Result<Self, CircuitError> {
+                let rises = |k: usize| y[k + 1] > y[k] || x[k + 1] <= x[k];
+                if !(0..4).all(rises) {
+                    return Err(CircuitError::Component);
+                }
                 let slope = (y[4] - y[0]) / (x[4] - x[0]);
-                let missed = (1..4).fold(0_f64, |most, k| {
-                    most.max((y[k] - y[0] - slope * (x[k] - x[0])).abs())
-                });
+                let missed = |most: f64, (at, value): (f64, f64)| {
+                    most.max((value - y[0] - slope * (at - x[0])).abs())
+                };
+                let first = marks.partition_point(|m| m.0 <= x[0]);
+                let last = marks.partition_point(|m| m.0 < x[4]).max(first);
+                let inner = (1..4).map(|k| (x[k], y[k]));
+                let inner = inner.chain(marks[first..last].iter().copied());
+                let missed = inner.fold(0_f64, missed);
                 // A straight stretch, or one at the resolution of the numbers, stays whole.
                 let straight = missed <= 8. * f64::EPSILON * y[0].abs().max(y[4].abs());
                 let flat = x.windows(2).any(|w| w[0] >= w[1]);
@@ -134,7 +146,7 @@ impl Law {
                 } else {
                     missed * missed / slope
                 };
-                Self { x, y, error }
+                Ok(Self { x, y, error })
             }
         }
         impl PartialEq for Part {
@@ -165,7 +177,7 @@ impl Law {
         let center = middle(from, to);
         let x = [from, middle(from, center), center, middle(center, to), to];
         let mut parts = BinaryHeap::with_capacity(count);
-        parts.push(Part::new(x, x.map(&mut stored)));
+        parts.push(Part::new(x, x.map(&mut stored), marks)?);
         while parts.len() < count && parts.peek().is_some_and(|p| p.error > 0.) {
             let Some(Part { x, y, .. }) = parts.pop() else {
                 break;
@@ -176,7 +188,8 @@ impl Law {
                 parts.push(Part::new(
                     [x[k], inner[0], x[k + 1], inner[1], x[k + 2]],
                     [y[k], new[0], y[k + 1], new[1], y[k + 2]],
-                ));
+                    marks,
+                )?);
             }
         }
         let mut lines: Vec<(f64, f64)> = parts
@@ -253,15 +266,17 @@ impl<X, S, Q> StorageCurve<X, S, Q> {
     ///
     /// The pieces, at most `pieces` of them, get shorter where the function bends
     /// more. The error in between falls with the square of their number, so doubling
-    /// it shows what is left. Beyond `range` the outer slopes go on. A function that
-    /// does not rise everywhere returns [`CircuitError::Component`].
+    /// it shows what is left. The function is looked at in the ends and three points
+    /// between them of each piece, so ask for enough pieces to resolve its features.
+    /// Beyond `range` the outer slopes go on. A function that does not rise from each
+    /// of these points to the next returns [`CircuitError::Component`].
     pub fn fitted(
         range: [Quantity<f64, X>; 2],
         pieces: usize,
         mut stored: impl FnMut(Quantity<f64, X>) -> Quantity<f64, Q>,
     ) -> Result<Self, CircuitError> {
         let base = |x| stored(Quantity::from_base(x)).into_base();
-        Law::fitted(range.map(Quantity::into_base), pieces, base).map(Self::from_law)
+        Law::fitted(range.map(Quantity::into_base), pieces, &[], base).map(Self::from_law)
     }
 
     /// Curve from slopes read at rising arguments, as a data sheet gives them, with
@@ -290,7 +305,16 @@ impl<X, S, Q> StorageCurve<X, S, Q> {
             let d = x - a;
             sums[k - 1] + d * (s + 0.5 * (t - s) * d / (b - a))
         };
-        Law::fitted([point(0).0, point(last).0], pieces, stored).map(Self::from_law)
+        // Between two points the charge bends one way, so its middle shows it.
+        let marks: Vec<(f64, f64)> = (1..=last)
+            .flat_map(|k| {
+                let (a, b) = (point(k - 1).0, point(k).0);
+                [a + 0.5 * (b - a), b]
+            })
+            .map(|x| (x, stored(x)))
+            .collect();
+        let range = [point(0).0, point(last).0];
+        Law::fitted(range, pieces, &marks, stored).map(Self::from_law)
     }
 
     /// The same curve for both signs of the argument, from its part at positive
@@ -356,7 +380,7 @@ impl CapacitanceCurve {
                     depletion(fc) + slope * d * (1. + 0.5 * m * d / (1. - fc))
                 }
         };
-        Law::fitted(range.map(Quantity::into_base), pieces, charge).map(Self::from_law)
+        Law::fitted(range.map(Quantity::into_base), pieces, &[], charge).map(Self::from_law)
     }
 }
 
@@ -378,7 +402,7 @@ impl InductanceCurve {
         }
         let flux = |i: f64| rest * i + (full - rest) * knee * (i / knee).tanh();
         let half = pieces.div_ceil(2).max(1);
-        Law::fitted([0., peak.into_base()], half, flux)?
+        Law::fitted([0., peak.into_base()], half, &[], flux)?
             .mirrored()
             .map(Self::from_law)
     }

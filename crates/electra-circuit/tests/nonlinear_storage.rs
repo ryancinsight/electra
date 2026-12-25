@@ -120,6 +120,20 @@ fn curves_keep_charge_and_energy() {
     close(sheet.stored(volt(50.)).into_base(), 7e-9 + 10e-9, 1e-12);
     close(sheet.slope(volt(30.)).into_base(), 2.5e-10, 0.05);
     close(sheet.slope(volt(80.)).into_base(), 1e-10, 0.05);
+    // Every point counts, also with a ripple that evenly spaced samples would miss.
+    let ripple: Vec<_> = (0..=16)
+        .map(|k| {
+            let c = if k % 2 == 0 { 1e-9 } else { 2e-9 };
+            (volt(f64::from(k)), farad(c))
+        })
+        .collect();
+    let rippled = CapacitanceCurve::tabulated(&ripple, 512).unwrap();
+    for k in 0..16 {
+        let (low, high) = (f64::from(k) + 0.05, f64::from(k) + 0.95);
+        let (low, high) = if k % 2 == 0 { (low, high) } else { (high, low) };
+        close(rippled.slope(volt(low)).into_base(), 1.05e-9, 0.05);
+        close(rippled.slope(volt(high)).into_base(), 1.95e-9, 0.05);
+    }
     let both = sheet.mirrored().unwrap();
     assert_eq!(both.pieces(), 2 * sheet.pieces() - 1);
     for v in [0.1, 9.7, 31., 70.] {
@@ -152,6 +166,12 @@ fn invalid_curves_are_refused() {
     let range = [volt(0.), volt(1.)];
     let falling = CapacitanceCurve::fitted(range, 4, |v| farad(-1e-9) * v);
     assert_eq!(falling, bad);
+    // Rises from end to end, but not in between.
+    let dip = |v: electra_circuit::ElectricPotential| {
+        let v = v.into_base();
+        aequitas::systems::si::quantities::ElectricCharge::from_base(1e-9 * (v - (6. * v).sin()))
+    };
+    assert_eq!(CapacitanceCurve::fitted(range, 4, dip), bad);
     assert_eq!(CapacitanceCurve::fitted(range, 0, |v| farad(1e-9) * v), bad);
     let points = [(volt(0.), farad(1e-9))];
     assert_eq!(CapacitanceCurve::tabulated(&points, 4), bad);

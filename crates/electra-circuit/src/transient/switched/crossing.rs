@@ -375,11 +375,17 @@ impl<const N: usize> LinearMode<N> {
         let x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
         let mut terms = x.map(f64::abs);
         let mut span = ladder.h;
+        // The change over a short span grows in proportion to it.
+        let more = if ladder.doublings == 0 {
+            (within.into_base() / span).max(1.)
+        } else {
+            1.
+        };
         for level in 0..=ladder.doublings {
             let map = ladder.map(level);
             for (i, term) in terms.iter_mut().enumerate() {
                 let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
-                *term = term.max(x[i].abs() + mixed + map.gamma[i].abs());
+                *term = term.max(x[i].abs() + more * (mixed + map.gamma[i].abs()));
             }
             span *= 2.;
             if span > within.into_base() {
