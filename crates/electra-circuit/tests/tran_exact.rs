@@ -184,6 +184,17 @@ fn sources_repeat_and_end_as_written() {
     assert!(volts(&sine, "b", filtered) < 1e-6);
 }
 
+/// The levels are those of ngspice 42 for the same card.
+#[test]
+fn a_pulse_without_a_period_comes_once() {
+    let step = run("V1 in 0 PULSE(0 5)\nR1 in out 1k\nC1 out 0 1n\n.tran 10u 100u");
+    // The rise takes the print step, and the width lasts to the end.
+    assert!(volts(&step, "in", |t| (t / 1e-5).min(1.) * 5.) < 1e-12);
+    let once = run("V1 in 0 PULSE(0 5 0 1u 1u 30u)\nR1 in out 1k\nC1 out 0 1n\n.tran 10u 100u");
+    let level = |t: f64| if t > 5e-6 && t < 35e-6 { 5. } else { 0. };
+    assert!(volts(&once, "in", level) < 1e-12);
+}
+
 /// A long run meets the corners and the print steps at times that differ by rounding.
 #[test]
 fn long_runs_do_not_stop_at_rounded_instants() {

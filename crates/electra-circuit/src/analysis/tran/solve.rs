@@ -97,6 +97,11 @@ pub enum TranError {
     /// At t = 0 the sources charge this node, which only capacitors join to the reference,
     /// or raise the current of this inductor in a loop without resistance.
     Unsteady(Box<str>),
+    /// The accuracy is finer than rounding lets a run be, or not a number.
+    Accuracy,
+    /// The pulses of this source follow each other so fast that instants near the print step
+    /// cannot tell them apart.
+    Period(Box<str>),
     /// The (initial or companion) system has no unique solution.
     Singular,
     /// The equations of the circuit could not be formed or factored.
@@ -128,6 +133,20 @@ impl fmt::Display for TranError {
             Self::Unsteady(name) => write!(
                 f,
                 "{name}: the sources at t = 0 leave no steady state to start from"
+            ),
+            Self::Accuracy => {
+                let finest = TransientAccuracy::FINEST;
+                write!(
+                    f,
+                    "the accuracy of a transient has to be at least {:e} relative, {:e} V and {:e} A",
+                    finest.relative.into_base(),
+                    finest.voltage_absolute.as_base(),
+                    finest.current_absolute.as_base()
+                )
+            }
+            Self::Period(name) => write!(
+                f,
+                "{name}: the period of the pulses is too short beside the print step"
             ),
             Self::Singular => write!(f, "transient system is singular"),
             Self::Equations(error) => error.fmt(f),
@@ -235,7 +254,7 @@ impl<'c> Run<'c> {
         };
         // Late instants are rounded more coarsely than the grid.
         let near = (SAME * grid).max(16. * f64::EPSILON * spec.stop);
-        let intervals = Intervals::new(&circuit.waveforms, defaults, near);
+        let intervals = Intervals::new(circuit, defaults, near)?;
         let checks = MnaOptions::default();
         let order = equations.order();
         let mut rhs = vec![0.; order];

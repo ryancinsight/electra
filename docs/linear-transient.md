@@ -16,10 +16,10 @@ The result holds the node voltages and the currents of voltage sources, inductor
 | Form | Meaning |
 | --- | --- |
 | `SIN(offset amplitude [frequency [delay [damping [degrees]]]])` | Holds its value at the delay until then. The frequency defaults to one cycle in TSTOP. |
-| `PULSE(first second [delay [rise [fall [width [period]]]]])` | Rise and fall default to TSTEP, width and period to TSTOP. A period that ends inside the pulse cuts it off. |
+| `PULSE(first second [delay [rise [fall [width [period]]]]])` | Rise and fall default to TSTEP and the width to TSTOP. Without a period the pulse comes once. A period that ends inside the pulse cuts it off. One below about 1e−8 of TSTEP or TMAX is an error, `TranError::Period`. |
 | `PWL(t0 v0 t1 v1 ...)` | Straight lines between the points. The end values hold outside. Two points at one time are a step. |
 
-The shapes are those of ngspice 42, except for a stated zero. A zero rise, fall or width is taken as written here, so `PULSE(0 5 0 0 0 1m 2m)` steps at its corners. ngspice puts the default in its place. A step at t = 0 comes after the start. A sample at a later step shows the circuit just after it.
+The shapes are those of ngspice 42, except for a stated zero. A zero rise, fall, width or frequency is taken as written here, so `PULSE(0 5 0 0 0 1m 2m)` steps at its corners and `SIN(0 1 0)` stays at zero. ngspice puts the default in its place. A step at t = 0 comes after the start. A sample at a later step shows the circuit just after it.
 
 ## Start
 
@@ -37,7 +37,7 @@ The equations are `C x' + G x = s`. `G` is the [normalized DC system](modified-n
 
 A step uses a singly diagonally implicit Runge–Kutta scheme of order four with six stages, of the family that Kennedy and Carpenter describe in NASA/TM-2016-219173. It damps modes that are fast beside the step fully. Every stage has the same matrix, so a step size costs one sparse factorization, and the factors of the last eight sizes are kept.
 
-An embedded solution of order three gives the error of each step. A step is halved until its error is within the `TransientAccuracy` for every capacitor voltage and inductor current: 1e−7 of the largest magnitude so far plus 1 nV or 1 pA by default. `Circuit::transient_within`, or `--rtol`, `--atol-volts` and `--atol-amps` on the command line, set another accuracy. Steps never exceed TSTEP or TMAX. A long print step therefore costs no accuracy, and TMAX is not needed for it.
+An embedded solution of order three gives the error of each step. A step is halved until its error is within the `TransientAccuracy` for every capacitor voltage and inductor current: 1e−7 of the largest magnitude so far plus 1 nV or 1 pA by default. `Circuit::transient_within`, or `--rtol`, `--atol-volts` and `--atol-amps` on the command line, set another accuracy. The finest one is 1e−10, 1 pV and 1 fA, and a run refuses finer values. Steps never exceed TSTEP or TMAX. A long print step therefore costs no accuracy, and TMAX is not needed for it.
 
 After a jump of a source four short implicit steps pass the charge that flows at once, and the last two lead back to the state and its slope right after the jump. They would damp a ringing that is faster than themselves. The result counts only when half their length gives the same to 1e−7, and they get shorter until it does.
 

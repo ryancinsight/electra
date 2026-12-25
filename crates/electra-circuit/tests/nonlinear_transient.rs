@@ -8,8 +8,8 @@ use electra_circuit::semiconductor::{
     Polarity, PowerMosfet, PowerMosfetSpec, ThermodynamicTemperature,
 };
 use electra_circuit::{
-    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, MnaError,
-    Time, TranError, TranSpec, Transient, parse,
+    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
+    TranError, TranSpec, Transient, parse,
 };
 
 fn volt(v: f64) -> ElectricPotential {
@@ -415,9 +415,15 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
     ] {
         assert!(matches!(
             net.transient_within(spec, NewtonOptions::default(), accuracy),
-            Err(NonlinearError::Linear(MnaError::InvalidOptions))
+            Err(NonlinearError::Transient(TranError::Accuracy))
         ));
     }
+
+    let fast = parse("V1 a 0 PULSE(0 5 0 0 0 1f 2f)\nR1 a 0 1\n.tran 1u 1u").unwrap();
+    assert!(matches!(
+        NonlinearCircuit::new(fast).transient(NewtonOptions::default()),
+        Err(NonlinearError::Transient(TranError::Period(name))) if *name == *"V1"
+    ));
 
     // 4. Budget exhaustion fails closed with Convergence.
     let mut net_hard =
