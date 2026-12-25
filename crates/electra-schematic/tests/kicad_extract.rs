@@ -23,7 +23,7 @@ const SAMPLE_KICAD_SCH_HEADER: &str = r##"(kicad_sch
         (pin passive line (at 0 -3.81 90) (length 1.27) (name "-") (number "2"))
       )
     )
-    (symbol "power:GND"
+    (symbol "power:GND" (power)
       (symbol "GND_0_1"
         (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1"))
       )
@@ -66,9 +66,9 @@ fn accepts_kicad_9_and_10_and_rejects_unknown_versions() {
     assert_eq!(d9.version(), "20250114");
     assert_eq!(d9.major_version(), 9);
 
-    let k10 = SAMPLE_KICAD_SCH_HEADER.replace("20250114", "20260315");
+    let k10 = SAMPLE_KICAD_SCH_HEADER.replace("20250114", "20260306");
     let d10 = Document::parse(&k10).unwrap();
-    assert_eq!(d10.version(), "20260315");
+    assert_eq!(d10.version(), "20260306");
     assert_eq!(d10.major_version(), 10);
 
     let bad = SAMPLE_KICAD_SCH_HEADER.replace("20250114", "20230101");
@@ -99,8 +99,8 @@ fn extracts_connectivity_and_exports_spice_netlist() {
     assert_eq!(c1.pins[0].net, "out");
     assert_eq!(c1.pins[1].net, "0");
 
-    let spice = sch.to_spice_netlist();
-    assert!(spice.contains("V1 in 0 5\n"), "{spice}");
+    let spice = sch.to_spice_netlist().unwrap();
+    assert!(spice.contains("V1 in 0 DC 5\n"), "{spice}");
     assert!(spice.contains("R1 in out 1k\n"), "{spice}");
     assert!(spice.contains("C1 out 0 1u\n"), "{spice}");
     assert!(spice.ends_with(".end\n"));
@@ -116,9 +116,12 @@ fn expands_buses_and_flattens_hierarchical_sheets_with_cycle_rejection() {
     );
     assert_eq!(
         expand_bus_name("ADDR[2..0]"),
-        vec!["ADDR2", "ADDR1", "ADDR0"]
+        vec!["ADDR0", "ADDR1", "ADDR2"]
     );
-    assert_eq!(expand_bus_name("SPI{CLK,MOSI}"), vec!["SPICLK", "SPIMOSI"]);
+    assert_eq!(
+        expand_bus_name("SPI{CLK MOSI}"),
+        vec!["SPI.CLK", "SPI.MOSI"]
+    );
     assert_eq!(expand_bus_name("VIN"), vec!["VIN"]);
 
     let root = r##"(kicad_sch
@@ -157,7 +160,7 @@ fn expands_buses_and_flattens_hierarchical_sheets_with_cycle_rejection() {
         (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))
       )
     )
-    (symbol "power:GND"
+    (symbol "power:GND" (power)
       (symbol "GND_0_1"
         (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1"))
       )
@@ -188,8 +191,8 @@ fn expands_buses_and_flattens_hierarchical_sheets_with_cycle_rejection() {
         .unwrap();
     assert_eq!(r2.pins[0].net, "SIG_IN");
     assert_eq!(r2.pins[1].net, "0");
-    let spice = flat.to_spice_netlist();
-    assert!(spice.contains("R_Filter_2 SIG_IN 0 2k\n"), "{spice}");
+    let spice = flat.to_spice_netlist().unwrap();
+    assert!(spice.contains("RFilter_R2 SIG_IN 0 2k\n"), "{spice}");
 
     // Cyclic sheet reference must fail closed.
     let cyclic = r##"(kicad_sch
