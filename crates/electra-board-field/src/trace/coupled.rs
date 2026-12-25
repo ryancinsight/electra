@@ -1,11 +1,14 @@
 //! Coupled two-trace even/odd mode capacitance, inductance, and crosstalk.
 use super::{
-    Bar, ShuntSection, TraceError,
+    Bar, SeriesLoop, ShuntSection, TraceError,
     mesh::divide,
     positive,
     shunt::{Images, Microstrip, Panel, Stripline, solve},
 };
-use electra_ac::{Dimensionless, ElectricalImpedance, Length, Time};
+use electra_ac::{
+    Capacitance, Complex64, Dimensionless, ElectricConductance, ElectricalImpedance, Frequency,
+    Inductance, Length, Time, interconnect::Line, touchstone::TouchstoneNP,
+};
 use std::f64::consts::TAU;
 
 /// Quasi-static even- and odd-mode solution of a symmetric pair of identical rectangular tracks.
@@ -137,6 +140,88 @@ impl CoupledShunt {
         let to = self.odd.delay(length).into_base();
         Ok(Dimensionless::from_base(0.5 * (to - te) / tr))
     }
+
+    /// Export a lossless 4-port Touchstone scattering table (`ports 1,2` on track A,
+    /// `ports 3,4` on track B) via exact even/odd modal superposition.
+    pub fn to_touchstone_4p(
+        &self,
+        length: Length,
+        frequencies: &[Frequency],
+        reference: ElectricalImpedance,
+    ) -> Result<TouchstoneNP, TraceError> {
+        let l = length.into_base();
+        if !l.is_finite() || l < 0. || frequencies.is_empty() {
+            return Err(TraceError::Geometry);
+        }
+        let make_line = |s: &ShuntSection| {
+            Line::new(
+                ElectricalImpedance::default(),
+                Inductance::from_base(s.external_inductance_per_length.into_base() * l),
+                ElectricConductance::default(),
+                Capacitance::from_base(s.capacitance_per_length.into_base() * l),
+            )
+        };
+        let line_e = make_line(&self.even).ok_or(TraceError::DynamicRange)?;
+        let line_o = make_line(&self.odd).ok_or(TraceError::DynamicRange)?;
+        let mut points = Vec::with_capacity(frequencies.len());
+        for &f in frequencies {
+            let se = line_e.at(f, reference).ok_or(TraceError::DynamicRange)?;
+            let so = line_o.at(f, reference).ok_or(TraceError::DynamicRange)?;
+            points.push((f, assemble_4p_modal(se, so)));
+        }
+        Ok(TouchstoneNP {
+            ports: 4,
+            references: vec![reference; 4],
+            points,
+        })
+    }
+
+    /// Export a lossy 4-port Touchstone scattering table incorporating copper skin/proximity
+    /// loss from `series` and dielectric loss tangent `loss_tangent`.
+    pub fn to_lossy_touchstone_4p(
+        &self,
+        series: &SeriesLoop,
+        loss_tangent: Dimensionless,
+        length: Length,
+        frequencies: &[Frequency],
+        reference: ElectricalImpedance,
+    ) -> Result<TouchstoneNP, TraceError> {
+        if frequencies.is_empty() {
+            return Err(TraceError::Geometry);
+        }
+        let mut points = Vec::with_capacity(frequencies.len());
+        for &f in frequencies {
+            let line_e = self
+                .even
+                .line(series, loss_tangent, length, f)
+                .ok_or(TraceError::Resolution)?;
+            let line_o = self
+                .odd
+                .line(series, loss_tangent, length, f)
+                .ok_or(TraceError::Resolution)?;
+            let se = line_e.at(f, reference).ok_or(TraceError::DynamicRange)?;
+            let so = line_o.at(f, reference).ok_or(TraceError::DynamicRange)?;
+            points.push((f, assemble_4p_modal(se, so)));
+        }
+        Ok(TouchstoneNP {
+            ports: 4,
+            references: vec![reference; 4],
+            points,
+        })
+    }
+}
+
+fn assemble_4p_modal(
+    se: electra_ac::interconnect::TwoPort,
+    so: electra_ac::interconnect::TwoPort,
+) -> Vec<Complex64> {
+    let s11 = (se.reflection + so.reflection) * 0.5;
+    let s21 = (se.transmission + so.transmission) * 0.5;
+    let s31 = (se.reflection - so.reflection) * 0.5;
+    let s41 = (se.transmission - so.transmission) * 0.5;
+    vec![
+        s11, s21, s31, s41, s21, s11, s41, s31, s31, s41, s11, s21, s41, s31, s21, s11,
+    ]
 }
 
 /// Charge per volt on one track for both even (`[0]`) and odd (`[1]`) symmetry modes.

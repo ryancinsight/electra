@@ -3,7 +3,7 @@ use super::device::Model;
 use super::solve::Session;
 use super::{
     HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NonlinearError, NonlinearPoint,
-    SmallSignal, TransientAccuracy, hb, tran,
+    SmallSignal, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec, hb, tran,
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
@@ -465,5 +465,14 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
     ) -> Result<HarmonicBalancePoint, NonlinearError> {
         hb::run(self, spec, options)
+    }
+
+    /// Solve two-tone intermodulation harmonic balance (`IM3`, `IIP3`, `OIP3`).
+    pub fn two_tone_harmonic_balance(
+        &self,
+        spec: &TwoToneHbSpec,
+        options: NewtonOptions,
+    ) -> Result<TwoToneHbPoint, NonlinearError> {
+        hb::run_two_tone(self, spec, options)
     }
 }
