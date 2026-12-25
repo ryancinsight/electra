@@ -86,7 +86,9 @@ pub struct Condition<const N: usize> {
     pub weight: [f64; N],
     /// Constant part of the output.
     pub offset: f64,
-    /// Size of the output that counts as one in the residual.
+    /// Size of the output that counts as one in the residual. Choose it near the values that
+    /// occur, such as the supply voltage: a condition whose slope is a billion times below
+    /// that of another one is taken as constant.
     pub scale: f64,
 }
 
@@ -285,7 +287,8 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
             if largest == 0. || !largest.is_finite() {
                 break;
             }
-            let mut part = (reach / largest).min(1.);
+            let whole = (reach / largest).min(1.);
+            let mut part = whole;
             let better = loop {
                 let next: [f64; U] = std::array::from_fn(|k| u[k] + part * change[k]);
                 if let Some(next) = self.allowed(next, &u)
@@ -295,7 +298,7 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
                     break Some((next, t));
                 }
                 part *= 0.5;
-                if part < 1e-6 {
+                if part < 1e-6 * whole {
                     break None;
                 }
             };
@@ -311,7 +314,7 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
         for stage in self.stages {
             let (a, b) = (stage.duration(from), stage.duration(&to));
             // A zero interval that is held may move by the rounding of the step.
-            if b < -stage.rounding(from) && b < a {
+            if b < -stage.rounding(from).max(stage.rounding(&to)) && b < a {
                 part = part.min(a.max(0.) / (a - b));
             }
         }
@@ -383,21 +386,51 @@ impl<const N: usize, const U: usize> Pattern<'_, N, U> {
     /// Smallest change that comes closest to the linearized conditions and shortens no zero
     /// interval.
     fn step(&self, u: &[f64; U], slopes: &[[f64; U]], residuals: &[f64]) -> [f64; U] {
+        // Part of a change that counts as rounding.
+        const SMALL: f64 = 1e-12;
+        let length = |v: &[f64; U]| dot(v, v).sqrt();
+        let zeros: Vec<[f64; U]> = self
+            .stages
+            .iter()
+            .filter(|s| s.duration(u) <= s.rounding(u) && s.shares != [0.; U])
+            .map(|s| s.shares.map(|v| v / length(&s.shares)))
+            .collect();
+        let along = |share: &[f64; U], change: &[f64; U]| {
+            let part = dot(share, change);
+            if part.abs() <= SMALL * length(change) {
+                0.
+            } else {
+                part
+            }
+        };
+        // Active set: hold the interval that would shorten most, and release one that would
+        // grow if it were free. The search ends long before the limit unless it circles.
         let mut held: Vec<[f64; U]> = Vec::new();
-        loop {
+        for _ in 0..4 * (zeros.len() + 1) {
             let change = least_change(slopes, residuals, &held);
-            let size = dot(&change, &change).sqrt();
-            let blocked = self.stages.iter().find(|stage| {
-                stage.duration(u) <= stage.rounding(u)
-                    && dot(&stage.shares, &change)
-                        < -1e-12 * size * dot(&stage.shares, &stage.shares).sqrt()
-                    && !held.contains(&stage.shares)
+            let worst = zeros
+                .iter()
+                .filter(|share| !held.contains(share))
+                .min_by(|a, b| along(a, &change).total_cmp(&along(b, &change)));
+            if let Some(share) = worst
+                && along(share, &change) < 0.
+            {
+                held.push(*share);
+                continue;
+            }
+            let growing = (0..held.len()).find(|&j| {
+                let mut others = held.clone();
+                let share = others.remove(j);
+                along(&share, &least_change(slopes, residuals, &others)) > 0.
             });
-            match blocked {
-                Some(stage) => held.push(stage.shares),
+            match growing {
+                Some(j) => {
+                    held.remove(j);
+                }
                 None => return change,
             }
         }
+        least_change(slopes, residuals, &zeros)
     }
 
     fn timed(&self, u: [f64; U], trial: Trial<N>, slopes: Vec<[f64; U]>) -> Timed<N, U> {
@@ -555,6 +588,9 @@ fn least_change<const U: usize>(
 ) -> [f64; U] {
     // A vector that keeps less than this part of its length depends on the others.
     const DEPENDENT: f64 = 1e-12;
+    // A condition with a slope below this part of the steepest one does not answer to the
+    // times: its slope is rounding.
+    const FLAT: f64 = 1e-9;
     let mut basis: Vec<[f64; U]> = Vec::with_capacity(U);
     for vector in held {
         let (v, left) = rest(*vector, &basis);
@@ -564,10 +600,11 @@ fn least_change<const U: usize>(
     }
     // Directions in which the conditions change, the clearest one first.
     let start = basis.len();
+    let steepest = rows.iter().fold(0_f64, |a, r| a.max(dot(r, r).sqrt()));
     let mut open: Vec<([f64; U], f64)> = rows
         .iter()
         .map(|r| (*r, dot(r, r).sqrt()))
-        .filter(|(_, length)| *length > 0.)
+        .filter(|(_, length)| *length > FLAT * steepest)
         .collect();
     while !open.is_empty() && basis.len() < U {
         let (at, v, left) = open

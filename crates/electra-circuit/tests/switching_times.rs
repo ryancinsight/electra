@@ -368,3 +368,49 @@ fn a_drive_at_resonance_without_loss_is_singular() {
     .solve(&[at(1, [0., 1.], 0., 1.)], [half], options());
     assert_eq!(found.unwrap_err(), TimingError::Mode(ModeError::Singular));
 }
+
+/// Cases in which intervals are zero at the start or at the answer, and a condition that holds
+/// for all times.
+#[test]
+fn zero_intervals_are_held_and_released() {
+    let ramp = |a: f64, b: f64| LinearMode::new([[0.; 2]; 2], [a * 1e6, b * 1e6]).unwrap();
+    let wide = TimingOptions {
+        reach: seconds(1.),
+        ..options()
+    };
+    // From two zero intervals, one has to grow.
+    let (first, second) = (ramp(1., 0.), ramp(1., 1.));
+    let stages = [Stage::<2, 2>::free(&first, 0), Stage::free(&second, 1)];
+    let found = Pattern {
+        stages: &stages,
+        start: Start::Given([0., 0.]),
+    }
+    .solve(
+        &[at(2, [1., 0.], -0.187, 1.), at(2, [0., 1.], -0.187, 1.)],
+        [seconds(0.); 2],
+        wide,
+    )
+    .unwrap();
+    close(found.unknowns[0].into_base(), 0., 1e-17);
+    close(found.unknowns[1].into_base(), 0.187e-6, 1e-17);
+    // The interval that is held first is not the one that must be zero in the end.
+    let modes = [ramp(-0.74, -0.53), ramp(0.91, 0.57), ramp(0.30, 0.77)];
+    let answer = [3.8e-9, 429.2e-9, 0.];
+    let end: [f64; 2] = std::array::from_fn(|i| {
+        let rate = [[-0.74e6, 0.91e6, 0.30e6], [-0.53e6, 0.57e6, 0.77e6]][i];
+        rate.iter().zip(&answer).map(|(r, t)| r * t).sum()
+    });
+    let stages: [Stage<'_, 2, 3>; 3] = std::array::from_fn(|k| Stage::free(&modes[k], k));
+    let found = Pattern {
+        stages: &stages,
+        start: Start::Given([0., 0.]),
+    }
+    .solve(
+        &[at(3, [1., 0.], -end[0], 1.), at(3, [0., 1.], -end[1], 1.)],
+        [41.9e-9, 10.0e-9, 765.7e-9].map(seconds),
+        wide,
+    )
+    .unwrap();
+    assert!(found.residual <= 1e-11);
+    assert!(found.durations.iter().all(|d| d.into_base() >= 0.));
+}
