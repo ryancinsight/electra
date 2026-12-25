@@ -1,7 +1,7 @@
 //! Parts against their ratings.
-use super::{Rule, Source, Subject, shown, some};
+use super::{Groups, Rule, Source, Subject, shown, some};
 use crate::conditions::Profile;
-use crate::design::{Construction, Nominal, PartId, Passive, Spec};
+use crate::design::{Construction, NetId, Nominal, Passive, Spec};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use crate::measure::Measure;
 use aequitas::systems::si::quantities::{Dimensionless, ElectricPotential, Power};
@@ -62,62 +62,42 @@ pub static BIAS: Rule = Rule {
 
 /// Largest share of the rated voltage of a capacitor.
 fn voltage_share(profile: Profile, construction: Option<Construction>) -> Option<(f64, Basis)> {
-    use Construction::{Aluminium, Ceramic, Film, Polymer, Tantalum};
-    let own = "limit of the industrial profile of Electra, which is no standard";
+    use Construction::{Aluminium, Ceramic, Film, Molded, Polymer, Tantalum};
+    let own = "industrial profile of Electra, which is no standard";
+    let nasa = "NASA EEE-INST-002, up to 70 °C";
     let share = match (profile, construction) {
-        (Profile::Industrial, Some(Tantalum)) => (0.5, own),
+        (Profile::Industrial, Some(Tantalum | Molded)) => (0.5, own),
         (Profile::Industrial, Some(Aluminium)) => (0.9, own),
         (Profile::Industrial, Some(Ceramic | Film | Polymer) | None) => (0.8, own),
-        (Profile::Nasa, Some(Ceramic | Film)) => (0.6, "NASA EEE-INST-002"),
-        (Profile::Nasa, Some(Tantalum)) => (0.5, "NASA EEE-INST-002 up to 70 °C"),
+        (Profile::Nasa, Some(Ceramic | Film)) => (0.6, nasa),
+        (Profile::Nasa, Some(Tantalum | Molded)) => (0.5, nasa),
         // The standards have no share for the others, or it is not in the text that was read.
         (Profile::Nasa | Profile::Ecss, _) => return None,
     };
-    Some((share.0, Basis::Assumed(share.1)))
+    Some((share.0, Basis::Limit(share.1)))
 }
 
 /// Largest shares of the rated power and working voltage of a resistor.
 fn resistor_shares(profile: Profile) -> ([f64; 2], Basis) {
-    let (shares, why) = match profile {
+    let (shares, origin) = match profile {
         Profile::Industrial => (
             [0.8, 1.],
-            "limit of the industrial profile of Electra, which is no standard",
+            "industrial profile of Electra, which is no standard",
         ),
-        Profile::Nasa => ([0.6, 0.8], "NASA EEE-INST-002 for film chips up to 70 °C"),
+        Profile::Nasa => ([0.6, 0.8], "NASA EEE-INST-002 for film chips, up to 70 °C"),
         Profile::Ecss => (
             [0.5, 0.8],
-            "ECSS-Q-ST-30-11C Rev. 2 for film chips up to 85 °C",
+            "ECSS-Q-ST-30-11C Rev. 2 for film chips, up to 85 °C",
         ),
     };
-    (shares, Basis::Assumed(why))
+    (shares, Basis::Limit(origin))
 }
 
-/// Parts that have the same stress, for one finding.
-struct Same<K> {
-    key: K,
-    parts: Vec<PartId>,
-}
-fn collect<K: PartialEq>(groups: &mut Vec<Same<K>>, key: K, part: PartId) {
-    match groups.iter_mut().find(|group| group.key == key) {
-        Some(group) => group.parts.push(part),
-        None => groups.push(Same {
-            key,
-            parts: vec![part],
-        }),
-    }
-}
+/// Spec, footprint, ends, voltage between them and its basis, for parts with the same stress.
+type Loaded<'a> = (Spec, &'a str, [NetId; 2], ElectricPotential, Basis);
 
-/// Spec, footprint, voltage across and its basis of each group of capacitors with a known one.
-type Loaded<'a> = (
-    Spec,
-    &'a str,
-    [crate::design::NetId; 2],
-    ElectricPotential,
-    Basis,
-);
-
-fn loaded<'a>(subject: &Subject<'a>, kind: Passive) -> Vec<Same<Loaded<'a>>> {
-    let mut groups = Vec::new();
+fn loaded<'a>(subject: &Subject<'a>, kind: Passive) -> Groups<Loaded<'a>> {
+    let mut groups = Groups::new();
     for (id, part) in subject.design.numbered() {
         let Some((found, _)) = part.passive() else {
             continue;
@@ -131,7 +111,7 @@ fn loaded<'a>(subject: &Subject<'a>, kind: Passive) -> Vec<Same<Loaded<'a>>> {
         };
         if volts.into_base() > 0. {
             let key = (part.spec, part.footprint.as_str(), ends, volts, basis);
-            collect(&mut groups, key, id);
+            groups.add(key, id);
         }
     }
     groups
@@ -144,8 +124,7 @@ const RATINGS: [f64; 22] = [
 ];
 
 fn capacitor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
-    for group in loaded(subject, Passive::Capacitor) {
-        let (spec, _, ends, volts, basis) = group.key;
+    for ((spec, _, ends, volts, basis), parts) in loaded(subject, Passive::Capacitor).0 {
         let (Some(nominal), Some(rated)) = (spec.nominal, spec.voltage) else {
             continue;
         };
@@ -163,7 +142,7 @@ fn capacitor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         };
         let needed = volts.into_base() / allowed;
         let next = RATINGS.into_iter().find(|v| *v >= needed * (1. - 1e-9));
-        let parts = &group.parts;
+        let parts = &parts;
         let message = format!(
             "{} ({}, {} rated) at {}: {} of the rated voltage.",
             some(subject.design, parts),
@@ -179,17 +158,23 @@ fn capacitor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             ),
             None => "Use a higher rating, or capacitors in series with balancing resistors.".into(),
         };
+        // Above its rating the construction does not matter.
+        let guessed = spec.construction == Some(Construction::Molded) && level < Level::Error;
+        let verdict = if guessed {
+            Verdict::Review
+        } else {
+            Verdict::Found
+        };
         let mut finding = subject
-            .finding(
-                &CAPACITOR,
-                (level, Verdict::Found),
-                parts,
-                &ends,
-                message,
-                advice,
-            )
+            .finding(&CAPACITOR, (level, verdict), parts, &ends, message, advice)
             .because("voltage across the part", volts, basis)
             .because("rated voltage", rated, Basis::Schematic);
+        if guessed {
+            finding = finding.assuming(
+                "solid tantalum capacitor with manganese dioxide",
+                "the footprint is that of a molded chip; a polymer one allows more",
+            );
+        }
         if let Some((share, basis)) = limit {
             finding = finding.because("allowed share", Measure::share(share), basis);
         }
@@ -208,8 +193,7 @@ fn capacitor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
 
 fn resistor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
     let ([most_power, most_voltage], limit) = resistor_shares(subject.conditions.profile);
-    for group in loaded(subject, Passive::Resistor) {
-        let (spec, _, ends, volts, basis) = group.key;
+    for ((spec, _, ends, volts, basis), parts) in loaded(subject, Passive::Resistor).0 {
         let Some(Nominal::Resistance(ohms)) = spec.nominal else {
             continue;
         };
@@ -248,7 +232,7 @@ fn resistor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         } else {
             Level::Warning
         };
-        let parts = &group.parts;
+        let parts = &parts;
         let message = format!(
             "{} ({}) at {}: {} of heat.",
             some(subject.design, parts),
@@ -268,21 +252,29 @@ fn resistor(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             .finding(&RESISTOR, (level, verdict), parts, &ends, message, advice)
             .because("voltage across the part", volts, basis)
             .because("power", power, Basis::Calculated);
-        if let Some((rated, basis)) = rated {
-            finding = finding.because("rated power", rated, basis);
+        if hot && let Some((rated, basis)) = rated {
+            finding = finding.because("rated power", rated, basis).because(
+                "allowed share of the power",
+                Measure::share(most_power),
+                limit.clone(),
+            );
         }
         if high && let Some((most, basis)) = working {
-            finding = finding.because("largest working voltage", most, basis);
+            finding = finding
+                .because("largest working voltage", most, basis)
+                .because(
+                    "allowed share of the voltage",
+                    Measure::share(most_voltage),
+                    limit.clone(),
+                );
         }
-        let allowed = Measure::share(if hot { most_power } else { most_voltage });
-        out.push(finding.because("allowed share", allowed, limit.clone()));
+        out.push(finding);
     }
 }
 
 fn bias(subject: &Subject<'_>, out: &mut Vec<Finding>) {
-    let mut groups = Vec::new();
-    for group in loaded(subject, Passive::Capacitor) {
-        let (spec, _, _, volts, basis) = group.key;
+    let mut groups = Groups::new();
+    for ((spec, _, _, volts, basis), parts) in loaded(subject, Passive::Capacitor).0 {
         let (Some(nominal), Some(rated)) = (spec.nominal, spec.voltage) else {
             continue;
         };
@@ -292,15 +284,14 @@ fn bias(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         let loses = spec.dielectric.is_none_or(|d| d.loses_value());
         if ceramic && loses && nominal.base() > 0.99e-6 && (0.5 - 1e-9..=1.).contains(&share) {
             // One question for all values at the same share of the same rating.
-            for part in group.parts {
-                collect(&mut groups, (rated, volts, basis.clone()), part);
+            for part in parts {
+                groups.add((rated, volts, basis.clone()), part);
             }
         }
     }
-    for group in groups {
-        let (rated, volts, basis) = group.key;
+    for ((rated, volts, basis), parts) in groups.0 {
         let mut values: Vec<Nominal> = Vec::new();
-        for id in &group.parts {
+        for id in &parts {
             let value = subject.design.part(*id).spec.nominal;
             values.extend(value.filter(|value| !values.contains(value)));
         }
@@ -309,7 +300,7 @@ fn bias(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         let message = format!(
             "{} ({}, {} rated) at {}: {} of the rated voltage, where a class 2 ceramic holds much \
              less than its nominal value.",
-            some(subject.design, &group.parts),
+            some(subject.design, &parts),
             values.join(", "),
             Measure::from(rated),
             Measure::from(volts),
@@ -322,7 +313,7 @@ fn bias(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                 .finding(
                     &BIAS,
                     (Level::Note, Verdict::Open),
-                    &group.parts,
+                    &parts,
                     &[],
                     message,
                     advice.to_owned(),

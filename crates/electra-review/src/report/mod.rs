@@ -41,7 +41,7 @@ impl Report {
     }
 
     /// Write the report as SARIF 2.1.0 with the parts and nets as logical locations. `file` is
-    /// the address of the schematic in the report.
+    /// the path of the schematic, which the report holds as an address.
     pub fn write_sarif(&self, file: &str, out: &mut impl Write) -> Result<()> {
         sarif::write(self, file, out)
     }

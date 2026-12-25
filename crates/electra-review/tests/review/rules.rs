@@ -57,6 +57,81 @@ fn a_capacitor_that_is_not_fitted_has_no_stress() {
 }
 
 #[test]
+fn the_flags_of_kicad_say_what_is_fitted_and_ordered() {
+    let rule = "capacitor-voltage";
+    let nets = ["+12V", "GND"];
+    let flagged = |flags| sheet().flag(flags).two("C1", "10uF 6V3", C0805, nets);
+    assert_eq!(flagged("(dnp no)").check(rule, "").len(), 1);
+    assert!(flagged("(dnp yes)").check(rule, "").is_empty());
+    // A part that the assembler does not order is still on the board.
+    assert_eq!(flagged("(in_bom no)").check(rule, "").len(), 1);
+    // A field of older designs can say it as well.
+    for (text, count) in [
+        ("DNP", 0),
+        ("1", 0),
+        ("no", 1),
+        ("False", 1),
+        ("0", 1),
+        ("", 1),
+    ] {
+        let fields = [("Footprint", C0805), ("DNP", text)];
+        let pins = [("1", "~", "+12V"), ("2", "~", "GND")];
+        let sheet = sheet().part("C1", "10uF 6V3", &fields, &pins);
+        assert_eq!(sheet.check(rule, "").len(), count, "{text}");
+    }
+    let two = |flags| {
+        sheet()
+            .two("R1", "4,7K", R0402, ["A", "B"])
+            .flag(flags)
+            .two("R2", "4k7", R0402, ["C", "D"])
+    };
+    assert_eq!(two("").check("same-value-lines", "").len(), 1);
+    assert!(two("(in_bom no)").check("same-value-lines", "").is_empty());
+}
+
+#[test]
+fn a_molded_capacitor_can_be_polymer() {
+    let on = |value| sheet().two("C1", value, TANTALUM, ["+5V", "GND"]);
+    let found = on("47uF 6.3V").check("capacitor-voltage", "");
+    assert_eq!(found[0].verdict, Verdict::Review);
+    assert!(
+        found[0]
+            .evidence
+            .iter()
+            .any(|fact| fact.value.is_none() && matches!(fact.basis, Basis::Assumed(_)))
+    );
+    let stated = on("47uF 6.3V tantalum").check("capacitor-voltage", "");
+    assert_eq!(stated[0].verdict, Verdict::Found);
+}
+
+#[test]
+fn names_that_look_like_supplies_are_signals() {
+    let rule = "resistor-load";
+    // 1 kΩ from 12 V to ground has too much power, and one to a port does not go to ground.
+    let to = |net| {
+        sheet()
+            .two("R1", "1k", R0603, ["+12V", net])
+            .check(rule, "")
+    };
+    assert_eq!(to("GND").len(), 1);
+    for net in ["P1.0", "SPI1.0", "MOTOR_SW", "VIN+"] {
+        assert!(to(net).is_empty(), "{net}");
+    }
+    // A converter switches this one, whatever its name.
+    let switched = |pin| {
+        sheet()
+            .two("R1", "1k", R0603, ["12V", "GND"])
+            .part("U1", "Converter", &[], &[("1", pin, "12V")])
+            .check(rule, "")
+            .len()
+    };
+    assert_eq!(
+        (switched("VIN"), switched("SW"), switched("LX1")),
+        (1, 0, 0)
+    );
+}
+
+#[test]
 fn a_hot_resistor_is_found() {
     let rule = "resistor-load";
     let on = |value, footprint| sheet().two("R1", value, footprint, ["+12V", "GND"]);
@@ -66,7 +141,7 @@ fn a_hot_resistor_is_found() {
         (found[0].level, found[0].verdict),
         (Level::Error, Verdict::Review)
     );
-    assert_eq!(found[0].evidence[1].value.to_string(), "144 mW");
+    assert_eq!(found[0].evidence[1].value.unwrap().to_string(), "144 mW");
     assert!(on("10k", R0603).check(rule, "").is_empty());
     assert!(on("1k 0.25W", R0603).check(rule, "").is_empty());
     let stated = on("1k 0.15W", R0603).check(rule, "");
@@ -74,6 +149,10 @@ fn a_hot_resistor_is_found() {
         (stated[0].level, stated[0].verdict),
         (Level::Warning, Verdict::Found)
     );
+    // 0.47 Ω on a supply is an error, and a value that repeats the reference is none.
+    let named = |reference| sheet().two(reference, "R47", R0603, ["+3V3", "GND"]);
+    assert_eq!(named("R1").check(rule, "").len(), 1);
+    assert!(named("R47").check(rule, "").is_empty());
     // The voltage alone can be too much for a small part.
     let high = sheet().two("R1", "1M", R0402, ["HV", "GND"]);
     let found = high.check(rule, "net HV voltage 100");
@@ -138,10 +217,36 @@ fn a_bus_needs_one_pull_up_of_the_right_size() {
         missing[0].message
     );
 
-    // (3.3 V - 0.4 V) / 3 mA = 967 Ω.
+    // A device alone is no bus.
+    let alone = sheet().part("U1", "MCU", &[], &[("1", "PB7", "SDA")]).two(
+        "R1",
+        "200k",
+        R0402,
+        ["SDA", "+3V3"],
+    );
+    assert!(alone.check(rule, "").is_empty());
+    // One that is drawn and not fitted is left out on purpose.
+    assert!(check(&[("R1", "4k7 DNP")], "").is_empty());
+
+    // (3.3 V - 0.4 V) / 3 mA = 967 Ω, unless the bus runs in fast mode plus.
     let strong = check(&[("R1", "820")], "");
-    assert_eq!(strong[0].verdict, Verdict::Found);
+    assert_eq!(strong[0].verdict, Verdict::Review);
     assert!(strong[0].advice.contains("966.7 Ω"), "{}", strong[0].advice);
+    let clocked = check(&[("R1", "820")], "net I2C_SDA clock 400k");
+    assert_eq!(clocked[0].verdict, Verdict::Found);
+    // There every device sinks 20 mA, so the least is 145 Ω.
+    let plus = "net I2C_SDA capacitance 100p clock 1M";
+    assert!(check(&[("R1", "820")], plus).is_empty());
+    let strong = check(&[("R1", "100")], plus);
+    assert!(strong[0].advice.contains("145 Ω"), "{}", strong[0].advice);
+    // 300 ns / (400 pF ln(7/3)) = 885 Ω is below the least of 967 Ω.
+    let heavy = "net I2C_SDA capacitance 400p clock 400k";
+    let none = check(&[("R1", "2k2")], heavy);
+    assert!(
+        none[0].advice.starts_with("No single resistor fits"),
+        "{}",
+        none[0].advice
+    );
 
     let twice = check(&[("R1", "4k7"), ("R2", "4k7")], "");
     assert!(twice[0].message.contains("2.35 kΩ"), "{}", twice[0].message);
@@ -198,6 +303,42 @@ fn a_supply_pin_needs_a_capacitor() {
     assert_eq!(circuit().check(rule, "")[0].parts, ["U1"]);
     let held = circuit().two("C1", "100n", C0402, ["+5V", "GND"]);
     assert!(held.check(rule, "").is_empty());
+    // Capacitors have other letters and more pins as well.
+    let electrolytic = circuit().two("EC1", "100u", "CP_Radial_D6.3mm", ["+5V", "GND"]);
+    assert!(electrolytic.check(rule, "").is_empty());
+    let through = [("1", "~", "+5V"), ("2", "~", "GND"), ("3", "~", "OUT")];
+    assert!(
+        circuit()
+            .part("C1", "1u", &[], &through)
+            .check(rule, "")
+            .is_empty()
+    );
+    // Whether a module holds its own is not known.
+    assert_eq!(circuit().check(rule, "")[0].verdict, Verdict::Review);
+    // The type of a pin tells a supply whose name does not.
+    let converter = |pin| {
+        sheet()
+            .part("U1", "Converter", &[], &[("1", pin, "FUSED")])
+            .part("J1", "Power", &[], &[("1", "~", "FUSED")])
+            .check(rule, "")
+            .len()
+    };
+    let pins = ["VIN!power_in", "VIN!input", "ZQ!power_in", "P0.15!power_in"];
+    assert_eq!(pins.map(converter), [1, 0, 0, 0]);
+    // A simulation has ideal sources.
+    let ideal = circuit().part(
+        "V1",
+        "5",
+        &[("Sim.Device", "V")],
+        &[("1", "+", "+5V"), ("2", "-", "GND")],
+    );
+    assert!(ideal.check(rule, "").is_empty());
+    // A part that is not fitted feeds nothing.
+    let open = sheet()
+        .part("U1", "Driver", &[], &[("1", "VDD", "IO")])
+        .flag("(dnp yes)")
+        .two("R1", "0R", R0402, ["+5V", "IO"]);
+    assert!(open.check(rule, "").is_empty());
     // The capacitor can be on the other side of a link.
     let linked = sheet()
         .part(
@@ -238,6 +379,11 @@ fn a_switched_coil_needs_a_clamp() {
     let rule = "coil-without-clamp";
     let found = relay().check(rule, "");
     assert_eq!(found[0].parts, ["K1", "Q1"]);
+    assert_eq!(found[0].verdict, Verdict::Review);
+    // The diodes of a half bridge take over the current.
+    let high = [("1", "G", "HIGH"), ("2", "S", "COIL"), ("3", "D", "+12V")];
+    let bridge = relay().part("Q2", "2N7002", &[], &high);
+    assert!(bridge.check(rule, "").is_empty());
     let diode = &[("1", "K", "+12V"), ("2", "A", "COIL")];
     assert!(
         relay()
@@ -324,6 +470,45 @@ fn one_value_on_several_lines_is_brought_together() {
 }
 
 #[test]
+fn parts_that_differ_in_words_or_numbers_stay_apart() {
+    let rule = "same-value-lines";
+    let l = "Inductor_SMD:L_1210_3225Metric";
+    let two = |kind: &str, [a, b]: [&str; 2], footprint| {
+        sheet()
+            .two(&format!("{kind}1"), a, footprint, ["A", "B"])
+            .two(&format!("{kind}2"), b, footprint, ["C", "D"])
+            .check(rule, "")
+            .len()
+    };
+    assert_eq!(two("L", ["10uH 3A", "10uH"], l), 0);
+    assert_eq!(two("L", ["10uH 3A", "3A 10uH"], l), 1);
+    assert_eq!(two("C", ["100nF X2 275VAC", "100nF"], C0805), 0);
+    assert_eq!(two("R", ["10k NTC", "10k"], R0402), 0);
+
+    let numbered = |[a, b]: [(&str, &str); 2]| {
+        let part = |sheet: Sheet, reference, (value, number), nets: [&str; 2]| {
+            let fields = [("Footprint", C0402), ("MPN", number)];
+            sheet.part(
+                reference,
+                value,
+                &fields,
+                &[("1", "~", nets[0]), ("2", "~", nets[1])],
+            )
+        };
+        let first = part(sheet(), "C1", a, ["A", "B"]);
+        part(first, "C2", b, ["C", "D"]).check(rule, "")
+    };
+    // Two part numbers without ratings can stand for anything.
+    assert!(numbered([("100n", "XYZ-1"), ("100n", "XYZ-2")]).is_empty());
+    let known = numbered([("100n 50V X7R", "XYZ-1"), ("100n 16V X7R", "XYZ-2")]);
+    assert_eq!((known.len(), known[0].verdict), (1, Verdict::Review));
+    assert_eq!(
+        known[0].advice,
+        "Use '100n 50V X7R' [XYZ-1] for all of them."
+    );
+}
+
+#[test]
 fn resistors_change_their_size_only_if_the_load_is_proven() {
     let rule = "same-value-lines";
     let sizes = |supply: &str, value| {
@@ -334,10 +519,15 @@ fn resistors_change_their_size_only_if_the_load_is_proven() {
     };
     let found = sizes("+3V3", "10k").check(rule, "");
     assert_eq!(found[0].parts, ["R1", "R2", "R3"]);
-    assert_eq!(found[0].evidence[1].value.to_string(), "1.089 mW");
+    assert_eq!(found[0].evidence[1].value.unwrap().to_string(), "1.089 mW");
     // 3.3² / 100 = 109 mW can be too much for 0402, and nothing is known about VCC.
     assert!(sizes("+3V3", "100").check(rule, "").is_empty());
     assert!(sizes("VCC", "10k").check(rule, "").is_empty());
+    // A supply that no voltage is known of can be the highest, whatever its name.
+    let hidden = sizes("+3V3", "10k").part("U1", "Driver", &[], &[("1", "VM!power_in", "MOTORS")]);
+    assert!(hidden.check(rule, "").is_empty());
+    assert_eq!(hidden.check(rule, "net MOTORS voltage 5").len(), 1);
+    assert!(hidden.check(rule, "net MOTORS voltage 48").is_empty());
 }
 
 /// Pull-up resistors at the inputs of a circuit.
@@ -367,6 +557,11 @@ fn close_pull_ups_move_to_a_common_value() {
     // A value in use elsewhere stays on the list, so to move away from it saves nothing.
     let fixed = pulls(&["10k", "12k"]).two("R9", "12k", R0402, ["X", "Y"]);
     assert_eq!(fixed.check(rule, "")[0].parts, ["R0"]);
+    // A better part holds its place for a reason, and so does one with another word.
+    assert!(pulls(&["10k 1% 1/4W", "12k"]).check(rule, "").is_empty());
+    assert!(pulls(&["10k 0.1%", "12k 5%"]).check(rule, "").is_empty());
+    assert!(pulls(&["10k 200V", "12k"]).check(rule, "").is_empty());
+    assert_eq!(pulls(&["10k 5%", "12k 5%"]).check(rule, "").len(), 1);
     assert!(pulls(&["10k", "10k"]).check(rule, "").is_empty());
     assert!(pulls(&["10k", "100k"]).check(rule, "").is_empty());
 }
@@ -381,9 +576,24 @@ fn a_resistor_that_sets_something_stays() {
             .two("R2", "12k", R0402, ["GND", "A2"])
     };
     assert_eq!(set("EN").check("near-values", "").len(), 1);
-    for pin in ["ISET", "FB", "RSET", "VREF", "ILIM", "~"] {
+    for pin in [
+        "ISET", "FB", "RSET", "VREF", "ILIM", "OSC", "UVLO", "FSW", "RS", "CTL", "MODE1", "CLSB",
+        "~",
+    ] {
         assert!(set(pin).check("near-values", "").is_empty(), "{pin}");
     }
+    // The library says that this one takes no digital level.
+    let typed = |kind| {
+        let pins = [("1", kind, "A1"), ("2", "VCC!power_in", "+3V3")];
+        sheet()
+            .part("U1", "Charger", &[], &pins)
+            .two("R1", "10k", R0402, ["GND", "A1"])
+            .part("U2", "Logic", &[], &[("1", "EN", "A2")])
+            .two("R2", "12k", R0402, ["GND", "A2"])
+            .check("near-values", "")
+            .len()
+    };
+    assert_eq!((typed("ON!input"), typed("ON!passive")), (1, 0));
 }
 
 #[test]

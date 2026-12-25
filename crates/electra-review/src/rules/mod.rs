@@ -10,7 +10,7 @@ mod supply;
 mod values;
 
 use crate::conditions::Conditions;
-use crate::design::{Design, Kind, NetId, Nominal, PartId, Passive, Role};
+use crate::design::{Design, Kind, NetId, Nominal, Part, PartId, Passive, Pin, Role, Spec};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use aequitas::systems::si::quantities::{ElectricPotential, ElectricalImpedance};
 
@@ -101,17 +101,28 @@ impl<'a> Subject<'a> {
         Some((most, basis))
     }
 
-    /// Largest voltage between any two supplies, if that of every supply is known.
-    pub fn span(&self) -> Option<ElectricPotential> {
+    /// Largest voltage between any two supplies, if that of every supply is known. A net is a
+    /// supply by its name, by a stated voltage, or because it feeds a supply pin.
+    pub fn span(&self) -> Option<(ElectricPotential, Basis)> {
         let zero = ElectricPotential::from_base(0.);
         let mut ends = [zero; 2];
-        for (at, net) in self.design.nets.iter().enumerate() {
-            if matches!(net.role, Role::Supply(_)) {
-                let (range, _) = self.volts(NetId(at))?;
+        let mut basis = Basis::NetName;
+        for at in 0..self.design.nets.len() {
+            let net = NetId(at);
+            if let Some((range, from)) = self.volts(net) {
                 ends = [ends[0].min(range[0]), ends[1].max(range[1])];
+                if from == Basis::Conditions {
+                    basis = from;
+                }
+            } else {
+                let feeds =
+                    |(_, part, pin): (_, &Part, &Pin)| part.kind == Kind::Integrated && pin.feeds();
+                if self.is_supply(net) || self.design.on(net).any(feeds) {
+                    return None;
+                }
             }
         }
-        (ends[1] > ends[0]).then(|| ends[1] - ends[0])
+        (ends[1] > ends[0]).then(|| (ends[1] - ends[0], basis))
     }
 
     pub fn is_ground(&self, net: NetId) -> bool {
@@ -187,6 +198,47 @@ impl<'a> Subject<'a> {
             evidence: Vec::new(),
             gains: Vec::new(),
         }
+    }
+}
+
+/// Parts that share something, in the order in which each kind of them came first.
+pub(crate) struct Groups<K>(pub Vec<(K, Vec<PartId>)>);
+
+impl<K: PartialEq> Groups<K> {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+    pub fn add(&mut self, key: K, part: PartId) {
+        match self.0.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, parts)) => parts.push(part),
+            None => self.0.push((key, vec![part])),
+        }
+    }
+}
+
+/// All that an order line states besides the value and the part number.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Grade<'a> {
+    pub kind: Passive,
+    pub footprint: &'a str,
+    /// Ratings, without the value.
+    pub spec: Spec,
+    pub remarks: &'a [String],
+}
+
+impl<'a> Grade<'a> {
+    pub fn of(part: &'a Part) -> Option<Self> {
+        let (kind, _) = part.passive()?;
+        let spec = Spec {
+            nominal: None,
+            ..part.spec
+        };
+        Some(Self {
+            kind,
+            footprint: &part.footprint,
+            spec,
+            remarks: &part.remarks,
+        })
     }
 }
 

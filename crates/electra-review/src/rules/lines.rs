@@ -1,6 +1,6 @@
 //! One value bought as several different parts.
-use super::{Rule, Subject, shown, some};
-use crate::design::{Part, PartId, Passive};
+use super::{Groups, Rule, Subject, shown, some};
+use crate::design::{Nominal, Part, PartId, Passive};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use crate::measure::Measure;
 use aequitas::systems::si::quantities::Power;
@@ -8,7 +8,7 @@ use aequitas::systems::si::quantities::Power;
 /// Same value on several order lines.
 pub static SAME_VALUE: Rule = Rule {
     id: "same-value-lines",
-    title: "Parts of one value are on several order lines, and one of these parts can do the work of all.",
+    title: "Parts of one value are on several order lines, and one of these parts is at least as good as the others in all that the schematic states.",
     aim: Aim::Consolidation,
     keep: &[
         "The better part costs clearly more or is hard to get.",
@@ -28,6 +28,7 @@ struct Line<'a> {
 impl Line<'_> {
     fn holds(&self, part: &Part) -> bool {
         self.like.spec == part.spec
+            && self.like.remarks == part.remarks
             && self.like.footprint == part.footprint
             && self.like.number == part.number
             && self.like.value == part.value
@@ -48,29 +49,33 @@ impl Line<'_> {
 
 /// Order lines of the passive parts, by kind and value.
 fn lines<'a>(subject: &Subject<'a>) -> Vec<Vec<Line<'a>>> {
-    let mut values: Vec<((Passive, u64), Vec<Line<'a>>)> = Vec::new();
+    let mut values = Groups::new();
     for (id, part) in subject.design.numbered() {
-        let Some((kind, nominal)) = part.passive() else {
-            continue;
-        };
-        let key = (kind, nominal.base().to_bits());
-        let at = values
-            .iter()
-            .position(|(known, _)| *known == key)
-            .unwrap_or_else(|| {
-                values.push((key, Vec::new()));
-                values.len() - 1
-            });
-        let lines = &mut values[at].1;
-        match lines.iter_mut().find(|line| line.holds(part)) {
-            Some(line) => line.parts.push(id),
-            None => lines.push(Line {
-                like: part,
-                parts: vec![id],
-            }),
+        if part.ordered
+            && let Some((kind, nominal)) = part.passive()
+        {
+            values.add((kind, nominal), id);
         }
     }
-    values.into_iter().map(|(_, lines)| lines).collect()
+    let split = |parts: Vec<PartId>| {
+        let mut lines: Vec<Line<'a>> = Vec::new();
+        for id in parts {
+            let part = subject.design.part(id);
+            match lines.iter_mut().find(|line| line.holds(part)) {
+                Some(line) => line.parts.push(id),
+                None => lines.push(Line {
+                    like: part,
+                    parts: vec![id],
+                }),
+            }
+        }
+        lines
+    };
+    values
+        .0
+        .into_iter()
+        .map(|(_, parts)| split(parts))
+        .collect()
 }
 
 fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
@@ -98,18 +103,26 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
     }
 }
 
-/// Whether the part of one line can take the places of the other.
+/// Whether the part of one line can take the places of the other, as far as the schematic says.
 fn covers(subject: &Subject<'_>, own: &Line<'_>, other: &Line<'_>) -> bool {
     let (a, b) = (own.like, other.like);
+    // A word that was not read, such as `3A`, `X2` or `NTC`, can be the very need of a place.
+    if a.remarks != b.remarks {
+        return false;
+    }
+    // Two part numbers compare only by ratings that both state.
+    if a.number.is_some() && b.number.is_some() && a.number != b.number && !(rated(a) && rated(b)) {
+        return false;
+    }
     if a.footprint == b.footprint {
         return !a.footprint.is_empty() && a.spec.covers(&b.spec);
     }
-    // Another size: only if the design shows that the part can take the load.
+    // Another size: only if the design shows that the part can take the load. Two footprints for
+    // the same size, such as one for hand soldering, do not matter here.
     let (Some(new), Some(old)) = (a.spec.chip, b.spec.chip) else {
         return false;
     };
     if new == old {
-        // Two footprints for the same size, such as one for hand soldering.
         return a.spec.covers(&b.spec);
     }
     // A smaller ceramic loses more value at the same voltage, and a larger one takes room, so
@@ -123,9 +136,21 @@ fn covers(subject: &Subject<'_>, own: &Line<'_>, other: &Line<'_>) -> bool {
         && carries(subject, a)
 }
 
+/// Whether the schematic or the part number states what sets one part of a value apart from
+/// another.
+fn rated(part: &Part) -> bool {
+    let spec = &part.spec;
+    match part.passive() {
+        Some((Passive::Resistor, _)) => spec.tolerance.is_some() && spec.power.is_some(),
+        Some((Passive::Capacitor, _)) => spec.voltage.is_some() && spec.dielectric.is_some(),
+        // Current, resistance and shielding are never stated.
+        _ => false,
+    }
+}
+
 /// Whether a resistor stays within half of its rating wherever it is in this design.
 fn carries(subject: &Subject<'_>, part: &Part) -> bool {
-    let Some(((_, nominal), span)) = part.passive().zip(subject.span()) else {
+    let Some(((_, nominal), (span, _))) = part.passive().zip(subject.span()) else {
         return false;
     };
     let volts = span.into_base();
@@ -156,7 +181,7 @@ fn finding(subject: &Subject<'_>, open: &[Line<'_>], set: &[usize], target: usiz
     let sizes = moved
         .iter()
         .any(|line| line.like.spec.chip != keep.like.spec.chip);
-    // Anything but another spelling is a better part, which can cost more.
+    // Anything but another way to write the same part is a better part.
     let same = moved.iter().all(|line| {
         line.like.spec == keep.like.spec
             && line.like.footprint == keep.like.footprint
@@ -196,27 +221,31 @@ fn finding(subject: &Subject<'_>, open: &[Line<'_>], set: &[usize], target: usiz
             Basis::Schematic,
         );
     if sizes
-        && let Some((span, rated)) = subject.span().zip(
-            keep.like
-                .spec
-                .power
-                .or(keep.like.spec.chip.map(|chip| chip.power())),
-        )
-        && let crate::design::Nominal::Resistance(ohms) = nominal
+        && let Some((span, basis)) = subject.span()
+        && let Some(rated) = keep
+            .like
+            .spec
+            .power
+            .or(keep.like.spec.chip.map(|chip| chip.power()))
+        && let Nominal::Resistance(ohms) = nominal
     {
         let most: Power = span * span / ohms;
+        let usual = Basis::Assumed("usual for a thick film chip of this size");
+        let rating = if keep.like.spec.power.is_some() {
+            Basis::Schematic
+        } else {
+            usual
+        };
         finding = finding
-            .because("largest voltage between two supplies", span, Basis::NetName)
+            .because("largest voltage between two supplies", span, basis)
             .because("largest possible power", most, Basis::Calculated)
-            .because(
-                "rated power of the kept part",
-                rated,
-                if keep.like.spec.power.is_some() {
-                    Basis::Schematic
-                } else {
-                    Basis::Assumed("usual for a thick film chip of this size")
-                },
-            );
+            .because("rated power of the kept part", rated, rating);
+    }
+    if !same {
+        finding = finding.assuming(
+            "the kept part is no harder to get and costs little more",
+            "the schematic states no price",
+        );
     }
     finding
 }

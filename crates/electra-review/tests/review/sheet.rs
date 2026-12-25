@@ -8,6 +8,8 @@ pub struct Sheet {
     symbols: String,
     placed: String,
     count: usize,
+    /// Flags of KiCad for the next part, such as `(dnp yes)`.
+    flags: String,
 }
 
 impl Sheet {
@@ -27,14 +29,17 @@ impl Sheet {
             "(symbol \"T:{symbol}\" (symbol \"{symbol}_1_1\""
         )
         .unwrap();
+        let flags = std::mem::take(&mut self.flags);
         let [x, y] = [100. * (at % 50) as f64, 200. * (at / 50) as f64];
         let mut labels = String::new();
         for (k, (number, name, net)) in pins.iter().enumerate() {
             let down = 2.54 * k as f64;
+            // A name can end with the electrical type of the pin, as in `VCC!power_in`.
+            let (name, kind) = name.split_once('!').unwrap_or((name, "passive"));
             // The y axis of a symbol points up, and that of the sheet down.
             write!(
                 self.symbols,
-                "(pin passive line (at 0 {} 0) (length 0) (name \"{name}\") (number \"{number}\"))",
+                "(pin {kind} line (at 0 {} 0) (length 0) (name \"{name}\") (number \"{number}\"))",
                 -down
             )
             .unwrap();
@@ -50,7 +55,7 @@ impl Sheet {
         self.symbols.push_str("))\n");
         write!(
             self.placed,
-            "(symbol (lib_id \"T:{symbol}\") (at {x} {y} 0) (unit 1) (uuid \"u{at}\")
+            "(symbol (lib_id \"T:{symbol}\") (at {x} {y} 0) (unit 1) {flags} (uuid \"u{at}\")
              (property \"Reference\" \"{reference}\" (at 0 0 0)) (property \"Value\" \"{value}\" (at 0 0 0))"
         )
         .unwrap();
@@ -59,6 +64,12 @@ impl Sheet {
         }
         self.placed.push_str(")\n");
         self.placed.push_str(&labels);
+        self
+    }
+
+    /// Set flags of KiCad for the next part.
+    pub fn flag(mut self, flags: &str) -> Self {
+        flags.clone_into(&mut self.flags);
         self
     }
 

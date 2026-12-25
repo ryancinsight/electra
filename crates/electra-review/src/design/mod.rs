@@ -5,8 +5,8 @@ mod spec;
 pub use spec::{Chip, Construction, Dielectric, Nominal, Passive, Spec};
 
 use aequitas::systems::si::quantities::ElectricPotential;
-use electra_schematic::kicad::ExtractedSchematic;
-use std::collections::{BTreeMap, HashMap};
+use electra_schematic::kicad::{ExtractedSchematic, PinType};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Position of a [`Net`] in [`Design::nets`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,6 +48,8 @@ pub struct Pin {
     /// Name without the marks for bars and subscripts, so `V_{IN}` is `VIN`. It is `~` or empty
     /// where the symbol has none.
     pub name: String,
+    /// Electrical type that the library states.
+    pub kind: PinType,
     /// Net it is on.
     pub net: NetId,
 }
@@ -69,12 +71,27 @@ pub struct Part {
     pub number: Option<String>,
     /// Value and ratings of a passive part.
     pub spec: Spec,
+    /// Words of the value text of a passive part that are neither its value nor a rating that
+    /// [`Spec`] holds, such as `3A` or `NTC`, in capital letters and in order.
+    pub remarks: Vec<String>,
     /// The schematic says that it is not fitted.
     pub absent: bool,
+    /// It takes part in the bill of materials.
+    pub ordered: bool,
     /// Pins in the order of the units.
     pub pins: Vec<Pin>,
     /// Fields of the symbol.
     pub fields: BTreeMap<String, String>,
+}
+
+impl Pin {
+    /// Whether it takes a supply other than ground.
+    #[must_use]
+    pub fn feeds(&self) -> bool {
+        let ground =
+            rail::ground(&self.name) || ["EP", "PAD", "EPAD"].contains(&self.name.as_str());
+        !ground && (self.kind == PinType::PowerInput || rail::supply_pin(&self.name))
+    }
 }
 
 impl Part {
@@ -153,6 +170,15 @@ impl Design {
         order.sort_by_cached_key(|at| key(*at));
 
         let mut design = Self::default();
+        // A supply symbol names its net. A flag for the rule check only marks one.
+        let marked: HashSet<&str> = schematic
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.power)
+            .flat_map(|symbol| &symbol.pins)
+            .filter(|pin| pin.kind == PinType::PowerInput)
+            .map(|pin| pin.net.as_str())
+            .collect();
         let mut places: HashMap<&str, NetId> = HashMap::new();
         let mut names: Vec<&str> = order
             .iter()
@@ -168,7 +194,12 @@ impl Design {
                 role: if rail::ground(name) {
                     Role::Ground
                 } else {
-                    rail::supply(name).map_or(Role::Signal, Role::Supply)
+                    let plain = if marked.contains(name) {
+                        Role::Supply(None)
+                    } else {
+                        Role::Signal
+                    };
+                    rail::supply(name).map_or(plain, Role::Supply)
                 },
                 pins: Vec::new(),
             });
@@ -178,6 +209,7 @@ impl Design {
             let pins = symbol.pins.iter().map(|pin| Pin {
                 number: pin.number.clone(),
                 name: plain(&pin.name),
+                kind: pin.kind,
                 net: places[pin.net.as_str()],
             });
             // A symbol without an own number, as `R?`, is a part of its own.
@@ -205,7 +237,9 @@ impl Design {
                 footprint: String::new(),
                 number: None,
                 spec: Spec::default(),
-                absent: false,
+                remarks: Vec::new(),
+                absent: symbol.dnp,
+                ordered: symbol.in_bom,
                 pins: pins.collect(),
                 fields: symbol.properties.clone(),
             });
@@ -220,10 +254,21 @@ impl Design {
         design
     }
 
-    /// Make supplies of the nets whose names only may say so, where a supply pin is on them.
+    /// Correct the roles that names alone get wrong. A net on the switch pin of a converter is no
+    /// steady supply, and one whose name only may be that of a supply is one if it feeds a
+    /// supply pin.
     fn confirm(&mut self) {
         for at in 0..self.nets.len() {
             let net = &self.nets[at];
+            if matches!(net.role, Role::Supply(_)) {
+                let switches = self.on(NetId(at)).any(|(_, part, pin)| {
+                    part.kind == Kind::Integrated && rail::switch_pin(&pin.name)
+                });
+                if switches {
+                    self.nets[at].role = Role::Signal;
+                }
+                continue;
+            }
             if net.role != Role::Signal {
                 continue;
             }
@@ -232,7 +277,7 @@ impl Design {
             };
             let fed = self
                 .on(NetId(at))
-                .any(|(_, part, pin)| part.kind == Kind::Integrated && rail::supply_pin(&pin.name));
+                .any(|(_, part, pin)| part.kind == Kind::Integrated && pin.feeds());
             if fed {
                 self.nets[at].role = Role::Supply(Some(volts));
             }
@@ -277,16 +322,24 @@ impl Part {
         let letters = self.reference.find(|c: char| !c.is_ascii_alphabetic());
         let letters = &self.reference[..letters.unwrap_or(self.reference.len())];
         let two = self.pins.len() == 2;
-        // Older designs use letters such as K for connectors.
-        let name = self.symbol.to_ascii_uppercase();
-        let plug = name.starts_with("CONN") || name.contains(":CONN");
+        let symbol = self.symbol.to_ascii_uppercase();
+        let named = |names: &[&str]| {
+            let known = |pin: &Pin| names.iter().any(|name| pin.name.eq_ignore_ascii_case(name));
+            self.pins.iter().any(known)
+        };
+        let switches = named(&["G", "GATE"]) && named(&["S", "SOURCE"])
+            || named(&["B", "BASE"]) && named(&["E", "EMITTER"]);
         self.kind = match letters.to_ascii_uppercase().as_str() {
-            _ if plug => Kind::Connector,
+            // Older designs use letters such as K for connectors, and M is a motor or a transistor.
+            _ if symbol.starts_with("CONN") || symbol.contains(":CONN") => Kind::Connector,
+            _ if symbol.contains("RELAY") || symbol.contains("MOTOR") => Kind::Actuator,
             "R" if two => Kind::Passive(Passive::Resistor),
             "C" if two => Kind::Passive(Passive::Capacitor),
             "L" if two => Kind::Passive(Passive::Inductor),
             "D" | "LED" | "LD" | "Z" | "ZD" | "TVS" | "DZ" | "CR" => Kind::Diode,
-            "Q" | "T" | "M" | "TR" if (3..=8).contains(&self.pins.len()) => Kind::Transistor,
+            "Q" => Kind::Transistor,
+            // T is a transformer as well.
+            "T" | "M" | "TR" if switches => Kind::Transistor,
             "U" | "IC" | "A" => Kind::Integrated,
             "J" | "P" | "CN" | "CON" | "X" | "JP" | "SJ" => Kind::Connector,
             "TP" | "H" | "MH" => Kind::Point,
@@ -302,25 +355,42 @@ impl Part {
             .find_map(|name| self.field(name))
             .map(str::to_owned);
         if let Kind::Passive(kind) = self.kind {
-            let mut spec = Spec::read(kind, &self.value, &self.fields, &footprint);
+            // A value that repeats the reference was never filled in. `R47` is 0.47 Ω elsewhere.
+            let value = if self.value == self.reference {
+                ""
+            } else {
+                &self.value
+            };
+            (self.spec, self.remarks) = Spec::read(kind, value, &self.fields, &footprint);
             if kind == Passive::Capacitor
                 && let Some(number) = &self.number
             {
-                spec.complete(number);
+                self.spec.complete(number);
             }
-            self.spec = spec;
         }
-        let words = |text: &str| {
+        let says = |text: &str| {
             text.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|word| ["DNP", "DNF", "DNI", "DNM", "NP", "NM", "NA"].contains(&word))
+                .any(|word| ["DNP", "DNF", "DNI", "DNM", "NA"].contains(&word))
         };
-        self.absent = words(&self.value)
-            || self
-                .field("Mounted")
-                .is_some_and(|text| text.eq_ignore_ascii_case("no"))
-            || self
-                .field("DNP")
-                .is_some_and(|text| !matches!(text, "0" | "no" | "No" | "false"));
+        let no = |text: &str| {
+            ["0", "no", "false"]
+                .iter()
+                .any(|no| text.eq_ignore_ascii_case(no))
+        };
+        self.absent |= says(&self.value)
+            || self.field("Mounted").is_some_and(no)
+            || self.field("DNP").is_some_and(|text| !no(text));
+        self.ordered &= !self.absent;
+    }
+
+    /// Whether the letters of its reference are those of a capacitor of any kind, also one with
+    /// more than two pins.
+    pub(crate) fn stores(&self) -> bool {
+        let letters = self
+            .reference
+            .trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        let known = ["C", "EC", "CE", "CP", "CX", "CY", "CB"];
+        !self.absent && known.iter().any(|name| letters.eq_ignore_ascii_case(name))
     }
 }
 

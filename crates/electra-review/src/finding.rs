@@ -56,7 +56,7 @@ impl Level {
 pub enum Verdict {
     /// The stated facts decide it.
     Found,
-    /// It rests on an assumption that the evidence names.
+    /// It rests on an assumption, which the evidence names with [`Basis::Assumed`].
     Review,
     /// A fact is missing that would decide it. The finding says which.
     Open,
@@ -85,6 +85,8 @@ pub enum Basis {
     Conditions,
     /// Usual for a part of this kind, with the reason.
     Assumed(&'static str),
+    /// Limit of the chosen profile or of a standard, with its origin.
+    Limit(&'static str),
     /// Follows from the other facts.
     Calculated,
     /// Solved with the circuit simulator of Electra.
@@ -98,6 +100,7 @@ impl fmt::Display for Basis {
             Self::NetName => f.write_str("name of the net"),
             Self::Conditions => f.write_str("operating conditions"),
             Self::Assumed(why) => write!(f, "assumed: {why}"),
+            Self::Limit(origin) => write!(f, "limit: {origin}"),
             Self::Calculated => f.write_str("calculated"),
             Self::Simulated => f.write_str("simulated"),
         }
@@ -109,8 +112,8 @@ impl fmt::Display for Basis {
 pub struct Evidence {
     /// What the value is.
     pub what: String,
-    /// The value.
-    pub value: Measure,
+    /// The value, if it is one.
+    pub value: Option<Measure>,
     /// Where it comes from.
     pub basis: Basis,
 }
@@ -161,10 +164,26 @@ impl Finding {
     ) -> Self {
         self.evidence.push(Evidence {
             what: what.into(),
-            value: value.into(),
+            value: Some(value.into()),
             basis,
         });
         self
+    }
+    /// Name an assumption that no number states.
+    pub(crate) fn assuming(mut self, what: &str, why: &'static str) -> Self {
+        self.evidence.push(Evidence {
+            what: what.to_owned(),
+            value: None,
+            basis: Basis::Assumed(why),
+        });
+        self
+    }
+    /// Whether the verdict agrees with the facts: a finding rests on an assumption if and only if
+    /// its verdict is [`Verdict::Review`].
+    pub(crate) fn honest(&self) -> bool {
+        let assumed = |basis: &Basis| matches!(basis, Basis::Assumed(_));
+        let facts = self.evidence.iter().any(|fact| assumed(&fact.basis));
+        self.verdict == Verdict::Open || facts == (self.verdict == Verdict::Review)
     }
     /// Add a figure that changes.
     pub(crate) fn gain(

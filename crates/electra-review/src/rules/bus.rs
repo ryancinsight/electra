@@ -4,7 +4,8 @@ use crate::design::{Kind, NetId, Nominal, PartId, Passive};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use crate::measure::Measure;
 use aequitas::systems::si::quantities::{
-    Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Time,
+    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
+    Time,
 };
 
 /// I2C pull-ups that are missing, too strong, too weak or doubled.
@@ -84,10 +85,14 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
             settled = false;
         }
     }
+    // The lines of a device that talks to nothing here can be set for another use.
+    if devices.len() < 2 {
+        return None;
+    }
     let name = &subject.design.net(nets[0]).name;
     if pulls.is_empty() {
         // Behind a connector there can be a board that has them.
-        if !settled || plug || devices.len() < 2 {
+        if !settled || plug || left_out(subject, nets) {
             return None;
         }
         let message = format!(
@@ -95,14 +100,21 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
             some(subject.design, &devices)
         );
         let advice = "Add one pull-up resistor to the supply of the bus.".to_owned();
-        return Some(subject.finding(
-            &PULL_UP,
-            (Level::Warning, Verdict::Review),
-            &devices,
-            nets,
-            message,
-            advice,
-        ));
+        return Some(
+            subject
+                .finding(
+                    &PULL_UP,
+                    (Level::Warning, Verdict::Review),
+                    &devices,
+                    nets,
+                    message,
+                    advice,
+                )
+                .assuming(
+                    "no device of the bus turns on a pull-up inside",
+                    "one inside a processor is mostly too weak, but some modules have resistors",
+                ),
+        );
     }
     let parts: Vec<PartId> = pulls.iter().map(|(id, ..)| *id).collect();
     let siemens: f64 = pulls.iter().map(|(.., r)| r.into_base().recip()).sum();
@@ -111,63 +123,17 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
     }
     let total = ElectricalImpedance::from_base(siemens.recip());
     let supply = pulls[0].1;
+    let mut least = None;
     if pulls.iter().all(|(_, net, _)| *net == supply)
         && let Some((range, basis)) = subject.volts(supply)
     {
-        // UM10204 table 9: 0.4 V at 3 mA above 2 V, and a fifth of the supply at 2 mA below.
-        let volts = range[1];
-        let (low, sink) = if volts.into_base() > 2. {
-            (ElectricPotential::from_base(0.4), 3e-3)
-        } else {
-            (
-                volts * aequitas::systems::si::quantities::Dimensionless::from_base(0.2),
-                2e-3,
-            )
-        };
-        let least: ElectricalImpedance = (volts - low) / ElectricCurrent::from_base(sink);
-        if total < least {
-            let message = format!(
-                "The pull-up of {name} is {}, below the least of {} for a {} supply.",
-                Measure::from(total),
-                Measure::from(least),
-                Measure::from(volts),
-            );
-            let advice = if pulls.len() > 1 {
-                format!(
-                    "Keep one of {}, at {} or more.",
-                    some(subject.design, &parts),
-                    Measure::from(least)
-                )
-            } else {
-                format!("Use {} or more.", Measure::from(least))
-            };
-            let current = |r: ElectricalImpedance| (volts - low) / r;
-            return Some(
-                subject
-                    .finding(
-                        &PULL_UP,
-                        (Level::Warning, Verdict::Found),
-                        &parts,
-                        nets,
-                        message,
-                        advice,
-                    )
-                    .because("supply of the bus", volts, basis)
-                    .because(
-                        "least sink current of a device",
-                        ElectricCurrent::from_base(sink),
-                        Basis::Assumed("standard and fast mode of UM10204"),
-                    )
-                    .gain(
-                        "current of a low bit",
-                        current(total),
-                        current(least),
-                        Basis::Calculated,
-                    ),
-            );
+        let sink = Sink::of(range[1], clock(subject, nets));
+        least = Some(sink.least);
+        if total < sink.least {
+            return Some(strong(subject, nets, &parts, total, &sink, basis));
         }
     }
-    if let Some(finding) = slow(subject, nets, &parts, devices.len(), total) {
+    if let Some(finding) = slow(subject, nets, &parts, devices.len(), total, least) {
         return Some(finding);
     }
     if pulls.len() > 1 {
@@ -200,6 +166,111 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
     None
 }
 
+/// Whether the line has a pull-up that is drawn and not fitted. Its author knows then that the
+/// devices do without.
+fn left_out(subject: &Subject<'_>, nets: &[NetId]) -> bool {
+    let pins = nets.iter().flat_map(|net| &subject.design.net(*net).pins);
+    pins.map(|(id, _)| subject.design.part(*id)).any(|part| {
+        part.absent
+            && part.kind == Kind::Passive(Passive::Resistor)
+            && part
+                .ends()
+                .is_some_and(|ends| ends.iter().any(|net| subject.is_supply(*net)))
+    })
+}
+
+/// Clock that the conditions state for one of the nets of a line.
+fn clock(subject: &Subject<'_>, nets: &[NetId]) -> Option<Frequency> {
+    let stated = |net: &NetId| subject.conditions.net(&subject.design.net(*net).name);
+    nets.iter().filter_map(stated).find_map(|c| c.clock)
+}
+
+/// Least pull-up resistance that the devices of a bus can hold low.
+struct Sink {
+    volts: ElectricPotential,
+    current: ElectricCurrent,
+    least: ElectricalImpedance,
+    /// The clock says which devices are on the bus.
+    known: bool,
+}
+
+impl Sink {
+    /// UM10204 table 9: above 2 V a device holds 0.4 V, and a fifth of the supply below. It sinks
+    /// 3 mA there and 2 mA here, and 20 mA in fast mode plus.
+    fn of(volts: ElectricPotential, clock: Option<Frequency>) -> Self {
+        let high = volts.into_base() > 2.;
+        let low = if high {
+            ElectricPotential::from_base(0.4)
+        } else {
+            volts * Dimensionless::from_base(0.2)
+        };
+        let current = ElectricCurrent::from_base(match clock {
+            Some(clock) if clock.into_base() > 400e3 => 20e-3,
+            _ if high => 3e-3,
+            _ => 2e-3,
+        });
+        Self {
+            volts,
+            current,
+            least: (volts - low) / current,
+            known: clock.is_some(),
+        }
+    }
+}
+
+/// Finding for a pull-up that the devices cannot hold low.
+fn strong(
+    subject: &Subject<'_>,
+    nets: &[NetId],
+    parts: &[PartId],
+    total: ElectricalImpedance,
+    sink: &Sink,
+    basis: Basis,
+) -> Finding {
+    let message = format!(
+        "The pull-up of {} is {}, below the least of {} for a {} supply.",
+        subject.design.net(nets[0]).name,
+        Measure::from(total),
+        Measure::from(sink.least),
+        Measure::from(sink.volts),
+    );
+    let least = Measure::from(sink.least);
+    let advice = if parts.len() > 1 {
+        format!(
+            "Keep one of {}, at {least} or more.",
+            some(subject.design, parts)
+        )
+    } else {
+        format!("Use {least} or more.")
+    };
+    let (verdict, origin) = if sink.known {
+        (Verdict::Found, Basis::Limit("UM10204 table 9"))
+    } else {
+        (
+            Verdict::Review,
+            Basis::Assumed("standard or fast mode of UM10204, as no clock is stated"),
+        )
+    };
+    let current = |r: ElectricalImpedance| sink.least * sink.current / r;
+    subject
+        .finding(
+            &PULL_UP,
+            (Level::Warning, verdict),
+            parts,
+            nets,
+            message,
+            advice,
+        )
+        .because("supply of the bus", sink.volts, basis)
+        .because("current that every device can sink", sink.current, origin)
+        .gain(
+            "current of a low bit",
+            current(total),
+            sink.current,
+            Basis::Calculated,
+        )
+}
+
 /// Finding if the line rises too slowly for its clock.
 fn slow(
     subject: &Subject<'_>,
@@ -207,11 +278,11 @@ fn slow(
     parts: &[PartId],
     devices: usize,
     total: ElectricalImpedance,
+    least: Option<ElectricalImpedance>,
 ) -> Option<Finding> {
     let stated = |net: &NetId| subject.conditions.net(&subject.design.net(*net).name);
-    let clock = nets.iter().filter_map(stated).find_map(|c| c.clock);
     let load = nets.iter().filter_map(stated).find_map(|c| c.capacitance);
-    let (speed, speed_basis) = match clock {
+    let (speed, speed_basis) = match clock(subject, nets) {
         Some(clock) => (clock, Basis::Conditions),
         None => (
             Frequency::from_base(100e3),
@@ -235,7 +306,7 @@ fn slow(
         ),
     };
     // From 30 % to 70 % an RC circuit takes RC ln(7/3).
-    let factor = aequitas::systems::si::quantities::Dimensionless::from_base((7_f64 / 3.).ln());
+    let factor = Dimensionless::from_base((7_f64 / 3.).ln());
     let taken: Time = total * load * factor;
     if taken <= rise {
         return None;
@@ -253,7 +324,15 @@ fn slow(
         Measure::from(total),
         Measure::from(rise),
     );
-    let advice = format!("Use {} or less.", Measure::from(most));
+    let advice = match least {
+        Some(least) if most < least => format!(
+            "No single resistor fits: the rise needs {} or less, and the devices sink no less than \
+             {}. Lower the clock or the capacitance, or add a bus buffer.",
+            Measure::from(most),
+            Measure::from(least),
+        ),
+        _ => format!("Use {} or less.", Measure::from(most)),
+    };
     Some(
         subject
             .finding(
@@ -266,6 +345,7 @@ fn slow(
             )
             .because("clock", speed, speed_basis)
             .because("capacitance of the line", load, load_basis)
+            .because("longest rise", rise, Basis::Limit("UM10204 table 10"))
             .gain("rise time", taken, rise, Basis::Calculated),
     )
 }

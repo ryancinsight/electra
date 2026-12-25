@@ -1,6 +1,6 @@
 [package]
 name = "electra-review"
-description = "Design review of schematics: consolidation, stress and modernization findings with evidence"
+description = "Design review of schematics: stress, robustness, consolidation and modernization findings with evidence"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

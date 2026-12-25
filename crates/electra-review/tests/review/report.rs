@@ -72,6 +72,8 @@ fn a_net_that_is_not_there_is_named() {
     let report = review(&risky().design(), &conditions);
     assert_eq!(report.unknown_nets, ["VBUZ"]);
     assert!(written(|out| report.write_text(out)).contains("VBUZ"));
+    let sarif = written(|out| report.write_sarif("a.kicad_sch", out));
+    assert!(sarif.contains("name the net VBUZ"), "{sarif}");
 }
 
 #[test]
@@ -90,8 +92,11 @@ fn formats_hold_the_same_finding() {
         json.contains(r#""level":"error","verdict":"found","parts":["C1"],"nets":["+12V","0"]"#),
         "{json}"
     );
-    let sarif = written(|out| report.write_sarif("a \"b\"\\c.kicad_sch", out));
-    assert!(sarif.contains(r#""uri":"a \"b\"\\c.kicad_sch""#), "{sarif}");
+    let sarif = written(|out| report.write_sarif("a \"b\".kicad_sch", out));
+    assert!(
+        sarif.contains(r#""uri":"a%20%22b%22.kicad_sch""#),
+        "{sarif}"
+    );
     assert!(
         sarif.contains(r#""ruleId":"capacitor-voltage","kind":"fail","level":"error""#),
         "{sarif}"

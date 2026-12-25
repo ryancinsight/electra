@@ -1,5 +1,6 @@
 //! Power circuits whose loss another circuit avoids. Both are solved, and the gain is stated.
 use super::{Rule, Source, Subject, some};
+use crate::design::rail::switch_pin;
 use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive, Role};
 use crate::finding::{Aim, Basis, Evidence, Finding, Level, Verdict};
 use crate::measure::Measure;
@@ -148,7 +149,12 @@ fn pin(part: &Part, names: &[&str]) -> Option<NetId> {
     part.pins.iter().find(named).map(|pin| pin.net)
 }
 const INPUTS: [&str; 6] = ["VIN", "IN", "VI", "PVIN", "VCC", "VDD"];
-const SWITCH_PINS: [&str; 6] = ["SW", "LX", "PH", "PHASE", "VSW", "SWITCH"];
+
+/// Net of the first pin that a converter switches.
+fn swing(part: &Part) -> Option<NetId> {
+    let mut pins = part.pins.iter();
+    pins.find(|pin| switch_pin(&pin.name)).map(|pin| pin.net)
+}
 
 /// Beginnings of the names of linear regulators.
 const LINEAR_PARTS: [&str; 60] = [
@@ -173,8 +179,7 @@ fn regulator(part: &Part) -> Option<[NetId; 2]> {
             .iter()
             .any(|text| LINEAR_PARTS.iter().any(|front| text.starts_with(front)));
     // A pin of a switching part shows that the name misleads.
-    let switches =
-        pin(part, &SWITCH_PINS).is_some() || pin(part, &["BOOT", "BST", "CB", "RT/CLK"]).is_some();
+    let switches = swing(part).is_some() || pin(part, &["BOOT", "BST", "CB", "RT/CLK"]).is_some();
     let ends = [
         pin(part, &["VIN", "IN", "VI"])?,
         pin(part, &["VOUT", "OUT", "VO"])?,
@@ -213,7 +218,7 @@ impl Open {
                 subject.design.part(part).reference,
                 Measure::from(Power::from_base(HOT)),
             ),
-            value: limit.into(),
+            value: Some(limit.into()),
             basis: Basis::Calculated,
         });
     }
@@ -482,7 +487,7 @@ fn stages(subject: &Subject<'_>) -> Vec<Stage> {
         if part.kind != Kind::Integrated || part.absent {
             continue;
         }
-        let Some(swing) = pin(part, &SWITCH_PINS) else {
+        let Some(swing) = swing(part) else {
             continue;
         };
         let mut coils = Vec::new();
@@ -680,13 +685,7 @@ fn series(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                 .on(net)
                 .any(|(_, like, _)| like.kind == Kind::Passive(Passive::Inductor))
         };
-        let switched = |net: NetId| {
-            design.on(net).any(|(_, _, pin)| {
-                SWITCH_PINS
-                    .iter()
-                    .any(|name| pin.name.eq_ignore_ascii_case(name))
-            })
-        };
+        let switched = |net: NetId| design.on(net).any(|(_, _, pin)| switch_pin(&pin.name));
         if subject.is_ground(anode)
             || !supplies(subject, cathode)
             || !(supplies(subject, anode) || fed)

@@ -15,6 +15,17 @@ pub enum Passive {
     Inductor,
 }
 
+impl Passive {
+    /// Letter of its references.
+    fn letter(self) -> &'static str {
+        match self {
+            Self::Resistor => "R",
+            Self::Capacitor => "C",
+            Self::Inductor => "L",
+        }
+    }
+}
+
 /// Nominal value.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Nominal {
@@ -86,6 +97,8 @@ pub enum Construction {
     Ceramic,
     /// Solid tantalum with manganese dioxide.
     Tantalum,
+    /// Molded chip, which can be a tantalum or a polymer capacitor.
+    Molded,
     /// Tantalum or aluminium with a conductive polymer.
     Polymer,
     /// Aluminium electrolytic.
@@ -177,59 +190,59 @@ pub struct Spec {
 
 impl Spec {
     /// Read the value text, the fields and the footprint of a part. A field with a rating
-    /// goes before the value text.
+    /// goes before the value text. Also returns the words of the value text that say something
+    /// else, in capital letters and in order, such as a current or a special type.
     pub(crate) fn read(
         kind: Passive,
         value: &str,
         fields: &BTreeMap<String, String>,
         footprint: &str,
-    ) -> Self {
+    ) -> (Self, Vec<String>) {
         let mut spec = Self::default();
         let field = |names| texts(fields, names);
-        for word in field(&["Tolerance", "Tol"]) {
-            spec.tolerance = spec.tolerance.or_else(|| tolerance(word));
-        }
-        for word in field(&[
+        spec.tolerance = field(&["Tolerance", "Tol"]).find_map(|w| tolerance(&w));
+        spec.voltage = field(&[
             "Voltage",
             "Voltage Rating",
             "Rated Voltage",
             "Voltage Rated",
-        ]) {
-            spec.voltage = spec.voltage.or_else(|| volts(word));
-        }
-        for word in field(&["Power", "Power Rating", "Rated Power"]) {
-            spec.power = spec.power.or_else(|| watts(word));
-        }
-        for word in field(&["Dielectric", "Temperature Coefficient"]) {
-            spec.dielectric = spec.dielectric.or_else(|| Dielectric::parse(word));
-        }
-        for word in field(&["Case", "Package", "Size"]) {
-            spec.chip = spec.chip.or_else(|| Chip::imperial(word));
-        }
-        let value = &joined(value);
-        for word in words(value) {
-            if spec.nominal.is_none()
-                && let Some(nominal) = nominal(kind, word)
-            {
-                spec.nominal = Some(nominal);
-                continue;
+        ])
+        .find_map(|w| volts(&w));
+        spec.power = field(&["Power", "Power Rating", "Rated Power"]).find_map(|w| watts(&w));
+        spec.dielectric =
+            field(&["Dielectric", "Temperature Coefficient"]).find_map(|w| Dielectric::parse(&w));
+        spec.chip = field(&["Case", "Package", "Size"]).find_map(|w| Chip::imperial(&w));
+
+        let value = joined(value);
+        let mut rest: Vec<&str> = words(&value).collect();
+        spec.nominal = take_nominal(kind, &mut rest).or_else(|| {
+            let mut stated = field(&["Val", "Resistance", "Capacitance", "Inductance"]);
+            stated.find_map(|w| nominal(kind, &w).map(|(value, _)| value))
+        });
+        rest.retain(|word| {
+            // Each word fills what a field left open, and counts as read in any case.
+            fn fill<T>(slot: &mut Option<T>, found: Option<T>) -> bool {
+                let read = found.is_some();
+                *slot = slot.take().or(found);
+                read
             }
-            spec.tolerance = spec.tolerance.or_else(|| tolerance(word));
-            spec.voltage = spec.voltage.or_else(|| volts(word));
-            spec.power = spec.power.or_else(|| watts(word));
-            spec.dielectric = spec.dielectric.or_else(|| Dielectric::parse(word));
             let digits = word.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-            spec.chip = spec.chip.or_else(|| Chip::imperial(digits));
-        }
-        for word in field(&["Val", "Resistance", "Capacitance", "Inductance"]) {
-            spec.nominal = spec.nominal.or_else(|| nominal(kind, word));
-        }
+            let letters = word.len() - digits.len();
+            !(fill(&mut spec.tolerance, tolerance(word))
+                || fill(&mut spec.voltage, volts(word))
+                || fill(&mut spec.power, watts(word))
+                || fill(&mut spec.dielectric, Dielectric::parse(word))
+                || letters <= 2 && fill(&mut spec.chip, Chip::imperial(digits))
+                || kind.letter().eq_ignore_ascii_case(word))
+        });
         let name = footprint.rsplit(':').next().unwrap_or(footprint);
         spec.chip = spec.chip.or_else(|| Chip::footprint(name));
         if kind == Passive::Capacitor {
-            spec.construction = construction(&spec, value, footprint);
+            spec.construction = construction(&spec, &value, footprint);
         }
-        spec
+        let mut rest: Vec<String> = rest.iter().map(|word| word.to_ascii_uppercase()).collect();
+        rest.sort_unstable();
+        (spec, rest)
     }
 
     /// Take from the part number of a ceramic capacitor what the texts leave out.
@@ -263,15 +276,60 @@ impl Spec {
 }
 
 /// Words of the fields with one of some names, in any case.
-fn texts<'f>(
-    fields: &'f BTreeMap<String, String>,
+fn texts(
+    fields: &BTreeMap<String, String>,
     names: &'static [&'static str],
-) -> impl Iterator<Item = &'f str> {
+) -> impl Iterator<Item = String> {
     let named = |name: &str| names.iter().any(|n| name.eq_ignore_ascii_case(n));
     fields
         .iter()
         .filter(move |(name, _)| named(name))
-        .flat_map(|(_, text)| words(text))
+        .flat_map(|(_, text)| {
+            let text = joined(text);
+            let words: Vec<String> = words(&text).map(str::to_owned).collect();
+            words
+        })
+}
+
+/// Take the nominal value out of the words of a value text.
+///
+/// A number with a unit or a prefix goes before a bare one. A bare number that is the size code
+/// of a chip counts only if it stands alone. The value is unknown if two words could be it, or if
+/// a word that is left looks like a unit that could not be read.
+fn take_nominal(kind: Passive, words: &mut Vec<&str>) -> Option<Nominal> {
+    let found: Vec<(usize, Nominal, bool)> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(at, word)| nominal(kind, word).map(|(value, named)| (at, value, named)))
+        .collect();
+    let named: Vec<_> = found.iter().filter(|(_, _, named)| *named).collect();
+    let bare: Vec<_> = found
+        .iter()
+        .filter(|(at, _, named)| {
+            let code = Chip::imperial(words[*at]).is_some();
+            let alone = found.len() == 1 && !words[*at].starts_with('0');
+            !named && (!code || alone)
+        })
+        .collect();
+    let (at, value) = match (&named[..], &bare[..]) {
+        ([(at, value, _)], _) => (*at, *value),
+        ([], [(at, value, _)]) => {
+            let unit = |word: &&str| {
+                let lower = word.to_ascii_lowercase();
+                lower.contains("ohm")
+                    || lower.contains("meg")
+                    || lower.contains("kilo")
+                    || word.contains(['Ω', '\u{2126}'])
+            };
+            if words.iter().any(unit) {
+                return None;
+            }
+            (*at, *value)
+        }
+        _ => return None,
+    };
+    words.remove(at);
+    Some(value)
 }
 
 /// Construction from what the dielectric, the text and the footprint say.
@@ -279,37 +337,49 @@ fn construction(spec: &Spec, value: &str, footprint: &str) -> Option<Constructio
     if spec.dielectric.is_some() {
         return Some(Construction::Ceramic);
     }
-    let text = format!("{value} {footprint}").to_ascii_lowercase();
-    let has = |names: &[&str]| names.iter().any(|name| text.contains(name));
-    if has(&["polymer", "poscap", "oscon", "os-con"]) {
+    let value = value.to_ascii_lowercase();
+    let footprint = footprint.to_ascii_lowercase();
+    let says = |names: &[&str]| names.iter().any(|name| value.contains(name));
+    let shows = |names: &[&str]| names.iter().any(|name| footprint.contains(name));
+    if says(&["polymer", "poscap", "oscon", "os-con"]) {
         Some(Construction::Polymer)
-    } else if has(&["tantal", "cp_eia"]) {
+    } else if says(&["tantal"]) {
         Some(Construction::Tantalum)
-    } else if has(&["cp_elec", "cp_radial", "cp_axial", "electrolytic"]) {
+    } else if shows(&["tantal", "cp_eia"]) {
+        Some(Construction::Molded)
+    } else if shows(&["cp_elec", "cp_radial", "cp_axial"]) || says(&["electrolytic"]) {
         Some(Construction::Aluminium)
-    } else if has(&["c_rect", "film"]) {
+    } else if shows(&["c_rect"]) || says(&["film"]) {
         Some(Construction::Film)
     } else {
         // A chip of these sizes without a polarity mark is a multilayer ceramic.
-        (spec.chip.is_some() && !has(&["cp_", "polar"])).then_some(Construction::Ceramic)
+        (spec.chip.is_some() && !shows(&["cp_", "polar"])).then_some(Construction::Ceramic)
     }
 }
 
-/// Take out the space between a number and its unit, as in `5 mohm` or `25 V`.
+/// Take out the space between a number and its unit, as in `5 mohm`, `4 K7` or `25 V`.
 fn joined(text: &str) -> String {
-    const PREFIXES: [&str; 10] = ["", "k", "K", "M", "m", "u", "\u{b5}", "\u{3bc}", "n", "p"];
-    const UNITS: [&str; 9] = ["F", "H", "V", "W", "R", "ohm", "ohms", "Ω", "\u{2126}"];
     let unit = |word: &str| {
         let word = word.split([',', ';', '/', ')']).next().unwrap_or(word);
-        let prefixed = |unit| {
-            word.strip_suffix(unit)
-                .is_some_and(|p| PREFIXES.contains(&p))
-        };
-        word == "%" || word == "k" || word == "K" || UNITS.into_iter().any(prefixed)
+        let digits = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let lower = word.to_ascii_lowercase();
+        let front = ["meg", "k", "m", "u", "\u{b5}", "\u{3bc}", "n", "p", "g"]
+            .iter()
+            .find_map(|prefix| lower.strip_prefix(prefix))
+            .unwrap_or(&lower);
+        let whole = [
+            "", "ohm", "ohms", "\u{3c9}", "Ω", "\u{2126}", "r", "f", "h", "v", "w", "vdc", "%",
+        ];
+        whole.contains(&front)
+            || whole.contains(&lower.as_str())
+            // The letter that stands for a decimal point.
+            || digits.len() == 1 && word.len() <= 3 && ["k", "r"].contains(&digits.to_ascii_lowercase().as_str())
+            || digits == "M" && word.len() <= 3
     };
     let mut out = String::with_capacity(text.len());
     for word in text.split_whitespace() {
-        let number = out.ends_with(|c: char| c.is_ascii_digit());
+        let last = out.rsplit([' ', '_', '/', ';']).next().unwrap_or_default();
+        let number = decimal(last).is_some();
         if !(out.is_empty() || number && unit(word)) {
             out.push(' ');
         }
@@ -318,18 +388,34 @@ fn joined(text: &str) -> String {
     out
 }
 
-/// Words of a value text. A slash stays in a fraction of a watt, such as `1/4W`.
+/// Words of a value text. A slash stays in a fraction of a watt, such as `1/4W`. A comma or a
+/// hyphen after a letter parts words, and one between digits does not.
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split([' ', '\t', '_', ';', '|', '(', ')', '@'])
+    let mut before = ' ';
+    let part = move |c: char| {
+        let after_letter = !before.is_ascii_digit() && before != ' ';
+        before = c;
+        [' ', '\t', '_', ';', '|', '(', ')', '@', '\n'].contains(&c)
+            || [',', '-'].contains(&c) && after_letter
+    };
+    text.split(part)
         .flat_map(|word| {
-            let whole = word.split_once('/').is_some_and(|(top, bottom)| {
-                top.parse::<u8>().is_ok()
-                    && strip_unit(bottom, &["W"]).is_some_and(|n| n.parse::<u8>().is_ok())
-            });
+            let whole = word
+                .split_once('/')
+                .is_some_and(|(top, bottom)| fraction(top, bottom).is_some());
             word.split(move |c| c == '/' && !whole)
         })
         .map(|word| word.trim_matches(|c: char| c == ',' || c == '\u{a0}'))
         .filter(|word| !word.is_empty())
+}
+
+/// Rated power as a fraction, `1/16` to `3/4` watt.
+fn fraction(top: &str, bottom: &str) -> Option<f64> {
+    let below: u8 = strip_unit(bottom, &["W"])?.parse().ok()?;
+    let above: u8 = top.parse().ok()?;
+    let usual = [2, 3, 4, 5, 8, 10, 16, 20, 32].contains(&below);
+    (usual && (1..=3).contains(&above) && above < below)
+        .then(|| f64::from(above) / f64::from(below))
 }
 
 /// Take a unit off the end, in any case.
@@ -342,8 +428,15 @@ fn strip_unit<'a>(word: &'a str, units: &[&str]) -> Option<&'a str> {
     })
 }
 
-/// A number with a decimal point or comma, and only digits beside it.
+/// A number with a decimal point or comma, and only digits beside it. `10,000` is refused, since
+/// it can be ten or ten thousand.
 fn decimal(text: &str) -> Option<String> {
+    if let Some((whole, part)) = text.split_once(',')
+        && part.len() == 3
+        && !whole.trim_start_matches('0').is_empty()
+    {
+        return None;
+    }
     let text = text.replace(',', ".");
     let digits = text.bytes().filter(u8::is_ascii_digit).count();
     (digits > 0
@@ -385,8 +478,8 @@ fn volts(word: &str) -> Option<ElectricPotential> {
 
 fn watts(word: &str) -> Option<Power> {
     let rest = strip_unit(word, &["W"])?;
-    let value = if let Some((top, bottom)) = rest.split_once('/') {
-        f64::from(top.parse::<u8>().ok()?) / f64::from(bottom.parse::<u8>().ok()?)
+    let value = if let Some((top, bottom)) = word.split_once('/') {
+        fraction(top, bottom)?
     } else if let Some(rest) = rest.strip_suffix('m') {
         power_of_ten(&decimal(rest)?, -3)?
     } else {
@@ -395,11 +488,12 @@ fn watts(word: &str) -> Option<Power> {
     (value > 0. && value.is_finite()).then(|| Power::from_base(value))
 }
 
-/// Value of a passive part as KiCad users write it: `4k7`, `4,7K`, `10kR`, `R47`, `0.1uF`, `4u7`.
+/// Value of a passive part as KiCad users write it, and whether a unit, a prefix or a letter in
+/// place of the point names it: `4k7`, `4,7K`, `10kOhm`, `10E`, `R47`, `0.1uF`, `4u7`.
 ///
 /// `M` is a million and `m` a thousandth of an ohm. A bare number is ohms for a resistor and
 /// unknown for the others, as is a capacitor or inductor in `M`.
-fn nominal(kind: Passive, word: &str) -> Option<Nominal> {
+fn nominal(kind: Passive, word: &str) -> Option<(Nominal, bool)> {
     let units: &[&str] = match kind {
         Passive::Resistor => &["ohms", "ohm", "Ω", "\u{2126}", "R"],
         Passive::Capacitor => &["F"],
@@ -411,10 +505,19 @@ fn nominal(kind: Passive, word: &str) -> Option<Nominal> {
         && digits.bytes().all(|b| b.is_ascii_digit())
     {
         let value = format!("0.{digits}").parse().ok()?;
-        return Some(Nominal::Resistance(ElectricalImpedance::from_base(value)));
+        return Some((
+            Nominal::Resistance(ElectricalImpedance::from_base(value)),
+            true,
+        ));
     }
-    let named = strip_unit(word, units);
-    let rest = named.unwrap_or(word);
+    let stated = strip_unit(word, units).or_else(|| {
+        // `10E` is ten ohms in many lists. `4E7` can be 4.7 or a power of ten.
+        let plain = word
+            .strip_suffix(['E', 'e'])
+            .filter(|_| kind == Passive::Resistor);
+        plain.filter(|digits| decimal(digits).is_some())
+    });
+    let rest = stated.unwrap_or(word);
     let letter = rest
         .char_indices()
         .find(|(_, c)| !matches!(c, '0'..='9' | '.' | ','));
@@ -426,8 +529,15 @@ fn nominal(kind: Passive, word: &str) -> Option<Nominal> {
             (decimal(rest)?, 0)
         }
         Some((at, letter)) => {
-            let exponent = exponent(kind, letter)?;
-            let tail = &rest[at + letter.len_utf8()..];
+            let meg = rest[at..]
+                .get(..3)
+                .is_some_and(|m| m.eq_ignore_ascii_case("meg"));
+            let (exponent, length) = if meg && kind == Passive::Resistor {
+                (6, 3)
+            } else {
+                (exponent(kind, letter)?, letter.len_utf8())
+            };
+            let tail = &rest[at + length..];
             let mut digits = decimal(&rest[..at])?;
             if !tail.is_empty() {
                 // The letter stands for the decimal point.
@@ -440,12 +550,13 @@ fn nominal(kind: Passive, word: &str) -> Option<Nominal> {
         }
     };
     let value = power_of_ten(&digits, exponent)?;
-    match kind {
-        Passive::Resistor => Some(Nominal::Resistance(ElectricalImpedance::from_base(value))),
-        _ if value <= 0. => None,
-        Passive::Capacitor => Some(Nominal::Capacitance(Capacitance::from_base(value))),
-        Passive::Inductor => Some(Nominal::Inductance(Inductance::from_base(value))),
-    }
+    let value = match kind {
+        Passive::Resistor => Nominal::Resistance(ElectricalImpedance::from_base(value)),
+        _ if value <= 0. => return None,
+        Passive::Capacitor => Nominal::Capacitance(Capacitance::from_base(value)),
+        Passive::Inductor => Nominal::Inductance(Inductance::from_base(value)),
+    };
+    Some((value, stated.is_some() || letter.is_some()))
 }
 
 fn exponent(kind: Passive, letter: char) -> Option<i32> {
@@ -467,9 +578,8 @@ mod tests {
     use super::*;
 
     fn value(kind: Passive, text: &str) -> Option<f64> {
-        Spec::read(kind, text, &BTreeMap::new(), "")
-            .nominal
-            .map(Nominal::base)
+        let (spec, _) = Spec::read(kind, text, &BTreeMap::new(), "");
+        spec.nominal.map(Nominal::base)
     }
 
     #[test]
@@ -493,11 +603,46 @@ mod tests {
             ("0R", 0.),
             ("10k 1%", 10e3),
             ("R0402_2K87_1%_0.063W_100PPM", 2870.),
+            ("10 kOhm", 10e3),
+            ("4.7 KOhms", 4700.),
+            ("5 mOhm", 5e-3),
+            ("2.2 MOhm", 2.2e6),
+            ("1 M", 1e6),
+            ("1 Meg", 1e6),
+            ("1MEG", 1e6),
+            ("4 K7", 4700.),
+            ("10E", 10.),
+            ("0402 10k", 10e3),
+            ("0603 100R", 100.),
+            ("0805_10K", 10e3),
+            ("2512 0.005R", 0.005),
+            ("1206 47", 47.),
+            ("100/1W", 100.),
+            ("47/5W", 47.),
+            ("1/4W 47k", 47e3),
+            ("0,047", 0.047),
+            ("1210", 1210.),
+            ("10k-1%", 10e3),
         ] {
             assert_eq!(r(text), Some(ohms), "{text}");
         }
         for text in [
-            "", "R", "RES", "DNP", "10k7k", "1.5k5", "BEAD", "4.7.k", "-5",
+            "",
+            "R",
+            "RES",
+            "DNP",
+            "10k7k",
+            "1.5k5",
+            "BEAD",
+            "4.7.k",
+            "-5",
+            "10,000",
+            "4E7",
+            "10 kilo ohm",
+            "10 megaohms",
+            "0402",
+            "10k 22k",
+            "1/4W",
         ] {
             assert_eq!(r(text), None, "{text}");
         }
@@ -520,14 +665,17 @@ mod tests {
     #[test]
     fn reads_ratings_from_the_text_the_fields_and_the_footprint() {
         let none = BTreeMap::new();
+        let read = |kind, text: &str, fields: &BTreeMap<String, String>, footprint: &str| {
+            Spec::read(kind, text, fields, footprint).0
+        };
         let text = "CC1206_10UF_25V_10%_X7R";
-        let c = Spec::read(Passive::Capacitor, text, &none, "");
+        let c = read(Passive::Capacitor, text, &none, "");
         assert_eq!(c.voltage, Some(ElectricPotential::from_base(25.)));
         assert_eq!(c.tolerance, Some(Dimensionless::from_base(0.1)));
         assert_eq!(c.dielectric, Some(Dielectric::X7r));
         assert_eq!(c.construction, Some(Construction::Ceramic));
         assert_eq!(c.chip.unwrap().to_string(), "1206");
-        let c = Spec::read(
+        let c = read(
             Passive::Capacitor,
             "10uF 6V3",
             &none,
@@ -535,7 +683,7 @@ mod tests {
         );
         assert_eq!(c.voltage, Some(ElectricPotential::from_base(6.3)));
         assert_eq!(c.chip.unwrap().to_string(), "0603");
-        let c = Spec::read(
+        let c = read(
             Passive::Capacitor,
             "100u",
             &none,
@@ -546,7 +694,7 @@ mod tests {
             (Some(Construction::Aluminium), None)
         );
 
-        let r = Spec::read(
+        let r = read(
             Passive::Resistor,
             "1k 1/4W 5%",
             &none,
@@ -556,16 +704,42 @@ mod tests {
         assert_eq!(r.chip.unwrap().to_string(), "1206");
         let fields = [("Tolerance", "±1%"), ("power", "100mW"), ("Voltage", " ")];
         let fields = fields.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
-        let r = Spec::read(Passive::Resistor, "1k 5%", &fields, "");
+        let r = read(Passive::Resistor, "1k 5%", &fields, "");
         assert_eq!(r.tolerance, Some(Dimensionless::from_base(0.01)));
         assert_eq!(r.power, Some(Power::from_base(0.1)));
         assert_eq!(r.voltage, None);
+        for text in ["10uF,25V", "10uF-25V", "10 uF 25 V", "0805 10uF/25VDC"] {
+            let c = read(Passive::Capacitor, text, &none, "");
+            assert_eq!(c.nominal.map(Nominal::base), Some(10e-6), "{text}");
+            assert_eq!(c.voltage, Some(ElectricPotential::from_base(25.)), "{text}");
+        }
+        let fields = [("Voltage".to_owned(), "6.3 V".to_owned())].into();
+        let c = read(Passive::Capacitor, "1000 pf", &fields, "");
+        assert_eq!(c.voltage, Some(ElectricPotential::from_base(6.3)));
+        assert_eq!(c.nominal.map(Nominal::base), Some(1e-9));
+        let r = read(Passive::Resistor, "100/1W", &none, "");
+        assert_eq!(r.power, Some(Power::from_base(1.)));
+    }
+
+    #[test]
+    fn words_that_say_something_else_are_kept() {
+        let rest = |kind, text| Spec::read(kind, text, &BTreeMap::new(), "").1;
+        assert_eq!(rest(Passive::Inductor, "10uH 3A"), ["3A"]);
+        assert_eq!(
+            rest(Passive::Capacitor, "100nF X2 275VAC"),
+            ["275VAC", "X2"]
+        );
+        assert_eq!(rest(Passive::Resistor, "10k NTC"), ["NTC"]);
+        assert_eq!(rest(Passive::Resistor, "R_0R_22.4A_0603"), ["22.4A"]);
+        for text in ["C_10u_25V_0603", "CC0402_100NF_16V_10%_X7R", "0.1 uF / 50V"] {
+            assert!(rest(Passive::Capacitor, text).is_empty(), "{text}");
+        }
     }
 
     #[test]
     fn a_better_part_covers_a_plain_one() {
         let none = BTreeMap::new();
-        let c = |text| Spec::read(Passive::Capacitor, text, &none, "C_0603");
+        let c = |text| Spec::read(Passive::Capacitor, text, &none, "C_0603").0;
         assert!(c("100n 50V X7R").covers(&c("100n 16V X5R")));
         assert!(c("100n 50V X7R").covers(&c("0.1uF")));
         assert!(!c("100n").covers(&c("100n 16V")));

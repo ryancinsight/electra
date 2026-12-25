@@ -63,7 +63,7 @@ fn a_missing_current_is_asked_for_with_the_one_that_matters() {
         found[0].advice
     );
     // 0.5 W / 7 V.
-    assert!((found[0].evidence[0].value.value() - 0.5 / 7.).abs() < 1e-12);
+    assert!((found[0].evidence[0].value.unwrap().value() - 0.5 / 7.).abs() < 1e-12);
 }
 
 #[test]

@@ -2,74 +2,103 @@
 use aequitas::systems::si::quantities::ElectricPotential;
 
 /// Words that begin the name of a supply.
-const PREFIXES: [&str; 17] = [
+const PREFIXES: [&str; 16] = [
     "AVCC", "AVDD", "DVCC", "DVDD", "IOVDD", "VDDIO", "VCCIO", "VCC", "VDD", "VBUS", "VBAT",
-    "VSYS", "VIN", "PWR", "VPP", "BATT", "VEE",
+    "VSYS", "VIN", "VPP", "BATT", "VEE",
 ];
-/// Words that can follow the voltage in the name of a supply. Others, as in `3V3_EN` or
-/// `5V_PGOOD`, name a signal.
-const SUFFIXES: [&str; 28] = [
-    "", "A", "D", "F", "P", "IO", "AUX", "REG", "EXT", "SYS", "SW", "USB", "IN", "OUT", "STBY",
-    "SB", "MCU", "RF", "ANA", "DIG", "CORE", "LDO", "BUCK", "ISO", "MAIN", "SENS", "VDD", "VCC",
+/// Words that can follow the voltage or the prefix in the name of a supply. Others, as in
+/// `3V3_EN`, `5V_PGOOD` or `3V3_SW`, name a signal or the switch node of a converter.
+const SUFFIXES: [&str; 25] = [
+    "", "A", "D", "F", "IO", "AUX", "REG", "EXT", "SYS", "USB", "IN", "OUT", "STBY", "SB", "MCU",
+    "RF", "ANA", "DIG", "CORE", "LDO", "BUCK", "ISO", "MAIN", "VDD", "VCC",
 ];
 
-/// Whether a net is a reference: node `0`, or a ground by its name.
-pub(super) fn ground(name: &str) -> bool {
-    let name = local(name);
-    let word = |word: &str| {
-        ["GND", "VSS", "EARTH", "CHASSIS"]
-            .iter()
-            .any(|ground| word.starts_with(ground) || word.ends_with(ground))
-    };
-    name == "0" || word(&name.to_ascii_uppercase())
+/// Last sheet of a hierarchical name.
+fn local(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
 }
 
-/// Last part of a hierarchical name.
-fn local(name: &str) -> &str {
-    name.rsplit(['/', '.']).next().unwrap_or(name)
+/// Whether a net is a reference: node `0` of the netlist, or a ground by its name.
+pub(super) fn ground(name: &str) -> bool {
+    let upper = local(name).to_ascii_uppercase();
+    let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    // `GND_SENSE` and `GND_DET` read a ground.
+    let reads = ["SENSE", "SNS", "DET", "EN", "FB", "LIFT", "OK", "SW"];
+    let reference = |word: &&str| {
+        let front = ["GND", "VSS"].iter().any(|front| word.starts_with(front));
+        front && word.len() <= 6
+            || word.ends_with("GND") && word.len() <= 7
+            || ["EARTH", "CHASSIS", "GROUND", "0V"].contains(word)
+    };
+    name == "0" || words.iter().any(reference) && !words.iter().any(|word| reads.contains(word))
 }
 
 /// What a name says about a supply: `None` for a signal, and else the voltage if it holds one.
 pub(super) fn supply(name: &str) -> Option<Option<ElectricPotential>> {
-    // A decimal point can be in the number, so take the sheet path off by the slash alone.
-    let name = name.rsplit('/').next().unwrap_or(name);
-    let upper = name.to_ascii_uppercase();
+    let upper = local(name).to_ascii_uppercase();
+    let sign = if upper.starts_with('-') { -1. } else { 1. };
     let signed = upper.starts_with(['+', '-']);
-    let bare = upper.trim_start_matches(['+', '-']);
+    let bare = if signed { &upper[1..] } else { upper.as_str() };
+    let known = |volts: f64| Some(Some(ElectricPotential::from_base(volts)));
     if let Some(volts) = volts(bare) {
-        let volts = if upper.starts_with('-') {
-            -volts
-        } else {
-            volts
-        };
-        return Some(Some(ElectricPotential::from_base(volts)));
+        return known(sign * volts);
     }
-    let mut rest = PREFIXES
-        .iter()
-        .filter_map(|prefix| bare.strip_prefix(prefix))
-        .min_by_key(|rest| rest.len());
-    if rest.is_none() && (upper.starts_with("P") || upper.starts_with("V")) {
-        // `P12V` and `V3V3`.
-        rest = Some(&bare[1..]).filter(|rest| volts(rest).is_some());
-    }
-    if let Some(rest) = rest {
-        let rest = rest.trim_start_matches(['_', '-', '+']);
-        if let Some(volts) = volts(rest) {
-            return Some(Some(ElectricPotential::from_base(volts)));
+    if signed {
+        // `+5.0` and `+12` are supplies. `+5F` is one behind a filter. `+IN` is a signal.
+        if let Some(volts) = plain(bare) {
+            return known(sign * volts);
         }
-        // `VCC`, `VDDA`, `VCC_PLL`, but not `VBUS_DET` or `VIN_SENSE`.
-        let known = SUFFIXES.contains(&rest) || rest.bytes().all(|b| b.is_ascii_digit());
-        return (known || rest.contains("PLL")).then_some(None);
+        return if bare.starts_with(|c: char| c.is_ascii_digit()) {
+            Some(None)
+        } else {
+            supply(bare)
+        };
     }
-    // `+5F` is a supply behind a filter. `+IN` and `-SENSE` are signals.
-    (signed && bare.starts_with(|c: char| c.is_ascii_digit())).then_some(None)
+    let front = PREFIXES
+        .iter()
+        .filter(|prefix| bare.starts_with(*prefix))
+        .max_by_key(|prefix| prefix.len());
+    let Some(front) = front else {
+        // `P12V` and `V3V3`.
+        let rest = bare.strip_prefix(['P', 'V'])?;
+        return volts(rest).and_then(known);
+    };
+    let rest = &bare[front.len()..];
+    let tail = rest.strip_prefix('_').unwrap_or(rest);
+    if let Some(minus) = tail.strip_prefix('-') {
+        // `VEE-5V` and `VCC_-5V` are negative. In `VDD-3V3` the hyphen can be a separator.
+        let volts = volts(minus).or_else(|| plain(minus))?;
+        let negative = *front == "VEE" || rest.starts_with('_');
+        return if negative { known(-volts) } else { Some(None) };
+    }
+    if let Some(volts) = volts(tail.strip_prefix('+').unwrap_or(tail)) {
+        return if *front == "VEE" {
+            Some(None)
+        } else {
+            known(volts)
+        };
+    }
+    if let Some(volts) = tail.contains('.').then(|| plain(tail)).flatten() {
+        return if *front == "VEE" {
+            Some(None)
+        } else {
+            known(volts)
+        };
+    }
+    // `VCC`, `VDDA`, `VDD2` and `VCC_PSPLL`, but not `VBUS_DET`, `VIN+` or `VCC_PLL_EN`.
+    let last = tail.rsplit('_').next().unwrap_or(tail);
+    let index = tail.bytes().all(|b| b.is_ascii_digit());
+    (rest.is_empty()
+        || !tail.is_empty() && index
+        || SUFFIXES[1..].contains(&tail)
+        || last.ends_with("PLL"))
+    .then_some(None)
 }
 
 /// Voltage at the front of a name such as `P3V3_CLK`, whose last word can name a supply for one
 /// part of the board or a signal. Its parts have to tell.
 pub(super) fn unsure(name: &str) -> Option<ElectricPotential> {
-    let name = name.rsplit('/').next().unwrap_or(name);
-    let (front, _) = name.rsplit_once('_')?;
+    let (front, _) = local(name).rsplit_once('_')?;
     supply(front).flatten()
 }
 
@@ -84,26 +113,48 @@ pub(crate) fn supply_pin(name: &str) -> bool {
     NAMES.contains(&bare)
 }
 
+/// Whether the name of a pin is mostly that of a supply input, but not always.
+pub(crate) fn input_pin(name: &str) -> bool {
+    const NAMES: [&str; 14] = [
+        "VIN", "PVIN", "AVIN", "VBUS", "VM", "VMOT", "VMOTOR", "VS", "VIO", "VBB", "VP", "VSUP",
+        "VDDH", "V+",
+    ];
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    NAMES.iter().any(|known| bare.eq_ignore_ascii_case(known))
+}
+
+/// Whether a pin of a converter switches between its supply and ground.
+pub(crate) fn switch_pin(name: &str) -> bool {
+    // `SW1` and `SW_2` are pins of one converter with several outputs.
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    let known = ["SW", "LX", "PH", "PHASE", "VSW", "SWITCH"];
+    known.iter().any(|switch| bare.eq_ignore_ascii_case(switch))
+}
+
+/// A plain number of volts. Beyond a kilovolt a name is more likely a part number.
+fn plain(text: &str) -> Option<f64> {
+    let digits = text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let value = digits.then(|| text.parse().ok())??;
+    (0.3..=1000.).contains(&value).then_some(value)
+}
+
 /// Voltage in `3V3`, `3.3V`, `12V`, `1V8_IO` or `5VREG`.
 fn volts(text: &str) -> Option<f64> {
     let at = text.find('V')?;
     let (whole, tail) = (&text[..at], &text[at + 1..]);
     let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let (part, suffix) = tail.split_at(digits);
-    let suffix = suffix.trim_start_matches(['_', '-']);
-    let plain = whole.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    if whole.is_empty() || !plain || !SUFFIXES.contains(&suffix) {
+    let suffix = suffix.strip_prefix(['_', '-']).unwrap_or(suffix);
+    if whole.is_empty() || !SUFFIXES.contains(&suffix) {
         return None;
     }
-    let number = if part.is_empty() {
-        whole.to_owned()
-    } else if whole.contains('.') {
+    if part.is_empty() {
+        return plain(whole);
+    }
+    if whole.contains('.') {
         return None;
-    } else {
-        format!("{whole}.{part}")
-    };
-    // Beyond a kilovolt a name is more likely a part number.
-    number.parse().ok().filter(|v| (0.3..=1000.).contains(v))
+    }
+    plain(&format!("{whole}.{part}"))
 }
 
 #[cfg(test)]
@@ -121,26 +172,48 @@ mod tests {
             ("P1V8", 1.8),
             ("5VREG", 5.),
             ("+5V", 5.),
+            ("+5.0", 5.),
+            ("+12", 12.),
             ("-12V", -12.),
             ("+12VA", 12.),
             ("+1V8_IO", 1.8),
             ("VDD_3V3", 3.3),
             ("VCC3V3", 3.3),
+            ("VCC_5.0", 5.),
+            ("VEE_-5V", -5.),
+            ("VEE-5V", -5.),
+            ("VCC_-5V", -5.),
             ("Power/+1.2V", 1.2),
         ] {
             assert_eq!(volts(name), Some(value), "{name}");
         }
         for name in [
-            "VCC", "VDD", "VDDA", "+BATT", "VBUS", "USB/VBUS", "+5F", "VCC_PLL", "VDD2",
+            "VCC",
+            "VDD",
+            "VDDA",
+            "+BATT",
+            "VBUS",
+            "USB/VBUS",
+            "+5F",
+            "VCC_PLL",
+            "VCC_PSPLL",
+            "VDD2",
+            "VEE",
+            "VEE_5V",
+            "VDD-3V3",
+            "+VCC",
+            "VDD_CORE",
         ] {
             assert_eq!(supply(name), Some(None), "{name}");
         }
         for name in [
             "3V3_EN",
             "5V_PGOOD",
+            "3V3_SW",
             "VBUS_DET",
             "SDA",
             "PWR_LED",
+            "PWR_SW",
             "LED5",
             "N5",
             "V_REF",
@@ -150,11 +223,18 @@ mod tests {
             "USB_D+",
             "V",
             "P0.13",
+            "P1.0",
             "-",
-            "VIN_SENSE",
             "+IN",
+            "VIN+",
+            "VIN-",
+            "VIN_P",
+            "VIN_SENSE",
+            "VCC_PLL_EN",
             "12-V7",
             "PA1",
+            "SPI1.0",
+            "VBATTERY_OK",
         ] {
             assert_eq!(supply(name), None, "{name}");
         }
@@ -173,10 +253,29 @@ mod tests {
             "PGND",
             "GND_ISO",
             "GNDPLL",
+            "0V",
+            "GROUND",
+            "Ethernet/VSS",
+            "gnd",
         ] {
             assert!(ground(name), "{name}");
         }
-        for name in ["GROUNDHOG_CS", "SDA", "VCC", "N0"] {
+        for name in [
+            "GROUNDHOG_CS",
+            "SDA",
+            "VCC",
+            "N0",
+            "P0.0",
+            "P1.0",
+            "GPIO1.0",
+            "SPI1.0",
+            "+5.0",
+            "VCC_5.0",
+            "Sheet/0",
+            "GND_SENSE",
+            "D0",
+            "10V",
+        ] {
             assert!(!ground(name), "{name}");
         }
     }

@@ -83,6 +83,7 @@ pub fn review_with(
         ..Report::default()
     };
     for finding in found {
+        debug_assert!(finding.honest(), "{finding:?}");
         match acceptance(design, conditions, &finding) {
             Some((reason, in_schematic)) => report.accepted.push(Accepted {
                 finding,

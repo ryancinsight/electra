@@ -78,7 +78,8 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                     _ => known = false,
                 }
             }
-            if switches.is_empty() || !known {
+            // Two transistors are a half bridge, whose diodes take over the current.
+            if switches.len() != 1 || !known {
                 continue;
             }
             let transistor = &subject.design.part(switches[0]).reference;
@@ -88,14 +89,21 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             );
             let advice = "Put a diode across the coil, or a Zener diode or suppressor across the transistor.".to_owned();
             let parts: Vec<PartId> = switches.into_iter().chain([id]).collect();
-            out.push(subject.finding(
-                &CLAMP,
-                (Level::Warning, Verdict::Found),
-                &parts,
-                &[net],
-                message,
-                advice,
-            ));
+            out.push(
+                subject
+                    .finding(
+                        &CLAMP,
+                        (Level::Warning, Verdict::Review),
+                        &parts,
+                        &[net],
+                        message,
+                        advice,
+                    )
+                    .assuming(
+                        "neither the coil nor the transistor holds a clamp of its own",
+                        "the schematic shows none",
+                    ),
+            );
         }
     }
 }

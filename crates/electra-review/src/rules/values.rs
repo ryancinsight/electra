@@ -1,9 +1,10 @@
 //! Values that differ without a need, and values that nobody makes.
-use super::{Rule, Source, Subject, active, shown, some};
-use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive};
+use super::{Grade, Groups, Rule, Source, Subject, active, shown, some};
+use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive, Pin};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use crate::measure::Measure;
 use crate::series::Series;
+use electra_schematic::kicad::PinType;
 
 /// Uncritical parts whose values can be brought together.
 pub static NEAR: Rule = Rule {
@@ -45,39 +46,31 @@ struct Place {
     range: [f64; 2],
 }
 
-/// Places with the same kind, job and footprint.
-struct Group<'a> {
-    kind: Passive,
-    footprint: &'a str,
-    places: Vec<Place>,
-}
-
 fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
-    let mut groups: Vec<Group<'_>> = Vec::new();
+    // Only parts that differ in nothing but their value can take each other's.
+    let mut groups = Groups::new();
     for (id, part) in subject.design.numbered() {
-        let Some((kind, nominal)) = part.passive() else {
+        let Some((_, nominal)) = part.passive().filter(|_| part.ordered) else {
             continue;
         };
-        let Some(range) = freedom(subject, part, nominal) else {
-            continue;
-        };
-        let place = Place {
-            part: id,
-            value: nominal.base(),
-            range,
-        };
-        let same = |group: &&mut Group<'_>| group.kind == kind && group.footprint == part.footprint;
-        match groups.iter_mut().find(same) {
-            Some(group) => group.places.push(place),
-            None => groups.push(Group {
-                kind,
-                footprint: &part.footprint,
-                places: vec![place],
-            }),
+        if freedom(subject, part, nominal).is_some() {
+            groups.add(Grade::of(part), id);
         }
     }
-    for group in &groups {
-        out.extend(merge(subject, group));
+    for (grade, parts) in &groups.0 {
+        if let Some(grade) = grade {
+            let place = |id: &PartId| {
+                let part = subject.design.part(*id);
+                let (_, nominal) = part.passive()?;
+                Some(Place {
+                    part: *id,
+                    value: nominal.base(),
+                    range: freedom(subject, part, nominal)?,
+                })
+            };
+            let places: Vec<Place> = parts.iter().filter_map(place).collect();
+            out.extend(merge(subject, grade, &places));
+        }
     }
 }
 
@@ -93,7 +86,7 @@ fn freedom(subject: &Subject<'_>, part: &Part, nominal: Nominal) -> Option<[f64;
         let read = |text: &str| -> Option<f64> {
             let (kind, _) = part.passive()?;
             let spec = crate::design::Spec::read(kind, text, &Default::default(), "");
-            spec.nominal.map(Nominal::base)
+            spec.0.nominal.map(Nominal::base)
         };
         let range = [read(low)?, read(high)?];
         return (range[0] <= value && value <= range[1]).then_some(range);
@@ -115,10 +108,11 @@ fn freedom(subject: &Subject<'_>, part: &Part, nominal: Nominal) -> Option<[f64;
 }
 
 /// Words in the name of a pin or net at which a resistor sets something.
-const SETS: [&str; 34] = [
+const SETS: [&str; 46] = [
     "SET", "FB", "ADJ", "PROG", "REF", "BIAS", "LIM", "RT", "FREQ", "COMP", "SENSE", "SENS", "SNS",
     "MON", "TH", "NTC", "TS", "REXT", "RSET", "CC1", "CC2", "TRIM", "ADDR", "CFG", "ZQ", "RBIAS",
-    "AIN", "ADC", "SS", "TEMP", "VSENSE", "SDA", "SCL", "THERM",
+    "AIN", "ADC", "SS", "TEMP", "VSENSE", "SDA", "SCL", "THERM", "OSC", "ILIMIT", "UVLO", "FSW",
+    "RS", "CTL", "VREF", "MODE", "MOD", "CLS", "CLSA", "CLSB",
 ];
 
 /// Whether a resistor on this net is a plain digital pull: the net joins only pins of circuits,
@@ -143,7 +137,7 @@ fn pull(subject: &Subject<'_>, net: NetId) -> bool {
         if active(part.kind) || part.kind == Kind::Switch {
             circuits += 1;
             named |= pin.name.chars().any(|c| c.is_ascii_alphabetic());
-            if sets(&pin.name) {
+            if !digital(part, pin) || sets(&pin.name) {
                 return false;
             }
         } else if matches!(part.passive(), Some((Passive::Resistor, _))) {
@@ -156,6 +150,21 @@ fn pull(subject: &Subject<'_>, net: NetId) -> bool {
     resistors == 1
         && !sets(&subject.design.net(net).name)
         && (circuits > 1 || circuits == 1 && named)
+}
+
+/// Whether a pin takes or drives a digital level, as far as the library says. A library that gives
+/// all pins of a circuit one type says nothing.
+fn digital(part: &Part, pin: &Pin) -> bool {
+    part.pins.iter().all(|other| other.kind == pin.kind)
+        || matches!(
+            pin.kind,
+            PinType::Input
+                | PinType::Output
+                | PinType::Bidirectional
+                | PinType::TriState
+                | PinType::OpenCollector
+                | PinType::OpenEmitter
+        )
 }
 
 /// Smallest set of the present values that has one in the range of every place.
@@ -209,8 +218,8 @@ fn fewest(places: &[Place], values: &[f64], fixed: &[bool]) -> Vec<f64> {
     chosen
 }
 
-fn merge(subject: &Subject<'_>, group: &Group<'_>) -> Option<Finding> {
-    let mut values: Vec<f64> = group.places.iter().map(|place| place.value).collect();
+fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<Finding> {
+    let mut values: Vec<f64> = places.iter().map(|place| place.value).collect();
     values.sort_unstable_by(f64::total_cmp);
     values.dedup();
     if values.len() < 2 {
@@ -223,12 +232,13 @@ fn merge(subject: &Subject<'_>, group: &Group<'_>) -> Option<Finding> {
             subject.design.numbered().any(|(id, part)| {
                 part.passive()
                     .is_some_and(|(kind, v)| kind == group.kind && v.base() == *value)
-                    && part.footprint == group.footprint
-                    && !group.places.iter().any(|place| place.part == id)
+                    && part.ordered
+                    && Grade::of(part) == Some(*group)
+                    && !places.iter().any(|place| place.part == id)
             })
         })
         .collect();
-    let chosen = fewest(&group.places, &values, &fixed);
+    let chosen = fewest(places, &values, &fixed);
     let count = |keep: &dyn Fn(&f64) -> bool| {
         let lines = values.iter().zip(&fixed);
         lines
@@ -240,11 +250,7 @@ fn merge(subject: &Subject<'_>, group: &Group<'_>) -> Option<Finding> {
         return None;
     }
     let mut moves: Vec<(f64, f64, Vec<PartId>)> = Vec::new();
-    for place in group
-        .places
-        .iter()
-        .filter(|place| !chosen.contains(&place.value))
-    {
+    for place in places.iter().filter(|place| !chosen.contains(&place.value)) {
         let ratio = |value: &f64| (value / place.value).ln().abs();
         let within = chosen.iter().filter(|value| {
             **value >= place.range[0] * (1. - 1e-9) && **value <= place.range[1] * (1. + 1e-9)
@@ -258,7 +264,7 @@ fn merge(subject: &Subject<'_>, group: &Group<'_>) -> Option<Finding> {
             None => moves.push((place.value, to, vec![place.part])),
         }
     }
-    let first = subject.design.part(group.places[0].part);
+    let first = subject.design.part(places[0].part);
     let (_, like) = first.passive()?;
     let list = |values: &mut dyn Iterator<Item = f64>| -> String {
         values
@@ -321,7 +327,7 @@ fn merge(subject: &Subject<'_>, group: &Group<'_>) -> Option<Finding> {
 }
 
 fn odd(subject: &Subject<'_>, out: &mut Vec<Finding>) {
-    let mut found: Vec<(Nominal, Vec<PartId>)> = Vec::new();
+    let mut found = Groups::new();
     for (id, part) in subject.design.numbered() {
         let Some((kind, nominal)) = part.passive() else {
             continue;
@@ -339,12 +345,9 @@ fn odd(subject: &Subject<'_>, out: &mut Vec<Finding>) {
         if known || special || small {
             continue;
         }
-        match found.iter_mut().find(|(v, _)| *v == nominal) {
-            Some((_, parts)) => parts.push(id),
-            None => found.push((nominal, vec![id])),
-        }
+        found.add(nominal, id);
     }
-    for (nominal, parts) in found {
+    for (nominal, parts) in found.0 {
         let series = match nominal {
             Nominal::Resistance(_) => Series::E96,
             Nominal::Capacitance(_) | Nominal::Inductance(_) => Series::E12,
@@ -364,7 +367,7 @@ fn odd(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             subject
                 .finding(
                     &ODD,
-                    (Level::Note, Verdict::Review),
+                    (Level::Note, Verdict::Found),
                     &parts,
                     &[],
                     message,

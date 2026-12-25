@@ -78,7 +78,10 @@ fn write_finding(finding: &Finding, out: &mut impl Write) -> Result<()> {
         )?;
     }
     for fact in &finding.evidence {
-        writeln!(out, "    {}: {} ({})", fact.what, fact.value, fact.basis)?;
+        match fact.value {
+            Some(value) => writeln!(out, "    {}: {value} ({})", fact.what, fact.basis)?,
+            None => writeln!(out, "    {} ({})", fact.what, fact.basis)?,
+        }
     }
     Ok(())
 }
