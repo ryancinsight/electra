@@ -1,7 +1,6 @@
 //! Periodic state of a gate pattern by Newton's method through its events.
 use super::{
-    CircuitError, Conduction, Element, Interval, Run, SwitchedCircuit, dense::Factor, phase::value,
-    run::End,
+    CircuitError, Conduction, Element, Interval, Run, SwitchedCircuit, phase::value, run::End,
 };
 use crate::transient::{Time, switched::product};
 use aequitas::systems::si::quantities::{Energy, Power};
@@ -49,10 +48,12 @@ const CLOSED: f64 = 1e-9;
 const EXACT: f64 = 1e-14;
 /// Rounding of a state over a period, relative to the largest value that its energy allows.
 const ROUNDING: f64 = 1e-13;
-/// Longest Newton step, relative to the largest value that each state could take with the
-/// energy of the first period. A current that nothing limits grows by a little each period, and
-/// rounding alone turns that into a fixed point far beyond.
-const LEAP: f64 = 1e10;
+/// Part of a change that a state has to lose over a period, or it counts as one that keeps every
+/// change. Rounding is far below.
+const KEPT: f64 = 1e-10;
+/// Change of such a state over a period that is only rounding, relative to the largest value
+/// that the energy of the circuit allows it.
+const STILL: f64 = 2e-15;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -81,11 +82,50 @@ struct Lap<'a, const N: usize> {
 
 impl<const N: usize> Lap<'_, N> {
     /// Newton's step to the state that comes back after a period, (I - J) dx = x(T) - x(0).
+    ///
+    /// Some directions keep every change, such as the voltage of a capacitor without a path or
+    /// the current of coils in a loop, and `I - J` is singular but for its rounding. They stay
+    /// where they are if nothing moves them. If something does, no state comes back and there
+    /// is no step.
     fn step(&self, start: &[f64; N]) -> Option<[f64; N]> {
-        let flat: Vec<f64> = self.delta.iter().flatten().map(|v| -v).collect();
-        let mut rhs: Vec<[f64; 1]> = (0..N).map(|i| [self.end[i] - start[i]]).collect();
-        Factor::new(flat, N)?.solve(&mut rhs);
-        Some(std::array::from_fn(|i| rhs[i][0]))
+        // The energy bounds each entry of J by one in these units.
+        let unit = &self.sizes[1];
+        let mut rows: [([f64; N], f64); N] = std::array::from_fn(|i| {
+            let row = std::array::from_fn(|j| -self.delta[i][j] * (unit[j] / unit[i]));
+            (row, (self.end[i] - start[i]) / unit[i])
+        });
+        let mut order: [usize; N] = std::array::from_fn(|i| i);
+        let mut rank = 0;
+        while rank < N {
+            let places = (rank..N).flat_map(|i| (rank..N).map(move |j| (i, j)));
+            let size = |&(i, j): &(usize, usize)| rows[i].0[order[j]].abs();
+            let (i, j) = places.max_by(|a, b| size(a).total_cmp(&size(b)))?;
+            if size(&(i, j)) <= KEPT {
+                break;
+            }
+            rows.swap(rank, i);
+            order.swap(rank, j);
+            let (pivot, right) = rows[rank];
+            let column = order[rank];
+            for (row, b) in &mut rows[rank + 1..] {
+                let factor = row[column] / pivot[column];
+                row.iter_mut()
+                    .zip(&pivot)
+                    .for_each(|(a, p)| *a -= factor * p);
+                *b -= factor * right;
+            }
+            rank += 1;
+        }
+        if !rows[rank..].iter().all(|(_, b)| b.abs() <= STILL) {
+            return None;
+        }
+        let mut step = [0.; N];
+        for k in (0..rank).rev() {
+            let (row, b) = &rows[k];
+            let known: f64 = order[k + 1..rank].iter().map(|&j| row[j] * step[j]).sum();
+            step[order[k]] = (b - known) / row[order[k]];
+        }
+        Some(std::array::from_fn(|i| step[i] * unit[i]))
     }
 
     /// Largest change over the period. States of rounding count by the size of the others.
@@ -96,17 +136,12 @@ impl<const N: usize> Lap<'_, N> {
             .fold(0., f64::max)
     }
 
-    /// Whether the orbit is as close as rounding allows. A state that should be zero holds
-    /// the rounding of the others, which can change by its full size from lap to lap.
-    ///
-    /// Without a step, some state keeps every change, such as the voltage of a capacitor
-    /// without a path. All states must then hold still.
-    fn exhausted(&self, start: &[f64; N], step: Option<&[f64; N]>) -> bool {
+    /// Whether a step is so short that the orbit is as close as rounding allows. A state that
+    /// should be zero holds the rounding of the others, which can change by its full size from
+    /// lap to lap.
+    fn exhausted(&self, step: &[f64; N]) -> bool {
         let [own, reach] = &self.sizes;
-        (0..N).all(|i| match step {
-            Some(step) => step[i].abs() <= (CLOSED * own[i]).max(ROUNDING * reach[i]),
-            None => (self.end[i] - start[i]).abs() <= EXACT * own[i].max(reach[i]),
-        })
+        (0..N).all(|i| step[i].abs() <= (CLOSED * own[i]).max(ROUNDING * reach[i]))
     }
 }
 
@@ -117,9 +152,11 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Each step solves for the start state with the sensitivity of the end state,
     /// including the shift of every diode and current-limit event. Close to the
     /// solution the error squares each step, however slowly the circuit itself
-    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`]. So does a
-    /// circuit at rest that needs more than about 1e10 periods to settle, unless `start` is
-    /// closer.
+    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`].
+    ///
+    /// A state that settles more slowly than in about 1e10 periods counts as one that keeps
+    /// its value. The search leaves it where it is if its change over a period is only
+    /// rounding, and otherwise returns `Periodic`.
     pub fn periodic(
         &self,
         pattern: &[(Conduction, Time)],
@@ -158,14 +195,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             lap => (start, lap?),
         };
         let mut free = 1;
-        let reach = self.within_reach();
         loop {
             if lap.closure <= EXACT {
                 break;
             }
             let mut next = None;
-            let near = |step: &[f64; STATES]| (0..STATES).all(|i| step[i].abs() <= LEAP * reach[i]);
-            let step = lap.step(&x).filter(near);
+            let step = lap.step(&x);
             if let Some(step) = &step {
                 let mut part = 1.;
                 for _ in 0..6 {
@@ -184,7 +219,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 (x, lap) = next;
                 continue;
             }
-            if lap.closure <= CLOSED || lap.exhausted(&x, step.as_ref()) {
+            if lap.closure <= CLOSED || step.is_some_and(|step| lap.exhausted(&step)) {
                 break;
             }
             if free > LONGEST {
@@ -287,7 +322,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             end,
             delta,
             closure,
-            sizes: [largest, self.reach],
+            // Far below every real value, and still far from the least number.
+            sizes: [largest, self.within_reach().map(|reach| reach.max(1e-280))],
         })
     }
 }
