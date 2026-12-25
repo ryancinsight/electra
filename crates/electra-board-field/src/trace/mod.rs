@@ -58,7 +58,7 @@ pub enum TraceError {
     /// Every dimension and material value must be finite and in its physical range, and a
     /// loop needs one return at least.
     Geometry,
-    /// The metal must have the permeability of vacuum.
+    /// The permeability of the metal must be that of vacuum to within 0.01 %, as for copper.
     Magnetic,
     /// Two bars touch or share a height.
     Overlap,
@@ -140,7 +140,8 @@ impl SeriesLoop {
         metal: Metal,
         highest: Frequency,
     ) -> Result<Self, TraceError> {
-        if metal.permeability() != VACUUM_PERMEABILITY {
+        // Copper differs by 6e-6, and the rounded vacuum value of older data by less.
+        if (metal.permeability().into_base() / MU - 1.).abs() > 1e-4 {
             return Err(TraceError::Magnetic);
         }
         let highest = highest.into_base();
