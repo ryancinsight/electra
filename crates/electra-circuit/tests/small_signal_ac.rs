@@ -463,3 +463,90 @@ G2 0 out out 0 1m";
         .into_base();
     assert!((got_il - want_il).norm() < 1e-12);
 }
+
+#[test]
+fn sparse_sweep_reuses_factors_from_dc_through_ac_on_nonlinear_ladder() {
+    use std::fmt::Write;
+
+    let sections = 80;
+    let mut deck = String::from("V1 n0 0 1.2\n");
+    for i in 0..sections {
+        writeln!(deck, "R{i} n{i} n{} 100", i + 1).unwrap();
+        writeln!(deck, "C{i} n{} 0 10n", i + 1).unwrap();
+    }
+    writeln!(deck, "RL n{sections} 0 10k").unwrap();
+
+    let j = JunctionDiode::new(amp(1e-14), Dimensionless::from_base(1.0), temp_room()).unwrap();
+    let layer = Depletion::new(&DepletionSpec {
+        zero_bias: farad(4e-12),
+        built_in: volt(0.75),
+        grading: Dimensionless::from_base(0.33),
+        ..Default::default()
+    })
+    .unwrap();
+    let d_model = DiodeModel::new(j)
+        .with_series(ohm(2.5))
+        .unwrap()
+        .with_depletion(layer);
+
+    let out_node = format!("n{sections}");
+    let mut net = NonlinearCircuit::new(parse(&deck).unwrap());
+    net.diode("D1", ["n40", "0"], &d_model).unwrap();
+    net.diode("D2", [&out_node, "0"], &d_model).unwrap();
+
+    let mut study = Study::new(&net, NewtonOptions::default());
+    let out = study.voltage(&out_node).unwrap();
+    let dc_dv_dv1 = study
+        .sensitivity(out)
+        .unwrap()
+        .iter()
+        .find(|s| s.part == "V1")
+        .unwrap()
+        .change
+        .into_base()
+        / 1.2;
+
+    let ac = net
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source("V1", ac_v(1., 0.))
+        .unwrap();
+    let freqs = [hz(0.), hz(1e2), hz(1e3), hz(1e4), hz(1e5), hz(1e6)];
+    let points = ac.sweep(freqs).unwrap();
+    assert_eq!(points.len(), freqs.len());
+
+    let v0 = points[0].voltage(&out_node).unwrap().into_base();
+    assert!(v0.im.abs() < 1e-14);
+    assert!(
+        (v0.re - dc_dv_dv1).abs() < 1e-9,
+        "DC gain mismatch: ac={} dc={}",
+        v0.re,
+        dc_dv_dv1
+    );
+
+    let mut prev_mag = v0.norm();
+    for pt in &points {
+        assert!(
+            pt.residual_amperes().into_base() < 1e-12,
+            "f={} Hz residual_i={}",
+            pt.frequency().into_base(),
+            pt.residual_amperes().into_base()
+        );
+        assert!(
+            pt.residual_volts().into_base() < 1e-12,
+            "f={} Hz residual_v={}",
+            pt.frequency().into_base(),
+            pt.residual_volts().into_base()
+        );
+        let mag = pt.voltage(&out_node).unwrap().into_base().norm();
+        assert!(
+            mag <= prev_mag + 1e-12,
+            "expected monotonic ladder attenuation at f={}: {} > {}",
+            pt.frequency().into_base(),
+            mag,
+            prev_mag
+        );
+        prev_mag = mag;
+    }
+    assert!(prev_mag < 1e-6 * v0.norm());
+}

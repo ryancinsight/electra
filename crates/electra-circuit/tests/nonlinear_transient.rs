@@ -331,16 +331,32 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
     ));
 
     // 3. Invalid TranSpec via transient_with.
-    let bad_spec = TranSpec {
-        step: -1e-6,
-        stop: 1e-3,
-        start: 0.,
-        max_step: None,
-    };
-    assert!(
-        net.transient_with(bad_spec, NewtonOptions::default())
-            .is_err()
-    );
+    for bad_spec in [
+        TranSpec {
+            step: Time::from_base(-1e-6),
+            stop: Time::from_base(1e-3),
+            start: Time::from_base(0.),
+            max_step: None,
+        },
+        TranSpec {
+            step: Time::from_base(1e-6),
+            stop: Time::from_base(1e-3),
+            start: Time::from_base(1e-3),
+            max_step: None,
+        },
+        TranSpec {
+            step: Time::from_base(1e-6),
+            stop: Time::from_base(1e-3),
+            start: Time::from_base(0.),
+            max_step: Some(Time::from_base(0.)),
+        },
+    ] {
+        assert!(
+            net.transient_with(bad_spec, NewtonOptions::default())
+                .is_err(),
+            "{bad_spec:?}"
+        );
+    }
 
     // 4. Budget exhaustion fails closed with Convergence.
     let mut net_hard =

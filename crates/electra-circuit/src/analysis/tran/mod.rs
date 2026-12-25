@@ -12,7 +12,9 @@ mod system;
 pub(crate) use solve::collect_breakpoints;
 pub use solve::{TranError, TranSample, Transient};
 
-/// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request, in seconds.
+use crate::Time;
+
+/// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request.
 ///
 /// The solver steps at the internal step — TMAX when given, TSTEP
 /// otherwise — subdivided so output points land exactly on solver steps,
@@ -20,13 +22,13 @@ pub use solve::{TranError, TranSample, Transient};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TranSpec {
     /// The print (output) step.
-    pub step: f64,
+    pub step: Time,
     /// The stop time; the run starts at t = 0.
-    pub stop: f64,
+    pub stop: Time,
     /// The first reported time; earlier steps are computed, not reported.
-    pub start: f64,
+    pub start: Time,
     /// The maximum internal step, when the deck bounds it.
-    pub max_step: Option<f64>,
+    pub max_step: Option<Time>,
 }
 
 impl TranSpec {
@@ -40,29 +42,46 @@ impl TranSpec {
         }
         let start = values.get(2).copied().unwrap_or(0.);
         let max_step = values.get(3).copied();
-        if step <= 0. {
+        if !(step.is_finite() && step > 0.) {
             return Err(".tran print step must be positive".into());
         }
-        if stop <= 0. {
+        if !(stop.is_finite() && stop > 0.) {
             return Err(".tran stop time must be positive".into());
         }
-        if !(0. ..stop).contains(&start) {
+        if !(start.is_finite() && (0. ..stop).contains(&start)) {
             return Err(".tran start time must lie in [0, TSTOP)".into());
         }
-        if max_step.is_some_and(|m| m <= 0.) {
+        if max_step.is_some_and(|m| !(m.is_finite() && m > 0.)) {
             return Err(".tran maximum step must be positive".into());
         }
         Ok(Self {
-            step,
-            stop,
-            start,
-            max_step,
+            step: Time::from_base(step),
+            stop: Time::from_base(stop),
+            start: Time::from_base(start),
+            max_step: max_step.map(Time::from_base),
         })
+    }
+
+    /// Whether all fields are finite and satisfy `step > 0`, `stop > 0`,
+    /// `0 <= start < stop`, and `max_step > 0` when present.
+    pub(crate) fn is_valid(&self) -> bool {
+        let step = self.step.into_base();
+        let stop = self.stop.into_base();
+        let start = self.start.into_base();
+        step.is_finite()
+            && step > 0.
+            && stop.is_finite()
+            && stop > 0.
+            && start.is_finite()
+            && (0. ..stop).contains(&start)
+            && self
+                .max_step
+                .is_none_or(|m| m.into_base().is_finite() && m.into_base() > 0.)
     }
 
     /// The step the solver takes before output subdivision.
     #[must_use]
-    pub fn internal_step(&self) -> f64 {
+    pub fn internal_step(&self) -> Time {
         self.max_step.unwrap_or(self.step)
     }
 }

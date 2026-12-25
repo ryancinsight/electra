@@ -211,13 +211,16 @@ impl<'c, 'm> Solver<'c, 'm> {
         let order = (total_nodes - 1) + branches.len();
         let x_len = total_nodes + branches.len();
 
+        let spec_step = spec.step.into_base();
+        let spec_stop = spec.stop.into_base();
+        let spec_internal = spec.internal_step().into_base();
         let defaults = Defaults {
-            edge: spec.step,
-            span: spec.stop,
+            edge: spec_step,
+            span: spec_stop,
         };
-        let ratio = spec.step / spec.internal_step();
+        let ratio = spec_step / spec_internal;
         let per = (ratio - ratio * 1e-12).ceil().max(1.);
-        let h_nom = spec.step / per;
+        let h_nom = spec_step / per;
 
         // Per-row power-of-two scaling so Pattern entries match O(1) for Markowitz pivoting.
         let mut units = vec![0_f64; total_nodes];
@@ -1354,9 +1357,13 @@ pub(super) fn run(
     spec: TranSpec,
     options: NewtonOptions,
 ) -> Result<Transient, NonlinearError> {
-    if !(spec.step.is_finite() && spec.step > 0. && spec.stop.is_finite() && spec.stop > 0.) {
+    if !spec.is_valid() {
         return Err(MnaError::InvalidOptions.into());
     }
+    let spec_step = spec.step.into_base();
+    let spec_stop = spec.stop.into_base();
+    let spec_start = spec.start.into_base();
+    let spec_internal = spec.internal_step().into_base();
     let mut solver = Solver::new(net, spec, options)?;
 
     // Solve t = 0 operating point with waveforms at t = 0.
@@ -1364,16 +1371,16 @@ pub(super) fn run(
     solver.update_states(None)?;
 
     let mut samples = Vec::new();
-    if spec.start == 0. {
+    if spec_start == 0. {
         samples.push(solver.sample(0.));
     }
 
-    let ratio = spec.step / spec.internal_step();
+    let ratio = spec_step / spec_internal;
     let per = (ratio - ratio * 1e-12).ceil().max(1.) as u64;
-    let h = spec.step / (per as f64);
-    let full = (spec.stop / h).floor() as u64;
+    let h = spec_step / (per as f64);
+    let full = (spec_stop / h).floor() as u64;
     let tol = 1e-12 * h;
-    let breakpoints = collect_breakpoints(&net.circuit, spec.stop, solver.defaults, tol);
+    let breakpoints = collect_breakpoints(&net.circuit, spec_stop, solver.defaults, tol);
     let mut bp_idx = 0usize;
     let mut step_index = 0u64;
     let mut t_curr = 0_f64;
@@ -1410,7 +1417,7 @@ pub(super) fn run(
             solver.update_states(Some(step))?;
             t_curr = t_target;
         }
-        if record && t_target >= spec.start {
+        if record && t_target >= spec_start {
             samples.push(solver.sample(t_target));
         }
         Ok(())
@@ -1420,9 +1427,9 @@ pub(super) fn run(
         let t = k as f64 * h;
         advance_to(t, k % per == 0)?;
     }
-    let remainder = spec.stop - full as f64 * h;
+    let remainder = spec_stop - full as f64 * h;
     if remainder > 1e-9 * h {
-        advance_to(spec.stop, true)?;
+        advance_to(spec_stop, true)?;
     }
 
     Ok(Transient {

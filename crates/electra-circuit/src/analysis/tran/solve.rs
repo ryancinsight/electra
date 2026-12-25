@@ -230,10 +230,14 @@ impl Circuit {
     /// discontinuity alignment) integration. See the module documentation for the regime.
     pub fn transient(&self) -> Result<Transient, TranError> {
         let spec = self.tran.ok_or(TranError::MissingDirective)?;
+        let spec_step = spec.step.into_base();
+        let spec_stop = spec.stop.into_base();
+        let spec_start = spec.start.into_base();
+        let spec_internal = spec.internal_step().into_base();
         let system = System::new(self);
         let defaults = Defaults {
-            edge: spec.step,
-            span: spec.stop,
+            edge: spec_step,
+            span: spec_stop,
         };
         let limits = MnaOptions::default();
         let i_abs = limits.current_absolute.into_base();
@@ -283,13 +287,13 @@ impl Circuit {
             }
         }
         let mut samples = Vec::new();
-        if spec.start == 0. {
+        if spec_start == 0. {
             samples.push(sample(self, &system, 0., &ws.x));
         }
 
-        let ratio = spec.step / spec.internal_step();
+        let ratio = spec_step / spec_internal;
         let per = (ratio - ratio * 1e-12).ceil().max(1.) as u64;
-        let h = spec.step / (per as f64);
+        let h = spec_step / (per as f64);
         let trap_step = Step {
             h,
             method: Method::Trapezoidal,
@@ -297,9 +301,9 @@ impl Circuit {
         stamp_values(self, &system, Some(trap_step), &mut sparse_pattern);
         let mut lu = Lu::factor(dim, &sparse_pattern)?;
         let mut sub_lu: Option<(Step, Lu)> = None;
-        let full = (spec.stop / h).floor() as u64;
+        let full = (spec_stop / h).floor() as u64;
         let tol = 1e-12 * h;
-        let breakpoints = collect_breakpoints(self, spec.stop, defaults, tol);
+        let breakpoints = collect_breakpoints(self, spec_stop, defaults, tol);
         let mut bp_idx = 0usize;
         let mut step_index = 0u64;
 
@@ -465,7 +469,7 @@ impl Circuit {
                 }
                 t_curr = t_target;
             }
-            if record && t_target >= spec.start {
+            if record && t_target >= spec_start {
                 samples.push(sample(self, &system, t_target, &ws.x));
             }
             Ok(())
@@ -475,9 +479,9 @@ impl Circuit {
             let t = k as f64 * h;
             advance_to(t, k % per == 0)?;
         }
-        let remainder = spec.stop - full as f64 * h;
+        let remainder = spec_stop - full as f64 * h;
         if remainder > 1e-9 * h {
-            advance_to(spec.stop, true)?;
+            advance_to(spec_stop, true)?;
         }
         Ok(Transient {
             step: Time::from_base(h),

@@ -90,6 +90,33 @@ impl Pattern {
         self.next += 1;
     }
 
+    /// Maximum absolute value in `row`, or `None` if any entry is non-finite.
+    pub(in crate::analysis) fn row_max(&self, row: usize) -> Option<f64> {
+        let range = self.ends[row]..self.ends[row + 1];
+        let mut max_abs = 0_f64;
+        for &value in &self.values[range] {
+            let a = value.abs();
+            if !a.is_finite() {
+                return None;
+            }
+            max_abs = max_abs.max(a);
+        }
+        Some(max_abs)
+    }
+
+    /// Multiply every entry in each `row` by `scales[row]`.
+    pub(in crate::analysis) fn scale_rows(&mut self, scales: &[f64]) {
+        for (row, &scale) in scales.iter().enumerate() {
+            if scale == 1. {
+                continue;
+            }
+            let range = self.ends[row]..self.ends[row + 1];
+            for value in &mut self.values[range] {
+                *value *= scale;
+            }
+        }
+    }
+
     fn row(&self, row: usize) -> (&[u32], &[f64]) {
         let range = self.ends[row]..self.ends[row + 1];
         (&self.columns[range.clone()], &self.values[range])

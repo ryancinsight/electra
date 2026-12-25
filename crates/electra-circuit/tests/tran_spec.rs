@@ -1,6 +1,10 @@
 //! The `.tran` request at the deck boundary: directive, control-block
 //! command, validation, and the hierarchy reader.
-use electra_circuit::{TranSpec, parse};
+use electra_circuit::{Time, TranSpec, parse};
+
+fn sec(v: f64) -> Time {
+    Time::from_base(v)
+}
 
 #[test]
 fn directive_is_stored_with_its_defaults() {
@@ -8,38 +12,38 @@ fn directive_is_stored_with_its_defaults() {
     assert_eq!(
         circuit.tran_spec(),
         Some(TranSpec {
-            step: 1e-6,
-            stop: 20e-3,
-            start: 0.,
+            step: sec(1e-6),
+            stop: sec(20e-3),
+            start: sec(0.),
             max_step: None,
         })
     );
     let circuit = parse("V1 a 0 5\nR1 a 0 50\n.tran 1u 20m 5m 2u").unwrap();
     let spec = circuit.tran_spec().unwrap();
-    assert_eq!(spec.start, 5e-3);
-    assert_eq!(spec.max_step, Some(2e-6));
-    assert_eq!(spec.internal_step(), 2e-6);
+    assert_eq!(spec.start, sec(5e-3));
+    assert_eq!(spec.max_step, Some(sec(2e-6)));
+    assert_eq!(spec.internal_step(), sec(2e-6));
 }
 
 #[test]
 fn control_block_tran_is_the_executed_request() {
     let text = "V1 a 0 PULSE(0 1 0)\nR1 a 0 50\n.control\ntran 1u 20m\n.endc\n.end";
     let circuit = parse(text).unwrap();
-    assert_eq!(circuit.tran_spec().unwrap().stop, 20e-3);
+    assert_eq!(circuit.tran_spec().unwrap().stop, sec(20e-3));
     // The control command wins over a .tran directive.
     let text = "V1 a 0 5\nR1 a 0 50\n.tran 1u 10m\n.control\ntran 2u 20m\n.endc";
     let spec = parse(text).unwrap().tran_spec().unwrap();
-    assert_eq!((spec.step, spec.stop), (2e-6, 20e-3));
+    assert_eq!((spec.step, spec.stop), (sec(2e-6), sec(20e-3)));
 }
 
 #[test]
 fn hierarchy_decks_carry_the_directive_and_control_block() {
     let text = ".subckt load a b\nR1 a b 50\n.ends\nV1 in 0 5\nX1 in 0 load\n.tran 1u 20m";
     let circuit = parse(text).unwrap();
-    assert_eq!(circuit.tran_spec().unwrap().stop, 20e-3);
+    assert_eq!(circuit.tran_spec().unwrap().stop, sec(20e-3));
     let text = ".subckt load a b\nR1 a b 50\n.ends\nV1 in 0 5\nX1 in 0 load\n.tran 1u 10m\n.control\ntran 2u 20m\n.endc";
     let spec = parse(text).unwrap().tran_spec().unwrap();
-    assert_eq!((spec.step, spec.stop), (2e-6, 20e-3));
+    assert_eq!((spec.step, spec.stop), (sec(2e-6), sec(20e-3)));
 }
 
 #[test]
