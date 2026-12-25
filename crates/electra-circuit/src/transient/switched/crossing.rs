@@ -250,7 +250,7 @@ impl<const N: usize> Probe<N> {
 }
 
 /// Largest `k` with `2^k <= ratio`, for a ratio of at least one.
-fn exponent(ratio: f64) -> usize {
+pub(super) fn exponent(ratio: f64) -> usize {
     (ratio.to_bits() >> 52) as usize - 1023
 }
 

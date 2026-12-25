@@ -22,6 +22,7 @@ A series of gate patterns of one circuit runs faster on one `Run`: `Run::periodi
 
 The output capacitance of a transistor falls with its voltage and a core saturates with its current. `CapacitanceCurve` and `InductanceCurve` hold the charge over the voltage and the flux over the current as a chain of straight lines. `nonlinear_capacitor` and `nonlinear_inductor` place them.
 
+- `output` takes the curve of a switched-off `PowerMosfet` from its body diode and its gate to drain charge.
 - `junction` is the depletion law of SPICE (CJO, VJ, M, FC), `saturating` a soft core, `tabulated` takes points of a data sheet, `fitted` any rising function of charge or flux, and `steps` sets each piece.
 - `mirrored` makes the curve even, for a transistor pair that blocks both ways.
 

@@ -261,9 +261,15 @@ impl Equations {
         factor.solve(rest, change);
         x.iter_mut().zip(&*change).for_each(|(x, d)| *x += *d);
         let largest = |v: &[f64]| v.iter().fold(0_f64, |most, v| most.max(v.abs()));
+        // An unknown kind that does not change holds rounding only, beside the other kind.
+        const NOTHING: f64 = 1e-12;
         let small = {
+            let all = largest(x);
             let (x, change) = (x.split_at(self.nodes), change.split_at(self.nodes));
-            largest(change.0) <= SMALL * largest(x.0) && largest(change.1) <= SMALL * largest(x.1)
+            let close = |change: &[f64], x: &[f64]| {
+                largest(change) <= (SMALL * largest(x)).max(NOTHING * all)
+            };
+            close(change.0, x.0) && close(change.1, x.1)
         };
         self.ties.spread(x);
         small

@@ -3,7 +3,7 @@ name = "electra-schematic"
 description = "Hierarchical schematic connectivity and electrical rule checking"
 # No Atlas provider dependency: unchanged API and manifest, so it stays
 # outside the 0.10.0 provider-migration cohort.
-version = "0.9.21"
+version = "0.9.22"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

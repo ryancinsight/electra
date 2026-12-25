@@ -20,7 +20,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "electra-ac"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -38,14 +38,14 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "aequitas",
 ]
 
 [[package]]
 name = "electra-schematic"
-version = "0.9.21"
+version = "0.9.22"
 
 [[package]]
 name = "eunomia"

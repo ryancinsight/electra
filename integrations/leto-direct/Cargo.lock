@@ -108,7 +108,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "electra-ac"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "aequitas",
  "athena-core",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "electra-network"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "aequitas",
 ]
