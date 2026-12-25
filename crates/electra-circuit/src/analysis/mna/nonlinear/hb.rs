@@ -1,15 +1,17 @@
-//! Single-tone multi-harmonic balance (periodic steady-state & THD) solver.
+//! Periodic and two-tone steady states by harmonic balance.
 //!
-//! Uses a real Fourier basis (`N = 2H + 1`: DC, `cos(kωt)`, `sin(kωt)`) over the
-//! opened nonlinear network so all semiconductor and behavioral currents and charges
-//! contribute exact time-domain evaluations and Jacobians solved via sparse LU
-//! (`direct::sparse::Replay`) with amplitude continuation and backtracking line search.
-use super::circuit::Placed;
+//! The unknowns are the coefficients of `1`, `cos θ` and `sin θ` of every node and branch, for
+//! `θ` of each tone `k₁ω₁t + k₂ω₂t`. Devices are evaluated on a grid over one turn of each
+//! fundamental phase. A nonlinearity makes tones beyond the retained ones, and a coarse grid
+//! folds these back, so the grid is refined until the equations hold on one of twice the density.
+use super::circuit::{Open, Placed};
 use super::device::Model;
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError};
 use crate::analysis::mna::System;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
-use crate::{Dimensionless, ElectricCurrent, ElectricPotential, Element, Time};
+use crate::{
+    Dimensionless, ElectricCurrent, ElectricPotential, Element, LinearSweep, SweepRange, Time,
+};
 use aequitas::systems::si::quantities::Angle;
 use athena_core::LinearOperator;
 use electra_ac::{Complex64, Frequency};
@@ -52,8 +54,49 @@ pub struct HarmonicBalanceSpec {
     pub excitation: HbExcitation,
     /// Maximum Newton iterations per continuation stage.
     pub max_iterations: usize,
-    /// Relative residual convergence tolerance.
+    /// Change of the solution, relative to its largest unknown, at which it is accepted.
     pub tolerance: Dimensionless,
+}
+
+/// Coefficients of all nodes for tones with `D` fundamentals.
+#[derive(Clone, Debug)]
+struct Spectrum<const D: usize> {
+    /// Multiples of the fundamentals after the constant. The first that is not zero is positive.
+    tones: Vec<[i32; D]>,
+    /// Position of each node by its name in lower case.
+    index: HashMap<String, usize>,
+    /// For each node its constant, and then the cosine and sine of each tone.
+    coefficients: Vec<Vec<f64>>,
+    iterations: usize,
+    aliasing: f64,
+}
+
+impl<const D: usize> Spectrum<D> {
+    /// Phasor `V` with `Re(V exp(jθ))` at a tone.
+    fn phasor(&self, node: &str, tone: [i32; D]) -> Option<ElectricPotential<Complex64>> {
+        let lead = tone.into_iter().find(|k| *k != 0).unwrap_or(0);
+        let at = if lead == 0 {
+            None
+        } else {
+            let upper = tone.map(|k| k * lead.signum());
+            Some(self.tones.iter().position(|known| *known == upper)?)
+        };
+        let node = node.to_ascii_lowercase();
+        let value = if node == "0" || node == "gnd" {
+            Complex64::new(0., 0.)
+        } else {
+            let of = &self.coefficients[*self.index.get(&node)?];
+            at.map_or(Complex64::new(of[0], 0.), |at| {
+                Complex64::new(of[2 * at + 1], -f64::from(lead.signum()) * of[2 * at + 2])
+            })
+        };
+        Some(ElectricPotential::from_base(value))
+    }
+
+    fn peak(&self, node: &str, tone: [i32; D]) -> Option<f64> {
+        let value = self.phasor(node, tone)?.into_base();
+        Some(value.re.hypot(value.im))
+    }
 }
 
 /// Converged periodic steady-state solution from harmonic balance.
@@ -61,11 +104,7 @@ pub struct HarmonicBalanceSpec {
 pub struct HarmonicBalancePoint {
     fundamental: Frequency,
     harmonics: usize,
-    iterations: usize,
-    /// Node index lookup (ASCII lowercase).
-    index: HashMap<String, usize>,
-    /// Per-node real Fourier coefficients `[dc, c1, s1, c2, s2, ...]`, length `N` per node.
-    coeffs: Vec<Vec<f64>>,
+    spectrum: Spectrum<1>,
 }
 
 impl HarmonicBalancePoint {
@@ -84,7 +123,15 @@ impl HarmonicBalancePoint {
     /// Total Newton iterations executed across continuation stages.
     #[must_use]
     pub fn iterations(&self) -> usize {
-        self.iterations
+        self.spectrum.iterations
+    }
+
+    /// Change of the solution, relative to its largest unknown, that a grid of twice the density
+    /// asks for: the error of harmonics that the sampling folds back. It is within the tolerance
+    /// except for nonlinearities with a corner.
+    #[must_use]
+    pub fn aliasing(&self) -> Dimensionless {
+        Dimensionless::from_base(self.spectrum.aliasing)
     }
 
     /// Complex phasor of node `node` at harmonic `k` (`0..=harmonics`).
@@ -93,767 +140,40 @@ impl HarmonicBalancePoint {
     /// `V_k = c_k - j s_k` for `k >= 1` and `V_0 = dc`.
     #[must_use]
     pub fn harmonic(&self, node: &str, k: usize) -> Option<ElectricPotential<Complex64>> {
-        if k > self.harmonics {
-            return None;
-        }
-        let key = node.to_ascii_lowercase();
-        let coeffs = if key == "0" {
-            return Some(ElectricPotential::from_base(Complex64::new(0., 0.)));
-        } else {
-            let idx = *self.index.get(&key)?;
-            &self.coeffs[idx]
-        };
-        let z = if k == 0 {
-            Complex64::new(coeffs[0], 0.)
-        } else {
-            Complex64::new(coeffs[2 * k - 1], -coeffs[2 * k])
-        };
-        Some(ElectricPotential::from_base(z))
+        self.spectrum.phasor(node, [i32::try_from(k).ok()?])
     }
 
     /// Sample one full period `0..T` at `N = 2H + 1` evenly spaced points.
     #[must_use]
     pub fn waveform(&self, node: &str) -> Option<Vec<(Time, ElectricPotential)>> {
-        let key = node.to_ascii_lowercase();
-        let n = 2 * self.harmonics + 1;
+        let phasors: Option<Vec<Complex64>> = (0..=self.harmonics)
+            .map(|k| Some(self.harmonic(node, k)?.into_base()))
+            .collect();
+        let phasors = phasors?;
+        let count = 2 * self.harmonics + 1;
         let period = self.fundamental.into_base().recip();
-        if key == "0" {
-            return Some(
-                (0..n)
-                    .map(|i| {
-                        (
-                            Time::from_base(i as f64 * period / n as f64),
-                            ElectricPotential::from_base(0.),
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        let idx = *self.index.get(&key)?;
-        let c = &self.coeffs[idx];
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let theta = TAU * (i as f64) / (n as f64);
-            let mut v = c[0];
-            for k in 1..=self.harmonics {
-                let (s, cs) = ((k as f64) * theta).sin_cos();
-                v += c[2 * k - 1] * cs + c[2 * k] * s;
-            }
-            out.push((
-                Time::from_base(i as f64 * period / n as f64),
-                ElectricPotential::from_base(v),
-            ));
-        }
-        Some(out)
+        let sample = |at: usize| {
+            let share = at as f64 / count as f64;
+            let terms = phasors.iter().enumerate().map(|(k, v)| {
+                // Whole turns are left out, which keeps the digits of high harmonics.
+                let (sin, cos) = (TAU * ((k * at % count) as f64 / count as f64)).sin_cos();
+                v.re * cos - v.im * sin
+            });
+            let volts = ElectricPotential::from_base(terms.sum());
+            (Time::from_base(share * period), volts)
+        };
+        Some((0..count).map(sample).collect())
     }
 
-    /// Total harmonic distortion `sqrt(Σ_{k=2}^H |V_k|^2) / |V_1|` (dimensionless ratio).
+    /// Total harmonic distortion `sqrt(Σ_{k=2}^H |V_k|^2) / |V_1|` (dimensionless ratio). The
+    /// constant is no harmonic.
     #[must_use]
     pub fn thd(&self, node: &str) -> Option<Dimensionless> {
-        let v1 = self.harmonic(node, 1)?.into_base();
-        let fund = v1.re.hypot(v1.im);
-        if fund <= 0. {
-            return None;
-        }
-        let mut h2 = 0.;
-        for k in 2..=self.harmonics {
-            let vk = self.harmonic(node, k)?.into_base();
-            h2 += vk.re * vk.re + vk.im * vk.im;
-        }
-        Some(Dimensionless::from_base(h2.sqrt() / fund))
-    }
-}
-
-/// Precomputed real DFT / IDFT matrices for `N = 2H + 1` uniform samples.
-struct Fourier {
-    n: usize,
-    h: usize,
-    /// `idft[t * n + m]` evaluates basis mode `m` at sample `t`.
-    idft: Vec<f64>,
-    /// `dft[m * n + t]` computes basis coefficient `m` from sample `t`.
-    dft: Vec<f64>,
-}
-
-impl Fourier {
-    fn new(h: usize) -> Self {
-        let n = 2 * h + 1;
-        let mut idft = vec![0.; n * n];
-        let mut dft = vec![0.; n * n];
-        let inv_n = 1. / (n as f64);
-        for t in 0..n {
-            let theta = TAU * (t as f64) * inv_n;
-            idft[t * n] = 1.;
-            dft[t] = inv_n;
-            for k in 1..=h {
-                let (s, c) = ((k as f64) * theta).sin_cos();
-                idft[t * n + 2 * k - 1] = c;
-                idft[t * n + 2 * k] = s;
-                dft[(2 * k - 1) * n + t] = 2. * inv_n * c;
-                dft[(2 * k) * n + t] = 2. * inv_n * s;
-            }
-        }
-        Self { n, h, idft, dft }
-    }
-}
-
-/// Add linear `(G, C)` stamp for `(row, col)` (1-based MNA indices; 0 ignored).
-fn add_linear_entry(
-    row: usize,
-    col: usize,
-    g: f64,
-    c: f64,
-    row_units: &[f64],
-    g_map: &mut HashMap<(usize, usize), f64>,
-    c_map: &mut HashMap<(usize, usize), f64>,
-) {
-    if row != 0 && col != 0 {
-        let u = row_units[row];
-        if g != 0. {
-            *g_map.entry((row - 1, col - 1)).or_insert(0.) += g / u;
-        }
-        if c != 0. {
-            *c_map.entry((row - 1, col - 1)).or_insert(0.) += c / u;
-        }
-    }
-}
-
-fn eval_device_sample<M: Model<N>, const N: usize>(
-    devices: &[Placed<M, N>],
-    v_full: &[f64],
-    leakage: f64,
-    i_node: &mut [f64],
-    q_node: &mut [f64],
-    g_entries: &mut Vec<(usize, usize, f64)>,
-    c_entries: &mut Vec<(usize, usize, f64)>,
-) -> Option<()> {
-    for dev in devices {
-        let across = dev.nodes.map(|n| v_full[n] - v_full[dev.nodes[N - 1]]);
-        let load = dev.model.shunted(&across, leakage)?;
-        let stored = dev.model.stored(&across)?;
-        for (k, &row) in dev.nodes.iter().enumerate() {
-            if row != 0 {
-                i_node[row] += load.current[k];
-            }
-        }
-        for (at, &[from, to]) in M::STORES.iter().enumerate() {
-            let q = stored.charge[at];
-            if from != 0 {
-                q_node[dev.nodes[from]] += q;
-            }
-            if to != 0 {
-                q_node[dev.nodes[to]] -= q;
-            }
-        }
-        for (kr, &row) in dev.nodes.iter().enumerate() {
-            if row == 0 {
-                continue;
-            }
-            for (kc, &col) in dev.nodes.iter().enumerate() {
-                if col == 0 {
-                    continue;
-                }
-                let g = load.slope[kr][kc];
-                if g != 0. {
-                    g_entries.push((row - 1, col - 1, g));
-                }
-                let c = stored.slope[kr][kc];
-                if c != 0. {
-                    c_entries.push((row - 1, col - 1, c));
-                }
-            }
-        }
-    }
-    Some(())
-}
-
-/// Execute single-tone harmonic balance around the converged DC operating point.
-pub(super) fn run<'m>(
-    net: &NonlinearCircuit<'m>,
-    spec: &HarmonicBalanceSpec,
-    options: NewtonOptions,
-) -> Result<HarmonicBalancePoint, NonlinearError> {
-    let f0 = spec.fundamental.into_base();
-    if !(f0.is_finite() && f0 > 0.) {
-        return Err(MnaError::InvalidOptions.into());
-    }
-    if spec.harmonics == 0 {
-        return Err(NonlinearError::Source(
-            "harmonic balance requires harmonics >= 1".into(),
-        ));
-    }
-    let tol = spec.tolerance.into_base();
-    if !(tol.is_finite() && tol > 0.) {
-        return Err(MnaError::InvalidOptions.into());
-    }
-    let omega = TAU * f0;
-
-    let dc = net.operating_point(options)?;
-    let dc_volts: Vec<f64> = dc
-        .linear
-        .probes
-        .volts
-        .iter()
-        .map(|(_, v)| v.into_base())
-        .collect();
-    let (open, open_volts) = net.net.open(&dc_volts).ok_or(MnaError::Arithmetic)?;
-    let circuit = &open.circuit;
-    let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
-    let nodes = system.node_count();
-    let order = system.dimension();
-    let m = order - 1;
-    let ft = Fourier::new(spec.harmonics);
-    let n = ft.n;
-    let dim = m * n;
-
-    let mut row_units = vec![1.; order];
-    let mut col_units = vec![1.; order];
-    for (node, unit) in row_units.iter_mut().enumerate().take(nodes).skip(1) {
-        *unit = system.unit(node);
-    }
-    for (branch, src) in system.sources.iter().enumerate() {
-        col_units[nodes + branch] = src.current_unit.into_base();
-    }
-
-    let mut g_map: HashMap<(usize, usize), f64> = HashMap::new();
-    let mut c_map: HashMap<(usize, usize), f64> = HashMap::new();
-    system.coefficients(|row, col, val| {
-        if row != 0 && col != 0 {
-            *g_map.entry((row - 1, col - 1)).or_insert(0.) += val;
-        }
-    });
-
-    let mut next_branch = 0usize;
-    let mut part_branches = Vec::with_capacity(circuit.parts.len());
-    for part in &circuit.parts {
-        let br = circuit.voltage_output(part).then(|| {
-            let id = next_branch;
-            next_branch += 1;
-            id
-        });
-        part_branches.push(br);
-        match (part.element, br) {
-            (Element::Capacitor { farads }, _) => {
-                let c = farads.into_base();
-                for (r, col, sign) in [
-                    (part.positive, part.positive, 1.),
-                    (part.positive, part.negative, -1.),
-                    (part.negative, part.positive, -1.),
-                    (part.negative, part.negative, 1.),
-                ] {
-                    add_linear_entry(r, col, 0., sign * c, &row_units, &mut g_map, &mut c_map);
-                }
-            }
-            (Element::Inductor { henries }, Some(br)) => {
-                let at = nodes + br;
-                add_linear_entry(
-                    at,
-                    at,
-                    0.,
-                    -henries.into_base() * col_units[at],
-                    &row_units,
-                    &mut g_map,
-                    &mut c_map,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    // Locate driven source and split DC + fundamental vectors.
-    let src_idx = net
-        .net
-        .circuit
-        .part_names
-        .iter()
-        .position(|s| s.eq_ignore_ascii_case(&spec.source))
-        .ok_or_else(|| NonlinearError::Source(format!("{}: no such source", spec.source)))?;
-
-    let mut b_dc = vec![0.; order];
-    let _ = system.rhs(circuit, None, &mut b_dc)?;
-    let mut rhs_dc = vec![0.; dim];
-    let mut rhs_ac = vec![0.; dim];
-    for r in 1..order {
-        rhs_dc[(r - 1) * n] = b_dc[r];
-    }
-
-    let (dc_val, ac_cos, ac_sin, is_voltage) = match spec.excitation {
-        HbExcitation::Voltage {
-            dc,
-            amplitude,
-            phase,
-        } => {
-            let (s, c) = phase.into_base().sin_cos();
-            let a = amplitude.into_base();
-            (dc.into_base(), a * c, -a * s, true)
-        }
-        HbExcitation::Current {
-            dc,
-            amplitude,
-            phase,
-        } => {
-            let (s, c) = phase.into_base().sin_cos();
-            let a = amplitude.into_base();
-            (dc.into_base(), a * c, -a * s, false)
-        }
-    };
-    let part = &circuit.parts[src_idx];
-    let mut add_src = |row: usize, dc_v: f64, cc: f64, ss: f64| {
-        if row != 0 {
-            let u = row_units[row];
-            let base = (row - 1) * n;
-            rhs_dc[base] = dc_v / u;
-            rhs_ac[base + 1] += cc / u;
-            rhs_ac[base + 2] += ss / u;
-        }
-    };
-    match (part.element, part_branches[src_idx], is_voltage) {
-        (Element::Voltage { .. }, Some(br), true) => {
-            add_src(nodes + br, dc_val, ac_cos, ac_sin);
-        }
-        (Element::Current { .. }, _, false) => {
-            if part.positive != 0 {
-                let u = row_units[part.positive];
-                let base = (part.positive - 1) * n;
-                rhs_dc[base] -= (dc_val - part_current_nominal(part)) / u;
-                rhs_ac[base + 1] -= ac_cos / u;
-                rhs_ac[base + 2] -= ac_sin / u;
-            }
-            if part.negative != 0 {
-                let u = row_units[part.negative];
-                let base = (part.negative - 1) * n;
-                rhs_dc[base] += (dc_val - part_current_nominal(part)) / u;
-                rhs_ac[base + 1] += ac_cos / u;
-                rhs_ac[base + 2] += ac_sin / u;
-            }
-        }
-        _ => {
-            return Err(NonlinearError::Source(format!(
-                "{}: excitation kind does not match source element",
-                spec.source
-            )));
-        }
-    }
-
-    // Initialize unknown vector X at DC operating point.
-    let mut x = vec![0.; dim];
-    for node in 1..nodes {
-        x[(node - 1) * n] = open_volts[node];
-    }
-    for (br, src) in system.sources.iter().enumerate() {
-        let name = circuit.part_names.get(src.part);
-        if let Some((_, i)) = dc
-            .linear
-            .probes
-            .amperes
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        {
-            x[(nodes + br - 1) * n] = i.into_base() / col_units[nodes + br];
-        }
-    }
-
-    let leakage = options.leakage.into_base();
-
-    // Collect fixed sparse matrix coordinates: linear (G, C) + nonlinear couplings across all harmonics.
-    let mut nl_couplings: HashMap<(usize, usize), ()> = HashMap::new();
-    let add_pair = |r: usize, c: usize, map: &mut HashMap<(usize, usize), ()>| {
-        if r != 0 && c != 0 {
-            map.insert((r - 1, c - 1), ());
-        }
-    };
-    for d in &open.diodes {
-        for &r in &d.nodes {
-            for &c in &d.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for b in &open.bipolars {
-        for &r in &b.nodes {
-            for &c in &b.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for mdev in &open.mosfets {
-        for &r in &mdev.nodes {
-            for &c in &mdev.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for p in &open.power_mosfets {
-        for &r in &p.nodes {
-            for &c in &p.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for bev in &open.behaviorals {
-        for r in [bev.plus, bev.minus] {
-            for &c in &bev.controls {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-
-    let mut row_cols: Vec<Vec<usize>> = vec![Vec::new(); m];
-    for &(r, c) in g_map.keys().chain(c_map.keys()).chain(nl_couplings.keys()) {
-        row_cols[r].push(c);
-    }
-    for cols in &mut row_cols {
-        cols.sort_unstable();
-        cols.dedup();
-    }
-
-    // Build dense block coordinate map for fast Jacobian stamping into sparse Pattern.
-    let mut j_entries: Vec<(usize, usize)> = Vec::new();
-    for (r, cols) in row_cols.iter().enumerate() {
-        for &c in cols {
-            for m1 in 0..n {
-                for m2 in 0..n {
-                    if nl_couplings.contains_key(&(r, c))
-                        || (m1 == m2 && g_map.contains_key(&(r, c)))
-                        || (c_map.contains_key(&(r, c)) && couple_dt(m1, m2))
-                    {
-                        j_entries.push((r * n + m1, c * n + m2));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut factor: Option<Replay> = None;
-    let mut total_iters = 0usize;
-    let max_per_stage = spec.max_iterations.max(1);
-    let mut v_time = vec![vec![0.; order]; n];
-    let mut i_time = vec![vec![0.; order]; n];
-    let mut q_time = vec![vec![0.; order]; n];
-    let mut g_time = vec![Vec::new(); n];
-    let mut c_time = vec![Vec::new(); n];
-    let mut rhs = vec![0.; dim];
-
-    type EvalOut = (Vec<f64>, HashMap<(usize, usize), f64>);
-    let eval_res_jac = |xv: &[f64],
-                        rhs: &[f64],
-                        want_jac: bool,
-                        v_time: &mut [Vec<f64>],
-                        i_time: &mut [Vec<f64>],
-                        q_time: &mut [Vec<f64>],
-                        g_time: &mut [Vec<(usize, usize, f64)>],
-                        c_time: &mut [Vec<(usize, usize, f64)>]|
-     -> Option<EvalOut> {
-        // IDFT unknown voltages to time domain.
-        for t in 0..n {
-            v_time[t].fill(0.);
-            i_time[t].fill(0.);
-            q_time[t].fill(0.);
-            g_time[t].clear();
-            c_time[t].clear();
-            for u in 0..m {
-                let mut val = 0.;
-                for k in 0..n {
-                    val += ft.idft[t * n + k] * xv[u * n + k];
-                }
-                v_time[t][u + 1] = val;
-            }
-            eval_device_sample(
-                &open.diodes,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            eval_device_sample(
-                &open.bipolars,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            eval_device_sample(
-                &open.mosfets,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            eval_device_sample(
-                &open.power_mosfets,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            for bev in &open.behaviorals {
-                let ctrl: Vec<f64> = bev.controls.iter().map(|&node| v_time[t][node]).collect();
-                let (val, grad) = bev.expr.eval_with_grad(&ctrl)?;
-                if bev.plus != 0 {
-                    i_time[t][bev.plus] += val;
-                }
-                if bev.minus != 0 {
-                    i_time[t][bev.minus] -= val;
-                }
-                for (&col, &g) in bev.controls.iter().zip(&grad) {
-                    if col == 0 {
-                        continue;
-                    }
-                    if bev.plus != 0 {
-                        g_time[t].push((bev.plus - 1, col - 1, g));
-                    }
-                    if bev.minus != 0 {
-                        g_time[t].push((bev.minus - 1, col - 1, -g));
-                    }
-                }
-            }
-        }
-
-        // Linear residual: G X + C D_t X - rhs.
-        let mut res = vec![0.; dim];
-        for i in 0..dim {
-            res[i] = -rhs[i];
-        }
-        for (&(r, c), &g) in &g_map {
-            for k in 0..n {
-                res[r * n + k] += g * xv[c * n + k];
-            }
-        }
-        for (&(r, c), &cap) in &c_map {
-            for k in 1..=ft.h {
-                let kw = (k as f64) * omega * cap;
-                res[r * n + 2 * k - 1] += kw * xv[c * n + 2 * k];
-                res[r * n + 2 * k] -= kw * xv[c * n + 2 * k - 1];
-            }
-        }
-
-        // Nonlinear residual: DFT(i) + D_t DFT(q).
-        let mut q_freq = vec![0.; n];
-        for r in 0..m {
-            let u = row_units[r + 1];
-            for k in 0..n {
-                let mut isum = 0.;
-                let mut qsum = 0.;
-                for t in 0..n {
-                    let w = ft.dft[k * n + t];
-                    isum += w * i_time[t][r + 1];
-                    qsum += w * q_time[t][r + 1];
-                }
-                res[r * n + k] += isum / u;
-                q_freq[k] = qsum / u;
-            }
-            for k in 1..=ft.h {
-                let kw = (k as f64) * omega;
-                res[r * n + 2 * k - 1] += kw * q_freq[2 * k];
-                res[r * n + 2 * k] -= kw * q_freq[2 * k - 1];
-            }
-        }
-
-        let mut jac = HashMap::new();
-        if want_jac {
-            for (&(r, c), &g) in &g_map {
-                for k in 0..n {
-                    *jac.entry((r * n + k, c * n + k)).or_insert(0.) += g;
-                }
-            }
-            for (&(r, c), &cap) in &c_map {
-                for k in 1..=ft.h {
-                    let kw = (k as f64) * omega * cap;
-                    *jac.entry((r * n + 2 * k - 1, c * n + 2 * k)).or_insert(0.) += kw;
-                    *jac.entry((r * n + 2 * k, c * n + 2 * k - 1)).or_insert(0.) -= kw;
-                }
-            }
-            // Accumulate nonlinear conductance and capacitance frequency blocks.
-            let mut g_blk: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
-            let mut c_blk: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
-            for t in 0..n {
-                for &(r, c, g) in &g_time[t] {
-                    g_blk.entry((r, c)).or_insert_with(|| vec![0.; n])[t] += g / row_units[r + 1];
-                }
-                for &(r, c, cap) in &c_time[t] {
-                    c_blk.entry((r, c)).or_insert_with(|| vec![0.; n])[t] += cap / row_units[r + 1];
-                }
-            }
-            for ((r, c), gt) in g_blk {
-                for m1 in 0..n {
-                    for m2 in 0..n {
-                        let mut sum = 0.;
-                        for (t, &gt_t) in gt.iter().enumerate() {
-                            sum += ft.dft[m1 * n + t] * gt_t * ft.idft[t * n + m2];
-                        }
-                        if sum != 0. {
-                            *jac.entry((r * n + m1, c * n + m2)).or_insert(0.) += sum;
-                        }
-                    }
-                }
-            }
-            for ((r, c), ct) in c_blk {
-                let mut qf = vec![0.; n];
-                for m2 in 0..n {
-                    for (k, qf_k) in qf.iter_mut().enumerate() {
-                        let mut sum = 0.;
-                        for (t, &ct_t) in ct.iter().enumerate() {
-                            sum += ft.dft[k * n + t] * ct_t * ft.idft[t * n + m2];
-                        }
-                        *qf_k = sum;
-                    }
-                    for k in 1..=ft.h {
-                        let kw = (k as f64) * omega;
-                        let ec = kw * qf[2 * k];
-                        let es = -kw * qf[2 * k - 1];
-                        if ec != 0. {
-                            *jac.entry((r * n + 2 * k - 1, c * n + m2)).or_insert(0.) += ec;
-                        }
-                        if es != 0. {
-                            *jac.entry((r * n + 2 * k, c * n + m2)).or_insert(0.) += es;
-                        }
-                    }
-                }
-            }
-        }
-        Some((res, jac))
-    };
-
-    // Amplitude continuation from alpha = 0 (converged DC) to alpha = 1.
-    let mut alpha = 0.;
-    let mut d_alpha = 0.25_f64;
-    let mut saved_x = x.clone();
-    let mut step = vec![0.; dim];
-    let mut pattern = Pattern::new(dim, |add| {
-        for &(r, c) in &j_entries {
-            add(r, c);
-        }
-    })?;
-
-    while alpha < 1. {
-        let next = (alpha + d_alpha).min(1.);
-        for i in 0..dim {
-            rhs[i] = rhs_dc[i] + next * rhs_ac[i];
-        }
-        let rhs_norm = rhs.iter().fold(1_f64, |m, v| m.max(v.abs()));
-        let mut converged = false;
-        for _ in 0..max_per_stage {
-            total_iters += 1;
-            let Some((res, jac)) = eval_res_jac(
-                &x,
-                &rhs,
-                true,
-                &mut v_time,
-                &mut i_time,
-                &mut q_time,
-                &mut g_time,
-                &mut c_time,
-            ) else {
-                break;
-            };
-            let res_norm = res.iter().fold(0_f64, |m, v| m.max(v.abs()));
-            if res_norm <= tol * rhs_norm {
-                converged = true;
-                break;
-            }
-            pattern.clear();
-            for &(r, c) in &j_entries {
-                pattern.add(jac.get(&(r, c)).copied().unwrap_or(0.));
-            }
-            let reused = factor.as_mut().is_some_and(|f| f.refresh(&pattern));
-            if !reused {
-                factor = Some(Replay::new(&pattern)?);
-            }
-            let mut neg_res = res;
-            for v in &mut neg_res {
-                *v = -*v;
-            }
-            if let Some(f) = &mut factor {
-                f.solve(&neg_res, &mut step);
-            }
-            let step_norm = step.iter().fold(0_f64, |m, v| m.max(v.abs()));
-            if !step_norm.is_finite() {
-                break;
-            }
-            // Backtracking line search ensuring monotone residual decrease.
-            let mut lam = 1.;
-            let mut accepted = false;
-            for _ in 0..16 {
-                let cand: Vec<f64> = x
-                    .iter()
-                    .zip(&step)
-                    .map(|(&xi, &di)| xi + lam * di)
-                    .collect();
-                if let Some((cand_res, _)) = eval_res_jac(
-                    &cand,
-                    &rhs,
-                    false,
-                    &mut v_time,
-                    &mut i_time,
-                    &mut q_time,
-                    &mut g_time,
-                    &mut c_time,
-                ) {
-                    let cand_norm = cand_res.iter().fold(0_f64, |m, v| m.max(v.abs()));
-                    if cand_norm < res_norm || cand_norm <= tol * rhs_norm {
-                        x = cand;
-                        accepted = true;
-                        break;
-                    }
-                }
-                lam *= 0.5;
-            }
-            if !accepted {
-                break;
-            }
-        }
-        if converged {
-            alpha = next;
-            saved_x.copy_from_slice(&x);
-            d_alpha = (d_alpha * 1.5).min(1.);
-        } else {
-            x.copy_from_slice(&saved_x);
-            d_alpha *= 0.5;
-            if d_alpha < 1e-4 {
-                return Err(NonlinearError::Convergence {
-                    iterations: total_iters,
-                });
-            }
-        }
-    }
-
-    let mut index = HashMap::new();
-    let mut coeffs = Vec::with_capacity(nodes - 1);
-    for node in 1..nodes {
-        let name = circuit.names.get(node).to_ascii_lowercase();
-        index.insert(name, node - 1);
-        let base = (node - 1) * n;
-        coeffs.push(x[base..base + n].to_vec());
-    }
-    Ok(HarmonicBalancePoint {
-        fundamental: spec.fundamental,
-        harmonics: spec.harmonics,
-        iterations: total_iters,
-        index,
-        coeffs,
-    })
-}
-
-fn couple_dt(m1: usize, m2: usize) -> bool {
-    if m1 == 0 || m2 == 0 {
-        return false;
-    }
-    let k1 = m1.div_ceil(2);
-    let k2 = m2.div_ceil(2);
-    k1 == k2 && m1 != m2
-}
-
-fn part_current_nominal(part: &crate::Part) -> f64 {
-    match part.element {
-        Element::Current { amperes } => amperes.into_base(),
-        _ => 0.,
+        let first = self.harmonic(node, 1)?.into_base().norm();
+        let others = (2..=self.harmonics).map(|k| self.harmonic(node, k));
+        let others = others.map(|v| v.map_or(0., |v| v.into_base().norm()));
+        let rest = others.fold(0_f64, f64::hypot);
+        (first > 0.).then(|| Dimensionless::from_base(rest / first))
     }
 }
 
@@ -876,663 +196,874 @@ pub struct TwoToneHbSpec {
     pub amp2: ElectricPotential,
     /// Maximum Newton iterations per continuation stage.
     pub max_iterations: usize,
-    /// Relative residual convergence tolerance.
+    /// Change of the solution, relative to its largest unknown, at which it is accepted.
     pub tolerance: Dimensionless,
 }
 
 /// Converged two-tone intermodulation harmonic balance solution.
+///
+/// The intercept points are estimates from the levels of this one solution. They approach those
+/// for small signals as the amplitudes fall. All levels are peak values of one tone, so 0 dBV is
+/// a peak of 1 V, 3.01 dB below a level relative to 1 V RMS.
 #[derive(Clone, Debug)]
 pub struct TwoToneHbPoint {
-    iterations: usize,
-    amp1_v: f64,
-    /// Canonical half-plane tones `(k1, k2)` after DC at index 0.
-    tones: Vec<(i32, i32)>,
-    index: HashMap<String, usize>,
-    coeffs: Vec<Vec<f64>>,
+    /// Peaks of both tones of the source.
+    amplitudes: [f64; 2],
+    spectrum: Spectrum<2>,
 }
 
 impl TwoToneHbPoint {
     /// Total Newton iterations executed across continuation stages.
     #[must_use]
     pub fn iterations(&self) -> usize {
-        self.iterations
+        self.spectrum.iterations
+    }
+
+    /// Change of the solution, relative to its largest unknown, that a grid of twice the density
+    /// asks for. See [`HarmonicBalancePoint::aliasing`].
+    #[must_use]
+    pub fn aliasing(&self) -> Dimensionless {
+        Dimensionless::from_base(self.spectrum.aliasing)
     }
 
     /// Complex phasor of `node` at intermodulation tone `(k1, k2)` (`k1*f1 + k2*f2`).
     #[must_use]
     pub fn tone(&self, node: &str, k1: i32, k2: i32) -> Option<ElectricPotential<Complex64>> {
-        let key = node.to_ascii_lowercase();
-        if key == "0" {
-            return Some(ElectricPotential::from_base(Complex64::new(0., 0.)));
-        }
-        let idx = *self.index.get(&key)?;
-        let c = &self.coeffs[idx];
-        if k1 == 0 && k2 == 0 {
-            return Some(ElectricPotential::from_base(Complex64::new(c[0], 0.)));
-        }
-        let (sk1, sk2, conj) = if k1 > 0 || (k1 == 0 && k2 > 0) {
-            (k1, k2, false)
-        } else {
-            (-k1, -k2, true)
-        };
-        let pos = self.tones.iter().position(|&t| t == (sk1, sk2))?;
-        let re = c[2 * pos + 1];
-        let im = -c[2 * pos + 2];
-        let z = if conj {
-            Complex64::new(re, -im)
-        } else {
-            Complex64::new(re, im)
-        };
-        Some(ElectricPotential::from_base(z))
+        self.spectrum.phasor(node, [k1, k2])
     }
 
-    fn mag(&self, node: &str, k1: i32, k2: i32) -> Option<f64> {
-        let z = self.tone(node, k1, k2)?.into_base();
-        let m = z.re.hypot(z.im);
-        (m > 0.).then_some(m)
+    /// Peaks at `f1` and at `2 f1 - f2`, both present.
+    fn levels(&self, node: &str) -> Option<[f64; 2]> {
+        let levels = [
+            self.spectrum.peak(node, [1, 0])?,
+            self.spectrum.peak(node, [2, -1])?,
+        ];
+        levels.iter().all(|v| *v > 0.).then_some(levels)
     }
 
     /// Third-order intermodulation ratio `20 log10(|V(2,-1)| / |V(1,0)|)` in dBc.
     #[must_use]
     pub fn im3_db(&self, node: &str) -> Option<f64> {
-        let fund = self.mag(node, 1, 0)?;
-        let im3 = self.mag(node, 2, -1)?;
-        Some(20. * (im3 / fund).log10())
+        let [first, mixed] = self.levels(node)?;
+        Some(20. * (mixed / first).log10())
     }
 
-    /// Output third-order intercept point `OIP3` in dBV.
+    /// Output third-order intercept point `OIP3` in dB relative to a peak of 1 V.
     #[must_use]
     pub fn oip3_dbv(&self, node: &str) -> Option<f64> {
-        let fund = self.mag(node, 1, 0)?;
-        let im3 = self.mag(node, 2, -1)?;
-        let p_fund = 20. * fund.log10();
-        let p_im3 = 20. * im3.log10();
-        Some(p_fund + 0.5 * (p_fund - p_im3))
+        let [first, _] = self.levels(node)?;
+        Some(self.iip3_dbv(node)? + 20. * (first / self.amplitudes[0].abs()).log10())
     }
 
-    /// Input third-order intercept point `IIP3` in dBV (relative to `amp1`).
+    /// Input third-order intercept point `IIP3` in dB relative to a peak of 1 V.
+    ///
+    /// The product at `2 f1 - f2` grows with `amp1² amp2`, so the intercept amplitude is
+    /// `√(amp1 amp2 |V(1,0)| / |V(2,-1)|)`, also for unequal tones.
     #[must_use]
     pub fn iip3_dbv(&self, node: &str) -> Option<f64> {
-        if self.amp1_v <= 0. {
-            return None;
-        }
-        let fund = self.mag(node, 1, 0)?;
-        let im3 = self.mag(node, 2, -1)?;
-        let p_in = 20. * self.amp1_v.log10();
-        let delta = 20. * (fund / im3).log10();
-        Some(p_in + 0.5 * delta)
+        let [first, mixed] = self.levels(node)?;
+        let drive = (self.amplitudes[0] * self.amplitudes[1]).abs();
+        (drive > 0.).then(|| 10. * (drive * first / mixed).log10())
     }
 }
 
+/// Execute single-tone harmonic balance around the converged DC operating point.
+pub(super) fn run(
+    net: &NonlinearCircuit<'_>,
+    spec: &HarmonicBalanceSpec,
+    options: NewtonOptions,
+) -> Result<HarmonicBalancePoint, NonlinearError> {
+    let highest = i32::try_from(spec.harmonics).ok().filter(|h| *h > 0);
+    let highest = highest
+        .ok_or_else(|| NonlinearError::Source("harmonic balance requires harmonics >= 1".into()))?;
+    let (kind, dc, amplitude, phase) = match spec.excitation {
+        HbExcitation::Voltage {
+            dc,
+            amplitude,
+            phase,
+        } => (Kind::Voltage, dc.into_base(), amplitude.into_base(), phase),
+        HbExcitation::Current {
+            dc,
+            amplitude,
+            phase,
+        } => (Kind::Current, dc.into_base(), amplitude.into_base(), phase),
+    };
+    let drive = Drive {
+        source: &spec.source,
+        kind,
+        dc,
+        tones: [([1], amplitude, phase.into_base())],
+    };
+    let spectrum = Problem {
+        tones: (1..=highest).map(|k| [k]).collect(),
+        fundamentals: [spec.fundamental],
+        order: spec.harmonics,
+        max_iterations: spec.max_iterations,
+        tolerance: spec.tolerance,
+    }
+    .solve(net, &drive, options)?;
+    Ok(HarmonicBalancePoint {
+        fundamental: spec.fundamental,
+        harmonics: spec.harmonics,
+        spectrum,
+    })
+}
+
 /// Execute two-tone diamond-grid harmonic balance around the converged DC operating point.
-pub(super) fn run_two_tone<'m>(
-    net: &NonlinearCircuit<'m>,
+pub(super) fn run_two_tone(
+    net: &NonlinearCircuit<'_>,
     spec: &TwoToneHbSpec,
     options: NewtonOptions,
 ) -> Result<TwoToneHbPoint, NonlinearError> {
-    let f1 = spec.f1.into_base();
-    let f2 = spec.f2.into_base();
-    let tol = spec.tolerance.into_base();
-    if !(f1.is_finite() && f1 > 0. && f2.is_finite() && f2 > 0. && tol.is_finite() && tol > 0.) {
-        return Err(MnaError::InvalidOptions.into());
-    }
-    if spec.max_order == 0 {
-        return Err(NonlinearError::Source(
-            "two-tone harmonic balance requires max_order >= 1".into(),
-        ));
-    }
-    let w1 = TAU * f1;
-    let w2 = TAU * f2;
-    let k_max = spec.max_order as i32;
-
-    // Build canonical half-plane diamond tones {(k1, k2): |k1|+|k2| <= max_order}.
-    let mut tones = Vec::new();
-    for k1 in 0..=k_max {
-        for k2 in -k_max..=k_max {
-            if k1 == 0 && k2 <= 0 {
-                continue;
-            }
-            if k1.abs() + k2.abs() <= k_max {
-                tones.push((k1, k2));
-            }
-        }
-    }
-    let n_ac = tones.len();
-    let n_basis = 1 + 2 * n_ac;
-    let tone_omegas: Vec<f64> = tones
-        .iter()
-        .map(|&(k1, k2)| (k1 as f64) * w1 + (k2 as f64) * w2)
-        .collect();
-
-    // 2D uniform phase grid of size (2K+1) x (2K+1) ensures exact discrete orthogonality.
-    let g1 = 2 * spec.max_order + 1;
-    let n_grid = g1 * g1;
-    let inv_ng = 1. / (n_grid as f64);
-    let mut idft = vec![0.; n_grid * n_basis];
-    let mut dft = vec![0.; n_basis * n_grid];
-    for i in 0..g1 {
-        let th1 = TAU * (i as f64) / (g1 as f64);
-        for j in 0..g1 {
-            let th2 = TAU * (j as f64) / (g1 as f64);
-            let t = i * g1 + j;
-            idft[t * n_basis] = 1.;
-            dft[t] = inv_ng;
-            for (pos, &(k1, k2)) in tones.iter().enumerate() {
-                let (s, c) = ((k1 as f64) * th1 + (k2 as f64) * th2).sin_cos();
-                let mc = 2 * pos + 1;
-                let ms = 2 * pos + 2;
-                idft[t * n_basis + mc] = c;
-                idft[t * n_basis + ms] = s;
-                dft[mc * n_grid + t] = 2. * inv_ng * c;
-                dft[ms * n_grid + t] = 2. * inv_ng * s;
-            }
-        }
-    }
-
-    let dc = net.operating_point(options)?;
-    let dc_volts: Vec<f64> = dc
-        .linear
-        .probes
-        .volts
-        .iter()
-        .map(|(_, v)| v.into_base())
-        .collect();
-    let (open, open_volts) = net.net.open(&dc_volts).ok_or(MnaError::Arithmetic)?;
-    let circuit = &open.circuit;
-    let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
-    let nodes = system.node_count();
-    let order = system.dimension();
-    let m = order - 1;
-    let dim = m * n_basis;
-
-    let mut row_units = vec![1.; order];
-    let mut col_units = vec![1.; order];
-    for (node, unit) in row_units.iter_mut().enumerate().take(nodes).skip(1) {
-        *unit = system.unit(node);
-    }
-    for (branch, src) in system.sources.iter().enumerate() {
-        col_units[nodes + branch] = src.current_unit.into_base();
-    }
-
-    let mut g_map: HashMap<(usize, usize), f64> = HashMap::new();
-    let mut c_map: HashMap<(usize, usize), f64> = HashMap::new();
-    system.coefficients(|row, col, val| {
-        if row != 0 && col != 0 {
-            *g_map.entry((row - 1, col - 1)).or_insert(0.) += val;
-        }
-    });
-    let mut next_branch = 0usize;
-    let mut part_branches = Vec::with_capacity(circuit.parts.len());
-    for part in &circuit.parts {
-        let br = circuit.voltage_output(part).then(|| {
-            let id = next_branch;
-            next_branch += 1;
-            id
-        });
-        part_branches.push(br);
-        match (part.element, br) {
-            (Element::Capacitor { farads }, _) => {
-                let c = farads.into_base();
-                for (r, col, sign) in [
-                    (part.positive, part.positive, 1.),
-                    (part.positive, part.negative, -1.),
-                    (part.negative, part.positive, -1.),
-                    (part.negative, part.negative, 1.),
-                ] {
-                    add_linear_entry(r, col, 0., sign * c, &row_units, &mut g_map, &mut c_map);
-                }
-            }
-            (Element::Inductor { henries }, Some(br)) => {
-                let at = nodes + br;
-                add_linear_entry(
-                    at,
-                    at,
-                    0.,
-                    -henries.into_base() * col_units[at],
-                    &row_units,
-                    &mut g_map,
-                    &mut c_map,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    let src_idx = net
-        .net
-        .circuit
-        .part_names
-        .iter()
-        .position(|s| s.eq_ignore_ascii_case(&spec.source))
-        .ok_or_else(|| NonlinearError::Source(format!("{}: no such source", spec.source)))?;
-    let (Some(br_idx), true) = (
-        part_branches[src_idx],
-        matches!(circuit.parts[src_idx].element, Element::Voltage { .. }),
-    ) else {
-        return Err(NonlinearError::Source(format!(
-            "{}: two-tone HB requires an independent voltage source",
-            spec.source
-        )));
-    };
-    let pos_10 = tones
-        .iter()
-        .position(|&t| t == (1, 0))
-        .ok_or(MnaError::InvalidOptions)?;
-    let pos_01 = tones
-        .iter()
-        .position(|&t| t == (0, 1))
-        .ok_or(MnaError::InvalidOptions)?;
-
-    let mut b_dc = vec![0.; order];
-    let _ = system.rhs(circuit, None, &mut b_dc)?;
-    let mut rhs_dc = vec![0.; dim];
-    let mut rhs_ac = vec![0.; dim];
-    for r in 1..order {
-        rhs_dc[(r - 1) * n_basis] = b_dc[r];
-    }
-    let src_row = nodes + br_idx;
-    let src_u = row_units[src_row];
-    let src_base = (src_row - 1) * n_basis;
-    rhs_dc[src_base] = spec.dc.into_base() / src_u;
-    rhs_ac[src_base + 2 * pos_10 + 1] = spec.amp1.into_base() / src_u;
-    rhs_ac[src_base + 2 * pos_01 + 1] = spec.amp2.into_base() / src_u;
-
-    let mut x = vec![0.; dim];
-    for node in 1..nodes {
-        x[(node - 1) * n_basis] = open_volts[node];
-    }
-    for (br, src) in system.sources.iter().enumerate() {
-        let name = circuit.part_names.get(src.part);
-        if let Some((_, i)) = dc
-            .linear
-            .probes
-            .amperes
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        {
-            x[(nodes + br - 1) * n_basis] = i.into_base() / col_units[nodes + br];
-        }
-    }
-
-    let leakage = options.leakage.into_base();
-    let mut nl_couplings: HashMap<(usize, usize), ()> = HashMap::new();
-    let add_pair = |r: usize, c: usize, map: &mut HashMap<(usize, usize), ()>| {
-        if r != 0 && c != 0 {
-            map.insert((r - 1, c - 1), ());
-        }
-    };
-    for d in &open.diodes {
-        for &r in &d.nodes {
-            for &c in &d.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for b in &open.bipolars {
-        for &r in &b.nodes {
-            for &c in &b.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for mdev in &open.mosfets {
-        for &r in &mdev.nodes {
-            for &c in &mdev.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for p in &open.power_mosfets {
-        for &r in &p.nodes {
-            for &c in &p.nodes {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-    for bev in &open.behaviorals {
-        for r in [bev.plus, bev.minus] {
-            for &c in &bev.controls {
-                add_pair(r, c, &mut nl_couplings);
-            }
-        }
-    }
-
-    let mut row_cols: Vec<Vec<usize>> = vec![Vec::new(); m];
-    for &(r, c) in g_map.keys().chain(c_map.keys()).chain(nl_couplings.keys()) {
-        row_cols[r].push(c);
-    }
-    for cols in &mut row_cols {
-        cols.sort_unstable();
-        cols.dedup();
-    }
-    let mut j_entries = Vec::new();
-    for (r, cols) in row_cols.iter().enumerate() {
-        for &c in cols {
-            for m1 in 0..n_basis {
-                for m2 in 0..n_basis {
-                    if nl_couplings.contains_key(&(r, c))
-                        || (m1 == m2 && g_map.contains_key(&(r, c)))
-                        || (c_map.contains_key(&(r, c)) && couple_dt(m1, m2))
-                    {
-                        j_entries.push((r * n_basis + m1, c * n_basis + m2));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut v_time = vec![vec![0.; order]; n_grid];
-    let mut i_time = vec![vec![0.; order]; n_grid];
-    let mut q_time = vec![vec![0.; order]; n_grid];
-    let mut g_time = vec![Vec::new(); n_grid];
-    let mut c_time = vec![Vec::new(); n_grid];
-    let mut rhs = vec![0.; dim];
-
-    type EvalOut = (Vec<f64>, HashMap<(usize, usize), f64>);
-    let eval_res_jac = |xv: &[f64],
-                        rhs: &[f64],
-                        want_jac: bool,
-                        v_time: &mut [Vec<f64>],
-                        i_time: &mut [Vec<f64>],
-                        q_time: &mut [Vec<f64>],
-                        g_time: &mut [Vec<(usize, usize, f64)>],
-                        c_time: &mut [Vec<(usize, usize, f64)>]|
-     -> Option<EvalOut> {
-        for t in 0..n_grid {
-            v_time[t].fill(0.);
-            i_time[t].fill(0.);
-            q_time[t].fill(0.);
-            g_time[t].clear();
-            c_time[t].clear();
-            for u in 0..m {
-                let mut val = 0.;
-                for k in 0..n_basis {
-                    val += idft[t * n_basis + k] * xv[u * n_basis + k];
-                }
-                v_time[t][u + 1] = val;
-            }
-            eval_device_sample(
-                &open.diodes,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            eval_device_sample(
-                &open.bipolars,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            eval_device_sample(
-                &open.mosfets,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            eval_device_sample(
-                &open.power_mosfets,
-                &v_time[t],
-                leakage,
-                &mut i_time[t],
-                &mut q_time[t],
-                &mut g_time[t],
-                &mut c_time[t],
-            )?;
-            for bev in &open.behaviorals {
-                let ctrl: Vec<f64> = bev.controls.iter().map(|&node| v_time[t][node]).collect();
-                let (val, grad) = bev.expr.eval_with_grad(&ctrl)?;
-                if bev.plus != 0 {
-                    i_time[t][bev.plus] += val;
-                }
-                if bev.minus != 0 {
-                    i_time[t][bev.minus] -= val;
-                }
-                for (&col, &g) in bev.controls.iter().zip(&grad) {
-                    if col == 0 {
-                        continue;
-                    }
-                    if bev.plus != 0 {
-                        g_time[t].push((bev.plus - 1, col - 1, g));
-                    }
-                    if bev.minus != 0 {
-                        g_time[t].push((bev.minus - 1, col - 1, -g));
-                    }
-                }
-            }
-        }
-
-        let mut res: Vec<f64> = rhs.iter().map(|&v| -v).collect();
-        for (&(r, c), &g) in &g_map {
-            for k in 0..n_basis {
-                res[r * n_basis + k] += g * xv[c * n_basis + k];
-            }
-        }
-        for (&(r, c), &cap) in &c_map {
-            for (pos, &wk) in tone_omegas.iter().enumerate() {
-                let kw = wk * cap;
-                let mc = 2 * pos + 1;
-                let ms = 2 * pos + 2;
-                res[r * n_basis + mc] += kw * xv[c * n_basis + ms];
-                res[r * n_basis + ms] -= kw * xv[c * n_basis + mc];
-            }
-        }
-        let mut q_freq = vec![0.; n_basis];
-        for r in 0..m {
-            let u = row_units[r + 1];
-            for (k, qf_k) in q_freq.iter_mut().enumerate() {
-                let mut isum = 0.;
-                let mut qsum = 0.;
-                for t in 0..n_grid {
-                    let w = dft[k * n_grid + t];
-                    isum += w * i_time[t][r + 1];
-                    qsum += w * q_time[t][r + 1];
-                }
-                res[r * n_basis + k] += isum / u;
-                *qf_k = qsum / u;
-            }
-            for (pos, &wk) in tone_omegas.iter().enumerate() {
-                let mc = 2 * pos + 1;
-                let ms = 2 * pos + 2;
-                res[r * n_basis + mc] += wk * q_freq[ms];
-                res[r * n_basis + ms] -= wk * q_freq[mc];
-            }
-        }
-
-        let mut jac = HashMap::new();
-        if want_jac {
-            for (&(r, c), &g) in &g_map {
-                for k in 0..n_basis {
-                    *jac.entry((r * n_basis + k, c * n_basis + k)).or_insert(0.) += g;
-                }
-            }
-            for (&(r, c), &cap) in &c_map {
-                for (pos, &wk) in tone_omegas.iter().enumerate() {
-                    let kw = wk * cap;
-                    let mc = 2 * pos + 1;
-                    let ms = 2 * pos + 2;
-                    *jac.entry((r * n_basis + mc, c * n_basis + ms))
-                        .or_insert(0.) += kw;
-                    *jac.entry((r * n_basis + ms, c * n_basis + mc))
-                        .or_insert(0.) -= kw;
-                }
-            }
-            let mut g_blk: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
-            let mut c_blk: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
-            for t in 0..n_grid {
-                for &(r, c, g) in &g_time[t] {
-                    g_blk.entry((r, c)).or_insert_with(|| vec![0.; n_grid])[t] +=
-                        g / row_units[r + 1];
-                }
-                for &(r, c, cap) in &c_time[t] {
-                    c_blk.entry((r, c)).or_insert_with(|| vec![0.; n_grid])[t] +=
-                        cap / row_units[r + 1];
-                }
-            }
-            for ((r, c), gt) in g_blk {
-                for m1 in 0..n_basis {
-                    for m2 in 0..n_basis {
-                        let mut sum = 0.;
-                        for (t, &gt_t) in gt.iter().enumerate() {
-                            sum += dft[m1 * n_grid + t] * gt_t * idft[t * n_basis + m2];
-                        }
-                        if sum != 0. {
-                            *jac.entry((r * n_basis + m1, c * n_basis + m2))
-                                .or_insert(0.) += sum;
-                        }
-                    }
-                }
-            }
-            for ((r, c), ct) in c_blk {
-                let mut qf = vec![0.; n_basis];
-                for m2 in 0..n_basis {
-                    for (k, qf_k) in qf.iter_mut().enumerate() {
-                        let mut sum = 0.;
-                        for (t, &ct_t) in ct.iter().enumerate() {
-                            sum += dft[k * n_grid + t] * ct_t * idft[t * n_basis + m2];
-                        }
-                        *qf_k = sum;
-                    }
-                    for (pos, &wk) in tone_omegas.iter().enumerate() {
-                        let mc = 2 * pos + 1;
-                        let ms = 2 * pos + 2;
-                        let ec = wk * qf[ms];
-                        let es = -wk * qf[mc];
-                        if ec != 0. {
-                            *jac.entry((r * n_basis + mc, c * n_basis + m2))
-                                .or_insert(0.) += ec;
-                        }
-                        if es != 0. {
-                            *jac.entry((r * n_basis + ms, c * n_basis + m2))
-                                .or_insert(0.) += es;
-                        }
-                    }
-                }
-            }
-        }
-        Some((res, jac))
-    };
-
-    let mut pattern = Pattern::new(dim, |add| {
-        for &(r, c) in &j_entries {
-            add(r, c);
-        }
+    let highest = i32::try_from(spec.max_order).ok().filter(|h| *h > 0);
+    let highest = highest.ok_or_else(|| {
+        NonlinearError::Source("two-tone harmonic balance requires max_order >= 1".into())
     })?;
-    let mut factor: Option<Replay> = None;
-    let mut saved_x = x.clone();
-    let mut step = vec![0.; dim];
-    let mut alpha = 0.;
-    let mut d_alpha = 0.25_f64;
-    let mut total_iters = 0usize;
-    let max_per_stage = spec.max_iterations.max(1);
+    let mut tones = Vec::new();
+    for k1 in 0..=highest {
+        let rest = highest - k1;
+        // The other half of the plane holds the conjugates.
+        let from = if k1 == 0 { 1 } else { -rest };
+        tones.extend((from..=rest).map(|k2| [k1, k2]));
+    }
+    let amplitudes = [spec.amp1, spec.amp2].map(ElectricPotential::into_base);
+    let drive = Drive {
+        source: &spec.source,
+        kind: Kind::Voltage,
+        dc: spec.dc.into_base(),
+        tones: [([1, 0], amplitudes[0], 0.), ([0, 1], amplitudes[1], 0.)],
+    };
+    let spectrum = Problem {
+        tones,
+        fundamentals: [spec.f1, spec.f2],
+        order: spec.max_order,
+        max_iterations: spec.max_iterations,
+        tolerance: spec.tolerance,
+    }
+    .solve(net, &drive, options)?;
+    Ok(TwoToneHbPoint {
+        amplitudes,
+        spectrum,
+    })
+}
 
-    while alpha < 1. {
-        let next = (alpha + d_alpha).min(1.);
-        for i in 0..dim {
-            rhs[i] = rhs_dc[i] + next * rhs_ac[i];
-        }
-        let rhs_norm = rhs.iter().fold(1_f64, |m, v| m.max(v.abs()));
-        let mut converged = false;
-        for _ in 0..max_per_stage {
-            total_iters += 1;
-            let Some((res, jac)) = eval_res_jac(
-                &x,
-                &rhs,
-                true,
-                &mut v_time,
-                &mut i_time,
-                &mut q_time,
-                &mut g_time,
-                &mut c_time,
-            ) else {
-                break;
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Voltage,
+    Current,
+}
+
+/// Constant and tones of one source, each with its amplitude and phase.
+struct Drive<'s, const D: usize, const T: usize> {
+    source: &'s str,
+    kind: Kind,
+    dc: f64,
+    tones: [([i32; D], f64, f64); T],
+}
+
+struct Problem<const D: usize> {
+    tones: Vec<[i32; D]>,
+    fundamentals: [Frequency; D],
+    /// Largest multiple of one fundamental.
+    order: usize,
+    max_iterations: usize,
+    tolerance: Dimensionless,
+}
+
+/// Values of the functions `1`, `cos θ` and `sin θ` of all tones on a grid of phases.
+struct Grid {
+    samples: usize,
+    /// Values of one function after the other.
+    values: Vec<f64>,
+}
+
+impl Grid {
+    /// Grid of `side` points for each fundamental. With `side > (q + 1) order`, products of `q`
+    /// retained tones do not fold onto these.
+    fn new<const D: usize>(tones: &[[i32; D]], side: usize) -> Self {
+        let samples = side.pow(D as u32);
+        let turn: Vec<(f64, f64)> = (0..side)
+            .map(|at| (TAU * at as f64 / side as f64).sin_cos())
+            .collect();
+        let mut values = vec![1.; samples];
+        for tone in tones {
+            let phase = |sample: usize| {
+                let mut rest = sample;
+                let steps = tone.iter().map(|k| {
+                    let at = (rest % side) as i64;
+                    rest /= side;
+                    i64::from(*k) * at
+                });
+                turn[steps.sum::<i64>().rem_euclid(side as i64) as usize]
             };
-            let res_norm = res.iter().fold(0_f64, |m, v| m.max(v.abs()));
-            if res_norm <= tol * rhs_norm {
-                converged = true;
-                break;
+            values.extend((0..samples).map(|sample| phase(sample).1));
+            values.extend((0..samples).map(|sample| phase(sample).0));
+        }
+        Self { samples, values }
+    }
+
+    fn function(&self, mode: usize) -> &[f64] {
+        &self.values[mode * self.samples..][..self.samples]
+    }
+
+    /// Factor from the sum over the grid to a coefficient.
+    fn weight(&self, mode: usize) -> f64 {
+        (if mode == 0 { 1. } else { 2. }) / self.samples as f64
+    }
+}
+
+/// Entries of the linear parts, whose rows are normalized.
+struct Linear {
+    row: usize,
+    column: usize,
+    steady: f64,
+    moving: f64,
+}
+
+/// What the devices do on the grid, one node or pair of nodes after the other.
+struct Sampled {
+    volts: Vec<f64>,
+    current: Vec<f64>,
+    charge: Vec<f64>,
+    /// Slopes of the current and of the charge for each pair.
+    slopes: [Vec<f64>; 2],
+}
+
+/// Place of a slope that belongs to the reference.
+const NOWHERE: usize = usize::MAX;
+
+/// Equations of a circuit in the coefficients of its tones.
+struct Equations<'a, 'm> {
+    open: &'a Open<'m>,
+    leakage: f64,
+    nodes: usize,
+    /// Nodes and branches without the reference.
+    unknowns: usize,
+    units: Vec<f64>,
+    linear: Vec<Linear>,
+    /// Pairs of nodes that devices couple, and the pair of each slope in the order in which
+    /// the devices give them.
+    pairs: Vec<[usize; 2]>,
+    order: Vec<usize>,
+    /// Angular frequency of each tone.
+    speeds: Vec<f64>,
+    modes: usize,
+}
+
+/// Node pairs of the slopes of devices, in the order of [`Equations::devices`].
+fn couplings<M, const N: usize>(devices: &[Placed<M, N>]) -> impl Iterator<Item = [usize; 2]> {
+    devices.iter().flat_map(|device| {
+        let nodes = device.nodes;
+        nodes
+            .into_iter()
+            .flat_map(move |row| nodes.into_iter().map(move |column| [row, column]))
+    })
+}
+
+/// Collects the devices of one sample.
+struct Collector<'s> {
+    at: usize,
+    samples: usize,
+    volts: &'s [f64],
+    leakage: f64,
+    into: &'s mut Sampled,
+    order: std::slice::Iter<'s, usize>,
+}
+
+impl Collector<'_> {
+    fn slope(&mut self, values: [f64; 2]) {
+        let Some(&pair) = self.order.next() else {
+            return;
+        };
+        if pair != NOWHERE {
+            for (slopes, value) in self.into.slopes.iter_mut().zip(values) {
+                slopes[pair * self.samples + self.at] += value;
             }
-            pattern.clear();
-            for &(r, c) in &j_entries {
-                pattern.add(jac.get(&(r, c)).copied().unwrap_or(0.));
+        }
+    }
+
+    fn devices<M: Model<N>, const N: usize>(&mut self, devices: &[Placed<M, N>]) -> Option<()> {
+        for device in devices {
+            let last = self.volts[device.nodes[N - 1]];
+            let across = device.nodes.map(|node| self.volts[node] - last);
+            let load = device.model.shunted(&across, self.leakage)?;
+            let stored = device.model.stored(&across)?;
+            for (node, current) in device.nodes.iter().zip(load.current) {
+                self.into.current[node * self.samples + self.at] += current;
             }
-            let reused = factor.as_mut().is_some_and(|f| f.refresh(&pattern));
-            if !reused {
-                factor = Some(Replay::new(&pattern)?);
+            for (ends, charge) in M::STORES.iter().zip(stored.charge) {
+                let [from, to] = ends.map(|end| device.nodes[end] * self.samples + self.at);
+                self.into.charge[from] += charge;
+                self.into.charge[to] -= charge;
             }
-            let neg_res: Vec<f64> = res.iter().map(|v| -*v).collect();
-            if let Some(f) = &mut factor {
-                f.solve(&neg_res, &mut step);
+            for (conductances, capacitances) in load.slope.iter().zip(&stored.slope) {
+                for (g, c) in conductances.iter().zip(capacitances) {
+                    self.slope([*g, *c]);
+                }
             }
-            if !step.iter().all(|v| v.is_finite()) {
-                break;
+        }
+        Some(())
+    }
+}
+
+impl Equations<'_, '_> {
+    /// Evaluate all devices on the grid. `None` where a model has no value.
+    fn sample(&self, grid: &Grid, x: &[f64], into: &mut Sampled) -> Option<()> {
+        let n = grid.samples;
+        for values in [&mut into.volts, &mut into.current, &mut into.charge] {
+            values.clear();
+            values.resize(self.nodes * n, 0.);
+        }
+        for slopes in &mut into.slopes {
+            slopes.clear();
+            slopes.resize(self.pairs.len() * n, 0.);
+        }
+        for node in 1..self.nodes {
+            let volts = &mut into.volts[node * n..][..n];
+            for (mode, factor) in x[(node - 1) * self.modes..][..self.modes]
+                .iter()
+                .enumerate()
+            {
+                for (volts, value) in volts.iter_mut().zip(grid.function(mode)) {
+                    *volts += factor * value;
+                }
             }
-            let mut lam = 1.;
-            let mut accepted = false;
-            for _ in 0..16 {
-                let cand: Vec<f64> = x
-                    .iter()
-                    .zip(&step)
-                    .map(|(&xi, &di)| xi + lam * di)
-                    .collect();
-                if let Some((cand_res, _)) = eval_res_jac(
-                    &cand,
-                    &rhs,
-                    false,
-                    &mut v_time,
-                    &mut i_time,
-                    &mut q_time,
-                    &mut g_time,
-                    &mut c_time,
-                ) {
-                    let cand_norm = cand_res.iter().fold(0_f64, |m, v| m.max(v.abs()));
-                    if cand_norm < res_norm || cand_norm <= tol * rhs_norm {
-                        x = cand;
-                        accepted = true;
-                        break;
+        }
+        let mut volts = vec![0.; self.nodes];
+        for at in 0..n {
+            for (node, volts) in volts.iter_mut().enumerate() {
+                *volts = into.volts[node * n + at];
+            }
+            let mut collector = Collector {
+                at,
+                samples: n,
+                volts: &volts,
+                leakage: self.leakage,
+                into,
+                order: self.order.iter(),
+            };
+            collector.devices(&self.open.diodes)?;
+            collector.devices(&self.open.bipolars)?;
+            collector.devices(&self.open.mosfets)?;
+            collector.devices(&self.open.power_mosfets)?;
+            for source in &self.open.behaviorals {
+                let controls: Vec<f64> = source.controls.iter().map(|node| volts[*node]).collect();
+                let (current, gradient) = source.expr.eval_with_grad(&controls)?;
+                for (node, sign) in [(source.plus, 1.), (source.minus, -1.)] {
+                    collector.into.current[node * n + at] += sign * current;
+                    for slope in &gradient {
+                        collector.slope([sign * slope, 0.]);
                     }
                 }
-                lam *= 0.5;
-            }
-            if !accepted {
-                break;
             }
         }
-        if converged {
-            alpha = next;
-            saved_x.copy_from_slice(&x);
-            d_alpha = (d_alpha * 1.5).min(1.);
+        Some(())
+    }
+
+    /// Unbalance of the equations with the devices of `sampled`.
+    fn residual(&self, grid: &Grid, x: &[f64], rhs: &[f64], sampled: &Sampled) -> Vec<f64> {
+        let modes = self.modes;
+        let mut out: Vec<f64> = rhs.iter().map(|value| -value).collect();
+        // The derivative of `C cos + S sin` is `ω S cos - ω C sin`.
+        let moved = |out: &mut [f64], of: &[f64], factor: f64| {
+            for (tone, speed) in self.speeds.iter().enumerate() {
+                out[2 * tone + 1] += factor * speed * of[2 * tone + 2];
+                out[2 * tone + 2] -= factor * speed * of[2 * tone + 1];
+            }
+        };
+        for part in &self.linear {
+            let from = &x[part.column * modes..][..modes];
+            let to = &mut out[part.row * modes..][..modes];
+            for (to, from) in to.iter_mut().zip(from) {
+                *to += part.steady * from;
+            }
+            moved(to, from, part.moving);
+        }
+        let n = grid.samples;
+        let mut charge = vec![0.; modes];
+        for node in 1..self.nodes {
+            let unit = self.units[node].recip();
+            let [currents, charges] =
+                [&sampled.current, &sampled.charge].map(|values| &values[node * n..][..n]);
+            let to = &mut out[(node - 1) * modes..][..modes];
+            for (mode, (to, charge)) in to.iter_mut().zip(&mut charge).enumerate() {
+                let sum = |values: &[f64]| {
+                    let products = values.iter().zip(grid.function(mode));
+                    grid.weight(mode) * products.map(|(a, b)| a * b).sum::<f64>()
+                };
+                *to += unit * sum(currents);
+                *charge = sum(charges);
+            }
+            moved(to, &charge, unit);
+        }
+        out
+    }
+
+    /// Places of all entries of the Jacobian matrix in the order of [`fill`](Self::fill).
+    fn pattern(&self) -> Result<Pattern, MnaError> {
+        let modes = self.modes;
+        Pattern::new(self.unknowns * modes, |add| {
+            for part in &self.linear {
+                let (row, column) = (part.row * modes, part.column * modes);
+                (0..modes).for_each(|mode| add(row + mode, column + mode));
+                for tone in 0..self.speeds.len() {
+                    let (cos, sin) = (2 * tone + 1, 2 * tone + 2);
+                    add(row + cos, column + sin);
+                    add(row + sin, column + cos);
+                }
+            }
+            for [row, column] in &self.pairs {
+                for first in 0..modes {
+                    for second in 0..modes {
+                        add((row - 1) * modes + first, (column - 1) * modes + second);
+                    }
+                }
+            }
+        })
+    }
+
+    fn fill(&self, grid: &Grid, sampled: &Sampled, matrix: &mut Pattern) {
+        let modes = self.modes;
+        matrix.clear();
+        for part in &self.linear {
+            (0..modes).for_each(|_| matrix.add(part.steady));
+            for speed in &self.speeds {
+                matrix.add(part.moving * speed);
+                matrix.add(-part.moving * speed);
+            }
+        }
+        let n = grid.samples;
+        let mut blocks = [vec![0.; modes * modes], vec![0.; modes * modes]];
+        let mut weighted = vec![0.; n];
+        for (at, [row, _]) in self.pairs.iter().enumerate() {
+            let unit = self.units[*row].recip();
+            for (block, slopes) in blocks.iter_mut().zip(&sampled.slopes) {
+                let slopes = &slopes[at * n..][..n];
+                if slopes.iter().all(|slope| *slope == 0.) {
+                    block.fill(0.);
+                    continue;
+                }
+                for first in 0..modes {
+                    let function = grid.function(first);
+                    for ((to, slope), value) in weighted.iter_mut().zip(slopes).zip(function) {
+                        *to = slope * value;
+                    }
+                    for second in first..modes {
+                        let products = weighted.iter().zip(grid.function(second));
+                        let sum: f64 = products.map(|(a, b)| a * b).sum();
+                        block[first * modes + second] = sum;
+                        block[second * modes + first] = sum;
+                    }
+                }
+            }
+            let [steady, moving] = &blocks;
+            for first in 0..modes {
+                // Row of the charge that the derivative brings here.
+                let (from, speed) = match first.checked_sub(1) {
+                    None => (0, 0.),
+                    Some(at) if at % 2 == 0 => (first + 1, self.speeds[at / 2]),
+                    Some(at) => (first - 1, -self.speeds[at / 2]),
+                };
+                let weight = unit * grid.weight(first);
+                for second in 0..modes {
+                    let value =
+                        steady[first * modes + second] + speed * moving[from * modes + second];
+                    matrix.add(weight * value);
+                }
+            }
+        }
+    }
+}
+
+fn largest(values: &[f64]) -> f64 {
+    values.iter().fold(0_f64, |most, value| {
+        if value.is_nan() {
+            f64::INFINITY
         } else {
-            x.copy_from_slice(&saved_x);
-            d_alpha *= 0.5;
-            if d_alpha < 1e-4 {
+            most.max(value.abs())
+        }
+    })
+}
+
+impl<const D: usize> Problem<D> {
+    fn solve<const T: usize>(
+        &self,
+        net: &NonlinearCircuit<'_>,
+        drive: &Drive<'_, D, T>,
+        options: NewtonOptions,
+    ) -> Result<Spectrum<D>, NonlinearError> {
+        let fundamentals = self.fundamentals.map(Frequency::into_base);
+        let tolerance = self.tolerance.into_base();
+        let positive = |v: &f64| v.is_finite() && *v > 0.;
+        if !(fundamentals.iter().all(positive) && positive(&tolerance)) {
+            return Err(MnaError::InvalidOptions.into());
+        }
+        let parts = &net.net.circuit.parts;
+        let names = &net.net.circuit.part_names;
+        let source = drive.source;
+        let at = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(source))
+            .ok_or_else(|| NonlinearError::Source(format!("{source}: no such source")))?;
+        let kind = match parts[at].element {
+            Element::Voltage { .. } => Some(Kind::Voltage),
+            Element::Current { .. } => Some(Kind::Current),
+            _ => None,
+        };
+        if kind != Some(drive.kind) {
+            return Err(NonlinearError::Source(format!(
+                "{source}: excitation kind does not match source element"
+            )));
+        }
+        let other = |(k, part): &(usize, &crate::Part)| *k != at && part.waveform.is_some();
+        if let Some((other, _)) = parts.iter().enumerate().find(other) {
+            return Err(NonlinearError::Source(format!(
+                "{}: harmonic balance drives {source} alone, and this source varies too",
+                names.get(other)
+            )));
+        }
+
+        // Start from the direct currents with the constant part of the excitation.
+        let range = match drive.kind {
+            Kind::Voltage => {
+                let [start, stop, step] =
+                    [drive.dc, drive.dc, 1.].map(ElectricPotential::from_base);
+                SweepRange::Voltage(LinearSweep { start, stop, step })
+            }
+            Kind::Current => {
+                let [start, stop, step] = [drive.dc, drive.dc, 1.].map(ElectricCurrent::from_base);
+                SweepRange::Current(LinearSweep { start, stop, step })
+            }
+        };
+        let mut sweep = net.sweep_source(source, range, options)?;
+        let point = sweep.next_point()?.ok_or(MnaError::Arithmetic)?.result;
+        let probes = &point.linear.probes;
+        let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
+        let (open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+        let circuit = &open.circuit;
+        let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
+        let nodes = system.node_count();
+        let modes = 1 + 2 * self.tones.len();
+        let unknowns = system.dimension() - 1;
+
+        // Rows of nodes count currents in the unit of the node, those of branches volts.
+        let mut units = vec![1.; unknowns + 1];
+        for (node, unit) in units.iter_mut().enumerate().take(nodes).skip(1) {
+            *unit = system.unit(node);
+        }
+        let mut linear = Vec::new();
+        system.coefficients(|row, column, steady| {
+            if row != 0 && column != 0 {
+                linear.push(Linear {
+                    row: row - 1,
+                    column: column - 1,
+                    steady,
+                    moving: 0.,
+                });
+            }
+        });
+        let mut branch = nodes;
+        let mut driven = None;
+        for (k, part) in circuit.parts.iter().enumerate() {
+            let own = circuit.voltage_output(part).then(|| {
+                branch += 1;
+                branch - 1
+            });
+            if k == at {
+                driven = own;
+            }
+            let mut add = |row: usize, column: usize, moving: f64| {
+                if row != 0 && column != 0 {
+                    linear.push(Linear {
+                        row: row - 1,
+                        column: column - 1,
+                        steady: 0.,
+                        moving: moving / units[row],
+                    });
+                }
+            };
+            match (part.element, own) {
+                (Element::Capacitor { farads }, _) => {
+                    let c = farads.into_base();
+                    let ends = [(part.positive, c), (part.negative, -c)];
+                    for (row, c) in ends {
+                        add(row, part.positive, c);
+                        add(row, part.negative, -c);
+                    }
+                }
+                (Element::Inductor { henries }, Some(own)) => {
+                    let unit = system.sources[own - nodes].current_unit.into_base();
+                    add(own, own, -henries.into_base() * unit);
+                }
+                _ => (),
+            }
+        }
+
+        // Excitation: the constants of all sources, and the tones of one.
+        let mut constant = vec![0.; unknowns + 1];
+        let swept = match drive.kind {
+            Kind::Voltage => crate::SourceValue::Voltage(ElectricPotential::from_base(drive.dc)),
+            Kind::Current => crate::SourceValue::Current(ElectricCurrent::from_base(drive.dc)),
+        };
+        system
+            .rhs(circuit, Some(at), &mut constant)?
+            .update(swept, &mut constant)?;
+        let mut still = vec![0.; unknowns * modes];
+        for (row, value) in constant.iter().enumerate().skip(1) {
+            still[(row - 1) * modes] = *value;
+        }
+        let mut tones = vec![0.; unknowns * modes];
+        let part = &circuit.parts[at];
+        let ends = match driven {
+            Some(own) => [(own, 1.), (0, 0.)],
+            None => [(part.positive, -1.), (part.negative, 1.)],
+        };
+        for (tone, amplitude, phase) in &drive.tones {
+            let position = self.tones.iter().position(|known| known == tone);
+            let position = position.ok_or(MnaError::InvalidOptions)?;
+            let (sin, cos) = phase.sin_cos();
+            for (row, sign) in ends.into_iter().filter(|(row, _)| *row != 0) {
+                let to = &mut tones[(row - 1) * modes + 2 * position + 1..][..2];
+                to[0] += sign * amplitude * cos / units[row];
+                to[1] -= sign * amplitude * sin / units[row];
+            }
+        }
+
+        let mut x = vec![0.; unknowns * modes];
+        for (node, volts) in volts.iter().enumerate().take(nodes).skip(1) {
+            x[(node - 1) * modes] = *volts;
+        }
+        for (own, source) in system.sources.iter().enumerate() {
+            let name = circuit.part_names.get(source.part);
+            let mut known = probes.amperes.iter();
+            if let Some((_, i)) = known.find(|(known, _)| known.eq_ignore_ascii_case(name)) {
+                let unit = source.current_unit.into_base();
+                x[(nodes + own - 1) * modes] = i.into_base() / unit;
+            }
+        }
+
+        let mut order: Vec<[usize; 2]> = couplings(&open.diodes)
+            .chain(couplings(&open.bipolars))
+            .chain(couplings(&open.mosfets))
+            .chain(couplings(&open.power_mosfets))
+            .collect();
+        for source in &open.behaviorals {
+            for row in [source.plus, source.minus] {
+                order.extend(source.controls.iter().map(|column| [row, *column]));
+            }
+        }
+        let mut pairs = Vec::new();
+        let mut known = HashMap::new();
+        let order = order.into_iter().map(|pair| {
+            if pair.contains(&0) {
+                return NOWHERE;
+            }
+            *known.entry(pair).or_insert_with(|| {
+                pairs.push(pair);
+                pairs.len() - 1
+            })
+        });
+        let order = order.collect();
+        let speed = |tone: &[i32; D]| {
+            let parts = tone.iter().zip(fundamentals);
+            TAU * parts.map(|(k, f)| f64::from(*k) * f).sum::<f64>()
+        };
+        let equations = Equations {
+            open: &open,
+            leakage: options.leakage.into_base(),
+            nodes,
+            unknowns,
+            units,
+            linear,
+            pairs,
+            order,
+            speeds: self.tones.iter().map(speed).collect(),
+            modes,
+        };
+        let (iterations, aliasing) = self.newton(&equations, [&still, &tones], &mut x)?;
+
+        let index = (1..nodes).map(|node| (circuit.names.get(node).to_ascii_lowercase(), node - 1));
+        Ok(Spectrum {
+            tones: self.tones.clone(),
+            index: index.filter(|(name, _)| !name.is_empty()).collect(),
+            coefficients: x
+                .chunks_exact(modes)
+                .take(nodes - 1)
+                .map(<[f64]>::to_vec)
+                .collect(),
+            iterations,
+            aliasing,
+        })
+    }
+
+    /// Raise the tones from zero, and then refine the grid. Returns the iterations and what
+    /// folded tones leave.
+    fn newton(
+        &self,
+        equations: &Equations<'_, '_>,
+        [still, tones]: [&[f64]; 2],
+        x: &mut Vec<f64>,
+    ) -> Result<(usize, f64), NonlinearError> {
+        let tolerance = self.tolerance.into_base();
+        // Exact for cubic nonlinearities.
+        let mut side = 4 * self.order + 1;
+        let mut grid = Grid::new(&self.tones, side);
+        let mut solver = Solver {
+            equations,
+            matrix: equations.pattern()?,
+            factor: None,
+            scales: [vec![1.; x.len()], vec![1.; x.len()]],
+            sampled: Sampled {
+                volts: Vec::new(),
+                current: Vec::new(),
+                charge: Vec::new(),
+                slopes: [Vec::new(), Vec::new()],
+            },
+            iterations: 0,
+        };
+        let at = |level: f64| -> Vec<f64> {
+            let parts = still.iter().zip(tones);
+            parts.map(|(still, tone)| still + level * tone).collect()
+        };
+        let mut level = 0.;
+        let mut step = 0.25_f64;
+        while level < 1. {
+            let next = (level + step).min(1.);
+            let before = x.clone();
+            if solver.settle(&grid, &at(next), x, self.max_iterations, tolerance)? {
+                level = next;
+                step = (1.5 * step).min(1.);
+            } else {
+                *x = before;
+                step *= 0.5;
+                if step < 1e-4 {
+                    return Err(NonlinearError::Convergence {
+                        iterations: solver.iterations,
+                    });
+                }
+            }
+        }
+        let rhs = at(1.);
+        let limit = if D == 1 { 8192 } else { 128 };
+        let (mut least, mut stalls) = (f64::INFINITY, 0);
+        loop {
+            side *= 2;
+            let finer = Grid::new(&self.tones, side);
+            equations
+                .sample(&finer, x, &mut solver.sampled)
+                .ok_or(MnaError::Arithmetic)?;
+            let folded = equations.residual(&finer, x, &rhs, &solver.sampled);
+            // The change of the solution that the finer grid asks for.
+            let mut change = vec![0.; x.len()];
+            solver.correction(&folded, &mut change);
+            let size = largest(x);
+            let folded = if size > 0. {
+                largest(&change) / size
+            } else {
+                0.
+            };
+            // What finer grids do not lower is rounding. One may fail to by a symmetry.
+            stalls = if folded > 0.7 * least { stalls + 1 } else { 0 };
+            let enough = folded <= tolerance || stalls == 2;
+            if equations.pairs.is_empty() || enough || side > limit {
+                return Ok((solver.iterations, folded));
+            }
+            least = least.min(folded);
+            grid = finer;
+            if !solver.settle(&grid, &rhs, x, self.max_iterations, tolerance)? {
                 return Err(NonlinearError::Convergence {
-                    iterations: total_iters,
+                    iterations: solver.iterations,
                 });
             }
         }
     }
+}
 
-    let mut index = HashMap::new();
-    let mut coeffs = Vec::with_capacity(nodes - 1);
-    for node in 1..nodes {
-        index.insert(circuit.names.get(node).to_ascii_lowercase(), node - 1);
-        let base = (node - 1) * n_basis;
-        coeffs.push(x[base..base + n_basis].to_vec());
+/// Newton's method with the buffers that it keeps.
+struct Solver<'a, 'm> {
+    equations: &'a Equations<'a, 'm>,
+    matrix: Pattern,
+    factor: Option<Replay>,
+    scales: [Vec<f64>; 2],
+    sampled: Sampled,
+    iterations: usize,
+}
+
+impl Solver<'_, '_> {
+    /// Take the unbalance through the last factors into a change of the unknowns.
+    fn correction(&mut self, residual: &[f64], change: &mut [f64]) {
+        let [rows, columns] = &self.scales;
+        let scaled = residual.iter().zip(rows).map(|(value, row)| -value * row);
+        let scaled: Vec<f64> = scaled.collect();
+        if let Some(factor) = &mut self.factor {
+            factor.solve(&scaled, change);
+        }
+        for (value, column) in change.iter_mut().zip(columns) {
+            *value *= column;
+        }
     }
-    Ok(TwoToneHbPoint {
-        iterations: total_iters,
-        amp1_v: spec.amp1.into_base(),
-        tones,
-        index,
-        coeffs,
-    })
+
+    /// Solve the equations from `x`. False if this does not converge.
+    ///
+    /// A step is taken if the change that would follow with the same matrix is smaller, and the
+    /// last one is that within the tolerance. Neither depends on the units of the equations
+    /// (Deuflhard).
+    fn settle(
+        &mut self,
+        grid: &Grid,
+        rhs: &[f64],
+        x: &mut Vec<f64>,
+        max_iterations: usize,
+        tolerance: f64,
+    ) -> Result<bool, NonlinearError> {
+        let equations = self.equations;
+        if equations.sample(grid, x, &mut self.sampled).is_none() {
+            return Ok(false);
+        }
+        let mut residual = equations.residual(grid, x, rhs, &self.sampled);
+        let mut step = vec![0.; x.len()];
+        let mut following = step.clone();
+        let mut share = 1_f64;
+        for _ in 0..max_iterations.max(1) {
+            self.iterations += 1;
+            equations.fill(grid, &self.sampled, &mut self.matrix);
+            let [rows, columns] = &mut self.scales;
+            self.matrix.balance(rows, columns);
+            let kept = |factor: &mut Replay| factor.refresh(&self.matrix);
+            if !self.factor.as_mut().is_some_and(kept) {
+                self.factor = Some(Replay::new(&self.matrix)?);
+            }
+            self.correction(&residual, &mut step);
+            let size = largest(&step);
+            if !size.is_finite() {
+                return Ok(false);
+            }
+            share = (4. * share).min(1.);
+            let taken = loop {
+                let parts = x.iter().zip(&step);
+                let next: Vec<f64> = parts.map(|(x, step)| x + share * step).collect();
+                if equations.sample(grid, &next, &mut self.sampled).is_some() {
+                    let found = equations.residual(grid, &next, rhs, &self.sampled);
+                    self.correction(&found, &mut following);
+                    // Rounding may keep the change from falling once it is this small.
+                    let floor = share * size <= 16. * f64::EPSILON * largest(&next);
+                    if floor || largest(&following) <= (1. - 0.25 * share) * size {
+                        break Some((next, found));
+                    }
+                }
+                share *= 0.5;
+                if share < 1e-6 {
+                    break None;
+                }
+            };
+            let Some(taken) = taken else {
+                return Ok(false);
+            };
+            (*x, residual) = taken;
+            if size <= tolerance.max(16. * f64::EPSILON) * largest(x) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
