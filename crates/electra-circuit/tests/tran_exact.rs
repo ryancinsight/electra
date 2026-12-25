@@ -272,6 +272,22 @@ fn the_first_report_is_at_the_start_time() {
     }
 }
 
+/// A corner of a slope on an output, in a circuit whose currents hold still there while the
+/// voltages do not. The value is that of a run with a limit of 1e-9.
+#[test]
+fn a_corner_on_an_output_keeps_the_accuracy() {
+    let deck = "V1 c b PWL(0 0 4u 1.2683460987341366 6u 2.7838758910823804)\n\
+                G2 b a c b 4.831404002198937m\nC3 b c 1.1308525394707492n\n\
+                R4 a 0 5562.921320966564\nC5 a 0 0.1993896753126721n\n\
+                C6 b c 0.20262618062120964n\nF7 0 b V1 0.30008387125462654\n\
+                R8 0 c 109.60507173436216\nG9 c a b a 9.73486143413742m\n.tran 1u 7.5u";
+    let run = run(deck);
+    let sample = &run.samples[6];
+    assert!((sample.time.into_base() - 6e-6).abs() < 1e-18);
+    let (_, v) = sample.volts.iter().find(|(n, _)| **n == *"a").unwrap();
+    assert!((v.into_base() + 1.036_194_78).abs() < 1e-6, "{v:?}");
+}
+
 #[test]
 fn a_run_starts_with_the_charge_and_flux_of_a_circuit_raised_from_zero() {
     // No charge reached the node between the capacitors.
