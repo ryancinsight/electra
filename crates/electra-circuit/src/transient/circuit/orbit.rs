@@ -49,6 +49,10 @@ const CLOSED: f64 = 1e-9;
 const EXACT: f64 = 1e-14;
 /// Rounding of a state over a period, relative to the largest value that its energy allows.
 const ROUNDING: f64 = 1e-13;
+/// Longest Newton step, relative to the largest value that each state could take with the
+/// energy of the first period. A current that nothing limits grows by a little each period, and
+/// rounding alone turns that into a fixed point far beyond.
+const LEAP: f64 = 1e10;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -94,13 +98,14 @@ impl<const N: usize> Lap<'_, N> {
 
     /// Whether the orbit is as close as rounding allows. A state that should be zero holds
     /// the rounding of the others, which can change by its full size from lap to lap.
-    fn exhausted(&self, start: &[f64; N]) -> bool {
-        self.step(start).is_some_and(|step| {
-            let sizes = self.sizes[0].iter().zip(&self.sizes[1]);
-            let far = |(dx, (own, reach)): (&f64, (&f64, &f64))| {
-                dx.abs() > (CLOSED * own).max(ROUNDING * reach)
-            };
-            !step.iter().zip(sizes).any(far)
+    ///
+    /// Without a step, some state keeps every change, such as the voltage of a capacitor
+    /// without a path. All states must then hold still.
+    fn exhausted(&self, start: &[f64; N], step: Option<&[f64; N]>) -> bool {
+        let [own, reach] = &self.sizes;
+        (0..N).all(|i| match step {
+            Some(step) => step[i].abs() <= (CLOSED * own[i]).max(ROUNDING * reach[i]),
+            None => (self.end[i] - start[i]).abs() <= EXACT * own[i].max(reach[i]),
         })
     }
 }
@@ -112,7 +117,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Each step solves for the start state with the sensitivity of the end state,
     /// including the shift of every diode and current-limit event. Close to the
     /// solution the error squares each step, however slowly the circuit itself
-    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`].
+    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`]. So does a
+    /// circuit at rest that needs more than about 1e10 periods to settle, unless `start` is
+    /// closer.
     pub fn periodic(
         &self,
         pattern: &[(Conduction, Time)],
@@ -151,12 +158,15 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             lap => (start, lap?),
         };
         let mut free = 1;
+        let reach = self.within_reach();
         loop {
             if lap.closure <= EXACT {
                 break;
             }
             let mut next = None;
-            if let Some(step) = lap.step(&x) {
+            let near = |step: &[f64; STATES]| (0..STATES).all(|i| step[i].abs() <= LEAP * reach[i]);
+            let step = lap.step(&x).filter(near);
+            if let Some(step) = &step {
                 let mut part = 1.;
                 for _ in 0..6 {
                     let trial = std::array::from_fn(|i| x[i] + part * step[i]);
@@ -170,24 +180,29 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     part *= 0.5;
                 }
             }
-            (x, lap) = match next {
-                Some(next) => next,
-                None if lap.closure <= CLOSED || lap.exhausted(&x) => break,
-                None if free > LONGEST => return Err(CircuitError::Periodic),
-                // Far from the orbit the events change from lap to lap. Let the
-                // circuit settle by itself, longer each time. Steps that only seem to
-                // help in between do not shorten it again.
-                None => match self.settled(pattern, lap.end, free) {
-                    Ok(next) => {
-                        free *= 2;
-                        next
-                    }
-                    Err(_) if !rested => {
-                        rested = true;
-                        (rest, self.lap(pattern, rest)?)
-                    }
-                    Err(error) => return Err(error),
-                },
+            if let Some(next) = next {
+                (x, lap) = next;
+                continue;
+            }
+            if lap.closure <= CLOSED || lap.exhausted(&x, step.as_ref()) {
+                break;
+            }
+            if free > LONGEST {
+                return Err(CircuitError::Periodic);
+            }
+            // Far from the orbit the events change from lap to lap. Let the circuit settle by
+            // itself, longer each time. Steps that only seem to help in between do not
+            // shorten it again.
+            (x, lap) = match self.settled(pattern, lap.end, free) {
+                Ok(next) => {
+                    free *= 2;
+                    next
+                }
+                Err(_) if !rested => {
+                    rested = true;
+                    (rest, self.lap(pattern, rest)?)
+                }
+                Err(error) => return Err(error),
             };
         }
         Ok(Orbit {
