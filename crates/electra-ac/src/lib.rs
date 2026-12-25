@@ -14,6 +14,8 @@
 pub mod conductor;
 pub mod dielectric;
 mod error;
+pub mod eye;
+pub mod ibis;
 pub mod interconnect;
 mod ladder;
 pub mod magnetics;

@@ -856,3 +856,683 @@ fn part_current_nominal(part: &crate::Part) -> f64 {
         _ => 0.,
     }
 }
+
+/// Configuration for a two-tone intermodulation harmonic balance solve (`f1`, `f2`).
+#[derive(Clone, Debug)]
+pub struct TwoToneHbSpec {
+    /// First tone frequency `f1 > 0`.
+    pub f1: Frequency,
+    /// Second tone frequency `f2 > 0`.
+    pub f2: Frequency,
+    /// Maximum intermodulation diamond order `|k1| + |k2| <= max_order`.
+    pub max_order: usize,
+    /// Name of the driven independent voltage source (ASCII case-insensitive).
+    pub source: String,
+    /// DC offset voltage on `source`.
+    pub dc: ElectricPotential,
+    /// Peak amplitude of tone `f1`.
+    pub amp1: ElectricPotential,
+    /// Peak amplitude of tone `f2`.
+    pub amp2: ElectricPotential,
+    /// Maximum Newton iterations per continuation stage.
+    pub max_iterations: usize,
+    /// Relative residual convergence tolerance.
+    pub tolerance: Dimensionless,
+}
+
+/// Converged two-tone intermodulation harmonic balance solution.
+#[derive(Clone, Debug)]
+pub struct TwoToneHbPoint {
+    iterations: usize,
+    amp1_v: f64,
+    /// Canonical half-plane tones `(k1, k2)` after DC at index 0.
+    tones: Vec<(i32, i32)>,
+    index: HashMap<String, usize>,
+    coeffs: Vec<Vec<f64>>,
+}
+
+impl TwoToneHbPoint {
+    /// Total Newton iterations executed across continuation stages.
+    #[must_use]
+    pub fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    /// Complex phasor of `node` at intermodulation tone `(k1, k2)` (`k1*f1 + k2*f2`).
+    #[must_use]
+    pub fn tone(&self, node: &str, k1: i32, k2: i32) -> Option<ElectricPotential<Complex64>> {
+        let key = node.to_ascii_lowercase();
+        if key == "0" {
+            return Some(ElectricPotential::from_base(Complex64::new(0., 0.)));
+        }
+        let idx = *self.index.get(&key)?;
+        let c = &self.coeffs[idx];
+        if k1 == 0 && k2 == 0 {
+            return Some(ElectricPotential::from_base(Complex64::new(c[0], 0.)));
+        }
+        let (sk1, sk2, conj) = if k1 > 0 || (k1 == 0 && k2 > 0) {
+            (k1, k2, false)
+        } else {
+            (-k1, -k2, true)
+        };
+        let pos = self.tones.iter().position(|&t| t == (sk1, sk2))?;
+        let re = c[2 * pos + 1];
+        let im = -c[2 * pos + 2];
+        let z = if conj {
+            Complex64::new(re, -im)
+        } else {
+            Complex64::new(re, im)
+        };
+        Some(ElectricPotential::from_base(z))
+    }
+
+    fn mag(&self, node: &str, k1: i32, k2: i32) -> Option<f64> {
+        let z = self.tone(node, k1, k2)?.into_base();
+        let m = z.re.hypot(z.im);
+        (m > 0.).then_some(m)
+    }
+
+    /// Third-order intermodulation ratio `20 log10(|V(2,-1)| / |V(1,0)|)` in dBc.
+    #[must_use]
+    pub fn im3_db(&self, node: &str) -> Option<f64> {
+        let fund = self.mag(node, 1, 0)?;
+        let im3 = self.mag(node, 2, -1)?;
+        Some(20. * (im3 / fund).log10())
+    }
+
+    /// Output third-order intercept point `OIP3` in dBV.
+    #[must_use]
+    pub fn oip3_dbv(&self, node: &str) -> Option<f64> {
+        let fund = self.mag(node, 1, 0)?;
+        let im3 = self.mag(node, 2, -1)?;
+        let p_fund = 20. * fund.log10();
+        let p_im3 = 20. * im3.log10();
+        Some(p_fund + 0.5 * (p_fund - p_im3))
+    }
+
+    /// Input third-order intercept point `IIP3` in dBV (relative to `amp1`).
+    #[must_use]
+    pub fn iip3_dbv(&self, node: &str) -> Option<f64> {
+        if self.amp1_v <= 0. {
+            return None;
+        }
+        let fund = self.mag(node, 1, 0)?;
+        let im3 = self.mag(node, 2, -1)?;
+        let p_in = 20. * self.amp1_v.log10();
+        let delta = 20. * (fund / im3).log10();
+        Some(p_in + 0.5 * delta)
+    }
+}
+
+/// Execute two-tone diamond-grid harmonic balance around the converged DC operating point.
+pub(super) fn run_two_tone<'m>(
+    net: &NonlinearCircuit<'m>,
+    spec: &TwoToneHbSpec,
+    options: NewtonOptions,
+) -> Result<TwoToneHbPoint, NonlinearError> {
+    let f1 = spec.f1.into_base();
+    let f2 = spec.f2.into_base();
+    let tol = spec.tolerance.into_base();
+    if !(f1.is_finite() && f1 > 0. && f2.is_finite() && f2 > 0. && tol.is_finite() && tol > 0.) {
+        return Err(MnaError::InvalidOptions.into());
+    }
+    if spec.max_order == 0 {
+        return Err(NonlinearError::Source(
+            "two-tone harmonic balance requires max_order >= 1".into(),
+        ));
+    }
+    let w1 = TAU * f1;
+    let w2 = TAU * f2;
+    let k_max = spec.max_order as i32;
+
+    // Build canonical half-plane diamond tones {(k1, k2): |k1|+|k2| <= max_order}.
+    let mut tones = Vec::new();
+    for k1 in 0..=k_max {
+        for k2 in -k_max..=k_max {
+            if k1 == 0 && k2 <= 0 {
+                continue;
+            }
+            if k1.abs() + k2.abs() <= k_max {
+                tones.push((k1, k2));
+            }
+        }
+    }
+    let n_ac = tones.len();
+    let n_basis = 1 + 2 * n_ac;
+    let tone_omegas: Vec<f64> = tones
+        .iter()
+        .map(|&(k1, k2)| (k1 as f64) * w1 + (k2 as f64) * w2)
+        .collect();
+
+    // 2D uniform phase grid of size (2K+1) x (2K+1) ensures exact discrete orthogonality.
+    let g1 = 2 * spec.max_order + 1;
+    let n_grid = g1 * g1;
+    let inv_ng = 1. / (n_grid as f64);
+    let mut idft = vec![0.; n_grid * n_basis];
+    let mut dft = vec![0.; n_basis * n_grid];
+    for i in 0..g1 {
+        let th1 = TAU * (i as f64) / (g1 as f64);
+        for j in 0..g1 {
+            let th2 = TAU * (j as f64) / (g1 as f64);
+            let t = i * g1 + j;
+            idft[t * n_basis] = 1.;
+            dft[t] = inv_ng;
+            for (pos, &(k1, k2)) in tones.iter().enumerate() {
+                let (s, c) = ((k1 as f64) * th1 + (k2 as f64) * th2).sin_cos();
+                let mc = 2 * pos + 1;
+                let ms = 2 * pos + 2;
+                idft[t * n_basis + mc] = c;
+                idft[t * n_basis + ms] = s;
+                dft[mc * n_grid + t] = 2. * inv_ng * c;
+                dft[ms * n_grid + t] = 2. * inv_ng * s;
+            }
+        }
+    }
+
+    let dc = net.operating_point(options)?;
+    let dc_volts: Vec<f64> = dc
+        .linear
+        .probes
+        .volts
+        .iter()
+        .map(|(_, v)| v.into_base())
+        .collect();
+    let (open, open_volts) = net.net.open(&dc_volts).ok_or(MnaError::Arithmetic)?;
+    let circuit = &open.circuit;
+    let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
+    let nodes = system.node_count();
+    let order = system.dimension();
+    let m = order - 1;
+    let dim = m * n_basis;
+
+    let mut row_units = vec![1.; order];
+    let mut col_units = vec![1.; order];
+    for (node, unit) in row_units.iter_mut().enumerate().take(nodes).skip(1) {
+        *unit = system.unit(node);
+    }
+    for (branch, src) in system.sources.iter().enumerate() {
+        col_units[nodes + branch] = src.current_unit.into_base();
+    }
+
+    let mut g_map: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut c_map: HashMap<(usize, usize), f64> = HashMap::new();
+    system.coefficients(|row, col, val| {
+        if row != 0 && col != 0 {
+            *g_map.entry((row - 1, col - 1)).or_insert(0.) += val;
+        }
+    });
+    let mut next_branch = 0usize;
+    let mut part_branches = Vec::with_capacity(circuit.parts.len());
+    for part in &circuit.parts {
+        let br = circuit.voltage_output(part).then(|| {
+            let id = next_branch;
+            next_branch += 1;
+            id
+        });
+        part_branches.push(br);
+        match (part.element, br) {
+            (Element::Capacitor { farads }, _) => {
+                let c = farads.into_base();
+                for (r, col, sign) in [
+                    (part.positive, part.positive, 1.),
+                    (part.positive, part.negative, -1.),
+                    (part.negative, part.positive, -1.),
+                    (part.negative, part.negative, 1.),
+                ] {
+                    add_linear_entry(r, col, 0., sign * c, &row_units, &mut g_map, &mut c_map);
+                }
+            }
+            (Element::Inductor { henries }, Some(br)) => {
+                let at = nodes + br;
+                add_linear_entry(
+                    at,
+                    at,
+                    0.,
+                    -henries.into_base() * col_units[at],
+                    &row_units,
+                    &mut g_map,
+                    &mut c_map,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let src_idx = net
+        .net
+        .circuit
+        .part_names
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(&spec.source))
+        .ok_or_else(|| NonlinearError::Source(format!("{}: no such source", spec.source)))?;
+    let (Some(br_idx), true) = (
+        part_branches[src_idx],
+        matches!(circuit.parts[src_idx].element, Element::Voltage { .. }),
+    ) else {
+        return Err(NonlinearError::Source(format!(
+            "{}: two-tone HB requires an independent voltage source",
+            spec.source
+        )));
+    };
+    let pos_10 = tones
+        .iter()
+        .position(|&t| t == (1, 0))
+        .ok_or(MnaError::InvalidOptions)?;
+    let pos_01 = tones
+        .iter()
+        .position(|&t| t == (0, 1))
+        .ok_or(MnaError::InvalidOptions)?;
+
+    let mut b_dc = vec![0.; order];
+    let _ = system.rhs(circuit, None, &mut b_dc)?;
+    let mut rhs_dc = vec![0.; dim];
+    let mut rhs_ac = vec![0.; dim];
+    for r in 1..order {
+        rhs_dc[(r - 1) * n_basis] = b_dc[r];
+    }
+    let src_row = nodes + br_idx;
+    let src_u = row_units[src_row];
+    let src_base = (src_row - 1) * n_basis;
+    rhs_dc[src_base] = spec.dc.into_base() / src_u;
+    rhs_ac[src_base + 2 * pos_10 + 1] = spec.amp1.into_base() / src_u;
+    rhs_ac[src_base + 2 * pos_01 + 1] = spec.amp2.into_base() / src_u;
+
+    let mut x = vec![0.; dim];
+    for node in 1..nodes {
+        x[(node - 1) * n_basis] = open_volts[node];
+    }
+    for (br, src) in system.sources.iter().enumerate() {
+        let name = circuit.part_names.get(src.part);
+        if let Some((_, i)) = dc
+            .linear
+            .probes
+            .amperes
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            x[(nodes + br - 1) * n_basis] = i.into_base() / col_units[nodes + br];
+        }
+    }
+
+    let leakage = options.leakage.into_base();
+    let mut nl_couplings: HashMap<(usize, usize), ()> = HashMap::new();
+    let add_pair = |r: usize, c: usize, map: &mut HashMap<(usize, usize), ()>| {
+        if r != 0 && c != 0 {
+            map.insert((r - 1, c - 1), ());
+        }
+    };
+    for d in &open.diodes {
+        for &r in &d.nodes {
+            for &c in &d.nodes {
+                add_pair(r, c, &mut nl_couplings);
+            }
+        }
+    }
+    for b in &open.bipolars {
+        for &r in &b.nodes {
+            for &c in &b.nodes {
+                add_pair(r, c, &mut nl_couplings);
+            }
+        }
+    }
+    for mdev in &open.mosfets {
+        for &r in &mdev.nodes {
+            for &c in &mdev.nodes {
+                add_pair(r, c, &mut nl_couplings);
+            }
+        }
+    }
+    for p in &open.power_mosfets {
+        for &r in &p.nodes {
+            for &c in &p.nodes {
+                add_pair(r, c, &mut nl_couplings);
+            }
+        }
+    }
+    for bev in &open.behaviorals {
+        for r in [bev.plus, bev.minus] {
+            for &c in &bev.controls {
+                add_pair(r, c, &mut nl_couplings);
+            }
+        }
+    }
+
+    let mut row_cols: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for &(r, c) in g_map.keys().chain(c_map.keys()).chain(nl_couplings.keys()) {
+        row_cols[r].push(c);
+    }
+    for cols in &mut row_cols {
+        cols.sort_unstable();
+        cols.dedup();
+    }
+    let mut j_entries = Vec::new();
+    for (r, cols) in row_cols.iter().enumerate() {
+        for &c in cols {
+            for m1 in 0..n_basis {
+                for m2 in 0..n_basis {
+                    if nl_couplings.contains_key(&(r, c))
+                        || (m1 == m2 && g_map.contains_key(&(r, c)))
+                        || (c_map.contains_key(&(r, c)) && couple_dt(m1, m2))
+                    {
+                        j_entries.push((r * n_basis + m1, c * n_basis + m2));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut v_time = vec![vec![0.; order]; n_grid];
+    let mut i_time = vec![vec![0.; order]; n_grid];
+    let mut q_time = vec![vec![0.; order]; n_grid];
+    let mut g_time = vec![Vec::new(); n_grid];
+    let mut c_time = vec![Vec::new(); n_grid];
+    let mut rhs = vec![0.; dim];
+
+    type EvalOut = (Vec<f64>, HashMap<(usize, usize), f64>);
+    let eval_res_jac = |xv: &[f64],
+                        rhs: &[f64],
+                        want_jac: bool,
+                        v_time: &mut [Vec<f64>],
+                        i_time: &mut [Vec<f64>],
+                        q_time: &mut [Vec<f64>],
+                        g_time: &mut [Vec<(usize, usize, f64)>],
+                        c_time: &mut [Vec<(usize, usize, f64)>]|
+     -> Option<EvalOut> {
+        for t in 0..n_grid {
+            v_time[t].fill(0.);
+            i_time[t].fill(0.);
+            q_time[t].fill(0.);
+            g_time[t].clear();
+            c_time[t].clear();
+            for u in 0..m {
+                let mut val = 0.;
+                for k in 0..n_basis {
+                    val += idft[t * n_basis + k] * xv[u * n_basis + k];
+                }
+                v_time[t][u + 1] = val;
+            }
+            eval_device_sample(
+                &open.diodes,
+                &v_time[t],
+                leakage,
+                &mut i_time[t],
+                &mut q_time[t],
+                &mut g_time[t],
+                &mut c_time[t],
+            )?;
+            eval_device_sample(
+                &open.bipolars,
+                &v_time[t],
+                leakage,
+                &mut i_time[t],
+                &mut q_time[t],
+                &mut g_time[t],
+                &mut c_time[t],
+            )?;
+            eval_device_sample(
+                &open.mosfets,
+                &v_time[t],
+                leakage,
+                &mut i_time[t],
+                &mut q_time[t],
+                &mut g_time[t],
+                &mut c_time[t],
+            )?;
+            eval_device_sample(
+                &open.power_mosfets,
+                &v_time[t],
+                leakage,
+                &mut i_time[t],
+                &mut q_time[t],
+                &mut g_time[t],
+                &mut c_time[t],
+            )?;
+            for bev in &open.behaviorals {
+                let ctrl: Vec<f64> = bev.controls.iter().map(|&node| v_time[t][node]).collect();
+                let (val, grad) = bev.expr.eval_with_grad(&ctrl)?;
+                if bev.plus != 0 {
+                    i_time[t][bev.plus] += val;
+                }
+                if bev.minus != 0 {
+                    i_time[t][bev.minus] -= val;
+                }
+                for (&col, &g) in bev.controls.iter().zip(&grad) {
+                    if col == 0 {
+                        continue;
+                    }
+                    if bev.plus != 0 {
+                        g_time[t].push((bev.plus - 1, col - 1, g));
+                    }
+                    if bev.minus != 0 {
+                        g_time[t].push((bev.minus - 1, col - 1, -g));
+                    }
+                }
+            }
+        }
+
+        let mut res: Vec<f64> = rhs.iter().map(|&v| -v).collect();
+        for (&(r, c), &g) in &g_map {
+            for k in 0..n_basis {
+                res[r * n_basis + k] += g * xv[c * n_basis + k];
+            }
+        }
+        for (&(r, c), &cap) in &c_map {
+            for (pos, &wk) in tone_omegas.iter().enumerate() {
+                let kw = wk * cap;
+                let mc = 2 * pos + 1;
+                let ms = 2 * pos + 2;
+                res[r * n_basis + mc] += kw * xv[c * n_basis + ms];
+                res[r * n_basis + ms] -= kw * xv[c * n_basis + mc];
+            }
+        }
+        let mut q_freq = vec![0.; n_basis];
+        for r in 0..m {
+            let u = row_units[r + 1];
+            for (k, qf_k) in q_freq.iter_mut().enumerate() {
+                let mut isum = 0.;
+                let mut qsum = 0.;
+                for t in 0..n_grid {
+                    let w = dft[k * n_grid + t];
+                    isum += w * i_time[t][r + 1];
+                    qsum += w * q_time[t][r + 1];
+                }
+                res[r * n_basis + k] += isum / u;
+                *qf_k = qsum / u;
+            }
+            for (pos, &wk) in tone_omegas.iter().enumerate() {
+                let mc = 2 * pos + 1;
+                let ms = 2 * pos + 2;
+                res[r * n_basis + mc] += wk * q_freq[ms];
+                res[r * n_basis + ms] -= wk * q_freq[mc];
+            }
+        }
+
+        let mut jac = HashMap::new();
+        if want_jac {
+            for (&(r, c), &g) in &g_map {
+                for k in 0..n_basis {
+                    *jac.entry((r * n_basis + k, c * n_basis + k)).or_insert(0.) += g;
+                }
+            }
+            for (&(r, c), &cap) in &c_map {
+                for (pos, &wk) in tone_omegas.iter().enumerate() {
+                    let kw = wk * cap;
+                    let mc = 2 * pos + 1;
+                    let ms = 2 * pos + 2;
+                    *jac.entry((r * n_basis + mc, c * n_basis + ms))
+                        .or_insert(0.) += kw;
+                    *jac.entry((r * n_basis + ms, c * n_basis + mc))
+                        .or_insert(0.) -= kw;
+                }
+            }
+            let mut g_blk: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
+            let mut c_blk: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
+            for t in 0..n_grid {
+                for &(r, c, g) in &g_time[t] {
+                    g_blk.entry((r, c)).or_insert_with(|| vec![0.; n_grid])[t] +=
+                        g / row_units[r + 1];
+                }
+                for &(r, c, cap) in &c_time[t] {
+                    c_blk.entry((r, c)).or_insert_with(|| vec![0.; n_grid])[t] +=
+                        cap / row_units[r + 1];
+                }
+            }
+            for ((r, c), gt) in g_blk {
+                for m1 in 0..n_basis {
+                    for m2 in 0..n_basis {
+                        let mut sum = 0.;
+                        for (t, &gt_t) in gt.iter().enumerate() {
+                            sum += dft[m1 * n_grid + t] * gt_t * idft[t * n_basis + m2];
+                        }
+                        if sum != 0. {
+                            *jac.entry((r * n_basis + m1, c * n_basis + m2))
+                                .or_insert(0.) += sum;
+                        }
+                    }
+                }
+            }
+            for ((r, c), ct) in c_blk {
+                let mut qf = vec![0.; n_basis];
+                for m2 in 0..n_basis {
+                    for (k, qf_k) in qf.iter_mut().enumerate() {
+                        let mut sum = 0.;
+                        for (t, &ct_t) in ct.iter().enumerate() {
+                            sum += dft[k * n_grid + t] * ct_t * idft[t * n_basis + m2];
+                        }
+                        *qf_k = sum;
+                    }
+                    for (pos, &wk) in tone_omegas.iter().enumerate() {
+                        let mc = 2 * pos + 1;
+                        let ms = 2 * pos + 2;
+                        let ec = wk * qf[ms];
+                        let es = -wk * qf[mc];
+                        if ec != 0. {
+                            *jac.entry((r * n_basis + mc, c * n_basis + m2))
+                                .or_insert(0.) += ec;
+                        }
+                        if es != 0. {
+                            *jac.entry((r * n_basis + ms, c * n_basis + m2))
+                                .or_insert(0.) += es;
+                        }
+                    }
+                }
+            }
+        }
+        Some((res, jac))
+    };
+
+    let mut pattern = Pattern::new(dim, |add| {
+        for &(r, c) in &j_entries {
+            add(r, c);
+        }
+    })?;
+    let mut factor: Option<Replay> = None;
+    let mut saved_x = x.clone();
+    let mut step = vec![0.; dim];
+    let mut alpha = 0.;
+    let mut d_alpha = 0.25_f64;
+    let mut total_iters = 0usize;
+    let max_per_stage = spec.max_iterations.max(1);
+
+    while alpha < 1. {
+        let next = (alpha + d_alpha).min(1.);
+        for i in 0..dim {
+            rhs[i] = rhs_dc[i] + next * rhs_ac[i];
+        }
+        let rhs_norm = rhs.iter().fold(1_f64, |m, v| m.max(v.abs()));
+        let mut converged = false;
+        for _ in 0..max_per_stage {
+            total_iters += 1;
+            let Some((res, jac)) = eval_res_jac(
+                &x,
+                &rhs,
+                true,
+                &mut v_time,
+                &mut i_time,
+                &mut q_time,
+                &mut g_time,
+                &mut c_time,
+            ) else {
+                break;
+            };
+            let res_norm = res.iter().fold(0_f64, |m, v| m.max(v.abs()));
+            if res_norm <= tol * rhs_norm {
+                converged = true;
+                break;
+            }
+            pattern.clear();
+            for &(r, c) in &j_entries {
+                pattern.add(jac.get(&(r, c)).copied().unwrap_or(0.));
+            }
+            let reused = factor.as_mut().is_some_and(|f| f.refresh(&pattern));
+            if !reused {
+                factor = Some(Replay::new(&pattern)?);
+            }
+            let neg_res: Vec<f64> = res.iter().map(|v| -*v).collect();
+            if let Some(f) = &mut factor {
+                f.solve(&neg_res, &mut step);
+            }
+            if !step.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            let mut lam = 1.;
+            let mut accepted = false;
+            for _ in 0..16 {
+                let cand: Vec<f64> = x
+                    .iter()
+                    .zip(&step)
+                    .map(|(&xi, &di)| xi + lam * di)
+                    .collect();
+                if let Some((cand_res, _)) = eval_res_jac(
+                    &cand,
+                    &rhs,
+                    false,
+                    &mut v_time,
+                    &mut i_time,
+                    &mut q_time,
+                    &mut g_time,
+                    &mut c_time,
+                ) {
+                    let cand_norm = cand_res.iter().fold(0_f64, |m, v| m.max(v.abs()));
+                    if cand_norm < res_norm || cand_norm <= tol * rhs_norm {
+                        x = cand;
+                        accepted = true;
+                        break;
+                    }
+                }
+                lam *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+        }
+        if converged {
+            alpha = next;
+            saved_x.copy_from_slice(&x);
+            d_alpha = (d_alpha * 1.5).min(1.);
+        } else {
+            x.copy_from_slice(&saved_x);
+            d_alpha *= 0.5;
+            if d_alpha < 1e-4 {
+                return Err(NonlinearError::Convergence {
+                    iterations: total_iters,
+                });
+            }
+        }
+    }
+
+    let mut index = HashMap::new();
+    let mut coeffs = Vec::with_capacity(nodes - 1);
+    for node in 1..nodes {
+        index.insert(circuit.names.get(node).to_ascii_lowercase(), node - 1);
+        let base = (node - 1) * n_basis;
+        coeffs.push(x[base..base + n_basis].to_vec());
+    }
+    Ok(TwoToneHbPoint {
+        iterations: total_iters,
+        amp1_v: spec.amp1.into_base(),
+        tones,
+        index,
+        coeffs,
+    })
+}
