@@ -10,9 +10,9 @@ For via length `h`, drill diameter `d`, plating `t`, center spacing `D`, and res
 
 The first expression uses the exact copper area of a barrel whose plating covers the wall of the drilled hole. An earlier version used the thin-wall area `πdt`, which made the resistance 10 % too low for the 0.20 mm drill. The ranking did not change. In the second expression, the cited round-wire relation uses conductor radius `a` and `D/(2a)`; this fixture equates `2a` with the plated-hole drill diameter. NASA's *2-Wire Transmission Line Parameters*, pages 45–46, gives the quasi-static relation and defines `D` as center spacing and `a` as radius ([NASA Technical Reports Server](https://ntrs.nasa.gov/citations/20230007845)).
 
-Each connection pair adds its resistance and inductance to the capacitor's ESR and ESL. The existing complex [`CapacitorBank`](../../crates/electra-ac/src/pdn/mod.rs) evaluates those branches in parallel; the feed pair is then added in series. The feed pair uses the exact impedance of a round tube, [`Tube::outer_impedance`](../conductor-loss.md), with its skin effect and the field inside the copper. For the 0.20 mm drill the skin effect raises the resistance by 6 % at 10 MHz and by a factor of 2.8 at 100 MHz, where the reactance is still 68 times larger. The capacitor model has constant values, so the pairs of the capacitors add `Rpair` and `Lpair`. The test independently integrates the field through the plating, forms each branch reciprocal with rectangular arithmetic, and checks both real and imaginary impedance at all 117 candidate-frequency points.
+Each capacitor is in series with its own connection pair, as a [`PlacedCapacitor`](../../crates/electra-board-field/src/pdn.rs) branch. The complex [`CapacitorBank`](../../crates/electra-ac/src/pdn/mod.rs) evaluates those branches in parallel; the feed pair is then added in series. Every pair uses the exact impedance of a round tube, [`Tube::outer_impedance`](../conductor-loss.md), with its skin effect and the field inside the copper. For the 0.20 mm drill the skin effect raises the resistance by 6 % at 10 MHz and by a factor of 2.8 at 100 MHz, where the reactance is still 68 times larger. The test independently integrates the field through the plating, forms each branch reciprocal with rectangular arithmetic, and checks both real and imaginary impedance at all 117 candidate-frequency points.
 
-This is an analytic comparison of ideal straight, round, nonmagnetic conductors. It omits plane spreading impedance, pad and antipad fields, mutual coupling, dielectric dispersion, the proximity effect between the vias, the skin effect in the capacitor vias, mounting-pad inductance beyond the declared component ESL, fabrication tolerance, and temperature change. The sampled minimum is reported as a grid-resonance estimate, not an extracted continuous resonance. A manufactured stack-up needs field extraction and calibrated measurements before the result supports hardware limits.
+This is an analytic comparison of ideal straight, round, nonmagnetic conductors. It omits plane spreading impedance, pad and antipad fields, mutual coupling, dielectric dispersion, the proximity effect between the vias, mounting-pad inductance beyond the declared component ESL, fabrication tolerance, and temperature change. The sampled minimum is reported as a grid-resonance estimate, not an extracted continuous resonance. A manufactured stack-up needs field extraction and calibrated measurements before the result supports hardware limits.
 
 ## Results
 
@@ -20,30 +20,30 @@ The minimax score is the largest sampled `|Z|/80 mΩ`; lower is better. All nine
 
 | Rank | Candidate | Worst ratio | Largest excess (Ω) | Worst frequency | Grid minimum (Ω) | Minimum frequency | Budget |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 1 | moderate / bulk-local | 19.6983 | 1.49586 | 10 kHz | 0.0299889 | 1 MHz | 2 parts, 6 vias |
-| 2 | compact / bulk-local | 19.6984 | 1.49587 | 10 kHz | 0.0274767 | 1 MHz | 2 parts, 6 vias |
-| 3 | fixed / bulk-local | 20.2303 | 1.53843 | 100 MHz | 0.0309680 | 1 MHz | 2 parts, 6 vias |
-| 4 | fixed / wideband | 40.4343 | 3.15475 | 10 kHz | 0.0286097 | 1 MHz | 2 parts, 6 vias |
-| 5 | moderate / wideband | 40.4348 | 3.15479 | 10 kHz | 0.0303107 | 1 MHz | 2 parts, 6 vias |
-| 6 | compact / wideband | 40.4352 | 3.15481 | 10 kHz | 0.0275201 | 2 MHz | 2 parts, 6 vias |
-| 7 | fixed / midband | 74.5088 | 5.88071 | 10 kHz | 0.0232314 | 2 MHz | 2 parts, 6 vias |
-| 8 | moderate / midband | 74.5093 | 5.88074 | 10 kHz | 0.0212566 | 2 MHz | 2 parts, 6 vias |
-| 9 | compact / midband | 74.5097 | 5.88078 | 10 kHz | 0.0204204 | 2 MHz | 2 parts, 6 vias |
+| 1 | moderate / bulk-local | 19.6982 | 1.49586 | 10 kHz | 0.0300406 | 1 MHz | 2 parts, 6 vias |
+| 2 | compact / bulk-local | 19.6984 | 1.49587 | 10 kHz | 0.0274852 | 1 MHz | 2 parts, 6 vias |
+| 3 | fixed / bulk-local | 20.3164 | 1.54531 | 100 MHz | 0.0310548 | 1 MHz | 2 parts, 6 vias |
+| 4 | fixed / wideband | 40.4343 | 3.15474 | 10 kHz | 0.0285322 | 1 MHz | 2 parts, 6 vias |
+| 5 | moderate / wideband | 40.4348 | 3.15478 | 10 kHz | 0.0302036 | 1 MHz | 2 parts, 6 vias |
+| 6 | compact / wideband | 40.4352 | 3.15481 | 10 kHz | 0.0277343 | 2 MHz | 2 parts, 6 vias |
+| 7 | fixed / midband | 74.5088 | 5.88070 | 10 kHz | 0.0234682 | 2 MHz | 2 parts, 6 vias |
+| 8 | moderate / midband | 74.5093 | 5.88074 | 10 kHz | 0.0213463 | 2 MHz | 2 parts, 6 vias |
+| 9 | compact / midband | 74.5097 | 5.88078 | 10 kHz | 0.0203467 | 2 MHz | 2 parts, 6 vias |
 
 The selected joint trace and optimized fixed-via control are shown at every declared frequency. Values are impedance magnitude in Ω; the executable test also checks both quadratures.
 
 | Frequency | Joint moderate / bulk-local | Fixed / bulk-local |
 |---:|---:|---:|
-| 10 kHz | 1.575862 | 1.575820 |
-| 20 kHz | 0.788038 | 0.787953 |
-| 50 kHz | 0.315514 | 0.315304 |
-| 100 kHz | 0.158299 | 0.157885 |
-| 200 kHz | 0.080299 | 0.079515 |
-| 500 kHz | 0.036368 | 0.035176 |
-| 1 MHz | 0.029989 | 0.030968 |
-| 2 MHz | 0.045259 | 0.052154 |
-| 5 MHz | 0.120256 | 0.148184 |
-| 10 MHz | 0.115441 | 0.113790 |
-| 20 MHz | 0.236340 | 0.301177 |
-| 50 MHz | 0.644374 | 0.805057 |
-| 100 MHz | 1.297293 | 1.618426 |
+| 10 kHz | 1.575860 | 1.575818 |
+| 20 kHz | 0.788032 | 0.787948 |
+| 50 kHz | 0.315501 | 0.315291 |
+| 100 kHz | 0.158274 | 0.157859 |
+| 200 kHz | 0.080251 | 0.079466 |
+| 500 kHz | 0.036293 | 0.035107 |
+| 1 MHz | 0.030041 | 0.031055 |
+| 2 MHz | 0.045701 | 0.052636 |
+| 5 MHz | 0.122397 | 0.150596 |
+| 10 MHz | 0.112538 | 0.113741 |
+| 20 MHz | 0.239107 | 0.303874 |
+| 50 MHz | 0.649379 | 0.809999 |
+| 100 MHz | 1.304248 | 1.625312 |

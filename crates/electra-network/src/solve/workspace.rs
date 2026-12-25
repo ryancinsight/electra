@@ -228,10 +228,10 @@ where
         let mut progress = Progress::default();
         let mut margin = MARGIN;
         while sweeps < options.max_sweeps {
-            let done = |residual: &[Si<F>]| {
+            let done = |residual: &[Si<F>], unit: f64| {
                 residual.iter().zip(scales.iter()).all(|(r, &scale)| {
                     let limit = options.absolute + scale * options.relative;
-                    r.as_base().abs() <= margin * limit.as_base()
+                    r.as_base().abs() * unit <= margin * limit.as_base()
                 })
             };
             let budget = options.max_sweeps - sweeps;
