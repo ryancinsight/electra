@@ -372,9 +372,9 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
 
     // 3. Invalid TranSpec via transient_with.
     let bad_spec = TranSpec {
-        step: -1e-6,
-        stop: 1e-3,
-        start: 0.,
+        step: Time::from_base(-1e-6),
+        stop: Time::from_base(1e-3),
+        start: Time::from_base(0.),
         max_step: None,
     };
     assert!(
@@ -384,9 +384,9 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
 
     // Such small errors are below the rounding, so no step would pass.
     let spec = TranSpec {
-        step: 1e-6,
-        stop: 1e-3,
-        start: 0.,
+        step: Time::from_base(1e-6),
+        stop: Time::from_base(1e-3),
+        start: Time::from_base(0.),
         max_step: None,
     };
     for accuracy in [

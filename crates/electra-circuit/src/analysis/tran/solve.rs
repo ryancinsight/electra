@@ -148,7 +148,7 @@ impl Circuit {
     /// Run the deck's `.tran` request by trapezoidal (with Backward-Euler
     /// discontinuity alignment) integration. See the module documentation for the regime.
     pub fn transient(&self) -> Result<Transient, TranError> {
-        let spec = self.tran.ok_or(TranError::MissingDirective)?;
+        let spec = self.tran.ok_or(TranError::MissingDirective)?.seconds();
         let system = System::new(self);
         let defaults = Defaults {
             edge: spec.step,

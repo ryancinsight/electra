@@ -63,9 +63,9 @@ fn compare<const N: usize, const M: usize>(
 ) -> [f64; N] {
     let reference: Vec<[f64; M]> = rows(reference).collect();
     let spec = TranSpec {
-        step: reference[1][0],
-        stop: reference[reference.len() - 1][0],
-        start: 0.,
+        step: electra_circuit::Time::from_base(reference[1][0]),
+        stop: electra_circuit::Time::from_base(reference[reference.len() - 1][0]),
+        start: electra_circuit::Time::from_base(0.),
         max_step: None,
     };
     let run = net
@@ -171,10 +171,10 @@ fn emitter_stage_in_short_steps() {
     let mut net = NonlinearCircuit::new(linear(deck!("emitter.cir")));
     net.bipolar("Q1", ["out", "base", "lead"], &part).unwrap();
     let spec = TranSpec {
-        step: 20e-9,
-        stop: 2e-6,
-        start: 1.5e-6,
-        max_step: Some(1.25e-9),
+        step: electra_circuit::Time::from_base(20e-9),
+        stop: electra_circuit::Time::from_base(2e-6),
+        start: electra_circuit::Time::from_base(1.5e-6),
+        max_step: Some(electra_circuit::Time::from_base(1.25e-9)),
     };
     let run = net.transient_with(spec, newton(1e-15)).unwrap();
     assert_eq!(run.samples.len(), 26);
@@ -326,9 +326,9 @@ LL supply tap 20u
 M tap gate 0
 D tap supply";
     let spec = TranSpec {
-        step: 20e-9,
-        stop: 1.4e-6,
-        start: 0.,
+        step: electra_circuit::Time::from_base(20e-9),
+        stop: electra_circuit::Time::from_base(1.4e-6),
+        start: electra_circuit::Time::from_base(0.),
         max_step: None,
     };
     let runs = [(Polarity::N, 1.), (Polarity::P, -1.)].map(|(polarity, sign)| {

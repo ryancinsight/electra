@@ -10,7 +10,7 @@ use super::circuit::Open;
 use super::solve::{Iterate, Motion, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
-use crate::analysis::tran::{TranSample, TranSpec, Transient, collect_breakpoints};
+use crate::analysis::tran::{Seconds, TranSample, TranSpec, Transient, collect_breakpoints};
 use crate::device::Controlled;
 use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
@@ -243,7 +243,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         stores: Vec<Store>,
         waves: Vec<Wave<'w>>,
         [volts, amperes]: [&[f64]; 2],
-        spec: TranSpec,
+        spec: Seconds,
         options: NewtonOptions,
         accuracy: [f64; 3],
     ) -> Result<Self, NonlinearError> {
@@ -597,7 +597,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
 }
 
 /// Longest step: a whole fraction of the time between two outputs.
-fn longest(spec: TranSpec) -> f64 {
+fn longest(spec: Seconds) -> f64 {
     let ratio = spec.step / spec.internal_step();
     spec.step / (ratio * (1. - 1e-12)).ceil().max(1.)
 }
@@ -612,7 +612,7 @@ struct Target {
 }
 
 /// Outputs and corners in their order, with those that are closer than `close` as one.
-fn targets(circuit: &Circuit, spec: TranSpec, defaults: Defaults, close: f64) -> Vec<Target> {
+fn targets(circuit: &Circuit, spec: Seconds, defaults: Defaults, close: f64) -> Vec<Target> {
     let outputs = (spec.stop / spec.step * (1. + 1e-12)).floor() as u64;
     let grid = (1..=outputs).map(|k| (k as f64 * spec.step).min(spec.stop));
     let rest = (spec.stop - outputs as f64 * spec.step > close).then_some(spec.stop);
@@ -650,6 +650,7 @@ pub(super) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<Transient, NonlinearError> {
+    let spec = spec.seconds();
     let sizes = [spec.step, spec.stop, spec.internal_step()];
     if !(sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start)) {
         return Err(MnaError::InvalidOptions.into());
