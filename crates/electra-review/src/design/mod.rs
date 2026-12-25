@@ -344,7 +344,8 @@ impl Part {
             || named(&["B", "BASE"]) && named(&["E", "EMITTER"]);
         self.kind = match letters.to_ascii_uppercase().as_str() {
             // Older designs use letters such as K for connectors, and M is a motor or a transistor.
-            _ if drawn.starts_with("CONN") => Kind::Connector,
+            _ if drawn.starts_with("TESTPOINT") => Kind::Point,
+            _ if library.starts_with("CONN") || drawn.starts_with("CONN") => Kind::Connector,
             "R" if two => Kind::Passive(Passive::Resistor),
             "C" if two => Kind::Passive(Passive::Capacitor),
             "L" if two => Kind::Passive(Passive::Inductor),
@@ -403,10 +404,18 @@ impl Part {
 
     /// Whether its value follows the temperature or the voltage.
     pub(crate) fn varies(&self) -> bool {
-        let words = ["NTC", "PTC", "THERMISTOR", "VARISTOR", "PHOTO"];
+        let kinds = ["NTC", "PTC", "THERMISTOR", "VARISTOR", "PHOTO"];
         self.remarks
             .iter()
-            .any(|remark| words.iter().any(|word| remark.contains(word)))
+            .flat_map(|remark| remark.split(|c: char| !c.is_ascii_alphanumeric()))
+            .any(|word| kinds.iter().any(|kind| word.starts_with(kind)))
+    }
+
+    /// Words of its value or drawing that a part of another value would have to keep.
+    pub(crate) fn marks(&self) -> impl Iterator<Item = &String> {
+        // The others are ratings: those in fields, and a drift such as `100PPM`.
+        let rating = |remark: &str| remark.contains('=') || remark.ends_with("PPM");
+        self.remarks.iter().filter(move |remark| !rating(remark))
     }
 
     /// Whether it is a capacitor of any kind, also one with more than two pins.

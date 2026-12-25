@@ -1,4 +1,5 @@
 //! Values that differ without a need, and values that nobody makes.
+use super::lines::rated;
 use super::{Grade, Groups, Rule, Source, Subject, active, shown, some};
 use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive, Pin};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
@@ -286,7 +287,7 @@ fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<F
         Passive::Inductor => "inductors",
     };
     let message = format!(
-        "The {what} in {} have {} values: {}.",
+        "The {what} in {} with the same ratings have {} values: {}.",
         if group.footprint.is_empty() {
             "an unnamed footprint"
         } else {
@@ -325,6 +326,16 @@ fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<F
     let mut finding = subject.finding(&NEAR, (Level::Note, verdict), &parts, &[], message, advice);
     if !stated {
         finding = finding.because("allowed factor", Measure::count(FREEDOM as usize), basis);
+    }
+    let numbered = |id: &PartId| {
+        let part = subject.design.part(*id);
+        part.number.is_some() && !rated(part)
+    };
+    if !stated && parts.iter().any(numbered) {
+        finding = finding.assuming(
+            "the part numbers stand for nothing else that these places need",
+            "not all of their ratings are in the schematic",
+        );
     }
     Some(finding.gain(
         "order lines",

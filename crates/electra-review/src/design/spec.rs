@@ -118,10 +118,8 @@ impl Dielectric {
     }
     /// Place in a part number that spells out a dielectric.
     pub(super) fn spelled(upper: &str) -> Option<(usize, Self)> {
-        let named = DIELECTRICS.iter().filter(|row| row.0.len() == 3);
-        named
-            .filter_map(|row| Some((upper.find(row.0)?, row.1)))
-            .next()
+        let mut rows = DIELECTRICS.iter();
+        rows.find_map(|row| Some((upper.find(row.0)?, row.1)))
     }
     /// Whether the value falls with the voltage across it.
     #[must_use]

@@ -57,7 +57,7 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
 }
 
 fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
-    let mut pulls: Vec<(PartId, NetId, ElectricalImpedance)> = Vec::new();
+    let mut pulls: Vec<Pull> = Vec::new();
     let mut devices: Vec<PartId> = Vec::new();
     let mut plug = false;
     let mut settled = true;
@@ -114,11 +114,7 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
         );
     }
     let parts: Vec<PartId> = pulls.iter().map(|(id, ..)| *id).collect();
-    let siemens: f64 = pulls.iter().map(|(.., r)| r.into_base().recip()).sum();
-    if !siemens.is_finite() {
-        return None;
-    }
-    let total = ElectricalImpedance::from_base(siemens.recip());
+    let total = parallel(pulls.iter())?;
     let supply = pulls[0].1;
     if let Some(finding) = split(subject, nets, &pulls) {
         return Some(finding);
@@ -141,11 +137,13 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
         .iter()
         .map(|(.., r)| r.into_base())
         .fold(f64::INFINITY, f64::min);
-    let parts: Vec<PartId> = pulls
-        .iter()
-        .filter(|(.., r)| r.into_base() < 10. * strongest)
-        .map(|(id, ..)| *id)
-        .collect();
+    let even = || {
+        pulls
+            .iter()
+            .filter(|(.., r)| r.into_base() < 10. * strongest)
+    };
+    let parts: Vec<PartId> = even().map(|(id, ..)| *id).collect();
+    let total = parallel(even())?;
     if parts.len() > 1 {
         let message = format!(
             "{name} has {} pull-up resistors, {}, together {}.",
@@ -176,19 +174,32 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
     None
 }
 
-/// Finding for a line with pull-ups to supplies of different voltages.
-fn split(
-    subject: &Subject<'_>,
-    nets: &[NetId],
-    pulls: &[(PartId, NetId, ElectricalImpedance)],
-) -> Option<Finding> {
-    let most = |net: NetId| subject.volts(net).map(|(range, basis)| (range[1], basis));
+/// Resistor of a line with its supply and value.
+type Pull = (PartId, NetId, ElectricalImpedance);
+
+/// Resistance of some pull-ups together, unless one of them is a plain wire.
+fn parallel<'a>(pulls: impl Iterator<Item = &'a Pull>) -> Option<ElectricalImpedance> {
+    let siemens: f64 = pulls.map(|(.., r)| r.into_base().recip()).sum();
+    siemens
+        .is_finite()
+        .then(|| ElectricalImpedance::from_base(siemens.recip()))
+}
+
+/// Finding for a line with pull-ups to supplies whose voltages are never the same.
+fn split(subject: &Subject<'_>, nets: &[NetId], pulls: &[Pull]) -> Option<Finding> {
     let (_, first, _) = pulls[0];
-    let (low, low_basis) = most(first)?;
-    let (other, (high, high_basis)) = pulls[1..].iter().find_map(|(_, net, _)| {
-        let found = most(*net)?;
-        (found.0 != low).then_some((*net, found))
+    let (own, low_basis) = subject.volts(first)?;
+    let (other, (far, high_basis)) = pulls[1..].iter().find_map(|(_, net, _)| {
+        let found = subject.volts(*net)?;
+        let apart = found.0[0] > own[1] || found.0[1] < own[0];
+        apart.then_some((*net, found))
     })?;
+    // The ends of the two ranges that are closest.
+    let [low, high] = if far[0] > own[1] {
+        [own[1], far[0]]
+    } else {
+        [own[0], far[1]]
+    };
     let name = |net: NetId| &subject.design.net(net).name;
     let message = format!(
         "{} has pull-up resistors to {} and to {}, which have different voltages.",
