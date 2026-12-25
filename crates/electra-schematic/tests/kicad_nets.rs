@@ -275,6 +275,8 @@ fn the_netlist_has_the_pins_and_values_of_the_model() {
             "D1 0 in __D1\n",
         ),
         ("R", "V1", "5", "", "V1 in 0 DC 5\n"),
+        ("R", "V1", "5 V", "", "V1 in 0 DC 5\n"),
+        ("R", "C1", "100NF", "", "C1 in 0 100n\n"),
         ("R", "R1", "2k", "Sim.Pins:1=1 2=2", "R1 in 0 2k\n"),
         ("R", "V1", "DC 2 AC 1", "", "V1 in 0 DC 2 AC 1 0\n"),
         (
@@ -456,6 +458,7 @@ fn a_library_tells_the_kind_of_its_model() {
             .contains("XD1 k a x\n")
     );
     assert!(deck(".model y D(is=1p)\n").is_err());
+    assert!(deck(".model x R(rsh=10)\n").is_err());
 }
 
 #[test]

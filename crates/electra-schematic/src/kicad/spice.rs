@@ -267,8 +267,8 @@ fn value(text: &str) -> Option<String> {
         Some('G' | 'g') => ("G", &rest[1..]),
         Some('K' | 'k') => ("k", &rest[1..]),
         Some('m') => ("m", &rest[1..]),
-        Some('n') => ("n", &rest[1..]),
-        Some('p') => ("p", &rest[1..]),
+        Some('n' | 'N') => ("n", &rest[1..]),
+        Some('p' | 'P') => ("p", &rest[1..]),
         Some('f') => ("f", &rest[1..]),
         // The letter of the unit, as in 4R7.
         Some('R') if rest[1..].starts_with(|c: char| c.is_ascii_digit()) => ("", &rest[1..]),
@@ -515,6 +515,13 @@ impl Deck<'_> {
         };
         let kind = part.field("Sim.Type")?.map(str::to_ascii_uppercase);
         let mut params = assignments(part.field("Sim.Params")?.unwrap_or(""))?;
+        if matches!(device.as_str(), "R" | "C" | "L" | "V" | "I")
+            && part.field("Sim.Library")?.is_some()
+        {
+            return Err(invalid(&format!(
+                "a library model of the device '{device}' is not supported"
+            )));
+        }
         match device.as_str() {
             "R" | "C" | "L" => {
                 if let Some(kind) = kind.filter(|kind| kind != "=" && *kind != device) {
@@ -537,11 +544,13 @@ impl Deck<'_> {
                 let kind = kind.unwrap_or_else(|| "DC".into());
                 if params.is_empty() && kind == "DC" {
                     // A value such as `5`, `DC 5` or `AC 1`.
-                    let mut words = part
-                        .field("Value")?
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .peekable();
+                    let text = part.field("Value")?.unwrap_or("");
+                    let mut words = text.split_whitespace();
+                    if value(text).is_some() {
+                        // One value whose unit can stand behind a space.
+                        params.push(("dc".into(), text.into()));
+                        words = "".split_whitespace();
+                    }
                     while let Some(word) = words.next() {
                         let part = match word.to_ascii_lowercase().as_str() {
                             "dc" => "dc",
