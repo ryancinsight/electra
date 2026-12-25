@@ -144,7 +144,7 @@ fn a_slow_rise_in_a_stiff_circuit_meets_its_diode() {
         }
     }
 
-    // A leak lifts two capacitors that start on the level of the diode's source.
+    // A leak drains two capacitors that start on the level of the diode's source.
     let mut net = SwitchedNetlist::new();
     let [a, b, limit] = [(); 3].map(|()| net.node());
     net.voltage(limit, GROUND, volt(10.)).unwrap();
@@ -157,6 +157,84 @@ fn a_slow_rise_in_a_stiff_circuit_meets_its_diode() {
     let end = c.advance(&c.gates(&[]), [10.; 2], sec(1e3)).unwrap();
     for v in end {
         assert!((v - 10.).abs() < 1e-6, "{v}");
+    }
+}
+
+/// A coil between two nodes at zero volt carries no current, but its state holds the rounding
+/// of the capacitor voltages, which changes by its full size from period to period.
+#[test]
+fn a_state_of_rounding_does_not_hide_a_period() {
+    let mut net = SwitchedNetlist::new();
+    let [low, high, a, b] = [(); 4].map(|()| net.node());
+    net.voltage(high, GROUND, volt(25.366)).unwrap();
+    net.voltage(GROUND, low, volt(6.4505)).unwrap();
+    net.capacitor(high, a, farad(3.1535e-9)).unwrap();
+    net.capacitor(b, low, farad(1.8188e-9)).unwrap();
+    net.inductor(a, b, henry(0.98181e-6)).unwrap();
+    net.resistor(b, GROUND, ohm(75.382)).unwrap();
+    let first = net.switch(GROUND, a, ohm(0.49393)).unwrap();
+    let second = net.switch(a, GROUND, ohm(0.097864)).unwrap();
+    let c = net.prepare::<3>().unwrap();
+    let pattern = [
+        (c.gates(&[second]), sec(41.4e-9)),
+        (c.gates(&[first, second]), sec(109.6e-9)),
+    ];
+    let orbit = c.periodic(&pattern, [0.; 3]).unwrap();
+    let [upper, lower, current] = orbit.intervals()[0].start;
+    assert!((upper - 25.366).abs() < 1e-12 && (lower - 6.4505).abs() < 1e-12);
+    assert!(current.abs() < 1e-12 && orbit.closure() < 1e-9);
+}
+
+/// Slow filters in a row. The last ones have hardly moved after the first period, so the way to
+/// their value is long.
+#[test]
+fn filters_behind_a_converter_do_not_hide_its_period() {
+    for filter in [1e-3, 0.1, 10.] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let gate = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.7), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(10e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(10e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(5.)).unwrap();
+        let mut last = out;
+        for size in [1e3, 1e4, 1e5, 1e6] {
+            let next = net.node();
+            net.resistor(last, next, ohm(size)).unwrap();
+            net.capacitor(next, GROUND, farad(filter / size)).unwrap();
+            last = next;
+        }
+        let c = net.prepare::<6>().unwrap();
+        let pattern = [(c.gates(&[gate]), sec(0.4e-6)), (c.gates(&[]), sec(0.6e-6))];
+        let orbit = c.periodic(&pattern, [0.; 6]).unwrap();
+        let [first, .., end, _] = orbit.intervals()[0].start;
+        assert!(orbit.closure() < 1e-9 && first > 4. && (first - end).abs() < 0.05);
+    }
+}
+
+/// Coils across a constant voltage. Their current grows by 1/3 A per period and nothing limits
+/// it, but rounding lets Newton's step end at a fixed point of 1e13 A.
+#[test]
+fn a_current_that_grows_for_ever_has_no_period() {
+    for (second, third, capacitance, off) in [
+        (1e-6, 1e-6, 3e-9, 100e-9),
+        (1e-6, 1e-6, 3e-9, 300e-9),
+        (2e-6, 3e-6, 1e-9, 100e-9),
+    ] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, a, b] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(5.)).unwrap();
+        net.inductor(bus, a, henry(1e-6)).unwrap();
+        net.inductor(a, b, henry(second)).unwrap();
+        net.inductor(b, GROUND, henry(third)).unwrap();
+        net.capacitor(a, GROUND, farad(capacitance)).unwrap();
+        net.resistor(b, GROUND, ohm(1e3)).unwrap();
+        let gate = net.switch(b, GROUND, ohm(1.)).unwrap();
+        let c = net.prepare::<4>().unwrap();
+        let pattern = [(c.gates(&[gate]), sec(100e-9)), (c.gates(&[]), sec(off))];
+        let search = c.periodic(&pattern, [0.; 4]);
+        assert!(matches!(search, Err(CircuitError::Periodic)));
     }
 }
 
