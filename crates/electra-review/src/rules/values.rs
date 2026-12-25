@@ -55,15 +55,19 @@ fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             continue;
         };
         if freedom(subject, part, nominal).is_some() {
-            // An unrated capacitor suits the voltage of its own place, and no more is known.
-            let volts = match part.spec.voltage {
+            // An unrated capacitor suits the voltage of its own place, and no more is known. Two
+            // supplies of unknown voltage can differ.
+            let place = match part.spec.voltage {
                 None if part.kind == Kind::Passive(Passive::Capacitor) => {
-                    let across = part.ends().and_then(|ends| subject.across(ends));
-                    across.map(|(volts, _)| volts)
+                    part.ends().map(|mut ends| {
+                        ends.sort_unstable();
+                        let volts = subject.across(ends).map(|(volts, _)| volts);
+                        (volts, volts.is_none().then_some(ends))
+                    })
                 }
                 _ => None,
             };
-            groups.add((Grade::of(part), volts), id);
+            groups.add((Grade::of(part), place), id);
         }
     }
     for ((grade, _), parts) in &groups.0 {
