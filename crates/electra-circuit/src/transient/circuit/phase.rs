@@ -2,15 +2,18 @@
 use super::{
     CircuitError, Conduction, Element, Level, Node, SwitchedCircuit,
     dense::Factor,
-    netlist::{Groups, Link},
+    netlist::{Groups, Link, Storage, Stored},
     run::SwitchState,
 };
 use crate::{
     ElectricCurrent,
-    transient::{LinearMode, Time, switched::Flow},
+    transient::{
+        LinearMode, Time,
+        switched::{Flow, Probe},
+    },
 };
 use aequitas::{Quantity, systems::si::dimensions, systems::si::quantities::Energy};
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 /// A quantity `weight . x + offset` of the state during one phase.
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +159,20 @@ impl<const N: usize> Sized<N> {
     pub(super) fn at(&self, x: &[f64; N]) -> f64 {
         value(&self.weight, self.offset, x)
     }
+    /// Event search for this output in one mode.
+    pub(super) fn probe(
+        &self,
+        mode: &LinearMode<N>,
+        stored: &Stored<N>,
+        bonds: &[([f64; N], f64)],
+    ) -> Probe<N> {
+        mode.probe(
+            &stored.metric,
+            (&self.weight, self.offset),
+            &self.size,
+            bonds,
+        )
+    }
     /// Size of the terms at a state.
     pub(super) fn terms(&self, x: &[f64; N]) -> f64 {
         let sum: f64 = self.size.0.iter().zip(x).map(|(w, x)| (w * x).abs()).sum();
@@ -175,6 +192,8 @@ pub(super) struct Guard<const N: usize> {
 pub(super) enum Change {
     Diode(usize, bool),
     Switch(usize, SwitchState),
+    /// A curved part moves to a neighbouring piece.
+    Piece(usize, u16),
 }
 
 /// The circuit in one conduction pattern: exact state equations and typed outputs.
@@ -182,9 +201,21 @@ pub struct Phase<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     conduction: Conduction,
     mode: LinearMode<STATES>,
-    flow: Flow<STATES>,
+    pub(super) flow: Flow<STATES>,
     /// `A` and `b` in SI base units.
     pub(super) equations: ([[f64; STATES]; STATES], [f64; STATES]),
+    pub(super) stored: Arc<Stored<STATES>>,
+    pub(super) network: Arc<Network<STATES>>,
+    /// Conditions that keep the curved parts on their pieces.
+    ends: Vec<Guard<STATES>>,
+    /// Event search of every condition, in the order of [`Self::guards`].
+    pub(super) probes: Vec<Probe<STATES>>,
+}
+
+/// Resistive network of one pattern of switches and diodes, solved for given
+/// capacitor voltages and inductor currents. It depends on the inductances, but not
+/// on the capacitances, so phases that differ in those share it.
+pub(super) struct Network<const STATES: usize> {
     guards: Vec<Guard<STATES>>,
     /// Node voltages, source currents, capacitor-tree currents, slopes of the
     /// inductor currents and currents of the conducting parts.
@@ -211,14 +242,32 @@ const SPREAD: f64 = 1e3;
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// State equations for a conduction pattern. [`Self::gates`] builds the
-    /// pattern; its diodes block and its closed switches are ohmic.
+    /// pattern; its diodes block, its closed switches are ohmic and its nonlinear
+    /// parts are at zero voltage and current, see [`Self::place`].
     pub fn phase(&self, conduction: &Conduction) -> Result<Phase<'_, STATES>, CircuitError> {
         let net = &self.parts;
+        let known = conduction.pieces.iter().zip(&net.curved);
         if conduction.switches.len() != net.switches.len()
             || conduction.diodes.len() != net.diodes.len()
+            || conduction.pieces.len() != net.curved.len()
+            || known
+                .into_iter()
+                .any(|(&k, c)| usize::from(k) >= c.law.len())
         {
             return Err(CircuitError::Connection);
         }
+        let stored = self.stored(&conduction.pieces)?;
+        let network = Arc::new(self.network(conduction, &stored)?);
+        self.combine(conduction, stored, network)
+    }
+
+    /// Solve the resistive network of a pattern.
+    pub(super) fn network(
+        &self,
+        conduction: &Conduction,
+        stored: &Stored<STATES>,
+    ) -> Result<Network<STATES>, CircuitError> {
+        let net = &self.parts;
         let (nodes, sources, caps) = (net.nodes, net.voltages.len(), self.tree.len());
         let coil = nodes + sources + caps;
         let first = coil + net.inductors.len();
@@ -346,7 +395,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 }
             }
             for j in 0..net.inductors.len() {
-                add(coil + k, coil + j, -self.metric.store[caps + k][caps + j]);
+                add(coil + k, coil + j, -stored.metric.store[caps + k][caps + j]);
             }
         }
         for s in &steady {
@@ -393,7 +442,15 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             excess.push(out);
         }
         let factor = Factor::new(a, size).ok_or(CircuitError::Floating)?;
-        let rows = rows.solve(&factor, nodes, first, most);
+        let mut rows = rows.solve(&factor, nodes, first, most);
+        // An inductor or a source drives its whole current through the network, also
+        // when no part with a current of its own takes it. A part beside that path
+        // carries nothing but its rounding.
+        let (weight, offset) = &mut rows.largest[CURRENT];
+        weight[caps..].iter_mut().for_each(|w| *w = w.max(1.));
+        *offset = steady
+            .iter()
+            .fold(*offset, |most, s| most.max(s.value.abs()));
         for (column, (weight, offset)) in response.iter_mut().zip(&excess) {
             factor.solve(column);
             for (k, [gain]) in column.iter().enumerate() {
@@ -404,36 +461,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             }
         }
         let impulse = impulse.measured(nodes, first, most);
-        // Capacitor voltages follow the tree currents, inductor currents the last rows.
-        let mut slope = vec![[0.; STATES]; caps];
-        let mut drive = vec![[0.; 1]; caps];
-        for k in 0..caps {
-            slope[k] = rows.weight[nodes + sources + k];
-            drive[k] = rows.offset[nodes + sources + k];
-        }
-        self.charge.solve(&mut slope);
-        self.charge.solve(&mut drive);
-        let state = std::array::from_fn(|i| {
-            if i < caps {
-                slope[i]
-            } else {
-                rows.weight[coil + i - caps]
-            }
-        });
-        let constant = std::array::from_fn(|i| {
-            if i < caps {
-                drive[i][0]
-            } else {
-                rows.offset[coil + i - caps][0]
-            }
-        });
-        let mode = LinearMode::new(state, constant)?;
-        let mut phase = Phase {
-            circuit: self,
-            conduction: conduction.clone(),
-            equations: mode.equations(),
-            flow: Flow::new(&mode),
-            mode,
+        let mut network = Network {
             guards: Vec::new(),
             rows,
             impulse,
@@ -443,8 +471,79 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             held,
             lanes,
         };
-        phase.guards = phase.conditions();
-        Ok(phase)
+        network.guards = network.conditions(self, conduction);
+        Ok(network)
+    }
+
+    /// State equations of a solved network with its storage.
+    pub(super) fn combine(
+        &self,
+        conduction: &Conduction,
+        stored: Arc<Stored<STATES>>,
+        network: Arc<Network<STATES>>,
+    ) -> Result<Phase<'_, STATES>, CircuitError> {
+        let (caps, rows) = (self.tree.len(), &network.rows);
+        let lead = self.parts.nodes + self.parts.voltages.len();
+        // Capacitor voltages follow the tree currents, inductor currents the last rows.
+        let mut slope = rows.weight[lead..lead + caps].to_vec();
+        let mut drive = rows.offset[lead..lead + caps].to_vec();
+        stored.charge.solve(&mut slope);
+        stored.charge.solve(&mut drive);
+        let coils = lead + caps;
+        let state = std::array::from_fn(|i| match i.checked_sub(caps) {
+            None => slope[i],
+            Some(k) => rows.weight[coils + k],
+        });
+        let constant = std::array::from_fn(|i| match i.checked_sub(caps) {
+            None => drive[i][0],
+            Some(k) => rows.offset[coils + k][0],
+        });
+        let mode = LinearMode::new(state, constant)?;
+        let ends = self.ends(&conduction.pieces);
+        let probes = ends
+            .iter()
+            .chain(&network.guards)
+            .map(|guard| guard.output.probe(&mode, &stored, &network.excess))
+            .collect();
+        Ok(Phase {
+            circuit: self,
+            conduction: conduction.clone(),
+            equations: mode.equations(),
+            flow: Flow::new(&mode),
+            mode,
+            stored,
+            network,
+            ends,
+            probes,
+        })
+    }
+
+    /// Conditions that end the pieces of the curved parts.
+    fn ends(&self, pieces: &[u16]) -> Vec<Guard<STATES>> {
+        let still = Sized::new(1., ([0.; STATES], 0.), ([0.; STATES], 0.), 0.);
+        let mut out = Vec::with_capacity(2 * pieces.len());
+        for (k, (curved, &piece)) in self.parts.curved.iter().zip(pieces).enumerate() {
+            let axis = &self.curves[k];
+            let row = (axis.weight, axis.offset);
+            // The limits are no finer than the rounding of the largest one, so a part
+            // that rests on a limit of zero stays there.
+            let size = (
+                axis.weight.map(f64::abs),
+                axis.offset.abs().max(curved.law.reach()),
+            );
+            let [low, high] = curved.law.ends(piece.into());
+            for (end, sign, next) in [(high, 1., piece + 1), (low, -1., piece.wrapping_sub(1))] {
+                if end.is_finite() {
+                    out.push(Guard {
+                        output: Sized::new(sign, row, size, -sign * end),
+                        // The voltages do not jump, and neither do these currents.
+                        impulse: still,
+                        change: Change::Piece(k, next),
+                    });
+                }
+            }
+        }
+        out
     }
 }
 
@@ -468,43 +567,44 @@ impl<const STATES: usize> Phase<'_, STATES> {
     /// Voltage of `from` above `to`. Two nodes that nothing joins in this phase
     /// have no defined difference and return [`CircuitError::Floating`].
     pub fn voltage(&self, from: Node, to: Node) -> Result<VoltageOutput<STATES>, CircuitError> {
-        let count = self.group.len();
+        let network = &self.network;
+        let count = network.group.len();
         if from.0 >= count || to.0 >= count {
             return Err(CircuitError::Connection);
         }
-        if self.group[from.0] != self.group[to.0] && !(self.held[from.0] && self.held[to.0]) {
+        if network.group[from.0] != network.group[to.0]
+            && !(network.held[from.0] && network.held[to.0])
+        {
             return Err(CircuitError::Floating);
         }
-        let (weight, offset) = self.rows.across([from.0, to.0]);
+        let (weight, offset) = network.rows.across([from.0, to.0]);
         Ok(Output::new(weight, offset))
     }
 
     /// Current through a part, positive from its first node to its second.
     pub fn current(&self, part: impl Into<Element>) -> Result<CurrentOutput<STATES>, CircuitError> {
         let net = &self.circuit.parts;
+        let Network { rows, lanes, .. } = &*self.network;
         let part = part.into();
         let missing = CircuitError::Connection;
         let steady = |i: ElectricCurrent| Output::new([0.; STATES], i.into_base());
         Ok(match part {
             Element::Resistor(r) => {
                 let part = net.resistors.get(r.0).ok_or(missing)?;
-                match self.lanes.resistors[r.0] {
+                match lanes.resistors[r.0] {
                     Some(row) => self.through(row),
                     None => {
-                        let (weight, offset) = self.rows.across(part.ends);
+                        let (weight, offset) = rows.across(part.ends);
                         let g = part.value.into_base();
                         Output::new(weight.map(|w| g * w), g * offset)
                     }
                 }
             }
             Element::Capacitor(c) => {
-                let value = net.capacitors.get(c.0).ok_or(missing)?.value.into_base();
-                let (a, b) = &self.equations;
-                let path = self.circuit.paths[c.0];
-                let weight = std::array::from_fn(|j| {
-                    value * (0..STATES).map(|i| path[i] * a[i][j]).sum::<f64>()
-                });
-                Output::new(weight, value * crate::transient::switched::dot(&path, b))
+                let linear = net.capacitors.get(c.0).ok_or(missing)?.value;
+                let value = self.slope(Storage::Capacitor(c.0), linear.into_base());
+                let (weight, offset) = self.charging(c.0, value);
+                Output::new(weight, offset)
             }
             Element::Inductor(l) => {
                 net.inductors.get(l.0).ok_or(missing)?;
@@ -515,13 +615,25 @@ impl<const STATES: usize> Phase<'_, STATES> {
             Element::VoltageSource(v) => {
                 net.voltages.get(v.0).ok_or(missing)?;
                 let row = net.nodes + v.0;
-                Output::new(self.rows.weight[row], self.rows.offset[row][0])
+                let (mut weight, mut offset) = (rows.weight[row], rows.offset[row][0]);
+                // The solved current includes that of the capacitors in a loop with
+                // the source.
+                for (k, path) in self.circuit.paths.iter().enumerate() {
+                    for &(_, sign) in path.sources.iter().filter(|s| s.0 == v.0) {
+                        let linear = net.capacitors[k].value.into_base();
+                        let value = self.slope(Storage::Capacitor(k), linear);
+                        let (own, constant) = self.charging(k, sign * value);
+                        weight = std::array::from_fn(|i| weight[i] - own[i]);
+                        offset -= constant;
+                    }
+                }
+                Output::new(weight, offset)
             }
             Element::CurrentSource(i) => steady(net.currents.get(i.0).ok_or(missing)?.value),
             Element::Switch(s) => {
                 let switch = net.switches.get(s.0).ok_or(missing)?;
                 let limit = switch.value.limit.unwrap_or_default();
-                match (self.conduction.switches[s.0], self.lanes.switches[s.0]) {
+                match (self.conduction.switches[s.0], lanes.switches[s.0]) {
                     (_, Some(row)) => self.through(row),
                     (SwitchState::Forward, _) => steady(limit),
                     (SwitchState::Reverse, _) => steady(-limit),
@@ -530,7 +642,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
             }
             Element::Diode(d) => {
                 net.diodes.get(d.0).ok_or(missing)?;
-                self.lanes.diodes[d.0].map_or_else(
+                lanes.diodes[d.0].map_or_else(
                     || steady(ElectricCurrent::default()),
                     |row| self.through(row),
                 )
@@ -539,8 +651,21 @@ impl<const STATES: usize> Phase<'_, STATES> {
     }
 
     fn through(&self, row: usize) -> CurrentOutput<STATES> {
-        let (weight, offset) = self.rows.through(row);
+        let (weight, offset) = self.network.rows.through(row);
         Output::new(weight, offset)
+    }
+
+    /// `value` times the slope of the voltage across a capacitor.
+    fn charging(&self, part: usize, value: f64) -> Row<STATES> {
+        let (a, b) = &self.equations;
+        let path = &self.circuit.paths[part].weight;
+        let weight =
+            std::array::from_fn(|j| value * (0..STATES).map(|i| path[i] * a[i][j]).sum::<f64>());
+        (weight, value * crate::transient::switched::dot(path, b))
+    }
+
+    fn slope(&self, part: Storage, linear: f64) -> f64 {
+        self.circuit.slope(part, linear, &self.conduction.pieces)
     }
 
     /// Energy that a part takes up during `dt`, starting from `state`. It is
@@ -598,17 +723,19 @@ impl<const STATES: usize> Phase<'_, STATES> {
             }
             Element::Capacitor(c) => {
                 let end = self.state(state, dt)?;
-                let v = |x: &[f64; STATES]| value(&self.circuit.paths[c.0], 0., x);
+                let path = &self.circuit.paths[c.0];
+                let v = |x: &[f64; STATES]| value(&path.weight, path.offset, x);
                 let (first, last) = (v(state), v(&end));
-                0.5 * net.capacitors[c.0].value.into_base() * (last - first) * (last + first)
+                let linear = net.capacitors[c.0].value.into_base();
+                let value = self.slope(Storage::Capacitor(c.0), linear);
+                0.5 * value * (last - first) * (last + first)
             }
             Element::Inductor(l) => {
                 let end = self.state(state, dt)?;
                 let row = self.circuit.tree.len() + l.0;
                 // Its own terminal: half of the mutual terms belongs to each winding.
-                let own = |x: &[f64; STATES]| {
-                    0.5 * x[row] * value(&self.circuit.metric.store[row], 0., x)
-                };
+                let own =
+                    |x: &[f64; STATES]| 0.5 * x[row] * value(&self.stored.metric.store[row], 0., x);
                 own(&end) - own(state)
             }
         };
@@ -628,7 +755,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
             }
         };
         // The current of a capacitor or a state is not among the solved rows.
-        let mut size = self.rows.size(kind, &row);
+        let mut size = self.network.rows.size(kind, &row);
         for (size, weight) in size.0.iter_mut().zip(row.0) {
             *size = size.max(weight.abs());
         }
@@ -636,13 +763,43 @@ impl<const STATES: usize> Phase<'_, STATES> {
         Ok(Sized::new(1., row, size, -at))
     }
 
-    /// Conditions of every diode and closed current-limited switch, in a fixed order.
-    pub(super) fn guards(&self) -> &[Guard<STATES>] {
-        &self.guards
+    /// Conditions of every curved part, diode and closed current-limited switch, in a
+    /// fixed order. The curved parts come first, because the slopes that decide a
+    /// diode at its limit depend on them.
+    pub(super) fn guards(&self) -> impl Iterator<Item = &Guard<STATES>> {
+        self.ends.iter().chain(&self.network.guards)
     }
 
-    fn conditions(&self) -> Vec<Guard<STATES>> {
-        let net = &self.circuit.parts;
+    /// Change of the inductor currents that restores the current balance. A balance
+    /// that holds within rounding changes nothing: the change would come back at
+    /// every event and move the other windings off zero.
+    pub(super) fn correction(&self, state: &[f64; STATES]) -> [f64; STATES] {
+        let caps = self.circuit.tree.len();
+        let coil = self.circuit.parts.nodes + self.circuit.parts.voltages.len() + caps;
+        let Network {
+            excess, response, ..
+        } = &*self.network;
+        let mut change = [0.; STATES];
+        for ((weight, offset), column) in excess.iter().zip(response) {
+            let terms: f64 = weight.iter().zip(state).map(|(w, x)| (w * x).abs()).sum();
+            let out = value(weight, *offset, state);
+            if out.abs() > BALANCE * (terms + offset.abs()) {
+                for (total, [gain]) in change[caps..].iter_mut().zip(&column[coil..]) {
+                    *total += gain * out;
+                }
+            }
+        }
+        change
+    }
+}
+
+impl<const STATES: usize> Network<STATES> {
+    fn conditions(
+        &self,
+        circuit: &SwitchedCircuit<STATES>,
+        conduction: &Conduction,
+    ) -> Vec<Guard<STATES>> {
+        let net = &circuit.parts;
         let mut out = Vec::with_capacity(net.diodes.len() + 2 * net.switches.len());
         // `sign * output + extra <= 0` for the voltage across or the current through a part.
         let across = |ends: [usize; 2], sign: f64, extra: f64| {
@@ -673,12 +830,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
                 ),
             }
         }
-        for (k, (s, &state)) in net
-            .switches
-            .iter()
-            .zip(&self.conduction.switches)
-            .enumerate()
-        {
+        for (k, (s, &state)) in net.switches.iter().zip(&conduction.switches).enumerate() {
             let Some(limit) = s.value.limit.map(ElectricCurrent::into_base) else {
                 continue;
             };
@@ -701,24 +853,5 @@ impl<const STATES: usize> Phase<'_, STATES> {
             }
         }
         out
-    }
-
-    /// Change of the inductor currents that restores the current balance. A balance
-    /// that holds within rounding changes nothing: the change would come back at
-    /// every event and move the other windings off zero.
-    pub(super) fn correction(&self, state: &[f64; STATES]) -> [f64; STATES] {
-        let caps = self.circuit.tree.len();
-        let coil = self.circuit.parts.nodes + self.circuit.parts.voltages.len() + caps;
-        let mut change = [0.; STATES];
-        for ((weight, offset), column) in self.excess.iter().zip(&self.response) {
-            let terms: f64 = weight.iter().zip(state).map(|(w, x)| (w * x).abs()).sum();
-            let out = value(weight, *offset, state);
-            if out.abs() > BALANCE * (terms + offset.abs()) {
-                for (total, [gain]) in change[caps..].iter_mut().zip(&column[coil..]) {
-                    *total += gain * out;
-                }
-            }
-        }
-        change
     }
 }

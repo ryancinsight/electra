@@ -1,7 +1,7 @@
 //! Switched circuits assembled from their parts.
 //!
 //! [`SwitchedNetlist`] collects resistors, capacitors, inductors with mutual
-//! coupling, sources, switches, current-limited switches, diodes and
+//! coupling, capacitors and inductors that follow a [`StorageCurve`], sources, switches, current-limited switches, diodes and
 //! piezoelectric elements. [`SwitchedNetlist::prepare`] checks the connections
 //! and picks the independent capacitor voltages and inductor currents as the
 //! state. [`SwitchedCircuit::phase`] then derives `dx/dt = A x + b` for one
@@ -40,6 +40,7 @@
 //! # let _ = (coil, ElectricCurrent::from_base(0.));
 //! # Ok::<(), electra_circuit::transient::circuit::CircuitError>(())
 //! ```
+mod curve;
 pub(super) mod dense;
 mod netlist;
 mod orbit;
@@ -47,6 +48,7 @@ mod phase;
 mod run;
 
 use super::ModeError;
+pub use curve::{CapacitanceCurve, CurvePoint, InductanceCurve, StorageCurve};
 pub use netlist::{
     Capacitor, CurrentSource, Diode, Element, GROUND, Inductor, Node, Piezo, Resistor, Switch,
     SwitchedCircuit, SwitchedNetlist, VoltageSource,
@@ -71,13 +73,13 @@ pub enum CircuitError {
         /// Independent capacitor voltages plus inductor currents of the circuit.
         needed: usize,
     },
-    /// Voltage sources, or a voltage source and capacitors, form a loop.
-    /// Give the source its series resistance.
+    /// Voltage sources form a loop.
     VoltageLoop,
     /// A node has no resolvable path to the reference in this conduction pattern.
     Floating,
-    /// An inductor current has no path left after a switch opened. A real switch
-    /// arcs or avalanches here; add its capacitance, a diode or a snubber.
+    /// An inductor current has no path left after a switch opened, or a constant
+    /// current has none at all. A real switch arcs or avalanches here; add its
+    /// capacitance, a diode or a snubber.
     InterruptedCurrent,
     /// The capacitor or inductor is fixed by the others, or a state value is not finite.
     State,
@@ -105,9 +107,9 @@ impl fmt::Display for CircuitError {
             Self::States { needed } => {
                 return write!(f, "circuit has {needed} independent states");
             }
-            Self::VoltageLoop => "voltage source closes a loop of sources and capacitors",
+            Self::VoltageLoop => "voltage sources form a loop",
             Self::Floating => "a node has no resolvable path to the reference",
-            Self::InterruptedCurrent => "an inductor current has no path",
+            Self::InterruptedCurrent => "an inductor or source current has no path",
             Self::State => "state value is not finite or not independent",
             Self::Conduction => "no consistent conduction pattern",
             Self::Events => "too many events in one interval",
