@@ -581,24 +581,15 @@ impl<const N: usize> LinearMode<N> {
                 continue;
             }
             // An output that the moving states do not reach never moves, so its first
-            // `N` derivatives are zero. Likewise, if every acting state is already at
-            // equilibrium (Ax + b = 0 within arithmetic rounding), the output stays put.
-            if !checked && scan.side * value >= -scan.floor {
+            // `N` derivatives are zero. No bound sees that when it rests on the level.
+            if !checked && scan.side * value >= 0. {
                 let mut slope = rate;
                 let still = (0..N).all(|_| {
                     let zero = dot(&c, &slope) == 0.;
                     slope = apply(&self.a, &slope);
                     zero
                 });
-                let equilibrium = (0..N).all(|i| {
-                    if acting[i] == 0. {
-                        return true;
-                    }
-                    let terms: f64 =
-                        (0..N).map(|j| (self.a[i][j] * x[j]).abs()).sum::<f64>() + self.b[i].abs();
-                    rate[i].abs() <= NOISE * terms
-                });
-                if still || equilibrium {
+                if still {
                     return Ok((None, scan.side));
                 }
             }

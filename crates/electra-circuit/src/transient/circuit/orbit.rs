@@ -106,6 +106,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         // Every circuit can start from rest.
         let rest = [0.; STATES];
         let mut rested = start == rest;
+        // Refuses a start that is no state at all.
+        self.restart(start)?;
         let (mut x, mut lap) = match self.lap(pattern, start) {
             Err(_) if !rested => {
                 rested = true;
