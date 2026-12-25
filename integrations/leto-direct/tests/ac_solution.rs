@@ -113,14 +113,92 @@ fn separate_rows_can_have_extremely_different_admittance_scales() {
     near(point.volts[3].into_base(), Complex64::from(0.5));
 }
 
+/// Current through one branch, by its source line.
+fn current(deck: &electra_circuit::AcDeck, f: Frequency, line: usize) -> Complex64 {
+    let point = solve(deck, f).unwrap();
+    let mut found = None;
+    point
+        .branch_currents(deck, f, |at, _, amps| {
+            if at == line {
+                found = Some(amps.into_base());
+            }
+        })
+        .unwrap();
+    found.unwrap()
+}
+
+/// The bridging 1 F capacitor takes 0.2 A at a drop of 0.3 nV at 100 MHz, while its ends stand
+/// at 0.4 V. One number for each voltage cannot hold that drop.
 #[test]
-fn physical_check_detects_loss_of_a_voltage_drop_in_the_solution() {
+fn bridge_currents_are_exact_from_1_hz_to_100_mhz() {
+    let text = include_str!("../../../examples/ac-bridge.cir");
+    let deck = parse_ac(text).unwrap();
+    let bridge = 1 + text.lines().position(|l| l.starts_with("Cbridge")).unwrap();
+    for step in 0..=80 {
+        let hz = 10_f64.powf(0.1 * f64::from(step));
+        let f = Frequency::from_base(hz);
+        let y = Complex64::new(0., TAU * hz);
+        let den = Complex64::from(6.) + y * 5.;
+        let point = solve(&deck, f).unwrap_or_else(|e| panic!("{hz} Hz: {e}"));
+        assert!(
+            point.residual.into_base() < 1e-13,
+            "{hz} Hz {:?}",
+            point.residual
+        );
+        for (name, expected) in [("a", y * 2. + 3.), ("b", y * 2. + 2.)] {
+            let node = deck.nodes().iter().position(|n| n == name).unwrap();
+            near(point.volts[node].into_base(), expected / den);
+        }
+        near(current(&deck, f, bridge), y / den);
+    }
+}
+
+#[test]
+fn a_drop_below_the_rounding_of_the_supply_keeps_its_current() {
     let deck = parse_ac("V1 in 0 AC 1\nR1 in out 1e-18\nR2 out 0 1").unwrap();
-    let err = solve(&deck, Frequency::from_base(1.))
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("physical AC KCL failed at out"), "{err}");
+    let f = Frequency::from_base(1.);
+    near(current(&deck, f, 2), Complex64::from(1.));
+    near(current(&deck, f, 3), Complex64::from(1.));
+}
+
+/// More than 128 nodes use the tree and the band solver. A stiff link in either loses its
+/// drop in the same way.
+#[test]
+fn large_components_refine_stiff_links_too() {
+    for ring in [false, true] {
+        let mut text = String::from("V1 in 0 AC 1\nCstiff in n0 1\n");
+        for i in 0..200 {
+            text.push_str(&format!("R{i} n{i} n{} 1\nG{i} n{i} 0 1k\n", i + 1).replace("G", "Rg"));
+        }
+        if ring {
+            text.push_str("Rclose n200 n0 1\n");
+        }
+        let deck = parse_ac(&text).unwrap();
+        for hz in [1., 1e4, 1e8] {
+            let f = Frequency::from_base(hz);
+            let point = solve(&deck, f).unwrap_or_else(|e| panic!("{ring} {hz} Hz: {e}"));
+            assert!(
+                point.residual.into_base() < 1e-14,
+                "{ring} {hz} {:?}",
+                point.residual
+            );
+            // The link carries what all the loads together take.
+            let (mut link, mut loads) = (Complex64::default(), Complex64::default());
+            point
+                .branch_currents(&deck, f, |line, [from, to], amps| {
+                    let amps = amps.into_base();
+                    if line == 2 {
+                        link = amps;
+                    } else if to == 0 {
+                        loads += amps;
+                    } else {
+                        assert_ne!(from, 0);
+                    }
+                })
+                .unwrap();
+            near(link, loads);
+        }
+    }
 }
 
 #[test]

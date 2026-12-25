@@ -1,4 +1,5 @@
 //! Row equilibration and real representation of complex admittance rows.
+use electra_ac::Complex64;
 use electra_circuit::AcSystem;
 use std::error::Error;
 
@@ -9,7 +10,12 @@ pub(super) struct Block {
 
 use super::scaling::{row_scale, scaled};
 impl Block {
-    pub fn new(system: &AcSystem, free: &[usize], slots: &[usize]) -> Result<Self, Box<dyn Error>> {
+    pub fn new(
+        system: &AcSystem,
+        currents: &[Complex64],
+        free: &[usize],
+        slots: &[usize],
+    ) -> Result<Self, Box<dyn Error>> {
         let order = 2 * free.len();
         let mut matrix = vec![0.; order * order];
         let mut rhs = vec![0.; order];
@@ -22,11 +28,7 @@ impl Block {
                 let b = scaled(z.im, scale)?;
                 put(&mut matrix, order, r, c, a, b);
             }
-            let z = system
-                .currents()
-                .nth(i)
-                .expect("valid original node")
-                .into_base();
+            let z = currents[i];
             rhs[2 * r] = scaled(z.re, scale)?;
             rhs[2 * r + 1] = scaled(z.im, scale)?;
         }

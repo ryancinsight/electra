@@ -8,7 +8,7 @@ cargo run --locked --release --manifest-path integrations/leto-direct/Cargo.toml
 
 The command takes one flat R/C/L deck with ground-referenced AC voltage sources and one frequency in Hz. Standard output contains CSV node labels and rectangular voltages in V. Standard error reports the largest free-node physical current imbalance in A. The bridge command gives 0.45901639 − j0.04918033 V at node a and 0.36065574 + j0.03278689 V at node b.
 
-Use `electra_leto_direct::ac::solve` with a parsed `AcDeck` to obtain typed voltages in original node order. `AcDeck::branch_currents` visits each passive element's signed current from its first terminal to its second, along with its original line and node indices. Each call to solve assembles and factors one frequency. The deck can be reused across frequencies.
+Use `electra_leto_direct::ac::solve` with a parsed `AcDeck` to obtain typed voltages in original node order. `AcPoint::branch_currents` visits each passive element's signed current from its first terminal to its second, along with its original line and node indices. Do not compute a current from the difference of two entries of `volts`, because a small drop can lie below their rounding. Each call to solve assembles and factors one frequency. The deck can be reused across frequencies.
 
 ## Algorithm and limits
 
@@ -19,11 +19,13 @@ A solution must pass both checks:
 - In each original, unscaled row, the magnitude of Yv − b must be at most 10⁻¹⁰ times the sum of the magnitudes of the individual Yv terms and b.
 - Branch currents are recomputed as Y times the original voltage difference. At every free node, the magnitude of the oriented sum must be at most 10⁻¹² A plus 10⁻¹⁰ times the sum of branch-current magnitudes. This check catches a lost voltage drop across a low-resistance branch even when the assembled equation is satisfied to floating-point precision.
 
+Rounding each voltage to one number can break the second check by itself. The bridge example has 0.4 V on both sides of a 1 F capacitor that takes 0.2 A. At 1 MHz the capacitor has 6.3 MS, so the last digit of a voltage is worth 3.5 × 10⁻¹⁰ A, more than the tolerance. While an imbalance exceeds a thousandth of its tolerance, the solver therefore solves again for the missing currents and holds each voltage as the sum of two numbers. The bridge current then agrees with the analytical value to 2 × 10⁻¹² from 1 Hz to 100 MHz. Decks that balance at once, such as the trees and channels below, cost nothing extra and keep their results.
+
 Range errors, unanchored components, zero rows, provider factorization failures and excessive residuals return errors before voltage CSV output. These checks assess current balance. Forward voltage accuracy near an ill-conditioned resonance depends on conditioning. A DC inductor between distinct nodes still requires an ideal-short constraint.
 
 ## Independent checks and measured cost
 
-Tests cover the analytical bridge, the loaded two-section ladder at DC and five positive frequencies, an RL divider with a quadrature source, the physical current orientation, a floating ring, exact LC cancellation, a lost voltage drop, fixed-only nodes, and independent rows whose admittances differ by 300 orders of magnitude.
+Tests cover the analytical bridge, the loaded two-section ladder at DC and five positive frequencies, an RL divider with a quadrature source, the physical current orientation, a floating ring, exact LC cancellation, a voltage drop below the rounding of the supply, fixed-only nodes, and independent rows whose admittances differ by 300 orders of magnitude.
 
 The separate NumPy check builds a complex incidence matrix from the generated element list and solves its reduced equations directly. It checks every free voltage. Each timing below is the median of seven Linux x86-64 release CLI runs at 1 kHz, including process startup, parsing, factorization, residual checks and CSV output.
 
