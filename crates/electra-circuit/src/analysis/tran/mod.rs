@@ -9,6 +9,7 @@ mod lu;
 mod solve;
 mod system;
 
+pub(crate) use solve::collect_breakpoints;
 pub use solve::{TranError, TranSample, Transient};
 
 /// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request, in seconds.

@@ -27,6 +27,7 @@ mod device;
 mod error;
 mod solve;
 mod sweep;
+mod tran;
 mod varied;
 
 use super::{MnaError, MnaOptions, MnaPoint};

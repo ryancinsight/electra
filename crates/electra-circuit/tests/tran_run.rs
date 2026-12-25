@@ -129,3 +129,39 @@ fn missing_directive_and_singular_systems_fail_closed() {
     let circuit = parse("V1 in 0 5\nC1 in a 1u\nC2 a 0 1u\n.tran 1u 1m").unwrap();
     assert!(matches!(circuit.transient(), Err(TranError::Singular)));
 }
+
+#[test]
+fn pulse_and_pwl_breakpoints_are_not_skipped_and_discontinuities_do_not_ring() {
+    // A 10 us pulse occurring between 1 ms print steps (`TSTEP = 1m`) injects charge Q = I * dt
+    // onto capacitor C; without breakpoint alignment the coarse 1 ms step would miss it entirely!
+    let run = simulate(
+        "V1 in 0 PULSE(0 10 0.5m 1u 1u 10u 10m)\nR1 in c 1k\nC1 c 0 100u\n.tran 1m 2m",
+    );
+    // Charge deposited during ~11 us at ~10V/1k = 10mA is Q ~ 110 nC -> V(c) ~ 1.1 mV (nonzero!).
+    let vc_at_1m = volts(&run, 1e-3, "c");
+    assert!(
+        (vc_at_1m - 1.1e-3).abs() < 1e-4,
+        "coarse step skipped narrow pulse: V(c at 1m)={vc_at_1m}"
+    );
+    assert!(run.residual_amperes.into_base() < 1e-12);
+    assert!(run.residual_volts.into_base() < 1e-12);
+
+    // PWL discontinuous step into an inductor + resistor: Backward Euler on the discontinuous
+    // jump prevents trapezoidal ringing on inductor node voltage `a`.
+    let pwl = simulate(
+        "V1 in 0 PWL(0 0 1m 0 1m 5 3m 5)\nL1 in a 10m\nR1 a 0 100\n.tran 100u 3m",
+    );
+    // At t = 1m: Backward Euler across the 1m jump settles smoothly without alternating +/- overshoot.
+    // Check inductor current monotonicity and node voltage `a` bounded cleanly in [0, 5].
+    let mut prev_va = -1e-12;
+    for s in &pwl.samples {
+        let va = s.volts.iter().find(|(n, _)| n.as_ref() == "a").unwrap().1.into_base();
+        assert!((-1e-12..=5. + 1e-12).contains(&va), "ringing overshoot va={va}");
+        if s.time.into_base() >= 1e-3 {
+            assert!(va >= prev_va - 1e-9, "non-monotone ringing at t={}: {va} < {prev_va}", s.time.into_base());
+            prev_va = va;
+        }
+    }
+    assert!(pwl.residual_amperes.into_base() < 1e-12);
+    assert!(pwl.residual_volts.into_base() < 1e-12);
+}
