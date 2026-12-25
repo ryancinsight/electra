@@ -1,11 +1,14 @@
-//! Startup steps for a half-wave capacitor-input rectifier and an ideal synchronous buck.
+//! Startup steps for a half-wave capacitor-input rectifier and an ideal synchronous buck, and
+//! the losses of a converter in its steady state.
 use super::{
     Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Inductance, RlcState,
     Time,
 };
 mod buck;
+mod converter;
 mod rectifier;
 pub use buck::SynchronousBuck;
+pub use converter::{Converter, ConverterError, ConverterPoint, PowerSwitch, Rectifier, Topology};
 pub use rectifier::HalfWaveRectifier;
 
 /// Distinct failure classes for a trial step. Callers retain the previous state.

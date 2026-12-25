@@ -64,6 +64,14 @@ For a 5 kHz element with a quality factor of 50, a rectangular burst of 10 ms de
 
 For a circuit built from parts, `run` and `periodic` do this for every diode, current limit and level. A passive network amplifies no error, so the rounding level there grows with the square root of the number of steps.
 
+## Converter losses
+
+`transient::power::Converter` holds a step-down or step-up converter with one inductor, and `steady` finds its periodic state at a load. It searches the duty cycle that delivers the load and reads the heat of the control switch, the rectifier and the winding from the exact currents of that period. The rectifier is a diode, or a transistor with dead times in which the body diodes conduct. With a diode the current can stop, and with a transistor it can turn around. A case takes about 30 µs.
+
+The edges are not simulated. Each one costs half of the product of its time, the switched voltage and the inductor current at that instant. The charge of the gates and the own current of the control circuit add their power. Reverse recovery and output capacitance are left out.
+
+At 12 V to 3.3 V, 2 A and 500 kHz with a diode, the input current differs from ngspice 42 by 0.02 %, and the peak, least and effective inductor current by less than 0.01 %. The duty cycle in discontinuous conduction matches the closed form of the lossless converter within 0.01 %.
+
 ## Switching times
 
 `crossing` answers when an output changes sign while a mode runs on. A resonant transition asks the opposite question: for which durations does a node arrive at its level with the current that is wanted there? `Pattern::solve` finds them. A pattern is a chain of `Stage`s, each a mode with a constant duration plus shares of the unknowns, so a hold can fill what the other intervals leave of the period. A `Condition` is a linear output that must be zero at a boundary. The pattern starts from a given state, or from the periodic state that belongs to its durations, over the full period or with odd half-wave symmetry. States that only add up, such as the charge taken from a source, are named in `sums` and are left out of the periodic condition; a condition can use them, for example to make the net charge of a capacitor zero.

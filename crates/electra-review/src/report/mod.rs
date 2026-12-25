@@ -15,6 +15,8 @@ pub struct Report {
     pub accepted: Vec<Accepted>,
     /// Names in the operating conditions that are no net of the design.
     pub unknown_nets: Vec<String>,
+    /// References in the operating conditions that are no part of the design.
+    pub unknown_parts: Vec<String>,
     /// Number of parts that were looked at.
     pub parts: usize,
     /// Number of nets that were looked at.

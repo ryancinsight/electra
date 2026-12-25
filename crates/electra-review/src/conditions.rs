@@ -19,6 +19,15 @@ pub struct NetConditions {
     pub clock: Option<Frequency>,
 }
 
+/// Conditions of one part.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PartConditions {
+    /// Switching frequency of a converter.
+    pub frequency: Option<Frequency>,
+    /// Forward voltage of a diode at its working current.
+    pub drop: Option<ElectricPotential>,
+}
+
 /// Voltage limits for the parts, as shares of their ratings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Profile {
@@ -54,6 +63,7 @@ pub struct Acceptance {
 /// profile nasa
 /// net VBUS voltage 4.5..5.5V current 1.5A
 /// net SDA capacitance 120pF clock 400kHz
+/// part U4 frequency 570kHz
 /// accept redundant-parts R1 R2: the pair shares the power";
 /// let conditions: Conditions = text.parse()?;
 /// let bus = conditions.net("sda").unwrap();
@@ -63,6 +73,7 @@ pub struct Acceptance {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Conditions {
     nets: BTreeMap<String, NetConditions>,
+    parts: BTreeMap<String, PartConditions>,
     /// Limits for the parts.
     pub profile: Profile,
     /// Accepted findings.
@@ -131,6 +142,22 @@ impl Conditions {
                 any.then_some(())
                     .ok_or_else(|| "a net needs a condition".to_owned())
             }
+            Some("part") => {
+                let name = words.next().ok_or("expected the reference of a part")?;
+                let part = self.parts.entry(name.to_ascii_uppercase()).or_default();
+                let mut any = false;
+                while let Some(what) = words.next() {
+                    let text = words.next().ok_or_else(|| format!("{what} has no value"))?;
+                    match what {
+                        "frequency" => part.frequency = Some(positive(text, "Hz")?),
+                        "drop" => part.drop = Some(positive(text, "V")?),
+                        _ => return Err(format!("unknown condition '{what}' of a part")),
+                    }
+                    any = true;
+                }
+                any.then_some(())
+                    .ok_or_else(|| "a part needs a condition".to_owned())
+            }
             Some("accept") => {
                 let (head, reason) = line.split_once(':').ok_or("a reason follows a colon")?;
                 let mut words = head.split_whitespace().skip(1);
@@ -150,7 +177,9 @@ impl Conditions {
                 });
                 Ok(())
             }
-            Some(word) => Err(format!("expected net, accept or profile, not '{word}'")),
+            Some(word) => Err(format!(
+                "expected net, part, accept or profile, not '{word}'"
+            )),
         }
     }
 
@@ -158,6 +187,23 @@ impl Conditions {
     #[must_use]
     pub fn net(&self, name: &str) -> Option<&NetConditions> {
         self.nets.get(&name.to_ascii_uppercase())
+    }
+
+    /// Conditions of a part, by its reference in any case.
+    #[must_use]
+    pub fn part(&self, reference: &str) -> Option<&PartConditions> {
+        self.parts.get(&reference.to_ascii_uppercase())
+    }
+
+    /// Set the conditions of a part.
+    pub fn set_part(&mut self, reference: &str, conditions: PartConditions) {
+        self.parts
+            .insert(reference.to_ascii_uppercase(), conditions);
+    }
+
+    /// References with conditions, in capital letters.
+    pub fn references(&self) -> impl Iterator<Item = &str> {
+        self.parts.keys().map(String::as_str)
     }
 
     /// Set the conditions of a net.
@@ -236,6 +282,9 @@ mod tests {
             ("accept redundant-parts R1", 1, "reason"),
             ("accept redundant-parts R1: ", 1, "needs a reason"),
             ("accept nothing R1: x", 1, "unknown rule"),
+            ("part U1", 1, "needs a condition"),
+            ("part U1 drop -1V", 1, "not positive"),
+            ("part U1 colour 1", 1, "unknown condition"),
             ("volts 5", 1, "expected net"),
         ] {
             let error = text.parse::<Conditions>().unwrap_err();

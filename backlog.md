@@ -5,7 +5,7 @@
 
 **Workspace version: 0.12.1.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
 
-Electra Review 0.1.0 is a new crate and command that reviews a KiCad schematic. Eleven rules cover ratings, bus pull-ups, missing capacitors and clamps, and the consolidation of parts. Each finding states its facts, where they come from, and when the design is right as it is. Next are power circuits whose alternatives are simulated. It is not on crates.io yet. [Design review](docs/design-review.md)
+Electra Review 0.1.0 is a new crate and command that reviews a KiCad schematic. Fourteen rules cover ratings, bus pull-ups, missing capacitors and clamps, the consolidation of parts, and power circuits that lose more than a modern one. Each finding states its facts, where they come from, and when the design is right as it is. For the power circuits it solves the present and the other circuit with `transient::power::Converter`, which is new in Electra Circuit and gives the losses of a step-down or step-up converter in its steady state. It is not on crates.io yet. [Design review](docs/design-review.md)
 
 Electra Circuit gains `transient::Pattern`, which finds the durations of a switching pattern for conditions on the state, such as arrival at zero voltage with zero current, from a given or a periodic start. It returns the exact slopes for a controller. Released in 0.15.0. [Switching times](docs/switched-linear.md#switching-times)
 

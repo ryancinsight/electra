@@ -5,10 +5,12 @@ use std::io::{Result, Write};
 
 pub(super) fn write(report: &Report, out: &mut impl Write) -> Result<()> {
     writeln!(out, "{} parts and {} nets", report.parts, report.nets)?;
-    for name in &report.unknown_nets {
+    let nets = report.unknown_nets.iter().map(|name| (name, "net"));
+    let parts = report.unknown_parts.iter().map(|name| (name, "part"));
+    for (name, kind) in nets.chain(parts) {
         writeln!(
             out,
-            "The operating conditions name {name}, which is no net of this design."
+            "The operating conditions name {name}, which is no {kind} of this design."
         )?;
     }
     for rule in RULES {

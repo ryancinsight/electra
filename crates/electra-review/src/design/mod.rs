@@ -45,7 +45,8 @@ pub enum Kind {
 pub struct Pin {
     /// Number.
     pub number: String,
-    /// Name, `~` or empty where the symbol has none.
+    /// Name without the marks for bars and subscripts, so `V_{IN}` is `VIN`. It is `~` or empty
+    /// where the symbol has none.
     pub name: String,
     /// Net it is on.
     pub net: NetId,
@@ -176,7 +177,7 @@ impl Design {
             let symbol = &schematic.symbols[at];
             let pins = symbol.pins.iter().map(|pin| Pin {
                 number: pin.number.clone(),
-                name: pin.name.clone(),
+                name: plain(&pin.name),
                 net: places[pin.net.as_str()],
             });
             // A symbol without an own number, as `R?`, is a part of its own.
@@ -321,6 +322,27 @@ impl Part {
                 .field("DNP")
                 .is_some_and(|text| !matches!(text, "0" | "no" | "No" | "false"));
     }
+}
+
+/// Text without the marks of KiCad for bars, subscripts and superscripts.
+fn plain(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    let mut open = 0;
+    while let Some(c) = rest.chars().next() {
+        if ["~{", "_{", "^{"].iter().any(|mark| rest.starts_with(mark)) {
+            open += 1;
+            rest = &rest[2..];
+        } else {
+            if c == '}' && open > 0 {
+                open -= 1;
+            } else {
+                out.push(c);
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// Names of the field that holds a manufacturer part number.

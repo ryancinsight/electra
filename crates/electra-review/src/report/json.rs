@@ -142,6 +142,7 @@ pub(super) fn write(report: &Report, out: &mut impl Write) -> Result<()> {
         json.number("parts", report.parts as f64)?;
         json.number("nets", report.nets as f64)?;
         json.texts("unknown_nets", &report.unknown_nets)?;
+        json.texts("unknown_parts", &report.unknown_parts)?;
         json.nest("rules", ARRAY, |json| {
             RULES.iter().try_for_each(|rule| {
                 json.nest("", OBJECT, |json| {
