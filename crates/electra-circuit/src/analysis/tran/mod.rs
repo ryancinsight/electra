@@ -10,6 +10,7 @@ mod scheme;
 mod solve;
 mod start;
 mod system;
+mod ties;
 
 pub(crate) use drive::Intervals;
 pub(crate) use solve::Probes;

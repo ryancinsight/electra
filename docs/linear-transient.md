@@ -37,9 +37,11 @@ The equations are `C x' + G x = s`. `G` is the [normalized DC system](modified-n
 
 A step uses a singly diagonally implicit Runge–Kutta scheme of order four with six stages, of the family that Kennedy and Carpenter describe in NASA/TM-2016-219173. It damps modes that are fast beside the step fully. Every stage has the same matrix, so a step size costs one sparse factorization, and the factors of the last eight sizes are kept.
 
+Capacitors can join nodes to each other but not to the reference, as a coupling capacitor does. In a short step their storage is so large that the conductances of these nodes get lost in its rounding. The factors therefore take the sum of the current balances of such a group in place of one of them, and the differences of the potentials within the group. No storage is left in the sum. Powers of two then bring the rows and columns to one size.
+
 An embedded solution of order three gives the error of each step. A step is halved until its error is within the `TransientAccuracy` for every capacitor voltage and inductor current: 1e−7 of the largest magnitude so far plus 1 nV or 1 pA by default. `Circuit::transient_within`, or `--rtol`, `--atol-volts` and `--atol-amps` on the command line, set another accuracy. The finest one is 1e−10, 1 pV and 1 fA, and a run refuses finer values. Steps never exceed TSTEP or TMAX. A long print step therefore costs no accuracy, and TMAX is not needed for it.
 
-After a jump of a source four short implicit steps pass the charge that flows at once, and the last two lead back to the state and its slope right after the jump. They would damp a ringing that is faster than themselves. The result counts only when half their length gives the same to 1e−7, and they get shorter until it does.
+After a jump of a source four short implicit steps pass the charge that flows at once, and the last two lead back to the state and its slope right after the jump. They would damp a ringing that is faster than themselves. The result counts only when half their length gives the same to 1e−7, and they get shorter until it does. If rounding prevents that at every length, the result that came closest counts, if it agrees to 1e−6.
 
 The current of a capacitor directly across an ideal voltage source follows the rate of the source and not the state. So does the voltage of an inductor in series with a current source. The stages have these rates to second order only, so a sample takes them from the sources, whose rates are known in closed form. This also covers a source that a charging current controls.
 
@@ -47,7 +49,7 @@ Every accepted step checks the current balance of each node and the voltage equa
 
 ## Evidence
 
-- `tests/tran_exact.rs` compares with closed forms: RC, RL and RLC steps, two coupled tanks, time constants of 10 ns and 1 ms at a print step of 10 µs, sources across a capacitor and into an inductor, impulses of a sensed charging current, a damped sine that begins late, and pulses cut off by their period. The errors are below 1 µV and 1 µA for sources of 1 to 5 V, and below 20 µV for the tanks without loss over 20 periods of 3 V. A ringing with 700 periods in each print step keeps its amplitude and phase within 0.2 %.
+- `tests/tran_exact.rs` compares with closed forms: RC, RL and RLC steps, two coupled tanks, time constants of 10 ns and 1 ms at a print step of 10 µs, sources across a capacitor and into an inductor, impulses of a sensed charging current, capacitors across a source that senses their own current, a damped sine that begins late, and pulses cut off by their period. The errors are below 1 µV and 1 µA for sources of 1 to 5 V, and below 20 µV for the tanks without loss over 20 periods of 3 V. A ringing with 700 periods in each print step keeps its amplitude and phase within 0.2 %.
 - A coupled filter driven by a pulse train agrees with ngspice 42 within 10 µV of 4.3 V when the ngspice results at internal steps of 2 ns and 1 ns are extrapolated to zero.
 - For a ladder of 30 sections with 10 Ω, 10 µH and 10 nF, driven by 5 V pulses over 300 µs and printed every 1 µs, the largest error of a node voltage is 0.05 µV after 2,535 steps with the default limits, and 137 µV after 715 steps with `--rtol 1e-4`. The reference is a run at `--rtol 1e-10`.
 
@@ -55,5 +57,7 @@ Every accepted step checks the current balance of each node and the voltage equa
 
 - The output of a circuit without loss drifts in phase with the number of periods. After 170 periods of a tank the default limits left an error of 9 × 10⁻⁶ of its amplitude.
 - A ringing that a jump starts and that has more than 100,000 periods in the next print step can be taken for one that has died out. TMAX brings the first steps after a jump down.
+- A sample at a jump shows parts with a time constant below about 1e−6 of the step as settled. An RC element of 1 ps printed every 1 µs is charged in the sample at the jump itself.
+- The accuracy holds for the voltages of capacitors and the currents of inductors. The current of a large capacitor can be less accurate if its voltage hardly changes.
 - A voltage or current that is infinite for an instant, as at a jump of a source across a capacitor, does not appear in the samples. Its effect on the rest of the circuit does.
 - Switches, diodes and transistors are outside this analysis. `transient::circuit` solves [switched networks](switched-linear.md) exactly between events, and `nonlinear::NonlinearCircuit` runs [semiconductor circuits](nonlinear-dc.md).

@@ -195,6 +195,43 @@ fn a_pulse_without_a_period_comes_once() {
     assert!(volts(&once, "in", level) < 1e-12);
 }
 
+/// A capacitor across a source that senses the current of both. In a short step its charge is
+/// so large beside all other terms that these are lost, unless they are kept apart from it.
+#[test]
+fn a_capacitor_that_ties_two_nodes_leaves_the_other_parts_in_effect() {
+    // The voltage of b is 4/5.5 of that of a, and the rest is that of the capacitor.
+    let part = 4. / 5.5;
+    let around = |volts: &str| format!("V1 0 a {volts}\nR1 b 0 4k\nH1 a b V1 1500\nC1 a b 16u\n");
+    let ramps = run(&(around("PWL(0 0 1u 5 6u -1)") + ".tran 1u 20u"));
+    let source = |t: f64| -(t / 1e-6).min(1.) * 5. + (after(t, 1e-6) / 5e-6).min(1.) * 6.;
+    assert!(volts(&ramps, "b", |t| part * source(t)) < 1e-9);
+    assert!(amperes(&ramps, "V1", |t| part * source(t) / 4e3) < 1e-12);
+    // At a corner the current is that of the interval after it.
+    let rate = |t: f64| match t {
+        t if t < 0.5e-6 => 0.,
+        t if t < 5.5e-6 => 1.2e6,
+        _ => 0.,
+    };
+    let charging = |t: f64| part * source(t) / 4e3 - 16e-6 * (1. - part) * rate(t);
+    assert!(amperes(&ramps, "H1", charging) < 1e-7);
+    let jump = run(&(around("PWL(0 0 1u 0 1u 5)") + ".tran 1u 5u"));
+    let level = |t: f64| if t > 0.5e-6 { -5. * part } else { 0. };
+    assert!(volts(&jump, "b", level) < 1e-9);
+    assert!(amperes(&jump, "H1", |t| level(t) / 4e3) < 1e-12);
+    // One farad between two parts of a gigaohm keeps its charge of zero.
+    let weak = run(
+        "V1 in 0 PWL(0 0 1u 1)\nR1 in a 1G\nC1 a b 1\nR2 b 0 1G\nE1 x 0 b 0 2\nR3 x 0 1k\n.tran 1u 5u",
+    );
+    assert!(volts(&weak, "x", |t| (t / 1e-6).min(1.)) < 1e-9);
+    // The impulse that the source senses comes back to the capacitors. Its rounding is left.
+    let sensed = run(
+        "V1 1 0 PWL(100u 1 100u -1)\nE1 1 2 1 0 0.25\nC1 1 2 0.3u\nC2 2 0 40u\nH1 2 3 V1 -2400\n\
+         C3 2 3 1u\nH2 3 4 V1 2.4\nC4 3 4 1u\nR1 4 0 600\n.tran 50u 200u",
+    );
+    let level = |t: f64| if t < 90e-6 { 0.75 } else { -0.75 };
+    assert!(volts(&sensed, "4", |t| level(t) * 600. / 2997.6) < 1e-6);
+}
+
 /// A long run meets the corners and the print steps at times that differ by rounding.
 #[test]
 fn long_runs_do_not_stop_at_rounded_instants() {

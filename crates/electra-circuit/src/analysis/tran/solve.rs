@@ -186,6 +186,8 @@ impl From<MnaError> for TranError {
 
 /// Part of the expected step that the first trial of a short step after a jump takes.
 const SETTLE: f64 = 1. / 64.;
+/// Largest difference over the accuracy that a jump may keep if no length gives less.
+const CLOSE: f64 = 10.;
 /// Parts of the last step after which the circuit follows the rate of a source, in the order
 /// of trial. A longer one is for a circuit whose conductances are lost beside its storage at
 /// a shorter one.
@@ -348,33 +350,49 @@ impl<'c> Run<'c> {
             return self.integrate(t, t);
         }
         let rest = rest.min(self.intervals.end - t);
-        let mut short = SETTLE * self.wish.min(rest);
-        loop {
-            if short <= (8. * f64::EPSILON * t).max(f64::MIN_POSITIVE) {
-                return Err(TranError::StepSize {
+        let mut length = SETTLE * self.wish.min(rest);
+        let mut nearest = (f64::INFINITY, length);
+        let failure = loop {
+            if length <= (8. * f64::EPSILON * t).max(f64::MIN_POSITIVE) {
+                break Some(TranError::StepSize {
                     time: Time::from_base(t),
                 });
             }
-            for part in [1., 0.5] {
-                std::mem::swap(&mut self.next, &mut self.reached);
-                self.settle(t, part * short)?;
+            match self.difference(t, length) {
+                Ok(error) if error <= 1. => break None,
+                Ok(error) if error < nearest.0 => nearest = (error, length),
+                Ok(_) => (),
+                Err(error) => break Some(error),
             }
-            // Now `reached` has the result of the longer steps.
-            add(&mut self.reached, -1., &self.next);
-            if !self.next.iter().all(|x| x.is_finite()) {
-                return Err(TranError::NonFinite {
-                    step: self.taken + 1,
-                });
+            length *= 0.125;
+        };
+        if let Some(error) = failure {
+            // Rounding grows as the steps get shorter and can end just above the accuracy.
+            if nearest.0 > CLOSE {
+                return Err(error);
             }
-            if self.over(1) <= 1. {
-                break;
-            }
-            short *= 0.125;
+            length = nearest.1;
+            self.difference(t, length)?;
         }
         std::mem::swap(&mut self.state, &mut self.next);
         self.slopes.swap(0, STAGES);
-        self.last = self.last.min(short / SETTLE);
+        self.last = self.last.min(length / SETTLE);
         Ok(())
+    }
+
+    /// Settle in steps of a length and of half of it. The second result stays. Returns the
+    /// difference over the accuracy of a jump.
+    fn difference(&mut self, t: f64, length: f64) -> Result<f64, TranError> {
+        self.settle(t, length)?;
+        std::mem::swap(&mut self.next, &mut self.reached);
+        self.settle(t, 0.5 * length)?;
+        add(&mut self.reached, -1., &self.next);
+        if !self.next.iter().all(|x| x.is_finite()) {
+            return Err(TranError::NonFinite {
+                step: self.taken + 1,
+            });
+        }
+        Ok(self.over(1))
     }
 
     /// Set `next` to the state that four steps of a length from the present one lead back to,
@@ -502,22 +520,28 @@ impl<'c> Run<'c> {
     /// sources, and the last stage has it to second order only. The slopes of all unknowns
     /// satisfy the differentiated equations. A short implicit step of these brings the slopes
     /// to the rates of the sources, and a second one those that follow from a second
-    /// derivative. Then the equations themselves give the unknowns, one kind after the other:
-    /// those that sources fix, the stored ones that follow from a rate, and the rest. Each
-    /// takes the rounding of the one before over the step, so that step is a long one.
+    /// derivative. The first one leaves these far off, and a third one removes what is left
+    /// of that by rounding. Then the equations themselves give the unknowns, one kind after
+    /// the other: those that sources fix, the stored ones that follow from a rate, and the
+    /// rest. Each takes the rounding of the one before over the step, so that step is a long
+    /// one.
     fn imply(&mut self, t: f64) -> Result<(), TranError> {
         let pieces = &self.intervals.pieces;
         let (rhs, change) = (&mut self.rhs, &mut self.change);
         // The slopes of the stages are not in use between two steps.
         let [now, slope, state, ..] = &mut self.slopes;
-        for (part, longest) in SHORT.into_iter().zip([false, false, true]) {
+        slope.copy_from_slice(now);
+        for part in SHORT {
             let (lu, step) = match self.equations.prepare(part * self.last) {
-                Err(TranError::Singular) if !longest => continue,
+                // The storage hides the conductances. The last stage has the slopes to
+                // second order, which has to do if this is so at every length.
+                Err(TranError::Singular) => continue,
                 result => result?,
             };
             slope.copy_from_slice(now);
             let mut close = true;
-            for time in [t - GAMMA * step, t] {
+            for ahead in [2., 1., 0.] {
+                let time = t - ahead * GAMMA * step;
                 self.drive.rates(rhs, |slot| pieces[slot].slope(time));
                 self.equations.conduction.subtract(slope, rhs);
                 close &= self.equations.solve_closely(lu, rhs, change);
