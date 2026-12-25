@@ -624,6 +624,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let mut side = 0.;
         let mut stalled = 0;
         let mut recent = 0_f64;
+        let min_step = f64::EPSILON * duration.into_base();
         let pieces: usize = self.circuit.parts.curved.iter().map(|c| c.law.len()).sum();
         for _ in 0..MAX_EVENTS * (pieces as u64).max(1) {
             let phase = self.settle(&mut conduction)?;
@@ -724,7 +725,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             if stopped {
                 return Ok((duration - left, true));
             }
-            stalled = if time.into_base() > 0. {
+            stalled = if time.into_base() > min_step {
                 0
             } else {
                 stalled + 1
