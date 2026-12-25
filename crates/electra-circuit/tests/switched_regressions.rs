@@ -122,6 +122,62 @@ fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
     }
 }
 
+/// Two capacitors with little between them, charged through a large resistor. The currents
+/// between them are far above the slow rise that a diode has to stop.
+#[test]
+fn a_slow_rise_in_a_stiff_circuit_meets_its_diode() {
+    for (feed, clamp) in [(1e6, 99.99), (1e7, 99.9), (1e5, 99.), (1e6, 90.)] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, a, b, limit] = [(); 4].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(100.)).unwrap();
+        net.voltage(limit, GROUND, volt(clamp)).unwrap();
+        net.resistor(bus, a, ohm(feed)).unwrap();
+        net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+        net.resistor(a, b, ohm(1e-3)).unwrap();
+        net.capacitor(b, GROUND, farad(1e-9)).unwrap();
+        net.diode(b, limit, volt(0.), ohm(1e-3)).unwrap();
+        let c = net.prepare::<2>().unwrap();
+        let settled = sec(100. * feed * 2e-9);
+        let end = c.advance(&c.gates(&[]), [0.; 2], settled).unwrap();
+        for v in end {
+            assert!((v - clamp).abs() < 1e-6, "{feed:e} {clamp} {v}");
+        }
+    }
+
+    // A leak lifts two capacitors that start on the level of the diode's source.
+    let mut net = SwitchedNetlist::new();
+    let [a, b, limit] = [(); 3].map(|()| net.node());
+    net.voltage(limit, GROUND, volt(10.)).unwrap();
+    net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+    net.resistor(a, b, ohm(1e-3)).unwrap();
+    net.capacitor(b, GROUND, farad(1e-9)).unwrap();
+    net.resistor(b, GROUND, ohm(1e11)).unwrap();
+    net.diode(limit, b, volt(0.), ohm(1e-3)).unwrap();
+    let c = net.prepare::<2>().unwrap();
+    let end = c.advance(&c.gates(&[]), [10.; 2], sec(1e3)).unwrap();
+    for v in end {
+        assert!((v - 10.).abs() < 1e-6, "{v}");
+    }
+}
+
+#[test]
+fn a_periodic_search_needs_a_finite_start() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, a] = [(); 2].map(|()| net.node());
+    net.voltage(bus, GROUND, volt(5.)).unwrap();
+    let gate = net.switch(bus, a, ohm(0.1)).unwrap();
+    net.capacitor(a, GROUND, farad(1e-6)).unwrap();
+    net.resistor(a, GROUND, ohm(10.)).unwrap();
+    let c = net.prepare::<1>().unwrap();
+    let pattern = [(c.gates(&[gate]), sec(1e-6)), (c.gates(&[]), sec(1e-6))];
+    let mut run = c.run([0.]).unwrap();
+    for start in [f64::NAN, f64::INFINITY] {
+        let search = run.periodic(&pattern, [start]);
+        assert!(matches!(search, Err(CircuitError::State)));
+    }
+    assert!(run.periodic(&pattern, [1e3]).is_ok());
+}
+
 #[test]
 fn genuine_excessive_switching_and_interrupted_current_fail_closed() {
     // Undamped high-frequency LC oscillator with antiparallel zero-drop diodes:

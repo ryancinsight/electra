@@ -92,4 +92,4 @@ Several patterns can meet the same conditions, because a ring reaches a level mo
 
 `SeriesRc::relax` and `SeriesRl::relax` are the one-state exponential solutions. `RcDriver` uses them, so its output does not depend on how often it is observed. `advance` remains the backward Euler step for convergence studies.
 
-`crates/electra-circuit/tests/switched_regressions.rs` verifies resting and post-pulse zero-drop diode equilibrium settling, `periodic` convergence from displaced starting states, and fail-closed `CircuitError::{Events, InterruptedCurrent, Periodic}` behavior. `crates/electra-circuit/tests/timing.rs` checks `Pattern::solve` and `timing` workspace reuse.
+`crates/electra-circuit/tests/switched_regressions.rs` checks zero-drop diodes at rest and after a pulse, a slow rise in a stiff circuit up to a clamp diode, the periodic search from displaced starts, and the errors of circuits without a solution. `crates/electra-circuit/tests/timing.rs` checks `Pattern::solve` and `timing` workspace reuse.
