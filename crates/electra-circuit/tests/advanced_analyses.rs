@@ -283,3 +283,165 @@ fn raw_binary_truncation_and_dc_sweep_round_trip() {
     assert!(RawFile::parse(&bin[..bin.len() - 1]).is_err());
     let _ = TAU;
 }
+
+fn poles_and_zeros(deck: &str, output: &str) -> [Vec<electra_ac::Complex64>; 2] {
+    let spec = PoleZeroSpec {
+        input_source: "V1".into(),
+        output_positive: output.into(),
+        output_negative: None,
+    };
+    let deck = parse_nonlinear(deck).unwrap();
+    let found = deck.pole_zero(&spec, NewtonOptions::default()).unwrap();
+    [found.poles, found.zeros]
+}
+
+#[test]
+fn poles_do_not_depend_on_the_units_of_the_parts() {
+    // One henry beside one picofarad: s² + (R1/L + 1/(R2 C)) s + (1 + R1/R2)/(L C) = 0.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 in 0 0\nR1 in a 1k\nL1 a b 1\nC1 b 0 1p\nR2 b 0 1meg\n.end\n",
+        "b",
+    );
+    let half = 0.5 * (1e3 + 1e6);
+    let height = (1.001e12_f64 - half * half).sqrt();
+    assert_eq!((poles.len(), zeros.len()), (2, 0));
+    assert!((poles[0].re / -half - 1.).abs() < 1e-12, "{poles:?}");
+    assert!((poles[0].im / height - 1.).abs() < 1e-12, "{poles:?}");
+    assert_eq!(poles[1], poles[0].conj());
+
+    // Poles twelve decades apart keep all their digits. Their product and sum are exact.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 in 0 0\nR1 in a 1k\nC1 a 0 1\nR2 a b 1k\nC2 b 0 1p\n.end\n",
+        "b",
+    );
+    assert_eq!((poles.len(), zeros.len()), (2, 0));
+    let sum = 1e-3 + 1e-3 + 1e9;
+    assert!((poles[0].re / -(sum - 1e-3) - 1.).abs() < 1e-12);
+    assert!((poles[0].re * poles[1].re / 1e6 - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn poles_of_loops_of_capacitors_and_zeros_at_the_origin_are_counted() {
+    // Three capacitors in a loop hold two charges, and one is across the source.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 in 0 0\nC0 in 0 1u\nR1 in a 1k\nC1 a b 1n\nC2 b 0 2n\nC3 a 0 3n\nR2 b 0 1k\n.end\n",
+        "b",
+    );
+    assert_eq!((poles.len(), zeros.len()), (2, 1));
+    assert_eq!(zeros[0].norm(), 0.);
+    // Two equal stages behind an ideal buffer.
+    let [poles, _] = poles_and_zeros(
+        "V1 in 0 0\nR1 in a 1k\nC1 a 0 1n\nE1 b 0 a 0 1\nR2 b c 1k\nC2 c 0 1n\n.end\n",
+        "c",
+    );
+    assert_eq!(poles.len(), 2);
+    assert!(poles.iter().all(|p| (*p / -1e6 - 1.).norm() < 1e-7));
+    // A floating tree of capacitors of very different sizes.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 1 0 0\nR2 2 1 3299\nR3 3 2 112k\nR4 4 2 1139\nR5 5 2 405k\nCx0 5 4 223p\n\
+         Cx1 4 3 762.8p\nRx2 5 1 0.2523\nCx3 4 2 206.4u\n.end\n",
+        "5",
+    );
+    assert_eq!((poles.len(), zeros.len()), (3, 3));
+
+    let apart = parse_nonlinear("V1 in 0 0\nR1 in 0 1k\nI1 0 x 1m\nR2 x 0 1k\n.end\n").unwrap();
+    let spec = PoleZeroSpec {
+        input_source: "V1".into(),
+        output_positive: "x".into(),
+        output_negative: None,
+    };
+    let error = apart.pole_zero(&spec, NewtonOptions::default());
+    assert!(error.unwrap_err().to_string().contains("does not depend"));
+}
+
+fn output_noise(deck: &str, source: &str, output: &str) -> electra_circuit::nonlinear::NoisePoint {
+    let spec = NoiseSpec {
+        output_positive: output.into(),
+        output_negative: None,
+        input_source: Some(source.into()),
+        temperature: ThermodynamicTemperature::from_base(300.15),
+    };
+    let deck = parse_nonlinear(deck).unwrap();
+    let sweep = deck.noise_sweep(&spec, &[Frequency::from_base(1.)], NewtonOptions::default());
+    sweep.unwrap().points.remove(0)
+}
+
+#[test]
+fn every_device_adds_its_noise() {
+    // ngspice 42: 7.244144e-8 V/√Hz at the output and 5.131629e-9 at the input.
+    let point = output_noise(
+        "VCC vcc 0 12\nVIN in 0 0.75\nRB in base 1k\nRC vcc out 2k\nQ1 out base e QM\n\
+         RX e 0 100\nCX e 0 1u\n.model QM NPN(IS=1e-14 BF=100 VAF=50 RB=200 RE=1 RC=10 \
+         CJE=5p CJC=2p TF=100p)\n.end\n",
+        "VIN",
+        "out",
+    );
+    assert!((point.output_psd_v2_hz.sqrt() / 7.244144e-8 - 1.).abs() < 1e-6);
+    let input = point.input_referred_psd_v2_hz.unwrap().sqrt();
+    assert!((input / 5.131629e-9 - 1.).abs() < 1e-6);
+    let labels: Vec<_> = point
+        .contributions
+        .iter()
+        .map(|(l, _)| l.as_str())
+        .collect();
+    assert!(labels.contains(&"Q1:ib_shot"), "{labels:?}");
+
+    // The noise of a series resistance does not depend on whether the diode stores charge.
+    let diode = |more: &str| {
+        let deck = format!(
+            "V1 in 0 0.9\nR1 in a 100\nD1 a 0 DM\n.model DM D(IS=1e-14 RS=50 {more})\n.end\n"
+        );
+        output_noise(&deck, "V1", "a").output_psd_v2_hz
+    };
+    let [solved, opened] = [diode(""), diode("CJO=1f")];
+    assert!((solved / opened - 1.).abs() < 1e-6, "{solved} {opened}");
+}
+
+#[test]
+fn a_power_mosfet_has_the_noise_of_its_channel_and_leads() {
+    use electra_circuit::nonlinear::NonlinearCircuit;
+    use electra_circuit::semiconductor::{
+        ChannelGain, DiodeModel, JunctionDiode, PowerMosfet, PowerMosfetSpec,
+    };
+    let kelvin = ThermodynamicTemperature::from_base(300.15);
+    let spec = PowerMosfetSpec {
+        threshold: ElectricPotential::from_base(2.),
+        gain: ChannelGain::from_base(1.),
+        reference: kelvin,
+        ..Default::default()
+    };
+    let body = JunctionDiode::new(
+        electra_circuit::ElectricCurrent::from_base(1e-14),
+        Dimensionless::from_base(1.),
+        kelvin,
+    );
+    let part = PowerMosfet::new(&spec, DiodeModel::new(body.unwrap()), kelvin).unwrap();
+    let linear = electra_circuit::parse("VG g 0 2.1\nVD d 0 10\nR1 d x 100\n").unwrap();
+    let mut net = NonlinearCircuit::new(linear);
+    net.power_mosfet("M7", ["x", "g", "0"], &part).unwrap();
+    let spec = NoiseSpec {
+        output_positive: "x".into(),
+        output_negative: None,
+        input_source: Some("VG".into()),
+        temperature: kelvin,
+    };
+    let lines = net.small_signal(NewtonOptions::default()).unwrap();
+    let sweep = lines.noise_sweep(&spec, &[Frequency::from_base(1.)]);
+    let point = &sweep.unwrap().points[0];
+    let of = |label: &str| {
+        let found = point.contributions.iter().find(|(name, _)| name == label);
+        found
+            .unwrap_or_else(|| panic!("{label}: {:?}", point.contributions))
+            .1
+    };
+    // At the gate, the channel has 8 kT / (3 gm), and gm from the gain to R1 without a slope of
+    // the channel.
+    let channel = of("M7:ch_th");
+    let gain = point.output_psd_v2_hz / point.input_referred_psd_v2_hz.unwrap();
+    let gm = gain.sqrt() / 100.;
+    let expected = 8. / 3. * K_B * 300.15 / gm * gain;
+    assert!(
+        (channel / expected - 1.).abs() < 1e-3,
+        "{channel} {expected}"
+    );
+}

@@ -30,7 +30,7 @@ pub struct NoisePoint {
     pub frequency: Frequency,
     /// Total output voltage noise PSD in `V²/Hz`.
     pub output_psd_v2_hz: f64,
-    /// Input-referred noise PSD (`V²/Hz` or `A²/Hz`) when `input_source` is set and gain > 0.
+    /// Input-referred noise PSD (`V²/Hz` or `A²/Hz`) when `input_source` is set and has a gain.
     pub input_referred_psd_v2_hz: Option<f64>,
     /// Per-source output-referred noise PSD contributions `(label, V²/Hz)`.
     pub contributions: Vec<(String, f64)>,
@@ -122,70 +122,75 @@ impl SmallSignal<'_, '_> {
                 }
             }
         }
-        // 2. Diodes (shot noise 2 q |I_d|).
-        for (i, d) in open.diodes.iter().enumerate() {
-            let across = d.nodes.map(|n| open_volts[n] - open_volts[d.nodes[1]]);
-            if let Some(load) = d.model.load(&across) {
-                let i_d = load.current[0].abs();
-                if i_d > 0. {
-                    sources.push(NoiseSource {
-                        label: format!("D{i}:shot"),
-                        a: d.nodes[0],
-                        b: d.nodes[1],
-                        psd_a2_hz: two_q * i_d,
-                    });
-                }
+        // Devices keep their order when they are opened. The diodes of power MOSFETs follow.
+        let closed = &self.net.net;
+        let name = |at: usize| {
+            let device = closed.ends.partition_point(|end| *end < at);
+            closed.names.get(device)
+        };
+        let power = || closed.power_mosfets.iter().map(|p| p.at);
+        let mut add = |at: usize, what: &str, [a, b]: [usize; 2], psd_a2_hz: f64| {
+            if psd_a2_hz > 0. && a != b {
+                sources.push(NoiseSource {
+                    label: format!("{}:{what}", name(at)),
+                    a,
+                    b,
+                    psd_a2_hz,
+                });
             }
+        };
+        // 2. Diodes (shot noise 2 q |I_d|).
+        let places = closed.diodes.iter().map(|d| d.at).chain(power());
+        for (d, at) in open.diodes.iter().zip(places) {
+            let across = d.nodes.map(|n| open_volts[n] - open_volts[d.nodes[1]]);
+            let load = d.model.load(&across).ok_or(MnaError::Arithmetic)?;
+            // A series resistance that has no node of its own divides the noise of the junction
+            // and adds its own through the junction.
+            let series = d.model.series().into_base();
+            let slope = load.slope[0][0];
+            let passed = 1. - series * slope;
+            add(
+                at,
+                "shot",
+                d.nodes,
+                two_q * load.current[0].abs() * passed * passed,
+            );
+            add(at, "rs_th", d.nodes, four_kt * series * slope * slope);
         }
         // 3. Bipolars (collector shot, base shot, base resistance thermal).
-        for (i, b) in open.bipolars.iter().enumerate() {
+        for b in &open.bipolars {
             let across = b.nodes.map(|n| open_volts[n] - open_volts[b.nodes[3]]);
-            if let Some(load) = b.model.load(&across) {
-                let ic = load.current[0].abs();
-                let ib = load.current[2].abs();
-                if ic > 0. {
-                    sources.push(NoiseSource {
-                        label: format!("Q{i}:ic_shot"),
-                        a: b.nodes[0],
-                        b: b.nodes[3],
-                        psd_a2_hz: two_q * ic,
-                    });
-                }
-                if ib > 0. {
-                    sources.push(NoiseSource {
-                        label: format!("Q{i}:ib_shot"),
-                        a: b.nodes[2],
-                        b: b.nodes[3],
-                        psd_a2_hz: two_q * ib,
-                    });
-                }
-                if b.nodes[1] != b.nodes[2] {
-                    let g_rb = load.slope[1][1].abs();
-                    if g_rb > 0. {
-                        sources.push(NoiseSource {
-                            label: format!("Q{i}:rb_th"),
-                            a: b.nodes[1],
-                            b: b.nodes[2],
-                            psd_a2_hz: four_kt * g_rb,
-                        });
-                    }
-                }
-            }
+            let load = b.model.load(&across).ok_or(MnaError::Arithmetic)?;
+            let [collector, base, inner, emitter] = b.nodes;
+            // Behind a base resistance, the currents of the inner node add up to zero.
+            let base_current = load.current[0] + load.current[3];
+            add(
+                b.at,
+                "ic_shot",
+                [collector, emitter],
+                two_q * load.current[0].abs(),
+            );
+            add(
+                b.at,
+                "ib_shot",
+                [inner, emitter],
+                two_q * base_current.abs(),
+            );
+            add(b.at, "rb_th", [base, inner], four_kt * load.slope[1][1]);
         }
         // 4. MOSFETs (channel thermal noise 8/3 k_B T |g_m|).
-        for (i, m) in open.mosfets.iter().enumerate() {
+        let channel = (8. / 3.) * K_B * temp;
+        for m in &open.mosfets {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
-            if let Some(load) = m.model.load(&across) {
-                let gm = load.slope[0][1].abs();
-                if gm > 0. {
-                    sources.push(NoiseSource {
-                        label: format!("M{i}:ch_th"),
-                        a: m.nodes[0],
-                        b: m.nodes[3],
-                        psd_a2_hz: (8. / 3.) * K_B * temp * gm,
-                    });
-                }
-            }
+            let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
+            let ends = [m.nodes[0], m.nodes[3]];
+            add(m.at, "ch_th", ends, channel * load.slope[0][1].abs());
+        }
+        for (m, at) in open.power_mosfets.iter().zip(power()) {
+            let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[2]]);
+            let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
+            let ends = [m.nodes[0], m.nodes[2]];
+            add(at, "ch_th", ends, channel * load.slope[0][1].abs());
         }
 
         // Build transposed real-block sparse pattern: (G + jωC)^T -> swaps row & column.
@@ -257,7 +262,7 @@ impl SmallSignal<'_, '_> {
                     _ => Complex64::new(0., 0.),
                 };
                 let g2 = gain.re * gain.re + gain.im * gain.im;
-                (g2 > 1e-30).then_some(total / g2)
+                (g2 > 0.).then(|| total / g2).filter(|psd| psd.is_finite())
             });
 
             points.push(NoisePoint {

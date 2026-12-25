@@ -618,6 +618,7 @@ pub fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
     if n == 0 {
         return Some(Vec::new());
     }
+    balance(n, a);
     // 1. Reduce A to upper Hessenberg form using Householder reflections.
     for k in 0..n.saturating_sub(2) {
         let mut norm_sq = 0.;
@@ -786,6 +787,36 @@ pub fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
     eigs.iter()
         .all(|z| z.re.is_finite() && z.im.is_finite())
         .then_some(eigs)
+}
+
+/// Bring the norms of each row and its column together by powers of two, which keeps the
+/// eigenvalues exactly (Parlett and Reinsch).
+fn balance(n: usize, a: &mut [f64]) {
+    for _ in 0..100 {
+        let mut changed = false;
+        for i in 0..n {
+            let others = || (0..n).filter(|&j| j != i);
+            let row: f64 = others().map(|j| a[i * n + j].abs()).sum();
+            let column: f64 = others().map(|j| a[j * n + i].abs()).sum();
+            if row == 0. || column == 0. {
+                continue;
+            }
+            let factor = (0.5 * (row / column).log2()).round().exp2();
+            if !(factor.is_normal() && column * factor + row / factor < 0.95 * (column + row)) {
+                continue;
+            }
+            changed = true;
+            for j in 0..n {
+                a[i * n + j] /= factor;
+            }
+            for j in 0..n {
+                a[j * n + i] *= factor;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn eig_2x2(a11: f64, a12: f64, a21: f64, a22: f64) -> [Complex64; 2] {
