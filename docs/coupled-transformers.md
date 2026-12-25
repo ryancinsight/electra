@@ -1,6 +1,6 @@
 # Coupled windings and the ideal transformer limit
 
-Electra computes secondary voltage gain and primary input impedance under an ideal sinusoidal primary voltage drive. The two-winding model has finite positive self-inductances, signed coupling in [−1, 1] and lossless linear windings. A separate ideal transformer accepts a finite, nonzero signed secondary-to-primary turns ratio. Both models support a resistive load or open circuit. Winding resistance, core loss, saturation, stray capacitance and general AC netlist stamps are outside this model.
+Electra computes secondary voltage gain and primary input impedance under an ideal sinusoidal primary voltage drive. The two-winding model has finite positive self-inductances, signed coupling in [−1, 1] and lossless linear windings. A separate ideal transformer accepts a finite, nonzero signed secondary-to-primary turns ratio. Both models support a resistive load or open circuit. Winding resistance, core loss and capacitance belong to `magnetics::Transformer`, see [windings, core loss and wound components](winding-loss.md). Saturation and general AC netlist stamps are outside this model.
 
 ## Run a sweep
 

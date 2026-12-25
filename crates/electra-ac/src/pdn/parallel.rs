@@ -3,6 +3,7 @@ use super::{BankError, PortImpedance};
 use crate::{Complex64, ElectricalImpedance};
 
 /// Scale before squaring so finite impedances around 1e±200 Ω are invertible.
+#[inline]
 pub(super) fn reciprocal(z: Complex64) -> Result<Complex64, BankError> {
     let scale = z.re.abs().max(z.im.abs());
     if !scale.is_finite() || scale == 0.0 {
@@ -28,12 +29,14 @@ pub(super) struct Parallel {
 }
 
 impl Parallel {
+    #[inline]
     pub(super) fn add(&mut self, z: Complex64) -> Result<(), BankError> {
         let y = reciprocal(z)?;
         self.sum.add(y);
         Ok(())
     }
 
+    #[inline]
     pub(super) fn impedance(self) -> Result<PortImpedance, BankError> {
         let y = self.sum.total();
         if y.re == 0.0 && y.im == 0.0 {
