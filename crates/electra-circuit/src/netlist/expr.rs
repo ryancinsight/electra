@@ -313,59 +313,70 @@ fn number(token: &str) -> Option<f64> {
         .find_map(|end| magnitude(&token[..end]))
 }
 
-/// Arithmetic on numbers, with the source of its names.
+/// Arithmetic on numbers, with the source of its names. An error only counts in the branch that
+/// a condition selects.
 struct Numbers<F>(F);
 
 impl<F: FnMut(&str) -> Result<f64, String>> Algebra for Numbers<F> {
-    type Value = f64;
+    type Value = Result<f64, String>;
     const VOLTAGES: bool = false;
 
-    fn number(&mut self, value: f64) -> f64 {
-        value
+    fn number(&mut self, value: f64) -> Self::Value {
+        Ok(value)
     }
 
-    fn name(&mut self, name: &str) -> Result<f64, String> {
-        (self.0)(name)
+    fn name(&mut self, name: &str) -> Result<Self::Value, String> {
+        Ok((self.0)(name))
     }
 
-    fn voltage(&mut self, _node: &str) -> f64 {
-        f64::NAN
+    fn voltage(&mut self, node: &str) -> Self::Value {
+        Err(format!("V({node}) is no number"))
     }
 
-    fn negate(&mut self, value: f64) -> f64 {
-        -value
+    fn negate(&mut self, value: Self::Value) -> Self::Value {
+        value.map(|value| -value)
     }
 
-    fn not(&mut self, value: f64) -> Result<f64, String> {
-        Ok(f64::from(value == 0.))
+    fn not(&mut self, value: Self::Value) -> Result<Self::Value, String> {
+        Ok(value.map(|value| f64::from(value == 0.)))
     }
 
-    fn binary(&mut self, operator: Operator, a: f64, b: f64) -> Result<f64, String> {
+    fn binary(
+        &mut self,
+        operator: Operator,
+        a: Self::Value,
+        b: Self::Value,
+    ) -> Result<Self::Value, String> {
+        let (a, b) = match (a, b) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        };
         Ok(match operator {
-            Operator::Add => a + b,
-            Operator::Sub => a - b,
-            Operator::Mul => a * b,
-            Operator::Div if b == 0. => return Err("division by zero in an expression".into()),
-            Operator::Div => a / b,
+            Operator::Add => Ok(a + b),
+            Operator::Sub => Ok(a - b),
+            Operator::Mul => Ok(a * b),
+            Operator::Div if b == 0. => Err("division by zero in an expression".into()),
+            Operator::Div => Ok(a / b),
             Operator::Pow if a < 0. && b % 2. != 0. => {
-                return Err("a negative base needs pow(x, y) or pwr(x, y)".into());
+                Err("a negative base needs pow(x, y) or pwr(x, y)".into())
             }
-            Operator::Pow => a.powf(b),
-            _ => f64::from(operator.test(a, b).unwrap_or_default()),
+            Operator::Pow => Ok(a.powf(b)),
+            _ => Ok(f64::from(operator.test(a, b).unwrap_or_default())),
         })
     }
 
-    fn choose(&mut self, [condition, yes, no]: [f64; 3]) -> Result<f64, String> {
-        Ok(if condition != 0. { yes } else { no })
+    fn choose(&mut self, [condition, yes, no]: [Self::Value; 3]) -> Result<Self::Value, String> {
+        Ok(condition.and_then(|condition| if condition != 0. { yes } else { no }))
     }
 
-    fn call(&mut self, name: &str, args: Vec<f64>) -> Result<f64, String> {
-        eval_func(name, &args)
+    fn call(&mut self, name: &str, args: Vec<Self::Value>) -> Result<Self::Value, String> {
+        let args: Result<Vec<f64>, String> = args.into_iter().collect();
+        Ok(args.and_then(|args| eval_func(name, &args)))
     }
 }
 
 fn evaluate(text: &str, names: impl FnMut(&str) -> Result<f64, String>) -> Result<f64, String> {
-    let value = parse(text, &mut Numbers(names))?;
+    let value = parse(text, &mut Numbers(names))??;
     if value.is_finite() {
         Ok(value)
     } else {
@@ -418,14 +429,12 @@ pub(crate) fn definitions(body: &str) -> Result<Definitions, String> {
 pub(crate) struct Params<'o> {
     values: HashMap<String, f64>,
     outer: Option<&'o Params<'o>>,
-    /// Holds the values of the header of a subcircuit for its body.
-    header: bool,
 }
 
 impl<'o> Params<'o> {
     /// Evaluate each definition once. The values in `given` replace those of the definitions,
-    /// and of two definitions of a name the last one holds. A definition that uses its own
-    /// name takes the value of the outer scope.
+    /// and of two definitions of a name the last one holds. The only definition of a name can
+    /// use this name for the value of the outer scope.
     ///
     /// An error comes with the place of its definition in `entries`.
     pub fn new(
@@ -441,22 +450,12 @@ impl<'o> Params<'o> {
             params: Self {
                 values: given,
                 outer,
-                header: false,
             },
         };
         for (at, (name, _)) in entries.iter().enumerate() {
             scope.resolve(name).map_err(|message| (at, message))?;
         }
         Ok(scope.params)
-    }
-
-    /// Mark the values as those of the header of a subcircuit. Its body cannot define a name in
-    /// terms of the header, because ngspice takes the value outside of the subcircuit there.
-    pub fn header(self) -> Self {
-        Self {
-            header: true,
-            ..self
-        }
     }
 
     fn get(&self, name: &str) -> Result<f64, String> {
@@ -511,7 +510,12 @@ impl Resolver<'_, '_> {
         };
         if self.open.last() == Some(&at)
             && let Some(outer) = self.params.outer
-            && !(outer.header && outer.values.contains_key(name))
+            && self
+                .entries
+                .iter()
+                .filter(|(known, _)| known == name)
+                .count()
+                == 1
         {
             return outer.get(name);
         }
@@ -681,6 +685,7 @@ mod tests {
             ("!0+1", 2.),
             ("nint(2.5)", 2.),
             ("--+-3", -3.),
+            ("0>0 ? 1/0 : 2", 2.),
         ] {
             close(p.eval(text).unwrap(), want);
         }

@@ -693,6 +693,10 @@ fn scopes_and_expressions_follow_ngspice() {
     let fed = |cards: &str| format!("t\nV1 v 0 5\nR0 v d 1k\n{cards}\n.op\n.end\n");
     for (cards, want) in [
         (
+            ".param k=2\n.subckt s a k=1 r={k*1k}\n.param k=6\nR1 a 0 {r}\n.ends\nX1 d s",
+            30. / 7.,
+        ),
+        (
             ".param k=1 m={k*1k}\n.subckt s a\n.param k=4\nR1 a 0 {m}\n.ends\nX1 d s",
             2.5,
         ),

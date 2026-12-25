@@ -379,9 +379,11 @@ fn join<const N: usize>(
     if !constant {
         return Ok((node, depth));
     }
-    let value = eval_node(&node, &[], 0).ok_or("a constant part has no finite value")?;
-    node = Node::Const(value.val);
-    Ok((node, 1))
+    // One without a value counts only where a condition selects it.
+    if let Some(value) = eval_node(&node, &[], 0) {
+        node = Node::Const(value.val);
+    }
+    Ok((node, depth))
 }
 
 fn is_constant(node: &Node) -> bool {

@@ -1,9 +1,0 @@
-t
-Vd d 0 5
-V1 in 0 PULSE(0 5 1u 50n 50n 3u 8u)
-Rd d out 10k
-M1 out in 0 0 mn W=10u L=1u
-C1 out 0 20p
-.model mn NMOS(VTO=1 KP=5e-5 RD=200 RS=50)
-.tran .1u 10u
-.end

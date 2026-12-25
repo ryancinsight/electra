@@ -617,18 +617,24 @@ struct Parts {
     names: HashSet<String>,
     instances: usize,
     /// Nodes of the deck that could have the name of an inner node, and the inner nodes.
-    written: HashSet<String>,
+    written: HashMap<String, Origin>,
     inner: HashSet<String>,
 }
 
 impl Parts {
-    /// Parameters of a scope, each of which can stand after its use.
+    /// Parameters of a scope, each of which can stand after its use. The body of a subcircuit
+    /// has precedence over the defaults of its header, which can use the names of the body.
     fn params<'o>(
         outer: Option<&'o Params<'o>>,
         given: HashMap<String, f64>,
+        header: Option<&Subcircuit>,
         lines: &[Line],
     ) -> Result<Params<'o>, ParseError> {
         let (mut entries, mut origins) = (Vec::new(), Vec::new());
+        if let Some(header) = header {
+            entries.extend(header.defaults.iter().cloned());
+            origins.resize(entries.len(), &header.origin);
+        }
         for Line { origin, text } in lines {
             if let Some(rest) = strip_directive(text, ".param") {
                 entries.extend(expr::definitions(rest).map_err(|e| origin.error(e))?);
@@ -667,10 +673,11 @@ impl Parts {
     }
 
     /// Full name of a node.
-    fn node(&mut self, scope: &Scope<'_, '_>, name: &str) -> String {
+    fn node(&mut self, scope: &Scope<'_, '_>, origin: &Origin, name: &str) -> String {
         if scope.path.is_empty() {
             if name.contains(['/', '#']) {
-                self.written.insert(name.to_ascii_lowercase());
+                let entry = self.written.entry(name.to_ascii_lowercase());
+                entry.or_insert_with(|| origin.clone());
             }
             return name.into();
         }
@@ -688,11 +695,11 @@ impl Parts {
     /// Refuse a node of the deck with the name of one inside a subcircuit or a transistor,
     /// because the two would be joined.
     fn separate(&self) -> Result<(), ParseError> {
-        match self.written.intersection(&self.inner).next() {
-            Some(node) => Err(ParseError::new(
-                1,
-                format!("node '{node}' has the name of a node inside a part"),
-            )),
+        let mut written = self.written.iter();
+        match written.find(|(node, _)| self.inner.contains(*node)) {
+            Some((node, origin)) => Err(origin.error(format!(
+                "node '{node}' has the name of a node inside a part"
+            ))),
             None => Ok(()),
         }
     }
@@ -749,14 +756,17 @@ impl Parts {
         };
         let count = count.min(words.len());
         let (nodes, rest) = words.split_at(count);
-        let mut nodes: Vec<String> = nodes.iter().map(|node| self.node(scope, node)).collect();
+        let mut nodes: Vec<String> = nodes
+            .iter()
+            .map(|node| self.node(scope, origin, node))
+            .collect();
         match kind {
             b'B' => {
                 let nodes = nodes
                     .try_into()
                     .map_err(|_| "expected Bname n+ n- I=expression or V=expression")?;
                 let (kind, mut expression) = behavioral(&rest.join(" "), &scope.params)?;
-                expression.rewrite_nodes(|node| self.node(scope, node));
+                expression.rewrite_nodes(|node| self.node(scope, origin, node));
                 self.behavioral.push(DeviceSpec::Behavioral {
                     name: name.into(),
                     nodes,
@@ -875,7 +885,7 @@ impl Parts {
         }
         let mut ports = HashMap::new();
         for (port, node) in definition.ports.iter().zip(&nodes) {
-            let outer = self.node(scope, node);
+            let outer = self.node(scope, origin, node);
             if ground(port) && !ground(&outer) {
                 return Err(err(format!(
                     "port '{port}' is ground, but not node '{node}'"
@@ -887,17 +897,12 @@ impl Parts {
         if let Some(name) = values.keys().find(|name| !declared(name)) {
             return Err(err(format!("'{kind}' has no parameter '{name}'")));
         }
-        // The values of the instance have precedence over the body, which has it over the
-        // defaults.
-        let header = Params::new(Some(&scope.params), values.clone(), &definition.defaults);
-        let header = header.map_err(|(at, e)| {
-            let parameter = &definition.defaults[at].0;
-            definition
-                .origin
-                .error(format!("parameter '{parameter}': {e}"))
-        })?;
-        let header = header.header();
-        let params = Self::params(Some(&header), values, &definition.body)?;
+        let params = Self::params(
+            Some(&scope.params),
+            values,
+            Some(definition),
+            &definition.body,
+        )?;
         let path = if scope.path.is_empty() {
             name.to_owned()
         } else {
@@ -949,7 +954,7 @@ impl NonlinearDeck {
         )?;
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts::default();
-        let params = Parts::params(None, HashMap::new(), &lines)?;
+        let params = Parts::params(None, HashMap::new(), None, &lines)?;
         let models = parts.declare("", &params, &lines)?;
         let scope = Scope {
             path: String::new(),
