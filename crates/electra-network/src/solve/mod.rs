@@ -1,3 +1,4 @@
+mod krylov;
 mod topology;
 mod types;
 mod workspace;
@@ -7,11 +8,13 @@ use aequitas::systems::si::quantities::Dimensionless;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use types::Si;
 pub use types::{Error, OperatingPoint, SolveOptions};
-pub use workspace::PreparedNetwork;
+pub use workspace::{PreparedNetwork, Solution};
 
 /// Solve a passive, linear network with prescribed potentials and signed nodal injections.
 /// Every connected component must meet a prescribed node. Branches may be parallel.
-/// Conservation is checked using physical branch fluxes after every sweep.
+/// Conservation is checked using physical branch fluxes before a solution is returned.
+/// To compute small fluxes between high potentials, use [`PreparedNetwork`] and its
+/// [`solution`](PreparedNetwork::solution).
 /// The conductance multiplied by a potential must have the flux dimension.
 /// A hydraulic branch cannot be connected to an electrical nodal equation.
 /// ```compile_fail
@@ -41,6 +44,16 @@ where
     let mut network = PreparedNetwork::new(fixed, branches)?;
     network.solve_validated(fixed, injections, options, |_| Ok(None))?;
     Ok(network.into_point())
+}
+
+/// Zero in place of a subnormal value. Values that decay along a chain, or from one sweep to the
+/// next, would otherwise stop at the smallest subnormals, and arithmetic with those is slow.
+fn flush<D>(value: Si<D>) -> Si<D> {
+    if value.as_base().is_subnormal() {
+        Si::default()
+    } else {
+        value
+    }
 }
 
 fn validate_inputs<P, F>(

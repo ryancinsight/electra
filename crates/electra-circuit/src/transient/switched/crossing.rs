@@ -1,7 +1,10 @@
 //! First sign change of a linear output during one mode.
 use super::{
-    LinearMode, Matrix, ModeError, STEP_NORM, StateMap, TERMS, Time, apply, dot, step, sum,
+    Ladder, LinearMode, MAX_DOUBLINGS, Matrix, ModeError, STEP_NORM, TERMS, Time, apply, dot, step,
+    sum,
 };
+
+use std::sync::OnceLock;
 
 /// Halvings of one scan step.
 const SPLITS: u32 = 52;
@@ -138,25 +141,6 @@ pub(in crate::transient) struct Metric<const N: usize> {
     pub(in crate::transient) inverse: Matrix<N>,
 }
 
-/// Exact maps of one mode over `h`, `2 h`, `4 h`, ... up to a span, in balanced
-/// coordinates. A map is made when it is first needed.
-#[derive(Clone, Debug)]
-pub(in crate::transient) struct Ladder<const N: usize> {
-    h: f64,
-    doublings: usize,
-    maps: Vec<StateMap<N>>,
-}
-
-impl<const N: usize> Ladder<N> {
-    fn map(&mut self, level: usize) -> &StateMap<N> {
-        while self.maps.len() <= level {
-            let last = &self.maps[self.maps.len() - 1];
-            self.maps.push(last.then(last));
-        }
-        &self.maps[level]
-    }
-}
-
 /// An output, its state and their rates at one instant of a search.
 struct Here<const N: usize> {
     side: f64,
@@ -171,14 +155,37 @@ struct Here<const N: usize> {
     left: f64,
 }
 
-/// How one output depends on the state after each step of a ladder.
-struct Ahead<'a, const N: usize> {
+/// What a search needs to know about an output of one mode, whatever the state is.
+#[derive(Clone, Debug)]
+pub(in crate::transient) struct Probe<const N: usize> {
+    /// Weights, and the sizes of the terms behind them, in balanced coordinates.
     weight: [f64; N],
-    metric: &'a Metric<N>,
-    scale: [f64; N],
-    rows: Vec<Option<Row<N>>>,
+    reach: [f64; N],
+    offset: f64,
+    size: f64,
+    /// `|weight . v| <= gain |v|` in the norm of the storage.
+    gain: f64,
+    /// Scales of the states that act on the output, see [`LinearMode::acting`], and
+    /// whether those are all states.
+    acting: [f64; N],
+    whole: bool,
+    /// How the output depends on the state after each step of the flow, in groups of
+    /// levels that are made when they are first needed.
+    rows: [OnceLock<Box<[Row<N>; GROUP]>>; MAX_DOUBLINGS as usize / GROUP],
 }
-#[derive(Clone)]
+/// Start of an interval in balanced coordinates, shared by the searches of all outputs.
+pub(in crate::transient) struct Departure<const N: usize> {
+    state: [f64; N],
+    rate: [f64; N],
+    bend: [f64; N],
+    /// Storage norms of the rate and of its derivative.
+    speed: f64,
+    pace: f64,
+}
+/// Levels that are prepared together.
+const GROUP: usize = 4;
+
+#[derive(Clone, Debug)]
 struct Row<const N: usize> {
     /// `weight . (map - I)` and its constant part.
     change: ([f64; N], f64),
@@ -186,35 +193,28 @@ struct Row<const N: usize> {
     gain: f64,
 }
 
-impl<'a, const N: usize> Ahead<'a, N> {
-    fn new(weight: [f64; N], metric: &'a Metric<N>, scale: [f64; N]) -> Self {
-        Self {
-            weight,
-            metric,
-            scale,
-            rows: Vec::new(),
-        }
-    }
-
-    fn row(&mut self, ladder: &mut Ladder<N>, level: usize) -> &Row<N> {
-        if self.rows.len() <= level {
-            self.rows.resize(level + 1, None);
-        }
-        let c = &self.weight;
-        self.rows[level].get_or_insert_with(|| {
-            let map = ladder.map(level);
-            let mut change = [0.; N];
-            for (c, line) in c.iter().zip(&map.delta) {
-                for (total, value) in change.iter_mut().zip(line) {
-                    *total += c * value;
+impl<const N: usize> Probe<N> {
+    fn row(&self, ladder: &Ladder<'_, N>, metric: &Metric<N>, level: usize) -> &Row<N> {
+        let group = level / GROUP;
+        let rows = self.rows[group].get_or_init(|| {
+            Box::new(std::array::from_fn(|k| {
+                let map = ladder.map(group * GROUP + k);
+                let c = &self.weight;
+                let mut change = [0.; N];
+                for (c, line) in c.iter().zip(&map.delta) {
+                    for (total, value) in change.iter_mut().zip(line) {
+                        *total += c * value;
+                    }
                 }
-            }
-            let weight = std::array::from_fn(|j| (c[j] + change[j]) / self.scale[j]);
-            Row {
-                gain: quadratic(&self.metric.inverse, &weight),
-                change: (change, dot(c, &map.gamma)),
-            }
-        })
+                let scale = ladder.scale();
+                let weight = std::array::from_fn(|j| (c[j] + change[j]) / scale[j]);
+                Row {
+                    gain: quadratic(&metric.inverse, &weight),
+                    change: (change, dot(c, &map.gamma)),
+                }
+            }))
+        });
+        &rows[level % GROUP]
     }
 
     /// Raise `level` as long as the output surely stays on its side up to that step
@@ -223,13 +223,19 @@ impl<'a, const N: usize> Ahead<'a, N> {
     /// After the time `t` of a step the output is `weight . map` applied to what the
     /// state does from now on, so its second derivative stays below the gain of that
     /// row times the present `pace`. The value and the slope at `t` are exact.
-    fn leap(&mut self, ladder: &mut Ladder<N>, mut level: usize, here: &Here<N>) -> usize {
+    fn leap(
+        &self,
+        ladder: &Ladder<'_, N>,
+        metric: &Metric<N>,
+        mut level: usize,
+        here: &Here<N>,
+    ) -> usize {
         while here.side != 0. && level < ladder.doublings {
             let span = (1_u64 << level) as f64 * ladder.h;
             if span >= here.left {
                 break;
             }
-            let row = self.row(ladder, level);
+            let row = self.row(ladder, metric, level);
             let start = here.side * (here.value + dot(&row.change.0, &here.state) + row.change.1);
             let slope = here.side * (here.slope + dot(&row.change.0, &here.rate));
             let least = start.min(start + slope * span) - 0.5 * row.gain * here.pace * span * span;
@@ -358,49 +364,28 @@ impl<const N: usize> LinearMode<N> {
         Ok(None)
     }
 
-    /// Maps that resolve every time constant of the mode, up to the span `total`.
-    /// `storage` is any earlier ladder, whose memory is used again.
-    pub(in crate::transient) fn ladder(
-        &self,
-        total: Time,
-        storage: Option<Ladder<N>>,
-    ) -> Result<Ladder<N>, ModeError> {
-        let (doublings, h) = self.resolve(total)?;
-        let mut maps = storage.map_or_else(Vec::new, |ladder| ladder.maps);
-        maps.clear();
-        maps.push(self.short(h));
-        Ok(Ladder {
-            h,
-            doublings: doublings as usize,
-            maps,
-        })
-    }
-
-    /// [`Self::over`] for the whole span `total` that the ladder was made for.
-    pub(in crate::transient) fn whole(
-        &self,
-        ladder: &mut Ladder<N>,
-        total: Time,
-    ) -> Result<StateMap<N>, ModeError> {
-        self.unbalanced(ladder.map(ladder.doublings), total)
-    }
-
     /// Sizes of the terms that add up in each state on the way through `within`.
     /// A state that swings out and returns to zero keeps the size of its swing.
     pub(in crate::transient) fn terms(
         &self,
-        ladder: &mut Ladder<N>,
+        ladder: &Ladder<'_, N>,
         state: &[f64; N],
         within: Time,
     ) -> [f64; N] {
         let x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
         let mut terms = x.map(f64::abs);
         let mut span = ladder.h;
+        // The change over a short span grows in proportion to it.
+        let more = if ladder.doublings == 0 {
+            (within.into_base() / span).max(1.)
+        } else {
+            1.
+        };
         for level in 0..=ladder.doublings {
             let map = ladder.map(level);
             for (i, term) in terms.iter_mut().enumerate() {
                 let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
-                *term = term.max(x[i].abs() + mixed + map.gamma[i].abs());
+                *term = term.max(x[i].abs() + more * (mixed + map.gamma[i].abs()));
             }
             span *= 2.;
             if span > within.into_base() {
@@ -410,25 +395,83 @@ impl<const N: usize> LinearMode<N> {
         std::array::from_fn(|i| terms[i] * self.scale[i])
     }
 
+    /// Prepare the search for crossings of `weight . x + offset`. `size` holds the
+    /// sizes of the terms behind `weight` and `offset`. `bonds` are the balances of
+    /// inductor currents that bind the state.
+    pub(in crate::transient) fn probe(
+        &self,
+        metric: &Metric<N>,
+        (weight, offset): (&[f64; N], f64),
+        size: &([f64; N], f64),
+        bonds: &[([f64; N], f64)],
+    ) -> Probe<N> {
+        let c = std::array::from_fn(|i| weight[i] * self.scale[i]);
+        let acting = self.acting(&c, metric, bonds);
+        Probe {
+            weight: c,
+            reach: std::array::from_fn(|i| size.0[i] * self.scale[i]),
+            offset,
+            size: size.1,
+            gain: quadratic(&metric.inverse, weight),
+            acting,
+            whole: acting == self.scale,
+            rows: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    /// Prepare the searches that start from `state`.
+    pub(in crate::transient) fn depart(
+        &self,
+        metric: &Metric<N>,
+        state: &[f64; N],
+    ) -> Departure<N> {
+        let state = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let rate = sum(&apply(&self.a, &state), &self.b);
+        let bend = apply(&self.a, &rate);
+        let norm = |v: &[f64; N]| {
+            quadratic(
+                &metric.store,
+                &std::array::from_fn(|i| v[i] * self.scale[i]),
+            )
+        };
+        Departure {
+            state,
+            rate,
+            bend,
+            speed: norm(&rate),
+            pace: norm(&bend),
+        }
+    }
+
+    /// Whether the output surely stays on its `side` for the whole of `within`, from the
+    /// same bounds as [`Self::passive_crossing`]. No is not certain.
+    pub(in crate::transient) fn stays(
+        from: &Departure<N>,
+        probe: &Probe<N>,
+        side: f64,
+        within: Time,
+    ) -> bool {
+        let room = side * (dot(&probe.weight, &from.state) + probe.offset);
+        let slope = side * dot(&probe.weight, &from.rate);
+        let time = within.into_base();
+        let bent = slope * time - 0.5 * probe.gain * from.pace * time * time;
+        room > 0. && room + bent.min(0.).max(-probe.gain * from.speed * time) > 0.
+    }
+
     /// [`Self::crossing`] for a passive network. The storage bounds the output
     /// over any step, so the search passes over stretches in which the output
     /// cannot reach the level, also when a much faster part has settled.
     ///
     /// `side` is the sign that the output has before the start, or zero if it is not
     /// known. An output that starts on the other side then crosses at once, so a
-    /// violated condition is never taken for its normal state. `size` holds the
-    /// sizes of the terms behind `weight` and `offset`. `bonds` are
-    /// the balances of inductor currents that bind the state. Returns the crossing and the
-    /// side on which the output was last, up to there.
-    #[allow(clippy::too_many_arguments)]
+    /// violated condition is never taken for its normal state. Returns the crossing and
+    /// the side on which the output was last, up to there.
     pub(in crate::transient) fn passive_crossing(
         &self,
-        ladder: &mut Ladder<N>,
+        ladder: &Ladder<'_, N>,
         metric: &Metric<N>,
-        state: &[f64; N],
-        (weight, offset): (&[f64; N], f64),
-        size: &([f64; N], f64),
-        bonds: &[([f64; N], f64)],
+        from: &Departure<N>,
+        probe: &Probe<N>,
         side: f64,
         within: Time,
     ) -> Result<(Option<Time>, f64), ModeError> {
@@ -436,18 +479,22 @@ impl<const N: usize> LinearMode<N> {
         if total <= 0. || h == 0. {
             return Ok((None, side));
         }
-        let c: [f64; N] = std::array::from_fn(|i| weight[i] * self.scale[i]);
-        let reach: [f64; N] = std::array::from_fn(|i| size.0[i] * self.scale[i]);
-        // |weight . v| <= gain |v| in the norm of the storage.
-        let gain = quadratic(&metric.inverse, weight);
-        let acting = self.acting(&c, metric, bonds);
+        let &Probe {
+            weight: c,
+            reach,
+            offset,
+            size,
+            gain,
+            acting,
+            whole,
+            ..
+        } = probe;
         let norm =
             |v: &[f64; N]| quadratic(&metric.store, &std::array::from_fn(|i| v[i] * acting[i]));
-        let mut x: [f64; N] = std::array::from_fn(|i| state[i] / self.scale[i]);
+        let mut x = from.state;
         let mut before = x;
         let mut peak = [0_f64; N];
         let mut scan = Scan { side, floor: 0. };
-        let mut ahead = Ahead::new(c, metric, self.scale);
         let (mut at, mut checked) = (0_u64, false);
         for count in 0..MAX_STEPS {
             let now = at as f64 * h;
@@ -455,14 +502,22 @@ impl<const N: usize> LinearMode<N> {
                 return Ok((None, scan.side));
             }
             let value = dot(&c, &x) + offset;
-            let rate = sum(&apply(&self.a, &x), &self.b);
-            let bend = apply(&self.a, &rate);
-            let pace = norm(&bend);
-            let (speed, turn) = (gain * norm(&rate), gain * pace);
+            let (rate, bend) = if count == 0 {
+                (from.rate, from.bend)
+            } else {
+                let rate = sum(&apply(&self.a, &x), &self.b);
+                (rate, apply(&self.a, &rate))
+            };
+            let (speed, pace) = if count == 0 && whole {
+                (from.speed, from.pace)
+            } else {
+                (norm(&rate), norm(&bend))
+            };
+            let (speed, turn) = (gain * speed, gain * pace);
             if !(value.is_finite() && speed.is_finite()) {
                 return Err(ModeError::Range);
             }
-            let map = &ladder.maps[0];
+            let map = ladder.map(0);
             let sums: f64 = (0..N)
                 .map(|i| {
                     let mixed: f64 = (0..N).map(|j| (map.delta[i][j] * x[j]).abs()).sum();
@@ -475,12 +530,12 @@ impl<const N: usize> LinearMode<N> {
             // stay ahead of an output that has crossed.
             let drift = 1. + DRIFT * (count as f64).sqrt();
             // A state that has decayed keeps the rounding of its swing.
-            let mut swing = size.1;
+            let mut swing = size;
             for i in 0..N {
                 peak[i] = peak[i].max(x[i].abs());
                 swing += reach[i] * peak[i];
             }
-            let level = (NOISE * (sums + size.1) * drift).max(f64::EPSILON * swing);
+            let level = (NOISE * (sums + size) * drift).max(f64::EPSILON * swing);
             scan.floor = N as f64 * level;
             // Time for which the output surely stays on its side, or at zero.
             let room = if scan.side == 0. {
@@ -520,7 +575,7 @@ impl<const N: usize> LinearMode<N> {
             };
             if safe >= h && room > 0. {
                 let k = exponent(safe / h).min(ladder.doublings);
-                let k = ahead.leap(ladder, k, &here(&scan));
+                let k = probe.leap(ladder, metric, k, &here(&scan));
                 x = ladder.map(k).carry(&x);
                 at += 1 << k;
                 continue;
@@ -553,7 +608,7 @@ impl<const N: usize> LinearMode<N> {
                 let time = Time::from_base(instant.max(0.));
                 return Ok(((instant <= total).then_some(time), scan.side));
             }
-            let k = ahead.leap(ladder, 0, &here(&scan));
+            let k = probe.leap(ladder, metric, 0, &here(&scan));
             x = ladder.map(k).carry(&x);
             at += 1 << k;
         }

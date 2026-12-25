@@ -6,7 +6,7 @@ Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor v
 
 ## Circuits from parts
 
-`transient::circuit::SwitchedNetlist` builds the modes from parts, so no state matrix is written by hand. It takes resistors, capacitors, inductors with mutual coupling, voltage and current sources, switches, current-limited switches, diodes and piezoelectric elements, all with Aequitas quantities. `prepare` checks the connections and picks the states: the voltages of the capacitors that close no loop of capacitors, in construction order, then every inductor current.
+`transient::circuit::SwitchedNetlist` builds the modes from parts, so no state matrix is written by hand. It takes resistors, capacitors, inductors with mutual coupling, voltage and current sources, switches, current-limited switches, diodes and piezoelectric elements, all with Aequitas quantities. A capacitor may depend on its voltage and an inductor on its current. `prepare` checks the connections and picks the states: the voltages of the capacitors that close no loop of capacitors and voltage sources, in construction order, then every inductor current.
 
 - `run` follows a gate pattern. A diode that starts or stops and a switch that enters or leaves its current limit are found by the solver at their exact instants. `until` ends a step when a voltage or current crosses a level.
 - `periodic` solves for the periodic state by Newton's method. The sensitivity includes the shift of every event, so a slow output filter does not slow the search.
@@ -14,11 +14,26 @@ Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor v
 
 The current of an inductor that loses its path when a switch opens returns `CircuitError::InterruptedCurrent`. Add the capacitance of the switch, a diode or a snubber.
 
-A diode is a forward voltage and a series resistance without reverse recovery. A limited switch is a resistance up to its limit and a constant current beyond. Capacitors and inductors are linear.
+A diode is a forward voltage and a series resistance without reverse recovery. A limited switch is a resistance up to its limit and a constant current beyond.
+
+A series of gate patterns of one circuit runs faster on one `Run`: `Run::periodic` keeps the conduction patterns that the earlier ones prepared.
+
+### Capacitance over voltage, inductance over current
+
+The output capacitance of a transistor falls with its voltage and a core saturates with its current. `CapacitanceCurve` and `InductanceCurve` hold the charge over the voltage and the flux over the current as a chain of straight lines. `nonlinear_capacitor` and `nonlinear_inductor` place them.
+
+- `junction` is the depletion law of SPICE (CJO, VJ, M, FC), `saturating` a soft core, `tabulated` takes points of a data sheet, `fitted` any rising function of charge or flux, and `steps` sets each piece.
+- `mirrored` makes the curve even, for a transistor pair that blocks both ways.
+
+On each piece the circuit is linear, so the solver propagates it exactly and treats the end of a piece like any other event. Charge and flux have no jump there, energy balances to rounding with any number of pieces, and the periodic search includes the shift of these events. What is left is the distance between the lines and the true curve. It falls with the square of the number of pieces: for a ring with a 1 nF junction swinging from 1 V to 36 V, 16 pieces give the period within 2.4e-5 and the peak within 2.7e-4 of the closed form. Double the pieces to see what is left. The time of a run grows with the number of limits that it passes.
+
+Not included: losses inside the capacitance (hysteresis of the output charge), remanence and hysteresis of a core, and mutual coupling of a winding that has a curve.
+
+Both transistors of a half bridge put their capacitance in a loop with the supply. The voltage of the second one follows from the first, and the current of the source includes its charge.
 
 ### How the equations are found
 
-For one conduction pattern the capacitor voltages and inductor currents are known, so the rest is a resistive network. Its solution gives the capacitor currents and inductor voltages, and with them `dx/dt = A x + b`. A capacitor that closes a loop adds its value to the charge matrix of the others. A group of nodes that only inductors reach has no current balance of its own; the derivative of that balance takes its place.
+For one conduction pattern the capacitor voltages and inductor currents are known, so the rest is a resistive network. Its solution gives the capacitor currents and inductor voltages, and with them `dx/dt = A x + b`. A capacitor that closes a loop adds its value to the charge matrix of the others. The resistive network does not depend on the capacitances, so phases that differ only in the piece of a capacitor share its solution. A group of nodes that only inductors reach has no current balance of its own; the derivative of that balance takes its place.
 
 The conducting set follows Murty's rule for complementarity problems: change the first violated condition until none is left. A condition at its limit is decided by its first derivative beyond rounding, and an interrupted inductor current by the sign of the voltage impulse it makes. If the rule repeats a pattern, up to 4,096 patterns are compared one by one. If rounding leaves none that fits, the pattern whose failed values are within the rounding of the event search and move the right way is taken. Rounding is measured from the terms of each quantity, not from the largest value in the circuit, because milliohms beside picofarads make real slopes a hundred billion times smaller than the fastest possible one. A condition that is violated by more than rounding ends the interval at once, so it cannot pass unnoticed.
 
@@ -48,6 +63,14 @@ For a 5 kHz element with a quality factor of 50, a rectangular burst of 10 ms de
 
 For a circuit built from parts, `run` and `periodic` do this for every diode, current limit and level. A passive network amplifies no error, so the rounding level there grows with the square root of the number of steps.
 
+## Switching times
+
+`crossing` answers when an output changes sign while a mode runs on. A resonant transition asks the opposite question: for which durations does a node arrive at its level with the current that is wanted there? `Pattern::solve` finds them. A pattern is a chain of `Stage`s, each a mode with a constant duration plus shares of the unknowns, so a hold can fill what the other intervals leave of the period. A `Condition` is a linear output that must be zero at a boundary. The pattern starts from a given state, or from the periodic state that belongs to its durations, over the full period or with odd half-wave symmetry. States that only add up, such as the charge taken from a source, are named in `sums` and are left out of the periodic condition; a condition can use them, for example to make the net charge of a capacitor zero.
+
+The search is Newton's method with exact slopes. The end of an interval moves with its duration at the rate `A x + b`, and the periodic state follows from the same maps, so no difference quotient enters. With fewer conditions than unknowns each step is the smallest change of the times. Conditions may repeat each other. An interval never gets a negative duration: it is held at zero and the other times move as close to the conditions as they can. `Timed` returns the durations, the state at every boundary and the slopes, which tell a controller how to correct the times from a measured miss.
+
+Several patterns can meet the same conditions, because a ring reaches a level more than once. The result depends on the start values; take them from the lossless ring and check the durations. At a boundary where `Stage::clearing` sets a state to zero, conditions and returned states see the value before it. `reach` limits the change of an unknown per step.
+
 ## Limits
 
 - `over` takes switching instants as inputs. For an instant that the state itself decides, such as a diode turning off or a comparator tripping, `crossing` returns the time and the caller ends the mode there.
@@ -62,6 +85,8 @@ For a circuit built from parts, `run` and `periodic` do this for every diode, cu
 `crates/electra-circuit/tests/switched_circuit.rs` checks circuits built from parts: the piezo part against `piezo_mode`, a loop of three capacitors and a current-limited charge against closed forms, a buck converter in both conduction modes against its conversion ratio, stiff 48 V and 400 V converters against ngspice-42, and a flyback and 25 random circuits against their energy balance. The random circuits also check every diode and current limit at five points of each interval; the energy balance alone does not notice a diode that conducts backwards. `examples/switched/limited-pulser.cir` is a current-limited half bridge with clamp diodes, a series inductor and a two-mode element. Over three periods the voltages and currents stay within 3e-6 of full scale of ngspice-42 with 10 ps gate edges.
 
 `crates/electra-circuit/tests/switched_modes.rs` compares a damped ring, a square-wave RC state and an RC charge with closed forms, checks that splitting an interval changes the result by rounding only, and checks that source energy equals dissipation in a periodic series RLC.
+
+`crates/electra-circuit/tests/switching_times.rs` finds the time of a half swing of an LC node and the two times of a swing that starts with a boost of the inductor current, and compares them with closed forms within 1e-18 s. It checks a periodic transition against `crossing`, the returned slopes against difference quotients, and that spare unknowns change least. It also covers an interval that must vanish, repeated conditions, and the errors for patterns without a solution, with a singular periodic state or with invalid numbers.
 
 `crates/electra-circuit/tests/burst_response.rs` compares burst waveforms, alone and in a train that overlaps, with ngspice-42 within 2e-4 V and 1e-5 A at 50 V drive. It checks the delivered figures against those of ngspice-47 and Xyce 7.10, and a burst that fills its period against the phasor of the AC port.
 

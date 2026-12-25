@@ -4,13 +4,15 @@
 
 ## Comparison with the iterative solvers
 
-The conditioning of a rail grows with the square of its length, and both iterative solvers stall on it. The rail below has 0.0048 ohm segments and a 24.7 mA draw at every tap, fed through the resistance shown. Tolerances are the defaults.
+The conditioning of a rail grows with the square of its length, and GMRES stalls on it. The rail below has 0.0048 ohm segments and a 24.7 mA draw at every tap, fed through the resistance shown. Tolerances are the defaults.
 
 | Rails x taps | Feed (ohm) | Reduced solver | GMRES | Sparse direct |
 |---|---|---|---|---|
-| 1 x 24 | 1 | no convergence | stagnates | solves |
+| 1 x 24 | 1 | solves | stagnates | solves |
 | 48 x 24 | 0.008 | solves | stagnates | solves |
-| 1 x 200 | 1 | no convergence | stagnates | solves |
+| 1 x 200 | 1 | solves | stagnates | solves |
+
+The reduced solver uses conjugate gradients. The Gauss–Seidel iteration that it replaces failed on both rails with the 1 ohm feed.
 
 ## Method
 
@@ -31,9 +33,11 @@ The check used 1,500 random circuits of 2 to 7 nodes above ground with resistors
 | Sparse direct, before these corrections | 1,057 of 1,125 | 0 | 5.3e-7 |
 | Sparse direct | 1,125 of 1,125 | 0 | 8e-11 |
 | GMRES (`--solver mna`) | 874 of 1,125 | 0 | 2.5e-6 |
-| Reduced, circuits without controlled sources | 500 of 608 | 0 | 6e-4 |
+| Reduced with Gauss–Seidel, circuits without controlled sources | 500 of 608 | 0 | 6e-4 |
 
 Three more sets of the same kind gave a largest error of 1.1e-8, and 4 of their 3,409 solvable circuits were rejected by the rank check described below. The remaining error comes from rounding each conductance, which very high gains can amplify.
+
+A later set of 600 random passive circuits, with resistors from 10 µΩ to 100 MΩ and one or two voltage sources, compares the reduced solver before and after its change to conjugate gradients. Gauss–Seidel solved 458. The conjugate gradients solve all 600, as the direct solver does, because they keep the digits below the rounding of each node voltage. The reduced solver stops at the current tolerance, so its results are less exact: its largest voltage error is 3.4e-7 of the largest voltage, and that of the direct solver is 1.6e-10.
 
 Tests repeat four of these circuits against their exact solutions.
 
@@ -41,10 +45,10 @@ Elapsed CLI times on a two-core Linux machine:
 
 | Circuit | Reduced | GMRES | Sparse direct |
 |---|---|---|---|
-| Grid, 2,500 nodes | fails after 6.2 s | stagnates after 1.6 s | 0.02 s |
-| Grid, 22,500 nodes | fails after 60 s | over 60 s | 0.2 s |
-| Grid, 90,000 nodes | over 60 s | over 60 s | 1.2 s |
-| Chain, 100,000 nodes | 54.6 s | stagnates | 0.53 s |
+| Grid, 2,500 nodes | 0.02 s | stagnates after 1.6 s | 0.02 s |
+| Grid, 22,500 nodes | 0.5 s | over 60 s | 0.2 s |
+| Grid, 90,000 nodes | 3.8 s | over 60 s | 1.2 s |
+| Chain, 100,000 nodes | 1.3 s | stagnates | 0.53 s |
 
 ## Cost
 
@@ -64,7 +68,7 @@ The meshes, the cube and the random links have 1 kΩ from every node to ground. 
 ## Limits
 
 - The factor holds one operating point topology. A sweep reuses it.
-- Networks without a sparse ordering fill in, and their time grows with the cube of the largest front. Such a network converges fast in the reduced solver when every node has a load to ground. If the default is slow there, try `--solver reduced`, which has a looser accuracy. Direct times for three-dimensional and random networks with 1 kΩ from every node to ground:
+- Networks without a sparse ordering fill in, and their time grows with the cube of the largest front. Such a network converges fast in the reduced solver when every node has a load to ground. If the default is slow there, try `--solver reduced`, which stops at the current tolerance. Direct times for three-dimensional and random networks with 1 kΩ from every node to ground:
 
   | Circuit | Sparse direct |
   |---|---|

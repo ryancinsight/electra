@@ -1,7 +1,14 @@
 //! Integer nanometre geometry and planar distance queries.
+//!
+//! Orientation, crossing and distance queries need coordinates below 2^62 nm in magnitude, where
+//! their 128-bit products cannot overflow. KiCad's coordinates have 32 bits.
+mod distance;
 mod length;
 mod polygon;
+use aequitas::systems::si::quantities::Length;
+pub(crate) use distance::{dist_point_seg_nm, dist_seg_seg_nm};
 pub use length::Nm;
+pub(crate) use length::length_from_nm;
 pub use polygon::{distance_to_polygon_boundary, point_in_polygon, segment_in_polygon};
 /// A point on the board in exact nanometre coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -27,10 +34,15 @@ impl Point {
         (self.x - other.x).abs() + (self.y - other.y).abs()
     }
 
-    /// Euclidean distance to another point, in nanometres (as `f64`).
+    /// Euclidean distance to another point.
     #[inline]
     #[must_use]
-    pub fn euclid(self, other: Point) -> f64 {
+    pub fn euclid(self, other: Point) -> Length {
+        length_from_nm(self.euclid_nm(other))
+    }
+
+    #[inline]
+    pub(crate) fn euclid_nm(self, other: Point) -> f64 {
         let dx = (i128::from(self.x.0) - i128::from(other.x.0)) as f64;
         let dy = (i128::from(self.y.0) - i128::from(other.y.0)) as f64;
         (dx * dx + dy * dy).sqrt()
@@ -38,7 +50,7 @@ impl Point {
 }
 
 /// Signed orientation of the triplet `(a, b, c)` (twice the signed triangle area): `>0` left turn,
-/// `<0` right turn, `0` collinear. Exact integer arithmetic (nm coordinates fit in `i128`).
+/// `<0` right turn, `0` collinear. Exact for coordinates below 2^62 nm in magnitude.
 #[inline]
 #[must_use]
 pub fn orient(a: Point, b: Point, c: Point) -> i128 {
@@ -60,37 +72,21 @@ pub fn segments_cross(p1: Point, p2: Point, p3: Point, p4: Point) -> bool {
     ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
 }
 
-/// Euclidean distance (nm, as `f64`) from point `p` to segment `ab` — the closest approach, with
-/// the foot clamped to the segment endpoints. Degenerate (zero-length) `ab` reduces to point distance.
+/// Euclidean distance from point `p` to segment `ab`: the closest approach, with the foot
+/// clamped to the segment endpoints. A zero-length `ab` reduces to point distance.
 #[inline]
 #[must_use]
-pub fn dist_point_seg(p: Point, a: Point, b: Point) -> f64 {
-    let (ax, ay) = (a.x.0 as f64, a.y.0 as f64);
-    let (bx, by) = (b.x.0 as f64, b.y.0 as f64);
-    let (px, py) = (p.x.0 as f64, p.y.0 as f64);
-    let (dx, dy) = (bx - ax, by - ay);
-    let len2 = dx * dx + dy * dy;
-    if len2 == 0.0 {
-        return p.euclid(a);
-    }
-    let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
-    let (cx, cy) = (ax + t * dx, ay + t * dy);
-    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+pub fn dist_point_seg(p: Point, a: Point, b: Point) -> Length {
+    length_from_nm(dist_point_seg_nm(p, a, b))
 }
 
-/// Minimum Euclidean distance (nm, as `f64`) between segments `ab` and `cd`. Zero if they cross or
+/// Minimum Euclidean distance between segments `ab` and `cd`. Zero if they cross or
 /// touch; otherwise the smallest of the four endpoint-to-opposite-segment distances (exact for the
 /// non-crossing case, since the closest pair then involves at least one endpoint).
 #[inline]
 #[must_use]
-pub fn dist_seg_seg(a: Point, b: Point, c: Point, d: Point) -> f64 {
-    if segments_cross(a, b, c, d) {
-        return 0.0;
-    }
-    dist_point_seg(a, c, d)
-        .min(dist_point_seg(b, c, d))
-        .min(dist_point_seg(c, a, b))
-        .min(dist_point_seg(d, a, b))
+pub fn dist_seg_seg(a: Point, b: Point, c: Point, d: Point) -> Length {
+    length_from_nm(dist_seg_seg_nm(a, b, c, d))
 }
 
 /// Convex hull of a point set (Andrew's monotone chain), returned counter-clockwise without the

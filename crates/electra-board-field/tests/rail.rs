@@ -40,3 +40,20 @@ fn compare_hot_rail_with_iterative_heat_balance_and_reject_runaway() {
         }
     }
 }
+
+#[test]
+fn copper_values_refer_to_any_ambient() {
+    use electra_board_field::rail::annealed_copper;
+    let kelvin = ThermodynamicTemperature::from_base;
+    let (cold, _) = annealed_copper(kelvin(293.15)).unwrap();
+    assert!((cold.into_base() / 1.7241e-8 - 1.).abs() < 1e-15);
+    // NBS Handbook 100, table 3 note: the coefficient at t °C is 1/(234.5 + t).
+    let (warm, coefficient) = annealed_copper(kelvin(273.15 + 70.)).unwrap();
+    assert!((coefficient.into_base() - 1. / 304.5).abs() < 1e-6);
+    assert!((warm.into_base() / 1.7241e-8 - 304.5 / 254.5).abs() < 1e-4);
+    // Two steps give the same resistance as one.
+    let direct = annealed_copper(kelvin(400.)).unwrap().0.into_base();
+    let step = warm.into_base() * (1. + coefficient.into_base() * (400. - 343.15));
+    assert!((step / direct - 1.).abs() < 1e-14);
+    assert_eq!(annealed_copper(kelvin(30.)), None);
+}
