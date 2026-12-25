@@ -1,0 +1,22 @@
+Turn-off of a p-i-n diode with the charge equations of Lauritzen and Ma
+* 10 A flow through 10 uH into the diode when the source steps to -2 kV, 200 A/us.
+* Node m holds the base charge in microcoulomb over 1 uF. Rows of recovery.dat: time and current.
+VR in 0 -2000
+L1 in a 10u IC=10
+* Lifetime 0.12 us, diffusion time 0.045 us. D1 carries the charge at the junction over
+* the diffusion time, and BD takes the base charge over it back.
+D1 a 0 junction
+.model junction D(IS=2.6667u N=0.1)
+BD 0 a I=v(m)/0.045
+CM m 0 1u IC=1.2
+BM 0 m I=i(L1)-v(m)/0.12
+.options reltol=1e-7 abstol=1e-9 vntol=1e-9 method=gear
+.control
+set numdgt=12
+set wr_singlescale
+tran 25n 500n 0 0.05n uic
+linearize i(L1)
+wrdata recovery.dat i(L1)
+quit
+.endc
+.end

@@ -46,3 +46,8 @@ impl SaturationLaw {
         growth.is_finite().then_some(growth)
     }
 }
+
+/// Band gap of silicon in volt, as SPICE uses it for junction potentials.
+pub(super) fn silicon_gap(kelvin: f64) -> f64 {
+    1.16 - 7.02e-4 * kelvin * kelvin / (kelvin + 1108.)
+}

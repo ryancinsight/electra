@@ -138,6 +138,39 @@ impl JunctionDiode {
         self.transport(voltage).map(|(current, _, _)| current)
     }
 
+    /// Current of the carriers that cross the junction, and its slope.
+    pub(super) fn injection(&self, voltage: f64) -> Option<(f64, f64)> {
+        let x = voltage / self.slope_voltage;
+        let current = self.saturation * x.exp_m1();
+        let conductance = self.saturation / self.slope_voltage * x.exp();
+        (current.is_finite() && conductance.is_finite()).then_some((current, conductance))
+    }
+
+    /// Voltage for a factor e of the forward current, and the saturation current.
+    pub(crate) fn exponential(&self) -> [f64; 2] {
+        [self.slope_voltage, self.saturation]
+    }
+
+    /// Reverse breakdown as an exponential of the same scale as the forward current: its
+    /// slope and scale, and the voltage that shifts `-v` to its argument.
+    pub(crate) fn avalanche(&self) -> Option<([f64; 2], f64)> {
+        self.breakdown.as_ref().map(|b| {
+            let shift = b.origin + b.slope * self.saturation.ln();
+            ([b.slope, self.saturation], shift)
+        })
+    }
+
+    /// Voltage at which the ideal junction carries a positive current.
+    pub(super) fn voltage_at(&self, current: f64) -> f64 {
+        let ratio = current / self.saturation;
+        self.slope_voltage
+            * if ratio.is_finite() {
+                ratio.ln_1p()
+            } else {
+                current.ln() - self.saturation.ln()
+            }
+    }
+
     /// Evaluate current and conductance without allocating. Returns None for
     /// nonfinite voltage or a result outside the finite f64 range.
     pub fn at(&self, voltage: ElectricPotential) -> Option<DiodePoint> {

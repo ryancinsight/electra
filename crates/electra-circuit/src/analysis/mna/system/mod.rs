@@ -83,7 +83,9 @@ pub(super) struct System {
 }
 
 impl System {
-    pub fn new(c: &Circuit, max_order: usize) -> Result<Self, MnaError> {
+    /// Normalize the parts of a circuit. `links` are pairs of nodes that further devices
+    /// connect; they count as paths to the reference.
+    pub fn new(c: &Circuit, max_order: usize, links: &[[usize; 2]]) -> Result<Self, MnaError> {
         let count = c.parts.iter().filter(|p| c.voltage_output(p)).count();
         let order = c.names.len() - 1 + count;
         if order > max_order {
@@ -93,7 +95,7 @@ impl System {
             });
         }
         if !c.requires_mna()
-            && let Some(n) = constraints::floating_node(c)
+            && let Some(n) = constraints::floating_node(c, links)
         {
             return Err(MnaError::Floating(n));
         }
@@ -126,6 +128,14 @@ impl System {
             }
         }
         let controls = Couplings::prepare(c, &mut units, &source_units)?;
+        if !links.is_empty() {
+            // Only devices meet at such a node.
+            for unit in &mut units[1..] {
+                if *unit == ElectricCurrent::default() {
+                    *unit = ElectricCurrent::from_base(1.);
+                }
+            }
+        }
         let mut resistors = Vec::with_capacity(c.branches.len());
         for r in &c.branches {
             resistors.push(Stamp::new(r.from, r.to, r.conductance * VOLT, &units)?);
@@ -150,5 +160,10 @@ impl System {
 
     pub fn node_count(&self) -> usize {
         self.units.len()
+    }
+
+    /// Current that one unit in the row of a node stands for.
+    pub fn unit(&self, node: usize) -> f64 {
+        self.units[node].into_base()
     }
 }

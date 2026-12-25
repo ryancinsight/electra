@@ -1,0 +1,18 @@
+Logarithmic amplifier: a diode-connected transistor closes the loop of an amplifier
+* Rows of logarithm.dat: input voltage, output and summing node.
+VIN in 0 1
+R1 in sum 10k
+E1 out 0 0 sum 200k
+RO out load 100
+RL load 0 10k
+Q1 sum 0 load n
+.model n NPN(IS=2e-14 BF=200 NF=1 ISE=1e-14 NE=1.5 RE=0.5)
+.options gmin=1e-12 reltol=1e-10 abstol=1e-16 vntol=1e-13 itl1=500 itl2=500
+.control
+set numdgt=16
+set wr_singlescale
+dc VIN 0.5 10 0.5
+wrdata logarithm.dat v(out) v(sum)
+quit
+.endc
+.end

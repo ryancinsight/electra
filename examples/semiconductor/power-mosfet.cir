@@ -1,0 +1,68 @@
+Power MOSFET with body diode: currents behind its resistances, and its capacitances
+* The data of the parts hold at 60 C. Rows of power-mosfet.dat: temperature, gate and drain
+* voltage, drain current, gm and gds at the terminals of the first part, then cgs, cgd and cds of the second part, which has
+* no resistances. The parts are otherwise the same.
+VG g 0 5
+VD d 0 1
+E1 d1 0 d 0 1
+E2 d2 0 d 0 1
+E3 g2 0 g 0 1
+M1 d1 g 0 first
+M2 d2 g2 0 second
+.model first VDMOS(VTO=3.1 KP=45 LAMBDA=0.015 THETA=0.03 MTRIODE=0.7 KSUBTHRES=0.12
++ RD=6m RS=2m RG=0 IS=4e-12 N=1.08 RB=3m TCVTH=6m MU=-1.4 TEXP0=1.7
++ CGDMAX=0 CGDMIN=0 CGS=0 CJO=0 TNOM=60)
+.model second VDMOS(VTO=3.1 KP=45 LAMBDA=0.015 THETA=0.03 MTRIODE=0.7 KSUBTHRES=0.12
++ RD=0 RS=0 RG=0 IS=4e-12 N=1.08 RB=0 TCVTH=6m MU=-1.4 TEXP0=1.7
++ CGDMAX=2.4n CGDMIN=0.06n A=0.35 CGS=3.1n CJO=1.9n VJ=0.75 M=0.42 FC=0.5 TT=60n TNOM=60)
+.options gmin=1e-20 reltol=1e-9 abstol=1e-15 vntol=1e-12
+.control
+set numdgt=16
+set wr_singlescale
+setplot const
+let k = 0
+let omega = 2*pi*1e3
+let celsius = vector(40)
+let gate = vector(40)
+let drain = vector(40)
+let id = vector(40)
+let gm = vector(40)
+let gds = vector(40)
+let cgs = vector(40)
+let cgd = vector(40)
+let cds = vector(40)
+foreach t 27 130
+  set temp = $t
+  foreach vg 0 3.4 5 10
+    alter VG dc = $vg
+    foreach vd -0.7 -0.2 0.05 3 40
+      alter VD dc = $vd
+      op
+      let const.celsius[const.k] = $t
+      let const.gate[const.k] = $vg
+      let const.drain[const.k] = $vd
+      let const.id[const.k] = -i(E1)
+      destroy
+      alter VG ac = 1
+      alter VD ac = 0
+      ac lin 1 1k 1k
+      let const.gm[const.k] = -real(i(E1))
+      let const.cgd[const.k] = imag(i(E2))/const.omega
+      let const.cgs[const.k] = -imag(i(E3))/const.omega-const.cgd[const.k]
+      destroy
+      alter VG ac = 0
+      alter VD ac = 1
+      ac lin 1 1k 1k
+      let const.gds[const.k] = -real(i(E1))
+      let const.cds[const.k] = -imag(i(E2))/const.omega-const.cgd[const.k]
+      destroy
+      let const.k = const.k + 1
+    end
+  end
+end
+setplot const
+setscale celsius
+wrdata power-mosfet.dat gate drain id gm gds cgs cgd cds
+quit
+.endc
+.end

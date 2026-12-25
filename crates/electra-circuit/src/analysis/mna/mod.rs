@@ -2,6 +2,7 @@
 pub mod direct;
 mod error;
 mod linear;
+pub mod nonlinear;
 mod result;
 mod sweep;
 mod system;
@@ -71,7 +72,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn new(c: &'a Circuit, limits: MnaOptions, swept: Option<usize>) -> Result<Self, MnaError> {
         limits.validate()?;
-        let system = System::new(c, usize::MAX)?;
+        let system = System::new(c, usize::MAX, &[])?;
         if system.controlled {
             system::rank::verify(&system)?;
         }
@@ -145,6 +146,7 @@ impl<'a> Session<'a> {
             excitation,
             self.limits,
             &mut self.balance,
+            |_| (),
         )
     }
 }

@@ -9,11 +9,13 @@ mod piezo;
 pub mod power;
 mod schmitt;
 mod switched;
+mod timing;
 pub use burst::{BurstResponse, BurstSource, Delivered};
 pub use driver::RcDriver;
 pub use piezo::{PortDrive, piezo_mode};
 pub use schmitt::{LogicTransition, SchmittReceiver};
 pub use switched::{LinearMode, ModeError, Periodicity, StateMap};
+pub use timing::{Condition, Pattern, Stage, Start, Timed, TimingError, TimingOptions};
 mod rlc;
 mod step;
 pub use rlc::{
