@@ -14,6 +14,7 @@ pub use extract::{
     extract_hierarchy, extract_hierarchy_from_path,
 };
 use sexpr::{field, invalid, next, split};
+pub use sheet::PinType;
 use std::io::{Result, Write};
 
 /// Supported KiCad file schemas.

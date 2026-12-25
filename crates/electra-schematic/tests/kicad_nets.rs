@@ -2,7 +2,7 @@
 //!
 //! The rules were also compared with 23 netlists and 100 boards of the KiCad test data, which are
 //! not part of this repository.
-use electra_schematic::kicad::{Document, ExtractedSchematic, extract_hierarchy};
+use electra_schematic::kicad::{Document, ExtractedSchematic, PinType, extract_hierarchy};
 use std::fmt::Write;
 
 /// Drawings of a resistor, a diode, power symbols and a part with two units.
@@ -481,4 +481,141 @@ fn a_file_that_names_itself_in_another_way_is_a_cycle() {
     });
     assert!(read.unwrap_err().to_string().contains("cyclic"));
     assert_eq!(loads, 1);
+}
+
+#[test]
+fn a_part_says_whether_it_is_fitted_and_ordered() {
+    let flags = |sheet: &ExtractedSchematic, reference: &str| {
+        let part = sheet
+            .symbols
+            .iter()
+            .find(|s| s.reference.ends_with(reference));
+        let part = part.unwrap();
+        [part.excluded_from_sim, part.in_bom, part.on_board, part.dnp]
+    };
+    let parts = part("R", "R1", "1k", "0 0 0", "")
+        + &part(
+            "R",
+            "R2",
+            "1k",
+            "10 0 0",
+            "(in_bom yes) (on_board yes) (dnp no)",
+        )
+        + &part("R", "R3", "1k", "20 0 0", "(in_bom no) (dnp yes)")
+        + &part("R", "R4", "1k", "30 0 0", "(on_board no)");
+    let one = extract(&parts);
+    assert_eq!(flags(&one, "R1"), [false, true, true, false]);
+    assert_eq!(flags(&one, "R2"), [false, true, true, false]);
+    assert_eq!(flags(&one, "R3"), [false, false, true, true]);
+    assert_eq!(flags(&one, "R4"), [false, true, false, false]);
+
+    // The flags of a sheet count for all that is in it, also in the sheets inside.
+    let sheet = |name: &str, flags: &str| {
+        format!(
+            "(sheet (at 0 0) (uuid \"{name}\") {flags} (property \"Sheetname\" \"{name}\") \
+             (property \"Sheetfile\" \"{name}.kicad_sch\"))"
+        )
+    };
+    let text = file(&(parts + &sheet("child", "(dnp yes) (on_board no)")));
+    let root = Document::parse(&text).unwrap();
+    let whole = extract_hierarchy(&root, &mut |path: &str| {
+        Ok(if path.ends_with("child.kicad_sch") {
+            file(&(part("R", "R8", "1k", "0 0 0", "") + &sheet("inner", "(in_bom no)")))
+        } else {
+            file(&part("R", "R9", "1k", "0 0 0", "(in_bom yes) (dnp no)"))
+        })
+    })
+    .unwrap();
+    assert_eq!(flags(&whole, "R1"), [false, true, true, false]);
+    assert_eq!(flags(&whole, "R8"), [false, true, false, true]);
+    assert_eq!(flags(&whole, "R9"), [false, false, false, true]);
+}
+
+#[test]
+fn pins_have_their_electrical_type() {
+    let sheet =
+        extract(&(part("AMP", "U1", "x", "0 0 0", "") + &part("DUAL", "U2", "x", "50 0 0", "")));
+    let kinds = |reference: &str| -> Vec<(&str, PinType)> {
+        let part = sheet.symbols.iter().find(|s| s.reference == reference);
+        let pins = part.unwrap().pins.iter();
+        pins.map(|pin| (pin.number.as_str(), pin.kind)).collect()
+    };
+    let amplifier = [
+        ("3", PinType::Input),
+        ("2", PinType::Input),
+        ("1", PinType::Output),
+    ];
+    assert_eq!(kinds("U1"), amplifier);
+    assert_eq!(
+        kinds("U2"),
+        [("8", PinType::PowerInput), ("1", PinType::Output)]
+    );
+
+    // Every name that KiCad writes, and the old one of the last.
+    for (name, kind) in [
+        ("input", PinType::Input),
+        ("output", PinType::Output),
+        ("bidirectional", PinType::Bidirectional),
+        ("tri_state", PinType::TriState),
+        ("passive", PinType::Passive),
+        ("free", PinType::Free),
+        ("unspecified", PinType::Unspecified),
+        ("power_in", PinType::PowerInput),
+        ("power_out", PinType::PowerOutput),
+        ("open_collector", PinType::OpenCollector),
+        ("open_emitter", PinType::OpenEmitter),
+        ("no_connect", PinType::NoConnect),
+        ("unconnected", PinType::NoConnect),
+    ] {
+        let sheet = with_pin(name, "", "");
+        assert_eq!(sheet.symbols[0].pins[0].kind, kind, "{name}");
+    }
+    let text = file("").replace("(pin input", "(pin inward");
+    let error = Document::parse(&text)
+        .unwrap()
+        .extract_schematic()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unknown pin type 'inward'"),
+        "{error}"
+    );
+}
+
+/// Part with one pin of a type, with alternate functions, and with one of them chosen.
+fn try_pin(kind: &str, alternates: &str, chosen: &str) -> std::io::Result<ExtractedSchematic> {
+    let library = format!(
+        "(symbol \"X\" (symbol \"X_1_1\" (pin {kind} line (at 0 0 0) (length 1) (name \"P\") \
+         (number \"5\") {alternates})))"
+    );
+    let chosen = format!("(pin \"5\" (uuid \"p\") {chosen})");
+    let body = part("X", "U1", "x", "0 0 0", &chosen) + "(global_label \"LINE\" (at 0 0 0))";
+    let text = file(&body).replace(LIBRARY, &library);
+    Document::parse(&text)?.extract_schematic()
+}
+fn with_pin(kind: &str, alternates: &str, chosen: &str) -> ExtractedSchematic {
+    try_pin(kind, alternates, chosen).unwrap()
+}
+
+#[test]
+fn a_chosen_function_sets_the_name_the_type_and_the_net() {
+    let others = "(alternate \"VREF\" power_out line) (alternate \"NC\" no_connect line) \
+                  (alternate \"SDA\" bidirectional line)";
+    let pin = |kind, chosen: &str| {
+        let chosen = format!("(alternate \"{chosen}\")");
+        let sheet = with_pin(kind, others, &chosen);
+        let pin = &sheet.symbols[0].pins[0];
+        (pin.name.clone(), pin.kind, pin.net == "LINE")
+    };
+    let is = |name: &str, kind, joined| (name.to_owned(), kind, joined);
+    assert_eq!(pin("input", "VREF"), is("VREF", PinType::PowerOutput, true));
+    assert_eq!(pin("input", "NC"), is("NC", PinType::NoConnect, false));
+    assert_eq!(
+        pin("no_connect", "SDA"),
+        is("SDA", PinType::Bidirectional, true)
+    );
+    // The first function has a name as well.
+    assert_eq!(pin("input", "P"), is("P", PinType::Input, true));
+    assert_eq!(pin("input", ""), is("P", PinType::Input, true));
+    let error = try_pin("input", others, "(alternate \"SCL\")").unwrap_err();
+    assert_eq!(error.to_string(), "U1: pin 5 has no function 'SCL'");
 }

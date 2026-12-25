@@ -7,7 +7,7 @@
 use super::{
     bus::{Aliases, Bus},
     sexpr::invalid,
-    sheet::{Point, Power, Scope, Sheet, Symbol, plain, stacked},
+    sheet::{Flags, PinType, Point, Power, Scope, Sheet, Symbol, plain, stacked},
 };
 use std::collections::{HashMap, HashSet};
 use std::io::Result;
@@ -23,7 +23,7 @@ pub(super) struct Use<'s> {
     /// Names from the root to this sheet, empty for the root.
     pub name: String,
     pub depth: usize,
-    pub excluded: bool,
+    pub flags: Flags,
     /// The use for each sheet symbol, if its file was read.
     pub children: Vec<Option<usize>>,
 }
@@ -32,6 +32,7 @@ pub(super) struct Use<'s> {
 pub(super) struct Pin {
     pub number: String,
     pub name: String,
+    pub kind: PinType,
     pub at: Point,
     node: usize,
 }
@@ -475,18 +476,19 @@ impl<'a> Nets<'a> {
         };
         let unit = instance.and_then(|i| i.unit).unwrap_or(symbol.unit);
         let mut pins = Vec::new();
-        for (pin, at) in symbol.pins(drawing, unit)? {
-            let node = if pin.unconnected {
+        for pin in symbol.pins(drawing, unit)? {
+            let (pin, function, at) = pin.map_err(|e| invalid(&format!("{reference}: {e}")))?;
+            let node = if function.kind == PinType::NoConnect {
                 self.joined.add()
             } else {
                 self.point(wires, at)
             };
-            if pin.power_input && (drawing.power.is_some() || pin.hidden) {
+            if function.kind == PinType::PowerInput && (drawing.power.is_some() || pin.hidden) {
                 // A hidden supply pin of an ordinary part joins the net of its name.
                 let name = plain(&if drawing.power.is_some() {
                     property("Value")
                 } else {
-                    pin.name.clone()
+                    function.name.clone()
                 });
                 if name.is_empty() || name.contains("${") {
                     return Err(invalid(&format!("{reference}: no net name in '{name}'")));
@@ -500,7 +502,8 @@ impl<'a> Nets<'a> {
             }
             pins.extend(stacked(&pin.number).into_iter().map(|number| Pin {
                 number,
-                name: pin.name.clone(),
+                name: function.name.clone(),
+                kind: function.kind,
                 at,
                 node,
             }));
@@ -543,7 +546,7 @@ pub(super) fn uses<'s>(sheets: &'s [Sheet], links: &[Vec<Option<usize>>]) -> Res
         path: format!("/{}", sheets[0].uuid),
         name: String::new(),
         depth: 0,
-        excluded: false,
+        flags: Flags::default(),
         children: Vec::new(),
     }];
     let mut files = vec![0];
@@ -565,7 +568,7 @@ pub(super) fn uses<'s>(sheets: &'s [Sheet], links: &[Vec<Option<usize>>]) -> Res
                 path: format!("{}/{}", parent.path, child.uuid),
                 name,
                 depth: parent.depth + 1,
-                excluded: parent.excluded || child.excluded,
+                flags: child.flags.within(parent.flags),
                 children: Vec::new(),
             };
             let place = uses.len();
