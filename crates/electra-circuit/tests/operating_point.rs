@@ -60,7 +60,7 @@ fn invalid_or_unsupported_inputs_fail_explicitly() {
     for text in [
         "",
         "R1 a b 1kk",
-        "C1 a 0 1e-9",
+        "D1 a 0 1e-9",
         "R1 a a 10",
         "V1 a 0 1\nV2 a 0 1",
         ".end\nR1 a 0 1",

@@ -216,6 +216,8 @@ pub(super) struct Session<'c, 'm> {
     pub now: Iterate,
     /// The iterate before the present point.
     before: Iterate,
+    /// Reusable scratch iterate for `settle` and `rise` continuation stages.
+    saved: Iterate,
     /// Voltages that a stage holds the nodes at.
     held: Vec<f64>,
     matrix: Pattern,
@@ -287,6 +289,7 @@ impl<'c, 'm> Session<'c, 'm> {
             drive,
             rhs: [rhs.clone(), rhs],
             before: rest.clone(),
+            saved: rest.clone(),
             now: rest,
             held: vec![0.; order],
             matrix,
@@ -310,7 +313,7 @@ impl<'c, 'm> Session<'c, 'm> {
     }
 
     /// Assemble the linear parts again from `values`.
-    pub fn refresh(&mut self) -> Result<(), MnaError> {
+    pub fn refresh(&mut self, refresh_rhs: bool) -> Result<(), MnaError> {
         let Some((circuit, sums)) = &mut self.values else {
             return Ok(());
         };
@@ -320,9 +323,11 @@ impl<'c, 'm> Session<'c, 'm> {
         matrix.clear();
         self.system.coefficients(|_, _, value| matrix.add(value));
         matrix.hold();
-        self.system
-            .rhs_with(circuit, None, &mut self.rhs[0], sums)
-            .map(drop)
+        if refresh_rhs {
+            self.system
+                .rhs_with(circuit, None, &mut self.rhs[0], sums)?;
+        }
+        Ok(())
     }
 
     pub fn run(&mut self, excitation: Excitation) -> Result<(), NonlinearError> {
@@ -367,15 +372,15 @@ impl<'c, 'm> Session<'c, 'm> {
     /// at the threshold of a trigger.
     fn settle(&mut self, excitation: Excitation) -> Result<(), Stop> {
         let [mut hold, most, least] = HOLDS;
-        let mut solved = self.before.clone();
-        self.now.clone_from(&solved);
+        self.saved.clone_from(&self.before);
+        self.now.clone_from(&self.saved);
         while hold > least {
-            self.held.copy_from_slice(&solved.x.head);
+            self.held.copy_from_slice(&self.saved.x.head);
             let start = self.used;
             let stage = Stage { sources: 1., hold };
             match self.newton(stage, STAGE, None) {
                 Ok(()) => {
-                    solved.clone_from(&self.now);
+                    self.saved.clone_from(&self.now);
                     hold *= match self.used - start {
                         0..=6 => 0.1,
                         7..=12 => 0.3,
@@ -383,7 +388,7 @@ impl<'c, 'm> Session<'c, 'm> {
                     };
                 }
                 Err(Stop::Lost(error)) => {
-                    self.now.clone_from(&solved);
+                    self.now.clone_from(&self.saved);
                     hold *= 8.;
                     if hold > most {
                         return Err(Stop::Lost(error));
@@ -413,7 +418,7 @@ impl<'c, 'm> Session<'c, 'm> {
             STAGE,
             None,
         )?;
-        let mut solved = self.now.clone();
+        self.saved.clone_from(&self.now);
         loop {
             let next: f64 = f64::min(at + step, 1.);
             let result = if next == 1. {
@@ -430,10 +435,10 @@ impl<'c, 'm> Session<'c, 'm> {
                 Ok(()) => {
                     at = next;
                     step *= 1.5;
-                    solved.clone_from(&self.now);
+                    self.saved.clone_from(&self.now);
                 }
                 Err(Stop::Lost(error)) => {
-                    self.now.clone_from(&solved);
+                    self.now.clone_from(&self.saved);
                     step *= 0.25;
                     if step < STEPS[1] {
                         return Err(Stop::Lost(error));
@@ -469,7 +474,9 @@ impl<'c, 'm> Session<'c, 'm> {
             self.solve(stage).map_err(|e| match e {
                 // Without controlled sources only a conductance beyond all others, as of an
                 // ideal junction far above its forward voltage, makes the rows dependent.
-                MnaError::RankDeficient if !self.system.controlled => Stop::Lost(None),
+                MnaError::RankDeficient if self.net.circuit.controlled.is_empty() => {
+                    Stop::Lost(None)
+                }
                 other => Stop::Lost(Some(other)),
             })?;
             let size = Refined::size(&self.step);
@@ -609,7 +616,7 @@ impl<'c, 'm> Session<'c, 'm> {
 
     /// Controlled sources can satisfy every equation without a unique solution.
     fn unique(&self) -> Result<(), MnaError> {
-        if self.system.controlled {
+        if !self.net.circuit.controlled.is_empty() {
             rank::independent(self.matrix.rows()?).map(drop)
         } else {
             Ok(())

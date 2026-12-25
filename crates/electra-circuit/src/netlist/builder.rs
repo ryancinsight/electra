@@ -1,9 +1,9 @@
-use super::{device::Input, value::Value};
+use super::{device::Input, value::Value, waveform::Waveform};
 use crate::device::Controlled;
 use crate::names::{Folded, Names};
 use crate::{
-    Circuit, ElectricConductance, ElectricalImpedance, Element, Part, Resistor,
-    constraints::Constraints,
+    Capacitance, Circuit, ElectricConductance, ElectricalImpedance, Element, Inductance, Part,
+    Resistor, constraints::Constraints,
 };
 use std::collections::HashMap;
 
@@ -13,6 +13,7 @@ pub(super) struct Builder {
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<Controlled>,
+    waveforms: Vec<Waveform>,
     // Resolve forward branch references once after elaboration.
     references: Vec<(usize, usize)>,
     senses: Names,
@@ -28,6 +29,7 @@ impl Builder {
             branches: Vec::new(),
             parts: Vec::new(),
             controlled: Vec::new(),
+            waveforms: Vec::new(),
             references: Vec::new(),
             senses: Names::default(),
         }
@@ -52,6 +54,7 @@ impl Builder {
         negative: usize,
         input: Input<usize, &str>,
         value: Value,
+        waveform: Option<Waveform>,
     ) -> Result<(), String> {
         if positive == negative {
             return Err(format!("{path}{label}: element endpoints must differ"));
@@ -74,6 +77,22 @@ impl Builder {
             }
             (Input::Independent, Value::Voltage(volts)) => Element::Voltage { volts },
             (Input::Independent, Value::Current(amperes)) => Element::Current { amperes },
+            (Input::Independent, Value::Capacitance(farads)) => {
+                if farads <= Capacitance::default() || !farads.as_base().is_finite() {
+                    return Err(format!(
+                        "{path}{label}: capacitance must be finite and positive"
+                    ));
+                }
+                Element::Capacitor { farads }
+            }
+            (Input::Independent, Value::Inductance(henries)) => {
+                if henries <= Inductance::default() || !henries.as_base().is_finite() {
+                    return Err(format!(
+                        "{path}{label}: inductance must be finite and positive"
+                    ));
+                }
+                Element::Inductor { henries }
+            }
             (_, Value::Time(t)) => {
                 return Err(format!(
                     "{path}{label}: time ({} s) cannot drive a DC primitive",
@@ -106,11 +125,24 @@ impl Builder {
                 Element::Controlled(slot)
             }
         };
+        if waveform.is_some()
+            && !matches!(element, Element::Voltage { .. } | Element::Current { .. })
+        {
+            return Err(format!(
+                "{path}{label}: a waveform specification belongs to an independent source"
+            ));
+        }
+        let waveform = waveform.map(|spec| {
+            let slot = self.waveforms.len();
+            self.waveforms.push(spec);
+            slot
+        });
         self.part_names.push(path, label);
         self.parts.push(Part {
             positive,
             negative,
             element,
+            waveform,
         });
         Ok(())
     }
@@ -126,10 +158,16 @@ impl Builder {
         self.part_names.shrink_to_fit();
         self.parts.shrink_to_fit();
         self.branches.shrink_to_fit();
-        let constraints = if self.controlled.is_empty() {
-            Constraints::compile(self.nodes.len(), &self.parts, &self.branches)
-        } else {
+        self.waveforms.shrink_to_fit();
+        let requires_mna = !self.controlled.is_empty()
+            || self
+                .parts
+                .iter()
+                .any(|p| matches!(p.element, Element::Inductor { .. }));
+        let constraints = if requires_mna {
             Constraints::general(self.nodes.len(), &self.parts)
+        } else {
+            Constraints::compile(self.nodes.len(), &self.parts, &self.branches)
         }
         .map_err(|e| locate(self.part_names.get(e.source), e.reason.to_string()))?;
         let mut circuit = Circuit {
@@ -140,7 +178,9 @@ impl Builder {
             branches: self.branches,
             constraints,
             sweep: None,
+            tran: None,
             controlled: self.controlled,
+            waveforms: self.waveforms,
         };
         if !self.references.is_empty() {
             let branches: HashMap<_, _> = circuit

@@ -2,10 +2,11 @@
 use super::quotient;
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use std::error::Error;
+
 pub(super) struct Step<E> {
     pub(super) slot: usize,
     pub(super) diagonal: Complex64,
-    pub(super) rhs: Complex64,
+    pub(super) rhs_slot: usize,
     pub(super) edges: E,
 }
 
@@ -34,22 +35,28 @@ fn recover(
 
 impl Recovery {
     pub(super) fn apply(
-        self,
+        &self,
         free: &[usize],
+        rhs_buf: &[PhasorSum],
         volts: &mut [ElectricPotential<Complex64>],
     ) -> Result<(), Box<dyn Error>> {
         match self {
             Self::Scalar(s) => recover(
                 s.slot,
                 s.diagonal,
-                s.rhs,
-                s.edges.into_iter().flatten(),
+                rhs_buf[s.rhs_slot].total(),
+                s.edges.iter().flatten().copied(),
                 free,
                 volts,
             ),
-            Self::Constraint(s) | Self::PivotedLeaf(s) => {
-                recover(s.slot, s.diagonal, s.rhs, s.edges.into_iter(), free, volts)
-            }
+            Self::Constraint(s) | Self::PivotedLeaf(s) => recover(
+                s.slot,
+                s.diagonal,
+                rhs_buf[s.rhs_slot].total(),
+                s.edges.iter().copied(),
+                free,
+                volts,
+            ),
         }
     }
 }

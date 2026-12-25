@@ -92,3 +92,5 @@ Several patterns can meet the same conditions, because a ring reaches a level mo
 `crates/electra-circuit/tests/burst_response.rs` compares burst waveforms, alone and in a train that overlaps, with ngspice-42 within 2e-4 V and 1e-5 A at 50 V drive. It checks the delivered figures against those of ngspice-47 and Xyce 7.10, and a burst that fills its period against the phasor of the AC port.
 
 `SeriesRc::relax` and `SeriesRl::relax` are the one-state exponential solutions. `RcDriver` uses them, so its output does not depend on how often it is observed. `advance` remains the backward Euler step for convergence studies.
+
+`crates/electra-circuit/tests/switched_regressions.rs` verifies resting and post-pulse zero-drop diode equilibrium settling, `periodic` convergence from displaced starting states, and fail-closed `CircuitError::{Events, InterruptedCurrent, Periodic}` behavior. `crates/electra-circuit/tests/timing.rs` checks `Pattern::solve` and `timing` workspace reuse.

@@ -2,6 +2,7 @@
 use super::solve::{Iterate, Session};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint};
 use crate::analysis::excitation::CurrentSum;
+use crate::analysis::mna::direct::sparse::Replay;
 use crate::device::Controlled;
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element};
 use athena_core::LinearOperator;
@@ -30,6 +31,7 @@ pub(crate) struct Varied<'c, 'm> {
     net: &'c NonlinearCircuit<'m>,
     session: Session<'c, 'm>,
     start: Iterate,
+    nominal_factor: Option<Replay>,
     /// Voltage-defined branch of each part that has one.
     branches: Vec<Option<usize>>,
     /// Present factor on the nominal value of each part.
@@ -61,10 +63,12 @@ impl<'c, 'm> Varied<'c, 'm> {
             branches: branches.collect(),
             factors: vec![1.; circuit.parts.len()],
             start: session.now.clone(),
+            nominal_factor: None,
             adjoint: [vec![0.; order], vec![0.; order]],
             session,
         };
         varied.reorder()?;
+        varied.nominal_factor = varied.session.factor.clone();
         Ok(varied)
     }
 
@@ -73,8 +77,9 @@ impl<'c, 'm> Varied<'c, 'm> {
     /// The first solution came from the resting devices and can have another order. The bits
     /// of a variation follow from this order, so it has to be the same one every time.
     fn reorder(&mut self) -> Result<(), NonlinearError> {
-        self.set((0..self.net.circuit.parts.len()).map(|part| (part, [1., 0.])));
-        self.session.refresh()?;
+        let sources_changed =
+            self.set((0..self.net.circuit.parts.len()).map(|part| (part, [1., 0.])));
+        self.session.refresh(sources_changed)?;
         self.session.factor = None;
         self.session.now.clone_from(&self.start);
         self.session.run(None)?;
@@ -101,25 +106,33 @@ impl<'c, 'm> Varied<'c, 'm> {
         &mut self,
         changes: impl Iterator<Item = (usize, [f64; 2])>,
     ) -> Result<(), NonlinearError> {
-        if self.session.reordered {
-            self.reorder()?;
+        if self.session.reordered || self.session.factor.is_none() {
+            // Restore the pivot order of the nominal circuit without re-solving nominal.
+            match (&mut self.session.factor, &self.nominal_factor) {
+                (Some(dst), Some(src)) => dst.clone_from(src),
+                (dst, Some(src)) => *dst = Some(src.clone()),
+                _ => self.reorder()?,
+            }
+            self.session.reordered = false;
         }
-        self.set(changes);
-        self.session.refresh()?;
+        let sources_changed = self.set(changes);
+        self.session.refresh(sources_changed)?;
         self.session.now.clone_from(&self.start);
         let Err(lost) = self.session.run(None) else {
             return Ok(());
         };
         // The solution can lie closer to the resting devices than to the nominal solution.
         self.session.rest();
+        self.session.reordered = true;
         self.session.run(None).map_err(|_| lost)
     }
 
-    fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) {
+    fn set(&mut self, changes: impl Iterator<Item = (usize, [f64; 2])>) -> bool {
         let Some((values, _)) = &mut self.session.values else {
-            return;
+            return false;
         };
         let nominal = &self.net.circuit;
+        let mut sources_changed = false;
         for (at, [factor, sum]) in changes {
             self.factors[at] = factor;
             let part = &mut values.parts[at];
@@ -130,16 +143,21 @@ impl<'c, 'm> Varied<'c, 'm> {
                 }
                 (Element::Voltage { volts }, Element::Voltage { volts: from }) => {
                     *volts = *from * factor + ElectricPotential::from_base(sum);
+                    sources_changed = true;
                 }
                 (Element::Current { amperes }, Element::Current { amperes: from }) => {
                     *amperes = *from * factor + ElectricCurrent::from_base(sum);
+                    sources_changed = true;
                 }
                 (Element::Controlled(law), _) => {
                     values.controlled[*law] = nominal.controlled[*law].scaled(factor);
                 }
+                (Element::Capacitor { .. }, Element::Capacitor { .. })
+                | (Element::Inductor { .. }, Element::Inductor { .. }) => {}
                 _ => unreachable!("values keep the kind of each part"),
             }
         }
+        sources_changed
     }
 
     /// Derivatives of an output at the last solution, by one solution of the transposed
@@ -214,7 +232,9 @@ impl<'c, 'm> Varied<'c, 'm> {
                         }
                         _ => (),
                     },
-                    Element::Voltage { .. } => (),
+                    Element::Voltage { .. }
+                    | Element::Capacitor { .. }
+                    | Element::Inductor { .. } => (),
                 }
                 if let Some(branch) = self.branches[at] {
                     seed(nodes + branch, branch_unit(branch));
@@ -260,6 +280,7 @@ impl<'c, 'm> Varied<'c, 'm> {
                     relative: 0.,
                     absolute: -through,
                 },
+                (Element::Capacitor { .. }, _) | (Element::Inductor { .. }, _) => Slope::default(),
                 _ => Slope {
                     relative: -through * current,
                     absolute: 0.,

@@ -96,7 +96,7 @@ impl Pattern {
     }
 
     /// The entries that are not zero.
-    pub fn rows(&self) -> Result<Rows, MnaError> {
+    pub(in crate::analysis::mna) fn rows(&self) -> Result<Rows, MnaError> {
         let order = self.ends.len() - 1;
         let mut ends = filled(order + 1, 0_usize)?;
         let mut entries = Vec::new();
@@ -125,6 +125,32 @@ pub(in crate::analysis) struct Replay {
     value: [Vec<f64>; 2],
     pivots: Vec<f64>,
     work: Vec<f64>,
+}
+
+impl Clone for Replay {
+    fn clone(&self) -> Self {
+        Self {
+            steps: self.steps.clone(),
+            place: self.place.clone(),
+            ends: self.ends.clone(),
+            index: [self.index[0].clone(), self.index[1].clone()],
+            value: [self.value[0].clone(), self.value[1].clone()],
+            pivots: self.pivots.clone(),
+            work: self.work.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.steps.clone_from(&source.steps);
+        self.place.clone_from(&source.place);
+        self.ends.clone_from(&source.ends);
+        self.index[0].clone_from(&source.index[0]);
+        self.index[1].clone_from(&source.index[1]);
+        self.value[0].clone_from(&source.value[0]);
+        self.value[1].clone_from(&source.value[1]);
+        self.pivots.clone_from(&source.pivots);
+        self.work.clone_from(&source.work);
+    }
 }
 
 impl Replay {
