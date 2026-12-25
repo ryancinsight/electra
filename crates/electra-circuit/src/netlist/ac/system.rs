@@ -76,6 +76,11 @@ impl AcSystem {
             .iter()
             .map(|sum| ElectricCurrent::from_base(sum.total()))
     }
+    /// Injected current of one original node, or `None` beyond the last node.
+    pub fn current(&self, node: usize) -> Option<ElectricCurrent<Complex64>> {
+        let sum = self.rhs.get(node)?;
+        Some(ElectricCurrent::from_base(sum.total()))
+    }
     /// Whether the net admittance from this row to prescribed nodes is nonzero.
     pub fn has_boundary_branch(&self, node: usize) -> bool {
         self.anchored.get(node).copied().unwrap_or(false)

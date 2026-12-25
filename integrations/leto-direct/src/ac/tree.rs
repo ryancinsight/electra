@@ -1,6 +1,7 @@
 //! Leaf-to-root Schur elimination on a breadth-first ordered admittance tree.
 use super::{
     pivot,
+    residual::{loses_digits, size},
     scaling::{quotient, row_scale, scaled},
 };
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
@@ -11,6 +12,7 @@ use std::error::Error;
 struct BuildRow {
     parent: Option<usize>,
     to_parent: Complex64,
+    /// Coefficient of this node in the row of its parent, then the multiplier that removes it.
     from_parent: Complex64,
     diagonal: PhasorSum,
 }
@@ -32,6 +34,11 @@ pub(super) struct TreeFactor {
 impl TreeFactor {
     pub fn len(&self) -> usize {
         self.free.len()
+    }
+
+    /// Size in real numbers.
+    pub fn size(&self) -> usize {
+        self.rows.len() * (size_of::<CachedRow>() / size_of::<f64>() + 2)
     }
 
     pub fn free(&self) -> &[usize] {
@@ -67,8 +74,6 @@ impl TreeFactor {
                 }
             }
         }
-        let mut multipliers = vec![Complex64::default(); n];
-        let mut diagonals = vec![Complex64::default(); n];
         for r in (1..n).rev() {
             let row = build[r];
             let p = row
@@ -82,24 +87,19 @@ impl TreeFactor {
                 return Ok(None);
             };
             build[p].diagonal.add(-multiplier * row.to_parent);
-            multipliers[r] = multiplier;
-            diagonals[r] = diagonal;
+            build[r].from_parent = multiplier;
         }
-        let root_diagonal = build[0].diagonal.total();
-        if !pivot::accepts(root_diagonal, []) {
+        if !pivot::accepts(build[0].diagonal.total(), []) {
             return Ok(None);
         }
-        diagonals[0] = root_diagonal;
-
+        // The shorter rows take the place of the others in memory.
         let rows = build
             .into_iter()
-            .zip(multipliers)
-            .zip(diagonals)
-            .map(|((row, multiplier), diagonal)| CachedRow {
+            .map(|row| CachedRow {
                 parent: row.parent,
                 to_parent: row.to_parent,
-                multiplier,
-                diagonal,
+                multiplier: row.from_parent,
+                diagonal: row.diagonal.total(),
             })
             .collect();
 
@@ -110,9 +110,28 @@ impl TreeFactor {
         }))
     }
 
+    /// Whether the rounding of the voltages can matter for a node. The largest coefficient of a
+    /// scaled row is one, and a node carries at least twice the current of one branch.
+    pub fn in_doubt(&self, volts: &[ElectricPotential<Complex64>]) -> bool {
+        let at = |r: usize| volts[self.free[r]].into_base();
+        let mut root = 0.;
+        for ((r, row), &scale) in self.rows.iter().enumerate().zip(&self.scales) {
+            if let Some(p) = row.parent {
+                let flow = scale * size(row.to_parent * (at(r) - at(p)));
+                if p == 0 {
+                    root += flow;
+                }
+                if loses_digits(2. * scale * size(at(r)), 2. * flow) {
+                    return true;
+                }
+            }
+        }
+        loses_digits(2. * self.scales[0] * size(at(0)), 2. * root)
+    }
+
     pub fn solve_into(
         &self,
-        currents: &[Complex64],
+        currents: impl Fn(usize) -> Complex64,
         volts: &mut [ElectricPotential<Complex64>],
         rhs_scratch: &mut [PhasorSum],
     ) -> Result<bool, Box<dyn Error>> {
@@ -121,7 +140,7 @@ impl TreeFactor {
         let rhs_buf = &mut rhs_scratch[..n];
         for ((dst, &i), &scale) in rhs_buf.iter_mut().zip(&self.free).zip(&self.scales) {
             *dst = PhasorSum::default();
-            let z = currents[i];
+            let z = currents(i);
             dst.add(Complex64::new(scaled(z.re, scale)?, scaled(z.im, scale)?));
         }
         for r in (1..n).rev() {

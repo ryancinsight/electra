@@ -1,5 +1,8 @@
 //! Recover eliminated voltages in reverse elimination order.
-use super::quotient;
+use super::{
+    quotient,
+    residual::{loses_digits, size},
+};
 use electra_ac::{Complex64, ElectricPotential, PhasorSum};
 use std::error::Error;
 
@@ -34,6 +37,35 @@ fn recover(
 }
 
 impl Recovery {
+    /// Nodes of a step that changed two rows. Their own rows are gone.
+    pub(super) fn changed(&self) -> Option<[usize; 2]> {
+        match self {
+            Self::Scalar(_) => None,
+            Self::Constraint(step) | Self::PivotedLeaf(step) => Some([step.slot, step.rhs_slot]),
+        }
+    }
+
+    /// Whether the rounding of the voltages can matter for the node of a scalar step. The
+    /// largest coefficient of a scaled row is one, and a node carries at least twice the
+    /// current of one branch.
+    pub(super) fn in_doubt(
+        &self,
+        free: &[usize],
+        scales: &[f64],
+        volts: &[ElectricPotential<Complex64>],
+    ) -> bool {
+        let Self::Scalar(step) = self else {
+            return false;
+        };
+        let own = volts[free[step.slot]].into_base();
+        let edges = step.edges.iter().flatten();
+        let flow = edges
+            .map(|&(j, y)| size(y * (own - volts[free[j]].into_base())))
+            .fold(0., f64::max);
+        let scale = 2. * scales[step.slot];
+        loses_digits(scale * size(own), scale * flow)
+    }
+
     pub(super) fn apply(
         &self,
         free: &[usize],
