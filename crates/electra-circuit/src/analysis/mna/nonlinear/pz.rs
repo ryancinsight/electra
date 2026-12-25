@@ -519,7 +519,18 @@ impl Pencil {
             if split > 0 && split < count && cut(split) {
                 split += 1;
             }
-            roots.extend(fast.refined([&small[..split], &large[split..]].concat())?);
+            let mut starts = [&small[..split], &large[split..]].concat();
+            let usable = |root: &Complex64| root.norm() > 0. && root.norm().is_finite();
+            if !starts.iter().all(usable) {
+                // With 16 digits this matrix is singular. The product of the roots is that of
+                // the determinants, and any places around zero do.
+                let [product, by] = [&fast, &slow].map(|form| form.steady_determinant()[0]);
+                let radius = ((product - by) / count as f64).exp();
+                for (at, start) in starts.iter_mut().enumerate() {
+                    *start = Complex64::from_polar(radius, 0.4 + TAU * at as f64 / count as f64);
+                }
+            }
+            roots.extend(fast.refined(starts)?);
         }
         let roots: Vec<Complex64> = roots.into_iter().map(|root| root * rate).collect();
         let number = |root: &Complex64| root.re.is_finite() && root.im.is_finite();
@@ -538,7 +549,7 @@ impl Pencil {
         }
         let mut last = vec![f64::INFINITY; roots.len()];
         let mut left: Vec<usize> = (0..roots.len()).collect();
-        for _ in 0..200 {
+        for _ in 0..500 {
             left.retain(|&at| {
                 let root = roots[at];
                 let Some(slope) = self.logarithmic_slope(root) else {

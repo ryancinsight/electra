@@ -285,11 +285,16 @@ fn raw_binary_truncation_and_dc_sweep_round_trip() {
     let _ = TAU;
 }
 
+/// The output is a node, or a pair of nodes with a comma.
 fn poles_and_zeros(deck: &str, output: &str) -> [Vec<electra_ac::Complex64>; 2] {
+    let (positive, negative) = match output.split_once(',') {
+        Some((positive, negative)) => (positive, Some(negative)),
+        None => (output, None),
+    };
     let spec = PoleZeroSpec {
         input_source: "V1".into(),
-        output_positive: output.into(),
-        output_negative: None,
+        output_positive: positive.into(),
+        output_negative: negative.map(Into::into),
     };
     let deck = parse_nonlinear(deck).unwrap();
     let found = deck.pole_zero(&spec, NewtonOptions::default()).unwrap();
@@ -478,27 +483,20 @@ fn small_parts_beside_large_ones_keep_their_roots() {
         &[[-1.48093e12, 0.], [-5.643e8, 0.]],
         &[[0., 0.], [0., 0.]],
     );
-    // The output is the difference of two nodes. Newton steps with 16 digits stay at ±4096 rad/s.
+    // Newton steps with 16 digits stay at ±4096 rad/s.
     let deck = "V1 0 1 0\nR1 2 1 22\nL2 3 1 6.8n\nC3 4 3 1500u\nL4 4 2 3.3n\nR5 2 0 8.2meg\n\
                 R6 3 2 5.6\n.end\n";
-    let spec = PoleZeroSpec {
-        input_source: "V1".into(),
-        output_positive: "4".into(),
-        output_negative: Some("1".into()),
-    };
-    let deck = parse_nonlinear(deck).unwrap();
-    let found = deck.pole_zero(&spec, NewtonOptions::default()).unwrap();
-    let exact = electra_ac::Complex64::new(-30.63725497, 313_112.149_7);
-    assert_eq!((found.poles.len(), found.zeros.len()), (3, 3));
+    let [poles, zeros] = poles_and_zeros(deck, "4,1");
+    let exact = electra_ac::Complex64::new(-30.637_254_97, 313_112.149_7);
+    assert_eq!((poles.len(), zeros.len()), (3, 3));
     let near = |v: &electra_ac::Complex64| (*v - exact).norm() < 1e-8 * exact.norm();
-    assert!(found.zeros.iter().any(near), "{:?}", found.zeros);
-    // Without losses the pair is on the imaginary axis.
-    let deck = "V1 1 0 0\nC1 2 1 17u\nL1 3 2 380n\nR1 3 0 1.1g\n.end\n";
+    assert!(zeros.iter().any(near), "{zeros:?}");
+    // Without losses, the zeros between both ends are on the imaginary axis.
     check(
-        deck,
-        "3",
+        "V1 1 0 0\nC1 2 1 17u\nL1 3 2 380n\nR1 3 0 1.1g\n.end\n",
+        "1,3",
         &[[-2.89474e15, 0.], [-5.34759e-5, 0.]],
-        &[[0., 0.]; 2],
+        &[[0., 393_445.], [0., -393_445.]],
     );
     // Ten nearly equal stages behind ideal buffers.
     let mut deck = String::from("V1 b0 0 0\n");
