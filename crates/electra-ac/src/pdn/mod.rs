@@ -4,7 +4,7 @@ mod parallel;
 
 pub use crate::PortImpedance;
 use crate::{Complex64, ElectricalImpedance, Frequency};
-pub use branch::SeriesCapacitor;
+pub use branch::{CapacitorBranch, DissipativeCapacitor, SeriesCapacitor};
 
 /// Invalid physical input or unrepresentable arithmetic in a bank evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,13 +34,20 @@ impl std::fmt::Display for BankError {
 }
 impl std::error::Error for BankError {}
 
-/// Parallel connection of borrowed, prevalidated series branches.
+/// Parallel connection of borrowed, prevalidated series branches of one type.
 #[derive(Clone, Copy, Debug)]
-pub struct CapacitorBank<'a>(&'a [SeriesCapacitor]);
+pub struct CapacitorBank<'a, B = SeriesCapacitor>(&'a [B]);
 
 impl<'a> CapacitorBank<'a> {
     /// Borrow the branches in their input order. An empty bank is an open port.
     pub fn new(branches: &'a [SeriesCapacitor]) -> Self {
+        Self(branches)
+    }
+}
+
+impl<'a, B: CapacitorBranch> CapacitorBank<'a, B> {
+    /// Borrow branches of any one type, such as [`DissipativeCapacitor`].
+    pub fn of(branches: &'a [B]) -> Self {
         Self(branches)
     }
 
@@ -59,7 +66,7 @@ fn check(frequency: Frequency) -> Result<(), BankError> {
 
 /// Impedance of parallel series branches in constant auxiliary storage.
 pub(crate) fn parallel_impedance(
-    branches: impl Iterator<Item = Result<SeriesCapacitor, BankError>>,
+    branches: impl Iterator<Item = Result<impl CapacitorBranch, BankError>>,
     frequency: Frequency,
 ) -> Result<PortImpedance, BankError> {
     check(frequency)?;
@@ -70,7 +77,9 @@ pub(crate) fn parallel_impedance(
     let mut unresolved = false;
     let mut only = None;
     for (count, branch) in branches.enumerate() {
-        let z = branch?.impedance(frequency);
+        let z = branch?
+            .impedance(frequency)
+            .map(ElectricalImpedance::into_base);
         only = (count == 0).then_some(z);
         match z {
             Ok(z) if z.re == 0.0 && z.im == 0.0 => {
@@ -99,5 +108,5 @@ pub(crate) fn series_admittance(
     if frequency.into_base() == 0.0 {
         return Ok(Complex64::new(0., 0.));
     }
-    parallel::reciprocal(branch.impedance(frequency)?)
+    parallel::reciprocal(branch.impedance(frequency)?.into_base())
 }
