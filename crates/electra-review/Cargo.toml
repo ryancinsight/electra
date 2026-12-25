@@ -1,0 +1,16 @@
+[package]
+name = "electra-review"
+description = "Design review of schematics: consolidation, stress and modernization findings with evidence"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[dependencies]
+aequitas.workspace = true
+electra-schematic = { path = "../electra-schematic", version = "0.9.22" }
+
+[lints]
+workspace = true

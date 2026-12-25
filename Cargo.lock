@@ -72,6 +72,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "electra-review"
+version = "0.1.0"
+dependencies = [
+ "aequitas",
+ "electra-schematic",
+]
+
+[[package]]
 name = "electra-schematic"
 version = "0.9.22"
 
