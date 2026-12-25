@@ -94,6 +94,6 @@ The rules ran on 60 schematics with 6,959 parts: the demo projects of KiCad 9 an
 
 The power rules asked for the current of 12 linear regulators, 6 converters with a diode and 12 diodes in a supply. All of them are what the rule takes them for.
 
-`capacitor-voltage`, `resistor-load` and `coil-without-clamp` found nothing in them and are only covered by the tests. The largest design has 1,507 parts and takes 0.25 s, most of it to read 40 MB of files.
+`capacitor-voltage`, `resistor-load` and `coil-without-clamp` found nothing in them and are only covered by the tests. The largest design has 1,507 parts and takes 0.19 s, of which the rules take 6 ms and reading its 21 MB of files most of the rest.
 
 The first version of `redundant-parts` gave 50 false findings on one board, because pairs of equal resistors share heat and capacitors on a supply have their own places. Such pairs are now left out unless the load is known. A new rule should run on real designs before it is on by default.
