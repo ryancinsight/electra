@@ -1,8 +1,14 @@
-//! Voltage-driven linear transformers with a resistive or open secondary.
+//! Transformers and inductors: coupled and ideal windings, windings and cores with
+//! loss, and the parts built from them.
+mod component;
+mod core_loss;
 mod coupled;
 mod ideal;
+pub mod winding;
 
 use crate::{Complex64, Dimensionless, ElectricalImpedance, Frequency, PortImpedance};
+pub use component::{ComponentError, Inductor, Transformer, TransformerSpec, WindingCapacitance};
+pub use core_loss::{CoreLossError, CoreShape, LossPoint, Steinmetz};
 pub use coupled::CoupledInductors;
 pub use ideal::IdealTransformer;
 

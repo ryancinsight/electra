@@ -1,13 +1,14 @@
 //! Follow a switched circuit through the events that it decides itself.
 use super::{
     CircuitError, Element, Node, Phase, Switch, SwitchedCircuit,
+    netlist::Storage,
     phase::{Change, Guard, Sized, value},
 };
 use crate::{
     ElectricCurrent, ElectricPotential,
     transient::{
-        StateMap, Time,
-        switched::{Ladder, NOISE},
+        LinearMode, StateMap, Time,
+        switched::{NOISE, Probe},
     },
 };
 use aequitas::systems::si::quantities::Energy;
@@ -26,12 +27,14 @@ pub enum SwitchState {
     Reverse,
 }
 
-/// Which switches and diodes conduct. [`SwitchedCircuit::gates`] makes one from
-/// the closed switches; the solver finds the diodes and the current limits.
+/// Which switches and diodes conduct, and the piece of its curve on which every
+/// nonlinear capacitor and inductor is. [`SwitchedCircuit::gates`] makes one from
+/// the closed switches; the solver finds the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conduction {
     pub(super) switches: Vec<SwitchState>,
     pub(super) diodes: Vec<bool>,
+    pub(super) pieces: Vec<u16>,
 }
 
 impl Conduction {
@@ -58,7 +61,20 @@ impl Conduction {
         match change {
             Change::Diode(k, on) => self.diodes[k] = on,
             Change::Switch(k, state) => self.switches[k] = state,
+            Change::Piece(k, piece) => self.pieces[k] = piece,
         }
+    }
+    /// Hash of the pattern (FNV-1a over its parts).
+    fn key(&self) -> u64 {
+        let switches = self.switches.iter().map(|&s| s as u64);
+        let diodes = self.diodes.iter().map(|&d| u64::from(d));
+        let pieces = self.pieces.iter().map(|&p| u64::from(p));
+        switches
+            .chain(diodes)
+            .chain(pieces)
+            .fold(0xcbf2_9ce4_8422_2325, |hash, value| {
+                (hash ^ value).wrapping_mul(0x0100_0000_01b3)
+            })
     }
 }
 
@@ -100,7 +116,8 @@ pub enum Level {
     Current(Element, ElectricCurrent),
 }
 
-const MAX_EVENTS: u32 = 100_000;
+/// Largest number of events in one step, for each piece of the curves.
+const MAX_EVENTS: u64 = 100_000;
 /// Part of the largest inductor current below which a rest that has no path counts
 /// as zero.
 const LEFT: f64 = 1e-10;
@@ -114,6 +131,7 @@ const WIDER: f64 = 16.;
 const MAX_PATTERNS: u32 = 4096;
 
 /// How an interval ended.
+#[derive(Clone, Copy)]
 pub(super) enum End<const N: usize> {
     /// The requested time passed.
     Time,
@@ -121,69 +139,126 @@ pub(super) enum End<const N: usize> {
     Event([f64; N]),
 }
 
-/// Largest number of prepared conduction patterns that a run keeps.
+/// Largest number of prepared conduction patterns that a run keeps, and how many
+/// more for each piece of a curve. A part passes its pieces under several patterns.
 const KEPT: usize = 32;
+const KEPT_PIECE: usize = 8;
 /// Largest number of durations for which each pattern keeps its state maps. The
 /// steps of a gate pattern repeat theirs, the rest of a step after an event does not.
 const SPANS: usize = 4;
 
-/// Phases of one circuit that a run prepared, the latest used last. The circuit
-/// cannot change while they borrow it, so a phase holds for its pattern as long
-/// as it exists.
+/// Phases of one circuit that a run prepared. The circuit cannot change while they
+/// borrow it, so a phase holds for its pattern as long as it exists.
 #[derive(Clone)]
 struct Phases<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
+    /// Hash of each known pattern, apart from the rest to keep the search short.
+    keys: Vec<u64>,
     known: Vec<Known<'a, STATES>>,
+    capacity: usize,
+    clock: u64,
 }
 #[derive(Clone)]
 struct Known<'a, const STATES: usize> {
     conduction: Conduction,
     phase: Prepared<'a, STATES>,
+    /// Time of the last use.
+    used: u64,
     /// Maps of the phase for the bits of a duration, the latest used last.
-    ladders: Vec<(u64, Ladder<STATES>)>,
+    maps: Vec<(u64, StateMap<STATES>)>,
 }
 /// A phase, or the reason that the pattern has none.
 type Prepared<'a, const STATES: usize> = Result<Arc<Phase<'a, STATES>>, CircuitError>;
 
 impl<'a, const STATES: usize> Phases<'a, STATES> {
+    fn new(circuit: &'a SwitchedCircuit<STATES>) -> Self {
+        let pieces: usize = circuit.parts.curved.iter().map(|c| c.law.len()).sum();
+        Self {
+            circuit,
+            keys: Vec::new(),
+            known: Vec::new(),
+            capacity: KEPT + KEPT_PIECE * pieces,
+            clock: 0,
+        }
+    }
+
+    /// Phase of a pattern from the parts of known ones that it shares.
+    fn prepare(&self, conduction: &Conduction) -> Prepared<'a, STATES> {
+        if conduction.pieces.is_empty() {
+            return self.circuit.phase(conduction).map(Arc::new);
+        }
+        let known = |same: &dyn Fn(&Conduction) -> bool| {
+            let mut all = self.known.iter().filter(|k| same(&k.conduction));
+            all.find_map(|k| k.phase.as_ref().ok())
+        };
+        let stored = match known(&|c| c.pieces == conduction.pieces) {
+            Some(phase) => phase.stored.clone(),
+            None => self.circuit.stored(&conduction.pieces)?,
+        };
+        let curved = &self.circuit.parts.curved;
+        let network = known(&|c| {
+            let mut pieces = c.pieces.iter().zip(&conduction.pieces).zip(curved);
+            c.switches == conduction.switches
+                && c.diodes == conduction.diodes
+                && pieces.all(|((a, b), c)| a == b || matches!(c.part, Storage::Capacitor(_)))
+        });
+        let network = match network {
+            Some(phase) => phase.network.clone(),
+            None => Arc::new(self.circuit.network(conduction, &stored)?),
+        };
+        let phase = self.circuit.combine(conduction, stored, network)?;
+        Ok(Arc::new(phase))
+    }
+
     fn known(&mut self, conduction: &Conduction) -> &mut Known<'a, STATES> {
-        let found = self.known.iter().rposition(|k| k.conduction == *conduction);
-        if let Some(index) = found {
-            self.known[index..].rotate_left(1);
-        } else {
-            if self.known.len() == KEPT {
-                self.known.remove(0);
+        let key = conduction.key();
+        self.clock += 1;
+        let found = (0..self.keys.len())
+            .find(|&k| self.keys[k] == key && self.known[k].conduction == *conduction);
+        let index = found.unwrap_or_else(|| {
+            if self.known.len() == self.capacity {
+                let oldest = (0..self.known.len()).min_by_key(|&k| self.known[k].used);
+                let oldest = oldest.unwrap_or(0);
+                self.known.swap_remove(oldest);
+                self.keys.swap_remove(oldest);
             }
+            let phase = self.prepare(conduction);
+            self.keys.push(key);
             self.known.push(Known {
                 conduction: conduction.clone(),
-                phase: self.circuit.phase(conduction).map(Arc::new),
-                ladders: Vec::new(),
+                phase,
+                used: 0,
+                maps: Vec::new(),
             });
-        }
-        let last = self.known.len() - 1;
-        &mut self.known[last]
+            self.known.len() - 1
+        });
+        let known = &mut self.known[index];
+        known.used = self.clock;
+        known
     }
 
     fn phase(&mut self, conduction: &Conduction) -> Prepared<'a, STATES> {
         self.known(conduction).phase.clone()
     }
 
-    /// Maps of `phase`, a phase of this circuit, for steps within `total`.
-    fn ladder(
+    /// Map of `phase`, a phase of this circuit, over a duration that may come again.
+    fn map(
         &mut self,
         phase: &Phase<'a, STATES>,
         total: Time,
-    ) -> Result<&mut Ladder<STATES>, CircuitError> {
-        let ladders = &mut self.known(phase.conduction()).ladders;
+    ) -> Result<&StateMap<STATES>, CircuitError> {
+        let maps = &mut self.known(phase.conduction()).maps;
         let bits = total.into_base().to_bits();
-        if let Some(index) = ladders.iter().rposition(|(b, _)| *b == bits) {
-            ladders[index..].rotate_left(1);
+        if let Some(index) = maps.iter().rposition(|(b, _)| *b == bits) {
+            maps[index..].rotate_left(1);
         } else {
-            let oldest = (ladders.len() == SPANS).then(|| ladders.remove(0).1);
-            ladders.push((bits, phase.mode().ladder(total, oldest)?));
+            let map = phase.flow.over(phase.mode(), total)?;
+            if maps.len() == SPANS {
+                maps.remove(0);
+            }
+            maps.push((bits, map));
         }
-        let last = ladders.len() - 1;
-        Ok(&mut ladders[last].1)
+        Ok(&maps[maps.len() - 1].1)
     }
 }
 impl<const STATES: usize> std::fmt::Debug for Phases<'_, STATES> {
@@ -207,8 +282,8 @@ pub struct Run<'a, const STATES: usize> {
 }
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
-    /// Conduction pattern with the given switches closed, the others open and
-    /// every diode blocking. A handle names a part by its position, so use only
+    /// Conduction pattern with the given switches closed, the others open, every
+    /// diode blocking and every nonlinear part at zero. A handle names a part by its position, so use only
     /// switches of the netlist that this circuit was prepared from.
     pub fn gates(&self, closed: &[Switch]) -> Conduction {
         let state = |k| {
@@ -221,6 +296,27 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         Conduction {
             switches: (0..self.parts.switches.len()).map(state).collect(),
             diodes: vec![false; self.parts.diodes.len()],
+            pieces: self
+                .parts
+                .curved
+                .iter()
+                .map(|c| c.law.piece(0.) as u16)
+                .collect(),
+        }
+    }
+
+    /// Put every nonlinear capacitor and inductor of a pattern on the piece of its
+    /// curve that holds at `state`. A run does so by itself; use it for a
+    /// [`Self::phase`] of your own.
+    pub fn place(&self, conduction: &mut Conduction, state: &[f64; STATES]) {
+        let curves = self.parts.curved.iter().zip(&self.curves);
+        for ((curved, axis), piece) in curves.zip(&mut conduction.pieces) {
+            let x = axis.at(state);
+            let [low, high] = curved.law.ends((*piece).into());
+            // A value on a limit may be on either side.
+            if !(low <= x && x <= high) {
+                *piece = curved.law.piece(x) as u16;
+            }
         }
     }
 
@@ -231,10 +327,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             state,
             reach: [0.; STATES],
             noise: [0.; STATES],
-            phases: Phases {
-                circuit: self,
-                known: Vec::new(),
-            },
+            phases: Phases::new(self),
         };
         run.restart(state)?;
         Ok(run)
@@ -289,7 +382,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         // No state holds more than the stored energy, whose rounding error comes
         // with a state that was computed before.
         let twice = 2. * self.circuit.stored_energy(&state).into_base();
-        let inverse = &self.circuit.metric.inverse;
+        let twice = twice.max(self.circuit.square(&state));
+        let inverse = &self.circuit.least.metric.inverse;
         self.state = state;
         self.reach = std::array::from_fn(|i| (twice * inverse[i][i]).max(0.).sqrt());
         self.noise = self.reach.map(|v| relative::<STATES>() * v);
@@ -303,7 +397,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         duration: Time,
         mut each: impl FnMut(Interval<'a, STATES>),
     ) -> Result<(), CircuitError> {
-        self.follow(gates, duration, None, |interval, _, _| each(interval))
+        self.follow::<false>(gates, duration, None, |interval, _, _| each(interval))
             .map(|_| ())
     }
 
@@ -318,7 +412,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         mut each: impl FnMut(Interval<'a, STATES>),
     ) -> Result<Option<Time>, CircuitError> {
         let (time, crossed) =
-            self.follow(gates, within, Some(level), |interval, _, _| each(interval))?;
+            self.follow::<false>(gates, within, Some(level), |interval, _, _| each(interval))?;
         Ok(crossed.then_some(time))
     }
 
@@ -357,10 +451,13 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
 
     /// Whether an inductor current has no path in a phase.
     fn interrupted(&self, phase: &Phase<'_, STATES>) -> bool {
-        phase.excess.iter().any(|(w, d)| {
+        // A coil whose current can only be zero still takes up the rounding of others.
+        let coils = &self.reach[self.circuit.tree.len()..];
+        let floor = relative::<STATES>() * coils.iter().fold(0_f64, |a, i| a.max(*i));
+        phase.network.excess.iter().any(|(w, d)| {
             let size = weighted(w, &self.reach) + d.abs();
             let noise = weighted(w, &self.noise).clamp(LEFT * size, 10. * LEFT * size);
-            value(w, *d, &self.state).abs() > noise
+            value(w, *d, &self.state).abs() > noise.max(floor)
         })
     }
 
@@ -371,8 +468,13 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let interrupted = self.interrupted(phase);
         let change = phase.correction(&self.state);
         let state = std::array::from_fn(|i| self.state[i] + change[i]);
-        let wrong = phase.guards().iter().find(|guard| {
+        let wrong = phase.guards().find(|guard| {
             if interrupted {
+                // The jump of the currents says nothing about the curves, and such a
+                // pattern does not hold on any piece.
+                if matches!(guard.change, Change::Piece(..)) {
+                    return false;
+                }
                 let impulse = &guard.impulse;
                 let y = impulse.at(&self.state);
                 let noise = weighted(&impulse.weight, &self.noise)
@@ -438,7 +540,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             .and_then(|(d, s)| d.checked_mul(s))
             .filter(|&n| n <= MAX_PATTERNS)
             .ok_or(CircuitError::Conduction)?;
-        let (mut interrupted, mut solved) = (false, false);
+        // Curved parts that sit on a limit take the side to which they move under
+        // each pattern. That choice is unique and found one condition at a time.
+        let turns = 1_u32 << conduction.pieces.len().min(8);
+        // Whether a pattern fails only for the path of a current, and whether every one
+        // leaves some current without a path.
+        let (mut interrupted, mut none, mut solved) = (false, true, false);
         let mut close: Option<(bool, f64, Arc<Phase<'a, STATES>>)> = None;
         for index in 0..count {
             let mut code = index;
@@ -454,21 +561,30 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 ][(code % 3) as usize];
                 code /= 3;
             }
-            let phase = match self.phases.phase(conduction) {
+            let mut phase = match self.phases.phase(conduction) {
                 Err(CircuitError::Floating) => continue,
                 phase => phase?,
             };
             solved = true;
-            match self.fit(&phase, 1.) {
+            let mut fit = self.fit(&phase, 1.);
+            for _ in 0..turns {
+                let Fit::Wrong(change @ Change::Piece(..)) = fit else {
+                    break;
+                };
+                conduction.apply(change);
+                phase = self.phases.phase(conduction)?;
+                fit = self.fit(&phase, 1.);
+            }
+            match fit {
                 Fit::Good => return Ok(phase),
                 Fit::Interrupted => interrupted = true,
                 Fit::Wrong(_) => {
                     if self.interrupted(&phase) {
                         continue;
                     }
+                    none = false;
                     let worst = phase
                         .guards()
-                        .iter()
                         .map(|g| g.output.at(&self.state) / g.output.terms(&self.state))
                         .fold(0., f64::max);
                     if worst <= FLOOR * relative::<STATES>() {
@@ -486,50 +602,48 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 Ok(phase)
             }
             None if !solved => Err(CircuitError::Floating),
-            None if interrupted => Err(CircuitError::InterruptedCurrent),
+            None if interrupted || none => Err(CircuitError::InterruptedCurrent),
             None => Err(CircuitError::Conduction),
         }
     }
 
     /// Move through `duration` or to the stop level. Reports each interval with
-    /// the way it ended and its state map, and returns the elapsed time and whether the level stopped it.
-    pub(super) fn follow(
+    /// the way it ended, and returns the elapsed time and whether the level stopped it.
+    /// `MAPS` adds the state map of each interval.
+    pub(super) fn follow<const MAPS: bool>(
         &mut self,
         gates: &Conduction,
         duration: Time,
         stop: Option<Level>,
-        mut each: impl FnMut(Interval<'a, STATES>, End<STATES>, &StateMap<STATES>),
+        mut each: impl FnMut(Interval<'a, STATES>, End<STATES>, Option<&StateMap<STATES>>),
     ) -> Result<(Time, bool), CircuitError> {
         let mut conduction = gates.clone();
+        self.circuit.place(&mut conduction, &self.state);
         let mut left = duration;
         // Side of the stop level, zero until the output leaves it.
         let mut side = 0.;
         let mut stalled = 0;
         let mut recent = 0_f64;
-        for _ in 0..MAX_EVENTS {
+        let pieces: usize = self.circuit.parts.curved.iter().map(|c| c.law.len()).sum();
+        for _ in 0..MAX_EVENTS * (pieces as u64).max(1) {
             let phase = self.settle(&mut conduction)?;
             let change = phase.correction(&self.state);
             let start: [f64; STATES] = std::array::from_fn(|i| self.state[i] + change[i]);
             let mode = phase.mode();
-            let metric = &self.circuit.metric;
-            let ladder = self.phases.ladder(&phase, left)?;
-            let mut find = |output: &Sized<STATES>, side: f64, within: Time| {
-                let line = (&output.weight, output.offset);
-                mode.passive_crossing(
-                    ladder,
-                    metric,
-                    &start,
-                    line,
-                    &output.size,
-                    &phase.excess,
-                    side,
-                    within,
-                )
+            let metric = &phase.stored.metric;
+            let ladder = phase.flow.ladder(mode, left)?;
+            let departure = mode.depart(metric, &start);
+            let find = |probe: &Probe<STATES>, side: f64, within: Time| {
+                if LinearMode::stays(&departure, probe, side, within) {
+                    return Ok((None, side));
+                }
+                mode.passive_crossing(&ladder, metric, &departure, probe, side, within)
             };
             // The first event among the guards and the stop level.
-            let mut first: Option<(Time, [f64; STATES])> = None;
+            let mut first: Option<(Time, Sized<STATES>, Option<Change>)> = None;
             let mut stopped = false;
             let level = stop.map(|level| phase.distance(level)).transpose()?;
+            let level = level.map(|l| (l, l.probe(mode, &phase.stored, &phase.network.excess)));
             let entered = side;
             // Search a stretch of a few recent intervals for every condition before a
             // longer one. A condition that never fails would otherwise be followed to
@@ -542,18 +656,18 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             };
             loop {
                 let stretch = Time::from_base(window);
-                for guard in phase.guards() {
+                for (guard, probe) in phase.guards().zip(&phase.probes) {
                     let within = first.map_or(stretch, |f| f.0);
-                    if let (Some(t), _) = find(&guard.output, -1., within)? {
-                        first = Some((t, guard.output.weight));
+                    if let (Some(t), _) = find(probe, -1., within)? {
+                        first = Some((t, guard.output, Some(guard.change)));
                     }
                 }
-                if let Some(output) = &level {
+                if let Some((output, probe)) = &level {
                     let within = first.map_or(stretch, |f| f.0);
-                    let (crossed, last) = find(output, entered, within)?;
+                    let (crossed, last) = find(probe, entered, within)?;
                     side = last;
                     if let Some(t) = crossed {
-                        first = Some((t, output.weight));
+                        first = Some((t, *output, None));
                         stopped = true;
                     }
                 }
@@ -565,18 +679,14 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             let time = first.map_or(left, |f| f.0);
             // Events at one instant say nothing about the next stretch.
             recent = time.into_base().max(1e-9 * duration.into_base());
-            let map = match first {
-                Some(_) => mode.over(time)?,
-                None => mode.whole(ladder, left)?,
-            };
-            let relative = map.noise.max(relative::<STATES>());
-            for (i, terms) in mode.terms(ladder, &start, time).into_iter().enumerate() {
+            let relative = mode.noise(time).max(relative::<STATES>());
+            for (i, terms) in mode.terms(&ladder, &start, time).into_iter().enumerate() {
                 self.reach[i] = self.reach[i].max(terms);
                 self.noise[i] = self.noise[i].max(relative * terms);
             }
-            self.state = map.apply(&start)?;
+            self.state = phase.flow.state(mode, &start, time)?;
             left = Time::from_base((left - time).into_base().max(0.));
-            if let (Some(output), false) = (&level, stopped) {
+            if let (Some((output, _)), false) = (&level, stopped) {
                 let y = output.at(&self.state);
                 let noise = weighted(&output.weight, &self.noise)
                     + 4. * relative * output.terms(&self.state);
@@ -587,17 +697,29 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     stopped = true;
                 }
             }
+            let end = first.map_or(End::Time, |f| End::Event(f.1.weight));
+            let once;
+            let map = match (MAPS, end) {
+                (false, _) => None,
+                (true, End::Time) => Some(self.phases.map(&phase, time)?),
+                (true, End::Event(_)) => {
+                    once = phase.flow.over(mode, time)?;
+                    Some(&once)
+                }
+            };
             let interval = Interval {
-                phase,
+                phase: phase.clone(),
                 start,
                 duration: time,
             };
+            each(interval, end, map);
             match first {
-                Some((_, weight)) => each(interval, End::Event(weight), &map),
-                None => {
-                    each(interval, End::Time, &map);
-                    return Ok((duration, false));
-                }
+                None => return Ok((duration, false)),
+                // The condition that ended the interval has failed, also when rounding
+                // leaves its value on the old side. Otherwise a current that just
+                // stopped would go on for more empty intervals.
+                Some((_, _, Some(change))) => conduction.apply(change),
+                Some(_) => {}
             }
             if stopped {
                 return Ok((duration - left, true));

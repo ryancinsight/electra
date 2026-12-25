@@ -18,7 +18,7 @@
 //!
 //! Reference: S. Ramo, J. R. Whinnery, T. Van Duzer, *Fields and Waves in
 //! Communication Electronics* (1994), section 4.5.
-mod diffusion;
+pub(crate) mod diffusion;
 mod tube;
 mod wire;
 
@@ -32,6 +32,7 @@ use aequitas::systems::si::{
 use core::ops::{Div, Mul};
 pub use tube::Tube;
 pub use wire::RoundWire;
+pub(crate) use wire::response;
 
 /// Series impedance per unit length of a conductor, in Ω/m.
 pub type ImpedancePerLength<T = f64> = <ElectricalImpedance<T> as Div<Length<T>>>::Output;

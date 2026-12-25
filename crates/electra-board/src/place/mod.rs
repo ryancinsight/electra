@@ -29,7 +29,8 @@ pub enum Rot {
 }
 
 impl Rot {
-    /// Orientation in degrees (CCW), for emitting a KiCad footprint angle.
+    /// Orientation in degrees, as [`Rot::apply`] turns a point with Y drawn upward.
+    /// KiCad draws Y downward, so its footprint angle is 360° minus this value.
     #[must_use]
     pub fn degrees(self) -> f64 {
         match self {

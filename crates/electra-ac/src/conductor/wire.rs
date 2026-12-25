@@ -59,10 +59,14 @@ impl RoundWire {
         self,
         frequency: Frequency,
     ) -> Result<ImpedancePerLength<Complex64>, ConductorError> {
-        let a = self.radius.into_base();
-        let dc = (PI * a * a * self.metal.conductivity.into_base()).recip();
-        let z = (self.rise(frequency)? + 1.) * dc;
+        let z = self.internal(self.rise(frequency)?);
         finite(z).map(ImpedancePerLength::from_base)
+    }
+
+    /// Internal impedance in ohm/m from its relative rise above DC.
+    pub(crate) fn internal(self, rise: Complex64) -> Complex64 {
+        let a = self.radius.into_base();
+        (rise + 1.) * (PI * a * a * self.metal.conductivity.into_base()).recip()
     }
 
     /// Series impedance per length that the wire adds to the winding or line whose
@@ -75,21 +79,31 @@ impl RoundWire {
         self,
         frequency: Frequency,
     ) -> Result<TransverseImpedance<Complex64>, ConductorError> {
-        let h = self.rise(frequency)? * 2.;
         let mu0 = VACUUM_PERMEABILITY.into_base();
-        let relative = self.metal.permeability.into_base() / mu0;
-        // Dipole of the wire over its area and twice the field,
-        // (relative - 1 - h) / (relative + 1 + h). It tends to -1 at great depth, where
-        // the split form keeps the small difference that carries the loss.
-        let sum = h + (relative + 1.);
-        let dipole = if h.re > relative + 1. {
-            Complex64::from(2. * relative) / sum - 1.
-        } else {
-            (Complex64::from(relative - 1.) - h) / sum
-        };
+        let dipole = self.dipole(frequency)?;
         let a = self.radius.into_base();
         let scale = TAU * frequency.into_base() * mu0 * TAU * a * a;
         finite(Complex64::new(-dipole.im, dipole.re) * scale).map(TransverseImpedance::from_base)
+    }
+
+    /// Magnetic moment of the wire over twice its area and the transverse field.
+    pub(crate) fn dipole(self, frequency: Frequency) -> Result<Complex64, ConductorError> {
+        let relative = self.metal.permeability.into_base() / VACUUM_PERMEABILITY.into_base();
+        Ok(-response(self.rise(frequency)?, 1., relative))
+    }
+}
+
+/// Part of a field of angular order `n` that a round wire expels,
+/// `(t - n (mu - 1)) / (t + n (mu + 1))` with `t = 2 tail` from
+/// [`tails`](diffusion::tails) and the relative permeability `mu`. It tends to one at
+/// great depth, where the split form keeps the small difference that carries the loss.
+pub(crate) fn response(tail: Complex64, n: f64, relative: f64) -> Complex64 {
+    let t = tail * 2.;
+    let sum = t + n * (relative + 1.);
+    if t.re > n * (relative + 1.) {
+        -(Complex64::from(2. * n * relative) / sum) + 1.
+    } else {
+        (t - n * (relative - 1.)) / sum
     }
 }
 

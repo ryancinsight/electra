@@ -24,7 +24,7 @@ pub(super) struct Session<'a, F> {
 impl<'a, F: DirectFactor> Session<'a, F> {
     pub fn new(c: &'a Circuit, limits: MnaOptions, swept: Option<usize>) -> Result<Self, MnaError> {
         limits.validate()?;
-        let system = System::new(c, F::MAX_ORDER)?;
+        let system = System::new(c, F::MAX_ORDER, &[])?;
         if system.controlled && !F::PROVES_RANK {
             rank::verify(&system)?;
         }
@@ -63,6 +63,7 @@ impl<'a, F: DirectFactor> Session<'a, F> {
                 &self.rhs,
                 &mut self.residual,
                 &mut self.work,
+                |_| (),
             );
             let mut settled = !remains;
             let corrected = remains && {
@@ -84,6 +85,7 @@ impl<'a, F: DirectFactor> Session<'a, F> {
                 excitation,
                 self.limits,
                 &mut self.balance,
+                |_| (),
             );
             if !corrected || (settled && result.is_ok()) {
                 break;

@@ -39,7 +39,7 @@ The Rust API accepts a typed voltage or current range through `Circuit::sweep_so
 
 The CLI reports node voltages, signed device currents and the maximum checked original-node KCL imbalance. It uses the built-in sparse direct solver unless you select another one. `--atol-amps`, `--atol-volts` and `--rtol` after the filename set the checks and default to 1e−12 A, 1e−12 V and 1e−10. [Method, accuracy and limits](docs/sparse-direct.md)
 
-Select `--solver reduced` for Gauss–Seidel on the node voltages of an independent-source deck. `--max-sweeps` sets its budget, 100,000 by default, and selects this solver when `--solver` is absent. The [floating-source qualification](docs/floating-sources.md) relates these controls to observed errors in individual probes. Gauss–Seidel can converge slowly on long rails and badly conditioned networks. A budget failure returns an error.
+Select `--solver reduced` for preconditioned conjugate gradients on the node voltages of an independent-source deck. `--max-sweeps` sets its budget, 100,000 by default, and selects this solver when `--solver` is absent. The [floating-source qualification](docs/floating-sources.md) relates these controls to observed errors in individual probes. It returns an error if the budget runs out, or if rounding keeps the imbalance above the tolerance.
 
 Select `--solver mna` for an operating point or transfer sweep with Athena Core. It solves node voltages and ideal-source currents together and checks current and voltage residuals separately. Use `--atol-volts` and `--max-iterations` for its source-voltage tolerance and iteration budget. `--max-iterations` selects this solver when `--solver` is absent. The Rust entry points are `operating_point_mna`, `dc_sweep_mna` and `sweep_source_mna`. [Equations, validation and measured cost](docs/modified-nodal-analysis.md)
 
@@ -77,9 +77,17 @@ Sweep a 1 mH primary and 4 mH secondary with coupling 0.97 and a 47 Ω load. The
 cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 1 100000000 101 0.001 0.004 0.97 47
 ```
 
+## Semiconductor models
+
+`electra_circuit::semiconductor` has typed diode, Gummel–Poon, level 1 MOSFET and power MOSFET models with their conductances and charges over temperature, and the reverse recovery and gate charge figures of a data sheet. They are compared with ngspice 42. [Models, limits and comparison](docs/semiconductor-models.md)
+
+`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves the DC bias and transfer curves by Newton's method. Device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
+
 ## Conductor and dielectric loss
 
 The library gives the exact skin effect of round wires and tubes, the eddy-current loss of a wire in a transverse field, a causal dielectric loss tangent, and coaxial cables and capacitors built from them. [Equations, limits and verification](docs/conductor-loss.md)
+
+Windings of round wire, foil and litz wire have their resistance and leakage over frequency, cores their loss for any flux waveform. Inductors and transformers combine both with winding capacitance. [Models, limits and verification](docs/winding-loss.md)
 
 ## Packages and ownership
 

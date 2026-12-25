@@ -4,7 +4,9 @@ mod sweep;
 
 use super::{Excitation, voltage};
 use crate::analysis::excitation::{CurrentSum, stamp_currents};
-use crate::{Circuit, ElectricCurrent, Element, SolveError, constraints::Forest};
+use crate::{
+    Circuit, ElectricCurrent, ElectricPotential, Element, SolveError, constraints::Forest,
+};
 use offsets::Offsets;
 
 /// Root potential plus a tree offset recovers every original node voltage.
@@ -13,7 +15,10 @@ pub(super) struct Supernodes<'a> {
     offsets: Offsets,
     voltage_sweep: Option<sweep::VoltageSweep<'a>>,
     imbalance: Vec<CurrentSum>,
-    scale: Vec<ElectricCurrent>,
+    /// What the rounding of each original node voltage leaves out. Valid after `start`.
+    low: Vec<ElectricPotential>,
+    /// Current into each group that would balance its root after a refused projection.
+    pub missing: Vec<ElectricCurrent>,
 }
 
 impl<'a> Supernodes<'a> {
@@ -32,7 +37,8 @@ impl<'a> Supernodes<'a> {
             offsets: Offsets::new(n),
             voltage_sweep,
             imbalance: vec![CurrentSum::default(); n],
-            scale: vec![ElectricCurrent::default(); forest.roots.len()],
+            low: vec![ElectricPotential::default(); n],
+            missing: vec![ElectricCurrent::default(); forest.roots.len()],
         };
         if state.voltage_sweep.is_none() {
             state

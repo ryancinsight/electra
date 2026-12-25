@@ -150,3 +150,22 @@ fn a_layer_span_has_one_via_kind_on_any_stack() {
         assert_eq!(kind(a, b, layers), expected, "{a} {b} {layers}");
     }
 }
+
+#[test]
+fn an_exact_clearance_on_a_slope_is_legal() {
+    // Tracks along (3, 4) whose centre lines are 5 × 40 µm apart.
+    let (run, gap) = (1_000_000, 40_000);
+    let track = |net, x, y| Conductor {
+        axis: [
+            Point::new(Nm(x), Nm(y)),
+            Point::new(Nm(x + 3 * run), Nm(y + 4 * run)),
+        ],
+        width: Nm(5 * gap - 20),
+        terminal: false,
+        ..pad(net, 0, 0)
+    };
+    for shift in (1..run).step_by(701) {
+        let other = track(2, 3 * shift - 4 * gap, 4 * shift + 3 * gap);
+        assert!(findings(&[track(1, 0, 0), other]).is_empty(), "{shift}");
+    }
+}

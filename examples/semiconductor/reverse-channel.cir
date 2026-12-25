@@ -1,0 +1,49 @@
+Channel of power MOSFETs whose current rises when the series resistances take voltage
+* Rows of reverse-channel.dat: gate and drain voltage and drain current of an enhancement
+* part, then those of a depletion part with a strong loss of mobility. The body diodes are
+* out of the way.
+VD1 a 0 -1
+VG1 b 0 4
+M1 a b 0 first
+E2 c 0 0 a 5
+VG2 e x 1
+E3 x 0 b 0 0.25
+M2 c e 0 second
+.model first VDMOS(VTO=3.632 KP=17.76 LAMBDA=0.084 MTRIODE=2.564 RD=0.275m RS=8.4m RG=0
++ KSUBTHRES=0.1 IS=1e-30 N=50)
+.model second VDMOS(VTO=-8 KP=0.5 LAMBDA=0.02 THETA=0.5 RD=10m RS=50m RG=0
++ KSUBTHRES=0.1 IS=1e-30 N=50)
+.options gmin=1e-20 reltol=1e-10 abstol=1e-15 vntol=1e-13
+.control
+set numdgt=16
+set wr_singlescale
+setplot const
+let k = 0
+let row = vector(12)
+let gate = vector(12)
+let drain = vector(12)
+let id = vector(12)
+let gate2 = vector(12)
+let drain2 = vector(12)
+let id2 = vector(12)
+foreach v -3 -1.7085 -0.4
+  foreach g 0 3.996 5 12
+    alter VD1 dc = $v
+    alter VG1 dc = $g
+    op
+    let const.gate[const.k] = v(b)
+    let const.drain[const.k] = v(a)
+    let const.id[const.k] = -i(VD1)
+    let const.gate2[const.k] = v(e)
+    let const.drain2[const.k] = v(c)
+    let const.id2[const.k] = -i(E2)
+    destroy
+    let const.k = const.k + 1
+  end
+end
+setplot const
+setscale row
+wrdata reverse-channel.dat gate drain id gate2 drain2 id2
+quit
+.endc
+.end

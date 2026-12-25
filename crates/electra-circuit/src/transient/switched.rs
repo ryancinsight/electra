@@ -17,8 +17,8 @@ use std::fmt;
 mod crossing;
 mod flow;
 mod integral;
-pub(super) use crossing::{Ladder, Metric, NOISE};
-pub(super) use flow::Flow;
+pub(super) use crossing::{Metric, NOISE, Probe};
+pub(super) use flow::{Flow, Ladder};
 
 /// Invalid mode data, or a map without a representable answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,11 +295,16 @@ impl<const N: usize> LinearMode<N> {
         self.unbalanced(&map, dt)
     }
 
+    /// Relative rounding level of a map over `dt`.
+    pub(super) fn noise(&self, dt: Time) -> f64 {
+        f64::EPSILON * N as f64 * (self.norm() * dt.into_base()).max(1.)
+    }
+
     /// Map over `dt` in SI base units from the one in balanced coordinates.
     fn unbalanced(&self, map: &StateMap<N>, dt: Time) -> Result<StateMap<N>, ModeError> {
         let s = &self.scale;
         let map = StateMap {
-            noise: f64::EPSILON * N as f64 * (self.norm() * dt.into_base()).max(1.),
+            noise: self.noise(dt),
             delta: std::array::from_fn(|i| {
                 std::array::from_fn(|j| map.delta[i][j] * (s[i] / s[j]))
             }),

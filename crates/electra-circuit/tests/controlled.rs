@@ -105,7 +105,7 @@ fn cli_selects_the_direct_solver_and_rejects_forced_reduction() {
 }
 
 #[test]
-fn cli_default_solves_what_the_reduced_solver_cannot() {
+fn cli_default_is_direct_and_a_sweep_budget_selects_the_reduced_solver() {
     let path = std::env::temp_dir().join(format!("electra-default-{}.cir", std::process::id()));
     std::fs::write(
         &path,
@@ -124,12 +124,11 @@ fn cli_default_solves_what_the_reduced_solver_cannot() {
     let default = run(&[]);
     // A sweep budget selects the solver that it belongs to.
     let reduced = run(&["--max-sweeps", "100"]);
+    let short = run(&["--max-sweeps", "1"]);
     std::fs::remove_file(&path).unwrap();
-    assert!(default.status.success());
-    assert!(
-        String::from_utf8(default.stdout)
-            .unwrap()
-            .contains("(sparse LU)")
-    );
-    assert!(!reduced.status.success());
+    for (output, solver) in [(default, "(sparse LU)"), (reduced, " sweeps)")] {
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout).unwrap().contains(solver));
+    }
+    assert!(!short.status.success());
 }

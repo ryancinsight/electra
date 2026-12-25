@@ -20,7 +20,8 @@ use std::io::{self, Write};
 /// ```
 #[derive(Debug)]
 pub struct DcResult<'a> {
-    /// Node name and potential relative to node zero (V).
+    /// Node name and potential relative to node zero (V). The rounding of two high potentials
+    /// can exceed their difference, so take a branch current from `amperes`.
     pub volts: Vec<(&'a str, ElectricPotential)>,
     /// Element name and current from first node to second (A).
     pub amperes: Vec<(&'a str, ElectricCurrent)>,
