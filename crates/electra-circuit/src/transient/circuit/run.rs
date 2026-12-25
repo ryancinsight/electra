@@ -339,7 +339,7 @@ pub struct Run<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
     state: [f64; STATES],
     /// Largest terms that added up in each state so far.
-    reach: [f64; STATES],
+    pub(super) reach: [f64; STATES],
     /// Rounding error of each state: the largest so far.
     noise: [f64; STATES],
     phases: Phases<'a, STATES>,

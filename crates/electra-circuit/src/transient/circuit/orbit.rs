@@ -23,7 +23,8 @@ impl<'a, const STATES: usize> Orbit<'a, STATES> {
         self.period
     }
     /// Change of each state over the period, as a fraction of its largest value;
-    /// the largest over the states.
+    /// the largest over the states. A state that holds only the rounding of others counts
+    /// as a fraction of 1e-4 of the largest value that the stored energy allows it.
     pub fn closure(&self) -> f64 {
         self.closure
     }
@@ -46,6 +47,8 @@ const CLOSED: f64 = 1e-9;
 /// Change at which the search stops. Below the accepted change it also stops
 /// when a step no longer helps.
 const EXACT: f64 = 1e-14;
+/// Rounding of a state over a period, relative to the largest value that its energy allows.
+const ROUNDING: f64 = 1e-13;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
 
@@ -68,6 +71,38 @@ struct Lap<'a, const N: usize> {
     end: [f64; N],
     delta: Matrix<N>,
     closure: f64,
+    /// Largest size of each state, and the size that its rounding follows.
+    sizes: [[f64; N]; 2],
+}
+
+impl<const N: usize> Lap<'_, N> {
+    /// Newton's step to the state that comes back after a period, (I - J) dx = x(T) - x(0).
+    fn step(&self, start: &[f64; N]) -> Option<[f64; N]> {
+        let flat: Vec<f64> = self.delta.iter().flatten().map(|v| -v).collect();
+        let mut rhs: Vec<[f64; 1]> = (0..N).map(|i| [self.end[i] - start[i]]).collect();
+        Factor::new(flat, N)?.solve(&mut rhs);
+        Some(std::array::from_fn(|i| rhs[i][0]))
+    }
+
+    /// Largest change over the period. States of rounding count by the size of the others.
+    fn gap(&self, start: &[f64; N]) -> f64 {
+        let size = |i: usize| self.sizes[0][i].max(ROUNDING / CLOSED * self.sizes[1][i]);
+        (0..N)
+            .map(|i| (self.end[i] - start[i]).abs() / size(i).max(f64::MIN_POSITIVE))
+            .fold(0., f64::max)
+    }
+
+    /// Whether the orbit is as close as rounding allows. A state that should be zero holds
+    /// the rounding of the others, which can change by its full size from lap to lap.
+    fn exhausted(&self, start: &[f64; N]) -> bool {
+        self.step(start).is_some_and(|step| {
+            let sizes = self.sizes[0].iter().zip(&self.sizes[1]);
+            let far = |(dx, (own, reach)): (&f64, (&f64, &f64))| {
+                dx.abs() > (CLOSED * own).max(ROUNDING * reach)
+            };
+            !step.iter().zip(sizes).any(far)
+        })
+    }
 }
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
@@ -120,18 +155,11 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             if lap.closure <= EXACT {
                 break;
             }
-            // (I - J) dx = x(T) - x(0), with J - I in `delta`.
-            let flat: Vec<f64> = lap.delta.iter().flatten().map(|v| -v).collect();
-            let step = Factor::new(flat, STATES).map(|factor| {
-                let mut rhs: Vec<[f64; 1]> = (0..STATES).map(|i| [lap.end[i] - x[i]]).collect();
-                factor.solve(&mut rhs);
-                rhs
-            });
             let mut next = None;
-            if let Some(step) = step {
+            if let Some(step) = lap.step(&x) {
                 let mut part = 1.;
                 for _ in 0..6 {
-                    let trial = std::array::from_fn(|i| x[i] + part * step[i][0]);
+                    let trial = std::array::from_fn(|i| x[i] + part * step[i]);
                     // A trial state far from the orbit may have no solution of its own.
                     if let Ok(l) = self.lap(pattern, trial)
                         && l.closure < 0.9 * lap.closure
@@ -144,8 +172,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             (x, lap) = match next {
                 Some(next) => next,
-                None if lap.closure <= CLOSED => break,
-                None if free > LONGEST => break,
+                None if lap.closure <= CLOSED || lap.exhausted(&x) => break,
+                None if free > LONGEST => return Err(CircuitError::Periodic),
                 // Far from the orbit the events change from lap to lap. Let the
                 // circuit settle by itself, longer each time. Steps that only seem to
                 // help in between do not shorten it again.
@@ -162,13 +190,10 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 },
             };
         }
-        if lap.closure > CLOSED {
-            return Err(CircuitError::Periodic);
-        }
         Ok(Orbit {
+            closure: lap.gap(&x),
             intervals: lap.intervals,
             period,
-            closure: lap.closure,
         })
     }
 
@@ -247,6 +272,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             end,
             delta,
             closure,
+            sizes: [largest, self.reach],
         })
     }
 }
