@@ -18,7 +18,7 @@ pub(super) const VOLT: ElectricPotential = ElectricPotential::from_base(1.);
 /// Rows are divided by powers of two only. The division is then exact, and a part puts
 /// the same current into both of its nodes. With any other unit the two rows round it
 /// differently, and the difference leaks into nodes of high impedance.
-fn power_of_two(size: f64) -> f64 {
+pub(in crate::analysis) fn power_of_two(size: f64) -> f64 {
     if size.is_normal() {
         f64::from_bits(size.to_bits() & f64::INFINITY.to_bits())
     } else {

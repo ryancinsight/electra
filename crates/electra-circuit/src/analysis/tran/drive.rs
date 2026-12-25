@@ -1,4 +1,5 @@
 //! Independent sources over time.
+use super::TranError;
 use crate::{
     Circuit, Element,
     analysis::mna::System,
@@ -7,6 +8,9 @@ use crate::{
 
 /// Part of the interval between two instants of the grid below which they are one.
 pub(super) const SAME: f64 = 1e-9;
+
+/// Shortest period of a pulse, over the distance of corners that count as one.
+const LEAST: f64 = 10.;
 
 /// Smooth intervals of all waveforms of a circuit, one after the other.
 pub(crate) struct Intervals<'c> {
@@ -20,15 +24,27 @@ pub(crate) struct Intervals<'c> {
 }
 
 impl<'c> Intervals<'c> {
-    pub fn new(waveforms: &'c [Waveform], defaults: Defaults, tolerance: f64) -> Self {
+    pub fn new(
+        circuit: &'c Circuit,
+        defaults: Defaults,
+        tolerance: f64,
+    ) -> Result<Self, TranError> {
+        let waveforms = &circuit.waveforms[..];
+        let blurred =
+            |waveform: &Waveform| waveform.period().is_some_and(|p| p < LEAST * tolerance);
+        if let Some(slot) = waveforms.iter().position(blurred) {
+            let part = circuit.parts.iter().position(|p| p.waveform == Some(slot));
+            let name = part.map_or("", |part| circuit.part_names.get(part));
+            return Err(TranError::Period(name.into()));
+        }
         let start = |waveform: &Waveform| Piece::Constant(waveform.start(defaults));
-        Self {
+        Ok(Self {
             waveforms,
             defaults,
             tolerance,
             pieces: waveforms.iter().map(start).collect(),
             end: 0.,
-        }
+        })
     }
 
     /// Go on to the next interval, and tell whether a source jumps where it begins.

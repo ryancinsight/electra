@@ -8,20 +8,20 @@
 //! The shapes are those of ngspice: SIN holds its phase value before the delay, PULSE
 //! repeats with its period after the delay, a period that ends inside the pulse cuts it
 //! off, and PWL interpolates linearly and holds its end values outside the table. A
-//! zero that a card states is taken as written: a zero rise is a step and a zero width
-//! no plateau, where ngspice puts the print step and the stop time in its place. Two PWL
-//! points at one time are a step too.
+//! zero that a card states is taken as written: a zero rise is a step, a zero width no
+//! plateau and a zero frequency no oscillation, where ngspice puts its default in the place
+//! of the zero. Two PWL points at one time are a step too.
 use super::{number::magnitude, value::Unit};
 use std::f64::consts::TAU;
 
 /// Values of the parameters that a deck may omit, supplied by the evaluating analysis.
-/// As in ngspice, PULSE edges take the print step, and its width and period and one cycle
-/// of SIN the stop time.
+/// As in ngspice, PULSE edges take the print step, and its width and one cycle of SIN the
+/// stop time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Defaults {
     /// Default PULSE rise and fall time.
     pub edge: f64,
-    /// Default PULSE period and width span, and the SIN frequency span.
+    /// Default PULSE width, and one cycle of SIN.
     pub span: f64,
 }
 
@@ -134,7 +134,7 @@ pub(crate) enum Waveform {
         fall: Option<f64>,
         /// On width, or [`Defaults::span`].
         width: Option<f64>,
-        /// Repetition period, or [`Defaults::span`].
+        /// Repetition period. Without one the pulse comes once.
         period: Option<f64>,
     },
     /// `PWL(t0 v0 t1 v1 ...)` with non-decreasing times.
@@ -346,7 +346,7 @@ impl Waveform {
                 if !past(t, delay) {
                     return Piece::Constant(off);
                 }
-                let mut start = self.cycle(t, defaults);
+                let mut start = self.cycle(t);
                 let corners = self.corners(defaults);
                 if !past(t, start) {
                     start -= corners[4];
@@ -374,6 +374,14 @@ impl Waveform {
         }
     }
 
+    /// Time from one pulse to the next, for a waveform that has one.
+    pub fn period(&self) -> Option<f64> {
+        match *self {
+            Self::Pulse { period, .. } => period,
+            _ => None,
+        }
+    }
+
     /// First corner after `t`, or infinity.
     pub fn corner(&self, t: f64, defaults: Defaults) -> f64 {
         match *self {
@@ -381,7 +389,7 @@ impl Waveform {
             Self::Sin { .. } => f64::INFINITY,
             Self::Pulse { delay, .. } if delay > t => delay,
             Self::Pulse { .. } => {
-                let start = self.cycle(t, defaults);
+                let start = self.cycle(t);
                 let corners = self.corners(defaults);
                 let period = corners[4];
                 // Those of the next cycle count when rounding puts `t` at the end of one.
@@ -413,16 +421,17 @@ impl Waveform {
         let top = rise.unwrap_or(defaults.edge);
         let bend = top + width.unwrap_or(defaults.span);
         let bottom = bend + fall.unwrap_or(defaults.edge);
-        [0., top, bend, bottom, period.unwrap_or(defaults.span)]
+        [0., top, bend, bottom, period.unwrap_or(f64::INFINITY)]
     }
 
     /// Start of the pulse cycle that holds `t`, up to rounding.
-    fn cycle(&self, t: f64, defaults: Defaults) -> f64 {
+    fn cycle(&self, t: f64) -> f64 {
         let Self::Pulse { delay, period, .. } = *self else {
             return 0.;
         };
-        let period = period.unwrap_or(defaults.span);
-        delay + ((t - delay) / period).floor() * period
+        period.map_or(delay, |period| {
+            delay + ((t - delay) / period).floor() * period
+        })
     }
 }
 
@@ -485,5 +494,18 @@ mod tests {
         // edge = 1e-6, span = 0.2: halfway up the default rise at 0.5e-6.
         close(w.at(5e-7, D), 0.5);
         close(w.at(0.1, D), 1.);
+    }
+
+    #[test]
+    fn a_pulse_without_a_period_comes_once() {
+        let w = parse("PULSE(0 1 0 1m 1m 10m)");
+        close(w.at(5e-3, D), 1.);
+        // The span is no period either.
+        for t in [0.02, 0.2, 0.205, 10.] {
+            close(w.at(t, D), 0.);
+        }
+        assert_eq!(w.corner(0.02, D), f64::INFINITY);
+        let open = parse("PULSE(0 1)");
+        close(open.at(0.2, D), 1.);
     }
 }

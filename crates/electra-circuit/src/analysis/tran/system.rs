@@ -4,9 +4,9 @@
 //! value to `C` in the rows of that system. An unknown is the potential of a node or the
 //! current of a branch with a defined voltage; it is stored if `C` has an entry in its
 //! column. Rows and columns leave out the reference.
-use super::{TranError, scheme::GAMMA};
+use super::{TranError, scheme::GAMMA, ties::Ties};
 use crate::{
-    Circuit, Element, MnaOptions,
+    Circuit, Element, MnaError, MnaOptions,
     analysis::mna::{
         System,
         direct::sparse::{Pattern, Replay, Rows},
@@ -22,7 +22,21 @@ const ROUNDING: f64 = 1e-9;
 struct Factor {
     step: f64,
     lu: Replay,
+    /// Factors of the rows and of the columns of the matrix that `lu` holds.
+    scales: [Vec<f64>; 2],
     used: u64,
+}
+
+impl Factor {
+    /// `x` for a right-hand side, which gets the scales of the rows.
+    fn solve(&mut self, rhs: &mut [f64], x: &mut [f64]) {
+        let [rows, columns] = &self.scales;
+        rhs.iter_mut().zip(rows).for_each(|(b, row)| *b *= row);
+        self.lu.solve(rhs, x);
+        x.iter_mut()
+            .zip(columns)
+            .for_each(|(x, column)| *x *= column);
+    }
 }
 
 pub(super) struct Equations {
@@ -42,17 +56,24 @@ pub(super) struct Equations {
     /// state: a loop of capacitors and voltage sources, or a cut of inductors and current
     /// sources.
     pub implied: bool,
-    /// Holds the entries of `G`; those of `C` follow for each step.
+    ties: Ties,
+    /// Holds the entries of `G` in the rows and columns of `ties`; those of `C` follow for
+    /// each step.
     matrix: Pattern,
     stamps: Vec<f64>,
+    /// `C` in the rows and columns of `ties`.
+    tied: Rows,
     factors: Vec<Factor>,
     clock: u64,
+    /// Scales of the matrix, and scratch space for a scaled right-hand side.
+    scales: [Vec<f64>; 2],
+    scaled: Vec<f64>,
     /// Remainder of a solution and its correction.
     remainder: [Vec<f64>; 2],
 }
 
 /// Visit the entries of `C` by row and column.
-pub(super) fn storage(circuit: &Circuit, system: &System, mut emit: impl FnMut(usize, usize, f64)) {
+fn store(circuit: &Circuit, system: &System, mut emit: impl FnMut(usize, usize, f64)) {
     let nodes = system.node_count() - 1;
     let mut branches = (nodes..).zip(&system.sources).peekable();
     for (index, part) in circuit.parts.iter().enumerate() {
@@ -79,20 +100,47 @@ pub(super) fn storage(circuit: &Circuit, system: &System, mut emit: impl FnMut(u
     }
 }
 
+/// `G` and `C`.
+fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Rows, Rows), MnaError> {
+    let mut conduction = Pattern::new(order, |add| {
+        system.coefficients(|row, column, _| add(row - 1, column - 1));
+    })?;
+    system.coefficients(|_, _, value| conduction.add(value));
+    let mut storage = Pattern::new(order, |add| {
+        store(circuit, system, |row, column, _| add(row, column));
+    })?;
+    store(circuit, system, |_, _, value| storage.add(value));
+    Ok((conduction.rows()?, storage.rows()?))
+}
+
 impl Equations {
     pub fn new(circuit: &Circuit, system: &System) -> Result<Self, TranError> {
         let nodes = system.node_count() - 1;
         let order = nodes + system.sources.len();
+        let (conduction, storage) = split(circuit, system, order)?;
+        let ties = Ties::new(circuit, system, order);
+        let entries = ties.conduction(system);
+        let kept = |row, column| ties.keeps(row) && ties.keeps(column);
         let mut stamps = Vec::new();
         let mut matrix = Pattern::new(order, |add| {
-            system.coefficients(|row, column, _| add(row - 1, column - 1));
-            storage(circuit, system, |row, column, value| {
-                add(row, column);
-                stamps.push(value);
+            entries
+                .iter()
+                .for_each(|&(row, column, _)| add(row, column));
+            store(circuit, system, |row, column, value| {
+                if kept(row, column) {
+                    add(row, column);
+                    stamps.push(value);
+                }
             });
         })?;
+        entries.iter().for_each(|_| matrix.add(0.));
+        stamps.iter().for_each(|&value| matrix.add(value));
+        let tied = matrix.rows()?;
+        matrix.clear();
+        entries.iter().for_each(|&(.., value)| matrix.add(value));
+        matrix.hold();
         let mut stored = vec![0.; order];
-        storage(circuit, system, |_, column, _| stored[column] = 1.);
+        store(circuit, system, |_, column, _| stored[column] = 1.);
         let mut branches = (nodes..).zip(&system.sources).peekable();
         let mut stores = Vec::new();
         for (index, part) in circuit.parts.iter().enumerate() {
@@ -109,14 +157,6 @@ impl Equations {
                 _ => (),
             }
         }
-        // `C` alone, then `G` alone, in the same pattern.
-        system.coefficients(|_, _, _| matrix.add(0.));
-        stamps.iter().for_each(|&value| matrix.add(value));
-        let storage = matrix.rows()?;
-        matrix.clear();
-        system.coefficients(|_, _, value| matrix.add(value));
-        matrix.hold();
-        let conduction = matrix.rows()?;
         let branch_units = system.sources.iter().map(|s| s.current_unit.into_base());
         let potential = std::iter::repeat_n(1., nodes);
         let currents = (1..=nodes).map(|node| system.unit(node));
@@ -130,10 +170,14 @@ impl Equations {
             rows: currents.chain(drops).collect(),
             nodes,
             implied: implied(circuit),
+            ties,
             matrix,
             stamps,
+            tied,
             factors: Vec::new(),
             clock: 0,
+            scales: [vec![1.; order], vec![1.; order]],
+            scaled: vec![0.; order],
             remainder: [vec![0.; order], vec![0.; order]],
         })
     }
@@ -162,12 +206,19 @@ impl Equations {
         for value in &self.stamps {
             self.matrix.add(value / (GAMMA * step));
         }
+        let [rows, columns] = &mut self.scales;
+        self.matrix.balance(rows, columns);
         if self.factors.len() < KEPT {
             let lu = match self.factors.last() {
                 Some(other) => other.lu.clone(),
                 None => Replay::new(&self.matrix)?,
             };
-            self.factors.push(Factor { step, lu, used: 0 });
+            self.factors.push(Factor {
+                step,
+                lu,
+                scales: self.scales.clone(),
+                used: 0,
+            });
         }
         let ages = self.factors.iter().map(|f| f.used).enumerate();
         let at = ages.min_by_key(|age| age.1).map_or(0, |age| age.0);
@@ -177,32 +228,45 @@ impl Equations {
         if !factor.lu.refresh(&self.matrix) {
             factor.lu = Replay::new(&self.matrix)?;
         }
+        factor.scales.clone_from(&self.scales);
         factor.step = step;
         Ok(at)
     }
 
     /// Solve `(G + C / (GAMMA * step)) x = rhs` with a prepared factor.
     pub fn solve(&mut self, factor: usize, rhs: &[f64], x: &mut [f64]) {
-        self.factors[factor].lu.solve(rhs, x);
+        self.scaled.copy_from_slice(rhs);
+        self.ties.gather(&mut self.scaled);
+        self.factors[factor].solve(&mut self.scaled, x);
+        self.ties.spread(x);
     }
 
-    /// Solve as [`Self::solve`] and correct the solution once. At a step that is short beside
-    /// the periods of the circuit, the storage can hide small terms from the factors. Returns
-    /// whether the correction was small, so that what is left of the error no longer matters.
+    /// Solve as [`Self::solve`] and correct the solution once. Returns whether the correction
+    /// was small, so that what is left of the error no longer matters.
     pub fn solve_closely(&mut self, factor: usize, rhs: &[f64], x: &mut [f64]) -> bool {
         /// Largest correction of a potential or current over the largest one of its kind.
         const SMALL: f64 = 1e-4;
-        self.solve(factor, rhs, x);
         let [rest, change] = &mut self.remainder;
+        let factor = &mut self.factors[factor];
         rest.copy_from_slice(rhs);
-        let Factor { step, lu, .. } = &mut self.factors[factor];
-        self.conduction.subtract(x, rest);
-        self.storage.add_multiple(-(GAMMA * *step).recip(), x, rest);
-        lu.solve(rest, change);
+        self.ties.gather(rest);
+        factor.solve(rest, x);
+        change.copy_from_slice(x);
+        self.ties.spread(change);
+        rest.copy_from_slice(rhs);
+        self.conduction.subtract(change, rest);
+        self.ties.gather(rest);
+        let rate = (GAMMA * factor.step).recip();
+        self.tied.add_multiple(-rate, x, rest);
+        factor.solve(rest, change);
         x.iter_mut().zip(&*change).for_each(|(x, d)| *x += *d);
         let largest = |v: &[f64]| v.iter().fold(0_f64, |most, v| most.max(v.abs()));
-        let (x, change) = (x.split_at(self.nodes), change.split_at(self.nodes));
-        largest(change.0) <= SMALL * largest(x.0) && largest(change.1) <= SMALL * largest(x.1)
+        let small = {
+            let (x, change) = (x.split_at(self.nodes), change.split_at(self.nodes));
+            largest(change.0) <= SMALL * largest(x.0) && largest(change.1) <= SMALL * largest(x.1)
+        };
+        self.ties.spread(x);
+        small
     }
 
     /// Set `out` to a multiple of `x`, with zero for the unknowns that are not stored.

@@ -1,6 +1,6 @@
 //! Transient runs of linear decks: sources, print steps, controlled sources and limits.
 use electra_circuit::{
-    Dimensionless, MnaError, TranError, TranSample, Transient, nonlinear::TransientAccuracy, parse,
+    Dimensionless, TranError, TranSample, Transient, nonlinear::TransientAccuracy, parse,
 };
 
 fn simulate(text: &str) -> Transient {
@@ -204,9 +204,28 @@ fn the_accuracy_sets_the_error() {
         };
         assert!(matches!(
             circuit.transient_within(limits),
-            Err(TranError::Equations(MnaError::InvalidOptions))
+            Err(TranError::Accuracy)
         ));
     }
+    let text = TranError::Accuracy.to_string();
+    assert!(
+        text.contains("1e-10 relative, 1e-12 V and 1e-15 A"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_period_below_the_resolution_of_time_is_an_error() {
+    let run = |period: &str| {
+        let deck = format!("V1 a 0 5\nV2 b a PULSE(0 5 0 0 0 1f {period})\nR1 b 0 1\n.tran 1u 1u");
+        parse(&deck).unwrap().transient()
+    };
+    let error = run("2f").unwrap_err();
+    assert!(
+        matches!(&error, TranError::Period(name) if **name == *"V2"),
+        "{error}"
+    );
+    assert!(run("1n").is_ok());
 }
 
 #[test]
