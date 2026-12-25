@@ -154,19 +154,23 @@ fn alike(a: &Part, b: &Part) -> bool {
                 .iter()
                 .any(|front| name.starts_with(front))
     };
-    let agree = |(name, text): (&String, &String)| {
-        aside(name) || b.fields.get(name).is_none_or(|other| other == text)
+    // A field that only one of them has can name another part.
+    let within = |a: &Part, b: &Part| {
+        a.fields.iter().all(|(name, text)| {
+            let blank = !text.contains(|c: char| c.is_ascii_alphanumeric());
+            blank || aside(name) || b.fields.get(name) == Some(text)
+        })
     };
     a.spec == b.spec
         && a.footprint == b.footprint
         && a.number == b.number
         // One number is one part. Without it the drawings have to be the same as well.
-        && (a.number.is_some() || a.symbol == b.symbol && a.fields.iter().all(agree))
+        && (a.number.is_some() || a.symbol == b.symbol && within(a, b) && within(b, a))
 }
 
 /// Whether the schematic or the part number states what sets one part of a value apart from
 /// another.
-fn rated(part: &Part) -> bool {
+pub(super) fn rated(part: &Part) -> bool {
     let spec = &part.spec;
     match part.passive() {
         Some((Passive::Resistor, _)) => spec.tolerance.is_some() && spec.power.is_some(),

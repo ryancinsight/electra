@@ -247,6 +247,27 @@ fn a_bus_needs_one_pull_up_of_the_right_size() {
         split[0].message
     );
     assert!(check(&[("R1", "4k7"), ("R2", "100k")], "").is_empty());
+    // Only the resistors that count are in the sum: 4.7 kΩ and 40.2 kΩ.
+    let many = [("R1", "4k7"), ("R2", "40k2"), ("R3", "47k"), ("R4", "47k")];
+    let twice = check(&many, "");
+    assert!(
+        twice[0].message.contains("R1, R2, together 4.208 kΩ"),
+        "{}",
+        twice[0].message
+    );
+    // Supplies whose ranges meet can be the same.
+    let meet = bus(&[("R1", "4k7")]).two("R2", "4k7", R0402, ["3V3_SYS", "I2C_SDA"]);
+    let near = meet.check(rule, "net +3V3 voltage 3.2..3.4V");
+    assert_eq!(
+        (near[0].level, near[0].verdict),
+        (Level::Note, Verdict::Found)
+    );
+    let far = meet.check(rule, "net +3V3 voltage 3.4..3.6V");
+    assert!(
+        far[0].message.contains("different voltages"),
+        "{}",
+        far[0].message
+    );
     // One that is drawn and not fitted is left out on purpose.
     assert!(check(&[("R1", "4k7 DNP")], "").is_empty());
 
@@ -452,6 +473,8 @@ fn a_switched_coil_needs_a_clamp() {
         (on("Lib:JST_MOTOR", "J1"), on("Driver_Motor:DRV8825", "U1")),
         (0, 0)
     );
+    let terminal = on("Connector:Screw_Terminal_01x02", "K1");
+    assert_eq!((terminal, on("Connector_Generic:X", "MOT1")), (0, 0));
     // A driver circuit has its own clamps.
     let driver = sheet()
         .part(
@@ -504,6 +527,20 @@ fn one_value_on_several_lines_is_brought_together() {
     let found = spelled.check(rule, "");
     assert_eq!((found.len(), found[0].verdict), (1, Verdict::Found));
     assert_eq!(found[0].advice, "Use '4k7' for all of them.");
+
+    // A field that only one of them has can name another part.
+    let odd = |order: [usize; 2]| {
+        let part = |sheet: Sheet, k: usize| {
+            let fields = [("Footprint", R0402), ("LCSC", "C99999")];
+            let [r, a, b] = ["R", "A", "B"].map(|name| format!("{name}{k}"));
+            let pins = [("1", "~", a.as_str()), ("2", "~", b.as_str())];
+            sheet.part(&r, ["10K", "10k"][k], &fields[..2 - k], &pins)
+        };
+        part(part(sheet(), order[0]), order[1]).check(rule, "")
+    };
+    for order in [[0, 1], [1, 0]] {
+        assert_eq!(odd(order)[0].verdict, Verdict::Review);
+    }
 
     // The better part replaces the plain one, and that needs a look at the price.
     let rated = sheet().two("C1", "100n 50V X7R", C0402, ["A", "B"]).two(
@@ -787,6 +824,7 @@ fn a_pair_that_one_part_replaces_is_found() {
         ["10k NTC", "22k"],
         ["1k5", "10k NTC"],
         ["10R fusible", "4R7"],
+        ["10R fusible", "4R7 fusible"],
     ] {
         let special =
             sheet()

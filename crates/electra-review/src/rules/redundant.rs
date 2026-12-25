@@ -125,7 +125,8 @@ fn finding(subject: &Subject<'_>, pairs: &Pairs<'_>) -> Option<Finding> {
         kind, joint, like, ..
     } = *pairs;
     // A word such as `fusible` or `NTC` tells why a part is there, and a single one loses it.
-    if like[0].remarks != like[1].remarks || like[0].varies() {
+    let marked = like.iter().any(|part| part.marks().next().is_some());
+    if marked || like[0].remarks != like[1].remarks {
         return None;
     }
     let (_, large) = like[0].passive()?;
