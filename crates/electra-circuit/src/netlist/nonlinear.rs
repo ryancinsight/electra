@@ -15,8 +15,9 @@ use super::{
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
-    AcExcitation, HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NonlinearCircuit,
-    NonlinearError, NonlinearPoint, SmallSignal, SmallSignalPoint, TransientAccuracy,
+    AcExcitation, HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NoiseSpec,
+    NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
+    SmallSignal, SmallSignalPoint, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, ThermodynamicTemperature};
 use crate::{
@@ -1325,6 +1326,39 @@ impl NonlinearDeck {
         self.charged()?;
         let net = self.build()?;
         net.harmonic_balance(spec, options)
+    }
+
+    /// Execute a two-tone intermodulation harmonic balance solve on this deck.
+    pub fn two_tone_harmonic_balance(
+        &self,
+        spec: &TwoToneHbSpec,
+        options: NewtonOptions,
+    ) -> Result<TwoToneHbPoint, NonlinearError> {
+        let net = self.build()?;
+        net.two_tone_harmonic_balance(spec, options)
+    }
+
+    /// Compute finite poles, zeros, and DC gain around this deck's DC operating point.
+    pub fn pole_zero(
+        &self,
+        spec: &PoleZeroSpec,
+        options: NewtonOptions,
+    ) -> Result<PoleZeroResult, NonlinearError> {
+        let net = self.build()?;
+        let ss = net.small_signal(options)?;
+        ss.pole_zero(spec)
+    }
+
+    /// Compute small-signal adjoint thermal and shot noise across `frequencies`.
+    pub fn noise_sweep(
+        &self,
+        spec: &NoiseSpec,
+        frequencies: &[electra_ac::Frequency],
+        options: NewtonOptions,
+    ) -> Result<NoiseSummary, NonlinearError> {
+        let net = self.build()?;
+        let ss = net.small_signal(options)?;
+        ss.noise_sweep(spec, frequencies)
     }
 }
 

@@ -31,13 +31,13 @@ pub enum AcExcitation {
 
 /// Coefficient of the equations. The rows are normalized, the unknowns are too.
 #[derive(Clone, Copy)]
-struct Stamp {
-    row: u32,
-    column: u32,
+pub(super) struct Stamp {
+    pub row: u32,
+    pub column: u32,
     /// Conductance part.
-    steady: f64,
+    pub steady: f64,
     /// Part that grows with the angular frequency.
-    moving: f64,
+    pub moving: f64,
 }
 
 /// Linear equations of a circuit around its DC operating point.
@@ -66,16 +66,16 @@ struct Stamp {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct SmallSignal<'c, 'm> {
-    net: &'c NonlinearCircuit<'m>,
-    dc: NonlinearPoint<'c>,
+    pub(super) net: &'c NonlinearCircuit<'m>,
+    pub(super) dc: NonlinearPoint<'c>,
     limits: MnaOptions,
-    stamps: Vec<Stamp>,
+    pub(super) stamps: Vec<Stamp>,
     /// Volt or ampere for one unit of each unknown, and ampere or volt for that of each row.
-    units: [Vec<f64>; 2],
+    pub(super) units: [Vec<f64>; 2],
     /// Nodes with the reference and with those inside the devices.
-    nodes: usize,
+    pub(super) nodes: usize,
     /// Voltage-defined branch of each part that has one.
-    branches: Vec<Option<usize>>,
+    pub(super) branches: Vec<Option<usize>>,
     sources: Vec<Complex64>,
 }
 
@@ -441,7 +441,7 @@ fn merged(mut stamps: Vec<(usize, usize, [f64; 2])>) -> Vec<Stamp> {
     out
 }
 
-fn position<'a>(mut names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
+pub(super) fn position<'a>(mut names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
     names.position(|n| n.eq_ignore_ascii_case(name))
 }
 
