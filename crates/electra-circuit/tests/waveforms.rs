@@ -79,6 +79,53 @@ fn continuation_lines_extend_flat_and_hierarchical_cards() {
 }
 
 #[test]
+fn arguments_take_units_and_loose_parentheses() {
+    let last = |card: &str| {
+        let circuit = parse(&format!("V1 a 0 {card}\nR1 a 0 1\n.tran 10us 0.25ms"));
+        let run = circuit.unwrap().transient().unwrap();
+        run.samples.last().unwrap().volts[1].1.into_base()
+    };
+    for card in [
+        "SIN(0 5 1k)",
+        "SIN (0 5 1k)",
+        "sin ( 0 , 5 , 1k )",
+        "SIN 0 5 1k",
+        "DC 1 SIN 0 5 1k AC 1 90",
+        "SIN(0V 5V 1kHz 0s 0 0)",
+        "SIN(0 5000mV 1000Hz)",
+        "PWL(0 0 0.25ms 5V)",
+        "PWL 0,0 0.25ms,5V",
+        "PULSE(0 5V 0.1ms 1us 1us 1ms 2ms)",
+    ] {
+        assert!((last(card) - 5.).abs() < 1e-12, "{card}");
+    }
+    for card in [
+        "SIN(0 5A 1k)",
+        "SIN(0 5 1ms)",
+        "PULSE(0 5 1V)",
+        "SIN((0 5 1k)",
+        "SIN(0 5 1k",
+        "SIN 0 5 1k)",
+    ] {
+        assert!(
+            parse(&format!("V1 a 0 {card}\nR1 a 0 1")).is_err(),
+            "{card}"
+        );
+    }
+}
+
+#[test]
+fn comments_end_a_card() {
+    let text =
+        "Vsrc in 0 9V ; supply\n; a note\nR1 in out 1k $ upper\n+ ; nothing more\nR2 out 0 2kohms";
+    assert!((volts(text)["out"] - 6.).abs() < 1e-12);
+    let nested = ".subckt half a b ; pins\nR1 a b 1k\nR2 b 0 2k $ load\n.ends ; half\nV1 in 0 9\nX1 in out half";
+    assert!((volts(nested)["out"] - 6.).abs() < 1e-12);
+    // A dollar sign inside a name is part of it.
+    assert_eq!(volts("V1 a$1 0 9\nR1 a$1 0 1")["a$1"], 9.);
+}
+
+#[test]
 fn malformed_waveforms_fail_at_parse() {
     for text in [
         "V1 a 0 SIN(1)\nR1 a 0 1",

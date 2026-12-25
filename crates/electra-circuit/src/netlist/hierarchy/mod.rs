@@ -12,7 +12,7 @@ pub(super) fn parse(text: &str, path: Option<&Path>) -> Result<Circuit, FileErro
     let (deck, cards) = source::Deck::load(text, path)?;
     let definitions = declarations::Definitions::read(&deck, cards)?;
     let sweep = definitions.sweep;
-    let tran = definitions.control_tran.or(definitions.tran);
+    let tran = definitions.tran;
     let mut models = definitions
         .blocks
         .iter()
