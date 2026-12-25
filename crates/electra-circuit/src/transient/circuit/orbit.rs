@@ -49,9 +49,9 @@ const CLOSED: f64 = 1e-9;
 const EXACT: f64 = 1e-14;
 /// Rounding of a state over a period, relative to the largest value that its energy allows.
 const ROUNDING: f64 = 1e-13;
-/// Longest Newton step, relative to the largest value that a state could take on its own. A
-/// current that nothing limits grows by a little each period, and rounding alone turns that into
-/// a fixed point far beyond.
+/// Longest Newton step, relative to the largest value that each state could take with the
+/// energy of the first period. A current that nothing limits grows by a little each period, and
+/// rounding alone turns that into a fixed point far beyond.
 const LEAP: f64 = 1e10;
 /// Largest number of free periods between two Newton steps.
 const LONGEST: u32 = 2048;
@@ -117,7 +117,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Each step solves for the start state with the sensitivity of the end state,
     /// including the shift of every diode and current-limit event. Close to the
     /// solution the error squares each step, however slowly the circuit itself
-    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`].
+    /// settles. A pattern without a periodic state returns [`CircuitError::Periodic`]. So does a
+    /// circuit at rest that needs more than about 1e10 periods to settle, unless `start` is
+    /// closer.
     pub fn periodic(
         &self,
         pattern: &[(Conduction, Time)],
@@ -156,7 +158,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             lap => (start, lap?),
         };
         let mut free = 1;
-        let reach = lap.sizes[1];
+        let reach = self.within_reach();
         loop {
             if lap.closure <= EXACT {
                 break;
