@@ -131,3 +131,16 @@ fn csv_retains_small_source_terms_across_cancelling_drives() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn current_of_one_node_agrees_with_the_list() {
+    let deck = parse_ac("V in 0 AC 2\nR1 in a 4\nC1 a b 1\nR2 b 0 1\n").unwrap();
+    let system = deck.assemble(Frequency::from_base(1.)).unwrap();
+    let a = deck.nodes().iter().position(|name| name == "a").unwrap();
+    let current = system.current(a).unwrap().into_base();
+    assert_eq!(current, Complex64::new(0.5, 0.));
+    for (node, current) in system.currents().enumerate() {
+        assert_eq!(system.current(node), Some(current));
+    }
+    assert_eq!(system.current(deck.nodes().len()), None);
+}

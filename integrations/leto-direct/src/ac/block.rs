@@ -1,5 +1,8 @@
 //! Row equilibration and cached dense real LU blocks for complex admittance components.
-use super::scaling::{row_scale, scaled};
+use super::{
+    residual::{self, loses_digits, size},
+    scaling::{row_scale, scaled},
+};
 use crate::PivotedLu;
 use electra_ac::{Complex64, ElectricPotential};
 use electra_circuit::AcSystem;
@@ -43,13 +46,28 @@ impl DenseBlock {
         2 * self.free.len()
     }
 
+    /// Size in real numbers.
+    pub fn size(&self) -> usize {
+        self.order() * (self.order() + 2)
+    }
+
+    /// Whether the rounding of the voltages can matter for a node. The largest coefficient of a
+    /// scaled row is one, so the voltage alone rules most nodes out before a look at their rows.
+    pub fn in_doubt(&self, system: &AcSystem, volts: &[ElectricPotential<Complex64>]) -> bool {
+        let nodes = self.free.iter().zip(&self.scales);
+        let open = nodes.filter(|&(&node, &scale)| {
+            loses_digits(4. * scale * size(volts[node].into_base()), 0.)
+        });
+        residual::in_doubt(system, open.map(|(&node, _)| node), volts)
+    }
+
     pub fn free(&self) -> &[usize] {
         &self.free
     }
 
     pub fn solve_into(
         &self,
-        currents: &[Complex64],
+        currents: impl Fn(usize) -> Complex64,
         volts: &mut [ElectricPotential<Complex64>],
         rhs: &mut [f64],
         x: &mut [f64],
@@ -59,7 +77,7 @@ impl DenseBlock {
         let rhs = &mut rhs[..order];
         let x = &mut x[..order];
         for (r, (&i, &scale)) in self.free.iter().zip(&self.scales).enumerate() {
-            let z = currents[i];
+            let z = currents(i);
             rhs[2 * r] = scaled(z.re, scale)?;
             rhs[2 * r + 1] = scaled(z.im, scale)?;
         }

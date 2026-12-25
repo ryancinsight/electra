@@ -11,15 +11,23 @@ const MAX_HALF_BAND: usize = 32;
 pub(in crate::ac::reduction) struct BandFactor {
     nodes: Vec<usize>,
     width: usize,
+    /// Upper factor, with each multiplier in the entry that it cleared.
     matrix: Matrix,
     pivots: Vec<usize>,
-    offsets: Vec<usize>,
-    factors: Vec<(usize, Complex64)>,
 }
 
 impl BandFactor {
     pub(super) fn order(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Size in real numbers.
+    pub(super) fn size(&self) -> usize {
+        2 * self.matrix.len()
+    }
+
+    pub(super) fn nodes(&self) -> &[usize] {
+        &self.nodes
     }
 
     pub(super) fn prepare(
@@ -52,14 +60,12 @@ impl BandFactor {
             }
             matrix[(i, i)] = row.diagonal.total();
         }
-        let (pivots, offsets, factors) = factor(&mut matrix, n, width)?;
+        let pivots = factor(&mut matrix, n, width)?;
         Ok(Self {
             nodes: nodes.clone(),
             width,
             matrix,
             pivots,
-            offsets,
-            factors,
         })
     }
 
@@ -76,22 +82,7 @@ impl BandFactor {
         for (dst, &node) in rhs.iter_mut().zip(&self.nodes) {
             *dst = rhs_buf[node].total();
         }
-        for (k, &pivot) in self.pivots.iter().enumerate() {
-            rhs.swap(k, pivot);
-            let pivot_rhs = rhs[k];
-            for &(j, factor) in &self.factors[self.offsets[k]..self.offsets[k + 1]] {
-                rhs[j] -= factor * pivot_rhs;
-            }
-        }
-        for k in (0..n).rev() {
-            let mut value = rhs[k];
-            let upper = (k + 2 * self.width + 1).min(n);
-            for (offset, &r) in rhs[k + 1..upper].iter().enumerate() {
-                let entry = self.matrix[(k, k + 1 + offset)];
-                value -= entry * r;
-            }
-            rhs[k] = quotient(value, self.matrix[(k, k)])?;
-        }
+        substitute(&self.matrix, &self.pivots, rhs, self.width)?;
         for (&node, &value) in self.nodes.iter().zip(rhs.iter()) {
             volts[free[node]] = ElectricPotential::from_base(value);
         }
@@ -99,16 +90,9 @@ impl BandFactor {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn factor(
-    matrix: &mut Matrix,
-    n: usize,
-    width: usize,
-) -> Result<(Vec<usize>, Vec<usize>, Vec<(usize, Complex64)>), Box<dyn Error>> {
+/// Eliminate in place. Returns the row that takes the place of each one.
+fn factor(matrix: &mut Matrix, n: usize, width: usize) -> Result<Vec<usize>, Box<dyn Error>> {
     let mut pivots = Vec::with_capacity(n);
-    let mut offsets = Vec::with_capacity(n + 1);
-    let mut factors = Vec::new();
-    offsets.push(0);
     for k in 0..n {
         let end = (k + width + 1).min(n);
         let magnitude = |row: usize| {
@@ -130,15 +114,39 @@ fn factor(
                 continue;
             }
             let factor = quotient(value, matrix[(k, k)])?;
-            for column in k + 1..upper {
-                let coefficient = matrix[(k, column)];
-                matrix[(j, column)] -= factor * coefficient;
-            }
-            factors.push((j, factor));
+            matrix[(j, k)] = factor;
+            matrix.subtract(k, j, factor);
         }
-        offsets.push(factors.len());
     }
-    Ok((pivots, offsets, factors))
+    Ok(pivots)
+}
+
+/// Replace the right-hand side by the solution.
+fn substitute(
+    matrix: &Matrix,
+    pivots: &[usize],
+    rhs: &mut [Complex64],
+    width: usize,
+) -> Result<(), Box<dyn Error>> {
+    let n = rhs.len();
+    for (k, &pivot) in pivots.iter().enumerate() {
+        rhs.swap(k, pivot);
+        let pivot_rhs = rhs[k];
+        let below = &mut rhs[k + 1..(k + width + 1).min(n)];
+        for (value, &factor) in below.iter_mut().zip(matrix.below(k)) {
+            if factor != Complex64::default() {
+                *value -= factor * pivot_rhs;
+            }
+        }
+    }
+    for k in (0..n).rev() {
+        let mut value = rhs[k];
+        for (&entry, &known) in matrix.after(k).iter().zip(&rhs[k + 1..]) {
+            value -= entry * known;
+        }
+        rhs[k] = quotient(value, matrix[(k, k)])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -147,24 +155,8 @@ fn eliminate(
     rhs: &mut [Complex64],
     width: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let n = rhs.len();
-    let (pivots, offsets, factors) = factor(matrix, n, width)?;
-    for (k, &pivot) in pivots.iter().enumerate() {
-        rhs.swap(k, pivot);
-        let pivot_rhs = rhs[k];
-        for &(j, factor) in &factors[offsets[k]..offsets[k + 1]] {
-            rhs[j] -= factor * pivot_rhs;
-        }
-    }
-    for k in (0..n).rev() {
-        let mut value = rhs[k];
-        for j in k + 1..(k + 2 * width + 1).min(n) {
-            let entry = matrix[(k, j)];
-            value -= entry * rhs[j];
-        }
-        rhs[k] = quotient(value, matrix[(k, k)])?;
-    }
-    Ok(())
+    let pivots = factor(matrix, rhs.len(), width)?;
+    substitute(matrix, &pivots, rhs, width)
 }
 
 #[cfg(test)]
