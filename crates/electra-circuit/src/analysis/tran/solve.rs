@@ -21,12 +21,13 @@
 //! companion current); ramped and sinusoidal starts are unaffected.
 
 use super::{
+    drive::collect_breakpoints,
     lu::Lu,
     system::{Method, State, Step, System, excite_into, pattern, residual_into, stamp_values},
 };
 use crate::{
     Circuit, ElectricCurrent, ElectricPotential, Element, MnaOptions, Part,
-    netlist::waveform::{Defaults, Waveform},
+    netlist::waveform::Defaults,
 };
 use aequitas::systems::si::quantities::Time;
 use std::{error::Error, fmt};
@@ -121,88 +122,6 @@ fn sample(circuit: &Circuit, system: &System, t: f64, x: &[f64]) -> TranSample {
         volts,
         amperes,
     }
-}
-
-/// Collect sorted, deduplicated waveform corners `(time, discontinuous)` strictly inside `(0, stop)`.
-pub(crate) fn collect_breakpoints(
-    circuit: &Circuit,
-    stop: f64,
-    defaults: Defaults,
-    tol: f64,
-) -> Vec<(f64, bool)> {
-    const MAX_PULSE_PERIODS: usize = 50_000;
-    let mut raw: Vec<(f64, bool)> = Vec::new();
-    for wf in &circuit.waveforms {
-        match wf {
-            Waveform::Sin { delay, phase, .. } => {
-                if *delay > 0. && *delay < stop {
-                    raw.push((*delay, *phase != 0.));
-                }
-            }
-            Waveform::Pulse {
-                delay,
-                rise,
-                fall,
-                width,
-                period,
-                ..
-            } => {
-                let r = rise.unwrap_or(defaults.edge).max(0.);
-                let f = fall.unwrap_or(defaults.edge).max(0.);
-                let w = width.unwrap_or(defaults.span).max(0.);
-                let p = period.unwrap_or(defaults.span).max(0.);
-                let push_edge = |list: &mut Vec<(f64, bool)>, t0: f64| {
-                    list.push((t0, r == 0.));
-                    list.push((t0 + r, false));
-                    list.push((t0 + r + w, f == 0.));
-                    list.push((t0 + r + w + f, false));
-                };
-                if p == 0. {
-                    push_edge(&mut raw, *delay);
-                } else {
-                    let count = if *delay < stop {
-                        (((stop - *delay) / p).ceil() as usize).saturating_add(1)
-                    } else {
-                        0
-                    };
-                    for k in 0..count.min(MAX_PULSE_PERIODS) {
-                        let t0 = *delay + (k as f64) * p;
-                        if t0 >= stop {
-                            break;
-                        }
-                        push_edge(&mut raw, t0);
-                    }
-                }
-            }
-            Waveform::Pwl { points } => {
-                for pair in points.windows(2) {
-                    let (t0, v0) = pair[0];
-                    let (t1, v1) = pair[1];
-                    if t1 == t0 {
-                        if v1 != v0 {
-                            raw.push((t1, true));
-                        }
-                    } else {
-                        raw.push((t0, false));
-                        raw.push((t1, false));
-                    }
-                }
-            }
-        }
-    }
-    raw.retain(|&(t, _)| t > tol && t < stop - tol);
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<(f64, bool)> = Vec::with_capacity(raw.len());
-    for (t, disc) in raw {
-        if let Some(last) = merged.last_mut()
-            && (t - last.0).abs() <= tol
-        {
-            last.1 |= disc;
-        } else {
-            merged.push((t, disc));
-        }
-    }
-    merged
 }
 
 struct Workspace {

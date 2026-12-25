@@ -71,7 +71,7 @@ impl<'a> Device<'a> {
             let magnitude = if let Some(level) = source.level {
                 Magnitude::Token(level)
             } else if let Some(ref waveform) = source.waveform {
-                Magnitude::Value(waveform.at(0., Defaults::PARSE))
+                Magnitude::Value(waveform.start(Defaults::PARSE))
             } else {
                 Magnitude::Token("0")
             };

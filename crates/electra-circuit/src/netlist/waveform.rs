@@ -1,19 +1,22 @@
 //! Time-domain specifications of independent sources: SIN, PULSE and PWL.
 //!
 //! A waveform is carried by a V or I card next to its DC value, which is
-//! the explicit `DC` value when given and the waveform's value at t = 0
-//! otherwise. DC analyses see only the DC value; the transient analysis
-//! evaluates the waveform. The semantics follow ngspice: SIN holds its
-//! phase value before the delay, PULSE repeats with its period after the
-//! delay, and PWL interpolates linearly, holding the end values outside
-//! the tabulated range and stepping at repeated time points.
+//! the explicit `DC` value when given and the waveform's value before t = 0
+//! otherwise. DC analyses see only the DC value. A transient analysis follows the
+//! waveform as a chain of smooth [`Piece`]s, which meet at its corners.
+//!
+//! The shapes are those of ngspice: SIN holds its phase value before the delay, PULSE
+//! repeats with its period after the delay, a period that ends inside the pulse cuts it
+//! off, and PWL interpolates linearly and holds its end values outside the table. A
+//! zero that a card states is taken as written: a zero rise is a step and a zero width
+//! no plateau, where ngspice puts the print step and the stop time in its place. Two PWL
+//! points at one time are a step too.
 use super::{number::magnitude, value::Unit};
 use std::f64::consts::TAU;
 
-/// Fallbacks for waveform parameters a deck may omit, supplied by the
-/// evaluating analysis. ngspice defaults PULSE rise/fall times to the
-/// print step and the period (and the SIN frequency's span) to the stop
-/// time. Evaluation at t = 0 never depends on either fallback.
+/// Values of the parameters that a deck may omit, supplied by the evaluating analysis.
+/// As in ngspice, PULSE edges take the print step, and its width and period and one cycle
+/// of SIN the stop time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Defaults {
     /// Default PULSE rise and fall time.
@@ -23,9 +26,48 @@ pub(crate) struct Defaults {
 }
 
 impl Defaults {
-    /// Fallbacks for the parse-time value at t = 0, which is independent
-    /// of them; the span only has to be finite and positive.
+    /// For the value before t = 0 where no analysis is known. Only a waveform with a
+    /// negative delay that omits a parameter depends on them.
     pub const PARSE: Self = Self { edge: 0., span: 1. };
+}
+
+/// A waveform between two of its corners. Its formula holds beyond them as well, so a
+/// solver can take the values on both sides of a step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Piece {
+    Constant(f64),
+    /// Straight line through two points of time and value.
+    Line([f64; 2], [f64; 2]),
+    /// Damped sine from `start` on, with the angles in radians.
+    Sine {
+        offset: f64,
+        amplitude: f64,
+        speed: f64,
+        phase: f64,
+        damping: f64,
+        start: f64,
+    },
+}
+
+impl Piece {
+    /// Value at a time in seconds.
+    pub fn at(&self, t: f64) -> f64 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Line([t0, v0], [t1, v1]) => v0 + (v1 - v0) * ((t - t0) / (t1 - t0)),
+            Self::Sine {
+                offset,
+                amplitude,
+                speed,
+                phase,
+                damping,
+                start,
+            } => {
+                let t = t - start;
+                offset + amplitude * (speed * t + phase).sin() * (-t * damping).exp()
+            }
+        }
+    }
 }
 
 /// A parsed SIN, PULSE or PWL specification, in base SI units.
@@ -233,8 +275,19 @@ impl Waveform {
         Ok(Self::Pwl { points })
     }
 
-    /// The waveform's value at time `t` in seconds.
+    /// Value before t = 0, from which a circuit starts.
+    pub fn start(&self, defaults: Defaults) -> f64 {
+        self.piece(0., true, defaults).at(0.)
+    }
+
+    /// Value at a time in seconds. At a step after t = 0 it is the later one.
     pub fn at(&self, t: f64, defaults: Defaults) -> f64 {
+        self.piece(t, t <= 0., defaults).at(t)
+    }
+
+    /// The piece at a time, which at a corner is the one that ends there if `before`.
+    pub fn piece(&self, t: f64, before: bool, defaults: Defaults) -> Piece {
+        let past = |time: f64, end: f64| if before { time > end } else { time >= end };
         match *self {
             Self::Sin {
                 offset,
@@ -245,61 +298,100 @@ impl Waveform {
                 phase,
             } => {
                 let phase = phase.to_radians();
-                if t < delay {
-                    offset + amplitude * phase.sin()
+                if past(t, delay) {
+                    Piece::Sine {
+                        offset,
+                        amplitude,
+                        speed: TAU * frequency.unwrap_or_else(|| defaults.span.recip()),
+                        phase,
+                        damping,
+                        start: delay,
+                    }
                 } else {
-                    let frequency = frequency.unwrap_or_else(|| defaults.span.recip());
-                    offset
-                        + amplitude
-                            * (TAU * frequency * (t - delay) + phase).sin()
-                            * (-(t - delay) * damping).exp()
+                    Piece::Constant(offset + amplitude * phase.sin())
                 }
             }
-            Self::Pulse {
-                off,
-                on,
-                delay,
-                rise,
-                fall,
-                width,
-                period,
-            } => {
-                let period = period.unwrap_or(defaults.span);
-                let tau = t - delay;
-                if tau < 0. || period <= 0. {
-                    return off;
+            Self::Pulse { off, on, delay, .. } => {
+                if !past(t, delay) {
+                    return Piece::Constant(off);
                 }
-                let tau = tau % period;
-                let rise = rise.unwrap_or(defaults.edge);
-                let fall = fall.unwrap_or(defaults.edge);
-                let width = width.unwrap_or(defaults.span);
-                if rise > 0. && tau < rise {
-                    off + (on - off) * (tau / rise)
-                } else if tau < rise + width {
-                    on
-                } else if fall > 0. && tau < rise + width + fall {
-                    on + (off - on) * ((tau - rise - width) / fall)
+                let mut start = self.cycle(t, defaults);
+                let corners = self.corners(defaults);
+                if !past(t, start) {
+                    start -= corners[4];
+                }
+                let [_, top, bend, bottom, _] = corners.map(|corner| start + corner);
+                if !past(t, top) {
+                    Piece::Line([start, off], [top, on])
+                } else if !past(t, bend) {
+                    Piece::Constant(on)
+                } else if !past(t, bottom) {
+                    Piece::Line([bend, on], [bottom, off])
                 } else {
-                    off
+                    Piece::Constant(off)
                 }
             }
             Self::Pwl { ref points } => {
-                if t <= points[0].0 {
-                    return points[0].1;
+                // A binary search keeps the long tables of sampled decks cheap.
+                let next = points.partition_point(|&(time, _)| past(t, time));
+                match (next.checked_sub(1).map(|i| points[i]), points.get(next)) {
+                    (Some((t0, v0)), Some(&(t1, v1))) => Piece::Line([t0, v0], [t1, v1]),
+                    (Some((_, end)), None) | (None, Some(&(_, end))) => Piece::Constant(end),
+                    (None, None) => Piece::Constant(0.),
                 }
-                // The last point at or before t: the segment start, or
-                // the stepped-to value at a repeated time. Binary search
-                // keeps the 42k-point tables of sampled decks cheap at
-                // every solver step.
-                let i = points.partition_point(|&(time, _)| time <= t) - 1;
-                if i + 1 == points.len() {
-                    return points[i].1;
-                }
-                let (t0, v0) = points[i];
-                let (t1, v1) = points[i + 1];
-                v0 + (v1 - v0) * ((t - t0) / (t1 - t0))
             }
         }
+    }
+
+    /// First corner after `t`, or infinity.
+    pub fn corner(&self, t: f64, defaults: Defaults) -> f64 {
+        match *self {
+            Self::Sin { delay, .. } if delay > t => delay,
+            Self::Sin { .. } => f64::INFINITY,
+            Self::Pulse { delay, .. } if delay > t => delay,
+            Self::Pulse { .. } => {
+                let start = self.cycle(t, defaults);
+                let corners = self.corners(defaults);
+                let period = corners[4];
+                // Those of the next cycle count when rounding puts `t` at the end of one.
+                let mut later = [start, start + period].into_iter().flat_map(|start| {
+                    let inside = corners.into_iter().filter(move |&corner| corner <= period);
+                    inside.map(move |corner| start + corner)
+                });
+                later.find(|&corner| corner > t).unwrap_or(f64::INFINITY)
+            }
+            Self::Pwl { ref points } => points
+                .get(points.partition_point(|&(time, _)| time <= t))
+                .map_or(f64::INFINITY, |&(time, _)| time),
+        }
+    }
+
+    /// Times of the corners of a pulse after the start of its cycle, the period last. Those
+    /// beyond the period do not occur.
+    fn corners(&self, defaults: Defaults) -> [f64; 5] {
+        let Self::Pulse {
+            rise,
+            fall,
+            width,
+            period,
+            ..
+        } = *self
+        else {
+            return [f64::INFINITY; 5];
+        };
+        let top = rise.unwrap_or(defaults.edge);
+        let bend = top + width.unwrap_or(defaults.span);
+        let bottom = bend + fall.unwrap_or(defaults.edge);
+        [0., top, bend, bottom, period.unwrap_or(defaults.span)]
+    }
+
+    /// Start of the pulse cycle that holds `t`, up to rounding.
+    fn cycle(&self, t: f64, defaults: Defaults) -> f64 {
+        let Self::Pulse { delay, period, .. } = *self else {
+            return 0.;
+        };
+        let period = period.unwrap_or(defaults.span);
+        delay + ((t - delay) / period).floor() * period
     }
 }
 

@@ -1,7 +1,7 @@
 //! SIN, PULSE and PWL source specifications at the deck boundary, plus
 //! the DC/AC qualifiers and unit-suffixed values of standard source cards.
 //! DC analyses see the source's DC value: the explicit `DC` value when
-//! given, otherwise the waveform's value at t = 0.
+//! given, otherwise the waveform's value before t = 0.
 use electra_circuit::parse;
 use std::collections::HashMap;
 
@@ -76,6 +76,20 @@ fn continuation_lines_extend_flat_and_hierarchical_cards() {
     // A continuation with nothing before it fails closed in both readers.
     assert!(parse("+ 1 2 3\nV1 a 0 5\nR1 a 0 1").is_err());
     assert!(parse("+ 1 2 3\n.subckt d a\nR1 a 0 1\n.ends\nX1 in d\nV1 in 0 5").is_err());
+}
+
+#[test]
+fn a_waveform_that_jumps_at_zero_starts_with_its_first_level() {
+    for card in ["PULSE(3 5 0 0 0 1 2)", "PWL(0 3 0 5)", "PWL(-1 3 0 3 0 5)"] {
+        assert_eq!(
+            volts(&format!("V1 a 0 {card}\nR1 a 0 1"))["a"],
+            3.,
+            "{card}"
+        );
+    }
+    // A negative delay moves the start into the pulse.
+    let v = volts("V1 a 0 PULSE(0 5 -1u 2u 2u 5u 20u)\nR1 a 0 1");
+    assert!((v["a"] - 2.5).abs() < 1e-12);
 }
 
 #[test]

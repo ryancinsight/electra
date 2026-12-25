@@ -5,11 +5,12 @@
 //! (the command wins when both appear, as the executed one). This module
 //! is the checked spec; [`crate::Circuit::transient`] runs it.
 
+mod drive;
 mod lu;
 mod solve;
 mod system;
 
-pub(crate) use solve::collect_breakpoints;
+pub(crate) use drive::collect_breakpoints;
 pub use solve::{TranError, TranSample, Transient};
 
 /// A `.tran TSTEP TSTOP [TSTART [TMAX]]` request, in seconds.
