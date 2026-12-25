@@ -6,7 +6,7 @@ mod tests;
 
 use crate::{
     board::NetId,
-    geom::{Nm, Point, dist_seg_seg},
+    geom::{Nm, Point, dist_seg_seg_nm},
 };
 use index::Index;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,7 +115,7 @@ fn check_sweep<I: Index>(
             }
         }
         sweep.visit_near(index, |previous, b| {
-            let gap = dist_seg_seg(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
+            let gap = dist_seg_seg_nm(a.axis[0], a.axis[1], b.axis[0], b.axis[1])
                 - (a.width.0 as f64 + b.width.0 as f64) * 0.5;
             if a.net == b.net {
                 if gap <= 0. {
