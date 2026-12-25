@@ -2,8 +2,9 @@
 use super::{
     curve,
     pcb::{
-        KicadArc, KicadFootprint, KicadKeepout, KicadLayer, KicadNet, KicadPad, KicadPadKind,
-        KicadPadShape, KicadPcb, KicadSegment, KicadVia, KicadViaKind, KicadZone,
+        KicadArc, KicadConnection, KicadFootprint, KicadKeepout, KicadLayer, KicadNet, KicadPad,
+        KicadPadKind, KicadPadShape, KicadPcb, KicadRings, KicadSegment, KicadVia, KicadViaKind,
+        KicadZone,
     },
     sexpr::{invalid, length, lists, next, placement, point, real, split, text, unquote},
 };
@@ -15,12 +16,17 @@ use std::io::Result;
 /// what 10.0 can hold. Later ones can hold what this reader does not know.
 const VERSIONS: [u32; 2] = [20_241_229, 20_260_206];
 
+/// First schema date where the fill of a zone never has a border around its polygons.
+const BORDERLESS: u32 = 20_250_210;
+
 /// Names that the objects of a file refer to.
 #[derive(Default)]
 struct Names {
     layers: BTreeMap<String, u16>,
     nets: BTreeMap<String, u32>,
     numbers: BTreeMap<u32, String>,
+    /// Whether the fills of zones have a border, unless a zone tells otherwise.
+    bordered: bool,
 }
 
 impl Names {
@@ -65,7 +71,7 @@ impl Names {
 #[derive(Default)]
 struct Drawing {
     points: Vec<Point>,
-    layer: String,
+    radius: Nm,
     width: Nm,
     filled: bool,
     net: Option<u32>,
@@ -135,7 +141,7 @@ fn drawing(kind: &str, body: &str, names: &mut Names) -> Result<Drawing> {
                 marks.insert(tag, point(&mut inner)?);
             }
             "pts" => listed = points(inner)?,
-            "layer" => drawing.layer = text(&mut inner, "a layer")?,
+            "radius" => drawing.radius = length(&mut inner)?,
             "stroke" => lists(inner, |tag, mut inner| {
                 if tag == "width" {
                     drawing.width = length(&mut inner)?;
@@ -166,14 +172,45 @@ fn drawing(kind: &str, body: &str, names: &mut Names) -> Result<Drawing> {
     Ok(drawing)
 }
 
+/// Sides of a rectangle with round corners.
+fn rounded(corners: [Point; 4], radius: Nm) -> Vec<Point> {
+    let reach = |a: Point, b: Point| ((b.x - a.x).0 as f64).hypot((b.y - a.y).0 as f64);
+    let short = reach(corners[0], corners[1]).min(reach(corners[1], corners[2]));
+    let radius = (radius.0 as f64).min(0.5 * short);
+    let mut sides = Vec::new();
+    for (at, corner) in corners.iter().enumerate() {
+        // Steps from the corner along its two sides.
+        let steps = [corners[(at + 3) % 4], corners[(at + 1) % 4]].map(|other| {
+            let share = radius / reach(*corner, other);
+            [(other.x - corner.x).0, (other.y - corner.y).0].map(|v| v as f64 * share)
+        });
+        let place = |[a, b]: [f64; 2]| {
+            let [x, y] = [0, 1].map(|k| Nm((a * steps[0][k] + b * steps[1][k]).round() as i64));
+            Point::new(corner.x + x, corner.y + y)
+        };
+        let middle = 1. - std::f64::consts::FRAC_1_SQRT_2;
+        sides.extend(curve::arc(
+            place([1., 0.]),
+            place([middle; 2]),
+            place([0., 1.]),
+        ));
+    }
+    sides.push(sides[0]);
+    sides.dedup();
+    sides
+}
+
 /// Sides of a drawing as straight pieces.
-fn sides(kind: &str, points: &[Point]) -> Result<Vec<Point>> {
+fn sides(kind: &str, points: &[Point], radius: Nm) -> Result<Vec<Point>> {
     let mut closed = points.to_vec();
     Ok(match (kind, points) {
         ("arc", &[start, middle, end]) => curve::arc(start, middle, end),
         ("circle", &[centre, rim]) => curve::circle(centre, rim),
         ("curve", &[a, b, c, d]) => curve::bezier([a, b, c, d]),
         ("line", _) => closed,
+        ("rect", &[a, b, c, d]) if radius.0 > 0 && a.x != c.x && a.y != c.y => {
+            rounded([a, b, c, d], radius)
+        }
         ("rect" | "poly", &[first, _, _, ..]) => {
             closed.push(first);
             closed
@@ -200,15 +237,68 @@ fn drawn(tag: &str) -> Option<&str> {
         .then_some(kind)
 }
 
+/// Layer of an object. One on copper can be on the solder mask over it, too.
 fn layer_of(body: &str) -> Result<String> {
     let mut found = String::new();
     lists(body, |tag, mut inner| {
-        if tag == "layer" {
-            found = text(&mut inner, "a layer")?;
+        if tag == "layer" || tag == "layers" {
+            while let Some(layer) = next(&mut inner)? {
+                let layer = unquote(layer);
+                if found.is_empty() || is_copper(&layer) {
+                    found = layer;
+                }
+            }
         }
         Ok(())
     })?;
     Ok(found)
+}
+
+/// Whether a switch is on. One without a word is.
+fn on(mut inner: &str) -> Result<bool> {
+    Ok(!matches!(next(&mut inner)?, Some("no" | "false")))
+}
+
+/// Read what tells the layers with a ring.
+#[derive(Default)]
+struct Rings {
+    remove: bool,
+    keep_ends: bool,
+    only_ends: bool,
+}
+
+impl Rings {
+    fn read(&mut self, tag: &str, inner: &str) -> Result<()> {
+        match tag {
+            "remove_unused_layers" | "remove_unused_layer" => self.remove = on(inner)?,
+            "keep_end_layers" => self.keep_ends = on(inner)?,
+            "start_end_only" => self.only_ends = on(inner)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn kind(&self) -> KicadRings {
+        match (self.only_ends, self.remove, self.keep_ends) {
+            (true, ..) => KicadRings::Ends,
+            (_, true, true) => KicadRings::ConnectedAndEnds,
+            (_, true, false) => KicadRings::Connected,
+            _ => KicadRings::All,
+        }
+    }
+}
+
+/// What makes the copper of a hole differ from layer to layer.
+fn machined(tag: &str) -> Option<&'static str> {
+    [
+        ("padstack", "shapes of single layers"),
+        ("backdrill", "backdrill"),
+        ("tertiary_drill", "tertiary drill"),
+        ("front_post_machining", "machined front"),
+        ("back_post_machining", "machined back"),
+    ]
+    .iter()
+    .find_map(|(known, what)| (*known == tag).then_some(*what))
 }
 
 fn pad(
@@ -235,11 +325,14 @@ fn pad(
         drill: None,
         offset: Point::default(),
         layers: Vec::new(),
+        rings: KicadRings::All,
         net: 0,
     };
     let (mut ratio, mut delta, mut cut, mut omitted) = (0.25, [Nm(0); 2], false, None);
-    let mut place = None;
+    let (mut place, mut rings) = (None, Rings::default());
     lists(body, |tag, mut inner| {
+        rings.read(tag, inner)?;
+        omitted = omitted.or(machined(tag));
         match tag {
             "at" => {
                 let (at, degrees) = placement(inner)?;
@@ -272,11 +365,11 @@ fn pad(
                 }
             }
             "net" => pad.net = names.net(inner)?,
-            "padstack" => omitted = Some("shapes of single layers"),
             _ => {}
         }
         Ok(())
     })?;
+    pad.rings = rings.kind();
     pad.pos = place.ok_or_else(|| invalid(&format!("pad '{}' has no position", pad.number)))?;
     for layer in pad.layers.iter().filter(|layer| is_copper(layer)) {
         if layer != "*.Cu" && layer != "F&B.Cu" {
@@ -307,7 +400,7 @@ fn track(body: &str, names: &mut Names) -> Result<(Nm, u16, u32)> {
     lists(body, |tag, mut inner| {
         match tag {
             "width" => width = Some(length(&mut inner)?),
-            "layer" => layer = Some(names.layer(&text(&mut inner, "a layer")?)?),
+            "layer" | "layers" => layer = Some(names.layer(&layer_of(body)?)?),
             "net" => net = names.net(inner)?,
             _ => {}
         }
@@ -385,6 +478,7 @@ impl KicadPcb {
                 pcb.version, VERSIONS[0], VERSIONS[1]
             )));
         }
+        names.bordered = date < BORDERLESS;
         pcb.major_version = if date == VERSIONS[0] { 9 } else { 10 };
         lists(body, |tag, inner| pcb.object(tag, inner, &mut names))?;
         let nets = names.numbers.into_iter();
@@ -426,8 +520,11 @@ impl KicadPcb {
                 self.vias.push(via);
             }
             "zone" => {
-                let zone = zone(body, names)?;
-                self.zones.extend(zone);
+                if let Some((zone, omitted)) = zone(body, names)? {
+                    self.omitted
+                        .extend(omitted.map(|what| format!("zone: {what}")));
+                    self.zones.push(zone);
+                }
             }
             "gr_text" | "gr_text_box" | "table" | "barcode" | "dimension" | "image" | "target" => {
                 let layer = layer_of(body)?;
@@ -463,7 +560,7 @@ impl KicadPcb {
             }
         }
         if layer == "Edge.Cuts" {
-            let sides = sides(kind, &drawing.points)?;
+            let sides = sides(kind, &drawing.points, drawing.radius)?;
             self.outline.extend(sides.windows(2).map(|p| (p[0], p[1])));
             return Ok(());
         }
@@ -535,7 +632,7 @@ impl KicadPcb {
                     footprint.pads.push(pad);
                 }
                 "zone" => {
-                    if zone(inner, names)?.is_some_and(|zone| zone.keepout.is_none()) {
+                    if zone(inner, names)?.is_some_and(|(zone, _)| zone.keepout.is_none()) {
                         self.omitted.push(format!("{name}: zone"));
                     }
                 }
@@ -572,8 +669,12 @@ impl KicadPcb {
             };
         }
         let (mut pos, mut size, mut drill, mut span) = (None, None, Nm(0), Vec::new());
-        let mut net = 0;
+        let (mut net, mut rings) = (0, Rings::default());
         lists(body, |tag, mut inner| {
+            rings.read(tag, inner)?;
+            if let Some(what) = machined(tag) {
+                self.omitted.push(format!("{what} of a via"));
+            }
             match tag {
                 "at" => pos = Some(point(&mut inner)?),
                 "size" => size = Some(length(&mut inner)?),
@@ -584,7 +685,6 @@ impl KicadPcb {
                     }
                 }
                 "net" => net = names.net(inner)?,
-                "padstack" | "backdrill" => self.omitted.push(format!("{tag} of a via")),
                 _ => {}
             }
             Ok(())
@@ -597,6 +697,7 @@ impl KicadPcb {
                 drill,
                 from,
                 to,
+                rings: rings.kind(),
                 net,
             }),
             _ => Err(invalid("a via needs its position, size and two layers")),
@@ -604,8 +705,8 @@ impl KicadPcb {
     }
 }
 
-/// Read a zone. `None` for one that is on no copper layer.
-fn zone(body: &str, names: &mut Names) -> Result<Option<KicadZone>> {
+/// Read a zone, and tell what of its copper is not held. `None` for one on no copper layer.
+fn zone(body: &str, names: &mut Names) -> Result<Option<(KicadZone, Option<&'static str>)>> {
     let mut zone = KicadZone {
         net: 0,
         layers: Vec::new(),
@@ -613,10 +714,15 @@ fn zone(body: &str, names: &mut Names) -> Result<Option<KicadZone>> {
         holes: Vec::new(),
         priority: 0,
         keepout: None,
+        connection: KicadConnection::Thermal,
+        clearance: None,
+        min_thickness: None,
+        thermal: None,
         fills: Vec::new(),
     };
     let mut outlines = Vec::new();
-    let mut unknown = None;
+    let (mut unknown, mut omitted, mut placement) = (None, None, false);
+    let mut bordered = names.bordered;
     lists(body, |tag, mut inner| {
         match tag {
             "net" => zone.net = names.net(inner)?,
@@ -661,6 +767,42 @@ fn zone(body: &str, names: &mut Names) -> Result<Option<KicadZone>> {
                 })?;
                 zone.keepout = Some(keepout);
             }
+            "placement" => placement = true,
+            "filled_areas_thickness" => bordered &= on(inner)?,
+            "connect_pads" => {
+                while let Some(token) = next(&mut inner)? {
+                    zone.connection = match token {
+                        "yes" => KicadConnection::Solid,
+                        "no" => KicadConnection::None,
+                        "thru_hole_only" => KicadConnection::ThermalAtHoles,
+                        _ => {
+                            let (tag, mut inner) = split(token)?;
+                            if tag == "clearance" {
+                                zone.clearance = Some(length(&mut inner)?);
+                            }
+                            continue;
+                        }
+                    };
+                }
+            }
+            "min_thickness" => zone.min_thickness = Some(length(&mut inner)?),
+            "fill" => {
+                let (mut gap, mut bridge) = (None, None);
+                lists(inner, |tag, mut inner| {
+                    match tag {
+                        "thermal_gap" => gap = Some(length(&mut inner)?),
+                        "thermal_bridge_width" => bridge = Some(length(&mut inner)?),
+                        "mode" => match next(&mut inner)? {
+                            Some("hatch") => omitted = Some("hatched fill"),
+                            Some("thieving") => omitted = Some("thieving fill"),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                zone.thermal = gap.zip(bridge).map(|(gap, bridge)| [gap, bridge]);
+            }
             "polygon" => lists(inner, |tag, inner| {
                 if tag == "pts" {
                     outlines.push(points(inner)?);
@@ -680,6 +822,13 @@ fn zone(body: &str, names: &mut Names) -> Result<Option<KicadZone>> {
         }
         Ok(())
     })?;
+    if bordered && !zone.fills.is_empty() {
+        omitted = omitted.or(Some("border of the fill"));
+    }
+    if placement {
+        // An area for the placement of parts is no copper.
+        zone.keepout.get_or_insert_default();
+    }
     // The keepout of a library footprint can name more layers than the board has.
     if let Some(error) = unknown.filter(|_| zone.keepout.is_none()) {
         return Err(error);
@@ -691,5 +840,5 @@ fn zone(body: &str, names: &mut Names) -> Result<Option<KicadZone>> {
     };
     zone.vertices = vertices;
     zone.holes = outlines.collect();
-    Ok(Some(zone))
+    Ok(Some((zone, omitted)))
 }

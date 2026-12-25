@@ -269,3 +269,123 @@ fn what_a_board_cannot_hold_is_listed_or_refused() {
         assert!(with(bad).is_err(), "{bad}");
     }
 }
+
+/// NAMED with more objects.
+fn with(more: &str) -> KicadPcb {
+    KicadPcb::parse(&NAMED.replace("  (gr_rect", &format!("{more}\n  (gr_rect"))).unwrap()
+}
+
+#[test]
+fn copper_with_an_opening_in_the_mask_is_read() {
+    let base = with("");
+    let pcb = with(
+        "(segment (start 0 0) (end 1 0) (width 0.2) (layers \"F.Cu\" \"F.Mask\") (net \"GND\")) \
+         (gr_line (start 0 0) (end 1 0) (stroke (width 0.2)) (layers \"F.Mask\" \"B.Cu\")) \
+         (arc (start 1 0) (mid 0.7 0.7) (end 0 1) (width 0.3) (layers \"B.Cu\" \"B.Mask\"))",
+    );
+    assert_eq!(pcb.segments.len(), base.segments.len() + 2);
+    assert_eq!(pcb.arcs.len(), base.arcs.len() + 1);
+    let layers: Vec<_> = pcb.segments.iter().map(|s| s.layer).collect();
+    assert_eq!(layers[layers.len() - 2..], [0, 2]);
+    for (more, listed) in [
+        (
+            "(gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layers \"F.Cu\" \"F.Mask\"))",
+            "poly on F.Cu",
+        ),
+        (
+            "(footprint \"x\" (property \"Reference\" \"U1\") (fp_circle (center 0 0) (end 1 0) \
+             (layers \"B.Cu\" \"B.Mask\")))",
+            "U1: circle on B.Cu",
+        ),
+        (
+            "(via (at 0 0) (size 1) (drill 0.5) (tertiary_drill (size 0.7)) (layers \"F.Cu\" \"B.Cu\"))",
+            "tertiary drill of a via",
+        ),
+        (
+            "(footprint \"x\" (property \"Reference\" \"U1\") (pad \"1\" thru_hole circle (at 0 0) \
+             (size 2 2) (drill 1) (backdrill (size 1.5)) (layers \"*.Cu\")))",
+            "U1: backdrill of pad 1",
+        ),
+        (
+            "(zone (net \"GND\") (layer \"F.Cu\") (fill yes (mode hatch)) \
+             (polygon (pts (xy 0 0) (xy 9 0) (xy 0 9))))",
+            "zone: hatched fill",
+        ),
+    ] {
+        assert_eq!(with(more).omitted, [listed]);
+    }
+}
+
+#[test]
+fn a_rounded_edge_has_round_corners() {
+    let edge = |more: &str| {
+        let before = with("").outline.len();
+        with(more).outline.split_off(before)
+    };
+    let at = |x, y| electra_board::geom::Point::new(Nm::from_mm(x), Nm::from_mm(y));
+    let round = edge(
+        "(gr_rect (start 0 0) (end 100 80) (radius 5) (stroke (width 0.1)) (layer \"Edge.Cuts\"))",
+    );
+    let length: f64 = round.iter().map(|(a, b)| a.euclid(*b).into_base()).sum();
+    let exact = 1e-3 * (2. * (90. + 70.) + 10. * std::f64::consts::PI);
+    assert!((length - exact).abs() < 1e-5, "{length} {exact}");
+    assert!(round.iter().all(|(a, _)| *a != at(0., 0.)));
+    assert!(round.iter().any(|(a, b)| [*a, *b].contains(&at(5., 0.))));
+    assert!(round.windows(2).all(|pair| pair[0].1 == pair[1].0));
+    assert_eq!(round[0].0, round[round.len() - 1].1);
+    // The radius ends at half of the short side.
+    let pill = edge("(gr_rect (start 4 2) (end 0 0) (radius 9) (layer \"Edge.Cuts\"))");
+    let length: f64 = pill.iter().map(|(a, b)| a.euclid(*b).into_base()).sum();
+    assert!((length - 1e-3 * (4. + 2. * std::f64::consts::PI)).abs() < 1e-5);
+}
+
+#[test]
+fn rings_and_the_settings_of_a_fill_are_kept() {
+    use electra_board::board::ZoneFill;
+    use electra_board::kicad::{KicadConnection, KicadRings};
+    let mut pcb = with(
+        "(via (at 1 1) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers yes) \
+         (keep_end_layers no) (net \"GND\")) \
+         (footprint \"x\" (layer \"F.Cu\") (at 0 0) (property \"Reference\" \"U1\") \
+         (pad \"1\" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers \"*.Cu\") \
+         (remove_unused_layers) (keep_end_layers)) \
+         (pad \"\" np_thru_hole circle (at 5 0) (size 5 5) (drill 3) (layers \"*.Cu\"))) \
+         (zone (net \"GND\") (layer \"F.Cu\") (connect_pads yes (clearance 0.3)) (min_thickness 0.2) \
+         (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.6)) \
+         (polygon (pts (xy 0 0) (xy 9 0) (xy 0 9))) \
+         (filled_polygon (layer \"F.Cu\") (pts (xy 1 1) (xy 8 1) (xy 1 8)))) \
+         (zone (net \"\") (layer \"F.Cu\") (placement (enabled yes) (sheetname \"a\")) \
+         (polygon (pts (xy 0 0) (xy 9 0) (xy 0 9))))",
+    );
+    assert_eq!(pcb.vias[1].rings, KicadRings::Connected);
+    assert_eq!(
+        pcb.footprints[1].pads[0].rings,
+        KicadRings::ConnectedAndEnds
+    );
+    let zone = &pcb.zones[2];
+    assert_eq!(zone.connection, KicadConnection::Solid);
+    assert_eq!(zone.clearance, Some(Nm::from_mm(0.3)));
+    assert_eq!(zone.min_thickness, Some(Nm::from_mm(0.2)));
+    assert_eq!(zone.thermal, Some([0.4, 0.6].map(Nm::from_mm)));
+    assert!(pcb.zones[3].keepout.is_some());
+    let board = pcb.to_board(()).unwrap();
+    // The ring around a hole without plating is copper without a net.
+    assert_eq!(board.pads.len(), 4);
+    assert_eq!(board.pads[3].net, None);
+    assert_eq!(board.zones[2].fill, ZoneFill::Solid);
+
+    let mut out = Vec::new();
+    pcb.write(&mut out).unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    // KiCad 9 draws a border around fills without this.
+    assert!(text.contains("(filled_areas_thickness no) (fill yes "));
+    let border = KicadPcb::parse(&text.replace("(filled_areas_thickness no)", "")).unwrap();
+    assert!(
+        border
+            .omitted
+            .contains(&"zone: border of the fill".to_owned())
+    );
+    pcb.version = "20241229".into();
+    pcb.major_version = 9;
+    assert_eq!(KicadPcb::parse(text).unwrap(), pcb);
+}

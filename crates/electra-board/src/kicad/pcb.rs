@@ -57,6 +57,20 @@ pub enum KicadPadShape {
     Other,
 }
 
+/// Layers on which a plated hole has a ring of copper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KicadRings {
+    /// Every layer of the hole.
+    #[default]
+    All,
+    /// Layers where copper connects.
+    Connected,
+    /// Layers where copper connects, and the two ends.
+    ConnectedAndEnds,
+    /// The two ends.
+    Ends,
+}
+
 /// Footprint pad entry in board coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KicadPad {
@@ -78,6 +92,8 @@ pub struct KicadPad {
     pub offset: Point,
     /// Layer names of this pad as the file states them, such as `*.Cu`.
     pub layers: Vec<String>,
+    /// Which of the layers have a ring around a plated hole.
+    pub rings: KicadRings,
     /// Assigned KiCad net id (`0` if unconnected).
     pub net: u32,
 }
@@ -159,6 +175,8 @@ pub struct KicadVia {
     pub from: u16,
     /// Ending copper layer ordinal.
     pub to: u16,
+    /// Which layers from the one to the other have a ring.
+    pub rings: KicadRings,
     /// KiCad net id.
     pub net: u32,
 }
@@ -178,6 +196,20 @@ pub struct KicadKeepout {
     pub footprints: bool,
 }
 
+/// How a zone connects to the pads of its net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KicadConnection {
+    /// Spokes over a gap.
+    #[default]
+    Thermal,
+    /// Spokes to pads with a hole, and full contact to other pads.
+    ThermalAtHoles,
+    /// Full contact.
+    Solid,
+    /// No contact.
+    None,
+}
+
 /// Copper pour zone, or an area that keeps objects out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KicadZone {
@@ -193,6 +225,14 @@ pub struct KicadZone {
     pub priority: u32,
     /// What an area without copper of its own keeps out. `None` for a copper zone.
     pub keepout: Option<KicadKeepout>,
+    /// How the zone connects to pads.
+    pub connection: KicadConnection,
+    /// Distance to other nets, if the file states it.
+    pub clearance: Option<Nm>,
+    /// Smallest width of the fill, if the file states it.
+    pub min_thickness: Option<Nm>,
+    /// Gap and width of the spokes, if the file states them.
+    pub thermal: Option<[Nm; 2]>,
     /// Copper that KiCad filled, with its layer.
     pub fills: Vec<(u16, Vec<Point>)>,
 }
@@ -271,7 +311,9 @@ impl KicadPcb {
     /// Arcs become segments within 1 µm. Holes without copper, pads without a copper layer and
     /// keepout areas have no place in a [`Board`] and are left out, and so is what
     /// [`omitted`](Self::omitted) lists. Copper without a net gets one of its own, with an empty
-    /// name, so that a check finds where it touches other nets.
+    /// name, so that a check finds where it touches other nets. Pads and vias have copper on all
+    /// layers of their hole, also where KiCad removes a [ring](KicadRings). Zones with
+    /// [`KicadConnection::Solid`] are solid, and others have thermal relief.
     ///
     /// Fails for a zone with cutouts, and for a layer or net that is not declared.
     pub fn to_board<S>(&self, spec: S) -> Result<Board<S>> {
@@ -314,7 +356,9 @@ impl KicadPcb {
         };
 
         for pad in self.footprints.iter().flat_map(|f| &f.pads) {
-            if pad.kind == KicadPadKind::Hole {
+            let drill = pad.drill.unwrap_or_default();
+            let bare = (0..2).all(|k| pad.size[k] <= drill[k]);
+            if pad.kind == KicadPadKind::Hole && bare {
                 continue;
             }
             let mut layers = Vec::new();
@@ -375,12 +419,16 @@ impl KicadPcb {
             if !zone.holes.is_empty() {
                 return Err(invalid("a zone with cutouts is not supported"));
             }
+            let fill = match zone.connection {
+                KicadConnection::Solid => ZoneFill::Solid,
+                _ => ZoneFill::ThermalRelief,
+            };
             for &ordinal in &zone.layers {
                 board.zones.push(Zone {
                     layer: layer(ordinal)?,
                     net: net(zone.net)?,
                     polygon: zone.vertices.clone(),
-                    fill: ZoneFill::ThermalRelief,
+                    fill,
                 });
             }
         }

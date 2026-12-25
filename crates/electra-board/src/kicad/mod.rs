@@ -5,8 +5,9 @@ mod read;
 mod sexpr;
 mod write;
 pub use pcb::{
-    KicadArc, KicadFootprint, KicadKeepout, KicadLayer, KicadNet, KicadPad, KicadPadKind,
-    KicadPadShape, KicadPcb, KicadSegment, KicadVia, KicadViaKind, KicadZone,
+    KicadArc, KicadConnection, KicadFootprint, KicadKeepout, KicadLayer, KicadNet, KicadPad,
+    KicadPadKind, KicadPadShape, KicadPcb, KicadRings, KicadSegment, KicadVia, KicadViaKind,
+    KicadZone,
 };
 /// Format an emission sequence number using the driver's deterministic UUID convention.
 pub fn sequence_uuid(sequence: u64) -> String {

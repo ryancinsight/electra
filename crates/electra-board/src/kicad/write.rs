@@ -1,6 +1,6 @@
 //! Writer of `.kicad_pcb` files.
 use super::{
-    pcb::{KicadPadKind, KicadPadShape, KicadPcb, KicadViaKind},
+    pcb::{KicadConnection, KicadPadKind, KicadPadShape, KicadPcb, KicadRings, KicadViaKind},
     sexpr::{invalid, quote},
 };
 use crate::geom::{Nm, Point};
@@ -26,9 +26,19 @@ fn outline(points: &[Point]) -> String {
     format!("(pts {})", points.join(" "))
 }
 
+fn rings(rings: KicadRings) -> &'static str {
+    match rings {
+        KicadRings::All => "",
+        KicadRings::Connected => " (remove_unused_layers yes) (keep_end_layers no)",
+        KicadRings::ConnectedAndEnds => " (remove_unused_layers yes) (keep_end_layers yes)",
+        KicadRings::Ends => " (start_end_only yes)",
+    }
+}
+
 impl KicadPcb {
     /// Write the copper, holes, zones and edge of this board as a file of KiCad 9.0, which KiCad
-    /// 10 reads too.
+    /// 10 reads too. The fills of the zones are as KiCad made them. A new fill takes the defaults
+    /// of KiCad for what a [`KicadZone`](super::KicadZone) does not hold, such as round corners.
     ///
     /// Fails if this would lose copper that [`omitted`](Self::omitted) lists, and for a layer
     /// that is not declared. Drawings on other layers are not part of a [`KicadPcb`].
@@ -120,10 +130,11 @@ impl KicadPcb {
                 });
                 writeln!(
                     out,
-                    "    (pad {} {kind} {shape} (at {at} {}) (size {size}){drill} (layers {}){more}{net})",
+                    "    (pad {} {kind} {shape} (at {at} {}) (size {size}){drill} (layers {}){}{more}{net})",
                     quote(&pad.number),
                     pad.rotation_deg,
                     layers.join(" "),
+                    rings(pad.rings),
                 )?;
             }
             writeln!(out, "  )")?;
@@ -160,12 +171,13 @@ impl KicadPcb {
             };
             writeln!(
                 out,
-                "  (via{kind} (at {}) (size {}) (drill {}) (layers {} {}) (net {}))",
+                "  (via{kind} (at {}) (size {}) (drill {}) (layers {} {}){} (net {}))",
                 xy(via.pos),
                 mm(via.size),
                 mm(via.drill),
                 layer(via.from)?,
                 layer(via.to)?,
+                rings(via.rings),
                 via.net
             )?;
         }
@@ -179,6 +191,27 @@ impl KicadPcb {
                 zone.net,
                 names?.join(" "),
                 zone.priority
+            )?;
+            let connection = match zone.connection {
+                KicadConnection::Thermal => "",
+                KicadConnection::ThermalAtHoles => " thru_hole_only",
+                KicadConnection::Solid => " yes",
+                KicadConnection::None => " no",
+            };
+            let stated = |tag: &str, value: Option<Nm>| {
+                value.map_or(String::new(), |value| format!(" ({tag} {})", mm(value)))
+            };
+            write!(
+                out,
+                " (connect_pads{connection}{}){} (filled_areas_thickness no) (fill{}{}{})",
+                stated("clearance", zone.clearance),
+                stated("min_thickness", zone.min_thickness),
+                if zone.fills.is_empty() { "" } else { " yes" },
+                stated("thermal_gap", zone.thermal.map(|[gap, _]| gap)),
+                stated(
+                    "thermal_bridge_width",
+                    zone.thermal.map(|[_, bridge]| bridge)
+                ),
             )?;
             if let Some(keepout) = zone.keepout {
                 write!(out, " (keepout")?;
