@@ -284,3 +284,252 @@ fn raw_binary_truncation_and_dc_sweep_round_trip() {
     assert!(RawFile::parse(&bin[..bin.len() - 1]).is_err());
     let _ = TAU;
 }
+
+/// The output is a node, or a pair of nodes with a comma.
+fn poles_and_zeros(deck: &str, output: &str) -> [Vec<electra_ac::Complex64>; 2] {
+    let (positive, negative) = match output.split_once(',') {
+        Some((positive, negative)) => (positive, Some(negative)),
+        None => (output, None),
+    };
+    let spec = PoleZeroSpec {
+        input_source: "V1".into(),
+        output_positive: positive.into(),
+        output_negative: negative.map(Into::into),
+    };
+    let deck = parse_nonlinear(deck).unwrap();
+    let found = deck.pole_zero(&spec, NewtonOptions::default()).unwrap();
+    [found.poles, found.zeros]
+}
+
+#[test]
+fn poles_do_not_depend_on_the_units_of_the_parts() {
+    // One henry beside one picofarad: s² + (R1/L + 1/(R2 C)) s + (1 + R1/R2)/(L C) = 0.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 in 0 0\nR1 in a 1k\nL1 a b 1\nC1 b 0 1p\nR2 b 0 1meg\n.end\n",
+        "b",
+    );
+    let half = 0.5 * (1e3 + 1e6);
+    let height = (1.001e12_f64 - half * half).sqrt();
+    assert_eq!((poles.len(), zeros.len()), (2, 0));
+    assert!((poles[0].re / -half - 1.).abs() < 1e-12, "{poles:?}");
+    assert!((poles[0].im / height - 1.).abs() < 1e-12, "{poles:?}");
+    assert_eq!(poles[1], poles[0].conj());
+
+    // Poles twelve decades apart keep all their digits. Their product and sum are exact.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 in 0 0\nR1 in a 1k\nC1 a 0 1\nR2 a b 1k\nC2 b 0 1p\n.end\n",
+        "b",
+    );
+    assert_eq!((poles.len(), zeros.len()), (2, 0));
+    let sum = 1e-3 + 1e-3 + 1e9;
+    assert!((poles[0].re / -(sum - 1e-3) - 1.).abs() < 1e-12);
+    assert!((poles[0].re * poles[1].re / 1e6 - 1.).abs() < 1e-12);
+}
+
+#[test]
+fn poles_of_loops_of_capacitors_and_zeros_at_the_origin_are_counted() {
+    // Three capacitors in a loop hold two charges, and one is across the source.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 in 0 0\nC0 in 0 1u\nR1 in a 1k\nC1 a b 1n\nC2 b 0 2n\nC3 a 0 3n\nR2 b 0 1k\n.end\n",
+        "b",
+    );
+    assert_eq!((poles.len(), zeros.len()), (2, 1));
+    assert_eq!(zeros[0].norm(), 0.);
+    // Two equal stages behind an ideal buffer.
+    let [poles, _] = poles_and_zeros(
+        "V1 in 0 0\nR1 in a 1k\nC1 a 0 1n\nE1 b 0 a 0 1\nR2 b c 1k\nC2 c 0 1n\n.end\n",
+        "c",
+    );
+    assert_eq!(poles.len(), 2);
+    assert!(poles.iter().all(|p| (*p / -1e6 - 1.).norm() < 1e-7));
+    // A floating tree of capacitors of very different sizes.
+    let [poles, zeros] = poles_and_zeros(
+        "V1 1 0 0\nR2 2 1 3299\nR3 3 2 112k\nR4 4 2 1139\nR5 5 2 405k\nCx0 5 4 223p\n\
+         Cx1 4 3 762.8p\nRx2 5 1 0.2523\nCx3 4 2 206.4u\n.end\n",
+        "5",
+    );
+    assert_eq!((poles.len(), zeros.len()), (3, 3));
+
+    let apart = parse_nonlinear("V1 in 0 0\nR1 in 0 1k\nI1 0 x 1m\nR2 x 0 1k\n.end\n").unwrap();
+    let spec = PoleZeroSpec {
+        input_source: "V1".into(),
+        output_positive: "x".into(),
+        output_negative: None,
+    };
+    let error = apart.pole_zero(&spec, NewtonOptions::default());
+    assert!(error.unwrap_err().to_string().contains("does not depend"));
+}
+
+fn output_noise(deck: &str, source: &str, output: &str) -> electra_circuit::nonlinear::NoisePoint {
+    let spec = NoiseSpec {
+        output_positive: output.into(),
+        output_negative: None,
+        input_source: Some(source.into()),
+        temperature: ThermodynamicTemperature::from_base(300.15),
+    };
+    let deck = parse_nonlinear(deck).unwrap();
+    let sweep = deck.noise_sweep(&spec, &[Frequency::from_base(1.)], NewtonOptions::default());
+    sweep.unwrap().points.remove(0)
+}
+
+#[test]
+fn every_device_adds_its_noise() {
+    // ngspice 42: 7.244144e-8 V/√Hz at the output and 5.131629e-9 at the input.
+    let point = output_noise(
+        "VCC vcc 0 12\nVIN in 0 0.75\nRB in base 1k\nRC vcc out 2k\nQ1 out base e QM\n\
+         RX e 0 100\nCX e 0 1u\n.model QM NPN(IS=1e-14 BF=100 VAF=50 RB=200 RE=1 RC=10 \
+         CJE=5p CJC=2p TF=100p)\n.end\n",
+        "VIN",
+        "out",
+    );
+    assert!((point.output_psd_v2_hz.sqrt() / 7.244144e-8 - 1.).abs() < 1e-6);
+    let input = point.input_referred_psd_v2_hz.unwrap().sqrt();
+    assert!((input / 5.131629e-9 - 1.).abs() < 1e-6);
+    let labels: Vec<_> = point
+        .contributions
+        .iter()
+        .map(|(l, _)| l.as_str())
+        .collect();
+    assert!(labels.contains(&"Q1:ib_shot"), "{labels:?}");
+
+    // The noise of a series resistance does not depend on whether the diode stores charge.
+    let diode = |more: &str| {
+        let deck = format!(
+            "V1 in 0 0.9\nR1 in a 100\nD1 a 0 DM\n.model DM D(IS=1e-14 RS=50 {more})\n.end\n"
+        );
+        output_noise(&deck, "V1", "a").output_psd_v2_hz
+    };
+    let [solved, opened] = [diode(""), diode("CJO=1f")];
+    let stores = "V1 in 0 0.9\nR1 in a 100\nD1 a 0 DM\n.model DM D(IS=1e-14 RS=50 CJO=1f)\n.end\n";
+    let labels = output_noise(stores, "V1", "a").contributions;
+    assert!(labels.iter().any(|(label, _)| label == "D1:rs_th"));
+    assert!((solved / opened - 1.).abs() < 1e-6, "{solved} {opened}");
+}
+
+#[test]
+fn a_power_mosfet_has_the_noise_of_its_channel_and_leads() {
+    use electra_circuit::nonlinear::NonlinearCircuit;
+    use electra_circuit::semiconductor::{
+        ChannelGain, DiodeModel, JunctionDiode, PowerMosfet, PowerMosfetSpec,
+    };
+    let kelvin = ThermodynamicTemperature::from_base(300.15);
+    let spec = PowerMosfetSpec {
+        threshold: ElectricPotential::from_base(2.),
+        gain: ChannelGain::from_base(1.),
+        reference: kelvin,
+        ..Default::default()
+    };
+    let body = JunctionDiode::new(
+        electra_circuit::ElectricCurrent::from_base(1e-14),
+        Dimensionless::from_base(1.),
+        kelvin,
+    );
+    let part = PowerMosfet::new(&spec, DiodeModel::new(body.unwrap()), kelvin).unwrap();
+    let linear = electra_circuit::parse("VG g 0 2.1\nVD d 0 10\nR1 d x 100\n").unwrap();
+    let mut net = NonlinearCircuit::new(linear);
+    net.power_mosfet("M7", ["x", "g", "0"], &part).unwrap();
+    let spec = NoiseSpec {
+        output_positive: "x".into(),
+        output_negative: None,
+        input_source: Some("VG".into()),
+        temperature: kelvin,
+    };
+    let lines = net.small_signal(NewtonOptions::default()).unwrap();
+    let sweep = lines.noise_sweep(&spec, &[Frequency::from_base(1.)]);
+    let point = &sweep.unwrap().points[0];
+    let of = |label: &str| {
+        let found = point.contributions.iter().find(|(name, _)| name == label);
+        found
+            .unwrap_or_else(|| panic!("{label}: {:?}", point.contributions))
+            .1
+    };
+    // At the gate, the channel has 8 kT / (3 gm), and gm from the gain to R1 without a slope of
+    // the channel.
+    let channel = of("M7:ch_th");
+    let gain = point.output_psd_v2_hz / point.input_referred_psd_v2_hz.unwrap();
+    let gm = gain.sqrt() / 100.;
+    let expected = 8. / 3. * K_B * 300.15 / gm * gain;
+    assert!(
+        (channel / expected - 1.).abs() < 1e-3,
+        "{channel} {expected}"
+    );
+}
+
+/// Networks with large parts beside small ones. The values are exact, from rational arithmetic.
+#[test]
+fn small_parts_beside_large_ones_keep_their_roots() {
+    let check = |deck: &str, output: &str, poles: &[[f64; 2]], zeros: &[[f64; 2]]| {
+        let found = poles_and_zeros(deck, output);
+        for (found, exact) in found.iter().zip([poles, zeros]) {
+            assert_eq!(found.len(), exact.len(), "{found:?}");
+            for [re, im] in exact {
+                let exact = electra_ac::Complex64::new(*re, *im);
+                let near = |v: &electra_ac::Complex64| (*v - exact).norm() <= 1e-5 * exact.norm();
+                assert!(found.iter().any(near), "{exact:?} {found:?}");
+            }
+        }
+    };
+    check(
+        "V1 1 0 0\nR2 2 1 22.1k\nR3 3 1 3045\nR4 4 3 1546k\nLx0 4 0 2.801n\nLx1 2 0 2.957u\n\
+         Rx2 2 0 448.2\nCx3 2 0 2.011p\nCx4 1 2 465u\n.end\n",
+        "4",
+        &[[-5.53033e14, 0.], [-2.44774, 26967.9], [-2.44774, -26967.9]],
+        &[[0., 0.], [-2.44774, 26967.9], [-2.44774, -26967.9]],
+    );
+    check(
+        "V1 1 0 0\nR2 2 1 80.04k\nR3 3 2 46.63k\nR4 4 1 9614\nR5 5 3 11.26k\nLx0 0 3 85.59n\n\
+         Lx1 2 0 52.18u\nCx2 0 1 494.1n\n.end\n",
+        "5",
+        &[[-1.48093e12, 0.], [-5.643e8, 0.]],
+        &[[0., 0.], [0., 0.]],
+    );
+    // Newton steps with 16 digits stay at ±4096 rad/s.
+    let deck = "V1 0 1 0\nR1 2 1 22\nL2 3 1 6.8n\nC3 4 3 1500u\nL4 4 2 3.3n\nR5 2 0 8.2meg\n\
+                R6 3 2 5.6\n.end\n";
+    let [poles, zeros] = poles_and_zeros(deck, "4,1");
+    let exact = electra_ac::Complex64::new(-30.637_254_97, 313_112.149_7);
+    assert_eq!((poles.len(), zeros.len()), (3, 3));
+    let near = |v: &electra_ac::Complex64| (*v - exact).norm() < 1e-8 * exact.norm();
+    assert!(zeros.iter().any(near), "{zeros:?}");
+    // Without losses, the zeros between both ends are on the imaginary axis.
+    check(
+        "V1 1 0 0\nC1 2 1 17u\nL1 3 2 380n\nR1 3 0 1.1g\n.end\n",
+        "1,3",
+        &[[-2.89474e15, 0.], [-5.34759e-5, 0.]],
+        &[[0., 393_445.], [0., -393_445.]],
+    );
+    // Ten nearly equal stages behind ideal buffers.
+    let mut deck = String::from("V1 b0 0 0\n");
+    let mut poles = Vec::new();
+    for i in 1..=10 {
+        let r = 1000. + f64::from(i);
+        poles.push([-1e9 / r, 0.]);
+        let card = format!(
+            "R{i} b{} a{i} {r}\nC{i} a{i} 0 1n\nE{i} b{i} 0 a{i} 0 1\n",
+            i - 1
+        );
+        deck.push_str(&card);
+    }
+    let found = poles_and_zeros(&deck, "b10")[0].clone();
+    assert_eq!(found.len(), 10);
+    for ([exact, _], found) in poles.iter().zip(&found) {
+        assert!((found.re / exact - 1.).abs() < 1e-9 && found.im == 0.);
+    }
+}
+
+#[test]
+fn a_long_ladder_has_all_its_poles() {
+    // Equal stages have the poles -(2 - 2 cos((2k - 1) π / (2n + 1))) / RC.
+    let n = 40;
+    let mut deck = String::from("V1 n0 0 0\n");
+    for i in 1..=n {
+        deck.push_str(&format!("R{i} n{} n{i} 1k\nC{i} n{i} 0 1n\n", i - 1));
+    }
+    let [poles, zeros] = poles_and_zeros(&deck, &format!("n{n}"));
+    assert_eq!((poles.len(), zeros.len()), (n, 0));
+    for (k, pole) in poles.iter().rev().enumerate() {
+        let angle = (2 * k + 1) as f64 * std::f64::consts::PI / (2 * n + 1) as f64;
+        let exact = -1e6 * (2. - 2. * angle.cos());
+        assert!((pole.re / exact - 1.).abs() < 1e-9, "{pole:?} {exact}");
+    }
+}

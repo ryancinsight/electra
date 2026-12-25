@@ -141,3 +141,16 @@ fn real_eigenvalues_handles_real_conjugate_and_companion_matrices() {
         );
     }
 }
+
+#[test]
+fn eigenvalues_do_not_depend_on_the_unit() {
+    use electra_ac::vector_fit::real_eigenvalues;
+    for unit in [1e-30, 1., 1e30] {
+        // Without a diagonal, and with entries of very different sizes.
+        let mut matrix = vec![0., 1e6 * unit, -1e-6 * unit, 0.];
+        let found = real_eigenvalues(2, &mut matrix).unwrap();
+        for value in found {
+            assert!((value.im.abs() / unit - 1.).abs() < 1e-12 && value.re == 0.);
+        }
+    }
+}
