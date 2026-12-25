@@ -265,7 +265,7 @@ pub(super) struct Session<'c, 'm, D, P> {
     /// Whether a matrix has needed another pivot order than the first one.
     pub reordered: bool,
     residual: Vec<f64>,
-    step: Vec<f64>,
+    pub step: Vec<f64>,
     balance: Vec<Balance>,
     limits: MnaOptions,
     leakage: f64,
@@ -422,7 +422,8 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     }
 
     /// Change of the unknowns for small currents that leave the nodes, by the last matrix.
-    pub fn respond(&mut self, leaving: impl FnOnce(&mut dyn FnMut(usize, f64))) -> &[f64] {
+    /// It takes the place of `step`.
+    pub fn respond(&mut self, leaving: impl FnOnce(&mut dyn FnMut(usize, f64))) {
         let Self {
             system,
             residual,
@@ -440,7 +441,6 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         if let Some(factor) = factor {
             factor.solve(&residual[1..], &mut step[1..]);
         }
-        step
     }
 
     pub fn run(&mut self, excitation: Excitation) -> Result<(), NonlinearError> {

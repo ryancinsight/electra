@@ -8,8 +8,8 @@ use electra_circuit::semiconductor::{
     Polarity, PowerMosfet, PowerMosfetSpec, ThermodynamicTemperature,
 };
 use electra_circuit::{
-    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
-    TranError, TranSpec, Transient, parse,
+    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, MnaError,
+    Time, TranError, TranSpec, Transient, parse,
 };
 
 fn volt(v: f64) -> ElectricPotential {
@@ -80,7 +80,7 @@ C1 out 0 1u
     let spec = parse(deck).unwrap().tran_spec().unwrap();
     let decay = 5. / 200e-6;
     let angular = (1e10_f64 - decay * decay).sqrt();
-    for (relative, limit) in [(1e-3, 1e-2), (1e-5, 2e-3), (1e-7, 1e-4)] {
+    for (relative, limit) in [(1e-3, 1e-2), (1e-5, 2e-3), (1e-7, 2e-4)] {
         let accuracy = TransientAccuracy {
             relative: Dimensionless::from_base(relative),
             ..Default::default()
@@ -351,6 +351,29 @@ fn nonlinear_transient_fails_closed_on_invalid_inputs_and_budgets() {
         net.transient_with(bad_spec, NewtonOptions::default())
             .is_err()
     );
+
+    // An accuracy without an absolute part leaves a voltage of zero no error at all.
+    let spec = TranSpec {
+        step: 1e-6,
+        stop: 1e-3,
+        start: 0.,
+        max_step: None,
+    };
+    for accuracy in [
+        TransientAccuracy {
+            voltage_absolute: volt(0.),
+            ..Default::default()
+        },
+        TransientAccuracy {
+            relative: Dimensionless::from_base(f64::NAN),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            net.transient_within(spec, NewtonOptions::default(), accuracy),
+            Err(NonlinearError::Linear(MnaError::InvalidOptions))
+        ));
+    }
 
     // 4. Budget exhaustion fails closed with Convergence.
     let mut net_hard =

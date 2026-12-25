@@ -37,9 +37,10 @@ const ERROR: [f64; 3] = {
         all / (1. - MIDDLE),
     ]
 };
-/// Length of a step that finds the flows after a corner of a source, over the next interval.
-const RESTART: f64 = 1e-4;
-/// Least step over the longest one, and how far before a jump the last value is read.
+/// Least and largest length of a step that finds the flows after a corner of a source, over
+/// the next interval. Between them it is the relative accuracy.
+const RESTART: [f64; 2] = [1e-7, 1e-4];
+/// Least step over the longest one. Times closer than that are the same.
 const LEAST: f64 = 1e-9;
 
 impl Default for TransientAccuracy {
@@ -60,7 +61,8 @@ impl TransientAccuracy {
             self.voltage_absolute.into_base(),
             self.current_absolute.into_base(),
         ];
-        let valid = sizes.iter().all(|s| s.is_finite() && *s >= 0.) && sizes[0] + sizes[1] > 0.;
+        let valid = sizes.iter().all(|s| s.is_finite()) && sizes[0] >= 0.;
+        let valid = valid && sizes[1] > 0. && sizes[2] > 0.;
         valid.then_some(sizes).ok_or(MnaError::InvalidOptions)
     }
 }
@@ -215,7 +217,7 @@ struct Integrator<'n, 'm, 'w> {
     /// last step, unless a corner of a source came after it.
     volts: [Vec<f64>; 2],
     tail: Option<f64>,
-    /// Largest size so far of each potential and of the current of each inductor.
+    /// Largest size so far of each unknown and of the current of each inductor.
     peaks: [Vec<f64>; 2],
     /// Rate of the matrix.
     rate: f64,
@@ -387,7 +389,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         Ok(self.error())
     }
 
-    /// Largest error of a potential or inductor current over its allowance.
+    /// Largest error of a potential or branch current over its allowance.
     ///
     /// The third derivative of every charge gives its error. The circuit turns the currents
     /// that would correct them into changes of the voltages, which takes the stiff parts out.
@@ -400,7 +402,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             Size::Capacitor(_) => error(k),
             Size::Inductor(l) => -error(k) / (rate * l.into_base()),
         };
-        let change = self.session.respond(|leave| {
+        self.session.respond(|leave| {
             for (k, store) in self.stores.iter().enumerate() {
                 let current = through(k, store);
                 leave(store.nodes[0], current);
@@ -410,6 +412,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 leave(node, error(linear + j));
             }
         });
+        let change = &self.session.step;
         let [relative, volt, ampere] = self.accuracy;
         let mut worst = 0_f64;
         let mut meet = |error: f64, absolute: f64, peak: f64| {
@@ -417,8 +420,13 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             // Not a number counts as an error without bound.
             worst = if ratio <= worst { worst } else { ratio };
         };
-        for (change, peak) in change.iter().zip(&self.peaks[0]).skip(1) {
-            meet(*change, volt, *peak);
+        // The currents of voltage sources come after the potentials, in units of their own.
+        let units = self.session.system.sources.iter();
+        let units = units.map(|source| ampere / source.current_unit.into_base());
+        let nodes = self.session.system.node_count();
+        let allowed = std::iter::repeat_n(volt, nodes).chain(units);
+        for ((change, peak), allowed) in change.iter().zip(&self.peaks[0]).zip(allowed).skip(1) {
+            meet(*change, allowed, *peak);
         }
         for (k, (store, peak)) in self.stores.iter().zip(&self.peaks[1]).enumerate() {
             if let Size::Inductor(l) = store.size {
@@ -456,7 +464,8 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     /// The first of two short implicit steps settles the voltages that jump. The second one
     /// starts from their new values, so its flows are those after the jump.
     fn restart(&mut self, mut t: f64, rest: f64) -> Result<f64, NonlinearError> {
-        let h = (RESTART * rest.min(self.longest))
+        let part = self.accuracy[0].clamp(RESTART[0], RESTART[1]);
+        let h = (part * rest.min(self.longest))
             .max(self.least)
             .min(0.25 * rest);
         for _ in 0..2 {
@@ -471,9 +480,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn sample(&self, circuit: &Circuit, t: f64) -> TranSample {
         let branches = &self.session.point.linear.probes.amperes;
         sample(circuit, t, &self.volts[0], |part| {
-            let store = self.stores.iter().position(|store| store.part == part);
+            let store = self.stores.binary_search_by_key(&part, |store| store.part);
             match store.map(|k| (k, self.stores[k].size)) {
-                Some((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
+                Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
                 _ => branches[part].1.into_base(),
             }
         })
@@ -488,7 +497,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             let h = rest / count;
             let last = count == 1.;
             let next = if last { to } else { *t + h };
-            let end = if last && jump { to - LEAST * h } else { next };
+            let end = if last && jump {
+                to - self.least.min(0.5 * h)
+            } else {
+                next
+            };
             let factor = match self.step(*t, h, end) {
                 Ok(ratio) if ratio <= 1. => {
                     self.accept();
@@ -614,7 +627,7 @@ pub(super) fn run(
     let mut corner = true;
     let mut owed = None;
     let mut take = |at: f64, course: &Integrator| {
-        if at >= spec.start {
+        if at >= spec.start - LEAST * longest {
             samples.push(course.sample(circuit, at));
         }
     };
