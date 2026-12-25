@@ -68,7 +68,8 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut format = false;
     let mut ended = false;
     let mut in_region = false;
-    let mut current = None;
+    // The specification starts there.
+    let mut current = Point::new(0, 0);
     let mut names = Names::default();
     let mut net = None::<Arc<str>>;
     let mut pin = None::<(Arc<str>, Arc<str>)>;
@@ -78,10 +79,11 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     let mut lines = source.lines();
     let mut rest = "";
     while let Some(line) = next_text(rest, &mut lines) {
-        if ended {
-            return Err(invalid(artifact, "command after the end of the file"));
-        }
+        let late = || invalid(artifact, "command after the end of the file");
         if let Some(declaration) = line.strip_prefix("%AM") {
+            if ended {
+                return Err(late());
+            }
             aperture::consume(declaration, &mut lines, artifact)?;
             rest = "";
             continue;
@@ -92,6 +94,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             None => return Err(invalid(artifact, format!("`{line}` lacks its end `*`"))),
         };
         rest = after;
+        if token.is_empty() {
+            continue;
+        }
+        if ended {
+            return Err(late());
+        }
         if token.starts_with("G04")
             || token.starts_with("TA.")
             || token.starts_with("ADD")
@@ -139,9 +147,9 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
         } else if token == "TD" {
             net = None;
             pin = None;
-        } else if token == "TD.N" {
+        } else if token == "TD.N" || token == "TO.N" {
             net = None;
-        } else if token == "TD.P" {
+        } else if token == "TD.P" || token == "TO.P" {
             pin = None;
         } else if token.starts_with("TD.") {
             // Other attributes are not kept, so their deletion changes nothing.
@@ -174,14 +182,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             let point = coordinate(fields, current, artifact)?;
             match code {
                 1 => {
-                    let start = current
-                        .ok_or_else(|| invalid(artifact, "a line needs a start position"))?;
                     if !in_region {
                         if let Some(name) = &net {
-                            features.push((name.clone(), start));
+                            features.push((name.clone(), current));
                             features.push((name.clone(), point));
                         }
-                        profile_segments.push(Segment::new(start, point));
+                        profile_segments.push(Segment::new(current, point));
                     }
                 }
                 2 => {}
@@ -201,7 +207,7 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
                 }
                 _ => return Err(invalid(artifact, "unsupported Gerber operation")),
             }
-            current = Some(point);
+            current = point;
         } else {
             return Err(invalid(
                 artifact,
@@ -248,7 +254,7 @@ fn next_text<'a>(rest: &'a str, lines: &mut std::str::Lines<'a>) -> Option<&'a s
     std::iter::once(rest)
         .chain(lines)
         .map(str::trim)
-        .find(|text| !text.is_empty() && *text != "%")
+        .find(|text| !text.trim_matches('%').is_empty())
 }
 
 fn attribute<'a>(field: &'a str, artifact: &str) -> Result<Cow<'a, str>, FabricationError> {
@@ -264,11 +270,7 @@ fn number(digits: &str) -> Option<u32> {
 }
 
 /// Position of an operation. An absent coordinate keeps its last value.
-fn coordinate(
-    fields: &str,
-    current: Option<Point>,
-    artifact: &str,
-) -> Result<Point, FabricationError> {
+fn coordinate(fields: &str, current: Point, artifact: &str) -> Result<Point, FabricationError> {
     if fields.contains(['I', 'J']) {
         return Err(invalid(
             artifact,
@@ -279,15 +281,13 @@ fn coordinate(
         (Some(rest), _) => rest
             .split_once('Y')
             .map_or((Some(rest), None), |(x, y)| (Some(x), Some(y))),
+        (None, None) if !fields.is_empty() => {
+            return Err(invalid(artifact, format!("invalid coordinates `{fields}`")));
+        }
         (None, y) => (None, y),
     };
-    let value = |field: Option<&str>, last: fn(Point) -> i64| match field {
-        Some(digits) => fixed(digits, artifact),
-        None => current
-            .map(last)
-            .ok_or_else(|| invalid(artifact, "operation without a current position")),
-    };
-    Ok(Point::new(value(x, |p| p.x_nm)?, value(y, |p| p.y_nm)?))
+    let value = |field: Option<&str>, last| field.map_or(Ok(last), |v| fixed(v, artifact));
+    Ok(Point::new(value(x, current.x_nm)?, value(y, current.y_nm)?))
 }
 
 fn fixed(value: &str, artifact: &str) -> Result<i64, FabricationError> {
@@ -328,14 +328,40 @@ mod tests {
         assert_eq!(layer.features.len(), 2);
         assert_eq!(layer.features[0], layer.features[1]);
 
-        for code in ["D00", "D04", "D9", "D", "D+3", "D3X"] {
+        for code in [
+            "D00", "D04", "D9", "D", "D+3", "D3X", "D10D03", "DabcD03", "DD03", "D03D03",
+        ] {
             let split = format!("X5600000Y1200000D02*\n{code}*");
             refused(&PAD_EXAMPLE.replace(flash, &split));
         }
-        // Nothing has set a current point, or one of its two coordinates.
-        for undefined in ["D03*", "D02*", "X5600000D03*", "Y1200000D02*", "X0Y0D01*"] {
-            refused(&PAD_EXAMPLE.replace(flash, undefined));
+        // Gerber 2016.01 starts with the current point at the origin.
+        for (first, position) in [
+            ("D03*", (0, 0)),
+            ("D02*\nD03*", (0, 0)),
+            ("X5600000D03*", (5_600_000, 0)),
+            ("Y1200000D02*\nD03*", (0, 1_200_000)),
+        ] {
+            let layer = parse(&PAD_EXAMPLE.replace(flash, first), first).unwrap();
+            assert_eq!(layer.pads.len(), 1, "{first}");
+            assert_eq!(layer.pads[0].position, Point::new(position.0, position.1));
         }
+        let layer = parse(&PAD_EXAMPLE.replace(flash, "X5Y7D01*"), "first line").unwrap();
+        assert_eq!(layer.features[0].1, Point::new(0, 0));
+        assert_eq!(layer.features[1].1, Point::new(5, 7));
+    }
+
+    /// KiCad clears one attribute by writing it without a value.
+    #[test]
+    fn an_attribute_without_a_value_is_cleared() {
+        let after = |clear: &str| {
+            let flashes = format!("{clear}\nX0Y0D03*\nM02*");
+            parse(&PAD_EXAMPLE.replace("M02*", &flashes), clear).unwrap()
+        };
+        let layer = after("%TO.P*%");
+        assert_eq!((layer.pads.len(), layer.features.len()), (1, 2));
+        let layer = after("%TO.N*%");
+        assert_eq!((layer.pads.len(), layer.features.len()), (2, 1));
+        assert_eq!(&*layer.pads[1].net, "");
     }
 
     #[test]
@@ -346,9 +372,18 @@ mod tests {
             refused(&format!("{PAD_EXAMPLE}{late}\n"));
         }
         assert!(parse(&format!("{PAD_EXAMPLE}\n \n"), "trailing space").is_ok());
+        // An empty block holds no command.
+        let expected = parse(PAD_EXAMPLE, "lines").unwrap();
+        for (from, to) in [
+            ("D03*", "D03**"),
+            ("M02*", "*\n**\nM02*\n*"),
+            ("X5", "%*%\n%%\nX5"),
+        ] {
+            let source = PAD_EXAMPLE.replace(from, to);
+            assert_eq!(parse(&source, to).unwrap(), expected);
+        }
         // Several commands on one line all count.
         let one_line = PAD_EXAMPLE.replace('\n', "");
-        let expected = parse(PAD_EXAMPLE, "lines").unwrap();
         assert_eq!(parse(&one_line, "one line").unwrap(), expected);
         for before in [
             "G04 comment*",
@@ -379,13 +414,25 @@ mod tests {
         // The third field of a pad is the function of the pin.
         assert_eq!(&*layer.pads[0].number, "4*");
         assert_eq!(&*layer.pads[0].net, "3µ%\\😀");
+        let pair = PAD_EXAMPLE.replace("Clk3", r"a\uD83D\uDE00b");
+        assert_eq!(&*parse(&pair, "pair").unwrap().pads[0].net, "a😀b");
         // An object attribute that is not used changes nothing.
         let component = PAD_EXAMPLE.replace("%TO.N", "%TO.C,U1*%\n%TO.N");
         assert_eq!(
             parse(&component, "component").unwrap(),
             parse(PAD_EXAMPLE, "plain").unwrap()
         );
-        for broken in [r"\u00", r"\uZZZZ", r"\n", r"\", r"\uD800", r"\u+123"] {
+        for broken in [
+            r"\u00",
+            r"\uZZZZ",
+            r"\n",
+            r"\",
+            r"\uD800",
+            r"\u+123",
+            r"\uD83Dx",
+            r"\uD83D\u0041",
+            r"\uDE00",
+        ] {
             refused(&PAD_EXAMPLE.replace("Clk3", broken));
         }
     }

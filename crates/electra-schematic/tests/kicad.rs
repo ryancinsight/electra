@@ -72,7 +72,8 @@ fn a_new_reference_reaches_the_sheet_instance() {
         "))))",
         r#"))) (project "other" (path "/33" (reference "R1"))))"#,
     );
-    for broken in [&twice, &projects, &one.replace(r#"(reference "R1")"#, "")] {
+    let unnamed = one.replace(r#"(reference "R1")"#, "");
+    for broken in [&twice, &projects, &unnamed, "(instances)"] {
         let source = sheet(broken);
         assert_eq!(edit(&source, "aa", "Reference", "R7"), None, "{source}");
         assert!(edit(&source, "aa", "Value", "22k").is_some());

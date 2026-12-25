@@ -62,8 +62,9 @@ impl<'a> Document<'a> {
     /// pass through unchanged. Ambiguous selectors fail before writing.
     ///
     /// KiCad reads the `Reference` of a placed symbol from its sheet instance and not from the
-    /// property. With one instance, both change. A symbol on a sheet that is used more than
-    /// once has one reference for each use, so its edit fails.
+    /// property. With one instance, both change. The edit fails if the symbol has several, as on
+    /// a sheet that is used more than once or with an old instance of another project, and if
+    /// its instance table is empty.
     pub fn write_property(
         &self,
         id: &str,

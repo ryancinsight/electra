@@ -58,7 +58,8 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, Fabri
         if line.is_empty() {
             continue;
         }
-        if ended {
+        // A percent sign is a common end mark.
+        if ended && line != "%" {
             return Err(invalid(artifact, "command after the end of the file"));
         }
         if let Some(comment) = line.strip_prefix(';') {
@@ -186,7 +187,8 @@ mod tests {
         let signed = XNC_EXAMPLE.replace("X9.01Y3.3375", "X+9.01Y-3.3375");
         let holes = parse(&signed, "signs").unwrap();
         assert_eq!(holes[0].position, Point::new(9_010_000, -3_337_500));
-        assert!(parse(&format!("{XNC_EXAMPLE}\n \n"), "space").is_ok());
+        // Some writers close the file with a percent sign.
+        assert!(parse(&format!("{XNC_EXAMPLE}%\n \n"), "end mark").is_ok());
     }
 
     #[test]
