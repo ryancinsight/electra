@@ -6,7 +6,7 @@ Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor v
 
 ## Circuits from parts
 
-`transient::circuit::SwitchedNetlist` builds the modes from parts, so no state matrix is written by hand. It takes resistors, capacitors, inductors with mutual coupling, voltage and current sources, switches, current-limited switches, diodes and piezoelectric elements, all with Aequitas quantities. `prepare` checks the connections and picks the states: the voltages of the capacitors that close no loop of capacitors, in construction order, then every inductor current.
+`transient::circuit::SwitchedNetlist` builds the modes from parts, so no state matrix is written by hand. It takes resistors, capacitors, inductors with mutual coupling, voltage and current sources, switches, current-limited switches, diodes and piezoelectric elements, all with Aequitas quantities. A capacitor may depend on its voltage and an inductor on its current. `prepare` checks the connections and picks the states: the voltages of the capacitors that close no loop of capacitors and voltage sources, in construction order, then every inductor current.
 
 - `run` follows a gate pattern. A diode that starts or stops and a switch that enters or leaves its current limit are found by the solver at their exact instants. `until` ends a step when a voltage or current crosses a level.
 - `periodic` solves for the periodic state by Newton's method. The sensitivity includes the shift of every event, so a slow output filter does not slow the search.
@@ -14,11 +14,26 @@ Each mode is `dx/dt = A x + b`, with the state `x` in SI base units (capacitor v
 
 The current of an inductor that loses its path when a switch opens returns `CircuitError::InterruptedCurrent`. Add the capacitance of the switch, a diode or a snubber.
 
-A diode is a forward voltage and a series resistance without reverse recovery. A limited switch is a resistance up to its limit and a constant current beyond. Capacitors and inductors are linear.
+A diode is a forward voltage and a series resistance without reverse recovery. A limited switch is a resistance up to its limit and a constant current beyond.
+
+A series of gate patterns of one circuit runs faster on one `Run`: `Run::periodic` keeps the conduction patterns that the earlier ones prepared.
+
+### Capacitance over voltage, inductance over current
+
+The output capacitance of a transistor falls with its voltage and a core saturates with its current. `CapacitanceCurve` and `InductanceCurve` hold the charge over the voltage and the flux over the current as a chain of straight lines. `nonlinear_capacitor` and `nonlinear_inductor` place them.
+
+- `junction` is the depletion law of SPICE (CJO, VJ, M, FC), `saturating` a soft core, `tabulated` takes points of a data sheet, `fitted` any rising function of charge or flux, and `steps` sets each piece.
+- `mirrored` makes the curve even, for a transistor pair that blocks both ways.
+
+On each piece the circuit is linear, so the solver propagates it exactly and treats the end of a piece like any other event. Charge and flux have no jump there, energy balances to rounding with any number of pieces, and the periodic search includes the shift of these events. What is left is the distance between the lines and the true curve. It falls with the square of the number of pieces: for a ring with a 1 nF junction swinging from 1 V to 36 V, 16 pieces give the period within 2.4e-5 and the peak within 2.7e-4 of the closed form. Double the pieces to see what is left. The time of a run grows with the number of limits that it passes.
+
+Not included: losses inside the capacitance (hysteresis of the output charge), remanence and hysteresis of a core, and mutual coupling of a winding that has a curve.
+
+Both transistors of a half bridge put their capacitance in a loop with the supply. The voltage of the second one follows from the first, and the current of the source includes its charge.
 
 ### How the equations are found
 
-For one conduction pattern the capacitor voltages and inductor currents are known, so the rest is a resistive network. Its solution gives the capacitor currents and inductor voltages, and with them `dx/dt = A x + b`. A capacitor that closes a loop adds its value to the charge matrix of the others. A group of nodes that only inductors reach has no current balance of its own; the derivative of that balance takes its place.
+For one conduction pattern the capacitor voltages and inductor currents are known, so the rest is a resistive network. Its solution gives the capacitor currents and inductor voltages, and with them `dx/dt = A x + b`. A capacitor that closes a loop adds its value to the charge matrix of the others. The resistive network does not depend on the capacitances, so phases that differ only in the piece of a capacitor share its solution. A group of nodes that only inductors reach has no current balance of its own; the derivative of that balance takes its place.
 
 The conducting set follows Murty's rule for complementarity problems: change the first violated condition until none is left. A condition at its limit is decided by its first derivative beyond rounding, and an interrupted inductor current by the sign of the voltage impulse it makes. If the rule repeats a pattern, up to 4,096 patterns are compared one by one. If rounding leaves none that fits, the pattern whose failed values are within the rounding of the event search and move the right way is taken. Rounding is measured from the terms of each quantity, not from the largest value in the circuit, because milliohms beside picofarads make real slopes a hundred billion times smaller than the fastest possible one. A condition that is violated by more than rounding ends the interval at once, so it cannot pass unnoticed.
 
