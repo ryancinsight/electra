@@ -208,3 +208,39 @@ fn the_accuracy_sets_the_error() {
         ));
     }
 }
+
+#[test]
+fn the_program_takes_limits_and_refuses_the_flags_of_the_dc_solvers() {
+    let path = std::env::temp_dir().join(format!("electra-tran-{}.cir", std::process::id()));
+    std::fs::write(
+        &path,
+        "V1 a 0 SIN(0 5V 1kHz)\nR1 a b 1k\nC1 b 0 1u\n.tran 10us 0.1ms",
+    )
+    .unwrap();
+    let electra = |flags: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_electra"));
+        command.arg("tran").arg(&path).args(flags).output().unwrap()
+    };
+    let output = electra(&[
+        "--rtol",
+        "1e-9",
+        "--atol-volts",
+        "1e-12",
+        "--atol-amps",
+        "1e-15",
+    ]);
+    assert!(output.status.success());
+    // One line for the run, and for each of 11 instants three nodes and one branch.
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().lines().count(),
+        1 + 11 * 4
+    );
+    for flags in [
+        ["--solver", "mna"],
+        ["--max-iterations", "3"],
+        ["--rtol", "-1"],
+    ] {
+        assert!(!electra(&flags).status.success(), "{flags:?}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
