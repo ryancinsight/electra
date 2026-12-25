@@ -1,7 +1,12 @@
 //! KiCad object identity, validation, and native `.kicad_pcb` parsing/export.
+mod curve;
 mod pcb;
+mod read;
+mod sexpr;
+mod write;
 pub use pcb::{
-    KicadFootprint, KicadLayer, KicadNet, KicadPad, KicadPcb, KicadSegment, KicadVia, KicadZone,
+    KicadArc, KicadFootprint, KicadKeepout, KicadLayer, KicadNet, KicadPad, KicadPadKind,
+    KicadPadShape, KicadPcb, KicadSegment, KicadVia, KicadViaKind, KicadZone,
 };
 /// Format an emission sequence number using the driver's deterministic UUID convention.
 pub fn sequence_uuid(sequence: u64) -> String {
