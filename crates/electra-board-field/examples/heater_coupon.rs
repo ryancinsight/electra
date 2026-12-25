@@ -3,6 +3,7 @@
 use aequitas::systems::si::quantities::{
     Length, Power, TemperatureDifference, ThermalConductivity, ThermodynamicTemperature,
 };
+use aequitas::systems::si::units::{DegreeCelsius, Millimeter};
 use std::{collections::HashSet, env, fs::File, io::Read, path::Path};
 
 #[path = "heater_coupon/model.rs"]
@@ -10,7 +11,6 @@ mod model;
 use model::{Comparison, Field, Heat, HeatTransferCoefficient, Layer, Mesh, sample, solve_mesh};
 
 const FORMAT: &str = "electra-heater-coupon-v1";
-const CELSIUS_ZERO_K: f64 = 273.15;
 const MAX_FILE_BYTES: u64 = 1_048_576;
 const MAX_CELLS: usize = 4_096;
 const MAX_READINGS: usize = 1_024;
@@ -107,8 +107,8 @@ fn parse(text: &str) -> Result<Coupon, String> {
             }
             ["geometry_mm", w, h, r, c] => {
                 let value = (
-                    Length::from_base(parse_value::<f64>(w, line)? * 1e-3),
-                    Length::from_base(parse_value::<f64>(h, line)? * 1e-3),
+                    Length::from_unit::<Millimeter>(parse_value::<f64>(w, line)?),
+                    Length::from_unit::<Millimeter>(parse_value::<f64>(h, line)?),
                     parse_value(r, line)?,
                     parse_value(c, line)?,
                 );
@@ -116,9 +116,9 @@ fn parse(text: &str) -> Result<Coupon, String> {
             }
             ["ambient_c", value] => set(
                 &mut input.ambient,
-                ThermodynamicTemperature::from_base(
-                    parse_value::<f64>(value, line)? + CELSIUS_ZERO_K,
-                ),
+                ThermodynamicTemperature::from_affine_unit::<DegreeCelsius>(parse_value::<f64>(
+                    value, line,
+                )?),
                 "ambient",
                 line,
             )?,
@@ -138,7 +138,9 @@ fn parse(text: &str) -> Result<Coupon, String> {
             }
             ["layer_mm_w_mk", name, thickness, conductivity] if layers.insert(*name) => {
                 input.layers.push(Layer {
-                    thickness: Length::from_base(parse_value::<f64>(thickness, line)? * 1e-3),
+                    thickness: Length::from_unit::<Millimeter>(parse_value::<f64>(
+                        thickness, line,
+                    )?),
                     conductivity: ThermalConductivity::from_base(parse_value(conductivity, line)?),
                 });
             }
@@ -193,10 +195,10 @@ fn parse_value<T: std::str::FromStr>(text: &str, line: usize) -> Result<T, Strin
 fn reading(name: &str, x: &str, y: &str, t: &str, u: &str, line: usize) -> Result<Reading, String> {
     Ok(Reading {
         name: name.into(),
-        x: Length::from_base(parse_value::<f64>(x, line)? * 1e-3),
-        y: Length::from_base(parse_value::<f64>(y, line)? * 1e-3),
-        temperature: ThermodynamicTemperature::from_base(
-            parse_value::<f64>(t, line)? + CELSIUS_ZERO_K,
+        x: Length::from_unit::<Millimeter>(parse_value::<f64>(x, line)?),
+        y: Length::from_unit::<Millimeter>(parse_value::<f64>(y, line)?),
+        temperature: ThermodynamicTemperature::from_affine_unit::<DegreeCelsius>(
+            parse_value::<f64>(t, line)?,
         ),
         interval: TemperatureDifference::from_base(parse_value(u, line)?),
     })
@@ -270,7 +272,7 @@ fn report(c: &Coupon, field: &Field) -> Result<(), String> {
     println!(
         "coupon {}; ambient {:.6} °C; input {:e} W; {} sweeps; residual {:.3e} W; solver bound {:.3e} K",
         c.name,
-        c.ambient.into_base() - CELSIUS_ZERO_K,
+        c.ambient.in_affine_unit::<DegreeCelsius>(),
         c.power.into_base(),
         field.sweeps,
         field.residual.into_base(),
@@ -306,10 +308,10 @@ fn report(c: &Coupon, field: &Field) -> Result<(), String> {
         .ok_or("empty field")?;
     println!(
         "peak locations: simulated ({:.6}, {:.6}) mm; reference ({:.6}, {:.6}) mm",
-        field.x_centres[index % c.mesh.columns].into_base() * 1e3,
-        field.y_centres[index / c.mesh.columns].into_base() * 1e3,
-        c.peak.x.into_base() * 1e3,
-        c.peak.y.into_base() * 1e3
+        field.x_centres[index % c.mesh.columns].in_unit::<Millimeter>(),
+        field.y_centres[index / c.mesh.columns].in_unit::<Millimeter>(),
+        c.peak.x.in_unit::<Millimeter>(),
+        c.peak.y.in_unit::<Millimeter>()
     );
     failures += usize::from(
         report_one(c, &c.peak, "full-field-peak-global", *peak, field) != Comparison::Within,
@@ -341,10 +343,11 @@ fn report_one(
     println!(
         "{} ({:.6}, {:.6}) mm: simulated {:.9} K/{:.6} °C; reference {:.9} K; residual {:+.9} K; interval {:.9} K; solver bound {:.3e} K: {}",
         label,
-        reading.x.into_base() * 1e3,
-        reading.y.into_base() * 1e3,
+        reading.x.in_unit::<Millimeter>(),
+        reading.y.in_unit::<Millimeter>(),
         predicted.into_base(),
-        c.ambient.into_base() + predicted.into_base() - CELSIUS_ZERO_K,
+        ThermodynamicTemperature::from_base(c.ambient.into_base() + predicted.into_base())
+            .in_affine_unit::<DegreeCelsius>(),
         reference.into_base(),
         residual.into_base(),
         reading.interval.into_base(),
