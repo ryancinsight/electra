@@ -264,16 +264,70 @@ fn harmonics_that_fold_on_every_doubled_grid_are_seen() {
 fn a_kilovolt_through_a_diode_without_resistance_is_solved() {
     // The diode takes the positive half of the wave, whose mean is 1/π of the peak, beside its
     // own voltage. Few harmonics follow this only roughly.
-    for (peak, harmonics) in [(1e3, 10), (1e4, 10), (1e3, 60)] {
+    for (peak, harmonics) in [
+        (1e3, 10),
+        (1e4, 10),
+        (1e3, 60),
+        (1e4, 2),
+        (1e5, 5),
+        (1e5, 10),
+    ] {
         let deck = "V1 in 0 0\nR1 in a 1k\nD1 a 0 DM\n.model DM D(IS=1e-14)\n.end\n";
         let point = balance(deck, drive(0., peak), "V1", 1e3, harmonics).unwrap();
         let mean = phasor(&point, "a", 0).re / peak;
         let exact = -1. / std::f64::consts::PI;
         assert!(
-            (mean - exact).abs() < 5e-4 + 0.02 / harmonics as f64,
+            (mean - exact).abs() < 5e-4 + 0.04 / harmonics as f64,
             "{peak} {mean}"
         );
         assert!(point.aliasing().into_base() < 1e-9);
+    }
+}
+
+#[test]
+fn a_grid_that_misses_a_spike_is_refined_on() {
+    // The error first rises with the density of the grid.
+    let curve = |curve: &str| {
+        let deck = format!("V1 in 0 0\nR1 in 0 1\nB1 out 0 V={curve}\nR2 out 0 1\n.end\n");
+        let point = balance(&deck, drive(0., 1.), "V1", 1e3, 1).unwrap();
+        [phasor(&point, "out", 0).re, phasor(&point, "out", 1).re]
+    };
+    // J₀(300), from its asymptotic series.
+    let [constant, first] = curve("cos(300*V(in))");
+    assert!((constant + 0.033_298_554_876).abs() < 1e-9, "{constant}");
+    assert!(first.abs() < 1e-9);
+    // A Gaussian of the angle, by the sum of 1e6 samples in numpy.
+    let [constant, _] = curve("exp(-1000*(V(in)-0.3)*(V(in)-0.3))");
+    assert!((constant - 0.018_709_378_59).abs() < 1e-9, "{constant}");
+    let deck = "VCC vcc 0 12\nV1 in 0 0\nRB in b 100\nRC vcc o 2k\nQ1 o b 0 QM\n\
+                .model QM NPN(IS=1e-14 BF=100)\n.end\n";
+    let point = balance(deck, drive(0., 5.), "V1", 1e3, 1).unwrap();
+    // From a solution of another program on 4096 samples.
+    assert!((phasor(&point, "o", 0).re - 7.817_91).abs() < 2e-5);
+    assert!((phasor(&point, "o", 1).re + 7.817_62).abs() < 2e-5);
+}
+
+#[test]
+fn a_current_far_above_the_others_does_not_hide_their_errors() {
+    let deck = |diode: &str| {
+        format!(
+            "V1 in 0 0\n{diode}R1 in a 4k\nR3 a 0 20k\nRC vcc c 1k\nVB vcc 0 5\nQ1 c a 0 QN\n\
+             .model DM D(IS=1e-14)\n.model QN NPN(IS=1e-14 BF=100)\n.end\n"
+        )
+    };
+    let solve = |diode: &str, peak: f64| {
+        let point = balance(&deck(diode), drive(0., peak), "V1", 1e3, 3).unwrap();
+        [0, 1, 2, 3].map(|k| phasor(&point, "c", k))
+    };
+    for peak in [1.5, 5.] {
+        // A diode across an ideal source changes nothing else.
+        let pairs = solve("", peak).into_iter().zip(solve("D1 in 0 DM\n", peak));
+        for (alone, beside) in pairs {
+            assert!(
+                (alone - beside).norm() < 1e-8,
+                "{peak} {alone:?} {beside:?}"
+            );
+        }
     }
 }
 

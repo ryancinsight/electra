@@ -54,7 +54,7 @@ pub struct HarmonicBalanceSpec {
     pub excitation: HbExcitation,
     /// Maximum Newton iterations per continuation stage.
     pub max_iterations: usize,
-    /// Change of the solution, relative to its largest unknown, at which it is accepted. The
+    /// Change of the node voltages, relative to the largest one, at which it is accepted. The
     /// largest one can be a supply far above the signals.
     pub tolerance: Dimensionless,
 }
@@ -127,7 +127,7 @@ impl HarmonicBalancePoint {
         self.spectrum.iterations
     }
 
-    /// Change of the solution, relative to its largest unknown, that a grid of twice the density
+    /// Change of the node voltages, relative to the largest one, that a grid of twice the density
     /// asks for: the error of harmonics that the sampling folds back.
     ///
     /// The solve refines its grid until this is within the tolerance, but only up to a limit.
@@ -203,7 +203,7 @@ pub struct TwoToneHbSpec {
     pub amp2: ElectricPotential,
     /// Maximum Newton iterations per continuation stage.
     pub max_iterations: usize,
-    /// Change of the solution, relative to its largest unknown, at which it is accepted. The
+    /// Change of the node voltages, relative to the largest one, at which it is accepted. The
     /// largest one can be a supply far above the signals.
     pub tolerance: Dimensionless,
 }
@@ -227,7 +227,7 @@ impl TwoToneHbPoint {
         self.spectrum.iterations
     }
 
-    /// Change of the solution, relative to its largest unknown, that a grid of twice the density
+    /// Change of the node voltages, relative to the largest one, that a grid of twice the density
     /// asks for. Compare it with the accuracy that you need, as the refinement has a limit. See
     /// [`HarmonicBalancePoint::aliasing`].
     #[must_use]
@@ -601,6 +601,20 @@ impl Collector<'_> {
 }
 
 impl Equations<'_, '_> {
+    /// Largest coefficient of a node voltage. These alone set the state of the devices, and the
+    /// currents of branches follow from them, which can be far larger.
+    fn volts(&self, x: &[f64]) -> f64 {
+        x[..(self.nodes - 1) * self.modes]
+            .iter()
+            .fold(0_f64, |most, value| {
+                if value.is_nan() {
+                    f64::INFINITY
+                } else {
+                    most.max(value.abs())
+                }
+            })
+    }
+
     /// Evaluate all devices on the grid. `None` where a model has no value.
     fn sample(&self, grid: &Grid, x: &[f64], into: &mut Sampled) -> Option<()> {
         let n = grid.samples;
@@ -779,16 +793,6 @@ impl Equations<'_, '_> {
             }
         }
     }
-}
-
-fn largest(values: &[f64]) -> f64 {
-    values.iter().fold(0_f64, |most, value| {
-        if value.is_nan() {
-            f64::INFINITY
-        } else {
-            most.max(value.abs())
-        }
-    })
 }
 
 impl<const D: usize> Problem<D> {
@@ -1018,6 +1022,11 @@ impl<const D: usize> Problem<D> {
         // Exact for cubic nonlinearities.
         let mut side = 4 * self.order + 1;
         let mut grid = Grid::new(&self.tones, self.order, side);
+        let entries = equations.pairs.len() * equations.modes * equations.modes;
+        if entries > 100_000_000 {
+            let message = "harmonic balance: too many tones for a circuit of this size";
+            return Err(NonlinearError::Source(message.into()));
+        }
         let mut solver = Solver {
             equations,
             matrix: equations.pattern()?,
@@ -1040,22 +1049,37 @@ impl<const D: usize> Problem<D> {
             // Not a multiple, so that a tone that folds onto another one moves elsewhere.
             side = 2 * side + 1;
             let finer = Grid::new(&self.tones, self.order, side);
-            equations
-                .sample(&finer, x, &mut solver.sampled)
-                .ok_or(MnaError::Arithmetic)?;
+            if equations.sample(&finer, x, &mut solver.sampled).is_none() {
+                // Between the coarser samples the wave lies beyond the range of a device.
+                if side > limit {
+                    return Err(NonlinearError::Convergence {
+                        iterations: solver.iterations,
+                    });
+                }
+                grid = finer;
+                x.clone_from(&start);
+                self.raise(&mut solver, &grid, [still, tones], x)?;
+                continue;
+            }
             let folded = equations.residual(&finer, x, &rhs, &solver.sampled);
             // The change of the solution that the finer grid asks for.
             let mut change = vec![0.; x.len()];
             solver.correction(&folded, &mut change);
-            let size = largest(x);
+            let size = equations.volts(x);
             let folded = if size > 0. {
-                largest(&change) / size
+                equations.volts(&change) / size
             } else {
                 0.
             };
-            // What finer grids do not lower is rounding. One may fail to by a symmetry.
-            stalls = if folded > 0.7 * least { stalls + 1 } else { 0 };
+            // Finer grids do not lower rounding. Before that, this can rise for a few of them.
+            let stalled = folded < 1e-11 && folded > 0.7 * least;
+            stalls = if stalled { stalls + 1 } else { 0 };
             let enough = folded <= tolerance || stalls == 2;
+            if side > limit && folded > 0.1 {
+                return Err(NonlinearError::Convergence {
+                    iterations: solver.iterations,
+                });
+            }
             if equations.pairs.is_empty() || enough || side > limit {
                 return Ok((solver.iterations, folded));
             }
@@ -1162,7 +1186,7 @@ impl Solver<'_, '_> {
                 self.factor = Some(factor);
             }
             self.correction(&residual, &mut step);
-            let size = largest(&step);
+            let size = equations.volts(&step);
             if !size.is_finite() {
                 return Ok(false);
             }
@@ -1174,8 +1198,8 @@ impl Solver<'_, '_> {
                     let found = equations.residual(grid, &next, rhs, &self.sampled);
                     self.correction(&found, &mut following);
                     // Rounding may keep the change from falling once it is this small.
-                    let floor = share * size <= 16. * f64::EPSILON * largest(&next);
-                    if floor || largest(&following) <= (1. - 0.25 * share) * size {
+                    let floor = share * size <= 16. * f64::EPSILON * equations.volts(&next);
+                    if floor || equations.volts(&following) <= (1. - 0.25 * share) * size {
                         break Some((next, found));
                     }
                 }
@@ -1189,7 +1213,7 @@ impl Solver<'_, '_> {
             };
             (*x, residual) = taken;
             let linear = equations.pairs.is_empty() && share == 1.;
-            if linear || size <= tolerance.max(16. * f64::EPSILON) * largest(x) {
+            if linear || size <= tolerance.max(16. * f64::EPSILON) * equations.volts(x) {
                 return Ok(true);
             }
         }
