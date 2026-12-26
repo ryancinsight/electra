@@ -216,6 +216,16 @@ fn every_load_that_the_resistances_allow_is_found() {
     let most = 25. / (4. * 12. * 0.1);
     assert_eq!(limit(0.98 * most), Ok(()));
     assert_eq!(limit(1.02 * most), Err(ConverterError::Duty));
+    // Dead times of 40 % of the period, in which the body diodes carry the current of a light load.
+    let mut idle = boost(1e-4);
+    idle.frequency = Frequency::from_base(1e6);
+    idle.inductance = Inductance::from_base(47e-6);
+    idle.rectifier = Rectifier::Synchronous {
+        switch: switch(0.05),
+        body: volt(0.7),
+        dead: Time::from_base(200e-9),
+    };
+    close(idle.steady().unwrap().delivered.into_base(), 1.2e-3, 1e-5);
     // Ratios, loads and inductors over several decades, with both rectifiers.
     let both = [
         Rectifier::Diode {

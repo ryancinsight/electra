@@ -308,22 +308,36 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let mut last = f64::INFINITY;
         // The closest state that is known to be periodic.
         let mut found = None;
+        // Number of periodic states in a row, and whether the last trial was a probe.
+        let mut still = 0;
+        let mut probe = false;
         for _ in 0..HALVINGS {
+            let probed = std::mem::take(&mut probe);
             let next = match (far, &found) {
-                // Just before the first periodic state the circuit moves, and straight to it.
-                (Some(far), Some((state, _))) if x == *state => far - PROBE * (far - near),
+                // Just before the first periodic state the circuit moves, and straight to it. If
+                // it does not, there are others on the way, and half of it can be free of them.
+                (Some(far), Some((state, _))) if x == *state => {
+                    probe = still == 1;
+                    far - if probe { PROBE } else { 0.5 } * (far - near)
+                }
                 (Some(far), _) => {
                     let newton = lap.step(&x).map(|step| x[0] + step[0]);
-                    let apart = |next: f64| (next - far).abs() > PROBE * (far - near).abs();
-                    if found.is_some() && x[0] == near && newton.is_some_and(|next| !apart(next)) {
-                        break;
+                    let meets = |next: f64| (next - far).abs() <= PROBE * (far - near).abs();
+                    if found.is_some() && x[0] == near && newton.is_some_and(meets) {
+                        if probed {
+                            break;
+                        }
+                        // From further away it can point beyond an event on the way.
+                        probe = true;
+                        far - PROBE * (far - near)
+                    } else {
+                        // Each step has to be shorter than half of the one before.
+                        let helps = |next: &f64| {
+                            (near.min(far)..near.max(far)).contains(next)
+                                && (next - x[0]).abs() < 0.5 * last
+                        };
+                        newton.filter(helps).unwrap_or(0.5 * (near + far))
                     }
-                    // Each step has to be shorter than half of the one before.
-                    let helps = |next: &f64| {
-                        (near.min(far)..near.max(far)).contains(next)
-                            && (next - x[0]).abs() < 0.5 * last
-                    };
-                    newton.filter(helps).unwrap_or(0.5 * (near + far))
                 }
                 // Go beyond the solution, further each time. A state that keeps every change has
                 // none.
@@ -353,8 +367,10 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 far = Some(next);
             }
             if closed {
+                still += 1;
                 found = Some((x, new));
             } else {
+                still = 0;
                 lap = new;
             }
         }

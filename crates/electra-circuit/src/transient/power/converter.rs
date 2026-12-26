@@ -218,9 +218,16 @@ impl Converter {
         let constant = self.output * self.capacitance / moved * self.frequency;
         // The states are the inductor current and, if it moves, the output voltage.
         if constant.into_base() > SLOW {
-            self.search::<1>(first)
-        } else {
-            self.search::<2>(first)
+            return self.search::<1>(first);
+        }
+        match self.search::<2>(first) {
+            // Long dead times move the duty cycle far from the first one. With a constant output
+            // the search is safe, and its duty cycle is close.
+            Err(ConverterError::Circuit(_)) => {
+                let held = self.search::<1>(first)?;
+                self.search::<2>(held.duty.into_base())
+            }
+            found => found,
         }
     }
 

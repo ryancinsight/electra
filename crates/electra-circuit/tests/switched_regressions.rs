@@ -407,6 +407,37 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
         );
     }
 
+    // Two unlike diodes, and a switch that limits its current: Newton's step from rest ends far
+    // beyond the voltage at which the first one, or the limit, lets go.
+    for k in 0..24_u32 {
+        let part = |n: u32, of: u32| f64::from((k / n) % of);
+        let mut net = SwitchedNetlist::new();
+        let [bus, node, out] = std::array::from_fn(|_| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let limited = part(1, 2) > 0.;
+        let gate = if limited {
+            net.limited_switch(bus, node, ohm(1.), amp(1.)).unwrap()
+        } else {
+            net.switch(bus, node, ohm(0.02)).unwrap()
+        };
+        let shunt = [100., 1e3, 1e5][part(2, 3) as usize];
+        net.resistor(node, GROUND, ohm(shunt)).unwrap();
+        net.diode(node, out, volt(0.4), ohm(0.1)).unwrap();
+        net.diode(node, out, volt(0.7), ohm(0.01)).unwrap();
+        net.capacitor(out, GROUND, farad([0.5e-6, 2.2e-6][part(6, 2) as usize]))
+            .unwrap();
+        let c = net.prepare::<1>().unwrap();
+        let on = [0.3e-6, 1.5e-6][part(12, 2) as usize];
+        let pattern = [(c.gates(&[gate]), sec(on)), (c.gates(&[]), sec(5e-6 - on))];
+        let orbit = c.periodic(&pattern, [0.]).unwrap();
+        let state = orbit.intervals()[0].start[0];
+        let end = settled(&c, &pattern, 0.);
+        assert!(
+            (state - end).abs() < 1e-6 * end,
+            "{k}: {state} is not {end}"
+        );
+    }
+
     // With a second diode to a lower and a higher level, from both sides and over many values.
     for k in 0..48_u32 {
         let part = |n: u32, of: u32| f64::from((k / n) % of);
