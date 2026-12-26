@@ -385,6 +385,34 @@ fn settled(circuit: &SwitchedCircuit<1>, pattern: &[(Conduction, Time)], start: 
 }
 
 #[test]
+fn a_capacitor_that_nothing_discharges_keeps_its_voltage() {
+    for k in 0..60_u32 {
+        let part = |n: u32, of: u32| f64::from((k / n) % of);
+        let mut net = SwitchedNetlist::new();
+        let [bus, node, out, open] = std::array::from_fn(|_| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        net.switch(bus, node, ohm(0.05)).unwrap();
+        net.resistor(node, out, ohm(0.416 + 1.7 * part(1, 5)))
+            .unwrap();
+        net.resistor(out, open, ohm(0.36)).unwrap();
+        net.capacitor(out, GROUND, farad(1e-9 * 10_f64.powf(part(5, 4))))
+            .unwrap();
+        let c = net.prepare::<1>().unwrap();
+        let pattern = [
+            (c.gates(&[]), sec(1.3e-6)),
+            (c.gates(&[]), sec(0.7e-6 + 1e-6 * part(20, 3))),
+        ];
+        let start = 18.485 + 0.37 * f64::from(k);
+        let orbit = c.periodic(&pattern, [start]).unwrap();
+        let state = orbit.intervals()[0].start[0];
+        assert!(
+            (state / start - 1.).abs() < 1e-9,
+            "{k}: {state} is not {start}"
+        );
+    }
+}
+
+#[test]
 fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
     // A diode charges a capacitor that nothing discharges, so every voltage above the peak comes
     // back as well. 12 V behind 1 ohm and across 1 kiloohm leave 11.988 V, less 0.5 V.

@@ -227,7 +227,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             lap => (start, lap?),
         };
-        if STATES == 1 && lap.closure > EXACT {
+        // Of a state that hardly moves only the rounding would tell a direction.
+        if STATES == 1 && lap.closure > CLOSED {
             (x, lap) = self.enclosed(pattern, x, lap)?;
         }
         let mut free = 1;
@@ -293,7 +294,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     /// that ends within a dead time.
     ///
     /// Beyond the first there can be more periodic states, such as every voltage of a capacitor
-    /// behind a diode that no longer conducts.
+    /// behind a diode that no longer conducts. A trial just before the state that was found tells
+    /// whether it is the first. A short stretch of others further back can be missed.
     fn enclosed(
         &mut self,
         pattern: &[(Conduction, Time)],
