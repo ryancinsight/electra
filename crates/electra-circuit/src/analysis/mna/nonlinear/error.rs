@@ -33,7 +33,7 @@ impl fmt::Display for NonlinearError {
             Self::DuplicateName(name) => write!(f, "duplicate element name {name}"),
             Self::Floating(node) => write!(f, "node {node} has no path to the reference"),
             Self::Convergence { iterations } => {
-                write!(f, "no operating point after {iterations} Newton iterations")
+                write!(f, "no solution after {iterations} Newton iterations")
             }
             Self::Linear(e) => e.fmt(f),
             Self::Point(value, e) => write!(f, "sweep failed at {value}: {e}"),

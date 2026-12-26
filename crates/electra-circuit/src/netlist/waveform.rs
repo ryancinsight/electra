@@ -731,6 +731,105 @@ impl Waveform {
         }
     }
 
+    /// The course that this waveform settles to, for an analysis in which all repeats after
+    /// `period` seconds, or why it does not repeat.
+    ///
+    /// A delay moves into the periods before t = 0. A frequency becomes the whole number of
+    /// cycles that it is next to. A pulse without a period, or a table that ends within the
+    /// period, repeats what it does there.
+    pub fn steady(&self, period: f64) -> Result<Self, &'static str> {
+        const APART: &str = "does not repeat after the period of the analysis";
+        let early = |delay: f64| delay - (delay / period).ceil() * period;
+        // Beyond this the last and the first value of a sine differ by a jump.
+        let near = |cycles: f64| (cycles - cycles.round()).abs() <= 1e-6 * cycles;
+        let whole = |frequency: f64| {
+            let cycles = frequency * period;
+            let count = cycles.round();
+            (frequency == 0. || (count > 0. && near(cycles)))
+                .then_some(count / period)
+                .ok_or(APART)
+        };
+        let whole_or_one = |frequency: Option<f64>| whole(frequency.unwrap_or(period.recip()));
+        let mut steady = self.clone();
+        match &mut steady {
+            Self::Sin {
+                amplitude,
+                frequency,
+                delay,
+                damping,
+                ..
+            } => {
+                if *amplitude != 0. {
+                    if *damping != 0. {
+                        return Err("decays, so it does not repeat");
+                    }
+                    *frequency = Some(whole_or_one(*frequency)?);
+                    *delay = early(*delay);
+                }
+            }
+            Self::Pulse {
+                off,
+                on,
+                delay,
+                period: own,
+                ..
+            } => {
+                if on != off {
+                    let cycles = period / own.unwrap_or(period);
+                    if cycles.round() < 1. || !near(cycles) {
+                        return Err(APART);
+                    }
+                    *own = Some(period / cycles.round());
+                    *delay = early(*delay);
+                }
+            }
+            Self::Exp {
+                initial, pulsed, ..
+            } => {
+                if initial != pulsed {
+                    return Err("does not repeat");
+                }
+            }
+            Self::Sffm {
+                amplitude,
+                carrier_frequency,
+                mod_index,
+                signal_frequency,
+                ..
+            } => {
+                if *amplitude != 0. {
+                    *carrier_frequency = Some(whole_or_one(*carrier_frequency)?);
+                    if *mod_index != 0. {
+                        *signal_frequency = Some(whole_or_one(*signal_frequency)?);
+                    }
+                }
+            }
+            Self::Am {
+                amplitude,
+                mod_frequency,
+                carrier_frequency,
+                delay,
+                ..
+            } => {
+                if *amplitude != 0. {
+                    *mod_frequency = whole(*mod_frequency)?;
+                    *carrier_frequency = whole(*carrier_frequency)?;
+                    *delay = early(*delay);
+                }
+            }
+            Self::Pwl { points } => {
+                let last = points.last().map_or((0., 0.), |point| *point);
+                let after = |(t, v): &(f64, f64)| *t > period * (1. + 1e-9) && *v != last.1;
+                let first_after = points.iter().position(|(t, _)| *t > period * (1. + 1e-9));
+                let before = first_after.and_then(|at| points.get(at.checked_sub(1)?));
+                if points.iter().any(after) || before.is_some_and(|(_, v)| *v != last.1) {
+                    return Err("goes on after the period of the analysis");
+                }
+            }
+        }
+        Ok(steady)
+    }
+
     /// Time from one pulse to the next, for a waveform that has one.
     pub fn period(&self) -> Option<f64> {
         match *self {

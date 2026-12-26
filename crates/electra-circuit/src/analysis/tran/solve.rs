@@ -19,7 +19,7 @@ use crate::{
 use std::{error::Error, fmt, sync::Arc};
 
 /// One reported instant of a transient run.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TranSample {
     /// The instant, measured from t = 0.
     pub time: Time,
@@ -79,7 +79,8 @@ pub struct Transient {
     pub step: Time,
     /// Samples from the spec's start time through its stop time. The one at t = 0 is the
     /// start, before any step of a source there. One at a later step of a source shows the
-    /// circuit just after it.
+    /// circuit just after it. In a circuit with devices, what dies out within about a
+    /// billionth of the longest step is partly or wholly over by then.
     pub samples: Vec<TranSample>,
     /// Largest physical KCL nodal current residual across all solved instants.
     pub residual_amperes: ElectricCurrent,

@@ -685,6 +685,24 @@ pub fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
         return Some(Vec::new());
     }
     balance(n, a);
+    // The iteration has fourth powers of the entries, which have to stay in the range.
+    let largest = a.iter().fold(0_f64, |most, v| most.max(v.abs()));
+    if !a.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if largest == 0. {
+        return Some(vec![Complex64::default(); n]);
+    }
+    // A power of two leaves the digits as they are.
+    let size = largest.log2().floor().min(1023.).exp2();
+    a.iter_mut().for_each(|v| *v /= size);
+    let mut found = scaled_eigenvalues(n, a)?;
+    found.iter_mut().for_each(|v| *v *= size);
+    Some(found)
+}
+
+/// Eigenvalues of a balanced matrix whose largest entry is between one and two.
+fn scaled_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
     // 1. Reduce A to upper Hessenberg form using Householder reflections.
     for k in 0..n.saturating_sub(2) {
         let mut norm_sq = 0.;

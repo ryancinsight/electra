@@ -66,6 +66,8 @@ pub(super) struct Stored<const N: usize> {
     pub grain: [f64; N],
     /// Derivatives of the charge on each terminal.
     pub slope: [[f64; N]; N],
+    /// Derivatives of the charge of each pair by the voltages of the terminals.
+    pub gradient: [[f64; N]; N],
 }
 
 impl<const N: usize> Stored<N> {
@@ -73,6 +75,7 @@ impl<const N: usize> Stored<N> {
         charge: [0.; N],
         grain: [0.; N],
         slope: [[0.; N]; N],
+        gradient: [[0.; N]; N],
     };
 
     /// Set the charge of one pair. Each control is a capacitance and the pair of terminals
@@ -91,6 +94,10 @@ impl<const N: usize> Stored<N> {
             (c * volts[*plus]).abs() + (c * volts[*minus]).abs()
         };
         self.grain[at] = charge.abs() + controls.iter().map(moved).sum::<f64>();
+        for ([plus, minus], c) in controls {
+            self.gradient[at][plus] += c;
+            self.gradient[at][minus] -= c;
+        }
         link(&mut self.slope, pair, controls);
     }
 

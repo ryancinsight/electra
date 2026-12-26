@@ -154,3 +154,26 @@ fn eigenvalues_do_not_depend_on_the_unit() {
         }
     }
 }
+
+/// Tiny and huge matrices have the eigenvalues of the ordinary one, times their size.
+#[test]
+fn real_eigenvalues_scale_with_the_matrix() {
+    use electra_ac::vector_fit::real_eigenvalues;
+    let matrix = [4., 1., 2., 0.5, 3., 1., 1., 0.25, 2.];
+    let sorted = |size: f64| {
+        let mut scaled = matrix.map(|v: f64| v * size);
+        let mut found = real_eigenvalues(3, &mut scaled).unwrap();
+        found.sort_by(|a, b| b.re.total_cmp(&a.re));
+        found
+    };
+    let known = sorted(1.);
+    for size in [1e-300, 1e-100, 1e-60, 1e100, 1e300] {
+        for (found, known) in sorted(size).iter().zip(&known) {
+            assert!((*found / size - known).norm() < 1e-12, "{size:e} {found:?}");
+        }
+    }
+    let found = real_eigenvalues(2, &mut [f64::MAX, 0., 0., 1.]).unwrap();
+    assert!(found.iter().any(|v| v.re == f64::MAX));
+    assert_eq!(real_eigenvalues(3, &mut [0.; 9]).unwrap().len(), 3);
+    assert!(real_eigenvalues(2, &mut [1., f64::NAN, 0., 1.]).is_none());
+}
