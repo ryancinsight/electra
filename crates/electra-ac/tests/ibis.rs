@@ -110,7 +110,7 @@ fn units_references_and_corners_follow_the_specification() {
 
 #[test]
 fn emitter_coupled_logic_pulls_down_from_the_supply() {
-    let text = "[IBIS Ver] 5.0\n[Model] A\nModel_type Output_ECL\n[Voltage Range] 5V NA NA\n\
+    let text = "[IBIS Ver] 5.0\n[Model] A\nModel_type Output_ECL\n[Voltage Range] 5V NA NA\n[Pulldown Reference] -5V NA NA\n\
                 [Pulldown]\n0 0 NA NA\n1.7 -5mA NA NA\n2 -10mA NA NA\n2 -10mA NA NA\n\
                 [Ramp]\ndV/dt_r 1/1n NA/NA NA\n[End]\n";
     let model = &IbisFile::parse(text).unwrap().models[0];
@@ -156,8 +156,17 @@ fn what_cannot_be_read_is_an_error_with_its_line() {
             "twice",
         ),
         ("[Pulldown] 0 1 2 3", "next line"),
-        ("[Pulldown]\n1 20mA NA NA", "two rows"),
-        ("[Pulldown]\n1 20mA NA NA\n1 30mA NA NA", "two rows"),
+        (
+            "[Pulldown]\n-1 NA -1 NA\n0 0 0 NA\n1 NA 1 NA",
+            "two voltages",
+        ),
+        ("[Pulldown]\n[Pullup]\n0 0 0 0\n1 1 1 1", "without rows"),
+        (
+            "[Ramp]\ndV/dt_r 1/1 NA NA\n[Ramp]\ndV/dt_r 1/1 NA NA",
+            "twice",
+        ),
+        ("[Pulldown]\n1 20mA NA NA", "two voltages"),
+        ("[Pulldown]\n1 20mA NA NA\n1 30mA NA NA", "two voltages"),
     ];
     for (body, part) in cases {
         let error = IbisFile::parse(&format!("[IBIS Ver] 5.0\n[Model] A\n{body}\n[End]\n"));

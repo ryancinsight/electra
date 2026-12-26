@@ -31,6 +31,15 @@ pub struct IbisTriple {
 }
 
 impl IbisTriple {
+    /// Value of the corner itself.
+    fn own(self, corner: IbisCorner) -> Option<f64> {
+        match corner {
+            IbisCorner::Typ => self.typ,
+            IbisCorner::Min => self.min,
+            IbisCorner::Max => self.max,
+        }
+    }
+
     /// Retrieve the selected corner value, falling back to `typ` if `min`/`max` is `NA`.
     #[must_use]
     pub fn get(self, corner: IbisCorner) -> Option<f64> {
@@ -50,25 +59,30 @@ pub struct IbisTable {
 }
 
 impl IbisTable {
+    /// Whether `corner` has values of its own at two voltages or more.
+    fn covers(&self, corner: IbisCorner) -> bool {
+        let rows = self.entries.iter();
+        let mut volts = rows
+            .filter(|(_, t)| t.own(corner).is_some())
+            .map(|(v, _)| *v);
+        volts
+            .next()
+            .is_some_and(|first| volts.any(|volts| volts != first))
+    }
+
     /// Evaluate current at the table's own `voltage` using linear interpolation and endpoint
     /// extrapolation.
     ///
-    /// Rows with `NA` for `corner` are passed over. A corner without any number has the values
-    /// of [`IbisCorner::Typ`].
+    /// Rows with `NA` for `corner` are passed over. A corner without numbers at two
+    /// voltages has the values of [`IbisCorner::Typ`].
     #[must_use]
     pub fn eval(&self, corner: IbisCorner, voltage: ElectricPotential) -> Option<ElectricCurrent> {
-        let own = |triple: &IbisTriple, corner| match corner {
-            IbisCorner::Typ => triple.typ,
-            IbisCorner::Min => triple.min,
-            IbisCorner::Max => triple.max,
-        };
-        let present = |corner| self.entries.iter().any(|(_, t)| own(t, corner).is_some());
-        let corner = if present(corner) {
+        let corner = if self.covers(corner) {
             corner
         } else {
             IbisCorner::Typ
         };
-        let point = |(v, t): &(f64, IbisTriple)| own(t, corner).map(|current| (*v, current));
+        let point = |(v, t): &(f64, IbisTriple)| t.own(corner).map(|current| (*v, current));
         let x = voltage.into_base();
         // The two nearest points, one on each side of the voltage except at the ends.
         let place = self.entries.partition_point(|&(v, _)| v < x);
@@ -176,10 +190,10 @@ impl IbisModel {
         corner: IbisCorner,
         voltage: ElectricPotential,
     ) -> Option<ElectricCurrent> {
-        // The low state of emitter coupled logic also comes from the supply.
+        // The low state of emitter coupled logic comes from the same rail as the high one.
         let kind = self.model_type.to_ascii_lowercase();
         if kind.split('_').any(|part| part == "ecl") {
-            self.below_supply(&self.pulldown, self.pulldown_reference, corner, voltage)
+            self.below_supply(&self.pulldown, self.pullup_reference, corner, voltage)
         } else {
             Self::above_ground(&self.pulldown, self.pulldown_reference, corner, voltage)
         }
@@ -438,11 +452,10 @@ impl IbisFile {
             &mut model.power_clamp,
         ] {
             table.entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let [first, last] = [table.entries.first(), table.entries.last()];
-            if first.zip(last).is_some_and(|(a, b)| a.0 == b.0) {
-                let name = &model.name;
+            if !table.entries.is_empty() && !table.covers(IbisCorner::Typ) {
                 return Err(format!(
-                    "a table of '{name}' needs two rows or more with different voltages"
+                    "a table of '{}' needs typical values at two voltages or more",
+                    model.name
                 ));
             }
         }
@@ -528,6 +541,12 @@ impl IbisFile {
         current: &mut Option<IbisModel>,
         section: &mut Section,
     ) -> Result<bool, String> {
+        if let (Section::Table(table), Some(model)) = (*section, current.as_mut())
+            && table(model).entries.is_empty()
+            && key != "comment char"
+        {
+            return Err(format!("[{key}] follows a table without rows"));
+        }
         match key {
             "ibis ver" => value.clone_into(&mut self.version),
             "comment char" => {
@@ -586,6 +605,9 @@ impl IbisFile {
                     "pulldown reference" => reference(&mut model.pulldown_reference)?,
                     "power clamp reference" => reference(&mut model.power_clamp_reference)?,
                     "gnd clamp reference" => reference(&mut model.gnd_clamp_reference)?,
+                    "ramp" if model.ramp.is_some() => {
+                        return Err(format!("[Ramp] is there twice in '{}'", model.name));
+                    }
                     "ramp" => *section = Section::Ramp,
                     other => model.ignored.push(other.to_owned()),
                 }
