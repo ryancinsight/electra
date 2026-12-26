@@ -277,6 +277,32 @@ fn many_cursors_and_absurd_sizes_end_soon() {
 }
 
 #[test]
+fn thousands_of_cursors_approach_a_normal_distribution() {
+    // The tail of 4000 bits of a high pass is a sum of many small parts.
+    let mut model = single_pole(1e6);
+    model.residues[0] = -model.residues[0];
+    model.constant = 1.;
+    let height = |post| {
+        let spec = spec(0.01, 1e-12, 16, [2, post]);
+        let eye = analyze_rational_channel(&model, &spec).unwrap();
+        eye.statistical_height.into_base()
+    };
+    for post in [1000, 1100, 4000] {
+        // Each cursor is half of 1e-3 exp(-1e-3 k), so their variance sums to this.
+        let variance: f64 = (0..post)
+            .map(|k| (5e-4 * (-1e-3 * k as f64).exp()).powi(2))
+            .sum();
+        let sigma = (variance + 1e-4).sqrt();
+        let exact = 1. - 2. * 7.034_483_825_301_132 * sigma;
+        assert!(
+            (height(post) - exact).abs() < 2e-3,
+            "{post} {} {exact}",
+            height(post)
+        );
+    }
+}
+
+#[test]
 fn zeros_around_the_samples_change_nothing() {
     let dt = Time::from_base(0.25e-9);
     let spec = spec(0., 1e-9, 4, [1, 1]);

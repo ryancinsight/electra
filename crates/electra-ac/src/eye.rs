@@ -41,7 +41,7 @@ pub struct EyeMetrics {
     /// Distance of the contours at which a sent one, or a sent zero, is misread with the
     /// probability `target_ber`. Threshold errors of both together give half that rate each.
     pub statistical_height: ElectricPotential,
-    /// Largest interference of the bits beyond the cursors of the [`EyeSpec`], which the
+    /// Bound of the interference of the bits beyond the cursors of the [`EyeSpec`], which the
     /// heights and the width leave out. For a pulse response that is given, it has only the
     /// samples of this.
     pub omitted_interference: ElectricPotential,
@@ -58,6 +58,8 @@ pub enum EyeError {
     InvalidSpec,
     /// Empty or insufficient pulse response buffer.
     InsufficientSamples,
+    /// The response of the channel to a bit is too long, or has too many reflections, to compute.
+    TooLong,
     /// The pulse response has a sample that is not finite.
     NonFinitePulse,
     /// The response of the channel to a bit does not settle or is not finite.
@@ -69,6 +71,7 @@ impl fmt::Display for EyeError {
         f.write_str(match self {
             Self::InvalidSpec => "invalid eye-diagram analysis specification",
             Self::InsufficientSamples => "insufficient pulse-response samples",
+            Self::TooLong => "response of the channel to a bit is too long to compute",
             Self::NonFinitePulse => "pulse response has a sample that is not finite",
             Self::UnsettledChannel => "response of the channel to a bit does not settle",
         })
@@ -136,7 +139,8 @@ impl Interference {
                     Some(last) if x - start <= if levels.len() > 512 { cell } else { 0. } => {
                         let total = last[1] + p;
                         let gap = x - last[0];
-                        let share = p / total;
+                        // The outermost levels of a thousand bits have no probability left.
+                        let share = if total > 0. { p / total } else { 0.5 };
                         last[2] += share * (v - last[2]) + share * (1. - share) * gap * gap;
                         last[0] += share * gap;
                         last[1] = total;
@@ -385,7 +389,7 @@ pub fn analyze_rational_channel(
             break;
         }
         if pulse.len() > LONGEST {
-            return Err(EyeError::InsufficientSamples);
+            return Err(EyeError::TooLong);
         }
     }
     let rest = spec.post_cursors.saturating_add(8).saturating_mul(spu);
@@ -431,7 +435,7 @@ pub fn analyze_line_channel(
     let samples = (response.settling() / dt).ceil() + bits * spu as f64;
     // The work is at most this for each sample.
     if samples.is_nan() || samples * response.work(samples * dt).max(16.) > 16. * LONGEST as f64 {
-        return Err(EyeError::InsufficientSamples);
+        return Err(EyeError::TooLong);
     }
     let steps = (0..samples as usize).map(|i| response.at(i as f64 * dt));
     let mut pulse: Vec<f64> = steps.collect();
