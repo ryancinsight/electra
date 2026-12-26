@@ -1,14 +1,15 @@
 //! Statistical NRZ eye-diagram and BER vertical-bathtub channel analyzer.
 //!
-//! Computes Peak Distortion Analysis (worst-case ISI), exact discrete PDF convolution of
-//! pre/post ISI cursors with Gaussian noise tails, statistical eye height at a target BER,
-//! and horizontal eye width across one UI.
+//! Computes Peak Distortion Analysis (worst-case ISI), the distribution of the pre/post ISI
+//! cursors for random bits with Gaussian noise, statistical eye height at a target BER, and
+//! horizontal eye width across one UI.
 use crate::{
     Complex64, Dimensionless, ElectricPotential, ElectricalImpedance, Frequency, Time,
     interconnect::Line, vector_fit::RationalModel,
 };
+use eunomia::FloatElement;
 use std::error::Error;
-use std::f64::consts::{SQRT_2, TAU};
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt;
 
 /// Specification for statistical eye-diagram and BER evaluation.
@@ -37,9 +38,14 @@ pub struct EyeMetrics {
     pub main_cursor: ElectricPotential,
     /// Worst-case Peak Distortion Analysis eye height (`max(0, swing * (h_0 - Σ|h_k|))`).
     pub worst_case_height: ElectricPotential,
-    /// Statistical eye height opening at `target_ber`.
+    /// Distance of the contours at which a sent one, or a sent zero, is misread with the
+    /// probability `target_ber`. Threshold errors of both together give half that rate each.
     pub statistical_height: ElectricPotential,
-    /// Contiguous horizontal eye opening at `target_ber`.
+    /// Bound of the interference of the bits beyond the cursors of the [`EyeSpec`], which the
+    /// heights and the width leave out. For a pulse response that is given, it has only the
+    /// samples of this.
+    pub omitted_interference: ElectricPotential,
+    /// Time around the peak in which the contours do not meet, at most one bit.
     pub eye_width: Time,
     /// Sampled vertical bathtub curve `(threshold_voltage, ber)` across the eye opening.
     pub vertical_bathtub: Vec<(ElectricPotential, f64)>,
@@ -52,6 +58,12 @@ pub enum EyeError {
     InvalidSpec,
     /// Empty or insufficient pulse response buffer.
     InsufficientSamples,
+    /// The response of the channel to a bit is too long, or has too many reflections, to compute.
+    TooLong,
+    /// The pulse response has a sample that is not finite.
+    NonFinitePulse,
+    /// The response of the channel to a bit does not settle or is not finite.
+    UnsettledChannel,
 }
 
 impl fmt::Display for EyeError {
@@ -59,29 +71,14 @@ impl fmt::Display for EyeError {
         f.write_str(match self {
             Self::InvalidSpec => "invalid eye-diagram analysis specification",
             Self::InsufficientSamples => "insufficient pulse-response samples",
+            Self::TooLong => "response of the channel to a bit is too long to compute",
+            Self::NonFinitePulse => "pulse response has a sample that is not finite",
+            Self::UnsettledChannel => "response of the channel to a bit does not settle",
         })
     }
 }
 
 impl Error for EyeError {}
-
-/// Complementary error function `erfc(x)` using Abramowitz & Stegun 7.1.26 (error `< 1.5e-7`).
-fn erfc_approx(x: f64) -> f64 {
-    if x < 0. {
-        return 2. - erfc_approx(-x);
-    }
-    let t = 1. / (1. + 0.327_591_1 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    (poly * (-x * x).exp()).clamp(0., 2.)
-}
-
-/// Gaussian tail probability `P(Z > z) = 0.5 * erfc(z / sqrt(2))`.
-fn q_func(z: f64) -> f64 {
-    0.5 * erfc_approx(z / SQRT_2)
-}
 
 fn validate_spec(spec: &EyeSpec) -> Result<(), EyeError> {
     let br = spec.bit_rate.into_base();
@@ -97,273 +94,353 @@ fn validate_spec(spec: &EyeSpec) -> Result<(), EyeError> {
         && ber.is_finite()
         && ber > 0.
         && ber < 0.5
-        && spec.samples_per_ui >= 4)
+        && (4..=LONGEST).contains(&spec.samples_per_ui))
     {
         return Err(EyeError::InvalidSpec);
     }
     Ok(())
 }
 
-/// Evaluate eye opening and vertical BER bathtub from a discrete NRZ UI pulse response `pulse`.
+/// Distribution of the intersymbol interference: positions with their probability and the
+/// variance of what was joined there, in ascending order.
+struct Interference {
+    levels: Vec<[f64; 3]>,
+    /// Probability of all levels before each one, and of all.
+    below: Vec<f64>,
+}
+
+impl Interference {
+    /// Every tap adds or takes its value with even odds.
+    fn new(taps: &[f64], sigma: f64) -> Self {
+        // Small ones first, while there are few levels.
+        let mut taps = taps.to_vec();
+        taps.sort_by(f64::total_cmp);
+        let range: f64 = 2. * taps.iter().sum::<f64>();
+        // Levels this close to each other are joined, which keeps their mean and variance.
+        let cell = (sigma / 16.).max(range / 65_536.);
+        let mut levels = vec![[0., 1., 0.]];
+        for tap in taps {
+            let mut next: Vec<[f64; 3]> = Vec::with_capacity(2 * levels.len());
+            let shifted = |shift: f64| {
+                let half = move |&[x, p, v]: &[f64; 3]| [x + shift, 0.5 * p, v];
+                levels.iter().map(half).peekable()
+            };
+            let (mut low, mut high) = (shifted(-tap), shifted(tap));
+            let mut start = f64::NEG_INFINITY;
+            loop {
+                let first = match (low.peek(), high.peek()) {
+                    (Some(a), Some(b)) if a[0] <= b[0] => low.next(),
+                    (Some(_), None) => low.next(),
+                    _ => high.next(),
+                };
+                let Some([x, p, v]) = first else { break };
+                match next.last_mut() {
+                    // Few levels need no joining, unless they are the same.
+                    Some(last) if x - start <= if levels.len() > 512 { cell } else { 0. } => {
+                        let total = last[1] + p;
+                        let gap = x - last[0];
+                        // The outermost levels of a thousand bits have no probability left.
+                        let share = if total > 0. { p / total } else { 0.5 };
+                        last[2] += share * (v - last[2]) + share * (1. - share) * gap * gap;
+                        last[0] += share * gap;
+                        last[1] = total;
+                    }
+                    _ => {
+                        start = x;
+                        next.push([x, p, v]);
+                    }
+                }
+            }
+            levels = next;
+        }
+        let mut below = Vec::with_capacity(levels.len() + 1);
+        let mut sum = 0.;
+        below.push(sum);
+        for level in &levels {
+            sum += level[1];
+            below.push(sum);
+        }
+        Self { levels, below }
+    }
+
+    /// Probability that `main` with interference and noise lies below `threshold`.
+    fn error_rate(&self, main: f64, sigma: f64, threshold: f64) -> f64 {
+        let before = |x: f64| self.levels.partition_point(|level| main + level[0] <= x);
+        if sigma == 0. {
+            return self.below[before(threshold)].min(1.);
+        }
+        // Beyond this the tail of the noise is no number.
+        let reach = 40. * sigma;
+        let [from, to] = [threshold - reach, threshold + reach].map(before);
+        let tail = |&[x, p, variance]: &[f64; 3]| {
+            let deviation = (sigma * sigma + variance).sqrt();
+            let distance = (main + x - threshold) / deviation;
+            p * 0.5 * FloatElement::erfc(distance * FRAC_1_SQRT_2)
+        };
+        let near: f64 = self.levels[from..to].iter().map(tail).sum();
+        (self.below[from] + near).min(1.)
+    }
+
+    /// Threshold at which the error rate reaches `target`.
+    fn contour(&self, main: f64, sigma: f64, target: f64) -> f64 {
+        let first = self.levels.first().map_or(0., |level| level[0]);
+        let reach = 40. * sigma - first;
+        let (mut low, mut high) = (main - reach, main + reach);
+        for _ in 0..80 {
+            let middle = 0.5 * (low + high);
+            if middle <= low || middle >= high {
+                break;
+            }
+            if self.error_rate(main, sigma, middle) <= target {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+}
+
+/// Evaluate eye opening and vertical BER bathtub from the response `pulse` to a single bit of
+/// one volt, sampled each `dt`, with `samples_per_ui` samples per bit.
+///
+/// The bit is taken where the response is largest. Samples outside `pulse` count as zero.
 pub fn analyze_pulse_response(
     pulse: &[f64],
     dt: Time,
     spec: &EyeSpec,
 ) -> Result<EyeMetrics, EyeError> {
+    analyze(pulse, dt.into_base(), spec, |_| 0.)
+}
+
+/// Evaluate a pulse response. `beyond` gives the sum of the magnitudes at the sample with this
+/// place, which lies after the end, and at the same phase of all later bits.
+fn analyze(
+    pulse: &[f64],
+    dt: f64,
+    spec: &EyeSpec,
+    beyond: impl Fn(usize) -> f64,
+) -> Result<EyeMetrics, EyeError> {
     validate_spec(spec)?;
-    let dt_s = dt.into_base();
-    if !(dt_s.is_finite() && dt_s > 0.) {
+    let spu = spec.samples_per_ui;
+    // The samples of one bit take the time of one bit.
+    let bits = dt * spu as f64 * spec.bit_rate.into_base();
+    if !(dt > 0. && (bits - 1.).abs() < 1e-6) {
         return Err(EyeError::InvalidSpec);
     }
-    if pulse.len() < spec.samples_per_ui {
+    if pulse.len() < spu {
         return Err(EyeError::InsufficientSamples);
     }
-    let spu = spec.samples_per_ui;
-    let swing = spec.swing.into_base();
-    let sigma = spec.rms_noise.into_base();
-    let target_ber = spec.target_ber.into_base();
-
-    let (peak_idx, &h0) = pulse
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-        .ok_or(EyeError::InsufficientSamples)?;
-    let h_peak = h0.abs();
-    if h_peak == 0. {
-        return Ok(EyeMetrics {
-            main_cursor: ElectricPotential::from_base(0.),
-            worst_case_height: ElectricPotential::from_base(0.),
-            statistical_height: ElectricPotential::from_base(0.),
-            eye_width: Time::from_base(0.),
-            vertical_bathtub: Vec::new(),
-        });
+    if !pulse.iter().all(|value| value.is_finite()) {
+        return Err(EyeError::NonFinitePulse);
     }
-
-    let extract_taps = |center: usize| -> (f64, Vec<f64>) {
-        let main = pulse[center].abs();
-        let mut isi = Vec::new();
-        for k in 1..=spec.pre_cursors {
-            if let Some(i) = center.checked_sub(k * spu) {
-                let v = pulse[i].abs();
-                if v > 1e-12 * h_peak {
-                    isi.push(v);
-                }
-            }
-        }
-        for k in 1..=spec.post_cursors {
-            let i = center + k * spu;
-            if i < pulse.len() {
-                let v = pulse[i].abs();
-                if v > 1e-12 * h_peak {
-                    isi.push(v);
-                }
-            }
-        }
-        (main, isi)
-    };
-
-    let (main_val, isi_taps) = extract_taps(peak_idx);
-    let isi_sum: f64 = isi_taps.iter().sum();
-    let pda_height = (swing * (main_val - isi_sum)).max(0.);
-
-    // Exact discrete ISI PDF via histogram convolution on a fine symmetric grid.
-    let v_half = 0.5 * swing * (main_val + isi_sum) + 6. * sigma.max(1e-6 * swing);
-    let n_bins = 256usize;
-    let eval_stat_height = |main: f64, taps: &[f64]| -> (f64, Vec<(f64, f64)>) {
-        let mut isi_pdf = vec![0.0_f64; 2 * n_bins + 1];
-        let dv = v_half / (n_bins as f64);
-        isi_pdf[n_bins] = 1.;
-        for &tap in taps {
-            let shift = ((0.5 * swing * tap) / dv).round() as usize;
-            let mut next = vec![0.0_f64; 2 * n_bins + 1];
-            for (i, &p) in isi_pdf.iter().enumerate() {
-                if p == 0. {
-                    continue;
-                }
-                let lo = i.saturating_sub(shift);
-                let hi = (i + shift).min(2 * n_bins);
-                next[lo] += 0.5 * p;
-                next[hi] += 0.5 * p;
-            }
-            isi_pdf = next;
-        }
-        let mu_1 = 0.5 * swing * main;
-        let ber_at = |v: f64| -> f64 {
-            let mut err = 0.;
-            for (i, &p) in isi_pdf.iter().enumerate() {
-                if p == 0. {
-                    continue;
-                }
-                let isi_v = (i as isize - n_bins as isize) as f64 * dv;
-                let sample = mu_1 + isi_v;
-                let q = if sigma > 0. {
-                    q_func((sample - v) / sigma)
-                } else if v >= sample {
-                    1.
-                } else {
-                    0.
-                };
-                err += p * q;
-            }
-            err.clamp(0., 1.)
-        };
-        let mut bathtub = Vec::with_capacity(33);
-        for s in 0..=32 {
-            let v = -0.5 * swing * main + swing * main * (s as f64) / 32.;
-            // Symmetric NRZ eye BER at threshold v is 0.5*(ber(v) + ber(-v)).
-            bathtub.push((v, 0.5 * (ber_at(v) + ber_at(-v))));
-        }
-        // Bisect positive threshold v in [0, 0.5*swing*main] where ber_at(v) == target_ber.
-        let mut lo = 0.;
-        let mut hi = mu_1;
-        let height = if ber_at(0.) >= target_ber {
-            0.
-        } else {
-            for _ in 0..48 {
-                let mid = 0.5 * (lo + hi);
-                if ber_at(mid) <= target_ber {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            2. * lo
-        };
-        (height, bathtub)
-    };
-
-    let (stat_h, raw_bathtub) = eval_stat_height(main_val, &isi_taps);
-    let vertical_bathtub = raw_bathtub
-        .into_iter()
-        .map(|(v, b)| (ElectricPotential::from_base(v), b))
+    // Zeros around the samples, where the eye can close.
+    let around = std::iter::repeat_n(0., spu);
+    let pulse: Vec<f64> = around
+        .clone()
+        .chain(pulse.iter().copied())
+        .chain(around)
         .collect();
-
-    // Scan all sampling phases modulo one UI to find the optimal eye center and horizontal width.
-    let mut open_phase = vec![false; spu];
-    let mut best_stat_h = stat_h;
-    for (phase, is_open) in open_phase.iter_mut().enumerate() {
-        let mut idx = phase;
-        let mut best_idx = phase;
-        while idx < pulse.len() {
-            if pulse[idx].abs() > pulse[best_idx].abs() {
-                best_idx = idx;
-            }
-            idx += spu;
-        }
-        let (m, taps) = extract_taps(best_idx);
-        let (h, _) = eval_stat_height(m, &taps);
-        if h > 0. {
-            *is_open = true;
-            if h > best_stat_h {
-                best_stat_h = h;
-            }
-        }
-    }
-    let mut max_run = 0usize;
-    let mut cur_run = 0usize;
-    // Double scan handles an open eye spanning across phase wrap boundary 0 / spu.
-    for i in 0..(2 * spu) {
-        if open_phase[i % spu] {
-            cur_run += 1;
-            max_run = max_run.max(cur_run);
+    let sigma = spec.rms_noise.into_base();
+    let target = spec.target_ber.into_base();
+    let larger = |best: usize, i: usize| {
+        if pulse[i].abs() > pulse[best].abs() {
+            i
         } else {
-            cur_run = 0;
+            best
         }
-    }
-    let eye_width_s = (max_run.min(spu) as f64) * dt_s;
+    };
+    let peak = (0..pulse.len()).fold(0, larger);
+    // Half the distance of the levels of a bit, positive for the bit at the peak.
+    let half = (0.5 * spec.swing.into_base()).copysign(pulse[peak]);
 
+    // Levels of the bit at `center`, and of its neighbours in and beyond the cursors.
+    let cursors = |center: usize| {
+        let main = half * pulse[center];
+        let (mut taps, mut omitted) = (Vec::new(), 0.);
+        let phase = center % spu;
+        for (i, value) in pulse.iter().enumerate().skip(phase).step_by(spu) {
+            let level = (half * value).abs();
+            let limit = if i < center {
+                spec.pre_cursors
+            } else {
+                spec.post_cursors
+            };
+            if i == center || level == 0. {
+                continue;
+            }
+            if i.abs_diff(center) / spu <= limit {
+                taps.push(level);
+            } else {
+                omitted += level;
+            }
+        }
+        (main, taps, omitted)
+    };
+    // Distance at which the noise alone gives the target.
+    let quantile = Interference::new(&[], sigma).contour(0., sigma, target);
+    let margin = |center: usize| {
+        let (main, taps, _) = cursors(center);
+        Interference::new(&taps, sigma).contour(main, sigma, target)
+    };
+
+    let (main, taps, mut omitted) = cursors(peak);
+    // The last place of this phase is among the zeros after the end.
+    let after = peak + (pulse.len() - 1 - peak) / spu * spu;
+    omitted += half.abs() * beyond(after - spu);
+    let interference = Interference::new(&taps, sigma);
+    let opening = interference.contour(main, sigma, target);
+    let error_rate = |threshold: f64| interference.error_rate(main, sigma, threshold);
+    let vertical_bathtub = (0..=32).map(|step| {
+        let threshold = main * (f64::from(step) / 16. - 1.);
+        // Ones below the threshold and, by symmetry, zeros above it.
+        let rate = 0.5 * (error_rate(threshold) + error_rate(-threshold));
+        (ElectricPotential::from_base(threshold), rate)
+    });
+
+    // Samples from the peak to where the contours meet, at most one bit away.
+    let side = |step: isize| {
+        for distance in 1..=spu {
+            let center = peak.checked_add_signed(step * distance as isize);
+            let Some(center) = center.filter(|&center| center < pulse.len()) else {
+                return (distance - 1) as f64;
+            };
+            // The eye is surely open if the noise does not close it for the worst bits.
+            let (main, taps, _) = cursors(center);
+            if main - taps.iter().sum::<f64>() + quantile > 0. {
+                continue;
+            }
+            let next = margin(center);
+            if next <= 0. {
+                let last = margin((center as isize - step) as usize);
+                return (distance - 1) as f64 + last / (last - next);
+            }
+        }
+        spu as f64
+    };
+    let width = if opening > 0. {
+        (side(-1) + side(1)).min(spu as f64)
+    } else {
+        0.
+    };
+
+    let volts = ElectricPotential::from_base;
     Ok(EyeMetrics {
-        main_cursor: ElectricPotential::from_base(swing * main_val),
-        worst_case_height: ElectricPotential::from_base(pda_height),
-        statistical_height: ElectricPotential::from_base(stat_h),
-        eye_width: Time::from_base(eye_width_s),
-        vertical_bathtub,
+        main_cursor: volts(2. * main),
+        worst_case_height: volts((2. * (main - taps.iter().sum::<f64>())).max(0.)),
+        statistical_height: volts((2. * opening).max(0.)),
+        omitted_interference: volts(2. * omitted),
+        eye_width: Time::from_base(width * dt),
+        vertical_bathtub: vertical_bathtub.collect(),
     })
 }
 
-/// Evaluate eye opening directly from a stable [`RationalModel`] using exact closed-form
-/// step/UI-pulse response `p(t) = u(t) - u(t - UI)`.
+/// Longest pulse response that the channels below compute.
+const LONGEST: usize = 1 << 22;
+
+/// Evaluate eye opening directly from a stable [`RationalModel`] using the closed form of its
+/// response to a rectangular bit.
+///
+/// # Errors
+/// [`EyeError::UnsettledChannel`] if a pole does not decay or if the model has a proportional
+/// term, whose response to a bit is not finite.
 pub fn analyze_rational_channel(
     model: &RationalModel,
     spec: &EyeSpec,
 ) -> Result<EyeMetrics, EyeError> {
     validate_spec(spec)?;
+    if !model.is_stable() || model.proportional != 0. {
+        return Err(EyeError::UnsettledChannel);
+    }
     let ui = spec.bit_rate.into_base().recip();
     let spu = spec.samples_per_ui;
-    let dt = ui / (spu as f64);
-    let total_uis = spec.pre_cursors + spec.post_cursors + 8;
-    let n = total_uis * spu;
-
-    let step = |t: f64| -> f64 {
-        if t < 0. {
-            return 0.;
+    let dt = ui / spu as f64;
+    // During the bit a term is r/p (exp(p t) - 1), and later r/p (1 - exp(-p ui)) exp(p t).
+    let gains = model.poles.iter().zip(&model.residues);
+    let gains = gains.map(|(&p, &r)| (p, r / p, r / p * -(p * ui).exp_m1()));
+    let gains: Vec<_> = gains.collect();
+    let response = |t: f64| -> f64 {
+        if t < ui {
+            let term = |&(p, rise, _): &(Complex64, Complex64, _)| (rise * (p * t).exp_m1()).re;
+            model.constant + gains.iter().map(term).sum::<f64>()
+        } else {
+            let term = |&(p, _, fall): &(Complex64, _, Complex64)| fall * (p * (t - ui)).exp();
+            -gains.iter().map(|gain| term(gain).re).sum::<f64>()
         }
-        let mut s = model.constant;
-        for (&p, &r) in model.poles.iter().zip(&model.residues) {
-            if p.re.hypot(p.im) > 0. {
-                let term = (r / p) * ((p * t).exp() - Complex64::new(1., 0.));
-                s += term.re;
-            }
-        }
-        s
     };
-
-    let mut pulse = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = (i as f64) * dt;
-        pulse.push(step(t) - step(t - ui));
+    // Once no later sample can exceed the peak, its neighbours complete the response.
+    let bound = |t: f64| -> f64 {
+        let term =
+            |&(p, _, fall): &(Complex64, _, Complex64)| fall.norm() * (p.re * (t - ui)).exp();
+        gains.iter().map(term).sum()
+    };
+    let mut pulse = Vec::new();
+    let (mut peak, mut bits) = (0_f64, 0);
+    loop {
+        let found = pulse.len();
+        for i in found..found + spu {
+            // The phase within a bit is exact, so that edges fall on samples.
+            let value = response(bits as f64 * ui + (i - found) as f64 * dt);
+            peak = peak.max(value.abs());
+            pulse.push(value);
+        }
+        bits += 1;
+        if bound(bits as f64 * ui) <= peak {
+            break;
+        }
+        if pulse.len() > LONGEST {
+            return Err(EyeError::TooLong);
+        }
     }
-    analyze_pulse_response(&pulse, Time::from_base(dt), spec)
+    let rest = spec.post_cursors.saturating_add(8).saturating_mul(spu);
+    if rest > LONGEST {
+        return Err(EyeError::InvalidSpec);
+    }
+    let from = pulse.len();
+    pulse.extend((0..rest).map(|i| {
+        let i = from + i;
+        response((i / spu) as f64 * ui + (i % spu) as f64 * dt)
+    }));
+    // What later bits still get: some of them one by one, and a bound for the others.
+    let beyond = |first: usize| {
+        let time = |bit: usize| (first / spu + bit) as f64 * ui + (first % spu) as f64 * dt;
+        let own: f64 = (0..4096).map(|bit| response(time(bit)).abs()).sum();
+        let term = |&(p, _, fall): &(Complex64, _, Complex64)| {
+            fall.norm() * (p.re * (time(4096) - ui)).exp() / -(p.re * ui).exp_m1()
+        };
+        own + gains.iter().map(term).sum::<f64>()
+    };
+    analyze(&pulse, dt, spec, beyond)
 }
 
-/// Evaluate eye opening of a uniform [`Line`] terminated in `reference` via sampled inverse DFT
-/// of its frequency-domain transmission `S21(f)`.
+/// Evaluate eye opening of a uniform [`Line`] terminated in `reference`.
+///
+/// Each reflection is inverted from its Laplace transform by itself, so the response is exact
+/// to about ten digits for lines of any length and loss.
 pub fn analyze_line_channel(
     line: Line,
     reference: ElectricalImpedance,
     spec: &EyeSpec,
 ) -> Result<EyeMetrics, EyeError> {
     validate_spec(spec)?;
+    let reference = reference.into_base();
+    if !(reference.is_finite() && reference > 0.) {
+        return Err(EyeError::InvalidSpec);
+    }
     let ui = spec.bit_rate.into_base().recip();
     let spu = spec.samples_per_ui;
-    let dt = ui / (spu as f64);
-    let n = ((spec.pre_cursors + spec.post_cursors + 8) * spu).next_power_of_two();
-    let df = 1. / ((n as f64) * dt);
-    let nyq = n / 2;
-    let dc_s21 = line
-        .at(Frequency::from_base(1e-3 * df), reference)
-        .ok_or(EyeError::InvalidSpec)?
-        .transmission
-        .re;
-
-    // Sample S21(f) weighted by ideal rectangular UI pulse spectrum sinc(f*UI)*exp(-j*pi*f*UI).
-    let mut spec_h = vec![Complex64::new(0., 0.); nyq + 1];
-    spec_h[0] = Complex64::new(dc_s21, 0.);
-    for (k, slot) in spec_h.iter_mut().enumerate().take(nyq + 1).skip(1) {
-        let f = (k as f64) * df;
-        let s21 = line
-            .at(Frequency::from_base(f), reference)
-            .ok_or(EyeError::InvalidSpec)?
-            .transmission;
-        let x = std::f64::consts::PI * f * ui;
-        let sinc = if x == 0. { 1. } else { x.sin() / x };
-        let phase = Complex64::new((-x).cos(), (-x).sin());
-        *slot = s21 * sinc * phase;
+    let dt = ui / spu as f64;
+    let response = line.step_response(reference);
+    let bits = spec.pre_cursors.saturating_add(spec.post_cursors) as f64 + 8.;
+    let samples = (response.settling() / dt).ceil() + bits * spu as f64;
+    // The work is at most this for each sample.
+    if samples.is_nan() || samples * response.work(samples * dt).max(16.) > 16. * LONGEST as f64 {
+        return Err(EyeError::TooLong);
     }
-
-    let mut pulse = vec![0.; n];
-    let scale = 1. / (n as f64);
-    let ui_scale = ui / dt;
-    for (i, out) in pulse.iter_mut().enumerate() {
-        let mut sum = spec_h[0].re;
-        for (k, &hk) in spec_h.iter().enumerate().take(nyq).skip(1) {
-            let theta = TAU * (k as f64) * (i as f64) * scale;
-            let (s, c) = theta.sin_cos();
-            sum += 2. * (hk.re * c - hk.im * s);
-        }
-        let theta_n = std::f64::consts::PI * (i as f64);
-        sum += spec_h[nyq].re * theta_n.cos();
-        *out = sum * scale * ui_scale;
+    let steps = (0..samples as usize).map(|i| response.at(i as f64 * dt));
+    let mut pulse: Vec<f64> = steps.collect();
+    for i in (spu..pulse.len()).rev() {
+        pulse[i] -= pulse[i - spu];
     }
-    analyze_pulse_response(&pulse, Time::from_base(dt), spec)
+    analyze(&pulse, dt, spec, |_| 0.)
 }

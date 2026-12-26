@@ -59,6 +59,10 @@ impl Line {
             Capacitance::from_base(section.capacitance_per_length.into_base() * length.into_base()),
         )
     }
+    /// Total series R and L, and shunt G and C.
+    pub(super) fn parts(self) -> [f64; 4] {
+        [self.r, self.l, self.g, self.c]
+    }
     /// High-frequency one-way propagation time in seconds.
     pub fn flight_time(self) -> Time {
         Time::from_base(self.l.sqrt() * self.c.sqrt())
