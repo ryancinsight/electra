@@ -1,10 +1,9 @@
 //! DC sensitivity, corner, and deterministic Monte Carlo statistical analysis.
 use crate::ElectricPotential;
 use crate::analysis::mna::nonlinear::{NewtonOptions, NonlinearError};
-use crate::netlist::{OwnedNonlinearPoint, parse_nonlinear};
+use crate::netlist::{Overrides, OwnedNonlinearPoint, ParseError, parse_nonlinear};
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
-use std::fmt::Write as _;
 
 /// Zero-dependency deterministic SplitMix64 PRNG.
 struct SplitMix64(u64);
@@ -66,7 +65,7 @@ impl ParamDistribution {
     }
 }
 
-/// Central-difference DC sensitivity of one node voltage to one named `.param`.
+/// DC sensitivity of one node voltage to one named `.param`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SensitivityEntry {
     /// Parameter name.
@@ -75,7 +74,7 @@ pub struct SensitivityEntry {
     pub node: String,
     /// Raw partial derivative `∂V / ∂p` in V per unit of `p`.
     pub dv_dp: f64,
-    /// Normalized sensitivity `(p / V) · (∂V / ∂p)` when `|V| > 0`, else `0`.
+    /// Normalized sensitivity `(p / V) · (∂V / ∂p)`, or zero for a voltage below 1 fV.
     pub normalized: f64,
 }
 
@@ -84,9 +83,9 @@ pub struct SensitivityEntry {
 pub struct CornerSpec {
     /// Corner label (e.g. `"SS_hot"`, `"FF_cold"`).
     pub name: String,
-    /// Parameter overrides injected as `.param` entries.
+    /// Values for parameters that the deck defines with `.param` outside subcircuits.
     pub params: Vec<(String, f64)>,
-    /// Optional temperature override in degrees Celsius (`.temp`).
+    /// Temperature in degrees Celsius in place of the one of the deck.
     pub temp_celsius: Option<f64>,
 }
 
@@ -106,7 +105,7 @@ pub struct MonteCarloSpec {
     pub trials: usize,
     /// Deterministic PRNG seed.
     pub seed: u64,
-    /// `(param_name, distribution)` pairs sampled per trial.
+    /// `(param_name, distribution)` pairs sampled per trial, for parameters of the deck.
     pub distributions: Vec<(String, ParamDistribution)>,
 }
 
@@ -132,111 +131,81 @@ pub struct MonteCarloResult {
     pub nodes: BTreeMap<String, NodeStats>,
 }
 
-/// Inject `.param` and optional `.temp` overrides into a deck before `.end`. A `.temp` of the
-/// deck gives way to an override.
-fn apply_overrides(deck: &str, params: &[(String, f64)], temp_c: Option<f64>) -> String {
-    let mut overrides = String::new();
-    let own = |line: &&str| {
-        let word = line.split_whitespace().next();
-        !word.is_some_and(|word| word.eq_ignore_ascii_case(".temp"))
+/// Operating point of a deck with other values.
+fn solve(
+    deck: &str,
+    parameters: &[(String, f64)],
+    celsius: Option<f64>,
+    options: NewtonOptions,
+) -> Result<OwnedNonlinearPoint, NonlinearError> {
+    let overrides = Overrides {
+        parameters,
+        celsius,
     };
-    let lines: Vec<&str> = deck
-        .lines()
-        .filter(|l| temp_c.is_none() || own(l))
-        .collect();
-    let deck = lines.join("\n");
-    for (k, v) in params {
-        let _ = writeln!(overrides, ".param {k}={v:.15e}");
-    }
-    if let Some(t) = temp_c {
-        let _ = writeln!(overrides, ".temp {t:.15e}");
-    }
-    if let Some(pos) = deck
-        .lines()
-        .scan(0usize, |off, line| {
-            let start = *off;
-            *off += line.len() + 1;
-            Some((start, line))
-        })
-        .find(|(_, line)| line.trim().eq_ignore_ascii_case(".end"))
-        .map(|(start, _)| start)
-    {
-        let mut out = String::with_capacity(deck.len() + overrides.len() + 1);
-        out.push_str(&deck[..pos]);
-        out.push_str(&overrides);
-        out.push_str(&deck[pos..]);
-        out
-    } else {
-        format!("{deck}\n{overrides}")
-    }
+    let deck = overrides.read(deck).map_err(source)?;
+    deck.operating_point(options)
 }
 
-/// Extract the numeric value of a `.param` from the deck text for central-difference perturbation.
-fn find_param_value(deck: &str, target: &str) -> Option<f64> {
-    use crate::netlist::expr::{Params, definitions};
-    let mut entries = Vec::new();
-    for line in deck.lines() {
-        let Some((head, rest)) = line.trim().split_once(char::is_whitespace) else {
-            continue;
-        };
-        if head.eq_ignore_ascii_case(".param") {
-            entries.extend(definitions(rest).ok()?);
-        }
-    }
-    let params = Params::new(None, Default::default(), &entries).ok()?;
-    params.eval(target).ok()
+fn source(error: ParseError) -> NonlinearError {
+    NonlinearError::Source(error.to_string())
 }
 
-/// Compute central-difference DC sensitivities `∂V(node)/∂p` for each named `.param`.
+/// Compute DC sensitivities `∂V(node)/∂p` for each named `.param` outside subcircuits.
+///
+/// They come from central differences of fourth order. The step is the one with the least
+/// change from the next larger one and the least rounding: first among fractions of the
+/// parameter, and then among all sizes if the parameter is zero or far below its effect.
 pub fn dc_sensitivity(
     deck_text: &str,
     param_names: &[&str],
     options: NewtonOptions,
 ) -> Result<Vec<SensitivityEntry>, NonlinearError> {
-    let base_deck =
-        parse_nonlinear(deck_text).map_err(|e| NonlinearError::Source(e.to_string()))?;
-    let base_pt = base_deck.operating_point(options)?;
+    let deck = parse_nonlinear(deck_text).map_err(source)?;
+    let base = deck.operating_point(options)?;
     let mut entries = Vec::new();
-    for &pname in param_names {
-        let p0 = find_param_value(deck_text, pname).ok_or_else(|| {
+    for &name in param_names {
+        let value = deck.parameter(name).ok_or_else(|| {
             NonlinearError::Source(format!(
-                "sensitivity parameter '{pname}' not found in .param"
+                "sensitivity parameter '{name}' not found in .param"
             ))
         })?;
-        let dp = (1e-6 * p0.abs()).max(1e-12);
-        let up_text = apply_overrides(deck_text, &[(pname.to_owned(), p0 + dp)], None);
-        let dn_text = apply_overrides(deck_text, &[(pname.to_owned(), p0 - dp)], None);
-        let up_pt = parse_nonlinear(&up_text)
-            .map_err(|e| NonlinearError::Source(e.to_string()))?
-            .operating_point(options)?;
-        let dn_pt = parse_nonlinear(&dn_text)
-            .map_err(|e| NonlinearError::Source(e.to_string()))?
-            .operating_point(options)?;
-        for (node, v0) in &base_pt.volts {
+        let slopes = |step: f64| -> Result<Vec<f64>, NonlinearError> {
+            let mut slopes = vec![0.; base.volts.len()];
+            for (places, weight) in [(-2., 1.), (-1., -8.), (1., 8.), (2., -1.)] {
+                let moved = [(name.to_owned(), value + places * step)];
+                let point = solve(deck_text, &moved, None, options)?;
+                if point.volts.len() != slopes.len() {
+                    let message = format!("the nodes of the deck depend on parameter '{name}'");
+                    return Err(NonlinearError::Source(message));
+                }
+                for (slope, (_, volts)) in slopes.iter_mut().zip(&point.volts) {
+                    *slope += weight * volts.into_base() / (12. * step);
+                }
+            }
+            Ok(slopes)
+        };
+        let volts = base.volts.iter().map(|(_, volts)| volts.into_base().abs());
+        let mut search = Search::new(volts.collect());
+        if value != 0. {
+            search.run((2..=10).map(|k| value.abs() * 0.1_f64.powi(k)), slopes);
+        }
+        // If no node is good, the effect of the parameter has another scale.
+        if !search.nodes.iter().any(|node| node.holds(1e-6)) {
+            search.run((0..=15).map(|k| 0.1_f64.powi(k)), slopes);
+        }
+        let slopes = search.finish()?;
+        for ((node, volts), dv_dp) in base.volts.iter().zip(slopes) {
             if node.as_ref() == "0" {
                 continue;
             }
-            let vu = up_pt
-                .volts
-                .iter()
-                .find(|(n, _)| n == node)
-                .map(|(_, v)| v.into_base())
-                .unwrap_or(0.);
-            let vd = dn_pt
-                .volts
-                .iter()
-                .find(|(n, _)| n == node)
-                .map(|(_, v)| v.into_base())
-                .unwrap_or(0.);
-            let dv_dp = (vu - vd) / (2. * dp);
-            let v0_b = v0.into_base();
-            let normalized = if v0_b.abs() > 1e-15 {
-                dv_dp * p0 / v0_b
+            let volts = volts.into_base();
+            let normalized = if volts.abs() > 1e-15 {
+                dv_dp * value / volts
             } else {
                 0.
             };
             entries.push(SensitivityEntry {
-                param: pname.to_owned(),
+                param: name.to_owned(),
                 node: node.to_string(),
                 dv_dp,
                 normalized,
@@ -244,6 +213,92 @@ pub fn dc_sensitivity(
         }
     }
     Ok(entries)
+}
+
+/// Best slope of one node.
+struct Slope {
+    volts: f64,
+    value: f64,
+    /// What the value can be wrong by.
+    error: f64,
+}
+
+impl Slope {
+    fn holds(&self, tolerance: f64) -> bool {
+        self.value != 0. && self.error <= tolerance * self.value.abs()
+    }
+}
+
+/// Search for the step of a derivative, for each node by itself.
+struct Search {
+    nodes: Vec<Slope>,
+    failure: Option<NonlinearError>,
+}
+
+impl Search {
+    fn new(volts: Vec<f64>) -> Self {
+        let slope = |volts| Slope {
+            volts,
+            value: 0.,
+            error: f64::INFINITY,
+        };
+        Self {
+            nodes: volts.into_iter().map(slope).collect(),
+            failure: None,
+        }
+    }
+
+    /// Try the `steps`, each a tenth of the one before. Those for which the circuit has no
+    /// solution are passed over.
+    fn run(
+        &mut self,
+        steps: impl Iterator<Item = f64>,
+        slopes: impl Fn(f64) -> Result<Vec<f64>, NonlinearError>,
+    ) {
+        const ROUNDING: f64 = 8. * f64::EPSILON;
+        let largest = self.nodes.iter().fold(0_f64, |most, n| most.max(n.volts));
+        let mut before: Option<Vec<f64>> = None;
+        for step in steps {
+            let found = match slopes(step) {
+                Ok(found) => found,
+                Err(failure) => {
+                    self.failure = Some(failure);
+                    before = None;
+                    continue;
+                }
+            };
+            if let Some(before) = &before {
+                for ((node, &value), &last) in self.nodes.iter_mut().zip(&found).zip(before) {
+                    // A change that is nowhere can be one below the rounding of the others.
+                    let volts = if value == 0. && last == 0. {
+                        largest
+                    } else {
+                        node.volts
+                    };
+                    let error = (value - last).abs() + ROUNDING * volts / step;
+                    if error < node.error {
+                        (node.value, node.error) = (value, error);
+                    }
+                }
+                let settled = |node: &Slope| node.value == 0. || node.holds(1e-10);
+                let any = self.nodes.iter().any(|node| node.holds(1e-10));
+                if any && self.nodes.iter().all(settled) {
+                    return;
+                }
+            }
+            before = Some(found);
+        }
+    }
+
+    fn finish(self) -> Result<Vec<f64>, NonlinearError> {
+        if self.nodes.iter().any(|node| node.error.is_infinite()) {
+            let none = "no step around the parameter has solutions";
+            return Err(self
+                .failure
+                .unwrap_or_else(|| NonlinearError::Source(none.into())));
+        }
+        Ok(self.nodes.into_iter().map(|node| node.value).collect())
+    }
 }
 
 /// Evaluate DC operating points across a list of parameter/temperature corners.
@@ -254,9 +309,7 @@ pub fn corner_analysis(
 ) -> Result<Vec<CornerResult>, NonlinearError> {
     let mut results = Vec::with_capacity(corners.len());
     for corner in corners {
-        let modified = apply_overrides(deck_text, &corner.params, corner.temp_celsius);
-        let deck = parse_nonlinear(&modified).map_err(|e| NonlinearError::Source(e.to_string()))?;
-        let point = deck.operating_point(options)?;
+        let point = solve(deck_text, &corner.params, corner.temp_celsius, options)?;
         results.push(CornerResult {
             name: corner.name.clone(),
             point,
@@ -300,9 +353,7 @@ pub fn monte_carlo(
             .iter()
             .map(|(name, dist)| (name.clone(), dist.sample(&mut rng)))
             .collect();
-        let modified = apply_overrides(deck_text, &overrides, None);
-        let deck = parse_nonlinear(&modified).map_err(|e| NonlinearError::Source(e.to_string()))?;
-        let pt = deck.operating_point(options)?;
+        let pt = solve(deck_text, &overrides, None, options)?;
         for (node, v) in pt.volts {
             if node.as_ref() != "0" {
                 samples

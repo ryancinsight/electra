@@ -40,7 +40,7 @@ pub use netlist::{
     ParseError, file_looks_nonlinear, looks_nonlinear, parse, parse_file, parse_nonlinear,
     parse_nonlinear_file,
 };
-pub use raw::{RawData, RawFile, RawPlotKind, RawVariable};
+pub use raw::{DcRawPoint, RawData, RawFile, RawPlotKind, RawVariable};
 
 #[derive(Clone, Copy, Debug)]
 enum Element {

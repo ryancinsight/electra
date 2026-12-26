@@ -1,10 +1,15 @@
 //! Command-line DC operating-point, transfer and transient analysis.
 mod cli;
 use cli::{Mode, Request, Solver};
-use electra_circuit::{DcResult, Transient, direct::SparseLu};
+use electra_circuit::{
+    DcRawPoint, DcResult, ElectricCurrent, ElectricPotential, RawFile, SourceValue, Transient,
+    direct::SparseLu,
+};
 use std::{
     env,
+    fs::File,
     io::{self, Write},
+    path::PathBuf,
     process::ExitCode,
 };
 
@@ -108,6 +113,52 @@ fn write_nonlinear_point(
     )
 }
 
+/// The `.raw` file that `--raw` asks for, and the points of a sweep for it.
+struct RawOut {
+    path: Option<PathBuf>,
+    points: Vec<DcRawPoint>,
+}
+
+impl RawOut {
+    fn add(
+        &mut self,
+        x: SourceValue,
+        volts: &[(&str, ElectricPotential)],
+        amperes: &[(&str, ElectricCurrent)],
+    ) {
+        if self.path.is_none() {
+            return;
+        }
+        let x = match x {
+            SourceValue::Voltage(v) => v.into_base(),
+            SourceValue::Current(i) => i.into_base(),
+        };
+        let volts = volts.iter().filter(|(node, _)| *node != "0");
+        let volts = volts.map(|&(node, v)| (node.to_owned(), v)).collect();
+        let amperes = amperes.iter().map(|&(name, i)| (name.to_owned(), i));
+        self.points.push((x, volts, amperes.collect()));
+    }
+
+    fn write(&self, plot: impl FnOnce() -> RawFile) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let mut file = io::BufWriter::new(File::create(path)?);
+        plot().write_binary(&mut file)?;
+        file.flush()
+    }
+
+    /// Write the sweep of `source` with the name and unit that ngspice gives to it.
+    fn write_sweep(&self, title: &str, source: &str) -> io::Result<()> {
+        let (scale, unit) = if source.starts_with(['I', 'i']) {
+            ("i(i-sweep)", "current")
+        } else {
+            ("v(v-sweep)", "voltage")
+        };
+        self.write(|| RawFile::from_dc_sweep(title, scale, unit, &self.points))
+    }
+}
+
 fn write_pz(
     out: &mut impl Write,
     pz: &electra_circuit::nonlinear::PoleZeroResult,
@@ -155,7 +206,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request = Request::parse(args)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     let settings = request.settings;
-    let raw_out = request.raw_out;
+    if request.raw_out.is_some() && matches!(request.mode, Mode::Pz | Mode::Noise) {
+        return Err("--raw is only for op, dc, ac and tran".into());
+    }
+    let mut raw = RawOut {
+        path: request.raw_out,
+        points: Vec::new(),
+    };
     if matches!(request.mode, Mode::Ac | Mode::Pz | Mode::Noise)
         || electra_circuit::file_looks_nonlinear(&request.path)?
     {
@@ -166,11 +223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match request.mode {
             Mode::Ac => {
                 let points = deck.ac_sweep(opts)?;
-                if let Some(ref p) = raw_out {
-                    let mut f = std::io::BufWriter::new(std::fs::File::create(p)?);
-                    electra_circuit::RawFile::from_ac_sweep(title, &points).write_binary(&mut f)?;
-                    f.flush()?;
-                }
+                raw.write(|| RawFile::from_ac_sweep(title, &points))?;
                 write_ac_sweep(&mut out, &points)?;
             }
             Mode::OperatingPoint => {
@@ -185,37 +238,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     pt.residual_volts,
                     pt.iterations,
                 )?;
+                raw.write(|| RawFile::from_operating_point(title, &volts, &amps))?;
             }
             Mode::Sweep => {
                 let net = deck.build()?;
                 let mut sweep = net.dc_sweep(opts)?;
                 let name = sweep.source_name().to_owned();
-                let mut raw_pts = Vec::new();
                 while let Some(sample) = sweep.next_point()? {
                     writeln!(out, "{name} = {}", sample.excitation)?;
                     let pt = sample.result;
-                    if raw_out.is_some() {
-                        let x = match sample.excitation {
-                            electra_circuit::SourceValue::Voltage(v) => v.into_base(),
-                            electra_circuit::SourceValue::Current(i) => i.into_base(),
-                        };
-                        let vs = pt
-                            .linear
-                            .probes
-                            .volts
-                            .iter()
-                            .filter(|(k, _)| *k != "0")
-                            .map(|&(k, v)| (k.to_owned(), v))
-                            .collect();
-                        let is = pt
-                            .linear
-                            .probes
-                            .amperes
-                            .iter()
-                            .map(|&(k, i)| (k.to_owned(), i))
-                            .collect();
-                        raw_pts.push((x, vs, is));
-                    }
+                    let probes = &pt.linear.probes;
+                    raw.add(sample.excitation, &probes.volts, &probes.amperes);
                     write_nonlinear_point(
                         &mut out,
                         &pt.linear.probes.volts,
@@ -225,21 +258,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         pt.linear.iterations,
                     )?;
                 }
-                if let Some(ref p) = raw_out {
-                    let mut f = std::io::BufWriter::new(std::fs::File::create(p)?);
-                    electra_circuit::RawFile::from_dc_sweep(title, &name, "sweep", &raw_pts)
-                        .write_binary(&mut f)?;
-                    f.flush()?;
-                }
+                raw.write_sweep(title, &name)?;
             }
             Mode::Tran => {
                 let accuracy = settings.accuracy()?;
                 let tran = deck.transient(opts, accuracy)?;
-                if let Some(ref p) = raw_out {
-                    let mut f = std::io::BufWriter::new(std::fs::File::create(p)?);
-                    electra_circuit::RawFile::from_transient(title, &tran).write_binary(&mut f)?;
-                    f.flush()?;
-                }
+                raw.write(|| RawFile::from_transient(title, &tran))?;
                 write_transient(&mut out, &tran)?;
             }
             Mode::Pz => {
@@ -260,72 +284,61 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Ac | Mode::Pz | Mode::Noise => unreachable!(),
         Mode::Tran => {
             let tran = circuit.transient_within(settings.accuracy()?)?;
-            if let Some(ref p) = raw_out {
-                let mut f = std::io::BufWriter::new(std::fs::File::create(p)?);
-                electra_circuit::RawFile::from_transient(title, &tran).write_binary(&mut f)?;
-                f.flush()?;
-            }
+            raw.write(|| RawFile::from_transient(title, &tran))?;
             write_transient(&mut out, &tran)?;
         }
         Mode::OperatingPoint => match settings.select(circuit.requires_mna())? {
-            Solver::Reduced(options) => write_point(&mut out, &circuit.operating_point(options)?)?,
-            Solver::Mna(options) => write_krylov(&mut out, &circuit.operating_point_mna(options)?)?,
-            Solver::Direct(options) => write_direct(
-                &mut out,
-                &circuit.operating_point_direct::<SparseLu>(options)?,
-            )?,
+            Solver::Reduced(options) => {
+                let point = circuit.operating_point(options)?;
+                write_point(&mut out, &point)?;
+                raw.write(|| RawFile::from_operating_point(title, &point.volts, &point.amperes))?;
+            }
+            Solver::Mna(options) => {
+                let point = circuit.operating_point_mna(options)?;
+                write_krylov(&mut out, &point)?;
+                let probes = &point.probes;
+                raw.write(|| RawFile::from_operating_point(title, &probes.volts, &probes.amperes))?;
+            }
+            Solver::Direct(options) => {
+                let point = circuit.operating_point_direct::<SparseLu>(options)?;
+                write_direct(&mut out, &point)?;
+                let probes = &point.probes;
+                raw.write(|| RawFile::from_operating_point(title, &probes.volts, &probes.amperes))?;
+            }
         },
         Mode::Sweep => match settings.select(circuit.requires_mna())? {
             Solver::Reduced(options) => {
                 let mut sweep = circuit.dc_sweep(options)?;
                 let name = sweep.source_name().to_owned();
-                let mut raw_pts = Vec::new();
                 while let Some(sample) = sweep.next_point()? {
                     writeln!(out, "{name} = {}", sample.excitation)?;
-                    if raw_out.is_some() {
-                        let x = match sample.excitation {
-                            electra_circuit::SourceValue::Voltage(v) => v.into_base(),
-                            electra_circuit::SourceValue::Current(i) => i.into_base(),
-                        };
-                        let vs = sample
-                            .result
-                            .volts
-                            .iter()
-                            .filter(|(k, _)| *k != "0")
-                            .map(|&(k, v)| (k.to_owned(), v))
-                            .collect();
-                        let is = sample
-                            .result
-                            .amperes
-                            .iter()
-                            .map(|&(k, i)| (k.to_owned(), i))
-                            .collect();
-                        raw_pts.push((x, vs, is));
-                    }
+                    let point = &sample.result;
+                    raw.add(sample.excitation, &point.volts, &point.amperes);
                     write_point(&mut out, sample.result)?;
                 }
-                if let Some(ref p) = raw_out {
-                    let mut f = std::io::BufWriter::new(std::fs::File::create(p)?);
-                    electra_circuit::RawFile::from_dc_sweep(title, &name, "sweep", &raw_pts)
-                        .write_binary(&mut f)?;
-                    f.flush()?;
-                }
+                raw.write_sweep(title, &name)?;
             }
             Solver::Mna(options) => {
                 let mut sweep = circuit.dc_sweep_mna(options)?;
                 let name = sweep.source_name().to_owned();
                 while let Some(sample) = sweep.next_point()? {
                     writeln!(out, "{name} = {}", sample.excitation)?;
+                    let probes = &sample.result.probes;
+                    raw.add(sample.excitation, &probes.volts, &probes.amperes);
                     write_krylov(&mut out, sample.result)?;
                 }
+                raw.write_sweep(title, &name)?;
             }
             Solver::Direct(options) => {
                 let mut sweep = circuit.dc_sweep_direct::<SparseLu>(options)?;
                 let name = sweep.source_name().to_owned();
                 while let Some(sample) = sweep.next_point()? {
                     writeln!(out, "{name} = {}", sample.excitation)?;
+                    let probes = &sample.result.probes;
+                    raw.add(sample.excitation, &probes.volts, &probes.amperes);
                     write_direct(&mut out, sample.result)?;
                 }
+                raw.write_sweep(title, &name)?;
             }
         },
     }

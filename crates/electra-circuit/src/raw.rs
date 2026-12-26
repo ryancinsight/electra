@@ -1,4 +1,6 @@
 //! SPICE3 / ngspice `.raw` waveform file writer and reader (ASCII and little-endian binary).
+//!
+//! Numbers keep all their digits in both formats.
 use crate::{ElectricCurrent, ElectricPotential, OwnedAcPoint, Transient};
 use electra_ac::Complex64;
 use std::fmt::Write as _;
@@ -56,7 +58,7 @@ impl RawData {
 pub struct RawFile {
     /// Plot title.
     pub title: String,
-    /// Date header string.
+    /// Date header string, which the constructors leave empty.
     pub date: String,
     /// Plot description (e.g. `DC transfer characteristic`, `AC Analysis`, `Transient Analysis`).
     pub plotname: String,
@@ -114,10 +116,35 @@ impl RawFile {
         }
         Self {
             title: title.to_owned(),
-            date: "2026-01-01".to_owned(),
+            date: String::new(),
             plotname: "DC transfer characteristic".to_owned(),
             variables,
             data: RawData::Real(data),
+        }
+    }
+
+    /// Build a real `.raw` plot with one point from an operating point.
+    #[must_use]
+    pub fn from_operating_point(
+        title: &str,
+        volts: &[(&str, ElectricPotential)],
+        amperes: &[(&str, ElectricCurrent)],
+    ) -> Self {
+        let column = |kind: &str, name: &str, unit: &str| RawVariable {
+            name: format!("{kind}({name})"),
+            unit: unit.to_owned(),
+        };
+        let volts = volts.iter().filter(|(node, _)| *node != "0");
+        let volts = volts.map(|(node, v)| (column("v", node, "voltage"), v.into_base()));
+        let amperes = amperes.iter();
+        let amperes = amperes.map(|(name, i)| (column("i", name, "current"), i.into_base()));
+        let (variables, row) = volts.chain(amperes).unzip();
+        Self {
+            title: title.to_owned(),
+            date: String::new(),
+            plotname: "Operating Point".to_owned(),
+            variables,
+            data: RawData::Real(vec![row]),
         }
     }
 
@@ -151,7 +178,7 @@ impl RawFile {
         }
         Self {
             title: title.to_owned(),
-            date: "2026-01-01".to_owned(),
+            date: String::new(),
             plotname: "AC Analysis".to_owned(),
             variables,
             data: RawData::Complex(rows),
@@ -197,7 +224,7 @@ impl RawFile {
         }
         Self {
             title: title.to_owned(),
-            date: "2026-01-01".to_owned(),
+            date: String::new(),
             plotname: "Transient Analysis".to_owned(),
             variables,
             data: RawData::Real(rows),
@@ -205,6 +232,15 @@ impl RawFile {
     }
 
     fn write_header(&self, out: &mut impl Write) -> io::Result<()> {
+        let width = self.variables.len();
+        let whole = match &self.data {
+            RawData::Real(rows) => rows.iter().all(|row| row.len() == width),
+            RawData::Complex(rows) => rows.iter().all(|row| row.len() == width),
+        };
+        if !whole {
+            let message = "a row of the .raw data lacks variables or has more than declared";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
         let flags = match self.data.kind() {
             RawPlotKind::Real => "real",
             RawPlotKind::Complex => "complex",
@@ -226,66 +262,73 @@ impl RawFile {
     pub fn write_ascii(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_header(out)?;
         writeln!(out, "Values:")?;
-        match &self.data {
-            RawData::Real(rows) => {
-                for (p, row) in rows.iter().enumerate() {
-                    let mut buf = String::new();
-                    for (j, &val) in row.iter().enumerate() {
-                        if j == 0 {
-                            let _ = writeln!(buf, " {p}\t{val:.15e}");
-                        } else {
-                            let _ = writeln!(buf, "\t{val:.15e}");
-                        }
-                    }
-                    out.write_all(buf.as_bytes())?;
+        fn rows<S: Sample>(rows: &[Vec<S>], out: &mut impl Write) -> io::Result<()> {
+            let mut text = String::new();
+            for (point, row) in rows.iter().enumerate() {
+                text.clear();
+                let _ = write!(text, " {point}");
+                for value in row {
+                    text.push('\t');
+                    value.to_text(&mut text);
+                    text.push('\n');
                 }
+                out.write_all(text.as_bytes())?;
             }
-            RawData::Complex(rows) => {
-                for (p, row) in rows.iter().enumerate() {
-                    let mut buf = String::new();
-                    for (j, &val) in row.iter().enumerate() {
-                        if j == 0 {
-                            let _ = writeln!(buf, " {p}\t{:.15e},{:.15e}", val.re, val.im);
-                        } else {
-                            let _ = writeln!(buf, "\t{:.15e},{:.15e}", val.re, val.im);
-                        }
-                    }
-                    out.write_all(buf.as_bytes())?;
-                }
-            }
+            Ok(())
         }
-        Ok(())
+        match &self.data {
+            RawData::Real(values) => rows(values, out),
+            RawData::Complex(values) => rows(values, out),
+        }
     }
 
     /// Write this plot in SPICE3 little-endian IEEE-754 `f64` binary `.raw` format (`Binary:`).
     pub fn write_binary(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_header(out)?;
         writeln!(out, "Binary:")?;
-        match &self.data {
-            RawData::Real(rows) => {
-                for row in rows {
-                    for &val in row {
-                        out.write_all(&val.to_le_bytes())?;
-                    }
-                }
-            }
-            RawData::Complex(rows) => {
-                for row in rows {
-                    for &val in row {
-                        out.write_all(&val.re.to_le_bytes())?;
-                        out.write_all(&val.im.to_le_bytes())?;
-                    }
-                }
-            }
+        fn rows<S: Sample>(rows: &[Vec<S>], out: &mut impl Write) -> io::Result<()> {
+            rows.iter()
+                .flatten()
+                .try_for_each(|value| value.to_bytes(out))
         }
-        Ok(())
+        match &self.data {
+            RawData::Real(values) => rows(values, out),
+            RawData::Complex(values) => rows(values, out),
+        }
     }
 
-    /// Parse a SPICE3 / ngspice ASCII or little-endian binary `.raw` file.
+    /// Parse a SPICE3 / ngspice ASCII or little-endian binary `.raw` file with one plot.
+    ///
+    /// # Errors
+    /// Anything after the plot, for which [`Self::parse_all`] may help, and layouts other than
+    /// one full row of 64-bit numbers per point.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let mut plots = Self::parse_all(bytes)?;
+        match (plots.pop(), plots.len()) {
+            (Some(plot), 0) => Ok(plot),
+            (_, others) => Err(format!("the .raw file has {} plots", others + 1)),
+        }
+    }
+
+    /// Parse all plots of a `.raw` file, which has at least one.
+    pub fn parse_all(bytes: &[u8]) -> Result<Vec<Self>, String> {
+        let mut plots = Vec::new();
+        let mut rest = bytes;
+        loop {
+            let (plot, after) = Self::parse_first(rest)?;
+            plots.push(plot);
+            rest = after.trim_ascii_start();
+            if rest.is_empty() {
+                return Ok(plots);
+            }
+        }
+    }
+
+    /// Parse a plot. Gives what follows it.
+    fn parse_first(bytes: &[u8]) -> Result<(Self, &[u8]), String> {
         let (header_end, is_binary) = find_data_marker(bytes)?;
-        let header = std::str::from_utf8(&bytes[..header_end])
-            .map_err(|_| "invalid UTF-8 in .raw header".to_owned())?;
+        // Titles can have any encoding.
+        let header = String::from_utf8_lossy(&bytes[..header_end]);
         let mut title = String::new();
         let mut date = String::new();
         let mut plotname = String::new();
@@ -330,6 +373,15 @@ impl RawFile {
                         is_complex = val
                             .split_whitespace()
                             .any(|f| f.eq_ignore_ascii_case("complex"));
+                        // Points of LTspice by variable, and vectors of unequal length.
+                        for layout in ["fastaccess", "unpadded"] {
+                            if val
+                                .split_whitespace()
+                                .any(|f| f.eq_ignore_ascii_case(layout))
+                            {
+                                return Err(format!("the .raw layout '{layout}' is not read"));
+                            }
+                        }
                     }
                     "no. variables" => {
                         nvars = Some(
@@ -350,6 +402,9 @@ impl RawFile {
 
         let nvars = nvars.ok_or_else(|| "missing No. Variables header".to_owned())?;
         let npts = npts.ok_or_else(|| "missing No. Points header".to_owned())?;
+        if nvars == 0 {
+            return Err("the .raw plot has no variables".into());
+        }
         if variables.len() != nvars {
             return Err(format!(
                 "variable count mismatch: header {nvars}, parsed {}",
@@ -358,21 +413,19 @@ impl RawFile {
         }
 
         let payload = &bytes[header_end..];
-        let data = if is_binary {
+        let (data, after) = if is_binary {
             parse_binary(payload, nvars, npts, is_complex)?
         } else {
-            let text = std::str::from_utf8(payload)
-                .map_err(|_| "invalid UTF-8 in ASCII .raw values".to_owned())?;
-            parse_ascii(text, nvars, npts, is_complex)?
+            parse_ascii(payload, nvars, npts, is_complex)?
         };
-
-        Ok(Self {
+        let plot = Self {
             title,
             date,
             plotname,
             variables,
             data,
-        })
+        };
+        Ok((plot, after))
     }
 }
 
@@ -399,100 +452,126 @@ fn find_data_marker(bytes: &[u8]) -> Result<(usize, bool), String> {
     Err("missing Values: or Binary: section in .raw file".into())
 }
 
+/// A number of a `.raw` file.
+trait Sample: Sized {
+    /// Bytes of the binary format.
+    const BYTES: usize;
+    fn from_bytes(bytes: &[u8]) -> Self;
+    fn from_text(token: &str) -> Option<Self>;
+    fn to_bytes(&self, out: &mut impl Write) -> io::Result<()>;
+    fn to_text(&self, out: &mut String);
+}
+
+impl Sample for f64 {
+    const BYTES: usize = 8;
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let mut own = [0; 8];
+        own.copy_from_slice(bytes);
+        Self::from_le_bytes(own)
+    }
+    fn from_text(token: &str) -> Option<Self> {
+        token.parse().ok()
+    }
+    fn to_bytes(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.to_le_bytes())
+    }
+    fn to_text(&self, out: &mut String) {
+        let _ = write!(out, "{self:.16e}");
+    }
+}
+
+impl Sample for Complex64 {
+    const BYTES: usize = 16;
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let (re, im) = bytes.split_at(8);
+        Self::new(f64::from_bytes(re), f64::from_bytes(im))
+    }
+    fn from_text(token: &str) -> Option<Self> {
+        let (re, im) = token.split_once(',')?;
+        Some(Self::new(re.parse().ok()?, im.parse().ok()?))
+    }
+    fn to_bytes(&self, out: &mut impl Write) -> io::Result<()> {
+        self.re.to_bytes(out)?;
+        self.im.to_bytes(out)
+    }
+    fn to_text(&self, out: &mut String) {
+        let _ = write!(out, "{:.16e},{:.16e}", self.re, self.im);
+    }
+}
+
 fn parse_binary(
     payload: &[u8],
     nvars: usize,
     npts: usize,
     is_complex: bool,
-) -> Result<RawData, String> {
-    let stride = if is_complex { 16 } else { 8 };
+) -> Result<(RawData, &[u8]), String> {
+    fn rows<S: Sample>(payload: &[u8], nvars: usize) -> Vec<Vec<S>> {
+        let rows = payload.chunks_exact(nvars * S::BYTES);
+        let row = |row: &[u8]| row.chunks_exact(S::BYTES).map(S::from_bytes).collect();
+        rows.map(row).collect()
+    }
+    let stride = if is_complex {
+        Complex64::BYTES
+    } else {
+        f64::BYTES
+    };
     let need = nvars
         .checked_mul(npts)
         .and_then(|c| c.checked_mul(stride))
         .ok_or_else(|| ".raw binary size overflow".to_owned())?;
-    if payload.len() < need {
+    let Some((own, after)) = payload.split_at_checked(need) else {
         return Err(format!(
             "truncated .raw binary payload: need {need} bytes, got {}",
             payload.len()
         ));
-    }
-    let mut off = 0usize;
-    let read_f64 = |off: &mut usize| -> f64 {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&payload[*off..*off + 8]);
-        *off += 8;
-        f64::from_le_bytes(buf)
     };
-    if is_complex {
-        let mut rows = Vec::with_capacity(npts);
-        for _ in 0..npts {
-            let mut row = Vec::with_capacity(nvars);
-            for _ in 0..nvars {
-                let re = read_f64(&mut off);
-                let im = read_f64(&mut off);
-                row.push(Complex64::new(re, im));
-            }
-            rows.push(row);
-        }
-        Ok(RawData::Complex(rows))
+    let data = if is_complex {
+        RawData::Complex(rows(own, nvars))
     } else {
-        let mut rows = Vec::with_capacity(npts);
-        for _ in 0..npts {
-            let mut row = Vec::with_capacity(nvars);
-            for _ in 0..nvars {
-                row.push(read_f64(&mut off));
-            }
-            rows.push(row);
-        }
-        Ok(RawData::Real(rows))
-    }
+        RawData::Real(rows(own, nvars))
+    };
+    Ok((data, after))
 }
 
-fn parse_ascii(text: &str, nvars: usize, npts: usize, is_complex: bool) -> Result<RawData, String> {
-    let mut tokens = text.split_whitespace();
-    if is_complex {
-        let mut rows = Vec::with_capacity(npts);
-        for p in 0..npts {
-            let _idx = tokens
-                .next()
-                .ok_or_else(|| format!("missing point index at row {p}"))?;
-            let mut row = Vec::with_capacity(nvars);
-            for v in 0..nvars {
-                let tok = tokens
-                    .next()
-                    .ok_or_else(|| format!("missing complex value at point {p}, var {v}"))?;
-                let (re_s, im_s) = tok
-                    .split_once(',')
-                    .ok_or_else(|| format!("expected 're,im' complex value, got '{tok}'"))?;
-                let re = re_s
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid real part '{re_s}'"))?;
-                let im = im_s
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid imag part '{im_s}'"))?;
-                row.push(Complex64::new(re, im));
-            }
-            rows.push(row);
-        }
-        Ok(RawData::Complex(rows))
-    } else {
-        let mut rows = Vec::with_capacity(npts);
-        for p in 0..npts {
-            let _idx = tokens
-                .next()
-                .ok_or_else(|| format!("missing point index at row {p}"))?;
-            let mut row = Vec::with_capacity(nvars);
-            for v in 0..nvars {
-                let tok = tokens
-                    .next()
-                    .ok_or_else(|| format!("missing real value at point {p}, var {v}"))?;
-                let val = tok
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid float '{tok}'"))?;
-                row.push(val);
-            }
-            rows.push(row);
-        }
-        Ok(RawData::Real(rows))
+fn parse_ascii(
+    payload: &[u8],
+    nvars: usize,
+    npts: usize,
+    is_complex: bool,
+) -> Result<(RawData, &[u8]), String> {
+    /// Take the next word.
+    fn word<'t>(rest: &mut &'t [u8]) -> Result<&'t str, String> {
+        let text = rest.trim_ascii_start();
+        let end = text.iter().position(u8::is_ascii_whitespace);
+        // A number at the very end could be cut.
+        let end = end.ok_or("the .raw file stops before the end of its last value")?;
+        let (word, after) = text.split_at(end);
+        *rest = after;
+        std::str::from_utf8(word).map_err(|_| "invalid UTF-8 in ASCII .raw values".to_owned())
     }
+    fn rows<S: Sample>(rest: &mut &[u8], nvars: usize, npts: usize) -> Result<Vec<Vec<S>>, String> {
+        let mut rows = Vec::new();
+        for point in 0..npts {
+            let index = word(rest)?;
+            if index.parse() != Ok(point) {
+                return Err(format!(
+                    "expected point {point} of the .raw file, got '{index}'"
+                ));
+            }
+            let value = |_| {
+                let token = word(rest)?;
+                S::from_text(token)
+                    .ok_or_else(|| format!("invalid value '{token}' at point {point}"))
+            };
+            rows.push((0..nvars).map(value).collect::<Result<_, _>>()?);
+        }
+        Ok(rows)
+    }
+    let mut rest = payload;
+    let data = if is_complex {
+        RawData::Complex(rows(&mut rest, nvars, npts)?)
+    } else {
+        RawData::Real(rows(&mut rest, nvars, npts)?)
+    };
+    Ok((data, rest))
 }
