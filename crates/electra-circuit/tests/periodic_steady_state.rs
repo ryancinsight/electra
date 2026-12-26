@@ -90,9 +90,7 @@ fn a_square_wave_has_its_exponentials() {
         let found = solve(&low_pass(source), 1e-6, TransientAccuracy::LINEAR).unwrap();
         for (t, volts) in wave(&found, "out") {
             let exact = exact((t - delay).rem_euclid(1e-6));
-            // The start is that just after the jump.
-            let near = if t == 0. || t == 1e-6 { 1e-6 } else { 1e-8 };
-            assert!((volts - exact).abs() < near, "{source} {t} {volts} {exact}");
+            assert!((volts - exact).abs() < 1e-8, "{source} {t} {volts} {exact}");
         }
     }
 }
@@ -279,4 +277,70 @@ fn an_unstable_state_is_found_and_marked() {
     assert!((out - exact).norm() < 1e-7, "{out:?} {exact:?}");
     let multiplier = found.floquet_multipliers[0];
     assert!((multiplier.re - 0.5_f64.exp()).abs() < 1e-6 && !found.is_stable);
+}
+
+#[test]
+fn outputs_at_a_jump_have_the_values_at_the_jump() {
+    let options = NewtonOptions::default();
+    let accuracy = TransientAccuracy::default();
+    // Time constants down to a ten-thousandth of the period. At 0.5 µs the capacitor is full
+    // and at 1 µs empty, and the current has just jumped to 1 mA.
+    for farads in [1e-11, 1e-12, 1e-13] {
+        let deck = format!(
+            "V1 in 0 PULSE(0 1 0 0 0 0.5u 1u)\nR1 in out 1k\nC1 out 0 {farads:e}\n.tran 0.5u 2u\n.end\n"
+        );
+        let found = solve(&deck, 1e-6, accuracy).unwrap();
+        let deck = parse_nonlinear(&deck).unwrap();
+        let run = deck.transient(options, accuracy).unwrap();
+        let samples = found.waveform.samples.iter().step_by(32);
+        for sample in samples.chain(&run.samples[1..]) {
+            let time = sample.time.into_base();
+            let high = (time * 2e6).round() % 2.;
+            let volts = |node: &str| {
+                let mut volts = sample.volts.iter();
+                volts.find(|(name, _)| name.as_ref() == node).unwrap().1
+            };
+            let ampere = |part: &str| {
+                let mut amperes = sample.amperes.iter();
+                amperes.find(|(name, _)| name.as_ref() == part).unwrap().1
+            };
+            let out = volts("out").into_base();
+            assert!((out - high).abs() < 2e-4, "{farads} {time} {out}");
+            assert!((volts("in").into_base() - (1. - high)).abs() < 1e-9);
+            let current = ampere("V1").into_base();
+            let exact = 1e-3 * (2. * high - 1.);
+            assert!((current - exact).abs() < 1e-6, "{farads} {time} {current}");
+        }
+        assert!(found.waveform_error_volts.into_base() < 2e-4);
+    }
+    // An impulse of the source charges the first capacitor, and the second one shares it.
+    let deck = "V1 in 0 PULSE(0 1 0 0 0 0.5u 1u)\nC1 in mid 1n\nC2 mid 0 1n\nR1 mid 0 1k\n.end\n";
+    let found = solve(deck, 1e-6, accuracy).unwrap();
+    let mid = wave(&found, "mid");
+    // The node jumps by half a volt and falls with 2 µs.
+    let left = (-0.25_f64).exp();
+    let start = 0.5 / (1. + left);
+    assert!((mid[0].1 - start).abs() < 1e-4, "{} {start}", mid[0].1);
+    assert!((mid[32].1 + start).abs() < 1e-4, "{} {start}", mid[32].1);
+}
+
+#[test]
+fn a_switch_that_forgets_everything_has_a_state() {
+    // The multipliers are below the smallest square of a number.
+    let deck = "VCC vcc 0 5\nV1 in 0 PULSE(0 4.6 0 0 0 0.5u 1u)\nR1 in b 160\nR2 vcc out 680\n\
+                Q1 out b 0 QM\nC1 out 0 0.6p\n\
+                .model QM NPN(IS=1e-14 BF=100 CJE=5p CJC=2p TF=400p TR=5n)\n.end\n";
+    let accuracy = TransientAccuracy::default();
+    let found = solve(deck, 1e-6, accuracy).unwrap();
+    let fine = TransientAccuracy {
+        relative: Dimensionless::from_base(1e-6),
+        ..accuracy
+    };
+    let fine = solve(deck, 1e-6, fine).unwrap();
+    for (node, allowed) in [("b", 1.5e-4), ("out", 7.5e-4)] {
+        for ((t, a), (_, b)) in wave(&found, node).iter().zip(wave(&fine, node)) {
+            assert!((a - b).abs() < allowed, "{node} {t} {a} {b}");
+        }
+    }
+    assert!(found.is_stable && found.floquet_multipliers[0].norm() < 1e-9);
 }

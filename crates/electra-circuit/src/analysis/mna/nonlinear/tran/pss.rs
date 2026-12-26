@@ -12,7 +12,7 @@
 use super::{
     AHEAD, Circuit, Defaults, Dimensionless, ElectricCurrent, ElectricPotential, Formula,
     Integrator, Iterate, MIDDLE, MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, RATE,
-    ROUNDING, Seconds, Session, Size, Time, TranSample, Transient, TransientAccuracy, Wave,
+    ROUNDING, Seconds, Session, Size, Slopes, Time, TranSample, Transient, TransientAccuracy, Wave,
     longest, store,
 };
 use crate::analysis::excitation::CurrentSum;
@@ -79,11 +79,11 @@ pub struct ShootingResult {
 #[derive(Clone, Copy)]
 pub(super) enum Act {
     /// Three Euler steps of length `h` from `t`.
-    Restart { t: f64, h: f64 },
+    Restart { t: f64, h: f64, resolved: bool },
     /// Step of length `h` from `t`, with the sources at `end` in the end.
     Step { t: f64, h: f64, end: f64 },
-    /// Output for this time.
-    Sample(f64),
+    /// Output for this time, and whether a source has just jumped.
+    Sample { at: f64, jump: bool },
 }
 
 /// Most acts of a period.
@@ -94,12 +94,24 @@ const HALVINGS: f64 = 3.;
 /// The same course with every step in two halves.
 fn halved(acts: &[Act]) -> Vec<Act> {
     let mut finer = Vec::with_capacity(2 * acts.len());
-    for &act in acts {
+    let mut acts = acts.iter().peekable();
+    while let Some(&act) = acts.next() {
         match act {
-            Act::Restart { t, h } => {
+            Act::Restart { t, h, resolved } => {
                 let half = 0.5 * h;
                 let (from, end) = (half.mul_add(3., t), h.mul_add(3., t));
-                finer.push(Act::Restart { t, h: half });
+                finer.push(Act::Restart {
+                    t,
+                    h: half,
+                    resolved,
+                });
+                // The values after a jump come from the restart alone.
+                if let Some(&&sample) = acts.peek()
+                    && let Act::Sample { jump: true, .. } = sample
+                {
+                    finer.push(sample);
+                    acts.next();
+                }
                 finer.push(Act::Step {
                     t: from,
                     h: end - from,
@@ -120,7 +132,7 @@ fn halved(acts: &[Act]) -> Vec<Act> {
                     end,
                 });
             }
-            Act::Sample(_) => finer.push(act),
+            Act::Sample { .. } => finer.push(act),
         }
     }
     finer
@@ -133,7 +145,7 @@ pub(super) struct Tangent {
     charge: [Vec<f64>; 3],
     flow: [Vec<f64>; 3],
     /// Derivatives of the device charges by the node voltages.
-    slopes: Vec<Vec<(usize, f64)>>,
+    slopes: Slopes,
 }
 
 impl Tangent {
@@ -143,7 +155,7 @@ impl Tangent {
             count,
             charge: [zero(), zero(), zero()],
             flow: [zero(), zero(), zero()],
-            slopes: Vec::new(),
+            slopes: Slopes::default(),
         };
         own.charge[0]
             .iter_mut()
@@ -216,7 +228,7 @@ impl Integrator<'_, '_, '_> {
                         let charge = match size {
                             Some(Size::Capacitor(c)) => c.into_base() * across(),
                             _ => {
-                                let slopes = tangent.slopes[k - linear].iter();
+                                let slopes = tangent.slopes.of(k - linear).iter();
                                 slopes.map(|(node, slope)| slope * volts[*node]).sum()
                             }
                         };
@@ -284,20 +296,23 @@ impl Shooting<'_, '_, '_, '_> {
         let course = &mut self.course;
         course.begin(charges, &self.guess);
         course.log = Some(Vec::new());
-        let mut take = |at: f64, course: &mut Integrator| {
+        let mut take = |at: f64, jump: bool, course: &mut Integrator| {
             if let Some(log) = &mut course.log {
-                log.push(Act::Sample(at));
+                log.push(Act::Sample { at, jump });
             }
         };
         course.follow(self.circuit, self.seconds, self.defaults, &mut take)?;
         let mut acts = course.log.take().unwrap_or_default();
         let stop = self.seconds.stop;
         // A jump at the end leaves the last output open, and the first one is not there yet.
-        acts.retain(|act| !matches!(act, Act::Sample(at) if *at >= stop));
+        acts.retain(|act| !matches!(act, Act::Sample { at, .. } if *at >= stop));
         if self.jump {
-            acts.insert(1, Act::Sample(0.));
+            acts.insert(1, Act::Sample { at: 0., jump: true });
         } else {
-            acts.push(Act::Sample(stop));
+            acts.push(Act::Sample {
+                at: stop,
+                jump: false,
+            });
         }
         self.guess.clone_from(&course.session.now);
         Ok((course.charge[0].clone(), acts))
@@ -311,8 +326,9 @@ impl Shooting<'_, '_, '_, '_> {
         let mut samples = Vec::with_capacity(self.spec.samples_per_period + 1);
         for &act in acts {
             match act {
-                Act::Restart { t, h } => {
+                Act::Restart { t, h, resolved } => {
                     course.settle(t, h)?;
+                    course.resolved = resolved;
                     course.tail = None;
                     course.record();
                 }
@@ -322,7 +338,7 @@ impl Shooting<'_, '_, '_, '_> {
                     course.record();
                     course.tail = Some((1. - MIDDLE) * h);
                 }
-                Act::Sample(at) => samples.push(course.sample(&self.probes, at)),
+                Act::Sample { at, jump } => samples.push(course.sample(&self.probes, at, jump)),
             }
         }
         let stop = self.seconds.stop;
@@ -451,7 +467,7 @@ impl Shooting<'_, '_, '_, '_> {
     /// Largest change of a voltage and of an inductor current over a period.
     fn mismatch(&mut self, charges: &[f64], end: &[f64]) -> Result<[f64; 2], NonlinearError> {
         let course = &mut self.course;
-        let mut slopes = Vec::new();
+        let mut slopes = Slopes::default();
         course
             .session
             .capacitances(&mut slopes)
@@ -463,7 +479,7 @@ impl Shooting<'_, '_, '_, '_> {
                 Some(Size::Capacitor(c)) => (0, c.into_base()),
                 Some(Size::Inductor(l)) => (1, l.into_base()),
                 None => {
-                    let slopes = slopes[k - course.stores.len()].iter();
+                    let slopes = slopes.of(k - course.stores.len()).iter();
                     (0, slopes.fold(0_f64, |most, (_, c)| most.max(c.abs())))
                 }
             };
@@ -726,11 +742,8 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     for (at, slope) in slope.iter_mut().enumerate() {
         *slope *= units[at / count] / units[at % count];
     }
-    let mut multipliers = electra_ac::vector_fit::real_eigenvalues(count, &mut slope).ok_or(
-        NonlinearError::Convergence {
-            iterations: shooting.iterations,
-        },
-    )?;
+    let multipliers = electra_ac::vector_fit::real_eigenvalues(count, &mut slope);
+    let mut multipliers = multipliers.ok_or(MnaError::Arithmetic)?;
     multipliers.sort_by(|a, b| b.norm().total_cmp(&a.norm()));
     Ok(ShootingResult {
         period: spec.period,

@@ -7,7 +7,7 @@
 //! is a conductance with a current source, so Newton's method, the limits of the devices and
 //! the checks are those of the operating point.
 use super::circuit::Open;
-use super::solve::{Iterate, Motion, Session};
+use super::solve::{Iterate, Motion, Session, Slopes};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
 use crate::analysis::tran::{
@@ -49,6 +49,9 @@ const EULER: [f64; 3] = [0.5, 0., -0.5];
 /// Least and largest length of a first try of a step that finds the flows after a corner of a source, over
 /// the next interval. Between them it is the relative accuracy.
 const RESTART: [f64; 2] = [1e-7, 1e-4];
+/// Error of a line through the last two Euler steps, back at the corner, over that of one step:
+/// its own three and the three of the way there.
+const BACK: f64 = 6.;
 /// First step after a corner over the longest one that Euler's method could take there.
 const FIRST: f64 = 10.;
 /// Least step over the longest one. Times closer than that are the same.
@@ -252,6 +255,10 @@ struct Integrator<'n, 'm, 'w> {
     /// last step, unless a corner of a source came after it.
     volts: [Vec<f64>; 2],
     tail: Option<f64>,
+    /// Unknowns and part currents after the second step of the last restart, and whether its
+    /// steps were short enough for lines through them.
+    second: [Vec<f64>; 2],
+    resolved: bool,
     /// Largest size so far of each unknown and of the current of each inductor.
     peaks: [Vec<f64>; 2],
     /// Rate of the matrix.
@@ -322,8 +329,10 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             flow: [rest.clone(), rest.clone(), rest.clone()],
             charge: [start, rest.clone(), rest.clone()],
             known: rest,
-            volts: [head.clone(), head],
+            volts: [head.clone(), head.clone()],
             tail: None,
+            second: [head, vec![0.; amperes.len()]],
+            resolved: false,
             peaks,
             rate,
             accuracy,
@@ -537,7 +546,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     /// current can have an impulse. The second one starts from their new values, so its flows
     /// are those after the jump. Their change over the third one gives its error, and with too
     /// large an error, as of a ring that is faster than the steps, shorter ones start again.
-    fn restart(&mut self, t: f64, rest: f64) -> Result<f64, NonlinearError> {
+    /// With an output at `t` that has the values after a jump, the line back to it has to be
+    /// good enough too.
+    fn restart(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
         // Keep the start in the places of the middle, which these steps do not have.
         self.tail = None;
         self.keep_start(true);
@@ -549,13 +560,14 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         // shorter ones had none.
         let (mut solved, mut settled) = (None, false);
         let least = self.least;
+        let strict = if output { BACK } else { 1. };
         let ratio = loop {
             let shorter = |factor: f64| (factor * h).max(least);
             h = match (self.settle(t, h), solved) {
-                (Ok(ratio), _) if ratio <= 1. || h <= least || settled => break ratio,
+                (Ok(ratio), _) if strict * ratio <= 1. || h <= least || settled => break ratio,
                 (Ok(ratio), _) => {
                     solved = Some(h);
-                    shorter((0.9 / ratio.sqrt()).max(0.05))
+                    shorter((0.9 / (strict * ratio).sqrt()).max(0.05))
                 }
                 (Err(error), _) if settled => return Err(error),
                 (Err(_), Some(longer)) => {
@@ -567,9 +579,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             };
             self.keep_start(false);
         };
+        self.resolved = strict * ratio <= 1.;
         self.record();
         if let Some(log) = &mut self.log {
-            log.push(pss::Act::Restart { t, h });
+            let resolved = self.resolved;
+            log.push(pss::Act::Restart { t, h, resolved });
         }
         // A longer step may not see the same ring any more, because it damps it at once.
         let next = FIRST * h * (0.9 / ratio.sqrt());
@@ -583,6 +597,10 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         for k in [1., 2.] {
             self.stage(Formula::Euler, h.mul_add(k, t), h.recip(), true)?;
             self.accept();
+        }
+        self.second[0].copy_from_slice(&self.volts[0]);
+        for part in 0..self.second[1].len() {
+            self.second[1][part] = self.ampere(part);
         }
         self.stage(Formula::Euler, h.mul_add(3., t), h.recip(), true)?;
         let ratio = self.error(EULER);
@@ -611,17 +629,32 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
     }
 
-    fn sample(&self, probes: &Probes, t: f64) -> TranSample {
-        let branches = &self.session.point.linear.probes.amperes;
-        let ampere = |&part: &usize| {
-            let store = self.stores.binary_search_by_key(&part, |store| store.part);
-            match store.map(|k| (k, self.stores[k].size)) {
-                Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
-                _ => branches[part].1.into_base(),
+    /// Current of a part at the last accepted solution.
+    fn ampere(&self, part: usize) -> f64 {
+        let store = self.stores.binary_search_by_key(&part, |store| store.part);
+        match store.map(|k| (k, self.stores[k].size)) {
+            Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
+            _ => self.session.point.linear.probes.amperes[part].1.into_base(),
+        }
+    }
+
+    /// Values of the last accepted solution, or those just after the jump at `t` that the last
+    /// restart began with.
+    fn sample(&self, probes: &Probes, t: f64, jump: bool) -> TranSample {
+        // The first step can hold an impulse, so the line goes through the other two.
+        let back = jump && self.resolved;
+        let line = |second: f64, last: f64| {
+            if back {
+                (second - last).mul_add(3., last)
+            } else {
+                last
             }
         };
-        let volts = self.volts[0].iter().copied();
-        probes.sample(t, volts, probes.parts.iter().map(ampere))
+        let [volts, amperes] = &self.second;
+        let volts = volts.iter().zip(&self.volts[0]).map(|(a, b)| line(*a, *b));
+        let parts = probes.parts.iter();
+        let amperes = parts.map(|&part| line(amperes[part], self.ampere(part)));
+        probes.sample(t, volts, amperes)
     }
 
     /// Integrate from `t` to `to`. If a source jumps there, stop with its value before.
@@ -665,7 +698,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             if self.size < self.least {
                 // The state jumps by itself, as that of a trigger does at its threshold.
                 self.size = self.longest;
-                *t = self.restart(*t, rest)?;
+                *t = self.restart(*t, rest, false)?;
             }
         }
         Ok(())
@@ -673,14 +706,15 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
 }
 
 impl Integrator<'_, '_, '_> {
-    /// Integrate from zero to the end, and give each output to `take`. Returns the time of the
+    /// Integrate from zero to the end, and give each output to `take`, with
+    /// whether a source jumps there. Returns the time of the
     /// last one if a source jumps there, which `take` has not seen then.
     fn follow(
         &mut self,
         circuit: &Circuit,
         spec: Seconds,
         defaults: Defaults,
-        take: &mut dyn FnMut(f64, &mut Self),
+        take: &mut dyn FnMut(f64, bool, &mut Self),
     ) -> Result<Option<f64>, NonlinearError> {
         let mut t = 0.;
         // The flows at the start are not known either.
@@ -689,11 +723,11 @@ impl Integrator<'_, '_, '_> {
         for target in Targets::new(circuit, spec, defaults, self.least)? {
             let mut go = || {
                 if std::mem::replace(&mut corner, target.corner) {
-                    t = self.restart(t, target.at - t)?;
+                    t = self.restart(t, target.at - t, owed.is_some())?;
                 }
                 // The value of a source that jumps is the one after the jump.
                 if let Some(at) = owed.take() {
-                    take(at, self);
+                    take(at, true, self);
                 }
                 self.advance(&mut t, target.at, target.jump)
             };
@@ -701,7 +735,7 @@ impl Integrator<'_, '_, '_> {
             if target.output && target.jump {
                 owed = Some(target.at);
             } else if target.output {
-                take(target.at, self);
+                take(target.at, false, self);
             }
         }
         Ok(owed)
@@ -1154,17 +1188,17 @@ fn run_from_open_state(
     let state = [init_volts, init_amperes];
     let mut course = Integrator::new(&open, stores, waves, state, spec, options, accuracy)?;
 
-    let mut take = |at: f64, course: &mut Integrator| {
+    let mut take = |at: f64, jump: bool, course: &mut Integrator| {
         if at >= spec.start - LEAST * longest {
-            samples.push(course.sample(&probes, at));
+            samples.push(course.sample(&probes, at, jump));
         }
     };
     let owed = course.follow(orig_circuit, spec, defaults, &mut take)?;
     if let Some(at) = owed {
         course
-            .restart(at, longest)
+            .restart(at, longest, true)
             .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
-        take(at, &mut course);
+        take(at, true, &mut course);
     }
     Ok(Transient {
         step: Time::from_base(longest),

@@ -405,6 +405,22 @@ enum Stop {
     Lost(Option<MnaError>),
 }
 
+/// Derivatives of the charges of devices by the potentials of their nodes.
+#[derive(Default)]
+pub(super) struct Slopes {
+    terms: Vec<(usize, f64)>,
+    /// End of the terms of each charge.
+    ends: Vec<usize>,
+}
+
+impl Slopes {
+    /// Nodes and derivatives of the charge `k`.
+    pub fn of(&self, k: usize) -> &[(usize, f64)] {
+        let from = if k == 0 { 0 } else { self.ends[k - 1] };
+        &self.terms[from..self.ends[k]]
+    }
+}
+
 pub(super) struct Session<'c, 'm, D, P> {
     net: &'c Network<'m, D, P>,
     /// Values that replace those of the circuit, with the memory to assemble them.
@@ -589,14 +605,14 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.solve(Stage::END)
     }
 
-    /// Derivatives of the charge of each pair of terminals of the devices by the potentials
-    /// of their nodes at the present solution, in the order of [`stored`](Self::stored). `None`
-    /// outside the range of a model.
-    pub fn capacitances(&self, out: &mut Vec<Vec<(usize, f64)>>) -> Option<()> {
+    /// Put the derivatives of the charge of each pair of terminals of the devices by the
+    /// potentials of their nodes at the present solution into `out`, in the order of
+    /// [`stored`](Self::stored). `None` outside the range of a model.
+    pub fn capacitances(&self, out: &mut Slopes) -> Option<()> {
         fn of<M: Model<N>, const N: usize>(
             devices: &[Placed<M, N>],
             states: &[State<N>],
-            out: &mut Vec<Vec<(usize, f64)>>,
+            out: &mut Slopes,
         ) -> Option<()> {
             if M::STORES.is_empty() {
                 return Some(());
@@ -605,12 +621,14 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 let stored = device.model.stored(&state.volts)?;
                 for gradient in &stored.gradient[..M::STORES.len()] {
                     let slopes = device.nodes.iter().copied().zip(gradient.iter().copied());
-                    out.push(slopes.filter(|(_, slope)| *slope != 0.).collect());
+                    out.terms.extend(slopes.filter(|(_, slope)| *slope != 0.));
+                    out.ends.push(out.terms.len());
                 }
             }
             Some(())
         }
-        out.clear();
+        out.terms.clear();
+        out.ends.clear();
         let (net, now) = (self.net, &self.now);
         of(&net.diodes, &now.diodes, out)?;
         of(&net.bipolars, &now.bipolars, out)?;
