@@ -694,7 +694,7 @@ pub fn real_eigenvalues(n: usize, a: &mut [f64]) -> Option<Vec<Complex64>> {
         return Some(vec![Complex64::default(); n]);
     }
     // A power of two leaves the digits as they are.
-    let size = largest.log2().floor().exp2();
+    let size = largest.log2().floor().min(1023.).exp2();
     a.iter_mut().for_each(|v| *v /= size);
     let mut found = scaled_eigenvalues(n, a)?;
     found.iter_mut().for_each(|v| *v *= size);

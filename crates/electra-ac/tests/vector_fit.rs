@@ -172,6 +172,8 @@ fn real_eigenvalues_scale_with_the_matrix() {
             assert!((*found / size - known).norm() < 1e-12, "{size:e} {found:?}");
         }
     }
+    let found = real_eigenvalues(2, &mut [f64::MAX, 0., 0., 1.]).unwrap();
+    assert!(found.iter().any(|v| v.re == f64::MAX));
     assert_eq!(real_eigenvalues(3, &mut [0.; 9]).unwrap().len(), 3);
     assert!(real_eigenvalues(2, &mut [1., f64::NAN, 0., 1.]).is_none());
 }
