@@ -1,4 +1,8 @@
 //! IBIS v5/v6 `.ibs` behavioral I/O buffer model parser and piecewise-linear evaluator.
+//!
+//! Voltages are at the pin of the buffer, and currents are positive into the pin, as in the
+//! tables. The tables of the pullup and of the power clamp hold the voltage from the pin up to
+//! their rail, which the evaluation takes into account.
 use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
 use std::error::Error;
 use std::fmt;
@@ -46,14 +50,28 @@ pub struct IbisTable {
 }
 
 impl IbisTable {
-    /// Evaluate current at `voltage` using linear interpolation and endpoint extrapolation.
+    /// Evaluate current at the table's own `voltage` using linear interpolation and endpoint
+    /// extrapolation.
+    ///
+    /// Rows with `NA` for `corner` are passed over. A corner without any number has the values
+    /// of [`IbisCorner::Typ`].
     #[must_use]
     pub fn eval(&self, corner: IbisCorner, voltage: ElectricPotential) -> Option<ElectricCurrent> {
-        let pts: Vec<(f64, f64)> = self
-            .entries
-            .iter()
-            .filter_map(|&(v, t)| t.get(corner).map(|i| (v, i)))
-            .collect();
+        let column = |corner: IbisCorner| -> Vec<(f64, f64)> {
+            let own = |&(v, t): &(f64, IbisTriple)| {
+                let current = match corner {
+                    IbisCorner::Typ => t.typ,
+                    IbisCorner::Min => t.min,
+                    IbisCorner::Max => t.max,
+                };
+                current.map(|current| (v, current))
+            };
+            self.entries.iter().filter_map(own).collect()
+        };
+        let mut pts = column(corner);
+        if pts.is_empty() {
+            pts = column(IbisCorner::Typ);
+        }
         if pts.is_empty() {
             return None;
         }
@@ -79,12 +97,24 @@ impl IbisTable {
 }
 
 /// Rising and falling `[Ramp]` slew-rate triples (`dV/dt` in V/s).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IbisRamp {
     /// Rising edge `dV/dt_r` in V/s.
     pub dv_dt_r: IbisTriple,
     /// Falling edge `dV/dt_f` in V/s.
     pub dv_dt_f: IbisTriple,
+    /// Load `R_load` of the edges in ohms, 50 unless the file has another.
+    pub load: f64,
+}
+
+impl Default for IbisRamp {
+    fn default() -> Self {
+        Self {
+            dv_dt_r: IbisTriple::default(),
+            dv_dt_f: IbisTriple::default(),
+            load: 50.,
+        }
+    }
 }
 
 /// One parsed `[Model]` section inside an IBIS `.ibs` file.
@@ -98,61 +128,102 @@ pub struct IbisModel {
     pub c_comp: IbisTriple,
     /// Reference supply `[Voltage Range]` in volts.
     pub voltage_range: IbisTriple,
-    /// `[Pulldown]` I-V table (referenced to GND).
+    /// Rail of the pullup, `[Pullup Reference]`, if it is not the `[Voltage Range]`.
+    pub pullup_reference: Option<IbisTriple>,
+    /// Rail of the pulldown, `[Pulldown Reference]`, if it is not ground.
+    pub pulldown_reference: Option<IbisTriple>,
+    /// Rail of the power clamp, `[POWER Clamp Reference]`, if it is not the `[Voltage Range]`.
+    pub power_clamp_reference: Option<IbisTriple>,
+    /// Rail of the ground clamp, `[GND Clamp Reference]`, if it is not ground.
+    pub gnd_clamp_reference: Option<IbisTriple>,
+    /// `[Pulldown]` I-V table, by the voltage of the pin above its rail.
     pub pulldown: IbisTable,
-    /// `[Pullup]` I-V table (referenced to VCC).
+    /// `[Pullup]` I-V table, by the voltage of the pin below its rail.
     pub pullup: IbisTable,
-    /// `[GND Clamp]` I-V table.
+    /// `[GND Clamp]` I-V table, by the voltage of the pin above its rail.
     pub gnd_clamp: IbisTable,
-    /// `[POWER Clamp]` I-V table.
+    /// `[POWER Clamp]` I-V table, by the voltage of the pin below its rail.
     pub power_clamp: IbisTable,
     /// Optional `[Ramp]` slew-rate data.
     pub ramp: Option<IbisRamp>,
+    /// Keywords and parameters of the model that were passed over, in lower case.
+    pub ignored: Vec<String>,
 }
 
 impl IbisModel {
-    /// Evaluate `[Pulldown]` current at `voltage`.
+    /// Current of `table` with the pin above a rail at ground or at `reference`.
+    fn above_ground(
+        table: &IbisTable,
+        reference: Option<IbisTriple>,
+        corner: IbisCorner,
+        pin: ElectricPotential,
+    ) -> Option<ElectricCurrent> {
+        let rail = reference.map_or(Some(0.), |rail| rail.get(corner))?;
+        table.eval(corner, ElectricPotential::from_base(pin.into_base() - rail))
+    }
+
+    /// Current of `table` with the pin below a rail at the supply or at `reference`.
+    fn below_supply(
+        &self,
+        table: &IbisTable,
+        reference: Option<IbisTriple>,
+        corner: IbisCorner,
+        pin: ElectricPotential,
+    ) -> Option<ElectricCurrent> {
+        let rail = reference.unwrap_or(self.voltage_range).get(corner)?;
+        table.eval(corner, ElectricPotential::from_base(rail - pin.into_base()))
+    }
+
+    /// Current into the pin at `voltage` with the pulldown on, without the clamps.
     #[must_use]
     pub fn pulldown_current(
         &self,
         corner: IbisCorner,
         voltage: ElectricPotential,
     ) -> Option<ElectricCurrent> {
-        self.pulldown.eval(corner, voltage)
+        Self::above_ground(&self.pulldown, self.pulldown_reference, corner, voltage)
     }
 
-    /// Evaluate `[Pullup]` current at `voltage`.
+    /// Current into the pin at `voltage` with the pullup on, without the clamps.
+    ///
+    /// None without a table or without a supply for it.
     #[must_use]
     pub fn pullup_current(
         &self,
         corner: IbisCorner,
         voltage: ElectricPotential,
     ) -> Option<ElectricCurrent> {
-        self.pullup.eval(corner, voltage)
+        self.below_supply(&self.pullup, self.pullup_reference, corner, voltage)
     }
 
-    /// Evaluate combined `[GND Clamp] + [POWER Clamp]` current at `voltage`.
+    /// Current of both clamps into the pin at `voltage`.
+    ///
+    /// None without any table or without a supply for the power clamp.
     #[must_use]
     pub fn clamp_current(
         &self,
         corner: IbisCorner,
         voltage: ElectricPotential,
     ) -> Option<ElectricCurrent> {
-        let g = self
-            .gnd_clamp
-            .eval(corner, voltage)
-            .map_or(0., |c| c.into_base());
-        let p = self
-            .power_clamp
-            .eval(corner, voltage)
-            .map_or(0., |c| c.into_base());
-        if self.gnd_clamp.entries.is_empty() && self.power_clamp.entries.is_empty() {
-            return None;
+        let ground = Self::above_ground(&self.gnd_clamp, self.gnd_clamp_reference, corner, voltage);
+        let power = || {
+            self.below_supply(
+                &self.power_clamp,
+                self.power_clamp_reference,
+                corner,
+                voltage,
+            )
+        };
+        if self.power_clamp.entries.is_empty() {
+            ground
+        } else if self.gnd_clamp.entries.is_empty() {
+            power()
+        } else {
+            Some(ground? + power()?)
         }
-        Some(ElectricCurrent::from_base(g + p))
     }
 
-    /// Estimate small-signal pulldown output impedance `dV/dI` around `voltage`.
+    /// Estimate small-signal pulldown output impedance `dV/dI` around `voltage` at the pin.
     #[must_use]
     pub fn output_impedance(
         &self,
@@ -162,12 +233,10 @@ impl IbisModel {
         let dv = 1e-3;
         let v = voltage.into_base();
         let i_hi = self
-            .pulldown
-            .eval(corner, ElectricPotential::from_base(v + dv))?
+            .pulldown_current(corner, ElectricPotential::from_base(v + dv))?
             .into_base();
         let i_lo = self
-            .pulldown
-            .eval(corner, ElectricPotential::from_base(v - dv))?
+            .pulldown_current(corner, ElectricPotential::from_base(v - dv))?
             .into_base();
         let di = i_hi - i_lo;
         (di.abs() > 1e-18).then(|| ElectricalImpedance::from_base((2. * dv / di).abs()))
@@ -179,8 +248,8 @@ impl IbisModel {
 pub struct IbisFile {
     /// IBIS specification version string (e.g. `"5.1"`, `"6.1"`).
     pub version: String,
-    /// `[Component]` name.
-    pub component: String,
+    /// `[Component]` names.
+    pub components: Vec<String>,
     /// Parsed `[Model]` entries.
     pub models: Vec<IbisModel>,
 }
@@ -200,180 +269,300 @@ impl fmt::Display for IbisError {
 
 impl Error for IbisError {}
 
-fn parse_scaled(tok: &str) -> Option<f64> {
-    let t = tok.trim();
-    if t.eq_ignore_ascii_case("NA") {
-        return None;
+/// Read a number with an optional scale and unit, or `NA` as none.
+///
+/// The first letter after the number is its scale if it is one of `TGMkmunpf`, and otherwise
+/// starts a unit.
+fn parse_scaled(token: &str) -> Result<Option<f64>, String> {
+    if token.eq_ignore_ascii_case("NA") {
+        return Ok(None);
     }
-    let last = t.chars().last()?;
-    let (num_s, mult) = match last {
-        'T' => (&t[..t.len() - 1], 1e12),
-        'G' => (&t[..t.len() - 1], 1e9),
-        'M' => (&t[..t.len() - 1], 1e6),
-        'k' | 'K' => (&t[..t.len() - 1], 1e3),
-        'm' => (&t[..t.len() - 1], 1e-3),
-        'u' | 'U' => (&t[..t.len() - 1], 1e-6),
-        'n' | 'N' => (&t[..t.len() - 1], 1e-9),
-        'p' | 'P' => (&t[..t.len() - 1], 1e-12),
-        'f' | 'F' => (&t[..t.len() - 1], 1e-15),
-        _ => (t, 1.),
+    let bad = || format!("'{token}' is not a number");
+    // The longest start that is a number: an exponent needs digits.
+    let digits = |from: usize| {
+        let rest = token[from..].bytes();
+        from + rest.take_while(u8::is_ascii_digit).count()
     };
-    let v = num_s.parse::<f64>().ok()?;
-    v.is_finite().then_some(v * mult)
-}
-
-fn parse_triple(tokens: &[&str]) -> IbisTriple {
-    IbisTriple {
-        typ: tokens.first().and_then(|s| parse_scaled(s)),
-        min: tokens.get(1).and_then(|s| parse_scaled(s)),
-        max: tokens.get(2).and_then(|s| parse_scaled(s)),
+    let mut end = digits(usize::from(token.starts_with(['+', '-'])));
+    if token[end..].starts_with('.') {
+        end = digits(end + 1);
     }
-}
-
-fn parse_ramp_triple(tokens: &[&str]) -> IbisTriple {
-    let eval_ratio = |s: &str| -> Option<f64> {
-        if s.eq_ignore_ascii_case("NA") {
-            return None;
+    if token[end..].starts_with(['e', 'E']) {
+        let sign = usize::from(token[end + 1..].starts_with(['+', '-']));
+        let exponent = digits(end + 1 + sign);
+        if exponent > end + 1 + sign {
+            end = exponent;
         }
-        let (num, den) = s.split_once('/')?;
-        let dv = parse_scaled(num)?;
-        let dt = parse_scaled(den)?;
-        (dt > 0.).then_some(dv / dt)
+    }
+    let (number, unit) = token.split_at(end);
+    if !unit.chars().all(char::is_alphabetic) {
+        return Err(bad());
+    }
+    let scale = match unit.chars().next() {
+        Some('T') => 1e12,
+        Some('G') => 1e9,
+        Some('M') => 1e6,
+        Some('k') => 1e3,
+        Some('m') => 1e-3,
+        Some('u') => 1e-6,
+        Some('n') => 1e-9,
+        Some('p') => 1e-12,
+        Some('f') => 1e-15,
+        // Small letters are the scales, so it is not clear what these mean.
+        Some('K' | 'U' | 'N' | 'P') => {
+            return Err(format!("the scale of '{token}' must be a small letter"));
+        }
+        _ => 1.,
     };
-    IbisTriple {
-        typ: tokens.first().and_then(|s| eval_ratio(s)),
-        min: tokens.get(1).and_then(|s| eval_ratio(s)),
-        max: tokens.get(2).and_then(|s| eval_ratio(s)),
+    let value = number.parse::<f64>().map_err(|_| bad())? * scale;
+    if value.is_finite() {
+        Ok(Some(value))
+    } else {
+        Err(bad())
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    None,
-    Pulldown,
-    Pullup,
-    GndClamp,
-    PowerClamp,
-    Ramp,
+/// Read one to three values as the corners. Missing ones count as `NA`.
+fn parse_triple(
+    text: &str,
+    value: impl Fn(&str) -> Result<Option<f64>, String>,
+) -> Result<IbisTriple, String> {
+    let mut corners = [None; 3];
+    let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 3 {
+        return Err(format!("expected typ, min and max instead of '{text}'"));
+    }
+    for (corner, token) in corners.iter_mut().zip(tokens) {
+        *corner = value(token)?;
+    }
+    let [typ, min, max] = corners;
+    Ok(IbisTriple { typ, min, max })
 }
+
+/// Read a slew rate `dV/dt`.
+fn parse_ratio(token: &str) -> Result<Option<f64>, String> {
+    if token.eq_ignore_ascii_case("NA") {
+        return Ok(None);
+    }
+    let bad = || format!("'{token}' is not a ratio of voltage and time");
+    let (rise, time) = token.split_once('/').ok_or_else(bad)?;
+    let (rise, time) = (parse_scaled(rise)?, parse_scaled(time)?);
+    let ratio = rise.zip(time).filter(|&(_, time)| time > 0.);
+    ratio.map(|(rise, time)| Some(rise / time)).ok_or_else(bad)
+}
+
+/// The rows that follow a keyword of a model.
+#[derive(Clone, Copy)]
+enum Section {
+    /// Parameters right after `[Model]`.
+    Parameters,
+    Table(fn(&mut IbisModel) -> &mut IbisTable),
+    Ramp,
+    /// A keyword that is not read.
+    Other,
+}
+
+/// Keywords that end a model.
+const TOP_LEVEL: [&str; 14] = [
+    "component",
+    "model selector",
+    "submodel",
+    "define package model",
+    "end package model",
+    "external circuit",
+    "test data",
+    "test load",
+    "interconnect model set",
+    "interconnect model set selector",
+    "begin emi component",
+    "end emi component",
+    "repeater pin",
+    "manufacturer",
+];
 
 impl IbisFile {
     /// Parse an IBIS v5/v6 `.ibs` ASCII document.
+    ///
+    /// # Errors
+    /// Values, rows and keywords that cannot be read, repeated tables or models, and a file
+    /// without `[IBIS Ver]` or that stops before `[End]`. The message has the line.
     pub fn parse(source: &str) -> Result<Self, IbisError> {
         let mut out = Self::default();
         let mut current: Option<IbisModel> = None;
-        let mut section = Section::None;
-
-        for raw in source.lines() {
-            let line = raw.split('|').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') {
-                let Some(close) = line.find(']') else {
-                    return Err(IbisError {
-                        message: format!("unterminated IBIS keyword '{line}'"),
-                    });
-                };
-                let key = line[1..close].trim().to_ascii_lowercase();
-                let val = line[close + 1..].trim();
-                match key.as_str() {
-                    "ibis ver" => {
-                        out.version = val.to_owned();
-                        section = Section::None;
-                    }
-                    "component" => {
-                        out.component = val.to_owned();
-                        section = Section::None;
-                    }
-                    "model" => {
-                        if let Some(m) = current.take() {
-                            out.models.push(m);
-                        }
-                        current = Some(IbisModel {
-                            name: val.to_owned(),
-                            ..Default::default()
-                        });
-                        section = Section::None;
-                    }
-                    "voltage range" => {
-                        if let Some(ref mut m) = current {
-                            let toks: Vec<&str> = val.split_ascii_whitespace().collect();
-                            m.voltage_range = parse_triple(&toks);
-                        }
-                        section = Section::None;
-                    }
-                    "pulldown" => section = Section::Pulldown,
-                    "pullup" => section = Section::Pullup,
-                    "gnd clamp" => section = Section::GndClamp,
-                    "power clamp" => section = Section::PowerClamp,
-                    "ramp" => section = Section::Ramp,
-                    "end" => break,
-                    _ => section = Section::None,
-                }
-                continue;
-            }
-
-            let Some(ref mut m) = current else {
-                continue;
-            };
-            let toks: Vec<&str> = line.split_ascii_whitespace().collect();
-            if toks.is_empty() {
-                continue;
-            }
-            if section == Section::None {
-                let key = toks[0].to_ascii_lowercase();
-                if key == "model_type" && toks.len() >= 2 {
-                    m.model_type = toks[1..].join(" ");
-                } else if key == "c_comp" && toks.len() >= 2 {
-                    m.c_comp = parse_triple(&toks[1..]);
-                }
-                continue;
-            }
-            if section == Section::Ramp {
-                let ramp = m.ramp.get_or_insert_with(IbisRamp::default);
-                if toks[0].eq_ignore_ascii_case("dV/dt_r") {
-                    ramp.dv_dt_r = parse_ramp_triple(&toks[1..]);
-                } else if toks[0].eq_ignore_ascii_case("dV/dt_f") {
-                    ramp.dv_dt_f = parse_ramp_triple(&toks[1..]);
-                }
-                continue;
-            }
-            if let Some(v) = parse_scaled(toks[0]) {
-                let triple = parse_triple(&toks[1..]);
-                let table = match section {
-                    Section::Pulldown => &mut m.pulldown,
-                    Section::Pullup => &mut m.pullup,
-                    Section::GndClamp => &mut m.gnd_clamp,
-                    Section::PowerClamp => &mut m.power_clamp,
-                    _ => unreachable!(),
-                };
-                table.entries.push((v, triple));
+        let mut section = Section::Other;
+        let mut comment = '|';
+        let mut ended = false;
+        for (number, raw) in source.lines().enumerate() {
+            let result = out.line(raw, &mut comment, &mut current, &mut section);
+            ended = result.map_err(|message| IbisError {
+                message: format!("line {}: {message}", number + 1),
+            })?;
+            if ended {
+                break;
             }
         }
-        if let Some(mut m) = current {
-            sort_tables(&mut m);
-            out.models.push(m);
-        }
-        for m in &mut out.models {
-            sort_tables(m);
-        }
-        if out.version.is_empty() && out.models.is_empty() {
+        if !ended || out.version.is_empty() {
+            let missing = if ended { "[IBIS Ver]" } else { "[End]" };
             return Err(IbisError {
-                message: "no [IBIS Ver] or [Model] sections found".into(),
+                message: format!("the file has no {missing}"),
             });
         }
         Ok(out)
     }
-}
 
-fn sort_tables(m: &mut IbisModel) {
-    for t in [
-        &mut m.pulldown,
-        &mut m.pullup,
-        &mut m.gnd_clamp,
-        &mut m.power_clamp,
-    ] {
-        t.entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    /// Take the model that ended.
+    fn finish(&mut self, model: Option<IbisModel>) -> Result<(), String> {
+        let Some(mut model) = model else {
+            return Ok(());
+        };
+        if self.models.iter().any(|other| other.name == model.name) {
+            return Err(format!("the model '{}' is there twice", model.name));
+        }
+        for table in [
+            &mut model.pulldown,
+            &mut model.pullup,
+            &mut model.gnd_clamp,
+            &mut model.power_clamp,
+        ] {
+            table.entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        self.models.push(model);
+        Ok(())
+    }
+
+    /// Read one line. True at the end of the file.
+    fn line(
+        &mut self,
+        raw: &str,
+        comment: &mut char,
+        current: &mut Option<IbisModel>,
+        section: &mut Section,
+    ) -> Result<bool, String> {
+        let line = raw.split(*comment).next().unwrap_or("").trim();
+        if let Some(keyword) = line.strip_prefix('[') {
+            let (key, value) = keyword
+                .split_once(']')
+                .ok_or_else(|| format!("the keyword '{line}' has no end"))?;
+            // Spaces and underscores are the same in keywords.
+            let key = key.replace('_', " ").to_ascii_lowercase();
+            let words: Vec<&str> = key.split_ascii_whitespace().collect();
+            let key = words.join(" ");
+            return self.keyword(&key, value.trim(), raw, comment, current, section);
+        }
+        let Some(model) = current.as_mut().filter(|_| !line.is_empty()) else {
+            return Ok(false);
+        };
+        let (first, rest) = line
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((line, ""));
+        let rest = rest.trim();
+        match *section {
+            Section::Table(table) => {
+                let volts = parse_scaled(first)?.ok_or("a row needs a voltage")?;
+                let currents = parse_triple(rest, parse_scaled)?;
+                table(model).entries.push((volts, currents));
+            }
+            Section::Ramp => {
+                let ramp = model.ramp.get_or_insert_default();
+                match first.to_ascii_lowercase().as_str() {
+                    "dv/dt_r" => ramp.dv_dt_r = parse_triple(rest, parse_ratio)?,
+                    "dv/dt_f" => ramp.dv_dt_f = parse_triple(rest, parse_ratio)?,
+                    _ => {
+                        let (name, value) = line.split_once('=').unwrap_or((line, ""));
+                        if !name.trim().eq_ignore_ascii_case("R_load") {
+                            return Err(format!("'{line}' is no part of a ramp"));
+                        }
+                        let load = parse_scaled(value.trim())?.filter(|&ohms| ohms > 0.);
+                        ramp.load = load.ok_or("R_load needs a resistance")?;
+                    }
+                }
+            }
+            Section::Parameters => match first.to_ascii_lowercase().as_str() {
+                "model_type" => model.model_type = rest.to_owned(),
+                "c_comp" => model.c_comp = parse_triple(rest, parse_scaled)?,
+                other => {
+                    let name = other.split('=').next().unwrap_or(other);
+                    model.ignored.push(name.to_owned());
+                }
+            },
+            Section::Other => {}
+        }
+        Ok(false)
+    }
+
+    /// Read a line with a keyword. True at the end of the file.
+    fn keyword(
+        &mut self,
+        key: &str,
+        value: &str,
+        raw: &str,
+        comment: &mut char,
+        current: &mut Option<IbisModel>,
+        section: &mut Section,
+    ) -> Result<bool, String> {
+        match key {
+            "ibis ver" => value.clone_into(&mut self.version),
+            "comment char" => {
+                // The character may be the one that now starts a comment.
+                let value = raw.split_once(']').map_or("", |(_, value)| value).trim();
+                let mut value = value.chars();
+                *comment = value.next().ok_or("[Comment Char] needs a character")?;
+                if !value.as_str().starts_with("_char") {
+                    return Err("[Comment Char] needs a character and '_char'".into());
+                }
+                return Ok(false);
+            }
+            "end" => {
+                self.finish(current.take())?;
+                return Ok(true);
+            }
+            "model" => {
+                self.finish(current.take())?;
+                if value.is_empty() {
+                    return Err("[Model] needs a name".into());
+                }
+                *current = Some(IbisModel {
+                    name: value.to_owned(),
+                    ..Default::default()
+                });
+                *section = Section::Parameters;
+                return Ok(false);
+            }
+            _ if TOP_LEVEL.contains(&key) => {
+                self.finish(current.take())?;
+                if key == "component" {
+                    self.components.push(value.to_owned());
+                }
+            }
+            _ => {}
+        }
+        *section = Section::Other;
+        let Some(model) = current else {
+            return Ok(false);
+        };
+        let table: fn(&mut IbisModel) -> &mut IbisTable = match key {
+            "pulldown" => |model| &mut model.pulldown,
+            "pullup" => |model| &mut model.pullup,
+            "gnd clamp" => |model| &mut model.gnd_clamp,
+            "power clamp" => |model| &mut model.power_clamp,
+            _ => {
+                let volts = || parse_triple(value, parse_scaled);
+                match key {
+                    "voltage range" => model.voltage_range = volts()?,
+                    "pullup reference" => model.pullup_reference = Some(volts()?),
+                    "pulldown reference" => model.pulldown_reference = Some(volts()?),
+                    "power clamp reference" => model.power_clamp_reference = Some(volts()?),
+                    "gnd clamp reference" => model.gnd_clamp_reference = Some(volts()?),
+                    "ramp" => *section = Section::Ramp,
+                    other => model.ignored.push(other.to_owned()),
+                }
+                return Ok(false);
+            }
+        };
+        if !table(model).entries.is_empty() {
+            return Err(format!("[{key}] is there twice in '{}'", model.name));
+        }
+        *section = Section::Table(table);
+        Ok(false)
     }
 }

@@ -43,7 +43,7 @@ dV/dt_f 1.2/0.3n  0.9/0.4n  1.5/0.2n
 fn parses_ibis_model_tables_corners_and_output_impedance() {
     let ibs = IbisFile::parse(SAMPLE_IBS).unwrap();
     assert_eq!(ibs.version, "6.1");
-    assert_eq!(ibs.component, "TX_DEMO");
+    assert_eq!(ibs.components, ["TX_DEMO"]);
     assert_eq!(ibs.models.len(), 1);
     let m = &ibs.models[0];
     assert_eq!(m.name, "DRV_50OHM");
