@@ -1,0 +1,282 @@
+//! Periodic steady states against closed forms and harmonic balance.
+use electra_ac::{Complex64, Frequency};
+use electra_circuit::nonlinear::{
+    HarmonicBalanceSpec, HbExcitation, NewtonOptions, NonlinearError, ShootingResult, ShootingSpec,
+    TransientAccuracy,
+};
+use electra_circuit::{Dimensionless, ElectricPotential, Time, parse_nonlinear};
+use std::f64::consts::{PI, TAU};
+
+fn solve(
+    deck: &str,
+    period: f64,
+    accuracy: TransientAccuracy,
+) -> Result<ShootingResult, NonlinearError> {
+    let spec = ShootingSpec {
+        tolerance: Dimensionless::from_base(1e-9),
+        ..ShootingSpec::new(Time::from_base(period))
+    };
+    let deck = parse_nonlinear(deck).unwrap();
+    deck.shooting_pss(&spec, NewtonOptions::default(), accuracy)
+}
+
+/// Instants and voltages of a node.
+fn wave(found: &ShootingResult, node: &str) -> Vec<(f64, f64)> {
+    let samples = found.waveform.samples.iter();
+    let volts = samples.map(|sample| {
+        let mut volts = sample.volts.iter();
+        let (_, volts) = volts.find(|(name, _)| name.as_ref() == node).unwrap();
+        (sample.time.into_base(), volts.into_base())
+    });
+    volts.collect()
+}
+
+/// Coefficient of `exp(jkωt)` for k = 0, or twice it, over the samples but the first.
+fn harmonic(wave: &[(f64, f64)], k: usize) -> Complex64 {
+    let count = (wave.len() - 1) as f64;
+    let turn = |n: usize| Complex64::from_polar(1., -TAU * (k * n) as f64 / count);
+    let products = wave
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(n, (_, v))| turn(n) * *v);
+    products.sum::<Complex64>() * (if k == 0 { 1. } else { 2. } / count)
+}
+
+const RC: f64 = 1e-7;
+
+fn low_pass(source: &str) -> String {
+    format!("V1 in 0 {source}\nR1 in out 1k\nC1 out 0 100p\n.end\n")
+}
+
+#[test]
+fn a_sine_through_a_low_pass_has_its_phasor_with_any_delay() {
+    let turn = Complex64::new(1., TAU * 1e6 * RC);
+    for (source, delay) in [
+        ("SIN(0 1 1meg)", 0.),
+        ("SIN(0 1 1meg 0.3u)", 0.3e-6),
+        ("SIN(0 1 1meg 7.6u)", 7.6e-6),
+        ("SIN(0 1 1meg -0.2u)", -0.2e-6),
+    ] {
+        let found = solve(&low_pass(source), 1e-6, TransientAccuracy::LINEAR).unwrap();
+        for (t, volts) in wave(&found, "out") {
+            let phase = Complex64::from_polar(1., TAU * 1e6 * (t - delay));
+            let exact = (phase / turn).im;
+            assert!((volts - exact).abs() < 1e-8, "{source} {t} {volts} {exact}");
+        }
+        let multiplier = found.floquet_multipliers[0];
+        assert!((multiplier.re - (-10_f64).exp()).abs() < 1e-9 && found.is_stable);
+    }
+}
+
+#[test]
+fn a_square_wave_has_its_exponentials() {
+    // On for 0.3 µs. The table and the pulse have the same course, with a jump at the start of
+    // each period, or within it.
+    let high = |t: f64| 1. - (-t / RC).exp() * (1. - (-7_f64).exp()) / (1. - (-10_f64).exp());
+    let exact = |t: f64| {
+        if t <= 0.3e-6 {
+            high(t)
+        } else {
+            high(0.3e-6) * (-(t - 0.3e-6) / RC).exp()
+        }
+    };
+    for (source, delay) in [
+        ("PULSE(0 1 0 0 0 0.3u 1u)", 0.),
+        ("PULSE(0 1 3.4u 0 0 0.3u 1u)", 0.4e-6),
+        ("PULSE(0 1 0 0 0 0.3u)", 0.),
+        ("PWL(0 1 0.3u 1 0.3u 0)", 0.),
+    ] {
+        let found = solve(&low_pass(source), 1e-6, TransientAccuracy::LINEAR).unwrap();
+        for (t, volts) in wave(&found, "out") {
+            let exact = exact((t - delay).rem_euclid(1e-6));
+            // The start is that just after the jump.
+            let near = if t == 0. || t == 1e-6 { 1e-6 } else { 1e-8 };
+            assert!((volts - exact).abs() < near, "{source} {t} {volts} {exact}");
+        }
+    }
+}
+
+#[test]
+fn a_period_can_hold_several_of_the_sources() {
+    let deck = "V1 a 0 SIN(0 1 3meg)\nV2 b a PULSE(0 1 0 0.1u 0.1u 0.1u 0.5u)\nR1 b out 1k\n\
+                C1 out 0 100p\n.end\n";
+    let found = solve(deck, 1e-6, TransientAccuracy::LINEAR).unwrap();
+    let out = harmonic(&wave(&found, "out"), 3);
+    let exact = Complex64::new(0., -1.) / Complex64::new(1., 3. * TAU * 1e6 * RC);
+    assert!((out - exact).norm() < 1e-7, "{out:?} {exact:?}");
+}
+
+#[test]
+fn the_error_of_a_sharp_resonance_does_not_add_up() {
+    let (l, c) = (1e-3_f64, 1e-6_f64);
+    let omega = (l * c).sqrt().recip();
+    let period = TAU / omega;
+    for quality in [50., 1000.] {
+        // Volts and microvolts, with the accuracy that a user gets without asking.
+        for peak in [1., 1e-6] {
+            let deck = format!(
+                "V1 in 0 SIN(0 {peak:e} {:e})\nR1 in a {:e}\nL1 a out {l:e}\nC1 out 0 {c:e}\n.end\n",
+                period.recip(),
+                (l / c).sqrt() / quality,
+            );
+            let found = solve(&deck, period, TransientAccuracy::default()).unwrap();
+            let largest = quality * peak;
+            for (t, volts) in wave(&found, "out") {
+                let exact = -largest * (omega * t).cos();
+                assert!(
+                    (volts - exact).abs() < 1e-5 * largest,
+                    "{quality} {volts} {exact}"
+                );
+            }
+            let decay = (-PI / quality).exp();
+            for multiplier in &found.floquet_multipliers {
+                assert!((multiplier.norm() - decay).abs() < 1e-6, "{multiplier:?}");
+            }
+            assert!(found.waveform_error_volts.into_base() < 1e-4 * largest + 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_transistor_and_a_rectifier_agree_with_harmonic_balance() {
+    let transistor = "VCC vcc 0 12\nV1 in 0 SIN(0.7 0.05 10meg)\nRB in base 1k\nRC vcc out 2k\n\
+                      Q1 out base 0 QM\n\
+                      .model QM NPN(IS=1e-14 BF=100 CJE=5p CJC=2p TF=100p)\n.end\n";
+    // A bridge whose output floats against the source, with stored charge.
+    let bridge = "V1 a b SIN(0 3 1meg)\nRA a c 50\nD1 c out DM\nD2 b out DM\nD3 0 c DM\n\
+                  D4 0 b DM\nRL out 0 1k\nCL out 0 1n\nRB b 0 1meg\n\
+                  .model DM D(IS=1e-9 N=1.5 CJO=5p TT=5n)\n.end\n";
+    for (deck, frequency, dc, amplitude, harmonics, near) in [
+        (transistor, 1e7, 0.7, 0.05, 10, 1e-6),
+        (bridge, 1e6, 0., 3., 60, 3e-4),
+    ] {
+        let accuracy = TransientAccuracy {
+            relative: Dimensionless::from_base(1e-6),
+            ..TransientAccuracy::LINEAR
+        };
+        let found = solve(deck, 1. / frequency, accuracy).unwrap();
+        let spec = HarmonicBalanceSpec {
+            fundamental: Frequency::from_base(frequency),
+            harmonics,
+            source: "V1".into(),
+            excitation: HbExcitation::Voltage {
+                dc: ElectricPotential::from_base(dc),
+                amplitude: ElectricPotential::from_base(amplitude),
+                phase: Default::default(),
+            },
+            max_iterations: 50,
+            tolerance: Dimensionless::from_base(1e-10),
+        };
+        let balance = parse_nonlinear(deck).unwrap();
+        let balance = balance.harmonic_balance(&spec, NewtonOptions::default());
+        let balance = balance.unwrap();
+        let out = wave(&found, "out");
+        for k in 0..=3 {
+            // The excitation of the balance is a cosine.
+            let turned = harmonic(&out, k) * Complex64::from_polar(1., 0.5 * PI * k as f64);
+            let known = balance.harmonic("out", k).unwrap().into_base();
+            assert!(
+                (turned - known).norm() < near,
+                "{frequency} {k} {turned:?} {known:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_filter_that_forgets_slowly_is_found_from_rest() {
+    // It takes a million periods to charge the capacitor through the load alone.
+    let deck = "V1 in 0 SIN(0 5 1k)\nD1 in out DM\nR1 out 0 10meg\nC1 out 0 100u\n\
+                .model DM D(IS=1e-14)\n.end\n";
+    let options = NewtonOptions::default();
+    let found = solve(deck, 1e-3, TransientAccuracy::default()).unwrap();
+    let thermal = 1.380_649e-23 * 300.15 / 1.602_176_634e-19;
+    let out = harmonic(&wave(&found, "out"), 0).re;
+    // The mean current of the diode is that of the load: IS (I₀(x) exp(-V / Vt) - 1) = V / R,
+    // with the leakage of the options beside the junction.
+    let x = 5. / thermal;
+    let bessel = x - 0.5 * (TAU * x).ln() + (1. / (8. * x) + 9. / (128. * x * x)).ln_1p();
+    let load = |volts: f64| volts * (1e-7 + options.leakage.into_base());
+    let mut exact = 4.5;
+    for _ in 0..50 {
+        exact = thermal * (bessel - (load(exact) / 1e-14 + 1.).ln());
+    }
+    assert!((out - exact).abs() < 2e-5, "{out} {exact}");
+    assert!(found.is_stable && found.floquet_multipliers[0].re > 0.999);
+}
+
+#[test]
+fn networks_without_state_or_loss_have_their_states() {
+    let deck = "V1 in 0 SIN(0 1 1k)\nR1 in out 1k\nR2 out 0 1k\n.end\n";
+    let found = solve(deck, 1e-3, TransientAccuracy::LINEAR).unwrap();
+    assert!(found.floquet_multipliers.is_empty() && found.is_stable);
+    assert!((harmonic(&wave(&found, "out"), 1) - Complex64::new(0., -0.5)).norm() < 1e-12);
+    // An oscillator without loss, away from its resonance, with multipliers on the circle.
+    let deck = "V1 in 0 SIN(0 1 1k)\nL1 in out 1m\nC1 out 0 1u\n.end\n";
+    let found = solve(deck, 1e-3, TransientAccuracy::LINEAR).unwrap();
+    let gain = 1. / (1. - (TAU * 1e3).powi(2) * 1e-9);
+    let out = harmonic(&wave(&found, "out"), 1);
+    assert!((out - Complex64::new(0., -gain)).norm() < 1e-7);
+    let turn = Complex64::from_polar(1., 1e-3 / 1e-9_f64.sqrt());
+    for multiplier in &found.floquet_multipliers {
+        let known = Complex64::new(turn.re, turn.im.abs().copysign(multiplier.im));
+        assert!(
+            (multiplier - known).norm() < 1e-5,
+            "{multiplier:?} {known:?}"
+        );
+    }
+    // A capacitor between two nodes has one state, and charges in series or in a loop with
+    // a source none of their own.
+    let deck = "V1 in 0 SIN(0 1 1meg)\nC0 in 0 1n\nR1 in a 1k\nC1 a b 200p\nC2 b c 200p\n\
+                R2 c 0 1k\nR3 b 0 1g\n.end\n";
+    let found = solve(deck, 1e-6, TransientAccuracy::LINEAR).unwrap();
+    let live = found.floquet_multipliers.iter().filter(|m| m.norm() > 1e-9);
+    assert_eq!(live.count(), 2);
+    let out = harmonic(&wave(&found, "c"), 1);
+    let exact = Complex64::new(0., -1e3) / Complex64::new(2e3, -1. / (TAU * 1e6 * 100e-12));
+    assert!((out - exact).norm() < 1e-6, "{out:?} {exact:?}");
+}
+
+#[test]
+fn sources_that_do_not_repeat_are_errors() {
+    for (source, part) in [
+        ("SIN(0 1 0.7meg)", "period"),
+        ("SIN(0 1 1meg 0 1k)", "decays"),
+        ("PULSE(0 1 0 1n 1n 0.1u 0.3u)", "period"),
+        ("PULSE(0 1 0 1n 1n 0.1u 2u)", "period"),
+        ("EXP(0 1 0 1u 2u 1u)", "repeat"),
+        ("PWL(0 0 0.5u 1 2u 0)", "period"),
+        ("SFFM(0 1 10meg 2 0.5meg)", "period"),
+        ("AM(1 1 0.5meg 10meg)", "period"),
+    ] {
+        let error = solve(&low_pass(source), 1e-6, TransientAccuracy::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("V1") && message.contains(part),
+            "{source}: {message}"
+        );
+    }
+    for source in [
+        "SIN(1 0 0.7meg 0 1k)",
+        "EXP(1 1)",
+        "PWL(0 1)",
+        "SFFM(0 1 10meg 2 1meg)",
+        "AM(1 1 1meg 10meg 3.3u)",
+        "5",
+    ] {
+        solve(&low_pass(source), 1e-6, TransientAccuracy::default()).unwrap();
+    }
+}
+
+#[test]
+fn an_unstable_state_is_found_and_marked() {
+    // The source feeds 1.5 mS into a node that has a load of 1 mS.
+    let deck = "V1 in 0 SIN(0 1 1meg)\nR1 in out 1k\nC1 out 0 1n\nB1 0 out I=1.5m*V(out)\n.end\n";
+    let found = solve(deck, 1e-6, TransientAccuracy::LINEAR).unwrap();
+    let out = harmonic(&wave(&found, "out"), 1);
+    let exact = Complex64::new(0., -1e-3) / Complex64::new(-0.5e-3, TAU * 1e-3);
+    assert!((out - exact).norm() < 1e-7, "{out:?} {exact:?}");
+    let multiplier = found.floquet_multipliers[0];
+    assert!((multiplier.re - 0.5_f64.exp()).abs() < 1e-6 && !found.is_stable);
+}

@@ -121,6 +121,16 @@ impl Circuit {
         }
     }
 
+    /// The names and values with other waveforms in the same places.
+    fn with_waveforms(&self, waveforms: Vec<netlist::waveform::Waveform>) -> Self {
+        Self {
+            names: self.names.clone(),
+            part_names: self.part_names.clone(),
+            waveforms,
+            ..self.values()
+        }
+    }
+
     fn voltage_output(&self, part: &Part) -> bool {
         match part.element {
             Element::Voltage { .. } | Element::Inductor { .. } => true,

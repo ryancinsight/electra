@@ -583,6 +583,41 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.finish(result)
     }
 
+    /// Take the matrix at the present solution, whose last step may have been solved with the
+    /// one before.
+    pub fn tangent(&mut self) -> Result<(), MnaError> {
+        self.solve(Stage::END)
+    }
+
+    /// Derivatives of the charge of each pair of terminals of the devices by the potentials
+    /// of their nodes at the present solution, in the order of [`stored`](Self::stored). `None`
+    /// outside the range of a model.
+    pub fn capacitances(&self, out: &mut Vec<Vec<(usize, f64)>>) -> Option<()> {
+        fn of<M: Model<N>, const N: usize>(
+            devices: &[Placed<M, N>],
+            states: &[State<N>],
+            out: &mut Vec<Vec<(usize, f64)>>,
+        ) -> Option<()> {
+            if M::STORES.is_empty() {
+                return Some(());
+            }
+            for (device, state) in devices.iter().zip(states) {
+                let stored = device.model.stored(&state.volts)?;
+                for gradient in &stored.gradient[..M::STORES.len()] {
+                    let slopes = device.nodes.iter().copied().zip(gradient.iter().copied());
+                    out.push(slopes.filter(|(_, slope)| *slope != 0.).collect());
+                }
+            }
+            Some(())
+        }
+        out.clear();
+        let (net, now) = (self.net, &self.now);
+        of(&net.diodes, &now.diodes, out)?;
+        of(&net.bipolars, &now.bipolars, out)?;
+        of(&net.mosfets, &now.mosfets, out)?;
+        of(&net.power_mosfets, &now.power_mosfets, out)
+    }
+
     /// Change of the unknowns for small currents that leave the nodes, by the last matrix.
     /// It takes the place of `step`.
     pub fn respond(&mut self, leaving: impl FnOnce(&mut dyn FnMut(usize, f64))) {

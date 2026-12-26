@@ -609,7 +609,8 @@ C1 out 0 {c:.9}
         )
         .unwrap();
     assert!(
-        pss_rlc.iterations <= 4,
+        // Two or three steps on each grid of time steps, as the circuit is linear.
+        pss_rlc.iterations <= 15,
         "RLC shooting took {} iterations",
         pss_rlc.iterations
     );

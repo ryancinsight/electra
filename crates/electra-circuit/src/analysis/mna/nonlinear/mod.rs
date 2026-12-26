@@ -27,7 +27,6 @@ mod device;
 mod error;
 mod hb;
 mod noise;
-mod pss;
 mod pz;
 mod solve;
 mod sweep;
@@ -43,10 +42,9 @@ pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,
 };
 pub use noise::{FlickerNoise, NoisePoint, NoiseSpec, NoiseSummary};
-pub use pss::{ShootingResult, ShootingSpec};
 pub use pz::{PoleZeroResult, PoleZeroSpec};
 pub use sweep::{NonlinearSample, NonlinearSweep};
-pub use tran::InitialConditions;
+pub use tran::{InitialConditions, ShootingResult, ShootingSpec};
 pub(crate) use varied::{Output, Slope, Varied};
 
 /// Tolerances and limits of Newton's method.

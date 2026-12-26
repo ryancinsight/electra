@@ -19,7 +19,7 @@ use crate::{
 use std::{error::Error, fmt, sync::Arc};
 
 /// One reported instant of a transient run.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TranSample {
     /// The instant, measured from t = 0.
     pub time: Time,

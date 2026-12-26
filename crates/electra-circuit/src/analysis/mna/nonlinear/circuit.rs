@@ -4,7 +4,7 @@ use super::solve::Session;
 use super::{
     HarmonicBalancePoint, HarmonicBalanceSpec, InitialConditions, NewtonOptions, NonlinearError,
     NonlinearPoint, ShootingResult, ShootingSpec, SmallSignal, TransientAccuracy, TwoToneHbPoint,
-    TwoToneHbSpec, hb, pss, tran,
+    TwoToneHbSpec, hb, tran,
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
@@ -480,7 +480,7 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<ShootingResult, NonlinearError> {
-        pss::run(self, spec, options, accuracy)
+        tran::pss::run(self, spec, options, accuracy)
     }
 
     /// Solve single-tone multi-harmonic balance (periodic steady-state and THD).
