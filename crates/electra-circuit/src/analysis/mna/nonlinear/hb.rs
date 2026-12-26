@@ -1019,8 +1019,8 @@ impl<const D: usize> Problem<D> {
         x: &mut Vec<f64>,
     ) -> Result<(usize, f64), NonlinearError> {
         let tolerance = self.tolerance.into_base();
-        // Exact for cubic nonlinearities.
-        let mut side = 4 * self.order + 1;
+        // Exact for cubic nonlinearities, and dense enough to see short pulses of current.
+        let mut side = (4 * self.order + 1).max(if D == 1 { 129 } else { 33 });
         let mut grid = Grid::new(&self.tones, self.order, side);
         let entries = equations.pairs.len() * equations.modes * equations.modes;
         if entries > 100_000_000 {

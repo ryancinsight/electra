@@ -308,6 +308,31 @@ fn a_grid_that_misses_a_spike_is_refined_on() {
 }
 
 #[test]
+fn a_short_pulse_does_not_depend_on_the_phase() {
+    let deck = "V1 in 0 0\nR1 in a 50\nD1 a b DM\nVB b 0 50\n.model DM D(IS=1e-14)\n.end\n";
+    let solve = |peak: f64, phase: f64| {
+        let excitation = HbExcitation::Voltage {
+            dc: volts(0.),
+            amplitude: volts(peak),
+            phase: aequitas::systems::si::quantities::Angle::from_base(phase),
+        };
+        let point = balance(deck, excitation, "V1", 1e3, 1).unwrap();
+        [0, 1].map(|k| phasor(&point, "a", k).norm())
+    };
+    for peak in [50.75, 51.] {
+        let known = solve(peak, 0.);
+        for phase in [0.1, 0.3, 0.9] {
+            for (found, known) in solve(peak, phase).into_iter().zip(known) {
+                assert!(
+                    (found - known).abs() < 1e-8,
+                    "{peak} {phase} {found} {known}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_current_far_above_the_others_does_not_hide_their_errors() {
     let deck = |diode: &str| {
         format!(
