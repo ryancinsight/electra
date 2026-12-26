@@ -159,6 +159,42 @@ impl RawOut {
     }
 }
 
+fn write_pz(
+    out: &mut impl Write,
+    pz: &electra_circuit::nonlinear::PoleZeroResult,
+) -> io::Result<()> {
+    writeln!(out, "stable = {}", pz.is_stable())?;
+    if let Some(gain) = pz.dc_gain {
+        writeln!(out, "dc_gain = {gain:.12e}")?;
+    }
+    for (i, p) in pz.poles_hz().iter().enumerate() {
+        writeln!(out, "pole_{i}_Hz = {:.12e} + j{:.12e}", p.re, p.im)?;
+    }
+    for (i, z) in pz.zeros_hz().iter().enumerate() {
+        writeln!(out, "zero_{i}_Hz = {:.12e} + j{:.12e}", z.re, z.im)?;
+    }
+    Ok(())
+}
+
+fn write_noise(
+    out: &mut impl Write,
+    noise: &electra_circuit::nonlinear::NoiseSummary,
+) -> io::Result<()> {
+    writeln!(out, "freq_Hz,onoise_V2_Hz,inoise_V2_Hz")?;
+    for pt in &noise.points {
+        let f = pt.frequency.into_base();
+        let inoise = pt
+            .input_referred_psd_v2_hz
+            .map_or_else(String::new, |v| format!("{v:.12e}"));
+        writeln!(out, "{f:.12e},{:.12e},{inoise}", pt.output_psd_v2_hz)?;
+    }
+    writeln!(
+        out,
+        "# integrated RMS noise = {:.12e} V",
+        noise.integrated_rms.into_base()
+    )
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "ac-matrix") {
@@ -170,11 +206,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request = Request::parse(args)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     let settings = request.settings;
+    if request.raw_out.is_some() && matches!(request.mode, Mode::Pz | Mode::Noise) {
+        return Err("--raw is only for op, dc, ac and tran".into());
+    }
     let mut raw = RawOut {
         path: request.raw_out,
         points: Vec::new(),
     };
-    if request.mode == Mode::Ac || electra_circuit::file_looks_nonlinear(&request.path)? {
+    if matches!(request.mode, Mode::Ac | Mode::Pz | Mode::Noise)
+        || electra_circuit::file_looks_nonlinear(&request.path)?
+    {
         let deck = electra_circuit::parse_nonlinear_file(&request.path)?;
         let title = deck.title().unwrap_or("electra");
         cli::note_title(deck.title());
@@ -225,6 +266,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 raw.write(|| RawFile::from_transient(title, &tran))?;
                 write_transient(&mut out, &tran)?;
             }
+            Mode::Pz => {
+                let pz = deck.run_pole_zero(opts)?;
+                write_pz(&mut out, &pz)?;
+            }
+            Mode::Noise => {
+                let noise = deck.run_noise(opts)?;
+                write_noise(&mut out, &noise)?;
+            }
         }
         return Ok(out.flush()?);
     }
@@ -232,7 +281,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let title = circuit.title().unwrap_or("electra");
     cli::note_title(circuit.title());
     match request.mode {
-        Mode::Ac => unreachable!(),
+        Mode::Ac | Mode::Pz | Mode::Noise => unreachable!(),
         Mode::Tran => {
             let tran = circuit.transient_within(settings.accuracy()?)?;
             raw.write(|| RawFile::from_transient(title, &tran))?;

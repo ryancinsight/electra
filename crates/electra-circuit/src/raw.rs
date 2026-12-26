@@ -262,59 +262,39 @@ impl RawFile {
     pub fn write_ascii(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_header(out)?;
         writeln!(out, "Values:")?;
-        match &self.data {
-            RawData::Real(rows) => {
-                for (p, row) in rows.iter().enumerate() {
-                    let mut buf = String::new();
-                    for (j, &val) in row.iter().enumerate() {
-                        if j == 0 {
-                            let _ = writeln!(buf, " {p}\t{val:.16e}");
-                        } else {
-                            let _ = writeln!(buf, "\t{val:.16e}");
-                        }
-                    }
-                    out.write_all(buf.as_bytes())?;
+        fn rows<S: Sample>(rows: &[Vec<S>], out: &mut impl Write) -> io::Result<()> {
+            let mut text = String::new();
+            for (point, row) in rows.iter().enumerate() {
+                text.clear();
+                let _ = write!(text, " {point}");
+                for value in row {
+                    text.push('\t');
+                    value.to_text(&mut text);
+                    text.push('\n');
                 }
+                out.write_all(text.as_bytes())?;
             }
-            RawData::Complex(rows) => {
-                for (p, row) in rows.iter().enumerate() {
-                    let mut buf = String::new();
-                    for (j, &val) in row.iter().enumerate() {
-                        if j == 0 {
-                            let _ = writeln!(buf, " {p}\t{:.16e},{:.16e}", val.re, val.im);
-                        } else {
-                            let _ = writeln!(buf, "\t{:.16e},{:.16e}", val.re, val.im);
-                        }
-                    }
-                    out.write_all(buf.as_bytes())?;
-                }
-            }
+            Ok(())
         }
-        Ok(())
+        match &self.data {
+            RawData::Real(values) => rows(values, out),
+            RawData::Complex(values) => rows(values, out),
+        }
     }
 
     /// Write this plot in SPICE3 little-endian IEEE-754 `f64` binary `.raw` format (`Binary:`).
     pub fn write_binary(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_header(out)?;
         writeln!(out, "Binary:")?;
-        match &self.data {
-            RawData::Real(rows) => {
-                for row in rows {
-                    for &val in row {
-                        out.write_all(&val.to_le_bytes())?;
-                    }
-                }
-            }
-            RawData::Complex(rows) => {
-                for row in rows {
-                    for &val in row {
-                        out.write_all(&val.re.to_le_bytes())?;
-                        out.write_all(&val.im.to_le_bytes())?;
-                    }
-                }
-            }
+        fn rows<S: Sample>(rows: &[Vec<S>], out: &mut impl Write) -> io::Result<()> {
+            rows.iter()
+                .flatten()
+                .try_for_each(|value| value.to_bytes(out))
         }
-        Ok(())
+        match &self.data {
+            RawData::Real(values) => rows(values, out),
+            RawData::Complex(values) => rows(values, out),
+        }
     }
 
     /// Parse a SPICE3 / ngspice ASCII or little-endian binary `.raw` file with one plot.
@@ -347,8 +327,8 @@ impl RawFile {
     /// Parse a plot. Gives what follows it.
     fn parse_first(bytes: &[u8]) -> Result<(Self, &[u8]), String> {
         let (header_end, is_binary) = find_data_marker(bytes)?;
-        let header = std::str::from_utf8(&bytes[..header_end])
-            .map_err(|_| "invalid UTF-8 in .raw header".to_owned())?;
+        // Titles can have any encoding.
+        let header = String::from_utf8_lossy(&bytes[..header_end]);
         let mut title = String::new();
         let mut date = String::new();
         let mut plotname = String::new();
@@ -478,6 +458,8 @@ trait Sample: Sized {
     const BYTES: usize;
     fn from_bytes(bytes: &[u8]) -> Self;
     fn from_text(token: &str) -> Option<Self>;
+    fn to_bytes(&self, out: &mut impl Write) -> io::Result<()>;
+    fn to_text(&self, out: &mut String);
 }
 
 impl Sample for f64 {
@@ -490,6 +472,12 @@ impl Sample for f64 {
     fn from_text(token: &str) -> Option<Self> {
         token.parse().ok()
     }
+    fn to_bytes(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.to_le_bytes())
+    }
+    fn to_text(&self, out: &mut String) {
+        let _ = write!(out, "{self:.16e}");
+    }
 }
 
 impl Sample for Complex64 {
@@ -501,6 +489,13 @@ impl Sample for Complex64 {
     fn from_text(token: &str) -> Option<Self> {
         let (re, im) = token.split_once(',')?;
         Some(Self::new(re.parse().ok()?, im.parse().ok()?))
+    }
+    fn to_bytes(&self, out: &mut impl Write) -> io::Result<()> {
+        self.re.to_bytes(out)?;
+        self.im.to_bytes(out)
+    }
+    fn to_text(&self, out: &mut String) {
+        let _ = write!(out, "{:.16e},{:.16e}", self.re, self.im);
     }
 }
 
@@ -548,11 +543,10 @@ fn parse_ascii(
     fn word<'t>(rest: &mut &'t [u8]) -> Result<&'t str, String> {
         let text = rest.trim_ascii_start();
         let end = text.iter().position(u8::is_ascii_whitespace);
-        let (word, after) = text.split_at(end.unwrap_or(text.len()));
+        // A number at the very end could be cut.
+        let end = end.ok_or("the .raw file stops before the end of its last value")?;
+        let (word, after) = text.split_at(end);
         *rest = after;
-        if word.is_empty() {
-            return Err("the .raw file stops before its last value".into());
-        }
         std::str::from_utf8(word).map_err(|_| "invalid UTF-8 in ASCII .raw values".to_owned())
     }
     fn rows<S: Sample>(rest: &mut &[u8], nvars: usize, npts: usize) -> Result<Vec<Vec<S>>, String> {

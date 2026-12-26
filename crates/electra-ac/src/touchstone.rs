@@ -525,6 +525,34 @@ impl Touchstone1P {
             .all(|&(_, s11)| s11.re.hypot(s11.im) <= limit)
     }
 
+    /// Renormalize `S11` to a new real positive port reference impedance `new_reference`.
+    #[must_use]
+    pub fn renormalize(&self, new_reference: ElectricalImpedance) -> Option<Self> {
+        let z0 = self.reference.into_base();
+        let z1 = new_reference.into_base();
+        if !(z0.is_finite() && z0 > 0. && z1.is_finite() && z1 > 0.) {
+            return None;
+        }
+        let gamma = (z1 - z0) / (z1 + z0);
+        let one = Complex64::new(1., 0.);
+        let mut points = Vec::with_capacity(self.points.len());
+        for &(f, s) in &self.points {
+            let denom = one - s * gamma;
+            if denom.re.hypot(denom.im) <= 1e-15 {
+                return None;
+            }
+            let s_new = (s - Complex64::new(gamma, 0.)) / denom;
+            if !(s_new.re.is_finite() && s_new.im.is_finite()) {
+                return None;
+            }
+            points.push((f, s_new));
+        }
+        Some(Self {
+            reference: new_reference,
+            points,
+        })
+    }
+
     /// Write a Touchstone v1 `.s1p` document.
     pub fn write(
         &self,
@@ -636,6 +664,342 @@ impl Touchstone2P {
         }
         Ok(())
     }
+
+    /// Cascade `self` followed by `rhs` using the exact Redheffer star product.
+    pub fn cascade(&self, rhs: &Self) -> Result<Self, TouchstoneError> {
+        check_pair_compat(self, rhs)?;
+        let one = Complex64::new(1., 0.);
+        let mut points = Vec::with_capacity(self.points.len());
+        for (&(f, a), &(_, b)) in self.points.iter().zip(&rhs.points) {
+            let d = one - a[1][1] * b[0][0];
+            if d.re.hypot(d.im) <= 1e-15 {
+                return Err(TouchstoneError::MalformedData);
+            }
+            let s11 = a[0][0] + a[0][1] * b[0][0] * a[1][0] / d;
+            let s21 = b[1][0] * a[1][0] / d;
+            let s12 = a[0][1] * b[0][1] / d;
+            let s22 = b[1][1] + b[1][0] * a[1][1] * b[0][1] / d;
+            points.push((f, [[s11, s12], [s21, s22]]));
+        }
+        Ok(Self {
+            reference: self.reference,
+            points,
+        })
+    }
+
+    /// Remove `fixture` from the left (port 1) side of `self` via transfer-matrix inversion
+    /// `T_dut = T_fixture^{-1} T_meas`.
+    pub fn deembed_left(&self, fixture: &Self) -> Result<Self, TouchstoneError> {
+        check_pair_compat(self, fixture)?;
+        let mut points = Vec::with_capacity(self.points.len());
+        for (&(f, meas), &(_, fix)) in self.points.iter().zip(&fixture.points) {
+            let t_meas = s_to_t(meas).ok_or(TouchstoneError::MalformedData)?;
+            let t_fix = s_to_t(fix).ok_or(TouchstoneError::MalformedData)?;
+            let t_inv = inv_2x2(t_fix).ok_or(TouchstoneError::MalformedData)?;
+            let t_dut = mul_2x2(t_inv, t_meas);
+            let s_dut = t_to_s(t_dut).ok_or(TouchstoneError::MalformedData)?;
+            points.push((f, s_dut));
+        }
+        Ok(Self {
+            reference: self.reference,
+            points,
+        })
+    }
+
+    /// Remove `fixture` from the right (port 2) side of `self` via transfer-matrix inversion
+    /// `T_dut = T_meas T_fixture^{-1}`.
+    pub fn deembed_right(&self, fixture: &Self) -> Result<Self, TouchstoneError> {
+        check_pair_compat(self, fixture)?;
+        let mut points = Vec::with_capacity(self.points.len());
+        for (&(f, meas), &(_, fix)) in self.points.iter().zip(&fixture.points) {
+            let t_meas = s_to_t(meas).ok_or(TouchstoneError::MalformedData)?;
+            let t_fix = s_to_t(fix).ok_or(TouchstoneError::MalformedData)?;
+            let t_inv = inv_2x2(t_fix).ok_or(TouchstoneError::MalformedData)?;
+            let t_dut = mul_2x2(t_meas, t_inv);
+            let s_dut = t_to_s(t_dut).ok_or(TouchstoneError::MalformedData)?;
+            points.push((f, s_dut));
+        }
+        Ok(Self {
+            reference: self.reference,
+            points,
+        })
+    }
+
+    /// Renormalize both ports to `new_reference` using the exact Kurokawa power-wave transform.
+    #[must_use]
+    pub fn renormalize(&self, new_reference: ElectricalImpedance) -> Option<Self> {
+        let np = TouchstoneNP::from(self.clone()).renormalize(&[new_reference, new_reference])?;
+        let points = np
+            .points
+            .into_iter()
+            .map(|(f, m)| (f, [[m[0], m[1]], [m[2], m[3]]]))
+            .collect();
+        Some(Self {
+            reference: new_reference,
+            points,
+        })
+    }
+}
+
+/// One frequency sample of a mixed-mode 4-port scattering matrix (`[[SDD, SDC], [SCD, SCC]]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixedModePoint {
+    /// Sample frequency.
+    pub frequency: Frequency,
+    /// Differential-to-differential 2×2 block `[[SDD11, SDD12], [SDD21, SDD22]]`.
+    pub sdd: [[Complex64; 2]; 2],
+    /// Common-to-differential mode-conversion 2×2 block.
+    pub sdc: [[Complex64; 2]; 2],
+    /// Differential-to-common mode-conversion 2×2 block.
+    pub scd: [[Complex64; 2]; 2],
+    /// Common-to-common 2×2 block.
+    pub scc: [[Complex64; 2]; 2],
+}
+
+/// Mixed-mode 4-port scattering-parameter network derived from a single-ended 4-port [`TouchstoneNP`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixedMode4P {
+    /// Differential-mode reference impedance (`2 * Z0`).
+    pub differential_reference: ElectricalImpedance,
+    /// Common-mode reference impedance (`Z0 / 2`).
+    pub common_reference: ElectricalImpedance,
+    /// Frequency-by-frequency mixed-mode blocks.
+    pub points: Vec<MixedModePoint>,
+}
+
+impl MixedMode4P {
+    /// Transform back to a single-ended 4-port [`TouchstoneNP`] with port pairing `(pair1, pair2)`.
+    pub fn to_single_ended(
+        &self,
+        pair1: (usize, usize),
+        pair2: (usize, usize),
+    ) -> Result<TouchstoneNP, TouchstoneError> {
+        let perm = validate_port_pairs(pair1, pair2)?;
+        let z0 = ElectricalImpedance::from_base(0.5 * self.differential_reference.into_base());
+        check_reference(z0)?;
+        let mut points = Vec::with_capacity(self.points.len());
+        for pt in &self.points {
+            let mut smm = [Complex64::new(0., 0.); 16];
+            for r in 0..2 {
+                for c in 0..2 {
+                    smm[r * 4 + c] = pt.sdd[r][c];
+                    smm[r * 4 + (c + 2)] = pt.sdc[r][c];
+                    smm[(r + 2) * 4 + c] = pt.scd[r][c];
+                    smm[(r + 2) * 4 + (c + 2)] = pt.scc[r][c];
+                }
+            }
+            // Inverse Bockelman-Eisenstadt transform: S_perm = M^T * S_mm * M.
+            let m = mixed_mode_matrix();
+            let mt = transpose_4x4(m);
+            let s_perm = mul_4x4(mt, mul_4x4_right(smm, m));
+            let mut s = vec![Complex64::new(0., 0.); 16];
+            for i in 0..4 {
+                for j in 0..4 {
+                    s[perm[i] * 4 + perm[j]] = s_perm[i * 4 + j];
+                }
+            }
+            points.push((pt.frequency, s));
+        }
+        Ok(TouchstoneNP {
+            ports: 4,
+            references: vec![z0; 4],
+            points,
+        })
+    }
+
+    /// Extract the differential-mode 2-port network (`SDD`) referenced to `2 * Z0`.
+    #[must_use]
+    pub fn to_differential_2p(&self) -> Touchstone2P {
+        Touchstone2P {
+            reference: self.differential_reference,
+            points: self
+                .points
+                .iter()
+                .map(|pt| (pt.frequency, pt.sdd))
+                .collect(),
+        }
+    }
+
+    /// Extract the common-mode 2-port network (`SCC`) referenced to `Z0 / 2`.
+    #[must_use]
+    pub fn to_common_2p(&self) -> Touchstone2P {
+        Touchstone2P {
+            reference: self.common_reference,
+            points: self
+                .points
+                .iter()
+                .map(|pt| (pt.frequency, pt.scc))
+                .collect(),
+        }
+    }
+
+    /// Differential insertion loss `-20 log10 |SDD21|` in dB.
+    #[must_use]
+    pub fn differential_insertion_loss_db(&self) -> Vec<(Frequency, f64)> {
+        self.points
+            .iter()
+            .map(|pt| {
+                let mag = pt.sdd[1][0].re.hypot(pt.sdd[1][0].im);
+                (pt.frequency, -20. * mag.max(1e-300).log10())
+            })
+            .collect()
+    }
+
+    /// Differential return loss `-20 log10 |SDD11|` in dB.
+    #[must_use]
+    pub fn differential_return_loss_db(&self) -> Vec<(Frequency, f64)> {
+        self.points
+            .iter()
+            .map(|pt| {
+                let mag = pt.sdd[0][0].re.hypot(pt.sdd[0][0].im);
+                (pt.frequency, -20. * mag.max(1e-300).log10())
+            })
+            .collect()
+    }
+
+    /// Differential-to-common mode conversion `20 log10 |SCD21|` in dB.
+    #[must_use]
+    pub fn mode_conversion_db(&self) -> Vec<(Frequency, f64)> {
+        self.points
+            .iter()
+            .map(|pt| {
+                let mag = pt.scd[1][0].re.hypot(pt.scd[1][0].im);
+                (pt.frequency, 20. * mag.max(1e-300).log10())
+            })
+            .collect()
+    }
+}
+
+fn check_pair_compat(a: &Touchstone2P, b: &Touchstone2P) -> Result<(), TouchstoneError> {
+    check_reference(a.reference)?;
+    check_reference(b.reference)?;
+    let za = a.reference.into_base();
+    let zb = b.reference.into_base();
+    if (za - zb).abs() > 1e-12 * za.max(zb) {
+        return Err(TouchstoneError::InvalidReference);
+    }
+    if a.points.len() != b.points.len() {
+        return Err(TouchstoneError::MalformedData);
+    }
+    for ((fa, _), (fb, _)) in a.points.iter().zip(&b.points) {
+        let ha = fa.into_base();
+        let hb = fb.into_base();
+        if (ha - hb).abs() > 1e-12 * ha.max(hb) {
+            return Err(TouchstoneError::MalformedData);
+        }
+    }
+    Ok(())
+}
+
+fn s_to_t(s: [[Complex64; 2]; 2]) -> Option<[[Complex64; 2]; 2]> {
+    let s21 = s[1][0];
+    if s21.re.hypot(s21.im) <= 1e-15 {
+        return None;
+    }
+    let det = s[0][0] * s[1][1] - s[0][1] * s21;
+    Some([
+        [-det / s21, s[0][0] / s21],
+        [-s[1][1] / s21, Complex64::new(1., 0.) / s21],
+    ])
+}
+
+fn t_to_s(t: [[Complex64; 2]; 2]) -> Option<[[Complex64; 2]; 2]> {
+    let t22 = t[1][1];
+    if t22.re.hypot(t22.im) <= 1e-15 {
+        return None;
+    }
+    let det = t[0][0] * t22 - t[0][1] * t[1][0];
+    Some([
+        [t[0][1] / t22, det / t22],
+        [Complex64::new(1., 0.) / t22, -t[1][0] / t22],
+    ])
+}
+
+fn mul_2x2(a: [[Complex64; 2]; 2], b: [[Complex64; 2]; 2]) -> [[Complex64; 2]; 2] {
+    [
+        [
+            a[0][0] * b[0][0] + a[0][1] * b[1][0],
+            a[0][0] * b[0][1] + a[0][1] * b[1][1],
+        ],
+        [
+            a[1][0] * b[0][0] + a[1][1] * b[1][0],
+            a[1][0] * b[0][1] + a[1][1] * b[1][1],
+        ],
+    ]
+}
+
+fn inv_2x2(a: [[Complex64; 2]; 2]) -> Option<[[Complex64; 2]; 2]> {
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if det.re.hypot(det.im) <= 1e-15 {
+        return None;
+    }
+    Some([
+        [a[1][1] / det, -a[0][1] / det],
+        [-a[1][0] / det, a[0][0] / det],
+    ])
+}
+
+fn validate_port_pairs(
+    pair1: (usize, usize),
+    pair2: (usize, usize),
+) -> Result<[usize; 4], TouchstoneError> {
+    let perm = [pair1.0, pair1.1, pair2.0, pair2.1];
+    let mut seen = [false; 4];
+    for &p in &perm {
+        if p >= 4 || seen[p] {
+            return Err(TouchstoneError::InvalidOption);
+        }
+        seen[p] = true;
+    }
+    Ok(perm)
+}
+
+fn mixed_mode_matrix() -> [f64; 16] {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    [
+        s, -s, 0., 0., // D1
+        0., 0., s, -s, // D2
+        s, s, 0., 0., // C1
+        0., 0., s, s, // C2
+    ]
+}
+
+fn transpose_4x4(m: [f64; 16]) -> [f64; 16] {
+    let mut out = [0.; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[c * 4 + r] = m[r * 4 + c];
+        }
+    }
+    out
+}
+
+fn mul_4x4(a: [f64; 16], b: [Complex64; 16]) -> [Complex64; 16] {
+    let mut out = [Complex64::new(0., 0.); 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            let mut sum = Complex64::new(0., 0.);
+            for k in 0..4 {
+                sum += b[k * 4 + c] * a[r * 4 + k];
+            }
+            out[r * 4 + c] = sum;
+        }
+    }
+    out
+}
+
+fn mul_4x4_right(a: [Complex64; 16], b: [f64; 16]) -> [Complex64; 16] {
+    let mut out = [Complex64::new(0., 0.); 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            let mut sum = Complex64::new(0., 0.);
+            for k in 0..4 {
+                sum += a[r * 4 + k] * b[k * 4 + c];
+            }
+            out[r * 4 + c] = sum;
+        }
+    }
+    out
 }
 
 /// Matrix storage layout for Touchstone v2.0 `[Matrix Format]`.
@@ -981,6 +1345,112 @@ impl TouchstoneNP {
     #[must_use]
     pub fn to_y_parameters(&self) -> Option<Vec<(Frequency, Vec<Complex64>)>> {
         self.immittance(-1., |r| r.sqrt().recip())
+    }
+
+    /// Transform a single-ended 4-port network into mixed-mode `[[SDD, SDC], [SCD, SCC]]` form
+    /// using the orthogonal Bockelman-Eisenstadt transform.
+    pub fn to_mixed_mode(
+        &self,
+        pair1: (usize, usize),
+        pair2: (usize, usize),
+    ) -> Result<MixedMode4P, TouchstoneError> {
+        if self.ports != 4 || self.references.len() != 4 {
+            return Err(TouchstoneError::InvalidOption);
+        }
+        let perm = validate_port_pairs(pair1, pair2)?;
+        let z0 = self.references[0].into_base();
+        if !(z0.is_finite() && z0 > 0.) {
+            return Err(TouchstoneError::InvalidReference);
+        }
+        for r in &self.references[1..] {
+            let rv = r.into_base();
+            if !(rv.is_finite() && rv > 0.) || (rv - z0).abs() > 1e-12 * z0.max(rv) {
+                return Err(TouchstoneError::InvalidReference);
+            }
+        }
+        let m = mixed_mode_matrix();
+        let mt = transpose_4x4(m);
+        let mut points = Vec::with_capacity(self.points.len());
+        for (freq, s) in &self.points {
+            let mut s_perm = [Complex64::new(0., 0.); 16];
+            for i in 0..4 {
+                for j in 0..4 {
+                    s_perm[i * 4 + j] = s[perm[i] * 4 + perm[j]];
+                }
+            }
+            let smm = mul_4x4(m, mul_4x4_right(s_perm, mt));
+            let block = |r0: usize, c0: usize| {
+                [
+                    [smm[r0 * 4 + c0], smm[r0 * 4 + c0 + 1]],
+                    [smm[(r0 + 1) * 4 + c0], smm[(r0 + 1) * 4 + c0 + 1]],
+                ]
+            };
+            points.push(MixedModePoint {
+                frequency: *freq,
+                sdd: block(0, 0),
+                sdc: block(0, 2),
+                scd: block(2, 0),
+                scc: block(2, 2),
+            });
+        }
+        Ok(MixedMode4P {
+            differential_reference: ElectricalImpedance::from_base(2. * z0),
+            common_reference: ElectricalImpedance::from_base(0.5 * z0),
+            points,
+        })
+    }
+
+    /// Renormalize port reference impedances via the exact Kurokawa power-wave transform
+    /// `S' = A^{-1} (S - Γ)(I - Γ S)^{-1} A`.
+    #[must_use]
+    pub fn renormalize(&self, new_refs: &[ElectricalImpedance]) -> Option<Self> {
+        let n = self.ports;
+        if new_refs.len() != n || self.references.len() != n {
+            return None;
+        }
+        let mut gamma = Vec::with_capacity(n);
+        let mut a_scale = Vec::with_capacity(n);
+        for (old, new) in self.references.iter().zip(new_refs) {
+            let z0 = old.into_base();
+            let z1 = new.into_base();
+            if !(z0.is_finite() && z0 > 0. && z1.is_finite() && z1 > 0.) {
+                return None;
+            }
+            let g = (z1 - z0) / (z1 + z0);
+            let a = (1. - g * g).sqrt();
+            if !(a.is_finite() && a > 0.) {
+                return None;
+            }
+            gamma.push(g);
+            a_scale.push(a);
+        }
+        let mut points = Vec::with_capacity(self.points.len());
+        for (freq, s) in &self.points {
+            let mut left = vec![Complex64::new(0., 0.); n * n];
+            let mut right = vec![Complex64::new(0., 0.); n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let delta = if i == j { 1. } else { 0. };
+                    left[i * n + j] = Complex64::new(delta, 0.) - s[i * n + j] * gamma[i];
+                    right[i * n + j] = s[i * n + j] - Complex64::new(delta * gamma[i], 0.);
+                }
+            }
+            let mut lt = transpose_c(n, &left);
+            let mut rt = transpose_c(n, &right);
+            solve_complex_multi(n, &mut lt, &mut rt)?;
+            let mut s_new = transpose_c(n, &rt);
+            for i in 0..n {
+                for j in 0..n {
+                    s_new[i * n + j] *= a_scale[j] / a_scale[i];
+                }
+            }
+            points.push((*freq, s_new));
+        }
+        Some(Self {
+            ports: n,
+            references: new_refs.to_vec(),
+            points,
+        })
     }
 
     /// `D (I + sign S)(I - sign S)^{-1} D` with the diagonal `D` from the references.

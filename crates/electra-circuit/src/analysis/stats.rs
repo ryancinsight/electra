@@ -152,9 +152,9 @@ fn source(error: ParseError) -> NonlinearError {
 
 /// Compute DC sensitivities `∂V(node)/∂p` for each named `.param` outside subcircuits.
 ///
-/// They come from central differences of fourth order with steps of 1e-4 of the parameter. A
-/// parameter of zero says nothing about its scale, so the step is then the one of a wide range
-/// that agrees best with the next smaller one.
+/// They come from central differences of fourth order. The step is the one with the least
+/// change from the next larger one and the least rounding: first among fractions of the
+/// parameter, and then among all sizes if the parameter is zero or far below its effect.
 pub fn dc_sensitivity(
     deck_text: &str,
     param_names: &[&str],
@@ -184,11 +184,18 @@ pub fn dc_sensitivity(
             }
             Ok(slopes)
         };
-        let slopes = if value == 0. {
-            best_slopes(slopes)?
-        } else {
-            slopes(1e-4 * value.abs())?
+        let volts = base.volts.iter().map(|(_, volts)| volts.into_base().abs());
+        let mut search = Search {
+            rounding: 8. * f64::EPSILON * volts.fold(0., f64::max),
+            ..Default::default()
         };
+        if value != 0. {
+            search.run((2..=10).map(|k| value.abs() * 0.1_f64.powi(k)), slopes);
+        }
+        if search.error > 1e-6 * search.size {
+            search.run((0..=15).map(|k| 0.1_f64.powi(k)), slopes);
+        }
+        let slopes = search.finish()?;
         for ((node, volts), dv_dp) in base.volts.iter().zip(slopes) {
             if node.as_ref() == "0" {
                 continue;
@@ -210,44 +217,71 @@ pub fn dc_sensitivity(
     Ok(entries)
 }
 
-/// Slopes at the step from 1 to 1e-15 at which they change the least. Steps for which the
-/// circuit has no solution are passed over.
-fn best_slopes(
-    slopes: impl Fn(f64) -> Result<Vec<f64>, NonlinearError>,
-) -> Result<Vec<f64>, NonlinearError> {
-    let largest =
-        |values: &mut dyn Iterator<Item = f64>| values.fold(0., |a: f64, b| a.max(b.abs()));
-    let mut before: Option<Vec<f64>> = None;
-    let mut best: Option<(f64, Vec<f64>)> = None;
-    let mut failure = None;
-    for decade in 0..=15 {
-        let found = match slopes(0.1_f64.powi(decade)) {
-            Ok(found) => found,
-            Err(error) => {
-                failure = Some(error);
-                before = None;
-                continue;
-            }
-        };
-        let size = largest(&mut found.iter().copied());
-        if let Some(before) = &before {
-            let change = largest(&mut found.iter().zip(before).map(|(a, b)| a - b));
-            // Below the rounding of the voltages all slopes vanish, which is no agreement.
-            let change = if size > 0. {
-                change / size
-            } else {
-                f64::INFINITY
-            };
-            if best.as_ref().is_none_or(|(least, _)| change < *least) {
-                best = Some((change, found.clone()));
-            }
+/// Largest absolute value.
+fn largest(values: impl Iterator<Item = f64>) -> f64 {
+    values.fold(0., |most: f64, value| most.max(value.abs()))
+}
+
+/// Search for the step of a derivative.
+struct Search {
+    /// Error of a difference of voltages.
+    rounding: f64,
+    slopes: Option<Vec<f64>>,
+    /// Largest of the slopes, and what they can be wrong by.
+    size: f64,
+    error: f64,
+    failure: Option<NonlinearError>,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            rounding: 0.,
+            slopes: None,
+            size: 0.,
+            error: f64::INFINITY,
+            failure: None,
         }
-        before = Some(found);
     }
-    match (best, before, failure) {
-        (Some((_, slopes)), ..) | (None, Some(slopes), _) => Ok(slopes),
-        (None, None, Some(error)) => Err(error),
-        (None, None, None) => Ok(Vec::new()),
+}
+
+impl Search {
+    /// Try the `steps`, each a tenth of the one before. Those for which the circuit has no
+    /// solution are passed over.
+    fn run(
+        &mut self,
+        steps: impl Iterator<Item = f64>,
+        slopes: impl Fn(f64) -> Result<Vec<f64>, NonlinearError>,
+    ) {
+        let mut before: Option<Vec<f64>> = None;
+        for step in steps {
+            let found = match slopes(step) {
+                Ok(found) => found,
+                Err(failure) => {
+                    self.failure = Some(failure);
+                    before = None;
+                    continue;
+                }
+            };
+            if let Some(before) = &before {
+                let change = largest(found.iter().zip(before).map(|(a, b)| a - b));
+                let error = change + self.rounding / step;
+                if error < self.error {
+                    self.error = error;
+                    self.size = largest(found.iter().copied());
+                    self.slopes = Some(found.clone());
+                }
+                if self.error <= 1e-10 * self.size {
+                    return;
+                }
+            }
+            before = Some(found);
+        }
+    }
+
+    fn finish(self) -> Result<Vec<f64>, NonlinearError> {
+        let none = || NonlinearError::Source("no step around the parameter has solutions".into());
+        self.slopes.ok_or_else(|| self.failure.unwrap_or_else(none))
     }
 }
 

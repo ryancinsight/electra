@@ -134,6 +134,48 @@ fn sensitivities_match_their_derivatives() {
     }
 }
 
+#[test]
+fn sensitivities_hold_at_any_size_of_the_parameter() {
+    let options = NewtonOptions::default();
+    let slope = |deck: &str| {
+        let found = dc_sensitivity(deck, &["p"], options).unwrap();
+        found.iter().find(|e| e.node == "b").unwrap().dv_dp
+    };
+    // A junction on top of a high voltage: r / (r + Vt / I), with the current of 100 V.
+    let diode = |volts: f64| {
+        let base = volts - 0.6;
+        slope(&format!(
+            "* j\n.param p={volts}\nV1 a 0 {{p}}\nV2 c 0 {base}\nD1 a b DM\nR1 b c 1\n\
+             .model DM D(IS=1e-14)\n.end\n"
+        ))
+    };
+    for volts in [1., 100., 1000., 5000.] {
+        let error = (diode(volts) / 0.004_548_24 - 1.).abs();
+        assert!(error < 1e-5, "{volts} {error}");
+    }
+    for value in [1e-15, 1e-30, -1e-9, 0.3, 1e6] {
+        let found = slope(&format!(
+            "* d\n.param p={value:e}\nV1 a 0 {{1+p}}\nR1 a b 1k\nR2 b 0 1k\n.end\n"
+        ));
+        assert!((found - 0.5).abs() < 1e-9, "{value} {found}");
+    }
+    // Without influence.
+    for value in [0., 1e-12, 5.] {
+        let found = slope(&format!(
+            "* d\n.param p={value:e}\nV1 a 0 3\nR1 a b 1.7k\nR2 b 0 1k\nC1 b 0 {{1+p}}\n.end\n"
+        ));
+        assert!(found.abs() < 1e-12, "{value} {found}");
+    }
+}
+
+#[test]
+fn an_override_can_mend_a_value() {
+    let deck = "* m\n.param x=0 y={1/x}\nV1 a 0 {y}\nR1 a 0 1\n.end\n";
+    let corners = [corner(&[("x", 2.)], None)];
+    let found = corner_analysis(deck, &corners, NewtonOptions::default()).unwrap();
+    assert_eq!(volts(&found[0].point, "a"), 0.5);
+}
+
 /// Two plots of ngspice 42 in one file, by `write` with `appendwrite`.
 const NGSPICE: &str = "\
 Title: * t
@@ -213,6 +255,11 @@ fn numbers_keep_their_digits_and_bad_files_are_errors() {
         assert_ne!(changed, text);
         assert!(RawFile::parse(changed.as_bytes()).is_err(), "{to}");
     }
+    // Cut within the last number, and a title in Latin-1.
+    assert!(RawFile::parse(&text.as_bytes()[..text.len() - 2]).is_err());
+    let mut bytes = text.into_bytes();
+    bytes[7] = 0xb5;
+    assert!(RawFile::parse(&bytes).is_ok());
     raw.variables.push(RawVariable {
         name: "v(b)".into(),
         unit: "voltage".into(),

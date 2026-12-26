@@ -2,9 +2,11 @@
 //! two-tone intermodulation harmonic balance (`IM3`/`IIP3`/`OIP3`), and extended
 //! `.raw` / `stats` / HB stress cases.
 use electra_ac::Frequency;
-use electra_circuit::nonlinear::{NewtonOptions, NoiseSpec, PoleZeroSpec, TwoToneHbSpec};
+use electra_circuit::nonlinear::{
+    NewtonOptions, NoiseSpec, PoleZeroSpec, ShootingSpec, TransientAccuracy, TwoToneHbSpec,
+};
 use electra_circuit::semiconductor::ThermodynamicTemperature;
-use electra_circuit::{Dimensionless, ElectricPotential, RawData, RawFile, parse_nonlinear};
+use electra_circuit::{Dimensionless, ElectricPotential, RawData, RawFile, Time, parse_nonlinear};
 use std::f64::consts::TAU;
 
 const K_B: f64 = *aequitas::systems::si::constants::BOLTZMANN_CONSTANT.as_base();
@@ -532,4 +534,265 @@ fn a_long_ladder_has_all_its_poles() {
         let exact = -1e6 * (2. - 2. * angle.cos());
         assert!((pole.re / exact - 1.).abs() < 1e-9, "{pole:?} {exact}");
     }
+}
+
+#[test]
+fn initial_conditions_ic_starts_rc_decay_at_prescribed_voltage() {
+    let deck = "\
+RC discharge with .ic
+V1 in 0 0
+R1 in out 1k
+C1 out 0 1u
+.ic V(out)=5.0
+.tran 100u 3m
+.end
+";
+    let parsed = parse_nonlinear(deck).unwrap();
+    assert_eq!(parsed.initial_conditions().node_voltages.len(), 1);
+    let tran = parsed
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let v0 = tran.samples[0]
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+        .unwrap()
+        .1
+        .into_base();
+    assert!((v0 - 5.0).abs() < 1e-9, "v0={v0}");
+    for s in &tran.samples {
+        let t = s.time.into_base();
+        let v = s
+            .volts
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+            .unwrap()
+            .1
+            .into_base();
+        let want = 5.0 * (-t / 1e-3).exp();
+        assert!((v - want).abs() < 1e-3, "t={t}: got {v}, want {want}");
+    }
+}
+
+#[test]
+fn shooting_pss_solves_high_q_rlc_and_diode_rectifier_with_floquet_stability() {
+    let l = 1e-3_f64;
+    let c = 1e-6_f64;
+    let r = (l / c).sqrt() / 50.0;
+    let f0 = 1.0 / (TAU * (l * c).sqrt());
+    let period = 1.0 / f0;
+    let rlc_deck = format!(
+        "\
+High-Q resonant RLC
+V1 in 0 SIN(0 1 {f0:.9})
+R1 in n1 {r:.9}
+L1 n1 out {l:.9}
+C1 out 0 {c:.9}
+.end
+"
+    );
+    let rlc = parse_nonlinear(&rlc_deck).unwrap();
+    let pss_rlc = rlc
+        .shooting_pss(
+            &ShootingSpec {
+                period: Time::from_base(period),
+                samples_per_period: 64,
+                pre_cycles: 1,
+                max_iterations: 20,
+                tolerance: Dimensionless::from_base(1e-7),
+            },
+            NewtonOptions::default(),
+            TransientAccuracy {
+                relative: Dimensionless::from_base(1e-5),
+                ..TransientAccuracy::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        pss_rlc.iterations <= 4,
+        "RLC shooting took {} iterations",
+        pss_rlc.iterations
+    );
+    assert!(pss_rlc.is_stable, "mu={:?}", pss_rlc.floquet_multipliers);
+    assert!(
+        pss_rlc.periodicity_error_volts.into_base() < 1e-4,
+        "err_v={}",
+        pss_rlc.periodicity_error_volts.into_base()
+    );
+    let vcap_peak = pss_rlc
+        .waveform
+        .samples
+        .iter()
+        .map(|s| {
+            s.volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+                .unwrap()
+                .1
+                .into_base()
+                .abs()
+        })
+        .fold(0_f64, f64::max);
+    assert!(
+        (vcap_peak - 50.0).abs() < 0.5,
+        "expected Q=50 capacitor peak ~50 V, got {vcap_peak}"
+    );
+
+    let rect_deck = "\
+Half-wave rectifier
+V1 in 0 SIN(0 5 1000)
+D1 in out DMOD
+R1 out 0 1k
+C1 out 0 100u
+.model DMOD D(IS=1e-14 N=1 RS=0.5)
+.end
+";
+    let rect = parse_nonlinear(rect_deck).unwrap();
+    let pss_rect = rect
+        .shooting_pss(
+            &ShootingSpec {
+                period: Time::from_base(1e-3),
+                samples_per_period: 64,
+                pre_cycles: 1,
+                max_iterations: 20,
+                tolerance: Dimensionless::from_base(1e-6),
+            },
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+    assert!(
+        pss_rect.iterations < 15,
+        "rectifier shooting took {} iterations",
+        pss_rect.iterations
+    );
+    assert!(
+        pss_rect.is_stable,
+        "rectifier mu={:?}",
+        pss_rect.floquet_multipliers
+    );
+    assert!(
+        pss_rect.periodicity_error_volts.into_base() < 1e-4,
+        "err_v={}",
+        pss_rect.periodicity_error_volts.into_base()
+    );
+    let v_out_mean: f64 = pss_rect
+        .waveform
+        .samples
+        .iter()
+        .map(|s| {
+            s.volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+                .unwrap()
+                .1
+                .into_base()
+        })
+        .sum::<f64>()
+        / pss_rect.waveform.samples.len() as f64;
+    assert!(
+        (4.0..4.5).contains(&v_out_mean),
+        "expected rectifier DC ~4.3 V, got {v_out_mean}"
+    );
+}
+
+#[test]
+fn flicker_noise_and_spice_noise_pz_directives_plus_cli() {
+    use std::process::Command;
+
+    let noise_deck = "\
+Diode flicker noise
+V1 in 0 5
+R1 in out 1k
+D1 out 0 DFLK
+.model DFLK D(IS=1e-14 N=1 KF=1e-15 AF=1.0)
+.noise V(out) V1 DEC 1 10 10Meg
+.end
+";
+    let parsed_noise = parse_nonlinear(noise_deck).unwrap();
+    assert!(parsed_noise.noise_spec().is_some());
+    let summary = parsed_noise.run_noise(NewtonOptions::default()).unwrap();
+    let psd_at = |target_f: f64| {
+        summary
+            .points
+            .iter()
+            .min_by(|a, b| {
+                (a.frequency.into_base() - target_f)
+                    .abs()
+                    .total_cmp(&(b.frequency.into_base() - target_f).abs())
+            })
+            .unwrap()
+            .output_psd_v2_hz
+    };
+    let s10 = psd_at(10.0);
+    let s100 = psd_at(100.0);
+    let s1m = psd_at(1_000_000.0);
+    let s10m = psd_at(10_000_000.0);
+    let ratio_10_100 = s10 / s100;
+    assert!(
+        (ratio_10_100 - 10.0).abs() < 0.5,
+        "expected ~10x (-10 dB/dec) ratio, got {ratio_10_100} (s10={s10}, s100={s100})"
+    );
+    assert!(
+        (s1m / s10m - 1.0).abs() < 0.05,
+        "expected flat white floor at high freq: s1m={s1m}, s10m={s10m}"
+    );
+
+    let pz_deck = "\
+RC low-pass pz
+V1 in 0 1
+R1 in out 1k
+C1 out 0 1u
+.pz in 0 out 0 vol pz
+.end
+";
+    let parsed_pz = parse_nonlinear(pz_deck).unwrap();
+    let pz = parsed_pz.run_pole_zero(NewtonOptions::default()).unwrap();
+    assert!(pz.is_stable());
+    assert_eq!(pz.poles.len(), 1);
+    let want_p = -1.0 / (TAU * 1e3 * 1e-6);
+    assert!((pz.poles_hz()[0].re - want_p).abs() < 1e-6 * want_p.abs());
+
+    let bin = env!("CARGO_BIN_EXE_electra");
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    let pz_path = tmp_dir.join(format!("electra_test_pz_{pid}.cir"));
+    let noise_path = tmp_dir.join(format!("electra_test_noise_{pid}.cir"));
+    std::fs::write(&pz_path, pz_deck).unwrap();
+    std::fs::write(&noise_path, noise_deck).unwrap();
+
+    let pz_out = Command::new(bin)
+        .args(["pz", pz_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        pz_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pz_out.stderr)
+    );
+    let pz_stdout = String::from_utf8_lossy(&pz_out.stdout);
+    assert!(pz_stdout.contains("stable = true"), "stdout: {pz_stdout}");
+    assert!(pz_stdout.contains("pole_0_Hz ="), "stdout: {pz_stdout}");
+
+    let noise_out = Command::new(bin)
+        .args(["noise", noise_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        noise_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&noise_out.stderr)
+    );
+    let noise_stdout = String::from_utf8_lossy(&noise_out.stdout);
+    assert!(
+        noise_stdout.contains("freq_Hz,onoise_V2_Hz,inoise_V2_Hz"),
+        "stdout: {noise_stdout}"
+    );
+    assert!(
+        noise_stdout.contains("# integrated RMS noise ="),
+        "stdout: {noise_stdout}"
+    );
+
+    let _ = std::fs::remove_file(&pz_path);
+    let _ = std::fs::remove_file(&noise_path);
 }
