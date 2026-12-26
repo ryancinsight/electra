@@ -59,23 +59,13 @@ impl Line {
             Capacitance::from_base(section.capacitance_per_length.into_base() * length.into_base()),
         )
     }
+    /// Total series R and L, and shunt G and C.
+    pub(super) fn parts(self) -> [f64; 4] {
+        [self.r, self.l, self.g, self.c]
+    }
     /// High-frequency one-way propagation time in seconds.
     pub fn flight_time(self) -> Time {
         Time::from_base(self.l.sqrt() * self.c.sqrt())
-    }
-    /// Transmission of the first front and what each further pass keeps, for frequencies far
-    /// above the losses.
-    pub(crate) fn fronts(self, reference: f64) -> [f64; 2] {
-        let impedance = (self.l / self.c).sqrt();
-        let reflection = (impedance - reference) / (impedance + reference);
-        let loss = (-0.5 * (self.r / impedance + self.g * impedance)).exp();
-        let kept = reflection * reflection;
-        [(1. - kept) * loss, kept * loss * loss]
-    }
-    /// Time after which the charge and the current of the line have settled, beside fronts.
-    pub(crate) fn settling(self, reference: f64) -> f64 {
-        let Self { r, l, g, c } = self;
-        l.sqrt() * c.sqrt() + (r + reference) * c + l * (g + 1. / reference)
     }
     /// Solve the telegrapher equations at positive frequency with equal real port references.
     /// Every hyperbolic term carries the decaying factor `exp(-gamma)`, so long
@@ -88,12 +78,8 @@ impl Line {
         if !w.is_finite() || w <= 0. || !reference.is_finite() || reference <= 0. {
             return None;
         }
-        self.scatter(Complex64::new(0., w), reference)
-    }
-    /// The coefficients at a complex frequency with parts that are not negative.
-    pub(crate) fn scatter(self, s: Complex64, reference: f64) -> Option<TwoPort> {
-        let z = Complex64::new(self.r + s.re * self.l, s.im * self.l);
-        let y = Complex64::new(self.g + s.re * self.c, s.im * self.c);
+        let z = Complex64::new(self.r, w * self.l);
+        let y = Complex64::new(self.g, w * self.c);
         // The product lies in the upper half plane, so the principal root is the
         // forward branch: attenuation and phase are both nonnegative.
         let gamma = (z * y).sqrt();

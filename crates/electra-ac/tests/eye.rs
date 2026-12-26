@@ -202,11 +202,91 @@ fn lines_match_their_laplace_inversion() {
         let eye = eye.unwrap();
         for (found, exact) in [(eye.main_cursor, main), (eye.worst_case_height, height)] {
             assert!(
-                (found.into_base() - exact).abs() < 1e-6,
+                (found.into_base() - exact).abs() < 3e-9,
                 "{found:?} {exact}"
             );
         }
     }
+}
+
+#[test]
+fn short_lines_leave_nothing_behind() {
+    // Long after the flight, only the resistance is left: 2 Z / (2 Z + R).
+    for ([r, l, c], load) in [
+        ([50., 0.25e-9, 0.1e-12], 200.),
+        ([10., 0.25e-9, 40e-15], 50.),
+        ([1., 2.5e-12, 1e-15], 20.),
+        ([0., 1e-9, 1e-30], 50.),
+        ([0., 1e-15, 1e-27], 1e-3),
+    ] {
+        let reference = ElectricalImpedance::from_base(load);
+        let eye = analyze_line_channel(line(r, l, 0., c), reference, &spec(0., 1e-9, 16, [2, 4]));
+        let eye = eye.unwrap();
+        let exact = 2. * load / (2. * load + r);
+        // Within twelve digits of the voltage before the end of the bit.
+        assert!(
+            (eye.main_cursor.into_base() - exact).abs() < 1e-6,
+            "{r} {eye:?} {exact}"
+        );
+        assert!(eye.omitted_interference.into_base() < 1e-9, "{r} {eye:?}");
+    }
+}
+
+#[test]
+fn a_line_that_only_diffuses_is_quick() {
+    let start = std::time::Instant::now();
+    let line = line(10e3, 25e-9, 0., 10e-12);
+    let mut spec = spec(0., 1e-9, 4, [1, 1]);
+    spec.bit_rate = Frequency::from_base(10e9);
+    let eye = analyze_line_channel(line, ElectricalImpedance::from_base(50.), &spec).unwrap();
+    assert_eq!(eye.statistical_height.into_base(), 0.);
+    assert!(eye.omitted_interference.into_base() > eye.main_cursor.into_base());
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn a_long_tail_is_reported() {
+    // Coupling with a corner far below the bit rate: each bit leaves an undershoot, whose sum
+    // is the bit itself.
+    let mut model = single_pole(1e6);
+    model.residues[0] = -model.residues[0];
+    model.constant = 1.;
+    let eye = analyze_rational_channel(&model, &spec(0.01, 1e-12, 16, [2, 4])).unwrap();
+    let (rate, bit) = (1e6, 1e-9_f64);
+    // The peak is at the start of the bit, and the four bits after it are in the eye.
+    let left = (-4. * rate * bit).exp();
+    let omitted = eye.omitted_interference.into_base();
+    assert!((omitted - left).abs() < 1e-9, "{omitted} {left}");
+    let sum = eye.main_cursor.into_base() - eye.worst_case_height.into_base() + omitted;
+    assert!((sum - 1.).abs() < 1e-9, "{sum}");
+}
+
+#[test]
+fn many_cursors_and_absurd_sizes_end_soon() {
+    let start = std::time::Instant::now();
+    let model = single_pole(2e7);
+    let eye = analyze_rational_channel(&model, &spec(0.001, 1e-12, 64, [2, 1000])).unwrap();
+    assert!(eye.main_cursor.into_base() < 0.03);
+    assert!(start.elapsed().as_secs() < 20);
+    for (samples, post) in [(1 << 40, 4), (16, usize::MAX)] {
+        let spec = spec(0.001, 1e-12, samples, [2, post]);
+        assert!(analyze_rational_channel(&model, &spec).is_err());
+        let load = ElectricalImpedance::from_base(50.);
+        assert!(analyze_line_channel(line(1., 1e-9, 0., 1e-12), load, &spec).is_err());
+    }
+}
+
+#[test]
+fn zeros_around_the_samples_change_nothing() {
+    let dt = Time::from_base(0.25e-9);
+    let spec = spec(0., 1e-9, 4, [1, 1]);
+    let width = |pulse: &[f64]| {
+        let eye = analyze_pulse_response(pulse, dt, &spec).unwrap();
+        eye.eye_width.into_base()
+    };
+    assert!((width(&[1.; 4]) - 1e-9).abs() < 1e-18);
+    let padded = [[0.; 4], [1.; 4], [0.; 4]].concat();
+    assert_eq!(width(&padded), width(&[1.; 4]));
 }
 
 #[test]
