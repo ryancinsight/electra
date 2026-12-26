@@ -458,6 +458,11 @@ impl<'o> Params<'o> {
         Ok(scope.params)
     }
 
+    /// Values of the names that this scope defines.
+    pub fn into_values(self) -> HashMap<String, f64> {
+        self.values
+    }
+
     fn get(&self, name: &str) -> Result<f64, String> {
         let mut scope = Some(self);
         while let Some(params) = scope {

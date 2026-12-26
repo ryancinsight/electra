@@ -77,11 +77,45 @@ pub struct NonlinearDeck {
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
+    /// Values of the parameters outside subcircuits.
+    parameters: HashMap<String, f64>,
+}
+
+/// Values that replace those of a deck.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Overrides<'a> {
+    /// Values for `.param` definitions outside subcircuits, and through them for all that
+    /// depends on them.
+    pub parameters: &'a [(String, f64)],
+    /// Temperature of the circuit in °C.
+    pub celsius: Option<f64>,
+}
+
+impl Overrides<'_> {
+    /// Read the deck with these values. Each parameter must be one of the deck.
+    pub fn read(self, text: &str) -> Result<NonlinearDeck, ParseError> {
+        NonlinearDeck::read(text, None, self)
+    }
+
+    fn given(self) -> Result<HashMap<String, f64>, ParseError> {
+        let mut given = HashMap::new();
+        for (name, value) in self.parameters {
+            if !value.is_finite() {
+                let message = format!("the value for parameter '{name}' is not finite");
+                return Err(ParseError::new(1, message));
+            }
+            if given.insert(name.to_ascii_lowercase(), *value).is_some() {
+                let message = format!("two values for parameter '{name}'");
+                return Err(ParseError::new(1, message));
+            }
+        }
+        Ok(given)
+    }
 }
 
 /// Parse a SPICE nonlinear deck from text.
 pub fn parse_nonlinear(text: &str) -> Result<NonlinearDeck, ParseError> {
-    NonlinearDeck::read(text, None)
+    NonlinearDeck::read(text, None, Overrides::default())
 }
 
 /// Parse a SPICE nonlinear deck from a file path, which `.include` paths are relative to.
@@ -91,7 +125,7 @@ pub fn parse_nonlinear_file(path: impl AsRef<Path>) -> Result<NonlinearDeck, Fil
         path: path.to_path_buf(),
         error: ParseError::new(1, err.to_string()),
     })?;
-    NonlinearDeck::read(&text, Some(path)).map_err(|error| FileError {
+    NonlinearDeck::read(&text, Some(path), Overrides::default()).map_err(|error| FileError {
         path: path.to_path_buf(),
         error,
     })
@@ -935,10 +969,10 @@ impl NonlinearDeck {
     /// `.subckt`/`X`, `.include`, `.param`/`{expr}`, `.temp`, `.ac`, `.tran`, `.dc`,
     /// `.options`, and `.control` blocks.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        Self::read(text, None)
+        Self::read(text, None, Overrides::default())
     }
 
-    fn read(text: &str, path: Option<&Path>) -> Result<Self, ParseError> {
+    fn read(text: &str, path: Option<&Path>, overrides: Overrides<'_>) -> Result<Self, ParseError> {
         let deck_title = nonlinear_title(text);
         let mut lines = Vec::new();
         let mut open: Vec<PathBuf> = path
@@ -955,7 +989,14 @@ impl NonlinearDeck {
         )?;
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts::default();
-        let params = Parts::params(None, HashMap::new(), None, &lines)?;
+        let given = overrides.given()?;
+        let names: Vec<String> = given.keys().cloned().collect();
+        let own = Parts::params(None, HashMap::new(), None, &lines)?.into_values();
+        if let Some(name) = names.iter().find(|name| !own.contains_key(*name)) {
+            let message = format!("the deck has no parameter '{name}'");
+            return Err(ParseError::new(1, message));
+        }
+        let params = Parts::params(None, given, None, &lines)?;
         let models = parts.declare("", &params, &lines)?;
         let scope = Scope {
             path: String::new(),
@@ -1055,6 +1096,11 @@ impl NonlinearDeck {
         });
         let ac = ac.transpose()?;
 
+        if let Some(celsius) = overrides.celsius {
+            settings.celsius[0] = None;
+            let set = settings.temperature(0, celsius);
+            set.map_err(|message| ParseError::new(1, message))?;
+        }
         let [celsius, reference] = settings.celsius;
         let kelvin = |celsius: Option<f64>| celsius.map_or(ROOM_K, |c| c + CELSIUS_OFFSET);
         let kelvin = [kelvin(celsius), kelvin(reference)];
@@ -1071,6 +1117,7 @@ impl NonlinearDeck {
             mosfets: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
+            parameters: HashMap::new(),
         };
         let setting = Setting { kelvin };
         let mut series = Vec::new();
@@ -1107,6 +1154,7 @@ impl NonlinearDeck {
         deck.tran = read.tran_spec();
         deck.linear_deck = text;
         deck.ac_sources = parts.sources;
+        deck.parameters = scope.params.into_values();
         Ok(deck)
     }
 
@@ -1185,6 +1233,12 @@ impl NonlinearDeck {
                 "{name}: the charge of parameter '{parameter}' is not modelled, so only DC analyses hold"
             )))
         })
+    }
+
+    /// Value of a `.param` definition outside subcircuits.
+    #[must_use]
+    pub fn parameter(&self, name: &str) -> Option<f64> {
+        self.parameters.get(&name.to_ascii_lowercase()).copied()
     }
 
     /// Title line of the deck, if present.
