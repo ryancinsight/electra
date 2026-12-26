@@ -1,6 +1,6 @@
 [package]
 name = "electra-review"
-description = "Design review of schematics: stress, robustness and consolidation findings with evidence"
+description = "Design review of schematics: stress, robustness, consolidation and modernization findings with evidence"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 aequitas.workspace = true
+electra-circuit = { path = "../electra-circuit", version = "0.15.0" }
 electra-schematic = { path = "../electra-schematic", version = "0.9.22" }
 
 [lints]

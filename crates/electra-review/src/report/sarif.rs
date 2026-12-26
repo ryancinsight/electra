@@ -86,11 +86,13 @@ fn message<W: Write>(json: &mut Json<'_, W>, name: &str, text: &str) -> Result<(
 fn invocation<W: Write>(json: &mut Json<'_, W>, report: &Report) -> Result<()> {
     json.flag("executionSuccessful", true)?;
     json.nest("toolConfigurationNotifications", ARRAY, |json| {
-        report.unknown_nets.iter().try_for_each(|name| {
+        let nets = report.unknown_nets.iter().map(|name| ("net", name));
+        let parts = report.unknown_parts.iter().map(|name| ("part", name));
+        nets.chain(parts).try_for_each(|(kind, name)| {
             json.nest("", OBJECT, |json| {
                 json.text("level", "warning")?;
                 let text = format!(
-                    "The conditions name the net {name}, which the schematic does not have."
+                    "The conditions name the {kind} {name}, which the schematic does not have."
                 );
                 message(json, "message", &text)
             })

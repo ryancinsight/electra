@@ -8,7 +8,7 @@ cargo run --release --locked -p electra-review --bin electra-review -- board.kic
 cargo run --release --locked -p electra-review --bin electra-review -- --list
 ```
 
-The exit code is 1 if a finding has the level of `--deny` or a higher one, and 2 if the input cannot be read. `--rule ID` limits the review to some rules. `--format` gives text, JSON with every value in its SI unit, or SARIF 2.1.0 with parts and nets as logical locations. All three name the nets of the conditions that the schematic does not have. The library entry points are `Design::new`, `review` and `review_with`.
+The exit code is 1 if a finding has the level of `--deny` or a higher one, and 2 if the input cannot be read. `--rule ID` limits the review to some rules. `--format` gives text, JSON with every value in its SI unit, or SARIF 2.1.0 with parts and nets as logical locations. All three name the nets and parts of the conditions that the schematic does not have. The library entry points are `Design::new`, `review` and `review_with`.
 
 ## Rules
 
@@ -21,12 +21,28 @@ The exit code is 1 if a finding has the level of `--deny` or a higher one, and 2
 | `no-decoupling` | robustness | Supply pin of a circuit on a net without a capacitor | Names and types of the pins, and connections, also through links up to 1 Ω |
 | `coil-without-clamp` | robustness | Transistor that switches a coil without a diode, suppressor or snubber | Connections |
 | `floating-gate` | robustness | Gate that only a connector or a processor port drives | Connections, also through a series resistor |
+| `linear-regulator-loss` | modernization | Linear regulator that turns more into heat than a step-down converter | Loss of both at the stated current |
+| `diode-rectifier` | modernization | Step-down or step-up converter with a diode where a transistor would lose less | Loss of both at the stated current |
+| `series-diode` | modernization | Diode in the way of a supply | Loss against an ideal diode circuit |
 | `same-value-lines` | consolidation | One value on several order lines where one of the parts covers all | Each stated rating of the kept part is at least as good, and all other words of the value are the same |
 | `near-values` | consolidation | Pull resistors and bypass capacitors with needless variety | Exact smallest set of the present values, among parts with the same ratings and footprint |
 | `redundant-parts` | consolidation | Two parts in series or parallel that one standard part replaces | Difference within the tolerance, and no new order line |
 | `odd-value` | consolidation | Value outside the preferred numbers of IEC 60063 | Nearest member of E96 for resistors, and of E12 for capacitors |
 
 A finding is `found` if stated facts and named limits decide it, `review` if it rests on an assumption, and `open` if a fact is missing that would decide it. Every assumption is in the evidence, and a finding with one is never `found`. A rule stays silent if it knows too little even for an assumption.
+
+## Power circuits and their alternatives
+
+The three `modernization` rules know the circuit from the schematic and need the load current from you. Without it they ask, and state the current at which the part turns half a watt into heat. A diode is left out if it only protects, clamps a signal or takes over the current of a coil, or if another part joins the same two nets. With it they compare the present circuit with the alternative, and report a saving of 0.2 W or more. One of more than 1 W is a warning.
+
+Converters are solved in their steady state with [`transient::power::Converter`](switched-linear.md#converter-losses). It finds the duty cycle that delivers the load, and takes the heat of each part from the exact currents of a period. The alternative has usual parts, and the finding lists them: switches of 120 mΩ and 70 mΩ with 5 nC at 5 V for each gate, and above 3 A less resistance and more charge in proportion, edges of 10 ns, dead times of 20 ns, 500 kHz, an inductor for 30 % ripple whose winding loses 2 % of the output, and 1 mA for the control. The inductor and the frequency of the present converter are used where they are known, and its other parts are the same usual ones, so that only the rectifier differs. These numbers show the size of a gain. They do not replace the data sheet of the part that you choose.
+
+For example, one of the open boards below has a 24 V input, a TPS54560 with a B560C diode and an 8.2 µH inductor for 5 V. For assumed loads of 2 A at 5 V and 0.4 A at 3.3 V the review gives these figures.
+
+| Part | Now | Alternative |
+| --- | --- | --- |
+| Diode of the 5 V converter | 1.29 W lost in the converter | 0.85 W with a synchronous transistor |
+| AP1117 from 5 V to 3.3 V | 0.68 W | 0.09 W with a step-down converter |
 
 ## What is read
 
@@ -43,6 +59,9 @@ A schematic does not state currents, supply ranges or the capacitance of a bus. 
 profile nasa                                 # industrial (default), nasa or ecss
 net VBUS voltage 4.5..5.5V
 net SDA capacitance 120pF clock 400kHz
+net +3V3 current 0.8A
+part U4 frequency 570kHz
+part D1 drop 0.42V
 accept redundant-parts R1 R2: the pair shares the power
 ```
 
@@ -60,7 +79,7 @@ Accept a finding in the conditions as above, or in the schematic with a field `E
 
 ## Measured on open designs
 
-The rules ran on 64 schematics with 7,613 parts: the demo projects of KiCad 9 and 13 open hardware projects of Antmicro, Olimex, Opulo, Great Scott Gadgets and others. Files older than KiCad 9 had their version number changed for this. Some are revisions of one board: three of the ESP32-PoE and two of the RP2350pc. They gave 57 findings. The author of the rules read each of them. That is no judgment by the designers, and there is no count of what the rules miss in these designs.
+The rules ran on 64 schematics with 7,613 parts: the demo projects of KiCad 9 and 13 open hardware projects of Antmicro, Olimex, Opulo, Great Scott Gadgets and others. Files older than KiCad 9 had their version number changed for this. Some are revisions of one board: three of the ESP32-PoE and two of the RP2350pc. They gave 57 findings, besides the questions of the power rules. The author of the rules read each of them. That is no judgment by the designers, and there is no count of what the rules miss in these designs.
 
 | Rule | Findings | Right | Doubtful |
 | --- | --- | --- | --- |
@@ -71,6 +90,8 @@ The rules ran on 64 schematics with 7,613 parts: the demo projects of KiCad 9 an
 | `near-values` | 1 | 1 | |
 | `redundant-parts` | 4 | 2 | 2, a pair that can be there to trim, and a load of 2 Ω beside its resistor |
 | `odd-value` | 6 | 6 | |
+
+The power rules asked for the current of 12 linear regulators, 9 converters with a diode and 9 diodes in a supply. All of them are what the rule takes them for.
 
 The rules were changed while these designs were read, so the counts say how the rules do on what they were tuned with, and not what a new design will give. `capacitor-voltage`, `resistor-load`, `i2c-pull-up` and `coil-without-clamp` found nothing in them and are only covered by the tests. The largest design has 1,507 parts and 21 MB of files, and takes about 0.25 s, nearly all of it to read them.
 

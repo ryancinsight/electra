@@ -3,6 +3,7 @@ mod bus;
 mod coil;
 mod gate;
 mod lines;
+mod power;
 mod redundant;
 mod stress;
 mod supply;
@@ -42,7 +43,7 @@ pub struct Rule {
 }
 
 /// All rules in the order of a report.
-pub static RULES: [&Rule; 11] = [
+pub static RULES: [&Rule; 14] = [
     &stress::CAPACITOR,
     &stress::RESISTOR,
     &stress::BIAS,
@@ -50,6 +51,9 @@ pub static RULES: [&Rule; 11] = [
     &supply::DECOUPLING,
     &coil::CLAMP,
     &gate::FLOATING,
+    &power::LINEAR,
+    &power::DIODE,
+    &power::SERIES,
     &lines::SAME_VALUE,
     &values::NEAR,
     &redundant::REDUNDANT,

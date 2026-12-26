@@ -76,6 +76,7 @@ name = "electra-review"
 version = "0.1.0"
 dependencies = [
  "aequitas",
+ "electra-circuit",
  "electra-schematic",
 ]
 

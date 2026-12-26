@@ -30,7 +30,9 @@ mod report;
 mod rules;
 mod series;
 
-pub use conditions::{Acceptance, Conditions, ConditionsError, NetConditions, Profile};
+pub use conditions::{
+    Acceptance, Conditions, ConditionsError, NetConditions, PartConditions, Profile,
+};
 pub use design::{
     Chip, Construction, Design, Dielectric, Kind, Net, NetId, Nominal, Part, PartId, Passive, Pin,
     Role, Spec,
@@ -68,6 +70,14 @@ pub fn review_with(
         unknown_nets: conditions
             .names()
             .filter(|name| design.find(name).is_none())
+            .map(str::to_owned)
+            .collect(),
+        unknown_parts: conditions
+            .references()
+            .filter(|name| {
+                let known = |part: &Part| part.reference.eq_ignore_ascii_case(name);
+                !design.parts.iter().any(known)
+            })
             .map(str::to_owned)
             .collect(),
         ..Report::default()

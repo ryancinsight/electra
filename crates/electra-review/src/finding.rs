@@ -9,6 +9,8 @@ pub enum Aim {
     Consolidation,
     /// Parts within their ratings.
     Stress,
+    /// A newer or integrated part or circuit that does the same with less loss or more function.
+    Modernization,
     /// Behavior outside the normal case: start, faults and edges.
     Robustness,
 }
@@ -20,6 +22,7 @@ impl Aim {
         match self {
             Self::Consolidation => "consolidation",
             Self::Stress => "stress",
+            Self::Modernization => "modernization",
             Self::Robustness => "robustness",
         }
     }
@@ -86,6 +89,8 @@ pub enum Basis {
     Limit(&'static str),
     /// Follows from the other facts.
     Calculated,
+    /// Solved with the circuit simulator of Electra.
+    Simulated,
 }
 
 impl fmt::Display for Basis {
@@ -97,6 +102,7 @@ impl fmt::Display for Basis {
             Self::Assumed(why) => write!(f, "assumed: {why}"),
             Self::Limit(origin) => write!(f, "limit: {origin}"),
             Self::Calculated => f.write_str("calculated"),
+            Self::Simulated => f.write_str("simulated"),
         }
     }
 }
