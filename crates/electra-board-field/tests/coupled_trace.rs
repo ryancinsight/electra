@@ -340,3 +340,77 @@ fn the_four_port_with_losses_keeps_the_coupling_of_both_fields() {
         }
     }
 }
+
+#[test]
+fn coupled_trace_4p_mixed_mode_cascade_deembed_and_renorm() {
+    use electra_ac::{ElectricalImpedance, Frequency};
+    let plane = bar(0., 10., 0.035);
+    let track = bar(0.235, 0.35, 0.035);
+    let gap = Length::from_base(0.25e-3);
+    let er = Dimensionless::from_base(4.3);
+    let pair = CoupledShunt::microstrip(track, gap, plane, er).unwrap();
+    let series =
+        CoupledSeries::new(track, gap, &[plane], copper(), Frequency::from_base(5e9)).unwrap();
+    let freqs: Vec<Frequency> = (1..=8)
+        .map(|k| Frequency::from_base(500e6 * f64::from(k)))
+        .collect();
+    let z0 = ElectricalImpedance::from_base(50.);
+
+    let s4_half = pair
+        .to_lossy_touchstone_4p(
+            &series,
+            Dimensionless::from_base(0.02),
+            Length::from_base(0.015),
+            &freqs,
+            z0,
+        )
+        .unwrap();
+    let s4_full = pair
+        .to_lossy_touchstone_4p(
+            &series,
+            Dimensionless::from_base(0.02),
+            Length::from_base(0.030),
+            &freqs,
+            z0,
+        )
+        .unwrap();
+
+    let mm_half = s4_half.to_mixed_mode((0, 2), (1, 3)).unwrap();
+    let mm_full = s4_full.to_mixed_mode((0, 2), (1, 3)).unwrap();
+    for pt in &mm_full.points {
+        assert!(pt.scd[1][0].norm() < 1e-12, "SCD21={}", pt.scd[1][0]);
+        assert!(pt.sdc[1][0].norm() < 1e-12, "SDC21={}", pt.sdc[1][0]);
+    }
+    let il = mm_full.differential_insertion_loss_db();
+    assert!(il.iter().all(|(_, db)| *db > 0.));
+
+    let diff_half = mm_half.to_differential_2p();
+    let diff_full = mm_full.to_differential_2p();
+    let cascaded = diff_half.cascade(&diff_half).unwrap();
+    for ((_, got), (_, want)) in cascaded.points.iter().zip(&diff_full.points) {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((got[r][c] - want[r][c]).norm() < 1e-11);
+            }
+        }
+    }
+    let recovered = diff_full.deembed_left(&diff_half).unwrap();
+    for ((_, got), (_, want)) in recovered.points.iter().zip(&diff_half.points) {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((got[r][c] - want[r][c]).norm() < 1e-10);
+            }
+        }
+    }
+    let z85 = ElectricalImpedance::from_base(85.);
+    let renorm = diff_full.renormalize(z85).unwrap();
+    assert!(renorm.is_passive(1e-9));
+    let round_trip = renorm.renormalize(diff_full.reference).unwrap();
+    for ((_, got), (_, want)) in round_trip.points.iter().zip(&diff_full.points) {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((got[r][c] - want[r][c]).norm() < 1e-12);
+            }
+        }
+    }
+}

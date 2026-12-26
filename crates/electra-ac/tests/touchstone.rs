@@ -371,3 +371,120 @@ fn version_2_sections_are_read_or_refused() {
     assert!(huge.write(FreqUnit::Hz, DataFormat::Ma, &mut out).is_err());
     assert!(huge.write(FreqUnit::Hz, DataFormat::Ri, &mut out).is_ok());
 }
+
+#[test]
+fn touchstone_2p_cascade_and_deembed_match_transmission_line() {
+    use electra_ac::interconnect::Line;
+    let z0 = ElectricalImpedance::from_base(50.);
+    let line = |len_m: f64| {
+        Line::new(
+            electra_ac::ElectricalImpedance::from_base(0.5 * len_m),
+            electra_ac::Inductance::from_base(300e-9 * len_m),
+            electra_ac::ElectricConductance::from_base(1e-4 * len_m),
+            electra_ac::Capacitance::from_base(120e-12 * len_m),
+        )
+        .unwrap()
+    };
+    let freqs: Vec<Frequency> = (1..=10)
+        .map(|k| Frequency::from_base(500e6 * f64::from(k)))
+        .collect();
+    let sample = |len_m: f64| {
+        let l = line(len_m);
+        let pts: Vec<_> = freqs.iter().map(|&f| (f, l)).collect();
+        Touchstone2P::from_lines(z0, &pts).unwrap()
+    };
+    let s_a = sample(0.02);
+    let s_b = sample(0.03);
+    let s_full = sample(0.05);
+
+    let cascaded = s_a.cascade(&s_b).unwrap();
+    for ((_, got), (_, want)) in cascaded.points.iter().zip(&s_full.points) {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((got[r][c] - want[r][c]).norm() < 1e-12);
+            }
+        }
+    }
+
+    let left_de = s_full.deembed_left(&s_a).unwrap();
+    let right_de = s_full.deembed_right(&s_b).unwrap();
+    for ((_, got), (_, want)) in left_de.points.iter().zip(&s_b.points) {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((got[r][c] - want[r][c]).norm() < 1e-11);
+            }
+        }
+    }
+    for ((_, got), (_, want)) in right_de.points.iter().zip(&s_a.points) {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!((got[r][c] - want[r][c]).norm() < 1e-11);
+            }
+        }
+    }
+}
+
+#[test]
+fn touchstone_np_renormalize_and_mixed_mode_round_trip() {
+    use electra_ac::touchstone::TouchstoneNP;
+    let z50 = ElectricalImpedance::from_base(50.);
+    let z75 = ElectricalImpedance::from_base(75.);
+    // Reciprocal passive lossy transmission-line 2-port (well-conditioned Z and Y matrices).
+    let line = electra_ac::interconnect::Line::new(
+        electra_ac::ElectricalImpedance::from_base(1.0),
+        electra_ac::Inductance::from_base(12e-9),
+        electra_ac::ElectricConductance::from_base(1e-3),
+        electra_ac::Capacitance::from_base(4e-12),
+    )
+    .unwrap();
+    let s2 = Touchstone2P::from_lines(z50, &[(Frequency::from_base(1e9), line)]).unwrap();
+    let np = TouchstoneNP::from(s2);
+    let z_orig = np.to_z_parameters().unwrap();
+    let asym = np.renormalize(&[z50, z75]).unwrap();
+    assert!(
+        asym.max_reciprocity_error() < 1e-13,
+        "renormalized reciprocal network lost reciprocity: {}",
+        asym.max_reciprocity_error()
+    );
+    let z_asym = asym.to_z_parameters().unwrap();
+    for i in 0..4 {
+        assert!((z_asym[0].1[i] - z_orig[0].1[i]).norm() < 1e-11);
+    }
+    let back = asym.renormalize(&[z50, z50]).unwrap();
+    for i in 0..4 {
+        assert!((back.points[0].1[i] - np.points[0].1[i]).norm() < 1e-12);
+    }
+
+    // 4-port symmetric mixed-mode round-trip.
+    let s4_mat = vec![
+        Complex64::new(0.05, -0.02),
+        Complex64::new(0.75, -0.25),
+        Complex64::new(0.04, 0.01),
+        Complex64::new(0.02, -0.01),
+        Complex64::new(0.75, -0.25),
+        Complex64::new(0.05, -0.02),
+        Complex64::new(0.02, -0.01),
+        Complex64::new(0.04, 0.01),
+        Complex64::new(0.04, 0.01),
+        Complex64::new(0.02, -0.01),
+        Complex64::new(0.05, -0.02),
+        Complex64::new(0.75, -0.25),
+        Complex64::new(0.02, -0.01),
+        Complex64::new(0.04, 0.01),
+        Complex64::new(0.75, -0.25),
+        Complex64::new(0.05, -0.02),
+    ];
+    let s4 = TouchstoneNP {
+        ports: 4,
+        references: vec![z50; 4],
+        points: vec![(Frequency::from_base(1e9), s4_mat.clone())],
+    };
+    let mm = s4.to_mixed_mode((0, 2), (1, 3)).unwrap();
+    assert!((mm.differential_reference.into_base() - 100.).abs() < 1e-12);
+    assert!((mm.common_reference.into_base() - 25.).abs() < 1e-12);
+    assert!(mm.points[0].scd[1][0].norm() < 1e-14);
+    let rt = mm.to_single_ended((0, 2), (1, 3)).unwrap();
+    for (got, want) in rt.points[0].1.iter().zip(&s4_mat) {
+        assert!((*got - *want).norm() < 1e-13);
+    }
+}
