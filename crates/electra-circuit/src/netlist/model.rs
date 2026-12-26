@@ -231,6 +231,20 @@ impl Card {
         Ok(ThermodynamicTemperature::from_base(kelvin))
     }
 
+    /// Optional flicker (`1/f`) noise parameters `(KF, AF)` when `KF > 0`.
+    pub fn flicker(&self) -> Result<Option<(f64, f64)>, String> {
+        let kf = self.fields.find(&["kf"])?;
+        let af = self.fields.find(&["af"])?.unwrap_or(1.);
+        if let Some(k) = kf {
+            if !(k.is_finite() && k >= 0. && af.is_finite()) {
+                return Err("invalid flicker noise parameters KF/AF".into());
+            }
+            Ok((k > 0.).then_some((k, af)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn diode(&self, args: &Arguments, setting: &Setting) -> Result<DiodeModel, String> {
         self.level()?;
         let instance = setting.instance(args)?;
