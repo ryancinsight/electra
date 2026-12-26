@@ -185,14 +185,12 @@ pub fn dc_sensitivity(
             Ok(slopes)
         };
         let volts = base.volts.iter().map(|(_, volts)| volts.into_base().abs());
-        let mut search = Search {
-            rounding: 8. * f64::EPSILON * volts.fold(0., f64::max),
-            ..Default::default()
-        };
+        let mut search = Search::new(volts.collect());
         if value != 0. {
             search.run((2..=10).map(|k| value.abs() * 0.1_f64.powi(k)), slopes);
         }
-        if search.error > 1e-6 * search.size {
+        // If no node is good, the effect of the parameter has another scale.
+        if !search.nodes.iter().any(|node| node.holds(1e-6)) {
             search.run((0..=15).map(|k| 0.1_f64.powi(k)), slopes);
         }
         let slopes = search.finish()?;
@@ -217,35 +215,39 @@ pub fn dc_sensitivity(
     Ok(entries)
 }
 
-/// Largest absolute value.
-fn largest(values: impl Iterator<Item = f64>) -> f64 {
-    values.fold(0., |most: f64, value| most.max(value.abs()))
-}
-
-/// Search for the step of a derivative.
-struct Search {
-    /// Error of a difference of voltages.
-    rounding: f64,
-    slopes: Option<Vec<f64>>,
-    /// Largest of the slopes, and what they can be wrong by.
-    size: f64,
+/// Best slope of one node.
+struct Slope {
+    volts: f64,
+    value: f64,
+    /// What the value can be wrong by.
     error: f64,
-    failure: Option<NonlinearError>,
 }
 
-impl Default for Search {
-    fn default() -> Self {
-        Self {
-            rounding: 0.,
-            slopes: None,
-            size: 0.,
-            error: f64::INFINITY,
-            failure: None,
-        }
+impl Slope {
+    fn holds(&self, tolerance: f64) -> bool {
+        self.value != 0. && self.error <= tolerance * self.value.abs()
     }
 }
 
+/// Search for the step of a derivative, for each node by itself.
+struct Search {
+    nodes: Vec<Slope>,
+    failure: Option<NonlinearError>,
+}
+
 impl Search {
+    fn new(volts: Vec<f64>) -> Self {
+        let slope = |volts| Slope {
+            volts,
+            value: 0.,
+            error: f64::INFINITY,
+        };
+        Self {
+            nodes: volts.into_iter().map(slope).collect(),
+            failure: None,
+        }
+    }
+
     /// Try the `steps`, each a tenth of the one before. Those for which the circuit has no
     /// solution are passed over.
     fn run(
@@ -253,6 +255,8 @@ impl Search {
         steps: impl Iterator<Item = f64>,
         slopes: impl Fn(f64) -> Result<Vec<f64>, NonlinearError>,
     ) {
+        const ROUNDING: f64 = 8. * f64::EPSILON;
+        let largest = self.nodes.iter().fold(0_f64, |most, n| most.max(n.volts));
         let mut before: Option<Vec<f64>> = None;
         for step in steps {
             let found = match slopes(step) {
@@ -264,14 +268,21 @@ impl Search {
                 }
             };
             if let Some(before) = &before {
-                let change = largest(found.iter().zip(before).map(|(a, b)| a - b));
-                let error = change + self.rounding / step;
-                if error < self.error {
-                    self.error = error;
-                    self.size = largest(found.iter().copied());
-                    self.slopes = Some(found.clone());
+                for ((node, &value), &last) in self.nodes.iter_mut().zip(&found).zip(before) {
+                    // A change that is nowhere can be one below the rounding of the others.
+                    let volts = if value == 0. && last == 0. {
+                        largest
+                    } else {
+                        node.volts
+                    };
+                    let error = (value - last).abs() + ROUNDING * volts / step;
+                    if error < node.error {
+                        (node.value, node.error) = (value, error);
+                    }
                 }
-                if self.error <= 1e-10 * self.size {
+                let settled = |node: &Slope| node.value == 0. || node.holds(1e-10);
+                let any = self.nodes.iter().any(|node| node.holds(1e-10));
+                if any && self.nodes.iter().all(settled) {
                     return;
                 }
             }
@@ -280,8 +291,13 @@ impl Search {
     }
 
     fn finish(self) -> Result<Vec<f64>, NonlinearError> {
-        let none = || NonlinearError::Source("no step around the parameter has solutions".into());
-        self.slopes.ok_or_else(|| self.failure.unwrap_or_else(none))
+        if self.nodes.iter().any(|node| node.error.is_infinite()) {
+            let none = "no step around the parameter has solutions";
+            return Err(self
+                .failure
+                .unwrap_or_else(|| NonlinearError::Source(none.into())));
+        }
+        Ok(self.nodes.into_iter().map(|node| node.value).collect())
     }
 }
 

@@ -159,6 +159,12 @@ fn sensitivities_hold_at_any_size_of_the_parameter() {
         ));
         assert!((found - 0.5).abs() < 1e-9, "{value} {found}");
     }
+    // A small and steep signal beside a high voltage.
+    let deck = "* s\n.param p=1\nV1 b 0 {1e-6*tanh(1e4*(p-1.00001))}\nR1 b 0 1k\nV2 c 0 1e4\n\
+                R2 c 0 1k\n.end\n";
+    let exact = 1e-2 / 0.1_f64.cosh().powi(2);
+    let found = slope(deck);
+    assert!((found / exact - 1.).abs() < 1e-6, "{found} {exact}");
     // Without influence.
     for value in [0., 1e-12, 5.] {
         let found = slope(&format!(
