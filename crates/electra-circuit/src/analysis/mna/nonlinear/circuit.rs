@@ -2,8 +2,9 @@
 use super::device::Model;
 use super::solve::Session;
 use super::{
-    HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NonlinearError, NonlinearPoint,
-    SmallSignal, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec, hb, tran,
+    HarmonicBalancePoint, HarmonicBalanceSpec, InitialConditions, NewtonOptions, NonlinearError,
+    NonlinearPoint, ShootingResult, ShootingSpec, SmallSignal, TransientAccuracy, TwoToneHbPoint,
+    TwoToneHbSpec, hb, pss, tran,
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
@@ -459,6 +460,27 @@ impl<'m> NonlinearCircuit<'m> {
         accuracy: TransientAccuracy,
     ) -> Result<Transient, NonlinearError> {
         tran::run(self, spec, options, accuracy)
+    }
+
+    /// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
+    pub fn transient_with_ic(
+        &self,
+        spec: TranSpec,
+        ic: &InitialConditions,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<Transient, NonlinearError> {
+        tran::run_with_ic(self, spec, ic, options, accuracy)
+    }
+
+    /// Solve periodic steady-state (PSS) via Shooting-Newton with Floquet stability multipliers.
+    pub fn shooting_pss(
+        &self,
+        spec: &ShootingSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<ShootingResult, NonlinearError> {
+        pss::run(self, spec, options, accuracy)
     }
 
     /// Solve single-tone multi-harmonic balance (periodic steady-state and THD).
