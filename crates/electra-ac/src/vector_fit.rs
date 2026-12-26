@@ -49,6 +49,8 @@ pub enum VectorFitError {
     NonFiniteData,
     /// Least-squares solve or eigenvalue computation failed to converge.
     Convergence,
+    /// Poles or residues without their conjugates, which no real circuit has.
+    NotReal,
 }
 
 impl fmt::Display for VectorFitError {
@@ -58,6 +60,7 @@ impl fmt::Display for VectorFitError {
             Self::InsufficientSamples => "insufficient frequency samples for requested pole order",
             Self::NonFiniteData => "vector fitting input contains non-finite values",
             Self::Convergence => "vector fitting failed to converge",
+            Self::NotReal => "poles and residues do not come in conjugate pairs",
         })
     }
 }
@@ -104,57 +107,79 @@ impl RationalModel {
         self.poles.iter().all(|p| p.re < 0.)
     }
 
-    /// Export a SPICE `.subckt name in out ref` macromodel realizing this transfer function.
+    /// Write a SPICE `.subckt name in out ref` with this transfer function from the voltage at
+    /// `in` to the one at `out`, which has no output impedance. The input takes no current.
     ///
-    /// Uses normalized behavioral/Laplace-equivalent first- and second-order RC/RLC stages
-    /// compatible with `electra-circuit`'s netlist parser.
-    #[must_use]
-    pub fn to_spice_subckt(&self, name: &str) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, ".subckt {name} in out ref");
-        let _ = writeln!(
-            out,
-            "* order={} rms_err={:.3e}",
+    /// Each pole is a state on 1 / |p| farads driven by linear controlled sources, so voltages
+    /// and conductances are near one for poles of any frequency. All elements are linear, and
+    /// ngspice and `electra-circuit` read them. With a pole at zero the circuit is an
+    /// integrator, which has no DC operating point.
+    ///
+    /// # Errors
+    /// [`VectorFitError::NotReal`] if a complex pole is not followed by its conjugate, or if the
+    /// residues are not conjugate, and [`VectorFitError::NonFiniteData`] for numbers that are not
+    /// finite, or whose elements would not be.
+    pub fn to_spice_subckt(&self, name: &str) -> Result<String, VectorFitError> {
+        let real = [self.constant, self.proportional];
+        let parts = self.poles.iter().chain(&self.residues);
+        let mut parts = parts.flat_map(|z| [z.re, z.im]).chain(real);
+        if self.poles.len() != self.residues.len() || !parts.all(f64::is_finite) {
+            return Err(VectorFitError::NonFiniteData);
+        }
+        let mut out = format!(
+            ".subckt {name} in out ref\n* order {} rms error {:.3e}\n",
             self.poles.len(),
             self.rms_error
         );
-        let mut i = 0usize;
-        let mut stage = 1usize;
-        let mut sum_terms = vec![format!("{}*V(in,ref)", self.constant)];
-        while i < self.poles.len() {
-            let p = self.poles[i];
-            let r = self.residues[i];
-            if p.im.abs() > 1e-12 * p.re.abs().max(1.) && i + 1 < self.poles.len() {
-                // Conjugate pair: 2 Re(r / (s - p)) = (2 r_re s - 2 (r_re p_re + r_im p_im)) / ((s - p_re)^2 + p_im^2)
-                let wn = p.re.hypot(p.im);
-                let g = (-2. * p.re).max(1e-18);
-                let node_v = format!("s{stage}");
-                let _ = writeln!(
-                    out,
-                    "* conjugate pole pair {} +/- j{} (res {} +/- j{})",
-                    p.re, p.im, r.re, r.im
-                );
-                let _ = writeln!(out, "C{stage} {node_v} ref 1");
-                let _ = writeln!(out, "R{stage} {node_v} ref {}", 1. / g);
-                let _ = writeln!(out, "L{stage} {node_v} ref {}", 1. / (wn * wn));
-                let _ = writeln!(out, "G{stage} ref {node_v} in ref 1");
-                sum_terms.push(format!("{}*V({node_v},ref)", 2. * r.re));
-                i += 2;
-            } else {
-                // Real pole: r / (s - p) realized with C = 1 F, G = -p S.
-                let g = (-p.re).max(1e-18);
-                let node_v = format!("s{stage}");
-                let _ = writeln!(out, "C{stage} {node_v} ref 1");
-                let _ = writeln!(out, "R{stage} {node_v} ref {}", 1. / g);
-                let _ = writeln!(out, "G{stage} ref {node_v} in ref 1");
-                sum_terms.push(format!("{}*V({node_v},ref)", r.re));
-                i += 1;
+        // The parts of the output are currents into one ohm.
+        let mut states = 0;
+        // Not finite if one of the values below is not.
+        let mut sizes = 0.;
+        let mut poles = self.poles.iter().zip(&self.residues);
+        while let Some((&p, &r)) = poles.next() {
+            // The state x' = p x + in, times |p|.
+            let size = if p.norm() > 0. { p.norm() } else { 1. };
+            let [a, b] = [p.re / size, p.im / size];
+            sizes += size.recip().abs() + (2. * r.re / size).abs() + (2. * r.im / size).abs();
+            states += 1;
+            let k = states;
+            let _ = writeln!(out, "C{k} s{k} ref {:e}", 1. / size);
+            let _ = writeln!(out, "Gi{k} ref s{k} in ref 1");
+            let _ = writeln!(out, "Ga{k} ref s{k} s{k} ref {a:e}");
+            if p.im == 0. {
+                if r.im != 0. {
+                    return Err(VectorFitError::NotReal);
+                }
+                let _ = writeln!(out, "Go{k} ref sum s{k} ref {:e}", r.re / size);
+                continue;
             }
-            stage += 1;
+            if poles.next() != Some((&p.conj(), &r.conj())) {
+                return Err(VectorFitError::NotReal);
+            }
+            // The pair gives twice the real part of r x.
+            states += 1;
+            let q = states;
+            let _ = writeln!(out, "C{q} s{q} ref {:e}", 1. / size);
+            let _ = writeln!(out, "Ga{q} ref s{q} s{q} ref {a:e}");
+            let _ = writeln!(out, "Gb{k} ref s{k} s{q} ref {:e}", -b);
+            let _ = writeln!(out, "Gb{q} ref s{q} s{k} ref {b:e}");
+            let _ = writeln!(out, "Go{k} ref sum s{k} ref {:e}", 2. * r.re / size);
+            let _ = writeln!(out, "Go{q} ref sum s{q} ref {:e}", -2. * r.im / size);
         }
-        let _ = writeln!(out, "Bsum out ref V={}", sum_terms.join(" + "));
-        let _ = writeln!(out, ".ends {name}");
-        out
+        let _ = writeln!(out, "Gd ref sum in ref {:e}", self.constant);
+        if self.proportional != 0. {
+            // The current of a capacitor at the input voltage, mirrored into the sum.
+            let _ = writeln!(out, "Ep p ref in ref 1");
+            let _ = writeln!(out, "Cp p q {:e}", self.proportional.abs());
+            let _ = writeln!(out, "Vp q ref 0");
+            let _ = writeln!(out, "Fp ref sum Vp {}", self.proportional.signum());
+        }
+        let _ = writeln!(out, "Rsum sum ref 1\nEout out ref sum ref 1\n.ends {name}");
+        if sizes.is_finite() {
+            Ok(out)
+        } else {
+            Err(VectorFitError::NonFiniteData)
+        }
     }
 }
 
@@ -226,6 +251,7 @@ fn initial_poles(freqs: &[f64], order: usize) -> Vec<Complex64> {
     let fmin = freqs
         .iter()
         .copied()
+        .filter(|&f| f > 0.)
         .fold(f64::INFINITY, f64::min)
         .max(1e-12);
     let fmax = freqs.iter().copied().fold(0_f64, f64::max).max(fmin * 10.);
@@ -256,6 +282,41 @@ pub fn fit_rational(
     samples: &[(Frequency, Complex64)],
     options: VectorFitOptions,
 ) -> Result<RationalModel, VectorFitError> {
+    let parts = samples.iter().flat_map(|(_, value)| [value.re, value.im]);
+    let largest = parts.fold(0_f64, |most, part| most.max(part.abs()));
+    if largest == 0. || !largest.is_finite() {
+        return fit_normalized(samples, options);
+    }
+    // A power of two takes the size away without rounding. Two steps keep it in range.
+    let scale = |value: f64, exponent: f64| {
+        let half = (0.5 * exponent).trunc();
+        value * half.exp2() * (exponent - half).exp2()
+    };
+    let exponent = largest.log2().floor();
+    let both = |z: Complex64, e: f64| Complex64::new(scale(z.re, e), scale(z.im, e));
+    let samples: Vec<_> = samples
+        .iter()
+        .map(|&(frequency, value)| (frequency, both(value, -exponent)))
+        .collect();
+    let mut model = fit_normalized(&samples, options)?;
+    for residue in &mut model.residues {
+        *residue = both(*residue, exponent);
+    }
+    for value in [
+        &mut model.constant,
+        &mut model.proportional,
+        &mut model.rms_error,
+        &mut model.max_error,
+    ] {
+        *value = scale(*value, exponent);
+    }
+    Ok(model)
+}
+
+fn fit_normalized(
+    samples: &[(Frequency, Complex64)],
+    options: VectorFitOptions,
+) -> Result<RationalModel, VectorFitError> {
     let n = options.order;
     if n == 0 {
         return Err(VectorFitError::InvalidOptions);
@@ -268,7 +329,7 @@ pub fn fit_rational(
     let mut f_vals = Vec::with_capacity(samples.len());
     for &(freq, val) in samples {
         let fh = freq.into_base();
-        if !fh.is_finite() || fh <= 0. || !val.re.is_finite() || !val.im.is_finite() {
+        if !fh.is_finite() || fh < 0. || !val.re.is_finite() || !val.im.is_finite() {
             return Err(VectorFitError::NonFiniteData);
         }
         freqs.push(fh);
@@ -279,10 +340,15 @@ pub fn fit_rational(
     let f_scale = f_vals
         .iter()
         .map(|z| z.re.hypot(z.im))
-        .fold(0_f64, f64::max)
-        .max(1.);
+        .fold(0_f64, f64::max);
+    let f_scale = if f_scale > 0. { f_scale } else { 1. };
 
-    let fmin = freqs.iter().copied().fold(f64::INFINITY, f64::min);
+    // A sample at zero has no place on the logarithmic scale of the poles.
+    let positive = || freqs.iter().copied().filter(|&f| f > 0.);
+    let fmin = positive().fold(f64::INFINITY, f64::min);
+    if fmin.is_infinite() {
+        return Err(VectorFitError::InsufficientSamples);
+    }
     let fmax = freqs.iter().copied().fold(0_f64, f64::max);
     // Normalize frequency variable s_hat = s / w_scale so |s_hat| ~ O(1) for optimal conditioning.
     let w_scale = TAU * (fmin * fmax).sqrt();

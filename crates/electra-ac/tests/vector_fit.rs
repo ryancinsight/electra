@@ -49,7 +49,7 @@ fn recovers_multi_pole_rational_function_accurately() {
         model.rms_error
     );
     assert!((model.constant - d_true).abs() < 1e-7);
-    let subckt = model.to_spice_subckt("test_fit");
+    let subckt = model.to_spice_subckt("test_fit").unwrap();
     assert!(subckt.contains(".subckt test_fit in out ref"));
     assert!(subckt.contains(".ends test_fit"));
 }
