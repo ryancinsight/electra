@@ -45,11 +45,23 @@ pub struct NoiseSummary {
     pub integrated_rms: ElectricPotential,
 }
 
+/// Per-device flicker (`1/f`) noise coefficients (`KF * I^AF / f`).
+#[derive(Clone, Debug)]
+pub struct FlickerNoise {
+    /// Device instance name (case-insensitive match).
+    pub device_name: String,
+    /// Flicker noise coefficient `KF`.
+    pub kf: f64,
+    /// Flicker noise current exponent `AF` (default `1.0`).
+    pub af: f64,
+}
+
 struct NoiseSource {
     label: String,
     a: usize,
     b: usize,
-    psd_a2_hz: f64,
+    white_psd_a2_hz: f64,
+    flicker_num: f64,
 }
 
 impl SmallSignal<'_, '_> {
@@ -60,6 +72,22 @@ impl SmallSignal<'_, '_> {
         spec: &NoiseSpec,
         frequencies: &[Frequency],
     ) -> Result<NoiseSummary, NonlinearError> {
+        self.noise_sweep_with_flicker(spec, &[], frequencies)
+    }
+
+    /// Compute small-signal noise including per-device flicker (`1/f`) sources `KF * I^AF / f`.
+    pub fn noise_sweep_with_flicker(
+        &self,
+        spec: &NoiseSpec,
+        flicker: &[FlickerNoise],
+        frequencies: &[Frequency],
+    ) -> Result<NoiseSummary, NonlinearError> {
+        let lookup_flicker = |device: &str| -> Option<(f64, f64)> {
+            let f = flicker
+                .iter()
+                .find(|e| e.device_name.eq_ignore_ascii_case(device))?;
+            (f.kf.is_finite() && f.kf > 0. && f.af.is_finite()).then_some((f.kf, f.af))
+        };
         let temp = spec.temperature.into_base();
         if !(temp.is_finite() && temp > 0.) {
             return Err(MnaError::InvalidOptions.into());
@@ -142,22 +170,25 @@ impl SmallSignal<'_, '_> {
                         label,
                         a: part.positive,
                         b: part.negative,
-                        psd_a2_hz: four_kt * g,
+                        white_psd_a2_hz: four_kt * g,
+                        flicker_num: 0.,
                     });
                 }
             }
         }
-        let mut add = |at: usize, what: &str, [a, b]: [usize; 2], psd_a2_hz: f64| {
-            if psd_a2_hz > 0. && a != b {
-                sources.push(NoiseSource {
-                    label: format!("{}:{what}", name(at)),
-                    a,
-                    b,
-                    psd_a2_hz,
-                });
-            }
-        };
-        // 2. Diodes (shot noise 2 q |I_d|).
+        let mut add =
+            |at: usize, what: &str, [a, b]: [usize; 2], white_psd_a2_hz: f64, flicker_num: f64| {
+                if (white_psd_a2_hz > 0. || flicker_num > 0.) && a != b {
+                    sources.push(NoiseSource {
+                        label: format!("{}:{what}", name(at)),
+                        a,
+                        b,
+                        white_psd_a2_hz,
+                        flicker_num,
+                    });
+                }
+            };
+        // 2. Diodes (shot noise 2 q |I_d| + optional 1/f flicker KF * |I_d|^AF / f).
         let places = closed.diodes.iter().map(|d| d.at).chain(power());
         for (d, at) in open.diodes.iter().zip(places) {
             let across = d.nodes.map(|n| open_volts[n] - open_volts[d.nodes[1]]);
@@ -167,48 +198,63 @@ impl SmallSignal<'_, '_> {
             let series = d.model.series().into_base();
             let slope = load.slope[0][0];
             let passed = 1. - series * slope;
-            add(
-                at,
-                "shot",
-                d.nodes,
-                two_q * load.current[0].abs() * passed * passed,
-            );
-            add(at, "rs_th", d.nodes, four_kt * series * slope * slope);
+            let i_d = load.current[0].abs();
+            add(at, "shot", d.nodes, two_q * i_d * passed * passed, 0.);
+            add(at, "rs_th", d.nodes, four_kt * series * slope * slope, 0.);
+            if i_d > 0.
+                && let Some((kf, af)) = lookup_flicker(name(at))
+            {
+                add(
+                    at,
+                    "flicker",
+                    d.nodes,
+                    0.,
+                    kf * i_d.powf(af) * passed * passed,
+                );
+            }
         }
-        // 3. Bipolars (collector shot, base shot, base resistance thermal).
+        // 3. Bipolars (collector shot, base shot, base resistance thermal, optional base 1/f).
         for b in &open.bipolars {
             let across = b.nodes.map(|n| open_volts[n] - open_volts[b.nodes[3]]);
             let load = b.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let [collector, base, inner, emitter] = b.nodes;
             // Behind a base resistance, the currents of the inner node add up to zero.
             let base_current = load.current[0] + load.current[3];
+            let ib = base_current.abs();
             add(
                 b.at,
                 "ic_shot",
                 [collector, emitter],
                 two_q * load.current[0].abs(),
+                0.,
             );
-            add(
-                b.at,
-                "ib_shot",
-                [inner, emitter],
-                two_q * base_current.abs(),
-            );
-            add(b.at, "rb_th", [base, inner], four_kt * load.slope[1][1]);
+            add(b.at, "ib_shot", [inner, emitter], two_q * ib, 0.);
+            add(b.at, "rb_th", [base, inner], four_kt * load.slope[1][1], 0.);
+            if ib > 0.
+                && let Some((kf, af)) = lookup_flicker(name(b.at))
+            {
+                add(b.at, "flicker", [inner, emitter], 0., kf * ib.powf(af));
+            }
         }
-        // 4. MOSFETs (channel thermal noise 8/3 k_B T |g_m|).
+        // 4. MOSFETs (channel thermal noise 8/3 k_B T |g_m| + optional 1/f flicker).
         let channel = (8. / 3.) * K_B * temp;
         for m in &open.mosfets {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
             let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let ends = [m.nodes[0], m.nodes[3]];
-            add(m.at, "ch_th", ends, channel * load.slope[0][1].abs());
+            add(m.at, "ch_th", ends, channel * load.slope[0][1].abs(), 0.);
+            let id = load.current[0].abs();
+            if id > 0.
+                && let Some((kf, af)) = lookup_flicker(name(m.at))
+            {
+                add(m.at, "flicker", ends, 0., kf * id.powf(af));
+            }
         }
         for (m, at) in open.power_mosfets.iter().zip(power()) {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[2]]);
             let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let ends = [m.nodes[0], m.nodes[2]];
-            add(at, "ch_th", ends, channel * load.slope[0][1].abs());
+            add(at, "ch_th", ends, channel * load.slope[0][1].abs(), 0.);
         }
 
         // Build transposed real-block sparse pattern: (G + jωC)^T -> swaps row & column.
@@ -267,7 +313,12 @@ impl SmallSignal<'_, '_> {
             let mut contributions = Vec::with_capacity(sources.len());
             for ns in &sources {
                 let dz = z[ns.a] - z[ns.b];
-                let out_c = ns.psd_a2_hz * (dz.re * dz.re + dz.im * dz.im);
+                let psd = if f_hz > 0. {
+                    ns.white_psd_a2_hz + ns.flicker_num / f_hz
+                } else {
+                    ns.white_psd_a2_hz
+                };
+                let out_c = psd * (dz.re * dz.re + dz.im * dz.im);
                 total += out_c;
                 contributions.push((ns.label.clone(), out_c));
             }

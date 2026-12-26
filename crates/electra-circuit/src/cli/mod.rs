@@ -7,7 +7,7 @@ use electra_circuit::{
 use std::{ffi::OsString, path::PathBuf};
 
 const USAGE: &str = "usage: electra {op|dc} FILE [--solver direct|reduced|mna] [--atol-amps A] [--rtol R] [--max-sweeps N (reduced)] [--atol-volts V] [--max-iterations N (mna)] [--raw OUT.raw]
-       electra {ac|tran} FILE [--atol-amps A] [--atol-volts V] [--rtol R] [--raw OUT.raw]";
+       electra {ac|tran|pz|noise} FILE [--atol-amps A] [--atol-volts V] [--rtol R] [--raw OUT.raw]";
 
 /// Show on the error stream which line was taken as the title and not as a part.
 pub(super) fn note_title(title: Option<&str>) {
@@ -22,6 +22,8 @@ pub(super) enum Mode {
     Sweep,
     Ac,
     Tran,
+    Pz,
+    Noise,
 }
 
 pub(super) enum Solver {
@@ -53,6 +55,8 @@ impl Request {
             Some("dc") => Mode::Sweep,
             Some("ac") => Mode::Ac,
             Some("tran") => Mode::Tran,
+            Some("pz") => Mode::Pz,
+            Some("noise") => Mode::Noise,
             _ => return Err(USAGE.into()),
         };
         let path = args.next().ok_or(USAGE)?.into();

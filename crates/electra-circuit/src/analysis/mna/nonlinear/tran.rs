@@ -722,6 +722,51 @@ impl Iterator for Targets<'_> {
     }
 }
 
+/// Initial node voltages and inductor currents for a transient run (`.ic`).
+#[derive(Clone, Debug, Default)]
+pub struct InitialConditions {
+    /// Prescribed node voltages `(node_name, voltage)` at `t = 0`.
+    pub node_voltages: Vec<(String, ElectricPotential)>,
+    /// Prescribed inductor currents `(inductor_name, current)` at `t = 0`.
+    pub inductor_currents: Vec<(String, ElectricCurrent)>,
+}
+
+impl InitialConditions {
+    /// True if no node voltages or inductor currents are prescribed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.node_voltages.is_empty() && self.inductor_currents.is_empty()
+    }
+
+    /// Add a prescribed initial node voltage `V(name) = voltage` at `t = 0`.
+    #[must_use]
+    pub fn with_node_voltage(
+        mut self,
+        name: impl Into<String>,
+        voltage: ElectricPotential,
+    ) -> Self {
+        self.node_voltages.push((name.into(), voltage));
+        self
+    }
+
+    /// Add a prescribed initial inductor current `I(name) = current` at `t = 0`.
+    #[must_use]
+    pub fn with_inductor_current(
+        mut self,
+        name: impl Into<String>,
+        current: ElectricCurrent,
+    ) -> Self {
+        self.inductor_currents.push((name.into(), current));
+        self
+    }
+}
+
+/// Final open-network node potentials and full-circuit branch currents at the end of a transient run.
+pub(super) struct TranEndpoint {
+    pub volts: Vec<f64>,
+    pub amperes: Vec<f64>,
+}
+
 /// Integrate from the operating point with the sources at their values for time zero.
 pub(super) fn run(
     net: &NonlinearCircuit<'_>,
@@ -734,7 +779,7 @@ pub(super) fn run(
     if !(sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start)) {
         return Err(MnaError::InvalidOptions.into());
     }
-    let accuracy = accuracy.validate()?;
+    let accuracy_arr = accuracy.validate()?;
     let circuit = &net.net.circuit;
     let defaults = Defaults {
         edge: spec.step,
@@ -755,16 +800,312 @@ pub(super) fn run(
     let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
     let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
 
-    let probes = Probes::new(circuit);
+    let (open, open_volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+    let (transient, _) = run_from_open_state(
+        circuit,
+        open,
+        &open_volts,
+        &amperes,
+        spec,
+        options,
+        accuracy_arr,
+    )?;
+    Ok(transient)
+}
+
+/// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
+pub(super) fn run_with_ic(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    ic: &InitialConditions,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+) -> Result<Transient, NonlinearError> {
+    if ic.is_empty() {
+        return run(net, spec, options, accuracy);
+    }
+    let spec = spec.seconds();
+    let sizes = [spec.step, spec.stop, spec.internal_step()];
+    if !(sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start)) {
+        return Err(MnaError::InvalidOptions.into());
+    }
+    let accuracy_arr = accuracy.validate()?;
+    let circuit = &net.net.circuit;
+    let defaults = Defaults {
+        edge: spec.step,
+        span: spec.stop,
+    };
+
+    // First compute a baseline DC operating point to obtain the opened network topology.
+    let mut base_start = Session::new(&net.net, options, None)?;
+    let mut base_values = circuit.values();
+    for wave in &mut Wave::of(circuit) {
+        wave.apply(&mut base_values, 0., defaults);
+    }
+    let sums = vec![CurrentSum::default(); circuit.names.len()];
+    base_start.values = Some((base_values, sums));
+    base_start.refresh_sources()?;
+    base_start.run(None)?;
+    let base_volts: Vec<f64> = base_start
+        .point
+        .linear
+        .probes
+        .volts
+        .iter()
+        .map(|(_, v)| v.into_base())
+        .collect();
+    let mut base_amps: Vec<f64> = base_start
+        .point
+        .linear
+        .probes
+        .amperes
+        .iter()
+        .map(|(_, i)| i.into_base())
+        .collect();
+
+    let (open, _) = net.net.open(&base_volts).ok_or(MnaError::Arithmetic)?;
+
+    // Resolve `.ic` inductor currents.
+    let mut inductor_overrides = Vec::new();
+    for (name, current) in &ic.inductor_currents {
+        let Some(part_idx) = circuit
+            .part_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(NonlinearError::Source(format!(
+                "{name}: no such inductor for .ic"
+            )));
+        };
+        if !matches!(circuit.parts[part_idx].element, Element::Inductor { .. }) {
+            return Err(NonlinearError::Source(format!(
+                "{name}: element is not an inductor for .ic"
+            )));
+        }
+        let val = current.into_base();
+        if !val.is_finite() {
+            return Err(MnaError::InvalidOptions.into());
+        }
+        base_amps[part_idx] = val;
+        inductor_overrides.push((part_idx, val));
+    }
+
+    // Resolve `.ic` node voltage clamps, avoiding conflicts with ideal voltage sources.
+    let n_nodes = open.circuit.names.len();
+    let mut uf: Vec<usize> = (0..n_nodes).collect();
+    fn uf_find(uf: &mut [usize], mut x: usize) -> usize {
+        while uf[x] != x {
+            uf[x] = uf[uf[x]];
+            x = uf[x];
+        }
+        x
+    }
+    let uf_union = |uf: &mut [usize], a: usize, b: usize| {
+        let ra = uf_find(uf, a);
+        let rb = uf_find(uf, b);
+        if ra != rb {
+            if ra == 0 {
+                uf[rb] = 0;
+            } else {
+                uf[ra] = rb;
+            }
+        }
+    };
+    for part in &open.circuit.parts {
+        if matches!(
+            part.element,
+            Element::Voltage { .. } | Element::Controlled(_)
+        ) {
+            uf_union(&mut uf, part.positive, part.negative);
+        }
+    }
+    let mut clamps = Vec::new();
+    let mut clamped_targets = Vec::new();
+    for (name, voltage) in &ic.node_voltages {
+        if name == "0" || name.eq_ignore_ascii_case("gnd") {
+            return Err(NonlinearError::Source(
+                "cannot specify .ic voltage on ground node".into(),
+            ));
+        }
+        let Some(node_idx) = open
+            .circuit
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+        else {
+            return Err(NonlinearError::Source(format!(
+                "{name}: no such node for .ic"
+            )));
+        };
+        let val = voltage.into_base();
+        if !val.is_finite() {
+            return Err(MnaError::InvalidOptions.into());
+        }
+        let root = uf_find(&mut uf, node_idx);
+        if root != 0 {
+            uf_union(&mut uf, 0, node_idx);
+            clamps.push((node_idx, val));
+            clamped_targets.push((node_idx, val, name.clone()));
+        }
+    }
+
+    let (init_volts, init_amps) = solve_clamped_open_state(
+        circuit,
+        &open,
+        &clamps,
+        &inductor_overrides,
+        defaults,
+        options,
+        &base_amps,
+    )?;
+
+    for (node_idx, target_v, name) in clamped_targets {
+        if (init_volts[node_idx] - target_v).abs() > 1e-5 {
+            return Err(NonlinearError::Source(format!(
+                "{name}: initial condition could not be enforced"
+            )));
+        }
+    }
+
+    let (transient, _) = run_from_open_state(
+        circuit,
+        open,
+        &init_volts,
+        &init_amps,
+        spec,
+        options,
+        accuracy_arr,
+    )?;
+    Ok(transient)
+}
+
+/// Solve a KCL/KVL-consistent `t = 0` state on `open` with prescribed voltage clamps
+/// (added as temporary ideal voltage sources) and prescribed inductor currents (temporarily
+/// replacing each inductor with an independent current source).
+pub(super) fn solve_clamped_open_state(
+    orig_circuit: &Circuit,
+    open: &super::circuit::Open<'_>,
+    clamps: &[(usize, f64)],
+    inductor_currents: &[(usize, f64)],
+    defaults: Defaults,
+    options: NewtonOptions,
+    base_amps: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>), NonlinearError> {
+    let orig_nodes = open.circuit.names.len();
+    let orig_parts = open.circuit.parts.len();
+    let mut clamped_circuit = Circuit {
+        names: open.circuit.names.clone(),
+        part_names: open.circuit.part_names.clone(),
+        ..open.circuit.values()
+    };
+    // Apply t = 0 waveforms from the original circuit (open.circuit.values() clears waveforms).
+    for wave in &mut Wave::of(orig_circuit) {
+        wave.apply(&mut clamped_circuit, 0., defaults);
+    }
+    // Replace inductors with their prescribed initial current sources so capacitive node
+    // clamps remain independent across inductors.
+    let mut ind_map = vec![None; orig_parts];
+    for &(part_idx, val) in inductor_currents {
+        if part_idx < orig_parts {
+            ind_map[part_idx] = Some(val);
+        }
+    }
+    let has_inductor = clamped_circuit
+        .parts
+        .iter()
+        .any(|p| matches!(p.element, Element::Inductor { .. }));
+    if has_inductor {
+        let mut moved = Vec::new();
+        let mut kept = 0usize;
+        for part in &clamped_circuit.parts {
+            if clamped_circuit.voltage_output(part) {
+                moved.push(kept);
+                kept += usize::from(!matches!(part.element, Element::Inductor { .. }));
+            }
+        }
+        for law in &mut clamped_circuit.controlled {
+            if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
+                *sense = moved[*sense];
+            }
+        }
+        for (idx, part) in clamped_circuit.parts.iter_mut().enumerate() {
+            if matches!(part.element, Element::Inductor { .. }) {
+                let i_val =
+                    ind_map[idx].unwrap_or_else(|| base_amps.get(idx).copied().unwrap_or(0.));
+                part.element = Element::Current {
+                    amperes: ElectricCurrent::from_base(i_val),
+                };
+            }
+        }
+    }
+    // Add ideal voltage clamps from each clamped node to ground (0).
+    for &(node, volts) in clamps {
+        if node != 0 && node < orig_nodes {
+            clamped_circuit.part_names.push("", "#ic");
+            clamped_circuit.parts.push(Part {
+                positive: node,
+                negative: 0,
+                element: Element::Voltage {
+                    volts: ElectricPotential::from_base(volts),
+                },
+                waveform: None,
+            });
+        }
+    }
+    let clamped_open = super::circuit::Network {
+        circuit: clamped_circuit,
+        names: open.names.clone(),
+        ends: open.ends.clone(),
+        diodes: open.diodes.clone(),
+        bipolars: open.bipolars.clone(),
+        mosfets: open.mosfets.clone(),
+        power_mosfets: open.power_mosfets.clone(),
+        behaviorals: open.behaviorals.clone(),
+    };
+    let mut session = Session::new(&clamped_open, options, None)?;
+    session.run(None)?;
+    let probes = &session.point.linear.probes;
+    let mut volts = vec![0.; orig_nodes];
+    for (i, (_, v)) in probes.volts.iter().take(orig_nodes).enumerate() {
+        volts[i] = v.into_base();
+    }
+    let mut amps = base_amps.to_vec();
+    amps.resize(orig_parts, 0.);
+    for (i, (_, a)) in probes.amperes.iter().take(orig_parts).enumerate() {
+        if !matches!(open.circuit.parts[i].element, Element::Inductor { .. }) {
+            amps[i] = a.into_base();
+        } else if let Some(val) = ind_map[i] {
+            amps[i] = val;
+        }
+    }
+    Ok((volts, amps))
+}
+
+/// Integrate an already-opened network from explicit initial node potentials and part currents.
+/// Returns both the sampled [`Transient`] and the final [`TranEndpoint`] state at `spec.stop`.
+pub(super) fn run_from_open_state(
+    orig_circuit: &Circuit,
+    mut open: super::circuit::Open<'_>,
+    init_volts: &[f64],
+    init_amperes: &[f64],
+    spec: Seconds,
+    options: NewtonOptions,
+    accuracy: [f64; 3],
+) -> Result<(Transient, TranEndpoint), NonlinearError> {
+    let defaults = Defaults {
+        edge: spec.step,
+        span: spec.stop,
+    };
+    let waves = Wave::of(orig_circuit);
+    let probes = Probes::new(orig_circuit);
     let mut samples = Vec::new();
     if spec.start == 0. {
-        let amperes = probes.parts.iter().map(|&part| amperes[part]);
-        samples.push(probes.sample(0., volts.iter().copied(), amperes));
+        let amperes = probes.parts.iter().map(|&part| init_amperes[part]);
+        samples.push(probes.sample(0., init_volts.iter().copied(), amperes));
     }
-    let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     let longest = longest(spec);
     let stores = store(&mut open.circuit, RATE / longest);
-    let state = [&volts[..], &amperes[..]];
+    let state = [init_volts, init_amperes];
     let mut course = Integrator::new(&open, stores, waves, state, spec, options, accuracy)?;
 
     let mut t = 0.;
@@ -776,7 +1117,7 @@ pub(super) fn run(
             samples.push(course.sample(&probes, at));
         }
     };
-    for target in Targets::new(circuit, spec, defaults, course.least)? {
+    for target in Targets::new(orig_circuit, spec, defaults, course.least)? {
         let mut go = || {
             if std::mem::replace(&mut corner, target.corner) {
                 t = course.restart(t, target.at - t)?;
@@ -800,12 +1141,38 @@ pub(super) fn run(
             .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
         take(at, &course);
     }
-    Ok(Transient {
+    // Extract exact final open-network node voltages and full-circuit part currents.
+    let orig_nodes = orig_circuit.names.len();
+    let end_volts: Vec<f64> = course.volts[0].to_vec();
+    let mut end_amps: Vec<f64> = course
+        .session
+        .point
+        .linear
+        .probes
+        .amperes
+        .iter()
+        .take(orig_circuit.parts.len())
+        .map(|(_, i)| i.into_base())
+        .collect();
+    for (k, st) in course.stores.iter().enumerate() {
+        if let Size::Inductor(l) = st.size {
+            end_amps[st.part] = course.charge[0][k] / l.into_base();
+        }
+    }
+    let _ = orig_nodes;
+    let transient = Transient {
         step: Time::from_base(longest),
         samples,
         residual_amperes: course.worst.0,
         residual_volts: course.worst.1,
-    })
+    };
+    Ok((
+        transient,
+        TranEndpoint {
+            volts: end_volts,
+            amperes: end_amps,
+        },
+    ))
 }
 
 #[cfg(test)]
