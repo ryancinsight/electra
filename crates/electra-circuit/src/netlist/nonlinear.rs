@@ -15,9 +15,10 @@ use super::{
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
-    AcExcitation, HarmonicBalancePoint, HarmonicBalanceSpec, NewtonOptions, NoiseSpec,
-    NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
-    SmallSignal, SmallSignalPoint, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
+    AcExcitation, FlickerNoise, HarmonicBalancePoint, HarmonicBalanceSpec, InitialConditions,
+    NewtonOptions, NoiseSpec, NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint,
+    PoleZeroResult, PoleZeroSpec, ShootingResult, ShootingSpec, SmallSignal, SmallSignalPoint,
+    TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{Bipolar, DiodeModel, Mosfet, ThermodynamicTemperature};
 use crate::{
@@ -69,6 +70,10 @@ pub struct NonlinearDeck {
     temperature: ThermodynamicTemperature,
     ac: Option<AcSpec>,
     tran: Option<TranSpec>,
+    noise: Option<(NoiseSpec, AcSpec)>,
+    pz: Option<PoleZeroSpec>,
+    ic: InitialConditions,
+    flicker: Vec<FlickerNoise>,
     options: NewtonOptions,
     ac_sources: Vec<(Box<str>, AcExcitation)>,
     diodes: Vec<DiodeModel>,
@@ -174,10 +179,11 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
         if is(&[".control", ".endc"]) {
             in_control = is(&[".control"]);
         } else if in_control {
-            found |= is(&["ac", "option", "options"]);
+            found |= is(&["ac", "noise", "pz", "option", "options"]);
         } else {
-            found |= is(&[".model", ".options", ".option", ".temp", ".ac"])
-                || head.starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b'])
+            found |= is(&[
+                ".model", ".options", ".option", ".temp", ".ac", ".noise", ".pz", ".ic",
+            ]) || head.starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b'])
                 || computes(card);
         }
     }
@@ -971,7 +977,9 @@ impl NonlinearDeck {
             solver: NewtonOptions::default(),
             celsius: [None; 2],
         };
-        let [mut dc, mut tran, mut ac] = [const { Request([const { None }; 2]) }; 3];
+        let [mut dc, mut tran, mut ac, mut noise_req, mut pz_req] =
+            [const { Request([const { None }; 2]) }; 5];
+        let mut ic = InitialConditions::default();
         let mut control: Option<Origin> = None;
         let mut ended = false;
         for Line { origin, text: card } in &lines {
@@ -1027,10 +1035,16 @@ impl NonlinearDeck {
                 tran.put(inside, origin, rest).map_err(err)?;
             } else if request("ac") {
                 ac.put(inside, origin, rest).map_err(err)?;
+            } else if request("noise") {
+                noise_req.put(inside, origin, rest).map_err(err)?;
+            } else if request("pz") {
+                pz_req.put(inside, origin, rest).map_err(err)?;
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
             } else if inside {
                 return Err(err(format!("unsupported .control command '{word}'")));
+            } else if is(".ic") {
+                parse_ic_directive(rest, params, &mut ic).map_err(err)?;
             } else if is(".end") && rest.is_empty() {
                 ended = true;
             } else if is(".control") {
@@ -1058,12 +1072,46 @@ impl NonlinearDeck {
         let [celsius, reference] = settings.celsius;
         let kelvin = |celsius: Option<f64>| celsius.map_or(ROOM_K, |c| c + CELSIUS_OFFSET);
         let kelvin = [kelvin(celsius), kelvin(reference)];
+        let temperature = ThermodynamicTemperature::from_base(kelvin[0]);
+        let noise = noise_req
+            .take()
+            .map(|Line { origin, text }| {
+                let toks: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+                parse_noise_directive(&toks, temperature).map_err(|e| origin.error(e))
+            })
+            .transpose()?;
+        let source_terminals: Vec<(String, u8, String, String)> = parts
+            .linear
+            .iter()
+            .filter_map(|line| {
+                let mut w = line.text.split_whitespace();
+                let name = w.next()?;
+                let kind = name.as_bytes().first()?.to_ascii_uppercase();
+                if kind != b'V' && kind != b'I' {
+                    return None;
+                }
+                let a = w.next()?;
+                let b = w.next()?;
+                Some((name.to_owned(), kind, a.to_owned(), b.to_owned()))
+            })
+            .collect();
+        let pz = pz_req
+            .take()
+            .map(|Line { origin, text }| {
+                let toks: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+                parse_pz_directive(&toks, &source_terminals).map_err(|e| origin.error(e))
+            })
+            .transpose()?;
         let mut deck = Self {
             title: deck_title.map(Into::into),
             linear_deck: String::new(),
-            temperature: ThermodynamicTemperature::from_base(kelvin[0]),
+            temperature,
             ac,
             tran: None,
+            noise,
+            pz,
+            ic,
+            flicker: Vec::new(),
             options: settings.solver,
             ac_sources: Vec::new(),
             diodes: Vec::new(),
@@ -1172,6 +1220,13 @@ impl NonlinearDeck {
                 uncharged
             }
         };
+        if let Some((kf, af)) = card.flicker()? {
+            self.flicker.push(FlickerNoise {
+                device_name: name.clone(),
+                kf,
+                af,
+            });
+        }
         if let Some(parameter) = uncharged {
             self.uncharged.get_or_insert((name, parameter));
         }
@@ -1209,6 +1264,24 @@ impl NonlinearDeck {
     #[must_use]
     pub fn tran_spec(&self) -> Option<TranSpec> {
         self.tran
+    }
+
+    /// Parsed `.noise` specification and frequency sweep, if present.
+    #[must_use]
+    pub fn noise_spec(&self) -> Option<(&NoiseSpec, AcSpec)> {
+        self.noise.as_ref().map(|(ns, ac)| (ns, *ac))
+    }
+
+    /// Parsed `.pz` specification, if present.
+    #[must_use]
+    pub fn pz_spec(&self) -> Option<&PoleZeroSpec> {
+        self.pz.as_ref()
+    }
+
+    /// Parsed `.ic` initial conditions (empty if none specified).
+    #[must_use]
+    pub fn initial_conditions(&self) -> &InitialConditions {
+        &self.ic
     }
 
     /// Solver options parsed from `.options` (`gmin`, `reltol`, `abstol`, `vntol`, `itl1`/`itl2`).
@@ -1304,7 +1377,7 @@ impl NonlinearDeck {
             .collect())
     }
 
-    /// Execute the deck's `.tran` analysis.
+    /// Execute the deck's `.tran` analysis (applying `.ic` initial conditions when present).
     pub fn transient(
         &self,
         options: NewtonOptions,
@@ -1314,7 +1387,41 @@ impl NonlinearDeck {
         let net = self.build()?;
         let missing = NonlinearError::Transient(crate::analysis::tran::TranError::MissingDirective);
         let spec = self.tran.ok_or(missing)?;
-        net.transient_within(spec, options, accuracy)
+        if self.ic.is_empty() {
+            net.transient_within(spec, options, accuracy)
+        } else {
+            net.transient_with_ic(spec, &self.ic, options, accuracy)
+        }
+    }
+
+    /// Execute Shooting-Newton periodic steady-state analysis on this deck.
+    pub fn shooting_pss(
+        &self,
+        spec: &ShootingSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<ShootingResult, NonlinearError> {
+        self.charged()?;
+        let net = self.build()?;
+        net.shooting_pss(spec, options, accuracy)
+    }
+
+    /// Compute finite poles, zeros, and DC gain using the deck's `.pz` directive.
+    pub fn run_pole_zero(&self, options: NewtonOptions) -> Result<PoleZeroResult, NonlinearError> {
+        let spec = self
+            .pz
+            .as_ref()
+            .ok_or_else(|| NonlinearError::Source("deck carries no .pz directive".into()))?;
+        self.pole_zero(spec, options)
+    }
+
+    /// Compute small-signal adjoint noise using the deck's `.noise` directive.
+    pub fn run_noise(&self, options: NewtonOptions) -> Result<NoiseSummary, NonlinearError> {
+        let (spec, ac) = self
+            .noise
+            .as_ref()
+            .ok_or_else(|| NonlinearError::Source("deck carries no .noise directive".into()))?;
+        self.noise_sweep(spec, &ac.frequencies(), options)
     }
 
     /// Execute a single-tone multi-harmonic balance solve on this deck.
@@ -1349,7 +1456,7 @@ impl NonlinearDeck {
         ss.pole_zero(spec)
     }
 
-    /// Compute small-signal adjoint thermal and shot noise across `frequencies`.
+    /// Compute small-signal adjoint thermal, shot, and flicker (`1/f`) noise across `frequencies`.
     pub fn noise_sweep(
         &self,
         spec: &NoiseSpec,
@@ -1358,7 +1465,200 @@ impl NonlinearDeck {
     ) -> Result<NoiseSummary, NonlinearError> {
         let net = self.build()?;
         let ss = net.small_signal(options)?;
-        ss.noise_sweep(spec, frequencies)
+        ss.noise_sweep_with_flicker(spec, &self.flicker, frequencies)
+    }
+}
+
+fn is_global_node(node: &str) -> bool {
+    node == "0" || node.eq_ignore_ascii_case("gnd")
+}
+
+fn parse_ic_directive(
+    rest: &str,
+    params: &Params<'_>,
+    ic: &mut InitialConditions,
+) -> Result<(), String> {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut parsed_any = false;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let kind = bytes[i].to_ascii_uppercase();
+        if kind != b'V' && kind != b'I' {
+            return Err(format!(
+                ".ic expects V(node)=val or I(inductor)=val, got '{}'",
+                &rest[i..]
+            ));
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            return Err(".ic expects '(' after V or I".into());
+        }
+        i += 1;
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != b')' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(".ic: unterminated '('".into());
+        }
+        let target = rest[name_start..i].trim().to_owned();
+        if target.is_empty() {
+            return Err(".ic: empty target name".into());
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            return Err(".ic expects '=' after target".into());
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_start = i;
+        let mut brace_depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            } else if brace_depth == 0 && (b.is_ascii_whitespace() || b == b',') {
+                break;
+            }
+            i += 1;
+        }
+        let val_tok = rest[val_start..i].trim();
+        if val_tok.is_empty() {
+            return Err(".ic expects a value after '='".into());
+        }
+        let val = params.eval_token(val_tok)?;
+        if kind == b'V' {
+            ic.node_voltages
+                .push((target, ElectricPotential::from_base(val)));
+        } else {
+            ic.inductor_currents
+                .push((target, ElectricCurrent::from_base(val)));
+        }
+        parsed_any = true;
+    }
+    if !parsed_any {
+        return Err(".ic expects at least one V(node)=val assignment".into());
+    }
+    Ok(())
+}
+
+fn parse_noise_output(tok: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = tok.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("v(")
+        .or_else(|| trimmed.strip_prefix("V("))
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return Err(format!(".noise output must be V(out[,ref]), got '{tok}'"));
+    };
+    if let Some((a, b)) = inner.split_once(',') {
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() || b.is_empty() {
+            return Err(format!(".noise invalid output node pair '{tok}'"));
+        }
+        Ok((a.to_owned(), Some(b.to_owned())))
+    } else {
+        let a = inner.trim();
+        if a.is_empty() {
+            return Err(format!(".noise empty output node in '{tok}'"));
+        }
+        Ok((a.to_owned(), None))
+    }
+}
+
+fn parse_noise_directive(
+    tokens: &[String],
+    temperature: ThermodynamicTemperature,
+) -> Result<(NoiseSpec, AcSpec), String> {
+    if tokens.len() != 6 {
+        return Err(".noise expects: .noise V(out[,ref]) src DEC|OCT|LIN NP FSTART FSTOP".into());
+    }
+    let (output_positive, output_negative) = parse_noise_output(&tokens[0])?;
+    let ac = AcSpec::from_tokens(&tokens[2], &tokens[3], &tokens[4], &tokens[5])?;
+    Ok((
+        NoiseSpec {
+            output_positive,
+            output_negative,
+            input_source: Some(tokens[1].clone()),
+            temperature,
+        },
+        ac,
+    ))
+}
+
+fn parse_pz_directive(
+    tokens: &[String],
+    sources: &[(String, u8, String, String)],
+) -> Result<PoleZeroSpec, String> {
+    if tokens.len() == 6 {
+        let want_kind = if tokens[4].eq_ignore_ascii_case("vol") {
+            b'V'
+        } else if tokens[4].eq_ignore_ascii_case("cur") {
+            b'I'
+        } else {
+            return Err(format!(
+                ".pz transfer type must be 'vol' or 'cur', got '{}'",
+                tokens[4]
+            ));
+        };
+        let mode = tokens[5].to_ascii_lowercase();
+        if !matches!(mode.as_str(), "pol" | "zer" | "pz") {
+            return Err(format!(
+                ".pz analysis type must be 'pol', 'zer', or 'pz', got '{}'",
+                tokens[5]
+            ));
+        }
+        let n1 = &tokens[0];
+        let n2 = &tokens[1];
+        let src = sources
+            .iter()
+            .find(|(_, kind, a, b)| {
+                *kind == want_kind
+                    && ((a.eq_ignore_ascii_case(n1) && b.eq_ignore_ascii_case(n2))
+                        || (a.eq_ignore_ascii_case(n2) && b.eq_ignore_ascii_case(n1)))
+            })
+            .ok_or_else(|| {
+                format!(
+                    ".pz: no matching {} source between nodes '{n1}' and '{n2}'",
+                    tokens[4]
+                )
+            })?;
+        let out_n = if is_global_node(&tokens[3]) {
+            None
+        } else {
+            Some(tokens[3].clone())
+        };
+        Ok(PoleZeroSpec {
+            input_source: src.0.clone(),
+            output_positive: tokens[2].clone(),
+            output_negative: out_n,
+        })
+    } else if tokens.len() == 2 || tokens.len() == 3 {
+        let out_n = tokens.get(2).filter(|n| !is_global_node(n)).cloned();
+        Ok(PoleZeroSpec {
+            input_source: tokens[0].clone(),
+            output_positive: tokens[1].clone(),
+            output_negative: out_n,
+        })
+    } else {
+        Err(".pz expects: .pz n1 n2 n3 n4 {vol|cur} {pol|zer|pz} or .pz src out_p [out_n]".into())
     }
 }
 

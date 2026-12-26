@@ -106,7 +106,7 @@ fn the_subcircuit_has_the_step_response_of_the_model() {
 #[test]
 fn a_fit_through_zero_frequency_becomes_a_circuit() {
     let w = TAU * 1e6;
-    for size in [1e-9, 1., 1e9] {
+    for size in [1e-200, 1e-9, 1., 1e9, 1e200] {
         let terms = [
             ([-w, 0.], [size * w, 0.]),
             ([-0.1 * w, 3. * w], [0.2 * size * w, -0.4 * size * w]),
@@ -123,7 +123,10 @@ fn a_fit_through_zero_frequency_becomes_a_circuit() {
         };
         let fit = fit_rational(&samples, options).unwrap();
         assert!(fit.max_error < 1e-9 * size, "{size} {fit:?}");
-        assert!(error_of(&fit, &[1e3, 1e6, 2.9e6]) < 1e-7);
+        // No circuit holds parts of the outer sizes beside its own.
+        if (1e-9..=1e9).contains(&size) {
+            assert!(error_of(&fit, &[1e3, 1e6, 2.9e6]) < 1e-7);
+        }
     }
 }
 
@@ -139,6 +142,11 @@ fn poles_without_conjugates_are_errors() {
     let mut turned = model(&[([-1., 0.], [1., 0.])], 0., 0.);
     turned.residues[0].im = 0.1;
     assert_eq!(turned.to_spice_subckt("a"), Err(VectorFitError::NotReal));
+    let tiny = model(&[([-1e-310, 0.], [1., 0.])], 0., 0.);
+    assert_eq!(
+        tiny.to_spice_subckt("a"),
+        Err(VectorFitError::NonFiniteData)
+    );
     turned.residues.clear();
     assert!(turned.to_spice_subckt("a").is_err());
 }

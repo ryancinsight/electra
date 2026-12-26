@@ -112,11 +112,13 @@ impl RationalModel {
     ///
     /// Each pole is a state on 1 / |p| farads driven by linear controlled sources, so voltages
     /// and conductances are near one for poles of any frequency. All elements are linear, and
-    /// ngspice and `electra-circuit` read them.
+    /// ngspice and `electra-circuit` read them. With a pole at zero the circuit is an
+    /// integrator, which has no DC operating point.
     ///
     /// # Errors
     /// [`VectorFitError::NotReal`] if a complex pole is not followed by its conjugate, or if the
-    /// residues are not conjugate, and [`VectorFitError::NonFiniteData`] for other numbers.
+    /// residues are not conjugate, and [`VectorFitError::NonFiniteData`] for numbers that are not
+    /// finite, or whose elements would not be.
     pub fn to_spice_subckt(&self, name: &str) -> Result<String, VectorFitError> {
         let real = [self.constant, self.proportional];
         let parts = self.poles.iter().chain(&self.residues);
@@ -131,11 +133,14 @@ impl RationalModel {
         );
         // The parts of the output are currents into one ohm.
         let mut states = 0;
+        // Not finite if one of the values below is not.
+        let mut sizes = 0.;
         let mut poles = self.poles.iter().zip(&self.residues);
         while let Some((&p, &r)) = poles.next() {
             // The state x' = p x + in, times |p|.
             let size = if p.norm() > 0. { p.norm() } else { 1. };
             let [a, b] = [p.re / size, p.im / size];
+            sizes += size.recip().abs() + (2. * r.re / size).abs() + (2. * r.im / size).abs();
             states += 1;
             let k = states;
             let _ = writeln!(out, "C{k} s{k} ref {:e}", 1. / size);
@@ -170,7 +175,11 @@ impl RationalModel {
             let _ = writeln!(out, "Fp ref sum Vp {}", self.proportional.signum());
         }
         let _ = writeln!(out, "Rsum sum ref 1\nEout out ref sum ref 1\n.ends {name}");
-        Ok(out)
+        if sizes.is_finite() {
+            Ok(out)
+        } else {
+            Err(VectorFitError::NonFiniteData)
+        }
     }
 }
 
@@ -270,6 +279,41 @@ fn initial_poles(freqs: &[f64], order: usize) -> Vec<Complex64> {
 
 /// Fit a scalar complex frequency response `(freq, H(j 2π f))` with Relaxed Vector Fitting.
 pub fn fit_rational(
+    samples: &[(Frequency, Complex64)],
+    options: VectorFitOptions,
+) -> Result<RationalModel, VectorFitError> {
+    let parts = samples.iter().flat_map(|(_, value)| [value.re, value.im]);
+    let largest = parts.fold(0_f64, |most, part| most.max(part.abs()));
+    if largest == 0. || !largest.is_finite() {
+        return fit_normalized(samples, options);
+    }
+    // A power of two takes the size away without rounding. Two steps keep it in range.
+    let scale = |value: f64, exponent: f64| {
+        let half = (0.5 * exponent).trunc();
+        value * half.exp2() * (exponent - half).exp2()
+    };
+    let exponent = largest.log2().floor();
+    let both = |z: Complex64, e: f64| Complex64::new(scale(z.re, e), scale(z.im, e));
+    let samples: Vec<_> = samples
+        .iter()
+        .map(|&(frequency, value)| (frequency, both(value, -exponent)))
+        .collect();
+    let mut model = fit_normalized(&samples, options)?;
+    for residue in &mut model.residues {
+        *residue = both(*residue, exponent);
+    }
+    for value in [
+        &mut model.constant,
+        &mut model.proportional,
+        &mut model.rms_error,
+        &mut model.max_error,
+    ] {
+        *value = scale(*value, exponent);
+    }
+    Ok(model)
+}
+
+fn fit_normalized(
     samples: &[(Frequency, Complex64)],
     options: VectorFitOptions,
 ) -> Result<RationalModel, VectorFitError> {
