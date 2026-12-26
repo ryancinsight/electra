@@ -109,6 +109,20 @@ fn units_references_and_corners_follow_the_specification() {
 }
 
 #[test]
+fn emitter_coupled_logic_pulls_down_from_the_supply() {
+    let text = "[IBIS Ver] 5.0\n[Model] A\nModel_type Output_ECL\n[Voltage Range] 5V NA NA\n\
+                [Pulldown]\n0 0 NA NA\n1.7 -5mA NA NA\n2 -10mA NA NA\n2 -10mA NA NA\n\
+                [Ramp]\ndV/dt_r 1/1n NA/NA NA\n[End]\n";
+    let model = &IbisFile::parse(text).unwrap().models[0];
+    let current = model.pulldown_current(IbisCorner::Typ, volts(3.));
+    near(current.map(|i| i.into_base()), -10e-3);
+    // A row that is there twice does not flatten what lies beyond it.
+    let current = model.pulldown_current(IbisCorner::Typ, volts(2.7));
+    near(current.map(|i| i.into_base()), -15e-3);
+    assert_eq!(model.ramp.unwrap().dv_dt_r.min, None);
+}
+
+#[test]
 fn a_power_clamp_needs_a_supply() {
     let text = "[IBIS Ver] 5.0\n[Model] A\n[POWER Clamp]\n-1 1 NA NA\n0 0 NA NA\n[End]\n";
     let file = IbisFile::parse(text).unwrap();
@@ -123,7 +137,7 @@ fn what_cannot_be_read_is_an_error_with_its_line() {
     let cases = [
         ("C_comp 1.2q# NA NA", "1.2q#"),
         ("C_comp 5P NA NA", "small letter"),
-        ("C_comp", "typ, min and max"),
+        ("C_comp", "after a space"),
         ("[Pulldown]\n0 0 0 0 0", "typ, min and max"),
         ("[Pulldown]\n0 0 0 1,5", "1,5"),
         ("[Pulldown]\nNA 0 0 0", "voltage"),
@@ -133,6 +147,17 @@ fn what_cannot_be_read_is_an_error_with_its_line() {
         ("[Voltage Range", "no end"),
         ("[Comment Char] #", "_char"),
         ("[Model] A", "twice"),
+        ("[GND Clamp]\n-1 -10µA NA NA", "-10µA"),
+        ("C_comp=5pF", "after a space"),
+        ("C_comp 5pF NA NA\nC_comp 6pF NA NA", "twice"),
+        ("[Voltage Range] 3 3 3\n[Voltage Range] 2 2 2", "twice"),
+        (
+            "[Pullup Reference] 3 3 3\n[Pullup Reference] 2 2 2",
+            "twice",
+        ),
+        ("[Pulldown] 0 1 2 3", "next line"),
+        ("[Pulldown]\n1 20mA NA NA", "two rows"),
+        ("[Pulldown]\n1 20mA NA NA\n1 30mA NA NA", "two rows"),
     ];
     for (body, part) in cases {
         let error = IbisFile::parse(&format!("[IBIS Ver] 5.0\n[Model] A\n{body}\n[End]\n"));

@@ -57,35 +57,29 @@ impl IbisTable {
     /// of [`IbisCorner::Typ`].
     #[must_use]
     pub fn eval(&self, corner: IbisCorner, voltage: ElectricPotential) -> Option<ElectricCurrent> {
-        let column = |corner: IbisCorner| -> Vec<(f64, f64)> {
-            let own = |&(v, t): &(f64, IbisTriple)| {
-                let current = match corner {
-                    IbisCorner::Typ => t.typ,
-                    IbisCorner::Min => t.min,
-                    IbisCorner::Max => t.max,
-                };
-                current.map(|current| (v, current))
-            };
-            self.entries.iter().filter_map(own).collect()
+        let own = |triple: &IbisTriple, corner| match corner {
+            IbisCorner::Typ => triple.typ,
+            IbisCorner::Min => triple.min,
+            IbisCorner::Max => triple.max,
         };
-        let mut pts = column(corner);
-        if pts.is_empty() {
-            pts = column(IbisCorner::Typ);
-        }
-        if pts.is_empty() {
-            return None;
-        }
-        let x = voltage.into_base();
-        if pts.len() == 1 {
-            return Some(ElectricCurrent::from_base(pts[0].1));
-        }
-        let (p0, p1) = if x <= pts[0].0 {
-            (pts[0], pts[1])
-        } else if x >= pts[pts.len() - 1].0 {
-            (pts[pts.len() - 2], pts[pts.len() - 1])
+        let present = |corner| self.entries.iter().any(|(_, t)| own(t, corner).is_some());
+        let corner = if present(corner) {
+            corner
         } else {
-            let idx = pts.partition_point(|&(v, _)| v < x);
-            (pts[idx - 1], pts[idx])
+            IbisCorner::Typ
+        };
+        let point = |(v, t): &(f64, IbisTriple)| own(t, corner).map(|current| (*v, current));
+        let x = voltage.into_base();
+        // The two nearest points, one on each side of the voltage except at the ends.
+        let place = self.entries.partition_point(|&(v, _)| v < x);
+        let (below, above) = self.entries.split_at(place);
+        let mut below = below.iter().rev().filter_map(point);
+        let mut above = above.iter().filter_map(point);
+        let (p0, p1) = match (below.next(), above.next()) {
+            (Some(low), Some(high)) => (low, high),
+            (Some(last), None) => (below.find(|p| p.0 < last.0).unwrap_or(last), last),
+            (None, Some(first)) => (first, above.find(|p| p.0 > first.0).unwrap_or(first)),
+            (None, None) => return None,
         };
         let dv = p1.0 - p0.0;
         if dv == 0. {
@@ -136,7 +130,8 @@ pub struct IbisModel {
     pub power_clamp_reference: Option<IbisTriple>,
     /// Rail of the ground clamp, `[GND Clamp Reference]`, if it is not ground.
     pub gnd_clamp_reference: Option<IbisTriple>,
-    /// `[Pulldown]` I-V table, by the voltage of the pin above its rail.
+    /// `[Pulldown]` I-V table, by the voltage of the pin above its rail, or below the supply for
+    /// the `_ECL` types.
     pub pulldown: IbisTable,
     /// `[Pullup]` I-V table, by the voltage of the pin below its rail.
     pub pullup: IbisTable,
@@ -181,7 +176,13 @@ impl IbisModel {
         corner: IbisCorner,
         voltage: ElectricPotential,
     ) -> Option<ElectricCurrent> {
-        Self::above_ground(&self.pulldown, self.pulldown_reference, corner, voltage)
+        // The low state of emitter coupled logic also comes from the supply.
+        let kind = self.model_type.to_ascii_lowercase();
+        if kind.split('_').any(|part| part == "ecl") {
+            self.below_supply(&self.pulldown, self.pulldown_reference, corner, voltage)
+        } else {
+            Self::above_ground(&self.pulldown, self.pulldown_reference, corner, voltage)
+        }
     }
 
     /// Current into the pin at `voltage` with the pullup on, without the clamps.
@@ -295,7 +296,7 @@ fn parse_scaled(token: &str) -> Result<Option<f64>, String> {
         }
     }
     let (number, unit) = token.split_at(end);
-    if !unit.chars().all(char::is_alphabetic) {
+    if !unit.chars().all(|c| c.is_ascii_alphabetic()) {
         return Err(bad());
     }
     let scale = match unit.chars().next() {
@@ -339,6 +340,15 @@ fn parse_triple(
     Ok(IbisTriple { typ, min, max })
 }
 
+/// Read values that a model can have once.
+fn set_once(to: &mut IbisTriple, text: &str, name: &str) -> Result<(), String> {
+    if *to != IbisTriple::default() {
+        return Err(format!("{name} is there twice"));
+    }
+    *to = parse_triple(text, parse_scaled)?;
+    Ok(())
+}
+
 /// Read a slew rate `dV/dt`.
 fn parse_ratio(token: &str) -> Result<Option<f64>, String> {
     if token.eq_ignore_ascii_case("NA") {
@@ -347,6 +357,9 @@ fn parse_ratio(token: &str) -> Result<Option<f64>, String> {
     let bad = || format!("'{token}' is not a ratio of voltage and time");
     let (rise, time) = token.split_once('/').ok_or_else(bad)?;
     let (rise, time) = (parse_scaled(rise)?, parse_scaled(time)?);
+    if rise.is_none() && time.is_none() {
+        return Ok(None);
+    }
     let ratio = rise.zip(time).filter(|&(_, time)| time > 0.);
     ratio.map(|(rise, time)| Some(rise / time)).ok_or_else(bad)
 }
@@ -425,6 +438,13 @@ impl IbisFile {
             &mut model.power_clamp,
         ] {
             table.entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let [first, last] = [table.entries.first(), table.entries.last()];
+            if first.zip(last).is_some_and(|(a, b)| a.0 == b.0) {
+                let name = &model.name;
+                return Err(format!(
+                    "a table of '{name}' needs two rows or more with different voltages"
+                ));
+            }
         }
         self.models.push(model);
         Ok(())
@@ -477,14 +497,22 @@ impl IbisFile {
                     }
                 }
             }
-            Section::Parameters => match first.to_ascii_lowercase().as_str() {
-                "model_type" => model.model_type = rest.to_owned(),
-                "c_comp" => model.c_comp = parse_triple(rest, parse_scaled)?,
-                other => {
-                    let name = other.split('=').next().unwrap_or(other);
-                    model.ignored.push(name.to_owned());
+            Section::Parameters => {
+                let name = first.split('=').next().unwrap_or(first);
+                let name = name.to_ascii_lowercase();
+                let known = ["model_type", "c_comp"].contains(&name.as_str());
+                if known && (first.contains('=') || rest.is_empty()) {
+                    return Err(format!("'{line}' needs a value after a space"));
                 }
-            },
+                match name.as_str() {
+                    "model_type" if !model.model_type.is_empty() => {
+                        return Err("Model_type is there twice".into());
+                    }
+                    "model_type" => rest.clone_into(&mut model.model_type),
+                    "c_comp" => set_once(&mut model.c_comp, rest, "C_comp")?,
+                    _ => model.ignored.push(name),
+                }
+            }
             Section::Other => {}
         }
         Ok(false)
@@ -546,19 +574,27 @@ impl IbisFile {
             "gnd clamp" => |model| &mut model.gnd_clamp,
             "power clamp" => |model| &mut model.power_clamp,
             _ => {
-                let volts = || parse_triple(value, parse_scaled);
+                let reference = |rail: &mut Option<IbisTriple>| {
+                    let mut own = rail.unwrap_or_default();
+                    set_once(&mut own, value, key)?;
+                    *rail = Some(own);
+                    Ok::<_, String>(())
+                };
                 match key {
-                    "voltage range" => model.voltage_range = volts()?,
-                    "pullup reference" => model.pullup_reference = Some(volts()?),
-                    "pulldown reference" => model.pulldown_reference = Some(volts()?),
-                    "power clamp reference" => model.power_clamp_reference = Some(volts()?),
-                    "gnd clamp reference" => model.gnd_clamp_reference = Some(volts()?),
+                    "voltage range" => set_once(&mut model.voltage_range, value, key)?,
+                    "pullup reference" => reference(&mut model.pullup_reference)?,
+                    "pulldown reference" => reference(&mut model.pulldown_reference)?,
+                    "power clamp reference" => reference(&mut model.power_clamp_reference)?,
+                    "gnd clamp reference" => reference(&mut model.gnd_clamp_reference)?,
                     "ramp" => *section = Section::Ramp,
                     other => model.ignored.push(other.to_owned()),
                 }
                 return Ok(false);
             }
         };
+        if !value.is_empty() {
+            return Err(format!("the rows of [{key}] start on the next line"));
+        }
         if !table(model).entries.is_empty() {
             return Err(format!("[{key}] is there twice in '{}'", model.name));
         }
