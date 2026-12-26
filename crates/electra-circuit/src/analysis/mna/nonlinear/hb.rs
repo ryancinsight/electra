@@ -3,7 +3,7 @@
 //! The unknowns are the coefficients of `1`, `cos θ` and `sin θ` of every node and branch, for
 //! `θ` of each tone `k₁ω₁t + k₂ω₂t`. Devices are evaluated on a grid over one turn of each
 //! fundamental phase. A nonlinearity makes tones beyond the retained ones, and a coarse grid
-//! folds these back, so the grid is refined until the equations hold on one of twice the density.
+//! folds these back, so the grid is refined until the equations hold on a denser one.
 use super::circuit::{Open, Placed};
 use super::device::Model;
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError};
@@ -46,7 +46,7 @@ pub enum HbExcitation {
 pub struct HarmonicBalanceSpec {
     /// Fundamental frequency `f0` (must be finite and strictly positive).
     pub fundamental: Frequency,
-    /// Number of positive harmonics `H >= 1` (`N = 2H + 1` real basis terms).
+    /// Number of positive harmonics from 1 to 2048 (`N = 2H + 1` real basis terms).
     pub harmonics: usize,
     /// Name of the driven independent voltage or current source (ASCII case-insensitive).
     pub source: String,
@@ -54,7 +54,8 @@ pub struct HarmonicBalanceSpec {
     pub excitation: HbExcitation,
     /// Maximum Newton iterations per continuation stage.
     pub max_iterations: usize,
-    /// Change of the solution, relative to its largest unknown, at which it is accepted.
+    /// Change of the solution, relative to its largest unknown, at which it is accepted. The
+    /// largest one can be a supply far above the signals.
     pub tolerance: Dimensionless,
 }
 
@@ -127,8 +128,11 @@ impl HarmonicBalancePoint {
     }
 
     /// Change of the solution, relative to its largest unknown, that a grid of twice the density
-    /// asks for: the error of harmonics that the sampling folds back. It is within the tolerance
-    /// except for nonlinearities with a corner.
+    /// asks for: the error of harmonics that the sampling folds back.
+    ///
+    /// The solve refines its grid until this is within the tolerance, but only up to a limit.
+    /// So compare it with the accuracy that you need for hard drive of a device or for a
+    /// nonlinearity with a corner. It says nothing about harmonics that were not retained.
     #[must_use]
     pub fn aliasing(&self) -> Dimensionless {
         Dimensionless::from_base(self.spectrum.aliasing)
@@ -178,13 +182,16 @@ impl HarmonicBalancePoint {
 }
 
 /// Configuration for a two-tone intermodulation harmonic balance solve (`f1`, `f2`).
+///
+/// The phases of the tones count as independent, also if a multiple of one frequency is one of
+/// the other. Products that then have the same frequency are given as separate tones.
 #[derive(Clone, Debug)]
 pub struct TwoToneHbSpec {
     /// First tone frequency `f1 > 0`.
     pub f1: Frequency,
     /// Second tone frequency `f2 > 0`.
     pub f2: Frequency,
-    /// Maximum intermodulation diamond order `|k1| + |k2| <= max_order`.
+    /// Maximum intermodulation diamond order `|k1| + |k2| <= max_order`, up to 32.
     pub max_order: usize,
     /// Name of the driven independent voltage source (ASCII case-insensitive).
     pub source: String,
@@ -196,7 +203,8 @@ pub struct TwoToneHbSpec {
     pub amp2: ElectricPotential,
     /// Maximum Newton iterations per continuation stage.
     pub max_iterations: usize,
-    /// Change of the solution, relative to its largest unknown, at which it is accepted.
+    /// Change of the solution, relative to its largest unknown, at which it is accepted. The
+    /// largest one can be a supply far above the signals.
     pub tolerance: Dimensionless,
 }
 
@@ -220,7 +228,8 @@ impl TwoToneHbPoint {
     }
 
     /// Change of the solution, relative to its largest unknown, that a grid of twice the density
-    /// asks for. See [`HarmonicBalancePoint::aliasing`].
+    /// asks for. Compare it with the accuracy that you need, as the refinement has a limit. See
+    /// [`HarmonicBalancePoint::aliasing`].
     #[must_use]
     pub fn aliasing(&self) -> Dimensionless {
         Dimensionless::from_base(self.spectrum.aliasing)
@@ -273,9 +282,12 @@ pub(super) fn run(
     spec: &HarmonicBalanceSpec,
     options: NewtonOptions,
 ) -> Result<HarmonicBalancePoint, NonlinearError> {
-    let highest = i32::try_from(spec.harmonics).ok().filter(|h| *h > 0);
-    let highest = highest
-        .ok_or_else(|| NonlinearError::Source("harmonic balance requires harmonics >= 1".into()))?;
+    let highest = i32::try_from(spec.harmonics)
+        .ok()
+        .filter(|h| (1..=2048).contains(h));
+    let highest = highest.ok_or_else(|| {
+        NonlinearError::Source("harmonic balance requires 1 to 2048 harmonics".into())
+    })?;
     let (kind, dc, amplitude, phase) = match spec.excitation {
         HbExcitation::Voltage {
             dc,
@@ -315,9 +327,11 @@ pub(super) fn run_two_tone(
     spec: &TwoToneHbSpec,
     options: NewtonOptions,
 ) -> Result<TwoToneHbPoint, NonlinearError> {
-    let highest = i32::try_from(spec.max_order).ok().filter(|h| *h > 0);
+    let highest = i32::try_from(spec.max_order)
+        .ok()
+        .filter(|h| (1..=32).contains(h));
     let highest = highest.ok_or_else(|| {
-        NonlinearError::Source("two-tone harmonic balance requires max_order >= 1".into())
+        NonlinearError::Source("two-tone harmonic balance requires max_order from 1 to 32".into())
     })?;
     let mut tones = Vec::new();
     for k1 in 0..=highest {
@@ -370,40 +384,120 @@ struct Problem<const D: usize> {
     tolerance: Dimensionless,
 }
 
-/// Values of the functions `1`, `cos θ` and `sin θ` of all tones on a grid of phases.
+/// Grid of phases, and the transforms between its samples and tones.
+///
+/// Every transform goes along one phase after the other. The sample of the phases `n₁` and `n₂`
+/// has the place `side n₁ + n₂`.
 struct Grid {
+    side: usize,
     samples: usize,
-    /// Values of one function after the other.
-    values: Vec<f64>,
+    /// `exp(2πi n / side)`.
+    turns: Vec<Complex64>,
+    /// Multiples of both fundamentals, or of one and zero.
+    tones: Vec<[i64; 2]>,
+    order: usize,
+}
+
+/// Sums of samples over the grid times `exp(-iθ)`, for the sums and differences of two tones.
+///
+/// A tone has the place `width k₁ + k₂`, so the places of a sum or a difference are those of
+/// its tones added or subtracted. Below zero the conjugate has the value.
+struct Sums(Vec<Complex64>);
+
+impl Sums {
+    fn at(&self, center: usize, place: i64) -> Complex64 {
+        let value = self.0[center + place.unsigned_abs() as usize];
+        if place < 0 { value.conj() } else { value }
+    }
 }
 
 impl Grid {
     /// Grid of `side` points for each fundamental. With `side > (q + 1) order`, products of `q`
     /// retained tones do not fold onto these.
-    fn new<const D: usize>(tones: &[[i32; D]], side: usize) -> Self {
-        let samples = side.pow(D as u32);
-        let turn: Vec<(f64, f64)> = (0..side)
-            .map(|at| (TAU * at as f64 / side as f64).sin_cos())
-            .collect();
-        let mut values = vec![1.; samples];
-        for tone in tones {
-            let phase = |sample: usize| {
-                let mut rest = sample;
-                let steps = tone.iter().map(|k| {
-                    let at = (rest % side) as i64;
-                    rest /= side;
-                    i64::from(*k) * at
-                });
-                turn[steps.sum::<i64>().rem_euclid(side as i64) as usize]
-            };
-            values.extend((0..samples).map(|sample| phase(sample).1));
-            values.extend((0..samples).map(|sample| phase(sample).0));
+    fn new<const D: usize>(tones: &[[i32; D]], order: usize, side: usize) -> Self {
+        let turn = |at: usize| Complex64::from_polar(1., TAU * at as f64 / side as f64);
+        let both = |tone: &[i32; D]| [0, 1].map(|k| tone.get(k).map_or(0, |k| i64::from(*k)));
+        Self {
+            side,
+            samples: side.pow(D as u32),
+            turns: (0..side).map(turn).collect(),
+            tones: tones.iter().map(both).collect(),
+            order,
         }
-        Self { samples, values }
     }
 
-    fn function(&self, mode: usize) -> &[f64] {
-        &self.values[mode * self.samples..][..self.samples]
+    /// Samples of the second phase, if there is one.
+    fn rest(&self) -> usize {
+        self.samples / self.side
+    }
+
+    /// Place of the constant in [`Sums`].
+    fn center(&self) -> usize {
+        if self.rest() == 1 { 0 } else { 2 * self.order }
+    }
+
+    fn place(&self, [k1, k2]: [i64; 2]) -> i64 {
+        k1 * (2 * self.center() as i64 + 1) + k2
+    }
+
+    /// Factors `exp(ikθ)` along one phase.
+    fn factors(&self, k: i64) -> impl Iterator<Item = Complex64> {
+        let step = k.rem_euclid(self.side as i64) as usize;
+        let next = move |at: &usize| Some((at + step) % self.side);
+        std::iter::successors(Some(0), next)
+            .take(self.side)
+            .map(|at| self.turns[at])
+    }
+
+    /// Samples of the function with these coefficients of `1`, `cos θ` and `sin θ`.
+    fn synthesize(&self, coefficients: &[f64], samples: &mut [f64]) {
+        let rest = self.rest();
+        samples.fill(coefficients[0]);
+        let mut waves = vec![Complex64::default(); (self.order + 1) * rest];
+        for ([k1, k2], parts) in self.tones.iter().zip(coefficients[1..].chunks_exact(2)) {
+            let wave = &mut waves[*k1 as usize * rest..][..rest];
+            let coefficient = Complex64::new(parts[0], -parts[1]);
+            for (wave, factor) in wave.iter_mut().zip(self.factors(*k2)) {
+                *wave += coefficient * factor;
+            }
+        }
+        for (k, wave) in waves.chunks_exact(rest).enumerate() {
+            for (to, factor) in samples.chunks_exact_mut(rest).zip(self.factors(k as i64)) {
+                for (to, wave) in to.iter_mut().zip(wave) {
+                    *to += wave.re * factor.re - wave.im * factor.im;
+                }
+            }
+        }
+    }
+
+    /// Sums for the multiples up to `highest`, which is the order or twice that.
+    fn analyze(&self, samples: &[f64], highest: usize, sums: &mut Sums) {
+        let (rest, center) = (self.rest(), self.center());
+        let width = 2 * center + 1;
+        sums.0.clear();
+        sums.0.resize((highest + 1) * width, Complex64::default());
+        let mut wave = vec![Complex64::default(); rest];
+        for (k, sums) in sums.0.chunks_exact_mut(width).enumerate() {
+            wave.fill(Complex64::default());
+            for (values, factor) in samples.chunks_exact(rest).zip(self.factors(k as i64)) {
+                for (wave, value) in wave.iter_mut().zip(values) {
+                    wave.re += value * factor.re;
+                    wave.im -= value * factor.im;
+                }
+            }
+            if rest == 1 {
+                sums[0] = wave[0];
+                continue;
+            }
+            let highest = highest as i64;
+            for (at, sum) in sums.iter_mut().enumerate() {
+                let k = at as i64 - center as i64;
+                if k.abs() <= highest {
+                    let products = wave.iter().zip(self.factors(-k));
+                    *sum = products.map(|(wave, factor)| *wave * factor).sum();
+                }
+            }
+        }
     }
 
     /// Factor from the sum over the grid to a coefficient.
@@ -520,14 +614,7 @@ impl Equations<'_, '_> {
         }
         for node in 1..self.nodes {
             let volts = &mut into.volts[node * n..][..n];
-            for (mode, factor) in x[(node - 1) * self.modes..][..self.modes]
-                .iter()
-                .enumerate()
-            {
-                for (volts, value) in volts.iter_mut().zip(grid.function(mode)) {
-                    *volts += factor * value;
-                }
-            }
+            grid.synthesize(&x[(node - 1) * self.modes..][..self.modes], volts);
         }
         let mut volts = vec![0.; self.nodes];
         for at in 0..n {
@@ -581,19 +668,28 @@ impl Equations<'_, '_> {
         }
         let n = grid.samples;
         let mut charge = vec![0.; modes];
+        let mut sums = Sums(Vec::new());
         for node in 1..self.nodes {
             let unit = self.units[node].recip();
-            let [currents, charges] =
-                [&sampled.current, &sampled.charge].map(|values| &values[node * n..][..n]);
             let to = &mut out[(node - 1) * modes..][..modes];
-            for (mode, (to, charge)) in to.iter_mut().zip(&mut charge).enumerate() {
-                let sum = |values: &[f64]| {
-                    let products = values.iter().zip(grid.function(mode));
-                    grid.weight(mode) * products.map(|(a, b)| a * b).sum::<f64>()
-                };
-                *to += unit * sum(currents);
-                *charge = sum(charges);
-            }
+            let mut coefficients = |values: &[f64], add: &mut dyn FnMut(usize, f64)| {
+                let values = &values[node * n..][..n];
+                if values.iter().all(|value| *value == 0.) {
+                    return;
+                }
+                grid.analyze(values, grid.order, &mut sums);
+                add(0, grid.weight(0) * sums.at(grid.center(), 0).re);
+                for (at, tone) in grid.tones.iter().enumerate() {
+                    let sum = sums.at(grid.center(), grid.place(*tone)) * grid.weight(1);
+                    add(2 * at + 1, sum.re);
+                    add(2 * at + 2, -sum.im);
+                }
+            };
+            coefficients(&sampled.current, &mut |mode, value| {
+                to[mode] += unit * value
+            });
+            charge.fill(0.);
+            coefficients(&sampled.charge, &mut |mode, value| charge[mode] = value);
             moved(to, &charge, unit);
         }
         out
@@ -633,30 +729,35 @@ impl Equations<'_, '_> {
             }
         }
         let n = grid.samples;
-        let mut blocks = [vec![0.; modes * modes], vec![0.; modes * modes]];
-        let mut weighted = vec![0.; n];
+        let center = grid.center();
+        let places = grid.tones.iter().map(|tone| grid.place(*tone));
+        let places: Vec<i64> = std::iter::once(0).chain(places).collect();
+        // Sum of the slopes times the functions of two modes, which are products of
+        // cosines and sines. These have the sum and the difference of the tones.
+        let product = |sums: &Sums, first: usize, second: usize| {
+            let [a, b] = [first, second].map(|mode| places[mode.div_ceil(2)]);
+            let [plus, minus] = [sums.at(center, a + b), sums.at(center, a - b)];
+            let sine = |mode: usize| mode > 0 && mode.is_multiple_of(2);
+            0.5 * match (sine(first), sine(second)) {
+                (false, false) => minus.re + plus.re,
+                (true, true) => minus.re - plus.re,
+                (true, false) => -plus.im - minus.im,
+                (false, true) => minus.im - plus.im,
+            }
+        };
+        let mut sums = [Sums(Vec::new()), Sums(Vec::new())];
         for (at, [row, _]) in self.pairs.iter().enumerate() {
             let unit = self.units[*row].recip();
-            for (block, slopes) in blocks.iter_mut().zip(&sampled.slopes) {
+            let mut present = [false; 2];
+            for ((sums, slopes), present) in sums.iter_mut().zip(&sampled.slopes).zip(&mut present)
+            {
                 let slopes = &slopes[at * n..][..n];
-                if slopes.iter().all(|slope| *slope == 0.) {
-                    block.fill(0.);
-                    continue;
-                }
-                for first in 0..modes {
-                    let function = grid.function(first);
-                    for ((to, slope), value) in weighted.iter_mut().zip(slopes).zip(function) {
-                        *to = slope * value;
-                    }
-                    for second in first..modes {
-                        let products = weighted.iter().zip(grid.function(second));
-                        let sum: f64 = products.map(|(a, b)| a * b).sum();
-                        block[first * modes + second] = sum;
-                        block[second * modes + first] = sum;
-                    }
+                *present = slopes.iter().any(|slope| *slope != 0.);
+                if *present {
+                    grid.analyze(slopes, 2 * grid.order, sums);
                 }
             }
-            let [steady, moving] = &blocks;
+            let [steady, moving] = &sums;
             for first in 0..modes {
                 // Row of the charge that the derivative brings here.
                 let (from, speed) = match first.checked_sub(1) {
@@ -666,8 +767,13 @@ impl Equations<'_, '_> {
                 };
                 let weight = unit * grid.weight(first);
                 for second in 0..modes {
-                    let value =
-                        steady[first * modes + second] + speed * moving[from * modes + second];
+                    let mut value = 0.;
+                    if present[0] {
+                        value += product(steady, first, second);
+                    }
+                    if present[1] && speed != 0. {
+                        value += speed * product(moving, from, second);
+                    }
                     matrix.add(weight * value);
                 }
             }
@@ -697,6 +803,10 @@ impl<const D: usize> Problem<D> {
         let positive = |v: &f64| v.is_finite() && *v > 0.;
         if !(fundamentals.iter().all(positive) && positive(&tolerance)) {
             return Err(MnaError::InvalidOptions.into());
+        }
+        if self.tones.len() > 2048 {
+            let message = "harmonic balance is limited to 2048 tones";
+            return Err(NonlinearError::Source(message.into()));
         }
         let parts = &net.net.circuit.parts;
         let names = &net.net.circuit.part_names;
@@ -907,7 +1017,7 @@ impl<const D: usize> Problem<D> {
         let tolerance = self.tolerance.into_base();
         // Exact for cubic nonlinearities.
         let mut side = 4 * self.order + 1;
-        let mut grid = Grid::new(&self.tones, side);
+        let mut grid = Grid::new(&self.tones, self.order, side);
         let mut solver = Solver {
             equations,
             matrix: equations.pattern()?,
@@ -921,34 +1031,15 @@ impl<const D: usize> Problem<D> {
             },
             iterations: 0,
         };
-        let at = |level: f64| -> Vec<f64> {
-            let parts = still.iter().zip(tones);
-            parts.map(|(still, tone)| still + level * tone).collect()
-        };
-        let mut level = 0.;
-        let mut step = 0.25_f64;
-        while level < 1. {
-            let next = (level + step).min(1.);
-            let before = x.clone();
-            if solver.settle(&grid, &at(next), x, self.max_iterations, tolerance)? {
-                level = next;
-                step = (1.5 * step).min(1.);
-            } else {
-                *x = before;
-                step *= 0.5;
-                if step < 1e-4 {
-                    return Err(NonlinearError::Convergence {
-                        iterations: solver.iterations,
-                    });
-                }
-            }
-        }
-        let rhs = at(1.);
-        let limit = if D == 1 { 8192 } else { 128 };
+        let start = x.clone();
+        self.raise(&mut solver, &grid, [still, tones], x)?;
+        let rhs: Vec<f64> = still.iter().zip(tones).map(|(a, b)| a + b).collect();
+        let limit = if D == 1 { 8192 } else { 256 };
         let (mut least, mut stalls) = (f64::INFINITY, 0);
         loop {
-            side *= 2;
-            let finer = Grid::new(&self.tones, side);
+            // Not a multiple, so that a tone that folds onto another one moves elsewhere.
+            side = 2 * side + 1;
+            let finer = Grid::new(&self.tones, self.order, side);
             equations
                 .sample(&finer, x, &mut solver.sampled)
                 .ok_or(MnaError::Arithmetic)?;
@@ -971,11 +1062,43 @@ impl<const D: usize> Problem<D> {
             least = least.min(folded);
             grid = finer;
             if !solver.settle(&grid, &rhs, x, self.max_iterations, tolerance)? {
-                return Err(NonlinearError::Convergence {
-                    iterations: solver.iterations,
-                });
+                // Between the coarser samples the wave can lie far inside a junction.
+                x.clone_from(&start);
+                self.raise(&mut solver, &grid, [still, tones], x)?;
             }
         }
+    }
+
+    /// Raise the tones from zero on one grid.
+    fn raise(
+        &self,
+        solver: &mut Solver<'_, '_>,
+        grid: &Grid,
+        [still, tones]: [&[f64]; 2],
+        x: &mut Vec<f64>,
+    ) -> Result<(), NonlinearError> {
+        let tolerance = self.tolerance.into_base();
+        let mut level = 0.;
+        let mut step = 0.25_f64;
+        while level < 1. {
+            let next = (level + step).min(1.);
+            let parts = still.iter().zip(tones);
+            let rhs: Vec<f64> = parts.map(|(still, tone)| still + next * tone).collect();
+            let before = x.clone();
+            if solver.settle(grid, &rhs, x, self.max_iterations, tolerance)? {
+                level = next;
+                step = (1.5 * step).min(1.);
+            } else {
+                *x = before;
+                step *= 0.5;
+                if step < 1e-6 {
+                    return Err(NonlinearError::Convergence {
+                        iterations: solver.iterations,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1031,7 +1154,12 @@ impl Solver<'_, '_> {
             self.matrix.balance(rows, columns);
             let kept = |factor: &mut Replay| factor.refresh(&self.matrix);
             if !self.factor.as_mut().is_some_and(kept) {
-                self.factor = Some(Replay::new(&self.matrix)?);
+                // A matrix without a solution comes from a step too far.
+                let Ok(factor) = Replay::new(&self.matrix) else {
+                    self.factor = None;
+                    return Ok(false);
+                };
+                self.factor = Some(factor);
             }
             self.correction(&residual, &mut step);
             let size = largest(&step);
@@ -1060,7 +1188,8 @@ impl Solver<'_, '_> {
                 return Ok(false);
             };
             (*x, residual) = taken;
-            if size <= tolerance.max(16. * f64::EPSILON) * largest(x) {
+            let linear = equations.pairs.is_empty() && share == 1.;
+            if linear || size <= tolerance.max(16. * f64::EPSILON) * largest(x) {
                 return Ok(true);
             }
         }

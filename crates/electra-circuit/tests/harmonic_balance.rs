@@ -243,6 +243,47 @@ fn a_corner_reports_what_its_harmonics_leave() {
 }
 
 #[test]
+fn harmonics_that_fold_on_every_doubled_grid_are_seen() {
+    // The Chebyshev polynomial of tenth order gives the tenth harmonic alone.
+    let coefficients = [-1., 50., -400., 1120., -1280., 512.];
+    let powers = coefficients.iter().enumerate();
+    let terms = powers.map(|(k, c)| format!("({c}{})", "*V(in)*V(in)".repeat(k)));
+    let sum = terms.collect::<Vec<_>>().join("+");
+    let deck = format!("V1 in 0 0\nR1 in 0 1\nB1 out 0 V={sum}\nR2 out 0 1\n.end\n");
+    for harmonics in [1, 2, 10] {
+        let point = balance(&deck, drive(0., 1.), "V1", 1., harmonics).unwrap();
+        for k in 0..=harmonics {
+            let exact = if k == 10 { 1. } else { 0. };
+            let error = (phasor(&point, "out", k) - Complex64::new(exact, 0.)).norm();
+            assert!(error < 1e-9, "{harmonics} {k} {error}");
+        }
+    }
+}
+
+#[test]
+fn a_kilovolt_through_a_diode_without_resistance_is_solved() {
+    // The diode takes the positive half of the wave, whose mean is 1/π of the peak, beside its
+    // own voltage. Few harmonics follow this only roughly.
+    for (peak, harmonics) in [(1e3, 10), (1e4, 10), (1e3, 60)] {
+        let deck = "V1 in 0 0\nR1 in a 1k\nD1 a 0 DM\n.model DM D(IS=1e-14)\n.end\n";
+        let point = balance(deck, drive(0., peak), "V1", 1e3, harmonics).unwrap();
+        let mean = phasor(&point, "a", 0).re / peak;
+        let exact = -1. / std::f64::consts::PI;
+        assert!(
+            (mean - exact).abs() < 5e-4 + 0.02 / harmonics as f64,
+            "{peak} {mean}"
+        );
+        assert!(point.aliasing().into_base() < 1e-9);
+    }
+}
+
+#[test]
+fn a_size_beyond_the_memory_is_an_error() {
+    let deck = "V1 a 0 0\nR1 a 0 1\n.end\n";
+    assert!(balance(deck, drive(0., 1.), "V1", 1e3, 100_000).is_err());
+}
+
+#[test]
 fn another_varying_source_and_a_wrong_kind_are_errors() {
     let deck = "V1 a 0 0\nV2 b 0 SIN(0 1 1k)\nR1 a b 1k\n.end\n";
     let error = balance(deck, drive(0., 1.), "V1", 1e3, 2).unwrap_err();
