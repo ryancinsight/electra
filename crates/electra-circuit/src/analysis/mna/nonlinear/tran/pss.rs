@@ -66,7 +66,8 @@ pub struct ShootingResult {
     /// Estimate of the largest error that the time steps leave in the branch currents.
     pub waveform_error_amperes: ElectricCurrent,
     /// Waveforms from zero to `T`, which end as they begin. Where a source jumps between two
-    /// periods, both have the values just after the jump.
+    /// periods, both have the values just after the jump. What dies out much faster than
+    /// a billionth of the distance of two samples counts as part of the jump.
     pub waveform: Transient,
     /// Factors by which disturbances of the state change over a period, the largest first.
     /// There is one for each charge and flux. It is zero for one that the others determine.
@@ -694,7 +695,8 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let (error, mut slope) = loop {
         for _ in 0..halvings {
             if acts.len() > LONGEST / 2 {
-                let message = "the steps of the periodic state would be too many for the accuracy";
+                let message = "the steps of the periodic state would be too many for the accuracy. A source \
+                               that jumps may need a rise time";
                 return Err(NonlinearError::Source(message.into()));
             }
             acts = halved(&acts);

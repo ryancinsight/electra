@@ -283,9 +283,9 @@ fn an_unstable_state_is_found_and_marked() {
 fn outputs_at_a_jump_have_the_values_at_the_jump() {
     let options = NewtonOptions::default();
     let accuracy = TransientAccuracy::default();
-    // Time constants down to a ten-thousandth of the period. At 0.5 µs the capacitor is full
+    // Time constants down to 1e-7 of the period. At 0.5 µs the capacitor is full
     // and at 1 µs empty, and the current has just jumped to 1 mA.
-    for farads in [1e-11, 1e-12, 1e-13] {
+    for farads in [1e-11, 1e-12, 1e-13, 1e-15, 1e-16] {
         let deck = format!(
             "V1 in 0 PULSE(0 1 0 0 0 0.5u 1u)\nR1 in out 1k\nC1 out 0 {farads:e}\n.tran 0.5u 2u\n.end\n"
         );

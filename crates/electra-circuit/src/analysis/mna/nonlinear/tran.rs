@@ -255,8 +255,8 @@ struct Integrator<'n, 'm, 'w> {
     /// last step, unless a corner of a source came after it.
     volts: [Vec<f64>; 2],
     tail: Option<f64>,
-    /// Unknowns and part currents after the second step of the last restart, and whether its
-    /// steps were short enough for lines through them.
+    /// Unknowns and part currents after the second step of the last restart, and whether lines
+    /// through its steps lead back to the start. They do not where shorter ones had no solution.
     second: [Vec<f64>; 2],
     resolved: bool,
     /// Largest size so far of each unknown and of the current of each inductor.
@@ -547,11 +547,19 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     /// are those after the jump. Their change over the third one gives its error, and with too
     /// large an error, as of a ring that is faster than the steps, shorter ones start again.
     /// With an output at `t` that has the values after a jump, the line back to it has to be
-    /// good enough too.
+    /// good enough too, and to lead to the same values as that of the shortest steps. Otherwise
+    /// the first step went past a fast change without a trace.
     fn restart(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
         // Keep the start in the places of the middle, which these steps do not have.
         self.tail = None;
         self.keep_start(true);
+        let mut shortest: Option<Vec<f64>> = None;
+        if output {
+            if self.settle(t, self.least).is_ok() {
+                shortest = Some((0..self.volts[0].len()).map(|k| self.back(k)).collect());
+            }
+            self.keep_start(false);
+        }
         let part = self.accuracy[0].clamp(RESTART[0], RESTART[1]);
         let mut h = (part * rest.min(self.longest))
             .max(self.least)
@@ -564,7 +572,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let ratio = loop {
             let shorter = |factor: f64| (factor * h).max(least);
             h = match (self.settle(t, h), solved) {
-                (Ok(ratio), _) if strict * ratio <= 1. || h <= least || settled => break ratio,
+                (Ok(ratio), _) if h <= least || settled => break ratio,
+                (Ok(ratio), _) if strict * ratio <= 1. => match &shortest {
+                    Some(volts) if !self.leads_to(volts) => shorter(0.01),
+                    _ => break ratio,
+                },
                 (Ok(ratio), _) => {
                     solved = Some(h);
                     shorter((0.9 / (strict * ratio).sqrt()).max(0.05))
@@ -579,7 +591,8 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             };
             self.keep_start(false);
         };
-        self.resolved = strict * ratio <= 1.;
+        // The line back is also closer than the end of the shortest steps.
+        self.resolved = strict * ratio <= 1. || !settled;
         self.record();
         if let Some(log) = &mut self.log {
             let resolved = self.resolved;
@@ -589,6 +602,25 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let next = FIRST * h * (0.9 / ratio.sqrt());
         self.size = self.size.min(next).max(h);
         Ok(h.mul_add(3., t))
+    }
+
+    /// Potential, or current of a source, on the line through the last two Euler steps back at
+    /// the start of the three.
+    fn back(&self, k: usize) -> f64 {
+        line_back(self.second[0][k], self.volts[0][k])
+    }
+
+    /// Whether the line back to the last jump leads to these unknowns, but for twice the
+    /// allowance.
+    fn leads_to(&self, volts: &[f64]) -> bool {
+        let [relative, volt, _] = self.accuracy;
+        // The currents of sources follow from the potentials.
+        let nodes = self.session.system.node_count();
+        let mut nodes = volts.iter().zip(&self.peaks[0]).take(nodes).enumerate();
+        nodes.all(|(k, (v, peak))| {
+            let peak = peak.max(v.abs());
+            (self.back(k) - v).abs() <= 2. * relative.mul_add(peak, volt)
+        })
     }
 
     /// Three Euler steps of length `h` from `t`. Returns the error of the last one over the
@@ -644,11 +676,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         // The first step can hold an impulse, so the line goes through the other two.
         let back = jump && self.resolved;
         let line = |second: f64, last: f64| {
-            if back {
-                (second - last).mul_add(3., last)
-            } else {
-                last
-            }
+            if back { line_back(second, last) } else { last }
         };
         let [volts, amperes] = &self.second;
         let volts = volts.iter().zip(&self.volts[0]).map(|(a, b)| line(*a, *b));
@@ -723,7 +751,9 @@ impl Integrator<'_, '_, '_> {
         for target in Targets::new(circuit, spec, defaults, self.least)? {
             let mut go = || {
                 if std::mem::replace(&mut corner, target.corner) {
-                    t = self.restart(t, target.at - t, owed.is_some())?;
+                    // A period can begin with a jump, and then its first output is one after it.
+                    let output = owed.is_some() || t == 0. && self.log.is_some();
+                    t = self.restart(t, target.at - t, output)?;
                 }
                 // The value of a source that jumps is the one after the jump.
                 if let Some(at) = owed.take() {
@@ -740,6 +770,11 @@ impl Integrator<'_, '_, '_> {
         }
         Ok(owed)
     }
+}
+
+/// Value at the start of three equal steps on the line through the ends of the last two.
+fn line_back(second: f64, last: f64) -> f64 {
+    (second - last).mul_add(3., last)
 }
 
 /// Longest step: a whole fraction of the time between two outputs.
