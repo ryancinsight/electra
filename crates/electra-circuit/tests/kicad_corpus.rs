@@ -16,7 +16,7 @@ use electra_ac::{
     ThermodynamicTemperature,
     magnetics::{CoupledInductors, SecondaryLoad},
 };
-use electra_circuit::semiconductor::{JunctionDiode, Npn};
+use electra_circuit::semiconductor::{JunctionDiode, Npn, SaturationLaw};
 use electra_circuit::transient::power::HalfWaveRectifier;
 use electra_circuit::transient::{RlcState, SeriesRc, SeriesRl, SeriesRlc, Time};
 use electra_circuit::{
@@ -24,6 +24,8 @@ use electra_circuit::{
 };
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+
+const T_NOM: f64 = 300.15; // ngspice nominal temperature, 27 C
 
 fn report(circuit: &str, figure: &str, got: f64, expect: f64, rtol: f64) -> f64 {
     let rel = if expect != 0. {
@@ -307,8 +309,6 @@ fn ac_rc_bandpass() {
     assert!(report("rc-bandpass", "gain_mid", g, 1.0, 0.02) <= 0.02);
 }
 
-const T_NOM: f64 = 300.15; // ngspice nominal temperature, 27 C
-
 fn volts(v: f64) -> ElectricPotential {
     ElectricPotential::from_base(v)
 }
@@ -382,54 +382,39 @@ fn diode_characteristics() {
 }
 
 #[test]
-fn diode_temperature_sweep_gap() {
-    // simulation-temperature-sweep: 1 mA forced through the same default diode.
-    // Electra's JunctionDiode takes Is "at that temperature" and has no Is(T)
-    // law, so a fixed Is misses both corpus figures at the corpus's 0.1%
-    // tolerance. Feeding the SPICE Is(T) law (EG = 1.11 eV, XTI = 3, Is quoted
-    // at 300.15 K) into the same Electra model reproduces both figures, which
-    // isolates the gap to the missing temperature law.
-    let naive25 = diode_voltage_for_current(&ki_diode(1e-14, 298.15), 1e-3);
-    let naive85 = diode_voltage_for_current(&ki_diode(1e-14, 358.15), 1e-3);
-    let r25 = report(
-        "simulation-temperature-sweep",
-        "vf_25_fixed_is",
-        naive25,
-        0.65866,
-        0.001,
-    );
-    let r85 = report(
-        "simulation-temperature-sweep",
-        "vf_85_fixed_is",
-        naive85,
-        0.5509,
-        0.001,
-    );
-    assert!(r25 > 0.001 && r85 > 0.001, "fixed-Is gap should be visible");
-
-    let is_at = |t: f64| {
-        1e-14 * (t / T_NOM).powi(3) * ((1.11 / 8.617_333_262e-5) * (1. / T_NOM - 1. / t)).exp()
+fn diode_temperature_sweep() {
+    // simulation-temperature-sweep: 1 mA forced through the default diode
+    // (Is = 1e-14 A quoted at the 27 C nominal temperature, n = 1, EG = 1.11 eV,
+    // XTI = 3). The corpus expects Vf = 0.65866 V at 25 C and 0.5509 V at 85 C.
+    // This test is the regression coverage for electra #182: before the fix,
+    // the only diode construction took Is as holding at the evaluation
+    // temperature, so both figures missed (0.6508 V / 0.7817 V, the 85 C value
+    // drifting the wrong way). JunctionDiode::at_temperature carries the SPICE
+    // Is(T) law from the nominal temperature, and both figures now pass at the
+    // corpus's 0.1% tolerance with nothing supplied externally.
+    // (JunctionDiode::new keeps its fixed-Is meaning by design; that identity
+    // is pinned in tests/diode_temperature.rs.)
+    let diode = |t: f64| {
+        JunctionDiode::at_temperature(
+            amps(1e-14),
+            Dimensionless::from_base(1.),
+            ThermodynamicTemperature::from_base(t),
+            &SaturationLaw::silicon(),
+        )
+        .unwrap()
     };
-    let vf25 = diode_voltage_for_current(&ki_diode(is_at(298.15), 298.15), 1e-3);
-    let vf85 = diode_voltage_for_current(&ki_diode(is_at(358.15), 358.15), 1e-3);
+    let vf25 = diode_voltage_for_current(&diode(298.15), 1e-3);
+    let vf85 = diode_voltage_for_current(&diode(358.15), 1e-3);
     assert!(
         report(
             "simulation-temperature-sweep",
-            "vf_25_spice_is",
+            "vf_25",
             vf25,
             0.65866,
             0.001
         ) <= 0.001
     );
-    assert!(
-        report(
-            "simulation-temperature-sweep",
-            "vf_85_spice_is",
-            vf85,
-            0.5509,
-            0.001
-        ) <= 0.001
-    );
+    assert!(report("simulation-temperature-sweep", "vf_85", vf85, 0.5509, 0.001) <= 0.001);
 }
 
 #[test]
