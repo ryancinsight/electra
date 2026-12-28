@@ -10,8 +10,11 @@
 //! `electra_circuit::semiconductor`, AC examples through `parse_ac` assembly with the
 //! caller's own dense solve.
 
-use electra_ac::{Complex64, Frequency};
-use electra_circuit::{SourceValue, parse, parse_ac};
+use electra_ac::{Complex64, Frequency, ThermodynamicTemperature};
+use electra_circuit::semiconductor::{JunctionDiode, Npn};
+use electra_circuit::{
+    Dimensionless, ElectricCurrent, ElectricPotential, SourceValue, parse, parse_ac,
+};
 use std::collections::HashMap;
 
 fn report(circuit: &str, figure: &str, got: f64, expect: f64, rtol: f64) -> f64 {
@@ -294,4 +297,167 @@ fn ac_rc_bandpass() {
     assert!(report("rc-bandpass", "f_high", f_high, 15.9e3, 0.03) <= 0.03);
     let g = ac_node(deck, 400., "out").norm();
     assert!(report("rc-bandpass", "gain_mid", g, 1.0, 0.02) <= 0.02);
+}
+
+const T_NOM: f64 = 300.15; // ngspice nominal temperature, 27 C
+
+fn volts(v: f64) -> ElectricPotential {
+    ElectricPotential::from_base(v)
+}
+fn amps(v: f64) -> ElectricCurrent {
+    ElectricCurrent::from_base(v)
+}
+
+// ------------------------------------------------------- semiconductor models
+
+fn ki_diode(is: f64, temp_k: f64) -> JunctionDiode {
+    JunctionDiode::new(
+        amps(is),
+        Dimensionless::from_base(1.),
+        ThermodynamicTemperature::from_base(temp_k),
+    )
+    .unwrap()
+}
+
+/// Solve a current for a diode voltage by bisection on Electra's point model.
+fn diode_voltage_for_current(diode: &JunctionDiode, target: f64) -> f64 {
+    let (mut lo, mut hi) = (-2., 2.);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if diode.at(volts(mid)).unwrap().current.into_base() < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[test]
+fn diode_characteristics() {
+    // simulation-diode-characteristics: V1 -> R1 100 ohm -> D1 (KiCad default
+    // model: Is = 1e-14 A, n = 1) -> gnd. Node /a is the source terminal of R1,
+    // so V(/a) is the swept source voltage itself.
+    let diode = ki_diode(1e-14, T_NOM);
+    // Current at V1 = 2 V: solve I = (2 - Vd) / 100 with Electra's diode law.
+    let (mut lo, mut hi) = (0., 0.02);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        let vd = diode_voltage_for_current(&diode, mid);
+        if vd + mid * 100. < 2. {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let i_at_2v = 0.5 * (lo + hi);
+    assert!(
+        report(
+            "simulation-diode-characteristics",
+            "i_at_2V",
+            i_at_2v,
+            0.0128,
+            0.02
+        ) <= 0.02
+    );
+    // Source voltage at which the diode carries 1 mA: Vd + 0.001 * 100.
+    let va = diode_voltage_for_current(&diode, 1e-3) + 0.1;
+    assert!(
+        report(
+            "simulation-diode-characteristics",
+            "va_at_1mA",
+            va,
+            0.755,
+            0.02
+        ) <= 0.02
+    );
+}
+
+#[test]
+fn diode_temperature_sweep_gap() {
+    // simulation-temperature-sweep: 1 mA forced through the same default diode.
+    // Electra's JunctionDiode takes Is "at that temperature" and has no Is(T)
+    // law, so a fixed Is misses both corpus figures at the corpus's 0.1%
+    // tolerance. Feeding the SPICE Is(T) law (EG = 1.11 eV, XTI = 3, Is quoted
+    // at 300.15 K) into the same Electra model reproduces both figures, which
+    // isolates the gap to the missing temperature law.
+    let naive25 = diode_voltage_for_current(&ki_diode(1e-14, 298.15), 1e-3);
+    let naive85 = diode_voltage_for_current(&ki_diode(1e-14, 358.15), 1e-3);
+    let r25 = report(
+        "simulation-temperature-sweep",
+        "vf_25_fixed_is",
+        naive25,
+        0.65866,
+        0.001,
+    );
+    let r85 = report(
+        "simulation-temperature-sweep",
+        "vf_85_fixed_is",
+        naive85,
+        0.5509,
+        0.001,
+    );
+    assert!(r25 > 0.001 && r85 > 0.001, "fixed-Is gap should be visible");
+
+    let is_at = |t: f64| {
+        1e-14 * (t / T_NOM).powi(3) * ((1.11 / 8.617_333_262e-5) * (1. / T_NOM - 1. / t)).exp()
+    };
+    let vf25 = diode_voltage_for_current(&ki_diode(is_at(298.15), 298.15), 1e-3);
+    let vf85 = diode_voltage_for_current(&ki_diode(is_at(358.15), 358.15), 1e-3);
+    assert!(
+        report(
+            "simulation-temperature-sweep",
+            "vf_25_spice_is",
+            vf25,
+            0.65866,
+            0.001
+        ) <= 0.001
+    );
+    assert!(
+        report(
+            "simulation-temperature-sweep",
+            "vf_85_spice_is",
+            vf85,
+            0.5509,
+            0.001
+        ) <= 0.001
+    );
+}
+
+#[test]
+fn npn_characteristics() {
+    // simulation-npn-characteristics: KiCad default NPN (Gummel-Poon defaults
+    // Is = 1e-16 A, BF = 100, BR = 1). The corpus figure is the top curve's
+    // active-region level: Ic at Ib = 100 uA. Vce = 1 V is the end of the
+    // corpus sweep (V1 = 2 V less 1 V across the 100 ohm collector resistor).
+    let npn = Npn::new(
+        amps(1e-16),
+        Dimensionless::from_base(100.),
+        Dimensionless::from_base(1.),
+        ThermodynamicTemperature::from_base(T_NOM),
+    )
+    .unwrap();
+    let vce = 1.;
+    let (mut lo, mut hi) = (0., 1.2);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if npn
+            .at(volts(mid), volts(mid - vce))
+            .unwrap()
+            .base
+            .into_base()
+            < 100e-6
+        {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let vbe = 0.5 * (lo + hi);
+    let ic = npn
+        .at(volts(vbe), volts(vbe - vce))
+        .unwrap()
+        .collector
+        .into_base();
+    assert!(report("simulation-npn-characteristics", "ic_max", ic, 0.01, 0.01) <= 0.01);
 }
