@@ -501,4 +501,27 @@ mod tests {
         assert!((loops[2].area.into_base() - 1e-5).abs() < 1e-12);
         assert!(loops[2].inductance.into_base() > 0.0);
     }
+
+    #[test]
+    fn commutation_quad_area_handles_degenerate_and_overlapping_pads() {
+        let p = |x: i64, y: i64| Point::new(Nm(x), Nm(y));
+        // All 4 points collinear -> 0 area, no panic
+        assert_eq!(
+            commutation_quad_area([p(0, 0), p(1_000_000, 0), p(2_000_000, 0), p(3_000_000, 0)]),
+            Area::default()
+        );
+        // Zero-length cap (both cap pads coincide) -> triangle area
+        let tri = commutation_quad_area([
+            p(0, 5_000_000),
+            p(-1_000_000, 0),
+            p(1_000_000, 0),
+            p(0, 5_000_000),
+        ]);
+        assert!((tri.into_base() - 5e-6).abs() < 1e-12);
+        // Coincident overlapping pads -> 0 area
+        assert_eq!(
+            commutation_quad_area([p(100, 200), p(100, 200), p(100, 200), p(100, 200)]),
+            Area::default()
+        );
+    }
 }

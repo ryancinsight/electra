@@ -178,7 +178,7 @@ pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent,
     let scale = column_scale(&merged);
     match verify_scaled(&stamps, &merged, scale) {
         Ok(ok) => Ok(ok),
-        Err(MnaError::RankDeficient) => {
+        Err(MnaError::RankDeficient | MnaError::Arithmetic) => {
             let ruiz = column_scale_ruiz(&merged);
             verify_scaled(&stamps, &merged, ruiz)
         }
@@ -277,5 +277,43 @@ mod tests {
         let rows = Rows::from_lists(&[vec![(0, 4.), (1, 1.)], vec![(0, 2.), (1, 3.)]]);
         let factors = eliminate(rows).unwrap();
         assert!((inverse_norm(&factors, &[1., 10.]) - 4.2).abs() < 1e-14);
+    }
+
+    #[test]
+    fn ruiz_fallback_recovers_from_geometric_mean_overflow_and_rejects_singular() {
+        // Upper-triangular nonsingular matrix with an ultra-small off-diagonal leak (1e-300)
+        // beside 1e200 and 1e100: geometric-mean column_scale overflows bound (Arithmetic),
+        // while Ruiz infinity-norm equilibration keeps all entries O(1) and proves full rank.
+        let extreme = Rows::from_lists(&[
+            vec![(0, 1e200), (1, 1e-300)],
+            vec![(0, 1e200), (1, 1e-300), (2, 1e200)],
+            vec![(1, 1e74), (2, 1e74)],
+        ]);
+        let mut merged = extreme.clone();
+        merged.merge();
+        let gm = column_scale(&merged);
+        assert!(matches!(
+            verify_scaled(&extreme, &merged, gm),
+            Err(MnaError::Arithmetic)
+        ));
+        assert!(
+            independent(extreme).is_ok(),
+            "well-conditioned system must fall back to Ruiz when geometric-mean scaling overflows"
+        );
+
+        // Genuinely singular matrix with extreme scaling disparity must still be rejected.
+        let singular =
+            Rows::from_lists(&[vec![(0, 1e200), (1, 1e-70)], vec![(0, 2e200), (1, 2e-70)]]);
+        assert!(matches!(
+            independent(singular),
+            Err(MnaError::RankDeficient)
+        ));
+
+        // Zero row / zero column must remain RankDeficient without NaN/panic in Ruiz.
+        let zero_col = Rows::from_lists(&[vec![(0, 1.0)], vec![(0, 2.0)]]);
+        assert!(matches!(
+            independent(zero_col),
+            Err(MnaError::RankDeficient)
+        ));
     }
 }

@@ -93,7 +93,11 @@ impl Stack {
         if slope == 0. {
             self.slopes[row..].fill(0.);
         } else {
-            self.slopes[row..].iter_mut().for_each(|s| *s *= slope);
+            self.slopes[row..].iter_mut().for_each(|s| {
+                if *s != 0. {
+                    *s *= slope;
+                }
+            });
         }
     }
 
@@ -103,9 +107,13 @@ impl Stack {
         let (front, last) = self.slopes.split_at_mut(end - self.width);
         let own = front.len() - self.width;
         for (own, last) in front[own..].iter_mut().zip(last) {
-            // Zero slopes must not multiply an overflowing operand slope into NaN.
-            let left = if a == 0. { 0. } else { a * *own };
-            let right = if b == 0. { 0. } else { b * *last };
+            // Zero on either side must not multiply an overflowing slope into NaN.
+            let left = if a == 0. || *own == 0. { 0. } else { a * *own };
+            let right = if b == 0. || *last == 0. {
+                0.
+            } else {
+                b * *last
+            };
             *own = left + right;
         }
         self.pop();
@@ -159,7 +167,7 @@ impl Stack {
                         (value, slope)
                     };
                     let other = if size > 0. { value * size.ln() } else { 0. };
-                    if !(value.is_finite() && slope.is_finite() && other.is_finite()) {
+                    if !value.is_finite() {
                         return None;
                     }
                     self.merge(value, [slope, other]);
@@ -204,9 +212,6 @@ fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
             if b == 0. {
                 let value = 1.;
                 let other = if a > 0. { a.ln() } else { 0. };
-                if !other.is_finite() {
-                    return None;
-                }
                 (value, [0., other])
             } else {
                 let value = a.powf(b);
@@ -220,9 +225,6 @@ fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
                     return None;
                 };
                 let other = if a > 0. { value * a.ln() } else { 0. };
-                if !(slope.is_finite() && other.is_finite()) {
-                    return None;
-                }
                 (value, [slope, other])
             }
         }
@@ -348,7 +350,7 @@ fn height(ops: &[Op]) -> usize {
 }
 
 impl UnaryFn {
-    /// Value and slope, if both are finite.
+    /// Value and slope, if the value is finite.
     fn apply(self, x: f64) -> Option<(f64, f64)> {
         let (value, slope) = match self {
             UnaryFn::Abs => (x.abs(), if x >= 0. { 1. } else { -1. }),
@@ -407,7 +409,7 @@ impl UnaryFn {
             UnaryFn::Sgn => (sign(x), 0.),
             UnaryFn::Not => (f64::from(x == 0.), 0.),
         };
-        (value.is_finite() && slope.is_finite()).then_some((value, slope))
+        value.is_finite().then_some((value, slope))
     }
 }
 
