@@ -309,11 +309,15 @@ pub fn extract_bbq_from_admittance(
     let f_min = frequencies
         .iter()
         .map(|f| f.into_base())
+        .filter(|&f| f > 0.0)
         .fold(f64::INFINITY, f64::min);
     let f_max = frequencies
         .iter()
         .map(|f| f.into_base())
         .fold(0.0_f64, f64::max);
+    if !(f_min.is_finite() && f_max.is_finite() && f_min > 0.0 && f_min < f_max) {
+        return Err(BbqError::InvalidInput);
+    }
     extract_bbq_from_rational(
         &model,
         josephson_inductance,

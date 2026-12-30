@@ -126,7 +126,13 @@ impl CpwSection {
 
         let b = w + 2.0 * s;
         let k0 = w / b;
+        if !(b.is_finite() && k0.is_finite() && k0 > 1e-15 && k0 < 1.0 - 1e-15) {
+            return Err(CpwError::InvalidGeometry);
+        }
         let r0 = elliptic_ratio(k0); // K(k0) / K'(k0)
+        if !(r0.is_finite() && r0 > 0.0) {
+            return Err(CpwError::InvalidGeometry);
+        }
 
         let (eps_eff, c_g, l_g) = match geom.kind {
             CpwKind::Unbacked => {
@@ -215,6 +221,25 @@ impl CpwSection {
         let alpha_k = l_k / l_tot;
         let z0 = (l_tot / c_g).sqrt();
         let vp = (l_tot * c_g).sqrt().recip();
+
+        if !(eps_eff.is_finite()
+            && eps_eff >= 1.0
+            && l_g.is_finite()
+            && l_g > 0.0
+            && l_k.is_finite()
+            && l_k >= 0.0
+            && c_g.is_finite()
+            && c_g > 0.0
+            && g_kin.is_finite()
+            && g_kin > 0.0
+            && alpha_k.is_finite()
+            && z0.is_finite()
+            && z0 > 0.0
+            && vp.is_finite()
+            && vp > 0.0)
+        {
+            return Err(CpwError::InvalidGeometry);
+        }
 
         Ok(Self {
             effective_permittivity: Dimensionless::from_base(eps_eff),

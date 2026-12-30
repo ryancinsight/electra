@@ -236,7 +236,7 @@ pub fn solve_multilayer_3d(
 
     // 3. Optional thermal vias in parallel between adjacent layers.
     for via in vias {
-        if via.ix < nx && via.iy < ny && via.lower_layer + 1 < nz {
+        if via.ix < nx && via.iy < ny && via.lower_layer < nz.saturating_sub(1) {
             add_link(
                 idx(via.ix, via.iy, via.lower_layer),
                 idx(via.ix, via.iy, via.lower_layer + 1),
@@ -395,7 +395,7 @@ pub fn solve_multilayer_3d_cg(
         }
     }
     for via in vias {
-        if via.ix < nx && via.iy < ny && via.lower_layer + 1 < nz {
+        if via.ix < nx && via.iy < ny && via.lower_layer < nz.saturating_sub(1) {
             push_branch(
                 idx(via.ix, via.iy, via.lower_layer),
                 idx(via.ix, via.iy, via.lower_layer + 1),

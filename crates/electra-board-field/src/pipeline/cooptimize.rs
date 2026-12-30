@@ -302,12 +302,14 @@ pub fn cooptimize_with_audit<D: DomainAudit>(
             std::cmp::Reverse(0)
         };
 
-        let connected = lvs(&rb).opens.is_empty();
+        let lvs_report = lvs(&rb);
+        let connected = lvs_report.opens.is_empty();
+        let no_shorts = lvs_report.shorts.is_empty() && grid_occupancy_shorts(&rb) == 0;
         let score: Score = (
             connected,
             outcome.legal,
             placement_clearance_clean(&comps, lib, cfg.place.courtyard_clearance),
-            grid_occupancy_shorts(&rb) == 0,
+            no_shorts,
             report.hard_drc_clean(),
             emi_term,
             tpeak_term,

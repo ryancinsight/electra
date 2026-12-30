@@ -31,34 +31,64 @@ pub fn layers_used(board: &Board<GridSpec>) -> usize {
     seen.len()
 }
 
-/// Count different-net copper occupying the same routing grid cell/layer, or different-net vias
-/// occupying the same via column.
+/// Count different-net copper occupying the same routing grid cell/layer across full track
+/// spans and via layer spans (allowing stacked non-overlapping blind/buried vias at the same
+/// `(x, y)` column).
 #[must_use]
 pub fn grid_occupancy_shorts(board: &Board<GridSpec>) -> usize {
-    let mut occupied: HashMap<(usize, usize, u16), NetId> = HashMap::new();
     let spec = board.spec;
+    if spec.is_empty() {
+        return 0;
+    }
+    let mut occupied: HashMap<(usize, usize, u16), NetId> = HashMap::new();
     let mut shorts = 0;
-    let mut mark = |occupied: &mut HashMap<(usize, usize, u16), NetId>,
-                    point: Point,
-                    layer: u16,
-                    net: NetId| {
-        let (ix, iy) = spec.cell_of(point);
-        match occupied.insert((ix, iy, layer), net) {
-            Some(previous) if previous != net => shorts += 1,
-            _ => {}
-        }
-    };
+    let mut mark_cell =
+        |ix: usize, iy: usize, layer: u16, net: NetId| match occupied.entry((ix, iy, layer)) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(net);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if *e.get() != net {
+                    shorts += 1;
+                }
+            }
+        };
     for track in &board.tracks {
-        mark(&mut occupied, track.start, track.layer.0, track.net);
-        mark(&mut occupied, track.end, track.layer.0, track.net);
+        let (sx, sy) = spec.cell_of(track.start);
+        let (ex, ey) = spec.cell_of(track.end);
+        let layer = track.layer.0;
+        let mut x0 = sx as isize;
+        let mut y0 = sy as isize;
+        let x1 = ex as isize;
+        let y1 = ey as isize;
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let step_x: isize = if x0 < x1 { 1 } else { -1 };
+        let step_y: isize = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            mark_cell(x0 as usize, y0 as usize, layer, track.net);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += step_x;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += step_y;
+            }
+        }
     }
 
-    let mut via_columns: HashMap<(usize, usize), NetId> = HashMap::new();
     for via in &board.vias {
         let (ix, iy) = spec.cell_of(via.pos);
-        match via_columns.insert((ix, iy), via.net) {
-            Some(previous) if previous != via.net => shorts += 1,
-            _ => {}
+        let lo = via.from.0.min(via.to.0);
+        let hi = via.from.0.max(via.to.0);
+        for layer in lo..=hi {
+            mark_cell(ix, iy, layer, via.net);
         }
     }
 
