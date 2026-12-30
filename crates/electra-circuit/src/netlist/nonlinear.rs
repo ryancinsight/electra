@@ -9,25 +9,25 @@ use super::{
     device::Source,
     expr::{self, Params},
     flat,
-    model::{Arguments, Card, Kind, MosfetModel, MosfetParts, Setting, VdmosParts},
+    model::{Arguments, Card, Fields, Kind, MosfetModel, MosfetParts, Setting, VdmosParts},
     title,
     value::{Unit, Value},
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
     AcExcitation, AddedNoise, DistoPoint, DistoSpec, FlickerNoise, HarmonicBalancePoint,
-    HarmonicBalanceSpec, InitialConditions, NewtonOptions, NoiseSpec, NoiseSummary,
-    NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
+    HarmonicBalanceSpec, InitialConditions, LosslessLineSpec, NewtonOptions, NoiseSpec,
+    NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
     SensitivityResult, SensitivitySpec, ShootingResult, ShootingSpec, SmallSignal,
     SmallSignalOutput, SmallSignalPoint, TransferFunctionResult, TransferFunctionSpec,
-    TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
+    TransientAccuracy, TransmissionLine, TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{
     Bipolar, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, ThermodynamicTemperature,
 };
 use crate::{
-    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, TranMeasure, TranSpec,
-    Transient,
+    Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    Frequency, Time, TranMeasure, TranSpec, Transient,
 };
 use electra_ac::Complex64;
 use std::collections::{HashMap, HashSet};
@@ -74,6 +74,11 @@ enum DeviceSpec {
         name: String,
         nodes: [String; 2],
         source: BehavioralSource,
+    },
+    TransmissionLine {
+        name: String,
+        nodes: [String; 4],
+        line: TransmissionLine,
     },
 }
 
@@ -243,7 +248,8 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             found |= is(&[
                 ".model", ".options", ".option", ".temp", ".ac", ".noise", ".pz", ".tf", ".sens",
                 ".disto", ".ic",
-            ]) || head.starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b'])
+            ]) || head
+                .starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o'])
                 || computes(card);
         }
     }
@@ -850,7 +856,7 @@ impl Parts {
                     4
                 }
             }
-            b'E' | b'G' => 4,
+            b'E' | b'G' | b'T' | b'O' => 4,
             _ => 2,
         };
         let count = count.min(words.len());
@@ -878,7 +884,49 @@ impl Parts {
                 });
                 return Ok(());
             }
-            b'D' | b'Q' | b'M' => {
+            b'T' => {
+                let nodes: [String; 4] = nodes
+                    .try_into()
+                    .map_err(|_| "expected Tname n1+ n1- n2+ n2- Z0=value TD=value")?;
+                let fields = Fields::new(rest.iter().copied(), &scope.params)?;
+                let z0 = fields
+                    .find(&["z0", "zo"])?
+                    .ok_or("T card requires Z0 (characteristic impedance)")?;
+                let td = fields.find(&["td"])?;
+                let freq = fields.find(&["f"])?;
+                let nl = fields.find(&["nl"])?;
+                fields.finish()?;
+                let spec = match (td, freq, nl) {
+                    (Some(delay), None, None) => LosslessLineSpec::new(
+                        ElectricalImpedance::from_base(z0),
+                        Time::from_base(delay),
+                    )
+                    .map_err(|e| e.to_string())?,
+                    (None, Some(f), nl_opt) => {
+                        let norm_len = nl_opt.unwrap_or(0.25);
+                        LosslessLineSpec::from_frequency(
+                            ElectricalImpedance::from_base(z0),
+                            Frequency::from_base(f),
+                            norm_len,
+                        )
+                        .map_err(|e| e.to_string())?
+                    }
+                    (Some(_), Some(_), _) => {
+                        return Err("specify either TD or F/NL, not both".into());
+                    }
+                    (Some(_), None, Some(_)) => {
+                        return Err("NL requires F and cannot be combined with TD".into());
+                    }
+                    (None, None, _) => return Err("T card requires TD or F".into()),
+                };
+                self.behavioral.push(DeviceSpec::TransmissionLine {
+                    name: name.into(),
+                    nodes,
+                    line: TransmissionLine::Lossless(spec),
+                });
+                return Ok(());
+            }
+            b'D' | b'Q' | b'M' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
                 // A substrate node stands before the model of a bipolar transistor. It carries
                 // no direct current.
@@ -888,6 +936,7 @@ impl Parts {
                     return Err(match kind {
                         b'D' => "expected Dname anode cathode model [area]",
                         b'Q' => "expected Qname c b e [substrate] model [area]",
+                        b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
                         _ => "expected Mname d g s b model [W=...] [L=...]",
                     }
                     .into());
@@ -898,6 +947,7 @@ impl Parts {
                     Kind::Diode => kind == b'D',
                     Kind::Bipolar(_) => kind == b'Q',
                     Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
+                    Kind::Ltra => kind == b'O',
                 };
                 if !fits {
                     return Err(format!("model '{word}' is of another kind"));
@@ -1435,6 +1485,16 @@ impl NonlinearDeck {
                 });
                 None
             }
+            Kind::Ltra => {
+                let spec = card.ltra(&arguments)?;
+                let nodes: [String; 4] = nodes.try_into().map_err(missing)?;
+                self.devices.push(DeviceSpec::TransmissionLine {
+                    name: name.clone(),
+                    nodes,
+                    line: TransmissionLine::Lossy(spec),
+                });
+                None
+            }
         };
         if let Some((kf, af)) = card.flicker()? {
             self.flicker.push(FlickerNoise {
@@ -1574,6 +1634,13 @@ impl NonlinearDeck {
                             pending_b_volts.push((name.as_str(), handle, expression));
                         }
                     }
+                }
+                DeviceSpec::TransmissionLine { name, nodes, line } => {
+                    net.transmission_line(
+                        name,
+                        [&nodes[0], &nodes[1], &nodes[2], &nodes[3]],
+                        *line,
+                    )?;
                 }
             }
         }

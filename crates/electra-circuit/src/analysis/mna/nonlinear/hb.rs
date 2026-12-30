@@ -820,6 +820,11 @@ impl<const D: usize> Problem<D> {
         drive: &Drive<'_, D, T>,
         options: NewtonOptions,
     ) -> Result<Spectrum<D>, NonlinearError> {
+        if !net.net.tlines.is_empty() {
+            return Err(NonlinearError::Source(
+                "harmonic balance does not yet support distributed transmission lines".into(),
+            ));
+        }
         let fundamentals = self.fundamentals.map(Frequency::into_base);
         let tolerance = self.tolerance.into_base();
         let positive = |v: &f64| v.is_finite() && *v > 0.;

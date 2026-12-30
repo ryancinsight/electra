@@ -422,6 +422,12 @@ impl SmallSignal<'_, '_> {
         }
 
         // Build transposed real-block sparse pattern: (G + jωC)^T -> swaps row & column.
+        if !self.tlines.is_empty() {
+            return Err(NonlinearError::Source(
+                "small-signal noise analysis does not yet support distributed transmission lines"
+                    .into(),
+            ));
+        }
         let order = self.units[0].len();
         let dim = 2 * (order - 1);
         let mut pattern = Pattern::new(dim, |add| {

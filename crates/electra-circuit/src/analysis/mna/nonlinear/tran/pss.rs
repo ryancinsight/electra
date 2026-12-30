@@ -670,6 +670,11 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<ShootingResult, NonlinearError> {
+    if !net.net.tlines.is_empty() {
+        return Err(NonlinearError::Source(
+            "shooting PSS does not yet support distributed transmission lines".into(),
+        ));
+    }
     let period = spec.period.into_base();
     let tolerance = spec.tolerance.into_base();
     if !(period.is_finite()
@@ -712,7 +717,16 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let stores = store(&mut open.circuit, RATE / longest(seconds));
     let waves = Wave::of(&circuit);
     let state = [&volts[..], &amperes[..]];
-    let course = Integrator::new(&open, stores, waves, state, seconds, options, accuracy)?;
+    let course = Integrator::new(
+        &open,
+        stores,
+        Vec::new(),
+        waves,
+        state,
+        seconds,
+        options,
+        accuracy,
+    )?;
 
     let mut charges = course.charge[0].clone();
     let mut shooting = Shooting {

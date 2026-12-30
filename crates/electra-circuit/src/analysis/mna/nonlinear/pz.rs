@@ -109,6 +109,11 @@ impl SmallSignal<'_, '_> {
     ///
     /// Fails if the output does not depend on the input, or if a root does not settle.
     pub fn pole_zero(&self, spec: &PoleZeroSpec) -> Result<PoleZeroResult, NonlinearError> {
+        if !self.tlines.is_empty() {
+            return Err(NonlinearError::Source(
+                "pole-zero analysis does not support distributed transmission lines".into(),
+            ));
+        }
         let circuit = &self.net.net.circuit;
         let m = self.units[0].len() - 1;
         if m == 0 {

@@ -6,8 +6,9 @@
 //! rule alone rings after a diode turns off. Each stage is a DC problem in which every charge
 //! is a conductance with a current source, so Newton's method, the limits of the devices and
 //! the checks are those of the operating point.
-use super::circuit::Open;
+use super::circuit::{Open, strip_tline_dc_placeholders};
 use super::solve::{Iterate, Motion, Session, Slopes};
+use super::tline::{LineCompanion, PlacedLine};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
 use crate::analysis::tran::{
@@ -185,6 +186,86 @@ fn store(circuit: &mut Circuit, rate: f64) -> Vec<Store> {
     stores
 }
 
+/// Attach transient companion conductances and history current sources for every placed
+/// transmission line in `tlines` onto `circuit` (after DC placeholders have been stripped).
+fn attach_tlines(
+    circuit: &mut Circuit,
+    tlines: &[PlacedLine],
+    dc_volts: &[f64],
+    dc_amperes: &[f64],
+    rate: f64,
+    t_step: f64,
+    t_stop: f64,
+) -> Result<Vec<LineCompanion>, NonlinearError> {
+    let mut companions = Vec::with_capacity(tlines.len());
+    for placed in tlines {
+        let [p1, m1, p2, m2] = placed.nodes;
+        let g_init = ElectricConductance::from_base(1.0 / placed.spec.reference_impedance_ohm());
+        let b1 = circuit.branches.len();
+        circuit.branches.push(Resistor {
+            from: p1,
+            to: m1,
+            conductance: g_init,
+        });
+        circuit.part_names.push("", "");
+        circuit.parts.push(Part {
+            positive: p1,
+            negative: m1,
+            element: Element::Resistor { branch: b1 },
+            waveform: None,
+        });
+        let s1 = circuit.parts.len();
+        circuit.part_names.push("", "");
+        circuit.parts.push(Part {
+            positive: p1,
+            negative: m1,
+            element: Element::Current {
+                amperes: ElectricCurrent::default(),
+            },
+            waveform: None,
+        });
+
+        let b2 = circuit.branches.len();
+        circuit.branches.push(Resistor {
+            from: p2,
+            to: m2,
+            conductance: g_init,
+        });
+        circuit.part_names.push("", "");
+        circuit.parts.push(Part {
+            positive: p2,
+            negative: m2,
+            element: Element::Resistor { branch: b2 },
+            waveform: None,
+        });
+        let s2 = circuit.parts.len();
+        circuit.part_names.push("", "");
+        circuit.parts.push(Part {
+            positive: p2,
+            negative: m2,
+            element: Element::Current {
+                amperes: ElectricCurrent::default(),
+            },
+            waveform: None,
+        });
+
+        let comp = LineCompanion::new(
+            placed,
+            [b1, b2],
+            [s1, s2],
+            dc_volts,
+            dc_amperes,
+            t_step,
+            t_stop,
+        )?;
+        let g0 = ElectricConductance::from_base(comp.conductance(rate));
+        circuit.branches[b1].conductance = g0;
+        circuit.branches[b2].conductance = g0;
+        companions.push(comp);
+    }
+    Ok(companions)
+}
+
 /// Independent source that changes with time.
 struct Wave<'w> {
     part: usize,
@@ -237,6 +318,7 @@ struct Integrator<'n, 'm, 'w> {
     /// The last accepted solution, and the one before a [`restart`](Self::restart).
     kept: [Iterate; 2],
     stores: Vec<Store>,
+    lines: Vec<LineCompanion>,
     waves: Vec<Wave<'w>>,
     defaults: Defaults,
     /// Nodes at both ends of each charge.
@@ -279,16 +361,23 @@ struct Integrator<'n, 'm, 'w> {
 
 impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     /// Start from the potentials `volts` and inductor currents `amperes` of an operating point.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         net: &'n Open<'m>,
         stores: Vec<Store>,
+        lines: Vec<LineCompanion>,
         waves: Vec<Wave<'w>>,
         [volts, amperes]: [&[f64]; 2],
         spec: Seconds,
         options: NewtonOptions,
         accuracy: [f64; 3],
     ) -> Result<Self, NonlinearError> {
-        let longest = longest(spec);
+        let mut longest = longest(spec);
+        for line in &lines {
+            if line.delay > 0.0 {
+                longest = longest.min(0.5 * line.delay);
+            }
+        }
         let mut session = Session::new(net, options, None)?;
         let sums = vec![CurrentSum::default(); net.circuit.names.len()];
         session.values = Some((net.circuit.values(), sums));
@@ -320,6 +409,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             kept: [session.now.clone(), session.now.clone()],
             session,
             stores,
+            lines,
             waves,
             defaults: Defaults {
                 edge: spec.step,
@@ -367,7 +457,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             };
         }
         let past = |k: usize| rate * (first[k] + self.known[k]);
-        let changed = std::mem::replace(&mut self.rate, rate) != rate;
+        let mut changed = std::mem::replace(&mut self.rate, rate) != rate;
+        let stage_kind = match formula {
+            Formula::Euler => 0u8,
+            Formula::Trapezoid => 1u8,
+            Formula::Backward => 2u8,
+        };
         let mut size = 0.;
         if let Some((circuit, _)) = &mut session.values {
             for (k, store) in self.stores.iter().enumerate() {
@@ -377,6 +472,22 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 let amperes = store.current(rate, past(k));
                 size += amperes.into_base().abs();
                 circuit.parts[store.source].element = Element::Current { amperes };
+            }
+            for line in &mut self.lines {
+                let (g_eq, [ih1, ih2]) = line.stage_companion(t, rate, stage_kind, AHEAD);
+                let g_new = ElectricConductance::from_base(g_eq);
+                if circuit.branches[line.branches[0]].conductance != g_new {
+                    circuit.branches[line.branches[0]].conductance = g_new;
+                    circuit.branches[line.branches[1]].conductance = g_new;
+                    changed = true;
+                }
+                circuit.parts[line.sources[0]].element = Element::Current {
+                    amperes: ElectricCurrent::from_base(ih1),
+                };
+                circuit.parts[line.sources[1]].element = Element::Current {
+                    amperes: ElectricCurrent::from_base(ih2),
+                };
+                size += ih1.abs() + ih2.abs();
             }
             for wave in &mut self.waves {
                 wave.apply(circuit, t, self.defaults);
@@ -400,6 +511,13 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let result = session.advance(detour);
         self.stats.newton_iterations += session.used;
         result?;
+
+        for line in &mut self.lines {
+            let [p1, m1, p2, m2] = line.nodes;
+            let v1 = session.now.x.difference(p1, m1);
+            let v2 = session.now.x.difference(p2, m2);
+            line.finish_stage(t, rate, stage_kind, AHEAD, v1, v2);
+        }
 
         let (charge, change) = match formula {
             Formula::Trapezoid => (middle, middle_flow),
@@ -519,6 +637,10 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn accept(&mut self) {
         if let Some(tangent) = &mut self.tangent {
             tangent.accept();
+        }
+        let t_end = self.session.time;
+        for line in &mut self.lines {
+            line.accept(t_end);
         }
         self.charge.swap(0, 2);
         self.flow.swap(0, 2);
@@ -662,6 +784,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
         copy(&mut self.rough, keep);
         copy(&mut self.kept, keep);
+        for line in &mut self.lines {
+            line.keep_start(keep);
+        }
         if !keep {
             self.session.now.clone_from(&self.kept[0]);
         }
@@ -765,7 +890,8 @@ impl Integrator<'_, '_, '_> {
         // The flows at the start are not known either.
         let mut corner = true;
         let mut owed = None;
-        for target in Targets::new(circuit, spec, defaults, self.least)? {
+        let delays: Vec<f64> = self.lines.iter().map(|l| l.delay).collect();
+        for target in Targets::with_delays(circuit, spec, defaults, self.least, &delays)? {
             let mut go = || {
                 if std::mem::replace(&mut corner, target.corner) {
                     // A period can begin with a jump, and then its first output is one after it.
@@ -813,6 +939,8 @@ struct Target {
 /// corners as one.
 struct Targets<'c> {
     corners: Intervals<'c>,
+    extra: Vec<f64>,
+    extra_idx: usize,
     step: f64,
     stop: f64,
     /// Number of the next output and of the last one, which is at `stop`.
@@ -821,16 +949,64 @@ struct Targets<'c> {
 }
 
 impl<'c> Targets<'c> {
+    #[cfg(test)]
     fn new(
         circuit: &'c Circuit,
         spec: Seconds,
         defaults: Defaults,
         close: f64,
     ) -> Result<Self, TranError> {
+        Self::with_delays(circuit, spec, defaults, close, &[])
+    }
+
+    fn with_delays(
+        circuit: &'c Circuit,
+        spec: Seconds,
+        defaults: Defaults,
+        close: f64,
+        delays: &[f64],
+    ) -> Result<Self, TranError> {
+        let mut extra = Vec::new();
+        if !delays.is_empty() {
+            // Collect base source corners and propagate them forward by multiples of each line delay.
+            let mut probe = Intervals::new(circuit, defaults, close)?;
+            probe.enter();
+            let mut base_corners = vec![0.0];
+            while probe.end.is_finite() && probe.end < spec.stop && base_corners.len() < 256 {
+                base_corners.push(probe.end);
+                probe.enter();
+            }
+            const MAX_DELAY_CORNERS: usize = 2048;
+            for &td in delays {
+                if !(td.is_finite() && td > close) {
+                    continue;
+                }
+                for &tc in &base_corners {
+                    let mut t_arr = tc + td;
+                    let mut hops = 0usize;
+                    while t_arr < spec.stop - close && hops < 64 && extra.len() < MAX_DELAY_CORNERS
+                    {
+                        extra.push(t_arr);
+                        t_arr += td;
+                        hops += 1;
+                    }
+                }
+            }
+            extra.sort_by(f64::total_cmp);
+            let mut deduped = Vec::with_capacity(extra.len());
+            for t in extra {
+                if deduped.last().is_none_or(|&prev: &f64| t - prev > close) {
+                    deduped.push(t);
+                }
+            }
+            extra = deduped;
+        }
         let mut corners = Intervals::new(circuit, defaults, close)?;
         corners.enter();
         Ok(Self {
             corners,
+            extra,
+            extra_idx: 0,
             step: spec.step,
             stop: spec.stop,
             next: 1,
@@ -852,13 +1028,31 @@ impl Iterator for Targets<'_> {
             self.next as f64 * self.step
         };
         let (end, close) = (self.corners.end, self.corners.tolerance);
-        let (reached, corner) = (output <= end + close, end <= output + close);
-        self.next += u64::from(reached);
+        let extra = self
+            .extra
+            .get(self.extra_idx)
+            .copied()
+            .unwrap_or(f64::INFINITY);
+        let earliest = output.min(end).min(extra);
+        let reached = output <= earliest + close;
+        let source_corner = end <= earliest + close;
+        let delay_corner = extra <= earliest + close;
+        if reached {
+            self.next += 1;
+        }
+        while self
+            .extra
+            .get(self.extra_idx)
+            .is_some_and(|&t| t <= earliest + close)
+        {
+            self.extra_idx += 1;
+        }
+        let jump = source_corner && self.corners.enter();
         Some(Target {
-            at: if reached { output } else { end },
+            at: if reached { output } else { earliest },
             output: reached,
-            corner,
-            jump: corner && self.corners.enter(),
+            corner: source_corner || delay_corner,
+            jump,
         })
     }
 }
@@ -1203,6 +1397,7 @@ fn solve_clamped_open_state(
         ekv_mosfets: open.ekv_mosfets.clone(),
         power_mosfets: open.power_mosfets.clone(),
         behaviorals: open.behaviorals.clone(),
+        tlines: open.tlines.clone(),
     };
     let mut session = Session::new(&clamped_open, options, None)?;
     session.run(None)?;
@@ -1246,10 +1441,27 @@ fn run_from_open_state(
         let amperes = probes.parts.iter().map(|&part| init_amperes[part]);
         samples.push(probes.sample(0., init_volts.iter().copied(), amperes));
     }
-    let longest = longest(spec);
-    let stores = store(&mut open.circuit, RATE / longest);
+    let mut longest = longest(spec);
+    for line in &open.tlines {
+        let td = line.spec.flight_time_s();
+        if td > 0.0 {
+            longest = longest.min(0.5 * td);
+        }
+    }
+    strip_tline_dc_placeholders(&mut open.circuit, &open.tlines);
+    let rate0 = RATE / longest;
+    let lines = attach_tlines(
+        &mut open.circuit,
+        &open.tlines,
+        init_volts,
+        init_amperes,
+        rate0,
+        spec.step,
+        spec.stop,
+    )?;
+    let stores = store(&mut open.circuit, rate0);
     let state = [init_volts, init_amperes];
-    let mut course = Integrator::new(&open, stores, waves, state, spec, options, accuracy)?;
+    let mut course = Integrator::new(&open, stores, lines, waves, state, spec, options, accuracy)?;
     course.stats.newton_iterations += init_newton_iterations;
 
     let mut take = |at: f64, jump: bool, course: &mut Integrator| {

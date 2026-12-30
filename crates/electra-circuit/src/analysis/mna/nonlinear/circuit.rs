@@ -1,6 +1,7 @@
 //! Connection of devices to the nodes of a linear circuit.
 use super::device::Model;
 use super::solve::Session;
+use super::tline::{PlacedLine, TransmissionLine};
 use super::{
     HarmonicBalancePoint, HarmonicBalanceSpec, InitialConditions, NewtonOptions, NonlinearError,
     NonlinearPoint, ShootingResult, ShootingSpec, SmallSignal, TransientAccuracy, TwoToneHbPoint,
@@ -60,6 +61,7 @@ pub(super) struct Network<'m, D, P> {
     pub ekv_mosfets: Vec<Placed<&'m EkvMosfet, 4>>,
     pub power_mosfets: Vec<Placed<P, 3>>,
     pub behaviorals: Vec<PlacedBehavioral>,
+    pub(crate) tlines: Vec<PlacedLine>,
 }
 
 /// Network whose models solve their series resistances themselves. This is the quickest way
@@ -78,6 +80,7 @@ impl<D, P> Network<'_, D, P> {
             && self.ekv_mosfets.is_empty()
             && self.power_mosfets.is_empty()
             && self.behaviorals.is_empty()
+            && self.tlines.is_empty()
     }
 
     /// Node behind a lead resistance, or the outer node without one.
@@ -117,6 +120,10 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(of(&self.ekv_mosfets))
             .chain(of(&self.power_mosfets))
             .chain(self.behaviorals.iter().map(|b| [b.plus, b.minus]))
+            .chain(self.tlines.iter().flat_map(|t| {
+                let [a, b, c, d] = t.nodes;
+                [[a, b], [c, d], [a, c]]
+            }))
             .collect()
     }
 
@@ -171,6 +178,7 @@ impl<'m> Closed<'m> {
                 .iter()
                 .map(|b| PlacedBehavioral { at: 0, ..b.clone() })
                 .collect(),
+            tlines: self.tlines.clone(),
         };
         let mut volts = volts.to_vec();
         for (d, ideal_name) in self.diodes.iter().zip(&self.ideal_diode_names) {
@@ -238,6 +246,81 @@ impl Open<'_> {
     }
 }
 
+/// Replace all transmission-line DC placeholder parts in `circuit` with 0 A no-op current
+/// sources so AC and transient solvers can stamp their own exact frequency/time-domain models
+/// without shifting part indices. Any floating-return DC isolation nodes are tied to ground
+/// through a 1 Ω dummy conductance so the matrix remains nonsingular.
+pub(crate) fn strip_tline_dc_placeholders(circuit: &mut Circuit, tlines: &[PlacedLine]) {
+    if tlines.is_empty() {
+        return;
+    }
+    let mut stripped = vec![false; circuit.parts.len()];
+    for line in tlines {
+        for &idx in &line.dc_parts {
+            if idx < stripped.len() {
+                stripped[idx] = true;
+            }
+        }
+    }
+    // Remap branch-sense indices of any surviving F/H controlled sources before removing
+    // voltage-output placeholder parts.
+    let mut moved = Vec::new();
+    let mut kept = 0usize;
+    for (idx, part) in circuit.parts.iter().enumerate() {
+        if circuit.voltage_output(part) {
+            moved.push(kept);
+            kept += usize::from(!stripped[idx]);
+        }
+    }
+    for (idx, part) in circuit.parts.iter().enumerate() {
+        if !stripped[idx]
+            && let Element::Controlled(law_idx) = part.element
+        {
+            match &mut circuit.controlled[law_idx] {
+                Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) => {
+                    *sense = moved[*sense];
+                }
+                _ => {}
+            }
+        }
+    }
+    for (idx, &is_dc) in stripped.iter().enumerate() {
+        if is_dc {
+            match circuit.parts[idx].element {
+                Element::Resistor { branch } => {
+                    circuit.branches[branch].conductance = crate::ElectricConductance::default();
+                }
+                Element::Controlled(law_idx) => {
+                    circuit.controlled[law_idx] =
+                        Controlled::Transconductance([0, 0], crate::ElectricConductance::default());
+                }
+                _ => {}
+            }
+            circuit.parts[idx].element = Element::Current {
+                amperes: ElectricCurrent::default(),
+            };
+        }
+    }
+    // Tie stripped floating-return isolation nodes to ground so they have nonzero pivots.
+    for line in tlines {
+        for &iso in &line.dc_iso_nodes {
+            let branch = circuit.branches.len();
+            circuit.branches.push(Resistor {
+                from: iso,
+                to: 0,
+                conductance: crate::ElectricConductance::from_base(1.0),
+            });
+            circuit.part_names.push("", "");
+            circuit.parts.push(Part {
+                positive: iso,
+                negative: 0,
+                element: Element::Resistor { branch },
+                waveform: None,
+            });
+        }
+    }
+}
+
 /// Linear circuit with semiconductor devices.
 ///
 /// The devices borrow their models, so many of them can share one. Terminals connect to
@@ -273,6 +356,7 @@ impl<'m> NonlinearCircuit<'m> {
                 ekv_mosfets: Vec::new(),
                 power_mosfets: Vec::new(),
                 behaviorals: Vec::new(),
+                tlines: Vec::new(),
             },
         }
     }
@@ -339,6 +423,7 @@ impl<'m> NonlinearCircuit<'m> {
                 ekv_mosfets: self.net.ekv_mosfets.clone(),
                 power_mosfets: self.net.power_mosfets.clone(),
                 behaviorals: self.net.behaviorals.clone(),
+                tlines: self.net.tlines.clone(),
             },
             nodes: self.nodes.clone(),
             labels: self.labels.clone(),
@@ -608,6 +693,171 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<(), NonlinearError> {
         let handle = self.reserve_behavioral_voltage(name, nodes)?;
         self.finish_behavioral_voltage(name, handle, expr)
+    }
+
+    /// Connect a two-port distributed transmission line (`T` lossless or `O`/`LTRA` lossy)
+    /// between port 1 `[n1p, n1n]` and port 2 `[n2p, n2n]`.
+    pub fn transmission_line(
+        &mut self,
+        name: &str,
+        [n1p, n1n, n2p, n2n]: [&str; 4],
+        spec: TransmissionLine,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let nodes = [
+            self.node(n1p),
+            self.node(n1n),
+            self.node(n2p),
+            self.node(n2n),
+        ];
+        let [p1, m1, p2, m2] = nodes;
+        let (r_series, g_shunt) = spec.dc_pi();
+        let mut dc_parts = Vec::new();
+        let mut dc_iso_nodes = Vec::new();
+
+        // Optional DC shunt conductances at both ports (nonzero when lossy G > 0).
+        if g_shunt > 0.0 {
+            for (tag, a, b) in [("#dc_g1", p1, m1), ("#dc_g2", p2, m2)] {
+                let branch = self.net.circuit.branches.len();
+                self.net.circuit.branches.push(Resistor {
+                    from: a,
+                    to: b,
+                    conductance: crate::ElectricConductance::from_base(g_shunt),
+                });
+                self.net.circuit.part_names.push(name, tag);
+                dc_parts.push(self.net.circuit.parts.len());
+                self.net.circuit.parts.push(Part {
+                    positive: a,
+                    negative: b,
+                    element: Element::Resistor { branch },
+                    waveform: None,
+                });
+            }
+        }
+
+        // Exact DC through-path between port 1 and port 2.
+        let (dc_series_part, dc_series_is_voltage) = if m1 == m2 {
+            if r_series > 0.0 {
+                let branch = self.net.circuit.branches.len();
+                self.net.circuit.branches.push(Resistor {
+                    from: p1,
+                    to: p2,
+                    conductance: crate::ElectricConductance::from_base(1.0 / r_series),
+                });
+                self.net.circuit.part_names.push(name, "#dc_r");
+                let idx = self.net.circuit.parts.len();
+                dc_parts.push(idx);
+                self.net.circuit.parts.push(Part {
+                    positive: p1,
+                    negative: p2,
+                    element: Element::Resistor { branch },
+                    waveform: None,
+                });
+                (idx, false)
+            } else {
+                self.net.circuit.part_names.push(name, "#dc_short");
+                let idx = self.net.circuit.parts.len();
+                dc_parts.push(idx);
+                self.net.circuit.parts.push(Part {
+                    positive: p1,
+                    negative: p2,
+                    element: Element::Voltage {
+                        volts: ElectricPotential::default(),
+                    },
+                    waveform: None,
+                });
+                (idx, true)
+            }
+        } else {
+            // Floating return: isolated 1:1 DC transformer (E_iso + V_sense + optional R_series + F_iso)
+            // enforces V(p1, m1) - V(p2, m2) = r_series * I_thru and I1_thru = -I2_thru.
+            let iso1 = self.net.circuit.names.push(name, "#dc_iso1");
+            dc_iso_nodes.push(iso1);
+            let e_ctrl = self.net.circuit.controlled.len();
+            self.net.circuit.controlled.push(Controlled::VoltageGain(
+                [p1, m1],
+                Dimensionless::from_base(1.0),
+            ));
+            self.net.circuit.part_names.push(name, "#dc_e");
+            dc_parts.push(self.net.circuit.parts.len());
+            self.net.circuit.parts.push(Part {
+                positive: iso1,
+                negative: m2,
+                element: Element::Controlled(e_ctrl),
+                waveform: None,
+            });
+
+            // Count existing voltage-defined branches BEFORE adding V_sense so F_iso targets V_sense.
+            let sense_branch = self
+                .net
+                .circuit
+                .parts
+                .iter()
+                .filter(|p| self.net.circuit.voltage_output(p))
+                .count();
+            let vsense_neg = if r_series > 0.0 {
+                let iso2 = self.net.circuit.names.push(name, "#dc_iso2");
+                dc_iso_nodes.push(iso2);
+                iso2
+            } else {
+                p2
+            };
+            self.net.circuit.part_names.push(name, "#dc_vs");
+            let vsense_part = self.net.circuit.parts.len();
+            dc_parts.push(vsense_part);
+            self.net.circuit.parts.push(Part {
+                positive: iso1,
+                negative: vsense_neg,
+                element: Element::Voltage {
+                    volts: ElectricPotential::default(),
+                },
+                waveform: None,
+            });
+
+            if r_series > 0.0 {
+                let branch = self.net.circuit.branches.len();
+                self.net.circuit.branches.push(Resistor {
+                    from: vsense_neg,
+                    to: p2,
+                    conductance: crate::ElectricConductance::from_base(1.0 / r_series),
+                });
+                self.net.circuit.part_names.push(name, "#dc_r");
+                dc_parts.push(self.net.circuit.parts.len());
+                self.net.circuit.parts.push(Part {
+                    positive: vsense_neg,
+                    negative: p2,
+                    element: Element::Resistor { branch },
+                    waveform: None,
+                });
+            }
+
+            let f_ctrl = self.net.circuit.controlled.len();
+            self.net.circuit.controlled.push(Controlled::CurrentGain(
+                sense_branch,
+                Dimensionless::from_base(1.0),
+            ));
+            self.net.circuit.part_names.push(name, "#dc_f");
+            dc_parts.push(self.net.circuit.parts.len());
+            self.net.circuit.parts.push(Part {
+                positive: p1,
+                negative: m1,
+                element: Element::Controlled(f_ctrl),
+                waveform: None,
+            });
+            (vsense_part, true)
+        };
+
+        self.net.tlines.push(PlacedLine {
+            nodes,
+            spec,
+            dc_parts,
+            dc_iso_nodes,
+            dc_series_part,
+            dc_series_is_voltage,
+            dc_series_r: r_series,
+            dc_shunt_g: g_shunt,
+        });
+        Ok(())
     }
 
     /// Reserve a linear part name without adding a nonlinear device current slot.
