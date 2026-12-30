@@ -494,8 +494,19 @@ impl Psp103 {
         let vgb_eff = vgb.add(vds_smooth.scale(self.cf));
 
         let xg = vgb_eff.add_const(-self.vfb).scale(inv_pt);
-        let xns = vsb.add_const(self.phi_b).scale(inv_pt);
-        let xnd = vdb.add_const(self.phi_b).scale(inv_pt);
+        // Smooth C^infinity lower bound on normalized quasi-Fermi splitting (x_n >= -40) so extreme
+        // forward bulk trial steps never overflow exp(-x_n) while preserving exact physical bias
+        // (V_bs <= +1.5 V) and exact Gummel symmetry between source and drain.
+        let xns = smooth_pos(
+            vsb.add_const(self.phi_b).scale(inv_pt).add_const(40.0),
+            0.01,
+        )
+        .add_const(-40.0);
+        let xnd = smooth_pos(
+            vdb.add_const(self.phi_b).scale(inv_pt).add_const(40.0),
+            0.01,
+        )
+        .add_const(-40.0);
 
         let xs = solve_sp_dual(xg, xns, self.g_body);
         let xd = solve_sp_dual(xg, xnd, self.g_body);
@@ -549,22 +560,27 @@ impl Psp103 {
 
         let i_n = i_core.mul(g_clm).div(g_mob.mul(g_vsat));
 
-        // Charge-conserving Ward-Dutton terminal charges (Q_g + Q_d + Q_s + Q_b == 0):
-        // Intrinsic oxide charges + overlap capacitances.
+        // Exact charge-conserving Ward-Dutton terminal charges (Q_g + Q_d + Q_s + Q_b == 0):
+        // With midpoint linearization alpha_m and strictly odd asymmetry factor
+        // F_j = dq / (2 (q_im + alpha_m)) in (-1, 1):
+        //   Q_i = -C_ox phi_T * q_im * (1 + F_j^2 / 3)                     -> -(2/3) C_ox (V_gs - V_th) in saturation
+        //   Q_d = -C_ox phi_T * q_im * (1/2 - F_j/6 + F_j^2/6 + F_j^3/30)  -> 40% of Q_i in saturation, 50% at V_ds=0
+        //   Q_s = -C_ox phi_T * q_im * (1/2 + F_j/6 + F_j^2/6 - F_j^3/30)  -> 60% of Q_i in saturation, 50% at V_ds=0
+        //   Q_g =  C_ox phi_T * (x_g - x_m + dx * F_j / 6)                 -> C_gs -> (2/3) C_ox in saturation
         let scale_q = self.cox_tot * self.phi_t;
-        let qg_int = xg.sub(xm).scale(scale_q);
-        let qi_tot = qim.scale(-scale_q); // Negative mobile electron charge in NMOS channel.
-
-        // Linearization factor alpha_m = 1 + G / (2 * sqrt(xm_pos + 1)).
         let alpha_m = Dual3::constant(self.g_body)
             .div(xm_pos.add_const(1.0).sqrt().scale(2.0))
             .add_const(1.0);
-        // Normalized asymmetry factor F_j in (-1, 1), strictly odd in V_ds!
         let fj = dq.div(qim.add(alpha_m).scale(2.0).add_const(1e-12));
+        let fj2 = fj.mul(fj);
+        let fj3 = fj2.mul(fj);
 
-        // Symmetric Ward-Dutton 40/60 saturation split (50/50 at V_ds = 0).
-        let qd_int = qi_tot.mul(fj.scale(-0.2).add_const(0.5));
-        let qs_int = qi_tot.mul(fj.scale(0.2).add_const(0.5));
+        let qg_int = xg.sub(xm).add(dx.mul(fj).scale(1.0 / 6.0)).scale(scale_q);
+        let qi_base = qim.scale(-scale_q);
+        let even_part = fj2.scale(1.0 / 6.0).add_const(0.5);
+        let odd_part = fj.scale(1.0 / 6.0).sub(fj3.scale(1.0 / 30.0));
+        let qd_int = qi_base.mul(even_part.sub(odd_part));
+        let qs_int = qi_base.mul(even_part.add(odd_part));
 
         // Overlap charges (strictly linear capacitances).
         let vgd = vgs.sub(vds);
@@ -633,7 +649,27 @@ fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
         return (s, ds_dx, ds_dxn);
     }
 
-    // Overflow-safe evaluation using `exp(x - xn)` directly so huge positive `xn` never overflows!
+    // Overflow-safe evaluation: factor `exp(m)` when any exponent exceeds 300 so trial steps
+    // under large gate or bulk swings never compute `INF / INF = NaN`.
+    let m = (-x).max(x - xn).max(-xn).max(0.0);
+    if m > 300.0 {
+        let e_neg_m = (-m).exp();
+        let e_neg_x_m = (-x - m).exp();
+        let e_x_xn_m = (x - xn - m).exp();
+        let e_neg_xn_m = (-xn - m).exp();
+        let f_dep_s = e_neg_x_m + (x - 1.0) * e_neg_m;
+        let f_inv_s = e_x_xn_m - (x + 1.0) * e_neg_xn_m;
+        let f_s = (f_dep_s + f_inv_s).max(1e-300);
+        let sqrt_fs = f_s.sqrt();
+        let half_scale = (0.5 * m).exp();
+        let sgn = if x >= 0.0 { 1.0 } else { -1.0 };
+        let s = sgn * half_scale * sqrt_fs;
+        let df_dx_s = (e_neg_m - e_neg_x_m) + (e_x_xn_m - e_neg_xn_m);
+        let ds_dx = sgn * 0.5 * half_scale * df_dx_s / sqrt_fs;
+        let ds_dxn = -sgn * 0.5 * half_scale * f_inv_s / sqrt_fs;
+        return (s, ds_dx, ds_dxn);
+    }
+
     let e_neg_x = (-x).exp();
     let f_dep = e_neg_x + x - 1.0;
     let e_x_minus_xn = (x - xn).exp();
@@ -674,15 +710,18 @@ fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
         x_dep.min(x_inv)
     };
 
-    // Safeguarded Newton-Raphson on strictly monotone H(x) = x + G S(x, xn) - xg = 0 (H'(x) > 1).
+    // Tight, exact monotone bracket so bisection never wanders into exponential overflow even
+    // for huge |xg| (e.g. |V_gs| > 25 V).
     let (mut lo, mut hi) = if xgv >= 0.0 {
-        (0.0_f64, xgv)
+        let hi_cap = xnv.max(0.0) + 2.0 * (xgv / g + 2.0).ln() + 4.0;
+        (0.0_f64, xgv.min(hi_cap))
     } else {
-        (xgv, 0.0_f64)
+        let lo_cap = -2.0 * (xgv.abs() / g + 2.0).ln() - 4.0;
+        (xgv.max(lo_cap), 0.0_f64)
     };
     x = x.clamp(lo, hi);
 
-    for _ in 0..32 {
+    for _ in 0..48 {
         let (s, ds_dx, _) = eval_field_s(x, xnv);
         let h = x + g * s - xgv;
         if h.abs() <= 1e-13 * (1.0 + xgv.abs()) {
@@ -722,11 +761,45 @@ fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
 /// accumulation smoothly decays as `exp(x - x_n)` with zero branch discontinuities.
 fn inversion_charge_dual(x: Dual3, xn: Dual3, g: f64) -> Dual3 {
     let x_eff = smooth_pos(x, 0.05);
-    let e_neg_xeff = x_eff.scale(-1.0).exp();
-    // 1 - (1 + x_eff) * exp(-x_eff) > 0 for all x_eff > 0; equals F_inv / exp(x - xn) for x > 0.
-    let one_minus_lin = Dual3::constant(1.0).sub(x_eff.add_const(1.0).mul(e_neg_xeff));
-    let f_inv = x.sub(xn).exp().mul(one_minus_lin);
-    let f_dep = e_neg_xeff.add(x_eff).add_const(-1.0);
+    // Small-x_eff Taylor series prevents 1 - (1+t)e^{-t} and e^{-t}+t-1 cancellation in deep
+    // accumulation where x_eff << 1.
+    let (one_minus_lin, f_dep) = if x_eff.v < 1e-3 {
+        let t2 = x_eff.mul(x_eff);
+        let t3 = t2.mul(x_eff);
+        let oml = t2.mul(
+            Dual3::constant(0.5)
+                .sub(x_eff.scale(1.0 / 3.0))
+                .add(t2.scale(0.125))
+                .sub(t3.scale(1.0 / 30.0)),
+        );
+        let fd = t2.mul(
+            Dual3::constant(0.5)
+                .sub(x_eff.scale(1.0 / 6.0))
+                .add(t2.scale(1.0 / 24.0))
+                .sub(t3.scale(1.0 / 120.0)),
+        );
+        (oml, fd)
+    } else {
+        let e_neg_xeff = x_eff.scale(-1.0).exp();
+        // 1 - (1 + x_eff) * exp(-x_eff) > 0 for all x_eff > 0; equals F_inv / exp(x - xn) for x > 0.
+        let oml = Dual3::constant(1.0).sub(x_eff.add_const(1.0).mul(e_neg_xeff));
+        let fd = e_neg_xeff.add(x_eff).add_const(-1.0);
+        (oml, fd)
+    };
+    let u = x.sub(xn);
+    if u.v > 300.0 {
+        let half_u = u.scale(0.5);
+        let e_neg_u = u.scale(-1.0).exp();
+        let e_neg_half_u = half_u.scale(-1.0).exp();
+        let s_dep_s = f_dep.sqrt().mul(e_neg_half_u);
+        let s_tot_s = f_dep.mul(e_neg_u).add(one_minus_lin).sqrt();
+        return half_u
+            .exp()
+            .mul(one_minus_lin)
+            .div(s_tot_s.add(s_dep_s))
+            .scale(g);
+    }
+    let f_inv = u.exp().mul(one_minus_lin);
     let s_dep = f_dep.sqrt();
     let s_tot = f_dep.add(f_inv).sqrt();
     f_inv.div(s_tot.add(s_dep)).scale(g)
