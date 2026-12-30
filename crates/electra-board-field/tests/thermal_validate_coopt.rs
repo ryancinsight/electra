@@ -565,7 +565,8 @@ fn validate_checks_census_skew_and_transmission_line() {
         kind: ViaKind::Micro,
         filled: true,
     });
-    assert!((min_hv_spacing(&b).in_unit::<Millimeter>() - 3.0).abs() < 1e-6);
+    // Center pitch 3.0 mm minus via radii (0.3 mm + 0.125 mm) = 2.575 mm edge-to-edge.
+    assert!((min_hv_spacing(&b).in_unit::<Millimeter>() - 2.575).abs() < 1e-6);
 
     let census = via_census(&b);
     assert_eq!((census.through, census.micro, census.vippo), (1, 1, 1));

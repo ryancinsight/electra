@@ -211,6 +211,26 @@ impl LadderAcousticFilter {
         frequencies: &[Frequency],
         z0: ElectricalImpedance,
     ) -> Result<Touchstone2P, RfMemsError> {
+        let r0 = z0.into_base();
+        if self.stages == 0 || !(r0.is_finite() && r0 > 0.0) {
+            return Err(RfMemsError::InvalidParameter);
+        }
+        if frequencies.is_empty() {
+            return Err(RfMemsError::Touchstone(TouchstoneError::Empty));
+        }
+        let mut prev: Option<f64> = None;
+        for &f in frequencies {
+            let f_hz = f.into_base();
+            if !(f_hz.is_finite() && f_hz > 0.0) {
+                return Err(RfMemsError::Touchstone(TouchstoneError::NegativeFrequency));
+            }
+            if prev.is_some_and(|p| f_hz <= p) {
+                return Err(RfMemsError::Touchstone(
+                    TouchstoneError::NonIncreasingFrequency,
+                ));
+            }
+            prev = Some(f_hz);
+        }
         let mut points = Vec::with_capacity(frequencies.len());
         for &f in frequencies {
             let [s11, s21, s12, s22] = self.s_parameters(f, z0)?;

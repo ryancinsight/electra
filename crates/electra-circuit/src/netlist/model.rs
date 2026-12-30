@@ -725,7 +725,9 @@ impl Card {
             .find(&["w"])?
             .or(find(&["w"])?)
             .unwrap_or(defaults.width.into_base());
-        let _ = args.fields.find(&["ad", "as", "pd", "ps", "nrd", "nrs"])?;
+        for name in ["ad", "as", "pd", "ps", "nrd", "nrs"] {
+            let _ = args.fields.find(&[name])?;
+        }
         args.fields.finish()?;
         if !(length.is_finite() && length > 0.0 && width.is_finite() && width > 0.0) {
             return Err("PSP103 W and L must be positive".into());

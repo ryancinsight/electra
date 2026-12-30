@@ -631,20 +631,41 @@ fn smooth_pos(x: Dual3, eps: f64) -> Dual3 {
 #[inline]
 fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
     let e_neg_xn = (-xn).exp();
-    // Small-|x| Taylor series eliminates 0/0 cancellation near flatband x = 0.
-    if x.abs() < 1e-4 {
+    // Small-|x| Taylor series eliminates 0/0 cancellation near flatband x = 0 and keeps S through
+    // d³S/dx³ smooth to machine precision across the |x| = 0.05 transition.
+    if x.abs() < 0.05 {
         let a = 1.0 + e_neg_xn;
         let b = 1.0 - e_neg_xn;
-        // F(x) / x^2 = a/2 - b*x/6 + a*x^2/24 - b*x^3/120 + a*x^4/720
-        let x2 = x * x;
-        let g = 0.5 * a - (b / 6.0) * x + (a / 24.0) * x2 - (b / 120.0) * x2 * x
-            + (a / 720.0) * x2 * x2;
-        let dg_dx = -(b / 6.0) + (a / 12.0) * x - (b / 40.0) * x2 + (a / 180.0) * x2 * x;
+        // F(x) / x^2 = sum_{n=0}^{10} c_n * x^n / (n + 2)!, where c_{2k} = a, c_{2k+1} = -b.
+        const INV_FACT: [f64; 11] = [
+            1.0 / 2.0,
+            1.0 / 6.0,
+            1.0 / 24.0,
+            1.0 / 120.0,
+            1.0 / 720.0,
+            1.0 / 5_040.0,
+            1.0 / 40_320.0,
+            1.0 / 362_880.0,
+            1.0 / 3_628_800.0,
+            1.0 / 39_916_800.0,
+            1.0 / 479_001_600.0,
+        ];
+        let mut g = 0.0_f64;
+        let mut dg_dx = 0.0_f64;
+        let mut h_xn = 0.0_f64;
+        for n in (0..INV_FACT.len()).rev() {
+            let cn = if n % 2 == 0 { a } else { -b } * INV_FACT[n];
+            g = g * x + cn;
+            if n > 0 {
+                dg_dx = dg_dx * x + (n as f64) * cn;
+            }
+            h_xn = h_xn * x + INV_FACT[n];
+        }
         let sqrt_g = g.sqrt();
         let s = x * sqrt_g;
         let ds_dx = sqrt_g + 0.5 * x * dg_dx / sqrt_g;
-        // ∂(F/x^2)/∂x_n = -e^{-x_n} * (1/2 + x/6 + x^2/24 + x^3/120 + x^4/720)
-        let dg_dxn = -e_neg_xn * (0.5 + x / 6.0 + x2 / 24.0 + (x2 * x) / 120.0);
+        // ∂(F/x^2)/∂x_n = -e^{-x_n} * sum_{n=0}^{10} x^n / (n + 2)!
+        let dg_dxn = -e_neg_xn * h_xn;
         let ds_dxn = 0.5 * x * dg_dxn / sqrt_g;
         return (s, ds_dx, ds_dxn);
     }
@@ -670,16 +691,21 @@ fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
         return (s, ds_dx, ds_dxn);
     }
 
-    let e_neg_x = (-x).exp();
-    let f_dep = e_neg_x + x - 1.0;
-    let e_x_minus_xn = (x - xn).exp();
-    let f_inv = e_x_minus_xn - (x + 1.0) * e_neg_xn;
+    let neg_x_expm1 = (-x).exp_m1();
+    let f_dep = neg_x_expm1 + x;
+    let (f_inv, df_inv_dx) = if x.abs() < 1.0 {
+        let x_expm1 = x.exp_m1();
+        (e_neg_xn * (x_expm1 - x), e_neg_xn * x_expm1)
+    } else {
+        let e_x_minus_xn = (x - xn).exp();
+        (e_x_minus_xn - (x + 1.0) * e_neg_xn, e_x_minus_xn - e_neg_xn)
+    };
     let f = (f_dep + f_inv).max(0.0);
     let sqrt_f = f.sqrt();
     let sgn = if x >= 0.0 { 1.0 } else { -1.0 };
     let s = sgn * sqrt_f;
-    // dF/dx = 1 - exp(-x) + exp(x - xn) - exp(-xn)
-    let df_dx = (1.0 - e_neg_x) + (e_x_minus_xn - e_neg_xn);
+    // dF/dx = (1 - exp(-x)) + (exp(x - xn) - exp(-xn))
+    let df_dx = -neg_x_expm1 + df_inv_dx;
     let ds_dx = sgn * 0.5 * df_dx / sqrt_f;
     // dF/dxn = -f_inv
     let ds_dxn = -sgn * 0.5 * f_inv / sqrt_f;
@@ -942,5 +968,50 @@ impl CompactModel<4> for Psp103 {
             white_psd_a2_per_hz: white,
             flicker_current_a: r.id.abs(),
         }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r9_7_eval_field_s_continuous_across_transition_and_overflow_safe() {
+        for xn in [0.0, 2.0, 20.0, 60.0] {
+            for sign in [-1.0_f64, 1.0_f64] {
+                let x_in = sign * (0.05 - 1e-12);
+                let x_out = sign * (0.05 + 1e-12);
+                let (s_in, dsdx_in, dsdxn_in) = eval_field_s(x_in, xn);
+                let (s_out, dsdx_out, dsdxn_out) = eval_field_s(x_out, xn);
+                assert!(
+                    (s_out - s_in).abs() < 1e-11,
+                    "S jump at x={x_in}, xn={xn}: {s_in} vs {s_out}"
+                );
+                assert!(
+                    (dsdx_out - dsdx_in).abs() < 1e-11,
+                    "dS/dx jump at x={x_in}, xn={xn}: {dsdx_in} vs {dsdx_out}"
+                );
+                assert!(
+                    (dsdxn_out - dsdxn_in).abs() < 1e-11,
+                    "dS/dxn jump at x={x_in}, xn={xn}: {dsdxn_in} vs {dsdxn_out}"
+                );
+            }
+            // Verify smooth 1st/2nd/3rd derivatives across x = 0 and x = +-1e-4.
+            let h = 1e-5;
+            let ds = |x: f64| eval_field_s(x, xn).1;
+            let d3 = |x: f64| (ds(x + h) - 2.0 * ds(x) + ds(x - h)) / (h * h);
+            let d3_0 = d3(0.0);
+            let d3_1e4 = d3(1e-4);
+            assert!(
+                (d3_1e4 - d3_0).abs() < 1e-3,
+                "d3S/dx3 jump near flatband at xn={xn}: d3(0)={d3_0} vs d3(1e-4)={d3_1e4}"
+            );
+        }
+        // Large x and xn with x - xn <= 300 must not overflow exp(x).
+        let (s, dsdx, dsdxn) = eval_field_s(750.0, 500.0);
+        assert!(
+            s.is_finite() && dsdx.is_finite() && dsdxn.is_finite() && s > 0.0,
+            "large (x=750, xn=500) must stay finite: ({s}, {dsdx}, {dsdxn})"
+        );
     }
 }

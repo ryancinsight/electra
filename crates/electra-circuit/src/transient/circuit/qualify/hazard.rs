@@ -66,8 +66,13 @@ impl Stranded {
     /// simulate, and a lower bound as long as no diode catches the node on the way.
     #[must_use]
     pub fn rise(&self, current: ElectricCurrent) -> ElectricPotential {
-        let ratio = self.inductance.into_base() / self.capacitance.into_base();
-        ElectricPotential::from_base(current.into_base().abs() * ratio.sqrt())
+        let i = current.into_base().abs();
+        let l = self.inductance.into_base();
+        if i == 0.0 || l == 0.0 {
+            return ElectricPotential::from_base(0.0);
+        }
+        let ratio = l / self.capacitance.into_base();
+        ElectricPotential::from_base(i * ratio.sqrt())
     }
 }
 

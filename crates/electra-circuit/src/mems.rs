@@ -224,7 +224,7 @@ pub fn bvd_coupled_subcircuit<const MODES: usize>(
         }
         let _ = writeln!(out, "Cm{idx} n_lc_{idx} n_cv_{idx} {c:.17e}");
         let _ = writeln!(out, "Vsense{idx} n_cv_{idx} n_mech_{idx} 0");
-        let _ = writeln!(out, "Rfext{idx} fext_{idx} 0 1e6");
+        let _ = writeln!(out, "Rfext{idx}#load fext_{idx} 0 1e6");
         let _ = writeln!(out, "Efext{idx} n_mech_{idx} neg fext_{idx} 0 1");
         let _ = writeln!(
             out,

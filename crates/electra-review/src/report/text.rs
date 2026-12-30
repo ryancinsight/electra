@@ -63,10 +63,10 @@ pub(super) fn write(report: &Report, out: &mut impl Write) -> Result<()> {
         report.accepted.len()
     )?;
     for entry in &report.accepted {
-        let title = find(entry.finding.rule).map_or("", |rule| rule.id);
         writeln!(
             out,
-            "  {title} {}: {}",
+            "  {} {}: {}",
+            entry.finding.rule,
             entry.finding.parts.join(" "),
             entry.reason
         )?;

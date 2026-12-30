@@ -205,7 +205,7 @@ fn coils(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
                 let limits = subject.devices.iter().filter(|d| bounds(d.ends()));
                 let limits = limits.map(|d| d.rating.voltage.into_base());
                 let limit = limits.fold(f64::INFINITY, f64::min);
-                if rise > limit && most.is_none_or(|m| rise > m.0) {
+                if (rise > limit || rise == f64::INFINITY) && most.is_none_or(|m| rise > m.0) {
                     most = Some((rise, state));
                 } else if unrated.iter().any(|ends| bounds(*ends)) {
                     open = open.or(Some(state));
