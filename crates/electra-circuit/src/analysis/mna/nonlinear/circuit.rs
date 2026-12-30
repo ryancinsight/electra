@@ -167,27 +167,11 @@ impl<'m> Closed<'m> {
             ends: vec![0],
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
             ideal_diode_names: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
-            bipolars: self
-                .bipolars
-                .iter()
-                .map(|d| Placed { at: 0, ..*d })
-                .collect(),
-            mosfets: self
-                .mosfets
-                .iter()
-                .map(|d| Placed { at: 0, ..*d })
-                .collect(),
-            ekv_mosfets: self
-                .ekv_mosfets
-                .iter()
-                .map(|d| Placed { at: 0, ..*d })
-                .collect(),
+            bipolars: self.bipolars.clone(),
+            mosfets: self.mosfets.clone(),
+            ekv_mosfets: self.ekv_mosfets.clone(),
             power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
-            behaviorals: self
-                .behaviorals
-                .iter()
-                .map(|b| PlacedBehavioral { at: 0, ..b.clone() })
-                .collect(),
+            behaviorals: self.behaviorals.clone(),
             tlines: self.tlines.clone(),
             nports: self.nports.clone(),
         };
@@ -706,6 +690,7 @@ impl<'m> NonlinearCircuit<'m> {
             element: Element::Controlled(ctrl_idx),
             waveform: None,
         });
+        self.net.circuit.constraints = crate::constraints::Constraints::General;
         Ok((at, aux, buffer_part))
     }
 
@@ -1228,5 +1213,21 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
     ) -> Result<TwoToneHbPoint, NonlinearError> {
         hb::run_two_tone(self, spec, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constraints::Constraints;
+    use crate::parse;
+
+    #[test]
+    fn r7_6_reserve_behavioral_voltage_switches_constraints_to_general() {
+        let base = parse("V1 in 0 5\nR1 in 0 1k\nR2 out 0 1k\n").unwrap();
+        assert!(matches!(base.constraints, Constraints::Grounded { .. }));
+        let mut net = NonlinearCircuit::new(base);
+        net.reserve_behavioral_voltage("B1", ["out", "0"]).unwrap();
+        assert!(matches!(net.linear().constraints, Constraints::General));
     }
 }

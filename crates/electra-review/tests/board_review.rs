@@ -502,3 +502,148 @@ fn schematic_cross_check_detects_missing_extra_footprint_and_net_mismatches() {
     assert!(has_rule("board-sch-net-mismatch"), "{:#?}", report.findings);
     assert!(has_rule("board-sch-missing-net"), "{:#?}", report.findings);
 }
+
+/// R7-14 (#369): `board-sch-*` checks every duplicate footprint pad with the same name, does not
+/// skip duplicate stacked schematic pins on different nets, and treats SPICE `"0"` <-> `"GND"`
+/// symmetrically.
+#[test]
+fn r7_14_schematic_duplicate_pads_stacked_pins_and_symmetric_ground() {
+    let spec = GridSpec::cover(Nm::from_mm(30.0), Nm::from_mm(30.0), Nm::from_mm(0.5), 2).unwrap();
+    let mut board = Board::new(spec);
+    let gnd0 = board.add_net("0", NetClassKind::Ground);
+    let vcc = board.add_net("VCC", NetClassKind::Power);
+
+    // Footprint with TWO pads both named "1" (e.g. dual/thermal pad) plus pad "2".
+    let fp = FootprintDef::new(
+        "DUAL_PAD",
+        (Nm::from_mm(3.0), Nm::from_mm(2.0)),
+        Role::Passive,
+        vec![
+            PadDef {
+                offset: Point::new(Nm::from_mm(-1.0), Nm(0)),
+                size: (Nm::from_mm(0.5), Nm::from_mm(0.5)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+            PadDef {
+                offset: Point::new(Nm::from_mm(0.0), Nm(0)),
+                size: (Nm::from_mm(0.5), Nm::from_mm(0.5)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+            PadDef {
+                offset: Point::new(Nm::from_mm(1.0), Nm(0)),
+                size: (Nm::from_mm(0.5), Nm::from_mm(0.5)),
+                layers: vec![LayerId(0)],
+                power_pin: false,
+            },
+        ],
+    )
+    .with_pad_names(vec!["1".into(), "1".into(), "2".into()]);
+    let lib = vec![fp];
+    // First pad "1" is on board net "0" (matches schematic "GND"), SECOND pad "1" is miswired to VCC!
+    let comps = vec![Component {
+        fp: 0,
+        nets: vec![Some(gnd0), Some(vcc), Some(vcc)],
+        refdes: "U1".into(),
+        placement: Placement {
+            pos: Point::new(Nm::from_mm(10.0), Nm::from_mm(10.0)),
+            rot: Rot::R0,
+        },
+        assoc_ic: None,
+        locked: false,
+        isolation_domain: IsolationDomain::Lv,
+    }];
+    let rules = DesignRules::default_four_layer();
+    let pin_maps: HashMap<String, PinList> = HashMap::new();
+    let verification = verify_all(
+        &board,
+        &comps,
+        &lib,
+        &rules,
+        PhysicsReport::new(vec![]),
+        &pin_maps,
+        &AuditPolicy::default(),
+    );
+
+    // Schematic has symmetric ground "GND" (matches board "0"!) on pin "1", and "VCC" on pin "2".
+    let sch_dup_pad = parse_schematic(
+        r#"
+        (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "u1")
+          (property "Reference" "U1" (at 0 0 0))
+          (property "Value" "IC" (at 0 0 0))
+          (property "Footprint" "DUAL_PAD" (at 0 0 0)))
+        (global_label "GND" (shape input) (at 10 10 0) (uuid "l1"))
+        (global_label "VCC" (shape input) (at 10 12.54 0) (uuid "l2"))
+        "#,
+    );
+    let rep_dup = review_board(&BoardReviewSubject {
+        board: &board,
+        comps: &comps,
+        lib: &lib,
+        rules: &rules,
+        verification: &verification,
+        schematic: Some(&sch_dup_pad),
+    });
+    let mismatches: Vec<_> = rep_dup
+        .findings
+        .iter()
+        .filter(|f| f.rule == "board-sch-net-mismatch")
+        .collect();
+    assert_eq!(
+        mismatches.len(),
+        1,
+        "must flag ONLY the second duplicate pad '1' wired to VCC (first matches GND<->0): {mismatches:#?}"
+    );
+    assert!(
+        !rep_dup
+            .findings
+            .iter()
+            .any(|f| f.rule == "board-sch-missing-net"),
+        "board net '0' must match schematic net 'GND' symmetrically: {:#?}",
+        rep_dup.findings
+    );
+
+    // Now wire both pads "1" to board "0", and put two stacked schematic pins "1" on DIFFERENT nets
+    // ("GND" and "VCC"): the second stacked pin must NOT be skipped!
+    let comps_ok = vec![Component {
+        nets: vec![Some(gnd0), Some(gnd0), Some(vcc)],
+        ..comps[0].clone()
+    }];
+    let stacked_text = r#"
+        (kicad_sch (version 20250114) (generator "test") (uuid "root") (paper "A4")
+          (lib_symbols
+            (symbol "Lib:Stacked"
+              (symbol "Stacked_1_1"
+                (pin passive line (at 0 0 0) (length 0) (name "GND") (number "1"))
+                (pin passive line (at 0 -2.54 0) (length 0) (name "VCC_ALT") (number "1"))
+                (pin passive line (at 0 -5.08 0) (length 0) (name "VCC") (number "2")))))
+          (symbol (lib_id "Lib:Stacked") (at 10 10 0) (unit 1) (uuid "u1")
+            (property "Reference" "U1" (at 0 0 0))
+            (property "Value" "IC" (at 0 0 0))
+            (property "Footprint" "DUAL_PAD" (at 0 0 0)))
+          (global_label "GND" (shape input) (at 10 10 0) (uuid "l1"))
+          (global_label "VCC" (shape input) (at 10 12.54 0) (uuid "l2"))
+          (global_label "VCC" (shape input) (at 10 15.08 0) (uuid "l3")))
+    "#;
+    let sch_stacked = Document::parse(stacked_text)
+        .unwrap()
+        .extract_schematic()
+        .unwrap();
+    let rep_stacked = review_board(&BoardReviewSubject {
+        board: &board,
+        comps: &comps_ok,
+        lib: &lib,
+        rules: &rules,
+        verification: &verification,
+        schematic: Some(&sch_stacked),
+    });
+    assert!(
+        rep_stacked
+            .findings
+            .iter()
+            .any(|f| f.rule == "board-sch-net-mismatch"),
+        "duplicate stacked schematic pin '1' on conflicting net VCC must be flagged: {:#?}",
+        rep_stacked.findings
+    );
+}

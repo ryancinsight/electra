@@ -719,7 +719,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
     let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
-    let stores = store(&mut open.circuit, RATE / longest(seconds));
+    let stores = store(&mut open.circuit, RATE / longest(seconds))?;
     let waves = Wave::of(&circuit);
     let state = [&volts[..], &amperes[..]];
     let course = Integrator::new(

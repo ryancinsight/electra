@@ -212,7 +212,9 @@ impl TransducerArray {
             for j in (i + 1)..elements.len() {
                 let dx = elements[i].x.into_base() - elements[j].x.into_base();
                 let dy = elements[i].y.into_base() - elements[j].y.into_base();
-                if dx.hypot(dy) <= 1e-12 {
+                let min_dist = elements[i].radius.into_base() + elements[j].radius.into_base();
+                let d_ij = dx.hypot(dy);
+                if d_ij <= 1e-12 || d_ij < min_dist * (1.0 - 1e-12) {
                     return Err(ArrayError::InvalidGeometry);
                 }
             }
@@ -285,9 +287,9 @@ impl TransducerArray {
                 };
                 // Pritchard (1960): Z_ij = rho * c * pi * (a_i a_j) * dir_i * dir_j * (k^2 a_i a_j / 2)
                 //                         * (sin(kd) + j cos(kd)) / (kd)
-                // Note: as ka -> 0, Re(Z_ij) -> (rho omega^2 A_i A_j)/(2 pi c) * sinc(kd),
-                // and Im(Z_ij) -> (omega rho A_i A_j)/(2 pi d_ij) * cos(kd) (exact half-space Green's function).
-                let pref = rho * c * PI * (ai * aj) * dir_i * dir_j * (0.5 * ka_i * ka_j) / kd;
+                // Cancelling one factor of `k` between `(k a_i)(k a_j)` and `k d_ij` avoids `0/0`
+                // underflow as `k d_ij -> 0` while preserving exact small-`ka` Green's function limits.
+                let pref = rho * c * PI * (ai * aj) * dir_i * dir_j * (0.5 * k * ai * aj) / d_ij;
                 let z_ij = Complex64::new(pref * kd.sin(), pref * kd.cos());
                 z_rad[i * n + j] = z_ij;
                 z_rad[j * n + i] = z_ij;
@@ -327,8 +329,16 @@ impl TransducerArray {
         z0: ElectricalImpedance,
     ) -> Result<TouchstoneNP, ArrayError> {
         let r0 = z0.into_base();
-        if !(r0.is_finite() && r0 > 0.0) {
+        if !(r0.is_finite() && r0 > 0.0) || frequencies.is_empty() {
             return Err(ArrayError::InvalidFluid);
+        }
+        let mut prev_f = 0.0_f64;
+        for &freq in frequencies {
+            let f = freq.into_base();
+            if !(f.is_finite() && f > prev_f) {
+                return Err(ArrayError::InvalidFluid);
+            }
+            prev_f = f;
         }
         let mut points = Vec::with_capacity(frequencies.len());
         for &freq in frequencies {

@@ -81,9 +81,14 @@ impl GridSpec {
     }
 
     /// Nearest in-plane cell `(ix, iy)` to a board point, clamped to grid bounds.
+    ///
+    /// Returns `(0, 0)` on degenerate grids (`nx == 0`, `ny == 0`, or non-positive `pitch`).
     #[inline]
     #[must_use]
     pub fn cell_of(&self, p: Point) -> (usize, usize) {
+        if self.nx == 0 || self.ny == 0 || self.pitch.0 <= 0 {
+            return (0, 0);
+        }
         let rel_x = (p.x - self.origin.x).0;
         let rel_y = (p.y - self.origin.y).0;
         let ix = ((rel_x + self.pitch.0 / 2) / self.pitch.0).clamp(0, self.nx as i64 - 1);

@@ -10,7 +10,7 @@ mod mech;
 mod polygon;
 use aequitas::systems::si::quantities::Length;
 pub use curve::{CircularArc, EulerBend};
-pub(crate) use distance::{dist_point_seg_nm, dist_seg_seg_nm};
+pub use distance::{dist_point_seg_nm, dist_seg_seg_nm};
 pub use grid::{GridError, GridSpec};
 pub use length::Nm;
 pub(crate) use length::{MeasuredNm, length_from_nm, square_mm};

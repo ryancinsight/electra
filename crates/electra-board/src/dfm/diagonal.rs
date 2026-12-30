@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::{PadObstacle, pad_touches_layer};
 use crate::board::{Board, Track};
 use crate::geom::{Nm, Point, dist_point_seg_nm, dist_seg_seg_nm};
 
@@ -118,15 +119,32 @@ pub fn chamfer_diagonal_traps<S>(board: &mut Board<S>) -> usize {
 }
 
 /// Detect and repair diagonal track segments that violate geometric copper clearance to
-/// foreign-net vias.
+/// foreign-net vias, guarding candidate L-bend corners against foreign vias, tracks, and pads.
+///
+/// For pad-copper-radius guarding (matching [`crate::dfm::miter_right_angle_corners`]), prefer
+/// [`resolve_diagonal_via_clearance_with_obstacles`].
+///
+/// Returns the number of diagonal segments converted.
+pub fn resolve_diagonal_via_clearance<S>(board: &mut Board<S>, min_clearance: Nm) -> usize {
+    resolve_diagonal_via_clearance_with_obstacles(board, &[], min_clearance)
+}
+
+/// Detect and repair diagonal track segments that violate geometric copper clearance to
+/// foreign-net vias, guarding candidate L-bend corners against foreign vias, tracks, board pads,
+/// and circular [`PadObstacle`] copper halos.
 ///
 /// Measures the perpendicular distance from each foreign-net via centre to each diagonal's
 /// centreline; if the edge-to-edge gap is below `min_clearance`, it converts the diagonal to an
 /// orthogonal L-shape by selecting a horizontal-first or vertical-first corner that satisfies
-/// clearance. If neither corner achieves the required clearance, the diagonal is left unchanged.
+/// clearance to all foreign vias, foreign tracks, board pads, and `obstacles`. If neither corner
+/// achieves the required clearance, the diagonal is left unchanged.
 ///
 /// Returns the number of diagonal segments converted.
-pub fn resolve_diagonal_via_clearance<S>(board: &mut Board<S>, min_clearance: Nm) -> usize {
+pub fn resolve_diagonal_via_clearance_with_obstacles<S>(
+    board: &mut Board<S>,
+    obstacles: &[PadObstacle],
+    min_clearance: Nm,
+) -> usize {
     let mc = min_clearance.0 as f64;
 
     struct ViaRec {
@@ -213,12 +231,20 @@ pub fn resolve_diagonal_via_clearance<S>(board: &mut Board<S>, min_clearance: Nm
             if !via_ok {
                 return false;
             }
-            let pad_ok = board.pads.iter().all(|pad| {
-                if pad.net == Some(t.net) {
+            let obs_ok = obstacles.iter().all(|obs| {
+                if obs.net == Some(t.net) {
                     return true;
                 }
-                let on_layer = pad.layers.len() > 1 || pad.layers.contains(&t.layer);
-                if !on_layer {
+                let r = obs.radius.0.max(0) as f64;
+                let d1 = dist_point_seg_nm(obs.pos, t_start, c) - half - r;
+                let d2 = dist_point_seg_nm(obs.pos, c, t_end) - half - r;
+                d1 >= mc && d2 >= mc
+            });
+            if !obs_ok {
+                return false;
+            }
+            let pad_ok = board.pads.iter().all(|pad| {
+                if pad.net == Some(t.net) || !pad_touches_layer(pad, t.layer) {
                     return true;
                 }
                 let d1 = dist_point_seg_nm(pad.pos, t_start, c) - half;

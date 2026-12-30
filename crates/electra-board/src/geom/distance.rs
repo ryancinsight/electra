@@ -80,7 +80,7 @@ fn settle(distance: f64) -> f64 {
 
 /// Closest approach of a point to a segment.
 #[inline]
-pub(crate) fn dist_point_seg_nm(p: Point, a: Point, b: Point) -> f64 {
+pub fn dist_point_seg_nm(p: Point, a: Point, b: Point) -> f64 {
     match (near(a, b), near(a, p)) {
         (Some(segment), Some(point)) => foot(segment, point).0,
         _ => foot(far(a, b), far(a, p)).0,
@@ -89,7 +89,7 @@ pub(crate) fn dist_point_seg_nm(p: Point, a: Point, b: Point) -> f64 {
 
 /// Closest approach of two segments, zero if they cross.
 #[inline]
-pub(crate) fn dist_seg_seg_nm(a: Point, b: Point, c: Point, d: Point) -> f64 {
+pub fn dist_seg_seg_nm(a: Point, b: Point, c: Point, d: Point) -> f64 {
     match (near(a, b), near(c, d), near(c, a), near(c, b), near(a, d)) {
         (Some(ab), Some(cd), Some(ca), Some(cb), Some(ad)) => apart(ab, cd, ca, cb, ad),
         _ => apart(far(a, b), far(c, d), far(c, a), far(c, b), far(a, d)),

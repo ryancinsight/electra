@@ -74,14 +74,11 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                     (Kind::Passive(Passive::Capacitor), _) => {}
                     (Kind::Passive(Passive::Resistor), Some([a, b])) => {
                         let next = if a == nets[at] { b } else { a };
-                        let through = nets.contains(&next)
-                            || !subject.is_ground(next)
-                                && !subject.is_supply(next)
-                                && nets.len() == 1;
-                        if through && !nets.contains(&next) {
+                        if subject.is_ground(next) || subject.is_supply(next) {
+                            held = true;
+                        } else if !nets.contains(&next) {
                             nets.push(next);
                         }
-                        held |= !through;
                     }
                     _ => held = true,
                 }

@@ -78,7 +78,7 @@ fn compare_series(series: &[MetricSeries<'_>]) -> ComparisonOutcome {
     let mut failures = Vec::new();
 
     for s in series {
-        if s.got.is_empty() || s.want.is_empty() {
+        if s.got.is_empty() && s.want.is_empty() {
             continue;
         }
         if s.got.len() != s.want.len() || s.scale.len() != s.want.len() {
@@ -874,4 +874,36 @@ fn conformance_eleven_expected_unsupported_contracts() {
             c.reason
         );
     }
+}
+
+/// R7-7 (#364): `compare_series` must flag a length mismatch when only one side (`got` or `want`)
+/// is empty, rather than silently skipping validation.
+#[test]
+fn r7_7_compare_series_flags_one_sided_empty_series() {
+    let tol = Tolerance {
+        rel: 1e-3,
+        abs: 1e-6,
+    };
+    let got_empty = compare_series(&[MetricSeries {
+        name: "V(out)",
+        scale: &[0.0, 1.0],
+        got: &[],
+        want: &[1.0, 2.0],
+        tol,
+    }]);
+    assert!(
+        matches!(got_empty, ComparisonOutcome::Failed { .. }),
+        "empty `got` against non-empty `want` must fail, got {got_empty:?}"
+    );
+    let want_empty = compare_series(&[MetricSeries {
+        name: "V(out)",
+        scale: &[],
+        got: &[1.0, 2.0],
+        want: &[],
+        tol,
+    }]);
+    assert!(
+        matches!(want_empty, ComparisonOutcome::Failed { .. }),
+        "non-empty `got` against empty `want` must fail, got {want_empty:?}"
+    );
 }

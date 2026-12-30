@@ -107,6 +107,9 @@ pub struct SmallSignal<'c, 'm> {
     pub(crate) nodes: usize,
     /// Voltage-defined branch of each part that has one.
     pub(crate) branches: Vec<Option<usize>>,
+    /// Opened `PowerMosfet` (VDMOS) channel terms `(name, inner_drain, inner_source, i_ch, beta)`
+    /// for exact DC adjoint `BETA` sensitivity (automatically accounting for `RD`/`RS`).
+    power_mosfet_beta_terms: Vec<(String, usize, usize, f64, f64)>,
     pub(super) sources: Vec<Complex64>,
 }
 
@@ -276,6 +279,25 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             .and_then(|()| stamp_devices(&open.power_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_behaviorals(&open.behaviorals, &volts, &mut add))
             .ok_or(MnaError::Arithmetic)?;
+        let closed = &net.net;
+        let power_mosfet_beta_terms = open
+            .power_mosfets
+            .iter()
+            .zip(&closed.power_mosfets)
+            .filter_map(|(open_p, closed_p)| {
+                let beta = open_p.model.gain();
+                if !(beta.is_finite() && beta > 0.0) {
+                    return None;
+                }
+                let [d_in, g, s_in] = open_p.nodes;
+                let [id, _, _] = open_p
+                    .model
+                    .evaluate(volts[g] - volts[s_in], volts[d_in] - volts[s_in]);
+                let device = closed.ends.partition_point(|end| *end < closed_p.at);
+                let name = closed.names.get(device).to_owned();
+                Some((name, d_in, s_in, id, beta))
+            })
+            .collect();
         Ok(Self {
             net,
             dc,
@@ -292,6 +314,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             units: [columns, rows],
             nodes,
             branches,
+            power_mosfet_beta_terms,
         })
     }
 
@@ -319,7 +342,9 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             let device = closed.ends.partition_point(|end| *end < at);
             closed.names.get(device).to_owned()
         };
-        let mut terms = Vec::with_capacity(closed.mosfets.len() + closed.ekv_mosfets.len());
+        let mut terms = Vec::with_capacity(
+            closed.mosfets.len() + closed.ekv_mosfets.len() + self.power_mosfet_beta_terms.len(),
+        );
         for m in &closed.mosfets {
             let [d, g, b, s] = m.nodes;
             let vs = v_dc(s);
@@ -342,6 +367,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 terms.push((dev_name(m.at), d, s, raw.id, beta));
             }
         }
+        terms.extend(self.power_mosfet_beta_terms.iter().cloned());
         terms
     }
 
@@ -426,6 +452,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             units: self.units.clone(),
             nodes: self.nodes,
             branches: self.branches.clone(),
+            power_mosfet_beta_terms: Vec::new(),
             sources: temp_sources,
         };
         let mut work = tmp.work()?;
@@ -528,8 +555,9 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         }
         work.matrix.clear();
         for stamp in &self.stamps {
-            let moving = angular * stamp.moving;
-            for value in [stamp.steady, stamp.steady, -moving, moving] {
+            let steady = stamp.steady + stamp.rest[0];
+            let moving = angular * (stamp.moving + stamp.rest[1]);
+            for value in [steady, steady, -moving, moving] {
                 work.matrix.add(value);
             }
         }

@@ -193,6 +193,7 @@ impl Builder {
                 .zip(&circuit.parts)
                 .filter(|(_, p)| circuit.voltage_output(p))
                 .enumerate()
+                .filter(|(_, (_, p))| !matches!(p.element, Element::Inductor { .. }))
                 .map(|(slot, (name, _))| (Folded(name), slot))
                 .collect();
             for ((law, part), name) in self.references.into_iter().zip(self.senses.iter()) {

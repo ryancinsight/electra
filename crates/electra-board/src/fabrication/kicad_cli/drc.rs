@@ -240,13 +240,26 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
         })
     }
 
-    fn as_count(val: &JsonVal) -> usize {
+    fn as_count(val: &JsonVal) -> Option<usize> {
         match val {
-            JsonVal::Array(items) => items.len(),
-            JsonVal::Number(n) if n.is_finite() && *n >= 0.0 => n.round() as usize,
-            _ => 0,
+            JsonVal::Array(items) => Some(items.len()),
+            JsonVal::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+                Some(*n as usize)
+            }
+            _ => None,
         }
     }
+
+    let fail_closed = || DrcReport {
+        violations: 1,
+        unconnected_items: 0,
+        warnings: 0,
+        defect_counts: vec![DrcDefectCount {
+            kind: "drc_json_parse_error".to_string(),
+            count: 1,
+        }],
+        raw_json: text.to_string(),
+    };
 
     let mut parser = Parser::new(text);
     let parsed_root = parser.parse_value();
@@ -255,49 +268,61 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     else {
         // Fail closed on empty, truncated, or malformed DRC JSON so corrupted payloads never
         // report `passes() == true`.
-        return DrcReport {
-            violations: 1,
-            unconnected_items: 0,
-            warnings: 0,
-            defect_counts: vec![DrcDefectCount {
-                kind: "drc_json_parse_error".to_string(),
-                count: 1,
-            }],
-            raw_json: text.to_string(),
-        };
+        return fail_closed();
     };
+
+    let v_field = obj_field(&root, &["violations", "violation_count"]);
+    let u_field = obj_field(&root, &["unconnected_items", "unconnected"]);
+    let w_field = obj_field(&root, &["warnings", "warning_count"]);
+    // Fail closed on unrecognized / error-wrapper JSON objects (e.g. `{}` or `{"error":"..."}`)
+    // that carry neither a violations nor an unconnected_items field.
+    if v_field.is_none() && u_field.is_none() {
+        return fail_closed();
+    }
 
     let mut violations = 0usize;
     let mut warnings = 0usize;
     let mut defect_map: BTreeMap<String, usize> = BTreeMap::new();
 
-    if let Some(v_val) = obj_field(&root, &["violations", "violation_count"]) {
+    if let Some(v_val) = v_field {
         match v_val {
             JsonVal::Array(items) => {
                 for item in items {
                     if let JsonVal::Object(fields) = item {
-                        if let Some(kind) = obj_str(fields, "type") {
-                            *defect_map.entry(kind.to_owned()).or_default() += 1;
-                        }
                         match obj_str(fields, "severity")
                             .map(str::to_ascii_lowercase)
                             .as_deref()
                         {
-                            Some("warning") => warnings += 1,
+                            Some("warning") => {
+                                warnings += 1;
+                                if let Some(kind) = obj_str(fields, "type") {
+                                    *defect_map.entry(kind.to_owned()).or_default() += 1;
+                                }
+                            }
                             Some("exclusion" | "ignore") => {}
-                            _ => violations += 1,
+                            _ => {
+                                violations += 1;
+                                if let Some(kind) = obj_str(fields, "type") {
+                                    *defect_map.entry(kind.to_owned()).or_default() += 1;
+                                }
+                            }
                         }
                     } else {
                         violations += 1;
                     }
                 }
             }
-            other => violations = as_count(other),
+            other => {
+                let Some(count) = as_count(other) else {
+                    return fail_closed();
+                };
+                violations = count;
+            }
         }
     }
 
     let mut unconnected_items = 0usize;
-    if let Some(u_val) = obj_field(&root, &["unconnected_items", "unconnected"]) {
+    if let Some(u_val) = u_field {
         match u_val {
             JsonVal::Array(items) => {
                 unconnected_items = items.len();
@@ -309,12 +334,20 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
                     }
                 }
             }
-            other => unconnected_items = as_count(other),
+            other => {
+                let Some(count) = as_count(other) else {
+                    return fail_closed();
+                };
+                unconnected_items = count;
+            }
         }
     }
 
-    if let Some(w_val) = obj_field(&root, &["warnings", "warning_count"]) {
-        warnings += as_count(w_val);
+    if let Some(w_val) = w_field {
+        let Some(count) = as_count(w_val) else {
+            return fail_closed();
+        };
+        warnings += count;
     }
 
     let defect_counts = defect_map

@@ -734,7 +734,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 let dmag = if out_mag > 0.0 {
                     (output_phasor.conj() * dv).re / out_mag
                 } else {
-                    dv.re
+                    dv.norm()
                 };
                 entries.push(AcSensitivityEntry {
                     part_name: name.to_owned(),

@@ -1,6 +1,7 @@
 //! IR-drop solver on a routed power net.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::f64::consts::PI;
 
 use aequitas::systems::si::quantities::{ElectricConductance, ElectricCurrent, ElectricPotential};
 use electra_ac::conductor::Resistivity;
@@ -19,14 +20,38 @@ pub struct IrDrop {
     pub max_drop: ElectricPotential,
 }
 
-fn key(p: Point) -> (i64, i64) {
-    (p.x.0, p.y.0)
+type NodeKey = (i64, i64, u16);
+
+fn key(p: Point, layer: u16) -> NodeKey {
+    (p.x.0, p.y.0, layer)
+}
+
+/// Plated via barrel conductance across `layer_hops` layers (IPC-6012 25 µm wall thickness,
+/// nominal 0.2 mm dielectric pitch per layer hop).
+fn via_conductance(drill_m: f64, layer_hops: u16, resistivity_ohm_m: f64) -> ElectricConductance {
+    const PLATING_WALL_M: f64 = 25e-6;
+    const LAYER_PITCH_M: f64 = 0.2e-3;
+    let d = if drill_m.is_finite() && drill_m > 0.0 {
+        drill_m
+    } else {
+        0.2e-3
+    };
+    let h = f64::from(layer_hops.max(1)) * LAYER_PITCH_M;
+    let area = PI * d * PLATING_WALL_M;
+    let r = (resistivity_ohm_m * h / area).max(1e-6);
+    ElectricConductance::from_base(r.recip())
 }
 
 /// Estimate IR drop on `net`: `supply` is the reference node, and `load_current` is split evenly
-/// across the net's degree-1 leaf nodes.
+/// across the reachable net's degree-1 leaf nodes (or across all reachable non-supply nodes on
+/// closed rings/meshes with no degree-1 leaves).
 ///
-/// Returns `None` if `net` has no routed tracks or `supply` is not on the routed graph.
+/// Tracks are kept separate per copper layer and coupled across layers by same-net vias and
+/// multi-layer pads. Disconnected copper islands unreachable from `supply` are excluded from the
+/// solve so they never diverge.
+///
+/// Returns `None` if `net` has no routed tracks, `supply` is not on the routed graph, or
+/// `load_current` is non-finite.
 #[must_use]
 pub fn ir_drop(
     board: &Board<GridSpec>,
@@ -37,14 +62,22 @@ pub fn ir_drop(
     resistivity: Resistivity,
     iters: usize,
 ) -> Option<IrDrop> {
-    let mut nodes: HashMap<(i64, i64), usize> = HashMap::new();
-    let idx = |k: (i64, i64), n: &mut HashMap<(i64, i64), usize>| -> usize {
-        let len = n.len();
-        *n.entry(k).or_insert(len)
+    let load_a = load_current.into_base();
+    let rho = resistivity.into_base();
+    if !load_a.is_finite() || !(rho.is_finite() && rho > 0.0) {
+        return None;
+    }
+
+    let mut nodes: HashMap<NodeKey, usize> = HashMap::new();
+    let mut xy_layers: HashMap<(i64, i64), BTreeMap<u16, usize>> = HashMap::new();
+    let mut idx = |k: NodeKey| -> usize {
+        let len = nodes.len();
+        let id = *nodes.entry(k).or_insert(len);
+        xy_layers.entry((k.0, k.1)).or_default().insert(k.2, id);
+        id
     };
 
     let mut edges: Vec<(usize, usize, ElectricConductance)> = Vec::new();
-    let mut degree: HashMap<usize, u32> = HashMap::new();
     for t in &board.tracks {
         if t.net != net {
             continue;
@@ -58,38 +91,80 @@ pub fn ir_drop(
             continue;
         }
         let g = ElectricConductance::from_base(r.recip());
-        let a = idx(key(t.start), &mut nodes);
-        let b = idx(key(t.end), &mut nodes);
+        let a = idx(key(t.start, t.layer.0));
+        let b = idx(key(t.end, t.layer.0));
         edges.push((a, b, g));
-        *degree.entry(a).or_default() += 1;
-        *degree.entry(b).or_default() += 1;
     }
     if nodes.is_empty() {
         return None;
     }
-    let n = nodes.len();
-    let supply_node = *nodes.get(&key(supply))?;
 
-    let leaves: Vec<usize> = (0..n)
-        .filter(|&i| i != supply_node && degree.get(&i).copied().unwrap_or(0) <= 1)
-        .collect();
-    let per_leaf = if leaves.is_empty() {
-        ElectricCurrent::default()
-    } else {
-        ElectricCurrent::from_base(load_current.into_base() / leaves.len() as f64)
-    };
-    let mut inj = vec![ElectricCurrent::default(); n];
-    for &l in &leaves {
-        inj[l] = -per_leaf;
+    // Couple layers at same-net vias spanning multiple copper layers.
+    for v in &board.vias {
+        if v.net != net {
+            continue;
+        }
+        let lo = v.from.0.min(v.to.0);
+        let hi = v.from.0.max(v.to.0);
+        let Some(layers_here) = xy_layers.get(&(v.pos.x.0, v.pos.y.0)) else {
+            continue;
+        };
+        let spanned: Vec<(u16, usize)> = layers_here
+            .range(lo..=hi)
+            .map(|(&l, &id)| (l, id))
+            .collect();
+        for pair in spanned.windows(2) {
+            let (l0, a) = pair[0];
+            let (l1, b) = pair[1];
+            let g = via_conductance(v.drill.length().into_base(), l1 - l0, rho);
+            edges.push((a, b, g));
+        }
     }
 
+    // Couple layers at same-net through-hole / multi-layer pads.
+    for pad in &board.pads {
+        if pad.net != Some(net) || pad.layers.len() <= 1 {
+            continue;
+        }
+        let Some(layers_here) = xy_layers.get(&(pad.pos.x.0, pad.pos.y.0)) else {
+            continue;
+        };
+        let lo = pad.layers.iter().map(|l| l.0).min().unwrap_or(0);
+        let hi = pad.layers.iter().map(|l| l.0).max().unwrap_or(0);
+        let spanned: Vec<(u16, usize)> = layers_here
+            .range(lo..=hi)
+            .map(|(&l, &id)| (l, id))
+            .collect();
+        for pair in spanned.windows(2) {
+            let (l0, a) = pair[0];
+            let (l1, b) = pair[1];
+            let g = via_conductance(0.5e-3, l1 - l0, rho);
+            edges.push((a, b, g));
+        }
+    }
+
+    let n = nodes.len();
+    let supply_nodes: Vec<usize> = xy_layers
+        .get(&(supply.x.0, supply.y.0))?
+        .values()
+        .copied()
+        .collect();
+    if supply_nodes.is_empty() {
+        return None;
+    }
+    let mut is_supply = vec![false; n];
+    for &s in &supply_nodes {
+        is_supply[s] = true;
+    }
+
+    let mut degree = vec![0u32; n];
     let mut gsum = vec![ElectricConductance::default(); n];
+    let mut adj_offsets = vec![0usize; n + 1];
     for &(a, b, g) in &edges {
+        degree[a] += 1;
+        degree[b] += 1;
         gsum[a] += g;
         gsum[b] += g;
-    }
-    let mut adj_offsets = vec![0usize; n + 1];
-    for &(a, b, _) in &edges {
         adj_offsets[a + 1] += 1;
         adj_offsets[b + 1] += 1;
     }
@@ -109,10 +184,44 @@ pub fn ir_drop(
         cursor[b] += 1;
     }
 
+    // BFS from supply reference nodes so disconnected copper islands are excluded.
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    for &s in &supply_nodes {
+        reachable[s] = true;
+        queue.push_back(s);
+    }
+    while let Some(u) = queue.pop_front() {
+        for &nb in &adj_neighbours[adj_offsets[u]..adj_offsets[u + 1]] {
+            if !reachable[nb] {
+                reachable[nb] = true;
+                queue.push_back(nb);
+            }
+        }
+    }
+
+    let mut sinks: Vec<usize> = (0..n)
+        .filter(|&i| reachable[i] && !is_supply[i] && degree[i] <= 1)
+        .collect();
+    if sinks.is_empty() {
+        // Closed ring / mesh with no degree-1 leaves: distribute load across all reachable
+        // non-supply nodes.
+        sinks = (0..n).filter(|&i| reachable[i] && !is_supply[i]).collect();
+    }
+    let per_sink = if sinks.is_empty() {
+        ElectricCurrent::default()
+    } else {
+        ElectricCurrent::from_base(load_a.abs() / sinks.len() as f64)
+    };
+    let mut inj = vec![ElectricCurrent::default(); n];
+    for &s in &sinks {
+        inj[s] = -per_sink;
+    }
+
     let mut v = vec![ElectricPotential::default(); n];
     for _ in 0..iters {
         let rows = (0..n)
-            .filter(|&i| i != supply_node && gsum[i].into_base() > 0.0)
+            .filter(|&i| reachable[i] && !is_supply[i] && gsum[i].into_base() > 0.0)
             .map(|i| {
                 let range = adj_offsets[i]..adj_offsets[i + 1];
                 RelaxationRow {
@@ -130,7 +239,9 @@ pub fn ir_drop(
 
     let max_drop_v = v
         .iter()
-        .map(|potential| -potential.into_base())
+        .enumerate()
+        .filter(|&(i, _)| reachable[i])
+        .map(|(_, potential)| -potential.into_base())
         .fold(0.0_f64, f64::max);
     Some(IrDrop {
         net,

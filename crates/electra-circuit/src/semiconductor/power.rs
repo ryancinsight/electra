@@ -148,6 +148,9 @@ impl Channel {
     pub fn threshold(&self) -> f64 {
         self.threshold
     }
+    pub fn gain(&self) -> f64 {
+        self.gain
+    }
 
     /// Current of the N-channel mirror image and its derivatives by gate and drain, both
     /// to the inner source.
