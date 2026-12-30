@@ -1261,29 +1261,50 @@ impl Solver<'_, '_> {
                     break None;
                 }
             };
+            let mut used_fallback = false;
             let taken = match taken {
                 Some(pair) => Some(pair),
                 None if switch_steps < 8 => {
                     // On C^0 piecewise-smooth kinks (e.g. HystereticCapacitor play operators
                     // whose slope jumps by ~10^9 across the threshold), the frozen-Jacobian
-                    // Deuflhard test rejects active-set switching steps. Allow a bounded number
-                    // of damped active-set steps so the next iteration reassembles J(x_next)
-                    // on the new active set.
-                    let mut fallback = None;
+                    // Deuflhard test rejects active-set switching steps. Pick the damped step
+                    // with the smallest row-scaled residual (bounded against runaway blowup) so
+                    // the next iteration reassembles J(x_next) on the new active set, and never
+                    // declare convergence on a fallback iteration.
+                    let row_scaled_inf = |res: &[f64], rows: &[f64]| -> f64 {
+                        res.iter()
+                            .zip(rows)
+                            .fold(0.0_f64, |acc, (v, r)| acc.max((v * r).abs()))
+                    };
+                    let max_volts = 1e3 * equations.volts(x).max(1.0);
+                    let mut best: Option<(f64, f64, Vec<f64>, Vec<f64>)> = None;
                     for alpha in [0.5, 0.25, 0.125, 0.0625, 1.0] {
                         let next: Vec<f64> =
                             x.iter().zip(&step).map(|(x, s)| x + alpha * s).collect();
-                        if equations.sample(grid, &next, &mut self.sampled).is_some() {
+                        if equations.volts(&next) <= max_volts
+                            && equations.sample(grid, &next, &mut self.sampled).is_some()
+                        {
                             let found = equations.residual(grid, &next, rhs, &self.sampled);
                             if found.iter().all(|v| v.is_finite()) {
-                                switch_steps += 1;
-                                share = alpha;
-                                fallback = Some((next, found));
-                                break;
+                                let cand_norm = row_scaled_inf(&found, &self.scales[0]);
+                                if cand_norm.is_finite()
+                                    && best.as_ref().is_none_or(|(bn, _, _, _)| cand_norm < *bn)
+                                {
+                                    best = Some((cand_norm, alpha, next, found));
+                                }
                             }
                         }
                     }
-                    fallback
+                    if let Some((_, alpha, next, found)) = best
+                        && equations.sample(grid, &next, &mut self.sampled).is_some()
+                    {
+                        switch_steps += 1;
+                        share = alpha;
+                        used_fallback = true;
+                        Some((next, found))
+                    } else {
+                        None
+                    }
                 }
                 None => None,
             };
@@ -1292,7 +1313,9 @@ impl Solver<'_, '_> {
             };
             (*x, residual) = taken;
             let linear = equations.pairs.is_empty() && share == 1.;
-            if linear || size <= tolerance.max(16. * f64::EPSILON) * equations.volts(x) {
+            if !used_fallback
+                && (linear || size <= tolerance.max(16. * f64::EPSILON) * equations.volts(x))
+            {
                 return Ok(true);
             }
         }

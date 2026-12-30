@@ -103,9 +103,15 @@ pub(super) struct Definitions<'a> {
     pub tran: Option<TranSpec>,
     pub measures: Vec<TranMeasure>,
     pub control: Vec<control::ControlCommand>,
+    pub root_env: Vec<DimValue>,
 }
 
 impl<'a> Definitions<'a> {
+    pub fn eval_root(&self, tok: &str, unit: super::super::value::Unit) -> Result<f64, String> {
+        let op = Operand::bind_unit(tok, unit, &self.blocks[0].params)?;
+        Ok(op.eval_dim(&self.root_env)?.value)
+    }
+
     pub fn read(deck: &'a Deck, cards: Vec<Span>) -> Result<Self, FileError> {
         let mut d = Self {
             blocks: vec![Block::new("<root>")],
@@ -114,6 +120,7 @@ impl<'a> Definitions<'a> {
             tran: None,
             measures: Vec::new(),
             control: Vec::new(),
+            root_env: Vec::new(),
         };
         let mut scope = 0;
         let mut requests = Requests::new();
@@ -178,16 +185,17 @@ impl<'a> Definitions<'a> {
                     .map_err(|msg| deck.error(root.raw_params[idx].at, msg))?,
             };
         }
-        let eval_root = |tok: &str, unit: super::super::value::Unit| {
-            let op = Operand::bind_unit(tok, unit, &root.params)?;
-            Ok(op.eval_dim(&root_env)?.value)
-        };
+        d.root_env = root_env;
         d.tran = requests
-            .transient_with(eval_root)
+            .transient_with(|tok, unit| d.eval_root(tok, unit))
             .map_err(|(span, message)| deck.error(span.at, message))?;
         d.control = requests.commands;
-        d.measures = control::parse_measures(&requests.measures, |span| deck.text(span), eval_root)
-            .map_err(|(span, message)| deck.error(span.at, message))?;
+        d.measures = control::parse_measures(
+            &requests.measures,
+            |span| deck.text(span),
+            |tok, unit| d.eval_root(tok, unit),
+        )
+        .map_err(|(span, message)| deck.error(span.at, message))?;
         Ok(d)
     }
 }

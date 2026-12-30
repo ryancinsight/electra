@@ -198,6 +198,51 @@ tran {tstep} {tstop}
     assert_eq!(rep.tran_results.len(), 2);
     assert!((rep.tran_results[0].samples.last().unwrap().time.into_base() - 5e-6).abs() < 1e-9);
     assert!((rep.tran_results[1].samples.last().unwrap().time.into_base() - 10e-6).abs() < 1e-9);
+
+    // Linear `parse()` (both hierarchical with `.param` and flat without `.param`) must also
+    // parse braced expressions in `.control` `dc` sweeps and check source SI dimensions.
+    let lin_hier = "\
+.param vmax=5V
+V1 in 0 1
+R1 in 0 1k
+.control
+dc V1 0 {vmax * 2} 1
+.endc
+";
+    let c_hier = parse(lin_hier).unwrap();
+    let mut sw_hier = c_hier.dc_sweep(Default::default()).unwrap();
+    let mut count_hier = 0;
+    while sw_hier.next_point().unwrap().is_some() {
+        count_hier += 1;
+    }
+    assert_eq!(count_hier, 11);
+
+    let lin_flat = "\
+V1 in 0 1
+R1 in 0 1k
+.control
+dc V1 0 {1V + 1V} 1
+.endc
+";
+    let c_flat = parse(lin_flat).unwrap();
+    let mut sw_flat = c_flat.dc_sweep(Default::default()).unwrap();
+    let mut count_flat = 0;
+    while sw_flat.next_point().unwrap().is_some() {
+        count_flat += 1;
+    }
+    assert_eq!(count_flat, 3);
+
+    let lin_bad_dim = "\
+V1 in 0 1
+R1 in 0 1k
+.control
+dc V1 0 {5 A} 1
+.endc
+";
+    assert!(
+        parse(lin_bad_dim).is_err(),
+        "dc V1 with Ampere sweep stop must fail dimension check in linear parse()"
+    );
 }
 
 /// R12-5: `.control` `option` accepts spaced `=` and snapshots evaluated option values so
@@ -513,6 +558,38 @@ B1 a 0 I={0.01 * sin(10 * V(a))}
         .transient(NewtonOptions::default(), TransientAccuracy::LINEAR)
         .unwrap();
     assert!(tr.samples.len() > 20);
+
+    // 7. Periodic behavioral source combined with a domain hole at the linear (periodic_scale=0)
+    // bias point V(a) = 12 V (radicand 10 - V(a) < 0), plus high-frequency transient with C=10p.
+    let hole_deck = "\
+V1 in 0 12
+R1 in a 1k
+B1 a 0 I={0.004 * sqrt(10 - V(a)) + 0.01 * sin(50 * V(a))}
+";
+    let d_hole = parse_nonlinear(hole_deck).unwrap();
+    let p_hole = d_hole.operating_point(NewtonOptions::default()).unwrap();
+    let va_h = p_hole
+        .volts
+        .iter()
+        .find(|(n, _)| n.as_ref() == "a")
+        .unwrap()
+        .1
+        .into_base();
+    let kcl_h = (va_h - 12.0) / 1000.0 + 0.004 * (10.0 - va_h).sqrt() + 0.01 * (50.0 * va_h).sin();
+    assert!(kcl_h.abs() < 1e-9, "hole+periodic KCL residual = {kcl_h:e}");
+
+    let fast_tran = "\
+V1 in 0 PULSE(0 12 0 1u 1u 1u 5u)
+R1 in a 1k
+C1 a 0 10p
+B1 a 0 I={0.01 * cos(50 * V(a))}
+.tran 50n 3u
+";
+    let d_fast = parse_nonlinear(fast_tran).unwrap();
+    let tr_fast = d_fast
+        .transient(NewtonOptions::default(), TransientAccuracy::LINEAR)
+        .unwrap();
+    assert!(tr_fast.samples.len() > 20);
 }
 
 /// R12-16: `HystereticCapacitor` uses `#load` (excluded from thermal noise) instead of `#leak`,
@@ -584,6 +661,43 @@ fn r12_16_hysteretic_capacitor_noise_excludes_load_and_hb_converges_above_thresh
     assert!(
         max_u > 1.8 && max_u < 2.5,
         "play node CH_0 should clamp near 2 V threshold in HB, got max_u = {max_u}"
+    );
+
+    // 3. Multi-play Rayleigh HystereticCapacitor (10 plays) driven above reach also converges
+    // cleanly with bounded aliasing under the residual-guarded active-set fallback.
+    let rayleigh = HystereticCapacitor::rayleigh(
+        Capacitance::from_base(100e-12),
+        Capacitance::from_base(50e-12),
+        ElectricPotential::from_base(5.0),
+        10,
+    )
+    .unwrap();
+    let r_base = parse_nonlinear("V1 in 0 0\nR1 in out 100\n").unwrap();
+    let mut r_net = r_base.build().unwrap();
+    rayleigh
+        .stamp(&mut r_net, "CHR", ["out", "0"], Time::from_base(1e-9))
+        .unwrap();
+    let hb_r = r_net
+        .harmonic_balance(
+            &HarmonicBalanceSpec {
+                fundamental: Frequency::from_base(1e6),
+                harmonics: 9,
+                source: "V1".into(),
+                excitation: HbExcitation::Voltage {
+                    dc: ElectricPotential::from_base(0.0),
+                    amplitude: ElectricPotential::from_base(8.0),
+                    phase: Angle::from_base(0.0),
+                },
+                max_iterations: 80,
+                tolerance: Dimensionless::from_base(1e-4),
+            },
+            NewtonOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        hb_r.aliasing().into_base() < 1e-2,
+        "10-play Rayleigh HB aliasing should remain small, got {:e}",
+        hb_r.aliasing().into_base()
     );
 }
 
@@ -807,4 +921,12 @@ fn r12_23_alter_rejects_mismatched_si_dimensions() {
         PrintedData::Scalar(i) => assert!((i - (-2.5e-3)).abs() < 1e-12, "got {i}"),
         ref other => panic!("expected scalar, got {other:?}"),
     }
+
+    // Mismatched dimension on `alter V1 ac {5 A}` must also fail closed.
+    let bad_ac = "V1 a 0 DC 0 AC 1\nR1 a 0 1k\n.control\nalter V1 ac {5 A}\n.endc\n";
+    assert!(run_control(bad_ac).is_err());
+
+    // `0^(1e-300 * i)` must also fail closed.
+    let bad_tiny_imag = "V1 a 0 1\nR1 a 0 1k\n.control\nop\nprint 0^(1e-300 * sqrt(-1))\n.endc\n";
+    assert!(run_control(bad_tiny_imag).is_err());
 }

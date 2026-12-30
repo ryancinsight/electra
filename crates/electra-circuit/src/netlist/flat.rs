@@ -96,7 +96,7 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         },
     )?;
     if let Some((line, card)) = requests.dc_sweep() {
-        circuit.sweep = Some(control::parse_card(&circuit, line, card)?);
+        circuit.sweep = Some(control::parse_card_with(&circuit, line, card, eval_flat)?);
     }
     circuit.tran = tran;
     circuit.control = requests.commands;

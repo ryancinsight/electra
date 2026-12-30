@@ -1082,24 +1082,46 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         })
     }
 
-    /// Newton's method from the last solution, then periodic-source homotopy (when periodic
-    /// behavioral sources are present), then with nodes that move in steps, and at last with
-    /// sources that rise from zero.
+    /// Newton's method from the last solution, then continuation:
+    /// - During DC (`motion.is_none()`): periodic-source homotopy (when periodic behavioral
+    ///   sources are present), then pseudo-transient `settle`, then source-stepping `rise`.
+    /// - During transient (`motion.is_some()`): `settle` first (warm-started from the previous
+    ///   time step to preserve multi-well branch continuity), then periodic-source homotopy,
+    ///   then `rise`.
     fn search(&mut self, excitation: Excitation) -> Result<(), Stop> {
         self.before.clone_from(&self.now);
         let mut lost = match self.newton(Stage::END, ATTEMPT, excitation) {
             Err(Stop::Lost(error)) => error,
             other => return other,
         };
-        if self.net.behaviorals.iter().any(|b| b.expr.has_periodic()) {
-            match self.periodic_homotopy(excitation) {
-                Err(Stop::Lost(error)) => lost = error.or(lost),
-                other => return other,
-            }
+        let has_periodic = self.net.behaviorals.iter().any(|b| b.expr.has_periodic());
+        #[derive(Clone, Copy)]
+        enum Continuation {
+            Periodic,
+            Settle,
+            Rise,
         }
-        let ways = [Self::settle, Self::rise];
-        for way in ways {
-            match way(self, excitation) {
+        let order = if self.motion.is_some() {
+            [
+                Continuation::Settle,
+                Continuation::Periodic,
+                Continuation::Rise,
+            ]
+        } else {
+            [
+                Continuation::Periodic,
+                Continuation::Settle,
+                Continuation::Rise,
+            ]
+        };
+        for step in order {
+            let result = match step {
+                Continuation::Periodic if has_periodic => self.periodic_homotopy(excitation),
+                Continuation::Periodic => continue,
+                Continuation::Settle => self.settle(excitation),
+                Continuation::Rise => self.rise(excitation),
+            };
+            match result {
                 Err(Stop::Lost(error)) => lost = error.or(lost),
                 other => return other,
             }
@@ -1110,6 +1132,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// Ramp periodic behavioral sources from 0 (linear/non-periodic DC bias) to 1 so Newton
     /// starts inside the root band rather than marching across distant `2π` fold bifurcations.
     fn periodic_homotopy(&mut self, excitation: Excitation) -> Result<(), Stop> {
+        let reserve = self.limits.max_iterations / 2;
+        if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
+            return Err(Stop::Lost(None));
+        }
         self.now.rest();
         self.newton(
             Stage {
@@ -1123,6 +1149,9 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.saved.clone_from(&self.now);
         let (mut at, mut step) = (0.0_f64, 0.25_f64);
         loop {
+            if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
+                return Err(Stop::Lost(None));
+            }
             let next = f64::min(at + step, 1.0);
             let result = if next == 1.0 {
                 self.newton(Stage::END, STAGE, excitation)
