@@ -540,10 +540,28 @@ fn linearize_behaviorals(
                 let mut valid_hi = alpha;
                 let mut trial = (alpha * (0.95 * cap / delta).min(0.5)).max(1e-12 * alpha_hi);
                 let mut last_valid = true;
+                let mut secant_undershot = false;
                 for _ in 0..48 {
                     for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(present.iter())
                     {
                         *t = old + trial * (new - old);
+                    }
+                    if *target == state.volts {
+                        if alpha_lo == 0.0 && trial < 0.5 * alpha_hi {
+                            secant_undershot = true;
+                            trial = 0.5 * alpha_hi;
+                            continue;
+                        }
+                        if alpha_lo == 0.0 && last_valid {
+                            for ((t, &old), &new) in
+                                target.iter_mut().zip(&state.volts).zip(present.iter())
+                            {
+                                *t = old + valid_hi * (new - old);
+                            }
+                        } else if alpha_lo > 0.0 {
+                            last_valid = false;
+                        }
+                        break;
                     }
                     let Some(v) =
                         dev.expr
@@ -551,7 +569,7 @@ fn linearize_behaviorals(
                     else {
                         last_valid = false;
                         alpha_hi = trial;
-                        if alpha_hi - alpha_lo <= 1e-6 * alpha_hi.max(1e-12) {
+                        if alpha_lo > 0.0 && alpha_hi - alpha_lo <= 1e-6 * alpha_hi {
                             break;
                         }
                         trial = 0.5 * (alpha_lo + alpha_hi);
@@ -565,7 +583,7 @@ fn linearize_behaviorals(
                             break;
                         }
                         alpha_lo = trial;
-                        if alpha_hi - alpha_lo <= 1e-6 * alpha_hi.max(1e-12) {
+                        if alpha_lo > 0.0 && alpha_hi - alpha_lo <= 1e-6 * alpha_hi {
                             if valid_hi == alpha_hi {
                                 // Jump discontinuity detected: step cleanly across to `valid_hi`.
                                 for ((t, &old), &new) in
@@ -603,10 +621,10 @@ fn linearize_behaviorals(
                         alpha_hi = trial;
                         valid_hi = trial;
                         value = v;
-                        if alpha_hi - alpha_lo <= 1e-6 * alpha_hi.max(1e-12) {
+                        if alpha_lo > 0.0 && alpha_hi - alpha_lo <= 1e-6 * alpha_hi {
                             break;
                         }
-                        trial = if alpha_lo == 0.0 {
+                        trial = if alpha_lo == 0.0 && !secant_undershot {
                             (trial * (0.95 * cap / d).min(0.5)).max(1e-12 * alpha_hi)
                         } else {
                             0.5 * (alpha_lo + alpha_hi)
@@ -1767,6 +1785,191 @@ mod tests {
             )
             .is_none(),
             "domain hole immediately adjacent to old (alpha_lo == 0) must return None, not teleport to valid_hi"
+        );
+    }
+
+    #[test]
+    fn r13_1_periodic_bisection_scale_invariant_below_1e_18() {
+        let mut scratch = BehavioralScratch::default();
+
+        // 1. Path A (`halvings = 60` domain hole):
+        //    Pre-loop halves `alpha` 60 times down to `2^-60 ≈ 8.674e-19 <= 1e-18` (because
+        //    `sqrt(9e-19 - V(out))` fails for `V >= 2^-59` and succeeds at `V = 2^-60`).
+        //    At `V = 2^-60`, `3e18 * V ≈ 2.602 > MAX_PERIODIC_STEP`, and `(0.2*h, 0.8*h)` is a
+        //    domain hole while `[0, 0.2*h]` is valid. Must bisect down to `~0.2 * 2^-60` rather
+        //    than aborting with `None` on the first hit due to an absolute `1e-18` width floor.
+        let h = 2.0_f64.powi(-60);
+        let c = 0.5 * h;
+        let r_sq = (0.3 * h).powi(2);
+        let path_a_expr = format!(
+            "sin(3e18 * V(out)) + sqrt(9e-19 - V(out)) + sqrt((V(out) - {c:.17e})^2 - {r_sq:.17e})"
+        );
+        let mut ckt_a = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_a
+            .behavioral_current(
+                "Ba",
+                ["out", "0"],
+                BehavioralExpr::parse(&path_a_expr).unwrap(),
+            )
+            .unwrap();
+        let mut sess_a = Session::new(&ckt_a.net, NewtonOptions::default(), None).unwrap();
+        let node_a = ckt_a.net.behaviorals[0].controls[0];
+        let mut xa = Refined::new(sess_a.now.x.head.len());
+        assert!(sess_a.place(&xa.head).is_some());
+        xa.head[node_a] = 1.0;
+        let exact_a = linearize_behaviorals(
+            &ckt_a.net.behaviorals,
+            &mut sess_a.now.behaviorals,
+            &xa,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("Path A (halvings=60) domain hole must bisect to valid boundary instead of returning None");
+        assert!(!exact_a);
+        let landed_a = sess_a.now.behaviorals[0].volts[0];
+        assert!(
+            (0.19 * h..=0.200_1 * h).contains(&landed_a),
+            "Path A should land near 0.2 * 2^-60 ({:.6e}), got {landed_a:.6e}",
+            0.2 * h
+        );
+
+        // 2. Path B (`delta >= 1e18` domain hole):
+        //    At `alpha = 1.0`, `delta = 1e20`. Iter 0 shrinks to `alpha_hi = 1e-12` (`d = 1e8`),
+        //    iter 1 tries `~1.49e-20`, which falls inside the domain hole `(0.5e-20, 1.95e-19)`.
+        //    Must continue bisecting into `[0, 0.5e-20]` instead of aborting on `alpha_hi <= 1e-18`.
+        let mut ckt_b = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_b
+            .behavioral_current(
+                "Bb",
+                ["out", "0"],
+                BehavioralExpr::parse("sin(1e20 * V(out)) + sqrt((V(out) - 1e-19)^2 - 9.025e-39)")
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut sess_b = Session::new(&ckt_b.net, NewtonOptions::default(), None).unwrap();
+        let node_b = ckt_b.net.behaviorals[0].controls[0];
+        let mut xb = Refined::new(sess_b.now.x.head.len());
+        assert!(sess_b.place(&xb.head).is_some());
+        xb.head[node_b] = 1.0;
+        let exact_b = linearize_behaviorals(
+            &ckt_b.net.behaviorals,
+            &mut sess_b.now.behaviorals,
+            &xb,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("Path B (delta>=1e18) domain hole must bisect to valid boundary instead of returning None");
+        assert!(!exact_b);
+        let landed_b = sess_b.now.behaviorals[0].volts[0];
+        assert!(
+            (0.49e-20..=0.500_1e-20).contains(&landed_b),
+            "Path B should land near 0.5e-20, got {landed_b:.6e}"
+        );
+
+        // 3a. Smooth `sin(1e10 * V(out))` clamping under huge Newton trial (`present = 1e15`):
+        //     `delta = 1e25` pushes `alpha_hi` to `1e-24` (`d = 10 > MAX_PERIODIC_STEP`).
+        //     Must keep shrinking until `1e10 * V(out) <= MAX_PERIODIC_STEP` instead of breaking
+        //     unclamped when `alpha_hi <= 1e-18`.
+        let mut ckt_s = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_s
+            .behavioral_current(
+                "Bs",
+                ["out", "0"],
+                BehavioralExpr::parse("sin(1e10 * V(out))").unwrap(),
+            )
+            .unwrap();
+        let mut sess_s = Session::new(&ckt_s.net, NewtonOptions::default(), None).unwrap();
+        let node_s = ckt_s.net.behaviorals[0].controls[0];
+        let mut xs = Refined::new(sess_s.now.x.head.len());
+        assert!(sess_s.place(&xs.head).is_some());
+        xs.head[node_s] = 1e15;
+        let exact_s = linearize_behaviorals(
+            &ckt_s.net.behaviorals,
+            &mut sess_s.now.behaviorals,
+            &xs,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("smooth sin(1e10 * V(out)) should clamp cleanly");
+        assert!(!exact_s);
+        let landed_s = sess_s.now.behaviorals[0].volts[0];
+        let phase_s = 1e10 * landed_s;
+        assert!(
+            (0.5 * MAX_PERIODIC_STEP..=MAX_PERIODIC_STEP * (1.0 + 1e-9)).contains(&phase_s),
+            "smooth sin(1e10 * V(out)) must clamp phase into [0.5*cap, cap], got phase={phase_s}"
+        );
+
+        // 3b. Smooth nonlinear curve at `alpha_hi <= 1e-18` must NOT falsely trigger the jump
+        //     discontinuity teleport (`valid_hi == alpha_hi`) when `d < 0.5 * cap` sets `alpha_lo`.
+        let mut ckt_nl = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_nl
+            .behavioral_current(
+                "Bnl",
+                ["out", "0"],
+                BehavioralExpr::parse("sin(1e10 * V(out) * (1 + 1e10 * V(out)))").unwrap(),
+            )
+            .unwrap();
+        let mut sess_nl = Session::new(&ckt_nl.net, NewtonOptions::default(), None).unwrap();
+        let node_nl = ckt_nl.net.behaviorals[0].controls[0];
+        let mut xnl = Refined::new(sess_nl.now.x.head.len());
+        assert!(sess_nl.place(&xnl.head).is_some());
+        xnl.head[node_nl] = 1e15;
+        let exact_nl = linearize_behaviorals(
+            &ckt_nl.net.behaviorals,
+            &mut sess_nl.now.behaviorals,
+            &xnl,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("smooth nonlinear curve must bisect cleanly without false jump teleport");
+        assert!(!exact_nl);
+        let landed_nl = sess_nl.now.behaviorals[0].volts[0];
+        let phase_nl = 1e10 * landed_nl * (1.0 + 1e10 * landed_nl);
+        assert!(
+            (0.5 * MAX_PERIODIC_STEP..=MAX_PERIODIC_STEP * (1.0 + 1e-9)).contains(&phase_nl),
+            "smooth nonlinear curve must clamp phase into [0.5*cap, cap], not teleport to valid_hi; got phase={phase_nl}"
+        );
+
+        // 3c. Domain hole immediately adjacent to nonzero `old = 1.0` with huge `delta`:
+        //     Must return `None` once trial collapses to `state.volts` instead of treating `old`
+        //     as a valid step `alpha_lo > 0`.
+        let mut ckt_adj = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_adj
+            .behavioral_current(
+                "Badj",
+                ["out", "0"],
+                BehavioralExpr::parse(
+                    "sin(1e10 * (V(out) - 1.0)) + sqrt((V(out) - 1.0) * (V(out) - 1.6))",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut sess_adj = Session::new(&ckt_adj.net, NewtonOptions::default(), None).unwrap();
+        let node_adj = ckt_adj.net.behaviorals[0].controls[0];
+        let mut xadj = Refined::new(sess_adj.now.x.head.len());
+        xadj.head[node_adj] = 1.0;
+        assert!(sess_adj.place(&xadj.head).is_some());
+        xadj.head[node_adj] = 2.0;
+        assert!(
+            linearize_behaviorals(
+                &ckt_adj.net.behaviorals,
+                &mut sess_adj.now.behaviorals,
+                &xadj,
+                true,
+                0.0,
+                false,
+                &mut scratch,
+            )
+            .is_none(),
+            "domain hole immediately adjacent to nonzero old=1.0 must return None when trial collapses to state.volts"
         );
     }
 }
