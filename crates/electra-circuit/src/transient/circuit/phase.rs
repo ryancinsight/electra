@@ -228,9 +228,8 @@ pub(super) struct Network<const STATES: usize> {
     pub(super) excess: Vec<([f64; STATES], f64)>,
     /// Change of every unknown for one ampere out of each of these groups.
     response: Vec<Vec<[f64; 1]>>,
-    /// Conductively joined group of each node, and whether anything holds its level.
-    group: Vec<usize>,
-    held: Vec<bool>,
+    /// Post-inductor connected component root of each node (`0` if connected to reference).
+    component: Vec<usize>,
     /// Row of the current of each part that conducts through a small resistance.
     lanes: Lanes,
 }
@@ -415,30 +414,44 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         for l in &net.inductors {
             groups.join(l.ends);
         }
-        let held: Vec<bool> = (0..=nodes).map(|n| groups.of(n) == 0).collect();
+        let component: Vec<usize> = (0..=nodes).map(|n| groups.of(n)).collect();
         let mut impulse = Rows::<STATES>::zero(size);
         let mut excess = Vec::new();
         let mut response: Vec<Vec<[f64; 1]>> = Vec::new();
         for root in (1..=nodes).filter(|&n| group[n] == n) {
+            let row = root - 1;
+            a[row * size..(row + 1) * size].fill(0.);
+            rows.weight[row] = [0.; STATES];
+            rows.offset[row] = [0.];
+            if component[root] == root {
+                // Nothing reaches the reference. Verify net steady current balance across
+                // the floating component, then fix its voltage gauge without pushing a
+                // spurious impulse row.
+                let (mut net_out, mut scale) = (0., 0.);
+                for s in &steady {
+                    let cross = f64::from(u8::from(component[s.ends[0]] == root))
+                        - f64::from(u8::from(component[s.ends[1]] == root));
+                    if cross != 0. {
+                        net_out += cross * s.value;
+                        scale += s.value.abs();
+                    }
+                }
+                if net_out.abs() > BALANCE * scale {
+                    return Err(CircuitError::InterruptedCurrent);
+                }
+                a[row * size + row] = 1.;
+                continue;
+            }
             let mut out = ([0.; STATES], 0.);
             let crossing = |ends: [usize; 2]| {
                 f64::from(u8::from(group[ends[0]] == root))
                     - f64::from(u8::from(group[ends[1]] == root))
             };
-            let row = root - 1;
-            a[row * size..(row + 1) * size].fill(0.);
             for (k, l) in net.inductors.iter().enumerate() {
                 out.0[caps + k] = crossing(l.ends);
                 a[row * size + coil + k] = out.0[caps + k];
             }
             out.1 = steady.iter().map(|s| crossing(s.ends) * s.value).sum();
-            if !held[root] && groups.of(root) == root {
-                // Nothing reaches the reference. Read the levels from this node.
-                a[row * size..(row + 1) * size].fill(0.);
-                a[row * size + row] = 1.;
-            }
-            rows.weight[row] = [0.; STATES];
-            rows.offset[row] = [0.];
             let mut unit = vec![[0.]; size];
             unit[row] = [-1.];
             response.push(unit);
@@ -470,8 +483,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             impulse,
             excess,
             response,
-            group,
-            held,
+            component,
             lanes,
         };
         network.guards = network.conditions(self, conduction);
@@ -585,13 +597,11 @@ impl<const STATES: usize> Phase<'_, STATES> {
     /// have no defined difference and return [`CircuitError::Floating`].
     pub fn voltage(&self, from: Node, to: Node) -> Result<VoltageOutput<STATES>, CircuitError> {
         let network = &self.network;
-        let count = network.group.len();
+        let count = network.component.len();
         if from.0 >= count || to.0 >= count {
             return Err(CircuitError::Connection);
         }
-        if network.group[from.0] != network.group[to.0]
-            && !(network.held[from.0] && network.held[to.0])
-        {
+        if network.component[from.0] != network.component[to.0] {
             return Err(CircuitError::Floating);
         }
         let (weight, offset) = network.rows.across([from.0, to.0]);

@@ -236,9 +236,14 @@ impl GdsLibrary {
     pub fn from_board<S>(name: impl Into<String>, board: &Board<S>) -> Result<Self, GdsError> {
         let mut lib = Self::new_nm(name);
         let mut top = GdsCell::new("TOP");
+        let layer_i16 = |lyr: u16| {
+            i16::try_from(lyr).map_err(|_| {
+                GdsError::InvalidFormat("layer index exceeds 16-bit GDSII layer".into())
+            })
+        };
         for track in &board.tracks {
             top.add_nm_path(
-                track.layer.0 as i16,
+                layer_i16(track.layer.0)?,
                 0,
                 track.width,
                 GdsPathType::Round,
@@ -246,19 +251,45 @@ impl GdsLibrary {
             )?;
         }
         for via in &board.vias {
-            let r = via.diameter.0 / 2;
-            let x0 = i32::try_from(via.pos.x.0 - r)
-                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
-            let y0 = i32::try_from(via.pos.y.0 - r)
-                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
-            let x1 = i32::try_from(via.pos.x.0 + r)
-                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
-            let y1 = i32::try_from(via.pos.y.0 + r)
-                .map_err(|_| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            if via.diameter.0 <= 0 {
+                return Err(GdsError::InvalidFormat(
+                    "via diameter must be positive".into(),
+                ));
+            }
+            let r_lo = via.diameter.0 / 2;
+            let r_hi = via.diameter.0 - r_lo;
+            let x0 = via
+                .pos
+                .x
+                .0
+                .checked_sub(r_lo)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let y0 = via
+                .pos
+                .y
+                .0
+                .checked_sub(r_lo)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let x1 = via
+                .pos
+                .x
+                .0
+                .checked_add(r_hi)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
+            let y1 = via
+                .pos
+                .y
+                .0
+                .checked_add(r_hi)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| GdsError::InvalidFormat("via coordinate exceeds i32".into()))?;
             let lo = via.from.0.min(via.to.0);
             let hi = via.from.0.max(via.to.0);
             for lyr in lo..=hi {
-                top.add_rect(lyr as i16, 1, x0, y0, x1, y1);
+                top.add_rect(layer_i16(lyr)?, 1, x0, y0, x1, y1);
             }
         }
         for zone in &board.zones {
@@ -274,7 +305,7 @@ impl GdsLibrary {
                     pts.push((x, y));
                 }
                 top.elements.push(GdsElement::Boundary {
-                    layer: zone.layer.0 as i16,
+                    layer: layer_i16(zone.layer.0)?,
                     datatype: 2,
                     points: pts,
                 });
@@ -290,10 +321,12 @@ impl GdsLibrary {
         if !(self.dbu_in_user_units.is_finite()
             && self.dbu_in_user_units > 0.0
             && dbu_m.is_finite()
-            && dbu_m > 0.0)
+            && dbu_m > 0.0
+            && encode_ibm_real8(self.dbu_in_user_units) != [0u8; 8]
+            && encode_ibm_real8(dbu_m) != [0u8; 8])
         {
             return Err(GdsError::InvalidFormat(
-                "units must be positive and finite".into(),
+                "units must be positive, finite, and representable in IBM REAL8 (>= 16^-65)".into(),
             ));
         }
         let mut buf = Vec::with_capacity(256);
@@ -407,7 +440,9 @@ impl GdsLibrary {
         let mut dbu_m = 1e-9;
         let mut cells = Vec::new();
         let mut seen_header = false;
+        let mut seen_units = false;
         let mut seen_endlib = false;
+        let mut seen_strname = false;
 
         let mut cur_cell: Option<GdsCell> = None;
 
@@ -415,9 +450,16 @@ impl GdsLibrary {
             let (code, payload) = read_record(bytes, &mut cursor)?;
             match code {
                 REC_HEADER => {
+                    if payload.len() != 2 {
+                        return Err(GdsError::InvalidFormat("HEADER must be 2 bytes".into()));
+                    }
                     seen_header = true;
                 }
-                REC_BGNLIB => {}
+                REC_BGNLIB => {
+                    if payload.len() != 24 {
+                        return Err(GdsError::InvalidFormat("BGNLIB must be 24 bytes".into()));
+                    }
+                }
                 REC_LIBNAME => {
                     lib_name = read_ascii(payload);
                 }
@@ -433,23 +475,34 @@ impl GdsLibrary {
                             "UNITS values must be positive and finite".into(),
                         ));
                     }
+                    seen_units = true;
                 }
                 REC_BGNSTR => {
+                    if payload.len() != 24 {
+                        return Err(GdsError::InvalidFormat("BGNSTR must be 24 bytes".into()));
+                    }
                     if cur_cell.is_some() {
                         return Err(GdsError::InvalidFormat("nested BGNSTR".into()));
                     }
                     cur_cell = Some(GdsCell::new(""));
+                    seen_strname = false;
                 }
                 REC_STRNAME => {
                     let cell = cur_cell.as_mut().ok_or_else(|| {
                         GdsError::InvalidFormat("STRNAME outside structure".into())
                     })?;
                     cell.name = read_ascii(payload);
+                    seen_strname = true;
                 }
                 REC_ENDSTR => {
                     let cell = cur_cell
                         .take()
                         .ok_or_else(|| GdsError::InvalidFormat("ENDSTR without BGNSTR".into()))?;
+                    if !seen_strname {
+                        return Err(GdsError::InvalidFormat(
+                            "structure missing required STRNAME record".into(),
+                        ));
+                    }
                     cells.push(cell);
                 }
                 REC_BOUNDARY | REC_PATH | REC_SREF | REC_AREF => {
@@ -465,6 +518,11 @@ impl GdsLibrary {
                             "unclosed BGNSTR before ENDLIB".into(),
                         ));
                     }
+                    if cursor != bytes.len() {
+                        return Err(GdsError::InvalidFormat(
+                            "trailing bytes after ENDLIB".into(),
+                        ));
+                    }
                     seen_endlib = true;
                     break;
                 }
@@ -474,8 +532,10 @@ impl GdsLibrary {
             }
         }
 
-        if !seen_header || !seen_endlib {
-            return Err(GdsError::InvalidFormat("missing HEADER or ENDLIB".into()));
+        if !seen_header || !seen_units || !seen_endlib {
+            return Err(GdsError::InvalidFormat(
+                "missing HEADER, UNITS, or ENDLIB".into(),
+            ));
         }
         Ok(Self {
             name: lib_name,
@@ -501,12 +561,12 @@ fn read_record<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<(u16, &'a [u8]
 }
 
 fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElement, GdsError> {
-    let mut layer = 0_i16;
-    let mut datatype = 0_i16;
+    let mut layer: Option<i16> = None;
+    let mut datatype: Option<i16> = None;
     let mut width = 0_i32;
     let mut path_type = GdsPathType::Flush;
-    let mut sname = String::new();
-    let mut colrow = (1_i16, 1_i16);
+    let mut sname: Option<String> = None;
+    let mut colrow: Option<(i16, i16)> = None;
     let mut transform = GdsTransform::default();
     let mut points = Vec::new();
 
@@ -517,13 +577,13 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                 if payload.len() != 2 {
                     return Err(GdsError::InvalidFormat("LAYER must be 2 bytes".into()));
                 }
-                layer = i16::from_be_bytes([payload[0], payload[1]]);
+                layer = Some(i16::from_be_bytes([payload[0], payload[1]]));
             }
             REC_DATATYPE => {
                 if payload.len() != 2 {
                     return Err(GdsError::InvalidFormat("DATATYPE must be 2 bytes".into()));
                 }
-                datatype = i16::from_be_bytes([payload[0], payload[1]]);
+                datatype = Some(i16::from_be_bytes([payload[0], payload[1]]));
             }
             REC_WIDTH => {
                 if payload.len() != 4 {
@@ -536,22 +596,27 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                     return Err(GdsError::InvalidFormat("PATHTYPE must be 2 bytes".into()));
                 }
                 path_type = match i16::from_be_bytes([payload[0], payload[1]]) {
+                    0 => GdsPathType::Flush,
                     1 => GdsPathType::Round,
                     2 => GdsPathType::HalfWidthExtend,
-                    _ => GdsPathType::Flush,
+                    other => {
+                        return Err(GdsError::InvalidFormat(format!(
+                            "unsupported PATHTYPE {other}"
+                        )));
+                    }
                 };
             }
             REC_SNAME => {
-                sname = read_ascii(payload);
+                sname = Some(read_ascii(payload));
             }
             REC_COLROW => {
                 if payload.len() != 4 {
                     return Err(GdsError::InvalidFormat("COLROW must be 4 bytes".into()));
                 }
-                colrow = (
+                colrow = Some((
                     i16::from_be_bytes([payload[0], payload[1]]),
                     i16::from_be_bytes([payload[2], payload[3]]),
-                );
+                ));
             }
             REC_STRANS => {
                 if payload.len() != 2 {
@@ -599,9 +664,19 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
 
     match kind {
         REC_BOUNDARY => {
+            let layer = layer
+                .ok_or_else(|| GdsError::InvalidFormat("BOUNDARY missing LAYER record".into()))?;
+            let datatype = datatype.ok_or_else(|| {
+                GdsError::InvalidFormat("BOUNDARY missing DATATYPE record".into())
+            })?;
             if points.len() < 4 {
                 return Err(GdsError::InvalidFormat(
                     "BOUNDARY requires >= 4 XY points".into(),
+                ));
+            }
+            if points.first() != points.last() {
+                return Err(GdsError::InvalidFormat(
+                    "BOUNDARY ring must be closed (first XY point must equal last)".into(),
                 ));
             }
             Ok(GdsElement::Boundary {
@@ -611,6 +686,10 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
             })
         }
         REC_PATH => {
+            let layer =
+                layer.ok_or_else(|| GdsError::InvalidFormat("PATH missing LAYER record".into()))?;
+            let datatype = datatype
+                .ok_or_else(|| GdsError::InvalidFormat("PATH missing DATATYPE record".into()))?;
             if points.len() < 2 {
                 return Err(GdsError::InvalidFormat(
                     "PATH requires >= 2 XY points".into(),
@@ -626,19 +705,25 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
         }
         REC_SREF => {
             validate_transform(transform)?;
+            let cell_name =
+                sname.ok_or_else(|| GdsError::InvalidFormat("SREF missing SNAME record".into()))?;
             if points.len() != 1 {
                 return Err(GdsError::InvalidFormat(
                     "SREF requires exactly 1 XY origin point".into(),
                 ));
             }
             Ok(GdsElement::CellRef {
-                cell_name: sname,
+                cell_name,
                 origin: points[0],
                 transform,
             })
         }
         REC_AREF => {
             validate_transform(transform)?;
+            let cell_name =
+                sname.ok_or_else(|| GdsError::InvalidFormat("AREF missing SNAME record".into()))?;
+            let colrow = colrow
+                .ok_or_else(|| GdsError::InvalidFormat("AREF missing COLROW record".into()))?;
             if colrow.0 <= 0 || colrow.1 <= 0 {
                 return Err(GdsError::InvalidFormat(
                     "AREF columns and rows must be > 0".into(),
@@ -650,7 +735,7 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                 ));
             }
             Ok(GdsElement::ArrayRef {
-                cell_name: sname,
+                cell_name,
                 columns: colrow.0,
                 rows: colrow.1,
                 reference_points: [points[0], points[1], points[2]],
@@ -664,9 +749,9 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
 fn validate_transform(tr: GdsTransform) -> Result<(), GdsError> {
     let mag = tr.magnification.into_base();
     let ang = tr.angle.into_base();
-    if !(mag.is_finite() && mag > 0.0 && ang.is_finite()) {
+    if !(mag.is_finite() && mag > 0.0 && encode_ibm_real8(mag) != [0u8; 8] && ang.is_finite()) {
         return Err(GdsError::InvalidFormat(
-            "GdsTransform magnification must be finite and > 0, and angle must be finite".into(),
+            "GdsTransform magnification must be finite, > 0, and representable in IBM REAL8 (>= 16^-65), and angle must be finite".into(),
         ));
     }
     Ok(())

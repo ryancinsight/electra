@@ -595,7 +595,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         self.scratch_seen.0.clear();
         loop {
             let phase = match self.phases.phase(conduction) {
-                Err(CircuitError::Floating) => break,
+                Err(CircuitError::Floating | CircuitError::InterruptedCurrent) => break,
                 phase => phase?,
             };
             match self.fit(&phase, 1.) {
@@ -670,6 +670,10 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 }
                 let mut phase = match self.phases.phase(conduction) {
                     Err(CircuitError::Floating) => continue,
+                    Err(CircuitError::InterruptedCurrent) => {
+                        interrupted = true;
+                        continue;
+                    }
                     phase => phase?,
                 };
                 solved = true;
@@ -710,8 +714,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     conduction.copy_from(phase.conduction());
                     Ok(phase)
                 }
+                None if interrupted => Err(CircuitError::InterruptedCurrent),
                 None if !solved => Err(CircuitError::Floating),
-                None if interrupted || none => Err(CircuitError::InterruptedCurrent),
+                None if none => Err(CircuitError::InterruptedCurrent),
                 None => Err(CircuitError::Conduction),
             }
         })();

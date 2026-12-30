@@ -85,8 +85,7 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
             if ended {
                 return Err(late());
             }
-            aperture::consume(declaration, &mut lines, artifact)?;
-            rest = "";
+            rest = aperture::consume(declaration, &mut lines, artifact)?;
             continue;
         }
         let command = line.trim_start_matches('%');
@@ -584,5 +583,28 @@ mod tests {
         let summary = summarize(layer);
         assert_eq!(summary.profile_segment_count, 0);
         assert_eq!(summary.feature_count, 4);
+    }
+
+    #[test]
+    fn r11_4_macro_same_line_trailing_commands_and_spaced_var_assignment() {
+        let pad = parse(PAD_EXAMPLE, "single pad").unwrap();
+        // Same-line trailing Gerber commands after `%AM...*%` and spaces before `=` in `$1 = ...`.
+        for prefix in [
+            "%AMCircle*$1 = 0.5*1,1,$1,0,0*%%ADD10Circle*%",
+            "%AMCircle*$1\t= 2x0.25*1,1,$1,0,0*% %ADD10Circle*%",
+            "%AMCircle*1,1,0.5,0,0*%%AMRect*$1 = 1.0*21,1,$1,$1,0,0,0*%",
+        ] {
+            let valid = format!("{prefix}\n{PAD_EXAMPLE}");
+            assert_eq!(parse(&valid, "r11-4 macro").unwrap(), pad, "{prefix}");
+        }
+        // Same-line trailing feature command directly after `%AM...*%` must be parsed, not dropped!
+        let inline = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%AMPad*$1 = 0.5*1,1,$1,0,0*%%ADD10Pad*%%TO.P,U1,4*%%TO.N,Clk3*%D10*X5600000Y1200000D03*M02*\n";
+        assert_eq!(parse(inline, "r11-4 inline").unwrap(), pad);
+        // Space between `$` and variable index (`$ 1 = 0.5`) remains invalid.
+        let bad_var = format!("%AMBad*$ 1 = 0.5*1,1,$1,0,0*%\n{PAD_EXAMPLE}");
+        assert!(parse(&bad_var, "r11-4 bad var").is_err());
+        // Trailing malformed token after `%AM...*%` is still rejected.
+        let bad_trail = format!("%AMBad*1,1,0.5,0,0*%GARBAGE\n{PAD_EXAMPLE}");
+        assert!(parse(&bad_trail, "r11-4 bad trail").is_err());
     }
 }

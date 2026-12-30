@@ -79,41 +79,116 @@ fn read_text(path: &Path) -> Result<String, FabricationError> {
 }
 
 fn decimal_scaled(text: &str, scale: i64, artifact: &str) -> Result<i64, FabricationError> {
+    if scale <= 0 {
+        return Err(invalid(artifact, "decimal scale must be positive"));
+    }
     let negative = text.starts_with('-');
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if whole.is_empty()
+    let (whole, raw_fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if (whole.is_empty() && raw_fraction.is_empty())
         || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || !raw_fraction.bytes().all(|byte| byte.is_ascii_digit())
     {
         return Err(invalid(artifact, format!("invalid decimal `{text}`")));
     }
-    let whole = whole
-        .parse::<i64>()
-        .map_err(|_| invalid(artifact, format!("decimal out of range `{text}`")))?;
-    let digits = u32::try_from(fraction.len())
-        .map_err(|_| invalid(artifact, "decimal precision is too large"))?;
-    let divisor = 10_i64
-        .checked_pow(digits)
-        .ok_or_else(|| invalid(artifact, "decimal precision is too large"))?;
-    let fraction = if fraction.is_empty() {
-        0
+    let whole_trimmed = whole.trim_start_matches('0');
+    let whole_val = if whole_trimmed.is_empty() {
+        0_i128
     } else {
-        fraction
-            .parse::<i64>()
+        whole_trimmed
+            .parse::<i128>()
             .map_err(|_| invalid(artifact, format!("decimal out of range `{text}`")))?
     };
-    let numerator = whole
-        .checked_mul(divisor)
-        .and_then(|value| value.checked_add(fraction))
-        .and_then(|value| value.checked_mul(scale))
+    let whole_scaled = whole_val
+        .checked_mul(i128::from(scale))
         .ok_or_else(|| invalid(artifact, format!("decimal out of range `{text}`")))?;
-    if numerator % divisor != 0 {
-        return Err(invalid(
-            artifact,
-            format!("`{text}` is below the one-nanometre representation"),
-        ));
+
+    // Trim trailing fractional zeros so e.g. `100.00000000000` never overflows.
+    let fraction = raw_fraction.trim_end_matches('0');
+    let frac_scaled = if fraction.is_empty() {
+        0_i128
+    } else {
+        let mut rem_scale = i128::from(scale);
+        let mut rem_digits = fraction.len();
+        while rem_digits > 0 && rem_scale % 10 == 0 {
+            rem_scale /= 10;
+            rem_digits -= 1;
+        }
+        let frac_trimmed = fraction.trim_start_matches('0');
+        let frac_val = frac_trimmed.parse::<i128>().map_err(|_| {
+            invalid(
+                artifact,
+                format!("`{text}` is below the one-nanometre representation"),
+            )
+        })?;
+        let numerator = frac_val.checked_mul(rem_scale).ok_or_else(|| {
+            invalid(
+                artifact,
+                format!("`{text}` is below the one-nanometre representation"),
+            )
+        })?;
+        if rem_digits == 0 {
+            numerator
+        } else {
+            let divisor = u32::try_from(rem_digits)
+                .ok()
+                .and_then(|d| 10_i128.checked_pow(d))
+                .ok_or_else(|| {
+                    invalid(
+                        artifact,
+                        format!("`{text}` is below the one-nanometre representation"),
+                    )
+                })?;
+            if numerator % divisor != 0 {
+                return Err(invalid(
+                    artifact,
+                    format!("`{text}` is below the one-nanometre representation"),
+                ));
+            }
+            numerator / divisor
+        }
+    };
+
+    let total = whole_scaled
+        .checked_add(frac_scaled)
+        .ok_or_else(|| invalid(artifact, format!("decimal out of range `{text}`")))?;
+    let signed = if negative { -total } else { total };
+    i64::try_from(signed).map_err(|_| invalid(artifact, format!("decimal out of range `{text}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r11_6_decimal_scaled_trailing_zeros_and_leading_dot() {
+        // Trailing fractional zeros must not overflow i64.
+        assert_eq!(
+            decimal_scaled("100.00000000000", 1_000_000, "test").unwrap(),
+            100_000_000
+        );
+        assert_eq!(
+            decimal_scaled("12345.67890000000000000000", 1_000_000, "test").unwrap(),
+            12_345_678_900
+        );
+        // Leading-dot decimals are valid.
+        assert_eq!(decimal_scaled(".5", 1_000_000, "test").unwrap(), 500_000);
+        assert_eq!(decimal_scaled("-.25", 1_000_000, "test").unwrap(), -250_000);
+        assert_eq!(decimal_scaled("+.125", 1_000_000, "test").unwrap(), 125_000);
+        assert_eq!(
+            decimal_scaled(".00000000000", 1_000_000, "test").unwrap(),
+            0
+        );
+        // Degenerate or sub-nm values remain rejected.
+        for bad in [
+            "",
+            ".",
+            "-.",
+            "+.",
+            "0.0000001",
+            "100.000000000000000000001",
+        ] {
+            assert!(decimal_scaled(bad, 1_000_000, "test").is_err(), "{bad}");
+        }
     }
-    let value = numerator / divisor;
-    Ok(if negative { -value } else { value })
 }

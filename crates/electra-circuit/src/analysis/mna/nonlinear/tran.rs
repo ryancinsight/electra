@@ -1822,16 +1822,27 @@ fn run_from_open_state(
         }
     };
     let owed = course.follow(orig_circuit, spec, defaults, &mut take)?;
-    if let Some(at) = owed {
+    let back = if let Some(at) = owed {
         course
             .restart(at, longest, true)
             .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
         take(at, true, &mut course);
-    }
-    let volts = course.session.now.x.head[..init_volts.len()].to_vec();
+        course.resolved
+    } else {
+        false
+    };
+    let line = |second: f64, last: f64| {
+        if back { line_back(second, last) } else { last }
+    };
+    let volts: Vec<f64> = course.second[0]
+        .iter()
+        .zip(&course.volts[0])
+        .take(init_volts.len())
+        .map(|(&second, &last)| line(second, last))
+        .collect();
     let mut amperes = vec![0.; init_amperes.len()];
     for &part in &probes.parts {
-        amperes[part] = course.ampere(part);
+        amperes[part] = line(course.second[1][part], course.ampere(part));
     }
     let run = Transient {
         step: Time::from_base(longest),
