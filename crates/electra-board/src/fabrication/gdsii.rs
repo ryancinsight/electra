@@ -1046,6 +1046,11 @@ fn decode_ibm_real8_record(bytes: [u8; 8]) -> f64 {
 }
 
 /// Decode a GDSII IBM System/360 64-bit Excess-64 floating point number back to IEEE-754 `f64`.
+///
+/// Uses standard IEEE-754 round-to-nearest-even conversion from the 56-bit base-16 mantissa; in
+/// particular, the four largest finite REAL8 magnitudes (`0x7F/0xFF_FF_FF_FF_FF_FF_FF_FC..=FF`,
+/// mathematically strictly `< 16^63`) round to `±16^63` in `f64`. [`GdsLibrary::from_bytes`]
+/// clamps those payloads to `±(16^63).next_down()` so parsed libraries always re-serialize cleanly.
 #[must_use]
 pub fn decode_ibm_real8(bytes: [u8; 8]) -> f64 {
     if bytes == [0u8; 8] {

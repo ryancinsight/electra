@@ -706,3 +706,115 @@ fn r13_2_gdsii_ibm_real8_upper_boundary_roundtrip_and_rejection() {
     let parsed_min = GdsLibrary::from_bytes(&buf_min).expect("exact 16^-65 UNITS must parse");
     assert!(parsed_min.to_bytes().is_ok());
 }
+
+#[test]
+fn r13_2_gdsii_angle_constructors_and_power_of_16_boundaries() {
+    let limit = 16.0_f64.powi(63);
+    let min_real8 = 16.0_f64.powi(-65);
+
+    // 1. All 88 boundary values `16^63 * (1 - k * 2^-53)` (both signs) survive
+    //    `Angle::from_unit::<Degree>` -> `in_unit::<Degree>` -> double GDSII round-trip.
+    for k in 1..=88_u32 {
+        let v = limit * (1.0 - f64::from(k) * 2.0_f64.powi(-53));
+        for signed in [v, -v] {
+            let a = Angle::from_unit::<Degree>(signed);
+            let deg = a.in_unit::<Degree>();
+            assert!(
+                deg.abs() < limit,
+                "ANGLE degree round-trip overflowed to >= 16^63 at k={k}, signed={signed:e}, got deg={deg:e}"
+            );
+            let mut lib = GdsLibrary::new_nm("ANG");
+            let mut cell = GdsCell::new("TOP");
+            cell.elements.push(GdsElement::CellRef {
+                cell_name: "SUB".into(),
+                origin: (0, 0),
+                transform: GdsTransform {
+                    reflect_x: false,
+                    magnification: Dimensionless::from_base(1.0),
+                    angle: a,
+                },
+            });
+            lib.cells.push(cell);
+            let b1 = lib
+                .to_bytes()
+                .unwrap_or_else(|e| panic!("to_bytes failed at k={k} ({signed:e}): {e:?}"));
+            let p1 = GdsLibrary::from_bytes(&b1)
+                .unwrap_or_else(|e| panic!("from_bytes failed at k={k} ({signed:e}): {e:?}"));
+            let b2 = p1
+                .to_bytes()
+                .unwrap_or_else(|e| panic!("2nd to_bytes failed at k={k} ({signed:e}): {e:?}"));
+            assert!(GdsLibrary::from_bytes(&b2).is_ok());
+        }
+    }
+
+    // 2. Radian-constructed `Angle::from_base` immediately at and below `16^63 deg`:
+    //    accepts iff `in_unit::<Degree>().abs() < 16^63`, and every accepted library round-trips.
+    let max_rad = limit * (std::f64::consts::PI / 180.0);
+    let mut r = max_rad;
+    for step in 0..10 {
+        for sr in [r, -r] {
+            let a = Angle::from_base(sr);
+            let deg = a.in_unit::<Degree>();
+            let mut lib = GdsLibrary::new_nm("RAD");
+            let mut cell = GdsCell::new("TOP");
+            cell.elements.push(GdsElement::CellRef {
+                cell_name: "SUB".into(),
+                origin: (0, 0),
+                transform: GdsTransform {
+                    reflect_x: false,
+                    magnification: Dimensionless::from_base(1.0),
+                    angle: a,
+                },
+            });
+            lib.cells.push(cell);
+            let res = lib.to_bytes();
+            assert_eq!(res.is_ok(), deg.abs() < limit);
+            if let Ok(b) = res {
+                let p = GdsLibrary::from_bytes(&b).expect("valid rad angle must parse back");
+                assert!(
+                    p.to_bytes().is_ok(),
+                    "parsed valid rad angle must re-encode at step={step} sr={sr:e}"
+                );
+            }
+        }
+        r = r.next_down();
+    }
+
+    // 3. Bit-exact `encode_ibm_real8`/`decode_ibm_real8` round-trip around every power of 16
+    //    in `[16^-65, 16^63)`.
+    for e in -65..=63_i32 {
+        let p = 16.0_f64.powi(e);
+        let mut v = p;
+        for step in 0..100 {
+            if (min_real8..limit).contains(&v) {
+                let enc = encode_ibm_real8(v);
+                assert_ne!(
+                    enc, [0u8; 8],
+                    "underflowed valid v={v:e} near 16^{e} step={step}"
+                );
+                let dec = decode_ibm_real8(enc);
+                assert_eq!(
+                    dec, v,
+                    "roundtrip mismatch at e={e} step={step} v={v:e} dec={dec:e}"
+                );
+            }
+            v = v.next_down();
+        }
+        let mut v = p;
+        for step in 0..10 {
+            if (min_real8..limit).contains(&v) {
+                let enc = encode_ibm_real8(v);
+                assert_ne!(
+                    enc, [0u8; 8],
+                    "underflowed valid v={v:e} above 16^{e} step={step}"
+                );
+                let dec = decode_ibm_real8(enc);
+                assert_eq!(
+                    dec, v,
+                    "roundtrip mismatch above e={e} step={step} v={v:e} dec={dec:e}"
+                );
+            }
+            v = v.next_up();
+        }
+    }
+}
