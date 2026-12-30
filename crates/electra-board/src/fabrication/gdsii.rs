@@ -506,12 +506,12 @@ impl GdsLibrary {
                     if payload.len() != 16 {
                         return Err(GdsError::InvalidFormat("UNITS must be 16 bytes".into()));
                     }
-                    dbu_user = decode_ibm_real8(payload[0..8].try_into().unwrap());
-                    dbu_m = decode_ibm_real8(payload[8..16].try_into().unwrap());
-                    if !(dbu_user.is_finite() && dbu_user > 0.0 && dbu_m.is_finite() && dbu_m > 0.0)
-                    {
+                    dbu_user = decode_ibm_real8_record(payload[0..8].try_into().unwrap());
+                    dbu_m = decode_ibm_real8_record(payload[8..16].try_into().unwrap());
+                    if !(is_positive_ibm_real8(dbu_user) && is_positive_ibm_real8(dbu_m)) {
                         return Err(GdsError::InvalidFormat(
-                            "UNITS values must be positive and finite".into(),
+                            "UNITS values must be positive, finite, and representable in IBM REAL8 (16^-65 <= v < 16^63)"
+                                .into(),
                         ));
                     }
                     seen_units = true;
@@ -730,7 +730,7 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                     return Err(GdsError::InvalidFormat("MAG must be 8 bytes".into()));
                 }
                 transform.magnification =
-                    Dimensionless::from_base(decode_ibm_real8(payload.try_into().unwrap()));
+                    Dimensionless::from_base(decode_ibm_real8_record(payload.try_into().unwrap()));
                 seen_mag = true;
             }
             REC_ANGLE => {
@@ -740,8 +740,9 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                 if payload.len() != 8 {
                     return Err(GdsError::InvalidFormat("ANGLE must be 8 bytes".into()));
                 }
-                transform.angle =
-                    Angle::from_unit::<Degree>(decode_ibm_real8(payload.try_into().unwrap()));
+                transform.angle = Angle::from_unit::<Degree>(decode_ibm_real8_record(
+                    payload.try_into().unwrap(),
+                ));
                 seen_angle = true;
             }
             REC_XY => {
@@ -983,10 +984,13 @@ pub fn encode_ibm_real8(value: f64) -> [u8; 8] {
     // Base-16 exponent e such that 1/16 <= abs_v / 16^e < 1:
     let mut exp16 = (abs_v.log2() / 4.0).floor() as i32 + 1;
     // IBM Excess-64 biased exponent range is [0, 127] => exp16 in [-64, 63].
+    // Allow `exp16 == 64` into normalization because `abs_v.log2()` rounds up to `252.0`
+    // for the 88 largest `f64` values strictly below `16^63`, which normalize back down to
+    // `exp16 == 63`. Genuine overflows (`>= 16^63`) saturate after normalization.
     if exp16 < -64 {
         return [0u8; 8];
     }
-    if exp16 > 63 {
+    if exp16 > 64 {
         return [sign | 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
     }
     abs_v *= 16.0_f64.powi(-exp16);
@@ -1025,6 +1029,20 @@ pub fn encode_ibm_real8(value: f64) -> [u8; 8] {
     out[6] = ((frac >> 8) & 0xFF) as u8;
     out[7] = (frac & 0xFF) as u8;
     out
+}
+
+/// Decode an IBM REAL8 GDSII record payload, clamping the four largest 56-bit mantissas
+/// (`0x7F/0xFF_FF_FF_FF_FF_FF_FF_FC..=FF`, mathematically `< 16^63` but rounding up to `±16^63`
+/// in IEEE-754 `f64`) to the largest `f64` strictly below `16^63` so valid parsed records can
+/// always be re-serialized by [`GdsLibrary::to_bytes`].
+fn decode_ibm_real8_record(bytes: [u8; 8]) -> f64 {
+    let val = decode_ibm_real8(bytes);
+    let limit = 16.0_f64.powi(63);
+    if val.abs() >= limit {
+        val.signum() * limit.next_down()
+    } else {
+        val
+    }
 }
 
 /// Decode a GDSII IBM System/360 64-bit Excess-64 floating point number back to IEEE-754 `f64`.

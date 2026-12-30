@@ -8,9 +8,10 @@
 //!   `to_bytes` `< 16^-65` `UNITS`/`MAG` rejection, and strict `from_bytes` validation.
 
 use aequitas::systems::si::quantities::{Angle, Dimensionless, Length};
+use aequitas::systems::si::units::Degree;
 use electra_board::board::{Board, LayerId, NetClassKind, Track, Via, ViaKind, Zone, ZoneFill};
 use electra_board::fabrication::gdsii::{
-    GdsCell, GdsElement, GdsLibrary, GdsTransform, encode_ibm_real8,
+    GdsCell, GdsElement, GdsLibrary, GdsTransform, decode_ibm_real8, encode_ibm_real8,
 };
 use electra_board::fabrication::{inspect_excellon, inspect_gerber, inspect_placement};
 use electra_board::geom::{GridSpec, Nm, Point};
@@ -506,4 +507,202 @@ fn r11_8_gdsii_from_bytes_strict_validation() {
         .is_err(),
         "non-empty ENDEL payload"
     );
+}
+
+#[test]
+fn r13_2_gdsii_ibm_real8_upper_boundary_roundtrip_and_rejection() {
+    let limit = 16.0_f64.powi(63);
+    let max_f64 = limit * (1.0 - 2.0_f64.powi(-53));
+    let k88_f64 = limit * (1.0 - 88.0 * 2.0_f64.powi(-53));
+    assert_eq!(max_f64, limit.next_down());
+
+    // 1. All 88 valid `f64` values in `[16^63 * (1 - 88 * 2^-53), 16^63)` (both signs) must
+    //    encode without saturating to `0x7F_FF_FF_FF_FF_FF_FF_FF` and round-trip bit-exactly.
+    for k in 1..=88_u32 {
+        let v = limit * (1.0 - f64::from(k) * 2.0_f64.powi(-53));
+        assert!(v < limit);
+        for signed in [v, -v] {
+            let enc = encode_ibm_real8(signed);
+            assert_ne!(
+                enc,
+                [
+                    if signed.is_sign_negative() {
+                        0xFF
+                    } else {
+                        0x7F
+                    },
+                    0xFF,
+                    0xFF,
+                    0xFF,
+                    0xFF,
+                    0xFF,
+                    0xFF,
+                    0xFF
+                ],
+                "valid value k={k} ({signed:e}) must not saturate to max REAL8"
+            );
+            let dec = decode_ibm_real8(enc);
+            assert_eq!(
+                dec, signed,
+                "IBM REAL8 round-trip failed for k={k} ({signed:e})"
+            );
+            assert!(dec.abs() < limit);
+        }
+    }
+
+    // 2. Round-trip `16^63 * (1 - 2^-53)` and `16^63 * (1 - 88 * 2^-53)` through
+    //    `to_bytes` -> `from_bytes` -> `to_bytes` -> `from_bytes` in UNITS, MAG, and ANGLE.
+    for edge in [max_f64, k88_f64] {
+        for ang_sign in [1.0, -1.0] {
+            let mut lib = GdsLibrary::new_nm("EDGE");
+            lib.dbu_in_user_units = edge;
+            lib.dbu = Length::from_base(edge);
+            let mut cell = GdsCell::new("TOP");
+            cell.elements.push(GdsElement::CellRef {
+                cell_name: "SUB".into(),
+                origin: (0, 0),
+                transform: GdsTransform {
+                    reflect_x: false,
+                    magnification: Dimensionless::from_base(edge),
+                    angle: Angle::from_unit::<Degree>(ang_sign * edge),
+                },
+            });
+            lib.cells.push(cell);
+
+            let bytes1 = lib
+                .to_bytes()
+                .expect("valid top-of-range library must encode");
+            let parsed1 =
+                GdsLibrary::from_bytes(&bytes1).expect("encoded top-of-range library must decode");
+            assert_eq!(parsed1.dbu_in_user_units, edge);
+            assert_eq!(parsed1.dbu.into_base(), edge);
+            let GdsElement::CellRef { transform, .. } = &parsed1.cells[0].elements[0] else {
+                panic!("expected CellRef");
+            };
+            assert_eq!(transform.magnification.into_base(), edge);
+            assert!(transform.angle.in_unit::<Degree>().abs() < limit);
+
+            // Second round-trip must also succeed cleanly (no saturation drift to `16^63`).
+            let bytes2 = parsed1
+                .to_bytes()
+                .expect("re-encoding parsed top-of-range library must succeed");
+            let parsed2 = GdsLibrary::from_bytes(&bytes2)
+                .expect("re-decoding top-of-range library must succeed");
+            assert_eq!(parsed2.dbu_in_user_units, edge);
+            assert_eq!(parsed2.dbu.into_base(), edge);
+        }
+    }
+
+    // 3. Genuine `16^63` (and `-16^63` for ANGLE) must be rejected by `to_bytes()`.
+    let mut bad_user = GdsLibrary::new_nm("BAD_USER");
+    bad_user.dbu_in_user_units = limit;
+    assert!(
+        bad_user.to_bytes().is_err(),
+        "UNITS user == 16^63 must fail"
+    );
+
+    let mut bad_dbu = GdsLibrary::new_nm("BAD_DBU");
+    bad_dbu.dbu = Length::from_base(limit);
+    assert!(bad_dbu.to_bytes().is_err(), "UNITS dbu == 16^63 must fail");
+
+    let mut bad_mag = GdsLibrary::new_nm("BAD_MAG");
+    let mut cell = GdsCell::new("TOP");
+    cell.elements.push(GdsElement::CellRef {
+        cell_name: "SUB".into(),
+        origin: (0, 0),
+        transform: GdsTransform {
+            reflect_x: false,
+            magnification: Dimensionless::from_base(limit),
+            angle: Angle::default(),
+        },
+    });
+    bad_mag.cells.push(cell);
+    assert!(bad_mag.to_bytes().is_err(), "MAG == 16^63 must fail");
+
+    for bad_deg in [limit, -limit] {
+        let mut bad_ang = GdsLibrary::new_nm("BAD_ANG");
+        let mut cell = GdsCell::new("TOP");
+        cell.elements.push(GdsElement::CellRef {
+            cell_name: "SUB".into(),
+            origin: (0, 0),
+            transform: GdsTransform {
+                reflect_x: false,
+                magnification: Dimensionless::from_base(1.0),
+                angle: Angle::from_unit::<Degree>(bad_deg),
+            },
+        });
+        bad_ang.cells.push(cell);
+        assert!(
+            bad_ang.to_bytes().is_err(),
+            "ANGLE == {bad_deg:e} must fail"
+        );
+    }
+
+    // 4. Legal raw maximum-mantissa IBM REAL8 payloads (`0x7F_FF_FF_FF_FF_FF_FF_FC..=FF`,
+    //    mathematically strictly `< 16^63`) must parse cleanly in UNITS, MAG, and ANGLE
+    //    (and negative `0xFF_..._FC..=FF` in ANGLE) and re-serialize via `to_bytes()`.
+    let ts24 = [0u8; 24];
+    let xy_1 = [0u8; 8];
+    for last_byte in 0xFC..=0xFF_u8 {
+        let pos_max = [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, last_byte];
+        let neg_max = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, last_byte];
+
+        for ang_raw in [pos_max, neg_max] {
+            let mut units_raw = [0u8; 16];
+            units_raw[0..8].copy_from_slice(&pos_max);
+            units_raw[8..16].copy_from_slice(&pos_max);
+
+            let mut buf = Vec::new();
+            push_rec(&mut buf, 0x0002, &600_i16.to_be_bytes());
+            push_rec(&mut buf, 0x0102, &ts24);
+            push_rec(&mut buf, 0x0206, b"MAX\0");
+            push_rec(&mut buf, 0x0305, &units_raw);
+            push_rec(&mut buf, 0x0502, &ts24);
+            push_rec(&mut buf, 0x0606, b"TOP\0");
+            push_rec(&mut buf, 0x0A00, &[]); // SREF
+            push_rec(&mut buf, 0x1206, b"SUB\0");
+            push_rec(&mut buf, 0x1A01, &0_u16.to_be_bytes());
+            push_rec(&mut buf, 0x1B05, &pos_max); // MAG
+            push_rec(&mut buf, 0x1C05, &ang_raw); // ANGLE
+            push_rec(&mut buf, 0x1003, &xy_1);
+            push_rec(&mut buf, 0x1100, &[]);
+            push_rec(&mut buf, 0x0700, &[]);
+            push_rec(&mut buf, 0x0400, &[]);
+
+            let parsed = GdsLibrary::from_bytes(&buf)
+                .expect("legal raw max-mantissa IBM REAL8 payload must parse");
+            assert_eq!(parsed.dbu_in_user_units, max_f64);
+            assert_eq!(parsed.dbu.into_base(), max_f64);
+            let reencoded = parsed
+                .to_bytes()
+                .expect("parsed legal max-mantissa library must re-serialize cleanly");
+            assert!(GdsLibrary::from_bytes(&reencoded).is_ok());
+        }
+    }
+
+    // 5. `REC_UNITS` consistency between `from_bytes` and `to_bytes`: unnormalized sub-`16^-65`
+    //    payload is rejected by `from_bytes` just like `to_bytes`, while `16^-65` succeeds.
+    let sub_min = [0x00, 0x01, 0, 0, 0, 0, 0, 0]; // 16^-66 < 16^-65
+    let exact_min = [0x00, 0x10, 0, 0, 0, 0, 0, 0]; // 16^-65
+    let mut sub_units = [0u8; 16];
+    sub_units[0..8].copy_from_slice(&sub_min);
+    sub_units[8..16].copy_from_slice(&exact_min);
+    let mut buf_sub = Vec::new();
+    push_rec(&mut buf_sub, 0x0002, &600_i16.to_be_bytes());
+    push_rec(&mut buf_sub, 0x0305, &sub_units);
+    push_rec(&mut buf_sub, 0x0400, &[]);
+    assert!(
+        GdsLibrary::from_bytes(&buf_sub).is_err(),
+        "unnormalized sub-16^-65 UNITS must be rejected by from_bytes for to_bytes consistency"
+    );
+
+    let mut min_units = [0u8; 16];
+    min_units[0..8].copy_from_slice(&exact_min);
+    min_units[8..16].copy_from_slice(&exact_min);
+    let mut buf_min = Vec::new();
+    push_rec(&mut buf_min, 0x0002, &600_i16.to_be_bytes());
+    push_rec(&mut buf_min, 0x0305, &min_units);
+    push_rec(&mut buf_min, 0x0400, &[]);
+    let parsed_min = GdsLibrary::from_bytes(&buf_min).expect("exact 16^-65 UNITS must parse");
+    assert!(parsed_min.to_bytes().is_ok());
 }
