@@ -298,6 +298,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     .into(),
             ));
         }
+        if !self.nports.is_empty() {
+            return Err(NonlinearError::Source(
+                "small-signal TF/SENS/DISTO analysis does not yet support Touchstone n-port elements"
+                    .into(),
+            ));
+        }
         let dim = self.units[0].len() - 1;
         let mut pattern = Pattern::new(dim, |add| {
             for st in &self.stamps {
@@ -354,6 +360,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         if !self.tlines.is_empty() {
             return Err(NonlinearError::Source(
                 "small-signal AC SENS/DISTO analysis does not yet support distributed transmission lines"
+                    .into(),
+            ));
+        }
+        if !self.nports.is_empty() {
+            return Err(NonlinearError::Source(
+                "small-signal AC SENS/DISTO analysis does not yet support Touchstone n-port elements"
                     .into(),
             ));
         }

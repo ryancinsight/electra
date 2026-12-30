@@ -675,6 +675,11 @@ pub(in crate::analysis::mna::nonlinear) fn run(
             "shooting PSS does not yet support distributed transmission lines".into(),
         ));
     }
+    if !net.net.nports.is_empty() {
+        return Err(NonlinearError::Source(
+            "shooting PSS does not yet support Touchstone n-port elements".into(),
+        ));
+    }
     let period = spec.period.into_base();
     let tolerance = spec.tolerance.into_base();
     if !(period.is_finite()
@@ -720,6 +725,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let course = Integrator::new(
         &open,
         stores,
+        Vec::new(),
         Vec::new(),
         waves,
         state,

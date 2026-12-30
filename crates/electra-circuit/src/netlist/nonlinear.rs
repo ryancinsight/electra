@@ -19,8 +19,9 @@ use crate::analysis::mna::nonlinear::{
     HarmonicBalanceSpec, InitialConditions, LosslessLineSpec, NewtonOptions, NoiseSpec,
     NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
     SensitivityResult, SensitivitySpec, ShootingResult, ShootingSpec, SmallSignal,
-    SmallSignalOutput, SmallSignalPoint, TransferFunctionResult, TransferFunctionSpec,
-    TransientAccuracy, TransmissionLine, TwoToneHbPoint, TwoToneHbSpec,
+    SmallSignalOutput, SmallSignalPoint, TouchstoneDcPolicy, TouchstoneNPortSpec,
+    TransferFunctionResult, TransferFunctionSpec, TransientAccuracy, TransmissionLine,
+    TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{
     Bipolar, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, ThermodynamicTemperature,
@@ -79,6 +80,11 @@ enum DeviceSpec {
         name: String,
         nodes: [String; 4],
         line: TransmissionLine,
+    },
+    TouchstoneNPort {
+        name: String,
+        ports: Vec<[String; 2]>,
+        spec: TouchstoneNPortSpec,
     },
 }
 
@@ -248,9 +254,9 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             found |= is(&[
                 ".model", ".options", ".option", ".temp", ".ac", ".noise", ".pz", ".tf", ".sens",
                 ".disto", ".ic",
-            ]) || head
-                .starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o'])
-                || computes(card);
+            ]) || head.starts_with([
+                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
+            ]) || computes(card);
         }
     }
     found
@@ -645,6 +651,41 @@ fn tighten(card: &str) -> String {
     parts.join("=")
 }
 
+/// Split whitespace-separated tokens while preserving single- or double-quoted spans
+/// (for Touchstone `file="path with spaces.s2p"` arguments).
+fn split_quoted_tokens(text: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) => {
+                current.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            None if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quoted string".into());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
 /// Excitations (`AC`, `DISTOF1`, `DISTOF2`) of a V or I card.
 struct SourceExcitations {
     ac: Option<AcExcitation>,
@@ -698,6 +739,7 @@ struct Device {
 /// Parts of the flat deck.
 #[derive(Default)]
 struct Parts {
+    base_dir: Option<PathBuf>,
     models: HashMap<String, Card>,
     devices: Vec<Device>,
     behavioral: Vec<DeviceSpec>,
@@ -813,6 +855,15 @@ impl Parts {
         let first = &trimmed[..first_end];
         if first.starts_with(['X', 'x']) {
             return self.instance(scope, origin, first, &trimmed[first_end..], depth);
+        }
+        if first.starts_with(['S', 's']) {
+            let name = scope.part(first);
+            if !self.names.insert(name.to_ascii_lowercase()) {
+                return Err(err(format!("duplicate element name '{name}'")));
+            }
+            return self
+                .touchstone_card(scope, origin, &name, &trimmed[first_end..])
+                .map_err(|e| err(format!("{name}: {e}")));
         }
         // The braces of a B source belong to its expression.
         let card = if trimmed.starts_with(['B', 'b']) {
@@ -993,6 +1044,126 @@ impl Parts {
         Ok(())
     }
 
+    /// Parse a measured Touchstone N-port card:
+    /// `Sname p1+ p1- [p2+ p2- ... pN+ pN-] file="path.sNp" [z0=50] [dc=strict|fit] [order=N]`.
+    fn touchstone_card(
+        &mut self,
+        scope: &Scope<'_, '_>,
+        origin: &Origin,
+        name: &str,
+        tail: &str,
+    ) -> Result<(), String> {
+        let tokens = split_quoted_tokens(&tighten(tail))?;
+        let mut raw_nodes = Vec::new();
+        let mut kv_start = tokens.len();
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok.contains('=') {
+                kv_start = idx;
+                break;
+            }
+            raw_nodes.push(tok.as_str());
+        }
+        if raw_nodes.len() < 2 || raw_nodes.len() % 2 != 0 {
+            return Err(
+                "expected Sname p1+ p1- [p2+ p2- ...] file=\"path.sNp\" [z0=50] [dc=strict|fit] [order=N]"
+                    .into(),
+            );
+        }
+        let ports: Vec<[String; 2]> = raw_nodes
+            .chunks_exact(2)
+            .map(|pair| {
+                [
+                    self.node(scope, origin, pair[0]),
+                    self.node(scope, origin, pair[1]),
+                ]
+            })
+            .collect();
+        let mut file_path: Option<String> = None;
+        let mut z0: Option<ElectricalImpedance> = None;
+        let mut dc_policy: Option<TouchstoneDcPolicy> = None;
+        let mut order: Option<usize> = None;
+        for tok in &tokens[kv_start..] {
+            let (k, v) = tok
+                .split_once('=')
+                .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                .ok_or_else(|| format!("expected key=value, got '{tok}'"))?;
+            match k.to_ascii_lowercase().as_str() {
+                "file" => {
+                    if file_path.is_some() {
+                        return Err("duplicate parameter 'file'".into());
+                    }
+                    let stripped = v
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(v);
+                    if stripped.is_empty() {
+                        return Err("file path must not be empty".into());
+                    }
+                    file_path = Some(stripped.to_owned());
+                }
+                "z0" | "zo" | "r0" => {
+                    if z0.is_some() {
+                        return Err("duplicate parameter 'z0'".into());
+                    }
+                    let val = scope.params.eval_token(v)?;
+                    if !(val.is_finite() && val > 0.0) {
+                        return Err("z0 must be finite and positive".into());
+                    }
+                    z0 = Some(ElectricalImpedance::from_base(val));
+                }
+                "dc" => {
+                    if dc_policy.is_some() {
+                        return Err("duplicate parameter 'dc'".into());
+                    }
+                    dc_policy = Some(match v.to_ascii_lowercase().as_str() {
+                        "strict" => TouchstoneDcPolicy::RequireDcPoint,
+                        "fit" => TouchstoneDcPolicy::FromRationalFit,
+                        other => {
+                            return Err(format!(
+                                "unsupported dc policy '{other}' (expected 'strict' or 'fit')"
+                            ));
+                        }
+                    });
+                }
+                "order" => {
+                    if order.is_some() {
+                        return Err("duplicate parameter 'order'".into());
+                    }
+                    let val = scope.params.eval_token(v)?;
+                    if !(val.is_finite() && val >= 1.0 && (val - val.round()).abs() < 1e-9) {
+                        return Err("order must be a positive integer".into());
+                    }
+                    order = Some(val.round() as usize);
+                }
+                other => return Err(format!("parameter '{other}' is not supported on S card")),
+            }
+        }
+        let raw_file = file_path.ok_or("S card requires file=\"path.sNp\"")?;
+        let candidate = PathBuf::from(&raw_file);
+        let resolved = if candidate.is_relative()
+            && let Some(dir) = &self.base_dir
+        {
+            dir.join(candidate)
+        } else {
+            candidate
+        };
+        let mut spec = TouchstoneNPortSpec::parse_file(&resolved, ports.len(), z0)
+            .map_err(|e| e.to_string())?;
+        if let Some(policy) = dc_policy {
+            spec = spec.with_dc_policy(policy);
+        }
+        if let Some(ord) = order {
+            spec = spec.with_fit_order(ord).map_err(|e| e.to_string())?;
+        }
+        self.behavioral.push(DeviceSpec::TouchstoneNPort {
+            name: name.into(),
+            ports,
+            spec,
+        });
+        Ok(())
+    }
+
     /// Place an instance `Xname node ... subcircuit [name=value ...]`.
     fn instance(
         &mut self,
@@ -1102,7 +1273,10 @@ impl NonlinearDeck {
             &mut lines,
         )?;
         let (lines, definitions) = define(lines)?;
-        let mut parts = Parts::default();
+        let mut parts = Parts {
+            base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
+            ..Parts::default()
+        };
         let given = overrides.given()?;
         let mut own = HashSet::new();
         for Line { origin, text } in &lines {
@@ -1641,6 +1815,13 @@ impl NonlinearDeck {
                         [&nodes[0], &nodes[1], &nodes[2], &nodes[3]],
                         *line,
                     )?;
+                }
+                DeviceSpec::TouchstoneNPort { name, ports, spec } => {
+                    let port_refs: Vec<(&str, &str)> = ports
+                        .iter()
+                        .map(|[p, m]| (p.as_str(), m.as_str()))
+                        .collect();
+                    net.touchstone_nport(name, &port_refs, spec.clone())?;
                 }
             }
         }

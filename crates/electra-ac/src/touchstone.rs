@@ -1311,35 +1311,32 @@ impl TouchstoneNP {
         writeln!(out, "[End]")
     }
 
+    /// Largest singular value of `S(f)` across all tabulated frequencies and the frequency
+    /// where it occurs (`None` if empty or non-finite).
+    #[must_use]
+    pub fn max_singular_value(&self) -> Option<(f64, Frequency)> {
+        let n = self.ports;
+        let mut worst: Option<(f64, Frequency)> = None;
+        for &(freq, ref s) in &self.points {
+            if !finite(s) {
+                return None;
+            }
+            let sv = matrix_max_singular_value(n, s);
+            if !sv.is_finite() {
+                return None;
+            }
+            if worst.is_none_or(|(best, _)| sv > best) {
+                worst = Some((sv, freq));
+            }
+        }
+        worst
+    }
+
     /// True if the largest singular value of `S(f)` is at most `1 + tol` at every frequency.
     #[must_use]
     pub fn is_passive(&self, tol: f64) -> bool {
-        let limit_sq = (1. + tol.max(0.)).powi(2);
-        let n = self.ports;
-        self.points.iter().all(|(_, s)| {
-            if !finite(s) {
-                return false;
-            }
-            // Form real symmetric 2N x 2N matrix representing Hermitian S^H S.
-            let m = 2 * n;
-            let mut h = vec![0.; m * m];
-            for i in 0..n {
-                for j in 0..n {
-                    let mut sum = Complex64::new(0., 0.);
-                    for k in 0..n {
-                        let sik = s[k * n + i];
-                        let skj = s[k * n + j];
-                        sum += Complex64::new(sik.re, -sik.im) * skj;
-                    }
-                    h[i * m + j] = sum.re;
-                    h[(i + n) * m + (j + n)] = sum.re;
-                    h[i * m + (j + n)] = -sum.im;
-                    h[(i + n) * m + j] = sum.im;
-                }
-            }
-            let max_eig = jacobi_max_eigenvalue(m, &mut h);
-            max_eig <= limit_sq
-        })
+        let limit = 1. + tol.max(0.);
+        self.points.is_empty() || self.max_singular_value().is_some_and(|(sv, _)| sv <= limit)
     }
 
     /// Maximum reciprocity mismatch `|S_ij - S_ji|` across all `i < j` and all frequencies.
@@ -1639,6 +1636,31 @@ fn solve_complex_multi(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Op
         }
     }
     Some(())
+}
+
+/// Largest singular value `σ_max(S)` of an `n × n` complex matrix via cyclic Jacobi
+/// eigendecomposition of the real symmetric `2n × 2n` representation of `S^H S`.
+pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
+    if n == 0 || s.len() != n * n || !finite(s) {
+        return f64::NAN;
+    }
+    let m = 2 * n;
+    let mut h = vec![0.; m * m];
+    for i in 0..n {
+        for j in 0..n {
+            let mut sum = Complex64::new(0., 0.);
+            for k in 0..n {
+                let sik = s[k * n + i];
+                let skj = s[k * n + j];
+                sum += Complex64::new(sik.re, -sik.im) * skj;
+            }
+            h[i * m + j] = sum.re;
+            h[(i + n) * m + (j + n)] = sum.re;
+            h[i * m + (j + n)] = -sum.im;
+            h[(i + n) * m + j] = sum.im;
+        }
+    }
+    jacobi_max_eigenvalue(m, &mut h).max(0.0).sqrt()
 }
 
 /// Cyclic Jacobi eigensolver returning the largest eigenvalue of a real symmetric `n × n` matrix.

@@ -1,5 +1,6 @@
 //! Connection of devices to the nodes of a linear circuit.
 use super::device::Model;
+use super::nport::{PlacedNPort, TouchstoneNPortSpec, stamp_nport_wave_block};
 use super::solve::Session;
 use super::tline::{PlacedLine, TransmissionLine};
 use super::{
@@ -62,6 +63,7 @@ pub(super) struct Network<'m, D, P> {
     pub power_mosfets: Vec<Placed<P, 3>>,
     pub behaviorals: Vec<PlacedBehavioral>,
     pub(crate) tlines: Vec<PlacedLine>,
+    pub(crate) nports: Vec<PlacedNPort>,
 }
 
 /// Network whose models solve their series resistances themselves. This is the quickest way
@@ -81,6 +83,7 @@ impl<D, P> Network<'_, D, P> {
             && self.power_mosfets.is_empty()
             && self.behaviorals.is_empty()
             && self.tlines.is_empty()
+            && self.nports.is_empty()
     }
 
     /// Node behind a lead resistance, or the outer node without one.
@@ -123,6 +126,13 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(self.tlines.iter().flat_map(|t| {
                 let [a, b, c, d] = t.nodes;
                 [[a, b], [c, d], [a, c]]
+            }))
+            .chain(self.nports.iter().flat_map(|np| {
+                let aux_paths = np.aux_nodes.iter().map(|&w| [w, 0]);
+                let port_paths = np.ports.iter().copied();
+                let first_p = np.ports.first().map_or(0, |p| p[0]);
+                let inter_port = np.ports.iter().skip(1).map(move |p| [first_p, p[0]]);
+                aux_paths.chain(port_paths).chain(inter_port)
             }))
             .collect()
     }
@@ -179,6 +189,7 @@ impl<'m> Closed<'m> {
                 .map(|b| PlacedBehavioral { at: 0, ..b.clone() })
                 .collect(),
             tlines: self.tlines.clone(),
+            nports: self.nports.clone(),
         };
         let mut volts = volts.to_vec();
         for (d, ideal_name) in self.diodes.iter().zip(&self.ideal_diode_names) {
@@ -321,6 +332,43 @@ pub(crate) fn strip_tline_dc_placeholders(circuit: &mut Circuit, tlines: &[Place
     }
 }
 
+/// Replace all Touchstone N-port DC wave-variable placeholder parts in `circuit` with 0 A
+/// no-ops and tie their auxiliary wave nodes to ground through 1 Ω dummies so [`SmallSignal`]
+/// can stamp exact tabulated frequency-domain scattering equations without shifting part indices.
+pub(crate) fn strip_nport_dc_placeholders(circuit: &mut Circuit, nports: &[PlacedNPort]) {
+    if nports.is_empty() {
+        return;
+    }
+    for np in nports {
+        for &idx in &np.dc_parts {
+            if idx < circuit.parts.len() {
+                if let Element::Controlled(law_idx) = circuit.parts[idx].element {
+                    circuit.controlled[law_idx] =
+                        Controlled::Transconductance([0, 0], crate::ElectricConductance::default());
+                }
+                circuit.parts[idx].element = Element::Current {
+                    amperes: ElectricCurrent::default(),
+                };
+            }
+        }
+        for &aux in &np.aux_nodes {
+            let branch = circuit.branches.len();
+            circuit.branches.push(Resistor {
+                from: aux,
+                to: 0,
+                conductance: crate::ElectricConductance::from_base(1.0),
+            });
+            circuit.part_names.push("", "");
+            circuit.parts.push(Part {
+                positive: aux,
+                negative: 0,
+                element: Element::Resistor { branch },
+                waveform: None,
+            });
+        }
+    }
+}
+
 /// Linear circuit with semiconductor devices.
 ///
 /// The devices borrow their models, so many of them can share one. Terminals connect to
@@ -357,6 +405,7 @@ impl<'m> NonlinearCircuit<'m> {
                 power_mosfets: Vec::new(),
                 behaviorals: Vec::new(),
                 tlines: Vec::new(),
+                nports: Vec::new(),
             },
         }
     }
@@ -424,6 +473,7 @@ impl<'m> NonlinearCircuit<'m> {
                 power_mosfets: self.net.power_mosfets.clone(),
                 behaviorals: self.net.behaviorals.clone(),
                 tlines: self.net.tlines.clone(),
+                nports: self.net.nports.clone(),
             },
             nodes: self.nodes.clone(),
             labels: self.labels.clone(),
@@ -856,6 +906,50 @@ impl<'m> NonlinearCircuit<'m> {
             dc_series_is_voltage,
             dc_series_r: r_series,
             dc_shunt_g: g_shunt,
+        });
+        Ok(())
+    }
+
+    /// Connect a measured passive Touchstone N-port (`S`-parameter) element across
+    /// `ports = [(p1+, p1-), ..., (pN+, pN-)]`.
+    ///
+    /// Fails closed if `ports.len() != spec.ports()` or if the DC operating point requires
+    /// forbidden out-of-band DC extrapolation (see [`super::TouchstoneDcPolicy`]).
+    pub fn touchstone_nport(
+        &mut self,
+        name: &str,
+        ports: &[(&str, &str)],
+        spec: TouchstoneNPortSpec,
+    ) -> Result<(), NonlinearError> {
+        if ports.len() != spec.ports() {
+            return Err(NonlinearError::Source(format!(
+                "{name}: Touchstone element expects {} port(s), got {}",
+                spec.ports(),
+                ports.len()
+            )));
+        }
+        let dc_s = spec.dc_s_matrix()?;
+        self.reserve_part(name)?;
+        let port_nodes: Vec<[usize; 2]> = ports
+            .iter()
+            .map(|&(p, m)| [self.node(p), self.node(m)])
+            .collect();
+        let slots = stamp_nport_wave_block(
+            &mut self.net.circuit,
+            name,
+            &port_nodes,
+            spec.references(),
+            &dc_s,
+        );
+        self.net.nports.push(PlacedNPort {
+            name: name.to_owned(),
+            ports: port_nodes,
+            spec,
+            aux_nodes: slots.aux_nodes,
+            dc_parts: slots.dc_parts,
+            u_controls: slots.u_controls,
+            v_controls: slots.v_controls,
+            hist_parts: slots.hist_parts,
         });
         Ok(())
     }
