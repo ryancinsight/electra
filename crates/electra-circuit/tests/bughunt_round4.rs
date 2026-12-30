@@ -103,6 +103,24 @@ X2 mid 0 div r = (10 kOhm)
     // 12 V * 10k / (20k + 10k) = 4.0 V.
     let vmid2 = dc_v_linear(deck2, "mid");
     assert!((vmid2 - 4.0).abs() < 1e-6, "got {vmid2}");
+
+    // Parity in `parse_nonlinear()`: `.subckt` defaults and `X` instance overrides with
+    // spaces around `=`, spaced units, and parenthesized expressions.
+    let deck_nl = "\
+* Nonlinear subcircuit overrides with spaced units and parens
+D1 dnode 0 DM
+.model DM D(IS=1e-14)
+.subckt div p q params: r = 10 kOhm
+R1 p q {r}
+.ends
+V1 in 0 12V
+X1 in mid div r = 20 kOhm
+X2 mid 0 div r=(2 * 5 kOhm)
+R3 in dnode 1k
+.end
+";
+    let vmid_nl = dc_v_nonlinear(deck_nl, "mid");
+    assert!((vmid_nl - 4.0).abs() < 1e-6, "got {vmid_nl}");
 }
 
 #[test]

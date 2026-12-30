@@ -284,6 +284,10 @@ struct Lap {
     end: Vec<f64>,
     /// Solver iterate at the end of the period, reused as initial guess for the next lap.
     end_state: Iterate,
+    /// State scales captured at the end of this lap.
+    sizes: Vec<f64>,
+    /// Peak node voltage and peak branch current observed during this lap.
+    peak_max: [f64; 2],
     samples: Vec<TranSample>,
     /// Derivatives of the charges at the end, by the charges at the start as outer index.
     slope: Vec<f64>,
@@ -371,9 +375,17 @@ impl Shooting<'_, '_, '_, '_> {
             let [first, ..] = tangent.charge;
             first
         });
+        let end = course.charge[0].clone();
+        let end_state = course.session.now.clone();
+        let most = |values: &[f64]| values.iter().fold(0_f64, |most, v| most.max(*v));
+        let nodes = course.session.system.node_count();
+        let peak_max = [most(&course.peaks[0][..nodes]), most(&course.peaks[1])];
+        let sizes = self.sizes();
         Ok(Lap {
-            end: course.charge[0].clone(),
-            end_state: course.session.now.clone(),
+            end,
+            end_state,
+            sizes,
+            peak_max,
             samples,
             slope: slope.unwrap_or_default(),
             left: 0.,
@@ -407,14 +419,16 @@ impl Shooting<'_, '_, '_, '_> {
         acts: &[Act],
     ) -> Result<Option<Lap>, NonlinearError> {
         let tolerance = self.spec.tolerance.into_base();
-        let stall_floor = (0.05 * self.course.accuracy[0]).max(1e-5);
+        let stall_floor = (0.05 * self.course.accuracy[0])
+            .clamp(1e-5, 1e-4)
+            .max(tolerance);
         let Ok(mut lap) = self.lap(charges, acts) else {
             return Ok(None);
         };
         let mut last = f64::INFINITY;
-        for _ in 0..self.spec.max_iterations {
+        for iter in 0..self.spec.max_iterations {
             self.iterations += 1;
-            let sizes = self.sizes();
+            let sizes = lap.sizes.clone();
             let mut solver = Closing::new(&lap.slope, &sizes)?;
             let step = solver.step(&lap.end, charges);
             let size = largest(&step, &sizes);
@@ -439,6 +453,7 @@ impl Shooting<'_, '_, '_, '_> {
                 // the converged iterate if the final polish step fails on a stiff edge.
                 lap.left = size;
                 self.guess.clone_from(&lap.end_state);
+                self.course.session.now.clone_from(&lap.end_state);
                 return Ok(Some(lap));
             }
             let mut share = 1.;
@@ -474,9 +489,10 @@ impl Shooting<'_, '_, '_, '_> {
                     }
                     // Near a slow-decaying mode's integration rounding floor, a prior step
                     // can already sit within the accuracy floor without further monotone reduction.
-                    if evaluated && size <= stall_floor {
+                    if evaluated && iter > 0 && size <= stall_floor {
                         lap.left = size;
                         self.guess.clone_from(&lap.end_state);
+                        self.course.session.now.clone_from(&lap.end_state);
                         return Ok(Some(lap));
                     }
                     return Ok(None);
@@ -487,8 +503,8 @@ impl Shooting<'_, '_, '_, '_> {
     }
 
     /// Largest difference of the voltages and currents, and of any over its allowance.
-    fn change(&self, coarse: &[TranSample], fine: &[TranSample]) -> [f64; 3] {
-        let [relative, volt, ampere] = self.course.accuracy;
+    fn change(&self, coarse: &[TranSample], fine: &[TranSample], accuracy: [f64; 3]) -> [f64; 3] {
+        let [relative, volt, ampere] = accuracy;
         let mut found = [0_f64; 3];
         let columns = |samples: &[TranSample]| {
             samples
@@ -740,12 +756,13 @@ pub(in crate::analysis::mna::nonlinear) fn run(
 
     // The method is of second order, so a halving takes three quarters of the error away, and
     // the difference tells the rest. What is then left falls to an eighth with each halving.
+    let target_accuracy = shooting.course.accuracy;
     let mut halvings = 1;
     let mut max_step = step;
     let mut best: Option<Vec<TranSample>> = None;
     let (error, mut slope) = loop {
         for _ in 0..halvings {
-            if acts.len() > LONGEST / 2 {
+            if acts.len() > LONGEST / 2 || max_step * 0.5 < period / LONGEST as f64 {
                 let message = "the steps of the periodic state would be too many for the accuracy. A source \
                                that jumps may need a rise time";
                 return Err(NonlinearError::Source(message.into()));
@@ -770,12 +787,17 @@ pub(in crate::analysis::mna::nonlinear) fn run(
             }
         }
         if finer.is_none() {
-            // Fall back to a fresh adaptive grid at the finer max_step while keeping output
-            // sample timestamps unchanged.
+            // Fall back to a fresh adaptive grid at the finer max_step AND tighter local
+            // integration accuracy (so stiff edges where adaptive steps are already < max_step
+            // are genuinely refined rather than repeating the same grid).
             charges.clone_from(&saved_charges);
             shooting.guess.clone_from(&saved_guess);
             shooting.seconds.max_step = max_step;
             shooting.course.longest = max_step;
+            let tighten = 0.25_f64.powi(halvings);
+            for acc in &mut shooting.course.accuracy {
+                *acc = (*acc * tighten).max(1e-12);
+            }
             for _ in 0..4 {
                 let (end, fresh_acts) = shooting.free(&charges)?;
                 if let Some(found) = shooting.close(&mut charges, &fresh_acts)? {
@@ -793,7 +815,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
         let (mut error, next, slope) = if extrapolated_grid {
             let gain = 4_f64.powi(halvings) - 1.;
             let error = shooting
-                .change(&lap.samples, &finer.samples)
+                .change(&lap.samples, &finer.samples, target_accuracy)
                 .map(|change| change / gain);
             let next = extrapolated(&lap.samples, &finer.samples, gain);
             let both = lap.slope.iter().zip(&finer.slope);
@@ -802,11 +824,13 @@ pub(in crate::analysis::mna::nonlinear) fn run(
                 .collect();
             (error, next, slope)
         } else {
-            let error = shooting.change(&lap.samples, &finer.samples);
+            let error = shooting.change(&lap.samples, &finer.samples, target_accuracy);
             (error, finer.samples.clone(), finer.slope.clone())
         };
-        if let Some(best) = &best {
-            let change = shooting.change(best, &next).map(|change| change / 3.);
+        if extrapolated_grid && let Some(best) = &best {
+            let change = shooting
+                .change(best, &next, target_accuracy)
+                .map(|change| change / 3.);
             if change[2] < error[2] {
                 error = change;
             }
@@ -823,15 +847,10 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     };
 
     // What Newton's method left over counts too.
-    let most = |values: &[f64]| values.iter().fold(0_f64, |most, v| most.max(*v));
-    let nodes = shooting.course.session.system.node_count();
-    let peaks = [
-        &shooting.course.peaks[0][..nodes],
-        &shooting.course.peaks[1],
-    ];
-    let [volts_left, amperes_left] = peaks.map(|peaks| lap.left * most(peaks));
+    let [volts_left, amperes_left] = lap.peak_max.map(|peak| lap.left * peak);
+    shooting.course.session.now.clone_from(&lap.end_state);
     let [volts, amperes] = shooting.mismatch(&charges, &lap.end)?;
-    let units = units(&shooting.sizes());
+    let units = units(&lap.sizes);
     let count = charges.len();
     for (at, slope) in slope.iter_mut().enumerate() {
         *slope *= units[at / count] / units[at % count];

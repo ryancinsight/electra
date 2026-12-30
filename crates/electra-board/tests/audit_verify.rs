@@ -1120,4 +1120,54 @@ fn lvs_detects_cross_net_x_crossing_copper_overlap_and_non_45_intermediate_cells
         assert_eq!(r.shorts, vec![("A".to_string(), "B".to_string())]);
         assert!(!r.pass);
     }
+
+    // 4. Track overlapping a foreign via's annular ring (dist <= half_w + via_r, dist > half_w)
+    //    and two overlapping vias on a shared layer must both be flagged as shorts.
+    {
+        let mut b = Board::new(s);
+        let a = b.add_net("A", NetClassKind::Signal);
+        let c = b.add_net("B", NetClassKind::Signal);
+        let p = |x: f64, y: f64| Point::new(Nm::from_mm(x), Nm::from_mm(y));
+        b.add_pad(Pad {
+            pos: p(2.0, 2.0),
+            layers: vec![LayerId(0)],
+            net: Some(a),
+        });
+        b.add_pad(Pad {
+            pos: p(6.0, 2.0),
+            layers: vec![LayerId(0)],
+            net: Some(a),
+        });
+        b.add_pad(Pad {
+            pos: p(4.0, 3.0),
+            layers: vec![LayerId(0)],
+            net: Some(c),
+        });
+        // Track A runs along y=2.0 mm (half_w = 0.2 mm). Via B sits at (4.0, 3.0) mm with
+        // diameter 1.8 mm (radius 0.9 mm): dist = 1.0 mm <= 0.2 + 0.9 = 1.1 mm => copper short!
+        b.tracks.push(Track {
+            start: p(2.0, 2.0),
+            end: p(6.0, 2.0),
+            width: Nm::from_mm(0.4),
+            layer: LayerId(0),
+            net: a,
+        });
+        b.vias.push(Via {
+            pos: p(4.0, 3.0),
+            drill: Nm::from_mm(0.3),
+            diameter: Nm::from_mm(1.8),
+            net: c,
+            from: LayerId(0),
+            to: LayerId(1),
+            kind: ViaKind::Through,
+            filled: false,
+        });
+        let r = lvs(&b);
+        assert_eq!(r.shorts, vec![("A".to_string(), "B".to_string())]);
+        assert!(!r.pass);
+
+        // Shrink via diameter to 0.6 mm (radius 0.3 mm): dist = 1.0 mm > 0.2 + 0.3 = 0.5 mm => clean.
+        b.vias[0].diameter = Nm::from_mm(0.6);
+        assert!(lvs(&b).pass);
+    }
 }
