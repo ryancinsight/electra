@@ -201,6 +201,66 @@ fn r9_3_dc_squid_effective_critical_current_high_beta_l_symmetric_and_asymmetric
             }
         }
     }
+
+    // Large positive and negative external flux must preserve exact Phi_0 periodicity for both
+    // L = 0 and finite L_loop > 0:
+    // - Exact IEEE-754 integer multiples +/- 2^50 * Phi_0 must match 0 * Phi_0 to < 1e-12.
+    // - Large offset multiples (+/- 1e6 + 0.25) * Phi_0 must match 0.25 * Phi_0 to < 1e-9.
+    let j = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(10e-6),
+        capacitance: cj,
+        shunt_resistance: rn,
+    })
+    .unwrap();
+    for l_loop in [0.0, 120e-12] {
+        let sq_zero = DcSquid::new(SquidSpec {
+            junction_1: j,
+            junction_2: j,
+            loop_inductance: Inductance::from_base(l_loop),
+            external_flux: MagneticFlux::from_base(0.0),
+        })
+        .unwrap();
+        let ic_zero = sq_zero.effective_critical_current().into_base();
+        for flux_quanta in [2.0_f64.powi(50), -(2.0_f64.powi(50))] {
+            let sq_int = DcSquid::new(SquidSpec {
+                junction_1: j,
+                junction_2: j,
+                loop_inductance: Inductance::from_base(l_loop),
+                external_flux: MagneticFlux::from_base(flux_quanta * phi0),
+            })
+            .unwrap();
+            let ic_int = sq_int.effective_critical_current().into_base();
+            let rel = (ic_int - ic_zero).abs() / ic_zero;
+            assert!(
+                rel < 1e-12,
+                "exact integer flux {flux_quanta}*Phi_0 failed for L={l_loop}: ref={ic_zero}, got={ic_int}, rel={rel}"
+            );
+        }
+
+        let sq_ref = DcSquid::new(SquidSpec {
+            junction_1: j,
+            junction_2: j,
+            loop_inductance: Inductance::from_base(l_loop),
+            external_flux: MagneticFlux::from_base(0.25 * phi0),
+        })
+        .unwrap();
+        let ic_ref = sq_ref.effective_critical_current().into_base();
+        for flux_quanta in [1e6 + 0.25, -1e6 + 0.25] {
+            let sq_huge = DcSquid::new(SquidSpec {
+                junction_1: j,
+                junction_2: j,
+                loop_inductance: Inductance::from_base(l_loop),
+                external_flux: MagneticFlux::from_base(flux_quanta * phi0),
+            })
+            .unwrap();
+            let ic_huge = sq_huge.effective_critical_current().into_base();
+            let rel = (ic_huge - ic_ref).abs() / ic_ref;
+            assert!(
+                rel < 1e-9,
+                "large external flux {flux_quanta}*Phi_0 failed for L={l_loop}: ref={ic_ref}, got={ic_huge}, rel={rel}"
+            );
+        }
+    }
 }
 
 /// R9-7 (#389): `Psp103` surface-potential field function must be smooth through 3rd order

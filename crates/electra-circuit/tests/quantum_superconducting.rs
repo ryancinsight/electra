@@ -820,4 +820,120 @@ fn periodic_behavioral_step_limit_allows_time_varying_and_discontinuous_argument
         )
         .expect("time-varying periodic behavioral transient must converge");
     assert!(!tr.samples.is_empty());
+
+    // 3. Control-dependent discontinuous jump inside sin(...) must detect the jump and cross
+    //    cleanly instead of creeping at O(1/jump) per Newton iteration.
+    let mut disc_ckt =
+        NonlinearCircuit::new(parse("V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n").unwrap());
+    let disc_expr =
+        BehavioralExpr::parse("1e-4 * sin(if(V(out) > 0.2, 1000 + V(out), V(out)))").unwrap();
+    disc_ckt
+        .behavioral_current("Bd", ["out", "0"], disc_expr)
+        .unwrap();
+    let disc_dc = disc_ckt
+        .operating_point(NewtonOptions::default())
+        .expect("control-dependent discontinuous sin(if(...)) must converge");
+    let v_disc = disc_dc.voltage("out").unwrap().into_base();
+    let expected_disc = 0.5 - 500.0 * 1e-4 * (1000.0 + v_disc).sin();
+    assert!(
+        (v_disc - expected_disc).abs() < 1e-9,
+        "expected {expected_disc}, got {v_disc}"
+    );
+    assert!(
+        disc_dc.linear.iterations < 20,
+        "discontinuous periodic jump took too many iterations: {}",
+        disc_dc.linear.iterations
+    );
+
+    // 4. Legitimate large-argument periodic operating points (100 rad and 5000 rad) must converge
+    //    quickly via monotonic trust-region relaxation rather than exhausting max_iterations.
+    let mut large_100 = NonlinearCircuit::new(parse("V1 in 0 100\nR1 in out 1k\n").unwrap());
+    large_100
+        .behavioral_current(
+            "B1",
+            ["out", "0"],
+            BehavioralExpr::parse("1e-6 * sin(V(out))").unwrap(),
+        )
+        .unwrap();
+    let dc_100 = large_100
+        .operating_point(NewtonOptions::default())
+        .expect("100 rad periodic circuit must converge");
+    let v_100 = dc_100.voltage("out").unwrap().into_base();
+    assert!((v_100 - (100.0 - 1e-3 * v_100.sin())).abs() < 1e-9);
+    assert!(
+        dc_100.linear.iterations < 30,
+        "100 rad periodic circuit took too many iterations: {}",
+        dc_100.linear.iterations
+    );
+
+    // Well-conditioned 5000 rad periodic circuit (f'(V) in [0.5, 1.5]) converges in < 40 iters.
+    let mut large_5000_well = NonlinearCircuit::new(parse("V1 in 0 5\nR1 in out 1k\n").unwrap());
+    large_5000_well
+        .behavioral_current(
+            "B2w",
+            ["out", "0"],
+            BehavioralExpr::parse("5e-7 * sin(1000 * V(out))").unwrap(),
+        )
+        .unwrap();
+    let dc_5000_well = large_5000_well
+        .operating_point(NewtonOptions::default())
+        .expect("well-conditioned 5000 rad periodic circuit must converge");
+    let v_5000_well = dc_5000_well.voltage("out").unwrap().into_base();
+    assert!((v_5000_well - (5.0 - 5e-4 * (1000.0 * v_5000_well).sin())).abs() < 1e-9);
+    assert!(
+        dc_5000_well.linear.iterations <= 60,
+        "well-conditioned 5000 rad periodic circuit took too many iterations: {}",
+        dc_5000_well.linear.iterations
+    );
+
+    // Critically flat 5000 rad periodic circuit (f'(V) = 1 + cos(1000*V) >= 0 touches zero)
+    // must still converge cleanly without exhausting NewtonOptions::default().max_iterations.
+    let mut large_5000 = NonlinearCircuit::new(parse("V1 in 0 5\nR1 in out 1k\n").unwrap());
+    large_5000
+        .behavioral_current(
+            "B2",
+            ["out", "0"],
+            BehavioralExpr::parse("1e-6 * sin(1000 * V(out))").unwrap(),
+        )
+        .unwrap();
+    let dc_5000 = large_5000
+        .operating_point(NewtonOptions::default())
+        .expect("5000 rad periodic circuit must converge");
+    let v_5000 = dc_5000.voltage("out").unwrap().into_base();
+    assert!((v_5000 - (5.0 - 1e-3 * (1000.0 * v_5000).sin())).abs() < 1e-9);
+
+    // 5. Half-flux-quantum (Phi_ext = 0.5 * Phi_0) finite-inductance SQUID stays on a consistent
+    //    near-zero branch across 1e-13 critical-current perturbations.
+    let cj = Capacitance::from_base(20e-15);
+    let rn = ElectricalImpedance::from_base(500.0);
+    let mut half_flux_phis = Vec::new();
+    for k in 0..20 {
+        let ic = 15e-6 * (1.0 + (k as f64) * 1e-13);
+        let j = JosephsonJunction::new(JosephsonSpec {
+            critical_current: ElectricCurrent::from_base(ic),
+            capacitance: cj,
+            shunt_resistance: rn,
+        })
+        .unwrap();
+        let squid = DcSquid::new(SquidSpec {
+            junction_1: j,
+            junction_2: j,
+            loop_inductance: Inductance::from_base(120e-12),
+            external_flux: MagneticFlux::from_base(0.5 * flux_quantum().into_base()),
+        })
+        .unwrap();
+        let mut sq_ckt = NonlinearCircuit::new(parse("Iin 0 a 5e-6\n").unwrap());
+        let handles = squid.stamp(&mut sq_ckt, "SQHF", ["a", "0"]).unwrap();
+        let dc = sq_ckt.operating_point(NewtonOptions::default()).unwrap();
+        half_flux_phis.push(dc.voltage(&handles.phase_node).unwrap().into_base());
+    }
+    let hf_spread = half_flux_phis
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        - half_flux_phis.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        hf_spread < 1e-9,
+        "half-flux SQUID jumped branches: spread={hf_spread}, phis={half_flux_phis:?}"
+    );
 }
