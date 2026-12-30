@@ -35,7 +35,7 @@ pub mod vector_fit;
 pub use summation::PhasorSum;
 
 pub use aequitas::Quantity;
-pub use aequitas::systems::si::levels::{AmplitudeLevel, Decibel, Neper};
+pub use aequitas::systems::si::levels::{AmplitudeLevel, Decibel, Neper, PowerLevel};
 pub use aequitas::systems::si::quantities::{
     Angle, AngularFrequency, BeamFlexuralRigidity, Capacitance, Dimensionless, ElasticModulus,
     ElectricConductance, ElectricCurrent, ElectricDipoleMoment, ElectricFieldStrength,

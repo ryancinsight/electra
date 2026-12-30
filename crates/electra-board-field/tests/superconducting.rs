@@ -77,8 +77,8 @@ fn cpw_and_cpwg_elliptic_integrals_match_analytical_references_and_kinetic_induc
         let sec_wide = CpwSection::solve(wide_cpwg, Inductance::from_base(0.0)).unwrap();
         let eps_eff = sec_wide.effective_permittivity.into_base();
         let z_wide = sec_wide.characteristic_impedance.into_base();
-        let c_wide = sec_wide.capacitance_f_per_m;
-        let l_wide = sec_wide.geometric_inductance_h_per_m;
+        let c_wide = sec_wide.capacitance.into_base();
+        let l_wide = sec_wide.geometric_inductance.into_base();
         assert!(
             eps_eff.is_finite() && z_wide.is_finite() && c_wide.is_finite() && l_wide.is_finite()
         );
@@ -99,7 +99,8 @@ fn cpw_and_cpwg_elliptic_integrals_match_analytical_references_and_kinetic_induc
             Inductance::from_base(0.0),
         )
         .unwrap()
-        .capacitance_f_per_m;
+        .capacitance
+        .into_base();
         assert!((l_wide - 1.0 / (c0 * c0 * c_air)).abs() / l_wide < 1e-12);
     }
 }

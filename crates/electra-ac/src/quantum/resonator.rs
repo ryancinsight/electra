@@ -11,7 +11,7 @@
 //! References:
 //! - M. S. Khalil et al., *J. Appl. Phys.* 111:054510 (2012).
 //! - S. Probst et al., *Rev. Sci. Instrum.* 86:024706 (2015).
-use crate::{Capacitance, Complex64, Dimensionless, ElectricalImpedance, Frequency, Time};
+use crate::{Angle, Capacitance, Complex64, Dimensionless, ElectricalImpedance, Frequency, Time};
 use std::error::Error;
 use std::f64::consts::{PI, TAU};
 use std::fmt;
@@ -50,12 +50,12 @@ pub struct HangerResonator {
     pub internal_q: f64,
     /// Magnitude of complex coupling quality factor `|Q_c| > 0`.
     pub coupling_q_mag: f64,
-    /// Impedance-mismatch asymmetry phase `phi` in radians (`|phi| < pi/2`).
-    pub mismatch_phase_rad: f64,
+    /// Impedance-mismatch asymmetry phase `phi` (`|phi| < pi/2`).
+    pub mismatch_phase: Angle,
     /// Feedline insertion amplitude scale `a > 0` (`1.0` for lossless calibrated line).
     pub feedline_gain: f64,
-    /// Feedline constant phase offset `alpha` (rad).
-    pub feedline_phase_rad: f64,
+    /// Feedline constant phase offset `alpha`.
+    pub feedline_phase: Angle,
     /// Feedline cable electrical delay `tau`.
     pub electrical_delay: Time,
 }
@@ -66,15 +66,15 @@ impl HangerResonator {
         resonant_frequency: Frequency,
         internal_q: f64,
         coupling_q_mag: f64,
-        mismatch_phase_rad: f64,
+        mismatch_phase: Angle,
     ) -> Result<Self, ResonatorError> {
         let res = Self {
             resonant_frequency,
             internal_q,
             coupling_q_mag,
-            mismatch_phase_rad,
+            mismatch_phase,
             feedline_gain: 1.0,
-            feedline_phase_rad: 0.0,
+            feedline_phase: Angle::default(),
             electrical_delay: Time::from_base(0.0),
         };
         res.validate()?;
@@ -113,7 +113,7 @@ impl HangerResonator {
         }
         let omega = TAU * fr;
         let qc = PI / (2.0 * omega * omega * cc * cc * zr * zf);
-        Self::new(resonant_frequency, internal_q, qc, 0.0)
+        Self::new(resonant_frequency, internal_q, qc, Angle::default())
     }
 
     /// Construct a capacitively coupled half-wave (`lambda / 2`) hanger resonator.
@@ -149,11 +149,11 @@ impl HangerResonator {
             && self.internal_q > 0.0
             && self.coupling_q_mag.is_finite()
             && self.coupling_q_mag > 0.0
-            && self.mismatch_phase_rad.is_finite()
-            && self.mismatch_phase_rad.abs() < 0.5 * PI
+            && self.mismatch_phase.into_base().is_finite()
+            && self.mismatch_phase.into_base().abs() < 0.5 * PI
             && self.feedline_gain.is_finite()
             && self.feedline_gain > 0.0
-            && self.feedline_phase_rad.is_finite()
+            && self.feedline_phase.into_base().is_finite()
             && tau.is_finite())
         {
             return Err(ResonatorError::InvalidParameter);
@@ -164,7 +164,7 @@ impl HangerResonator {
     /// Real part of inverse coupling quality factor `Re(1 / Q_c) = cos(phi) / |Q_c|`.
     #[must_use]
     pub fn coupling_q_real_inv(&self) -> f64 {
-        self.mismatch_phase_rad.cos() / self.coupling_q_mag
+        self.mismatch_phase.into_base().cos() / self.coupling_q_mag
     }
 
     /// Loaded quality factor `Q_l = (1 / Q_i + cos(phi) / |Q_c|)^{-1}`.
@@ -191,10 +191,11 @@ impl HangerResonator {
         let f = frequency.into_base();
         let fr = self.resonant_frequency.into_base();
         let ql = self.loaded_q();
-        let phase_bg = self.feedline_phase_rad - TAU * f * self.electrical_delay.into_base();
+        let phase_bg =
+            self.feedline_phase.into_base() - TAU * f * self.electrical_delay.into_base();
         let bg = Complex64::new(phase_bg.cos(), phase_bg.sin()) * self.feedline_gain;
-        let num = Complex64::new(self.mismatch_phase_rad.cos(), self.mismatch_phase_rad.sin())
-            * (ql / self.coupling_q_mag);
+        let phi = self.mismatch_phase.into_base();
+        let num = Complex64::new(phi.cos(), phi.sin()) * (ql / self.coupling_q_mag);
         let den = Complex64::new(1.0, 2.0 * ql * (f / fr - 1.0));
         bg * (Complex64::new(1.0, 0.0) - num / den)
     }
@@ -218,8 +219,8 @@ pub struct ResonatorFit {
     pub internal_q: f64,
     /// Extracted complex coupling quality factor magnitude `|Q_c|`.
     pub coupling_q_mag: f64,
-    /// Extracted impedance-mismatch asymmetry phase `phi` (rad).
-    pub mismatch_phase_rad: f64,
+    /// Extracted impedance-mismatch asymmetry phase `phi`.
+    pub mismatch_phase: Angle,
     /// RMS complex residual over the input samples.
     pub rms_residual: f64,
 }
@@ -322,7 +323,7 @@ pub fn fit_hanger_s21(samples: &[(Frequency, Complex64)]) -> Result<ResonatorFit
     let qi = inv_qi.recip();
 
     // Compute RMS complex S_21 residual.
-    let model = HangerResonator::new(Frequency::from_base(fr), qi, qc_mag, phi)?;
+    let model = HangerResonator::new(Frequency::from_base(fr), qi, qc_mag, Angle::from_base(phi))?;
     let mut err2 = 0.0;
     for &(f, s) in samples {
         err2 += (model.s21(f) - s).norm_sqr();
@@ -334,7 +335,7 @@ pub fn fit_hanger_s21(samples: &[(Frequency, Complex64)]) -> Result<ResonatorFit
         loaded_q: ql,
         internal_q: qi,
         coupling_q_mag: qc_mag,
-        mismatch_phase_rad: phi,
+        mismatch_phase: Angle::from_base(phi),
         rms_residual,
     })
 }
@@ -351,12 +352,12 @@ pub struct BackgroundResonatorFit {
     pub internal_q: f64,
     /// Extracted complex coupling quality factor magnitude `|Q_c|`.
     pub coupling_q_mag: f64,
-    /// Extracted impedance-mismatch asymmetry phase `phi` (rad).
-    pub mismatch_phase_rad: f64,
+    /// Extracted impedance-mismatch asymmetry phase `phi`.
+    pub mismatch_phase: Angle,
     /// Extracted feedline insertion amplitude scale `a > 0`.
     pub feedline_gain: f64,
-    /// Extracted feedline constant phase offset `alpha` wrapped to `(-pi, pi]` (rad).
-    pub feedline_phase_rad: f64,
+    /// Extracted feedline constant phase offset `alpha` wrapped to `(-pi, pi]`.
+    pub feedline_phase: Angle,
     /// Extracted feedline cable electrical delay `tau`.
     pub electrical_delay: Time,
     /// RMS complex `S_21` residual over the input samples.
@@ -371,9 +372,9 @@ impl BackgroundResonatorFit {
             resonant_frequency: self.resonant_frequency,
             internal_q: self.internal_q,
             coupling_q_mag: self.coupling_q_mag,
-            mismatch_phase_rad: self.mismatch_phase_rad,
+            mismatch_phase: self.mismatch_phase,
             feedline_gain: self.feedline_gain,
-            feedline_phase_rad: self.feedline_phase_rad,
+            feedline_phase: self.feedline_phase,
             electrical_delay: self.electrical_delay,
         }
     }
@@ -538,9 +539,9 @@ pub fn fit_hanger_s21_with_background(
                     loaded_q: ql,
                     internal_q: qi,
                     coupling_q_mag: qc_mag,
-                    mismatch_phase_rad: phi,
+                    mismatch_phase: Angle::from_base(phi),
                     feedline_gain: a_gain,
-                    feedline_phase_rad: alpha,
+                    feedline_phase: Angle::from_base(alpha),
                     electrical_delay: Time::from_base(tau),
                     rms_residual,
                 },

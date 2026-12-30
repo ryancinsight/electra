@@ -1,4 +1,5 @@
 use super::{FabricationError, Plating, Point, decimal_scaled, invalid};
+use crate::geom::Nm;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -9,8 +10,8 @@ pub struct DrillSummary {
     pub hole_count: usize,
     /// Plating class declared by the XNC file function attribute.
     pub plating: Plating,
-    /// KiCad's metric Excellon coordinate grid, in nanometres.
-    pub grid_nm: i64,
+    /// KiCad's metric Excellon coordinate grid.
+    pub grid: Nm,
 }
 
 /// Independently inspect one metric decimal Excellon drill file.
@@ -31,7 +32,7 @@ fn summary(hits: Vec<DrillHit>, artifact: &str) -> Result<DrillSummary, Fabricat
     Ok(DrillSummary {
         hole_count: hits.len(),
         plating,
-        grid_nm: 1_000,
+        grid: Nm(1_000),
     })
 }
 

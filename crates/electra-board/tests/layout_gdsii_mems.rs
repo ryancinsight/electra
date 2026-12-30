@@ -1,6 +1,7 @@
 //! Verification of Track 3 curved/Euler geometry, active meanders, coupled differential pairs,
 //! pure-Rust GDSII v6.0 binary I/O, MEMS/quantum mask DRC, and parametric array floorplanning.
-use aequitas::systems::si::quantities::{Angle, Length};
+use aequitas::systems::si::quantities::{Angle, Dimensionless, Length};
+use aequitas::systems::si::units::Degree;
 use electra_board::fabrication::gdsii::{
     GdsCell, GdsElement, GdsLibrary, GdsPathType, GdsTransform, decode_ibm_real8, encode_ibm_real8,
 };
@@ -43,9 +44,9 @@ fn circular_arc_and_euler_bend_preserve_exact_length_curvature_and_chord_error()
     .unwrap();
     let expected_euler_m = 2.0 * FRAC_PI_2 * 100e-6;
     assert!((euler.arc_length().into_base() - expected_euler_m).abs() < 1e-12);
-    assert!(euler.curvature_per_m(0.0).abs() < 1e-12);
-    assert!(euler.curvature_per_m(1.0).abs() < 1e-12);
-    assert!((euler.curvature_per_m(0.5) - 1.0 / 100e-6).abs() < 1e-6);
+    assert!(euler.curvature(0.0).into_base().abs() < 1e-12);
+    assert!(euler.curvature(1.0).into_base().abs() < 1e-12);
+    assert!((euler.curvature(0.5).into_base() - 1.0 / 100e-6).abs() < 1e-6);
     assert!((euler.tangent_angle(1.0).into_base() - FRAC_PI_2).abs() < 1e-12);
     // Symmetric 90-deg Euler bend ends at x == y!
     let ep = euler.end_point();
@@ -179,8 +180,8 @@ fn gdsii_binary_ibm_real8_and_hierarchical_round_trip() {
         origin: (100_000, 200_000),
         transform: GdsTransform {
             reflect_x: true,
-            magnification: 1.0,
-            angle_deg: 90.0,
+            magnification: Dimensionless::from_base(1.0),
+            angle: Angle::from_unit::<Degree>(90.0),
         },
     });
     top.elements.push(GdsElement::ArrayRef {
@@ -199,7 +200,7 @@ fn gdsii_binary_ibm_real8_and_hierarchical_round_trip() {
     let parsed = GdsLibrary::from_bytes(&bytes).unwrap();
     assert_eq!(parsed.name, "QUANTUM_MEMS_CHIP");
     assert!((parsed.dbu_in_user_units - 1e-3).abs() < 1e-15);
-    assert!((parsed.dbu_in_meters - 1e-9).abs() < 1e-21);
+    assert!((parsed.dbu.into_base() - 1e-9).abs() < 1e-21);
     assert_eq!(parsed.cells.len(), 2);
     assert_eq!(parsed.cells[0], lib.cells[0]);
     assert_eq!(parsed.cells[1], lib.cells[1]);
@@ -680,8 +681,8 @@ fn independent_strict_calma_gdsii_v6_binary_grammar_verifier_and_validation() {
         origin: (1_000, 2_000),
         transform: GdsTransform {
             reflect_x: true,
-            magnification: 2.0,
-            angle_deg: 45.0,
+            magnification: Dimensionless::from_base(2.0),
+            angle: Angle::from_unit::<Degree>(45.0),
         },
     });
     top.elements.push(GdsElement::ArrayRef {
@@ -691,8 +692,8 @@ fn independent_strict_calma_gdsii_v6_binary_grammar_verifier_and_validation() {
         reference_points: [(0, 0), (30_000, 0), (0, 20_000)],
         transform: GdsTransform {
             reflect_x: false,
-            magnification: 1.0,
-            angle_deg: 90.0,
+            magnification: Dimensionless::from_base(1.0),
+            angle: Angle::from_unit::<Degree>(90.0),
         },
     });
     lib.cells.push(unit);
@@ -857,8 +858,8 @@ fn independent_strict_calma_gdsii_v6_binary_grammar_verifier_and_validation() {
         origin: (0, 0),
         transform: GdsTransform {
             reflect_x: false,
-            magnification: 0.0,
-            angle_deg: 0.0,
+            magnification: Dimensionless::from_base(0.0),
+            angle: Angle::default(),
         },
     });
     bad_tr.cells.push(c_tr);

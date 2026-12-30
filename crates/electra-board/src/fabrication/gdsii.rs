@@ -13,6 +13,8 @@
 //! Reference: Calma Company, *GDSII Stream Format Manual*, Release 6.0 (1987).
 use crate::board::Board;
 use crate::geom::{Nm, Point};
+use aequitas::systems::si::quantities::{Angle, Dimensionless, Length};
+use aequitas::systems::si::units::{Degree, Nanometer};
 use std::error::Error;
 use std::fmt;
 
@@ -79,17 +81,17 @@ pub struct GdsTransform {
     /// Reflect across the X-axis before rotation (`STRANS` bit 15).
     pub reflect_x: bool,
     /// Magnification factor (`1.0` for unscaled).
-    pub magnification: f64,
-    /// Counter-clockwise rotation angle in degrees.
-    pub angle_deg: f64,
+    pub magnification: Dimensionless,
+    /// Counter-clockwise rotation angle.
+    pub angle: Angle,
 }
 
 impl Default for GdsTransform {
     fn default() -> Self {
         Self {
             reflect_x: false,
-            magnification: 1.0,
-            angle_deg: 0.0,
+            magnification: Dimensionless::from_base(1.0),
+            angle: Angle::default(),
         }
     }
 }
@@ -211,8 +213,8 @@ pub struct GdsLibrary {
     pub name: String,
     /// Size of one database unit in user units (default `1e-3`, i.e. `1 nm` per `1 µm`).
     pub dbu_in_user_units: f64,
-    /// Size of one database unit in meters (default `1e-9`, matching Electra's `Nm`).
-    pub dbu_in_meters: f64,
+    /// Size of one database unit (default `1 nm`, matching Electra's [`Nm`]).
+    pub dbu: Length,
     /// Cells belonging to this library.
     pub cells: Vec<GdsCell>,
 }
@@ -224,7 +226,7 @@ impl GdsLibrary {
         Self {
             name: name.into(),
             dbu_in_user_units: 1e-3,
-            dbu_in_meters: 1e-9,
+            dbu: Length::from_unit::<Nanometer>(1.0),
             cells: Vec::new(),
         }
     }
@@ -284,10 +286,11 @@ impl GdsLibrary {
 
     /// Serialize the library into GDSII v6.0 binary stream bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, GdsError> {
+        let dbu_m = self.dbu.into_base();
         if !(self.dbu_in_user_units.is_finite()
             && self.dbu_in_user_units > 0.0
-            && self.dbu_in_meters.is_finite()
-            && self.dbu_in_meters > 0.0)
+            && dbu_m.is_finite()
+            && dbu_m > 0.0)
         {
             return Err(GdsError::InvalidFormat(
                 "units must be positive and finite".into(),
@@ -303,11 +306,7 @@ impl GdsLibrary {
             &[2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0],
         );
         write_ascii_rec(&mut buf, REC_LIBNAME, &self.name)?;
-        write_real8_rec(
-            &mut buf,
-            REC_UNITS,
-            &[self.dbu_in_user_units, self.dbu_in_meters],
-        );
+        write_real8_rec(&mut buf, REC_UNITS, &[self.dbu_in_user_units, dbu_m]);
 
         for cell in &self.cells {
             write_i16_rec(
@@ -481,7 +480,7 @@ impl GdsLibrary {
         Ok(Self {
             name: lib_name,
             dbu_in_user_units: dbu_user,
-            dbu_in_meters: dbu_m,
+            dbu: Length::from_base(dbu_m),
             cells,
         })
     }
@@ -565,13 +564,15 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                 if payload.len() != 8 {
                     return Err(GdsError::InvalidFormat("MAG must be 8 bytes".into()));
                 }
-                transform.magnification = decode_ibm_real8(payload.try_into().unwrap());
+                transform.magnification =
+                    Dimensionless::from_base(decode_ibm_real8(payload.try_into().unwrap()));
             }
             REC_ANGLE => {
                 if payload.len() != 8 {
                     return Err(GdsError::InvalidFormat("ANGLE must be 8 bytes".into()));
                 }
-                transform.angle_deg = decode_ibm_real8(payload.try_into().unwrap());
+                transform.angle =
+                    Angle::from_unit::<Degree>(decode_ibm_real8(payload.try_into().unwrap()));
             }
             REC_XY => {
                 if payload.len() % 8 != 0 {
@@ -661,10 +662,11 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
 }
 
 fn validate_transform(tr: GdsTransform) -> Result<(), GdsError> {
-    if !(tr.magnification.is_finite() && tr.magnification > 0.0 && tr.angle_deg.is_finite()) {
+    let mag = tr.magnification.into_base();
+    let ang = tr.angle.into_base();
+    if !(mag.is_finite() && mag > 0.0 && ang.is_finite()) {
         return Err(GdsError::InvalidFormat(
-            "GdsTransform magnification must be finite and > 0, and angle_deg must be finite"
-                .into(),
+            "GdsTransform magnification must be finite and > 0, and angle must be finite".into(),
         ));
     }
     Ok(())
@@ -738,8 +740,9 @@ fn write_xy_rec(buf: &mut Vec<u8>, pts: &[(i32, i32)]) -> Result<(), GdsError> {
 }
 
 fn write_transform(buf: &mut Vec<u8>, tr: GdsTransform) {
-    let needs =
-        tr.reflect_x || (tr.magnification - 1.0).abs() > 1e-12 || tr.angle_deg.abs() > 1e-12;
+    let mag = tr.magnification.into_base();
+    let angle_deg = tr.angle.in_unit::<Degree>();
+    let needs = tr.reflect_x || (mag - 1.0).abs() > 1e-12 || angle_deg.abs() > 1e-12;
     if !needs {
         return;
     }
@@ -747,11 +750,11 @@ fn write_transform(buf: &mut Vec<u8>, tr: GdsTransform) {
     buf.extend_from_slice(&6_u16.to_be_bytes());
     buf.extend_from_slice(&REC_STRANS.to_be_bytes());
     buf.extend_from_slice(&flags.to_be_bytes());
-    if (tr.magnification - 1.0).abs() > 1e-12 {
-        write_real8_rec(buf, REC_MAG, &[tr.magnification]);
+    if (mag - 1.0).abs() > 1e-12 {
+        write_real8_rec(buf, REC_MAG, &[mag]);
     }
-    if tr.angle_deg.abs() > 1e-12 {
-        write_real8_rec(buf, REC_ANGLE, &[tr.angle_deg]);
+    if angle_deg.abs() > 1e-12 {
+        write_real8_rec(buf, REC_ANGLE, &[angle_deg]);
     }
 }
 

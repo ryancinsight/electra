@@ -43,7 +43,7 @@ fn one_output_record_cannot_satisfy_duplicate_source_records() {
             non_plated_hole_count: 0,
             bom_designator_count: 0,
             placement_count: 0,
-            grid_nm: EXCELLON_TICK_NM,
+            grid: Nm(EXCELLON_TICK_NM),
         },
         pads: vec![(
             "F.Cu".into(),
@@ -94,7 +94,7 @@ fn unmatched_output_feature_is_rejected() {
             non_plated_hole_count: 0,
             bom_designator_count: 0,
             placement_count: 0,
-            grid_nm: EXCELLON_TICK_NM,
+            grid: Nm(EXCELLON_TICK_NM),
         },
         pads: Vec::new(),
         features: vec![("F.Cu".into(), "N1".into(), board_point(point))],
@@ -218,7 +218,7 @@ fn r6_5_bipartite_matching_handles_features_within_two_ticks() {
             non_plated_hole_count: 0,
             bom_designator_count: 0,
             placement_count: 0,
-            grid_nm: EXCELLON_TICK_NM,
+            grid: Nm(EXCELLON_TICK_NM),
         },
         pads: vec![
             (

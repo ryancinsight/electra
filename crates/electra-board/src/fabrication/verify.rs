@@ -3,6 +3,7 @@ use super::{
     nearby::Nearby, read_text,
 };
 use crate::fabrication::{Plating, gerber::FileFunction};
+use crate::geom::Nm;
 use std::{path::Path, sync::Arc};
 
 const GERBER_TICK_NM: i64 = 1;
@@ -24,8 +25,8 @@ pub struct PackageSummary {
     pub bom_designator_count: usize,
     /// Pick-and-place row count.
     pub placement_count: usize,
-    /// Coarsest position grid used by the package, in nanometres.
-    pub grid_nm: i64,
+    /// Coarsest position grid used by the package.
+    pub grid: Nm,
 }
 
 #[derive(Debug)]
@@ -174,7 +175,7 @@ fn read_package(path: &Path) -> Result<Package, FabricationError> {
             .count(),
         bom_designator_count: bom.iter().map(|group| group.designators.len()).sum(),
         placement_count: placements.len(),
-        grid_nm: EXCELLON_TICK_NM,
+        grid: Nm(EXCELLON_TICK_NM),
     };
     Ok(Package {
         summary,

@@ -5,7 +5,9 @@ use electra_ac::quantum::{
 };
 use electra_ac::touchstone::TouchstoneNP;
 use electra_ac::vector_fit::{RationalMatrixModel, VectorFitOptions, fit_rational_matrix};
-use electra_ac::{Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance};
+use electra_ac::{
+    Angle, AngularFrequency, Capacitance, Complex64, ElectricalImpedance, Frequency, Inductance,
+};
 
 /// R8-1 (#378): `matrix_max_singular_value` / `passivity` must not overflow huge active
 /// matrices into `NaN -> 0.0` (false passive), must not break early on small matrices, and must
@@ -102,7 +104,10 @@ fn r8_5_passivity_with_data_updates_poles_and_refreshes_fallback_errors() {
     let mut model = RationalMatrixModel {
         rows: 1,
         cols: 1,
-        poles: vec![p_neg, p_pos],
+        poles: vec![
+            AngularFrequency::from_base(p_neg),
+            AngularFrequency::from_base(p_pos),
+        ],
         residues: vec![vec![r_neg], vec![r_pos]],
         constant: vec![0.4],
         proportional: vec![0.0],
@@ -139,7 +144,7 @@ fn r8_5_passivity_with_data_updates_poles_and_refreshes_fallback_errors() {
     let mut fallback_model = RationalMatrixModel {
         rows: 1,
         cols: 1,
-        poles: vec![Complex64::new(-1e9, 0.0)],
+        poles: vec![AngularFrequency::from_base(Complex64::new(-1e9, 0.0))],
         residues: vec![vec![Complex64::new(0.5e9, 0.0)]],
         constant: vec![1.2],
         proportional: vec![0.0],
@@ -253,7 +258,8 @@ fn r8_16_hanger_resonator_high_q_undercoupled_fit_and_half_wave_overflow() {
     let qi = 2.0e6;
     let qc = 2.0e8;
     let phi = 0.15;
-    let res = HangerResonator::new(Frequency::from_base(fr), qi, qc, phi).unwrap();
+    let res =
+        HangerResonator::new(Frequency::from_base(fr), qi, qc, Angle::from_base(phi)).unwrap();
     let fwhm = res.linewidth().into_base();
     let samples: Vec<(Frequency, Complex64)> = (-20..=20)
         .map(|k| {
@@ -279,9 +285,9 @@ fn r8_16_hanger_resonator_high_q_undercoupled_fit_and_half_wave_overflow() {
         fit.coupling_q_mag
     );
     assert!(
-        (fit.mismatch_phase_rad - phi).abs() < 1e-6,
+        (fit.mismatch_phase.into_base() - phi).abs() < 1e-6,
         "phi mismatch: got {}, expected {phi}",
-        fit.mismatch_phase_rad
+        fit.mismatch_phase.into_base()
     );
 
     let f_ov = Frequency::from_base(1.0);
