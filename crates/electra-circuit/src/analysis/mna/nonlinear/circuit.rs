@@ -1261,7 +1261,8 @@ impl<'m> NonlinearCircuit<'m> {
     /// Without a state the run starts at the operating point, and with one where the run that gave it
     /// ended. Between two runs the values of the sources and parts may change, for example when a
     /// controller moves the times of the next period, but not the nodes and parts themselves. Every
-    /// run starts at t = 0 of its sources.
+    /// run starts at t = 0 of its sources. A source with another value then makes a step there:
+    /// charges and fluxes stay, and the first sample shows the state before the step.
     ///
     /// Transmission lines and measured networks keep a history that a state does not hold; circuits
     /// with them are refused.

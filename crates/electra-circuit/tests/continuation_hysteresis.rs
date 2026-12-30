@@ -55,13 +55,8 @@ fn a_run_goes_on_from_the_end_of_another_one() {
     let (first, state) = circuit
         .transient_from(None, spec(5e-9, 1e-6), options, accuracy())
         .unwrap();
-    assert_eq!(state.conditions().inductor_currents.len(), 1);
-    assert_eq!(state.conditions().node_voltages.len(), 3);
-    assert_eq!(at(first.samples.last().unwrap(), "c"), {
-        let nodes = &state.conditions().node_voltages;
-        let c = nodes.iter().find(|(n, _)| n == "c").unwrap();
-        c.1.into_base()
-    });
+    let c = state.node_voltage("C").unwrap().into_base();
+    assert_eq!(at(first.samples.last().unwrap(), "c"), c);
     let (second, _) = circuit
         .transient_from(Some(&state), spec(5e-9, 1e-6), options, accuracy())
         .unwrap();
@@ -112,6 +107,8 @@ fn a_changed_state_and_a_changed_circuit_are_met() {
     let (second, _) = go_on(Some(&state), &two, 1e-6).unwrap();
     let last = at(second.samples.last().unwrap(), "b");
     assert!((at(&second.samples[0], "b") - 0.2).abs() < 1e-5);
+    // Its node is given as it was before the change.
+    assert!((at(&second.samples[0], "a") - 0.2).abs() < 1e-9);
     assert!((last - 0.1 - 0.1 * f64::exp(-1.)).abs() < 2e-4, "{last}");
     assert!(state.set_node_voltage("B", volt(0.)) && !state.set_node_voltage("x", volt(0.)));
     let (third, _) = go_on(Some(&state), &two, 1e-6).unwrap();
@@ -119,6 +116,49 @@ fn a_changed_state_and_a_changed_circuit_are_met() {
     assert!((last - 0.1 + 0.1 * f64::exp(-1.)).abs() < 2e-4, "{last}");
     // A diode without a series resistance has no node inside.
     assert!(go_on(Some(&state), &other, 1e-6).is_err());
+}
+
+/// Charges stay when a source has another value at the start of the next run, so that a step goes
+/// through a capacitor as it does within one run.
+#[test]
+fn a_step_between_two_runs_goes_through_the_capacitors() {
+    let options = NewtonOptions::default();
+    let go_on = |text: [String; 2], node: &str| {
+        let [one, two] = text.map(|t| parse_nonlinear(&t).unwrap());
+        let (one, two) = (one.build().unwrap(), two.build().unwrap());
+        let first = one.transient_from(None, spec(1e-8, 1e-7), options, accuracy());
+        let state = first.unwrap().1;
+        let next = two.transient_from(Some(&state), spec(1e-8, 1e-7), options, accuracy());
+        let run = next.unwrap().0;
+        at(&run.samples[1], node)
+    };
+    let pass = |v: f64| format!("* high pass\nV1 a 0 {v}\nC1 a b 1n\nR1 b 0 1k\n.end\n");
+    let got = go_on([pass(0.), pass(5.)], "b");
+    assert!((got - 5. * f64::exp(-0.01)).abs() < 1e-3, "{got}");
+    // A source between two nodes: equal capacitors share its step.
+    let float = |v: f64| {
+        format!("* floating\nV1 a b {v}\nC1 a 0 1n\nC2 b 0 1n\nR1 a 0 1g\nR2 b 0 1g\n.end\n")
+    };
+    let got = go_on([float(2.), float(4.)], "a");
+    assert!((got - 2.).abs() < 1e-3, "{got}");
+    // A play with a threshold of 2 V takes a step of 10 V.
+    let play = Play {
+        threshold: volt(2.),
+        capacitance: farad(1e-10),
+    };
+    let part = HystereticCapacitor::new(farad(1e-10), vec![play]).unwrap();
+    let decks = [0., 10.].map(|v| parse_nonlinear(&format!("* play\nV1 a 0 {v}\n.end\n")).unwrap());
+    let [rest, step] = [0, 1].map(|k| {
+        let mut circuit = decks[k].build().unwrap();
+        part.stamp(&mut circuit, "X", ["a", "0"], Time::from_base(1e-10))
+            .unwrap();
+        circuit
+    });
+    let first = rest.transient_from(None, spec(1e-8, 1e-7), options, accuracy());
+    let state = first.unwrap().1;
+    let next = step.transient_from(Some(&state), spec(1e-8, 1e-7), options, accuracy());
+    let got = at(next.unwrap().0.samples.last().unwrap(), "X_0");
+    assert!((got - 2.).abs() < 1e-3, "{got}");
 }
 
 /// Charge at the turns and energy of the last of three periods of a triangle around a bias.

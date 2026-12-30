@@ -1161,27 +1161,44 @@ impl InitialConditions {
     }
 }
 
-/// State in which a transient run ended, from which [`NonlinearCircuit::transient_from`] goes on.
+/// State in which a transient run ended, from which
+/// [`NonlinearCircuit::transient_from`](super::NonlinearCircuit::transient_from) goes on.
 #[derive(Clone, Debug)]
 pub struct TranState {
-    conditions: InitialConditions,
-    /// Voltages of the nodes inside devices, such as those behind a series resistance.
-    inner: Vec<f64>,
+    /// Names of the nodes of the circuit, the reference first.
+    nodes: Vec<Box<str>>,
+    /// Their voltages, and behind them those of the nodes inside devices, such as the one behind a
+    /// series resistance.
+    volts: Vec<f64>,
+    /// Name of every part, and the current through it if it is an inductor or a voltage source.
+    parts: Vec<Box<str>>,
+    amperes: Vec<f64>,
 }
 
 impl TranState {
-    /// Voltages of the named nodes and currents of the inductors in this state.
-    #[must_use]
-    pub fn conditions(&self) -> &InitialConditions {
-        &self.conditions
+    fn node(&self, name: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.eq_ignore_ascii_case(name))
     }
 
-    /// Put a named node at another voltage, for example the integrator of a measurement back to
-    /// zero. Returns `false` if the state has no such node.
+    /// Voltage of a node.
+    #[must_use]
+    pub fn node_voltage(&self, name: &str) -> Option<ElectricPotential> {
+        let node = self.node(name)?;
+        Some(ElectricPotential::from_base(self.volts[node]))
+    }
+
+    /// Put a node at another voltage, for example the integrator of a measurement back to zero.
+    /// Returns `false` if there is no such node or the voltage is not finite.
+    ///
+    /// The capacitors at the node take the charge of the new voltage. A node that a source holds goes
+    /// to the voltage of the source at once.
     pub fn set_node_voltage(&mut self, name: &str, voltage: ElectricPotential) -> bool {
-        let mut nodes = self.conditions.node_voltages.iter_mut();
-        let node = nodes.find(|(n, _)| n.eq_ignore_ascii_case(name));
-        node.map(|(_, v)| *v = voltage).is_some()
+        let volts = voltage.into_base();
+        let Some(node) = self.node(name).filter(|&n| n > 0 && volts.is_finite()) else {
+            return false;
+        };
+        self.volts[node] = volts;
+        true
     }
 }
 
@@ -1194,44 +1211,67 @@ pub(super) fn run_on(
     accuracy: TransientAccuracy,
 ) -> Result<(Transient, TranState), NonlinearError> {
     let network = &net.net;
+    let circuit = &network.circuit;
     if !network.tlines.is_empty() || !network.nports.is_empty() {
         return Err(NonlinearError::Source(
             "a state does not hold the history of lines and measured networks".into(),
         ));
     }
-    let (run, inner) = match state {
-        Some(state) => start_with_ic(
-            net,
-            spec,
-            &state.conditions,
-            Some(&state.inner),
-            options,
-            accuracy,
-        )?,
+    let (run, volts, amperes) = match state {
         None => start(net, spec, options, accuracy)?,
+        Some(state) => {
+            let spec = checked(spec)?;
+            let accuracy = accuracy.validate()?;
+            let other =
+                || NonlinearError::Source("the state belongs to a circuit with other parts".into());
+            let nodes = circuit.names.iter().eq(state.nodes.iter().map(|n| &**n));
+            let parts = circuit
+                .part_names
+                .iter()
+                .eq(state.parts.iter().map(|n| &**n));
+            if !(nodes && parts) {
+                return Err(other());
+            }
+            let named = &state.volts[..circuit.names.len()];
+            let (open, inside) = network.open(named).ok_or(MnaError::Arithmetic)?;
+            if inside.len() != state.volts.len() {
+                return Err(other());
+            }
+            // The charges and fluxes are those of the state, whatever the sources do now. The first
+            // steps lead from them to the new values, as after a step of a source within a run.
+            run_from_open_state(
+                circuit,
+                open,
+                &state.volts,
+                &state.amperes,
+                0,
+                spec,
+                options,
+                accuracy,
+            )?
+        }
     };
-    let circuit = &network.circuit;
-    let last = run.samples.last().ok_or(MnaError::InvalidOptions)?;
-    let coil = |name: &str| {
-        let part = circuit.part_names.iter().position(|n| n == name);
-        part.is_some_and(|k| matches!(circuit.parts[k].element, Element::Inductor { .. }))
+    let state = TranState {
+        nodes: circuit.names.iter().map(Into::into).collect(),
+        volts,
+        parts: circuit.part_names.iter().map(Into::into).collect(),
+        amperes,
     };
-    let conditions = InitialConditions {
-        node_voltages: last
-            .volts
-            .iter()
-            .skip(1)
-            .map(|(name, v)| (name.to_string(), *v))
-            .collect(),
-        inductor_currents: last
-            .amperes
-            .iter()
-            .filter(|(name, _)| coil(name))
-            .map(|(name, i)| (name.to_string(), *i))
-            .collect(),
-    };
-    Ok((run, TranState { conditions, inner }))
+    Ok((run, state))
 }
+
+/// Times of a request in seconds, if a run can meet them.
+fn checked(spec: TranSpec) -> Result<Seconds, MnaError> {
+    let spec = spec.seconds();
+    let sizes = [spec.step, spec.stop, spec.internal_step()];
+    let good =
+        sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start);
+    good.then_some(spec).ok_or(MnaError::InvalidOptions)
+}
+
+/// A run with the voltages of all nodes, those inside devices last, and the currents of the parts
+/// at its end.
+type Ended = (Transient, Vec<f64>, Vec<f64>);
 
 /// Integrate from the operating point with the sources at their values for time zero.
 pub(super) fn run(
@@ -1240,21 +1280,16 @@ pub(super) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<Transient, NonlinearError> {
-    start(net, spec, options, accuracy).map(|(run, _)| run)
+    start(net, spec, options, accuracy).map(|(run, ..)| run)
 }
 
-/// As [`run`], with the voltages of the nodes inside devices at the end.
 fn start(
     net: &NonlinearCircuit<'_>,
     spec: TranSpec,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
-) -> Result<(Transient, Vec<f64>), NonlinearError> {
-    let spec = spec.seconds();
-    let sizes = [spec.step, spec.stop, spec.internal_step()];
-    if !(sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start)) {
-        return Err(MnaError::InvalidOptions.into());
-    }
+) -> Result<Ended, NonlinearError> {
+    let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
     let circuit = &net.net.circuit;
     let defaults = Defaults {
@@ -1300,24 +1335,7 @@ pub(super) fn run_with_ic(
     if ic.is_empty() {
         return run(net, spec, options, accuracy);
     }
-    start_with_ic(net, spec, ic, None, options, accuracy).map(|(run, _)| run)
-}
-
-/// As [`run_with_ic`], with the voltages of the nodes inside devices at the end. If `inner` gives
-/// these for the start, the conditions are a state: a node that sources hold follows them.
-fn start_with_ic(
-    net: &NonlinearCircuit<'_>,
-    spec: TranSpec,
-    ic: &InitialConditions,
-    inner: Option<&[f64]>,
-    options: NewtonOptions,
-    accuracy: TransientAccuracy,
-) -> Result<(Transient, Vec<f64>), NonlinearError> {
-    let spec = spec.seconds();
-    let sizes = [spec.step, spec.stop, spec.internal_step()];
-    if !(sizes.iter().all(|s| s.is_finite() && *s > 0.) && (0. ..spec.stop).contains(&spec.start)) {
-        return Err(MnaError::InvalidOptions.into());
-    }
+    let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
     let circuit = &net.net.circuit;
     let defaults = Defaults {
@@ -1440,19 +1458,7 @@ fn start_with_ic(
             uf_union(&mut uf, 0, node_idx);
             clamps.push((node_idx, val));
         }
-        if root != 0 || inner.is_none() {
-            clamped_targets.push((node_idx, val, name.clone()));
-        }
-    }
-
-    let named = circuit.names.len();
-    if let Some(inner) = inner {
-        if named + inner.len() != n_nodes {
-            return Err(NonlinearError::Source(
-                "the state belongs to a circuit with other devices".into(),
-            ));
-        }
-        clamps.extend(inner.iter().enumerate().map(|(k, &v)| (named + k, v)));
+        clamped_targets.push((node_idx, val, name.clone()));
     }
 
     let (init_volts, init_amps, ic_iters) = solve_clamped_open_state(
@@ -1484,6 +1490,7 @@ fn start_with_ic(
         options,
         accuracy_arr,
     )
+    .map(|(run, ..)| run)
 }
 
 /// Solve a KCL/KVL-consistent `t = 0` state on `open` with prescribed voltage clamps
@@ -1765,7 +1772,7 @@ fn run_from_open_state(
     spec: Seconds,
     options: NewtonOptions,
     accuracy: [f64; 3],
-) -> Result<(Transient, Vec<f64>), NonlinearError> {
+) -> Result<Ended, NonlinearError> {
     let defaults = Defaults {
         edge: spec.step,
         span: spec.stop,
@@ -1820,8 +1827,11 @@ fn run_from_open_state(
             .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
         take(at, true, &mut course);
     }
-    let inside = orig_circuit.names.len()..init_volts.len();
-    let inner = course.session.now.x.head[inside].to_vec();
+    let volts = course.session.now.x.head[..init_volts.len()].to_vec();
+    let mut amperes = vec![0.; init_amperes.len()];
+    for &part in &probes.parts {
+        amperes[part] = course.ampere(part);
+    }
     let run = Transient {
         step: Time::from_base(longest),
         samples,
@@ -1829,7 +1839,7 @@ fn run_from_open_state(
         residual_volts: course.worst.1,
         stats: course.stats,
     };
-    Ok((run, inner))
+    Ok((run, volts, amperes))
 }
 
 #[cfg(test)]
