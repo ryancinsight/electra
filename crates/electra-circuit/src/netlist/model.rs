@@ -476,18 +476,7 @@ impl Card {
     ) -> Result<(MosfetParts, Uncharged), String> {
         self.mark_inert();
         match self.fields.find(&["level"])? {
-            None | Some(1.) => {
-                if self.fields.entries.iter().any(|(k, _)| {
-                    matches!(
-                        k.as_str(),
-                        "vfb" | "neff" | "betn" | "mue" | "thesat" | "alp" | "cgov" | "cgbov"
-                    )
-                }) {
-                    self.mosfet_psp103(polarity, args, setting)
-                } else {
-                    self.mosfet_level1(polarity, args, setting)
-                }
-            }
+            None | Some(1.) => self.mosfet_level1(polarity, args, setting),
             Some(55.) => self.mosfet_ekv(polarity, args, setting),
             Some(103.) => self.mosfet_psp103(polarity, args, setting),
             Some(level) => Err(format!("LEVEL={level} is not supported")),
@@ -741,7 +730,8 @@ impl Card {
 
         let polarity = match find(&["type"])? {
             Some(t) if t < 0.0 => Polarity::P,
-            Some(_) => Polarity::N,
+            Some(t) if t > 0.0 => Polarity::N,
+            Some(_) => return Err("PSP103 TYPE must be +1 (NMOS) or -1 (PMOS)".into()),
             None => polarity,
         };
         let tox = get(&["tox", "toxo"], defaults.oxide_thickness.into_base())?;

@@ -115,6 +115,9 @@ impl ElementDrive {
     #[must_use]
     pub fn sample(&self, time: Time) -> (ElectricPotential, f64) {
         let t = time.into_base();
+        if !t.is_finite() {
+            return (ElectricPotential::from_base(f64::NAN), 0.0);
+        }
         match self {
             Self::Shorted => (ElectricPotential::default(), 0.0),
             Self::Constant(v) => (*v, 0.0),
@@ -128,8 +131,14 @@ impl ElementDrive {
             } => {
                 let f = frequency.into_base();
                 let t0 = delay.into_base();
-                let r_s = source_impedance.into_base().max(0.0);
-                if !(f > 0.0 && *cycles > 0.0) || t < t0 {
+                let r_s = source_impedance.into_base();
+                if !(f.is_finite()
+                    && f > 0.0
+                    && cycles.is_finite()
+                    && *cycles > 0.0
+                    && t0.is_finite())
+                    || t < t0
+                {
                     return (ElectricPotential::default(), r_s);
                 }
                 let local = t - t0;
@@ -145,7 +154,7 @@ impl ElementDrive {
                 voltages,
                 source_impedance,
             } => {
-                let r_s = source_impedance.into_base().max(0.0);
+                let r_s = source_impedance.into_base();
                 if times.is_empty() || voltages.is_empty() {
                     return (ElectricPotential::default(), r_s);
                 }
@@ -240,6 +249,15 @@ pub trait AcousticLoadChannel {
     fn added_fluid_mass(&self, _element: usize, _mode: usize) -> Mass {
         Mass::from_base(0.0)
     }
+
+    /// Notify the channel that the current time step ending at `time` (width `dt`) has converged
+    /// and been committed by [`ModalPiezoArray`]. Defaults to a no-op.
+    fn commit_step(&mut self, _time: Time, _dt: Time) {}
+
+    /// Notify the channel that the current trial time step failed or diverged and will not be
+    /// committed, allowing stateful channels to discard trial state before an adaptive retry.
+    /// Defaults to a no-op.
+    fn rollback_step(&mut self) {}
 }
 
 /// Vacuum / unloaded [`AcousticLoadChannel`] returning zero pressure and force on all elements.
@@ -283,6 +301,7 @@ pub struct RadiationImpedanceChannel {
     /// Latest trial velocity & acceleration from the current time step's sub-iterations.
     last_trial_vel: Vec<Vec<f64>>,
     last_trial_accel: Vec<Vec<f64>>,
+    has_uncommitted_trial: bool,
     last_time: f64,
 }
 
@@ -313,6 +332,21 @@ impl RadiationImpedanceChannel {
                 got: mutual_mass_matrix_kg.len(),
             });
         }
+        if !diagonal_added_mass
+            .iter()
+            .all(|m| m.into_base().is_finite() && m.into_base() >= 0.0)
+        {
+            return Err(ModalError::InvalidParameter(
+                "diagonal_added_mass entries must be finite and >= 0",
+            ));
+        }
+        if !resistance_matrix_n_s_per_m.iter().all(|r| r.is_finite())
+            || !mutual_mass_matrix_kg.iter().all(|m| m.is_finite())
+        {
+            return Err(ModalError::InvalidParameter(
+                "radiation resistance and mutual mass matrices must be finite",
+            ));
+        }
         Ok(Self {
             elements,
             diagonal_added_mass,
@@ -322,8 +356,28 @@ impl RadiationImpedanceChannel {
             prev_accel: vec![vec![0.0; modes]; elements],
             last_trial_vel: vec![vec![0.0; modes]; elements],
             last_trial_accel: vec![vec![0.0; modes]; elements],
+            has_uncommitted_trial: false,
             last_time: f64::NEG_INFINITY,
         })
+    }
+
+    /// Reset all integrated velocity/acceleration state back to rest so the channel can be reused
+    /// across fresh simulation runs starting from `t = 0`.
+    pub fn reset(&mut self) {
+        for v in &mut self.vel_est {
+            v.fill(0.0);
+        }
+        for a in &mut self.prev_accel {
+            a.fill(0.0);
+        }
+        for v in &mut self.last_trial_vel {
+            v.fill(0.0);
+        }
+        for a in &mut self.last_trial_accel {
+            a.fill(0.0);
+        }
+        self.has_uncommitted_trial = false;
+        self.last_time = f64::NEG_INFINITY;
     }
 }
 
@@ -338,13 +392,13 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
         let t = time.into_base();
         let dt_s = dt.into_base();
         let n = self.elements.min(accelerations.len()).min(out_loads.len());
-        // Commit the previous step's converged trial state once time strictly advances;
-        // repeated sub-iterations at the same `time` remain idempotent against `vel_est`.
-        if t > self.last_time + 1e-18 {
+        // Support standalone callers that invoke `evaluate_loads` directly without `commit_step`:
+        // auto-commit the previous step's trial state only when time strictly advances past it.
+        if self.has_uncommitted_trial && t > self.last_time + 1e-18 {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
-            self.last_time = t;
         }
+        self.last_time = t;
         for (i, acc) in accelerations.iter().enumerate().take(n) {
             let nm = acc.modal_accelerations.len();
             if self.vel_est[i].len() < nm {
@@ -360,16 +414,21 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
                     self.vel_est[i][m] + 0.5 * dt_s * (self.prev_accel[i][m] + a_now);
             }
         }
+        self.has_uncommitted_trial = true;
         for (i, load) in out_loads.iter_mut().enumerate().take(n) {
             load.clear();
             for (m, force_slot) in load.modal_forces.iter_mut().enumerate() {
                 let mut f = 0.0_f64;
                 for (j, acc_j) in accelerations.iter().enumerate().take(n) {
                     let r_ij = self.resistance_matrix_n_s_per_m[i * self.elements + j];
-                    f += r_ij * self.last_trial_vel[j][m];
-                    if i != j {
+                    if let Some(&vel_jm) = self.last_trial_vel[j].get(m) {
+                        f += r_ij * vel_jm;
+                    }
+                    if i != j
+                        && let Some(acc_jm) = acc_j.modal_accelerations.get(m)
+                    {
                         let m_ij = self.mutual_mass_matrix_kg[i * self.elements + j];
-                        f += m_ij * acc_j.modal_accelerations[m].into_base();
+                        f += m_ij * acc_jm.into_base();
                     }
                 }
                 *force_slot = Force::from_base(f);
@@ -382,6 +441,21 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
             .get(element)
             .copied()
             .unwrap_or_default()
+    }
+
+    fn commit_step(&mut self, time: Time, _dt: Time) {
+        if self.has_uncommitted_trial {
+            self.vel_est.clone_from(&self.last_trial_vel);
+            self.prev_accel.clone_from(&self.last_trial_accel);
+            self.has_uncommitted_trial = false;
+        }
+        self.last_time = time.into_base();
+    }
+
+    fn rollback_step(&mut self) {
+        self.last_trial_vel.clone_from(&self.vel_est);
+        self.last_trial_accel.clone_from(&self.prev_accel);
+        self.has_uncommitted_trial = false;
     }
 }
 
@@ -520,6 +594,16 @@ impl ModalPiezoArray {
         &mut self.drives
     }
 
+    /// Reset all elements and cached loads back to rest at `t = 0`.
+    pub fn reset(&mut self) {
+        for el in &mut self.elements {
+            el.reset();
+        }
+        for load in &mut self.last_loads {
+            load.clear();
+        }
+    }
+
     /// Advance the entire `N`-element array by `dt` coupled to `channel`.
     pub fn step(
         &mut self,
@@ -572,22 +656,40 @@ impl ModalPiezoArray {
                     *force_slot = Force::from_base(area * p_m + f_m);
                 }
                 let (v_src, r_s) = self.drives[i].sample(t_next);
+                if !(r_s.is_finite() && r_s >= 0.0) {
+                    channel.rollback_step();
+                    return Err(ModalError::InvalidStep(
+                        "element drive source_impedance must be finite and >= 0",
+                    ));
+                }
                 let v_term = if r_s > 0.0 {
-                    let norton = self.elements[i].norton_companion(
+                    let norton = match self.elements[i].norton_companion(
                         dt,
                         &total_forces[i],
                         Some(&added_masses[i]),
-                    )?;
+                    ) {
+                        Ok(norton) => norton,
+                        Err(e) => {
+                            channel.rollback_step();
+                            return Err(e);
+                        }
+                    };
                     norton.solve_terminal_voltage(v_src, r_s)
                 } else {
                     v_src
                 };
-                let (next_state, out) = self.elements[i].trial_step(
+                let (next_state, out) = match self.elements[i].trial_step(
                     dt,
                     v_term,
                     &total_forces[i],
                     Some(&added_masses[i]),
-                )?;
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        channel.rollback_step();
+                        return Err(e);
+                    }
+                };
                 accels.push(ElementAcceleration {
                     element: i,
                     modal_accelerations: out.modal_accelerations.clone(),
@@ -599,33 +701,51 @@ impl ModalPiezoArray {
 
             channel.evaluate_loads(t_next, dt, &accels, &mut eval_loads);
 
-            if self.coupling.max_subiterations == 1 {
-                iter_loads.clone_from(&eval_loads);
-                converged = true;
-                break;
-            }
-
-            // Compute fixed-point load residual in Newtons across all (element, mode) pairs.
+            // Validate channel load dimensions and finiteness unconditionally (including
+            // `max_subiterations == 1`) before accepting or computing residuals.
             let mut diff_sq = 0.0_f64;
             let mut norm_sq = 0.0_f64;
             for i in 0..n {
+                if eval_loads[i].modal_pressures.len() != nm {
+                    channel.rollback_step();
+                    return Err(ModalError::DimensionMismatch {
+                        expected: nm,
+                        got: eval_loads[i].modal_pressures.len(),
+                    });
+                }
+                if eval_loads[i].modal_forces.len() != nm {
+                    channel.rollback_step();
+                    return Err(ModalError::DimensionMismatch {
+                        expected: nm,
+                        got: eval_loads[i].modal_forces.len(),
+                    });
+                }
                 for m in 0..nm {
                     let area = self.table.modes()[m].effective_area.into_base();
-                    let f_old = area * iter_loads[i].modal_pressures[m].into_base()
-                        + iter_loads[i].modal_forces[m].into_base();
-                    let f_new = area * eval_loads[i].modal_pressures[m].into_base()
-                        + eval_loads[i].modal_forces[m].into_base();
-                    if !(f_new.is_finite()) {
+                    let p_new = eval_loads[i].modal_pressures[m].into_base();
+                    let fm_new = eval_loads[i].modal_forces[m].into_base();
+                    let f_new = area * p_new + fm_new;
+                    if !(p_new.is_finite() && fm_new.is_finite() && f_new.is_finite()) {
+                        channel.rollback_step();
                         return Err(ModalError::InvalidStep(
                             "acoustic load channel returned non-finite load",
                         ));
                     }
+                    let f_old = area * iter_loads[i].modal_pressures[m].into_base()
+                        + iter_loads[i].modal_forces[m].into_base();
                     let d = f_new - f_old;
                     cur_res[i * nm + m] = d;
                     diff_sq += d * d;
                     norm_sq += f_new * f_new;
                 }
             }
+
+            if self.coupling.max_subiterations == 1 {
+                iter_loads.clone_from(&eval_loads);
+                converged = true;
+                break;
+            }
+
             let diff = diff_sq.sqrt();
             let scale = norm_sq.sqrt().max(self.coupling.absolute_tolerance_n);
             if diff <= self.coupling.relative_tolerance * scale
@@ -662,6 +782,7 @@ impl ModalPiezoArray {
         }
 
         if !converged {
+            channel.rollback_step();
             return Err(ModalError::CouplingDiverged {
                 iterations: subiters,
             });
@@ -670,6 +791,7 @@ impl ModalPiezoArray {
         for (el, next) in self.elements.iter_mut().zip(trial_states) {
             el.commit(next);
         }
+        channel.commit_step(t_next, dt);
         self.last_loads = iter_loads.clone();
 
         Ok(ArrayStepSnapshot {

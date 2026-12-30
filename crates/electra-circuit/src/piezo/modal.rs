@@ -639,15 +639,17 @@ fn step_mode_duhamel(
     } else {
         let sigma = z * w;
         let beta = w * (z * z - 1.0).sqrt();
-        let lam1 = -sigma + beta;
-        let lam2 = -sigma - beta;
+        // Avoid catastrophic cancellation in `lam1 = -sigma + beta` when `z >> 1`:
+        // `lam1 * lam2 = w^2` with `lam2 = -(sigma + beta)`.
+        let lam2 = -(sigma + beta);
+        let lam1 = -w2 / (sigma + beta);
         let e1 = (lam1 * dt).exp();
         let e2 = (lam2 * dt).exp();
         let inv_2b = (2.0 * beta).recip();
         (
             (lam1 * e2 - lam2 * e1) * inv_2b,
             (e1 - e2) * inv_2b,
-            (lam1 * lam2 * (e2 - e1)) * inv_2b,
+            (w2 * (e2 - e1)) * inv_2b,
             (lam1 * e1 - lam2 * e2) * inv_2b,
         )
     };

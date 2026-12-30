@@ -401,4 +401,109 @@ M1 d g 0 0 M0
     bad3.clm_voltage = ElectricPotential::from_base(0.0);
     assert!(Psp103::new(&bad3, room).is_none());
     assert!(Psp103::new(&spec, ThermodynamicTemperature::from_base(0.0)).is_none());
+
+    // Explicit LEVEL=1 NMOS with unsupported PSP parameter must NOT silently hijack to PSP103,
+    // and PSP103 TYPE=0 must be rejected.
+    assert!(
+        parse_nonlinear(
+            "\
+.model M1 NMOS(LEVEL=1 VFB=-0.9)
+Vdd d 0 1.2
+Vg g 0 0.8
+M1 d g 0 0 M1
+.end
+"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_nonlinear(
+            "\
+.model M1 PSP103(TYPE=0)
+Vdd d 0 1.2
+Vg g 0 0.8
+M1 d g 0 0 M1
+.end
+"
+        )
+        .is_err()
+    );
+}
+
+/// Extreme bias overflow safety (|V_gs| = 25 V, forward V_bs = +20 V), exact Ward-Dutton 40/60
+/// saturation charge partition with C_gg -> (2/3) C_ox, and charge Gummel symmetry Q_d(-Vds)==Q_s(Vds).
+#[test]
+fn psp103_extreme_bias_overflow_safety_and_exact_ward_dutton_40_60() {
+    let room = ThermodynamicTemperature::from_base(300.15);
+    let spec = Psp103Spec {
+        overlap_capacitance: aequitas::systems::si::quantities::Capacitance::from_base(0.0),
+        gate_bulk_overlap: aequitas::systems::si::quantities::Capacitance::from_base(0.0),
+        dibl: Dimensionless::from_base(0.0),
+        channel_length_modulation: Dimensionless::from_base(0.0),
+        ..Psp103Spec::default()
+    };
+    let model = Psp103::new(&spec, room).unwrap();
+
+    // 1. Extreme gate and forward bulk trial biases must stay finite with exact FD Jacobians.
+    let h = 1e-5;
+    for v in [
+        [0.0, -25.0, 0.0, 0.0],
+        [0.0, 25.0, 0.0, 0.0],
+        [0.0, 0.0, 20.0, 0.0],
+        [1.0, 25.0, 20.0, 0.0],
+        [0.5, -25.0, -10.0, 0.0],
+    ] {
+        let load = model
+            .load(&v)
+            .unwrap_or_else(|| panic!("Psp103::load returned None at v={v:?}"));
+        let stored = model
+            .stored(&v)
+            .unwrap_or_else(|| panic!("Psp103::stored returned None at v={v:?}"));
+        assert!(load.is_finite(), "non-finite load at v={v:?}");
+        assert!(stored.is_finite(), "non-finite stored at v={v:?}");
+        for col in 0..4 {
+            let mut vp = v;
+            let mut vm = v;
+            vp[col] += h;
+            vm[col] -= h;
+            let lp = model.load(&vp).unwrap();
+            let lm = model.load(&vm).unwrap();
+            let fd = (lp.currents[0] - lm.currents[0]) / (2.0 * h);
+            let an = load.jacobian[0][col];
+            assert!(
+                (an - fd).abs() <= 1e-4 * an.abs().max(fd.abs()) + 1e-9,
+                "extreme v={v:?} col={col}: an={an:.8e} fd={fd:.8e}"
+            );
+        }
+    }
+
+    // 2. Strong-inversion saturation Ward-Dutton 40/60 split and C_gg ~ (2/3) C_ox.
+    let q_sat = model.stored(&[1.8, 1.8, 0.0, 0.0]).unwrap();
+    let ratio_d = q_sat.charges[1] / (q_sat.charges[1] + q_sat.charges[2]);
+    assert!(
+        (ratio_d - 0.40).abs() < 0.02,
+        "Ward-Dutton saturation Q_d/(Q_d+Q_s) must be ~0.40, got {ratio_d:.4}"
+    );
+    let cox_tot = (3.9 * 8.854_187_812_8e-12 / 2.2e-9) * 1.0e-6 * 100e-9;
+    let c_gg = q_sat.capacitance[1][1];
+    assert!(
+        c_gg > 0.60 * cox_tot && c_gg < 0.78 * cox_tot,
+        "Saturation C_gg should be ~(2/3) Cox ({:.3e}), got {:.3e}",
+        (2.0 / 3.0) * cox_tot,
+        c_gg
+    );
+
+    // 3. Charge Gummel symmetry: Q_d(-Vds) == Q_s(Vds) and Q_g(-Vds) == Q_g(Vds).
+    for vx in [0.0, 1e-4, 0.05, 0.3] {
+        let qp = model.stored(&[vx, 0.9, 0.0, -vx]).unwrap();
+        let qm = model.stored(&[-vx, 0.9, 0.0, vx]).unwrap();
+        assert!(
+            (qp.charges[0] - qm.charges[0]).abs() <= 1e-14 * qp.charges[0].abs().max(1e-24),
+            "Q_g not even in V_ds at vx={vx}"
+        );
+        assert!(
+            (qp.charges[1] - qm.charges[2]).abs() <= 1e-14 * qp.charges[1].abs().max(1e-24),
+            "Q_d(-V_ds) != Q_s(V_ds) at vx={vx}"
+        );
+    }
 }

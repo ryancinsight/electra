@@ -562,6 +562,90 @@ fn r7_8_ic_conflicting_clamps_rejected_and_series_inductors_nonsingular() {
             .is_err(),
         "conflicting .ic currents on series inductors must fail closed"
     );
+
+    // Multi-node DC island between two .ic inductors (L1 - Rser - L2): balanced currents must
+    // succeed with V(mid1) - V(mid2) = I * Rser, while conflicting currents must fail KCL even
+    // when an internal capacitor spans mid1..mid2!
+    let balanced_island = parse_nonlinear(
+        "\
+* Balanced multi-node island between two .ic inductors
+V1 in 0 5
+L1 in mid1 1m
+Rser mid1 mid2 10
+L2 mid2 out 1m
+Rload out 0 10
+.ic I(L1)=1 I(L2)=1
+.tran 10u 100u
+.end
+",
+    )
+    .unwrap();
+    let tr_island = balanced_island
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .expect("balanced .ic I(L1)=I(L2)=1 across Rser must succeed");
+    let v_m1 = tr_island.samples[0]
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("mid1"))
+        .unwrap()
+        .1
+        .into_base();
+    let v_m2 = tr_island.samples[0]
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("mid2"))
+        .unwrap()
+        .1
+        .into_base();
+    assert!(
+        v_m1.abs() < 1e3 && v_m2.abs() < 1e3 && ((v_m1 - v_m2) - 10.0).abs() < 1e-4,
+        "balanced island drop must be 10 V, got mid1={v_m1} mid2={v_m2}"
+    );
+
+    let conflicting_island = parse_nonlinear(
+        "\
+* Conflicting .ic across multi-node island with internal capacitor
+V1 in 0 5
+L1 in mid1 1m
+Rser mid1 mid2 10
+Cint mid1 mid2 1u
+L2 mid2 out 1m
+Rload out 0 10
+.ic I(L1)=1 I(L2)=2
+.tran 10u 100u
+.end
+",
+    )
+    .unwrap();
+    assert!(
+        conflicting_island
+            .transient(NewtonOptions::default(), TransientAccuracy::default())
+            .is_err(),
+        "conflicting .ic I(L1)=1 vs I(L2)=2 across multi-node island must fail KCL"
+    );
+
+    // Boundary-crossing capacitor to ground allows I(L1) != I(L2) (capacitor absorbs difference).
+    let cap_backed_island = parse_nonlinear(
+        "\
+* Capacitor to ground on island absorbs I(L1) - I(L2)
+V1 in 0 5
+L1 in mid1 1m
+Rser mid1 mid2 10
+Cshunt mid2 0 1u
+L2 mid2 out 1m
+Rload out 0 10
+.ic I(L1)=1 I(L2)=2
+.tran 10u 100u
+.end
+",
+    )
+    .unwrap();
+    assert!(
+        cap_backed_island
+            .transient(NewtonOptions::default(), TransientAccuracy::default())
+            .is_ok(),
+        "boundary-crossing capacitor to ground must permit I(L1) != I(L2)"
+    );
 }
 
 /// Minor (#364): When nominal AC output magnitude is 0.0 (balanced bridge), `mag_sensitivity`

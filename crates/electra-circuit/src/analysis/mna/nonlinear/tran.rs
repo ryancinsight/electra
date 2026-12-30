@@ -1500,89 +1500,103 @@ fn solve_clamped_open_state(
         }
     }
 
-    // Detect nodes left with no DC conductance/voltage path after replacing series inductors
-    // with current sources (e.g., two series inductors both given explicit `.ic I(L)`).
-    let mut has_dc_path = vec![false; orig_nodes];
-    has_dc_path[0] = true;
+    // Detect DC-floating connected components (single nodes or multi-node islands) created by
+    // replacing series inductors with current sources (e.g., two series inductors with `.ic I(L)`
+    // directly joined or separated by resistors/nonlinear devices).
+    let mut dc_uf: Vec<usize> = (0..orig_nodes).collect();
     for part in &clamped_circuit.parts {
-        let gives_path = matches!(
-            part.element,
-            Element::Resistor { .. }
-                | Element::Voltage { .. }
-                | Element::Inductor { .. }
-                | Element::Controlled(_)
-        );
+        let gives_path = match part.element {
+            Element::Resistor { .. } | Element::Voltage { .. } | Element::Inductor { .. } => true,
+            Element::Controlled(idx) => matches!(
+                clamped_circuit.controlled[idx],
+                Controlled::VoltageGain(..) | Controlled::Transresistance(..)
+            ),
+            _ => false,
+        };
         if gives_path {
-            has_dc_path[part.positive] = true;
-            has_dc_path[part.negative] = true;
+            uf_union(&mut dc_uf, part.positive, part.negative);
         }
     }
     for &(node, _) in clamps {
         if node < orig_nodes {
-            has_dc_path[node] = true;
+            uf_union(&mut dc_uf, 0, node);
         }
     }
-    for n in open
-        .diodes
-        .iter()
-        .flat_map(|d| d.nodes)
-        .chain(open.bipolars.iter().flat_map(|d| d.nodes))
-        .chain(open.mosfets.iter().flat_map(|d| d.nodes))
-        .chain(open.ekv_mosfets.iter().flat_map(|d| d.nodes))
-        .chain(open.psp103_mosfets.iter().flat_map(|d| d.nodes))
-        .chain(open.power_mosfets.iter().flat_map(|d| d.nodes))
-        .chain(open.behaviorals.iter().flat_map(|b| [b.plus, b.minus]))
-        .chain(open.tlines.iter().flat_map(|t| t.nodes))
-        .chain(
-            open.nports
-                .iter()
-                .flat_map(|n| n.ports.iter().copied().flatten()),
-        )
-    {
-        if n < orig_nodes {
-            has_dc_path[n] = true;
+    for [a, b] in open.paths() {
+        if a < orig_nodes && b < orig_nodes {
+            uf_union(&mut dc_uf, a, b);
         }
     }
+
     let mut touched_by_replaced = vec![false; orig_nodes];
-    let mut touched_by_capacitor = vec![false; orig_nodes];
     for (idx, part) in clamped_circuit.parts.iter().enumerate() {
         if replaced[idx] {
             touched_by_replaced[part.positive] = true;
             touched_by_replaced[part.negative] = true;
         }
-        if matches!(part.element, Element::Capacitor { .. }) {
-            touched_by_capacitor[part.positive] = true;
-            touched_by_capacitor[part.negative] = true;
+    }
+
+    let mut comp_root = vec![0usize; orig_nodes];
+    let mut floating_comps: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (node, slot) in comp_root.iter_mut().enumerate().skip(1) {
+        let r = uf_find(&mut dc_uf, node);
+        *slot = r;
+        if r != 0 {
+            floating_comps.entry(r).or_default().push(node);
         }
     }
+
     let mut pin_floating = Vec::new();
-    for node in 1..orig_nodes {
-        if !has_dc_path[node] && touched_by_replaced[node] {
-            if !touched_by_capacitor[node] {
-                let mut net_out = 0.0_f64;
-                let mut max_abs = 0.0_f64;
-                for part in &clamped_circuit.parts {
-                    if let Element::Current { amperes } = part.element {
+    for (root, comp_nodes) in floating_comps {
+        if !comp_nodes.iter().any(|&n| touched_by_replaced[n]) {
+            continue;
+        }
+        let in_comp = |n: usize| n < orig_nodes && comp_root[n] == root;
+        let has_boundary_cap_or_active = clamped_circuit.parts.iter().any(|part| {
+            let crosses = in_comp(part.positive) != in_comp(part.negative);
+            if !crosses {
+                return false;
+            }
+            match part.element {
+                Element::Capacitor { .. } => true,
+                Element::Controlled(idx) => matches!(
+                    clamped_circuit.controlled[idx],
+                    Controlled::CurrentGain(..) | Controlled::Transconductance(..)
+                ),
+                _ => false,
+            }
+        }) || open.stores().any(|[a, b]| in_comp(a) != in_comp(b));
+
+        if !has_boundary_cap_or_active {
+            let mut net_out = 0.0_f64;
+            let mut max_abs = 0.0_f64;
+            for part in &clamped_circuit.parts {
+                if let Element::Current { amperes } = part.element {
+                    let pos_in = in_comp(part.positive);
+                    let neg_in = in_comp(part.negative);
+                    if pos_in != neg_in {
                         let i = amperes.into_base();
-                        if part.positive == node {
+                        if pos_in {
                             net_out += i;
-                            max_abs = max_abs.max(i.abs());
-                        }
-                        if part.negative == node {
+                        } else {
                             net_out -= i;
-                            max_abs = max_abs.max(i.abs());
                         }
+                        max_abs = max_abs.max(i.abs());
                     }
                 }
-                if net_out.abs() > 1e-9 * max_abs.max(1.0) {
-                    return Err(NonlinearError::Source(format!(
-                        "{}: conflicting .ic inductor currents violate KCL",
-                        open.circuit.names.get(node)
-                    )));
-                }
             }
-            pin_floating.push((node, open_volts.get(node).copied().unwrap_or(0.0)));
+            if net_out.abs() > 1e-9 * max_abs.max(1.0) {
+                return Err(NonlinearError::Source(format!(
+                    "{}: conflicting .ic inductor currents violate KCL",
+                    open.circuit.names.get(comp_nodes[0])
+                )));
+            }
         }
+        // Pin one anchor node per balanced/capacitor-backed floating island to its base DC
+        // potential so the island has a ground reference without over-constraining internal drops.
+        let anchor = comp_nodes[0];
+        pin_floating.push((anchor, open_volts.get(anchor).copied().unwrap_or(0.0)));
     }
 
     // Add ideal voltage clamps from each clamped (or balanced floating) node to ground (0).

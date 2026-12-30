@@ -452,11 +452,217 @@ Cpar out 0 10p
 
     // Error-path checks: empty array, invalid dt, invalid coupling config.
     assert!(matches!(
-        ModalPiezoArray::new(table, vec![]),
+        ModalPiezoArray::new(std::sync::Arc::clone(&table), vec![]),
         Err(ModalError::InvalidParameter(_))
     ));
     assert!(matches!(
         unloaded_array.step(Time::from_base(0.0), &mut UnloadedChannel),
         Err(ModalError::InvalidStep(_))
     ));
+
+    // Reset reproducibility: resetting both array and channel reproduces bit-for-bit identical run.
+    let mut rep_channel = RadiationImpedanceChannel::new(
+        2,
+        2,
+        vec![Mass::from_base(m_rad); 2],
+        vec![r_self, r_mut, r_mut, r_self],
+        vec![0.0, m_mut, m_mut, 0.0],
+    )
+    .unwrap();
+    let mut rep_array = ModalPiezoArray::new(
+        std::sync::Arc::clone(&table),
+        vec![
+            ElementDrive::Constant(ElectricPotential::from_base(5.0)),
+            ElementDrive::Shorted,
+        ],
+    )
+    .unwrap();
+    let run1 = rep_array
+        .run(15, Time::from_base(10e-9), &mut rep_channel)
+        .unwrap();
+    rep_array.reset();
+    rep_channel.reset();
+    let run2 = rep_array
+        .run(15, Time::from_base(10e-9), &mut rep_channel)
+        .unwrap();
+    assert_eq!(run1, run2, "reset() must produce identical replay");
+}
+
+/// Edge hardening for modal ROM & array coupling:
+/// 1. Heavily overdamped mode (`zeta = 1e8`) preserves slow decay without `-sigma + beta` cancellation.
+/// 2. `max_subiterations = 1` still rejects NaN loads from `AcousticLoadChannel`.
+/// 3. `RadiationImpedanceChannel` rejects invalid params, survives mismatched mode slices without OOB,
+///    and rolls back cleanly on `CouplingDiverged` before an adaptive retry with smaller `dt`.
+/// 4. Dark mode (`eta = 0`) and NaN `source_impedance` are handled safely.
+#[test]
+fn piezo_modal_and_array_hardening_edges() {
+    use electra_circuit::piezo::{AcousticLoadChannel, ElementAcceleration, ElementModalForce};
+
+    // 1. Heavily overdamped cancellation guard.
+    let w0 = 1000.0;
+    let zeta = 1.0e8;
+    let od_table = ModalTable::new(
+        Capacitance::from_base(10e-12),
+        vec![
+            ModalModeEntry {
+                angular_frequency: AngularFrequency::from_base(w0),
+                damping_ratio: Dimensionless::from_base(zeta),
+                modal_mass: Mass::from_base(1.0e-3),
+                force_factor: ForceFactor::from_base(1.0),
+                effective_area: Area::from_base(1e-6),
+                mode_shape_id: "overdamped".into(),
+            },
+            ModalModeEntry {
+                angular_frequency: AngularFrequency::from_base(w0),
+                damping_ratio: Dimensionless::from_base(0.1),
+                modal_mass: Mass::from_base(1.0e-3),
+                force_factor: ForceFactor::from_base(0.0), // dark mode
+                effective_area: Area::from_base(1e-6),
+                mode_shape_id: "dark".into(),
+            },
+        ],
+    )
+    .unwrap()
+    .into_shared();
+    let mut od_el = ModalElement::new(std::sync::Arc::clone(&od_table));
+    let mut s = od_el.state().clone();
+    s.q[0] = 1.0;
+    od_el.commit(s);
+    od_el
+        .step_forces(
+            Time::from_base(2.0e5),
+            ElectricPotential::from_base(0.0),
+            &[Force::default(); 2],
+            None,
+        )
+        .unwrap();
+    let expected = (-1.0_f64).exp();
+    assert!(
+        (od_el.state().q[0] - expected).abs() < 1e-6,
+        "overdamped decay mismatch: got={} expected={expected}",
+        od_el.state().q[0]
+    );
+    assert_eq!(od_el.state().q[1], 0.0, "unforced dark mode stays at rest");
+
+    // 2. max_subiterations=1 rejects NaN load and NaN source_impedance.
+    struct NanChannel;
+    impl AcousticLoadChannel for NanChannel {
+        fn evaluate_loads(
+            &mut self,
+            _time: Time,
+            _dt: Time,
+            _accelerations: &[ElementAcceleration],
+            out_loads: &mut [ElementModalForce],
+        ) {
+            out_loads[0].modal_forces[0] = Force::from_base(f64::NAN);
+        }
+    }
+    let mut arr_nan = ModalPiezoArray::new(
+        std::sync::Arc::clone(&od_table),
+        vec![ElementDrive::Constant(ElectricPotential::from_base(1.0))],
+    )
+    .unwrap()
+    .with_coupling(CouplingConfig {
+        max_subiterations: 1,
+        ..CouplingConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        arr_nan.step(Time::from_base(1e-8), &mut NanChannel),
+        Err(ModalError::InvalidStep(_))
+    ));
+
+    let mut arr_bad_rs = ModalPiezoArray::new(
+        std::sync::Arc::clone(&od_table),
+        vec![ElementDrive::ToneBurst {
+            amplitude: ElectricPotential::from_base(1.0),
+            frequency: Frequency::from_base(1e6),
+            cycles: 1.0,
+            delay: Time::from_base(0.0),
+            phase: Angle::from_base(0.0),
+            source_impedance: ElectricalImpedance::from_base(f64::NAN),
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        arr_bad_rs.step(Time::from_base(1e-8), &mut UnloadedChannel),
+        Err(ModalError::InvalidStep(_))
+    ));
+
+    // 3. RadiationImpedanceChannel validation & rollback on CouplingDiverged before adaptive retry.
+    assert!(
+        RadiationImpedanceChannel::new(1, 1, vec![Mass::from_base(-1.0)], vec![0.0], vec![0.0])
+            .is_err()
+    );
+    assert!(
+        RadiationImpedanceChannel::new(1, 1, vec![Mass::from_base(0.0)], vec![f64::NAN], vec![0.0])
+            .is_err()
+    );
+
+    let bvd = sample_two_mode_bvd();
+    let table = ModalTable::from_electromechanical_bvd(&bvd, &["m0", "m1"])
+        .unwrap()
+        .into_shared();
+    let m_mech = table.modes()[0].modal_mass.into_base();
+    // Strong mutual coupling that diverges in 2 Picard iterations, then succeeds with more budget & smaller dt.
+    let mut ch = RadiationImpedanceChannel::new(
+        2,
+        2,
+        vec![Mass::from_base(m_mech); 2],
+        vec![2e-4, 1e-4, 1e-4, 2e-4],
+        vec![0.0, 0.9 * m_mech, 0.9 * m_mech, 0.0],
+    )
+    .unwrap();
+    let mut arr = ModalPiezoArray::new(
+        std::sync::Arc::clone(&table),
+        vec![
+            ElementDrive::Constant(ElectricPotential::from_base(5.0)),
+            ElementDrive::Shorted,
+        ],
+    )
+    .unwrap()
+    .with_coupling(CouplingConfig {
+        max_subiterations: 2,
+        relative_tolerance: 1e-12,
+        absolute_tolerance_n: 1e-18,
+        relaxation: 1.0,
+    })
+    .unwrap();
+    assert!(matches!(
+        arr.step(Time::from_base(20e-9), &mut ch),
+        Err(ModalError::CouplingDiverged { .. })
+    ));
+    // Now retry with tighter coupling budget and smaller dt (t_retry = 10ns < failed 20ns) and
+    // verify the result matches a brand-new clean channel step!
+    let mut ch_ref = RadiationImpedanceChannel::new(
+        2,
+        2,
+        vec![Mass::from_base(m_mech); 2],
+        vec![2e-4, 1e-4, 1e-4, 2e-4],
+        vec![0.0, 0.9 * m_mech, 0.9 * m_mech, 0.0],
+    )
+    .unwrap();
+    let cfg_ok = CouplingConfig {
+        max_subiterations: 24,
+        relative_tolerance: 1e-7,
+        absolute_tolerance_n: 1e-14,
+        relaxation: 0.6,
+    };
+    let mut arr = arr.with_coupling(cfg_ok).unwrap();
+    let mut arr_ref = ModalPiezoArray::new(
+        table,
+        vec![
+            ElementDrive::Constant(ElectricPotential::from_base(5.0)),
+            ElementDrive::Shorted,
+        ],
+    )
+    .unwrap()
+    .with_coupling(cfg_ok)
+    .unwrap();
+    let s_retry = arr.run(4, Time::from_base(10e-9), &mut ch).unwrap();
+    let s_clean = arr_ref.run(4, Time::from_base(10e-9), &mut ch_ref).unwrap();
+    assert_eq!(
+        s_retry, s_clean,
+        "adaptive retry after CouplingDiverged must match a clean channel identically"
+    );
 }
