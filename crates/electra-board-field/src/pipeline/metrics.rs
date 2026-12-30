@@ -41,18 +41,20 @@ pub fn grid_occupancy_shorts(board: &Board<GridSpec>) -> usize {
         return 0;
     }
     let mut occupied: HashMap<(usize, usize, u16), NetId> = HashMap::new();
-    let mut shorts = 0;
-    let mut mark_cell =
-        |ix: usize, iy: usize, layer: u16, net: NetId| match occupied.entry((ix, iy, layer)) {
+    let mut diag_squares: HashMap<(usize, usize, u16), NetId> = HashMap::new();
+    let mut shorts = 0usize;
+    let record = |map: &mut HashMap<(usize, usize, u16), NetId>,
+                  key: (usize, usize, u16),
+                  net: NetId|
+     -> usize {
+        match map.entry(key) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(net);
+                0
             }
-            std::collections::hash_map::Entry::Occupied(e) => {
-                if *e.get() != net {
-                    shorts += 1;
-                }
-            }
-        };
+            std::collections::hash_map::Entry::Occupied(e) => usize::from(*e.get() != net),
+        }
+    };
     for track in &board.tracks {
         let (sx, sy) = spec.cell_of(track.start);
         let (ex, ey) = spec.cell_of(track.end);
@@ -67,18 +69,26 @@ pub fn grid_occupancy_shorts(board: &Board<GridSpec>) -> usize {
         let step_y: isize = if y0 < y1 { 1 } else { -1 };
         let mut err = dx + dy;
         loop {
-            mark_cell(x0 as usize, y0 as usize, layer, track.net);
+            shorts += record(&mut occupied, (x0 as usize, y0 as usize, layer), track.net);
             if x0 == x1 && y0 == y1 {
                 break;
             }
+            let prev_x = x0;
+            let prev_y = y0;
             let e2 = 2 * err;
-            if e2 >= dy {
+            let moved_x = e2 >= dy;
+            let moved_y = e2 <= dx;
+            if moved_x {
                 err += dy;
                 x0 += step_x;
             }
-            if e2 <= dx {
+            if moved_y {
                 err += dx;
                 y0 += step_y;
+            }
+            if moved_x && moved_y {
+                let sq = (prev_x.min(x0) as usize, prev_y.min(y0) as usize, layer);
+                shorts += record(&mut diag_squares, sq, track.net);
             }
         }
     }
@@ -88,7 +98,7 @@ pub fn grid_occupancy_shorts(board: &Board<GridSpec>) -> usize {
         let lo = via.from.0.min(via.to.0);
         let hi = via.from.0.max(via.to.0);
         for layer in lo..=hi {
-            mark_cell(ix, iy, layer, via.net);
+            shorts += record(&mut occupied, (ix, iy, layer), via.net);
         }
     }
 

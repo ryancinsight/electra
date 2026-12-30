@@ -272,8 +272,10 @@ impl TransmissionLine {
         } else {
             r_tot
         };
-        let g_shunt = if gamma > 1e-12 {
+        let g_shunt = if gamma > 1.0 {
             (g_tot.sqrt() / r_tot.sqrt()) * (0.5 * gamma).tanh()
+        } else if gamma > 1e-12 {
+            g_tot * ((0.5 * gamma).tanh() / gamma)
         } else {
             0.5 * g_tot
         };
@@ -317,7 +319,7 @@ impl TransmissionLine {
             }
         } else {
             let half_rise = -0.5 * (-2.0 * gamma).exp_m1();
-            let (series, shunt) = if gamma < 1e-6 {
+            let (series, shunt) = if gamma <= 1.0 {
                 let sinhc = half_rise / gamma;
                 ((r_tot / z0) * sinhc, (g_tot * z0) * sinhc)
             } else {
@@ -1096,6 +1098,52 @@ mod tests {
         assert!(
             tp.transmission.norm() < 1e-15,
             "expected zero DC transmission for gamma=1e160, got {:?}",
+            tp.transmission
+        );
+    }
+
+    #[test]
+    fn r8_2_extreme_aspect_ratio_small_gamma_does_not_overflow_dc_pi_or_ac_zero_hz() {
+        // Case A: r_tot = 1e-318, g_tot = 1e308 => gamma = 1e-5 <= 1.
+        // True g_shunt = 0.5 * g_tot = 5e307 S (finite), NOT +inf from sqrt(g_tot)/sqrt(r_tot).
+        let spec_shunt = LossyLineSpec::new(
+            ResistancePerLength::from_base(1e-318),
+            InductancePerLength::from_base(1e-10),
+            ConductancePerLength::from_base(1e308),
+            CapacitancePerLength::from_base(1e-10),
+            Length::from_base(1.0),
+        )
+        .unwrap();
+        let (_, g_shunt) = TransmissionLine::Lossy(spec_shunt).dc_pi();
+        assert!(
+            g_shunt.is_finite() && (g_shunt - 5e307).abs() / 5e307 < 1e-9,
+            "expected finite g_shunt ~ 5e307 S for gamma=1e-5, got {g_shunt}"
+        );
+
+        // Case B: r_tot = 1e308, g_tot = 1e-318, z0 = 1e308 => gamma = 1e-5 <= 1, r_tot/z0 = 1.
+        // True DC S-parameters: S11 = +1/3, S21 = 2/3, NOT (1.0, 0.0) from z_dc overflow.
+        let spec_series = LossyLineSpec::new(
+            ResistancePerLength::from_base(1e308),
+            InductancePerLength::from_base(1e300),
+            ConductancePerLength::from_base(1e-318),
+            CapacitancePerLength::from_base(1e-316),
+            Length::from_base(1.0),
+        )
+        .unwrap();
+        let tp = TransmissionLine::Lossy(spec_series)
+            .ac_two_port(Frequency::from_base(0.0))
+            .unwrap();
+        let u = 1e308 / spec_series.high_freq_impedance().into_base();
+        let expected_s11 = u / (2.0 + u);
+        let expected_s21 = 2.0 / (2.0 + u);
+        assert!(
+            (tp.reflection.re - expected_s11).abs() < 1e-9 && tp.reflection.im == 0.0,
+            "expected DC S11 = {expected_s11}, got {:?}",
+            tp.reflection
+        );
+        assert!(
+            (tp.transmission.re - expected_s21).abs() < 1e-9 && tp.transmission.im == 0.0,
+            "expected DC S21 = {expected_s21}, got {:?}",
             tp.transmission
         );
     }

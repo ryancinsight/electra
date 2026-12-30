@@ -305,3 +305,63 @@ fn r8_16_hanger_resonator_high_q_undercoupled_fit_and_half_wave_overflow() {
         "half_wave_coupled must reject overflowed coupling_q_mag"
     );
 }
+
+/// R8-5 hardening: `enforce_scattering_passivity_with_data` must fall back cleanly instead of
+/// panicking on mismatched `data` matrix dimensions or poisoning the model on non-finite data.
+#[test]
+fn r8_5_passivity_with_data_falls_back_on_mismatched_or_non_finite_data() {
+    let base_model = || RationalMatrixModel {
+        rows: 2,
+        cols: 2,
+        poles: vec![AngularFrequency::from_base(Complex64::new(-1.0e9, 0.0))],
+        residues: vec![vec![
+            Complex64::new(0.5e9, 0.0),
+            Complex64::new(0.2e9, 0.0),
+            Complex64::new(0.2e9, 0.0),
+            Complex64::new(0.5e9, 0.0),
+        ]],
+        constant: vec![1.2, 0.0, 0.0, 1.2],
+        proportional: vec![0.0; 4],
+        rms_error: 0.0,
+        max_error: 0.0,
+    };
+    let check_freqs: Vec<Frequency> = [1e6, 1e8, 1e9, 1e10]
+        .into_iter()
+        .map(Frequency::from_base)
+        .collect();
+
+    // (a) Mismatched matrix length in `data` (1 element for a 2x2 model) must not panic.
+    let mut m_bad_len = base_model();
+    let bad_len_data = vec![(Frequency::from_base(1e9), vec![Complex64::new(0.5, 0.0)])];
+    let rep_len =
+        m_bad_len.enforce_scattering_passivity_with_data(&bad_len_data, &check_freqs, 1e-6);
+    assert!(
+        rep_len.is_passive,
+        "mismatched data must fall back to passive model"
+    );
+
+    // (b) Non-finite matrix entry or negative frequency in `data` must not poison the model.
+    let mut m_nan = base_model();
+    let nan_data = vec![(
+        Frequency::from_base(1e9),
+        vec![
+            Complex64::new(f64::NAN, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.5, 0.0),
+        ],
+    )];
+    let rep_nan = m_nan.enforce_scattering_passivity_with_data(&nan_data, &check_freqs, 1e-6);
+    assert!(
+        rep_nan.is_passive && rep_nan.max_singular_value.is_finite(),
+        "non-finite data must fall back cleanly without NaN poisoning: {rep_nan:?}"
+    );
+    assert!(
+        m_nan.constant.iter().all(|v| v.is_finite())
+            && m_nan
+                .residues
+                .iter()
+                .all(|rm| rm.iter().all(|z| z.re.is_finite() && z.im.is_finite())),
+        "model coefficients must stay finite after non-finite data fallback"
+    );
+}

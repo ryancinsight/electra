@@ -1181,7 +1181,15 @@ impl RationalMatrixModel {
     ) -> PassivityReport {
         let refresh_errors = |model: &mut Self, data: &[(Frequency, Vec<Complex64>)]| {
             let m_ch = model.rows * model.cols;
-            if data.is_empty() || m_ch == 0 || data.iter().any(|(_, orig)| orig.len() != m_ch) {
+            if data.is_empty()
+                || m_ch == 0
+                || data.iter().any(|(f, orig)| {
+                    !f.into_base().is_finite()
+                        || f.into_base() < 0.
+                        || orig.len() != m_ch
+                        || orig.iter().any(|z| !z.re.is_finite() || !z.im.is_finite())
+                })
+            {
                 return;
             }
             let mut sum_sq = 0.;
@@ -1189,7 +1197,8 @@ impl RationalMatrixModel {
             for (freq, orig) in data {
                 let est = model.at(*freq);
                 for (z_est, &z_orig) in est.iter().zip(orig) {
-                    let e = (*z_est - z_orig).norm();
+                    let d = *z_est - z_orig;
+                    let e = d.re.hypot(d.im);
                     sum_sq += e * e;
                     max_err = max_err.max(e);
                 }
@@ -1202,12 +1211,23 @@ impl RationalMatrixModel {
         if report.is_passive {
             return report;
         }
+        let m_ch = self.rows.saturating_mul(self.cols);
+        let data_valid = !data.is_empty()
+            && self.constant.len() == m_ch
+            && self.residues.iter().all(|r| r.len() == m_ch)
+            && data.iter().all(|(f, mat)| {
+                let hz = f.into_base();
+                hz.is_finite()
+                    && hz >= 0.
+                    && mat.len() == m_ch
+                    && mat.iter().all(|z| z.re.is_finite() && z.im.is_finite())
+            });
         if !report.max_singular_value.is_finite()
             || self.rows != self.cols
             || self.rows == 0
             || !self.is_stable()
             || self.proportional.iter().any(|&e| e != 0.)
-            || data.is_empty()
+            || !data_valid
         {
             let fallback = self.enforce_scattering_passivity(check_freqs, tol);
             refresh_errors(self, data);
@@ -1215,7 +1235,6 @@ impl RationalMatrixModel {
         }
 
         let n = self.rows;
-        let m_ch = n * n;
         let k_pts = data.len();
         let positive_min = data
             .iter()

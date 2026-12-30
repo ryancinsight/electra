@@ -1678,9 +1678,13 @@ pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
 
 /// Cyclic Jacobi eigensolver returning the largest eigenvalue of a real symmetric `n × n` matrix.
 fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
-    let diag_scale = (0..n).map(|i| a[i * n + i].abs()).fold(0.0_f64, f64::max);
-    if diag_scale.is_nan() {
-        return f64::NAN;
+    let mut diag_scale = 0.0_f64;
+    for i in 0..n {
+        let d = a[i * n + i];
+        if d.is_nan() {
+            return f64::NAN;
+        }
+        diag_scale = diag_scale.max(d.abs());
     }
     let off_tol = 1e-14 * diag_scale.max(f64::MIN_POSITIVE);
     for _ in 0..(12 * n * n).max(32) {
@@ -1734,4 +1738,27 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
         }
     }
     max_ev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r8_1_jacobi_propagates_diagonal_nan_and_handles_mixed_scale_singular_values() {
+        let mut mat = [f64::NAN, 0.0, 0.0, 1.0];
+        assert!(jacobi_max_eigenvalue(2, &mut mat).is_nan());
+
+        let mixed = [
+            Complex64::new(1e150, 0.0),
+            Complex64::new(1e-150, 0.0),
+            Complex64::new(1e-150, 0.0),
+            Complex64::new(1e-150, 0.0),
+        ];
+        let sv = matrix_max_singular_value(2, &mixed);
+        assert!(
+            sv.is_finite() && (sv - 1e150).abs() / 1e150 < 1e-12,
+            "expected sigma_max = 1e150 for mixed-scale matrix, got {sv}"
+        );
+    }
 }
