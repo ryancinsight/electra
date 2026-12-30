@@ -501,3 +501,222 @@ R1 in 0 1k
         );
     }
 }
+
+#[test]
+fn review_pr323_ic_with_multiple_nonlinear_devices_does_not_panic() {
+    // Two behavioral sources (or diode + behavioral source) with .ic must not panic in Session::report
+    // when Closed::open has empty `ends` (terminals == 0).
+    let deck = "\
+V1 in 0 5
+R1 in n1 1k
+B1 n1 0 I=1e-6*V(n1)
+B2 out 0 V=V(n1)
+R2 out 0 1k
+C1 out 0 1u
+.tran 100u 500u
+.ic V(n1)=0.5
+";
+    let parsed = parse_nonlinear(deck).unwrap();
+    let tran = parsed
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let v_n1 = tran.samples[0]
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("n1"))
+        .unwrap()
+        .1
+        .into_base();
+    assert!(
+        (v_n1 - 0.5).abs() < 1e-4,
+        "expected .ic V(n1)=0.5, got {v_n1}"
+    );
+}
+
+#[test]
+fn review_pr323_nonlinear_meas_rejects_mismatched_braced_and_garbage_units() {
+    let bad_decks = [
+        // Braced mismatched unit literal
+        "V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)\nR1 in 0 1k\n.tran 1u 20u\n.meas tran bad when v(in)={2s} rise=1\n",
+        // Braced mismatched unit expression with spaces
+        "V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)\nR1 in 0 1k\n.tran 1u 20u\n.meas tran bad when v(in)={1ms + 1ms} rise=1\n",
+        // Braced voltage in time window
+        "V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)\nR1 in 0 1k\n.tran 1u 20u\n.meas tran bad avg v(in) from={1V} to=10u\n",
+        // Unrecognized trailing unit letters on numeric literal (must not strip silently)
+        "V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)\nR1 in 0 1k\n.tran 1u 20u\n.meas tran bad when v(in)=2sec rise=1\n",
+        // Non-finite labelled literal
+        "V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)\nR1 in 0 1k\n.tran 1u 20u\n.meas tran bad when v(in)=1e999V rise=1\n",
+    ];
+    for deck in bad_decks {
+        assert!(parse(deck).is_err(), "linear parse should reject:\n{deck}");
+        assert!(
+            parse_nonlinear(deck).is_err(),
+            "nonlinear parse should reject:\n{deck}"
+        );
+    }
+
+    // Valid nonlinear .param and dimensioned braced expressions must still work (including in .control)!
+    let good_nl = "\
+.param vdd=5
+.param tstart=1u
+V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)
+R1 in out 1k
+D1 out 0 DMOD
+.model DMOD D(IS=1e-14 N=1)
+.tran 500n 10u
+.meas tran t_half when v(in) = {vdd / 2} td={tstart} rise=1
+.control
+meas tran v_avg avg v(out) from={0 + tstart} to={5us + 5us}
+.endc
+";
+    let parsed_nl = parse_nonlinear(good_nl).expect("valid nonlinear .meas with params/braces");
+    assert_eq!(parsed_nl.tran_measures().len(), 2);
+
+    // Mismatched braced unit inside .control block must also be rejected!
+    let bad_ctrl_nl = "\
+V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)
+R1 in 0 1k
+.tran 1u 20u
+.control
+meas tran bad when v(in) = {2s} rise=1
+.endc
+";
+    assert!(parse_nonlinear(bad_ctrl_nl).is_err());
+}
+
+#[test]
+fn review_pr323_find_crossing_edge_cases_at_td_and_plateaus() {
+    // Triangle wave rising 0->5V (0..10u), plateau at 2.5V? Let's test multi-edge triangle:
+    // 0u: 0V -> 4u: 5V (crosses 2.5V at 2u RISE)
+    // 4u: 5V -> 8u: 0V (crosses 2.5V at 6u FALL)
+    // 8u: 0V -> 12u: 5V (crosses 2.5V at 10u RISE)
+    let deck = "\
+V1 in 0 PWL(0 0 4u 5 8u 0 12u 5)
+R1 in 0 1k
+.tran 500n 12u
+";
+    let tran = parse(deck).unwrap().transient().unwrap();
+    // CROSS=2 starting at TD=2u (1st crossing lands right on TD=2u -> CROSS=2 must be FALL at 6u)
+    let m_cross2 = TranMeasure::when(
+        "c2",
+        CrossingSpec {
+            signal: TranSignal::Voltage("in".into()),
+            target: 2.5,
+            edge: CrossingEdge::Cross(2),
+            td: Some(Time::from_base(2e-6)),
+        },
+    );
+    let t_c2 = tran.measure(&m_cross2).unwrap().into_base();
+    assert!((t_c2 - 6e-6).abs() < 1e-8, "expected 6 us, got {t_c2}");
+
+    // CROSS=LAST with TD=2u -> 10u
+    let m_last = TranMeasure::when(
+        "clast",
+        CrossingSpec {
+            signal: TranSignal::Voltage("in".into()),
+            target: 2.5,
+            edge: CrossingEdge::CrossLast,
+            td: Some(Time::from_base(2e-6)),
+        },
+    );
+    let t_last = tran.measure(&m_last).unwrap().into_base();
+    assert!(
+        (t_last - 10e-6).abs() < 1e-8,
+        "expected 10 us, got {t_last}"
+    );
+
+    // FALL=1 landing right at TD=6u
+    let m_fall_td = TranMeasure::when(
+        "fall_td",
+        CrossingSpec {
+            signal: TranSignal::Voltage("in".into()),
+            target: 2.5,
+            edge: CrossingEdge::Fall(1),
+            td: Some(Time::from_base(6e-6)),
+        },
+    );
+    let t_fall = tran.measure(&m_fall_td).unwrap().into_base();
+    assert!((t_fall - 6e-6).abs() < 1e-8, "expected 6 us, got {t_fall}");
+
+    // Exact-zero plateau at target: 0u:0V -> 2u:2.5V -> 6u:2.5V -> 8u:5V
+    // Only 1 rise (at 2u); plateau 2u..6u and departure 6u..8u must not double-count!
+    let deck_plateau = "\
+V1 in 0 PWL(0 0 2u 2.5 6u 2.5 8u 5)
+R1 in 0 1k
+.tran 500n 8u
+";
+    let tran_p = parse(deck_plateau).unwrap().transient().unwrap();
+    let m_rise1 = TranMeasure::when(
+        "r1",
+        CrossingSpec {
+            signal: TranSignal::Voltage("in".into()),
+            target: 2.5,
+            edge: CrossingEdge::Rise(1),
+            td: Some(Time::from_base(2e-6)),
+        },
+    );
+    assert!((tran_p.measure(&m_rise1).unwrap().into_base() - 2e-6).abs() < 1e-8);
+    let m_rise2 = TranMeasure::when(
+        "r2",
+        CrossingSpec {
+            signal: TranSignal::Voltage("in".into()),
+            target: 2.5,
+            edge: CrossingEdge::Rise(2),
+            td: Some(Time::from_base(2e-6)),
+        },
+    );
+    assert!(tran_p.measure(&m_rise2).is_err());
+}
+
+#[test]
+fn review_pr323_behavioral_large_base_const_power_and_zero_inner_slope() {
+    // Constant exponent with huge base: value and d/dV(a) are finite even though value*ln(base) overflows.
+    let e1 = BehavioralExpr::parse("V(a)^1").unwrap();
+    assert_eq!(e1.eval(&[1e308]), Some(1e308));
+    assert_eq!(e1.eval_with_grad(&[1e308]), Some((1e308, vec![1.0])));
+
+    let e2 = BehavioralExpr::parse("V(a)^2").unwrap();
+    assert_eq!(e2.eval(&[1e154]), Some(1e308));
+    assert_eq!(e2.eval_with_grad(&[1e154]), Some((1e308, vec![2e154])));
+
+    let e3 = BehavioralExpr::parse("pwr(V(a), 1)").unwrap();
+    assert_eq!(e3.eval(&[1e308]), Some(1e308));
+    assert_eq!(e3.eval_with_grad(&[1e308]), Some((1e308, vec![1.0])));
+
+    // Variable exponent where d/dV(b) = value*ln(a) = +inf MUST still reject eval_with_grad!
+    for src in ["abs(V(a))^V(b)", "pwr(V(a), V(b))"] {
+        let e_var = BehavioralExpr::parse(src).unwrap();
+        assert_eq!(e_var.eval(&[1e308, 1.0]), Some(1e308));
+        assert_eq!(e_var.eval_with_grad(&[1e308, 1.0]), None);
+    }
+
+    // Constant expression whose unary derivative overflows (+inf) must not poison unrelated variable slope (0.0 * inf = NaN).
+    let e4 = BehavioralExpr::parse("ln(1e-320) + V(b)").unwrap();
+    let (val, grad) = e4
+        .eval_with_grad(&[1.0])
+        .expect("ln(1e-320) + V(b) has finite value and finite gradient [1.0]");
+    assert!((val - (1e-320_f64.ln() + 1.0)).abs() < 1e-12);
+    assert_eq!(grad, vec![1.0]);
+}
+
+#[test]
+fn review_pr323_expr_unary_not_in_power_exponent() {
+    for (src, expected) in [
+        ("2^!0", 2.0),
+        ("2**!0", 2.0),
+        ("2**!1", 1.0),
+        ("2**-!0", 0.5),
+        ("2**!-1", 1.0),
+        ("2^!!1", 2.0),
+    ] {
+        let expr = BehavioralExpr::parse(src).unwrap_or_else(|e| panic!("failed on {src}: {e}"));
+        let got = expr.eval(&[]).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "{src}: expected {expected}, got {got}"
+        );
+    }
+    // Repeated unparenthesized power must remain rejected.
+    assert!(BehavioralExpr::parse("2^3^4").is_err());
+    assert!(BehavioralExpr::parse("2**3**4").is_err());
+}

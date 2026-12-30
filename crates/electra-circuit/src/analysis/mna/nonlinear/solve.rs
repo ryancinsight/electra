@@ -1056,6 +1056,9 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
 
     /// Terminal currents in the order in which the terminals were given.
     fn report(&mut self) {
+        if self.point.currents.is_empty() {
+            return;
+        }
         let (net, now) = (self.net, &self.now);
         let linear_amperes = &self.point.linear.probes.amperes;
         let out = &mut self.point.currents;

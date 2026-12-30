@@ -191,50 +191,42 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
         self.chain(&[("*", Operator::Mul), ("/", Operator::Div)], Self::signed)
     }
 
-    fn signed(&mut self) -> Result<A::Value, String> {
-        #[derive(Clone, Copy)]
-        enum Prefix {
-            Neg,
-            Not,
-        }
-        let mut prefixes = Vec::new();
+    fn prefixed(
+        &mut self,
+        operand: fn(&mut Self) -> Result<A::Value, String>,
+    ) -> Result<A::Value, String> {
+        let mut stack = [0u8; 8];
+        let mut count = 0usize;
+        let mut overflow = Vec::new();
         loop {
-            if self.take("!") {
-                prefixes.push(Prefix::Not);
+            let op = if self.take("!") {
+                1u8
             } else if self.take("-") {
-                prefixes.push(Prefix::Neg);
-            } else if !self.take("+") {
+                2u8
+            } else if self.take("+") {
+                continue;
+            } else {
                 break;
+            };
+            if count < stack.len() {
+                stack[count] = op;
+                count += 1;
+            } else {
+                overflow.push(op);
             }
         }
-        let mut value = self.power()?;
-        for op in prefixes.into_iter().rev() {
+        let mut value = operand(self)?;
+        for &op in overflow.iter().rev().chain(stack[..count].iter().rev()) {
             value = match op {
-                Prefix::Neg => self.algebra.negate(value),
-                Prefix::Not => self.algebra.not(value)?,
+                1 => self.algebra.not(value)?,
+                _ => self.algebra.negate(value),
             };
         }
         Ok(value)
     }
 
-    /// Whether the signs that come next make a value negative.
-    fn sign(&mut self) -> bool {
-        let mut negative = false;
-        loop {
-            if self.take("-") {
-                negative = !negative;
-            } else if !self.take("+") {
-                return negative;
-            }
-        }
-    }
-
-    fn with_sign(&mut self, negative: bool, value: A::Value) -> A::Value {
-        if negative {
-            self.algebra.negate(value)
-        } else {
-            value
-        }
+    fn signed(&mut self) -> Result<A::Value, String> {
+        self.prefixed(Self::power)
     }
 
     fn power(&mut self) -> Result<A::Value, String> {
@@ -243,12 +235,10 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
         if self.operator(&power).is_none() {
             return Ok(base);
         }
-        let negative = self.sign();
-        let exponent = self.primary()?;
+        let exponent = self.prefixed(Self::primary)?;
         if self.operator(&power).is_some() {
             return Err("put parentheses into a repeated power".into());
         }
-        let exponent = self.with_sign(negative, exponent);
         self.algebra.binary(Operator::Pow, base, exponent)
     }
 

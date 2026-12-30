@@ -150,11 +150,27 @@ impl<'m> Closed<'m> {
             ends: vec![0],
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
             ideal_diode_names: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
-            bipolars: self.bipolars.clone(),
-            mosfets: self.mosfets.clone(),
-            ekv_mosfets: self.ekv_mosfets.clone(),
+            bipolars: self
+                .bipolars
+                .iter()
+                .map(|d| Placed { at: 0, ..*d })
+                .collect(),
+            mosfets: self
+                .mosfets
+                .iter()
+                .map(|d| Placed { at: 0, ..*d })
+                .collect(),
+            ekv_mosfets: self
+                .ekv_mosfets
+                .iter()
+                .map(|d| Placed { at: 0, ..*d })
+                .collect(),
             power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
-            behaviorals: self.behaviorals.clone(),
+            behaviorals: self
+                .behaviorals
+                .iter()
+                .map(|b| PlacedBehavioral { at: 0, ..b.clone() })
+                .collect(),
         };
         let mut volts = volts.to_vec();
         for (d, ideal_name) in self.diodes.iter().zip(&self.ideal_diode_names) {

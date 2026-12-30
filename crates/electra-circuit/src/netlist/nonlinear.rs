@@ -1075,9 +1075,6 @@ impl NonlinearDeck {
                 parts.place(&scope, origin, card, 0)?;
                 continue;
             }
-            let card = expand(card, params).map_err(err)?;
-            let (_, rest) = card.split_once(char::is_whitespace).unwrap_or((&card, ""));
-            let rest = rest.trim();
             let inside = control.is_some();
             let request = |name: &str| {
                 if inside {
@@ -1086,6 +1083,41 @@ impl NonlinearDeck {
                     is(&format!(".{name}"))
                 }
             };
+            if request("meas") || request("measure") {
+                let (_, raw_rest) = card.split_once(char::is_whitespace).unwrap_or((card, ""));
+                let raw_rest = raw_rest.trim();
+                let meas = crate::analysis::tran::parse_meas_tran(raw_rest, |tok, dim| {
+                    let unit = super::control::measure_unit(dim);
+                    let mut env = Vec::new();
+                    let expr = super::value::DimExpr::compile(tok, |name| {
+                        let value = params.value(name)?;
+                        let slot = env.len();
+                        env.push(super::value::DimValue {
+                            value,
+                            dim: super::value::Dim::DIMENSIONLESS,
+                        });
+                        Ok((slot, super::value::Dim::DIMENSIONLESS))
+                    })?;
+                    let val = expr.eval(&env)?;
+                    if val.dim == unit.dim() || val.dim == super::value::Dim::DIMENSIONLESS {
+                        Ok(val.value)
+                    } else {
+                        Err(format!("expected {}, got {}", unit.symbol(), val.dim))
+                    }
+                })
+                .map_err(err)?;
+                if measures
+                    .iter()
+                    .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
+                {
+                    return Err(err(format!("duplicate measurement name '{}'", meas.name)));
+                }
+                measures.push(meas);
+                continue;
+            }
+            let card = expand(card, params).map_err(err)?;
+            let (_, rest) = card.split_once(char::is_whitespace).unwrap_or((&card, ""));
+            let rest = rest.trim();
             if request("dc") {
                 dc.put(inside, origin, rest).map_err(err)?;
             } else if request("tran") {
@@ -1098,28 +1130,6 @@ impl NonlinearDeck {
                 pz_req.put(inside, origin, rest).map_err(err)?;
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
-            } else if request("meas") || request("measure") {
-                let meas = crate::analysis::tran::parse_meas_tran(rest, |tok, dim| {
-                    let unit = super::control::measure_unit(dim);
-                    if let Ok(Some(dim_val)) = super::value::DimValue::parse_labelled(tok) {
-                        return if dim_val.dim == unit.dim() {
-                            Ok(dim_val.value)
-                        } else {
-                            Err(format!("expected {}, got {}", unit.symbol(), dim_val.dim))
-                        };
-                    }
-                    params
-                        .eval_token(tok)
-                        .or_else(|e| unit.number(tok).map_err(|_| e))
-                })
-                .map_err(err)?;
-                if measures
-                    .iter()
-                    .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
-                {
-                    return Err(err(format!("duplicate measurement name '{}'", meas.name)));
-                }
-                measures.push(meas);
             } else if inside {
                 return Err(err(format!("unsupported .control command '{word}'")));
             } else if is(".ic") {
