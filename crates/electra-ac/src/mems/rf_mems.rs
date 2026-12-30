@@ -135,13 +135,16 @@ impl AcousticResonator {
     }
 
     /// Complex electrical impedance `Z(f) = R_s + Z_bvd(f)`.
-    pub fn impedance(&self, frequency: Frequency) -> Result<Complex64, RfMemsError> {
+    pub fn impedance(
+        &self,
+        frequency: Frequency,
+    ) -> Result<ElectricalImpedance<Complex64>, RfMemsError> {
         let bvd = self.to_bvd()?;
         match bvd.at(frequency)? {
-            PortImpedance::Finite(z) => {
-                Ok(z.into_base() + Complex64::new(self.electrode_resistance.into_base(), 0.0))
-            }
-            PortImpedance::Open => Ok(Complex64::new(1e15, 0.0)),
+            PortImpedance::Finite(z) => Ok(ElectricalImpedance::from_base(
+                z.into_base() + Complex64::new(self.electrode_resistance.into_base(), 0.0),
+            )),
+            PortImpedance::Open => Ok(ElectricalImpedance::from_base(Complex64::new(1e15, 0.0))),
         }
     }
 }
@@ -168,8 +171,8 @@ impl LadderAcousticFilter {
         if self.stages == 0 || !(r0.is_finite() && r0 > 0.0) {
             return Err(RfMemsError::InvalidParameter);
         }
-        let zs = self.series_resonator.impedance(frequency)?;
-        let zp = self.shunt_resonator.impedance(frequency)?;
+        let zs = self.series_resonator.impedance(frequency)?.into_base();
+        let zp = self.shunt_resonator.impedance(frequency)?.into_base();
         let yp = Complex64::new(1.0, 0.0) / zp;
 
         // One L-section: [1, zs; 0, 1] * [1, 0; yp, 1] = [1 + zs*yp, zs; yp, 1].

@@ -1,6 +1,8 @@
 //! Analytical verification of Track 2 hanger resonators and Black-Box Quantization (BBQ).
 use aequitas::systems::si::constants::{ELEMENTARY_CHARGE, PLANCK_CONSTANT};
-use aequitas::systems::si::quantities::{Capacitance, ElectricalImpedance, Frequency, Inductance};
+use aequitas::systems::si::quantities::{
+    Angle, Capacitance, ElectricalImpedance, Frequency, Inductance,
+};
 use electra_ac::Complex64;
 use electra_ac::quantum::{
     HangerResonator, extract_bbq_from_admittance, extract_bbq_from_rational, fit_hanger_s21,
@@ -14,8 +16,13 @@ fn hanger_resonator_diameter_corrected_fit_recovers_asymmetric_parameters() {
     let qi_true = 250_000.0;
     let qc_true = 40_000.0;
     let phi_true = 0.22; // asymmetric feedline mismatch
-    let res =
-        HangerResonator::new(Frequency::from_base(fr_true), qi_true, qc_true, phi_true).unwrap();
+    let res = HangerResonator::new(
+        Frequency::from_base(fr_true),
+        qi_true,
+        qc_true,
+        Angle::from_base(phi_true),
+    )
+    .unwrap();
 
     // Sample S_21 across +/- 4 linewidths around f_r.
     let bw = res.linewidth().into_base();
@@ -31,7 +38,7 @@ fn hanger_resonator_diameter_corrected_fit_recovers_asymmetric_parameters() {
     assert!((fit.loaded_q - res.loaded_q()).abs() / res.loaded_q() < 1e-9);
     assert!((fit.internal_q - qi_true).abs() / qi_true < 1e-8);
     assert!((fit.coupling_q_mag - qc_true).abs() / qc_true < 1e-8);
-    assert!((fit.mismatch_phase_rad - phi_true).abs() < 1e-9);
+    assert!((fit.mismatch_phase.into_base() - phi_true).abs() < 1e-9);
     assert!(fit.rms_residual < 1e-12);
 
     // Quarter-wave vs half-wave coupling Q scaling.
@@ -91,9 +98,9 @@ fn bbq_single_transmon_matches_exact_ec_anharmonicity_and_purcell_t1() {
     let h = *PLANCK_CONSTANT.as_base();
     let alpha_exact_hz = -(q_e * q_e) / (2.0 * cq * h);
     assert!(
-        (m.self_kerr_hz - alpha_exact_hz).abs() / alpha_exact_hz.abs() < 1e-12,
+        (m.self_kerr.into_base() - alpha_exact_hz).abs() / alpha_exact_hz.abs() < 1e-12,
         "self_kerr={} ref={}",
-        m.self_kerr_hz,
+        m.self_kerr.into_base(),
         alpha_exact_hz
     );
 
@@ -245,9 +252,9 @@ fn hanger_resonator_uncalibrated_vna_fit_recovers_delay_gain_phase_and_asymmetri
         resonant_frequency: Frequency::from_base(fr_true),
         internal_q: qi_true,
         coupling_q_mag: qc_true,
-        mismatch_phase_rad: phi_true,
+        mismatch_phase: Angle::from_base(phi_true),
         feedline_gain: gain_true,
-        feedline_phase_rad: alpha_true,
+        feedline_phase: Angle::from_base(alpha_true),
         electrical_delay: Time::from_base(tau_true),
     };
     res.validate().unwrap();
@@ -284,9 +291,9 @@ fn hanger_resonator_uncalibrated_vna_fit_recovers_delay_gain_phase_and_asymmetri
         fit.coupling_q_mag
     );
     assert!(
-        (fit.mismatch_phase_rad - phi_true).abs() < 1e-6,
+        (fit.mismatch_phase.into_base() - phi_true).abs() < 1e-6,
         "phi mismatch: fit={} true={phi_true}",
-        fit.mismatch_phase_rad
+        fit.mismatch_phase.into_base()
     );
     assert!(
         (fit.feedline_gain - gain_true).abs() / gain_true < 1e-7,
@@ -299,12 +306,13 @@ fn hanger_resonator_uncalibrated_vna_fit_recovers_delay_gain_phase_and_asymmetri
         fit.electrical_delay.into_base()
     );
     // Check background phase alpha (modulo 2*pi):
-    let d_alpha = (fit.feedline_phase_rad - alpha_true + std::f64::consts::PI).rem_euclid(TAU)
+    let d_alpha = (fit.feedline_phase.into_base() - alpha_true + std::f64::consts::PI)
+        .rem_euclid(TAU)
         - std::f64::consts::PI;
     assert!(
         d_alpha.abs() < 1e-3,
         "background phase alpha mismatch: fit={} true={alpha_true} diff={d_alpha}",
-        fit.feedline_phase_rad
+        fit.feedline_phase.into_base()
     );
     assert!(
         fit.rms_residual < 1e-10,
@@ -329,9 +337,9 @@ fn hanger_resonator_uncalibrated_vna_fit_handles_high_q_cryo_attenuation_narrow_
             resonant_frequency: Frequency::from_base(fr_true),
             internal_q: qi,
             coupling_q_mag: qc,
-            mismatch_phase_rad: 0.15,
+            mismatch_phase: Angle::from_base(0.15),
             feedline_gain: gain,
-            feedline_phase_rad: -0.9,
+            feedline_phase: Angle::from_base(-0.9),
             electrical_delay: Time::from_base(60e-9),
         };
         let bw = res.linewidth().into_base();
@@ -365,9 +373,9 @@ fn hanger_resonator_uncalibrated_vna_fit_handles_high_q_cryo_attenuation_narrow_
             resonant_frequency: Frequency::from_base(fr_true),
             internal_q: qi_true,
             coupling_q_mag: qc_true,
-            mismatch_phase_rad: -0.25,
+            mismatch_phase: Angle::from_base(-0.25),
             feedline_gain: 0.42,
-            feedline_phase_rad: 1.15,
+            feedline_phase: Angle::from_base(1.15),
             electrical_delay: Time::from_base(tau_true),
         };
         let bw = res.linewidth().into_base();
@@ -411,9 +419,9 @@ fn hanger_resonator_uncalibrated_vna_fit_handles_high_q_cryo_attenuation_narrow_
             resonant_frequency: Frequency::from_base(fr_true),
             internal_q: qi_true,
             coupling_q_mag: qc_true,
-            mismatch_phase_rad: 0.2,
+            mismatch_phase: Angle::from_base(0.2),
             feedline_gain: gain_true,
-            feedline_phase_rad: 2.9,
+            feedline_phase: Angle::from_base(2.9),
             electrical_delay: Time::from_base(tau_true),
         };
         let bw = res.linewidth().into_base();

@@ -9,10 +9,13 @@ use crate::{
     ThermodynamicTemperature, Time,
     pdn::{BankError, CapacitorBranch},
 };
-use aequitas::systems::si::quantities::{Mass, TemperatureDifference};
+use aequitas::systems::si::quantities::{Mass, SpecificEnergy, TemperatureDifference};
 use std::error::Error;
 use std::f64::consts::TAU;
 use std::fmt;
+
+/// Thermal resistance (`K / W`), defined as `TemperatureDifference / Power`.
+pub type ThermalResistance = <TemperatureDifference as std::ops::Div<Power>>::Output;
 
 /// Invalid capacitor or supercapacitor parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,14 +192,14 @@ pub struct CapacitorSpec {
     pub max_temp: ThermodynamicTemperature,
     /// Rated lifetime `L_0` at `T_max` (e.g. `2000 h` = `7.2e6 s` for wet Al electrolytic).
     pub rated_life: Time,
-    /// Package thermal resistance `R_theta` (K/W) for ripple self-heating.
-    pub thermal_resistance_k_per_w: f64,
+    /// Package thermal resistance `R_theta` (`K/W`) for ripple self-heating.
+    pub thermal_resistance: ThermalResistance,
     /// Linear temperature coefficient of capacitance `TCC` (`1/K`).
     pub tcc: ReciprocalTemperature,
     /// Dielectric loss tangent `tan delta`.
     pub loss_tangent: Dimensionless,
-    /// Arrhenius ESR temperature parameter `B_esr` (K): `ESR(T) = ESR_ref * exp(B_esr * (1/T - 1/T_ref))`.
-    pub esr_activation_k: f64,
+    /// Arrhenius ESR activation temperature `B_esr` (`K`): `ESR(T) = ESR_ref * exp(B_esr * (1/T - 1/T_ref))`.
+    pub esr_activation: TemperatureDifference,
     /// DC-bias rolloff scale voltage `V_0` (`C(V) = C0 / (1 + (V/V0)^2)^p`).
     pub bias_scale_voltage: ElectricPotential,
     /// DC-bias rolloff exponent `p >= 0` (`0` disables derating).
@@ -235,10 +238,10 @@ impl CapacitorSpec {
                     50_000.0 * 3600.0
                 },
             ),
-            thermal_resistance_k_per_w: 25.0,
+            thermal_resistance: ThermalResistance::from_base(25.0),
             tcc: ReciprocalTemperature::from_base(tcc),
             loss_tangent: Dimensionless::from_base(tan_d),
-            esr_activation_k: b_esr,
+            esr_activation: TemperatureDifference::from_base(b_esr),
             bias_scale_voltage: ElectricPotential::from_base(
                 (v_frac * rated_voltage.into_base()).max(1e-6),
             ),
@@ -292,13 +295,13 @@ impl RealCapacitor {
             && t_max > 0.0
             && spec.rated_life.into_base().is_finite()
             && spec.rated_life.into_base() > 0.0
-            && spec.thermal_resistance_k_per_w.is_finite()
-            && spec.thermal_resistance_k_per_w >= 0.0
+            && spec.thermal_resistance.into_base().is_finite()
+            && spec.thermal_resistance.into_base() >= 0.0
             && spec.tcc.into_base().is_finite()
             && spec.loss_tangent.into_base().is_finite()
             && spec.loss_tangent.into_base() >= 0.0
-            && spec.esr_activation_k.is_finite()
-            && spec.esr_activation_k >= 0.0
+            && spec.esr_activation.into_base().is_finite()
+            && spec.esr_activation.into_base() >= 0.0
             && v0.is_finite()
             && v0 > 0.0
             && spec.bias_exponent.is_finite()
@@ -319,10 +322,9 @@ impl RealCapacitor {
         };
         let effective_c = c0 * temp_factor * bias_factor;
 
-        let esr_scale = if spec.esr_activation_k > 0.0 {
-            (spec.esr_activation_k * (1.0 / t - 1.0 / t_ref))
-                .clamp(-10.0, 12.0)
-                .exp()
+        let b_esr = spec.esr_activation.into_base();
+        let esr_scale = if b_esr > 0.0 {
+            (b_esr * (1.0 / t - 1.0 / t_ref)).clamp(-10.0, 12.0).exp()
         } else {
             1.0
         };
@@ -431,7 +433,7 @@ impl RealCapacitor {
     pub fn ripple_temperature_rise(&self, i_rms: ElectricCurrent) -> TemperatureDifference {
         let i = i_rms.into_base();
         TemperatureDifference::from_base(
-            i * i * self.effective_esr * self.spec.thermal_resistance_k_per_w,
+            i * i * self.effective_esr * self.spec.thermal_resistance.into_base(),
         )
     }
 
@@ -628,10 +630,12 @@ impl Supercapacitor {
         Power::from_base((v * v) / (4.0 * self.0.immediate_r.into_base()))
     }
 
-    /// Specific energy at rated voltage in J/kg (divide by `3600` for Wh/kg).
+    /// Specific energy at rated voltage (`J/kg`).
     #[must_use]
-    pub fn specific_energy_j_per_kg(&self) -> f64 {
-        self.stored_energy(self.0.rated_voltage).into_base() / self.0.mass.into_base()
+    pub fn specific_energy(&self) -> SpecificEnergy {
+        SpecificEnergy::from_base(
+            self.stored_energy(self.0.rated_voltage).into_base() / self.0.mass.into_base(),
+        )
     }
 
     /// Specific peak power in W/kg.

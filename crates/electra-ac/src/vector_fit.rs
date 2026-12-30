@@ -958,8 +958,8 @@ pub struct RationalMatrixModel {
     pub rows: usize,
     /// Number of input columns `N >= 1`.
     pub cols: usize,
-    /// Shared poles `p_k` (conjugate pairs stored consecutively with positive imaginary part first).
-    pub poles: Vec<Complex64>,
+    /// Shared poles `p_k` in `rad/s` (conjugate pairs stored consecutively with positive imaginary part first).
+    pub poles: Vec<crate::AngularFrequency<Complex64>>,
     /// Row-major `rows × cols` residue matrix `R_k` for each pole in `poles`.
     pub residues: Vec<Vec<Complex64>>,
     /// Row-major `rows × cols` real constant feedthrough matrix `D`.
@@ -973,16 +973,17 @@ pub struct RationalMatrixModel {
 }
 
 impl RationalMatrixModel {
-    /// Evaluate the `rows × cols` rational matrix at complex Laplace variable `s`.
+    /// Evaluate the `rows × cols` rational matrix at complex Laplace variable `s` (`rad/s`).
     #[must_use]
-    pub fn eval(&self, s: Complex64) -> Vec<Complex64> {
+    pub fn eval(&self, s: crate::AngularFrequency<Complex64>) -> Vec<Complex64> {
+        let s = s.into_base();
         let m = self.rows * self.cols;
         let mut out = Vec::with_capacity(m);
         for idx in 0..m {
             out.push(Complex64::new(self.constant[idx], 0.) + s * self.proportional[idx]);
         }
         for (&p, rmat) in self.poles.iter().zip(&self.residues) {
-            let inv = Complex64::new(1., 0.) / (s - p);
+            let inv = Complex64::new(1., 0.) / (s - p.into_base());
             for (acc, &r) in out.iter_mut().zip(rmat) {
                 *acc += r * inv;
             }
@@ -993,16 +994,16 @@ impl RationalMatrixModel {
     /// Evaluate the rational matrix at physical frequency `freq` (`s = j 2π f`).
     #[must_use]
     pub fn at(&self, freq: Frequency) -> Vec<Complex64> {
-        self.eval(Complex64::new(
+        self.eval(crate::AngularFrequency::from_base(Complex64::new(
             0.,
             crate::angular::angular(freq).into_base(),
-        ))
+        )))
     }
 
     /// True if every shared pole lies strictly in the open left half-plane (`Re(p) < 0`).
     #[must_use]
     pub fn is_stable(&self) -> bool {
-        self.poles.iter().all(|p| p.re < 0.)
+        self.poles.iter().all(|p| p.into_base().re < 0.)
     }
 
     /// Assess scattering passivity (`σ_max(S(jω)) <= 1 + tol`) for a square `N × N` model
@@ -1033,7 +1034,7 @@ impl RationalMatrixModel {
         let mut worst_w = f64::INFINITY;
 
         let mut consider = |w: f64| {
-            let s = self.eval(Complex64::new(0., w));
+            let s = self.eval(crate::AngularFrequency::from_base(Complex64::new(0., w)));
             let sv = crate::touchstone::matrix_max_singular_value(n, &s);
             if sv.is_nan() || sv > worst_sv {
                 worst_sv = sv;
@@ -1051,6 +1052,7 @@ impl RationalMatrixModel {
         // Probe around every pole's resonance frequency and damping bandwidth so narrow high-Q
         // or out-of-band passivity violations sitting between grid samples cannot evade detection.
         for &p in &self.poles {
+            let p = p.into_base();
             if p.im < 0. {
                 continue;
             }
@@ -1080,6 +1082,7 @@ impl RationalMatrixModel {
         if worst_w.is_finite() && worst_w > 0. && worst_sv.is_finite() && worst_sv > 0.95 {
             let mut half_span = 0.05 * worst_w;
             for &p in &self.poles {
+                let p = p.into_base();
                 if p.im >= 0. && (p.im - worst_w).abs() <= 4. * p.re.abs() {
                     half_span = half_span.min(p.re.abs());
                 }
@@ -1093,7 +1096,7 @@ impl RationalMatrixModel {
                 let eval_sv = |w: f64| {
                     crate::touchstone::matrix_max_singular_value(
                         n,
-                        &self.eval(Complex64::new(0., w)),
+                        &self.eval(crate::AngularFrequency::from_base(Complex64::new(0., w))),
                     )
                 };
                 let mut fc = eval_sv(c);
@@ -1237,7 +1240,8 @@ impl RationalMatrixModel {
         }
         let inv_w = 1. / w_scale;
 
-        let norm_poles: Vec<Complex64> = self.poles.iter().map(|&p| p * inv_w).collect();
+        let norm_poles: Vec<Complex64> =
+            self.poles.iter().map(|&p| p.into_base() * inv_w).collect();
         let kinds = group_poles(&norm_poles);
         let n_basis: usize = kinds
             .iter()
@@ -1249,16 +1253,24 @@ impl RationalMatrixModel {
         let mut grouped_poles = Vec::with_capacity(n_basis);
         for &k in &kinds {
             match k {
-                PoleKind::Real(a) => grouped_poles.push(Complex64::new(a * w_scale, 0.)),
+                PoleKind::Real(a) => grouped_poles.push(crate::AngularFrequency::from_base(
+                    Complex64::new(a * w_scale, 0.),
+                )),
                 PoleKind::Pair { alpha, beta } => {
-                    grouped_poles.push(Complex64::new(alpha * w_scale, beta * w_scale));
-                    grouped_poles.push(Complex64::new(alpha * w_scale, -beta * w_scale));
+                    grouped_poles.push(crate::AngularFrequency::from_base(Complex64::new(
+                        alpha * w_scale,
+                        beta * w_scale,
+                    )));
+                    grouped_poles.push(crate::AngularFrequency::from_base(Complex64::new(
+                        alpha * w_scale,
+                        -beta * w_scale,
+                    )));
                 }
             }
         }
         if !grouped_poles
             .iter()
-            .all(|p| p.re.is_finite() && p.im.is_finite())
+            .all(|p| p.into_base().re.is_finite() && p.into_base().im.is_finite())
         {
             let fallback = self.enforce_scattering_passivity(check_freqs, tol);
             refresh_errors(self, data);
@@ -1687,10 +1699,18 @@ pub fn fit_rational_matrix(
         let mut out_poles = Vec::with_capacity(n_basis);
         for &k in &kinds {
             match k {
-                PoleKind::Real(a) => out_poles.push(Complex64::new(a * w_scale, 0.)),
+                PoleKind::Real(a) => out_poles.push(crate::AngularFrequency::from_base(
+                    Complex64::new(a * w_scale, 0.),
+                )),
                 PoleKind::Pair { alpha, beta } => {
-                    out_poles.push(Complex64::new(alpha * w_scale, beta * w_scale));
-                    out_poles.push(Complex64::new(alpha * w_scale, -beta * w_scale));
+                    out_poles.push(crate::AngularFrequency::from_base(Complex64::new(
+                        alpha * w_scale,
+                        beta * w_scale,
+                    )));
+                    out_poles.push(crate::AngularFrequency::from_base(Complex64::new(
+                        alpha * w_scale,
+                        -beta * w_scale,
+                    )));
                 }
             }
         }
@@ -1764,7 +1784,7 @@ pub fn fit_rational_matrix(
         let mut sum_sq = 0.;
         let mut max_err = 0_f64;
         for (&s, (_, orig)) in s_vals.iter().zip(samples) {
-            let est = model.eval(s);
+            let est = model.eval(crate::AngularFrequency::from_base(s));
             for (z_est, &z_orig) in est.iter().zip(orig) {
                 let d = *z_est - z_orig;
                 let e = d.re.hypot(d.im);

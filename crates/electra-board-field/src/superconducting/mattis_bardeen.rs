@@ -17,8 +17,8 @@
 //! - J. Gao, *The Physics of Superconducting Microwave Resonators*, Caltech (2008).
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, PLANCK_CONSTANT, VACUUM_PERMEABILITY};
 use aequitas::systems::si::quantities::{
-    Dimensionless, ElectricalConductivity, ElectricalImpedance, Energy, Frequency, Inductance,
-    Length, ThermodynamicTemperature,
+    AngularFrequency, Dimensionless, ElectricalConductivity, ElectricalImpedance, Energy,
+    Frequency, Inductance, Length, ThermodynamicTemperature,
 };
 use electra_ac::Complex64;
 use std::error::Error;
@@ -168,7 +168,7 @@ impl MattisBardeenSurface {
         let delta = Self::gap_at(spec, temperature)?.into_base();
         let hw = H_PLANCK * f;
         let kt = KB * t;
-        let omega = TAU * f;
+        let omega = AngularFrequency::from_frequency(frequency).into_base();
         let sigma_n = spec.normal_conductivity.into_base();
         let thickness = spec.film_thickness.into_base();
 

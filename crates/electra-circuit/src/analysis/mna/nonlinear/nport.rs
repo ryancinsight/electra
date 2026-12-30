@@ -489,7 +489,7 @@ impl SharedPole {
         let mut poles = Vec::new();
         let mut i = 0usize;
         while i < model.poles.len() {
-            let p = model.poles[i];
+            let p = model.poles[i].into_base();
             let r = &model.residues[i];
             if p.im.abs() > 1e-12 * p.re.abs().max(1.0) && i + 1 < model.poles.len() {
                 let c: Vec<Complex64> = r.iter().map(|&z| z * 2.0).collect();

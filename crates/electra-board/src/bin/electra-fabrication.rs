@@ -72,7 +72,7 @@ fn read_snapshot() -> Result<BoardSnapshot, Box<dyn std::error::Error>> {
 }
 
 fn print_summary(summary: &electra_board::fabrication::PackageSummary) {
-    println!("grid_nm\t{}", summary.grid_nm);
+    println!("grid_nm\t{}", summary.grid_nm.0);
     println!("layers\t{}", summary.copper_layers.join(","));
     println!("pads\t{}", summary.pad_count);
     println!("plated_holes\t{}", summary.plated_hole_count);

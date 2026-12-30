@@ -16,11 +16,18 @@
 //! - J. Gao, *The Physics of Superconducting Microwave Resonators*, Ph.D. thesis, Caltech (2008).
 use aequitas::systems::si::constants::{SPEED_OF_LIGHT, VACUUM_PERMEABILITY, VACUUM_PERMITTIVITY};
 use aequitas::systems::si::quantities::{
-    Dimensionless, ElectricalImpedance, Frequency, Inductance, Length, Velocity,
+    Capacitance, Dimensionless, ElectricalImpedance, Frequency, Inductance, Length,
+    ReciprocalLength, Velocity,
 };
 use std::error::Error;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::fmt;
+
+/// Distributed inductance per unit length (`H / m`), defined as `Inductance / Length`.
+pub type InductancePerLength = <Inductance as std::ops::Div<Length>>::Output;
+
+/// Distributed capacitance per unit length (`F / m`), defined as `Capacitance / Length`.
+pub type CapacitancePerLength = <Capacitance as std::ops::Div<Length>>::Output;
 
 const C0: f64 = *SPEED_OF_LIGHT.as_base();
 const MU0: f64 = *VACUUM_PERMEABILITY.as_base();
@@ -80,13 +87,13 @@ pub struct CpwSection {
     /// Effective quasi-static relative permittivity `eps_eff`.
     pub effective_permittivity: Dimensionless,
     /// Geometric (magnetic) inductance per unit length `L_g` (`H/m`).
-    pub geometric_inductance_h_per_m: f64,
+    pub geometric_inductance: InductancePerLength,
     /// Kinetic inductance per unit length `L_k` (`H/m`).
-    pub kinetic_inductance_h_per_m: f64,
+    pub kinetic_inductance: InductancePerLength,
     /// Capacitance per unit length `C_g` (`F/m`).
-    pub capacitance_f_per_m: f64,
-    /// Dimensionless geometric current-distribution factor `g_kin` (`1/m` multiplied by `L_s` -> `H/m`).
-    pub kinetic_geometry_factor_per_m: f64,
+    pub capacitance: CapacitancePerLength,
+    /// Geometric current-distribution factor `g_kin` (`1/m`, multiplied by `L_s` -> `H/m`).
+    pub kinetic_geometry_factor: ReciprocalLength,
     /// Kinetic inductance fraction `alpha_k = L_k / (L_g + L_k)`.
     pub kinetic_fraction: Dimensionless,
     /// Total characteristic impedance `Z_0 = sqrt((L_g + L_k) / C_g)`.
@@ -243,10 +250,10 @@ impl CpwSection {
 
         Ok(Self {
             effective_permittivity: Dimensionless::from_base(eps_eff),
-            geometric_inductance_h_per_m: l_g,
-            kinetic_inductance_h_per_m: l_k,
-            capacitance_f_per_m: c_g,
-            kinetic_geometry_factor_per_m: g_kin,
+            geometric_inductance: InductancePerLength::from_base(l_g),
+            kinetic_inductance: InductancePerLength::from_base(l_k),
+            capacitance: CapacitancePerLength::from_base(c_g),
+            kinetic_geometry_factor: ReciprocalLength::from_base(g_kin),
             kinetic_fraction: Dimensionless::from_base(alpha_k),
             characteristic_impedance: ElectricalImpedance::from_base(z0),
             phase_velocity: Velocity::from_base(vp),

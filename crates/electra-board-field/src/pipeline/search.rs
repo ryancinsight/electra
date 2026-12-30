@@ -1,7 +1,10 @@
 //! Min-layer, min-area, and multi-objective Pareto outer search wrappers over
 //! [`cooptimize_with_audit`].
 
-use aequitas::systems::si::quantities::{Area, Length, TemperatureDifference, ThermalConductivity};
+use aequitas::systems::si::{
+    quantities::{Area, Length, TemperatureDifference, ThermalConductivity},
+    units::Nanometer,
+};
 use electra_board::{
     audit::AuditPolicy,
     board::Board,
@@ -353,17 +356,17 @@ pub fn cooptimize_pareto_with_audit<D: DomainAudit>(
                     h_conv,
                     150,
                 );
-                let area = Area::from_base((w.0 as f64 * 1e-9) * (h.0 as f64 * 1e-9));
+                let area = w.length() * h.length();
                 let peak_temp_rise = tfield.peak();
                 let risk_score = r.report.risk_score;
-                let wirelength = Length::from_base(
+                let wirelength = Length::from_unit::<Nanometer>(
                     r.board
                         .tracks
                         .iter()
                         .map(|t| {
                             let dx = (t.end.x.0 - t.start.x.0) as f64;
                             let dy = (t.end.y.0 - t.start.y.0) as f64;
-                            dx.hypot(dy) * 1e-9
+                            dx.hypot(dy)
                         })
                         .sum(),
                 );
