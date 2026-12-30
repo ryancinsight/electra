@@ -531,16 +531,20 @@ fn linearize_behaviorals(
                 }
                 value
             } else {
-                state.periodic_streak = next_streak;
-                state.periodic_osc = next_osc;
-                state.periodic_clamps = next_clamps;
-                state.periodic_sign = sign;
                 let mut alpha_lo = 0.0_f64;
+                let mut zero_lo = 0.0_f64;
                 let mut alpha_hi = alpha;
                 let mut valid_hi = alpha;
                 let mut trial = (alpha * (0.95 * cap / delta).min(0.5)).max(1e-12 * alpha_hi);
                 let mut last_valid = true;
-                let mut secant_undershot = false;
+                let mut last_over_cap = true;
+                let shrink_from_zero = |zlo: f64, ahi: f64| -> f64 {
+                    if zlo > 0.0 && ahi > 4.0 * zlo {
+                        (zlo.sqrt() * ahi.sqrt()).min(0.5 * ahi)
+                    } else {
+                        0.5 * ahi
+                    }
+                };
                 for _ in 0..48 {
                     for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(present.iter())
                     {
@@ -548,8 +552,8 @@ fn linearize_behaviorals(
                     }
                     if *target == state.volts {
                         if alpha_lo == 0.0 && trial < 0.5 * alpha_hi {
-                            secant_undershot = true;
-                            trial = 0.5 * alpha_hi;
+                            zero_lo = zero_lo.max(trial);
+                            trial = shrink_from_zero(zero_lo, alpha_hi);
                             continue;
                         }
                         if alpha_lo == 0.0 && last_valid {
@@ -558,6 +562,7 @@ fn linearize_behaviorals(
                             {
                                 *t = old + valid_hi * (new - old);
                             }
+                            last_over_cap = false;
                         } else if alpha_lo > 0.0 {
                             last_valid = false;
                         }
@@ -569,13 +574,18 @@ fn linearize_behaviorals(
                     else {
                         last_valid = false;
                         alpha_hi = trial;
-                        if alpha_lo > 0.0 && alpha_hi - alpha_lo <= 1e-6 * alpha_hi {
-                            break;
+                        if alpha_lo > 0.0 {
+                            if alpha_hi - alpha_lo <= 1e-6 * alpha_hi {
+                                break;
+                            }
+                            trial = 0.5 * (alpha_lo + alpha_hi);
+                        } else {
+                            trial = shrink_from_zero(zero_lo, alpha_hi);
                         }
-                        trial = 0.5 * (alpha_lo + alpha_hi);
                         continue;
                     };
                     last_valid = true;
+                    last_over_cap = false;
                     let (d, _) = max_periodic_delta(old_args, new_periodic);
                     if d <= cap * (1.0 + 1e-9) {
                         value = v;
@@ -624,14 +634,20 @@ fn linearize_behaviorals(
                         if alpha_lo > 0.0 && alpha_hi - alpha_lo <= 1e-6 * alpha_hi {
                             break;
                         }
-                        trial = if alpha_lo == 0.0 && !secant_undershot {
-                            (trial * (0.95 * cap / d).min(0.5)).max(1e-12 * alpha_hi)
+                        last_over_cap = true;
+                        trial = if alpha_lo == 0.0 {
+                            let secant = (trial * (0.95 * cap / d).min(0.5)).max(1e-12 * alpha_hi);
+                            if secant > zero_lo {
+                                secant
+                            } else {
+                                shrink_from_zero(zero_lo, alpha_hi)
+                            }
                         } else {
                             0.5 * (alpha_lo + alpha_hi)
                         };
                     }
                 }
-                if !last_valid {
+                if !last_valid || (alpha_lo > 0.0 && last_over_cap) {
                     if alpha_lo == 0.0 {
                         // Every trial in `(0, alpha_hi]` hit a domain hole; refuse to teleport
                         // across the hole to unclamped `valid_hi`.
@@ -649,6 +665,10 @@ fn linearize_behaviorals(
                         new_periodic,
                     )?;
                 }
+                state.periodic_streak = next_streak;
+                state.periodic_osc = next_osc;
+                state.periodic_clamps = next_clamps;
+                state.periodic_sign = sign;
                 value
             }
         };
@@ -1970,6 +1990,172 @@ mod tests {
             )
             .is_none(),
             "domain hole immediately adjacent to nonzero old=1.0 must return None when trial collapses to state.volts"
+        );
+    }
+
+    #[test]
+    fn r13_1_periodic_bisection_geometric_undershoot_exhaustion_and_atomic_none() {
+        let mut scratch = BehavioralScratch::default();
+
+        // 1. Secant ULP undershoot after many `1e-12` shrinks (`old = 1e-80`, `new = 1e131`):
+        //    Geometric bisection on `(zero_lo, alpha_hi)` finds the representable smooth clamping
+        //    point (`dv ≈ 0.94e-95`, ~5 ULPs above `old`) well within the 48-iteration budget
+        //    instead of permanently falling back to 40 linear halvings and exiting unclamped.
+        let mut ckt_a = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_a
+            .behavioral_current(
+                "Ba",
+                ["out", "0"],
+                BehavioralExpr::parse(
+                    "sin(1e95 * (V(out) - 1e-80) + 0.5e100 * ((V(out) - 1e-80 - 1e-94) + abs(V(out) - 1e-80 - 1e-94)))",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut sess_a = Session::new(&ckt_a.net, NewtonOptions::default(), None).unwrap();
+        let node_a = ckt_a.net.behaviorals[0].controls[0];
+        let mut xa = Refined::new(sess_a.now.x.head.len());
+        xa.head[node_a] = 1e-80;
+        assert!(sess_a.place(&xa.head).is_some());
+        xa.head[node_a] = 1e131;
+        let exact_a = linearize_behaviorals(
+            &ckt_a.net.behaviorals,
+            &mut sess_a.now.behaviorals,
+            &xa,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("smooth curve after secant undershoot must clamp cleanly");
+        assert!(!exact_a);
+        let dv_a = sess_a.now.behaviorals[0].volts[0] - 1e-80;
+        let phase_a = 1e95 * dv_a + 0.5e100 * ((dv_a - 1e-94) + (dv_a - 1e-94).abs());
+        assert!(
+            (0.5 * MAX_PERIODIC_STEP..=MAX_PERIODIC_STEP * (1.0 + 1e-9)).contains(&phase_a),
+            "must clamp phase into [0.5*cap, cap], got phase={phase_a:.6e}"
+        );
+
+        // 2. Secant ULP undershoot combined with a domain hole `(old + 1e-95, old + 0.5e-85)`:
+        //    Geometric bisection locates the valid ~5-ULP region `[old, old + 1e-95]` instead of
+        //    exhausting 48 linear halvings inside the hole and falsely returning `None`.
+        let mut ckt_b = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_b
+            .behavioral_current(
+                "Bb",
+                ["out", "0"],
+                BehavioralExpr::parse(
+                    "sin(1e95 * (V(out) - 1e-80) + 0.5e100 * ((V(out) - 1e-80 - 1e-94) + abs(V(out) - 1e-80 - 1e-94))) + sqrt((V(out) - 1e-80 - 1e-95) * (V(out) - 1e-80 - 0.5e-85))",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut sess_b = Session::new(&ckt_b.net, NewtonOptions::default(), None).unwrap();
+        let node_b = ckt_b.net.behaviorals[0].controls[0];
+        let mut xb = Refined::new(sess_b.now.x.head.len());
+        xb.head[node_b] = 1e-80;
+        assert!(sess_b.place(&xb.head).is_some());
+        xb.head[node_b] = 1e131;
+        let exact_b = linearize_behaviorals(
+            &ckt_b.net.behaviorals,
+            &mut sess_b.now.behaviorals,
+            &xb,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("valid region below domain hole after secant undershoot must not return None");
+        assert!(!exact_b);
+        let dv_b = sess_b.now.behaviorals[0].volts[0] - 1e-80;
+        let phase_b = 1e95 * dv_b + 0.5e100 * ((dv_b - 1e-94) + (dv_b - 1e-94).abs());
+        assert!(
+            dv_b > 0.0 && dv_b <= 1e-95 && phase_b <= MAX_PERIODIC_STEP * (1.0 + 1e-9),
+            "must land inside valid clamped region (0, 1e-95], got dv={dv_b:.6e}, phase={phase_b:.6e}"
+        );
+
+        // 3. Loop budget exhaustion while `alpha_lo > 0.0` on a `d > cap` iteration:
+        //    After ~35 halvings through the domain hole `(2e-11, 0.9)`, only ~12 iterations remain
+        //    to bisect a steep smooth bump inside `(1.7e-11, 2e-11)`. If the 48-iteration loop ends
+        //    without converging to `1e-6 * alpha_hi`, `linearize_behaviorals` must restore `alpha_lo`
+        //    instead of returning the unconverged unclamped `d > cap` trial.
+        let c = 0.45 + 1e-11;
+        let r_sq = (0.45 - 1e-11_f64).powi(2);
+        let expr_c = format!(
+            "sin(2 * V(out) + 2.5e29 * ((V(out) - 1.7e-11) + abs(V(out) - 1.7e-11)) * ((2.0e-11 - V(out)) + abs(2.0e-11 - V(out)))) + sqrt((V(out) - {c:.17e})^2 - {r_sq:.17e})"
+        );
+        let mut ckt_c = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_c
+            .behavioral_current("Bc", ["out", "0"], BehavioralExpr::parse(&expr_c).unwrap())
+            .unwrap();
+        let mut sess_c = Session::new(&ckt_c.net, NewtonOptions::default(), None).unwrap();
+        let node_c = ckt_c.net.behaviorals[0].controls[0];
+        let mut xc = Refined::new(sess_c.now.x.head.len());
+        assert!(sess_c.place(&xc.head).is_some());
+        xc.head[node_c] = 1.0;
+        let exact_c = linearize_behaviorals(
+            &ckt_c.net.behaviorals,
+            &mut sess_c.now.behaviorals,
+            &xc,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("loop exhaustion with alpha_lo > 0 must restore clamped alpha_lo");
+        assert!(!exact_c);
+        let landed_c = sess_c.now.behaviorals[0].volts[0];
+        let phase_c = 2.0 * landed_c
+            + 2.5e29
+                * ((landed_c - 1.7e-11) + (landed_c - 1.7e-11).abs())
+                * ((2.0e-11 - landed_c) + (2.0e-11 - landed_c).abs());
+        assert!(
+            phase_c <= MAX_PERIODIC_STEP * (1.0 + 1e-9),
+            "must restore clamped alpha_lo when budget exhausts on d > cap, got phase={phase_c:.6e}"
+        );
+
+        // 4. Atomic `None` return: rejecting a step into an adjacent domain hole must not mutate
+        //    `periodic_streak`, `periodic_osc`, `periodic_clamps`, or `periodic_sign`.
+        let mut ckt_d = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt_d
+            .behavioral_current(
+                "Bd",
+                ["out", "0"],
+                BehavioralExpr::parse("sin(V(out)) + sqrt(V(out) * (V(out) - 1.6))").unwrap(),
+            )
+            .unwrap();
+        let mut sess_d = Session::new(&ckt_d.net, NewtonOptions::default(), None).unwrap();
+        let node_d = ckt_d.net.behaviorals[0].controls[0];
+        let mut xd = Refined::new(sess_d.now.x.head.len());
+        assert!(sess_d.place(&xd.head).is_some());
+        xd.head[node_d] = 2.0;
+        let before = (
+            sess_d.now.behaviorals[0].periodic_streak,
+            sess_d.now.behaviorals[0].periodic_osc,
+            sess_d.now.behaviorals[0].periodic_clamps,
+            sess_d.now.behaviorals[0].periodic_sign,
+        );
+        assert!(
+            linearize_behaviorals(
+                &ckt_d.net.behaviorals,
+                &mut sess_d.now.behaviorals,
+                &xd,
+                true,
+                0.0,
+                false,
+                &mut scratch,
+            )
+            .is_none()
+        );
+        let after = (
+            sess_d.now.behaviorals[0].periodic_streak,
+            sess_d.now.behaviorals[0].periodic_osc,
+            sess_d.now.behaviorals[0].periodic_clamps,
+            sess_d.now.behaviorals[0].periodic_sign,
+        );
+        assert_eq!(
+            after, before,
+            "rejected linearization must leave periodic counters unchanged"
         );
     }
 }
