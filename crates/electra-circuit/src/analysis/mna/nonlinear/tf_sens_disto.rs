@@ -292,6 +292,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
     /// Factor the real DC Jacobian (`omega = 0`), either forward (`transposed = false`) or
     /// transposed (`transposed = true`).
     fn factor_dc(&self, transposed: bool) -> Result<Replay, NonlinearError> {
+        if !self.tlines.is_empty() {
+            return Err(NonlinearError::Source(
+                "small-signal TF/SENS/DISTO analysis does not yet support distributed transmission lines"
+                    .into(),
+            ));
+        }
         let dim = self.units[0].len() - 1;
         let mut pattern = Pattern::new(dim, |add| {
             for st in &self.stamps {
@@ -345,6 +351,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
     /// Factor the complex small-signal matrix `G + j * angular * C` (allowing negative `angular`
     /// for difference-frequency products `f1 - f2`) and solve against arbitrary physical RHS vectors.
     fn factor_complex(&self, angular: f64, transposed: bool) -> Result<Replay, NonlinearError> {
+        if !self.tlines.is_empty() {
+            return Err(NonlinearError::Source(
+                "small-signal AC SENS/DISTO analysis does not yet support distributed transmission lines"
+                    .into(),
+            ));
+        }
         if !angular.is_finite() {
             return Err(MnaError::InvalidOptions.into());
         }

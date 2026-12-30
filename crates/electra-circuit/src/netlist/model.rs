@@ -3,6 +3,7 @@
 //! A parameter is either used, or known to have no part in any analysis here, or refused by
 //! name. A parameter that only stores charge is refused by the analyses that need it.
 use super::expr::Params;
+use crate::analysis::mna::nonlinear::LossyLineSpec;
 use crate::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
     EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
@@ -24,6 +25,7 @@ pub(super) enum Kind {
     Bipolar(Polarity),
     Mosfet(Polarity),
     Vdmos(Polarity),
+    Ltra,
 }
 
 /// Parameters of the noise model and the ratings and names that vendors add.
@@ -62,7 +64,7 @@ impl Fields {
     }
 
     /// Value under any of its names, of which a card may give one.
-    fn find(&self, names: &[&str]) -> Result<Option<f64>, String> {
+    pub(super) fn find(&self, names: &[&str]) -> Result<Option<f64>, String> {
         let mut found = None;
         for (at, (name, value)) in self.entries.iter().enumerate() {
             if names.contains(&name.as_str()) {
@@ -76,7 +78,7 @@ impl Fields {
     }
 
     /// Refuse what no one has read, because its effect would be missing from the result.
-    fn finish(&self) -> Result<(), String> {
+    pub(super) fn finish(&self) -> Result<(), String> {
         let read = self.read.borrow();
         let left = self
             .entries
@@ -106,7 +108,7 @@ impl Arguments {
             .by_ref()
             .filter(|w| !w.eq_ignore_ascii_case("off"))
             .peekable();
-        let bare = !matches!(kind, Kind::Mosfet(_) | Kind::Vdmos(_));
+        let bare = !matches!(kind, Kind::Mosfet(_) | Kind::Vdmos(_) | Kind::Ltra);
         let area = words.next_if(|word| bare && !word.contains('='));
         Ok(Self {
             area: area.map(|token| params.eval_token(token)).transpose()?,
@@ -201,6 +203,7 @@ impl Card {
             "nmos" => Kind::Mosfet(Polarity::N),
             "pmos" => Kind::Mosfet(Polarity::P),
             "vdmos" => Kind::Vdmos(Polarity::N),
+            "ltra" => Kind::Ltra,
             _ => return Err(format!("model type '{kind}' is not supported")),
         };
         let mut param_words = Vec::new();
@@ -788,5 +791,25 @@ impl Card {
             model,
             gate_resistance,
         })
+    }
+
+    /// Build a lossy uniform RLGC transmission-line specification from an `LTRA` `.model` card.
+    pub fn ltra(&self, args: &Arguments) -> Result<LossyLineSpec, String> {
+        let inst_len = args.fields.find(&["len"])?;
+        args.fields.finish()?;
+        let r = self.fields.find(&["r"])?.unwrap_or(0.0);
+        let l = self
+            .fields
+            .find(&["l"])?
+            .ok_or("LTRA model requires L (inductance per unit length)")?;
+        let g = self.fields.find(&["g"])?.unwrap_or(0.0);
+        let c = self
+            .fields
+            .find(&["c"])?
+            .ok_or("LTRA model requires C (capacitance per unit length)")?;
+        let model_len = self.fields.find(&["len"])?;
+        let len = inst_len.or(model_len).unwrap_or(1.0);
+        self.finish()?;
+        LossyLineSpec::new(r, l, g, c, len).map_err(|e| e.to_string())
     }
 }

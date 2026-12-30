@@ -4,8 +4,9 @@
 //! point. Together with the linear parts they form `(G + jωC) x = b`. The real and the
 //! imaginary part of each unknown are two unknowns of a real system, so the sparse factor of
 //! the other analyses solves it, and every frequency of a sweep keeps the first pivot order.
-use super::circuit::{Placed, PlacedBehavioral};
+use super::circuit::{Placed, PlacedBehavioral, strip_tline_dc_placeholders};
 use super::device::Model;
+use super::tline::TransmissionLine;
 use super::{
     MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint,
 };
@@ -42,6 +43,15 @@ pub(crate) struct Stamp {
     pub rest: [f64; 2],
 }
 
+/// Frequency-dependent transmission-line wave stamp in [`SmallSignal`].
+#[derive(Clone, Copy)]
+pub(crate) struct AcTline {
+    pub nodes: [usize; 4],
+    pub spec: TransmissionLine,
+    /// Two 1-based branch unknown indices `[b1, b2]` representing `Z_ref * [I1, I2]`.
+    pub branches: [usize; 2],
+}
+
 /// Linear equations of a circuit around its DC operating point.
 ///
 /// ```
@@ -72,6 +82,8 @@ pub struct SmallSignal<'c, 'm> {
     pub(super) dc: NonlinearPoint<'c>,
     limits: MnaOptions,
     pub(crate) stamps: Vec<Stamp>,
+    /// Distributed transmission-line wave blocks stamped per frequency via `Line::at`.
+    pub(crate) tlines: Vec<AcTline>,
     /// Volt or ampere for one unit of each unknown, and ampere or volt for that of each row.
     pub(crate) units: [Vec<f64>; 2],
     /// Nodes with the reference and with those inside the devices.
@@ -135,23 +147,49 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         let dc = net.operating_point(options)?;
         let volts = dc.linear.probes.volts.iter();
         let volts: Vec<f64> = volts.map(|(_, v)| v.into_base()).collect();
-        let (open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+        let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+        strip_tline_dc_placeholders(&mut open.circuit, &open.tlines);
         let circuit = &open.circuit;
         let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
         let nodes = system.node_count();
-        let order = system.dimension();
+        let base_order = system.dimension();
         let mut stamps = Vec::new();
         system.coefficients(|row, column, value| {
             stamps.push((row, column, [value, 0.]));
         });
         // Rows of nodes count currents in the unit of the node, those of branches volts.
-        let mut rows = vec![1.; order];
-        let mut columns = vec![1.; order];
+        let mut rows = vec![1.; base_order];
+        let mut columns = vec![1.; base_order];
         for (node, unit) in rows.iter_mut().enumerate().take(nodes).skip(1) {
             *unit = system.unit(node);
         }
         for (branch, source) in system.sources.iter().enumerate() {
             columns[nodes + branch] = source.current_unit.into_base();
+        }
+        let mut ac_tlines = Vec::with_capacity(open.tlines.len());
+        for line in &open.tlines {
+            let b1 = columns.len();
+            let b2 = b1 + 1;
+            let z_ref = line.spec.reference_impedance_ohm();
+            let inv_z = z_ref.recip();
+            // Unknown u_k = Z_ref * I_k has unit `1 / Z_ref` A per 1 V-equivalent unit.
+            columns.push(inv_z);
+            columns.push(inv_z);
+            rows.push(1.0);
+            rows.push(1.0);
+            let [p1, m1, p2, m2] = line.nodes;
+            // Frequency-independent KCL stamps for port currents I1, I2.
+            for (node, col, sign) in [(p1, b1, 1.0), (m1, b1, -1.0), (p2, b2, 1.0), (m2, b2, -1.0)]
+            {
+                if node != 0 {
+                    stamps.push((node, col, [sign * inv_z / rows[node], 0.0]));
+                }
+            }
+            ac_tlines.push(AcTline {
+                nodes: line.nodes,
+                spec: line.spec,
+                branches: [b1, b2],
+            });
         }
         let mut add = |row: usize, column: usize, [g, c]: [f64; 2]| {
             if row != 0 && column != 0 && (g != 0. || c != 0.) {
@@ -204,6 +242,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             },
             sources: vec![ZERO; net.net.circuit.parts.len()],
             stamps: merged(stamps),
+            tlines: ac_tlines,
             units: [columns, rows],
             nodes,
             branches,
@@ -336,6 +375,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             },
             limits: self.limits,
             stamps: self.stamps.clone(),
+            tlines: self.tlines.clone(),
             units: self.units.clone(),
             nodes: self.nodes,
             branches: self.branches.clone(),
@@ -362,6 +402,21 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             for (row, column) in self.stamps.iter().map(Stamp::place) {
                 for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
                     add(row + i, column + j);
+                }
+            }
+            for tl in &self.tlines {
+                let [p1, m1, p2, m2] = tl.nodes;
+                let [b1, b2] = tl.branches;
+                for &r in &[b1, b2] {
+                    let row = 2 * (r - 1);
+                    for &c in &[p1, m1, p2, m2, b1, b2] {
+                        if c != 0 {
+                            let col = 2 * (c - 1);
+                            for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+                                add(row + i, col + j);
+                            }
+                        }
+                    }
                 }
             }
         })?;
@@ -410,6 +465,30 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 work.matrix.add(value);
             }
         }
+        let mut tline_ports = Vec::with_capacity(self.tlines.len());
+        for tl in &self.tlines {
+            let tp = tl.spec.ac_two_port(frequency).ok_or(MnaError::Arithmetic)?;
+            tline_ports.push(tp);
+            let [p1, m1, p2, m2] = tl.nodes;
+            let [b1, b2] = tl.branches;
+            let one = Complex64::new(1.0, 0.0);
+            let s11 = tp.reflection;
+            let s21 = tp.transmission;
+            let row_coeffs = [
+                [one - s11, -(one - s11), -s21, s21, -(one + s11), -s21],
+                [-s21, s21, one - s11, -(one - s11), -s21, -(one + s11)],
+            ];
+            let cols = [p1, m1, p2, m2, b1, b2];
+            for coeffs in &row_coeffs {
+                for (&c, &val) in cols.iter().zip(coeffs) {
+                    if c != 0 {
+                        for entry in [val.re, val.re, -val.im, val.im] {
+                            work.matrix.add(entry);
+                        }
+                    }
+                }
+            }
+        }
         if !work
             .factor
             .as_mut()
@@ -420,7 +499,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         let mut x = vec![0.; work.rhs.len()];
         let mut checked = Err(MnaError::RankDeficient);
         for _ in 0..=REFINEMENTS {
-            checked = self.check(work, angular, &x);
+            checked = self.check(work, angular, &tline_ports, &x);
             if checked.is_ok() {
                 break;
             }
@@ -448,7 +527,13 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
 
     /// Remainder of every equation, checked against the limits. Returns the largest one of
     /// the nodes and of the branches.
-    fn check(&self, work: &mut Work, angular: f64, x: &[f64]) -> Result<[f64; 2], MnaError> {
+    fn check(
+        &self,
+        work: &mut Work,
+        angular: f64,
+        tline_ports: &[electra_ac::interconnect::TwoPort],
+        x: &[f64],
+    ) -> Result<[f64; 2], MnaError> {
         let (residual, scale) = (&mut work.residual, &mut work.scale);
         residual.copy_from_slice(&work.rhs);
         for (scale, rhs) in scale.iter_mut().zip(&work.rhs) {
@@ -464,6 +549,34 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             ] {
                 residual[row] -= a + b;
                 scale[row] += a.abs() + b.abs();
+            }
+        }
+        let one = Complex64::new(1.0, 0.0);
+        for (tl, tp) in self.tlines.iter().zip(tline_ports) {
+            let [p1, m1, p2, m2] = tl.nodes;
+            let [b1, b2] = tl.branches;
+            let s11 = tp.reflection;
+            let s21 = tp.transmission;
+            let row_coeffs = [
+                (b1, [one - s11, -(one - s11), -s21, s21, -(one + s11), -s21]),
+                (b2, [-s21, s21, one - s11, -(one - s11), -s21, -(one + s11)]),
+            ];
+            let cols = [p1, m1, p2, m2, b1, b2];
+            for (r, coeffs) in &row_coeffs {
+                let row = 2 * (*r - 1);
+                for (&c, &val) in cols.iter().zip(coeffs) {
+                    if c != 0 {
+                        let col = 2 * (c - 1);
+                        let (re, im) = (x[col], x[col + 1]);
+                        for (rr, a, b) in [
+                            (row, val.re * re, -val.im * im),
+                            (row + 1, val.re * im, val.im * re),
+                        ] {
+                            residual[rr] -= a + b;
+                            scale[rr] += a.abs() + b.abs();
+                        }
+                    }
+                }
             }
         }
         let relative = self.limits.relative.into_base();

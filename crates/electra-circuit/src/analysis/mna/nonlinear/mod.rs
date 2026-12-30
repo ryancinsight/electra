@@ -32,6 +32,7 @@ mod pz;
 mod solve;
 mod sweep;
 mod tf_sens_disto;
+mod tline;
 mod tran;
 mod varied;
 
@@ -57,6 +58,7 @@ pub use tf_sens_disto::{
     DistoSpec, SensitivityResult, SensitivitySpec, SmallSignalOutput, TransferFunctionResult,
     TransferFunctionSpec,
 };
+pub use tline::{LosslessLineSpec, LossyLineSpec, TransmissionLine};
 pub use tran::{InitialConditions, ShootingResult, ShootingSpec};
 pub(crate) use varied::{Output, Slope, Varied};
 
