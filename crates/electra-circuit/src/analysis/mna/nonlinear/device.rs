@@ -2,7 +2,9 @@
 //!
 //! Voltages are to the last terminal and in SI base units.
 use crate::ElectricPotential;
-use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet};
+use crate::semiconductor::{
+    Bipolar, Channel, CompactModel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103,
+};
 
 /// Currents into the terminals and their derivatives, by terminal and then by voltage.
 #[derive(Clone, Copy)]
@@ -499,6 +501,39 @@ impl Model<4> for EkvMosfet {
             self.threshold().into_base(),
         );
         v.map(|v| sign * v)
+    }
+}
+
+/// Drain, gate, bulk, source (CMC PSP 103 via pure-Rust [`CompactModel<4>`]).
+impl Model<4> for Psp103 {
+    const PATHS: &'static [[usize; 2]] = <Self as CompactModel<4>>::PATHS;
+    const JUNCTIONS: &'static [[usize; 2]] = <Self as CompactModel<4>>::JUNCTIONS;
+    const STORES: &'static [[usize; 2]] = <Self as CompactModel<4>>::STORES;
+
+    fn load(&self, volts: &[f64; 4]) -> Option<Load<4>> {
+        let c = <Self as CompactModel<4>>::load(self, volts)?;
+        Some(Load {
+            current: c.currents,
+            slope: c.jacobian,
+        })
+    }
+    fn stored(&self, volts: &[f64; 4]) -> Option<Stored<4>> {
+        let c = <Self as CompactModel<4>>::stored(self, volts)?;
+        Some(Stored {
+            charge: c.charges,
+            grain: c.grain,
+            slope: c.capacitance,
+            gradient: c.gradient,
+        })
+    }
+    fn start(&self) -> [f64; 4] {
+        <Self as CompactModel<4>>::start(self)
+    }
+    fn limit(&self, new: [f64; 4], old: &[f64; 4]) -> [f64; 4] {
+        <Self as CompactModel<4>>::limit(self, new, old)
+    }
+    fn runaway_junction(&self, volts: &[f64; 4]) -> bool {
+        <Self as CompactModel<4>>::runaway_junction(self, volts)
     }
 }
 

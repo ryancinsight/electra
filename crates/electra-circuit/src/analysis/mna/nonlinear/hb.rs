@@ -666,6 +666,7 @@ impl Equations<'_, '_> {
             collector.devices(&self.open.bipolars)?;
             collector.devices(&self.open.mosfets)?;
             collector.devices(&self.open.ekv_mosfets)?;
+            collector.devices(&self.open.psp103_mosfets)?;
             collector.devices(&self.open.power_mosfets)?;
             let sample_time = self.period.map_or(0.0, |p| p * (at as f64 / n as f64));
             for source in &self.open.behaviorals {
@@ -998,6 +999,7 @@ impl<const D: usize> Problem<D> {
             .chain(couplings(&open.bipolars))
             .chain(couplings(&open.mosfets))
             .chain(couplings(&open.ekv_mosfets))
+            .chain(couplings(&open.psp103_mosfets))
             .chain(couplings(&open.power_mosfets))
             .collect();
         for source in &open.behaviorals {

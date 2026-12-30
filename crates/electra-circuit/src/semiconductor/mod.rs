@@ -17,6 +17,7 @@ mod bipolar;
 mod bipolar_hybrid;
 mod channel;
 mod charge;
+mod compact;
 mod diode;
 mod ekv;
 mod fet_families;
@@ -25,6 +26,7 @@ mod mosfet;
 mod nmos;
 mod npn;
 mod power;
+mod psp103;
 mod recovery;
 mod root;
 mod temperature;
@@ -35,6 +37,7 @@ pub use bipolar_hybrid::{
     Ujt, build_hbt, hbt_spec,
 };
 pub use charge::{ChargePoint, Depletion, DepletionSpec};
+pub use compact::{CompactCharge, CompactLoad, CompactModel, CompactNoiseSource};
 pub use diode::{DiodePoint, JunctionDiode};
 pub use ekv::{CryoCmosParams, EkvMosfet, EkvPoint, EkvSpec};
 pub use fet_families::{
@@ -48,6 +51,7 @@ pub use nmos::{LongChannelNmos, NmosPoint};
 pub use npn::{Npn, NpnPoint};
 pub(crate) use power::Channel;
 pub use power::{PowerMosfet, PowerMosfetCharge, PowerMosfetPoint, PowerMosfetSpec};
+pub use psp103::{Psp103, Psp103Point, Psp103Spec};
 pub use recovery::{CurrentSlope, Recovery, TurnOff};
 pub use temperature::SaturationLaw;
 

@@ -1115,6 +1115,7 @@ fn eval_jacobian_action(
     acc_model(&open.bipolars, v, w, leakage, out_i, out_q)?;
     acc_model(&open.mosfets, v, w, leakage, out_i, out_q)?;
     acc_model(&open.ekv_mosfets, v, w, leakage, out_i, out_q)?;
+    acc_model(&open.psp103_mosfets, v, w, leakage, out_i, out_q)?;
     acc_model(&open.power_mosfets, v, w, leakage, out_i, out_q)?;
     acc_behaviorals(&open.behaviorals, v, w, out_i)?;
     Some(())

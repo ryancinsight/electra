@@ -82,6 +82,7 @@ pub(super) struct Iterate {
     bipolars: Vec<State<4>>,
     mosfets: Vec<State<4>>,
     ekv_mosfets: Vec<State<4>>,
+    psp103_mosfets: Vec<State<4>>,
     power_mosfets: Vec<State<3>>,
     behaviorals: Vec<BehavioralState>,
 }
@@ -95,6 +96,7 @@ impl Iterate {
             .chain(charges(&net.bipolars, &self.bipolars))
             .chain(charges(&net.mosfets, &self.mosfets))
             .chain(charges(&net.ekv_mosfets, &self.ekv_mosfets))
+            .chain(charges(&net.psp103_mosfets, &self.psp103_mosfets))
             .chain(charges(&net.power_mosfets, &self.power_mosfets))
     }
 
@@ -115,6 +117,7 @@ impl Clone for Iterate {
             bipolars: self.bipolars.clone(),
             mosfets: self.mosfets.clone(),
             ekv_mosfets: self.ekv_mosfets.clone(),
+            psp103_mosfets: self.psp103_mosfets.clone(),
             power_mosfets: self.power_mosfets.clone(),
             behaviorals: self.behaviorals.clone(),
         }
@@ -127,6 +130,7 @@ impl Clone for Iterate {
         self.bipolars.copy_from_slice(&source.bipolars);
         self.mosfets.copy_from_slice(&source.mosfets);
         self.ekv_mosfets.copy_from_slice(&source.ekv_mosfets);
+        self.psp103_mosfets.copy_from_slice(&source.psp103_mosfets);
         self.power_mosfets.copy_from_slice(&source.power_mosfets);
         for (dst, src) in self.behaviorals.iter_mut().zip(&source.behaviorals) {
             dst.volts.copy_from_slice(&src.volts);
@@ -498,6 +502,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             places(&net.bipolars, &mut add);
             places(&net.mosfets, &mut add);
             places(&net.ekv_mosfets, &mut add);
+            places(&net.psp103_mosfets, &mut add);
             places(&net.power_mosfets, &mut add);
             places_behaviorals(&net.behaviorals, &mut add);
         })?;
@@ -511,6 +516,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             bipolars: vec![State::REST; net.bipolars.len()],
             mosfets: vec![State::REST; net.mosfets.len()],
             ekv_mosfets: vec![State::REST; net.ekv_mosfets.len()],
+            psp103_mosfets: vec![State::REST; net.psp103_mosfets.len()],
             power_mosfets: vec![State::REST; net.power_mosfets.len()],
             behaviorals: net
                 .behaviorals
@@ -588,6 +594,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         at(&net.bipolars, &mut now.bipolars, &now.x);
         at(&net.mosfets, &mut now.mosfets, &now.x);
         at(&net.ekv_mosfets, &mut now.ekv_mosfets, &now.x);
+        at(&net.psp103_mosfets, &mut now.psp103_mosfets, &now.x);
         at(&net.power_mosfets, &mut now.power_mosfets, &now.x);
         now.warm = true;
         self.linearize().map(drop)
@@ -649,6 +656,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         of(&net.bipolars, &now.bipolars, out)?;
         of(&net.mosfets, &now.mosfets, out)?;
         of(&net.ekv_mosfets, &now.ekv_mosfets, out)?;
+        of(&net.psp103_mosfets, &now.psp103_mosfets, out)?;
         of(&net.power_mosfets, &now.power_mosfets, out)
     }
 
@@ -923,6 +931,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             bipolars,
             mosfets,
             ekv_mosfets,
+            psp103_mosfets,
             power_mosfets,
             behaviorals,
         } = &mut self.now;
@@ -932,6 +941,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             & linearize(&net.bipolars, bipolars, x, started, leak, rate)?
             & linearize(&net.mosfets, mosfets, x, started, leak, rate)?
             & linearize(&net.ekv_mosfets, ekv_mosfets, x, started, leak, rate)?
+            & linearize(&net.psp103_mosfets, psp103_mosfets, x, started, leak, rate)?
             & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?
             & linearize_behaviorals(&net.behaviorals, behaviorals, x, started, time)?;
         *warm = true;
@@ -958,6 +968,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             currents(&net.bipolars, &now.bipolars, x, &mut add);
             currents(&net.mosfets, &now.mosfets, x, &mut add);
             currents(&net.ekv_mosfets, &now.ekv_mosfets, x, &mut add);
+            currents(&net.psp103_mosfets, &now.psp103_mosfets, x, &mut add);
             currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
             currents_behaviorals(&net.behaviorals, &now.behaviorals, x, &mut add);
             flows(net, now, motion, &mut add);
@@ -987,6 +998,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         stamp(&net.bipolars, &now.bipolars, system, matrix);
         stamp(&net.mosfets, &now.mosfets, system, matrix);
         stamp(&net.ekv_mosfets, &now.ekv_mosfets, system, matrix);
+        stamp(&net.psp103_mosfets, &now.psp103_mosfets, system, matrix);
         stamp(&net.power_mosfets, &now.power_mosfets, system, matrix);
         stamp_behaviorals(&net.behaviorals, &now.behaviorals, system, matrix);
         let factor = match self.factor.take() {
@@ -1031,6 +1043,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 currents(&net.bipolars, &now.bipolars, x, &mut add);
                 currents(&net.mosfets, &now.mosfets, x, &mut add);
                 currents(&net.ekv_mosfets, &now.ekv_mosfets, x, &mut add);
+                currents(&net.psp103_mosfets, &now.psp103_mosfets, x, &mut add);
                 currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
                 currents_behaviorals(&net.behaviorals, &now.behaviorals, x, &mut add);
                 flows(net, now, &self.motion, &mut add);
@@ -1084,6 +1097,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             set(d.at, &[drain, gate, source, bulk]);
         }
         for (d, s) in net.ekv_mosfets.iter().zip(&now.ekv_mosfets) {
+            let [drain, gate, bulk, source] = s.load.current;
+            set(d.at, &[drain, gate, source, bulk]);
+        }
+        for (d, s) in net.psp103_mosfets.iter().zip(&now.psp103_mosfets) {
             let [drain, gate, bulk, source] = s.load.current;
             set(d.at, &[drain, gate, source, bulk]);
         }

@@ -7,12 +7,13 @@ use crate::analysis::mna::nonlinear::LossyLineSpec;
 use crate::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
     EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
-    PowerMosfetSpec, SaturationLaw, ThermodynamicTemperature, VoltPerKelvin,
+    PowerMosfetSpec, Psp103, Psp103Spec, SaturationLaw, ThermodynamicTemperature, VoltPerKelvin,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
 };
 use aequitas::systems::si::constants::VACUUM_PERMITTIVITY;
+use aequitas::systems::si::quantities::Length;
 use std::cell::RefCell;
 
 const CELSIUS_OFFSET: f64 = 273.15;
@@ -166,10 +167,11 @@ impl Setting {
     }
 }
 
-/// Built compact model for a MOSFET `.model` card (Level 1 Shichman–Hodges or Level 55 EKV 2.6).
+/// Built compact model for a MOSFET `.model` card (Level 1, Level 55 EKV, or Level 103 PSP 103).
 pub(super) enum MosfetModel {
     Level1(Mosfet),
     Ekv(EkvMosfet),
+    Psp103(Psp103),
 }
 
 /// Transistor of a MOSFET card with the resistances that lie outside its model.
@@ -195,16 +197,18 @@ impl Card {
         let text = rest.replace(['(', ')', ','], " ");
         let mut words = text.split_whitespace();
         let name = words.next().ok_or("expected a model name")?;
-        let kind = words.next().ok_or("expected a model type")?;
-        let mut kind = match kind.to_ascii_lowercase().as_str() {
+        let kind_str = words.next().ok_or("expected a model type")?;
+        let raw_kind_psp = kind_str.eq_ignore_ascii_case("psp103");
+        let mut kind = match kind_str.to_ascii_lowercase().as_str() {
             "d" => Kind::Diode,
             "npn" => Kind::Bipolar(Polarity::N),
             "pnp" => Kind::Bipolar(Polarity::P),
             "nmos" => Kind::Mosfet(Polarity::N),
             "pmos" => Kind::Mosfet(Polarity::P),
+            "psp103" => Kind::Mosfet(Polarity::N),
             "vdmos" => Kind::Vdmos(Polarity::N),
             "ltra" => Kind::Ltra,
-            _ => return Err(format!("model type '{kind}' is not supported")),
+            _ => return Err(format!("model type '{kind_str}' is not supported")),
         };
         let mut param_words = Vec::new();
         for w in words {
@@ -220,7 +224,19 @@ impl Card {
             }
             param_words.push(w);
         }
-        let fields = Fields::new(param_words.into_iter(), params)?;
+        let mut fields = Fields::new(param_words.into_iter(), params)?;
+        if raw_kind_psp {
+            if let Some(t) = fields.find(&["type"])?
+                && t < 0.0
+            {
+                kind = Kind::Mosfet(Polarity::P);
+            }
+            // Tag bare `PSP103(...)` cards with `level = 103` when `level` is not explicitly given.
+            if !fields.entries.iter().any(|(k, _)| k == "level") {
+                fields.entries.push(("level".into(), 103.0));
+                fields.read.borrow_mut().push(false);
+            }
+        }
         if matches!(kind, Kind::Vdmos(_)) {
             if let Some(p) = fields.find(&["pchan"])?
                 && p != 0.0
@@ -460,8 +476,20 @@ impl Card {
     ) -> Result<(MosfetParts, Uncharged), String> {
         self.mark_inert();
         match self.fields.find(&["level"])? {
-            None | Some(1.) => self.mosfet_level1(polarity, args, setting),
+            None | Some(1.) => {
+                if self.fields.entries.iter().any(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "vfb" | "neff" | "betn" | "mue" | "thesat" | "alp" | "cgov" | "cgbov"
+                    )
+                }) {
+                    self.mosfet_psp103(polarity, args, setting)
+                } else {
+                    self.mosfet_level1(polarity, args, setting)
+                }
+            }
             Some(55.) => self.mosfet_ekv(polarity, args, setting),
+            Some(103.) => self.mosfet_psp103(polarity, args, setting),
             Some(level) => Err(format!("LEVEL={level} is not supported")),
         }
     }
@@ -680,6 +708,104 @@ impl Card {
             MosfetParts {
                 model: MosfetModel::Ekv(model),
                 series,
+            },
+            None,
+        ))
+    }
+
+    fn mosfet_psp103(
+        &self,
+        polarity: Polarity,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<(MosfetParts, Uncharged), String> {
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        let defaults = Psp103Spec::default();
+        let length = args
+            .fields
+            .find(&["l"])?
+            .or(find(&["l"])?)
+            .unwrap_or(defaults.length.into_base());
+        let width = args
+            .fields
+            .find(&["w"])?
+            .or(find(&["w"])?)
+            .unwrap_or(defaults.width.into_base());
+        let _ = args.fields.find(&["ad", "as", "pd", "ps", "nrd", "nrs"])?;
+        args.fields.finish()?;
+        if !(length.is_finite() && length > 0.0 && width.is_finite() && width > 0.0) {
+            return Err("PSP103 W and L must be positive".into());
+        }
+
+        let polarity = match find(&["type"])? {
+            Some(t) if t < 0.0 => Polarity::P,
+            Some(_) => Polarity::N,
+            None => polarity,
+        };
+        let tox = get(&["tox", "toxo"], defaults.oxide_thickness.into_base())?;
+        let neff = get(&["neff"], defaults.substrate_doping_m3)?;
+        let vfb = get(&["vfb"], defaults.flatband.into_base())?;
+        let cox_per_area = 3.9 * 8.854_187_812_8e-12 / tox;
+        let betn = match find(&["betn"])? {
+            Some(b) => b * instance.scale,
+            None => {
+                // Allow SPICE UO (cm^2/V-s) or KP (A/V^2) fallback when BETN is omitted.
+                let kp = match find(&["kp"])? {
+                    Some(k) => k,
+                    None => get(&["uo", "u0"], 400.0)? * 1e-4 * cox_per_area,
+                };
+                kp * (width / length) * instance.scale
+            }
+        };
+        let mue = get(&["mue"], defaults.mobility_reduction.into_base())?;
+        let thesat = get(&["thesat"], defaults.velocity_saturation.into_base())?;
+        let alp = get(&["alp"], defaults.channel_length_modulation.into_base())?;
+        let vp = get(&["vp"], defaults.clm_voltage.into_base())?;
+        let cf = get(&["cf"], defaults.dibl.into_base())?;
+        let cgov = get(&["cgov"], defaults.overlap_capacitance.into_base())? * instance.scale;
+        let cgbov = get(&["cgbov"], defaults.gate_bulk_overlap.into_base())? * instance.scale;
+        let rd = get(&["rd"], 0.0)? / instance.scale;
+        let rs = get(&["rs"], 0.0)? / instance.scale;
+        let rg = get(&["rg"], 0.0)? / instance.scale;
+        let rb = get(&["rb"], 0.0)? / instance.scale;
+        let stvfb = get(&["stvfb"], defaults.vfb_temp_coeff.into_base())?;
+        let stbet = get(&["stbet"], defaults.mobility_temp_exp.into_base())?;
+        let tnom = self.reference(setting)?;
+
+        let spec = Psp103Spec {
+            polarity,
+            length: Length::from_base(length),
+            width: Length::from_base(width * instance.scale),
+            oxide_thickness: Length::from_base(tox),
+            flatband: ElectricPotential::from_base(vfb),
+            substrate_doping_m3: neff,
+            gain_factor: ChannelGain::from_base(betn),
+            mobility_reduction: PerVolt::from_base(mue),
+            velocity_saturation: PerVolt::from_base(thesat),
+            channel_length_modulation: Dimensionless::from_base(alp),
+            clm_voltage: ElectricPotential::from_base(vp),
+            dibl: Dimensionless::from_base(cf),
+            overlap_capacitance: Capacitance::from_base(cgov),
+            gate_bulk_overlap: Capacitance::from_base(cgbov),
+            drain_resistance: ElectricalImpedance::from_base(rd),
+            source_resistance: ElectricalImpedance::from_base(rs),
+            gate_resistance: ElectricalImpedance::from_base(rg),
+            bulk_resistance: ElectricalImpedance::from_base(rb),
+            vfb_temp_coeff: VoltPerKelvin::from_base(stvfb),
+            mobility_temp_exp: Dimensionless::from_base(stbet),
+            reference_temp: tnom,
+        };
+        self.finish()?;
+        let model = Psp103::new(&spec, instance.temperature)
+            .ok_or("a LEVEL=103 PSP103 parameter is out of range")?;
+        // RD/RS/RG/RB are stamped internally by `NonlinearCircuit::psp103_mosfet` via `net.lead`,
+        // so return `[0.0, 0.0]` for deck-level series resistors to avoid double-counting.
+        Ok((
+            MosfetParts {
+                model: MosfetModel::Psp103(model),
+                series: [0.0, 0.0],
             },
             None,
         ))
