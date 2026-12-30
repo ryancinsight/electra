@@ -64,7 +64,7 @@ pub use tline::{
     CapacitancePerLength, ConductancePerLength, InductancePerLength, LosslessLineSpec,
     LossyLineSpec, ResistancePerLength, TransmissionLine,
 };
-pub use tran::{InitialConditions, ShootingResult, ShootingSpec};
+pub use tran::{InitialConditions, ShootingResult, ShootingSpec, TranState};
 pub(crate) use varied::{Output, Slope, Varied};
 
 /// Tolerances and limits of Newton's method.
