@@ -650,7 +650,7 @@ impl Equations<'_, '_> {
             collector.devices(&self.open.power_mosfets)?;
             for source in &self.open.behaviorals {
                 let controls: Vec<f64> = source.controls.iter().map(|node| volts[*node]).collect();
-                let (current, gradient) = source.expr.eval_with_grad(&controls)?;
+                let (current, gradient) = source.expr.eval_with_grad_controls(&controls, 0.0)?;
                 for (node, sign) in [(source.plus, 1.), (source.minus, -1.)] {
                     collector.into.current[node * n + at] += sign * current;
                     for slope in &gradient {
