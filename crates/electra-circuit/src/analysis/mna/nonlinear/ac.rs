@@ -4,8 +4,11 @@
 //! point. Together with the linear parts they form `(G + jωC) x = b`. The real and the
 //! imaginary part of each unknown are two unknowns of a real system, so the sparse factor of
 //! the other analyses solves it, and every frequency of a sweep keeps the first pivot order.
-use super::circuit::{Placed, PlacedBehavioral, strip_tline_dc_placeholders};
+use super::circuit::{
+    Placed, PlacedBehavioral, strip_nport_dc_placeholders, strip_tline_dc_placeholders,
+};
 use super::device::Model;
+use super::nport::TouchstoneNPortSpec;
 use super::tline::TransmissionLine;
 use super::{
     MnaError, MnaOptions, NewtonOptions, NonlinearCircuit, NonlinearError, NonlinearPoint,
@@ -52,6 +55,18 @@ pub(crate) struct AcTline {
     pub branches: [usize; 2],
 }
 
+/// Frequency-dependent tabulated Touchstone N-port wave stamp in [`SmallSignal`].
+#[derive(Clone)]
+pub(crate) struct AcNPort {
+    pub name: String,
+    pub ports: Vec<[usize; 2]>,
+    pub spec: TouchstoneNPortSpec,
+    /// `N` 1-based branch unknown indices representing `u_k = sqrt(Z_{0,k}) * I_k`.
+    pub branches: Vec<usize>,
+    /// `1 / sqrt(Z_{0,k})` for each port.
+    pub inv_sqrt_z0: Vec<f64>,
+}
+
 /// Linear equations of a circuit around its DC operating point.
 ///
 /// ```
@@ -84,6 +99,8 @@ pub struct SmallSignal<'c, 'm> {
     pub(crate) stamps: Vec<Stamp>,
     /// Distributed transmission-line wave blocks stamped per frequency via `Line::at`.
     pub(crate) tlines: Vec<AcTline>,
+    /// Tabulated Touchstone N-port wave blocks stamped per frequency via `s_at`.
+    pub(crate) nports: Vec<AcNPort>,
     /// Volt or ampere for one unit of each unknown, and ampere or volt for that of each row.
     pub(crate) units: [Vec<f64>; 2],
     /// Nodes with the reference and with those inside the devices.
@@ -149,6 +166,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         let volts: Vec<f64> = volts.map(|(_, v)| v.into_base()).collect();
         let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
         strip_tline_dc_placeholders(&mut open.circuit, &open.tlines);
+        strip_nport_dc_placeholders(&mut open.circuit, &open.nports);
         let circuit = &open.circuit;
         let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
         let nodes = system.node_count();
@@ -189,6 +207,33 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 nodes: line.nodes,
                 spec: line.spec,
                 branches: [b1, b2],
+            });
+        }
+        let mut ac_nports = Vec::with_capacity(open.nports.len());
+        for np in &open.nports {
+            let n = np.ports.len();
+            let mut np_branches = Vec::with_capacity(n);
+            let mut inv_sqrt_z0 = Vec::with_capacity(n);
+            for (k, &[pk, mk]) in np.ports.iter().enumerate() {
+                let bk = columns.len();
+                let inv_sz = np.spec.references()[k].into_base().sqrt().recip();
+                columns.push(inv_sz);
+                rows.push(1.0);
+                np_branches.push(bk);
+                inv_sqrt_z0.push(inv_sz);
+                if pk != 0 {
+                    stamps.push((pk, bk, [inv_sz / rows[pk], 0.0]));
+                }
+                if mk != 0 {
+                    stamps.push((mk, bk, [-inv_sz / rows[mk], 0.0]));
+                }
+            }
+            ac_nports.push(AcNPort {
+                name: np.name.clone(),
+                ports: np.ports.clone(),
+                spec: np.spec.clone(),
+                branches: np_branches,
+                inv_sqrt_z0,
             });
         }
         let mut add = |row: usize, column: usize, [g, c]: [f64; 2]| {
@@ -243,6 +288,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             sources: vec![ZERO; net.net.circuit.parts.len()],
             stamps: merged(stamps),
             tlines: ac_tlines,
+            nports: ac_nports,
             units: [columns, rows],
             nodes,
             branches,
@@ -376,6 +422,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             limits: self.limits,
             stamps: self.stamps.clone(),
             tlines: self.tlines.clone(),
+            nports: self.nports.clone(),
             units: self.units.clone(),
             nodes: self.nodes,
             branches: self.branches.clone(),
@@ -415,6 +462,27 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                             for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
                                 add(row + i, col + j);
                             }
+                        }
+                    }
+                }
+            }
+            for np in &self.nports {
+                for &r in &np.branches {
+                    let row = 2 * (r - 1);
+                    for &[pj, mj] in &np.ports {
+                        for c in [pj, mj] {
+                            if c != 0 {
+                                let col = 2 * (c - 1);
+                                for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+                                    add(row + i, col + j);
+                                }
+                            }
+                        }
+                    }
+                    for &bj in &np.branches {
+                        let col = 2 * (bj - 1);
+                        for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+                            add(row + i, col + j);
                         }
                     }
                 }
@@ -489,6 +557,48 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 }
             }
         }
+        let mut nport_s = Vec::with_capacity(self.nports.len());
+        for np in &self.nports {
+            let s_mat = np
+                .spec
+                .s_at(frequency)
+                .map_err(|e| NonlinearError::Source(format!("{}: {e}", np.name)))?;
+            let n = np.ports.len();
+            for i in 0..n {
+                for j in 0..n {
+                    let delta = if i == j {
+                        Complex64::new(1.0, 0.0)
+                    } else {
+                        ZERO
+                    };
+                    let coeff = (delta - s_mat[i * n + j]) * np.inv_sqrt_z0[j];
+                    let [pj, mj] = np.ports[j];
+                    if pj != 0 {
+                        for entry in [coeff.re, coeff.re, -coeff.im, coeff.im] {
+                            work.matrix.add(entry);
+                        }
+                    }
+                    if mj != 0 {
+                        let neg = -coeff;
+                        for entry in [neg.re, neg.re, -neg.im, neg.im] {
+                            work.matrix.add(entry);
+                        }
+                    }
+                }
+                for j in 0..n {
+                    let delta = if i == j {
+                        Complex64::new(1.0, 0.0)
+                    } else {
+                        ZERO
+                    };
+                    let coeff = -(delta + s_mat[i * n + j]);
+                    for entry in [coeff.re, coeff.re, -coeff.im, coeff.im] {
+                        work.matrix.add(entry);
+                    }
+                }
+            }
+            nport_s.push(s_mat);
+        }
         if !work
             .factor
             .as_mut()
@@ -499,7 +609,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         let mut x = vec![0.; work.rhs.len()];
         let mut checked = Err(MnaError::RankDeficient);
         for _ in 0..=REFINEMENTS {
-            checked = self.check(work, angular, &tline_ports, &x);
+            checked = self.check(work, angular, &tline_ports, &nport_s, &x);
             if checked.is_ok() {
                 break;
             }
@@ -532,6 +642,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         work: &mut Work,
         angular: f64,
         tline_ports: &[electra_ac::interconnect::TwoPort],
+        nport_s: &[Vec<Complex64>],
         x: &[f64],
     ) -> Result<[f64; 2], MnaError> {
         let (residual, scale) = (&mut work.residual, &mut work.scale);
@@ -575,6 +686,42 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                             residual[rr] -= a + b;
                             scale[rr] += a.abs() + b.abs();
                         }
+                    }
+                }
+            }
+        }
+        for (np, s_mat) in self.nports.iter().zip(nport_s) {
+            let n = np.ports.len();
+            for (i, &r) in np.branches.iter().enumerate() {
+                let row = 2 * (r - 1);
+                for (j, &[pj, mj]) in np.ports.iter().enumerate() {
+                    let delta = if i == j { one } else { ZERO };
+                    let coeff = (delta - s_mat[i * n + j]) * np.inv_sqrt_z0[j];
+                    for (c, val) in [(pj, coeff), (mj, -coeff)] {
+                        if c != 0 {
+                            let col = 2 * (c - 1);
+                            let (re, im) = (x[col], x[col + 1]);
+                            for (rr, a, b) in [
+                                (row, val.re * re, -val.im * im),
+                                (row + 1, val.re * im, val.im * re),
+                            ] {
+                                residual[rr] -= a + b;
+                                scale[rr] += a.abs() + b.abs();
+                            }
+                        }
+                    }
+                }
+                for (j, &bj) in np.branches.iter().enumerate() {
+                    let delta = if i == j { one } else { ZERO };
+                    let val = -(delta + s_mat[i * n + j]);
+                    let col = 2 * (bj - 1);
+                    let (re, im) = (x[col], x[col + 1]);
+                    for (rr, a, b) in [
+                        (row, val.re * re, -val.im * im),
+                        (row + 1, val.re * im, val.im * re),
+                    ] {
+                        residual[rr] -= a + b;
+                        scale[rr] += a.abs() + b.abs();
                     }
                 }
             }

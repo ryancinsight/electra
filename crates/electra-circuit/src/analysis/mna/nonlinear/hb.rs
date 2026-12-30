@@ -825,6 +825,11 @@ impl<const D: usize> Problem<D> {
                 "harmonic balance does not yet support distributed transmission lines".into(),
             ));
         }
+        if !net.net.nports.is_empty() {
+            return Err(NonlinearError::Source(
+                "harmonic balance does not yet support Touchstone n-port elements".into(),
+            ));
+        }
         let fundamentals = self.fundamentals.map(Frequency::into_base);
         let tolerance = self.tolerance.into_base();
         let positive = |v: &f64| v.is_finite() && *v > 0.;

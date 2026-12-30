@@ -27,6 +27,7 @@ mod device;
 mod error;
 mod hb;
 mod noise;
+mod nport;
 pub mod pnoise;
 mod pz;
 mod solve;
@@ -47,6 +48,7 @@ pub use hb::{
 pub use noise::{
     AddedNoise, FlickerNoise, InputNoise, NoiseGenerator, NoisePoint, NoiseSpec, NoiseSummary,
 };
+pub use nport::{TouchstoneDcPolicy, TouchstoneNPortSpec};
 pub use pnoise::{
     IsfPhaseNoiseSpec, PeriodicNoiseOrbit, PhaseNoisePoint, PhaseNoiseResult, PnoiseError,
     PnoisePoint, isf_phase_noise, leeson_phase_noise, solve_pnoise_conversion_matrix,

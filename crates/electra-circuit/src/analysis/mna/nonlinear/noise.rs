@@ -428,6 +428,12 @@ impl SmallSignal<'_, '_> {
                     .into(),
             ));
         }
+        if !self.nports.is_empty() {
+            return Err(NonlinearError::Source(
+                "small-signal noise analysis does not yet support Touchstone n-port elements"
+                    .into(),
+            ));
+        }
         let order = self.units[0].len();
         let dim = 2 * (order - 1);
         let mut pattern = Pattern::new(dim, |add| {

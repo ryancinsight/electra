@@ -114,6 +114,11 @@ impl SmallSignal<'_, '_> {
                 "pole-zero analysis does not support distributed transmission lines".into(),
             ));
         }
+        if !self.nports.is_empty() {
+            return Err(NonlinearError::Source(
+                "pole-zero analysis does not support tabulated Touchstone n-port elements".into(),
+            ));
+        }
         let circuit = &self.net.net.circuit;
         let m = self.units[0].len() - 1;
         if m == 0 {

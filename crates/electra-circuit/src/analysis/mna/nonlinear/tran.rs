@@ -7,6 +7,7 @@
 //! is a conductance with a current source, so Newton's method, the limits of the devices and
 //! the checks are those of the operating point.
 use super::circuit::{Open, strip_tline_dc_placeholders};
+use super::nport::NPortCompanion;
 use super::solve::{Iterate, Motion, Session, Slopes};
 use super::tline::{LineCompanion, PlacedLine};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
@@ -319,6 +320,7 @@ struct Integrator<'n, 'm, 'w> {
     kept: [Iterate; 2],
     stores: Vec<Store>,
     lines: Vec<LineCompanion>,
+    nports: Vec<NPortCompanion>,
     waves: Vec<Wave<'w>>,
     defaults: Defaults,
     /// Nodes at both ends of each charge.
@@ -366,6 +368,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         net: &'n Open<'m>,
         stores: Vec<Store>,
         lines: Vec<LineCompanion>,
+        nports: Vec<NPortCompanion>,
         waves: Vec<Wave<'w>>,
         [volts, amperes]: [&[f64]; 2],
         spec: Seconds,
@@ -410,6 +413,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             session,
             stores,
             lines,
+            nports,
             waves,
             defaults: Defaults {
                 edge: spec.step,
@@ -489,6 +493,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 };
                 size += ih1.abs() + ih2.abs();
             }
+            for np in &self.nports {
+                let (np_changed, np_hist) = np.apply_stage(circuit, rate, stage_kind, AHEAD);
+                changed |= np_changed;
+                size += np_hist;
+            }
             for wave in &mut self.waves {
                 wave.apply(circuit, t, self.defaults);
             }
@@ -517,6 +526,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             let v1 = session.now.x.difference(p1, m1);
             let v2 = session.now.x.difference(p2, m2);
             line.finish_stage(t, rate, stage_kind, AHEAD, v1, v2);
+        }
+        for np in &mut self.nports {
+            np.finish_stage(rate, stage_kind, AHEAD, |a, b| {
+                session.now.x.difference(a, b)
+            });
         }
 
         let (charge, change) = match formula {
@@ -641,6 +655,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let t_end = self.session.time;
         for line in &mut self.lines {
             line.accept(t_end);
+        }
+        for np in &mut self.nports {
+            np.accept();
         }
         self.charge.swap(0, 2);
         self.flow.swap(0, 2);
@@ -786,6 +803,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         copy(&mut self.kept, keep);
         for line in &mut self.lines {
             line.keep_start(keep);
+        }
+        for np in &mut self.nports {
+            np.keep_start(keep);
         }
         if !keep {
             self.session.now.clone_from(&self.kept[0]);
@@ -1398,6 +1418,7 @@ fn solve_clamped_open_state(
         power_mosfets: open.power_mosfets.clone(),
         behaviorals: open.behaviorals.clone(),
         tlines: open.tlines.clone(),
+        nports: open.nports.clone(),
     };
     let mut session = Session::new(&clamped_open, options, None)?;
     session.run(None)?;
@@ -1459,9 +1480,17 @@ fn run_from_open_state(
         spec.step,
         spec.stop,
     )?;
+    let mut nports = Vec::with_capacity(open.nports.len());
+    for placed in &open.nports {
+        let comp = NPortCompanion::new(placed, init_volts)?;
+        comp.apply_stage(&mut open.circuit, rate0, 2, 0.0);
+        nports.push(comp);
+    }
     let stores = store(&mut open.circuit, rate0);
     let state = [init_volts, init_amperes];
-    let mut course = Integrator::new(&open, stores, lines, waves, state, spec, options, accuracy)?;
+    let mut course = Integrator::new(
+        &open, stores, lines, nports, waves, state, spec, options, accuracy,
+    )?;
     course.stats.newton_iterations += init_newton_iterations;
 
     let mut take = |at: f64, jump: bool, course: &mut Integrator| {
