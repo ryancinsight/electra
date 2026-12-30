@@ -268,4 +268,30 @@ Rmon mon 0 10k
     let dc_bs = net_bs.operating_point(parsed_bs.options()).unwrap();
     let v_mon = dc_bs.voltage("mon").unwrap().into_base();
     assert!((v_mon - 10.0).abs() < 1e-9, "V(mon)={v_mon}, expected 10.0");
+
+    // Forward-referenced I(B2) (B1 declared BEFORE B2) and self-referenced I(B2).
+    let fwd_deck = "\
+* Forward- and self-referenced behavioral I(B)
+B1 sense 0 V = -100 * I(B2)
+B2 out 0 V = 5 - 10 * I(B2)
+Rload out 0 40
+Rsense sense 0 1k
+.end
+";
+    let parsed_fwd = parse_nonlinear(fwd_deck).unwrap();
+    let net_fwd = parsed_fwd.build().unwrap();
+    let dc_fwd = net_fwd.operating_point(parsed_fwd.options()).unwrap();
+    // I(B2) = -V(out)/40 => V(out) = 5 + 0.25*V(out) => V(out) = 20/3 V; V(sense) = -100*(-1/6) = 50/3 V.
+    let v_out_fwd = dc_fwd.voltage("out").unwrap().into_base();
+    let v_sense_fwd = dc_fwd.voltage("sense").unwrap().into_base();
+    assert!(
+        (v_out_fwd - 20.0 / 3.0).abs() < 1e-9,
+        "V(out)={v_out_fwd}, expected {}",
+        20.0 / 3.0
+    );
+    assert!(
+        (v_sense_fwd - 50.0 / 3.0).abs() < 1e-9,
+        "V(sense)={v_sense_fwd}, expected {}",
+        50.0 / 3.0
+    );
 }

@@ -249,10 +249,21 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     }
 
     let mut parser = Parser::new(text);
-    let Some(JsonVal::Object(root)) = parser.parse_value() else {
+    let parsed_root = parser.parse_value();
+    parser.skip_ws();
+    let Some(JsonVal::Object(root)) = parsed_root.filter(|_| parser.pos == parser.bytes.len())
+    else {
+        // Fail closed on empty, truncated, or malformed DRC JSON so corrupted payloads never
+        // report `passes() == true`.
         return DrcReport {
+            violations: 1,
+            unconnected_items: 0,
+            warnings: 0,
+            defect_counts: vec![DrcDefectCount {
+                kind: "drc_json_parse_error".to_string(),
+                count: 1,
+            }],
             raw_json: text.to_string(),
-            ..Default::default()
         };
     };
 

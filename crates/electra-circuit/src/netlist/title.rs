@@ -10,10 +10,12 @@ pub(crate) fn title(text: &str) -> Option<&str> {
     let mut words = line.split_whitespace();
     let first = words.next()?;
     let source = first.starts_with(['V', 'v', 'I', 'i'])
-        && words
-            .clone()
-            .nth(2)
-            .is_some_and(|word| word.eq_ignore_ascii_case("AC") || word.eq_ignore_ascii_case("DC"));
+        && words.clone().nth(2).is_some_and(|word| {
+            word.eq_ignore_ascii_case("AC")
+                || word.eq_ignore_ascii_case("DC")
+                || word.eq_ignore_ascii_case("DISTOF1")
+                || word.eq_ignore_ascii_case("DISTOF2")
+        });
     // The name of an instance and its nodes and model need not hold a digit.
     let card = source
         || first.starts_with(['*', '.', '+', 'X', 'x'])

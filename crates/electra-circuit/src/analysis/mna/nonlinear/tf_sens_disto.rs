@@ -276,10 +276,12 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 Ok(ResolvedOutput::Voltage(p, n))
             }
             SmallSignalOutput::Current(name) => {
-                let idx = self.find_part_idx(name)?;
+                let idx = self
+                    .find_part_idx(name)
+                    .or_else(|_| self.find_part_idx(&format!("{name}#buf")))?;
                 let br = self.branches[idx].ok_or_else(|| {
                     NonlinearError::Source(format!(
-                        "{name}: output current requires a voltage-defined branch (V, E, H, L)"
+                        "{name}: output current requires a voltage-defined branch (V, E, H, L, or behavioral V)"
                     ))
                 })?;
                 Ok(ResolvedOutput::Current(self.nodes + br))
@@ -736,10 +738,13 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         f2_sources: Option<&[(String, AcExcitation)]>,
     ) -> Result<Vec<DistoPoint>, NonlinearError> {
         if let Some(ratio) = spec.f2_over_f1
-            && !(ratio.is_finite() && ratio > 0.0 && (ratio - 1.0).abs() > 1e-12)
+            && !(ratio.is_finite()
+                && ratio > 0.0
+                && (ratio - 1.0).abs() > 1e-12
+                && (ratio - 2.0).abs() > 1e-12)
         {
             return Err(NonlinearError::Source(
-                ".disto f2overf1 must be finite, > 0, and != 1".into(),
+                ".disto f2overf1 must be finite, > 0, != 1, and != 2".into(),
             ));
         }
 
@@ -927,11 +932,21 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 let mut fac_dim3 = self.factor_complex(w_dim3, false)?;
                 let v_dim3 = self.solve_complex_forward(&mut fac_dim3, &rhs_dim3);
 
+                let report_nodes =
+                    |sol: &[Complex64], flip_conj: bool| -> Vec<(String, Complex64)> {
+                        (1..user_node_count)
+                            .map(|i| {
+                                let val = if flip_conj { sol[i].conj() } else { sol[i] };
+                                (circuit.names.get(i).to_owned(), val)
+                            })
+                            .collect()
+                    };
+
                 (
                     Some(Frequency::from_base(f2)),
                     Some(extract_nodes(&v_sim2)),
-                    Some(extract_nodes(&v_dim2)),
-                    Some(extract_nodes(&v_dim3)),
+                    Some(report_nodes(&v_dim2, w_diff < 0.0)),
+                    Some(report_nodes(&v_dim3, w_dim3 < 0.0)),
                 )
             } else {
                 (None, None, None, None)
@@ -1024,8 +1039,10 @@ fn eval_jacobian_action(
         out_q: &mut [f64],
     ) -> Option<()> {
         for dev in devices {
-            let v_loc = dev.nodes.map(|n| v[n]);
-            let w_loc = dev.nodes.map(|n| w[n]);
+            let ref_v = v[dev.nodes[N - 1]];
+            let ref_w = w[dev.nodes[N - 1]];
+            let v_loc = dev.nodes.map(|n| v[n] - ref_v);
+            let w_loc = dev.nodes.map(|n| w[n] - ref_w);
             let load = dev.model.shunted(&v_loc, leakage)?;
             let stored = dev.model.stored(&v_loc)?;
             for (r, &row) in dev.nodes.iter().enumerate() {
@@ -1090,28 +1107,36 @@ fn d2_real(
     let n = v_dc.len();
     let u_norm = u.iter().skip(1).fold(0.0_f64, |acc, &x| acc.max(x.abs()));
     let w_norm = w.iter().skip(1).fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+    if !u_norm.is_finite() || !w_norm.is_finite() {
+        return None;
+    }
     if u_norm == 0.0 || w_norm == 0.0 {
         return Some((vec![0.0; n], vec![0.0; n]));
     }
-    let h = 1.0e-5 / u_norm.max(1.0);
     let mut vp = vec![0.0; n];
     let mut vm = vec![0.0; n];
-    for i in 1..n {
-        vp[i] = v_dc[i] + h * u[i];
-        vm[i] = v_dc[i] - h * u[i];
-    }
     let (mut ip, mut qp) = (vec![0.0; n], vec![0.0; n]);
     let (mut im, mut qm) = (vec![0.0; n], vec![0.0; n]);
-    eval_jacobian_action(open, &vp, w, leakage, &mut ip, &mut qp)?;
-    eval_jacobian_action(open, &vm, w, leakage, &mut im, &mut qm)?;
-    let inv = 0.5 / h;
-    let mut di = vec![0.0; n];
-    let mut dq = vec![0.0; n];
-    for i in 1..n {
-        di[i] = (ip[i] - im[i]) * inv;
-        dq[i] = (qp[i] - qm[i]) * inv;
+    for delta in [1.0e-5, 1.0e-6] {
+        let h = delta / u_norm;
+        for i in 1..n {
+            vp[i] = v_dc[i] + h * u[i];
+            vm[i] = v_dc[i] - h * u[i];
+        }
+        if eval_jacobian_action(open, &vp, w, leakage, &mut ip, &mut qp).is_some()
+            && eval_jacobian_action(open, &vm, w, leakage, &mut im, &mut qm).is_some()
+        {
+            let inv = 0.5 / h;
+            let mut di = vec![0.0; n];
+            let mut dq = vec![0.0; n];
+            for i in 1..n {
+                di[i] = (ip[i] - im[i]) * inv;
+                dq[i] = (qp[i] - qm[i]) * inv;
+            }
+            return Some((di, dq));
+        }
     }
-    Some((di, dq))
+    None
 }
 
 /// Real symmetric 3rd derivative `D^3 F(v_dc)[u, u, w]` via 2nd central difference of the exact Jacobian `DF`.
@@ -1125,30 +1150,38 @@ fn d3_sym_real(
     let n = v_dc.len();
     let u_norm = u.iter().skip(1).fold(0.0_f64, |acc, &x| acc.max(x.abs()));
     let w_norm = w.iter().skip(1).fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+    if !u_norm.is_finite() || !w_norm.is_finite() {
+        return None;
+    }
     if u_norm == 0.0 || w_norm == 0.0 {
         return Some((vec![0.0; n], vec![0.0; n]));
     }
-    let h = 1.0e-4 / u_norm.max(1.0);
     let mut vp = vec![0.0; n];
     let mut vm = vec![0.0; n];
-    for i in 1..n {
-        vp[i] = v_dc[i] + h * u[i];
-        vm[i] = v_dc[i] - h * u[i];
-    }
     let (mut ip, mut qp) = (vec![0.0; n], vec![0.0; n]);
     let (mut i0, mut q0) = (vec![0.0; n], vec![0.0; n]);
     let (mut im, mut qm) = (vec![0.0; n], vec![0.0; n]);
-    eval_jacobian_action(open, &vp, w, leakage, &mut ip, &mut qp)?;
     eval_jacobian_action(open, v_dc, w, leakage, &mut i0, &mut q0)?;
-    eval_jacobian_action(open, &vm, w, leakage, &mut im, &mut qm)?;
-    let inv = 1.0 / (h * h);
-    let mut di = vec![0.0; n];
-    let mut dq = vec![0.0; n];
-    for i in 1..n {
-        di[i] = (ip[i] - 2.0 * i0[i] + im[i]) * inv;
-        dq[i] = (qp[i] - 2.0 * q0[i] + qm[i]) * inv;
+    for delta in [1.0e-4, 1.0e-5] {
+        let h = delta / u_norm;
+        for i in 1..n {
+            vp[i] = v_dc[i] + h * u[i];
+            vm[i] = v_dc[i] - h * u[i];
+        }
+        if eval_jacobian_action(open, &vp, w, leakage, &mut ip, &mut qp).is_some()
+            && eval_jacobian_action(open, &vm, w, leakage, &mut im, &mut qm).is_some()
+        {
+            let inv = 1.0 / (h * h);
+            let mut di = vec![0.0; n];
+            let mut dq = vec![0.0; n];
+            for i in 1..n {
+                di[i] = (ip[i] - 2.0 * i0[i] + im[i]) * inv;
+                dq[i] = (qp[i] - 2.0 * q0[i] + qm[i]) * inv;
+            }
+            return Some((di, dq));
+        }
     }
-    Some((di, dq))
+    None
 }
 
 /// Complex bilinear 2nd derivative `D^2 F(v_dc)[a, b]` for `(I, Q)`.
