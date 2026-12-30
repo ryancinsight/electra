@@ -3,9 +3,11 @@
 //! elastica solutions, and an independent collocation reference
 //! (SciPy `solve_bvp` on the first-order moment form, computed
 //! 2026-12-20; values embedded below with their provenance).
+use aequitas::systems::si::quantities::Angle;
 use electra_ac::piezo::beam::{
-    BeamError, BeamLoad, Bimorph, BimorphSpec, ElectricalDrive, SolverConfig, Taper, blocked_force,
-    critical_axial_load, peak_energy, solve,
+    BeamError, BeamLoad, Bimorph, BimorphSpec, BucklingBranch, ElectricalDrive, PostBucklingConfig,
+    SolverConfig, Taper, blocked_force, critical_axial_load, peak_energy, post_buckling_path,
+    solve,
 };
 use electra_ac::{
     ElasticModulus, ElectricFieldStrength, ElectricPotential, Force, Length,
@@ -312,6 +314,7 @@ fn the_result_does_not_depend_on_the_load_increments() {
         tip_force: Force::from_base(11.5 * yi / 0.01),
         tip_moment: Torque::from_base(3. * yi / 0.1),
         drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(300.0)),
+        ..Default::default()
     };
     let tip = |load_steps| {
         let config = SolverConfig {
@@ -662,4 +665,298 @@ fn blocked_force_and_buckling_load_are_scale_invariant() {
         );
         assert!((p / buckling - 1.).abs() < 1e-9, "scale {s:e}");
     }
+}
+
+/// Complete elliptic integrals `K(k)` and `E(k)` via Gauss's arithmetic-geometric mean (15-digit accuracy).
+fn elliptic_k_e(k: f64) -> (f64, f64) {
+    let mut a = 1.0_f64;
+    let mut b = (1.0 - k * k).sqrt();
+    let mut sum_c2 = 0.5 * k * k;
+    let mut pow2 = 0.5_f64;
+    for _ in 0..32 {
+        let a_next = 0.5 * (a + b);
+        let b_next = (a * b).sqrt();
+        let c = 0.5 * (a - b);
+        pow2 *= 2.0;
+        sum_c2 += pow2 * c * c;
+        a = a_next;
+        b = b_next;
+        if c < 1e-15 {
+            break;
+        }
+    }
+    let cap_k = std::f64::consts::FRAC_PI_2 / a;
+    let cap_e = cap_k * (1.0 - sum_c2);
+    (cap_k, cap_e)
+}
+
+#[test]
+fn post_buckling_uniform_beam_matches_exact_elliptic_elastica() {
+    let beam = leo_beam();
+    let p_cr = critical_axial_load(&beam, &SolverConfig::default())
+        .unwrap()
+        .into_base();
+    let l = beam.length().into_base();
+
+    let mut pos_path = None;
+    for branch in [BucklingBranch::Positive, BucklingBranch::Negative] {
+        let sign = match branch {
+            BucklingBranch::Positive => 1.0,
+            BucklingBranch::Negative => -1.0,
+        };
+        let cfg = PostBucklingConfig {
+            solver: SolverConfig {
+                intervals: 200,
+                load_steps: 100,
+            },
+            max_axial_load: Force::from_base(3.0 * p_cr),
+            max_tip_slope: Angle::from_base(2.6),
+            arc_step: 0.12,
+            max_points: 100,
+            branch,
+        };
+        let path = post_buckling_path(&beam, &BeamLoad::default(), &cfg).unwrap();
+        assert!(rel(path.critical_load.into_base(), p_cr) < 1e-12);
+        assert!(
+            path.points.len() >= 10,
+            "got only {} points",
+            path.points.len()
+        );
+        // Last point should land on the requested max_axial_load (3 * P_cr).
+        let last = path.points.last().unwrap();
+        assert!(
+            rel(last.axial_load.into_base(), 3.0 * p_cr) < 1e-8,
+            "last axial load {} != {}",
+            last.axial_load.into_base(),
+            3.0 * p_cr
+        );
+        // Every post-buckled point must match exact elliptic integrals K(k), E(k) and be stable.
+        for pt in &path.points[1..] {
+            assert!(pt.stable, "first-mode elastica branch must remain stable");
+            let alpha = pt.solution.tip_slope().into_base();
+            assert!(alpha * sign > 0.0, "wrong branch sign: alpha={alpha}");
+            let k = (0.5 * alpha.abs()).sin();
+            let (cap_k, cap_e) = elliptic_k_e(k);
+            let exact_p_ratio = (2.0 * cap_k / std::f64::consts::PI).powi(2);
+            let exact_x_over_l = 2.0 * cap_e / cap_k - 1.0;
+            let exact_w_over_l = sign * 2.0 * k / cap_k;
+
+            let got_p_ratio = pt.axial_load.into_base() / p_cr;
+            let got_x_over_l = pt.solution.tip_horizontal().into_base() / l;
+            let got_w_over_l = pt.solution.tip_vertical().into_base() / l;
+
+            assert!(
+                rel(got_p_ratio, exact_p_ratio) < 1e-7,
+                "alpha={alpha}: P/P_cr got {got_p_ratio} vs exact {exact_p_ratio}"
+            );
+            assert!(
+                (got_x_over_l - exact_x_over_l).abs() < 1e-7,
+                "alpha={alpha}: x/L got {got_x_over_l} vs exact {exact_x_over_l}"
+            );
+            assert!(
+                (got_w_over_l - exact_w_over_l).abs() < 1e-7,
+                "alpha={alpha}: w/L got {got_w_over_l} vs exact {exact_w_over_l}"
+            );
+        }
+        if branch == BucklingBranch::Positive {
+            pos_path = Some(path);
+        } else {
+            let pos = pos_path.as_ref().unwrap();
+            assert_eq!(pos.points.len(), path.points.len());
+            for (p, n) in pos.points.iter().zip(&path.points) {
+                assert!((p.axial_load.into_base() - n.axial_load.into_base()).abs() < 1e-10);
+                assert!(
+                    (p.solution.tip_vertical().into_base() + n.solution.tip_vertical().into_base())
+                        .abs()
+                        < 1e-10
+                );
+                assert!(
+                    (p.solution.tip_horizontal().into_base()
+                        - n.solution.tip_horizontal().into_base())
+                    .abs()
+                        < 1e-10
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn post_buckling_tapered_beams_match_independent_backward_rk4_oracle() {
+    for (name, piezo_taper, sub_taper) in [
+        (
+            "substrate_taper",
+            Taper::Uniform,
+            Taper::Linear { tip_ratio: 0.5 },
+        ),
+        (
+            "piezo_taper",
+            Taper::Linear { tip_ratio: 0.5 },
+            Taper::Uniform,
+        ),
+    ] {
+        let beam = tapered_beam(piezo_taper, sub_taper);
+        let p_cr = critical_axial_load(&beam, &SolverConfig::default())
+            .unwrap()
+            .into_base();
+        let cfg = PostBucklingConfig::with_max_load(Force::from_base(2.0 * p_cr));
+        let path = post_buckling_path(&beam, &BeamLoad::default(), &cfg).unwrap();
+        let last = path.points.last().unwrap();
+        assert!(last.stable, "{name}: expected stable equilibrium at 2*P_cr");
+        assert!(rel(last.axial_load.into_base(), 2.0 * p_cr) < 1e-8);
+
+        // Independent backward RK4 shooting oracle from tip (phi(L) = alpha, n(L) = 0) to clamp s = 0.
+        let l = beam.length().into_base();
+        let p_ax = last.axial_load.into_base();
+        let n_steps = 4000usize;
+        let ds = -l / n_steps as f64;
+        let mut phi = last.solution.tip_slope().into_base();
+        let mut n = 0.0_f64;
+        let mut x = 0.0_f64;
+        let mut w = 0.0_f64;
+        let rhs = |s_bar: f64, phi: f64, n: f64| {
+            let yi = beam.section(s_bar).flexural_rigidity.into_base();
+            let (s, c) = phi.sin_cos();
+            (n / yi, -p_ax * s, c, s)
+        };
+        for k in 0..n_steps {
+            let s0 = 1.0 - k as f64 / n_steps as f64;
+            let sm = 1.0 - (k as f64 + 0.5) / n_steps as f64;
+            let s1 = 1.0 - (k as f64 + 1.0) / n_steps as f64;
+            let k1 = rhs(s0, phi, n);
+            let k2 = rhs(sm, phi + 0.5 * ds * k1.0, n + 0.5 * ds * k1.1);
+            let k3 = rhs(sm, phi + 0.5 * ds * k2.0, n + 0.5 * ds * k2.1);
+            let k4 = rhs(s1, phi + ds * k3.0, n + ds * k3.1);
+            phi += ds / 6.0 * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
+            n += ds / 6.0 * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
+            x += ds / 6.0 * (k1.2 + 2.0 * k2.2 + 2.0 * k3.2 + k4.2);
+            w += ds / 6.0 * (k1.3 + 2.0 * k2.3 + 2.0 * k3.3 + k4.3);
+        }
+        assert!(
+            phi.abs() < 1e-7,
+            "{name}: backward RK4 clamp slope residual phi(0) = {phi:e}"
+        );
+        // Since ds < 0 integrated from tip to root, (-x, -w) are tip coordinates relative to root.
+        assert!(
+            ((-x) - last.solution.tip_horizontal().into_base()).abs() / l < 1e-7,
+            "{name}: x_tip mismatch"
+        );
+        assert!(
+            ((-w) - last.solution.tip_vertical().into_base()).abs() / l < 1e-7,
+            "{name}: w_tip mismatch"
+        );
+    }
+}
+
+#[test]
+fn combined_axial_load_and_piezo_actuation_unfolds_bifurcation_smoothly() {
+    let beam = leo_beam();
+    let p_cr = critical_axial_load(&beam, &SolverConfig::default())
+        .unwrap()
+        .into_base();
+    let piezo = BeamLoad {
+        drive: ElectricalDrive::VoltagePerLayer(ElectricPotential::from_base(50.0)),
+        ..Default::default()
+    };
+    let w0 = solve(&beam, &piezo, &SolverConfig::default())
+        .unwrap()
+        .tip_vertical()
+        .into_base();
+
+    // Sub-critical compression amplifies piezo deflection; tension stiffens and reduces it.
+    let comp = solve(
+        &beam,
+        &BeamLoad {
+            axial_force: Force::from_base(0.5 * p_cr),
+            ..piezo
+        },
+        &SolverConfig::default(),
+    )
+    .unwrap();
+    let tens = solve(
+        &beam,
+        &BeamLoad {
+            axial_force: Force::from_base(-0.5 * p_cr),
+            ..piezo
+        },
+        &SolverConfig::default(),
+    )
+    .unwrap();
+    assert!(comp.tip_vertical().into_base() > 1.8 * w0);
+    assert!(tens.tip_vertical().into_base() < 0.75 * w0);
+
+    // Pure super-critical axial load without symmetry-breaking load is rejected by `solve`
+    // because the straight trivial state has a conjugate point.
+    let unstable_trivial = solve(
+        &beam,
+        &BeamLoad {
+            axial_force: Force::from_base(1.5 * p_cr),
+            ..Default::default()
+        },
+        &SolverConfig::default(),
+    );
+    assert_eq!(unstable_trivial.unwrap_err(), BeamError::Config);
+
+    // With piezo actuation, `post_buckling_path` traces smoothly from P_ax = 0 right past P_cr
+    // to 1.5 * P_cr and agrees with direct `solve` at 1.5 * P_cr.
+    let cfg = PostBucklingConfig::with_max_load(Force::from_base(1.5 * p_cr));
+    let path = post_buckling_path(&beam, &piezo, &cfg).unwrap();
+    assert!(path.points.iter().all(|p| p.stable));
+    assert!(rel(path.points[0].solution.tip_vertical().into_base(), w0) < 1e-10);
+    let direct = solve(
+        &beam,
+        &BeamLoad {
+            axial_force: Force::from_base(1.5 * p_cr),
+            ..piezo
+        },
+        &SolverConfig::default(),
+    )
+    .unwrap();
+    let last = path.points.last().unwrap();
+    assert!(
+        rel(
+            last.solution.tip_vertical().into_base(),
+            direct.tip_vertical().into_base()
+        ) < 1e-7
+    );
+    assert!(
+        rel(
+            last.solution.tip_horizontal().into_base(),
+            direct.tip_horizontal().into_base()
+        ) < 1e-7
+    );
+}
+
+#[test]
+fn post_buckling_rejects_invalid_config_and_nan_axial_load() {
+    let beam = leo_beam();
+    assert_eq!(
+        solve(
+            &beam,
+            &BeamLoad {
+                axial_force: Force::from_base(f64::NAN),
+                ..Default::default()
+            },
+            &SolverConfig::default()
+        )
+        .unwrap_err(),
+        BeamError::Load
+    );
+    let mut cfg = PostBucklingConfig::with_max_load(Force::from_base(0.0));
+    assert_eq!(
+        post_buckling_path(&beam, &BeamLoad::default(), &cfg).unwrap_err(),
+        BeamError::Load
+    );
+    cfg.max_axial_load = Force::from_base(10.0);
+    cfg.max_tip_slope = Angle::from_base(std::f64::consts::PI);
+    assert_eq!(
+        post_buckling_path(&beam, &BeamLoad::default(), &cfg).unwrap_err(),
+        BeamError::Config
+    );
+    cfg.max_tip_slope = Angle::from_base(2.5);
+    cfg.arc_step = 0.0;
+    assert_eq!(
+        post_buckling_path(&beam, &BeamLoad::default(), &cfg).unwrap_err(),
+        BeamError::Config
+    );
 }

@@ -410,14 +410,18 @@ impl ElectricalDrive {
 
 /// Combined mechanical and electrical loading of the cantilever.
 ///
-/// Sign convention: a positive tip force acts in the `+w` direction and
-/// a positive tip moment, voltage or field is taken with the sign that
-/// produces positive curvature (positive slope growth) in the
-/// formulation of the module documentation.
+/// Sign convention: a positive tip force acts in the `+w` direction, a
+/// positive axial force is a compressive dead load acting in the `-x`
+/// direction (negative is tensile), and a positive tip moment, voltage or
+/// field is taken with the sign that produces positive curvature (positive
+/// slope growth) in the formulation of the module documentation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BeamLoad {
     /// Vertical dead force at the free end.
     pub tip_force: Force,
+    /// Compressive axial dead force at the free end (positive compresses the
+    /// beam along `-x`; negative is tension along `+x`).
+    pub axial_force: Force,
     /// Moment applied at the free end.
     pub tip_moment: Torque,
     /// Electrical drive of the piezoelectric layers.
@@ -426,7 +430,10 @@ pub struct BeamLoad {
 
 impl BeamLoad {
     fn validate(&self) -> Result<(), BeamError> {
-        if !self.tip_force.into_base().is_finite() || !self.tip_moment.into_base().is_finite() {
+        if !self.tip_force.into_base().is_finite()
+            || !self.axial_force.into_base().is_finite()
+            || !self.tip_moment.into_base().is_finite()
+        {
             return Err(BeamError::Load);
         }
         self.drive.validate()
@@ -485,6 +492,7 @@ pub struct BeamSolution {
     length: f64,
     /// Loads at the tip, which give the bending moment at every station.
     tip_force: f64,
+    axial_force: f64,
     tip_moment: f64,
 }
 
@@ -498,7 +506,8 @@ impl BeamSolution {
     /// the tip loads there, by Simpson's rule.
     pub(super) fn integrate(&self, mut value: impl FnMut(f64, f64) -> f64) -> f64 {
         let last = self.stations.len() - 1;
-        let tip = self.tip_horizontal().into_base();
+        let tip_x = self.tip_horizontal().into_base();
+        let tip_w = self.tip_vertical().into_base();
         let sum: f64 = self
             .stations
             .iter()
@@ -510,7 +519,9 @@ impl BeamSolution {
                     _ if i % 2 == 1 => 4.,
                     _ => 2.,
                 };
-                let moment = self.tip_moment + self.tip_force * (tip - station.x.into_base());
+                let moment = self.tip_moment
+                    + self.tip_force * (tip_x - station.x.into_base())
+                    + self.axial_force * (tip_w - station.w.into_base());
                 weight * value(i as f64 / last as f64, moment)
             })
             .sum();
@@ -600,19 +611,17 @@ fn root(
 }
 
 /// Slope and moment `n` at one station, and the elimination of its Newton correction:
-/// `d_n = r d_phi + g` here and `d_phi = a d_phi + b` at the next station.
-///
-/// Single precision is enough for a correction, because the residuals of the next sweep
-/// are in double precision. The last correction is below 1e-7 radians, so its rounding
-/// lies below that of the state.
+/// `d_n = r d_phi + g + g_p d_p` here and `d_phi = a d_phi + b + b_p d_p` at the next station.
 #[derive(Clone, Copy, Default)]
 struct Node {
     phi: f64,
     n: f64,
-    r: f32,
-    g: f32,
-    a: f32,
-    b: f32,
+    r: f64,
+    g: f64,
+    g_p: f64,
+    a: f64,
+    b: f64,
+    b_p: f64,
 }
 
 /// Loads during a solution.
@@ -620,25 +629,46 @@ struct Node {
 struct Loads {
     /// Fraction of the drive and the tip moment.
     level: f64,
+    /// Vertical dead tip force (`+w` direction).
     force: f64,
+    /// Compressive axial dead tip force (`-x` direction).
+    axial: f64,
 }
 
+/// Which scalar load parameter row 3 of `step`/`sweep` differentiates with respect to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sensitivity {
+    None,
+    TipForce,
+    AxialForce,
+}
+
+/// Hyperplane constraint for Keller pseudo-arc-length continuation in `(phi(L), P_ax / p_scale)`.
+#[derive(Clone, Copy)]
+struct ArcConstraint {
+    p_scale: f64,
+    pred: [f64; 2],
+    tangent: [f64; 2],
+}
 /// Outcome of a backward sweep.
 struct Sweep {
     /// Tip displacement after the correction, and its derivative to the tip force.
     tip: f64,
     compliance: f64,
-    /// Negative directions of the second variation of the energy.
+    /// Free tip-slope correction at fixed parameter, and tip-slope derivative `d(phi_tip)/d(param)`.
+    tip_dphi: f64,
+    tip_dphi_param: f64,
+    /// Negative directions of the second variation of the energy (conjugate-point count).
     unstable: u32,
 }
 
 /// Condition at the tip while the drive and the tip moment rise.
 #[derive(Clone, Copy)]
 enum Tip {
-    /// The given force rises in proportion.
-    Loaded(f64),
-    /// The vertical displacement stays zero. The force follows from the solution.
-    Held,
+    /// The given vertical and axial forces rise in proportion.
+    Loaded { force: f64, axial: f64 },
+    /// The vertical displacement stays zero. The vertical force follows from the solution.
+    Held { axial: f64 },
 }
 
 /// Loads and tip displacement of an equilibrium.
@@ -689,18 +719,35 @@ impl Equilibrium {
 
     /// Runge–Kutta step over interval `i`. The first row holds the slope, the moment and
     /// the rise `w` over the interval, the others their derivatives with respect to the
-    /// slope and the moment at its start and, in a fourth row, to the tip force.
-    fn step<const ROWS: usize>(&self, i: usize, loads: Loads) -> [[f64; 3]; ROWS] {
-        let Loads { level, force } = loads;
+    /// slope and the moment at its start and, in a fourth row, to the chosen load parameter.
+    fn step<const ROWS: usize>(
+        &self,
+        i: usize,
+        loads: Loads,
+        sensitivity: Sensitivity,
+    ) -> [[f64; 3]; ROWS] {
+        let Loads {
+            level,
+            force,
+            axial,
+        } = loads;
         let slope = |y: &[[f64; 3]; ROWS], [c, q]: [f64; 2]| -> [[f64; 3]; ROWS] {
             let (sin, cos) = y[0][0].sin_cos();
             std::array::from_fn(|row| {
                 let [phi, n, _] = y[row];
                 if row == 0 {
-                    return [(n + level * q) * c, -force * cos, sin];
+                    return [(n + level * q) * c, -force * cos - axial * sin, sin];
                 }
-                let pull = if row == 3 { cos } else { 0. };
-                [n * c, force * sin * phi - pull, cos * phi]
+                let pull = if row == 3 {
+                    match sensitivity {
+                        Sensitivity::None => 0.,
+                        Sensitivity::TipForce => cos,
+                        Sensitivity::AxialForce => sin,
+                    }
+                } else {
+                    0.
+                };
+                [n * c, (force * sin - axial * cos) * phi - pull, cos * phi]
             })
         };
         let ahead = |y: &[[f64; 3]; ROWS], h: f64, k: &[[f64; 3]; ROWS]| -> [[f64; 3]; ROWS] {
@@ -725,56 +772,66 @@ impl Equilibrium {
     }
 
     /// Eliminate the correction of every station from the tip to the clamp. Three rows
-    /// leave out the derivative to the force.
-    fn sweep<const ROWS: usize>(&mut self, loads: Loads) -> Sweep {
+    /// leave out the derivative to the scalar load parameter.
+    fn sweep<const ROWS: usize>(&mut self, loads: Loads, sensitivity: Sensitivity) -> Sweep {
         let last = self.config.intervals;
         let (mut r, mut g) = (0., loads.level * self.tip_moment - self.nodes[last].n);
-        (self.nodes[last].r, self.nodes[last].g) = (0., g as f32);
-        // Moment correction per force, and the rise from here to the tip as
-        // `per_slope * d_phi + tip + compliance * d_force`.
-        let mut g_force = 0.;
+        (self.nodes[last].r, self.nodes[last].g, self.nodes[last].g_p) = (0., g, 0.);
+        // Moment correction per load parameter, and the rise from here to the tip as
+        // `per_slope * d_phi + tip + compliance * d_param`.
+        let mut g_p = 0.;
         let (mut per_slope, mut tip, mut compliance) = (0., 0., 0.);
         let mut unstable = 0;
         for i in (0..last).rev() {
-            let rows = self.step::<ROWS>(i, loads);
+            let rows = self.step::<ROWS>(i, loads, sensitivity);
             let (end, by_phi, by_n) = (rows[0], rows[1], rows[2]);
-            let by_force = rows.get(3).copied().unwrap_or_default();
+            let by_p = rows.get(3).copied().unwrap_or_default();
             let gap = [end[0] - self.nodes[i + 1].phi, end[1] - self.nodes[i + 1].n];
             // A positive pivot means that no beam from here to the tip has a neutral
-            // rotation (Jacobi's condition).
+            // rotation (Jacobi's conjugate-point condition).
             let pivot = by_n[1] - r * by_n[0];
             unstable += u32::from(pivot <= 0.);
             let inverse = pivot.recip();
             g = (r * gap[0] + g - gap[1]) * inverse;
-            g_force = (r * by_force[0] + g_force - by_force[1]) * inverse;
+            g_p = (r * by_p[0] + g_p - by_p[1]) * inverse;
             r = (r * by_phi[0] - by_phi[1]) * inverse;
             let a = by_phi[0] + by_n[0] * r;
             let b = by_n[0] * g + gap[0];
-            let b_force = by_n[0] * g_force + by_force[0];
+            let b_p = by_n[0] * g_p + by_p[0];
             tip += end[2] + by_n[2] * g + per_slope * b;
-            compliance += by_force[2] + by_n[2] * g_force + per_slope * b_force;
+            compliance += by_p[2] + by_n[2] * g_p + per_slope * b_p;
             per_slope = by_phi[2] + by_n[2] * r + per_slope * a;
             let node = &mut self.nodes[i];
-            (node.r, node.g, node.a, node.b) = (r as f32, g as f32, a as f32, b as f32);
+            (node.r, node.g, node.g_p, node.a, node.b, node.b_p) = (r, g, g_p, a, b, b_p);
+        }
+        // Forward-propagate the free tip-slope correction and parameter sensitivity from clamp (d_phi = 0).
+        let (mut dphi, mut dphi_p) = (0., 0.);
+        for i in 0..last {
+            let node = &self.nodes[i];
+            dphi = node.a * dphi + node.b;
+            dphi_p = node.a * dphi_p + node.b_p;
         }
         Sweep {
             tip,
             compliance,
+            tip_dphi: dphi,
+            tip_dphi_param: dphi_p,
             unstable,
         }
     }
 
-    /// Apply the correction from the clamp to the tip and return the largest rotation.
-    fn correct(&mut self) -> f64 {
+    /// Apply the correction from the clamp to the tip for a parameter increment `d_param`
+    /// and return the largest rotation.
+    fn correct_with(&mut self, d_param: f64) -> f64 {
         let (mut turn, mut largest) = (0., 0_f64);
         for node in &mut self.nodes {
             node.phi += turn;
-            node.n += f64::from(node.r) * turn + f64::from(node.g);
+            node.n += node.r * turn + node.g + node.g_p * d_param;
             // `f64::max` would drop a NaN.
             if turn.abs() > largest || turn.is_nan() {
                 largest = turn.abs();
             }
-            turn = f64::from(node.a) * turn + f64::from(node.b);
+            turn = node.a * turn + node.b + node.b_p * d_param;
         }
         largest
     }
@@ -784,24 +841,31 @@ impl Equilibrium {
     /// For a held tip the force is adjusted. Returns `None` if the iteration does not
     /// settle at a stable equilibrium.
     fn balance(&mut self, mut loads: Loads, held: bool, tolerance: f64) -> Option<Reached> {
-        for _ in 0..12 {
+        for _ in 0..15 {
             let sweep = if held {
-                self.sweep::<4>(loads)
+                self.sweep::<4>(loads, Sensitivity::TipForce)
             } else {
-                self.sweep::<3>(loads)
+                self.sweep::<3>(loads, Sensitivity::None)
             };
             // Holding the tip suppresses one unstable direction, which shows as a
             // negative compliance against the force.
             let stable =
                 sweep.unstable == 0 || (held && sweep.unstable == 1 && sweep.compliance < 0.);
-            let mut turn = self.correct();
-            if !stable || !turn.is_finite() {
+            if !stable {
+                return None;
+            }
+            let d_force = if held {
+                -sweep.tip / sweep.compliance
+            } else {
+                0.
+            };
+            let mut turn = self.correct_with(d_force);
+            if !turn.is_finite() || !d_force.is_finite() {
                 return None;
             }
             if held {
-                let change = -sweep.tip / sweep.compliance;
-                loads.force += change;
-                turn = turn.max((change * self.turn[1]).abs());
+                loads.force += d_force;
+                turn = turn.max((d_force * self.turn[1]).abs());
             }
             if turn <= tolerance {
                 return Some(Reached {
@@ -813,23 +877,30 @@ impl Equilibrium {
         None
     }
 
-    /// Follow the beam from the straight state to the full drive and tip moment.
+    /// Follow the beam from the straight state to the full drive and tip loads.
     fn solve(&mut self, tip: Tip) -> Result<Reached, BeamError> {
         self.nodes.fill(Node::default());
-        let held = matches!(tip, Tip::Held);
+        let held = matches!(tip, Tip::Held { .. });
+        let axial = match tip {
+            Tip::Loaded { axial, .. } | Tip::Held { axial } => axial,
+        };
         // Force at the full drive. For a held tip small deflection gives the first estimate.
         let mut force = match tip {
-            Tip::Loaded(force) => force,
-            Tip::Held => {
-                let free = self.sweep::<4>(Loads {
-                    level: 1.,
-                    force: 0.,
-                });
+            Tip::Loaded { force, .. } => force,
+            Tip::Held { .. } => {
+                let free = self.sweep::<4>(
+                    Loads {
+                        level: 1.,
+                        force: 0.,
+                        axial: 0.,
+                    },
+                    Sensitivity::TipForce,
+                );
                 -free.tip / free.compliance
             }
         };
         let bend = self.turn[0];
-        let turn = bend + force.abs() * self.turn[1];
+        let turn = bend + force.hypot(axial) * self.turn[1];
         if !turn.is_finite() {
             return Err(BeamError::DynamicRange);
         }
@@ -843,6 +914,7 @@ impl Equilibrium {
             let loads = Loads {
                 level,
                 force: level * force,
+                axial: level * axial,
             };
             let tolerance = if level == 1. { 1e-7 } else { 1e-3 };
             let found = self.balance(loads, held, tolerance);
@@ -851,7 +923,7 @@ impl Equilibrium {
             match found {
                 Some(found) if (phi - before).abs() <= MAX_TURN => {
                     if level == 1. {
-                        return if self.resolves(found.loads.force) {
+                        return if self.resolves(found.loads) {
                             Ok(found)
                         } else {
                             Err(BeamError::Config)
@@ -876,43 +948,98 @@ impl Equilibrium {
         Err(BeamError::Config)
     }
 
-    /// Whether the grid resolves the decay length `sqrt(YI / P)` of the deformation.
-    fn resolves(&self, force: f64) -> bool {
+    /// Whether the grid resolves the decay length `sqrt(YI / |F_tip|)` of the deformation.
+    fn resolves(&self, loads: Loads) -> bool {
         let softest = self.sections.iter().fold(0_f64, |top, s| top.max(s[0]));
-        self.h * self.h * force.abs() * softest < 1.
+        self.h * self.h * loads.force.hypot(loads.axial) * softest < 1.
     }
 
-    /// Shape of the beam in the present state. The stations take the storage of the nodes.
-    fn into_stations(self, loads: Loads) -> Vec<StationSample> {
+    /// Snapshot the shape of the beam at the present state without consuming `self`.
+    fn snapshot_stations(&self, loads: Loads) -> Vec<StationSample> {
         let (h, mut x, mut w) = (self.h, 0., 0.);
-        let sections = self.sections;
-        let sample = |(i, node): (usize, Node)| {
-            let station = StationSample {
-                s: Length::from_base(i as f64 * h),
-                x: Length::from_base(x),
-                w: Length::from_base(w),
-                slope: Angle::from_base(node.phi),
-            };
-            let Some(section) = sections.get(2 * i..2 * i + 3) else {
-                return station;
-            };
-            let slope = |phi: f64, n: f64, [c, q]: [f64; 2]| {
-                let (sin, cos) = phi.sin_cos();
-                [(n + loads.level * q) * c, -loads.force * cos, sin, cos]
-            };
-            let ahead = |h: f64, k: [f64; 4]| (node.phi + h * k[0], node.n + h * k[1]);
-            let k1 = slope(node.phi, node.n, section[0]);
-            let (phi, n) = ahead(0.5 * h, k1);
-            let k2 = slope(phi, n, section[1]);
-            let (phi, n) = ahead(0.5 * h, k2);
-            let k3 = slope(phi, n, section[1]);
-            let (phi, n) = ahead(h, k3);
-            let k4 = slope(phi, n, section[2]);
-            w += h / 6. * (k1[2] + 2. * (k2[2] + k3[2]) + k4[2]);
-            x += h / 6. * (k1[3] + 2. * (k2[3] + k3[3]) + k4[3]);
-            station
-        };
-        self.nodes.into_iter().enumerate().map(sample).collect()
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let station = StationSample {
+                    s: Length::from_base(i as f64 * h),
+                    x: Length::from_base(x),
+                    w: Length::from_base(w),
+                    slope: Angle::from_base(node.phi),
+                };
+                let Some(section) = self.sections.get(2 * i..2 * i + 3) else {
+                    return station;
+                };
+                let slope = |phi: f64, n: f64, [c, q]: [f64; 2]| {
+                    let (sin, cos) = phi.sin_cos();
+                    [
+                        (n + loads.level * q) * c,
+                        -loads.force * cos - loads.axial * sin,
+                        sin,
+                        cos,
+                    ]
+                };
+                let ahead = |step: f64, k: [f64; 4]| (node.phi + step * k[0], node.n + step * k[1]);
+                let k1 = slope(node.phi, node.n, section[0]);
+                let (phi, n) = ahead(0.5 * h, k1);
+                let k2 = slope(phi, n, section[1]);
+                let (phi, n) = ahead(0.5 * h, k2);
+                let k3 = slope(phi, n, section[1]);
+                let (phi, n) = ahead(h, k3);
+                let k4 = slope(phi, n, section[2]);
+                w += h / 6. * (k1[2] + 2. * (k2[2] + k3[2]) + k4[2]);
+                x += h / 6. * (k1[3] + 2. * (k2[3] + k3[3]) + k4[3]);
+                station
+            })
+            .collect()
+    }
+
+    /// Shape of the beam in the present state.
+    fn into_stations(self, loads: Loads) -> Vec<StationSample> {
+        self.snapshot_stations(loads)
+    }
+
+    /// Constrained Newton solve for `(nodes, P_ax)` obeying the Keller pseudo-arc-length equation
+    /// `t_alpha * (phi_tip - alpha_pred) + t_p * (P_ax / p_scale - p_pred) = 0`.
+    /// Setting `tangent = [1, 0]` fixes the tip slope `phi_tip = pred[0]`;
+    /// setting `tangent = [0, 1]` fixes the axial load `P_ax = pred[1] * p_scale`.
+    ///
+    /// Returns `Some((loads, stable, tip_dphi_daxial))` when converged.
+    fn balance_arclength(
+        &mut self,
+        mut loads: Loads,
+        arc: ArcConstraint,
+        tolerance: f64,
+    ) -> Option<(Loads, bool, f64)> {
+        let last = self.config.intervals;
+        let [alpha_pred, p_pred] = arc.pred;
+        let [t_alpha, t_p] = arc.tangent;
+        let p_scale = arc.p_scale;
+        for _ in 0..25 {
+            let sweep = self.sweep::<4>(loads, Sensitivity::AxialForce);
+            let phi_tip = self.nodes[last].phi;
+            let denom = t_alpha * sweep.tip_dphi_param + t_p / p_scale;
+            if !denom.is_finite() || denom.abs() < 1e-30 {
+                return None;
+            }
+            let residual = t_alpha * (phi_tip + sweep.tip_dphi - alpha_pred)
+                + t_p * (loads.axial / p_scale - p_pred);
+            let d_axial = -residual / denom;
+            if !d_axial.is_finite() {
+                return None;
+            }
+            let turn = self.correct_with(d_axial);
+            loads.axial += d_axial;
+            if !turn.is_finite() || !loads.axial.is_finite() {
+                return None;
+            }
+            let step_err = turn.max((d_axial / p_scale).abs());
+            if step_err <= tolerance {
+                let verify = self.sweep::<4>(loads, Sensitivity::AxialForce);
+                return Some((loads, verify.unstable == 0, verify.tip_dphi_param));
+            }
+        }
+        None
     }
 }
 
@@ -929,11 +1056,15 @@ pub fn solve(
 ) -> Result<BeamSolution, BeamError> {
     let mut equilibrium = Equilibrium::new(beam, load, config)?;
     let loads = equilibrium
-        .solve(Tip::Loaded(load.tip_force.into_base()))?
+        .solve(Tip::Loaded {
+            force: load.tip_force.into_base(),
+            axial: load.axial_force.into_base(),
+        })?
         .loads;
     Ok(BeamSolution {
         length: beam.length,
         tip_force: loads.force,
+        axial_force: loads.axial,
         tip_moment: equilibrium.tip_moment,
         stations: equilibrium.into_stations(loads),
     })
@@ -955,7 +1086,9 @@ pub fn blocked_force(
     config: &SolverConfig,
 ) -> Result<Force, BeamError> {
     let mut equilibrium = Equilibrium::new(beam, load, config)?;
-    let blocked = equilibrium.solve(Tip::Held)?;
+    let blocked = equilibrium.solve(Tip::Held {
+        axial: load.axial_force.into_base(),
+    })?;
     // A beam without drive gives a zero without sign.
     Ok(Force::from_base(blocked.loads.force + 0.))
 }
@@ -969,11 +1102,405 @@ pub fn peak_energy(
     config: &SolverConfig,
 ) -> Result<Energy, BeamError> {
     let mut equilibrium = Equilibrium::new(beam, load, config)?;
-    let free = equilibrium.solve(Tip::Loaded(0.))?;
-    let blocked = equilibrium.solve(Tip::Held)?;
+    let axial = load.axial_force.into_base();
+    let free = equilibrium.solve(Tip::Loaded { force: 0., axial })?;
+    let blocked = equilibrium.solve(Tip::Held { axial })?;
     Ok(Energy::from_base(
         0.5 * (blocked.loads.force * free.tip).abs(),
     ))
+}
+
+/// Branch direction selected at a symmetric pitchfork buckling bifurcation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BucklingBranch {
+    /// Positive deflection / tip slope (`+w`, `+phi`).
+    #[default]
+    Positive,
+    /// Negative deflection / tip slope (`-w`, `-phi`).
+    Negative,
+}
+
+impl BucklingBranch {
+    fn sign(self) -> f64 {
+        match self {
+            Self::Positive => 1.0,
+            Self::Negative => -1.0,
+        }
+    }
+}
+
+/// Configuration for pseudo-arc-length post-buckling continuation via [`post_buckling_path`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostBucklingConfig {
+    /// Underlying elastica station discretization and load-step settings.
+    pub solver: SolverConfig,
+    /// Target maximum compressive axial load `P_ax` (`> 0`).
+    pub max_axial_load: Force,
+    /// Stop bound on the tip slope magnitude `|phi(L)|`, in `(0, pi)`.
+    pub max_tip_slope: Angle,
+    /// Dimensionless pseudo-arc-length increment in `(phi(L), P_ax / P_cr)`.
+    pub arc_step: f64,
+    /// Maximum number of continuation steps.
+    pub max_points: usize,
+    /// Branch sign chosen at a symmetric pitchfork bifurcation (`base_load` unloaded).
+    pub branch: BucklingBranch,
+}
+
+impl PostBucklingConfig {
+    /// Default continuation settings targeting `max_axial_load` with a `160°` tip-slope cap.
+    pub fn with_max_load(max_axial_load: Force) -> Self {
+        Self {
+            solver: SolverConfig::default(),
+            max_axial_load,
+            max_tip_slope: Angle::from_base(2.8),
+            arc_step: 0.08,
+            max_points: 200,
+            branch: BucklingBranch::Positive,
+        }
+    }
+
+    fn validate(&self) -> Result<(), BeamError> {
+        self.solver.validate()?;
+        let p_max = self.max_axial_load.into_base();
+        let phi_max = self.max_tip_slope.into_base();
+        if !(p_max.is_finite() && p_max > 0.0) {
+            return Err(BeamError::Load);
+        }
+        if !(phi_max.is_finite()
+            && phi_max > 0.0
+            && phi_max < std::f64::consts::PI
+            && self.arc_step.is_finite()
+            && self.arc_step > 0.0
+            && self.max_points > 0)
+        {
+            return Err(BeamError::Config);
+        }
+        Ok(())
+    }
+}
+
+/// One equilibrium point along a post-buckling continuation path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PostBucklingPoint {
+    /// Compressive axial load `P_ax` at this equilibrium point.
+    pub axial_load: Force,
+    /// Deformed elastica shape at this equilibrium point.
+    pub solution: BeamSolution,
+    /// Whether this equilibrium has zero Jacobi conjugate points (locally stable).
+    pub stable: bool,
+}
+
+/// Traced post-buckling equilibrium path returned by [`post_buckling_path`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PostBucklingPath {
+    /// Linearised first critical axial buckling load `P_cr` of the unloaded beam.
+    pub critical_load: Force,
+    /// Ordered equilibrium points along the traced branch.
+    pub points: Vec<PostBucklingPoint>,
+}
+
+/// Integrate the linearised buckling eigenmode `(v(s), m(s))` at `p_cr`, normalised so `v(L) = 1`.
+fn buckling_eigenmode(beam: &Bimorph, p_cr: f64, intervals: usize) -> Vec<[f64; 2]> {
+    let h = beam.length / intervals as f64;
+    let sections = sections(beam, ElectricalDrive::Off, intervals);
+    let mut mode = Vec::with_capacity(intervals + 1);
+    let (mut v, mut m) = (0.0_f64, 1.0_f64);
+    mode.push([v, m]);
+    for section in sections.windows(3).step_by(2) {
+        let rhs = |v: f64, m: f64, [c, _]: [f64; 2]| (m * c, -p_cr * v);
+        let (a1, b1) = rhs(v, m, section[0]);
+        let (a2, b2) = rhs(v + 0.5 * h * a1, m + 0.5 * h * b1, section[1]);
+        let (a3, b3) = rhs(v + 0.5 * h * a2, m + 0.5 * h * b2, section[1]);
+        let (a4, b4) = rhs(v + h * a3, m + h * b3, section[2]);
+        v += h / 6.0 * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
+        m += h / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
+        mode.push([v, m]);
+    }
+    let scale = mode.last().map_or(1.0, |end| end[0]);
+    if scale != 0.0 && scale.is_finite() {
+        for pair in &mut mode {
+            pair[0] /= scale;
+            pair[1] /= scale;
+        }
+    }
+    mode
+}
+
+/// Trace the finite-deflection post-buckling equilibrium path under combined compressive
+/// axial load and optional piezoelectric / transverse loading (`base_load`, whose own
+/// `axial_force` is ignored in favour of the continuation parameter).
+///
+/// - When `base_load` is unloaded (`tip_force == 0`, `tip_moment == 0`, `drive == Off`),
+///   the path starts at the pitchfork bifurcation `(P_cr, phi = 0)` computed by
+///   [`critical_axial_load`], seeds the first buckling eigenmode on `config.branch`, and
+///   follows the supercritical buckled branch via Keller pseudo-arc-length continuation.
+/// - When `base_load` carries piezoelectric drive or transverse tip loads, the pitchfork
+///   unfolds into a smooth primary branch starting from `P_ax = 0` and continuing smoothly
+///   past `P_cr` up to `config.max_axial_load` (or `config.max_tip_slope`).
+///
+/// Every point on the path is checked with the exact Jacobi conjugate-point guard
+/// (`unstable == 0` in the backward Riccati sweep); continuation stops cleanly if the
+/// branch loses stability (e.g. a fold or snap-through bifurcation).
+pub fn post_buckling_path(
+    beam: &Bimorph,
+    base_load: &BeamLoad,
+    config: &PostBucklingConfig,
+) -> Result<PostBucklingPath, BeamError> {
+    config.validate()?;
+    base_load.validate()?;
+    let critical_load = critical_axial_load(beam, &config.solver)?;
+    let p_cr = critical_load.into_base();
+    let p_max = config.max_axial_load.into_base();
+    let phi_max = config.max_tip_slope.into_base();
+
+    let mut eq = Equilibrium::new(beam, base_load, &config.solver)?;
+    let tip_force = base_load.tip_force.into_base();
+    let tip_moment = base_load.tip_moment.into_base();
+    let has_drive = match base_load.drive {
+        ElectricalDrive::Off => false,
+        ElectricalDrive::VoltagePerLayer(v) => v.into_base() != 0.0,
+        ElectricalDrive::UniformField(e) => e.into_base() != 0.0,
+    };
+    let symmetric = tip_force == 0.0 && tip_moment == 0.0 && !has_drive;
+    let last = config.solver.intervals;
+
+    let make_solution = |eq: &Equilibrium, loads: Loads| BeamSolution {
+        length: beam.length,
+        tip_force: loads.force,
+        axial_force: loads.axial,
+        tip_moment: eq.tip_moment,
+        stations: eq.snapshot_stations(loads),
+    };
+
+    let mut points = Vec::new();
+    let mut cur_loads;
+    let mut tangent: [f64; 2];
+
+    if symmetric {
+        // Point 0: the critical pitchfork bifurcation point (straight beam at P = P_cr).
+        eq.nodes.fill(Node::default());
+        let crit_loads = Loads {
+            level: 1.0,
+            force: 0.0,
+            axial: p_cr,
+        };
+        points.push(PostBucklingPoint {
+            axial_load: critical_load,
+            solution: make_solution(&eq, crit_loads),
+            stable: true,
+        });
+        if p_max <= p_cr {
+            return Ok(PostBucklingPath {
+                critical_load,
+                points,
+            });
+        }
+
+        // Seed the first post-buckled point along the linearised buckling eigenmode using
+        // tip-slope-constrained Newton (`t_alpha = 1, t_p = 0`).
+        let sign = config.branch.sign();
+        let mode = buckling_eigenmode(beam, p_cr, last);
+        let alpha_seed = sign * config.arc_step.min(0.12).min(0.5 * phi_max);
+        for (node, &[v, m]) in eq.nodes.iter_mut().zip(&mode) {
+            node.phi = alpha_seed * v;
+            node.n = alpha_seed * m;
+        }
+        let seed_loads = Loads {
+            level: 1.0,
+            force: 0.0,
+            axial: p_cr * (1.0 + 0.125 * alpha_seed * alpha_seed),
+        };
+        let (reached_loads, stable, dphi_dp) = eq
+            .balance_arclength(
+                seed_loads,
+                ArcConstraint {
+                    p_scale: p_cr,
+                    pred: [alpha_seed, 0.0],
+                    tangent: [1.0, 0.0],
+                },
+                1e-10,
+            )
+            .ok_or(BeamError::Config)?;
+        if !stable || !eq.resolves(reached_loads) {
+            return Err(BeamError::Config);
+        }
+        cur_loads = reached_loads;
+        // If `p_max` already lies between `p_cr` and the seeded load, snap directly to `p_max`.
+        if cur_loads.axial >= p_max {
+            let (final_loads, final_stable, _) = eq
+                .balance_arclength(
+                    Loads {
+                        axial: p_max,
+                        ..cur_loads
+                    },
+                    ArcConstraint {
+                        p_scale: p_cr,
+                        pred: [0.0, p_max / p_cr],
+                        tangent: [0.0, 1.0],
+                    },
+                    1e-10,
+                )
+                .ok_or(BeamError::Config)?;
+            points.push(PostBucklingPoint {
+                axial_load: Force::from_base(final_loads.axial),
+                solution: make_solution(&eq, final_loads),
+                stable: final_stable,
+            });
+            return Ok(PostBucklingPath {
+                critical_load,
+                points,
+            });
+        }
+        points.push(PostBucklingPoint {
+            axial_load: Force::from_base(cur_loads.axial),
+            solution: make_solution(&eq, cur_loads),
+            stable,
+        });
+        let raw_ta = dphi_dp * p_cr;
+        let norm = raw_ta.hypot(1.0);
+        let mut t = [raw_ta / norm, 1.0 / norm];
+        if t[0] * sign < 0.0 {
+            t = [-t[0], -t[1]];
+        }
+        tangent = t;
+    } else {
+        // Unfolded / imperfect bifurcation: start at P_ax = 0 under the full `base_load`.
+        let start = eq.solve(Tip::Loaded {
+            force: tip_force,
+            axial: 0.0,
+        })?;
+        cur_loads = start.loads;
+        let sw = eq.sweep::<4>(cur_loads, Sensitivity::AxialForce);
+        points.push(PostBucklingPoint {
+            axial_load: Force::from_base(0.0),
+            solution: make_solution(&eq, cur_loads),
+            stable: sw.unstable == 0,
+        });
+        let raw_ta = sw.tip_dphi_param * p_cr;
+        let norm = raw_ta.hypot(1.0);
+        // Orient initial tangent in the increasing compressive axial load direction (`t_p > 0`).
+        tangent = [raw_ta / norm, 1.0 / norm];
+    }
+
+    // Keller pseudo-arc-length continuation along `(phi(L), P_ax / P_cr)`.
+    let mut ds = config.arc_step;
+    let ds_max = config.arc_step * 2.0;
+    let ds_min = config.arc_step * 1e-4;
+    let mut prev_state: Vec<[f64; 2]> = eq.nodes.iter().map(|n| [n.phi, n.n]).collect();
+    let mut prev_alpha = eq.nodes[last].phi;
+    let mut prev_p_bar = cur_loads.axial / p_cr;
+
+    for _ in 0..config.max_points {
+        if prev_alpha.abs() >= phi_max || cur_loads.axial >= p_max {
+            break;
+        }
+        let mut accepted = None;
+        for _ in 0..16 {
+            let alpha_pred = prev_alpha + ds * tangent[0];
+            let p_bar_pred = prev_p_bar + ds * tangent[1];
+            let trial_loads = Loads {
+                axial: p_bar_pred * p_cr,
+                ..cur_loads
+            };
+            // Linear secant predictor in tip slope when moving away from the previous point.
+            if prev_alpha.abs() > 1e-9 && alpha_pred.abs() > 1e-9 {
+                let ratio = (alpha_pred / prev_alpha).clamp(0.5, 1.5);
+                for (node, &[phi0, n0]) in eq.nodes.iter_mut().zip(&prev_state) {
+                    node.phi = phi0 * ratio;
+                    node.n = n0 * ratio;
+                }
+            }
+            if let Some((next_loads, stable, dphi_dp)) = eq.balance_arclength(
+                trial_loads,
+                ArcConstraint {
+                    p_scale: p_cr,
+                    pred: [alpha_pred, p_bar_pred],
+                    tangent,
+                },
+                1e-10,
+            ) && (eq.nodes[last].phi - prev_alpha).abs() <= MAX_TURN
+                && eq.resolves(next_loads)
+            {
+                accepted = Some((next_loads, stable, dphi_dp));
+                break;
+            }
+            // Restore state and halve the arc-length step.
+            for (node, &[phi0, n0]) in eq.nodes.iter_mut().zip(&prev_state) {
+                node.phi = phi0;
+                node.n = n0;
+            }
+            ds *= 0.5;
+            if ds < ds_min {
+                break;
+            }
+        }
+
+        let Some((next_loads, stable, dphi_dp)) = accepted else {
+            return Err(BeamError::Config);
+        };
+
+        // If this step crossed `p_max`, solve cleanly onto the exact target `p_max` if stable.
+        if next_loads.axial > p_max
+            && cur_loads.axial < p_max
+            && let Some((exact_loads, exact_stable, _)) = eq.balance_arclength(
+                Loads {
+                    axial: p_max,
+                    ..next_loads
+                },
+                ArcConstraint {
+                    p_scale: p_cr,
+                    pred: [0.0, p_max / p_cr],
+                    tangent: [0.0, 1.0],
+                },
+                1e-10,
+            )
+            && eq.resolves(exact_loads)
+        {
+            points.push(PostBucklingPoint {
+                axial_load: Force::from_base(exact_loads.axial),
+                solution: make_solution(&eq, exact_loads),
+                stable: exact_stable,
+            });
+            break;
+        }
+
+        let next_alpha = eq.nodes[last].phi;
+        let next_p_bar = next_loads.axial / p_cr;
+        points.push(PostBucklingPoint {
+            axial_load: Force::from_base(next_loads.axial),
+            solution: make_solution(&eq, next_loads),
+            stable,
+        });
+
+        // Stop cleanly if the Jacobi conjugate-point guard detects loss of stability (fold/snap).
+        if !stable {
+            break;
+        }
+
+        // Update unit tangent continuously along the branch.
+        let mut next_t = if dphi_dp.is_finite() && (dphi_dp * p_cr).abs() < 1e12 {
+            let raw_ta = dphi_dp * p_cr;
+            let norm = raw_ta.hypot(1.0);
+            [raw_ta / norm, 1.0 / norm]
+        } else {
+            [dphi_dp.signum(), 0.0]
+        };
+        if next_t[0] * tangent[0] + next_t[1] * tangent[1] < 0.0 {
+            next_t = [-next_t[0], -next_t[1]];
+        }
+        tangent = next_t;
+        cur_loads = next_loads;
+        prev_alpha = next_alpha;
+        prev_p_bar = next_p_bar;
+        prev_state.clear();
+        prev_state.extend(eq.nodes.iter().map(|n| [n.phi, n.n]));
+        ds = (ds * 1.25).min(ds_max);
+    }
+
+    Ok(PostBucklingPath {
+        critical_load,
+        points,
+    })
 }
 
 /// Critical axial (buckling) load of the cantilever under a compressive
@@ -982,8 +1509,8 @@ pub fn peak_energy(
 /// `(YI v')' + P v = 0` with `v(0) = 0`, `v'(L) = 0` first admits a
 /// nontrivial solution. For a prismatic beam this is the Euler load
 /// `pi^2 (YI) / (4 L^2)`; tapering shifts it through the rigidity
-/// distribution. Only the critical load is reported, not a
-/// post-buckling path.
+/// distribution. Use [`post_buckling_path`] to trace the finite-deflection
+/// equilibrium branch beyond this load.
 pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Force, BeamError> {
     config.validate()?;
     let intervals = config.intervals;
