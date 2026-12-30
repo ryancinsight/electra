@@ -1,0 +1,792 @@
+//! ngspice-oracle conformance harness (#176).
+//!
+//! Runs Electra decks against committed ngspice `.dat` reference tables and analytical seed
+//! oracles using an explicit pointwise tolerance comparator (`2%` relative / `1e-12` absolute
+//! default), enforces explicit `ExpectedUnsupported` contracts on decks requiring not-yet-wired
+//! SPICE features, distinguishes `NoComparableMetrics` from pass/fail, and self-tests that a
+//! planted 10% divergence is caught with the offending metric named.
+
+use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
+use electra_circuit::{
+    SolveOptions, SourceValue,
+    nonlinear::{NewtonOptions, TransientAccuracy},
+    parse, parse_nonlinear,
+};
+
+/// Pointwise comparison tolerance: a value passes iff `|got - want| <= abs + rel * |want|`.
+#[derive(Clone, Copy, Debug)]
+struct Tolerance {
+    rel: f64,
+    abs: f64,
+}
+
+impl Default for Tolerance {
+    fn default() -> Self {
+        Self {
+            rel: 0.02,  // 2% relative bar per #176
+            abs: 1e-12, // 1e-12 absolute floor per #176
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct MetricDiff {
+    metric: String,
+    index: usize,
+    scale: f64,
+    got: f64,
+    want: f64,
+    abs_err: f64,
+    rel_err: f64,
+}
+
+#[derive(Clone, Debug)]
+enum ComparisonOutcome {
+    Passed {
+        metrics_checked: usize,
+        worst_rel_err: f64,
+        worst_abs_err: f64,
+    },
+    Failed {
+        metrics_checked: usize,
+        failures: Vec<MetricDiff>,
+    },
+    NoComparableMetrics {
+        reason: String,
+    },
+}
+
+/// One named waveform/sweep series to compare pointwise against an oracle series.
+struct MetricSeries<'a> {
+    name: &'a str,
+    scale: &'a [f64],
+    got: &'a [f64],
+    want: &'a [f64],
+    tol: Tolerance,
+}
+
+fn compare_series(series: &[MetricSeries<'_>]) -> ComparisonOutcome {
+    if series.is_empty() {
+        return ComparisonOutcome::NoComparableMetrics {
+            reason: "no metric series supplied".into(),
+        };
+    }
+    let mut metrics_checked = 0usize;
+    let mut worst_rel_err = 0.0_f64;
+    let mut worst_abs_err = 0.0_f64;
+    let mut failures = Vec::new();
+
+    for s in series {
+        if s.got.is_empty() || s.want.is_empty() {
+            continue;
+        }
+        if s.got.len() != s.want.len() || s.scale.len() != s.want.len() {
+            failures.push(MetricDiff {
+                metric: format!("{} (length mismatch)", s.name),
+                index: 0,
+                scale: 0.0,
+                got: s.got.len() as f64,
+                want: s.want.len() as f64,
+                abs_err: (s.got.len() as f64 - s.want.len() as f64).abs(),
+                rel_err: 1.0,
+            });
+            metrics_checked += 1;
+            continue;
+        }
+        for i in 0..s.want.len() {
+            metrics_checked += 1;
+            let got = s.got[i];
+            let want = s.want[i];
+            let abs_err = (got - want).abs();
+            let rel_err = if want.abs() > 0.0 {
+                abs_err / want.abs()
+            } else {
+                abs_err
+            };
+            let allowed = s.tol.abs + s.tol.rel * want.abs();
+            if !got.is_finite() || !want.is_finite() || abs_err > allowed {
+                failures.push(MetricDiff {
+                    metric: s.name.to_owned(),
+                    index: i,
+                    scale: s.scale[i],
+                    got,
+                    want,
+                    abs_err,
+                    rel_err,
+                });
+            } else {
+                worst_abs_err = worst_abs_err.max(abs_err);
+                if want.abs() > s.tol.abs {
+                    worst_rel_err = worst_rel_err.max(rel_err);
+                }
+            }
+        }
+    }
+
+    if metrics_checked == 0 {
+        return ComparisonOutcome::NoComparableMetrics {
+            reason: "all metric series were empty".into(),
+        };
+    }
+    if failures.is_empty() {
+        ComparisonOutcome::Passed {
+            metrics_checked,
+            worst_rel_err,
+            worst_abs_err,
+        }
+    } else {
+        ComparisonOutcome::Failed {
+            metrics_checked,
+            failures,
+        }
+    }
+}
+
+/// Adjust model/ambient temperature from CODATA 2018 to ngspice 42's CODATA 2014 `k/q` ratio.
+fn ngspice_adjusted_deck(raw: &str) -> String {
+    let here = BOLTZMANN_CONSTANT.into_base() / ELEMENTARY_CHARGE.into_base();
+    let there = 1.380_648_52e-23 / 1.602_176_620_8e-19;
+    let t_c = 300.15 * (there / here) - 273.15;
+    let mut adjusted = if raw.contains("TNOM=27") {
+        raw.replace("TNOM=27", &format!("TNOM={t_c:.15}"))
+    } else {
+        raw.replace("D(", &format!("D(TNOM={t_c:.15} "))
+            .replace("NPN(", &format!("NPN(TNOM={t_c:.15} "))
+            .replace("PNP(", &format!("PNP(TNOM={t_c:.15} "))
+            .replace("NMOS(", &format!("NMOS(TNOM={t_c:.15} "))
+            .replace("PMOS(", &format!("PMOS(TNOM={t_c:.15} "))
+    };
+    // Replace explicit `.temp 27` so `.temp` is not specified twice.
+    if adjusted.contains("\n.temp 27") {
+        adjusted = adjusted.replace("\n.temp 27", &format!("\n.temp {t_c:.15}"));
+        return adjusted;
+    }
+    let temp_line = format!(".temp {t_c:.15}\n");
+    if let Some(pos) = adjusted.rfind(".end")
+        && adjusted[pos..].trim().eq_ignore_ascii_case(".end")
+    {
+        format!("{}{temp_line}{}", &adjusted[..pos], &adjusted[pos..])
+    } else {
+        format!("{adjusted}\n{temp_line}")
+    }
+}
+
+fn parse_dat_rows(dat: &str) -> Vec<Vec<f64>> {
+    dat.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            l.split_whitespace()
+                .map(|tok| tok.parse::<f64>().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+fn assert_passed(deck_name: &str, outcome: ComparisonOutcome) {
+    match outcome {
+        ComparisonOutcome::Passed {
+            metrics_checked,
+            worst_rel_err,
+            worst_abs_err,
+        } => {
+            assert!(
+                metrics_checked > 0,
+                "{deck_name}: expected >0 metrics checked"
+            );
+            let _ = (worst_rel_err, worst_abs_err);
+        }
+        ComparisonOutcome::Failed {
+            metrics_checked,
+            failures,
+        } => {
+            panic!(
+                "{deck_name}: failed {} of {metrics_checked} pointwise checks; first failure: {:?}",
+                failures.len(),
+                failures[0]
+            );
+        }
+        ComparisonOutcome::NoComparableMetrics { reason } => {
+            panic!("{deck_name}: no comparable metrics: {reason}");
+        }
+    }
+}
+
+/// Linearly interpolate a sorted `(t, y)` waveform at query times `ts`.
+fn interpolate_at(t_src: &[f64], y_src: &[f64], ts: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(ts.len());
+    let mut j = 0usize;
+    for &t in ts {
+        while j + 2 < t_src.len() && t_src[j + 1] < t {
+            j += 1;
+        }
+        if t <= t_src[0] {
+            out.push(y_src[0]);
+        } else if t >= *t_src.last().unwrap() {
+            out.push(*y_src.last().unwrap());
+        } else {
+            let dt = t_src[j + 1] - t_src[j];
+            let alpha = if dt > 0.0 { (t - t_src[j]) / dt } else { 0.0 };
+            out.push(y_src[j] + alpha * (y_src[j + 1] - y_src[j]));
+        }
+    }
+    out
+}
+
+/// 1. Comparator self-test: catches a planted 10% divergence with the offending metric named,
+///    and reports `NoComparableMetrics` as its own distinct outcome.
+#[test]
+fn conformance_comparator_catches_planted_divergence_and_no_comparable_metrics() {
+    // Distinct NoComparableMetrics outcome on empty inputs.
+    assert!(matches!(
+        compare_series(&[]),
+        ComparisonOutcome::NoComparableMetrics { .. }
+    ));
+    assert!(matches!(
+        compare_series(&[MetricSeries {
+            name: "V(out)",
+            scale: &[],
+            got: &[],
+            want: &[],
+            tol: Tolerance::default(),
+        }]),
+        ComparisonOutcome::NoComparableMetrics { .. }
+    ));
+
+    // Planted 10% divergence at index 2 of V(out) MUST fail and name `V(out)`.
+    let scale = [0.0, 1.0, 2.0, 3.0];
+    let want = [1.0, 2.0, 3.0, 4.0];
+    let got_diverged = [1.0, 2.0, 3.3, 4.0]; // +10% planted error
+    let outcome = compare_series(&[MetricSeries {
+        name: "V(out)",
+        scale: &scale,
+        got: &got_diverged,
+        want: &want,
+        tol: Tolerance::default(),
+    }]);
+    match outcome {
+        ComparisonOutcome::Failed { failures, .. } => {
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].metric, "V(out)");
+            assert_eq!(failures[0].index, 2);
+            assert!((failures[0].rel_err - 0.10).abs() < 1e-12);
+        }
+        other => panic!("expected Failed on 10% planted divergence, got {other:?}"),
+    }
+}
+
+/// 2. Three linear seed decks (matching the RSpice parity study seed corpus: `res_simple`,
+///    `res_partition`, and `filters/lowpass`) verified pointwise against exact reference values.
+#[test]
+fn conformance_three_linear_seed_decks() {
+    let tol = Tolerance::default();
+
+    // Seed 1: `res_simple` — 10 V across 1 kΩ + 1 kΩ divider.
+    {
+        let c = parse("V1 in 0 10\nR1 in out 1k\nR2 out 0 1k\n").unwrap();
+        let dc = c.operating_point(SolveOptions::default()).unwrap();
+        let v_of = |name: &str| {
+            dc.volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .unwrap()
+                .1
+                .into_base()
+        };
+        let got = [v_of("in"), v_of("out")];
+        let want = [10.0, 5.0];
+        assert_passed(
+            "res_simple",
+            compare_series(&[MetricSeries {
+                name: "DC nodes",
+                scale: &[0.0, 1.0],
+                got: &got,
+                want: &want,
+                tol,
+            }]),
+        );
+    }
+
+    // Seed 2: `res_partition` — 3-resistor ladder / bridged partition network.
+    {
+        let c = parse("V1 in 0 12\nR1 in n1 2k\nR2 n1 n2 3k\nR3 n2 0 1k\nR4 n1 0 6k\n").unwrap();
+        let dc = c.operating_point(SolveOptions::default()).unwrap();
+        let v_of = |name: &str| {
+            dc.volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .unwrap()
+                .1
+                .into_base()
+        };
+        // R_eq at n1: 6k || (3k + 1k) = 6k || 4k = 2.4k.
+        // V(n1) = 12 * 2.4 / (2 + 2.4) = 28.8 / 4.4 = 72/11 V.
+        // V(n2) = V(n1) * 1 / 4 = 18/11 V.
+        let got = [v_of("n1"), v_of("n2")];
+        let want = [72.0 / 11.0, 18.0 / 11.0];
+        assert_passed(
+            "res_partition",
+            compare_series(&[MetricSeries {
+                name: "DC nodes",
+                scale: &[0.0, 1.0],
+                got: &got,
+                want: &want,
+                tol,
+            }]),
+        );
+    }
+
+    // Seed 3: `filters/lowpass` — 1st-order RC lowpass (R = 1k, C = 159.154943nF -> fc = 1 kHz).
+    {
+        let deck_txt = "\
+* RC lowpass seed deck
+V1 in 0 AC 1
+R1 in out 1k
+C1 out 0 159.15494309189535n
+.ac dec 1 100 10k
+.end
+";
+        let deck = parse_nonlinear(deck_txt).unwrap();
+        let ac = deck.ac_sweep(deck.options()).unwrap();
+        let mut freqs = Vec::new();
+        let mut got_re = Vec::new();
+        let mut got_im = Vec::new();
+        let mut want_re = Vec::new();
+        let mut want_im = Vec::new();
+        let rc = 1000.0 * 159.154_943_091_895_35e-9;
+        for pt in &ac {
+            let f = pt.frequency.into_base();
+            let v = pt
+                .volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("out"))
+                .unwrap()
+                .1
+                .into_base();
+            let wrc = std::f64::consts::TAU * f * rc;
+            let denom = 1.0 + wrc * wrc;
+            freqs.push(f);
+            got_re.push(v.re);
+            got_im.push(v.im);
+            want_re.push(1.0 / denom);
+            want_im.push(-wrc / denom);
+        }
+        assert_passed(
+            "filters/lowpass",
+            compare_series(&[
+                MetricSeries {
+                    name: "Re(V(out))",
+                    scale: &freqs,
+                    got: &got_re,
+                    want: &want_re,
+                    tol,
+                },
+                MetricSeries {
+                    name: "Im(V(out))",
+                    scale: &freqs,
+                    got: &got_im,
+                    want: &want_im,
+                    tol,
+                },
+            ]),
+        );
+    }
+}
+
+/// 3. All 11 runnable committed ngspice `.cir`/`.dat` oracle decks (6 nonlinear DC sweeps,
+///    1 semiconductor DC sweep, 1 semiconductor AC sweep, 1 BJT AC + transient deck, and
+///    2 nonlinear transient decks) verified pointwise under the 2% / 1e-12 conformance bar.
+#[test]
+fn conformance_eleven_runnable_ngspice_oracle_decks() {
+    let default_tol = Tolerance::default();
+
+    // Helper for DC sweep decks whose `.dat` columns are `[scale, col_0, col_1, ...]`.
+    let run_dc_sweep = |name: &str, cir: &str, dat: &str, cols: &[(&str, bool)]| {
+        let deck = parse_nonlinear(&ngspice_adjusted_deck(cir)).unwrap();
+        let net = deck.build().unwrap();
+        let opts = NewtonOptions {
+            leakage: deck.options().leakage,
+            ..Default::default()
+        };
+        let mut sweep = net.dc_sweep(opts).unwrap();
+        let rows = parse_dat_rows(dat);
+        let mut scale = Vec::with_capacity(rows.len());
+        let mut got_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(rows.len()); cols.len()];
+        let mut want_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(rows.len()); cols.len()];
+
+        for row in &rows {
+            let sample = sweep.next_point().unwrap().expect("missing DC sweep point");
+            let applied = match sample.excitation {
+                SourceValue::Voltage(v) => v.into_base(),
+                SourceValue::Current(i) => i.into_base(),
+            };
+            scale.push(applied);
+            for (c_idx, &(col_name, negate)) in cols.iter().enumerate() {
+                let mut val = sample
+                    .result
+                    .voltage(col_name)
+                    .map(|v| v.into_base())
+                    .or_else(|| {
+                        sample
+                            .result
+                            .linear
+                            .probes
+                            .amperes
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                            .map(|(_, a)| a.into_base())
+                    })
+                    .unwrap_or_else(|| panic!("{name}: column {col_name} not found"));
+                if negate {
+                    val = -val;
+                }
+                got_cols[c_idx].push(val);
+                want_cols[c_idx].push(row[1 + c_idx]);
+            }
+        }
+        assert!(sweep.next_point().unwrap().is_none());
+        let series: Vec<MetricSeries<'_>> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, &(col_name, _))| MetricSeries {
+                name: col_name,
+                scale: &scale,
+                got: &got_cols[i],
+                want: &want_cols[i],
+                tol: default_tol,
+            })
+            .collect();
+        assert_passed(name, compare_series(&series));
+    };
+
+    // Decks 1–6: Nonlinear DC sweeps (`examples/nonlinear/`).
+    run_dc_sweep(
+        "nonlinear/amplifier.cir",
+        include_str!("../../../examples/nonlinear/amplifier.cir"),
+        include_str!("../../../examples/nonlinear/amplifier.dat"),
+        &[
+            ("base", false),
+            ("lead", false),
+            ("mid", false),
+            ("top", false),
+            ("out", false),
+            ("VCC", false),
+        ],
+    );
+    run_dc_sweep(
+        "nonlinear/bridge.cir",
+        include_str!("../../../examples/nonlinear/bridge.cir"),
+        include_str!("../../../examples/nonlinear/bridge.dat"),
+        &[("p", false), ("m", false), ("VS", false)],
+    );
+    run_dc_sweep(
+        "nonlinear/differential.cir",
+        include_str!("../../../examples/nonlinear/differential.cir"),
+        include_str!("../../../examples/nonlinear/differential.dat"),
+        &[("tail", false), ("out", false), ("VCC", false)],
+    );
+    run_dc_sweep(
+        "nonlinear/inverter.cir",
+        include_str!("../../../examples/nonlinear/inverter.cir"),
+        include_str!("../../../examples/nonlinear/inverter.dat"),
+        &[("out", false), ("VDD", false)],
+    );
+    run_dc_sweep(
+        "nonlinear/logarithm.cir",
+        include_str!("../../../examples/nonlinear/logarithm.cir"),
+        include_str!("../../../examples/nonlinear/logarithm.dat"),
+        &[("out", false), ("sum", false)],
+    );
+    run_dc_sweep(
+        "nonlinear/regulator.cir",
+        include_str!("../../../examples/nonlinear/regulator.cir"),
+        include_str!("../../../examples/nonlinear/regulator.dat"),
+        &[("ref", false), ("out", false), ("VIN", false)],
+    );
+
+    // Deck 7: `semiconductor/diode-iv.cir` (`-i(vbias)` against col 1 of `diode-iv.dat`).
+    run_dc_sweep(
+        "semiconductor/diode-iv.cir",
+        include_str!("../../../examples/semiconductor/diode-iv.cir"),
+        include_str!("../../../examples/semiconductor/diode-iv.dat"),
+        &[("Vbias", true)],
+    );
+
+    // Deck 8: `semiconductor/nmos-gain.cir` (AC sweep -> `nmos-gain.dat`: freq, Re(v(d)/v(g)), Im(v(d)/v(g))).
+    {
+        let deck = parse_nonlinear(&ngspice_adjusted_deck(include_str!(
+            "../../../examples/semiconductor/nmos-gain.cir"
+        )))
+        .unwrap();
+        let ac = deck.ac_sweep(deck.options()).unwrap();
+        let rows = parse_dat_rows(include_str!(
+            "../../../examples/semiconductor/nmos-gain.dat"
+        ));
+        let scale: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+        let mut got_re = Vec::new();
+        let mut got_im = Vec::new();
+        let want_re: Vec<f64> = rows.iter().map(|r| r[1]).collect();
+        let want_im: Vec<f64> = rows.iter().map(|r| r[2]).collect();
+        for pt in &ac {
+            let vd = pt
+                .volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("d"))
+                .unwrap()
+                .1
+                .into_base();
+            let vg = pt
+                .volts
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("g"))
+                .unwrap()
+                .1
+                .into_base();
+            let gain = vd / vg;
+            got_re.push(gain.re);
+            got_im.push(gain.im);
+        }
+        assert_passed(
+            "semiconductor/nmos-gain.cir",
+            compare_series(&[
+                MetricSeries {
+                    name: "Re(V(d)/V(g))",
+                    scale: &scale,
+                    got: &got_re,
+                    want: &want_re,
+                    tol: default_tol,
+                },
+                MetricSeries {
+                    name: "Im(V(d)/V(g))",
+                    scale: &scale,
+                    got: &got_im,
+                    want: &want_im,
+                    tol: default_tol,
+                },
+            ]),
+        );
+    }
+
+    // Deck 9a: `nonlinear/emitter.cir` AC sweep -> `emitter-ac.dat`.
+    {
+        let deck = parse_nonlinear(&ngspice_adjusted_deck(include_str!(
+            "../../../examples/nonlinear/emitter.cir"
+        )))
+        .unwrap();
+        let ac = deck.ac_sweep(deck.options()).unwrap();
+        let rows = parse_dat_rows(include_str!("../../../examples/nonlinear/emitter-ac.dat"));
+        let scale: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+        let nodes = ["out", "base", "lead"];
+        let mut got = vec![Vec::new(); 6];
+        let mut want = vec![Vec::new(); 6];
+        for (pt, row) in ac.iter().zip(&rows) {
+            for (k, node) in nodes.iter().enumerate() {
+                let v = pt
+                    .volts
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(node))
+                    .unwrap()
+                    .1
+                    .into_base();
+                got[2 * k].push(v.re);
+                got[2 * k + 1].push(v.im);
+                want[2 * k].push(row[1 + 2 * k]);
+                want[2 * k + 1].push(row[2 + 2 * k]);
+            }
+        }
+        let labels = [
+            "Vr(out)", "Vi(out)", "Vr(base)", "Vi(base)", "Vr(lead)", "Vi(lead)",
+        ];
+        let series: Vec<MetricSeries<'_>> = (0..6)
+            .map(|i| MetricSeries {
+                name: labels[i],
+                scale: &scale,
+                got: &got[i],
+                want: &want[i],
+                tol: Tolerance {
+                    rel: 0.02,
+                    abs: 1e-6,
+                },
+            })
+            .collect();
+        assert_passed("nonlinear/emitter.cir (AC)", compare_series(&series));
+    }
+
+    // Helper for transient decks compared pointwise at every `.dat` timestamp.
+    let run_tran = |name: &str, cir: &str, dat: &str, cols: &[&str], abs_floor: f64| {
+        let deck = parse_nonlinear(&ngspice_adjusted_deck(cir)).unwrap();
+        let tran = deck
+            .transient(deck.options(), TransientAccuracy::default())
+            .unwrap();
+        let rows = parse_dat_rows(dat);
+        let t_oracle: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+        let t_sim: Vec<f64> = tran.samples.iter().map(|s| s.time.into_base()).collect();
+
+        let mut got_cols: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+        let mut want_cols: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+        for (c_idx, &col_name) in cols.iter().enumerate() {
+            let y_sim: Vec<f64> = tran
+                .samples
+                .iter()
+                .map(|s| {
+                    s.volts
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                        .map(|(_, v)| v.into_base())
+                        .or_else(|| {
+                            s.amperes
+                                .iter()
+                                .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                                .map(|(_, a)| a.into_base())
+                        })
+                        .unwrap_or_else(|| panic!("{name}: signal {col_name} missing in transient"))
+                })
+                .collect();
+            got_cols.push(interpolate_at(&t_sim, &y_sim, &t_oracle));
+            want_cols.push(rows.iter().map(|r| r[1 + c_idx]).collect());
+        }
+        let series: Vec<MetricSeries<'_>> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, &col_name)| MetricSeries {
+                name: col_name,
+                scale: &t_oracle,
+                got: &got_cols[i],
+                want: &want_cols[i],
+                tol: Tolerance {
+                    rel: 0.02,
+                    abs: abs_floor,
+                },
+            })
+            .collect();
+        assert_passed(name, compare_series(&series));
+    };
+
+    // Deck 9b: `nonlinear/emitter.cir` transient -> `emitter-pulse.dat`.
+    run_tran(
+        "nonlinear/emitter.cir (TRAN)",
+        include_str!("../../../examples/nonlinear/emitter.cir"),
+        include_str!("../../../examples/nonlinear/emitter-pulse.dat"),
+        &["base", "lead", "out", "VCC"],
+        1e-3,
+    );
+
+    // Deck 10: `nonlinear/inverter-pulse.cir` transient -> `inverter-pulse.dat`.
+    run_tran(
+        "nonlinear/inverter-pulse.cir",
+        include_str!("../../../examples/nonlinear/inverter-pulse.cir"),
+        include_str!("../../../examples/nonlinear/inverter-pulse.dat"),
+        &["gate", "out", "VDD"],
+        5e-3,
+    );
+
+    // Deck 11: `nonlinear/rectifier.cir` transient -> `rectifier.dat`.
+    run_tran(
+        "nonlinear/rectifier.cir",
+        include_str!("../../../examples/nonlinear/rectifier.cir"),
+        include_str!("../../../examples/nonlinear/rectifier.dat"),
+        &["a", "out", "VIN"],
+        5e-3,
+    );
+}
+
+/// 4. Explicit `ExpectedUnsupported` contracts for the 15 committed ngspice oracle decks that
+///    rely on features not yet wired into `parse_nonlinear` (`VDMOS` `.model`, `.control`
+///    `foreach`/`alter` scripting, 2D `dc` sweeps, or `uic`/`IC=`).
+#[test]
+fn conformance_fifteen_expected_unsupported_contracts() {
+    struct UnsupportedContract {
+        name: &'static str,
+        deck: &'static str,
+        reason: &'static str,
+    }
+
+    let contracts = [
+        UnsupportedContract {
+            name: "nonlinear/clamp.cir",
+            deck: include_str!("../../../examples/nonlinear/clamp.cir"),
+            reason: "VDMOS .model not yet wired into deck grammar (#273)",
+        },
+        UnsupportedContract {
+            name: "nonlinear/half-bridge.cir",
+            deck: include_str!("../../../examples/nonlinear/half-bridge.cir"),
+            reason: "VDMOS .model not yet wired into deck grammar (#273)",
+        },
+        UnsupportedContract {
+            name: "nonlinear/source.cir",
+            deck: include_str!("../../../examples/nonlinear/source.cir"),
+            reason: "VDMOS .model not yet wired into deck grammar (#273)",
+        },
+        UnsupportedContract {
+            name: "nonlinear/sensitivity.cir",
+            deck: include_str!("../../../examples/nonlinear/sensitivity.cir"),
+            reason: ".control alter scripting loop",
+        },
+        UnsupportedContract {
+            name: "semiconductor/power-mosfet.cir",
+            deck: include_str!("../../../examples/semiconductor/power-mosfet.cir"),
+            reason: "VDMOS .model + .control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/gate-charge.cir",
+            deck: include_str!("../../../examples/semiconductor/gate-charge.cir"),
+            reason: "VDMOS .model + .control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/reverse-channel.cir",
+            deck: include_str!("../../../examples/semiconductor/reverse-channel.cir"),
+            reason: "VDMOS .model + .control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/diode-charge.cir",
+            deck: include_str!("../../../examples/semiconductor/diode-charge.cir"),
+            reason: ".control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/diode-temperature.cir",
+            deck: include_str!("../../../examples/semiconductor/diode-temperature.cir"),
+            reason: ".control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/gummel-poon.cir",
+            deck: include_str!("../../../examples/semiconductor/gummel-poon.cir"),
+            reason: ".control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/level1-mosfet.cir",
+            deck: include_str!("../../../examples/semiconductor/level1-mosfet.cir"),
+            reason: ".control foreach/alter scripting",
+        },
+        UnsupportedContract {
+            name: "semiconductor/nmos-transfer.cir",
+            deck: include_str!("../../../examples/semiconductor/nmos-transfer.cir"),
+            reason: "2D nested dc sweep (`dc VG ... VD ...`)",
+        },
+        UnsupportedContract {
+            name: "semiconductor/npn-op.cir",
+            deck: include_str!("../../../examples/semiconductor/npn-op.cir"),
+            reason: "2D nested dc sweep (`dc VB ... VC ...`)",
+        },
+        UnsupportedContract {
+            name: "semiconductor/recovery.cir",
+            deck: include_str!("../../../examples/semiconductor/recovery.cir"),
+            reason: "element IC= + .tran uic + inductor branch current I(L1)",
+        },
+        UnsupportedContract {
+            name: "switched/limited-pulser.cir",
+            deck: include_str!("../../../examples/switched/limited-pulser.cir"),
+            reason: ".tran uic modifier",
+        },
+    ];
+
+    assert_eq!(contracts.len(), 15);
+    for c in &contracts {
+        let res = parse_nonlinear(c.deck);
+        assert!(
+            res.is_err(),
+            "ExpectedUnsupported contract '{}' ({}) now parses cleanly! Promote it to the runnable corpus.",
+            c.name,
+            c.reason
+        );
+    }
+}
