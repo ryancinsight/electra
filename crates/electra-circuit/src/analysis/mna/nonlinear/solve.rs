@@ -6,6 +6,7 @@ use crate::analysis::excitation::{CurrentSum, Excitation};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::mna::system::{Refined, rank};
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
+use crate::netlist::behavioral::Tape;
 use crate::{Circuit, ElectricConductance, ElectricCurrent};
 use athena_core::LinearOperator;
 
@@ -53,6 +54,14 @@ pub(super) struct Motion {
     /// Longest step over the present one. What is left over at a node lasts only for the
     /// step, so for the same charge it may be larger by this factor.
     pub brevity: f64,
+}
+
+/// Memory of the evaluation of behavioral sources, kept from one iteration to the next.
+#[derive(Default)]
+struct BehavioralScratch {
+    tape: Tape,
+    grad: Vec<f64>,
+    target: Vec<f64>,
 }
 
 /// Last linearization of a behavioral current source.
@@ -302,25 +311,27 @@ fn linearize_behaviorals(
     x: &Refined,
     warm: bool,
     time: f64,
+    scratch: &mut BehavioralScratch,
 ) -> Option<bool> {
     let mut exact = true;
+    let BehavioralScratch { tape, grad, target } = scratch;
     for (dev, state) in devices.iter().zip(states) {
-        let present: Vec<f64> = if warm {
-            dev.controls.iter().map(|&n| x.difference(n, 0)).collect()
-        } else {
-            vec![0.; dev.controls.len()]
-        };
-        let mut target = present.clone();
+        let present = |&n: &usize| if warm { x.difference(n, 0) } else { 0. };
+        target.clear();
+        target.extend(dev.controls.iter().map(present));
+        grad.clear();
+        grad.resize(dev.controls.len(), 0.);
         let mut halvings = 0;
-        let (current, grad) = loop {
-            if let Some(res) = dev.expr.eval_with_grad_controls(&target, time) {
-                break res;
+        let current = loop {
+            if let Some(value) = dev.expr.eval_with_grad_on(target, time, tape, grad) {
+                break value;
             }
             if !warm {
                 // An expression such as ln(V(a)) has no value at rest. The source then stays
                 // off until the first solution gives its voltages.
                 exact = false;
-                break (0., vec![0.; dev.controls.len()]);
+                grad.fill(0.);
+                break 0.;
             }
             halvings += 1;
             if halvings > 60 {
@@ -330,10 +341,10 @@ fn linearize_behaviorals(
                 *t = 0.5 * *t + 0.5 * old;
             }
         };
-        exact &= target == present;
-        state.volts = target;
+        exact &= halvings == 0;
+        state.volts.copy_from_slice(target);
         state.current = current;
-        state.grad = grad;
+        state.grad.copy_from_slice(grad);
     }
     Some(exact)
 }
@@ -464,6 +475,8 @@ pub(super) struct Session<'c, 'm, D, P> {
     /// Current transient simulation time in seconds (`0.0` during DC solves).
     pub time: f64,
     pub point: NonlinearPoint<'c>,
+    /// Memory of the evaluation of behavioral sources.
+    scratch: BehavioralScratch,
 }
 
 impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
@@ -546,6 +559,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             runaway: Vec::new(),
             motion: None,
             time: 0.0,
+            scratch: BehavioralScratch::default(),
             point: NonlinearPoint {
                 linear: MnaPoint::new(circuit),
                 names: &net.names,
@@ -936,6 +950,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             behaviorals,
         } = &mut self.now;
         let (net, started, leak, time) = (self.net, *warm, self.leakage, self.time);
+        let scratch = &mut self.scratch;
         let rate = self.motion.as_ref().map(|motion| motion.rate);
         let exact = linearize(&net.diodes, diodes, x, started, leak, rate)?
             & linearize(&net.bipolars, bipolars, x, started, leak, rate)?
@@ -943,7 +958,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             & linearize(&net.ekv_mosfets, ekv_mosfets, x, started, leak, rate)?
             & linearize(&net.psp103_mosfets, psp103_mosfets, x, started, leak, rate)?
             & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?
-            & linearize_behaviorals(&net.behaviorals, behaviorals, x, started, time)?;
+            & linearize_behaviorals(&net.behaviorals, behaviorals, x, started, time, scratch)?;
         *warm = true;
         Some(exact)
     }

@@ -5,8 +5,8 @@ use super::solve::Session;
 use super::tline::{PlacedLine, TransmissionLine};
 use super::{
     HarmonicBalancePoint, HarmonicBalanceSpec, InitialConditions, NewtonOptions, NonlinearError,
-    NonlinearPoint, ShootingResult, ShootingSpec, SmallSignal, TransientAccuracy, TwoToneHbPoint,
-    TwoToneHbSpec, hb, tran,
+    NonlinearPoint, ShootingResult, ShootingSpec, SmallSignal, TranState, TransientAccuracy,
+    TwoToneHbPoint, TwoToneHbSpec, hb, tran,
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
@@ -1264,6 +1264,27 @@ impl<'m> NonlinearCircuit<'m> {
         accuracy: TransientAccuracy,
     ) -> Result<Transient, NonlinearError> {
         tran::run_with_ic(self, spec, ic, options, accuracy)
+    }
+
+    /// Run a transient analysis that another one can go on from.
+    ///
+    /// Without a state the run starts at the operating point, and with one where the run that gave it
+    /// ended. Between two runs the values of the sources and parts may change, for example when a
+    /// controller moves the times of the next period, but not the nodes and parts themselves. Every
+    /// run starts at t = 0 of its sources. A source with another value then makes a step there:
+    /// charges and fluxes stay, and the first sample shows the state before the step. A part
+    /// with another value keeps its voltage, or its current if it is an inductor.
+    ///
+    /// Transmission lines and measured networks keep a history that a state does not hold; circuits
+    /// with them are refused.
+    pub fn transient_from(
+        &self,
+        state: Option<&TranState>,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<(Transient, TranState), NonlinearError> {
+        tran::run_on(self, spec, state, options, accuracy)
     }
 
     /// Solve periodic steady-state (PSS) via Shooting-Newton with Floquet stability multipliers.
