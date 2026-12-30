@@ -47,9 +47,10 @@ pub type SolveOptions = electra_network::SolveOptions<dimensions::ElectricCurren
 pub type SolveError = electra_network::Error<dimensions::ElectricCurrent>;
 pub use netlist::ac::{AcDeck, AcSystem, parse_ac};
 pub use netlist::{
-    BehavioralExpr, BehavioralSource, FileError, NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint,
-    ParseError, file_looks_nonlinear, looks_nonlinear, parse, parse_file, parse_nonlinear,
-    parse_nonlinear_file,
+    BehavioralExpr, BehavioralSource, ControlCommand, ControlError, ControlOptions, ControlPrint,
+    ControlReport, ControlScript, DcControlPoint, FileError, NonlinearDeck, OwnedAcPoint,
+    OwnedNonlinearPoint, ParseError, PrintedData, file_looks_nonlinear, looks_nonlinear, parse,
+    parse_file, parse_nonlinear, parse_nonlinear_file, run_control, run_control_with,
 };
 pub use raw::{DcRawPoint, RawData, RawFile, RawPlotKind, RawVariable};
 
@@ -84,6 +85,7 @@ pub struct Circuit {
     sweep: Option<analysis::sweep::SweepPlan>,
     tran: Option<analysis::tran::TranSpec>,
     measures: Vec<analysis::tran::TranMeasure>,
+    control: Vec<ControlCommand>,
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<device::Controlled>,
@@ -114,6 +116,12 @@ impl Circuit {
         &self.measures
     }
 
+    /// Control commands parsed from `.control` / `.endc` blocks in the deck.
+    #[must_use]
+    pub fn control_commands(&self) -> &[ControlCommand] {
+        &self.control
+    }
+
     /// Whether DC analysis requires the general modified nodal solver.
     pub fn requires_mna(&self) -> bool {
         !self.controlled.is_empty()
@@ -133,6 +141,7 @@ impl Circuit {
             sweep: None,
             tran: None,
             measures: Vec::new(),
+            control: Vec::new(),
             branches: self.branches.clone(),
             parts: self.parts.clone(),
             controlled: self.controlled.clone(),

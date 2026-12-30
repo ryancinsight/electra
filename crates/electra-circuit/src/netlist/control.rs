@@ -1,9 +1,362 @@
 use super::{ParseError, number::magnitude, value::Unit};
 use crate::{
-    Circuit, Element, LinearSweep, MeasureDim, SweepError, SweepRange, TranMeasure, TranSpec,
-    analysis::sweep::SweepPlan, analysis::tran::parse_meas_tran,
+    AcSpec, Circuit, Element, LinearSweep, MeasureDim, SweepError, SweepRange, TranMeasure,
+    TranSpec, analysis::sweep::SweepPlan, analysis::tran::parse_meas_tran,
 };
 use aequitas::Quantity;
+
+/// A single parsed command inside a SPICE `.control` / `.endc` block.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlCommand {
+    /// DC operating-point analysis (`op`).
+    Op,
+    /// DC transfer sweep (`dc SOURCE START STOP STEP`).
+    Dc {
+        /// Independent source name.
+        source: String,
+        /// Start value token.
+        start: String,
+        /// Stop value token.
+        stop: String,
+        /// Step value token.
+        step: String,
+    },
+    /// Small-signal AC frequency sweep (`ac DEC|OCT|LIN NP FSTART FSTOP`).
+    Ac(AcSpec),
+    /// Transient time-domain sweep (`tran TSTEP TSTOP [TSTART [TMAX]]`).
+    Tran(TranSpec),
+    /// Print one or more node/branch expressions (or `all`) from the latest analysis.
+    Print {
+        /// Expressions (or `["all"]`) to evaluate and print.
+        expressions: Vec<String>,
+    },
+    /// Emit text to script output (`echo ...`).
+    Echo {
+        /// Message text after `echo`.
+        text: String,
+    },
+    /// Alter a circuit element value or parameter (`alter DEV [PARAM] [=] VALUE` or `alter @DEV[PARAM] [=] VALUE`).
+    Alter {
+        /// Element instance name (e.g. `"R2"`).
+        device: String,
+        /// Optional element parameter name (e.g. `"resistance"`, `"dc"`, `"ac"`).
+        param: Option<String>,
+        /// New value token (number with optional SPICE suffix, or `{expr}`).
+        value: String,
+    },
+    /// Alter a top-level `.param` value (`alterparam NAME [=] VALUE`).
+    AlterParam {
+        /// Parameter name.
+        name: String,
+        /// New value token.
+        value: String,
+    },
+    /// Evaluate a transient measurement (`meas ...` / `measure ...`).
+    Meas {
+        /// Argument text after `meas` / `measure`.
+        raw: String,
+    },
+    /// Update solver options (`option ...` / `options ...`).
+    Option {
+        /// Option assignments after `option` / `options`.
+        raw: String,
+    },
+    /// Terminate control script execution (`quit` or `end`).
+    Quit,
+}
+
+/// Split a `print` command argument tail into individual expressions while keeping
+/// parenthesized arguments intact and joining infix binary operators (`+`, `-`, `*`, `/`, `^`).
+pub(super) fn split_print_expressions(rest: &str) -> Result<Vec<String>, String> {
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    for ch in rest.chars() {
+        match ch {
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                if paren == 0 {
+                    return Err("print: unmatched ')'".into());
+                }
+                paren -= 1;
+                cur.push(ch);
+            }
+            '{' => {
+                brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                if brace == 0 {
+                    return Err("print: unmatched '}'".into());
+                }
+                brace -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && paren == 0 && brace == 0 => {
+                if !cur.is_empty() {
+                    raw_tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if paren != 0 {
+        return Err("print: unterminated '('".into());
+    }
+    if brace != 0 {
+        return Err("print: unterminated '{'".into());
+    }
+    if !cur.is_empty() {
+        raw_tokens.push(cur);
+    }
+    if raw_tokens.is_empty() {
+        return Err("print expects at least one expression".into());
+    }
+    // Merge tokens separated by standalone infix operators (`v(a) - v(b)` -> one expression).
+    let is_binop = |s: &str| matches!(s, "+" | "-" | "*" | "/" | "^");
+    let ends_with_op = |s: &str| {
+        s.ends_with(['+', '-', '*', '/', '^'])
+            && !s.ends_with("e+")
+            && !s.ends_with("e-")
+            && !s.ends_with("E+")
+            && !s.ends_with("E-")
+    };
+    let mut exprs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let mut combined = raw_tokens[i].clone();
+        i += 1;
+        while i < raw_tokens.len() {
+            let next = &raw_tokens[i];
+            if is_binop(next) {
+                combined.push(' ');
+                combined.push_str(next);
+                i += 1;
+                if i < raw_tokens.len() {
+                    combined.push(' ');
+                    combined.push_str(&raw_tokens[i]);
+                    i += 1;
+                }
+            } else if ends_with_op(&combined) {
+                combined.push(' ');
+                combined.push_str(next);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        exprs.push(combined);
+    }
+    Ok(exprs)
+}
+
+/// Parse an `alter` argument tail:
+/// - `alter R2 2k`
+/// - `alter R2 = 2k`
+/// - `alter R2 resistance 2k` / `alter R2 resistance = 2k` / `alter R2 resistance=2k`
+/// - `alter @R2[resistance] = 2k` / `alter @R2[resistance] 2k`
+fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err("alter expects DEVICE [PARAM] [=] VALUE".into());
+    }
+    // Split on whitespace while keeping `=` tokens distinct.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut brace = 0usize;
+    for ch in rest.chars() {
+        match ch {
+            '{' => {
+                brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                brace = brace.saturating_sub(1);
+                cur.push(ch);
+            }
+            '=' if brace == 0 => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+                toks.push("=".into());
+            }
+            c if c.is_whitespace() && brace == 0 => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    // Filter out standalone `=` separators after validating positions.
+    let first = toks
+        .first()
+        .ok_or_else(|| "alter expects DEVICE [PARAM] [=] VALUE".to_owned())?;
+    if let Some(at_body) = first.strip_prefix('@') {
+        let Some((dev, bracket_rest)) = at_body.split_once('[') else {
+            return Err(format!("alter: expected @DEVICE[PARAM], got '{first}'"));
+        };
+        let Some(param) = bracket_rest.strip_suffix(']') else {
+            return Err(format!("alter: expected @DEVICE[PARAM], got '{first}'"));
+        };
+        if dev.is_empty() || param.is_empty() {
+            return Err(format!("alter: empty device or parameter in '{first}'"));
+        }
+        let tail: Vec<&str> = toks[1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|t| *t != "=")
+            .collect();
+        let [val] = tail[..] else {
+            return Err("alter @DEVICE[PARAM] expects exactly one value".into());
+        };
+        return Ok(ControlCommand::Alter {
+            device: dev.to_owned(),
+            param: Some(param.to_owned()),
+            value: val.to_owned(),
+        });
+    }
+    let clean: Vec<&str> = toks
+        .iter()
+        .map(String::as_str)
+        .filter(|t| *t != "=")
+        .collect();
+    match clean.as_slice() {
+        [device, value] => Ok(ControlCommand::Alter {
+            device: (*device).to_owned(),
+            param: None,
+            value: (*value).to_owned(),
+        }),
+        [device, param, value] => Ok(ControlCommand::Alter {
+            device: (*device).to_owned(),
+            param: Some((*param).to_owned()),
+            value: (*value).to_owned(),
+        }),
+        _ => Err("alter expects DEVICE [PARAM] [=] VALUE".into()),
+    }
+}
+
+/// Parse an `alterparam` argument tail: `alterparam NAME [=] VALUE`.
+fn parse_alterparam(rest: &str) -> Result<ControlCommand, String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err("alterparam expects NAME = VALUE".into());
+    }
+    let (name, value) = if let Some((lhs, rhs)) = rest.split_once('=') {
+        (lhs.trim(), rhs.trim())
+    } else {
+        let mut parts = rest.split_whitespace();
+        let Some(name) = parts.next() else {
+            return Err("alterparam expects NAME = VALUE".into());
+        };
+        let Some(value) = parts.next() else {
+            return Err("alterparam expects NAME = VALUE".into());
+        };
+        if parts.next().is_some() {
+            return Err("alterparam expects NAME = VALUE".into());
+        }
+        (name, value)
+    };
+    if name.is_empty()
+        || value.is_empty()
+        || name.contains(char::is_whitespace)
+        || value.contains(char::is_whitespace)
+    {
+        return Err("alterparam expects NAME = VALUE".into());
+    }
+    Ok(ControlCommand::AlterParam {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    })
+}
+
+/// Parse one command line inside a `.control` / `.endc` block.
+///
+/// Supports Increment-1 core verbs (`op`, `dc`, `ac`, `tran`, `print`, `echo`, `alter`,
+/// `alterparam`, `meas`/`measure`, `option`/`options`, `quit`/`end`) and fails closed on
+/// unsupported verbs by naming the verb.
+pub(crate) fn parse_control_line(card: &str) -> Result<ControlCommand, String> {
+    let trimmed = card.trim();
+    let (word, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(w, r)| (w, r.trim()));
+    let is = |name: &str| word.eq_ignore_ascii_case(name);
+    if is("op") {
+        if !rest.is_empty() {
+            return Err(format!("unexpected fields after {word}"));
+        }
+        return Ok(ControlCommand::Op);
+    }
+    if is("dc") {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let [source, start, stop, step] = words[..] else {
+            return Err("expected dc SOURCE START STOP STEP".into());
+        };
+        return Ok(ControlCommand::Dc {
+            source: source.to_owned(),
+            start: start.to_owned(),
+            stop: stop.to_owned(),
+            step: step.to_owned(),
+        });
+    }
+    if is("ac") {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let [kind, points, start, stop] = words[..] else {
+            return Err("ac expects DEC|OCT|LIN NP FSTART FSTOP".into());
+        };
+        let spec = AcSpec::from_tokens(kind, points, start, stop)?;
+        return Ok(ControlCommand::Ac(spec));
+    }
+    if is("tran") {
+        let spec = tran_spec(rest.split_whitespace())?;
+        return Ok(ControlCommand::Tran(spec));
+    }
+    if is("print") {
+        let expressions = split_print_expressions(rest)?;
+        return Ok(ControlCommand::Print { expressions });
+    }
+    if is("echo") {
+        return Ok(ControlCommand::Echo {
+            text: rest.to_owned(),
+        });
+    }
+    if is("alter") {
+        return parse_alter(rest);
+    }
+    if is("alterparam") {
+        return parse_alterparam(rest);
+    }
+    if is("meas") || is("measure") {
+        if rest.is_empty() {
+            return Err(format!("{word} expects measurement arguments"));
+        }
+        return Ok(ControlCommand::Meas {
+            raw: rest.to_owned(),
+        });
+    }
+    if is("option") || is("options") {
+        if rest.is_empty() {
+            return Err(format!("{word} expects at least one option"));
+        }
+        return Ok(ControlCommand::Option {
+            raw: rest.to_owned(),
+        });
+    }
+    if is("quit") || is("end") {
+        if !rest.is_empty() {
+            return Err(format!("unexpected fields after {word}"));
+        }
+        return Ok(ControlCommand::Quit);
+    }
+    Err(format!("unsupported control command '{word}'"))
+}
 
 /// Map a `.meas tran` field dimension to its expected SI [`Unit`].
 pub(super) const fn measure_unit(dim: Option<MeasureDim>) -> Unit {
@@ -43,9 +396,12 @@ pub(super) fn parse_measures<'a, S: Copy>(
 /// Analyses that a deck asks for. `S` tells where a card stands.
 pub(super) struct Requests<S> {
     pub sweep: Option<S>,
+    control_sweep: Option<S>,
     directive: Option<TranSpec>,
     command: Option<TranSpec>,
+    altered: bool,
     pub measures: Vec<S>,
+    pub commands: Vec<ControlCommand>,
     /// Last card of a `.control` block that has not ended.
     open: Option<S>,
 }
@@ -54,9 +410,12 @@ impl<S: Copy> Requests<S> {
     pub fn new() -> Self {
         Self {
             sweep: None,
+            control_sweep: None,
             directive: None,
             command: None,
+            altered: false,
             measures: Vec::new(),
+            commands: Vec::new(),
             open: None,
         }
     }
@@ -78,20 +437,43 @@ impl<S: Copy> Requests<S> {
                 self.open = None;
                 return Ok(true);
             }
-            if is("tran") {
-                let spec = tran_spec(words)?;
-                return once(
-                    self.command.replace(spec).is_none(),
-                    "tran command in .control",
-                );
+            let cmd = parse_control_line(card)?;
+            match &cmd {
+                ControlCommand::Tran(spec) => {
+                    if !self.altered {
+                        once(
+                            self.command.replace(*spec).is_none(),
+                            "tran command in .control",
+                        )?;
+                    } else {
+                        self.command = Some(*spec);
+                    }
+                }
+                ControlCommand::Dc { .. } => {
+                    if !self.altered {
+                        once(
+                            self.control_sweep.replace(at).is_none(),
+                            "dc command in .control",
+                        )?;
+                    } else {
+                        self.control_sweep = Some(at);
+                    }
+                }
+                ControlCommand::Alter { .. } | ControlCommand::AlterParam { .. } => {
+                    self.altered = true;
+                }
+                ControlCommand::Meas { .. } => {
+                    self.measures.push(at);
+                }
+                ControlCommand::Op
+                | ControlCommand::Ac(_)
+                | ControlCommand::Print { .. }
+                | ControlCommand::Echo { .. }
+                | ControlCommand::Option { .. }
+                | ControlCommand::Quit => {}
             }
-            if is("meas") || is("measure") {
-                self.measures.push(at);
-                return Ok(true);
-            }
-            return Err(format!(
-                "unsupported control command '{word}': only tran and meas are supported"
-            ));
+            self.commands.push(cmd);
+            return Ok(true);
         }
         if is(".dc") {
             return once(self.sweep.replace(at).is_none(), ".dc directive");
@@ -114,6 +496,11 @@ impl<S: Copy> Requests<S> {
             self.open = Some(at);
         }
         Ok(true)
+    }
+
+    /// The DC sweep to run (`dc` in `.control` wins over `.dc` directive).
+    pub fn dc_sweep(&self) -> Option<S> {
+        self.control_sweep.or(self.sweep)
     }
 
     /// The transient analysis to run. A `tran` command in a `.control` block is the executed

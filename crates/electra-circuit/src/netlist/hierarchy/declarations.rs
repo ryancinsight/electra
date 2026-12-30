@@ -102,6 +102,7 @@ pub(super) struct Definitions<'a> {
     pub sweep: Option<Span>,
     pub tran: Option<TranSpec>,
     pub measures: Vec<TranMeasure>,
+    pub control: Vec<control::ControlCommand>,
 }
 
 impl<'a> Definitions<'a> {
@@ -112,6 +113,7 @@ impl<'a> Definitions<'a> {
             sweep: None,
             tran: None,
             measures: Vec::new(),
+            control: Vec::new(),
         };
         let mut scope = 0;
         let mut requests = Requests::new();
@@ -159,10 +161,11 @@ impl<'a> Definitions<'a> {
             block.params = params;
             block.eval_order = eval_order;
         }
-        d.sweep = requests.sweep;
+        d.sweep = requests.dc_sweep();
         d.tran = requests
             .transient()
             .map_err(|(span, message)| deck.error(span.at, message))?;
+        d.control = requests.commands;
         let root = &d.blocks[0];
         let mut root_env = vec![
             DimValue {

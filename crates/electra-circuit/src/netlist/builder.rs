@@ -183,6 +183,7 @@ impl Builder {
             sweep: None,
             tran: None,
             measures: Vec::new(),
+            control: Vec::new(),
             controlled: self.controlled,
             waveforms: self.waveforms,
         };
