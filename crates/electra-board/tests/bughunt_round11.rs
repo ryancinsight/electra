@@ -137,7 +137,19 @@ fn r11_8_gdsii_from_board_validation() {
     assert_eq!(points[0], (1000, 1000));
     assert_eq!(points[2], (1001, 1001));
 
-    // (d) `u16 as i16` layer index wrap (> i16::MAX) rejected on tracks, vias, and zones.
+    // (d) Negative track width must fail closed in `from_board`.
+    let mut b_neg_w = Board::new(spec);
+    let n = b_neg_w.add_net("N", NetClassKind::Signal);
+    b_neg_w.tracks.push(Track {
+        start: Point::new(Nm(0), Nm(0)),
+        end: Point::new(Nm(100), Nm(0)),
+        width: Nm(-10),
+        layer: LayerId(0),
+        net: n,
+    });
+    assert!(GdsLibrary::from_board("NEG_W", &b_neg_w).is_err());
+
+    // (e) `u16 as i16` layer index wrap (> i16::MAX) rejected on tracks, vias, and zones.
     let mut b_tr = Board::new(spec);
     let n = b_tr.add_net("N", NetClassKind::Signal);
     b_tr.tracks.push(Track {
@@ -203,6 +215,53 @@ fn r11_8_gdsii_to_bytes_rejects_underflowing_units_and_mag() {
     });
     bad_mag.cells.push(cell);
     assert!(bad_mag.to_bytes().is_err());
+
+    // Overflowing IBM REAL8 (>= 16^63 ~ 7.237e75) UNITS, MAG, and ANGLE must also fail closed
+    // instead of silently saturating and breaking round-trip.
+    let mut ovf_user = GdsLibrary::new_nm("OVF_USER");
+    ovf_user.dbu_in_user_units = 1e100;
+    assert!(ovf_user.to_bytes().is_err());
+
+    let mut ovf_dbu = GdsLibrary::new_nm("OVF_DBU");
+    ovf_dbu.dbu = Length::from_base(1e100);
+    assert!(ovf_dbu.to_bytes().is_err());
+
+    let mut ovf_mag = GdsLibrary::new_nm("OVF_MAG");
+    let mut cell = GdsCell::new("TOP");
+    cell.elements.push(GdsElement::CellRef {
+        cell_name: "SUB".into(),
+        origin: (0, 0),
+        transform: GdsTransform {
+            reflect_x: false,
+            magnification: Dimensionless::from_base(1e100),
+            angle: Angle::default(),
+        },
+    });
+    ovf_mag.cells.push(cell);
+    assert!(ovf_mag.to_bytes().is_err());
+
+    let mut ovf_ang = GdsLibrary::new_nm("OVF_ANG");
+    let mut cell = GdsCell::new("TOP");
+    cell.elements.push(GdsElement::CellRef {
+        cell_name: "SUB".into(),
+        origin: (0, 0),
+        transform: GdsTransform {
+            reflect_x: false,
+            magnification: Dimensionless::from_base(1.0),
+            angle: Angle::from_base(1e100),
+        },
+    });
+    ovf_ang.cells.push(cell);
+    assert!(ovf_ang.to_bytes().is_err());
+
+    // Empty STRNAME/SNAME or embedded NUL must fail closed in `to_bytes`.
+    let mut empty_cell = GdsLibrary::new_nm("EMPTY_CELL");
+    empty_cell.cells.push(GdsCell::new(""));
+    assert!(empty_cell.to_bytes().is_err());
+
+    let mut nul_lib = GdsLibrary::new_nm("A\0B");
+    nul_lib.cells.push(GdsCell::new("TOP"));
+    assert!(nul_lib.to_bytes().is_err());
 }
 
 #[test]
@@ -374,5 +433,77 @@ fn r11_8_gdsii_from_bytes_strict_validation() {
         }))
         .is_err(),
         "AREF missing COLROW"
+    );
+
+    // 8. Duplicate records, library records inside BGNSTR, non-empty zero-payload records,
+    //    empty STRNAME/SNAME, and unsupported STRANS flags must all be rejected.
+    let mut units_in_cell = Vec::new();
+    push_rec(&mut units_in_cell, 0x0002, &600_i16.to_be_bytes());
+    push_rec(&mut units_in_cell, 0x0305, &units);
+    push_rec(&mut units_in_cell, 0x0502, &ts24);
+    push_rec(&mut units_in_cell, 0x0606, b"C1");
+    push_rec(&mut units_in_cell, 0x0305, &units); // misplaced duplicate UNITS inside BGNSTR
+    push_rec(&mut units_in_cell, 0x0700, &[]);
+    push_rec(&mut units_in_cell, 0x0400, &[]);
+    assert!(
+        GdsLibrary::from_bytes(&units_in_cell).is_err(),
+        "UNITS inside BGNSTR"
+    );
+
+    let mut nonempty_endlib = Vec::new();
+    push_rec(&mut nonempty_endlib, 0x0002, &600_i16.to_be_bytes());
+    push_rec(&mut nonempty_endlib, 0x0305, &units);
+    push_rec(&mut nonempty_endlib, 0x0400, &[0x12, 0x34]); // ENDLIB with garbage payload
+    assert!(
+        GdsLibrary::from_bytes(&nonempty_endlib).is_err(),
+        "ENDLIB with non-empty payload"
+    );
+
+    let mut empty_strname = Vec::new();
+    push_rec(&mut empty_strname, 0x0002, &600_i16.to_be_bytes());
+    push_rec(&mut empty_strname, 0x0305, &units);
+    push_rec(&mut empty_strname, 0x0502, &ts24);
+    push_rec(&mut empty_strname, 0x0606, b"\0\0"); // empty STRNAME
+    push_rec(&mut empty_strname, 0x0700, &[]);
+    push_rec(&mut empty_strname, 0x0400, &[]);
+    assert!(
+        GdsLibrary::from_bytes(&empty_strname).is_err(),
+        "empty STRNAME"
+    );
+
+    assert!(
+        GdsLibrary::from_bytes(&wrap_elem(&|b| {
+            push_rec(b, 0x0800, &[]); // BOUNDARY with duplicate LAYER
+            push_rec(b, 0x0D02, &1_i16.to_be_bytes());
+            push_rec(b, 0x0D02, &2_i16.to_be_bytes());
+            push_rec(b, 0x0E02, &0_i16.to_be_bytes());
+            push_rec(b, 0x1003, &xy_closed);
+            push_rec(b, 0x1100, &[]);
+        }))
+        .is_err(),
+        "duplicate LAYER on BOUNDARY"
+    );
+
+    assert!(
+        GdsLibrary::from_bytes(&wrap_elem(&|b| {
+            push_rec(b, 0x0A00, &[]); // SREF with unsupported STRANS flag bit (0x0004)
+            push_rec(b, 0x1206, b"SUB\0");
+            push_rec(b, 0x1A01, &0x0004_u16.to_be_bytes());
+            push_rec(b, 0x1003, &xy_1);
+            push_rec(b, 0x1100, &[]);
+        }))
+        .is_err(),
+        "unsupported STRANS flags"
+    );
+
+    assert!(
+        GdsLibrary::from_bytes(&wrap_elem(&|b| {
+            push_rec(b, 0x0A00, &[]); // SREF with non-empty ENDEL payload
+            push_rec(b, 0x1206, b"SUB\0");
+            push_rec(b, 0x1003, &xy_1);
+            push_rec(b, 0x1100, &[0xAA, 0xBB]);
+        }))
+        .is_err(),
+        "non-empty ENDEL payload"
     );
 }

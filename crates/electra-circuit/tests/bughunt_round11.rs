@@ -452,4 +452,193 @@ C1 out 0 1n
         state_out.abs() < 1e-4,
         "capacitor V(out) right at t=1us+ jump must be ~0 V (not charged for 3*h), got {state_out} V"
     );
+
+    // Also test chaining `transient_from(Some(&state), ...)` across a `spec.stop` jump on an
+    // RL inductor circuit (tau = L / R = 1 uH / 10 Ohm = 100 ns):
+    // At t = 1 us+, V(in) steps 0 -> 10 V, so I(L1) must remain ~0 A right at t = 1 us+ and
+    // V(mid) must step to ~10 V, then in Run 2 (constant 10 V for 100 ns) I(L1) must rise to
+    // 1 A * (1 - e^-1) = 0.6321 A!
+    let rl_deck1 = "\
+* Stop-jump RL part 1
+V1 in 0 PWL(0 0 1u 0 1u 10 2u 10)
+R1 in mid 10
+L1 mid 0 1u
+.end
+";
+    let rl_parsed1 = parse_nonlinear(rl_deck1).unwrap();
+    let nc_rl1 = rl_parsed1.build().unwrap();
+    let (rl_run1, rl_state1) = nc_rl1
+        .transient_from(
+            None,
+            spec,
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+    let rl_last1 = rl_run1.samples.last().unwrap();
+    let s_mid = sample_v(rl_last1, "mid");
+    let st_mid = rl_state1.node_voltage("mid").unwrap().into_base();
+    assert!(
+        (st_mid - s_mid).abs() < 1e-12 && (st_mid - 10.0).abs() < 1e-3,
+        "RL stop-jump V(mid) mismatch: sample={s_mid}, state={st_mid}"
+    );
+
+    // Continue from `rl_state1` for one time constant (100 ns) at constant 10 V.
+    let rl_deck2 = "\
+* Stop-jump RL part 2
+V1 in 0 10
+R1 in mid 10
+L1 mid 0 1u
+.end
+";
+    let rl_parsed2 = parse_nonlinear(rl_deck2).unwrap();
+    let nc_rl2 = rl_parsed2.build().unwrap();
+    let spec2 = TranSpec {
+        step: sec(1e-7),
+        stop: sec(1e-7),
+        start: sec(0.0),
+        max_step: None,
+    };
+    let (rl_run2, _rl_state2) = nc_rl2
+        .transient_from(
+            Some(&rl_state1),
+            spec2,
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+    let sample_i = |sample: &TranSample, part: &str| -> f64 {
+        sample
+            .amperes
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(part))
+            .unwrap()
+            .1
+            .into_base()
+    };
+    let il_start = sample_i(rl_run2.samples.first().unwrap(), "L1");
+    assert!(
+        il_start.abs() < 1e-4,
+        "inductor I(L1) saved in TranState at t=1us+ jump must be ~0 A (not ramped for 3*h), got {il_start} A"
+    );
+    let il_tau = sample_i(rl_run2.samples.last().unwrap(), "L1");
+    let expected_il = 1.0 - (-1.0_f64).exp();
+    assert!(
+        (il_tau - expected_il).abs() < 2e-3,
+        "continued RL current after 1 tau expected {expected_il} A, got {il_tau} A"
+    );
+}
+
+#[test]
+fn r11_1_floating_island_dual_diode_bridge_to_ground_and_coupled_flux_imbalance() {
+    // (a) Floating inductor `L1` (a -> b) carrying initial current `2 A`, with TWO diodes
+    //     bridging to GROUND (`D1: GROUND -> a` and `D2: b -> GROUND`). Neither single diode
+    //     can carry the current alone; `settle`/`search` must activate BOTH diodes simultaneously.
+    let mut net = SwitchedNetlist::new();
+    let (a, b) = (net.node(), net.node());
+    let l1 = net.inductor(a, b, henry(1e-6)).unwrap();
+    let d1 = net.diode(GROUND, a, volt(0.5), ohm(0.5)).unwrap();
+    let d2 = net.diode(b, GROUND, volt(0.5), ohm(0.5)).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut init = circuit.rest();
+    circuit.set_current(&mut init, l1, amp(2.0)).unwrap();
+    let mut run = circuit.run(init).unwrap();
+    let mut saw_both_on = false;
+    run.advance(&circuit.gates(&[]), sec(1e-7), |interval| {
+        let i1 = interval
+            .phase
+            .current(d1)
+            .unwrap()
+            .at(&interval.start)
+            .into_base();
+        let i2 = interval
+            .phase
+            .current(d2)
+            .unwrap()
+            .at(&interval.start)
+            .into_base();
+        if i1 > 0.5 && i2 > 0.5 {
+            saw_both_on = true;
+            assert!(
+                (i1 - i2).abs() < 1e-9,
+                "bridge diodes must carry equal current: {i1} vs {i2}"
+            );
+        }
+    })
+    .unwrap();
+    assert!(
+        saw_both_on,
+        "dual diodes bridging floating inductor to ground must both conduct"
+    );
+    let i_end = circuit.current(run.state(), l1).unwrap().into_base();
+    assert!(
+        i_end < 2.0 && i_end > 0.0,
+        "inductor current should decay cleanly, got {i_end}"
+    );
+
+    // (b) Coupled transformer (grounded primary L1, open isolated floating secondary L2 with
+    //     k = 0.5 leakage) with nonzero initial secondary current `i_L2 = 1 A` and no secondary
+    //     path must report `InterruptedCurrent` (leakage flux cannot vanish without a path).
+    let mut net2 = SwitchedNetlist::new();
+    let (pri, sa, sb) = (net2.node(), net2.node(), net2.node());
+    net2.voltage(pri, GROUND, volt(0.0)).unwrap();
+    let lp = net2.inductor(pri, GROUND, henry(1e-3)).unwrap();
+    let ls = net2.inductor(sa, sb, henry(1e-3)).unwrap();
+    net2.couple(lp, ls, dim(0.5)).unwrap();
+    let c2 = net2.prepare::<2>().unwrap();
+    let mut init2 = c2.rest();
+    c2.set_current(&mut init2, ls, amp(1.0)).unwrap();
+    let mut run2 = c2.run(init2).unwrap();
+    assert_eq!(
+        run2.advance(&c2.gates(&[]), sec(1e-6), |_| {}),
+        Err(CircuitError::InterruptedCurrent),
+        "open isolated secondary with leakage inductance and nonzero current must report InterruptedCurrent"
+    );
+
+    // (c) Coupled isolated flyback (grounded primary L1 with switch opened at i_L1 = 2 A,
+    //     coupled k = 0.99 to floating secondary L2 with freewheeling diode + load resistor):
+    //     when primary current is interrupted, magnetic coupling transfers flux into the floating
+    //     secondary via its diode without any spurious gauge-fix impulse.
+    let mut net3 = SwitchedNetlist::new();
+    let (p_in, p_sw, s_a, s_b, s_c) = (
+        net3.node(),
+        net3.node(),
+        net3.node(),
+        net3.node(),
+        net3.node(),
+    );
+    net3.voltage(p_in, GROUND, volt(10.0)).unwrap();
+    let l_pri = net3.inductor(p_in, p_sw, henry(1e-4)).unwrap();
+    let sw = net3.switch(p_sw, GROUND, ohm(0.01)).unwrap();
+    // Primary snubber clamp diode + voltage source for leakage energy (k = 0.99).
+    let clamp = net3.node();
+    net3.voltage(clamp, GROUND, volt(50.0)).unwrap();
+    net3.diode(p_sw, clamp, volt(0.7), ohm(0.1)).unwrap();
+    let l_sec = net3.inductor(s_a, s_b, henry(1e-4)).unwrap();
+    net3.couple(l_pri, l_sec, dim(0.99)).unwrap();
+    let d_sec = net3.diode(s_b, s_c, volt(0.5), ohm(0.1)).unwrap();
+    net3.resistor(s_c, s_a, ohm(10.0)).unwrap();
+    let c3 = net3.prepare::<2>().unwrap();
+    let mut init3 = c3.rest();
+    c3.set_current(&mut init3, l_pri, amp(2.0)).unwrap();
+    let mut run3 = c3.run(init3).unwrap();
+    let open_gates = c3.gates(&[]); // sw is open
+    let mut saw_sec_current = false;
+    run3.advance(&open_gates, sec(2e-6), |interval| {
+        let i_d = interval
+            .phase
+            .current(d_sec)
+            .unwrap()
+            .at(&interval.start)
+            .into_base();
+        if i_d > 0.5 {
+            saw_sec_current = true;
+        }
+    })
+    .unwrap();
+    assert!(
+        saw_sec_current,
+        "isolated floating flyback secondary diode must conduct when primary switch opens"
+    );
+    let _ = sw;
 }
