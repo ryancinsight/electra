@@ -100,7 +100,10 @@ fn halved(acts: &[Act]) -> Vec<Act> {
         match act {
             Act::Restart { t, h, resolved } => {
                 let half = 0.5 * h;
-                let (from, end) = (half.mul_add(3., t), h.mul_add(3., t));
+                let t1 = half.mul_add(3., t);
+                let t2 = half.mul_add(4., t);
+                let t3 = half.mul_add(5., t);
+                let end = h.mul_add(3., t);
                 finer.push(Act::Restart {
                     t,
                     h: half,
@@ -114,8 +117,18 @@ fn halved(acts: &[Act]) -> Vec<Act> {
                     acts.next();
                 }
                 finer.push(Act::Step {
-                    t: from,
-                    h: end - from,
+                    t: t1,
+                    h: t2 - t1,
+                    end: t2,
+                });
+                finer.push(Act::Step {
+                    t: t2,
+                    h: t3 - t2,
+                    end: t3,
+                });
+                finer.push(Act::Step {
+                    t: t3,
+                    h: end - t3,
                     end,
                 });
             }
@@ -269,6 +282,8 @@ impl Integrator<'_, '_, '_> {
 struct Lap {
     /// Charges at its end.
     end: Vec<f64>,
+    /// Solver iterate at the end of the period, reused as initial guess for the next lap.
+    end_state: Iterate,
     samples: Vec<TranSample>,
     /// Derivatives of the charges at the end, by the charges at the start as outer index.
     slope: Vec<f64>,
@@ -358,6 +373,7 @@ impl Shooting<'_, '_, '_, '_> {
         });
         Ok(Lap {
             end: course.charge[0].clone(),
+            end_state: course.session.now.clone(),
             samples,
             slope: slope.unwrap_or_default(),
             left: 0.,
@@ -391,6 +407,7 @@ impl Shooting<'_, '_, '_, '_> {
         acts: &[Act],
     ) -> Result<Option<Lap>, NonlinearError> {
         let tolerance = self.spec.tolerance.into_base();
+        let stall_floor = (0.05 * self.course.accuracy[0]).max(1e-5);
         let Ok(mut lap) = self.lap(charges, acts) else {
             return Ok(None);
         };
@@ -405,36 +422,61 @@ impl Shooting<'_, '_, '_, '_> {
                 return Ok(None);
             }
             // Rounding, which a circuit that forgets slowly adds up, does not fall any more.
-            let settled = size <= tolerance || (size <= 1e-5 && size > 0.5 * last);
+            let settled = size <= tolerance || (size <= stall_floor && size > 0.5 * last);
             last = size;
-            let mut share = 1.;
-            let mut evaluated = false;
-            loop {
-                let parts = charges.iter().zip(&step);
-                let next: Vec<f64> = parts.map(|(q, d)| q + share * d).collect();
+            if settled {
+                let next: Vec<f64> = charges.iter().zip(&step).map(|(q, d)| q + d).collect();
                 if let Ok(mut found) = self.lap(&next, acts) {
-                    evaluated = true;
-                    if settled {
-                        let left = largest(&solver.step(&found.end, &next), &sizes);
+                    let left = largest(&solver.step(&found.end, &next), &sizes);
+                    if left.is_finite() && left <= size.max(tolerance) {
                         found.left = left;
+                        self.guess.clone_from(&found.end_state);
                         *charges = next;
                         return Ok(Some(found));
                     }
+                }
+                // Already within tolerance or at the integration noise floor; do not discard
+                // the converged iterate if the final polish step fails on a stiff edge.
+                lap.left = size;
+                self.guess.clone_from(&lap.end_state);
+                return Ok(Some(lap));
+            }
+            let mut share = 1.;
+            let mut evaluated = false;
+            let mut best: Option<(Vec<f64>, Lap, f64)> = None;
+            loop {
+                let parts = charges.iter().zip(&step);
+                let next: Vec<f64> = parts.map(|(q, d)| q + share * d).collect();
+                if let Ok(found) = self.lap(&next, acts) {
+                    evaluated = true;
                     // The step that would follow with the same derivatives has to be smaller.
                     let ahead = solver.step(&found.end, &next);
-                    if largest(&ahead, &sizes) <= (1. - 0.25 * share) * size {
+                    let ahead_size = largest(&ahead, &sizes);
+                    if ahead_size <= (1. - 0.25 * share) * size {
+                        self.guess.clone_from(&found.end_state);
                         (*charges, lap) = (next, found);
                         break;
                     }
-                } else if settled {
-                    return Ok(None);
+                    if ahead_size.is_finite()
+                        && best.as_ref().is_none_or(|(_, _, prev)| ahead_size < *prev)
+                    {
+                        best = Some((next, found, ahead_size));
+                    }
                 }
                 share *= 0.5;
-                if share < 1e-3 {
+                if share < 1e-2 {
+                    if let Some((best_next, best_found, best_ahead)) = best
+                        && best_ahead < size
+                    {
+                        self.guess.clone_from(&best_found.end_state);
+                        (*charges, lap) = (best_next, best_found);
+                        break;
+                    }
                     // Near a slow-decaying mode's integration rounding floor, a prior step
-                    // can already sit at ~1e-9..1e-5 without further monotone reduction.
-                    if evaluated && size <= 1e-5 {
+                    // can already sit within the accuracy floor without further monotone reduction.
+                    if evaluated && size <= stall_floor {
                         lap.left = size;
+                        self.guess.clone_from(&lap.end_state);
                         return Ok(Some(lap));
                     }
                     return Ok(None);
@@ -699,6 +741,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     // The method is of second order, so a halving takes three quarters of the error away, and
     // the difference tells the rest. What is then left falls to an eighth with each halving.
     let mut halvings = 1;
+    let mut max_step = step;
     let mut best: Option<Vec<TranSample>> = None;
     let (error, mut slope) = loop {
         for _ in 0..halvings {
@@ -708,25 +751,66 @@ pub(in crate::analysis::mna::nonlinear) fn run(
                 return Err(NonlinearError::Source(message.into()));
             }
             acts = halved(&acts);
+            max_step *= 0.5;
         }
-        let finer = shooting.close(&mut charges, &acts)?;
+        let saved_charges = charges.clone();
+        let saved_guess = shooting.guess.clone();
+        let mut finer = shooting.close(&mut charges, &acts)?;
+        let mut extrapolated_grid = true;
+        if finer.is_none() {
+            // Try brief adaptive relaxation before retrying the halved fixed grid.
+            charges.clone_from(&saved_charges);
+            shooting.guess.clone_from(&saved_guess);
+            for _ in 0..2 {
+                charges = shooting.free(&charges)?.0;
+                if let Some(found) = shooting.close(&mut charges, &acts)? {
+                    finer = Some(found);
+                    break;
+                }
+            }
+        }
+        if finer.is_none() {
+            // Fall back to a fresh adaptive grid at the finer max_step while keeping output
+            // sample timestamps unchanged.
+            charges.clone_from(&saved_charges);
+            shooting.guess.clone_from(&saved_guess);
+            shooting.seconds.max_step = max_step;
+            shooting.course.longest = max_step;
+            for _ in 0..4 {
+                let (end, fresh_acts) = shooting.free(&charges)?;
+                if let Some(found) = shooting.close(&mut charges, &fresh_acts)? {
+                    acts = fresh_acts;
+                    finer = Some(found);
+                    extrapolated_grid = false;
+                    break;
+                }
+                charges = end;
+            }
+        }
         let finer = finer.ok_or(NonlinearError::Convergence {
             iterations: shooting.iterations,
         })?;
-        let gain = 4_f64.powi(halvings) - 1.;
-        let mut error = shooting
-            .change(&lap.samples, &finer.samples)
-            .map(|change| change / gain);
-        let next = extrapolated(&lap.samples, &finer.samples, gain);
+        let (mut error, next, slope) = if extrapolated_grid {
+            let gain = 4_f64.powi(halvings) - 1.;
+            let error = shooting
+                .change(&lap.samples, &finer.samples)
+                .map(|change| change / gain);
+            let next = extrapolated(&lap.samples, &finer.samples, gain);
+            let both = lap.slope.iter().zip(&finer.slope);
+            let slope: Vec<f64> = both
+                .map(|(coarse, fine)| fine + (fine - coarse) / gain)
+                .collect();
+            (error, next, slope)
+        } else {
+            let error = shooting.change(&lap.samples, &finer.samples);
+            (error, finer.samples.clone(), finer.slope.clone())
+        };
         if let Some(best) = &best {
             let change = shooting.change(best, &next).map(|change| change / 3.);
             if change[2] < error[2] {
                 error = change;
             }
         }
-        let both = lap.slope.iter().zip(&finer.slope);
-        let slope = both.map(|(coarse, fine)| fine + (fine - coarse) / gain);
-        let slope: Vec<f64> = slope.collect();
         lap = finer;
         best = Some(next);
         if error[2] <= 1. {
@@ -772,4 +856,45 @@ pub(in crate::analysis::mna::nonlinear) fn run(
         is_stable: multipliers.iter().all(|mu| mu.norm() < 1. + 1e-6),
         floquet_multipliers: multipliers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Act, halved};
+
+    #[test]
+    fn halved_splits_restart_into_half_steps_never_one_and_a_half() {
+        let acts = vec![
+            Act::Restart {
+                t: 0.0,
+                h: 2.0e-9,
+                resolved: true,
+            },
+            Act::Sample {
+                at: 0.0,
+                jump: true,
+            },
+            Act::Step {
+                t: 6.0e-9,
+                h: 4.0e-9,
+                end: 10.0e-9,
+            },
+        ];
+        let finer = halved(&acts);
+        // Restart(2ns) covers [0, 6ns]: halved becomes Restart(1ns) [0, 3ns] + Sample + 3x Step(1ns).
+        assert!(matches!(
+            finer[0],
+            Act::Restart { t, h, resolved: true } if (t - 0.0).abs() < 1e-18 && (h - 1.0e-9).abs() < 1e-18
+        ));
+        assert!(matches!(finer[1], Act::Sample { jump: true, .. }));
+        for act in &finer[2..] {
+            if let Act::Step { h, .. } = *act {
+                assert!(h <= 2.0e-9 + 1e-18, "unexpectedly large step {h:e}");
+            }
+        }
+        // First 3 steps after Restart cover [3ns, 6ns] in 1ns increments.
+        assert!(matches!(finer[2], Act::Step { h, .. } if (h - 1.0e-9).abs() < 1e-18));
+        assert!(matches!(finer[3], Act::Step { h, .. } if (h - 1.0e-9).abs() < 1e-18));
+        assert!(matches!(finer[4], Act::Step { h, .. } if (h - 1.0e-9).abs() < 1e-18));
+    }
 }

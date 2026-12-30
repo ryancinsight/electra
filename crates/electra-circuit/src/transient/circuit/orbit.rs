@@ -71,7 +71,7 @@ const MORE: f64 = 10.;
 /// Number of steps in a row that may bring less than a tenth.
 const SHORT: u32 = 8;
 /// Largest number of free periods between two Newton steps.
-const LONGEST: u32 = 2048;
+const LONGEST: u64 = 1 << 30;
 
 /// Rounding that the maps of a period leave in a state, relative to its largest value: each of the
 /// `intervals` adds `states` terms.
@@ -402,6 +402,16 @@ impl<'a, const N: usize> Lap<'a, N> {
         let [own, reach] = &self.sizes;
         (0..N).all(|i| step[i].abs() <= (CLOSED * own[i]).max(ROUNDING * reach[i]))
     }
+
+    /// Whether a state at `closure <= CLOSED` is genuinely periodic rather than a slow
+    /// constant-rate drift hidden by a large displaced start.
+    fn settled_at_closed(&self, start: &[f64; N], steps: &[Option<[f64; N]>; 2]) -> bool {
+        steps[1].is_some_and(|step| self.exhausted(&step))
+            || (self.closure <= CLOSED
+                && (steps[0].is_some()
+                    || steps[1].is_some()
+                    || self.drift(start, self) <= 10. * self.rounding()))
+    }
 }
 
 impl<const STATES: usize> SwitchedCircuit<STATES> {
@@ -450,19 +460,19 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             lap => (start, lap?),
         };
         // Of a state that hardly moves only the rounding would tell a direction.
-        if STATES == 1 && lap.closure > CLOSED {
+        if STATES == 1 && !lap.settled_at_closed(&x, &lap.steps(&x)) {
             (x, lap) = self.enclosed(pattern, x, lap)?;
         }
-        let mut free = 1;
+        let mut free: u64 = 1;
         let mut short = 0;
         let mut history = History::default();
         loop {
             if lap.closure <= EXACT {
                 break;
             }
+            let steps = lap.steps(&x);
             history.push(&x, &lap);
             let mut next = None;
-            let steps = lap.steps(&x);
             'steps: for (k, step) in steps.iter().enumerate() {
                 let Some(step) = step else { continue };
                 if k == 1 && steps[0] == steps[1] {
@@ -471,15 +481,19 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 let mut part = 1.;
                 for _ in 0..6 {
                     let trial = std::array::from_fn(|i| x[i] + part * step[i]);
+                    let want = if short < SHORT { 1. - 0.3 * part } else { 0.9 };
                     // A trial state far from the orbit may have no solution of its own.
                     if let Ok(l) = self.lap(pattern, trial)
-                        && let gain = l.closure / lap.closure
-                        && gain < if short < SHORT { 1. - 0.3 * part } else { 0.9 }
+                        && l.closure < want * lap.closure
+                        && let Some(((ax, al), bisected)) =
+                            self.guard_clamp_overshoot(pattern, (&x, &lap), trial, (trial, l), 1)
+                        && (bisected || al.closure < want * lap.closure)
                     {
+                        let gain = al.closure / lap.closure;
                         // The next step starts on the other side of the event that made
                         // this one short.
-                        short = if gain < 0.9 { 0 } else { short + 1 };
-                        next = Some((trial, l));
+                        short = if bisected || gain < 0.9 { 0 } else { short + 1 };
+                        next = Some((ax, al));
                         break 'steps;
                     }
                     part *= 0.5;
@@ -491,7 +505,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 && let Some(trial) = history.ahead(&lap)
                 && let trial = lap.along(&x, trial)
             {
-                next = self.jumped(pattern, (&x, &lap), trial, 1, 0.5);
+                next = self
+                    .jumped(pattern, (&x, &lap), trial, 1, 0.5)
+                    .map(|(n, _)| n);
             }
             // After the whole step a diode can conduct for some periods, as when the level that it
             // clamps to has moved. Let that pass before the comparison.
@@ -499,14 +515,16 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 && let Some(step) = steps[0]
                 && let trial = std::array::from_fn(|i| x[i] + step[i])
             {
-                next = self.jumped(pattern, (&x, &lap), trial, PASSING, 0.5);
+                next = self
+                    .jumped(pattern, (&x, &lap), trial, PASSING, 0.5)
+                    .map(|(n, _)| n);
             }
             if let Some(next) = next {
                 (x, lap) = next;
                 continue;
             }
             // A direction that the first step dropped can still drift.
-            if lap.closure <= CLOSED || steps[1].is_some_and(|step| lap.exhausted(&step)) {
+            if lap.settled_at_closed(&x, &steps) {
                 break;
             }
             if free > LONGEST {
@@ -517,7 +535,11 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             // shorten it again.
             (x, lap) = match self.drifted(pattern, lap.end, free) {
                 Ok(next) => {
-                    free *= 2;
+                    free = if free < u64::from(WALK) {
+                        free.saturating_mul(2)
+                    } else {
+                        free.saturating_mul(8)
+                    };
                     short = 0;
                     next
                 }
@@ -588,13 +610,24 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                         newton.filter(helps).unwrap_or(0.5 * (near + far))
                     }
                 }
-                // Go beyond the solution, further each time. A state that keeps every change has
-                // none.
+                // Go beyond the solution, further each time. Constant-current stores have zero
+                // sensitivity, so fall back to exponential leaps along their one-period change.
                 (None, _) => {
-                    let Some(step) = lap.step(&x, 0.) else { break };
-                    let next = x[0] + reach * step[0];
-                    reach *= 2.;
-                    next
+                    let drift = lap.end[0] - x[0];
+                    if let Some(step) = lap.step(&x, 0.)
+                        && step[0] * drift > 0.
+                    {
+                        let next = x[0] + reach * step[0];
+                        reach *= 2.;
+                        next
+                    } else {
+                        if drift == 0. || reach > LEAP {
+                            break;
+                        }
+                        let next = x[0] + reach * drift;
+                        reach *= 4.;
+                        next
+                    }
                 }
             };
             if next == near || Some(next) == far {
@@ -609,7 +642,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             };
             last = (next - x[0]).abs();
             x = trial;
-            let closed = new.closure <= EXACT;
+            let closed = new.closure <= EXACT && new.settled_at_closed(&trial, &new.steps(&trial));
             if !closed && (new.end[0] > next) == up {
                 near = next;
             } else {
@@ -626,12 +659,120 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         Ok(found.unwrap_or((x, lap)))
     }
 
+    /// Detect when a jump carried one or more moving states into a diode-clamped dead zone
+    /// above their free-running level, and bisect back to the clamp boundary so the store lands
+    /// at its exact free-running level rather than overshooting.
+    ///
+    /// Returns `(accepted, bisected)` where `bisected` is true if the jump was clamped back.
+    fn guard_clamp_overshoot(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        (x, lap): (&[f64; STATES], &Lap<'a, STATES>),
+        trial: [f64; STATES],
+        next: ([f64; STATES], Lap<'a, STATES>),
+        periods: u32,
+    ) -> Option<(([f64; STATES], Lap<'a, STATES>), bool)> {
+        let round = lap.rounding();
+        let next_round = next.1.rounding();
+        let scale = &lap.sizes[1];
+        let change = |start: &[f64; STATES], end: &[f64; STATES], i: usize| {
+            (end[i] - start[i]).abs() / scale[i]
+        };
+        let mut resting = [false; STATES];
+        let mut min_before = f64::INFINITY;
+        let mut any_resting = false;
+        for i in 0..STATES {
+            let before = change(x, &lap.end, i);
+            let after = change(&next.0, &next.1.end, i);
+            // A diode-clamped dead zone has zero sensitivity (`delta[i] == 0`), unlike an
+            // attracting smooth fixed point whose row has a nonzero restoring slope.
+            let dead_zone = (0..STATES).all(|j| {
+                (next.1.delta[i][j] * (next.1.sizes[1][j] / next.1.sizes[1][i])).abs()
+                    <= 10. * next_round
+            });
+            if dead_zone
+                && before > 100. * round
+                && (trial[i] - x[i]).abs() > 0.
+                && after <= (10. * round).max(1e-4 * before)
+            {
+                resting[i] = true;
+                min_before = min_before.min(before);
+                any_resting = true;
+            }
+        }
+        if !any_resting {
+            return Some((next, false));
+        }
+        // Choose a probe fraction small enough to reject millivolt overshoots while keeping
+        // a genuine smooth equilibrium clearly above floating-point rounding.
+        let eps = (1000. * round / min_before).clamp(1e-7, PROBE);
+        let near = std::array::from_fn(|i| x[i] + (1. - eps) * (trial[i] - x[i]));
+        let near = self.settled(pattern, near, periods.min(2)).ok()?;
+        let mut overshot = [false; STATES];
+        let mut any_overshot = false;
+        for i in 0..STATES {
+            if resting[i] {
+                let before = change(x, &lap.end, i);
+                if change(&near.0, &near.1.end, i) < (0.1 * eps * before).max(10. * round) {
+                    overshot[i] = true;
+                    any_overshot = true;
+                }
+            }
+        }
+        if !any_overshot {
+            return Some((next, false));
+        }
+        // Bisect along `x + t * (trial - x)` to find the last point just before the first
+        // overshot store enters its dead zone.
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0 - eps;
+        for _ in 0..28 {
+            if hi - lo <= 1e-7 {
+                break;
+            }
+            let mid_t = 0.5 * (lo + hi);
+            if mid_t == lo || mid_t == hi {
+                break;
+            }
+            let mid = std::array::from_fn(|i| x[i] + mid_t * (trial[i] - x[i]));
+            let Ok(mid_lap) = self.lap(pattern, mid) else {
+                hi = mid_t;
+                continue;
+            };
+            let stopped = (0..STATES).any(|i| {
+                if !overshot[i] {
+                    return false;
+                }
+                let orig = lap.end[i] - x[i];
+                let d = mid_lap.end[i] - mid[i];
+                let before = orig.abs() / scale[i];
+                d * orig <= 0. || d.abs() / scale[i] <= (0.1 * eps * before).max(10. * round)
+            });
+            if stopped {
+                hi = mid_t;
+            } else {
+                lo = mid_t;
+            }
+        }
+        if lo == 0.0 {
+            return None;
+        }
+        let landed = std::array::from_fn(|i| x[i] + lo * (trial[i] - x[i]));
+        let cand = self.settled(pattern, landed, periods.max(2)).ok()?;
+        let whole = lap.drift(x, lap);
+        if cand.1.drift(&cand.0, lap) > (1. + 1e-6) * whole {
+            return None;
+        }
+        Some((cand, true))
+    }
+
     /// Where a jump from `x` leads after `periods` free ones, if it brings the circuit closer to a
     /// period by the factor `gain`.
     ///
     /// A store that a diode charges stops at a level, and nothing moves it above. A jump beyond
     /// the level finds a periodic state that the circuit does not reach. The change of a state
-    /// that ends there does not fall towards it, so it is looked at just before.
+    /// that ends there does not fall towards it, so it is looked at just before and bisected back
+    /// to the clamp level.
     fn jumped(
         &mut self,
         pattern: &[(Conduction, Time)],
@@ -639,29 +780,31 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         trial: [f64; STATES],
         periods: u32,
         gain: f64,
-    ) -> Option<([f64; STATES], Lap<'a, STATES>)> {
+    ) -> Option<(([f64; STATES], Lap<'a, STATES>), bool)> {
         let next = self.settled(pattern, trial, periods).ok()?;
         let whole = lap.drift(x, lap);
-        if next.1.closure > gain * lap.closure || next.1.drift(&next.0, lap) > gain * whole {
+        let drift_limit = if gain >= 1. {
+            (gain + 1e-9) * whole
+        } else {
+            gain * whole
+        };
+        // For `gain == 1.` (`drifted` leaps), a store charging from `-300 V` through `0 V`
+        // toward `+11.6 V` shrinks `|V|`, which raises relative `closure = |dV| / |V|` even
+        // though the actual change `drift` stays constant or falls; gate on `drift` alone there.
+        if next.1.drift(&next.0, lap) > drift_limit
+            || (gain < 1. && next.1.closure > gain * lap.closure)
+        {
             return None;
         }
-        let change = |start: &[f64; STATES], end: &[f64; STATES], i: usize| {
-            (end[i] - start[i]).abs() / lap.sizes[1][i]
-        };
-        let least = lap.rounding().max(PROBE * whole);
-        let rests = |start: &[f64; STATES], end: &[f64; STATES], i: usize| {
-            let before = change(x, &lap.end, i);
-            0.1 * PROBE * before > least * PROBE && change(start, end, i) < 0.1 * PROBE * before
-        };
-        if (0..STATES).any(|i| rests(&next.0, &next.1.end, i)) {
-            let near = std::array::from_fn(|i| x[i] + (1. - PROBE) * (trial[i] - x[i]));
-            let near = self.settled(pattern, near, periods).ok()?;
-            let both = |i| rests(&next.0, &next.1.end, i) && rests(&near.0, &near.1.end, i);
-            if (0..STATES).any(both) {
-                return None;
-            }
+        let (cand, bisected) =
+            self.guard_clamp_overshoot(pattern, (x, lap), trial, next, periods)?;
+        if !bisected
+            && (cand.1.drift(&cand.0, lap) > drift_limit
+                || (gain < 1. && cand.1.closure > gain * lap.closure))
+        {
+            return None;
         }
-        Some(next)
+        Some((cand, bisected))
     }
 
     /// About where `periods` free periods lead. A charge that only leakage moves changes by the
@@ -671,26 +814,51 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         &mut self,
         pattern: &[(Conduction, Time)],
         start: [f64; STATES],
-        periods: u32,
+        periods: u64,
     ) -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
-        let first = periods.min(WALK);
+        let first = periods.min(u64::from(WALK)) as u32;
         let (mut x, mut lap) = self.settled(pattern, start, first)?;
-        let mut left = periods - first;
+        let mut left = periods - u64::from(first);
         let mut leap = left;
-        while left > 0 {
+        for _ in 0..32 {
+            if left == 0 {
+                break;
+            }
             leap = leap.min(left);
-            if leap > PASSING {
-                let trial = std::array::from_fn(|i| x[i] + f64::from(leap) * (lap.end[i] - x[i]));
-                if let Some(next) = self.jumped(pattern, (&x, &lap), trial, PASSING, 1.) {
+            if leap > u64::from(PASSING) {
+                let round = lap.rounding();
+                let drifting: [bool; STATES] = std::array::from_fn(|i| {
+                    let row_zero = (0..STATES).all(|j| {
+                        (lap.delta[i][j] * (lap.sizes[1][j] / lap.sizes[1][i])).abs() <= 10. * round
+                    });
+                    let moves = (lap.end[i] - x[i]).abs() / lap.sizes[1][i] > 10. * round;
+                    row_zero && moves
+                });
+                let any_drifting = drifting.iter().any(|&d| d);
+                let trial = std::array::from_fn(|i| {
+                    if !any_drifting || drifting[i] {
+                        x[i] + (leap as f64) * (lap.end[i] - x[i])
+                    } else {
+                        lap.end[i]
+                    }
+                });
+                if let Some((next, bisected)) = self.jumped(pattern, (&x, &lap), trial, PASSING, 1.)
+                {
                     (x, lap) = next;
+                    if bisected {
+                        break;
+                    }
                     left -= leap;
                 } else {
                     leap /= 4;
                 }
             } else {
-                let walk = left.min(WALK);
+                let walk = left.min(u64::from(WALK)) as u32;
                 (x, lap) = self.settled(pattern, lap.end, walk)?;
-                left -= walk;
+                left -= u64::from(walk);
+                if left > u64::from(WALK) {
+                    break;
+                }
                 leap = left;
             }
         }

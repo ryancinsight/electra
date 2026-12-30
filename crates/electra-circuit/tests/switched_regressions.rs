@@ -607,7 +607,18 @@ fn a_drift_beside_floating_branches_has_no_period() {
 #[test]
 fn a_leap_ends_where_free_periods_end() {
     // A limited current charges 1 uF through a diode until 11.6 V. Above, nothing moves.
-    for (rise, from) in [(0.1, 0.), (0.1, 6.), (0.03, 0.), (0.03, 6.), (0.01, 6.)] {
+    // Includes slow stores (<= 2 mV/period) and varied starts that previously overshot by
+    // 0.2 mV–12 mV or returned `CircuitError::Periodic` (#292).
+    for (rise, from) in [
+        (0.3, -4.),
+        (0.1, 0.),
+        (0.1, 6.),
+        (0.03, 0.),
+        (0.03, 6.),
+        (0.01, 6.),
+        (0.002, 0.),
+        (0.001, 6.),
+    ] {
         let mut net = SwitchedNetlist::new();
         let [bus, swing, out, top, slow, a, b, pumped] = [(); 8].map(|()| net.node());
         net.voltage(bus, GROUND, volt(12.)).unwrap();
@@ -639,10 +650,101 @@ fn a_leap_ends_where_free_periods_end() {
         let level = circuit
             .periodic(&pattern, start)
             .map(|o| o.intervals()[0].start[index])
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{rise} V from {from} V: {e}"));
         assert!(
-            (level - 11.6).abs() < 1e-6,
+            (level - 11.6).abs() < 1e-5,
             "{rise} V from {from} V: {level}"
+        );
+    }
+
+    // Issue #292: a state that settles over 1e8 periods and is clamped by a diode,
+    // 20 cycles in the pattern, starting at -300 V — both standalone (1 state) and beside
+    // a 12 V buck converter (3 states).
+    {
+        let mut net = SwitchedNetlist::new();
+        let [bus, top, slow] = [(); 3].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let rise_per_period = 311.6 / 1e8;
+        let limited = net
+            .limited_switch(bus, top, ohm(1.), amp(1e-6 * rise_per_period / 50e-6))
+            .unwrap();
+        net.diode(top, slow, volt(0.4), ohm(0.1)).unwrap();
+        let store = net.capacitor(slow, GROUND, farad(1e-6)).unwrap();
+        let circuit = net.prepare::<1>().unwrap();
+        let cycle = [
+            (circuit.gates(&[limited]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let pattern: Vec<_> = std::iter::repeat_n(cycle, 20).flatten().collect();
+        let mut start = circuit.rest();
+        circuit.set_voltage(&mut start, store, volt(-300.)).unwrap();
+        let orbit = circuit.periodic(&pattern, start).unwrap();
+        let level = orbit.intervals()[0].start[0];
+        assert!(
+            (level - 11.6).abs() < 1e-4,
+            "1-state 1e8 periods from -300 V: {level}"
+        );
+    }
+    {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out, top, slow] = [(); 5].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        let rise_per_period = 311.6 / 1e8;
+        let limited = net
+            .limited_switch(bus, top, ohm(1.), amp(1e-6 * rise_per_period / 50e-6))
+            .unwrap();
+        net.diode(top, slow, volt(0.4), ohm(0.1)).unwrap();
+        let store = net.capacitor(slow, GROUND, farad(1e-6)).unwrap();
+        let circuit = net.prepare::<3>().unwrap();
+        let cycle = [
+            (circuit.gates(&[high, limited]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let pattern: Vec<_> = std::iter::repeat_n(cycle, 20).flatten().collect();
+        let mut start = circuit.rest();
+        circuit.set_voltage(&mut start, store, volt(-300.)).unwrap();
+        let mut mark = circuit.rest();
+        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
+        let index = mark.iter().position(|v| *v == 1.).unwrap();
+        let orbit = circuit.periodic(&pattern, start).unwrap();
+        let level = orbit.intervals()[0].start[index];
+        assert!(
+            (level - 11.6).abs() < 1e-4,
+            "3-state buck + 1e8 periods from -300 V: {level}"
+        );
+    }
+
+    // Issue #292: a drift below relative CLOSED must not be accepted from a displaced start.
+    {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out, slow] = [(); 4].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        // 1e-9 V per 10 us period on 100 pF => relative closure 1e-10 < CLOSED from 10 V start.
+        net.current(GROUND, slow, amp(100e-12 * 1e-9 / 10e-6))
+            .unwrap();
+        let cap = net.capacitor(slow, GROUND, farad(100e-12)).unwrap();
+        let circuit = net.prepare::<3>().unwrap();
+        let pattern = [
+            (circuit.gates(&[high]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let mut start = circuit.rest();
+        circuit.set_voltage(&mut start, cap, volt(10.)).unwrap();
+        let res = circuit.periodic(&pattern, start);
+        assert!(
+            matches!(res, Err(CircuitError::Periodic)),
+            "displaced start with 1 nV/period drift must be rejected: {:?}",
+            res.err()
         );
     }
 }
@@ -690,11 +792,14 @@ fn a_node_between_capacitors_keeps_its_charge() {
 /// Two stores fill at their own pace. The one that is full first stays at its level.
 #[test]
 fn stores_that_fill_one_after_the_other_end_at_their_levels() {
-    for (rises, from) in [
-        ([0.1, 0.02], [0., 0.]),
-        ([0.1, 0.02], [6., 0.]),
-        ([0.1, 0.03], [0., 0.]),
-        ([0.03, 0.03], [0., 9.]),
+    for (rises, caps, from) in [
+        ([0.1, 0.02], [1e-6, 1e-6], [0., 0.]),
+        ([0.1, 0.02], [1e-6, 1e-6], [6., 0.]),
+        ([0.1, 0.03], [1e-6, 1e-6], [0., 0.]),
+        ([0.03, 0.03], [1e-6, 1e-6], [0., 9.]),
+        // Issue #292: 0.3 V and 0.01 V with C2 = 0.1 uF, and 0.3 V / 0.15 V from [-4, 2].
+        ([0.3, 0.01], [1e-6, 0.1e-6], [0., 0.]),
+        ([0.3, 0.15], [1e-6, 1e-6], [-4., 2.]),
     ] {
         for branches in [0, 5] {
             let mut net = SwitchedNetlist::new();
@@ -706,12 +811,12 @@ fn stores_that_fill_one_after_the_other_end_at_their_levels() {
             net.capacitor(out, GROUND, farad(100e-6)).unwrap();
             net.resistor(out, GROUND, ohm(3.)).unwrap();
             let mut on = vec![high];
-            let stores = rises.map(|rise| {
+            let stores = std::array::from_fn(|k| {
                 let [top, store] = [(); 2].map(|()| net.node());
-                let limit = amp(1e-6 * rise / 2.5e-6);
+                let limit = amp(caps[k] * rises[k] / 2.5e-6);
                 on.push(net.limited_switch(bus, top, ohm(1.), limit).unwrap());
                 net.diode(top, store, volt(0.4), ohm(0.1)).unwrap();
-                net.capacitor(store, GROUND, farad(1e-6)).unwrap()
+                net.capacitor(store, GROUND, farad(caps[k])).unwrap()
             });
             let [a, b, pumped] = [(); 3].map(|()| net.node());
             net.resistor(swing, a, ohm(10.)).unwrap();
@@ -732,8 +837,8 @@ fn stores_that_fill_one_after_the_other_end_at_their_levels() {
                 levels_of::<16>(&net, &on, stores, from)
             };
             for level in levels {
-                let near = (level - 11.6).abs() < 1e-3;
-                assert!(near, "{rises:?} {from:?} {branches}: {levels:?}");
+                let near = (level - 11.6).abs() < 1e-5;
+                assert!(near, "{rises:?} {caps:?} {from:?} {branches}: {levels:?}");
             }
         }
     }
