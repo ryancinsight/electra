@@ -78,7 +78,7 @@ pub struct SmallSignal<'c, 'm> {
     pub(crate) nodes: usize,
     /// Voltage-defined branch of each part that has one.
     pub(crate) branches: Vec<Option<usize>>,
-    sources: Vec<Complex64>,
+    pub(super) sources: Vec<Complex64>,
 }
 
 /// Slopes of the currents and charges of devices at an operating point.
