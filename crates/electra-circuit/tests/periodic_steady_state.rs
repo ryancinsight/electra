@@ -344,3 +344,57 @@ fn a_switch_that_forgets_everything_has_a_state() {
     }
     assert!(found.is_stable && found.floquet_multipliers[0].norm() < 1e-9);
 }
+
+#[test]
+fn issue_316_switched_bridge_converges_across_sample_counts() {
+    // Switched bridge at 2 MHz (500 ns period) with behavioral channels, voltage-dependent
+    // diode junction capacitance, 0.6 ns PWL gate edges, and 1-2 nH stray inductance.
+    let deck = "\
+* 2 MHz behavioral switched half-bridge with stray inductance and junction charge
+VBUS vbus 0 12
+VG1 g1 0 PWL(0 0 10n 0 10.6n 5 240n 5 240.6n 0 500n 0)
+VG2 g2 0 PWL(0 0 260n 0 260.6n 5 490n 5 490.6n 0 500n 0)
+Lbus vbus drain1 1.5n
+Lgnd src2 0 1.2n
+Rsnub1 drain1 sw 100
+Rsnub2 sw src2 100
+B1 drain1 sw I=V(drain1,sw)*(1e-4 + 0.5*(1 + tanh((V(g1)-2.5)/0.3)))
+B2 sw src2 I=V(sw,src2)*(1e-4 + 0.5*(1 + tanh((V(g2)-2.5)/0.3)))
+D1 sw drain1 DM
+D2 src2 sw DM
+Lout sw out 1u
+Cout out 0 100n
+Rload out 0 10
+.model DM D(IS=1e-11 N=1.4 CJO=5p VJ=0.7 M=0.5 TT=2n)
+.end
+";
+    let accuracy = TransientAccuracy {
+        relative: Dimensionless::from_base(1e-3),
+        voltage_absolute: ElectricPotential::from_base(1e-3),
+        current_absolute: electra_circuit::ElectricCurrent::from_base(1e-6),
+    };
+    let mut dc_outs = Vec::new();
+    for samples_per_period in [32, 48, 64, 80, 100] {
+        let spec = ShootingSpec {
+            period: Time::from_base(500e-9),
+            samples_per_period,
+            pre_cycles: 3,
+            max_iterations: 200,
+            tolerance: Dimensionless::from_base(1e-6),
+        };
+        let parsed = parse_nonlinear(deck).unwrap();
+        let res = parsed
+            .shooting_pss(&spec, NewtonOptions::default(), accuracy)
+            .unwrap_or_else(|e| panic!("samples_per_period={samples_per_period} failed: {e}"));
+        assert!(res.is_stable, "samples={samples_per_period} unstable");
+        let dc_out = harmonic(&wave(&res, "out"), 0).re;
+        dc_outs.push((samples_per_period, dc_out));
+    }
+    let ref_dc = dc_outs[0].1;
+    for (n, dc) in &dc_outs {
+        assert!(
+            (dc - ref_dc).abs() < 2e-2,
+            "samples={n}: dc={dc} vs ref={ref_dc} (all={dc_outs:?})"
+        );
+    }
+}
