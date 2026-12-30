@@ -1,6 +1,6 @@
 use super::{
     parameters::{
-        CompiledParam, RawParameter, compile_block_params, declare_raw, identifier,
+        CompiledParam, Operand, RawParameter, compile_block_params, declare_raw, identifier,
         parse_param_assignments,
     },
     source::{Deck, Loc, Span},
@@ -132,16 +132,23 @@ impl<'a> Definitions<'a> {
                 d.blocks[scope].cards.push(span);
             }
         }
-        for block in &mut d.blocks {
-            let (params, eval_order) = compile_block_params(&block.raw_params, deck)?;
-            block.params = params;
-            block.eval_order = eval_order;
+        for (index, block) in d.blocks.iter_mut().enumerate() {
+            let params = compile_block_params(&block.raw_params, deck)?;
+            if index == 0 {
+                d.measures = requests
+                    .measurements(|tok, unit| {
+                        let operand = Operand::bind_unit(tok, unit, &params.compiled)?;
+                        Ok(operand.eval_dim(&params.defaults)?.value)
+                    })
+                    .map_err(|(span, message)| deck.error(span.at, message))?;
+            }
+            block.params = params.compiled;
+            block.eval_order = params.eval_order;
         }
         d.sweep = requests.sweep;
         d.tran = requests
             .transient()
             .map_err(|(span, message)| deck.error(span.at, message))?;
-        d.measures = requests.measures;
         Ok(d)
     }
 }

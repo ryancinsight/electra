@@ -38,6 +38,14 @@ impl TranSignal {
         matches!(self, Self::Current(_))
     }
 
+    fn dimension(&self) -> MeasureDim {
+        if self.is_current() {
+            MeasureDim::Current
+        } else {
+            MeasureDim::Voltage
+        }
+    }
+
     /// Canonical SPICE-style signal text for diagnostics.
     #[must_use]
     pub fn display_name(&self) -> String {
@@ -321,13 +329,7 @@ impl TranMeasure {
             | MeasureKind::Min { signal, .. }
             | MeasureKind::Pp { signal, .. }
             | MeasureKind::Avg { signal, .. }
-            | MeasureKind::Rms { signal, .. } => {
-                if signal.is_current() {
-                    MeasureDim::Current
-                } else {
-                    MeasureDim::Voltage
-                }
-            }
+            | MeasureKind::Rms { signal, .. } => signal.dimension(),
         }
     }
 }
@@ -685,7 +687,7 @@ fn windowed(
 }
 
 /// Normalize whitespace around `=` and inside `V(a, b)` / `I(a)` tokens.
-fn tokenize_meas(text: &str) -> Vec<String> {
+fn tokenize_meas(text: &str) -> Result<Vec<String>, String> {
     let mut compact = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut in_paren = false;
@@ -725,7 +727,9 @@ fn tokenize_meas(text: &str) -> Vec<String> {
         compact.push(c);
         i += 1;
     }
-    compact.split_whitespace().map(str::to_owned).collect()
+    let mut fields = Vec::new();
+    crate::netlist::split_brace_fields_into(&compact, &mut fields)?;
+    Ok(fields.into_iter().map(str::to_owned).collect())
 }
 
 fn parse_signal(token: &str) -> Result<TranSignal, String> {
@@ -783,19 +787,19 @@ fn parse_edge_count(kind: &str, raw: &str) -> Result<CrossingEdge, String> {
 
 fn parse_crossing_clause(
     tokens: &[String],
-    eval_number: &impl Fn(&str) -> Result<f64, String>,
+    eval_number: &impl Fn(&str, MeasureDim) -> Result<f64, String>,
     stop_on_targ: bool,
 ) -> Result<(CrossingSpec, usize), String> {
     let Some(first) = tokens.first() else {
         return Err("missing signal in crossing clause".into());
     };
     let mut idx = 1usize;
-    let (signal, mut target) = if let Some((sig, rhs)) = first.split_once('=') {
-        let val = eval_number(rhs)?;
-        (parse_signal(sig)?, Some(val))
-    } else {
-        (parse_signal(first)?, None)
-    };
+    let (sig, rhs) = first
+        .split_once('=')
+        .map_or((first.as_str(), None), |(sig, rhs)| (sig, Some(rhs)));
+    let signal = parse_signal(sig)?;
+    let threshold = |value: &str| eval_number(value, signal.dimension());
+    let mut target = rhs.map(threshold).transpose()?;
     let mut edge = CrossingEdge::Cross(1);
     let mut td = None;
     while idx < tokens.len() {
@@ -807,11 +811,11 @@ fn parse_crossing_clause(
             return Err(format!("unexpected token '{tok}' in crossing clause"));
         };
         match key.to_ascii_lowercase().as_str() {
-            "val" => target = Some(eval_number(val)?),
+            "val" => target = Some(threshold(val)?),
             "rise" => edge = parse_edge_count("rise", val)?,
             "fall" => edge = parse_edge_count("fall", val)?,
             "cross" => edge = parse_edge_count("cross", val)?,
-            "td" => td = Some(Time::from_base(eval_number(val)?)),
+            "td" => td = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
             _ => return Err(format!("unsupported crossing qualifier '{key}'")),
         }
         idx += 1;
@@ -839,9 +843,9 @@ fn parse_crossing_clause(
 /// Parse the argument text after `.meas` / `.measure` (or `meas` / `measure` inside `.control`).
 pub(crate) fn parse_meas_tran(
     rest: &str,
-    eval_number: impl Fn(&str) -> Result<f64, String>,
+    eval_number: impl Fn(&str, MeasureDim) -> Result<f64, String>,
 ) -> Result<TranMeasure, String> {
-    let tokens = tokenize_meas(rest);
+    let tokens = tokenize_meas(rest)?;
     if tokens.len() < 3 {
         return Err("expected .meas tran <name> <when|trig|max|min|pp|avg|rms> ...".into());
     }
@@ -889,8 +893,8 @@ pub(crate) fn parse_meas_tran(
                     return Err(format!("{name}: unexpected token '{tok}'"));
                 };
                 match key.to_ascii_lowercase().as_str() {
-                    "from" => from = Some(Time::from_base(eval_number(val)?)),
-                    "to" => to = Some(Time::from_base(eval_number(val)?)),
+                    "from" => from = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
+                    "to" => to = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
                     _ => return Err(format!("{name}: unsupported window qualifier '{key}'")),
                 }
             }

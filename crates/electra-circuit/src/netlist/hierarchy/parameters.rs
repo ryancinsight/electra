@@ -158,12 +158,18 @@ fn is_param_expr(raw: &str) -> bool {
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
 }
 
-/// Resolve all parameter declarations of a block (handling forward references, cycle
-/// detection, and bind-time dimensional checking) and return `(compiled_params, eval_order)`.
+pub(super) struct BlockParams<'a> {
+    pub compiled: Vec<CompiledParam<'a>>,
+    pub eval_order: Vec<usize>,
+    pub defaults: Vec<DimValue>,
+}
+
+/// Resolve all parameter declarations of a block, checking dimensions and evaluating
+/// defaults in dependency order. Root defaults are also the values seen by measurements.
 pub(super) fn compile_block_params<'a>(
     raw_params: &[RawParameter<'a>],
     deck: &Deck,
-) -> Result<(Vec<CompiledParam<'a>>, Vec<usize>), FileError> {
+) -> Result<BlockParams<'a>, FileError> {
     let n = raw_params.len();
     let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
     let mut compiled: Vec<Option<CompiledParam<'a>>> = vec![None; n];
@@ -276,7 +282,11 @@ pub(super) fn compile_block_params<'a>(
         probe_env[idx] = val;
     }
 
-    Ok((compiled, eval_order))
+    Ok(BlockParams {
+        compiled,
+        eval_order,
+        defaults: probe_env,
+    })
 }
 
 #[derive(Clone, Debug)]

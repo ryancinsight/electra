@@ -87,7 +87,9 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         circuit.sweep = Some(control::parse_card(&circuit, line, card)?);
     }
     circuit.tran = tran;
-    circuit.measures = requests.measures;
+    circuit.measures = requests
+        .measurements(|tok, unit| unit.number(tok))
+        .map_err(|((line, _), message)| ParseError::new(line, message))?;
     circuit.title = title.map(Into::into);
     Ok(circuit)
 }

@@ -1099,26 +1099,17 @@ impl NonlinearDeck {
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
             } else if request("meas") || request("measure") {
-                let meas = crate::analysis::tran::parse_meas_tran(rest, |tok| {
-                    params.eval_token(tok).or_else(|e| {
-                        [
-                            super::value::Unit::Second,
-                            super::value::Unit::Volt,
-                            super::value::Unit::Ampere,
-                        ]
-                        .into_iter()
-                        .find_map(|u| u.number(tok).ok())
-                        .ok_or(e)
-                    })
+                super::control::push_measure(&mut measures, rest, |tok, unit| {
+                    // The general expression reader discards unit suffixes. Check literals
+                    // here, while keeping support for bare parameter names and arithmetic.
+                    let number = tok.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    if number.parse::<f64>().is_ok() {
+                        unit.number(tok)
+                    } else {
+                        params.eval_token(tok)
+                    }
                 })
                 .map_err(err)?;
-                if measures
-                    .iter()
-                    .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
-                {
-                    return Err(err(format!("duplicate measurement name '{}'", meas.name)));
-                }
-                measures.push(meas);
             } else if inside {
                 return Err(err(format!("unsupported .control command '{word}'")));
             } else if is(".ic") {

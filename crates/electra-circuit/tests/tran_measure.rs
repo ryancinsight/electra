@@ -185,3 +185,109 @@ fn missing_signals_no_crossings_and_bad_syntax_fail_loudly() {
             .is_err()
     );
 }
+
+#[test]
+fn linear_measurements_bind_root_parameters_after_collecting_declarations() {
+    let deck = "\
+V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)
+R1 in 0 1k
+.tran 100n 5u
+.meas tran half when v(in) = {vth} rise=1 td={start}
+.control
+measure tran top max v(in) from={start} to={stop / 2}
+.endc
+.param vth=2.5V start=0s stop=5us
+.end
+";
+    let circuit = parse(deck).unwrap();
+    let run = circuit.transient().unwrap();
+    let results = run.measure_all(circuit.tran_measures()).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!((results[0].value.into_base() - 0.5e-6).abs() < 1e-12);
+    assert!((results[1].value.into_base() - 5.0).abs() < 1e-10);
+    for bad in ["{stop}", "{missing}"] {
+        let err = parse(&deck.replace("{vth}", bad)).unwrap_err();
+        assert_eq!(err.line, 4, "{err}");
+    }
+}
+
+#[test]
+fn both_readers_check_measurement_units_at_each_position() {
+    let deck = |clause: &str| {
+        format!("V1 in 0 1\nR1 in 0 1k\n.tran 1u 20u\n.meas tran m {clause}\n.end\n")
+    };
+    for clause in [
+        "when v(in)=2s",
+        "when v(in, 0) val=1mA",
+        "when i(V1)=-2mV",
+        "when v(in)=2V td=1V",
+        "trig v(in) val=2A targ i(V1) val=1mA",
+        "trig v(in) val=2V targ i(V1) val=1s",
+        "avg v(in) from=1V",
+        "rms i(V1) to=2A",
+    ] {
+        let text = deck(clause);
+        assert!(parse(&text).is_err(), "linear accepted {clause}");
+        assert!(
+            parse_nonlinear(&text).is_err(),
+            "nonlinear accepted {clause}"
+        );
+    }
+    for clause in [
+        "when v(in, 0)=2mV td=1us",
+        "trig v(in) val=2V targ i(V1) val=-1mA",
+        "avg i(V1) from=1u to=2us",
+    ] {
+        let text = deck(clause);
+        parse(&text).unwrap();
+        parse_nonlinear(&text).unwrap();
+    }
+}
+
+#[test]
+fn tran_command_prints_typed_results_and_reports_failed_measurements() {
+    let path = std::env::temp_dir().join(format!("electra-meas-{}.cir", std::process::id()));
+    let run = |extra: &str, threshold: &str| {
+        let deck = format!(
+            "\
+V1 in 0 PULSE(0 5 0 1u 1u 10u 20u)
+R1 in 0 1k
+{extra}
+.tran 100n 5u
+.meas tran half when v(in)={threshold} rise=1
+.meas tran top max v(in)
+.meas tran low min i(V1)
+.end
+"
+        );
+        std::fs::write(&path, deck).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_electra"))
+            .arg("tran")
+            .arg(&path)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        output
+    };
+    for extra in ["", ".temp 27"] {
+        let output = run(extra, "2.5V");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let rows: Vec<_> = stdout.lines().filter(|s| s.starts_with("meas ")).collect();
+        assert_eq!(
+            rows,
+            [
+                "meas half = 5.000000000e-7 s",
+                "meas top = 5.000000000e0 V",
+                "meas low = -5.000000000e-3 A",
+            ]
+        );
+        let failed = run(extra, "6V");
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("half"));
+    }
+}

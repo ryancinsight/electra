@@ -39,6 +39,8 @@ Use `electra op FILE` for nominal bias and `electra dc FILE` with one `.dc SOURC
 
 Use `electra tran FILE` with one `.tran TSTEP TSTOP [TSTART [TMAX]]` directive to follow the circuit over time. The solver controls its error and does not depend on the print step. [Method, start and limits](docs/linear-transient.md)
 
+Add `.meas tran half when v(out)=2.5V rise=1` to report the first rising crossing after the samples. A window such as `.meas tran mean avg v(out) from=1us to=2us` reports the average voltage. The output lists each name, value and unit in deck order. A missing signal, crossing or window stops the command with the measurement name before it writes the waveform.
+
 The Rust API accepts a typed voltage or current range through `Circuit::sweep_source`. Use `Circuit::dc_sweep` for a deck-defined range. Each call to `next_point` returns the excitation and borrows the voltages, device currents and residual data for that point. Copy any traces you want to retain before advancing. See the [verification and performance measurements](docs/dc-transfer.md).
 
 The CLI reports node voltages, signed device currents and the maximum checked original-node KCL imbalance. It uses the built-in sparse direct solver unless you select another one. `--atol-amps`, `--atol-volts` and `--rtol` after the filename set the checks and default to 1e−12 A, 1e−12 V and 1e−10. [Method, accuracy and limits](docs/sparse-direct.md)

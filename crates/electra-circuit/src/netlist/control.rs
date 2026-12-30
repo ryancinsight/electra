@@ -1,21 +1,22 @@
 use super::{ParseError, number::magnitude, value::Unit};
 use crate::{
-    Circuit, Element, LinearSweep, SweepError, SweepRange, TranMeasure, TranSpec,
+    Circuit, Element, LinearSweep, MeasureDim, SweepError, SweepRange, TranMeasure, TranSpec,
     analysis::sweep::SweepPlan, analysis::tran::parse_meas_tran,
 };
 use aequitas::Quantity;
 
 /// Analyses that a deck asks for. `S` tells where a card stands.
-pub(super) struct Requests<S> {
+pub(super) struct Requests<'a, S> {
     pub sweep: Option<S>,
     directive: Option<TranSpec>,
     command: Option<TranSpec>,
-    pub measures: Vec<TranMeasure>,
+    /// A measurement can refer to a parameter declared later in the deck.
+    measures: Vec<(S, &'a str)>,
     /// Last card of a `.control` block that has not ended.
     open: Option<S>,
 }
 
-impl<S: Copy> Requests<S> {
+impl<'a, S: Copy> Requests<'a, S> {
     pub fn new() -> Self {
         Self {
             sweep: None,
@@ -26,30 +27,20 @@ impl<S: Copy> Requests<S> {
         }
     }
 
-    fn push_measure(&mut self, rest: &str) -> Result<bool, String> {
-        let meas = parse_meas_tran(rest, |tok| {
-            magnitude(tok)
-                .or_else(|| {
-                    [Unit::Second, Unit::Volt, Unit::Ampere]
-                        .into_iter()
-                        .find_map(|u| u.number(tok).ok())
-                })
-                .ok_or_else(|| format!("invalid measurement numeric literal '{tok}'"))
-        })?;
-        if self
-            .measures
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
-        {
-            return Err(format!("duplicate measurement name '{}'", meas.name));
+    pub fn measurements(
+        &self,
+        eval: impl Fn(&str, Unit) -> Result<f64, String>,
+    ) -> Result<Vec<TranMeasure>, (S, String)> {
+        let mut out = Vec::with_capacity(self.measures.len());
+        for &(at, rest) in &self.measures {
+            push_measure(&mut out, rest, &eval).map_err(|msg| (at, msg))?;
         }
-        self.measures.push(meas);
-        Ok(true)
+        Ok(out)
     }
 
     /// Read a card that asks for an analysis or belongs to a `.control` block. Returns false
     /// for any other card.
-    pub fn read(&mut self, card: &str, at: S) -> Result<bool, String> {
+    pub fn read(&mut self, card: &'a str, at: S) -> Result<bool, String> {
         let mut words = card.split_whitespace();
         let word = words.next().unwrap_or("");
         let is = |name: &str| word.eq_ignore_ascii_case(name);
@@ -75,7 +66,8 @@ impl<S: Copy> Requests<S> {
                 );
             }
             if is("meas") || is("measure") {
-                return self.push_measure(rest);
+                self.measures.push((at, rest));
+                return Ok(true);
             }
             return Err(format!(
                 "unsupported control command '{word}': only tran and meas are supported"
@@ -89,7 +81,8 @@ impl<S: Copy> Requests<S> {
             return once(self.directive.replace(spec).is_none(), ".tran directive");
         }
         if is(".meas") || is(".measure") {
-            return self.push_measure(rest);
+            self.measures.push((at, rest));
+            return Ok(true);
         }
         if !is(".op") && !is(".control") {
             return Ok(false);
@@ -112,6 +105,29 @@ impl<S: Copy> Requests<S> {
             None => Ok(self.command.or(self.directive)),
         }
     }
+}
+
+pub(super) fn push_measure(
+    measures: &mut Vec<TranMeasure>,
+    rest: &str,
+    eval: impl Fn(&str, Unit) -> Result<f64, String>,
+) -> Result<(), String> {
+    let meas = parse_meas_tran(rest, |tok, dim| {
+        let unit = match dim {
+            MeasureDim::Time => Unit::Second,
+            MeasureDim::Voltage => Unit::Volt,
+            MeasureDim::Current => Unit::Ampere,
+        };
+        eval(tok, unit)
+    })?;
+    if measures
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
+    {
+        return Err(format!("duplicate measurement name '{}'", meas.name));
+    }
+    measures.push(meas);
+    Ok(())
 }
 
 /// Parse the values after a `.tran` head (or a `tran` control command)

@@ -3,8 +3,8 @@ mod cli;
 use cli::{Mode, Request, Solver};
 use electra_circuit::nonlinear::InputNoise;
 use electra_circuit::{
-    DcRawPoint, DcResult, ElectricCurrent, ElectricPotential, RawFile, SourceValue, Transient,
-    direct::SparseLu,
+    DcRawPoint, DcResult, ElectricCurrent, ElectricPotential, MeasureValue, MeasuredValue, RawFile,
+    SourceValue, Transient, direct::SparseLu,
 };
 use std::{
     env,
@@ -50,7 +50,11 @@ fn write_direct(out: &mut impl Write, result: &electra_circuit::MnaPoint<'_>) ->
     write_mna(out, result, format_args!("sparse LU"))
 }
 
-fn write_transient(out: &mut impl Write, run: &Transient) -> io::Result<()> {
+fn write_transient(
+    out: &mut impl Write,
+    run: &Transient,
+    measurements: &[MeasuredValue],
+) -> io::Result<()> {
     writeln!(
         out,
         "# transient: {} samples, step {:.9e} s",
@@ -67,6 +71,19 @@ fn write_transient(out: &mut impl Write, run: &Transient) -> io::Result<()> {
             let amperes = amperes.into_base();
             writeln!(out, "t = {t:.9e} s; I({name}) = {amperes:.9e} A")?;
         }
+    }
+    for measured in measurements {
+        let unit = match measured.value {
+            MeasureValue::Time(_) => "s",
+            MeasureValue::Voltage(_) => "V",
+            MeasureValue::Current(_) => "A",
+        };
+        writeln!(
+            out,
+            "meas {} = {:.9e} {unit}",
+            measured.name,
+            measured.value.into_base()
+        )?;
     }
     Ok(())
 }
@@ -280,8 +297,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Tran => {
                 let accuracy = settings.accuracy()?;
                 let tran = deck.transient(opts, accuracy)?;
+                let measured = tran.measure_all(deck.tran_measures())?;
                 raw.write(|| RawFile::from_transient(title, &tran))?;
-                write_transient(&mut out, &tran)?;
+                write_transient(&mut out, &tran, &measured)?;
             }
             Mode::Pz => {
                 let pz = deck.run_pole_zero(opts)?;
@@ -301,8 +319,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Ac | Mode::Pz | Mode::Noise => unreachable!(),
         Mode::Tran => {
             let tran = circuit.transient_within(settings.accuracy()?)?;
+            let measured = tran.measure_all(circuit.tran_measures())?;
             raw.write(|| RawFile::from_transient(title, &tran))?;
-            write_transient(&mut out, &tran)?;
+            write_transient(&mut out, &tran, &measured)?;
         }
         Mode::OperatingPoint => match settings.select(circuit.requires_mna())? {
             Solver::Reduced(options) => {
