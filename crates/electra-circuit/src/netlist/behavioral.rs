@@ -97,12 +97,26 @@ impl Tape {
     }
 
     /// Run operations. `None` if one of them has no finite value.
-    fn run(&mut self, ops: &[Op], volts: &[f64], currents: &[f64], time: f64) -> Option<f64> {
+    ///
+    /// When `periodic` is `Some(out)`, records `(op_index, arg, depends_on_controls)` for each
+    /// executed periodic unary function (`sin`, `cos`, `tan`).
+    fn run(
+        &mut self,
+        ops: &[Op],
+        volts: &[f64],
+        currents: &[f64],
+        time: f64,
+        mut periodic: Option<&mut Vec<(usize, f64, bool)>>,
+    ) -> Option<f64> {
+        if let Some(out) = periodic.as_deref_mut() {
+            out.clear();
+        }
         let controls = volts.len() + currents.len();
         self.stack.clear();
         self.links.clear();
         let mut at = 0;
         while let Some(op) = ops.get(at) {
+            let op_index = at;
             at += 1;
             match *op {
                 Op::Const(value) => self.stack.push((value, FLAT)),
@@ -115,6 +129,11 @@ impl Tape {
                 }
                 Op::Unary(function) => {
                     let (x, place) = self.pop();
+                    if function.is_periodic()
+                        && let Some(out) = periodic.as_deref_mut()
+                    {
+                        out.push((op_index, x, place != FLAT));
+                    }
                     let (value, slope) = function.apply(x)?;
                     self.link(controls, value, [place, FLAT], [slope, 0.]);
                 }
@@ -248,6 +267,8 @@ pub struct BehavioralExpr {
     current_names: Vec<String>,
     /// Whether the expression references simulation `time`.
     uses_time: bool,
+    /// Whether the expression contains a periodic unary function (`sin`, `cos`, `tan`).
+    has_periodic: bool,
 }
 
 impl BehavioralExpr {
@@ -271,11 +292,15 @@ impl BehavioralExpr {
             uses_time: false,
         };
         let ops = expr::parse(source, &mut program)?.ops;
+        let has_periodic = ops
+            .iter()
+            .any(|op| matches!(op, Op::Unary(f) if f.is_periodic()));
         Ok(Self {
             ops,
             node_names: program.names,
             current_names: program.currents,
             uses_time: program.uses_time,
+            has_periodic,
         })
     }
 
@@ -393,6 +418,12 @@ impl BehavioralExpr {
         Some((value, slopes))
     }
 
+    /// Whether this expression contains a periodic unary function (`sin`, `cos`, `tan`).
+    #[must_use]
+    pub(crate) fn has_periodic(&self) -> bool {
+        self.has_periodic
+    }
+
     /// As [`Self::eval_with_grad_controls`], with the memory of an earlier evaluation and the slopes
     /// written in place. On `None` the slopes hold nothing of use.
     pub(crate) fn eval_with_grad_on(
@@ -403,7 +434,23 @@ impl BehavioralExpr {
         slopes: &mut [f64],
     ) -> Option<f64> {
         let (volts, currents) = controls.split_at_checked(self.node_names.len())?;
-        let value = self.run(volts, currents, time, tape)?;
+        let value = self.run_with_periodic(volts, currents, time, tape, None)?;
+        tape.slopes(slopes)?;
+        Some(value)
+    }
+
+    /// As [`Self::eval_with_grad_on`], also recording `(op_index, arg, depends_on_controls)` for
+    /// each executed periodic unary function (`sin`, `cos`, `tan`).
+    pub(crate) fn eval_with_grad_on_periodic(
+        &self,
+        controls: &[f64],
+        time: f64,
+        tape: &mut Tape,
+        slopes: &mut [f64],
+        periodic: &mut Vec<(usize, f64, bool)>,
+    ) -> Option<f64> {
+        let (volts, currents) = controls.split_at_checked(self.node_names.len())?;
+        let value = self.run_with_periodic(volts, currents, time, tape, Some(periodic))?;
         tape.slopes(slopes)?;
         Some(value)
     }
@@ -415,13 +462,24 @@ impl BehavioralExpr {
         time: f64,
         tape: &mut Tape,
     ) -> Option<f64> {
+        self.run_with_periodic(control_volts, branch_currents, time, tape, None)
+    }
+
+    fn run_with_periodic(
+        &self,
+        control_volts: &[f64],
+        branch_currents: &[f64],
+        time: f64,
+        tape: &mut Tape,
+        periodic: Option<&mut Vec<(usize, f64, bool)>>,
+    ) -> Option<f64> {
         if control_volts.len() != self.node_names.len()
             || branch_currents.len() != self.current_names.len()
             || !time.is_finite()
         {
             return None;
         }
-        tape.run(&self.ops, control_volts, branch_currents, time)
+        tape.run(&self.ops, control_volts, branch_currents, time, periodic)
     }
 }
 
@@ -435,6 +493,10 @@ pub enum BehavioralSource {
 }
 
 impl UnaryFn {
+    fn is_periodic(self) -> bool {
+        matches!(self, UnaryFn::Sin | UnaryFn::Cos | UnaryFn::Tan)
+    }
+
     /// Value and slope, if the value is finite.
     fn apply(self, x: f64) -> Option<(f64, f64)> {
         let (value, slope) = match self {
@@ -558,7 +620,7 @@ impl Branch {
         if self.ops.len() > MOST {
             return Err("a behavioral expression has too many operations".into());
         }
-        if constant && let Some(value) = Tape::default().run(&self.ops, &[], &[], 0.0) {
+        if constant && let Some(value) = Tape::default().run(&self.ops, &[], &[], 0.0, None) {
             return Ok(Self::constant(value));
         }
         Ok(self)
