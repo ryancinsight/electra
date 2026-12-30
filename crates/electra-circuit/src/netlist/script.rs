@@ -1705,7 +1705,7 @@ impl<'a> ExprParser<'a> {
         match lower.as_str() {
             "v" | "vm" | "vp" | "vr" | "vi" | "vdb" => {
                 let args = self.read_raw_paren_args()?;
-                let diff = match args.as_slice() {
+                let diff = normalize_zero(match args.as_slice() {
                     [a] => self.lookup.voltage(a)?,
                     [a, b] => self.lookup.voltage(a)? - self.lookup.voltage(b)?,
                     _ => {
@@ -1713,14 +1713,14 @@ impl<'a> ExprParser<'a> {
                             "print: {name}() expects 1 or 2 node names"
                         )));
                     }
-                };
+                });
                 Ok(match lower.as_str() {
                     "v" => diff,
-                    "vm" => Complex64::new(diff.norm(), 0.0),
-                    "vp" => Complex64::new(diff.arg(), 0.0),
+                    "vm" => Complex64::new(diff.re.hypot(diff.im), 0.0),
+                    "vp" => Complex64::new(diff.im.atan2(diff.re), 0.0),
                     "vr" => Complex64::new(diff.re, 0.0),
                     "vi" => Complex64::new(diff.im, 0.0),
-                    "vdb" => Complex64::new(20.0 * diff.norm().log10(), 0.0),
+                    "vdb" => Complex64::new(20.0 * diff.re.hypot(diff.im).log10(), 0.0),
                     _ => unreachable!(),
                 })
             }
@@ -1731,14 +1731,14 @@ impl<'a> ExprParser<'a> {
                         "print: {name}() expects 1 source/branch name"
                     )));
                 };
-                let val = self.lookup.current(branch)?;
+                let val = normalize_zero(self.lookup.current(branch)?);
                 Ok(match lower.as_str() {
                     "i" => val,
-                    "im" => Complex64::new(val.norm(), 0.0),
-                    "ip" => Complex64::new(val.arg(), 0.0),
+                    "im" => Complex64::new(val.re.hypot(val.im), 0.0),
+                    "ip" => Complex64::new(val.im.atan2(val.re), 0.0),
                     "ir" => Complex64::new(val.re, 0.0),
                     "ii" => Complex64::new(val.im, 0.0),
-                    "idb" => Complex64::new(20.0 * val.norm().log10(), 0.0),
+                    "idb" => Complex64::new(20.0 * val.re.hypot(val.im).log10(), 0.0),
                     _ => unreachable!(),
                 })
             }
@@ -1755,14 +1755,14 @@ impl<'a> ExprParser<'a> {
                 let col = c_tok.parse::<usize>().map_err(|_| {
                     ControlError::Runtime(format!("print: invalid port index '{c_tok}'"))
                 })?;
-                let val = self.lookup.sparam(row, col)?;
+                let val = normalize_zero(self.lookup.sparam(row, col)?);
                 Ok(match lower.as_str() {
                     "s" => val,
-                    "sm" => Complex64::new(val.norm(), 0.0),
-                    "sp" => Complex64::new(val.arg(), 0.0),
+                    "sm" => Complex64::new(val.re.hypot(val.im), 0.0),
+                    "sp" => Complex64::new(val.im.atan2(val.re), 0.0),
                     "sr" => Complex64::new(val.re, 0.0),
                     "si" => Complex64::new(val.im, 0.0),
-                    "sdb" => Complex64::new(20.0 * val.norm().log10(), 0.0),
+                    "sdb" => Complex64::new(20.0 * val.re.hypot(val.im).log10(), 0.0),
                     _ => unreachable!(),
                 })
             }

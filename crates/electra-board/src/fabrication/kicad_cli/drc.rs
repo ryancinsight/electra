@@ -133,8 +133,25 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
                             let hex = self.text.get(self.pos..self.pos + 4)?;
                             let code = u32::from_str_radix(hex, 16).ok()?;
                             self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // High UTF-16 surrogate must be followed by `\uXXXX` low surrogate.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let lo_hex = self.text.get(self.pos..self.pos + 4)?;
+                                let lo = u32::from_str_radix(lo_hex, 16).ok()?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return None;
+                                }
+                                self.pos += 4;
+                                let scalar = 0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00));
+                                out.push(char::from_u32(scalar)?);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                // Lone low surrogate is invalid JSON.
+                                return None;
+                            } else {
+                                out.push(char::from_u32(code)?);
                             }
                         }
                         _ => return None,
@@ -248,9 +265,15 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     }
 
     fn as_count(val: &JsonVal) -> Option<usize> {
+        const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0; // 2^53
         match val {
             JsonVal::Array(items) => Some(items.len()),
-            JsonVal::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+            JsonVal::Number(n)
+                if n.is_finite()
+                    && *n >= 0.0
+                    && n.fract() == 0.0
+                    && *n <= MAX_SAFE_INT.min(usize::MAX as f64) =>
+            {
                 Some(*n as usize)
             }
             _ => None,
@@ -404,7 +427,7 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
         let Some(count) = as_count(w_val) else {
             return fail_closed();
         };
-        warnings += count;
+        warnings = warnings.saturating_add(count);
     }
 
     let defect_counts = defect_map

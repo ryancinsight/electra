@@ -26,17 +26,31 @@ fn r12_12_parse_drc_json_scales_linearly_on_large_payload() {
         "200 KB DRC JSON should parse in O(N) time (<200 ms even in debug), took {elapsed:?}"
     );
 
-    // Multi-byte UTF-8 and escape sequences inside strings still parse identically.
-    let utf8_json = r#"{"violations":[{"severity":"error","type":"caf\u00e9_Ω_check","description":"a\"b\\c\nΩ→✓"}],"unconnected_items":[]}"#;
+    // Multi-byte UTF-8, escape sequences, and UTF-16 surrogate pairs inside strings.
+    let utf8_json = r#"{"violations":[{"severity":"error","type":"caf\u00e9_\uD83D\uDE00_Ω_check","description":"a\"b\\c\nΩ→✓"}],"unconnected_items":[]}"#;
     let r2 = parse_drc_json(utf8_json);
     assert_eq!(r2.violations, 1);
     assert_eq!(
         r2.defect_counts,
         vec![DrcDefectCount {
-            kind: "café_Ω_check".into(),
+            kind: "café_😀_Ω_check".into(),
             count: 1,
         }]
     );
+
+    // Lone / unpaired UTF-16 surrogates must fail closed as malformed JSON.
+    for bad_surrogate in [
+        r#"{"violations":[{"severity":"error","type":"\uD800"}],"unconnected_items":[]}"#,
+        r#"{"violations":[{"severity":"error","type":"\uDC00"}],"unconnected_items":[]}"#,
+        r#"{"violations":[{"severity":"error","type":"\uD83D\u0041"}],"unconnected_items":[]}"#,
+    ] {
+        let r_bad = parse_drc_json(bad_surrogate);
+        assert!(
+            !r_bad.passes(),
+            "lone surrogate {bad_surrogate} must fail closed"
+        );
+        assert_eq!(r_bad.defect_counts[0].kind, "drc_json_parse_error");
+    }
 }
 
 /// R12-13: `unconnected_items[]` honors `"severity": "exclusion" | "ignore" | "warning"`.
@@ -108,6 +122,23 @@ fn r12_24_drc_schematic_parity_fails_passes_and_respects_exclusions() {
     assert_eq!(r_excl.schematic_parity, 0);
     assert_eq!(r_excl.warnings, 1);
     assert!(r_excl.passes());
+
+    // Malformed schematic_parity and out-of-range float counts (e.g. 1e300) must fail closed
+    // without integer-overflow panics.
+    for malformed in [
+        r#"{"violations":[],"schematic_parity":"oops"}"#,
+        r#"{"violations":[],"schematic_parity":-1}"#,
+        r#"{"violations":[],"schematic_parity":1.5}"#,
+        r#"{"violations":[],"schematic_parity":1e300}"#,
+        r#"{"violations":[{"severity":"warning","type":"w"}],"warnings":1e300}"#,
+    ] {
+        let r_bad = parse_drc_json(malformed);
+        assert!(
+            !r_bad.passes(),
+            "malformed payload {malformed} must fail closed"
+        );
+        assert_eq!(r_bad.defect_counts[0].kind, "drc_json_parse_error");
+    }
 }
 
 /// R12-14: `fabrication_readiness` does not panic on out-of-bounds `c.fp`, and
@@ -169,46 +200,17 @@ fn r12_14_fabrication_readiness_bounds_and_pad_name_length() {
     assert_eq!(readiness.abstraction_footprints.len(), 2);
 }
 
-/// R12-25: `locate_on_path` rejects directories (and non-executable files on Unix) named like a tool.
+/// R12-25: `locate_on_path` rejects empty names, missing binaries, and directories on PATH.
 #[test]
 fn r12_25_locate_on_path_ignores_directories_and_non_executables() {
-    let dir = std::env::temp_dir().join(format!("electra-r12-25-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let fake_dir = dir.join("electra-fake-tool-dir");
-    std::fs::create_dir_all(&fake_dir).unwrap();
-
-    // Put our temp dir on PATH? We cannot mutate process env safely in parallel tests without
-    // caution, so instead verify the behavior when a directory exists on PATH vs a missing name:
-    // Actually we can test a nonexistent command returns None, and test a real temp dir via
-    // checking `std::env::temp_dir()` isn't on PATH unless set — let's run in a clean child check
-    // OR check `locate_on_path` with a directory directly via a unique command name only if PATH
-    // doesn't interfere. Even simpler: test via `Command` or check that a directory named `sh` in
-    // a prepended dir is skipped in favor of the real executable!
-    let dir_bin = dir.join("bin_with_dir");
-    std::fs::create_dir_all(dir_bin.join("fake_kicad_r12_25")).unwrap();
+    assert!(locate_on_path("").is_none());
+    assert!(locate_on_path("electra_definitely_missing_binary_r12_25").is_none());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let non_exec = dir.join("bin_non_exec");
-        std::fs::create_dir_all(&non_exec).unwrap();
-        let non_exec_file = non_exec.join("fake_kicad_r12_25");
-        std::fs::write(&non_exec_file, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&non_exec_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        let good_bin = dir.join("bin_good");
-        std::fs::create_dir_all(&good_bin).unwrap();
-        let good_file = good_bin.join("fake_kicad_r12_25");
-        std::fs::write(&good_file, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&good_file, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // Since `electra-board` has `#![forbid(unsafe_code)]`, we cannot call `unsafe { set_var }`,
-        // so test `locate_on_path` directly on existing PATH entries (e.g. a directory on PATH like
-        // `.` or verifying `locate_on_path` never returns a directory for any known command).
         if let Some(found) = locate_on_path("sh") {
             assert!(found.is_file(), "located binary must be a regular file");
         }
-        assert!(locate_on_path("electra_definitely_missing_binary_r12_25").is_none());
-        // Verify directory entry inside current PATH cannot match `locate_on_path`:
+        // Verify directory entry inside current PATH cannot match `locate_on_path`.
         if let Some(path_os) = std::env::var_os("PATH") {
             for entry in std::env::split_paths(&path_os) {
                 if let Ok(rd) = std::fs::read_dir(&entry)
@@ -228,5 +230,4 @@ fn r12_25_locate_on_path_ignores_directories_and_non_executables() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

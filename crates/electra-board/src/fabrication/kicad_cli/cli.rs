@@ -285,11 +285,11 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Locate an executable by name on `PATH`.
-#[must_use]
-pub fn locate_on_path(cmd: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+fn locate_in_paths(cmd: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    if cmd.is_empty() {
+        return None;
+    }
+    for dir in std::env::split_paths(path) {
         let direct = dir.join(cmd);
         if is_executable_file(&direct) {
             return Some(direct);
@@ -304,40 +304,77 @@ pub fn locate_on_path(cmd: &str) -> Option<PathBuf> {
     None
 }
 
+/// Locate an executable by name on `PATH`.
+#[must_use]
+pub fn locate_on_path(cmd: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    locate_in_paths(cmd, &path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn r12_25_is_executable_file_rejects_directories_and_non_exec_files() {
+    fn r12_25_is_executable_file_and_locate_in_paths_reject_dirs_and_non_exec() {
         let dir = std::env::temp_dir().join(format!("electra-r12-25-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let subdir = dir.join("kicad-cli");
+        let dir_bin = dir.join("bin_dir");
+        let subdir = dir_bin.join("kicad-cli");
         std::fs::create_dir_all(&subdir).unwrap();
         assert!(
             !is_executable_file(&subdir),
             "directory named kicad-cli must not be treated as an executable"
         );
 
-        let file = dir.join("tool");
-        std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        let non_exec_bin = dir.join("bin_non_exec");
+        std::fs::create_dir_all(&non_exec_bin).unwrap();
+        let non_exec_file = non_exec_bin.join("kicad-cli");
+        std::fs::write(&non_exec_file, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let good_bin = dir.join("bin_good");
+        std::fs::create_dir_all(&good_bin).unwrap();
+        let good_file = good_bin.join("kicad-cli");
+        std::fs::write(&good_file, "#!/bin/sh\nexit 0\n").unwrap();
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&non_exec_file, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            std::fs::set_permissions(&good_file, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                !is_executable_file(&file),
+                !is_executable_file(&non_exec_file),
                 "non-executable file (0644) must not be treated as an executable"
             );
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                is_executable_file(&file),
+                is_executable_file(&good_file),
                 "executable file (0755) must be accepted"
             );
+
+            let only_bad = std::env::join_paths([&dir_bin, &non_exec_bin]).unwrap();
+            assert_eq!(
+                locate_in_paths("kicad-cli", &only_bad),
+                None,
+                "PATH containing only a directory and non-exec file must return None"
+            );
+
+            let with_good = std::env::join_paths([&dir_bin, &non_exec_bin, &good_bin]).unwrap();
+            assert_eq!(
+                locate_in_paths("kicad-cli", &with_good),
+                Some(good_file),
+                "PATH search must skip dir and non-exec file and find the executable"
+            );
+            assert_eq!(locate_in_paths("", &with_good), None);
         }
         #[cfg(not(unix))]
         {
-            assert!(is_executable_file(&file));
+            assert!(is_executable_file(&good_file));
+            let only_dir = std::env::join_paths([&dir_bin]).unwrap();
+            assert_eq!(locate_in_paths("kicad-cli", &only_dir), None);
+            let with_good = std::env::join_paths([&dir_bin, &good_bin]).unwrap();
+            assert_eq!(locate_in_paths("kicad-cli", &with_good), Some(good_file));
+            assert_eq!(locate_in_paths("", &with_good), None);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

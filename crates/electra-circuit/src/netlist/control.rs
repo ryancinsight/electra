@@ -645,28 +645,48 @@ fn tran_spec<'a>(values: impl Iterator<Item = &'a str>) -> Result<TranSpec, Stri
     TranSpec::from_values(&numbers)
 }
 
-pub(super) fn parse_card(
+pub(super) fn parse_card_with(
     circuit: &Circuit,
     line: usize,
     card: &str,
+    eval: impl Fn(&str, Unit) -> Result<f64, String>,
 ) -> Result<SweepPlan, ParseError> {
     let err = |message: String| ParseError::new(line, message);
-    let mut fields = card.split_whitespace().skip(1);
-    let (Some(name), Some(start), Some(stop), Some(step), None) = (
-        fields.next(),
-        fields.next(),
-        fields.next(),
-        fields.next(),
-        fields.next(),
-    ) else {
+    let mut fields = Vec::with_capacity(5);
+    super::split_brace_fields_into(card, &mut fields).map_err(err)?;
+    let [_, name, start_tok, stop_tok, step_tok] = fields[..] else {
         return Err(err("expected .dc SOURCE START STOP STEP".to_owned()));
     };
-    let numbers = [start, stop, step].map(magnitude);
-    let [Some(start), Some(stop), Some(step)] = numbers else {
-        return Err(err(
-            "expected finite sweep values in source units with optional scale factors".to_owned(),
-        ));
+    let index = circuit.source(name).map_err(|e| err(e.to_string()))?;
+    let unit = match circuit.parts[index].element {
+        Element::Voltage { .. } => Unit::Volt,
+        Element::Current { .. } => Unit::Ampere,
+        _ => return Err(err(SweepError::SourceType(name.to_owned()).to_string())),
     };
+    let eval_num = |tok: &str| -> Result<f64, ParseError> {
+        let v = if super::value::strip_outer_braces(tok).is_some() {
+            eval(tok, unit).map_err(err)?
+        } else if let Some(v) = magnitude(tok) {
+            v
+        } else {
+            eval(tok, unit).map_err(|_| {
+                err(
+                    "expected finite sweep values in source units with optional scale factors"
+                        .to_owned(),
+                )
+            })?
+        };
+        if !v.is_finite() {
+            return Err(err(
+                "expected finite sweep values in source units with optional scale factors"
+                    .to_owned(),
+            ));
+        }
+        Ok(v)
+    };
+    let start = eval_num(start_tok)?;
+    let stop = eval_num(stop_tok)?;
+    let step = eval_num(step_tok)?;
     fn range<D>(start: f64, stop: f64, step: f64) -> LinearSweep<D> {
         LinearSweep {
             start: Quantity::from_base(start),
@@ -674,11 +694,10 @@ pub(super) fn parse_card(
             step: Quantity::from_base(step),
         }
     }
-    let index = circuit.source(name).map_err(|e| err(e.to_string()))?;
-    let range = match circuit.parts[index].element {
-        Element::Voltage { .. } => SweepRange::Voltage(range(start, stop, step)),
-        Element::Current { .. } => SweepRange::Current(range(start, stop, step)),
-        _ => return Err(err(SweepError::SourceType(name.to_owned()).to_string())),
+    let range = match unit {
+        Unit::Volt => SweepRange::Voltage(range(start, stop, step)),
+        Unit::Ampere => SweepRange::Current(range(start, stop, step)),
+        _ => unreachable!(),
     };
     circuit
         .plan_at(index, range)
