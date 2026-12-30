@@ -670,3 +670,150 @@ fn finite_inductance_dc_squid_stamp_matches_exact_dc_circulating_current_and_ac_
         );
     }
 }
+
+#[test]
+fn finite_inductance_dc_squid_operating_point_stays_on_near_zero_branch_under_perturbation() {
+    let ic_base = 15e-6;
+    let cj = 20e-15;
+    let rn = 500.0;
+    let l_loop = 120e-12; // beta_L ~ 1.74
+    let phi_ext_frac = 0.25; // Phi_ext = Phi_0 / 4 -> phi_ext = pi / 2
+    let i_bias = 5e-6;
+
+    let mut bad = Vec::new();
+    for k in 0..60 {
+        let ic = ic_base * (1.0 + (k as f64) * 1e-13);
+        let j = JosephsonJunction::new(JosephsonSpec {
+            critical_current: ElectricCurrent::from_base(ic),
+            capacitance: Capacitance::from_base(cj),
+            shunt_resistance: ElectricalImpedance::from_base(rn),
+        })
+        .unwrap();
+        let squid = DcSquid::new(SquidSpec {
+            junction_1: j,
+            junction_2: j,
+            loop_inductance: Inductance::from_base(l_loop),
+            external_flux: MagneticFlux::from_base(phi_ext_frac * flux_quantum().into_base()),
+        })
+        .unwrap();
+        let mut ckt = NonlinearCircuit::new(parse(&format!("Iin 0 a {i_bias:.12e}\n")).unwrap());
+        let handles = squid.stamp(&mut ckt, "SQEX", ["a", "0"]).unwrap();
+        let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
+        let phi1 = dc.voltage(&handles.phase_node).unwrap().into_base();
+        if (phi1 - (-0.042416)).abs() > 1e-3 {
+            bad.push((k, phi1));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "SQUID jumped off near-zero branch in {}/60 cases: {:?}",
+        bad.len(),
+        &bad[..bad.len().min(10)]
+    );
+
+    // Also verify a DC bias sweep on the finite-inductance SQUID stays on the continuous
+    // near-zero phase branch monotonically without jumping fluxon branches.
+    let j_nom = JosephsonJunction::new(JosephsonSpec {
+        critical_current: ElectricCurrent::from_base(ic_base),
+        capacitance: Capacitance::from_base(cj),
+        shunt_resistance: ElectricalImpedance::from_base(rn),
+    })
+    .unwrap();
+    let squid_nom = DcSquid::new(SquidSpec {
+        junction_1: j_nom,
+        junction_2: j_nom,
+        loop_inductance: Inductance::from_base(l_loop),
+        external_flux: MagneticFlux::from_base(phi_ext_frac * flux_quantum().into_base()),
+    })
+    .unwrap();
+    let mut prev_phi1 = f64::NEG_INFINITY;
+    for step in -10..=10 {
+        let ib = (step as f64) * 1.0e-6;
+        let mut ckt = NonlinearCircuit::new(parse(&format!("Iin 0 a {ib:.12e}\n")).unwrap());
+        let handles = squid_nom.stamp(&mut ckt, "SQSW", ["a", "0"]).unwrap();
+        let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
+        let phi1 = dc.voltage(&handles.phase_node).unwrap().into_base();
+        assert!(
+            phi1.abs() < std::f64::consts::FRAC_PI_2,
+            "SQUID bias {ib} A jumped out of near-zero well: phi1={phi1}"
+        );
+        assert!(
+            phi1 > prev_phi1,
+            "SQUID phase non-monotone across bias sweep at {ib} A: prev={prev_phi1}, phi1={phi1}"
+        );
+        prev_phi1 = phi1;
+    }
+
+    // Asymmetric higher-beta_L SQUID under 1e-13 perturbations must also stay on a single branch.
+    let l_high = 300e-12; // beta_L ~ 4.35
+    let mut asym_phis = Vec::new();
+    for k in 0..20 {
+        let scale = 1.0 + (k as f64) * 1e-13;
+        let j1 = JosephsonJunction::new(JosephsonSpec {
+            critical_current: ElectricCurrent::from_base(10e-6 * scale),
+            capacitance: Capacitance::from_base(cj),
+            shunt_resistance: ElectricalImpedance::from_base(rn),
+        })
+        .unwrap();
+        let j2 = JosephsonJunction::new(JosephsonSpec {
+            critical_current: ElectricCurrent::from_base(20e-6 * scale),
+            capacitance: Capacitance::from_base(cj),
+            shunt_resistance: ElectricalImpedance::from_base(rn),
+        })
+        .unwrap();
+        let sq = DcSquid::new(SquidSpec {
+            junction_1: j1,
+            junction_2: j2,
+            loop_inductance: Inductance::from_base(l_high),
+            external_flux: MagneticFlux::from_base(0.2 * flux_quantum().into_base()),
+        })
+        .unwrap();
+        let mut ckt = NonlinearCircuit::new(parse("Iin 0 a 4e-6\n").unwrap());
+        let handles = sq.stamp(&mut ckt, "SQAS", ["a", "0"]).unwrap();
+        let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
+        asym_phis.push(dc.voltage(&handles.phase_node).unwrap().into_base());
+    }
+    let spread = asym_phis.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - asym_phis.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        spread < 1e-9,
+        "asymmetric beta_L=4.35 SQUID jumped branches across 1e-13 perturbations: spread={spread}, phis={asym_phis:?}"
+    );
+}
+
+#[test]
+fn periodic_behavioral_step_limit_allows_time_varying_and_discontinuous_arguments() {
+    use electra_circuit::{BehavioralExpr, TranSpec};
+
+    // 1. Discontinuous piecewise-constant argument inside sin(...) must still cross and converge.
+    let mut ckt = NonlinearCircuit::new(parse("V1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n").unwrap());
+    let expr = BehavioralExpr::parse("1e-4 * sin(if(V(out) > 0.2, 100, 0))").unwrap();
+    ckt.behavioral_current("B1", ["out", "0"], expr).unwrap();
+    let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
+    let v_out = dc.voltage("out").unwrap().into_base();
+    let expected = 0.5 - 500.0 * 1e-4 * 100.0_f64.sin();
+    assert!(
+        (v_out - expected).abs() < 1e-9,
+        "expected {expected}, got {v_out}"
+    );
+
+    // 2. Time-varying periodic argument sin(2*pi*f*time + V(out)) with large phase advance per
+    //    timestep must converge cleanly during transient simulation.
+    let mut tr_ckt = NonlinearCircuit::new(parse("R1 out 0 100\n").unwrap());
+    let tr_expr = BehavioralExpr::parse("1e-3 * sin(6.283185307179586e9 * time + V(out))").unwrap();
+    tr_ckt
+        .behavioral_current("Bt", ["0", "out"], tr_expr)
+        .unwrap();
+    let tr = tr_ckt
+        .transient_with(
+            TranSpec {
+                step: Time::from_base(0.4e-9), // 2.51 rad > MAX_PERIODIC_STEP per step!
+                stop: Time::from_base(2.0e-9),
+                start: Time::from_base(0.0),
+                max_step: Some(Time::from_base(0.4e-9)),
+            },
+            NewtonOptions::default(),
+        )
+        .expect("time-varying periodic behavioral transient must converge");
+    assert!(!tr.samples.is_empty());
+}

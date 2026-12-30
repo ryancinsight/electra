@@ -23,6 +23,10 @@ const STEPS: [f64; 2] = [0.1, 1e-5];
 /// First, largest and least conductance that holds a node, over the largest one of its
 /// linear parts. The least one no longer matters beside the leakage of the devices.
 const HOLDS: [f64; 3] = [10., 1e9, 1e-13];
+/// Maximum change in the argument of a periodic behavioral function (`sin`, `cos`, `tan`)
+/// per Newton iteration, in radians. Kept strictly below `pi / 2` so a single step cannot
+/// jump across a zero-slope extremum into an unstable or distant `2 * pi` branch.
+const MAX_PERIODIC_STEP: f64 = 1.0;
 
 /// Last linearization of a device.
 #[derive(Clone, Copy)]
@@ -61,6 +65,9 @@ struct BehavioralState {
     volts: Vec<f64>,
     current: f64,
     grad: Vec<f64>,
+    /// Arguments `(op_index, arg, depends_on_controls)` of executed periodic ops at `(volts, time)`.
+    periodic_args: Vec<(usize, f64, bool)>,
+    time: f64,
 }
 
 impl BehavioralState {
@@ -69,6 +76,8 @@ impl BehavioralState {
             volts: vec![0.; controls],
             current: 0.,
             grad: vec![0.; controls],
+            periodic_args: Vec::new(),
+            time: 0.,
         }
     }
 }
@@ -136,6 +145,8 @@ impl Clone for Iterate {
             dst.volts.copy_from_slice(&src.volts);
             dst.current = src.current;
             dst.grad.copy_from_slice(&src.grad);
+            dst.periodic_args.clone_from(&src.periodic_args);
+            dst.time = src.time;
         }
     }
 }
@@ -296,6 +307,32 @@ fn stamp<const N: usize, M>(
     }
 }
 
+/// Largest argument jump among matching periodic ops whose argument depends on controls.
+fn max_periodic_delta(old: &[(usize, f64, bool)], new: &[(usize, f64, bool)]) -> f64 {
+    let mut best = 0.0_f64;
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        let (oi, oa, od) = old[i];
+        let (ni, na, nd) = new[j];
+        if oi == ni {
+            if od || nd {
+                let d = (na - oa).abs();
+                if d.is_nan() {
+                    return f64::INFINITY;
+                }
+                best = best.max(d);
+            }
+            i += 1;
+            j += 1;
+        } else if oi < ni {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    best
+}
+
 fn linearize_behaviorals(
     devices: &[PlacedBehavioral],
     states: &mut [BehavioralState],
@@ -304,36 +341,112 @@ fn linearize_behaviorals(
     time: f64,
 ) -> Option<bool> {
     let mut exact = true;
+    let mut old_periodic_buf = Vec::new();
+    let mut new_periodic_buf = Vec::new();
     for (dev, state) in devices.iter().zip(states) {
         let present: Vec<f64> = if warm {
             dev.controls.iter().map(|&n| x.difference(n, 0)).collect()
         } else {
             vec![0.; dev.controls.len()]
         };
+        if !present.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let check_periodic = dev.expr.has_periodic() && !dev.controls.is_empty();
         let mut target = present.clone();
         let mut halvings = 0;
-        let (current, grad) = loop {
-            if let Some(res) = dev.expr.eval_with_grad_controls(&target, time) {
-                break res;
+        let (current, grad) = if !check_periodic {
+            loop {
+                if let Some(res) = dev.expr.eval_with_grad_controls(&target, time) {
+                    break res;
+                }
+                if !warm {
+                    // An expression such as ln(V(a)) has no value at rest. The source then stays
+                    // off until the first solution gives its voltages.
+                    exact = false;
+                    break (0., vec![0.; dev.controls.len()]);
+                }
+                halvings += 1;
+                if halvings > 60 {
+                    return None;
+                }
+                for (t, &old) in target.iter_mut().zip(&state.volts) {
+                    *t = 0.5 * *t + 0.5 * old;
+                }
             }
-            if !warm {
-                // An expression such as ln(V(a)) has no value at rest. The source then stays
-                // off until the first solution gives its voltages.
+        } else if !warm {
+            if let Some(res) =
+                dev.expr
+                    .eval_with_grad_and_periodic(&target, time, &mut new_periodic_buf)
+            {
+                res
+            } else {
+                new_periodic_buf.clear();
                 exact = false;
-                break (0., vec![0.; dev.controls.len()]);
+                (0., vec![0.; dev.controls.len()])
             }
-            halvings += 1;
-            if halvings > 60 {
-                return None;
-            }
-            for (t, &old) in target.iter_mut().zip(&state.volts) {
-                *t = 0.5 * *t + 0.5 * old;
+        } else {
+            let old_args: &[(usize, f64, bool)] = if dev.expr.uses_time() && state.time != time {
+                if dev
+                    .expr
+                    .eval_with_grad_and_periodic(&state.volts, time, &mut old_periodic_buf)
+                    .is_some()
+                {
+                    &old_periodic_buf
+                } else {
+                    old_periodic_buf.clear();
+                    &[]
+                }
+            } else {
+                &state.periodic_args
+            };
+            let mut alpha = 1.0_f64;
+            let mut limit_steps = 0_usize;
+            let mut prev_delta = f64::INFINITY;
+            loop {
+                let Some(res) =
+                    dev.expr
+                        .eval_with_grad_and_periodic(&target, time, &mut new_periodic_buf)
+                else {
+                    halvings += 1;
+                    if halvings > 60 {
+                        return None;
+                    }
+                    alpha *= 0.5;
+                    for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(&present) {
+                        *t = old + alpha * (new - old);
+                    }
+                    continue;
+                };
+                let delta = max_periodic_delta(old_args, &new_periodic_buf);
+                if delta <= MAX_PERIODIC_STEP * (1.0 + 1e-9) {
+                    break res;
+                }
+                limit_steps += 1;
+                if limit_steps > 24 || alpha < 1e-9 {
+                    break res;
+                }
+                let mut factor = (0.95 * MAX_PERIODIC_STEP / delta).min(0.95);
+                if delta >= 0.95 * prev_delta {
+                    factor = factor.min(0.5);
+                }
+                prev_delta = delta;
+                alpha *= factor;
+                for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(&present) {
+                    *t = old + alpha * (new - old);
+                }
             }
         };
         exact &= target == present;
         state.volts = target;
         state.current = current;
         state.grad = grad;
+        if check_periodic {
+            state.periodic_args.clone_from(&new_periodic_buf);
+        } else {
+            state.periodic_args.clear();
+        }
+        state.time = time;
     }
     Some(exact)
 }
