@@ -195,11 +195,8 @@ M1 out in 0 0 NPSP
 
     // .TF
     let tf = deck.run_tf(NewtonOptions::default()).unwrap();
-    assert!(
-        tf.transfer_function < -1.0,
-        "inverting DC gain expected, got {}",
-        tf.transfer_function
-    );
+    let dc_gain = tf.transfer_function.voltage_gain().unwrap().into_base();
+    assert!(dc_gain < -1.0, "inverting DC gain expected, got {dc_gain}");
 
     // .SENS BETA vs central finite difference (accounts for RD/RS!)
     let SensitivityResult::Dc(dc_sens) = deck.run_sens(NewtonOptions::default()).unwrap() else {
@@ -276,6 +273,7 @@ M1 out in 0 0 NPSP
         .find(|(n, _)| n.eq_ignore_ascii_case("out"))
         .unwrap()
         .1
+        .into_base()
         .norm();
     assert!(
         hd2.is_finite() && hd2 > 0.0,

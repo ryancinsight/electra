@@ -191,7 +191,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         for line in &open.tlines {
             let b1 = columns.len();
             let b2 = b1 + 1;
-            let z_ref = line.spec.reference_impedance_ohm();
+            let z_ref = line.spec.reference_impedance().into_base();
             let inv_z = z_ref.recip();
             // Unknown u_k = Z_ref * I_k has unit `1 / Z_ref` A per 1 V-equivalent unit.
             columns.push(inv_z);

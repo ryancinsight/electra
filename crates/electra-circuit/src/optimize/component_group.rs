@@ -6,7 +6,7 @@ use super::OptimizeError;
 use crate::components::{OpAmpMacro, SaturableInductor};
 use aequitas::systems::si::quantities::{
     Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Inductance,
-    ThermodynamicTemperature,
+    Power, ThermodynamicTemperature,
 };
 use electra_ac::Complex64;
 use electra_ac::components::{
@@ -151,16 +151,36 @@ impl PreferredSeries {
 }
 
 /// Hard electrical and thermal rating limits with optional derating factor (`(0, 1]`).
+///
+/// ```compile_fail
+/// use aequitas::systems::si::quantities::{Power, ThermodynamicTemperature};
+/// use electra_circuit::{ElectricCurrent, ElectricPotential};
+/// use electra_circuit::optimize::RatingLimits;
+/// let limits = RatingLimits {
+///     v_max: ElectricPotential::from_base(50.0),
+///     i_max: ElectricCurrent::from_base(5.0),
+///     p_max: Power::from_base(10.0),
+///     t_max: ThermodynamicTemperature::from_base(400.0),
+///     derating: 0.8,
+/// };
+/// // Passing a voltage where a power argument is expected fails at compile time.
+/// let _ = limits.check(
+///     ElectricPotential::from_base(20.0),
+///     ElectricCurrent::from_base(2.0),
+///     ElectricPotential::from_base(5.0),
+///     ThermodynamicTemperature::from_base(350.0),
+/// );
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct RatingLimits {
-    /// Maximum rated voltage (`V`).
-    pub v_max: f64,
-    /// Maximum rated current (`A`).
-    pub i_max: f64,
-    /// Maximum rated power dissipation (`W`).
-    pub p_max: f64,
-    /// Maximum rated junction/body temperature (`K`).
-    pub t_max_k: f64,
+    /// Maximum rated voltage.
+    pub v_max: ElectricPotential,
+    /// Maximum rated current.
+    pub i_max: ElectricCurrent,
+    /// Maximum rated power dissipation.
+    pub p_max: Power,
+    /// Maximum rated junction/body temperature.
+    pub t_max: ThermodynamicTemperature,
     /// Applied derating factor (e.g. `0.8` = 80% rule).
     pub derating: f64,
 }
@@ -168,7 +188,13 @@ pub struct RatingLimits {
 impl RatingLimits {
     /// Evaluate stress ratios against derated limits.
     #[must_use]
-    pub fn check(&self, v: f64, i: f64, p: f64, t_k: f64) -> DeratingCheck {
+    pub fn check(
+        &self,
+        v: ElectricPotential,
+        i: ElectricCurrent,
+        p: Power,
+        t: ThermodynamicTemperature,
+    ) -> DeratingCheck {
         let d = if self.derating.is_finite() {
             self.derating.clamp(0.01, 1.0)
         } else {
@@ -181,10 +207,10 @@ impl RatingLimits {
                 f64::NAN
             }
         };
-        let rv = v.abs() / safe_denom(self.v_max * d);
-        let ri = i.abs() / safe_denom(self.i_max * d);
-        let rp = p.abs() / safe_denom(self.p_max * d);
-        let rt = t_k / safe_denom(self.t_max_k);
+        let rv = v.into_base().abs() / safe_denom(self.v_max.into_base() * d);
+        let ri = i.into_base().abs() / safe_denom(self.i_max.into_base() * d);
+        let rp = p.into_base().abs() / safe_denom(self.p_max.into_base() * d);
+        let rt = t.into_base() / safe_denom(self.t_max.into_base());
         let hinge = |r: f64| {
             if r.is_nan() {
                 f64::NAN

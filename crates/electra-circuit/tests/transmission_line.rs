@@ -1,10 +1,12 @@
 //! Integration tests for distributed lossless (`T`) and lossy RLGC (`O`/`LTRA`)
 //! transmission-line elements across DC operating point, AC, transient, and `.pz`.
 
+use aequitas::systems::si::quantities::Length;
 use electra_ac::{Complex64, Frequency};
 use electra_circuit::nonlinear::{
-    AcExcitation, LosslessLineSpec, LossyLineSpec, NewtonOptions, NonlinearCircuit, NonlinearError,
-    TransientAccuracy, TransmissionLine,
+    AcExcitation, CapacitancePerLength, ConductancePerLength, InductancePerLength,
+    LosslessLineSpec, LossyLineSpec, NewtonOptions, NonlinearCircuit, NonlinearError,
+    ResistancePerLength, TransientAccuracy, TransmissionLine,
 };
 use electra_circuit::{ElectricalImpedance, OwnedNonlinearPoint, Time, parse, parse_nonlinear};
 use std::f64::consts::TAU;
@@ -476,11 +478,18 @@ fn invalid_tline_specs_are_rejected() {
         )
         .is_err()
     );
-    assert!(LossyLineSpec::new(-1.0, 250e-9, 0.0, 100e-12, 1.0).is_err());
-    assert!(LossyLineSpec::new(0.0, 0.0, 0.0, 100e-12, 1.0).is_err());
-    assert!(LossyLineSpec::new(0.0, 250e-9, -1e-4, 100e-12, 1.0).is_err());
-    assert!(LossyLineSpec::new(0.0, 250e-9, 0.0, 100e-12, 0.0).is_err());
-    assert!(LossyLineSpec::new(f64::NAN, 250e-9, 0.0, 100e-12, 1.0).is_err());
+    let rpl = ResistancePerLength::from_base;
+    let lpl = InductancePerLength::from_base;
+    let gpl = ConductancePerLength::from_base;
+    let cpl = CapacitancePerLength::from_base;
+    let len = Length::from_base;
+    assert!(LossyLineSpec::new(rpl(-1.0), lpl(250e-9), gpl(0.0), cpl(100e-12), len(1.0)).is_err());
+    assert!(LossyLineSpec::new(rpl(0.0), lpl(0.0), gpl(0.0), cpl(100e-12), len(1.0)).is_err());
+    assert!(LossyLineSpec::new(rpl(0.0), lpl(250e-9), gpl(-1e-4), cpl(100e-12), len(1.0)).is_err());
+    assert!(LossyLineSpec::new(rpl(0.0), lpl(250e-9), gpl(0.0), cpl(100e-12), len(0.0)).is_err());
+    assert!(
+        LossyLineSpec::new(rpl(f64::NAN), lpl(250e-9), gpl(0.0), cpl(100e-12), len(1.0)).is_err()
+    );
 
     // Deck parser rejections:
     assert!(parse_nonlinear("V1 a 0 1\nT1 a 0 b 0 Z0=50\n").is_err());

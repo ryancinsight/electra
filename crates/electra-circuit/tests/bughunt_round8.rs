@@ -1,9 +1,11 @@
 //! Round-8 bug hunt regression tests for `electra-circuit` (`R8-2`, `R8-3`, `R8-4`, `R8-7`, `R8-15`).
 
+use aequitas::systems::si::quantities::Length;
 use electra_ac::touchstone::TouchstoneNP;
 use electra_ac::{Complex64, Frequency};
 use electra_circuit::nonlinear::{
-    LosslessLineSpec, LossyLineSpec, NewtonOptions, NonlinearCircuit, TouchstoneDcPolicy,
+    CapacitancePerLength, ConductancePerLength, InductancePerLength, LosslessLineSpec,
+    LossyLineSpec, NewtonOptions, NonlinearCircuit, ResistancePerLength, TouchstoneDcPolicy,
     TouchstoneNPortSpec, TransmissionLine,
 };
 use electra_circuit::{ElectricalImpedance, Time, parse, parse_nonlinear_file};
@@ -14,7 +16,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// shunt conductance `sqrt(G/R)`.
 #[test]
 fn r8_2_extreme_lossy_tline_dc_isolates_ports_instead_of_shorting() {
-    let spec = LossyLineSpec::new(1e100, 1e-6, 1e100, 1e-10, 1e60).unwrap();
+    let spec = LossyLineSpec::new(
+        ResistancePerLength::from_base(1e100),
+        InductancePerLength::from_base(1e-6),
+        ConductancePerLength::from_base(1e100),
+        CapacitancePerLength::from_base(1e-10),
+        Length::from_base(1e60),
+    )
+    .unwrap();
     let mut c = NonlinearCircuit::new(parse("V1 in 0 10\nRs in p1 1\nRload p2 0 50\n").unwrap());
     c.transmission_line("O1", ["p1", "0", "p2", "0"], TransmissionLine::Lossy(spec))
         .unwrap();
@@ -50,7 +59,14 @@ fn r8_3_lossless_and_lossy_spec_extremes() {
         )
         .is_err()
     );
-    let lossy = LossyLineSpec::new(0.0, 1e200, 0.0, 1e-200, 1.0).unwrap();
+    let lossy = LossyLineSpec::new(
+        ResistancePerLength::from_base(0.0),
+        InductancePerLength::from_base(1e200),
+        ConductancePerLength::from_base(0.0),
+        CapacitancePerLength::from_base(1e-200),
+        Length::from_base(1.0),
+    )
+    .unwrap();
     let z_hf = lossy.high_freq_impedance().into_base();
     assert!(
         z_hf.is_finite() && (z_hf - 1e200).abs() / 1e200 < 1e-12,

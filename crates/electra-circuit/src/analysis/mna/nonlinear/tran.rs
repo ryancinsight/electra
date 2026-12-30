@@ -209,7 +209,8 @@ fn attach_tlines(
     let mut companions = Vec::with_capacity(tlines.len());
     for placed in tlines {
         let [p1, m1, p2, m2] = placed.nodes;
-        let g_init = ElectricConductance::from_base(1.0 / placed.spec.reference_impedance_ohm());
+        let g_init =
+            ElectricConductance::from_base(1.0 / placed.spec.reference_impedance().into_base());
         let b1 = circuit.branches.len();
         circuit.branches.push(Resistor {
             from: p1,
@@ -1672,7 +1673,7 @@ fn run_from_open_state(
     }
     let mut longest = longest(spec);
     for line in &open.tlines {
-        let td = line.spec.flight_time_s();
+        let td = line.spec.flight_time().into_base();
         if td > 0.0 {
             longest = longest.min(0.5 * td);
         }

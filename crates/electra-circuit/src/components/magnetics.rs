@@ -5,7 +5,7 @@ use crate::{
     BehavioralExpr, Capacitance, Dimensionless, ElectricCurrent, ElectricPotential,
     ElectricalImpedance, Inductance,
 };
-use aequitas::systems::si::quantities::MagneticFlux;
+use aequitas::systems::si::quantities::{MagneticFieldStrength, MagneticFlux, MagneticFluxDensity};
 use electra_ac::components::{CommonModeChoke, FerriteBead};
 
 /// Smoothly saturating core inductor with exact magnetic flux linkage:
@@ -116,28 +116,25 @@ impl SaturableInductor {
 /// Chan (1991) hysteretic magnetic core `B(H)` curve evaluator (upper/lower saturation branches).
 #[derive(Clone, Copy, Debug)]
 pub struct ChanHysteresis {
-    /// Saturation flux density `B_s` (`T`).
-    pub b_sat_t: f64,
-    /// Remnant flux density `B_r` (`T`).
-    pub b_rem_t: f64,
-    /// Coercive field `H_c` (`A/m`).
-    pub h_coercive_a_per_m: f64,
+    /// Saturation flux density `B_s`.
+    pub b_sat: MagneticFluxDensity,
+    /// Remnant flux density `B_r`.
+    pub b_rem: MagneticFluxDensity,
+    /// Coercive field `H_c`.
+    pub h_coercive: MagneticFieldStrength,
 }
 
 impl ChanHysteresis {
     /// Evaluate upper (`ascending = false`) or lower (`ascending = true`) major hysteresis branch `B(H)`.
     #[must_use]
-    pub fn flux_density_t(&self, h_a_per_m: f64, ascending: bool) -> f64 {
-        let bs = self.b_sat_t;
-        let br = self.b_rem_t.min(0.99 * bs);
-        let hc = self.h_coercive_a_per_m.max(1e-9);
+    pub fn flux_density(&self, h: MagneticFieldStrength, ascending: bool) -> MagneticFluxDensity {
+        let bs = self.b_sat.into_base();
+        let br = self.b_rem.into_base().min(0.99 * bs);
+        let hc = self.h_coercive.into_base().max(1e-9);
         let a = hc * (bs / br - 1.0);
-        let shifted = if ascending {
-            h_a_per_m - hc
-        } else {
-            h_a_per_m + hc
-        };
-        bs * shifted / (shifted.abs() + a)
+        let h_raw = h.into_base();
+        let shifted = if ascending { h_raw - hc } else { h_raw + hc };
+        MagneticFluxDensity::from_base(bs * shifted / (shifted.abs() + a))
     }
 }
 

@@ -3,7 +3,7 @@
 //! group optimizers (power stage, AFE, RF matching stage, mixed-technology PDN capacitor bank).
 use aequitas::systems::si::quantities::{
     Capacitance, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Inductance,
-    Mass, ThermodynamicTemperature,
+    Mass, Power, ThermodynamicTemperature,
 };
 use electra_ac::components::{
     CapacitorSpec, CapacitorTechnology, Supercapacitor, SupercapacitorKind, SupercapacitorSpec,
@@ -35,15 +35,25 @@ fn preferred_series_snapping_and_derating() {
     assert!((PreferredSeries::E96.snap_nearest(1001.0) - 1000.0).abs() < 1e-6);
 
     let limits = RatingLimits {
-        v_max: 100.0,
-        i_max: 10.0,
-        p_max: 25.0,
-        t_max_k: 423.15,
+        v_max: ElectricPotential::from_base(100.0),
+        i_max: ElectricCurrent::from_base(10.0),
+        p_max: Power::from_base(25.0),
+        t_max: ThermodynamicTemperature::from_base(423.15),
         derating: 0.8,
     };
-    let ok = limits.check(70.0, 6.0, 15.0, 380.0);
+    let ok = limits.check(
+        ElectricPotential::from_base(70.0),
+        ElectricCurrent::from_base(6.0),
+        Power::from_base(15.0),
+        ThermodynamicTemperature::from_base(380.0),
+    );
     assert!(ok.is_within_limits() && ok.max_utilization() < 1.0);
-    let bad = limits.check(85.0, 6.0, 15.0, 380.0);
+    let bad = limits.check(
+        ElectricPotential::from_base(85.0),
+        ElectricCurrent::from_base(6.0),
+        Power::from_base(15.0),
+        ThermodynamicTemperature::from_base(380.0),
+    );
     assert!(!bad.is_within_limits() && bad.violations[0] > 0.0);
 }
 

@@ -2,8 +2,8 @@
 //! and adjoint AC/DC/HB component sizing & Tyche Pareto optimization.
 use aequitas::systems::si::constants::BOLTZMANN_CONSTANT;
 use aequitas::systems::si::quantities::{
-    Angle, Capacitance, Dimensionless, ElectricCharge, ElectricPotential, Frequency, Power,
-    ThermodynamicTemperature,
+    Angle, Capacitance, CurrentNoisePsd, Dimensionless, ElectricCharge, ElectricConductance,
+    ElectricPotential, Frequency, Power, ThermodynamicTemperature,
 };
 use electra_ac::Complex64;
 use electra_circuit::nonlinear::{
@@ -132,9 +132,9 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
     // 1. Stationary limit (constant G, C, S_i = 4 k_B T G): matches 4 k_B T R / (1 + (w R C)^2) exactly!
     let orbit_stat = PeriodicNoiseOrbit {
         fundamental: Frequency::from_base(100e6),
-        conductance_s: vec![g0; n_pts],
-        capacitance_f: vec![c0; n_pts],
-        current_noise_psd_a2_hz: vec![4.0 * kb * t * g0; n_pts],
+        conductance: vec![ElectricConductance::from_base(g0); n_pts],
+        capacitance: vec![Capacitance::from_base(c0); n_pts],
+        current_noise_psd: vec![CurrentNoisePsd::from_base(4.0 * kb * t * g0); n_pts],
     };
     let f_off = Frequency::from_base(10e6);
     let res_stat = solve_pnoise_conversion_matrix(&orbit_stat, 4, &[f_off]).unwrap();
@@ -147,15 +147,20 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
     //    - In the quasi-static limit f_0 << f_c = 1/(2 pi R C) ~ 15.9 MHz (here f_0 = 500 kHz),
     //      exact time-averaged resistance is R_0 / sqrt(1 - m^2) = R_0 / 0.6 = 1.6667 R_0!
     //    - Above f_c (f_0 = 100 MHz), C_0 shorts out sidebands so folding stays slightly > 1 (~1.008).
-    let g_t: Vec<f64> = (0..n_pts)
-        .map(|k| g0 * (1.0 + 0.8 * (TAU * k as f64 / n_pts as f64).cos()))
+    let g_t: Vec<ElectricConductance> = (0..n_pts)
+        .map(|k| {
+            ElectricConductance::from_base(g0 * (1.0 + 0.8 * (TAU * k as f64 / n_pts as f64).cos()))
+        })
         .collect();
-    let s_t: Vec<f64> = g_t.iter().map(|&g| 4.0 * kb * t * g).collect();
+    let s_t: Vec<CurrentNoisePsd> = g_t
+        .iter()
+        .map(|&g| CurrentNoisePsd::from_base(4.0 * kb * t * g.into_base()))
+        .collect();
     let orbit_qs = PeriodicNoiseOrbit {
         fundamental: Frequency::from_base(500e3),
-        conductance_s: g_t.clone(),
-        capacitance_f: vec![c0; n_pts],
-        current_noise_psd_a2_hz: s_t.clone(),
+        conductance: g_t.clone(),
+        capacitance: vec![Capacitance::from_base(c0); n_pts],
+        current_noise_psd: s_t.clone(),
     };
     let res_qs =
         solve_pnoise_conversion_matrix(&orbit_qs, 12, &[Frequency::from_base(10e3)]).unwrap();
@@ -167,9 +172,9 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
     );
     let orbit_hf = PeriodicNoiseOrbit {
         fundamental: Frequency::from_base(100e6),
-        conductance_s: g_t,
-        capacitance_f: vec![c0; n_pts],
-        current_noise_psd_a2_hz: s_t,
+        conductance: g_t,
+        capacitance: vec![Capacitance::from_base(c0); n_pts],
+        current_noise_psd: s_t,
     };
     let res_hf =
         solve_pnoise_conversion_matrix(&orbit_hf, 6, &[Frequency::from_base(1e5)]).unwrap();
@@ -186,7 +191,7 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
             max_charge_swing: ElectricCharge::from_base(2e-12),
             isf_rms: Dimensionless::from_base(std::f64::consts::FRAC_1_SQRT_2),
             isf_dc: Dimensionless::from_base(0.15),
-            white_current_noise_a2_hz: 1e-22,
+            white_current_noise: CurrentNoisePsd::from_base(1e-22),
             flicker_corner: Frequency::from_base(200e3),
             floor_rad2_hz: 0.0,
         },
@@ -210,6 +215,7 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
         (-20.5..-19.5).contains(&slope_high),
         "1/f^2 slope={slope_high} dB/dec"
     );
+    assert!(isf.rms_phase_jitter.into_base() > 0.0 && isf.rms_phase_jitter.into_base().is_finite());
     assert!(
         isf.rms_timing_jitter.into_base() > 0.0 && isf.rms_timing_jitter.into_base().is_finite()
     );
@@ -231,11 +237,11 @@ fn pnoise_conversion_matrix_and_isf_leeson_phase_noise() {
     // Issue #305 regression: negative current noise PSD must be rejected.
     let bad_orbit = PeriodicNoiseOrbit {
         fundamental: Frequency::from_base(1e6),
-        conductance_s: vec![g0; n_pts],
-        capacitance_f: vec![c0; n_pts],
-        current_noise_psd_a2_hz: {
-            let mut s = vec![4.0 * kb * t * g0; n_pts];
-            s[0] = -1e-24;
+        conductance: vec![ElectricConductance::from_base(g0); n_pts],
+        capacitance: vec![Capacitance::from_base(c0); n_pts],
+        current_noise_psd: {
+            let mut s = vec![CurrentNoisePsd::from_base(4.0 * kb * t * g0); n_pts];
+            s[0] = CurrentNoisePsd::from_base(-1e-24);
             s
         },
     };
