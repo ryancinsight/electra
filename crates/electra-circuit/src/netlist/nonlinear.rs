@@ -15,10 +15,12 @@ use super::{
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
-    AcExcitation, AddedNoise, FlickerNoise, HarmonicBalancePoint, HarmonicBalanceSpec,
-    InitialConditions, NewtonOptions, NoiseSpec, NoiseSummary, NonlinearCircuit, NonlinearError,
-    NonlinearPoint, PoleZeroResult, PoleZeroSpec, ShootingResult, ShootingSpec, SmallSignal,
-    SmallSignalPoint, TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
+    AcExcitation, AddedNoise, DistoPoint, DistoSpec, FlickerNoise, HarmonicBalancePoint,
+    HarmonicBalanceSpec, InitialConditions, NewtonOptions, NoiseSpec, NoiseSummary,
+    NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
+    SensitivityResult, SensitivitySpec, ShootingResult, ShootingSpec, SmallSignal,
+    SmallSignalOutput, SmallSignalPoint, TransferFunctionResult, TransferFunctionSpec,
+    TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{Bipolar, DiodeModel, EkvMosfet, Mosfet, ThermodynamicTemperature};
 use crate::{
@@ -79,6 +81,9 @@ pub struct NonlinearDeck {
     measures: Vec<TranMeasure>,
     noise: Option<(NoiseSpec, AcSpec)>,
     pz: Option<PoleZeroSpec>,
+    tf: Option<TransferFunctionSpec>,
+    sens: Option<SensitivitySpec>,
+    disto: Option<DistoSpec>,
     ic: InitialConditions,
     flicker: Vec<FlickerNoise>,
     options: NewtonOptions,
@@ -221,10 +226,13 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
         if is(&[".control", ".endc"]) {
             in_control = is(&[".control"]);
         } else if in_control {
-            found |= is(&["ac", "noise", "pz", "option", "options"]);
+            found |= is(&[
+                "ac", "noise", "pz", "tf", "sens", "disto", "option", "options",
+            ]);
         } else {
             found |= is(&[
-                ".model", ".options", ".option", ".temp", ".ac", ".noise", ".pz", ".ic",
+                ".model", ".options", ".option", ".temp", ".ac", ".noise", ".pz", ".tf", ".sens",
+                ".disto", ".ic",
             ]) || head.starts_with(['D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b'])
                 || computes(card);
         }
@@ -1029,8 +1037,16 @@ impl NonlinearDeck {
             solver: NewtonOptions::default(),
             celsius: [None; 2],
         };
-        let [mut dc, mut tran, mut ac, mut noise_req, mut pz_req] =
-            [const { Request([const { None }; 2]) }; 5];
+        let [
+            mut dc,
+            mut tran,
+            mut ac,
+            mut noise_req,
+            mut pz_req,
+            mut tf_req,
+            mut sens_req,
+            mut disto_req,
+        ] = [const { Request([const { None }; 2]) }; 8];
         let mut ic = InitialConditions::default();
         let mut measures: Vec<TranMeasure> = Vec::new();
         let mut control: Option<Origin> = None;
@@ -1124,6 +1140,12 @@ impl NonlinearDeck {
                 noise_req.put(inside, origin, rest).map_err(err)?;
             } else if request("pz") {
                 pz_req.put(inside, origin, rest).map_err(err)?;
+            } else if request("tf") {
+                tf_req.put(inside, origin, rest).map_err(err)?;
+            } else if request("sens") {
+                sens_req.put(inside, origin, rest).map_err(err)?;
+            } else if request("disto") {
+                disto_req.put(inside, origin, rest).map_err(err)?;
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
             } else if inside {
@@ -1192,6 +1214,18 @@ impl NonlinearDeck {
                 parse_pz_directive(&toks, &source_terminals).map_err(|e| origin.error(e))
             })
             .transpose()?;
+        let tf = tf_req
+            .take()
+            .map(|Line { origin, text }| parse_tf_directive(&text).map_err(|e| origin.error(e)))
+            .transpose()?;
+        let sens = sens_req
+            .take()
+            .map(|Line { origin, text }| parse_sens_directive(&text).map_err(|e| origin.error(e)))
+            .transpose()?;
+        let disto = disto_req
+            .take()
+            .map(|Line { origin, text }| parse_disto_directive(&text).map_err(|e| origin.error(e)))
+            .transpose()?;
         let mut deck = Self {
             title: deck_title.map(Into::into),
             linear_deck: String::new(),
@@ -1201,6 +1235,9 @@ impl NonlinearDeck {
             measures,
             noise,
             pz,
+            tf,
+            sens,
+            disto,
             ic,
             flicker: Vec::new(),
             options: settings.solver,
@@ -1543,6 +1580,75 @@ impl NonlinearDeck {
         self.pole_zero(spec, options)
     }
 
+    /// Small-signal transfer function specification parsed from `.tf`, if present.
+    #[must_use]
+    pub fn tf_spec(&self) -> Option<&TransferFunctionSpec> {
+        self.tf.as_ref()
+    }
+
+    /// Compute DC transfer function, input resistance, and output resistance using `.tf`.
+    pub fn run_tf(&self, options: NewtonOptions) -> Result<TransferFunctionResult, NonlinearError> {
+        let spec = self
+            .tf
+            .as_ref()
+            .ok_or_else(|| NonlinearError::Source("deck carries no .tf directive".into()))?;
+        let net = self.build()?;
+        net.transfer_function(spec, options)
+    }
+
+    /// Sensitivity specification parsed from `.sens`, if present.
+    #[must_use]
+    pub fn sens_spec(&self) -> Option<&SensitivitySpec> {
+        self.sens.as_ref()
+    }
+
+    /// Compute DC or AC adjoint sensitivities using the deck's `.sens` directive.
+    pub fn run_sens(&self, options: NewtonOptions) -> Result<SensitivityResult, NonlinearError> {
+        let spec = self
+            .sens
+            .as_ref()
+            .ok_or_else(|| NonlinearError::Source("deck carries no .sens directive".into()))?;
+        let net = self.build()?;
+        match spec.ac {
+            None => Ok(SensitivityResult::Dc(
+                net.dc_sensitivity(&spec.output, options)?,
+            )),
+            Some(ac_spec) => {
+                if self.ac_sources.is_empty() {
+                    return Err(NonlinearError::Source(
+                        ".sens AC requires at least one source with an AC excitation".into(),
+                    ));
+                }
+                let ss = self.configure_small_signal(&net, options)?;
+                Ok(SensitivityResult::Ac(
+                    ss.ac_sensitivity(&spec.output, ac_spec.frequencies())?,
+                ))
+            }
+        }
+    }
+
+    /// Distortion specification parsed from `.disto`, if present.
+    #[must_use]
+    pub fn disto_spec(&self) -> Option<&DistoSpec> {
+        self.disto.as_ref()
+    }
+
+    /// Compute Volterra-series small-signal harmonic & intermodulation distortion using `.disto`.
+    pub fn run_disto(&self, options: NewtonOptions) -> Result<Vec<DistoPoint>, NonlinearError> {
+        let spec = self
+            .disto
+            .as_ref()
+            .ok_or_else(|| NonlinearError::Source("deck carries no .disto directive".into()))?;
+        if self.ac_sources.is_empty() {
+            return Err(NonlinearError::Source(
+                ".disto requires at least one source with an AC excitation".into(),
+            ));
+        }
+        let net = self.build()?;
+        let ss = self.configure_small_signal(&net, options)?;
+        ss.disto(spec, options.leakage, None)
+    }
+
     /// Compute small-signal adjoint noise using the deck's `.noise` directive.
     pub fn run_noise(&self, options: NewtonOptions) -> Result<NoiseSummary, NonlinearError> {
         let (spec, ac) = self
@@ -1858,6 +1964,93 @@ impl OwnedAcPoint {
             residual_amperes: pt.residual_amperes(),
             residual_volts: pt.residual_volts(),
         }
+    }
+}
+
+fn split_paren_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_tf_directive(text: &str) -> Result<TransferFunctionSpec, String> {
+    let toks = split_paren_tokens(text);
+    if toks.len() != 2 {
+        return Err(".tf expects: .tf V(out[,ref])|I(src) insrc".into());
+    }
+    let output = SmallSignalOutput::parse(&toks[0])?;
+    Ok(TransferFunctionSpec {
+        output,
+        input_source: toks[1].clone(),
+    })
+}
+
+fn parse_sens_directive(text: &str) -> Result<SensitivitySpec, String> {
+    let toks = split_paren_tokens(text);
+    match toks.as_slice() {
+        [out_tok] => Ok(SensitivitySpec {
+            output: SmallSignalOutput::parse(out_tok)?,
+            ac: None,
+        }),
+        [out_tok, ac_kw, kind, np, fstart, fstop] if ac_kw.eq_ignore_ascii_case("ac") => {
+            let output = SmallSignalOutput::parse(out_tok)?;
+            let ac = AcSpec::from_tokens(kind, np, fstart, fstop)?;
+            Ok(SensitivitySpec {
+                output,
+                ac: Some(ac),
+            })
+        }
+        _ => {
+            Err(".sens expects: .sens V(out[,ref])|I(src) [AC DEC|OCT|LIN NP FSTART FSTOP]".into())
+        }
+    }
+}
+
+fn parse_disto_directive(text: &str) -> Result<DistoSpec, String> {
+    let toks = split_paren_tokens(text);
+    match toks.as_slice() {
+        [kind, np, fstart, fstop] => {
+            let sweep = AcSpec::from_tokens(kind, np, fstart, fstop)?;
+            Ok(DistoSpec {
+                sweep,
+                f2_over_f1: None,
+            })
+        }
+        [kind, np, fstart, fstop, ratio_tok] => {
+            let sweep = AcSpec::from_tokens(kind, np, fstart, fstop)?;
+            let ratio = super::number::magnitude(ratio_tok)
+                .ok_or_else(|| format!("invalid .disto f2overf1 ratio '{ratio_tok}'"))?;
+            if !(ratio.is_finite() && ratio > 0.0 && (ratio - 1.0).abs() > 1e-12) {
+                return Err(".disto f2overf1 must be finite, > 0, and != 1".into());
+            }
+            Ok(DistoSpec {
+                sweep,
+                f2_over_f1: Some(ratio),
+            })
+        }
+        _ => Err(".disto expects: .disto DEC|OCT|LIN NP FSTART FSTOP [f2overf1]".into()),
     }
 }
 

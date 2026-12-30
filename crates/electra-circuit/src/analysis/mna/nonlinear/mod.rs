@@ -31,6 +31,7 @@ pub mod pnoise;
 mod pz;
 mod solve;
 mod sweep;
+mod tf_sens_disto;
 mod tran;
 mod varied;
 
@@ -51,6 +52,11 @@ pub use pnoise::{
 };
 pub use pz::{DcGain, PoleZeroResult, PoleZeroSpec};
 pub use sweep::{NonlinearSample, NonlinearSweep};
+pub use tf_sens_disto::{
+    AcSensitivityEntry, AcSensitivityPoint, DcSensitivityEntry, DcSensitivityResult, DistoPoint,
+    DistoSpec, SensitivityResult, SensitivitySpec, SmallSignalOutput, TransferFunctionResult,
+    TransferFunctionSpec,
+};
 pub use tran::{InitialConditions, ShootingResult, ShootingSpec};
 pub(crate) use varied::{Output, Slope, Varied};
 
