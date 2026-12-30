@@ -599,10 +599,14 @@ fn finite_inductance_dc_squid_stamp_matches_exact_dc_circulating_current_and_ac_
     let i2_sim = dc.voltage("SQEX_i2").unwrap().into_base();
     let j_circ_sim = 0.5 * (i2_sim - i1_sim);
 
-    // Solve exact 2D nonlinear DC system via Newton to 1e-14 precision for analytical reference:
+    // Solve exact 2D nonlinear DC system via Newton to 1e-14 precision for analytical reference.
+    // Fluxons in the loop and turns of both phases give more than one equilibrium. Which of them
+    // the operating point is depends on the last digits of the iterates, so the reference starts
+    // at the phases of the simulation, rounded so far that Newton's method has to find them.
     let k_f = (0.5 * l_loop) / phi0_bar;
-    let mut p1 = 0.0_f64;
-    let mut p2 = 0.5 * phi_ext_rad;
+    let mut p1 = (phi1_sim * 1e2).round() / 1e2;
+    let mut p2 = phi1_sim + phi_ext_rad + k_f * (i1_sim - i2_sim);
+    p2 = (p2 * 1e2).round() / 1e2;
     for _ in 0..40 {
         let f1 = ic * p1.sin() + ic * p2.sin() - i_bias;
         let f2 = (p2 - p1) - phi_ext_rad - k_f * ic * (p1.sin() - p2.sin());

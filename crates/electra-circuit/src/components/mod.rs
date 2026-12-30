@@ -6,6 +6,8 @@
 //!   with self-heating, MOV varistors, environmental sensor resistors, and TiO2/VTEAM memristors.
 //! - [`capacitor`]: Exact charge-conserving DC-bias MLCC/varactor and Zubieta–Bonert
 //!   supercapacitor MNA stamps.
+//! - [`hysteresis`]: Capacitor with rate-independent hysteresis (Prandtl–Ishlinskii plays, Rayleigh
+//!   law) for ferroelectric films.
 //! - [`magnetics`]: Saturable inductors (exact `tanh` flux-differentiator + Chan hysteresis),
 //!   ferrite beads, common-mode chokes, transformers/baluns, and Antoniou active gyrators.
 //! - [`diode_thyristor`]: PIN, varactor, TVS, Esaki tunnel & Gunn NDR diodes, LED/laser,
@@ -24,6 +26,7 @@
 pub mod capacitor;
 pub mod diode_thyristor;
 pub mod electromechanical;
+pub mod hysteresis;
 pub mod ic;
 pub mod magnetics;
 pub mod passive;
@@ -40,6 +43,7 @@ pub use electromechanical::{
     PyroelectricSensor, QuartzCrystal, RtdSensor, SolidStateRelay, StepperMotor, Thermocouple,
     ThermocoupleType, VoiceCoilActuator,
 };
+pub use hysteresis::{HystereticCapacitor, Play};
 pub use ic::{
     AdcArchitecture, AdcModel, AnalogSwitch, ComparatorMacro, ComputePowerProfile, ConverterKind,
     DacModel, DdsModel, DigitalGate, InAmpMacro, LdoRegulator, LogicFamily, MemoryCell,

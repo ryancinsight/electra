@@ -61,7 +61,7 @@ pub use tf_sens_disto::{
     TransferFunctionSpec,
 };
 pub use tline::{LosslessLineSpec, LossyLineSpec, TransmissionLine};
-pub use tran::{InitialConditions, ShootingResult, ShootingSpec};
+pub use tran::{InitialConditions, ShootingResult, ShootingSpec, TranState};
 pub(crate) use varied::{Output, Slope, Varied};
 
 /// Tolerances and limits of Newton's method.
