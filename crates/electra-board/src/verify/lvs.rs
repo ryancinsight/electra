@@ -255,26 +255,52 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
             }
         }
     }
-    for v in &board.vias {
+    for (vi, v) in board.vias.iter().enumerate() {
         let (vx, vy) = spec.cell_of(v.pos);
         let vx_nm = v.pos.x.0 as i128;
         let vy_nm = v.pos.y.0 as i128;
+        let via_d = v.diameter.0.max(0);
+        let via_r_ceil = (via_d as i128 + 1) / 2;
+        let via_r = via_d as f64 / 2.0;
         let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
         let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
         for (l, tracks) in by_layer.iter().enumerate().take(hi + 1).skip(lo) {
             let vnode = node(vx, vy, l);
             for tb in tracks {
-                if vx_nm < tb.min_x - tb.half_w_ceil
-                    || vx_nm > tb.max_x + tb.half_w_ceil
-                    || vy_nm < tb.min_y - tb.half_w_ceil
-                    || vy_nm > tb.max_y + tb.half_w_ceil
+                let margin = tb.half_w_ceil + via_r_ceil;
+                if vx_nm < tb.min_x - margin
+                    || vx_nm > tb.max_x + margin
+                    || vy_nm < tb.min_y - margin
+                    || vy_nm > tb.max_y + margin
                 {
                     continue;
                 }
                 let t = &board.tracks[tb.idx];
-                if dist_seg_seg_nm(t.start, t.end, v.pos, v.pos) <= tb.half_w {
+                if dist_seg_seg_nm(t.start, t.end, v.pos, v.pos) <= tb.half_w + via_r {
                     uf.union(tb.node, vnode);
                 }
+            }
+        }
+        // Check via-to-via annular-ring copper overlap on any shared layer.
+        for vb in &board.vias[vi + 1..] {
+            let blo = (vb.from.0.min(vb.to.0) as usize).min(spec.nlayers - 1);
+            let bhi = (vb.from.0.max(vb.to.0) as usize).min(spec.nlayers - 1);
+            let shared_lo = lo.max(blo);
+            let shared_hi = hi.min(bhi);
+            if shared_lo > shared_hi {
+                continue;
+            }
+            let b_d = vb.diameter.0.max(0);
+            let margin = via_r_ceil + (b_d as i128 + 1) / 2;
+            let bx_nm = vb.pos.x.0 as i128;
+            let by_nm = vb.pos.y.0 as i128;
+            if (vx_nm - bx_nm).abs() > margin || (vy_nm - by_nm).abs() > margin {
+                continue;
+            }
+            let touch = via_r + b_d as f64 / 2.0;
+            if dist_seg_seg_nm(v.pos, v.pos, vb.pos, vb.pos) <= touch {
+                let (bx, by) = spec.cell_of(vb.pos);
+                uf.union(node(vx, vy, shared_lo), node(bx, by, shared_lo));
             }
         }
     }

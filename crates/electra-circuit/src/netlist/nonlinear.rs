@@ -462,25 +462,20 @@ fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
             rest.push(line);
             continue;
         };
-        let header = tighten(header);
-        let mut words = fields(&header)
-            .into_iter()
-            .filter(|word| !word.eq_ignore_ascii_case("params:"));
-        let name = words
-            .next()
-            .ok_or_else(|| line.origin.error(".subckt expects a name"))?;
-        let name = name.to_ascii_lowercase();
-        let (mut ports, mut defaults) = (Vec::new(), Vec::new());
-        for word in words {
-            match word.split_once('=') {
-                Some((name, value)) if !name.is_empty() && !value.is_empty() => {
-                    defaults.push((name.to_ascii_lowercase(), value.into()));
-                }
-                Some(_) => return Err(line.origin.error(format!("unexpected field '{word}'"))),
-                None if defaults.is_empty() => ports.push(word.to_ascii_lowercase()),
-                None => return Err(line.origin.error(format!("unexpected field '{word}'"))),
-            }
+        let header = header.trim_start();
+        let name_end = header.find(char::is_whitespace).unwrap_or(header.len());
+        let name = &header[..name_end];
+        if name.is_empty() {
+            return Err(line.origin.error(".subckt expects a name"));
         }
+        let name = name.to_ascii_lowercase();
+        let (raw_ports, defaults_str) = split_positional_and_params(&header[name_end..]);
+        let ports: Vec<String> = raw_ports.into_iter().map(str::to_ascii_lowercase).collect();
+        let defaults = if defaults_str.is_empty() {
+            Vec::new()
+        } else {
+            expr::definitions(defaults_str).map_err(|e| line.origin.error(e))?
+        };
         let distinct: HashSet<&String> = ports.iter().collect();
         if distinct.len() != ports.len() {
             return Err(line.origin.error("the ports must be distinct"));
@@ -598,23 +593,25 @@ fn expand(card: &str, params: &Params<'_>) -> Result<String, String> {
     Ok(tighten(&out))
 }
 
-/// Fields of a card. Those in braces can hold spaces.
-fn fields(card: &str) -> Vec<&str> {
-    let (mut depth, mut start, mut found) = (0_usize, None, Vec::new());
-    for (at, c) in card.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ => {}
+/// Split leading positional tokens (ports/nodes/model) from trailing `name=value` assignments,
+/// stopping at an optional `params:` keyword or at the first `name=value` (including `name = value`).
+fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
+    let mut positional = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_end];
+        let after = rest[tok_end..].trim_start();
+        if tok.eq_ignore_ascii_case("params:") {
+            return (positional, after);
         }
-        if c.is_whitespace() && depth == 0 {
-            found.extend(start.take().map(|start| &card[start..at]));
-        } else {
-            start.get_or_insert(at);
+        if tok.contains('=') || after.starts_with('=') {
+            return (positional, rest);
         }
+        positional.push(tok);
+        rest = after;
     }
-    found.extend(start.map(|start| &card[start..]));
-    found
+    (positional, "")
 }
 
 /// Remove the space around `=`.
@@ -768,20 +765,23 @@ impl Parts {
         if self.instances > MAX_PARTS {
             return Err(err(format!("the deck has more than {MAX_PARTS} parts")));
         }
+        let trimmed = text.trim();
+        let first_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let first = &trimmed[..first_end];
+        if first.starts_with(['X', 'x']) {
+            return self.instance(scope, origin, first, &trimmed[first_end..], depth);
+        }
         // The braces of a B source belong to its expression.
-        let card = if text.starts_with(['B', 'b']) {
-            Ok(tighten(text))
+        let card = if trimmed.starts_with(['B', 'b']) {
+            Ok(tighten(trimmed))
         } else {
-            expand(text, &scope.params)
+            expand(trimmed, &scope.params)
         };
         let card = card.map_err(err)?;
         let words: Vec<&str> = card.split_whitespace().collect();
         let label = *words.first().ok_or_else(|| err("expected a part".into()))?;
         if label.starts_with('.') {
             return Err(err(format!("unsupported directive '{label}'")));
-        }
-        if label.starts_with(['X', 'x']) {
-            return self.instance(scope, origin, &words, depth);
         }
         let name = scope.part(label);
         if !self.names.insert(name.to_ascii_lowercase()) {
@@ -895,28 +895,23 @@ impl Parts {
         &mut self,
         scope: &Scope<'_, '_>,
         origin: &Origin,
-        words: &[&str],
+        name: &str,
+        tail: &str,
         depth: usize,
     ) -> Result<(), ParseError> {
-        let name = words[0];
         let err = |message: String| origin.error(format!("{name}: {message}"));
         if depth >= MAX_DEPTH {
             return Err(err("the subcircuits are nested too deeply".into()));
         }
-        let (mut nodes, mut values) = (Vec::new(), HashMap::new());
-        for &word in &words[1..] {
-            if word.eq_ignore_ascii_case("params:") {
-                continue;
-            }
-            match word.split_once('=') {
-                Some((name, value)) => {
-                    let value = scope.params.eval_token(value).map_err(err)?;
-                    if values.insert(name.to_ascii_lowercase(), value).is_some() {
-                        return Err(err(format!("'{name}' is given twice")));
-                    }
+        let (mut nodes, override_str) = split_positional_and_params(tail);
+        let mut values = HashMap::new();
+        if !override_str.is_empty() {
+            let pairs = expr::definitions(override_str).map_err(err)?;
+            for (param_name, raw_value) in pairs {
+                let value = scope.params.eval_token(&raw_value).map_err(err)?;
+                if values.insert(param_name.clone(), value).is_some() {
+                    return Err(err(format!("'{param_name}' is given twice")));
                 }
-                None if values.is_empty() => nodes.push(word),
-                None => return Err(err(format!("unexpected field '{word}'"))),
             }
         }
         let kind = nodes

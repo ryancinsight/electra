@@ -652,7 +652,7 @@ fn a_leap_ends_where_free_periods_end() {
             .map(|o| o.intervals()[0].start[index])
             .unwrap_or_else(|e| panic!("{rise} V from {from} V: {e}"));
         assert!(
-            (level - 11.6).abs() < 1e-5,
+            (level - 11.6).abs() < 1e-6,
             "{rise} V from {from} V: {level}"
         );
     }
@@ -739,13 +739,132 @@ fn a_leap_ends_where_free_periods_end() {
             (circuit.gates(&[]), sec(7.5e-6)),
         ];
         let mut start = circuit.rest();
-        circuit.set_voltage(&mut start, cap, volt(10.)).unwrap();
-        let res = circuit.periodic(&pattern, start);
+        for start_v in [10., 100.] {
+            circuit.set_voltage(&mut start, cap, volt(start_v)).unwrap();
+            let res = circuit.periodic(&pattern, start);
+            assert!(
+                matches!(res, Err(CircuitError::Periodic)),
+                "displaced start {start_v} V with 1 nV/period drift must be rejected: {:?}",
+                res.err()
+            );
+        }
+    }
+
+    // Slow exponential diode-clamped stores (R = 1e10..1e13, C = 1 uF) from -300 V must
+    // neither overshoot the clamp nor settle early at an unconverged state.
+    // Tolerance respects the f64 ULP floor `ulp(9.6) / (T / RC)`.
+    for (r, tol) in [(1e10, 1e-6), (1e11, 1e-6), (1e12, 5e-5), (1e13, 5e-4)] {
+        let mut net = SwitchedNetlist::new();
+        let [bus, swing, out, vref, mid, slow] = [(); 6].map(|()| net.node());
+        net.voltage(bus, GROUND, volt(12.)).unwrap();
+        let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+        net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+        net.inductor(swing, out, henry(100e-6)).unwrap();
+        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        net.resistor(out, GROUND, ohm(3.)).unwrap();
+        net.voltage(vref, GROUND, volt(10.)).unwrap();
+        net.resistor(vref, mid, ohm(r)).unwrap();
+        net.diode(mid, slow, volt(0.4), ohm(0.1)).unwrap();
+        let cap = net.capacitor(slow, GROUND, farad(1e-6)).unwrap();
+        let circuit = net.prepare::<3>().unwrap();
+        let pattern = [
+            (circuit.gates(&[high]), sec(2.5e-6)),
+            (circuit.gates(&[]), sec(7.5e-6)),
+        ];
+        let mut start = circuit.rest();
+        circuit.set_voltage(&mut start, cap, volt(-300.)).unwrap();
+        let mut mark = circuit.rest();
+        circuit.set_voltage(&mut mark, cap, volt(1.)).unwrap();
+        let index = mark.iter().position(|v| *v == 1.).unwrap();
+        let orbit = circuit
+            .periodic(&pattern, start)
+            .unwrap_or_else(|e| panic!("slow exp R={r:e} failed: {e}"));
+        let level = orbit.intervals()[0].start[index];
         assert!(
-            matches!(res, Err(CircuitError::Periodic)),
-            "displaced start with 1 nV/period drift must be rejected: {:?}",
-            res.err()
+            (level - 9.6).abs() < tol,
+            "slow exp R={r:e} from -300 V: {level} (expected 9.6 within {tol:e})"
         );
+    }
+
+    // Randomized sweep of diode-clamped stores (including ~0.1 mV/period where buck LC settling
+    // overlaps slow drift) plus downward-clamped stores discharging from high voltage to 0.4 V.
+    {
+        let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next_f = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        for case in 0..40 {
+            let rise = 10f64.powf(-4.0 + 3.5 * next_f());
+            let from = -20.0 + 31.0 * next_f();
+            let cap_f = 10f64.powf(-7.5 + 2.0 * next_f());
+            let mut net = SwitchedNetlist::new();
+            let [bus, swing, out, top, slow] = [(); 5].map(|()| net.node());
+            net.voltage(bus, GROUND, volt(12.)).unwrap();
+            let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+            net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+            net.inductor(swing, out, henry(100e-6)).unwrap();
+            net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+            net.resistor(out, GROUND, ohm(3.)).unwrap();
+            let limited = net
+                .limited_switch(bus, top, ohm(1.), amp(cap_f * rise / 2.5e-6))
+                .unwrap();
+            net.diode(top, slow, volt(0.4), ohm(0.1)).unwrap();
+            let store = net.capacitor(slow, GROUND, farad(cap_f)).unwrap();
+            let circuit = net.prepare::<3>().unwrap();
+            let pattern = [
+                (circuit.gates(&[high, limited]), sec(2.5e-6)),
+                (circuit.gates(&[]), sec(7.5e-6)),
+            ];
+            let mut start = circuit.rest();
+            circuit.set_voltage(&mut start, store, volt(from)).unwrap();
+            let mut mark = circuit.rest();
+            circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
+            let index = mark.iter().position(|v| *v == 1.).unwrap();
+            let orbit = circuit.periodic(&pattern, start).unwrap_or_else(|e| {
+                panic!("sweep case {case} (rise={rise:.4e}, from={from:.3}, C={cap_f:.3e}): {e}")
+            });
+            let level = orbit.intervals()[0].start[index];
+            assert!(
+                (level - 11.6).abs() < 1e-6,
+                "sweep case {case} (rise={rise:.4e}, from={from:.3}, C={cap_f:.3e}): {level}"
+            );
+        }
+        for (fall, from) in [(0.3, 20.), (0.01, 12.), (0.001, 300.)] {
+            let mut net = SwitchedNetlist::new();
+            let [bus, swing, out, bot, slow] = [(); 5].map(|()| net.node());
+            net.voltage(bus, GROUND, volt(12.)).unwrap();
+            let high = net.switch(bus, swing, ohm(0.05)).unwrap();
+            net.diode(GROUND, swing, volt(0.4), ohm(0.05)).unwrap();
+            net.inductor(swing, out, henry(100e-6)).unwrap();
+            net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+            net.resistor(out, GROUND, ohm(3.)).unwrap();
+            net.diode(slow, bot, volt(0.4), ohm(0.1)).unwrap();
+            let limited = net
+                .limited_switch(bot, GROUND, ohm(1.), amp(1e-6 * fall / 2.5e-6))
+                .unwrap();
+            let store = net.capacitor(slow, GROUND, farad(1e-6)).unwrap();
+            let circuit = net.prepare::<3>().unwrap();
+            let pattern = [
+                (circuit.gates(&[high, limited]), sec(2.5e-6)),
+                (circuit.gates(&[]), sec(7.5e-6)),
+            ];
+            let mut start = circuit.rest();
+            circuit.set_voltage(&mut start, store, volt(from)).unwrap();
+            let mut mark = circuit.rest();
+            circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
+            let index = mark.iter().position(|v| *v == 1.).unwrap();
+            let orbit = circuit
+                .periodic(&pattern, start)
+                .unwrap_or_else(|e| panic!("downward fall={fall} from={from}: {e}"));
+            let level = orbit.intervals()[0].start[index];
+            assert!(
+                (level - 0.4).abs() < 1e-6,
+                "downward fall={fall} from={from}: {level}"
+            );
+        }
     }
 }
 
@@ -837,7 +956,7 @@ fn stores_that_fill_one_after_the_other_end_at_their_levels() {
                 levels_of::<16>(&net, &on, stores, from)
             };
             for level in levels {
-                let near = (level - 11.6).abs() < 1e-5;
+                let near = (level - 11.6).abs() < 1e-6;
                 assert!(near, "{rises:?} {caps:?} {from:?} {branches}: {levels:?}");
             }
         }

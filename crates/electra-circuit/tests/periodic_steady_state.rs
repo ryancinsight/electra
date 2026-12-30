@@ -397,4 +397,53 @@ Rload out 0 10
             "samples={n}: dc={dc} vs ref={ref_dc} (all={dc_outs:?})"
         );
     }
+
+    // Also verify a 6-MOSFET 2 MHz bridge with body diodes and stray inductances across
+    // sample counts, and verify loose waveform accuracy does not inflate periodicity error.
+    let mos_deck = "\
+* 6-MOSFET 2 MHz full-bridge with sync rectifiers
+VBUS vbus 0 12
+VG_A ga 0 PWL(0 0 10n 0 10.6n 5 240n 5 240.6n 0 500n 0)
+VG_B gb 0 PWL(0 0 260n 0 260.6n 5 490n 5 490.6n 0 500n 0)
+Lbus vbus rail 1.5n
+Lgnd gnd_sw 0 1.2n
+M1 rail ga swa rail PMOS_SW W=20u L=1u
+M2 swa gb gnd_sw gnd_sw NMOS_SW W=20u L=1u
+M3 rail gb swb rail PMOS_SW W=20u L=1u
+M4 swb ga gnd_sw gnd_sw NMOS_SW W=20u L=1u
+M5 swa ga out gnd_sw NMOS_SW W=20u L=1u
+M6 swb gb out gnd_sw NMOS_SW W=20u L=1u
+D1 swa rail DBODY
+D2 gnd_sw swa DBODY
+D3 swb rail DBODY
+D4 gnd_sw swb DBODY
+Lout out load 2u
+Cout load 0 200n
+Rload load 0 10
+Rdump1 swa 0 10k
+Rdump2 swb 0 10k
+.model NMOS_SW NMOS(VTO=1.0 KP=0.5 LAMBDA=0.01)
+.model PMOS_SW PMOS(VTO=-1.0 KP=0.5 LAMBDA=0.01)
+.model DBODY D(IS=1e-11 N=1.4 CJO=5p VJ=0.7 M=0.5 TT=2n)
+.end
+";
+    for samples_per_period in [32, 64, 100] {
+        let spec = ShootingSpec {
+            period: Time::from_base(500e-9),
+            samples_per_period,
+            pre_cycles: 3,
+            max_iterations: 200,
+            tolerance: Dimensionless::from_base(1e-6),
+        };
+        let parsed = parse_nonlinear(mos_deck).unwrap();
+        let res = parsed
+            .shooting_pss(&spec, NewtonOptions::default(), accuracy)
+            .unwrap_or_else(|e| panic!("6-MOSFET n={samples_per_period} failed: {e}"));
+        assert!(res.is_stable);
+        assert!(
+            res.periodicity_error_volts.into_base() < 1e-4,
+            "6-MOSFET n={samples_per_period}: periodicity_error_volts={}",
+            res.periodicity_error_volts.into_base()
+        );
+    }
 }
