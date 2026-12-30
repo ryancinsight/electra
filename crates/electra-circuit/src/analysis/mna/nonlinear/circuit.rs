@@ -10,7 +10,7 @@ use super::{
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
-use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet};
+use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103};
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     Element, Inductance, Part, Resistor, TranError, TranSpec, Transient, device::Controlled,
@@ -60,6 +60,7 @@ pub(super) struct Network<'m, D, P> {
     pub bipolars: Vec<Placed<&'m Bipolar, 4>>,
     pub mosfets: Vec<Placed<&'m Mosfet, 4>>,
     pub ekv_mosfets: Vec<Placed<&'m EkvMosfet, 4>>,
+    pub psp103_mosfets: Vec<Placed<&'m Psp103, 4>>,
     pub power_mosfets: Vec<Placed<P, 3>>,
     pub behaviorals: Vec<PlacedBehavioral>,
     pub(crate) tlines: Vec<PlacedLine>,
@@ -80,6 +81,7 @@ impl<D, P> Network<'_, D, P> {
             && self.bipolars.is_empty()
             && self.mosfets.is_empty()
             && self.ekv_mosfets.is_empty()
+            && self.psp103_mosfets.is_empty()
             && self.power_mosfets.is_empty()
             && self.behaviorals.is_empty()
             && self.tlines.is_empty()
@@ -121,6 +123,7 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(of(&self.bipolars))
             .chain(of(&self.mosfets))
             .chain(of(&self.ekv_mosfets))
+            .chain(of(&self.psp103_mosfets))
             .chain(of(&self.power_mosfets))
             .chain(self.behaviorals.iter().map(|b| [b.plus, b.minus]))
             .chain(self.tlines.iter().flat_map(|t| {
@@ -148,6 +151,7 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(of(&self.bipolars))
             .chain(of(&self.mosfets))
             .chain(of(&self.ekv_mosfets))
+            .chain(of(&self.psp103_mosfets))
             .chain(of(&self.power_mosfets))
     }
 }
@@ -170,6 +174,7 @@ impl<'m> Closed<'m> {
             bipolars: self.bipolars.clone(),
             mosfets: self.mosfets.clone(),
             ekv_mosfets: self.ekv_mosfets.clone(),
+            psp103_mosfets: self.psp103_mosfets.clone(),
             power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
             behaviorals: self.behaviorals.clone(),
             tlines: self.tlines.clone(),
@@ -386,6 +391,7 @@ impl<'m> NonlinearCircuit<'m> {
                 bipolars: Vec::new(),
                 mosfets: Vec::new(),
                 ekv_mosfets: Vec::new(),
+                psp103_mosfets: Vec::new(),
                 power_mosfets: Vec::new(),
                 behaviorals: Vec::new(),
                 tlines: Vec::new(),
@@ -454,6 +460,7 @@ impl<'m> NonlinearCircuit<'m> {
                 bipolars: self.net.bipolars.clone(),
                 mosfets: self.net.mosfets.clone(),
                 ekv_mosfets: self.net.ekv_mosfets.clone(),
+                psp103_mosfets: self.net.psp103_mosfets.clone(),
                 power_mosfets: self.net.power_mosfets.clone(),
                 behaviorals: self.net.behaviorals.clone(),
                 tlines: self.net.tlines.clone(),
@@ -555,6 +562,39 @@ impl<'m> NonlinearCircuit<'m> {
         let (source, bulk) = (self.node(source), self.node(bulk));
         let nodes = [drain, gate, bulk, source];
         self.net.ekv_mosfets.push(Placed { nodes, model, at });
+        Ok(())
+    }
+
+    /// Connect a CMC PSP 103 surface-potential MOSFET by drain, gate, source, and bulk.
+    /// Any non-zero lead resistances (`RD`, `RG`, `RS`, `RB`) are opened as linear resistors
+    /// onto internal nodes `[d_in, g_in, b_in, s_in]`.
+    pub fn psp103_mosfet(
+        &mut self,
+        name: &str,
+        [drain, gate, source, bulk]: [&str; 4],
+        model: &'m Psp103,
+    ) -> Result<(), NonlinearError> {
+        let at = self.name(name, 4)?;
+        let outer = [
+            self.node(drain),
+            self.node(gate),
+            self.node(source),
+            self.node(bulk),
+        ];
+        let d_in = self
+            .net
+            .lead(name, "#drain", outer[0], model.drain_resistance());
+        let g_in = self
+            .net
+            .lead(name, "#gate", outer[1], model.gate_resistance());
+        let s_in = self
+            .net
+            .lead(name, "#source", outer[2], model.source_resistance());
+        let b_in = self
+            .net
+            .lead(name, "#bulk", outer[3], model.bulk_resistance());
+        let nodes = [d_in, g_in, b_in, s_in];
+        self.net.psp103_mosfets.push(Placed { nodes, model, at });
         Ok(())
     }
 

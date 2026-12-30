@@ -24,7 +24,7 @@ use crate::analysis::mna::nonlinear::{
     TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{
-    Bipolar, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, ThermodynamicTemperature,
+    Bipolar, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103, ThermodynamicTemperature,
 };
 use crate::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
@@ -62,6 +62,11 @@ enum DeviceSpec {
         model: usize,
     },
     EkvMosfet {
+        name: String,
+        nodes: [String; 4],
+        model: usize,
+    },
+    Psp103Mosfet {
         name: String,
         nodes: [String; 4],
         model: usize,
@@ -112,6 +117,7 @@ pub struct NonlinearDeck {
     bipolars: Vec<Bipolar>,
     mosfets: Vec<Mosfet>,
     ekv_mosfets: Vec<EkvMosfet>,
+    psp103_mosfets: Vec<Psp103>,
     power_mosfets: Vec<PowerMosfet>,
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
@@ -1516,6 +1522,7 @@ impl NonlinearDeck {
             bipolars: Vec::new(),
             mosfets: Vec::new(),
             ekv_mosfets: Vec::new(),
+            psp103_mosfets: Vec::new(),
             power_mosfets: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
@@ -1631,6 +1638,14 @@ impl NonlinearDeck {
                             name: name.clone(),
                             nodes,
                             model: self.ekv_mosfets.len() - 1,
+                        });
+                    }
+                    MosfetModel::Psp103(m) => {
+                        self.psp103_mosfets.push(m);
+                        self.devices.push(DeviceSpec::Psp103Mosfet {
+                            name: name.clone(),
+                            nodes,
+                            model: self.psp103_mosfets.len() - 1,
                         });
                     }
                 }
@@ -1784,6 +1799,13 @@ impl NonlinearDeck {
                         name,
                         [&nodes[0], &nodes[1], &nodes[2], &nodes[3]],
                         &self.ekv_mosfets[*model],
+                    )?;
+                }
+                DeviceSpec::Psp103Mosfet { name, nodes, model } => {
+                    net.psp103_mosfet(
+                        name,
+                        [&nodes[0], &nodes[1], &nodes[2], &nodes[3]],
+                        &self.psp103_mosfets[*model],
                     )?;
                 }
                 DeviceSpec::PowerMosfet { name, nodes, model } => {

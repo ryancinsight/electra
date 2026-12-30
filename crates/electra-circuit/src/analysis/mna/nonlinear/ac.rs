@@ -276,6 +276,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.ekv_mosfets, &volts, leakage, &mut add))
+            .and_then(|()| stamp_devices(&open.psp103_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.power_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_behaviorals(&open.behaviorals, &volts, &mut add))
             .ok_or(MnaError::Arithmetic)?;
@@ -343,7 +344,10 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             closed.names.get(device).to_owned()
         };
         let mut terms = Vec::with_capacity(
-            closed.mosfets.len() + closed.ekv_mosfets.len() + self.power_mosfet_beta_terms.len(),
+            closed.mosfets.len()
+                + closed.ekv_mosfets.len()
+                + closed.psp103_mosfets.len()
+                + self.power_mosfet_beta_terms.len(),
         );
         for m in &closed.mosfets {
             let [d, g, b, s] = m.nodes;
@@ -357,6 +361,17 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             }
         }
         for m in &closed.ekv_mosfets {
+            let [d, g, b, s] = m.nodes;
+            let vs = v_dc(s);
+            let beta = m.model.effective_gain().into_base();
+            if beta > 0.0 {
+                let raw = m
+                    .model
+                    .evaluate_raw([v_dc(g) - vs, v_dc(d) - vs, v_dc(b) - vs]);
+                terms.push((dev_name(m.at), d, s, raw.id, beta));
+            }
+        }
+        for m in &closed.psp103_mosfets {
             let [d, g, b, s] = m.nodes;
             let vs = v_dc(s);
             let beta = m.model.effective_gain().into_base();

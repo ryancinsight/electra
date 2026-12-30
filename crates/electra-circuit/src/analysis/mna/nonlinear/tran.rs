@@ -1529,6 +1529,7 @@ fn solve_clamped_open_state(
         .chain(open.bipolars.iter().flat_map(|d| d.nodes))
         .chain(open.mosfets.iter().flat_map(|d| d.nodes))
         .chain(open.ekv_mosfets.iter().flat_map(|d| d.nodes))
+        .chain(open.psp103_mosfets.iter().flat_map(|d| d.nodes))
         .chain(open.power_mosfets.iter().flat_map(|d| d.nodes))
         .chain(open.behaviorals.iter().flat_map(|b| [b.plus, b.minus]))
         .chain(open.tlines.iter().flat_map(|t| t.nodes))
@@ -1607,6 +1608,7 @@ fn solve_clamped_open_state(
         bipolars: open.bipolars.clone(),
         mosfets: open.mosfets.clone(),
         ekv_mosfets: open.ekv_mosfets.clone(),
+        psp103_mosfets: open.psp103_mosfets.clone(),
         power_mosfets: open.power_mosfets.clone(),
         behaviorals: open.behaviorals.clone(),
         tlines: open.tlines.clone(),
