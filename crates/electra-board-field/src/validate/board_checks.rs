@@ -2,13 +2,12 @@
 //! HDI via census, micro-via aspect ratio check, and net length / group skew.
 
 use crate::ampacity::CopperWeight;
-use aequitas::systems::si::{
-    quantities::{Dimensionless, ElectricCurrent, Length, TemperatureDifference},
-    units::Millimeter,
+use aequitas::systems::si::quantities::{
+    Dimensionless, ElectricCurrent, Length, TemperatureDifference,
 };
 use electra_board::{
-    board::{Board, NetClassKind, NetId, ViaKind},
-    geom::{GridSpec, Point},
+    board::{Board, LayerId, NetClassKind, NetId, ViaKind},
+    geom::{GridSpec, Point, dist_point_seg_nm, dist_seg_seg_nm},
     rules::DesignRules,
 };
 
@@ -16,39 +15,85 @@ use crate::ampacity::ipc2221_min_width;
 
 use super::check::{Bound, Check};
 
-/// Smallest edge/centre spacing between copper features of two *different* nets where at least
-/// one is high-voltage ([`NetClassKind::Hv`]).
+fn pad_layer_span(layers: &[LayerId]) -> Option<(u16, u16)> {
+    let mut lo = u16::MAX;
+    let mut hi = u16::MIN;
+    for &l in layers {
+        lo = lo.min(l.0);
+        hi = hi.max(l.0);
+    }
+    (!layers.is_empty()).then_some((lo, hi))
+}
+
+fn spans_overlap(a: (u16, u16), b: (u16, u16)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// Smallest same-layer spacing between copper features (pads, vias, and routed tracks) of two
+/// *different* nets where at least one is high-voltage ([`NetClassKind::Hv`]).
 ///
-/// Considers pad-to-pad and pad/via-to-via centres, exempting same-component pad pairs closer
-/// than 1.0 mm. Returns `+∞` when no cross-net HV pair exists.
+/// Considers pad-to-pad, pad/via-to-via, track-to-pad/via (subtracting half track width), and
+/// track-to-track (edge-to-edge) pairs sharing at least one copper layer. Returns `+∞` when no
+/// overlapping cross-net HV pair exists.
 #[must_use]
 pub fn min_hv_spacing(board: &Board<GridSpec>) -> Length {
+    const NM_TO_M: f64 = 1e-9;
     let is_hv = |n: NetId| matches!(board.class_of(n), NetClassKind::Hv);
-    let mut feats: Vec<(Point, NetId, bool)> = Vec::new();
+
+    let mut points: Vec<(Point, NetId, (u16, u16))> = Vec::new();
     for p in &board.pads {
-        if let Some(n) = p.net {
-            feats.push((p.pos, n, false));
+        if let (Some(n), Some(span)) = (p.net, pad_layer_span(&p.layers)) {
+            points.push((p.pos, n, span));
         }
     }
     for v in &board.vias {
-        feats.push((v.pos, v.net, true));
+        let lo = v.from.0.min(v.to.0);
+        let hi = v.from.0.max(v.to.0);
+        points.push((v.pos, v.net, (lo, hi)));
     }
+
     let mut min_m = f64::INFINITY;
-    for i in 0..feats.len() {
-        let (pi, ni, is_via_i) = feats[i];
-        for &(pj, nj, is_via_j) in feats.iter().skip(i + 1) {
-            if ni == nj || !(is_hv(ni) || is_hv(nj)) {
+    for i in 0..points.len() {
+        let (pi, ni, span_i) = points[i];
+        for &(pj, nj, span_j) in points.iter().skip(i + 1) {
+            if ni == nj || !(is_hv(ni) || is_hv(nj)) || !spans_overlap(span_i, span_j) {
                 continue;
             }
             let d_m = pi.euclid(pj).into_base();
-            if !is_via_i && !is_via_j && d_m < Length::from_unit::<Millimeter>(1.).into_base() {
-                continue;
-            }
             if d_m < min_m {
                 min_m = d_m;
             }
         }
     }
+
+    // Check routed tracks against pads/vias and against other tracks on the same copper layer.
+    for (ti, t) in board.tracks.iter().enumerate() {
+        let t_span = (t.layer.0, t.layer.0);
+        let half_w = t.width.0.max(0) as f64 * 0.5;
+        let t_hv = is_hv(t.net);
+        for &(p, pn, p_span) in &points {
+            if t.net == pn || !(t_hv || is_hv(pn)) || !spans_overlap(t_span, p_span) {
+                continue;
+            }
+            let d_m = (dist_point_seg_nm(p, t.start, t.end) - half_w).max(0.0) * NM_TO_M;
+            if d_m < min_m {
+                min_m = d_m;
+            }
+        }
+        for o in board.tracks.iter().skip(ti + 1) {
+            if t.net == o.net || t.layer != o.layer || !(t_hv || is_hv(o.net)) {
+                continue;
+            }
+            let o_half_w = o.width.0.max(0) as f64 * 0.5;
+            let d_m = (dist_seg_seg_nm(t.start, t.end, o.start, o.end) - half_w - o_half_w)
+                .max(0.0)
+                * NM_TO_M;
+            if d_m < min_m {
+                min_m = d_m;
+            }
+        }
+    }
+
     Length::from_base(min_m)
 }
 

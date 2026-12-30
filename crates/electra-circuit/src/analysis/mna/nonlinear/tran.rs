@@ -136,19 +136,27 @@ impl Store {
 }
 
 /// Replace every capacitor and inductor by its conductance and source.
-fn store(circuit: &mut Circuit, rate: f64) -> Vec<Store> {
+fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError> {
     // An inductor is no longer a voltage-defined branch, which moves the ones after it.
-    let mut moved = Vec::new();
+    let mut moved: Vec<Option<usize>> = Vec::new();
     let mut kept = 0;
     for part in &circuit.parts {
         if circuit.voltage_output(part) {
-            moved.push(kept);
-            kept += usize::from(!matches!(part.element, Element::Inductor { .. }));
+            if matches!(part.element, Element::Inductor { .. }) {
+                moved.push(None);
+            } else {
+                moved.push(Some(kept));
+                kept += 1;
+            }
         }
     }
     for law in &mut circuit.controlled {
         if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
-            *sense = moved[*sense];
+            *sense = moved.get(*sense).copied().flatten().ok_or_else(|| {
+                NonlinearError::Source(
+                    "current-controlled source cannot sense an inductor branch in transient".into(),
+                )
+            })?;
         }
     }
     let mut stores = Vec::new();
@@ -184,7 +192,7 @@ fn store(circuit: &mut Circuit, rate: f64) -> Vec<Store> {
         circuit.part_names.push("", "");
         stores.push(store);
     }
-    stores
+    Ok(stores)
 }
 
 /// Attach transient companion conductances and history current sources for every placed
@@ -1249,7 +1257,7 @@ pub(super) fn run_with_ic(
         .map(|(_, i)| i.into_base())
         .collect();
 
-    let (open, _) = net.net.open(&base_volts).ok_or(MnaError::Arithmetic)?;
+    let (open, open_volts) = net.net.open(&base_volts).ok_or(MnaError::Arithmetic)?;
 
     // Resolve `.ic` inductor currents.
     let mut inductor_overrides = Vec::new();
@@ -1336,8 +1344,8 @@ pub(super) fn run_with_ic(
         if root != 0 {
             uf_union(&mut uf, 0, node_idx);
             clamps.push((node_idx, val));
-            clamped_targets.push((node_idx, val, name.clone()));
         }
+        clamped_targets.push((node_idx, val, name.clone()));
     }
 
     let (init_volts, init_amps, ic_iters) = solve_clamped_open_state(
@@ -1347,6 +1355,7 @@ pub(super) fn run_with_ic(
         &inductor_overrides,
         defaults,
         options,
+        &open_volts,
         &base_amps,
     )?;
 
@@ -1373,6 +1382,7 @@ pub(super) fn run_with_ic(
 /// Solve a KCL/KVL-consistent `t = 0` state on `open` with prescribed voltage clamps
 /// (added as temporary ideal voltage sources) and prescribed inductor currents (temporarily
 /// replacing each inductor with an independent current source).
+#[allow(clippy::too_many_arguments)]
 fn solve_clamped_open_state(
     orig_circuit: &Circuit,
     open: &super::circuit::Open<'_>,
@@ -1380,6 +1390,7 @@ fn solve_clamped_open_state(
     inductor_currents: &[(usize, f64)],
     defaults: Defaults,
     options: NewtonOptions,
+    open_volts: &[f64],
     base_amps: &[f64],
 ) -> Result<(Vec<f64>, Vec<f64>, usize), NonlinearError> {
     let orig_nodes = open.circuit.names.len();
@@ -1393,34 +1404,93 @@ fn solve_clamped_open_state(
     for wave in &mut Wave::of(orig_circuit) {
         wave.apply(&mut clamped_circuit, 0., defaults);
     }
-    // Replace inductors with their prescribed initial current sources so capacitive node
-    // clamps remain independent across inductors.
+    // Replace only inductors that have an explicit `.ic I(L)` or would close a voltage-source
+    // loop with existing voltage sources / `.ic` node clamps. Keeping non-loop un-overridden
+    // inductors as DC shorts avoids making internal nodes of series inductors singular.
     let mut ind_map = vec![None; orig_parts];
     for &(part_idx, val) in inductor_currents {
         if part_idx < orig_parts {
             ind_map[part_idx] = Some(val);
         }
     }
-    let has_inductor = clamped_circuit
-        .parts
-        .iter()
-        .any(|p| matches!(p.element, Element::Inductor { .. }));
-    if has_inductor {
-        let mut moved = Vec::new();
+    let mut uf: Vec<usize> = (0..orig_nodes).collect();
+    fn uf_find(uf: &mut [usize], mut x: usize) -> usize {
+        while uf[x] != x {
+            uf[x] = uf[uf[x]];
+            x = uf[x];
+        }
+        x
+    }
+    let uf_union = |uf: &mut [usize], a: usize, b: usize| {
+        let ra = uf_find(uf, a);
+        let rb = uf_find(uf, b);
+        if ra != rb {
+            if ra == 0 {
+                uf[rb] = 0;
+            } else {
+                uf[ra] = rb;
+            }
+        }
+    };
+    for part in &clamped_circuit.parts {
+        let constrains_voltage = match part.element {
+            Element::Voltage { .. } => true,
+            Element::Controlled(idx) => matches!(
+                clamped_circuit.controlled[idx],
+                Controlled::VoltageGain(..) | Controlled::Transresistance(..)
+            ),
+            _ => false,
+        };
+        if constrains_voltage {
+            uf_union(&mut uf, part.positive, part.negative);
+        }
+    }
+    for &(node, _) in clamps {
+        if node != 0 && node < orig_nodes {
+            uf_union(&mut uf, 0, node);
+        }
+    }
+
+    let mut replaced = vec![false; orig_parts];
+    for (idx, part) in clamped_circuit.parts.iter().enumerate() {
+        if matches!(part.element, Element::Inductor { .. }) && ind_map[idx].is_some() {
+            replaced[idx] = true;
+        }
+    }
+    for (idx, part) in clamped_circuit.parts.iter().enumerate() {
+        if matches!(part.element, Element::Inductor { .. }) && !replaced[idx] {
+            if uf_find(&mut uf, part.positive) == uf_find(&mut uf, part.negative) {
+                replaced[idx] = true;
+            } else {
+                uf_union(&mut uf, part.positive, part.negative);
+            }
+        }
+    }
+
+    if replaced.iter().any(|&r| r) {
+        let mut moved: Vec<Option<usize>> = Vec::new();
         let mut kept = 0usize;
-        for part in &clamped_circuit.parts {
+        for (idx, part) in clamped_circuit.parts.iter().enumerate() {
             if clamped_circuit.voltage_output(part) {
-                moved.push(kept);
-                kept += usize::from(!matches!(part.element, Element::Inductor { .. }));
+                if replaced[idx] {
+                    moved.push(None);
+                } else {
+                    moved.push(Some(kept));
+                    kept += 1;
+                }
             }
         }
         for law in &mut clamped_circuit.controlled {
             if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
-                *sense = moved[*sense];
+                *sense = moved.get(*sense).copied().flatten().ok_or_else(|| {
+                    NonlinearError::Source(
+                        "current-controlled source cannot sense an inductor branch in .ic".into(),
+                    )
+                })?;
             }
         }
         for (idx, part) in clamped_circuit.parts.iter_mut().enumerate() {
-            if matches!(part.element, Element::Inductor { .. }) {
+            if replaced[idx] {
                 let i_val =
                     ind_map[idx].unwrap_or_else(|| base_amps.get(idx).copied().unwrap_or(0.));
                 part.element = Element::Current {
@@ -1429,8 +1499,93 @@ fn solve_clamped_open_state(
             }
         }
     }
-    // Add ideal voltage clamps from each clamped node to ground (0).
-    for &(node, volts) in clamps {
+
+    // Detect nodes left with no DC conductance/voltage path after replacing series inductors
+    // with current sources (e.g., two series inductors both given explicit `.ic I(L)`).
+    let mut has_dc_path = vec![false; orig_nodes];
+    has_dc_path[0] = true;
+    for part in &clamped_circuit.parts {
+        let gives_path = matches!(
+            part.element,
+            Element::Resistor { .. }
+                | Element::Voltage { .. }
+                | Element::Inductor { .. }
+                | Element::Controlled(_)
+        );
+        if gives_path {
+            has_dc_path[part.positive] = true;
+            has_dc_path[part.negative] = true;
+        }
+    }
+    for &(node, _) in clamps {
+        if node < orig_nodes {
+            has_dc_path[node] = true;
+        }
+    }
+    for n in open
+        .diodes
+        .iter()
+        .flat_map(|d| d.nodes)
+        .chain(open.bipolars.iter().flat_map(|d| d.nodes))
+        .chain(open.mosfets.iter().flat_map(|d| d.nodes))
+        .chain(open.ekv_mosfets.iter().flat_map(|d| d.nodes))
+        .chain(open.power_mosfets.iter().flat_map(|d| d.nodes))
+        .chain(open.behaviorals.iter().flat_map(|b| [b.plus, b.minus]))
+        .chain(open.tlines.iter().flat_map(|t| t.nodes))
+        .chain(
+            open.nports
+                .iter()
+                .flat_map(|n| n.ports.iter().copied().flatten()),
+        )
+    {
+        if n < orig_nodes {
+            has_dc_path[n] = true;
+        }
+    }
+    let mut touched_by_replaced = vec![false; orig_nodes];
+    let mut touched_by_capacitor = vec![false; orig_nodes];
+    for (idx, part) in clamped_circuit.parts.iter().enumerate() {
+        if replaced[idx] {
+            touched_by_replaced[part.positive] = true;
+            touched_by_replaced[part.negative] = true;
+        }
+        if matches!(part.element, Element::Capacitor { .. }) {
+            touched_by_capacitor[part.positive] = true;
+            touched_by_capacitor[part.negative] = true;
+        }
+    }
+    let mut pin_floating = Vec::new();
+    for node in 1..orig_nodes {
+        if !has_dc_path[node] && touched_by_replaced[node] {
+            if !touched_by_capacitor[node] {
+                let mut net_out = 0.0_f64;
+                let mut max_abs = 0.0_f64;
+                for part in &clamped_circuit.parts {
+                    if let Element::Current { amperes } = part.element {
+                        let i = amperes.into_base();
+                        if part.positive == node {
+                            net_out += i;
+                            max_abs = max_abs.max(i.abs());
+                        }
+                        if part.negative == node {
+                            net_out -= i;
+                            max_abs = max_abs.max(i.abs());
+                        }
+                    }
+                }
+                if net_out.abs() > 1e-9 * max_abs.max(1.0) {
+                    return Err(NonlinearError::Source(format!(
+                        "{}: conflicting .ic inductor currents violate KCL",
+                        open.circuit.names.get(node)
+                    )));
+                }
+            }
+            pin_floating.push((node, open_volts.get(node).copied().unwrap_or(0.0)));
+        }
+    }
+
+    // Add ideal voltage clamps from each clamped (or balanced floating) node to ground (0).
+    for &(node, volts) in clamps.iter().chain(&pin_floating) {
         if node != 0 && node < orig_nodes {
             clamped_circuit.part_names.push("", "#ic");
             clamped_circuit.parts.push(Part {
@@ -1467,7 +1622,7 @@ fn solve_clamped_open_state(
     let mut amps = base_amps.to_vec();
     amps.resize(orig_parts, 0.);
     for (i, (_, a)) in probes.amperes.iter().take(orig_parts).enumerate() {
-        if !matches!(open.circuit.parts[i].element, Element::Inductor { .. }) {
+        if !replaced[i] {
             amps[i] = a.into_base();
         } else if let Some(val) = ind_map[i] {
             amps[i] = val;
@@ -1523,7 +1678,7 @@ fn run_from_open_state(
         comp.apply_stage(&mut open.circuit, rate0, 2, 0.0);
         nports.push(comp);
     }
-    let stores = store(&mut open.circuit, rate0);
+    let stores = store(&mut open.circuit, rate0)?;
     let state = [init_volts, init_amperes];
     let mut course = Integrator::new(
         &open, stores, lines, nports, waves, state, spec, options, accuracy,

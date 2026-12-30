@@ -42,7 +42,7 @@ impl ElectromechanicalRelay {
         let v_th = self.pull_in_current.into_base() * self.coil_r.into_base();
         let g_on = self.contact_r_on.into_base().max(1e-4).recip();
         let g_off = self.contact_r_off.into_base().max(1.0).recip();
-        let vc = vdiff(coil_p, coil_n);
+        let vc = vdiff(coil_p, &mid);
         let vx = vdiff(com, no);
         let expr_str = format!(
             "({g_off:.17e} + ({g_on:.17e} - {g_off:.17e}) * (0.5 + 0.5 * tanh(10 * (abs({vc}) - {v_th:.17e})))) * ({vx})"

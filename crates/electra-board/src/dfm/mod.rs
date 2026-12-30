@@ -35,7 +35,10 @@ use crate::board::{LayerId, NetId, Pad, Via, ViaKind};
 use crate::geom::{Nm, Point};
 
 pub use copper::{ground_pour, quietest_layer, widen_tracks};
-pub use diagonal::{chamfer_diagonal_traps, resolve_diagonal_via_clearance};
+pub use diagonal::{
+    chamfer_diagonal_traps, resolve_diagonal_via_clearance,
+    resolve_diagonal_via_clearance_with_obstacles,
+};
 pub use miter::miter_right_angle_corners;
 pub use tracks::{
     PadEntryAnchor, merge_collinear, pad_entry_stubs, remove_orphan_copper,

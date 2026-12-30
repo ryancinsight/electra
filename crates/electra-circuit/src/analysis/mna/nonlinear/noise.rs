@@ -311,7 +311,11 @@ impl SmallSignal<'_, '_> {
             }
         }
         // 3. Bipolars (collector shot, base shot, base resistance thermal, optional base 1/f).
-        for b in &open.bipolars {
+        for (b, at) in open
+            .bipolars
+            .iter()
+            .zip(closed.bipolars.iter().map(|b| b.at))
+        {
             let across = b.nodes.map(|n| open_volts[n] - open_volts[b.nodes[3]]);
             let load = b.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let [collector, base, inner, emitter] = b.nodes;
@@ -319,47 +323,51 @@ impl SmallSignal<'_, '_> {
             let base_current = load.current[0] + load.current[3];
             let ib = base_current.abs();
             add(
-                b.at,
+                at,
                 "ic_shot",
                 [collector, emitter],
                 two_q * load.current[0].abs(),
                 0.,
             );
-            add(b.at, "ib_shot", [inner, emitter], two_q * ib, 0.);
-            add(b.at, "rb_th", [base, inner], four_kt * load.slope[1][1], 0.);
+            add(at, "ib_shot", [inner, emitter], two_q * ib, 0.);
+            add(at, "rb_th", [base, inner], four_kt * load.slope[1][1], 0.);
             if ib > 0.
-                && let Some((kf, af)) = lookup_flicker(name(b.at))
+                && let Some((kf, af)) = lookup_flicker(name(at))
             {
-                add(b.at, "flicker", [inner, emitter], 0., kf * ib.powf(af));
+                add(at, "flicker", [inner, emitter], 0., kf * ib.powf(af));
             }
         }
         // 4. MOSFETs (channel thermal noise 8/3 k_B T |g_m| + optional 1/f flicker).
         let channel = (8. / 3.) * K_B * temp;
-        for m in &open.mosfets {
+        for (m, at) in open.mosfets.iter().zip(closed.mosfets.iter().map(|m| m.at)) {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
             let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let ends = [m.nodes[0], m.nodes[3]];
-            add(m.at, "ch_th", ends, channel * load.slope[0][1].abs(), 0.);
+            add(at, "ch_th", ends, channel * load.slope[0][1].abs(), 0.);
             let id = load.current[0].abs();
             if id > 0.
-                && let Some((kf, af)) = lookup_flicker(name(m.at))
+                && let Some((kf, af)) = lookup_flicker(name(at))
             {
-                add(m.at, "flicker", ends, 0., kf * id.powf(af));
+                add(at, "flicker", ends, 0., kf * id.powf(af));
             }
         }
-        for m in &open.ekv_mosfets {
+        for (m, at) in open
+            .ekv_mosfets
+            .iter()
+            .zip(closed.ekv_mosfets.iter().map(|m| m.at))
+        {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
             let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
             let ends = [m.nodes[0], m.nodes[3]];
             // EKV channel thermal noise: 4 k_B T * gamma_n * (g_m + g_ds) with gamma_n = 2/3
             // (reduces smoothly to 4 k_B T g_ds in triode/zero-bias and 8/3 k_B T g_m in saturation).
             let g_noise = load.slope[0][1].abs().max(1.5 * load.slope[0][0].abs());
-            add(m.at, "ch_th", ends, channel * g_noise, 0.);
+            add(at, "ch_th", ends, channel * g_noise, 0.);
             let id = load.current[0].abs();
             if id > 0.
-                && let Some((kf, af)) = lookup_flicker(name(m.at))
+                && let Some((kf, af)) = lookup_flicker(name(at))
             {
-                add(m.at, "flicker", ends, 0., kf * id.powf(af));
+                add(at, "flicker", ends, 0., kf * id.powf(af));
             }
         }
         for (m, at) in open.power_mosfets.iter().zip(power()) {

@@ -164,10 +164,10 @@ impl LadderAcousticFilter {
         frequency: Frequency,
         z0: ElectricalImpedance,
     ) -> Result<[Complex64; 4], RfMemsError> {
-        if self.stages == 0 || z0.into_base() <= 0.0 {
+        let r0 = z0.into_base();
+        if self.stages == 0 || !(r0.is_finite() && r0 > 0.0) {
             return Err(RfMemsError::InvalidParameter);
         }
-        let r0 = z0.into_base();
         let zs = self.series_resonator.impedance(frequency)?;
         let zp = self.shunt_resonator.impedance(frequency)?;
         let yp = Complex64::new(1.0, 0.0) / zp;

@@ -429,8 +429,8 @@ impl DcSquid {
             let b_v = (ic1 + ic2) * v.sin();
             let m = a_v.hypot(b_v);
             let r = (2.0 * v - phi_e) / coeff;
-            if m <= 0.0 {
-                return (r.abs() < 1e-12).then_some((ic1 - ic2).abs());
+            if m <= 1e-14 * i_max {
+                return ((2.0 * v - phi_e).abs() <= 1e-12 * (1.0 + phi_e.abs())).then_some(i_max);
             }
             let ratio = r / m;
             if ratio.abs() > 1.0 + 1e-12 {

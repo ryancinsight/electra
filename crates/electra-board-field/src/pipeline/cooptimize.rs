@@ -8,8 +8,8 @@ use electra_board::{
     cost::PhysicsCost,
     dfm::{
         PadObstacle, chamfer_diagonal_traps, dedup_vias, merge_collinear,
-        miter_right_angle_corners, remove_orphan_copper, resolve_diagonal_via_clearance,
-        split_track_body_junctions,
+        miter_right_angle_corners, remove_orphan_copper,
+        resolve_diagonal_via_clearance_with_obstacles, split_track_body_junctions,
     },
     geom::{GridSpec, Nm},
     pipeline::{
@@ -197,9 +197,6 @@ pub fn cooptimize_with_audit<D: DomainAudit>(
         merge_collinear(&mut rb);
         chamfer_diagonal_traps(&mut rb);
         merge_collinear(&mut rb);
-        resolve_diagonal_via_clearance(&mut rb, rules.min_clearance);
-        merge_collinear(&mut rb);
-
         let dfm_obstacles: Vec<PadObstacle> = comps
             .iter()
             .filter(|c| c.fp < lib.len())
@@ -216,6 +213,9 @@ pub fn cooptimize_with_audit<D: DomainAudit>(
                 })
             })
             .collect();
+        resolve_diagonal_via_clearance_with_obstacles(&mut rb, &dfm_obstacles, rules.min_clearance);
+        merge_collinear(&mut rb);
+
         miter_right_angle_corners(
             &mut rb,
             rules.signal_track,

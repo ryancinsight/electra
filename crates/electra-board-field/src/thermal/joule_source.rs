@@ -19,6 +19,9 @@ pub fn joule_source(
     resistivity: Resistivity,
     thickness: Length,
 ) -> Vec<VolumetricPowerDensity> {
+    if spec.nx == 0 || spec.ny == 0 || spec.pitch.0 <= 0 {
+        return Vec::new();
+    }
     let mut q = vec![0.0_f64; spec.nx * spec.ny];
     let cell_area = spec.pitch.length().into_base().powi(2);
     let vol = cell_area * thickness.into_base();
@@ -31,7 +34,7 @@ pub fn joule_source(
 
     for t in &board.tracks {
         let i = current(t.net).into_base();
-        if !(i.is_finite() && i > 0.0) {
+        if !(i.is_finite() && i != 0.0) {
             continue;
         }
         let len = t.start.euclid(t.end);

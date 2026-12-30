@@ -112,19 +112,29 @@ pub(super) fn collect_schematic_cross_check(
 
             let mut checked_pins = BTreeSet::new();
             for pin in &sch.pins {
-                if !checked_pins.insert(pin.number.as_str()) {
+                if !checked_pins.insert((
+                    pin.number.as_str(),
+                    pin.net.as_str(),
+                    pin.kind == PinType::NoConnect,
+                )) {
                     continue;
                 }
-                let pad_idx = if !fp.pad_names.is_empty() {
-                    fp.pad_names.iter().position(|n| n == &pin.number)
+                let pad_indices: Vec<usize> = if !fp.pad_names.is_empty() {
+                    fp.pad_names
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| (n == &pin.number).then_some(i))
+                        .collect()
                 } else {
                     pin.number
                         .parse::<usize>()
                         .ok()
                         .and_then(|n| n.checked_sub(1))
                         .filter(|&i| i < fp.pads.len())
+                        .into_iter()
+                        .collect()
                 };
-                let Some(idx) = pad_idx else {
+                if pad_indices.is_empty() {
                     push_finding(
                         out,
                         "board-sch-missing-pad",
@@ -144,88 +154,90 @@ pub(super) fn collect_schematic_cross_check(
                         ],
                     );
                     continue;
-                };
+                }
 
-                let board_net_id = comp.nets.get(idx).copied().flatten();
                 let sch_pin_count = sch_net_pin_counts
                     .get(pin.net.as_str())
                     .copied()
                     .unwrap_or(0);
                 let sch_connected = pin.kind != PinType::NoConnect && sch_pin_count >= 2;
 
-                match board_net_id {
-                    None => {
-                        if sch_connected {
-                            push_finding(
-                                out,
-                                "board-sch-net-mismatch",
-                                Level::Error,
-                                (vec![refdes.to_owned()], vec![pin.net.clone()]),
-                                (
-                                    format!(
-                                        "Pin '{}' of '{refdes}' is on schematic net '{}' but unconnected on board.",
-                                        pin.number, pin.net
+                for idx in pad_indices {
+                    let board_net_id = comp.nets.get(idx).copied().flatten();
+                    match board_net_id {
+                        None => {
+                            if sch_connected {
+                                push_finding(
+                                    out,
+                                    "board-sch-net-mismatch",
+                                    Level::Error,
+                                    (vec![refdes.to_owned()], vec![pin.net.clone()]),
+                                    (
+                                        format!(
+                                            "Pin '{}' of '{refdes}' is on schematic net '{}' but unconnected on board.",
+                                            pin.number, pin.net
+                                        ),
+                                        "Assign the matching net to this component pad on the board."
+                                            .to_owned(),
                                     ),
-                                    "Assign the matching net to this component pad on the board."
-                                        .to_owned(),
-                                ),
-                                vec![
-                                    ev_text(
-                                        format!("schematic net: {}", pin.net),
-                                        Basis::Schematic,
-                                    ),
-                                    ev_text("board pad: unconnected", Basis::Calculated),
-                                ],
-                            );
+                                    vec![
+                                        ev_text(
+                                            format!("schematic net: {}", pin.net),
+                                            Basis::Schematic,
+                                        ),
+                                        ev_text("board pad: unconnected", Basis::Calculated),
+                                    ],
+                                );
+                            }
                         }
-                    }
-                    Some(nid) => {
-                        if pin.kind == PinType::NoConnect {
-                            let b_name = board_net_name(subject.board, nid);
-                            push_finding(
-                                out,
-                                "board-sch-net-mismatch",
-                                Level::Error,
-                                (vec![refdes.to_owned()], vec![b_name.to_owned()]),
-                                (
-                                    format!(
-                                        "Pin '{}' of '{refdes}' is No-Connect in schematic but wired to '{b_name}' on board.",
-                                        pin.number
+                        Some(nid) => {
+                            if pin.kind == PinType::NoConnect {
+                                let b_name = board_net_name(subject.board, nid);
+                                push_finding(
+                                    out,
+                                    "board-sch-net-mismatch",
+                                    Level::Error,
+                                    (vec![refdes.to_owned()], vec![b_name.to_owned()]),
+                                    (
+                                        format!(
+                                            "Pin '{}' of '{refdes}' is No-Connect in schematic but wired to '{b_name}' on board.",
+                                            pin.number
+                                        ),
+                                        "Remove the net assignment from the No-Connect pad on the board."
+                                            .to_owned(),
                                     ),
-                                    "Remove the net assignment from the No-Connect pad on the board."
-                                        .to_owned(),
-                                ),
-                                vec![
-                                    ev_text("schematic pin type: no_connect", Basis::Schematic),
-                                    ev_text(format!("board net: {b_name}"), Basis::Calculated),
-                                ],
-                            );
-                        } else if !nets_equivalent(subject.board, nid, &pin.net) {
-                            let b_name = board_net_name(subject.board, nid);
-                            push_finding(
-                                out,
-                                "board-sch-net-mismatch",
-                                Level::Error,
-                                (
-                                    vec![refdes.to_owned()],
-                                    vec![pin.net.clone(), b_name.to_owned()],
-                                ),
-                                (
-                                    format!(
-                                        "Net mismatch on '{refdes}' pin '{}': schematic has '{}', board has '{b_name}'.",
-                                        pin.number, pin.net
+                                    vec![
+                                        ev_text("schematic pin type: no_connect", Basis::Schematic),
+                                        ev_text(format!("board net: {b_name}"), Basis::Calculated),
+                                    ],
+                                );
+                            } else if !nets_equivalent(subject.board, nid, &pin.net) {
+                                let b_name = board_net_name(subject.board, nid);
+                                push_finding(
+                                    out,
+                                    "board-sch-net-mismatch",
+                                    Level::Error,
+                                    (
+                                        vec![refdes.to_owned()],
+                                        vec![pin.net.clone(), b_name.to_owned()],
                                     ),
-                                    "Re-import netlist connectivity from the schematic to the board."
-                                        .to_owned(),
-                                ),
-                                vec![
-                                    ev_text(
-                                        format!("schematic net: {}", pin.net),
-                                        Basis::Schematic,
+                                    (
+                                        format!(
+                                            "Net mismatch on '{refdes}' pin '{}': schematic has '{}', board has '{b_name}'.",
+                                            pin.number, pin.net
+                                        ),
+                                        "Re-import netlist connectivity from the schematic to the board."
+                                            .to_owned(),
                                     ),
-                                    ev_text(format!("board net: {b_name}"), Basis::Calculated),
-                                ],
-                            );
+                                    vec![
+                                        ev_text(
+                                            format!("schematic net: {}", pin.net),
+                                            Basis::Schematic,
+                                        ),
+                                        ev_text(format!("board net: {b_name}"), Basis::Calculated),
+                                    ],
+                                );
+                            }
                         }
                     }
                 }
@@ -296,10 +308,15 @@ fn nets_equivalent(board: &Board<GridSpec>, board_net: NetId, sch_net: &str) -> 
     let Some(net) = board.nets.get(board_net.0 as usize) else {
         return false;
     };
-    if sch_net == "0" {
-        return net.name == "0"
-            || net.name.eq_ignore_ascii_case("gnd")
+    let b_stripped = net.name.trim_start_matches('/');
+    let s_stripped = sch_net.trim_start_matches('/');
+    if s_stripped == "0" {
+        return b_stripped == "0"
+            || b_stripped.eq_ignore_ascii_case("gnd")
             || net.class == NetClassKind::Ground;
     }
-    net.name.trim_start_matches('/') == sch_net.trim_start_matches('/')
+    if b_stripped == "0" {
+        return s_stripped == "0" || s_stripped.eq_ignore_ascii_case("gnd");
+    }
+    b_stripped == s_stripped
 }

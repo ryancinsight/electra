@@ -980,3 +980,38 @@ fn i2c_pullup_handles_unknown_first_rail_and_distinct_equal_voltage_rails() {
         found[0].message
     );
 }
+
+/// R7-13 (#369): `floating-gate` must not produce an order-dependent false negative when two
+/// non-rail resistors touch a gate net.
+#[test]
+fn r7_13_floating_gate_two_resistors_order_independent() {
+    let rule = "floating-gate";
+    let build = |r_first_to_drive: bool| {
+        let s = sheet()
+            .part(
+                "Q1",
+                "2N7002",
+                &[],
+                &[("1", "G", "GATE"), ("2", "S", "GND"), ("3", "D", "OUT")],
+            )
+            .part("U1", "MCU", &[], &[("7", "GPIO4", "DRIVE")])
+            .part("U2", "MCU", &[], &[("8", "GPIO5", "ALT")]);
+        if r_first_to_drive {
+            s.two("R1", "100", R0402, ["GATE", "DRIVE"])
+                .two("R2", "100", R0402, ["GATE", "ALT"])
+        } else {
+            s.two("R2", "100", R0402, ["GATE", "ALT"])
+                .two("R1", "100", R0402, ["GATE", "DRIVE"])
+        }
+    };
+    assert_eq!(
+        build(true).check(rule, "").len(),
+        1,
+        "two resistors to GPIO ports without rail pull-down must flag floating-gate (order A)"
+    );
+    assert_eq!(
+        build(false).check(rule, "").len(),
+        1,
+        "two resistors to GPIO ports without rail pull-down must flag floating-gate (order B)"
+    );
+}

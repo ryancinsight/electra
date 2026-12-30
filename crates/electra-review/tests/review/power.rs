@@ -501,3 +501,27 @@ fn a_part_that_is_not_there_is_named() {
             .contains("name the part U7")
     );
 }
+
+/// R7-15 (#369): `diode-rectifier` must not emit spurious positive-rail findings on negative rails
+/// such as `-12 V -> -5 V`.
+#[test]
+fn r7_15_rectifier_skips_negative_rails() {
+    let neg_buck = Sheet::default()
+        .part(
+            "U1",
+            "LM2596",
+            &[],
+            &[
+                ("1", "VIN", "-12V"),
+                ("2", "OUT", "SW"),
+                ("3", "GND", "GND"),
+            ],
+        )
+        .part("D1", "SS34", &[], &[("1", "K", "SW"), ("2", "A", "GND")])
+        .part("L1", "33u", &[], &[("1", "~", "SW"), ("2", "~", "-5V")]);
+    let found = neg_buck.check("diode-rectifier", "net -5V current 2A");
+    assert!(
+        found.is_empty(),
+        "negative-rail stage must not trigger positive-rail rectifier finding: {found:?}"
+    );
+}

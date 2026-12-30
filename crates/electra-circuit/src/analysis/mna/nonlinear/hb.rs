@@ -558,6 +558,8 @@ struct Equations<'a, 'm> {
     order: Vec<usize>,
     /// Angular frequency of each tone.
     speeds: Vec<f64>,
+    /// Fundamental period `1 / f0` for single-tone HB (`None` for multi-tone torus).
+    period: Option<f64>,
     modes: usize,
 }
 
@@ -665,9 +667,12 @@ impl Equations<'_, '_> {
             collector.devices(&self.open.mosfets)?;
             collector.devices(&self.open.ekv_mosfets)?;
             collector.devices(&self.open.power_mosfets)?;
+            let sample_time = self.period.map_or(0.0, |p| p * (at as f64 / n as f64));
             for source in &self.open.behaviorals {
                 let controls: Vec<f64> = source.controls.iter().map(|node| volts[*node]).collect();
-                let (current, gradient) = source.expr.eval_with_grad_controls(&controls, 0.0)?;
+                let (current, gradient) = source
+                    .expr
+                    .eval_with_grad_controls(&controls, sample_time)?;
                 for (node, sign) in [(source.plus, 1.), (source.minus, -1.)] {
                     collector.into.current[node * n + at] += sign * current;
                     for slope in &gradient {
@@ -1016,6 +1021,13 @@ impl<const D: usize> Problem<D> {
             let parts = tone.iter().zip(fundamentals);
             TAU * parts.map(|(k, f)| f64::from(*k) * f).sum::<f64>()
         };
+        if D > 1 && open.behaviorals.iter().any(|b| b.expr.uses_time()) {
+            return Err(NonlinearError::Source(
+                "two-tone harmonic balance does not support time-dependent behavioral sources"
+                    .into(),
+            ));
+        }
+        let period = (D == 1).then(|| 1.0 / fundamentals[0]);
         let equations = Equations {
             open: &open,
             leakage: options.leakage.into_base(),
@@ -1026,6 +1038,7 @@ impl<const D: usize> Problem<D> {
             pairs,
             order,
             speeds: self.tones.iter().map(speed).collect(),
+            period,
             modes,
         };
         let (iterations, aliasing) = self.newton(&equations, [&still, &tones], &mut x)?;

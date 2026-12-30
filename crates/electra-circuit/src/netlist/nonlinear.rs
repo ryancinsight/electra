@@ -2035,6 +2035,7 @@ impl NonlinearDeck {
         spec: &TwoToneHbSpec,
         options: NewtonOptions,
     ) -> Result<TwoToneHbPoint, NonlinearError> {
+        self.charged()?;
         let net = self.build()?;
         net.two_tone_harmonic_balance(spec, options)
     }
@@ -2045,6 +2046,7 @@ impl NonlinearDeck {
         spec: &PoleZeroSpec,
         options: NewtonOptions,
     ) -> Result<PoleZeroResult, NonlinearError> {
+        self.charged()?;
         let net = self.build()?;
         let ss = net.small_signal(options)?;
         ss.pole_zero(spec)
@@ -2057,6 +2059,7 @@ impl NonlinearDeck {
         frequencies: &[electra_ac::Frequency],
         options: NewtonOptions,
     ) -> Result<NoiseSummary, NonlinearError> {
+        self.charged()?;
         let net = self.build()?;
         let ss = net.small_signal(options)?;
         let added = AddedNoise {

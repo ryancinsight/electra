@@ -623,6 +623,9 @@ fn rectifier(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             continue;
         };
         let output = to[0];
+        if !(from[0].into_base() > 0.0 && from[1].into_base() > 0.0 && output.into_base() > 0.0) {
+            continue;
+        }
         // The diode of a buck conducts longest at the highest input, and that of a boost at the
         // lowest one.
         let (input, share) = match stage.topology {
