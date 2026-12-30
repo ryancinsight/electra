@@ -17,7 +17,8 @@ use crate::{
 use aequitas::systems::si::constants::VACUUM_PERMITTIVITY;
 use aequitas::systems::si::quantities::{DampingCoefficient, Length, Mass};
 use electra_ac::mems::{CmutCell, CmutOperatingPoint, PmutFluidLoad, PmutMembrane};
-use electra_ac::piezo::BvdLoad;
+use electra_ac::piezo::{BvdLoad, ElectromechanicalBvd};
+use std::fmt::Write as _;
 
 const EPS_0: f64 = *VACUUM_PERMITTIVITY.as_base();
 
@@ -64,6 +65,180 @@ pub fn stamp_bvd<const MODES: usize>(
         circuit.add_capacitor(&format!("{name}_Cm{idx}"), [&n_lc, neg], mode.capacitance)?;
     }
     Ok(())
+}
+
+/// Per-mode mechanical/acoustic port nodes created by [`stamp_bvd_coupled`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BvdModePortNodes {
+    /// Mechanical force input node: apply `V(force_input_node) = F_load,m / η_m` (`V`) to oppose
+    /// positive modal displacement (`m_m q'' + b_m q' + k_m q = η_m V - F_load,m`). Left open,
+    /// an internal `#load` termination holds it at `0 V` (unloaded/vacuum port).
+    pub force_input_node: String,
+    /// Modal velocity readout node: `V(velocity_node) = q_m'` (`m/s`).
+    pub velocity_node: String,
+    /// Modal displacement readout node: `V(displacement_node) = q_m` (`m`).
+    pub displacement_node: String,
+    /// Zero-volt branch sense source name whose current equals motional current `i_m = η_m q_m'`.
+    pub sense_source: String,
+    /// Force factor `η_m` (`N/V = A/(m/s)`) for converting between force `F_load,m` and voltage.
+    pub force_factor_n_per_v: f64,
+}
+
+impl BvdModePortNodes {
+    /// Convert an external modal load force `F_load,m` (Newtons) into the equivalent series
+    /// voltage `V_mech,m = F_load,m / η_m` to drive [`Self::force_input_node`].
+    #[must_use]
+    pub fn force_to_voltage(&self, force_n: f64) -> ElectricPotential {
+        ElectricPotential::from_base(force_n / self.force_factor_n_per_v)
+    }
+}
+
+/// Mechanical/acoustic port handles for all `MODES` branches created by [`stamp_bvd_coupled`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BvdPortNodes {
+    /// Per-mode mechanical port nodes in mode order.
+    pub modes: Vec<BvdModePortNodes>,
+}
+
+/// Stamp a `MODES`-branch electromechanical Butterworth–Van Dyke [`ElectromechanicalBvd`] between
+/// electrical terminals `[pos, neg]` of a [`NonlinearCircuit`], exposing per-mode acoustic/mechanical
+/// force input (`V_mech,m = F_load,m / η_m`) and exact velocity (`q_m'`) & displacement (`q_m`)
+/// readout nodes across DC, AC, transient, and harmonic balance analyses.
+pub fn stamp_bvd_coupled<const MODES: usize>(
+    circuit: &mut NonlinearCircuit<'_>,
+    name: &str,
+    [pos, neg]: [&str; 2],
+    bvd: &ElectromechanicalBvd<MODES>,
+) -> Result<BvdPortNodes, NonlinearError> {
+    circuit.add_capacitor(&format!("{name}_C0"), [pos, neg], bvd.clamped())?;
+    let mut modes = Vec::with_capacity(MODES);
+    for (idx, (branch, mech)) in bvd
+        .electrical()
+        .modes()
+        .iter()
+        .zip(bvd.mechanical())
+        .enumerate()
+    {
+        let eta = mech.force_factor.into_base();
+        let cm = branch.capacitance.into_base();
+        let n_rl = format!("{name}_m{idx}_rl");
+        let n_lc = format!("{name}_m{idx}_lc");
+        let n_cv = format!("{name}_m{idx}_cv");
+        let n_mech = format!("{name}_m{idx}_mech");
+        let fext_node = format!("{name}_m{idx}_fext");
+        let vel_node = format!("{name}_m{idx}_vel");
+        let disp_node = format!("{name}_m{idx}_disp");
+        let sense_name = format!("{name}_Vsense{idx}");
+
+        if branch.resistance.into_base() > 0.0 {
+            circuit.add_resistor(&format!("{name}_Rm{idx}"), [pos, &n_rl], branch.resistance)?;
+            circuit.add_inductor(
+                &format!("{name}_Lm{idx}"),
+                [&n_rl, &n_lc],
+                branch.inductance,
+            )?;
+        } else {
+            circuit.add_inductor(&format!("{name}_Lm{idx}"), [pos, &n_lc], branch.inductance)?;
+        }
+        circuit.add_capacitor(
+            &format!("{name}_Cm{idx}"),
+            [&n_lc, &n_cv],
+            branch.capacitance,
+        )?;
+        let sense_idx = circuit.add_voltage_source(
+            &sense_name,
+            [&n_cv, &n_mech],
+            ElectricPotential::from_base(0.0),
+        )?;
+        // Default 1 MOhm `#load` shunt holds `fext_node` at 0 V when unloaded (and is excluded
+        // from electrical thermal noise via the `#load` naming convention).
+        circuit.add_resistor(
+            &format!("{name}_Rfext{idx}#load"),
+            [&fext_node, "0"],
+            ElectricalImpedance::from_base(1e6),
+        )?;
+        // Series mechanical back-EMF source: V(n_mech, neg) = V(fext_node) = F_load,m / η_m.
+        circuit.add_vcvs(
+            &format!("{name}_Efext{idx}"),
+            [&n_mech, neg],
+            [&fext_node, "0"],
+            Dimensionless::from_base(1.0),
+        )?;
+        // Velocity readout: V(vel_node) = i_m / η_m = q_m'.
+        circuit.add_ccvs(
+            &format!("{name}_Hvel{idx}"),
+            [&vel_node, "0"],
+            sense_idx,
+            ElectricalImpedance::from_base(eta.recip()),
+        )?;
+        // Displacement readout: V(n_lc, n_cv) = (η_m / C_m) q_m => V(disp_node) = (C_m / η_m) V_Cm = q_m.
+        circuit.add_vcvs(
+            &format!("{name}_Edisp{idx}"),
+            [&disp_node, "0"],
+            [&n_lc, &n_cv],
+            Dimensionless::from_base(cm / eta),
+        )?;
+        modes.push(BvdModePortNodes {
+            force_input_node: fext_node,
+            velocity_node: vel_node,
+            displacement_node: disp_node,
+            sense_source: sense_name,
+            force_factor_n_per_v: eta,
+        });
+    }
+    Ok(BvdPortNodes { modes })
+}
+
+/// Emit a SPICE `.subckt` netlist definition for an `MODES`-branch [`ElectromechanicalBvd`]
+/// transducer exposing electrical pins `pos neg` followed by per-mode mechanical pins
+/// `fext_0 vel_0 disp_0 ...` (for direct inclusion in SPICE decks parsed by [`crate::parse`] or
+/// [`crate::parse_nonlinear`]).
+#[must_use]
+pub fn bvd_coupled_subcircuit<const MODES: usize>(
+    subckt_name: &str,
+    bvd: &ElectromechanicalBvd<MODES>,
+) -> String {
+    let mut out = String::new();
+    let _ = write!(out, ".subckt {subckt_name} pos neg");
+    for idx in 0..MODES {
+        let _ = write!(out, " fext_{idx} vel_{idx} disp_{idx}");
+    }
+    out.push('\n');
+    let _ = writeln!(out, "C0 pos neg {:.17e}", bvd.clamped().into_base());
+    for (idx, (branch, mech)) in bvd
+        .electrical()
+        .modes()
+        .iter()
+        .zip(bvd.mechanical())
+        .enumerate()
+    {
+        let eta = mech.force_factor.into_base();
+        let r = branch.resistance.into_base();
+        let l = branch.inductance.into_base();
+        let c = branch.capacitance.into_base();
+        if r > 0.0 {
+            let _ = writeln!(out, "Rm{idx} pos n_rl_{idx} {r:.17e}");
+            let _ = writeln!(out, "Lm{idx} n_rl_{idx} n_lc_{idx} {l:.17e}");
+        } else {
+            let _ = writeln!(out, "Lm{idx} pos n_lc_{idx} {l:.17e}");
+        }
+        let _ = writeln!(out, "Cm{idx} n_lc_{idx} n_cv_{idx} {c:.17e}");
+        let _ = writeln!(out, "Vsense{idx} n_cv_{idx} n_mech_{idx} 0");
+        let _ = writeln!(out, "Rfext{idx} fext_{idx} 0 1e6");
+        let _ = writeln!(out, "Efext{idx} n_mech_{idx} neg fext_{idx} 0 1");
+        let _ = writeln!(
+            out,
+            "Hvel{idx} vel_{idx} 0 Vsense{idx} {:.17e}",
+            eta.recip()
+        );
+        let _ = writeln!(
+            out,
+            "Edisp{idx} disp_{idx} 0 n_lc_{idx} n_cv_{idx} {:.17e}",
+            c / eta
+        );
+    }
+    let _ = writeln!(out, ".ends {subckt_name}");
+    out
 }
 
 /// Stamp a fluid-loaded [`PmutMembrane`] BVD equivalent port between `[pos, neg]`.

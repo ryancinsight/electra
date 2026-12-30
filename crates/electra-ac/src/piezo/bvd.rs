@@ -1,9 +1,15 @@
-//! Butterworth–Van Dyke electrical port with one or more motional modes.
+//! Butterworth–Van Dyke electrical port with one or more motional modes and optional
+//! electromechanical two-port coupling.
+use super::bender::{BenderMode, ForceFactor};
 use crate::{
-    Capacitance, Complex64, ElectricConductance, ElectricalImpedance, Frequency, Inductance,
-    PortImpedance,
+    Capacitance, Complex64, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
+    ElectricalImpedance, Force, Frequency, Inductance, PortImpedance,
     pdn::{BankError, SeriesCapacitor, parallel_impedance, series_admittance},
 };
+use aequitas::systems::si::quantities::{
+    AngularFrequency, Area, DampingCoefficient, Mass, SpringStiffness, Velocity,
+};
+use std::f64::consts::TAU;
 
 /// Series resistance, inductance and capacitance of one motional mode.
 #[derive(Clone, Copy, Debug, Default)]
@@ -166,5 +172,266 @@ impl<const MODES: usize> BvdLoad<MODES> {
             *value = ElectricConductance::from_base(series_admittance(mode.series()?, frequency)?);
         }
         Ok(out)
+    }
+}
+
+/// Mechanical parameters of one piezoelectric vibration mode coupled to the electrodes via
+/// an electromechanical transformer of ratio `η_m` (`N/V = A·s/m`).
+///
+/// The mode obeys the Garroni et al. / Mason modal equation of motion:
+///
+/// ```text
+/// m_m q_m'' + b_m q_m' + k_m q_m = η_m V - F_load,m,
+/// I_m = η_m q_m'
+/// ```
+///
+/// yielding the exact electrical BVD motional branch:
+/// `R_m = b_m / η_m²`, `L_m = m_m / η_m²`, `C_m = η_m² / k_m`.
+#[derive(Clone, Copy, Debug)]
+pub struct MechanicalMode {
+    /// Modal mass `m_m > 0`.
+    pub mass: Mass,
+    /// Mechanical and/or radiation damping `b_m >= 0`.
+    pub damping: DampingCoefficient,
+    /// Modal stiffness `k_m > 0`.
+    pub stiffness: SpringStiffness,
+    /// Electromechanical force factor `η_m != 0` (`N/V = A/(m/s)`).
+    pub force_factor: ForceFactor,
+    /// Effective radiating surface area `A_eff,m >= 0` converting surface pressure `p` into
+    /// modal load force `F_load,m = A_eff,m * p`.
+    pub effective_area: Area,
+}
+
+impl MechanicalMode {
+    /// Convert this mechanical mode to its equivalent electrical [`MotionalBranch`]
+    /// (`R_m = b_m / η_m²`, `L_m = m_m / η_m²`, `C_m = η_m² / k_m`).
+    pub fn to_motional_branch(&self) -> Result<MotionalBranch, BankError> {
+        let m = self.mass.into_base();
+        let b = self.damping.into_base();
+        let k = self.stiffness.into_base();
+        let eta = self.force_factor.into_base();
+        let area = self.effective_area.into_base();
+        if !(m.is_finite() && m > 0.0) {
+            return Err(BankError::Inductance);
+        }
+        if !(k.is_finite() && k > 0.0) {
+            return Err(BankError::Capacitance);
+        }
+        if !(b.is_finite() && b >= 0.0) {
+            return Err(BankError::Resistance);
+        }
+        if !(eta.is_finite() && eta != 0.0 && area.is_finite() && area >= 0.0) {
+            return Err(BankError::Resistance);
+        }
+        let eta2 = eta * eta;
+        let branch = MotionalBranch {
+            resistance: ElectricalImpedance::from_base(b / eta2),
+            inductance: Inductance::from_base(m / eta2),
+            capacitance: Capacitance::from_base(eta2 / k),
+        };
+        branch.series()?;
+        Ok(branch)
+    }
+
+    /// Reconstruct a [`MechanicalMode`] from an electrical [`MotionalBranch`], force factor `η_m`,
+    /// and effective radiating area `A_eff,m`:
+    /// `m_m = L_m η_m²`, `b_m = R_m η_m²`, `k_m = η_m² / C_m`.
+    pub fn from_motional_branch(
+        branch: MotionalBranch,
+        force_factor: ForceFactor,
+        effective_area: Area,
+    ) -> Result<Self, BankError> {
+        branch.series()?;
+        let eta = force_factor.into_base();
+        let area = effective_area.into_base();
+        if !(eta.is_finite() && eta != 0.0 && area.is_finite() && area >= 0.0) {
+            return Err(BankError::Resistance);
+        }
+        let eta2 = eta * eta;
+        let mode = Self {
+            mass: Mass::from_base(branch.inductance.into_base() * eta2),
+            damping: DampingCoefficient::from_base(branch.resistance.into_base() * eta2),
+            stiffness: SpringStiffness::from_base(eta2 / branch.capacitance.into_base()),
+            force_factor,
+            effective_area,
+        };
+        mode.to_motional_branch()?;
+        Ok(mode)
+    }
+
+    /// Convert a [`BenderMode`] (from [`super::Bender::bvd`]) into a [`MechanicalMode`].
+    pub fn from_bender_mode(mode: &BenderMode, effective_area: Area) -> Result<Self, BankError> {
+        let eta = mode.force_factor.into_base();
+        let eta2 = eta * eta;
+        let mech = Self {
+            mass: mode.mass,
+            damping: DampingCoefficient::from_base(mode.branch.resistance.into_base() * eta2),
+            stiffness: mode.stiffness,
+            force_factor: mode.force_factor,
+            effective_area,
+        };
+        mech.to_motional_branch()?;
+        Ok(mech)
+    }
+
+    /// Short-circuit undamped natural angular frequency `ω_m = sqrt(k_m / m_m)`.
+    #[must_use]
+    pub fn angular_frequency(&self) -> AngularFrequency {
+        AngularFrequency::from_base((self.stiffness.into_base() / self.mass.into_base()).sqrt())
+    }
+
+    /// Short-circuit undamped natural frequency `f_m = ω_m / (2π)`.
+    #[must_use]
+    pub fn resonant_frequency(&self) -> Frequency {
+        Frequency::from_base(self.angular_frequency().into_base() / TAU)
+    }
+
+    /// Dimensionless modal damping ratio `ζ_m = b_m / (2 sqrt(k_m m_m))`.
+    #[must_use]
+    pub fn damping_ratio(&self) -> Dimensionless {
+        let denom = 2.0 * (self.stiffness.into_base() * self.mass.into_base()).sqrt();
+        Dimensionless::from_base(self.damping.into_base() / denom)
+    }
+
+    /// Complex mechanical impedance `Z_mech,m(ω) = b_m + j (ω m_m - k_m / ω)` (`N·s/m`).
+    pub fn mechanical_impedance(&self, frequency: Frequency) -> Result<Complex64, BankError> {
+        let f = frequency.into_base();
+        if !(f.is_finite() && f > 0.0) {
+            return Err(BankError::Frequency);
+        }
+        let omega = TAU * f;
+        Ok(Complex64::new(
+            self.damping.into_base(),
+            omega * self.mass.into_base() - self.stiffness.into_base() / omega,
+        ))
+    }
+}
+
+/// Frequency-domain electromechanical state of an [`ElectromechanicalBvd`] transducer under
+/// simultaneous electrical voltage excitation `V` and external modal acoustic load forces `F_load`.
+#[derive(Clone, Copy, Debug)]
+pub struct ElectromechanicalFrequencyPoint<const MODES: usize = 1> {
+    /// Total electrical terminal current `I = jω C_0 V + Σ_m η_m v_m`.
+    pub terminal_current: ElectricCurrent<Complex64>,
+    /// Modal velocities `v_m = (η_m V - F_load,m) / Z_mech,m(ω)`.
+    pub modal_velocities: [Velocity<Complex64>; MODES],
+    /// Modal displacements `q_m = v_m / (jω)`.
+    pub modal_displacements: [Complex64; MODES],
+}
+
+/// Multi-mode electromechanical Butterworth–Van Dyke transducer combining an electrical
+/// [`BvdLoad<MODES>`] port with per-mode mechanical parameters (`m_m, b_m, k_m, η_m, A_eff,m`).
+///
+/// Unlike impedance-only [`BvdLoad`], this type exposes both sides of the electromechanical
+/// transformer so external acoustic loads `F_load,m` act in series with each motional branch
+/// (`V_mech,m = F_load,m / η_m`) and modal velocities/displacements can be read back directly.
+#[derive(Clone, Copy, Debug)]
+pub struct ElectromechanicalBvd<const MODES: usize = 1> {
+    electrical: BvdLoad<MODES>,
+    mechanical: [MechanicalMode; MODES],
+}
+
+impl<const MODES: usize> ElectromechanicalBvd<MODES> {
+    /// Construct a validated `MODES`-mode electromechanical BVD model from clamped capacitance
+    /// `C_0` and per-mode mechanical parameters.
+    pub fn new(clamped: Capacitance, modes: [MechanicalMode; MODES]) -> Result<Self, BankError> {
+        let mut branches = [MotionalBranch::default(); MODES];
+        for (dst, mode) in branches.iter_mut().zip(&modes) {
+            *dst = mode.to_motional_branch()?;
+        }
+        let electrical = BvdLoad::with_modes(clamped, branches)?;
+        Ok(Self {
+            electrical,
+            mechanical: modes,
+        })
+    }
+
+    /// Construct from an existing [`BvdLoad<MODES>`] and per-mode force factors `η_m` and
+    /// effective radiating areas `A_eff,m`.
+    pub fn from_bvd(
+        electrical: BvdLoad<MODES>,
+        force_factors: [ForceFactor; MODES],
+        effective_areas: [Area; MODES],
+    ) -> Result<Self, BankError> {
+        let mut mechanical = [MechanicalMode {
+            mass: Mass::default(),
+            damping: DampingCoefficient::default(),
+            stiffness: SpringStiffness::default(),
+            force_factor: ForceFactor::default(),
+            effective_area: Area::default(),
+        }; MODES];
+        for i in 0..MODES {
+            mechanical[i] = MechanicalMode::from_motional_branch(
+                electrical.modes()[i],
+                force_factors[i],
+                effective_areas[i],
+            )?;
+        }
+        Ok(Self {
+            electrical,
+            mechanical,
+        })
+    }
+
+    /// Equivalent electrical-side [`BvdLoad<MODES>`].
+    #[must_use]
+    pub fn electrical(&self) -> &BvdLoad<MODES> {
+        &self.electrical
+    }
+
+    /// Clamped electrical capacitance `C_0`.
+    #[must_use]
+    pub fn clamped(&self) -> Capacitance {
+        self.electrical.clamped()
+    }
+
+    /// Per-mode mechanical parameters in mode order.
+    #[must_use]
+    pub fn mechanical(&self) -> &[MechanicalMode; MODES] {
+        &self.mechanical
+    }
+
+    /// Evaluate the coupled two-port response at `frequency` for terminal voltage phasor `voltage`
+    /// and opposing external modal load forces `external_forces` (`F_load,m`).
+    pub fn evaluate(
+        &self,
+        frequency: Frequency,
+        voltage: ElectricPotential<Complex64>,
+        external_forces: &[Force<Complex64>; MODES],
+    ) -> Result<ElectromechanicalFrequencyPoint<MODES>, BankError> {
+        let f = frequency.into_base();
+        if !(f.is_finite() && f > 0.0) {
+            return Err(BankError::Frequency);
+        }
+        let omega = TAU * f;
+        let v = voltage.into_base();
+        if !(v.re.is_finite() && v.im.is_finite()) {
+            return Err(BankError::DynamicRange);
+        }
+        let jw = Complex64::new(0.0, omega);
+        let mut i_total = jw * self.clamped().into_base() * v;
+        let mut modal_velocities = [Velocity::from_base(Complex64::new(0.0, 0.0)); MODES];
+        let mut modal_displacements = [Complex64::new(0.0, 0.0); MODES];
+        for i in 0..MODES {
+            let mode = &self.mechanical[i];
+            let f_load = external_forces[i].into_base();
+            if !(f_load.re.is_finite() && f_load.im.is_finite()) {
+                return Err(BankError::DynamicRange);
+            }
+            let z_m = mode.mechanical_impedance(frequency)?;
+            if z_m.norm_sqr() == 0.0 {
+                return Err(BankError::DynamicRange);
+            }
+            let eta = mode.force_factor.into_base();
+            let vel = (v * eta - f_load) / z_m;
+            modal_velocities[i] = Velocity::from_base(vel);
+            modal_displacements[i] = vel / jw;
+            i_total += vel * eta;
+        }
+        Ok(ElectromechanicalFrequencyPoint {
+            terminal_current: ElectricCurrent::from_base(i_total),
+            modal_velocities,
+            modal_displacements,
+        })
     }
 }

@@ -10,6 +10,7 @@ pub mod mems;
 mod names;
 mod netlist;
 pub mod optimize;
+pub mod piezo;
 pub mod quantum;
 pub mod raw;
 pub mod receiver;
