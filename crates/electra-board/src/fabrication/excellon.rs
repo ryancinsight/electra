@@ -11,7 +11,7 @@ pub struct DrillSummary {
     /// Plating class declared by the XNC file function attribute.
     pub plating: Plating,
     /// KiCad's metric Excellon coordinate grid.
-    pub grid: Nm,
+    pub grid_nm: Nm,
 }
 
 /// Independently inspect one metric decimal Excellon drill file.
@@ -32,7 +32,7 @@ fn summary(hits: Vec<DrillHit>, artifact: &str) -> Result<DrillSummary, Fabricat
     Ok(DrillSummary {
         hole_count: hits.len(),
         plating,
-        grid: Nm(1_000),
+        grid_nm: Nm(1_000),
     })
 }
 

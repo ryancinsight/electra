@@ -10,7 +10,7 @@ pub struct PlacementSummary {
     /// Placement row count across both board sides.
     pub placement_count: usize,
     /// Position grid emitted by KiCad's ASCII writer.
-    pub grid: Nm,
+    pub grid_nm: Nm,
 }
 
 /// Independently inspect one millimetre/degrees KiCad placement file.
@@ -28,7 +28,7 @@ pub fn inspect_placement(path: &Path) -> Result<PlacementSummary, FabricationErr
 fn placement_summary(placements: Vec<Placement>) -> PlacementSummary {
     PlacementSummary {
         placement_count: placements.len(),
-        grid: Nm(100),
+        grid_nm: Nm(100),
     }
 }
 

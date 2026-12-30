@@ -16,7 +16,7 @@ pub struct GerberSummary {
     /// Linear profile segments.
     pub profile_segment_count: usize,
     /// Coordinate grid declared by format 4.6.
-    pub grid: Nm,
+    pub grid_nm: Nm,
 }
 
 /// Independently inspect one metric Gerber X2 copper or profile file.
@@ -37,7 +37,7 @@ fn summarize(layer: GerberLayer) -> GerberSummary {
         pad_count: layer.pads.len(),
         feature_count: layer.features.len(),
         profile_segment_count: layer.profile_segments.len(),
-        grid: Nm(1),
+        grid_nm: Nm(1),
     }
 }
 

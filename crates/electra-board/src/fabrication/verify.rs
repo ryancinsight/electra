@@ -26,7 +26,7 @@ pub struct PackageSummary {
     /// Pick-and-place row count.
     pub placement_count: usize,
     /// Coarsest position grid used by the package.
-    pub grid: Nm,
+    pub grid_nm: Nm,
 }
 
 #[derive(Debug)]
@@ -175,7 +175,7 @@ fn read_package(path: &Path) -> Result<Package, FabricationError> {
             .count(),
         bom_designator_count: bom.iter().map(|group| group.designators.len()).sum(),
         placement_count: placements.len(),
-        grid: Nm(EXCELLON_TICK_NM),
+        grid_nm: Nm(EXCELLON_TICK_NM),
     };
     Ok(Package {
         summary,
