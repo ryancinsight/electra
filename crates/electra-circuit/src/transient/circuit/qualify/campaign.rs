@@ -362,7 +362,7 @@ impl Campaign<'_> {
     }
 
     /// Edges that reach the logic under a fault.
-    fn commands(&self, fault: &Fault) -> Vec<Edge> {
+    fn commands(&self, fault: &Fault) -> Result<Vec<Edge>, CircuitError> {
         let mut edges = self.gates.edges();
         // The other edge of a pulse.
         let partner = |edges: &[Edge], edge: usize| {
@@ -382,12 +382,21 @@ impl Campaign<'_> {
         };
         match fault {
             Fault::Delays(delays) => {
+                if delays.iter().any(|(s, _)| s.0 >= self.net.switches.len()) {
+                    return Err(CircuitError::Connection);
+                }
+                if delays.iter().any(|(_, dt)| !dt.into_base().is_finite()) {
+                    return Err(CircuitError::Mode(ModeError::Interval));
+                }
                 for edge in &mut edges {
                     let own = delays.iter().filter(|d| d.0 == edge.switch);
                     edge.at = own.fold(edge.at, |at, d| at + d.1);
                 }
             }
-            Fault::Shift { edge, by } if *edge < edges.len() => {
+            Fault::Shift { edge, by } => {
+                if *edge >= edges.len() || !by.into_base().is_finite() {
+                    return Err(CircuitError::Mode(ModeError::Interval));
+                }
                 let other = partner(&edges, *edge);
                 let (at, on) = (edges[*edge].at + *by, edges[*edge].on);
                 // The edge on the far side of the pause beside it.
@@ -414,14 +423,17 @@ impl Campaign<'_> {
                     edges[*edge].at = at;
                 }
             }
-            Fault::Lost { edge } if *edge < edges.len() => {
+            Fault::Lost { edge } => {
+                if *edge >= edges.len() {
+                    return Err(CircuitError::Mode(ModeError::Interval));
+                }
                 let other = partner(&edges, *edge);
                 drop(&mut edges, [Some(*edge), other]);
             }
             _ => {}
         }
         edges.sort_by(|a, b| a.at.into_base().total_cmp(&b.at.into_base()));
-        edges
+        Ok(edges)
     }
 
     /// Run every fault from the same state at time zero, usually that of
@@ -547,10 +559,11 @@ impl Campaign<'_> {
             | Fault::Bridged { from, .. }
             | Fault::Broken { from, .. }
             | Fault::Dropped { from, .. } => Some(from.into_time()),
+            Fault::Stop { at } => Some(at.into_time()),
             _ => None,
         };
         // A fault after the end of the run would pass for one that does no harm.
-        let within = |from: &Time| *from < self.length;
+        let within = |from: &Time| from.into_base().is_finite() && *from < self.length;
         if onset.as_ref().is_some_and(|from| !within(from)) {
             return Err(CircuitError::Mode(ModeError::Interval));
         }
@@ -560,7 +573,7 @@ impl Campaign<'_> {
             Fault::Broken { .. } => Some(false),
             _ => None,
         };
-        let mut commands = self.commands(&fault).into_iter().peekable();
+        let mut commands = self.commands(&fault)?.into_iter().peekable();
         let mut plan: Vec<(Time, Vec<Switch>)> = Vec::new();
         let mut trip: Option<(Option<usize>, Time)> = match fault {
             Fault::Stop { at } => Some((None, at.into_time())),

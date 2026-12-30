@@ -159,9 +159,22 @@ impl Block {
             let panel = &above[start * order..];
             multipliers(row, panel, start);
             subtract(row, panel, start, k);
-            let largest = row[k..].iter().fold(0_f64, |m, v| m.max(v.abs()));
+            let row_finite = row.iter().all(|v| v.is_finite());
+            let largest = row[k..].iter().fold(0_f64, |m, v| {
+                if !m.is_finite() || !v.is_finite() {
+                    f64::NAN
+                } else {
+                    m.max(v.abs())
+                }
+            });
             let floor = floor[self.rows[k]];
-            let usable = |size: f64| size > floor && size >= THRESHOLD * largest;
+            let usable = |size: f64| {
+                row_finite
+                    && size.is_finite()
+                    && largest.is_finite()
+                    && size > floor
+                    && size >= THRESHOLD * largest
+            };
             let paired = place[k];
             let column = if paired >= k && usable(row[paired].abs()) {
                 paired
@@ -171,7 +184,7 @@ impl Block {
                         .iter()
                         .enumerate()
                         .fold((0, 0_f64), |best, (at, v)| {
-                            if v.abs() > best.1 {
+                            if v.is_finite() && v.abs() > best.1 {
                                 (at, v.abs())
                             } else {
                                 best

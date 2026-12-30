@@ -716,11 +716,17 @@ impl DimExpr {
                 }
                 DimOp::Not => {
                     let v = stack.pop().expect("operand");
+                    if v.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     stack.push(f64::from(v == 0.0));
                 }
                 DimOp::Binary(operator) => {
                     let b = stack.pop().expect("rhs");
                     let a = stack.pop().expect("lhs");
+                    if a.is_nan() || b.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     let v = match operator {
                         Operator::Add => a + b,
                         Operator::Sub => a - b,
@@ -739,20 +745,40 @@ impl DimExpr {
                         }
                         _ => f64::from(operator.test(a, b).unwrap_or_default()),
                     };
+                    if v.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     stack.push(v);
                 }
                 DimOp::PowFunc => {
                     let b = stack.pop().expect("rhs");
                     let a = stack.pop().expect("lhs");
-                    stack.push(a.powf(b));
+                    if a.is_nan() || b.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
+                    let v = a.powf(b);
+                    if v.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
+                    stack.push(v);
                 }
                 DimOp::PwrFunc => {
                     let b = stack.pop().expect("rhs");
                     let a = stack.pop().expect("lhs");
-                    stack.push(a.abs().powf(b));
+                    if a.is_nan() || b.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
+                    let v = a.abs().powf(b);
+                    if v.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
+                    stack.push(v);
                 }
                 DimOp::Unary(func) => {
                     let x = stack.pop().expect("operand");
+                    if x.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     let v = match func {
                         DimUnary::Abs => x.abs(),
                         DimUnary::Sqrt => {
@@ -778,8 +804,18 @@ impl DimExpr {
                         DimUnary::Sin => x.sin(),
                         DimUnary::Cos => x.cos(),
                         DimUnary::Tan => x.tan(),
-                        DimUnary::Asin => x.asin(),
-                        DimUnary::Acos => x.acos(),
+                        DimUnary::Asin => {
+                            if !(-1.0..=1.0).contains(&x) {
+                                return Err("asin expects one argument in [-1, 1]".into());
+                            }
+                            x.asin()
+                        }
+                        DimUnary::Acos => {
+                            if !(-1.0..=1.0).contains(&x) {
+                                return Err("acos expects one argument in [-1, 1]".into());
+                            }
+                            x.acos()
+                        }
                         DimUnary::Atan => x.atan(),
                         DimUnary::Sinh => x.sinh(),
                         DimUnary::Cosh => x.cosh(),
@@ -796,15 +832,24 @@ impl DimExpr {
                             }
                         }
                     };
+                    if v.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     stack.push(v);
                 }
                 DimOp::MinMax(is_max) => {
                     let b = stack.pop().expect("rhs");
                     let a = stack.pop().expect("lhs");
+                    if a.is_nan() || b.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     stack.push(if is_max { a.max(b) } else { a.min(b) });
                 }
                 DimOp::JumpIfZero(skip) => {
                     let cond = stack.pop().expect("cond");
+                    if cond.is_nan() {
+                        return Err("expression evaluated to a non-finite value".into());
+                    }
                     if cond == 0.0 {
                         pc += 1 + skip;
                         continue;

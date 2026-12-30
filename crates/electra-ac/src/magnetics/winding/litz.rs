@@ -52,19 +52,26 @@ impl LitzWinding {
         }
         let (strands, turns) = (f64::from(spec.strands), f64::from(spec.turns));
         let a = strand.radius().into_base();
-        let fill = strands * turns * PI * a * a / (breadth * height);
+        let fill = strands * turns * PI * (a / breadth) * (a / height);
+        if !fill.is_finite() {
+            return Err(WindingError::Layout);
+        }
         // Densest packing of equal circles, pi / sqrt(12).
         if fill >= 0.9069 {
             return Err(WindingError::Overlap);
         }
         let (length, field) = (turn * turns, (turns / breadth).powi(2) / 3.);
+        let space = VACUUM_PERMEABILITY.into_base() * field * breadth * height * turn;
+        if !(length.is_finite() && field.is_finite() && space.is_finite()) {
+            return Err(WindingError::Layout);
+        }
         Ok(Self {
             strand,
             length,
             strands,
             fill,
             field,
-            space: VACUUM_PERMEABILITY.into_base() * field * breadth * height * turn,
+            space,
         })
     }
 }

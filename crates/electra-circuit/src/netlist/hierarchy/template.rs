@@ -1,7 +1,7 @@
 //! Link device and parameter names to compact slots before instantiation.
 use super::{
     declarations::{Block, Definitions},
-    parameters::{Operand, ParamInit, assignment, identifier},
+    parameters::{Operand, ParamInit, identifier, parse_param_assignments},
     source::{Deck, Loc},
 };
 use crate::names::Folded;
@@ -9,7 +9,7 @@ use crate::netlist::{
     FileError,
     device::{Device, Input, Magnitude},
     split_brace_fields_into,
-    value::{Dim, DimValue, Unit, is_unit_token, parse_plain_number},
+    value::{Dim, DimValue, Unit},
     waveform::Waveform,
 };
 use std::{
@@ -112,7 +112,31 @@ impl<'a> Template<'a> {
         };
         let mut fields = Vec::with_capacity(8);
         for &span in &block.cards {
-            split_brace_fields_into(deck.text(span), &mut fields)
+            let text = deck.text(span).trim();
+            let first_end = text.find(char::is_whitespace).unwrap_or(text.len());
+            let first = &text[..first_end];
+            if first
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'X'))
+            {
+                let name = first;
+                let tail = &text[first_end..];
+                let err =
+                    |msg: String| deck.error(span.at, format!("{} / {name}: {msg}", block.name));
+                identifier(name).map_err(err)?;
+                if !names.insert(Folded(name)) {
+                    return Err(err("duplicate element or instance name".into()));
+                }
+                let op = template.call(tail, block, defs, &mut nodes).map_err(err)?;
+                template.cards.push(Card {
+                    name,
+                    at: span.at,
+                    op,
+                });
+                continue;
+            }
+            split_brace_fields_into(text, &mut fields)
                 .map_err(|msg| deck.error(span.at, format!("{}: {msg}", block.name)))?;
             let name = fields[0];
             let words = &fields[1..];
@@ -121,9 +145,7 @@ impl<'a> Template<'a> {
             if !names.insert(Folded(name)) {
                 return Err(err("duplicate element or instance name".into()));
             }
-            let op = if name.as_bytes()[0].eq_ignore_ascii_case(&b'X') {
-                template.call(words, block, defs, &mut nodes).map_err(err)?
-            } else {
+            let op = {
                 let card = Device::read(name, words).map_err(err)?;
                 let [a, b] = card.ports;
                 let ports = [nodes.intern(a).map_err(err)?, nodes.intern(b).map_err(err)?];
@@ -193,18 +215,33 @@ impl<'a> Template<'a> {
 
     fn call(
         &mut self,
-        words: &[&'a str],
+        tail: &'a str,
         parent: &Block<'a>,
         defs: &Definitions<'a>,
         nodes: &mut NodeTable<'a>,
     ) -> Result<Operation<'a>, String> {
-        let positional = words
-            .iter()
-            .take_while(|w| !w.eq_ignore_ascii_case("params:") && !w.contains('='))
-            .count();
+        let mut pos_tokens: Vec<&'a str> = Vec::new();
+        let mut rest = tail.trim_start();
+        let mut override_str = "";
+        while !rest.is_empty() {
+            let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let tok = &rest[..tok_end];
+            let after = rest[tok_end..].trim_start();
+            if tok.eq_ignore_ascii_case("params:") {
+                override_str = after;
+                break;
+            }
+            if tok.contains('=') || after.starts_with('=') {
+                override_str = rest;
+                break;
+            }
+            pos_tokens.push(tok);
+            rest = after;
+        }
+        let positional = pos_tokens.len();
         let model = positional
             .checked_sub(1)
-            .and_then(|i| words.get(i).copied())
+            .and_then(|i| pos_tokens.get(i).copied())
             .ok_or("missing instance model")?;
         let target = *defs
             .ids
@@ -219,44 +256,26 @@ impl<'a> Template<'a> {
             ));
         }
         let start = self.pins.len();
-        for &w in &words[..positional - 1] {
+        for &w in &pos_tokens[..positional - 1] {
             self.pins.push(nodes.intern(w)?);
         }
         let pins = start..self.pins.len();
         let start = self.overrides.len();
-        let mut rest = &words[positional..];
-        if rest
-            .first()
-            .is_some_and(|w| w.eq_ignore_ascii_case("params:"))
-        {
-            rest = &rest[1..];
-        }
-        let mut idx = 0usize;
-        while idx < rest.len() {
-            let (key, val) = assignment(rest[idx])?;
-            idx += 1;
-            let slot = child.params[..child.formals]
-                .iter()
-                .position(|p| p.name.eq_ignore_ascii_case(key))
-                .ok_or_else(|| format!("{model} has no formal parameter {key}"))?;
-            if self.overrides[start..].iter().any(|(s, _)| *s == slot) {
-                return Err(format!("duplicate override {key}"));
+        if !override_str.is_empty() {
+            let pairs = parse_param_assignments(override_str)?;
+            for (key, val) in pairs {
+                let slot = child.params[..child.formals]
+                    .iter()
+                    .position(|p| p.name.eq_ignore_ascii_case(key))
+                    .ok_or_else(|| format!("{model} has no formal parameter {key}"))?;
+                if self.overrides[start..].iter().any(|(s, _)| *s == slot) {
+                    return Err(format!("duplicate override {key}"));
+                }
+                let want_dim = child.params[slot].dim;
+                let operand = Operand::bind_dim(val, want_dim, None, &parent.params)
+                    .map_err(|e| format!("{model}.{key}: {e}"))?;
+                self.overrides.push((slot, operand));
             }
-            let want_dim = child.params[slot].dim;
-            let operand = if parse_plain_number(val).is_some()
-                && rest
-                    .get(idx)
-                    .is_some_and(|next| !next.contains('=') && is_unit_token(next))
-            {
-                let unit_tok = rest[idx];
-                idx += 1;
-                Operand::bind_dim_spaced(val, unit_tok, want_dim)
-                    .map_err(|e| format!("{model}.{key}: {e}"))?
-            } else {
-                Operand::bind_dim(val, want_dim, None, &parent.params)
-                    .map_err(|e| format!("{model}.{key}: {e}"))?
-            };
-            self.overrides.push((slot, operand));
         }
         Ok(Operation::Instance {
             target,

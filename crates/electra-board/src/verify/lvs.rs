@@ -106,7 +106,20 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
                     cy += dy;
                 }
             } else {
-                uf.union(node(sx, sy, layer), node(ex, ey, layer));
+                // Step through every exact grid lattice cell along the segment,
+                // rather than jumping straight from start to end.
+                let g = gcd_u64(nx, ny);
+                let step_x = (ex as i64 - sx as i64) / g as i64;
+                let step_y = (ey as i64 - sy as i64) / g as i64;
+                let (mut cx, mut cy) = (sx as i64, sy as i64);
+                for _ in 0..g {
+                    uf.union(
+                        node(cx as usize, cy as usize, layer),
+                        node((cx + step_x) as usize, (cy + step_y) as usize, layer),
+                    );
+                    cx += step_x;
+                    cy += step_y;
+                }
             }
         }
     }
@@ -161,27 +174,106 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
         }
     }
 
-    let mut by_net_layer: HashMap<(u32, u16), Vec<usize>> = HashMap::new();
+    struct TrackBox {
+        idx: usize,
+        node: u32,
+        min_x: i128,
+        max_x: i128,
+        min_y: i128,
+        max_y: i128,
+        half_w_ceil: i128,
+        half_w: f64,
+    }
+    let mut by_layer: Vec<Vec<TrackBox>> = (0..spec.nlayers).map(|_| Vec::new()).collect();
     for (i, t) in board.tracks.iter().enumerate() {
-        if (t.layer.0 as usize) < spec.nlayers {
-            by_net_layer
-                .entry((t.net.0, t.layer.0))
-                .or_default()
-                .push(i);
+        let layer = t.layer.0 as usize;
+        if layer < spec.nlayers {
+            let (ax, ay) = spec.cell_of(t.start);
+            let w = t.width.0.max(0);
+            by_layer[layer].push(TrackBox {
+                idx: i,
+                node: node(ax, ay, layer),
+                min_x: (t.start.x.0.min(t.end.x.0)) as i128,
+                max_x: (t.start.x.0.max(t.end.x.0)) as i128,
+                min_y: (t.start.y.0.min(t.end.y.0)) as i128,
+                max_y: (t.start.y.0.max(t.end.y.0)) as i128,
+                half_w_ceil: (w as i128 + 1) / 2,
+                half_w: w as f64 / 2.0,
+            });
         }
     }
-    for idxs in by_net_layer.values() {
-        for a in 0..idxs.len() {
-            let ta = &board.tracks[idxs[a]];
-            let touch_a = ta.width.0 as f64 / 2.0;
-            let (ax, ay) = spec.cell_of(ta.start);
-            let layer = ta.layer.0 as usize;
-            for &j in &idxs[a + 1..] {
-                let tb = &board.tracks[j];
-                let touch = touch_a + tb.width.0 as f64 / 2.0;
+    for tracks in &by_layer {
+        for a in 0..tracks.len() {
+            let ba = &tracks[a];
+            let ta = &board.tracks[ba.idx];
+            for bb in &tracks[a + 1..] {
+                let margin = ba.half_w_ceil + bb.half_w_ceil;
+                if ba.max_x + margin < bb.min_x
+                    || bb.max_x + margin < ba.min_x
+                    || ba.max_y + margin < bb.min_y
+                    || bb.max_y + margin < ba.min_y
+                {
+                    continue;
+                }
+                let tb = &board.tracks[bb.idx];
+                let touch = ba.half_w + bb.half_w;
                 if dist_seg_seg_nm(ta.start, ta.end, tb.start, tb.end) <= touch {
-                    let (bx, by) = spec.cell_of(tb.start);
-                    uf.union(node(ax, ay, layer), node(bx, by, layer));
+                    uf.union(ba.node, bb.node);
+                }
+            }
+        }
+    }
+    // Check geometric contact between tracks and pads/vias on the same layer
+    // (catches off-lattice and non-45° track-to-pad/via contacts and shorts).
+    for p in &board.pads {
+        let (px, py) = spec.cell_of(p.pos);
+        let px_nm = p.pos.x.0 as i128;
+        let py_nm = p.pos.y.0 as i128;
+        let layers: Vec<usize> = if p.layers.len() > 1 {
+            (0..spec.nlayers).collect()
+        } else {
+            p.layers
+                .iter()
+                .map(|l| l.0 as usize)
+                .filter(|&l| l < spec.nlayers)
+                .collect()
+        };
+        for l in layers {
+            let pnode = node(px, py, l);
+            for tb in &by_layer[l] {
+                if px_nm < tb.min_x - tb.half_w_ceil
+                    || px_nm > tb.max_x + tb.half_w_ceil
+                    || py_nm < tb.min_y - tb.half_w_ceil
+                    || py_nm > tb.max_y + tb.half_w_ceil
+                {
+                    continue;
+                }
+                let t = &board.tracks[tb.idx];
+                if dist_seg_seg_nm(t.start, t.end, p.pos, p.pos) <= tb.half_w {
+                    uf.union(tb.node, pnode);
+                }
+            }
+        }
+    }
+    for v in &board.vias {
+        let (vx, vy) = spec.cell_of(v.pos);
+        let vx_nm = v.pos.x.0 as i128;
+        let vy_nm = v.pos.y.0 as i128;
+        let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
+        let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
+        for (l, tracks) in by_layer.iter().enumerate().take(hi + 1).skip(lo) {
+            let vnode = node(vx, vy, l);
+            for tb in tracks {
+                if vx_nm < tb.min_x - tb.half_w_ceil
+                    || vx_nm > tb.max_x + tb.half_w_ceil
+                    || vy_nm < tb.min_y - tb.half_w_ceil
+                    || vy_nm > tb.max_y + tb.half_w_ceil
+                {
+                    continue;
+                }
+                let t = &board.tracks[tb.idx];
+                if dist_seg_seg_nm(t.start, t.end, v.pos, v.pos) <= tb.half_w {
+                    uf.union(tb.node, vnode);
                 }
             }
         }
@@ -229,4 +321,13 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
     r.shorts.sort();
     r.pass = r.opens.is_empty() && r.shorts.is_empty();
     r
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
 }

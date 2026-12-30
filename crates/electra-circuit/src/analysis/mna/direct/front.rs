@@ -47,9 +47,20 @@ fn pair(active: &[Line], rows: &[usize], gone: &[bool]) -> Option<Vec<usize>> {
             let entries = active[rows[at]].entries.iter();
             entries.filter(|entry| !gone[entry.index() as usize])
         };
-        let limit = share * live().fold(0_f64, |m, entry| m.max(entry.value().abs()));
+        let largest = live().fold(0_f64, |m, entry| {
+            let v = entry.value();
+            if !m.is_finite() || !v.is_finite() {
+                f64::NAN
+            } else {
+                m.max(v.abs())
+            }
+        });
+        let limit = share * largest;
         live()
-            .filter(move |entry| entry.value() != 0. && entry.value().abs() >= limit)
+            .filter(move |entry| {
+                let v = entry.value();
+                v.is_finite() && limit.is_finite() && v != 0. && v.abs() >= limit
+            })
             .map(|entry| entry.index() as usize)
     };
     let mut columns = vec![usize::MAX; rows.len()];

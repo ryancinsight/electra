@@ -347,3 +347,35 @@ fn invalid_windings_are_rejected() {
         WindingError::Conductor(ConductorError::Frequency)
     );
 }
+
+#[test]
+fn litz_winding_rejects_extreme_dimensions_that_would_form_nan_fill() {
+    let huge_wire = RoundWire::new(m(1e200), copper()).unwrap();
+    let huge_overlap = LitzWinding::new(
+        huge_wire,
+        LitzSpec {
+            strands: 1,
+            turns: 1,
+            turn_length: m(1.0),
+            breadth: m(1e200),
+            height: m(1e200),
+        },
+    );
+    assert!(matches!(
+        huge_overlap,
+        Err(WindingError::Overlap | WindingError::Layout)
+    ));
+
+    let tiny_wire = RoundWire::new(m(1e-200), copper()).unwrap();
+    let tiny_overlap = LitzWinding::new(
+        tiny_wire,
+        LitzSpec {
+            strands: 1,
+            turns: 1,
+            turn_length: m(1.0),
+            breadth: m(1e-200),
+            height: m(1e-200),
+        },
+    );
+    assert_eq!(tiny_overlap.unwrap_err(), WindingError::Overlap);
+}
