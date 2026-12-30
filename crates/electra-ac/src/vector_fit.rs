@@ -1030,23 +1030,105 @@ impl RationalMatrixModel {
             .map(|&v| Complex64::new(v, 0.))
             .collect();
         let mut worst_sv = crate::touchstone::matrix_max_singular_value(n, &d_complex);
-        let mut worst_freq = Frequency::from_base(f64::INFINITY);
+        let mut worst_w = f64::INFINITY;
 
-        let dc = self.at(Frequency::from_base(0.));
-        let dc_sv = crate::touchstone::matrix_max_singular_value(n, &dc);
-        if dc_sv.is_nan() || dc_sv > worst_sv {
-            worst_sv = dc_sv;
-            worst_freq = Frequency::from_base(0.);
-        }
-
-        for &f in freqs {
-            let s = self.at(f);
+        let mut consider = |w: f64| {
+            let s = self.eval(Complex64::new(0., w));
             let sv = crate::touchstone::matrix_max_singular_value(n, &s);
             if sv.is_nan() || sv > worst_sv {
                 worst_sv = sv;
-                worst_freq = f;
+                worst_w = w;
+            }
+        };
+
+        consider(0.);
+        for &f in freqs {
+            let fh = f.into_base();
+            if fh.is_finite() && fh >= 0. {
+                consider(crate::angular::angular(f).into_base());
             }
         }
+        // Probe around every pole's resonance frequency and damping bandwidth so narrow high-Q
+        // or out-of-band passivity violations sitting between grid samples cannot evade detection.
+        for &p in &self.poles {
+            if p.im < 0. {
+                continue;
+            }
+            let sigma = p.re.abs();
+            let omega0 = p.im;
+            if omega0 > 0. {
+                let mag = p.re.hypot(omega0);
+                consider(mag);
+                for c in [-4., -2., -1., -0.5, -0.25, 0., 0.25, 0.5, 1., 2., 4.] {
+                    let w = omega0 + c * sigma;
+                    if w > 0. && w.is_finite() {
+                        consider(w);
+                    }
+                }
+            } else if sigma > 0. {
+                for c in [0.25, 0.5, 1., 2., 4.] {
+                    let w = c * sigma;
+                    if w.is_finite() {
+                        consider(w);
+                    }
+                }
+            }
+        }
+
+        // Local golden-section peak refinement around the worst finite angular frequency when
+        // near or above the passivity boundary.
+        if worst_w.is_finite() && worst_w > 0. && worst_sv.is_finite() && worst_sv > 0.95 {
+            let mut half_span = 0.05 * worst_w;
+            for &p in &self.poles {
+                if p.im >= 0. && (p.im - worst_w).abs() <= 4. * p.re.abs() {
+                    half_span = half_span.min(p.re.abs());
+                }
+            }
+            if half_span > 0. && half_span.is_finite() {
+                let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+                let mut a = (worst_w - half_span).max(0.);
+                let mut b = worst_w + half_span;
+                let mut c = b - phi * (b - a);
+                let mut d = a + phi * (b - a);
+                let eval_sv = |w: f64| {
+                    crate::touchstone::matrix_max_singular_value(
+                        n,
+                        &self.eval(Complex64::new(0., w)),
+                    )
+                };
+                let mut fc = eval_sv(c);
+                let mut fd = eval_sv(d);
+                for _ in 0..14 {
+                    if fc > fd {
+                        if fc > worst_sv {
+                            worst_sv = fc;
+                            worst_w = c;
+                        }
+                        b = d;
+                        d = c;
+                        fd = fc;
+                        c = b - phi * (b - a);
+                        fc = eval_sv(c);
+                    } else {
+                        if fd > worst_sv {
+                            worst_sv = fd;
+                            worst_w = d;
+                        }
+                        a = c;
+                        c = d;
+                        fc = fd;
+                        d = a + phi * (b - a);
+                        fd = eval_sv(d);
+                    }
+                }
+            }
+        }
+
+        let worst_freq = if worst_w.is_infinite() {
+            Frequency::from_base(f64::INFINITY)
+        } else {
+            Frequency::from_base(worst_w / std::f64::consts::TAU)
+        };
         let limit = 1. + tol.max(0.);
         PassivityReport {
             is_passive: worst_sv.is_finite() && worst_sv <= limit,
@@ -1140,8 +1222,22 @@ impl RationalMatrixModel {
         let n_cols = n_basis + 1; // residues + constant D
 
         let symmetric = (0..n).all(|i| {
-            ((i + 1)..n)
-                .all(|j| (self.constant[i * n + j] - self.constant[j * n + i]).abs() <= 1e-12)
+            ((i + 1)..n).all(|j| {
+                let u = i * n + j;
+                let l = j * n + i;
+                let d_sym = (self.constant[u] - self.constant[l]).abs() <= 1e-12;
+                let r_sym = self.residues.iter().all(|rmat| {
+                    let d = rmat[u] - rmat[l];
+                    let scale = rmat[u].norm().max(rmat[l].norm()).max(1.);
+                    d.re.hypot(d.im) <= 1e-12 * scale
+                });
+                let data_sym = data.iter().all(|(_, mat)| {
+                    let d = mat[u] - mat[l];
+                    let scale = mat[u].norm().max(mat[l].norm()).max(1.);
+                    d.re.hypot(d.im) <= 1e-12 * scale
+                });
+                d_sym && r_sym && data_sym
+            })
         });
         let active_channels: Vec<usize> = if symmetric {
             let mut idx = Vec::with_capacity(n * (n + 1) / 2);

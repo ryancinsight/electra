@@ -294,6 +294,9 @@ impl PlacedLine {
     }
 }
 
+/// Rounding grain scale for pole state LTE guards (matches `tran.rs`).
+const POLE_ROUNDING: f64 = 4.0 * f64::EPSILON;
+
 /// Real or conjugate-pair pole term `r / (s - p)` (or `2 Re(r / (s - p))` for conjugate pairs)
 /// integrated with exact TR-BDF2 recursive convolution.
 #[derive(Clone, Debug)]
@@ -306,6 +309,8 @@ struct PoleTerm {
     x: [Complex64; 3],
     /// Derivative `dx/dt = p * x + u` at `[start, middle, end]` of the current step.
     dx: [Complex64; 3],
+    /// State rounding grain for LTE filtering.
+    grain: f64,
     /// Saved state for `keep_start` rollback during `restart`.
     kept_x: Complex64,
     kept_dx: Complex64,
@@ -343,6 +348,7 @@ impl PoleTerm {
             c,
             x: [z; 3],
             dx: [z; 3],
+            grain: 0.0,
             kept_x: z,
             kept_dx: z,
             backup_x: z,
@@ -355,6 +361,7 @@ impl PoleTerm {
         let z = Complex64::new(0.0, 0.0);
         self.x = [x0, x0, x0];
         self.dx = [z; 3];
+        self.grain = POLE_ROUNDING * x0.norm();
         self.kept_x = x0;
         self.kept_dx = z;
         self.backup_x = x0;
@@ -385,9 +392,25 @@ impl PoleTerm {
         let inv = Complex64::new(1.0, 0.0) / (Complex64::new(rate, 0.0) - self.p);
         let x_new = (Complex64::new(u_stage, 0.0) + past) * inv;
         let dx_new = ((x_new - self.x[0]) - known) * rate;
+        self.grain = self.grain.max(POLE_ROUNDING * x_new.norm());
         let slot = if stage_kind == 1 { 1 } else { 2 };
         self.x[slot] = x_new;
         self.dx[slot] = dx_new;
+    }
+
+    fn lte(&self, rate: f64, weights: [f64; 3], rough: f64) -> f64 {
+        let e_flow = self.dx[0] * weights[0] + self.dx[1] * weights[1] + self.dx[2] * weights[2];
+        let mag = e_flow.norm();
+        let left = mag - rough * self.grain;
+        let filtered = if left < 0.0 {
+            Complex64::new(0.0, 0.0)
+        } else if mag > 0.0 && left.is_finite() {
+            e_flow * (left / mag)
+        } else {
+            e_flow
+        };
+        let inv = Complex64::new(1.0, 0.0) / (Complex64::new(rate, 0.0) - self.p);
+        (self.c * filtered * inv).re
     }
 
     fn accept(&mut self) {
@@ -436,14 +459,6 @@ impl RationalFilter {
         }
     }
 
-    fn dc_value(&self) -> f64 {
-        let mut val = self.d;
-        for p in &self.poles {
-            val += (p.c / (-p.p)).re;
-        }
-        val
-    }
-
     /// Returns `(gain, hist)` such that `y = gain * u + hist` at the current stage.
     fn companion(&self, rate: f64, stage_kind: u8, ahead: f64) -> (f64, f64) {
         let mut gain = self.d;
@@ -476,6 +491,10 @@ impl RationalFilter {
         for p in &mut self.poles {
             p.keep_start(save);
         }
+    }
+
+    fn lte(&self, rate: f64, weights: [f64; 3], rough: f64) -> f64 {
+        self.poles.iter().map(|p| p.lte(rate, weights, rough)).sum()
     }
 }
 
@@ -590,25 +609,36 @@ impl WaveHistory {
 ///
 /// Each port `k ∈ {0, 1}` is stamped into the transient MNA circuit as a parallel conductance
 /// `branches[k]` and current source `sources[k]` (positive from `p+` to `p-`).
+///
+/// Uses fixed-reference (`Y_0 = 1 / Z_inf`) delay-extracted scattering waves:
+/// - `a_k = Y_0 V_k + I_k`, `b_k = Y_0 V_k - I_k`
+/// - `b_1(s) = S_{11}(s) a_1(s) + S_{21,de}(s) e^{-s TD} a_2(s)`
+/// - `b_2(s) = S_{11}(s) a_2(s) + S_{21,de}(s) e^{-s TD} a_1(s)`
+///
+/// For lossless and Heaviside distortionless lines, `S_{11} = 0` and `S_{21,de} = exp(-sqrt(RG))`,
+/// reducing identically to exact Branin Method of Characteristics. For general dispersive RLGC
+/// lines (`R > 0`, `G >= 0`), `S_{11}(s)` and `S_{21,de}(s)` are completely analytic at `s = 0`
+/// (free of the `sqrt(s)` branch point of `Y_c(s)`), giving exact DC resistance, strictly physical
+/// pole time constants, and guaranteed passivity with zero phantom DC bias.
 pub(crate) struct LineCompanion {
     pub nodes: [usize; 4],
     pub delay: f64,
+    /// Constant high-frequency reference admittance `Y_0 = 1 / Z_inf`.
+    y0: f64,
     /// Circuit `branches` indices for port 1 and port 2 conductances.
     pub branches: [usize; 2],
     /// Circuit `parts` indices for port 1 and port 2 history current sources.
     pub sources: [usize; 2],
-    /// Characteristic admittance filter `Y_c(s)` for port 1 and port 2.
-    yc: [RationalFilter; 2],
-    /// Delay-extracted propagation filter `P(s)` for port 1 (from 2) and port 2 (from 1).
-    prop: [RationalFilter; 2],
-    /// Constant DC residual offset `[bias1, bias2]` so `t = 0` matches the exact DC OP.
-    dc_bias: [f64; 2],
-    /// Traveling-wave outgoing current history `(t, f12, f21)` where `f_k = (Y_c * V_k) + I_k`.
+    /// Reflection scattering filter `S_{11}(s)` for port 1 and port 2.
+    s11: [RationalFilter; 2],
+    /// Delay-extracted transmission filter `S_{21,de}(s) = S_{21}(s) e^{+s TD}` for ports 1 and 2.
+    s21: [RationalFilter; 2],
+    /// Incident-wave history `(t, a1, a2)` where `a_k = Y_0 V_k + I_k`.
     history: WaveHistory,
-    /// Stage-computed outgoing waves `[f12, f21]` at `[start, middle, end]`.
+    /// Stage-computed incident waves `[a1, a2]` at `[start, middle, end]`.
     last_waves: [[f64; 2]; 3],
-    /// Last applied history current sources `[i_h1, i_h2]` for stage wave reconstruction.
-    last_hist_currents: [f64; 2],
+    /// Last stage reflection companion gain `G_{11}` (for LTE current conversion).
+    last_g11: f64,
 }
 
 impl LineCompanion {
@@ -620,7 +650,7 @@ impl LineCompanion {
         dc_volts: &[f64],
         dc_amperes: &[f64],
         t_step: f64,
-        t_stop: f64,
+        _t_stop: f64,
     ) -> Result<Self, NonlinearError> {
         let [n1p, n1n, n2p, n2n] = placed.nodes;
         let v1_dc = dc_volts[n1p] - dc_volts[n1n];
@@ -628,73 +658,64 @@ impl LineCompanion {
         let [i1_dc, i2_dc] = placed.dc_port_currents(dc_volts, dc_amperes);
         let delay = placed.spec.flight_time_s();
         let z_inf = placed.spec.reference_impedance_ohm();
-        let y_inf = 1.0 / z_inf;
+        let y0 = 1.0 / z_inf;
 
-        let (mut yc_proto, mut prop_proto) = match placed.spec {
-            TransmissionLine::Lossless(_) => (
-                RationalFilter::constant(y_inf),
-                RationalFilter::constant(1.0),
-            ),
+        let (mut s11_proto, mut s21_proto) = match placed.spec {
+            TransmissionLine::Lossless(_) => {
+                (RationalFilter::constant(0.0), RationalFilter::constant(1.0))
+            }
             TransmissionLine::Lossy(s) => {
                 let r_tot = s.r_per_length * s.length;
                 let l_tot = s.l_per_length * s.length;
                 let g_tot = s.g_per_length * s.length;
                 let c_tot = s.c_per_length * s.length;
                 if r_tot == 0.0 && g_tot == 0.0 {
-                    (
-                        RationalFilter::constant(y_inf),
-                        RationalFilter::constant(1.0),
-                    )
+                    (RationalFilter::constant(0.0), RationalFilter::constant(1.0))
                 } else if (r_tot / l_tot - g_tot / c_tot).abs()
                     <= 1e-12 * (r_tot / l_tot).max(g_tot / c_tot)
                 {
-                    // Exact Heaviside distortionless line: Y_c(s) = Y_inf, P(s) = exp(-sqrt(R*G)).
+                    // Exact Heaviside distortionless line: S_11 = 0, S_21_de = exp(-sqrt(R*G)).
                     let atten = (-(r_tot * g_tot).sqrt()).exp();
                     (
-                        RationalFilter::constant(y_inf),
+                        RationalFilter::constant(0.0),
                         RationalFilter::constant(atten),
                     )
                 } else {
-                    fit_lossy_moc(r_tot, l_tot, g_tot, c_tot, delay, t_step, t_stop)?
+                    fit_lossy_scattering(placed.spec, r_tot, l_tot, g_tot, c_tot, delay, t_step)?
                 }
             }
         };
 
-        let mut yc2 = yc_proto.clone();
-        yc_proto.init_dc(v1_dc);
-        yc2.init_dc(v2_dc);
+        let a1_dc = y0 * v1_dc + i1_dc;
+        let a2_dc = y0 * v2_dc + i2_dc;
 
-        let yc0 = yc_proto.dc_value();
-        let f12_dc = yc0 * v1_dc + i1_dc;
-        let f21_dc = yc0 * v2_dc + i2_dc;
+        let mut s11_2 = s11_proto.clone();
+        s11_proto.init_dc(a1_dc);
+        s11_2.init_dc(a2_dc);
 
-        let mut prop2 = prop_proto.clone();
-        prop_proto.init_dc(f21_dc);
-        prop2.init_dc(f12_dc);
-
-        let p0 = prop_proto.dc_value();
-        let bias1 = i1_dc - (yc0 * v1_dc - p0 * f21_dc);
-        let bias2 = i2_dc - (yc0 * v2_dc - p0 * f12_dc);
+        let mut s21_2 = s21_proto.clone();
+        s21_proto.init_dc(a2_dc);
+        s21_2.init_dc(a1_dc);
 
         Ok(Self {
             nodes: placed.nodes,
             delay,
+            y0,
             branches,
             sources,
-            yc: [yc_proto, yc2],
-            prop: [prop_proto, prop2],
-            dc_bias: [bias1, bias2],
-            history: WaveHistory::new(f12_dc, f21_dc),
-            last_waves: [[f12_dc, f21_dc]; 3],
-            last_hist_currents: [i1_dc - yc0 * v1_dc, i2_dc - yc0 * v2_dc],
+            s11: [s11_proto, s11_2],
+            s21: [s21_proto, s21_2],
+            history: WaveHistory::new(a1_dc, a2_dc),
+            last_waves: [[a1_dc, a2_dc]; 3],
+            last_g11: 0.0,
         })
     }
 
     /// Initial companion conductance at `rate` for both ports.
     pub(crate) fn conductance(&self, rate: f64) -> f64 {
-        // Both ports share the same `Y_c(s)` poles and constant.
-        let (g, _) = self.yc[0].companion(rate, 2, 0.0);
-        g.max(1e-15)
+        let (g11, _) = self.s11[0].companion(rate, 2, 0.0);
+        let denom = (1.0 + g11).max(1e-12);
+        (self.y0 * (1.0 - g11) / denom).max(1e-15)
     }
 
     /// Compute the stage companion `(g_eq, [i_h1, i_h2])` at time `t`, TR-BDF2 `rate`,
@@ -706,17 +727,19 @@ impl LineCompanion {
         stage_kind: u8,
         ahead: f64,
     ) -> (f64, [f64; 2]) {
-        let (f12_del, f21_del) = self.history.eval(t - self.delay);
-        let (g1, h_yc1) = self.yc[0].companion(rate, stage_kind, ahead);
-        let (_, h_yc2) = self.yc[1].companion(rate, stage_kind, ahead);
-        let (gp1, h_p1) = self.prop[0].companion(rate, stage_kind, ahead);
-        let (gp2, h_p2) = self.prop[1].companion(rate, stage_kind, ahead);
-        let b1 = gp1 * f21_del + h_p1;
-        let b2 = gp2 * f12_del + h_p2;
-        let ih1 = h_yc1 - b1 + self.dc_bias[0];
-        let ih2 = h_yc2 - b2 + self.dc_bias[1];
-        self.last_hist_currents = [ih1, ih2];
-        (g1.max(1e-15), [ih1, ih2])
+        let (a1_del, a2_del) = self.history.eval(t - self.delay);
+        let (g11, h11_1) = self.s11[0].companion(rate, stage_kind, ahead);
+        let (_, h11_2) = self.s11[1].companion(rate, stage_kind, ahead);
+        let (g21_1, h21_1) = self.s21[0].companion(rate, stage_kind, ahead);
+        let (g21_2, h21_2) = self.s21[1].companion(rate, stage_kind, ahead);
+        let b12 = g21_1 * a2_del + h21_1;
+        let b21 = g21_2 * a1_del + h21_2;
+        let denom = (1.0 + g11).max(1e-12);
+        let g_eq = (self.y0 * (1.0 - g11) / denom).max(1e-15);
+        let ih1 = -(h11_1 + b12) / denom;
+        let ih2 = -(h11_2 + b21) / denom;
+        self.last_g11 = g11;
+        (g_eq, [ih1, ih2])
     }
 
     /// Update internal rational convolution states after a stage solve at time `t`.
@@ -729,82 +752,208 @@ impl LineCompanion {
         v1: f64,
         v2: f64,
     ) {
-        let (f12_del, f21_del) = self.history.eval(t - self.delay);
-        let yc1_v1 = self.yc[0].update_stage(rate, stage_kind, ahead, v1);
-        let yc2_v2 = self.yc[1].update_stage(rate, stage_kind, ahead, v2);
-        let b1 = self.prop[0].update_stage(rate, stage_kind, ahead, f21_del);
-        let b2 = self.prop[1].update_stage(rate, stage_kind, ahead, f12_del);
-        let i1 = yc1_v1 - b1 + self.dc_bias[0];
-        let i2 = yc2_v2 - b2 + self.dc_bias[1];
-        let f12 = yc1_v1 + i1;
-        let f21 = yc2_v2 + i2;
+        let (a1_del, a2_del) = self.history.eval(t - self.delay);
+        let (g11, h11_1) = self.s11[0].companion(rate, stage_kind, ahead);
+        let (_, h11_2) = self.s11[1].companion(rate, stage_kind, ahead);
+        let b12 = self.s21[0].update_stage(rate, stage_kind, ahead, a2_del);
+        let b21 = self.s21[1].update_stage(rate, stage_kind, ahead, a1_del);
+        let denom = (1.0 + g11).max(1e-12);
+        let a1 = (2.0 * self.y0 * v1 - (h11_1 + b12)) / denom;
+        let a2 = (2.0 * self.y0 * v2 - (h11_2 + b21)) / denom;
+        self.s11[0].update_stage(rate, stage_kind, ahead, a1);
+        self.s11[1].update_stage(rate, stage_kind, ahead, a2);
         let slot = if stage_kind == 1 { 1 } else { 2 };
-        self.last_waves[slot] = [f12, f21];
+        self.last_waves[slot] = [a1, a2];
+        self.last_g11 = g11;
     }
 
     /// Commit accepted step end state at time `t_end` into wave history and pole states.
     pub(crate) fn accept(&mut self, t_end: f64) {
-        self.yc[0].accept();
-        self.yc[1].accept();
-        self.prop[0].accept();
-        self.prop[1].accept();
+        self.s11[0].accept();
+        self.s11[1].accept();
+        self.s21[0].accept();
+        self.s21[1].accept();
         self.last_waves[0] = self.last_waves[2];
-        let [f12, f21] = self.last_waves[0];
-        self.history.push(t_end, f12, f21);
+        let [a1, a2] = self.last_waves[0];
+        self.history.push(t_end, a1, a2);
     }
 
     /// Save or restore state around `restart` trial steps.
     pub(crate) fn keep_start(&mut self, save: bool) {
-        self.yc[0].keep_start(save);
-        self.yc[1].keep_start(save);
-        self.prop[0].keep_start(save);
-        self.prop[1].keep_start(save);
+        self.s11[0].keep_start(save);
+        self.s11[1].keep_start(save);
+        self.s21[0].keep_start(save);
+        self.s21[1].keep_start(save);
         self.history.keep_start(save);
+    }
+
+    /// Inject TR-BDF2 / Euler local truncation error currents for the lossy rational poles
+    /// across both ports into the linear error-response RHS (`leave(node, current)`).
+    pub(crate) fn lte_respond(
+        &self,
+        rate: f64,
+        weights: [f64; 3],
+        rough: f64,
+        leave: &mut impl FnMut(usize, f64),
+    ) {
+        if self.s11[0].poles.is_empty() && self.s21[0].poles.is_empty() {
+            return;
+        }
+        let denom = (1.0 + self.last_g11).max(1e-12);
+        let [p1, m1, p2, m2] = self.nodes;
+        let e1 = -(self.s11[0].lte(rate, weights, rough) + self.s21[0].lte(rate, weights, rough))
+            / denom;
+        let e2 = -(self.s11[1].lte(rate, weights, rough) + self.s21[1].lte(rate, weights, rough))
+            / denom;
+        leave(p1, e1);
+        leave(m1, -e1);
+        leave(p2, e2);
+        leave(m2, -e2);
     }
 }
 
-/// Fit `Y_c(s)` and delay-extracted `P(s) = exp(s TD - γ(s))` for a lossy RLGC line
-/// using [`electra_ac::vector_fit::fit_rational`].
-fn fit_lossy_moc(
+/// Fit passive fixed-reference (`Z_inf`) delay-extracted scattering filters
+/// `(S_{11}(s), S_{21}(s) e^{+s TD})` for a uniform dispersive RLGC line.
+///
+/// Both `S_{11}(s)` and `S_{21,de}(s)` are analytic at `s = 0` (no `sqrt(s)` singularity),
+/// match the exact DC resistance/conductance without any phantom bias, and are verified passive
+/// (`max(|S_{11} ± S_{21,de} e^{-jωTD}|) <= 1 + tol`) across DC, `∞`, the sample grid, and
+/// every fitted pole resonance.
+fn fit_lossy_scattering(
+    spec: TransmissionLine,
     r_tot: f64,
     l_tot: f64,
     g_tot: f64,
     c_tot: f64,
     delay: f64,
     t_step: f64,
-    t_stop: f64,
 ) -> Result<(RationalFilter, RationalFilter), NonlinearError> {
-    let f_lo = (0.01 / t_stop.max(delay)).min(0.01 / delay).max(1e-9);
-    let f_hi = (10.0 / t_step.min(delay)).max(50.0 / delay);
-    let n_pts = 64usize;
-    let mut yc_samples = Vec::with_capacity(n_pts);
-    let mut prop_samples = Vec::with_capacity(n_pts);
-    for i in 0..n_pts {
-        let u = i as f64 / (n_pts - 1) as f64;
+    // Physical transition timescale of the finite RLGC line (never stretched arbitrarily by t_stop).
+    let tau_rc = r_tot * c_tot;
+    let tau_rl = if r_tot > 0.0 { l_tot / r_tot } else { 0.0 };
+    let tau_gc = if g_tot > 0.0 { c_tot / g_tot } else { 0.0 };
+    let tau_phys = delay.max(tau_rc).max(tau_rl).max(tau_gc);
+    let f_phys = 1.0 / (TAU * tau_phys);
+    let f_lo = (0.01 * f_phys).min(0.01 / delay).max(1e-9);
+    let f_hi = (10.0 / t_step.min(delay))
+        .max(50.0 / delay)
+        .max(100.0 * f_phys);
+
+    let n_log = 96usize;
+    let mut s11_samples = Vec::with_capacity(n_log + 1);
+    let mut s21_samples = Vec::with_capacity(n_log + 1);
+    let mut check_w = Vec::with_capacity(n_log + 65);
+
+    // Exact analytic DC point (f = 0).
+    let dc_tp = spec
+        .ac_two_port(Frequency::from_base(0.0))
+        .ok_or_else(|| NonlinearError::Source("lossy line DC scattering failed".into()))?;
+    s11_samples.push((Frequency::from_base(0.0), dc_tp.reflection));
+    s21_samples.push((Frequency::from_base(0.0), dc_tp.transmission));
+    check_w.push(0.0);
+
+    for i in 0..n_log {
+        let u = i as f64 / (n_log - 1) as f64;
         let f = f_lo * (f_hi / f_lo).powf(u);
+        let freq = Frequency::from_base(f);
+        let tp = spec
+            .ac_two_port(freq)
+            .ok_or_else(|| NonlinearError::Source("lossy line AC scattering failed".into()))?;
         let w = TAU * f;
-        let z = Complex64::new(r_tot, w * l_tot);
-        let y = Complex64::new(g_tot, w * c_tot);
-        let yc = (y / z).sqrt();
-        let gamma = (z * y).sqrt();
-        let p = (Complex64::new(0.0, w * delay) - gamma).exp();
-        yc_samples.push((Frequency::from_base(f), yc));
-        prop_samples.push((Frequency::from_base(f), p));
+        let de = Complex64::cis(w * delay);
+        s11_samples.push((freq, tp.reflection));
+        s21_samples.push((freq, tp.transmission * de));
+        check_w.push(w);
     }
-    let opts = VectorFitOptions {
-        order: 6,
-        iterations: 10,
-        fit_constant: true,
-        fit_proportional: false,
-        enforce_stability: true,
-        relax: true,
+    for i in 1..=64 {
+        let u = i as f64 / 64.0;
+        check_w.push(TAU * f_hi * 10.0 * u);
+    }
+
+    let check_pair_passivity = |m11: &RationalModel, m21: &RationalModel| -> f64 {
+        let mut worst =
+            (m11.constant.abs() + m21.constant.abs()).max((m11.constant - m21.constant).abs());
+        let eval_at = |w: f64| -> f64 {
+            let s = Complex64::new(0.0, w);
+            let s11 = m11.eval(s);
+            let s21 = m21.eval(s) * Complex64::cis(-w * delay);
+            (s11 + s21).norm().max((s11 - s21).norm())
+        };
+        for &w in &check_w {
+            worst = worst.max(eval_at(w));
+        }
+        for p in m11.poles.iter().chain(&m21.poles) {
+            if p.im >= 0.0 {
+                let sig = p.re.abs();
+                for c in [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0] {
+                    let w = p.im + c * sig;
+                    if w >= 0.0 && w.is_finite() {
+                        worst = worst.max(eval_at(w));
+                    }
+                }
+            }
+        }
+        worst
     };
-    let yc_model = fit_rational(&yc_samples, opts)
-        .map_err(|e| NonlinearError::Source(format!("lossy line Y_c fit failed: {e}")))?;
-    let prop_model = fit_rational(&prop_samples, opts)
-        .map_err(|e| NonlinearError::Source(format!("lossy line propagation fit failed: {e}")))?;
+
+    let mut best: Option<(RationalModel, RationalModel, f64)> = None;
+    for order in [4usize, 6, 8, 10, 12] {
+        let opts = VectorFitOptions {
+            order,
+            iterations: 12,
+            fit_constant: true,
+            fit_proportional: false,
+            enforce_stability: true,
+            relax: true,
+        };
+        let Ok(mut m11) = fit_rational(&s11_samples, opts) else {
+            continue;
+        };
+        let Ok(mut m21) = fit_rational(&s21_samples, opts) else {
+            continue;
+        };
+        if !m11.is_stable() || !m21.is_stable() {
+            continue;
+        }
+        let peak = check_pair_passivity(&m11, &m21);
+        if !peak.is_finite() {
+            continue;
+        }
+        if peak > 1.0 + 1e-6 {
+            let scale = 1.0 / (peak * (1.0 + 1e-9));
+            m11.constant *= scale;
+            for r in &mut m11.residues {
+                *r *= scale;
+            }
+            m21.constant *= scale;
+            for r in &mut m21.residues {
+                *r *= scale;
+            }
+            // Recompute RMS error after contraction so selection reflects actual accuracy.
+            let mut sq = 0.0;
+            for ((f, ref11), (_, ref21)) in s11_samples.iter().zip(&s21_samples) {
+                let e11 = (m11.at(*f) - *ref11).norm();
+                let e21 = (m21.at(*f) - *ref21).norm();
+                sq += e11 * e11 + e21 * e21;
+            }
+            let rms = (sq / (2 * s11_samples.len()) as f64).sqrt();
+            m11.rms_error = rms;
+            m21.rms_error = rms;
+        }
+        let err = m11.rms_error.hypot(m21.rms_error);
+        if best.as_ref().is_none_or(|b| err < b.2) {
+            best = Some((m11, m21, err));
+        }
+        if err < 5e-4 {
+            break;
+        }
+    }
+
+    let (m11, m21, _) = best.ok_or_else(|| {
+        NonlinearError::Source("lossy line delay-extracted scattering macromodel fit failed".into())
+    })?;
     Ok((
-        RationalFilter::from_model(&yc_model),
-        RationalFilter::from_model(&prop_model),
+        RationalFilter::from_model(&m11),
+        RationalFilter::from_model(&m21),
     ))
 }

@@ -1402,8 +1402,8 @@ pub fn post_buckling_path(
                 axial: p_bar_pred * p_cr,
                 ..cur_loads
             };
-            // Linear secant predictor in tip slope when moving away from the previous point.
-            if prev_alpha.abs() > 1e-9 && alpha_pred.abs() > 1e-9 {
+            // Linear secant predictor in tip slope on the symmetric unloaded branch where n(L) = 0.
+            if symmetric && prev_alpha.abs() > 1e-9 && alpha_pred * prev_alpha > 0.0 {
                 let ratio = (alpha_pred / prev_alpha).clamp(0.5, 1.5);
                 for (node, &[phi0, n0]) in eq.nodes.iter_mut().zip(&prev_state) {
                     node.phi = phi0 * ratio;
@@ -1439,10 +1439,11 @@ pub fn post_buckling_path(
             return Err(BeamError::Config);
         };
 
-        // If this step crossed `p_max`, solve cleanly onto the exact target `p_max` if stable.
-        if next_loads.axial > p_max
-            && cur_loads.axial < p_max
-            && let Some((exact_loads, exact_stable, _)) = eq.balance_arclength(
+        // If this step crossed `p_max`, solve cleanly onto the exact target `p_max`, restoring
+        // the accepted `next_loads` state if the snap fails so `eq.nodes` is never corrupted.
+        if next_loads.axial > p_max && cur_loads.axial < p_max {
+            let accepted_state: Vec<[f64; 2]> = eq.nodes.iter().map(|n| [n.phi, n.n]).collect();
+            if let Some((exact_loads, exact_stable, _)) = eq.balance_arclength(
                 Loads {
                     axial: p_max,
                     ..next_loads
@@ -1453,15 +1454,19 @@ pub fn post_buckling_path(
                     tangent: [0.0, 1.0],
                 },
                 1e-10,
-            )
-            && eq.resolves(exact_loads)
-        {
-            points.push(PostBucklingPoint {
-                axial_load: Force::from_base(exact_loads.axial),
-                solution: make_solution(&eq, exact_loads),
-                stable: exact_stable,
-            });
-            break;
+            ) && eq.resolves(exact_loads)
+            {
+                points.push(PostBucklingPoint {
+                    axial_load: Force::from_base(exact_loads.axial),
+                    solution: make_solution(&eq, exact_loads),
+                    stable: exact_stable,
+                });
+                break;
+            }
+            for (node, &[phi0, n0]) in eq.nodes.iter_mut().zip(&accepted_state) {
+                node.phi = phi0;
+                node.n = n0;
+            }
         }
 
         let next_alpha = eq.nodes[last].phi;

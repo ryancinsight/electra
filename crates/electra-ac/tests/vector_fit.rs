@@ -293,3 +293,77 @@ fn r6_16_extreme_frequency_sweeps_non_relaxed_and_overflow_checks() {
         Err(other) => panic!("unexpected error: {other:?}"),
     }
 }
+
+#[test]
+fn matrix_passivity_enforcement_preserves_non_reciprocity_with_zero_feedthrough() {
+    use electra_ac::vector_fit::fit_rational_matrix;
+    let w0 = std::f64::consts::TAU * 100e6;
+    let samples: Vec<(Frequency, Vec<Complex64>)> = (0..=40)
+        .map(|k| {
+            let f = k as f64 * 10e6;
+            let s = Complex64::new(0.0, std::f64::consts::TAU * f);
+            let s21 = Complex64::new(1.03, 0.0) / (Complex64::new(1.0, 0.0) + s / w0);
+            let z = Complex64::new(0.0, 0.0);
+            (Frequency::from_base(f), vec![z, z, s21, z])
+        })
+        .collect();
+    let opts = VectorFitOptions {
+        order: 2,
+        iterations: 10,
+        relax: true,
+        enforce_stability: true,
+        fit_constant: true,
+        fit_proportional: false,
+    };
+    let mut model = fit_rational_matrix(2, 2, &samples, opts).expect("fit succeeds");
+    // Strictly proper isolator (D = 0, symmetric) must not be falsely symmetrized!
+    model.constant = vec![0.0; 4];
+    let check_freqs: Vec<Frequency> = samples.iter().map(|(f, _)| *f).collect();
+    let report = model.enforce_scattering_passivity_with_data(&samples, &check_freqs, 1e-6);
+    assert!(report.is_passive);
+    let at_50m = model.at(Frequency::from_base(50e6));
+    assert!(
+        at_50m[1].norm() < 1e-2,
+        "isolator reverse S12 leaked: {}",
+        at_50m[1].norm()
+    );
+    assert!(
+        at_50m[2].norm() > 0.75,
+        "isolator forward S21 was destroyed: {}",
+        at_50m[2].norm()
+    );
+}
+
+#[test]
+fn passivity_report_detects_high_q_inter_sample_pole_violation() {
+    use electra_ac::vector_fit::RationalMatrixModel;
+    let f0 = 100.37123e6;
+    let w0 = std::f64::consts::TAU * f0;
+    let alpha = -w0 / 1000.0; // Q = 500
+    let p = Complex64::new(alpha, w0);
+    let r = Complex64::new(0.35 * alpha.abs(), 0.0);
+    let model = RationalMatrixModel {
+        rows: 1,
+        cols: 1,
+        poles: vec![p, p.conj()],
+        residues: vec![vec![r], vec![r.conj()]],
+        constant: vec![0.8],
+        proportional: vec![0.0],
+        rms_error: 0.0,
+        max_error: 0.0,
+    };
+    // Coarse 2 MHz grid completely brackets f0 = 100.37123 MHz.
+    let coarse: Vec<Frequency> = (0..=100)
+        .map(|k| Frequency::from_base(k as f64 * 2e6))
+        .collect();
+    let rep = model.passivity_report(&coarse, 1e-6);
+    assert!(
+        !rep.is_passive,
+        "high-Q inter-sample non-passive pole must be caught"
+    );
+    assert!(
+        (rep.max_singular_value - 1.15).abs() < 1e-3,
+        "expected peak ~1.15, got {}",
+        rep.max_singular_value
+    );
+}

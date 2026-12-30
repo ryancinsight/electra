@@ -462,6 +462,9 @@ pub(crate) struct PlacedNPort {
     pub hist_parts: Vec<usize>,
 }
 
+/// Rounding grain scale for pole state LTE guards (matches `tran.rs`).
+const POLE_ROUNDING: f64 = 4.0 * f64::EPSILON;
+
 /// Shared real or conjugate-pair pole for an `N`-port rational scattering macromodel
 /// (`dx_j/dt = p * x_j + a_j` for each port `j = 0..N`, contributing `Re(sum_j c_{ij} x_j)` to `b_i`).
 #[derive(Clone, Debug)]
@@ -473,6 +476,8 @@ struct SharedPole {
     x: [Vec<Complex64>; 3],
     /// State derivatives `dx[slot][j]` at `[start, middle, end]`.
     dx: [Vec<Complex64>; 3],
+    /// Per-port state rounding grain for LTE filtering.
+    grain: Vec<f64>,
     backup_x: Vec<Complex64>,
     backup_dx: Vec<Complex64>,
 }
@@ -505,6 +510,7 @@ impl SharedPole {
             c,
             x: [vec![z; n], vec![z; n], vec![z; n]],
             dx: [vec![z; n], vec![z; n], vec![z; n]],
+            grain: vec![0.0; n],
             backup_x: vec![z; n],
             backup_dx: vec![z; n],
         }
@@ -520,6 +526,7 @@ impl SharedPole {
             self.dx[0][j] = z;
             self.dx[1][j] = z;
             self.dx[2][j] = z;
+            self.grain[j] = POLE_ROUNDING * x0.norm();
             self.backup_x[j] = x0;
             self.backup_dx[j] = z;
         }
@@ -568,8 +575,37 @@ impl SharedPole {
             let past = (self.x[0][j] + known) * rate;
             let x_new = (Complex64::new(a_val, 0.0) + past) * inv;
             let dx_new = ((x_new - self.x[0][j]) - known) * rate;
+            self.grain[j] = self.grain[j].max(POLE_ROUNDING * x_new.norm());
             self.x[slot][j] = x_new;
             self.dx[slot][j] = dx_new;
+        }
+    }
+
+    /// Accumulate this pole's TR-BDF2 / Euler local truncation error contribution into `e_b`.
+    fn add_lte(&self, n: usize, rate: f64, weights: [f64; 3], rough: f64, e_b: &mut [f64]) {
+        let inv = Complex64::new(1.0, 0.0) / (Complex64::new(rate, 0.0) - self.p);
+        let mut err_x = Vec::with_capacity(n);
+        for j in 0..n {
+            let e_flow = self.dx[0][j] * weights[0]
+                + self.dx[1][j] * weights[1]
+                + self.dx[2][j] * weights[2];
+            let mag = e_flow.norm();
+            let left = mag - rough * self.grain[j];
+            let filtered = if left < 0.0 {
+                Complex64::new(0.0, 0.0)
+            } else if mag > 0.0 && left.is_finite() {
+                e_flow * (left / mag)
+            } else {
+                e_flow
+            };
+            err_x.push(filtered * inv);
+        }
+        for (i, eb_i) in e_b.iter_mut().enumerate().take(n) {
+            let mut acc = 0.0;
+            for (j, &ex) in err_x.iter().enumerate().take(n) {
+                acc += (self.c[i * n + j] * ex).re;
+            }
+            *eb_i += acc;
         }
     }
 
@@ -600,8 +636,6 @@ pub(crate) struct NPortCompanion {
     hist_parts: Vec<usize>,
     d: Vec<f64>,
     poles: Vec<SharedPole>,
-    /// DC residual offset so `t = 0` matches the exact DC operating point without drift.
-    dc_bias: Vec<f64>,
 }
 
 impl NPortCompanion {
@@ -616,31 +650,19 @@ impl NPortCompanion {
             .map(|r| r.into_base().sqrt().recip())
             .collect();
 
-        // Extract exact DC incident/reflected waves from converged DC OP.
+        // Extract exact DC incident waves from converged DC OP to initialize pole states.
         let mut a_dc = vec![0.0; n];
-        let mut b_dc = vec![0.0; n];
         for k in 0..n {
             let [pk, mk] = placed.ports[k];
             let vk = dc_volts[pk] - dc_volts[mk];
             let uk = dc_volts[placed.aux_nodes[k]];
             let v_norm = vk * inv_sqrt_z0[k];
             a_dc[k] = 0.5 * (v_norm + uk);
-            b_dc[k] = 0.5 * (v_norm - uk);
         }
 
         let mut poles = SharedPole::from_model(&model);
         for pole in &mut poles {
             pole.init_dc(&a_dc);
-        }
-
-        let s0_fit = model.at(Frequency::from_base(0.0));
-        let mut dc_bias = vec![0.0; n];
-        for i in 0..n {
-            let mut fit_bi = 0.0;
-            for j in 0..n {
-                fit_bi += s0_fit[i * n + j].re * a_dc[j];
-            }
-            dc_bias[i] = b_dc[i] - fit_bi;
         }
 
         Ok(Self {
@@ -653,7 +675,6 @@ impl NPortCompanion {
             hist_parts: placed.hist_parts.clone(),
             d: model.constant,
             poles,
-            dc_bias,
         })
     }
 
@@ -668,7 +689,7 @@ impl NPortCompanion {
     ) -> (bool, f64) {
         let n = self.n;
         let mut g_s = self.d.clone();
-        let mut h_s = self.dc_bias.clone();
+        let mut h_s = vec![0.0; n];
         for pole in &self.poles {
             pole.add_companion(n, rate, stage_kind, ahead, &mut g_s, &mut h_s);
         }
@@ -744,6 +765,27 @@ impl NPortCompanion {
     pub(crate) fn keep_start(&mut self, save: bool) {
         for pole in &mut self.poles {
             pole.keep_start(save);
+        }
+    }
+
+    /// Inject the TR-BDF2 / Euler local truncation error currents at auxiliary wave nodes `w_i`
+    /// into the linear error-response RHS (`leave(node, current)`).
+    pub(crate) fn lte_respond(
+        &self,
+        rate: f64,
+        weights: [f64; 3],
+        rough: f64,
+        leave: &mut impl FnMut(usize, f64),
+    ) {
+        if self.poles.is_empty() {
+            return;
+        }
+        let mut e_b = vec![0.0; self.n];
+        for pole in &self.poles {
+            pole.add_lte(self.n, rate, weights, rough, &mut e_b);
+        }
+        for (&wi, &eb) in self.aux_nodes.iter().zip(&e_b) {
+            leave(wi, 2.0 * eb);
         }
     }
 }

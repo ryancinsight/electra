@@ -348,3 +348,17 @@ fn r6_13_kicad_pcb_huge_circle_is_bounded() {
     assert!(pcb.outline.len() <= 10_010);
     assert!(pcb.outline.len() >= 100);
 }
+
+#[test]
+fn r6_3_single_layer_board_fb_cu_drawing_does_not_fail_eagerly() {
+    let text = r#"(kicad_pcb (version 20240108) (generator "test")
+        (layers
+            (0 "F.Cu" signal)
+            (44 "Edge.Cuts" user)
+        )
+        (net 0 "")
+        (gr_line (start 0 0) (end 10 0) (stroke (width 0.2)) (layers "F&B.Cu"))
+    )"#;
+    let pcb = KicadPcb::parse(text).expect("single-layer board with F&B.Cu drawing parses");
+    assert_eq!(pcb.segments.len(), 1);
+}
