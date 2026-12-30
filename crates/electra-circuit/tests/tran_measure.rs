@@ -2,8 +2,8 @@
 use electra_circuit::nonlinear::{NewtonOptions, NonlinearCircuit, TransientAccuracy};
 use electra_circuit::semiconductor::{DiodeModel, JunctionDiode, ThermodynamicTemperature};
 use electra_circuit::{
-    CrossingEdge, CrossingSpec, Dimensionless, ElectricCurrent, ElectricPotential, MeasureError,
-    MeasureValue, Time, TranMeasure, TranSignal, parse, parse_nonlinear,
+    CrossingEdge, CrossingSpec, Dimensionless, ElectricCurrent, ElectricPotential, Instant,
+    MeasureError, MeasureValue, Time, TranMeasure, TranSignal, parse, parse_nonlinear,
 };
 
 #[test]
@@ -149,7 +149,7 @@ fn missing_signals_no_crossings_and_bad_syntax_fail_loudly() {
         "bad_sig",
         TranSignal::Voltage("nope".into()),
         None,
-        Some(Time::from_base(100e-9)),
+        Some(Instant::new(Time::from_base(100e-9)).unwrap()),
     );
     let err = run.measure(&missing).unwrap_err();
     assert!(matches!(err, MeasureError::MissingSignal { ref measure, .. } if measure == "bad_sig"));
@@ -171,8 +171,8 @@ fn missing_signals_no_crossings_and_bad_syntax_fail_loudly() {
     let empty = TranMeasure::avg(
         "inv_win",
         TranSignal::Voltage("in".into()),
-        Some(Time::from_base(200e-9)),
-        Some(Time::from_base(100e-9)),
+        Some(Instant::new(Time::from_base(200e-9)).unwrap()),
+        Some(Instant::new(Time::from_base(100e-9)).unwrap()),
     );
     assert!(matches!(
         run.measure(&empty),

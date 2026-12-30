@@ -16,7 +16,7 @@
 //!    `B`-bit signed grid `[-2^(B-1), 2^(B-1) - 1]` with step `Δ = R / 2^(B-1)` (or passes through
 //!    unquantized when [`AdcResolution::Unquantized`] is selected).
 
-use crate::{Dimensionless, ElectricPotential, Frequency, Time};
+use crate::{Dimensionless, ElectricPotential, Frequency, Instant};
 use aequitas::systems::si::constants::BOLTZMANN_CONSTANT;
 use aequitas::systems::si::quantities::{
     AcousticImpedance, Area, Pressure, PressureNoisePsd, ThermodynamicTemperature,
@@ -265,15 +265,15 @@ pub enum ReceiverState {
 /// Half-open transmit blanking interval `[start, end)` during which the receiver is blanked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlankingWindow {
-    start: Time,
-    end: Time,
+    start: Instant,
+    end: Instant,
 }
 
 impl BlankingWindow {
     /// Construct a validated blanking interval `[start, end)` (`0 <= start <= end`).
-    pub fn new(start: Time, end: Time) -> Result<Self, ReceiverError> {
-        let s = start.into_base();
-        let e = end.into_base();
+    pub fn new(start: Instant, end: Instant) -> Result<Self, ReceiverError> {
+        let s = start.into_time().into_base();
+        let e = end.into_time().into_base();
         if !s.is_finite() || !e.is_finite() || s < 0.0 || e < s {
             return Err(ReceiverError::InvalidBlanking(
                 "blanking window requires finite 0 <= start <= end",
@@ -282,23 +282,22 @@ impl BlankingWindow {
         Ok(Self { start, end })
     }
 
-    /// Blanking window start time (inclusive).
+    /// Blanking window start instant (inclusive).
     #[must_use]
-    pub const fn start(self) -> Time {
+    pub const fn start(self) -> Instant {
         self.start
     }
 
-    /// Blanking window end time (exclusive).
+    /// Blanking window end instant (exclusive).
     #[must_use]
-    pub const fn end(self) -> Time {
+    pub const fn end(self) -> Instant {
         self.end
     }
 
     /// True when `t` lies inside `[start, end)`.
     #[must_use]
-    pub fn contains(self, t: Time) -> bool {
-        let s = t.into_base();
-        s >= self.start.into_base() && s < self.end.into_base()
+    pub fn contains(self, t: Instant) -> bool {
+        t >= self.start && t < self.end
     }
 }
 
@@ -362,7 +361,7 @@ impl GainBlankingStage {
 
     /// Receiver state at instant `t`.
     #[must_use]
-    pub fn state_at(&self, t: Time) -> ReceiverState {
+    pub fn state_at(&self, t: Instant) -> ReceiverState {
         if self.blanking_windows.iter().any(|w| w.contains(t)) {
             ReceiverState::Blanked
         } else {
@@ -373,7 +372,7 @@ impl GainBlankingStage {
     /// Apply gain and blanking to a pressure trace sampled at `times`.
     pub fn apply(
         &self,
-        times: &[Time],
+        times: &[Instant],
         pressure: &[Pressure],
     ) -> Result<(Vec<Pressure>, usize), ReceiverError> {
         if times.len() != pressure.len() {
@@ -389,7 +388,7 @@ impl GainBlankingStage {
             if !p_pa.is_finite() {
                 return Err(ReceiverError::NonFiniteSample { index: idx });
             }
-            if !t.into_base().is_finite() {
+            if !t.into_time().into_base().is_finite() {
                 return Err(ReceiverError::InvalidBlanking("timestamps must be finite"));
             }
             match self.state_at(t) {
@@ -483,10 +482,10 @@ impl BackgroundRail {
 
     /// Compute the signed rail over all samples whose timestamp falls in `[gate_start, gate_end]`.
     pub fn from_time_gate(
-        times: &[Time],
+        times: &[Instant],
         background: &[Pressure],
-        gate_start: Time,
-        gate_end: Time,
+        gate_start: Instant,
+        gate_end: Instant,
         headroom: Dimensionless,
     ) -> Result<Self, ReceiverError> {
         if times.len() != background.len() {
@@ -495,8 +494,8 @@ impl BackgroundRail {
                 samples: background.len(),
             });
         }
-        let s = gate_start.into_base();
-        let e = gate_end.into_base();
+        let s = gate_start.into_time().into_base();
+        let e = gate_end.into_time().into_base();
         if !s.is_finite() || !e.is_finite() || e < s {
             return Err(ReceiverError::InvalidBlanking(
                 "background time gate requires finite start <= end",
@@ -509,7 +508,7 @@ impl BackgroundRail {
         let mut count = 0usize;
         let mut peak = 0.0_f64;
         for (idx, (&t, &p)) in times.iter().zip(background).enumerate() {
-            let ts = t.into_base();
+            let ts = t.into_time().into_base();
             if !ts.is_finite() {
                 return Err(ReceiverError::InvalidBlanking("timestamps must be finite"));
             }
@@ -784,7 +783,7 @@ impl UltrasoundReceiverChain {
     /// single-rounding ADC quantization.
     pub fn process_with_background_gate(
         &self,
-        times: &[Time],
+        times: &[Instant],
         summed_pressure: &[Pressure],
         background_gate: Range<usize>,
         seed: u64,
@@ -807,7 +806,7 @@ impl UltrasoundReceiverChain {
     /// (for example, calibrated from a separate background-only control capture).
     pub fn process_with_rail(
         &self,
-        times: &[Time],
+        times: &[Instant],
         summed_pressure: &[Pressure],
         rail: BackgroundRail,
         seed: u64,
@@ -827,7 +826,7 @@ impl UltrasoundReceiverChain {
 
     fn run_analog_stage(
         &self,
-        times: &[Time],
+        times: &[Instant],
         summed_pressure: &[Pressure],
         seed: u64,
         stream_id: u64,

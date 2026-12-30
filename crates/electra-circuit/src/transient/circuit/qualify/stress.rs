@@ -349,7 +349,7 @@ pub(super) fn follow<const N: usize>(
     // Values and slopes at an instant, in a buffer that comes back.
     let mut spare: Vec<Vec<[f64; 2]>> = Vec::new();
     let sample = |at: f64, spare: &mut Vec<Vec<[f64; 2]>>| -> Result<_, CircuitError> {
-        let state = interval.state(Time::from_base(at))?;
+        let state = interval.state(Time::from_base(at))?.values;
         let rate = interval.phase.mode().rate(&state);
         let both = |(w, offset): &Row<N>| [value(w, *offset, &state), value(w, 0., &rate)];
         let mut values = spare.pop().unwrap_or_default();
@@ -366,7 +366,10 @@ pub(super) fn follow<const N: usize>(
     // Largest value of each output. One that is the small rest of large terms counts as at
     // least `REST` of them, so that its rounding is not followed.
     let terms = |(w, offset): &Row<N>| -> f64 {
-        let terms = w.iter().zip(&interval.start).map(|(w, x)| (w * x).abs());
+        let terms = w
+            .iter()
+            .zip(&interval.start.values)
+            .map(|(w, x)| (w * x).abs());
         terms.sum::<f64>() + offset.abs()
     };
     let mut size: Vec<f64> = outputs.iter().map(|o| REST * terms(o)).collect();

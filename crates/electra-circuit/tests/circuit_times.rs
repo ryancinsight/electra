@@ -280,15 +280,18 @@ fn timed_rejects_slow_steady_drift_like_periodic() {
         net.voltage(vin, GROUND, volt(12.)).unwrap();
         let high = net.switch(vin, sw_node, ohm(0.05)).unwrap();
         net.diode(GROUND, sw_node, volt(0.5), ohm(0.05)).unwrap();
-        net.inductor(sw_node, vout, Inductance::from_base(100e-6))
+        let l_buck = net
+            .inductor(sw_node, vout, Inductance::from_base(100e-6))
             .unwrap();
-        net.capacitor(vout, GROUND, Capacitance::from_base(100e-6))
+        let c_out = net
+            .capacitor(vout, GROUND, Capacitance::from_base(100e-6))
             .unwrap();
         net.resistor(vout, GROUND, ohm(3.)).unwrap();
         // Isolated drifting capacitor charged by I = C * dV / T.
         let i_drift = electra_circuit::ElectricCurrent::from_base(c_drift * dv / period);
         net.current(GROUND, vdrift, i_drift).unwrap();
-        net.capacitor(vdrift, GROUND, Capacitance::from_base(c_drift))
+        let c_drift_cap = net
+            .capacitor(vdrift, GROUND, Capacitance::from_base(c_drift))
             .unwrap();
 
         let circuit = net.prepare::<3>().unwrap();
@@ -313,7 +316,21 @@ fn timed_rejects_slow_steady_drift_like_periodic() {
         // Compare `periodic` and `timed`: whenever `periodic` rejects the drifting state
         // (relative drift > CLOSED = 1e-9), `timed` must also reject it instead of accepting
         // at NEAR = 100 * CLOSED. (Drift below relative CLOSED is tracked by #292.)
-        for start in [circuit.rest(), [5.7, 1.9, 0.5], [5.7, 1.9, 1.0]] {
+        for start in [
+            circuit.rest(),
+            circuit
+                .state(
+                    &[(c_out, volt(5.7)), (c_drift_cap, volt(0.5))],
+                    &[(l_buck, ElectricCurrent::from_base(1.9))],
+                )
+                .unwrap(),
+            circuit
+                .state(
+                    &[(c_out, volt(5.7)), (c_drift_cap, volt(1.0))],
+                    &[(l_buck, ElectricCurrent::from_base(1.9))],
+                )
+                .unwrap(),
+        ] {
             if circuit.periodic(&fixed_steps, start).is_err() {
                 assert_eq!(
                     circuit.timed(&search, start).err(),

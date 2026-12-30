@@ -225,19 +225,22 @@ fn a_ring_approaches_the_continuous_law() {
         let (rail, node) = (net.node(), net.node());
         net.voltage(rail, GROUND, volt(supply)).unwrap();
         let part = net.inductor(rail, node, henry(coil)).unwrap();
-        net.nonlinear_capacitor(node, GROUND, &output(pieces))
+        let cap = net
+            .nonlinear_capacitor(node, GROUND, &output(pieces))
             .unwrap();
         let circuit: SwitchedCircuit<2> = net.prepare().unwrap();
-        let mut run = circuit.run([start, 0.]).unwrap();
+        let mut run = circuit
+            .run(circuit.state(&[(cap, volt(start))], &[]).unwrap())
+            .unwrap();
         let gates = circuit.gates(&[]);
         let turn = Level::Current(part.into(), amp(0.));
         let before = circuit.stored_energy(run.state()).into_base();
         let first = run.until(&gates, turn, sec(1e-6), |_| {}).unwrap();
         let time = first.expect("the ring turns").into_base();
-        let peak = run.state()[0];
+        let peak = circuit.voltage(run.state(), cap).unwrap().into_base();
         // The work of the supply is all that the ring gains, after many periods too.
         run.advance(&gates, sec(1e-4), |_| {}).unwrap();
-        let [v, _] = *run.state();
+        let v = circuit.voltage(run.state(), cap).unwrap().into_base();
         let work = supply
             * (output(pieces).stored(volt(v)) - output(pieces).stored(volt(start))).into_base();
         let after = circuit.stored_energy(run.state()).into_base();
@@ -258,29 +261,35 @@ fn flux_and_charge_follow_the_drive() {
     let mut net = SwitchedNetlist::new();
     let rail = net.node();
     net.voltage(rail, GROUND, volt(10.)).unwrap();
-    net.nonlinear_inductor(rail, GROUND, &core).unwrap();
+    let coil = net.nonlinear_inductor(rail, GROUND, &core).unwrap();
     let circuit: SwitchedCircuit<1> = net.prepare().unwrap();
-    let mut run = circuit.run([-7.]).unwrap();
+    let mut run = circuit
+        .run(circuit.state(&[], &[(coil, amp(-7.))]).unwrap())
+        .unwrap();
     let start = core.stored(amp(-7.)).into_base();
     for k in 1..=20 {
         run.advance(&circuit.gates(&[]), sec(3e-6), |_| {}).unwrap();
-        let flux = core.stored(amp(run.state()[0])).into_base();
+        let flux = core
+            .stored(circuit.current(run.state(), coil).unwrap())
+            .into_base();
         close(flux, start + 10. * 3e-6 * f64::from(k), 1e-11);
     }
-    assert!(run.state()[0] > 12.);
+    assert!(circuit.current(run.state(), coil).unwrap().into_base() > 12.);
 
     // Both transistors of a half bridge hold a node that a current moves from rail to
     // rail. The capacitance of the upper one closes a loop with the supply decoupling.
     let (bus, amps) = (40., 1.);
     let mut net = SwitchedNetlist::new();
     let (rail, node) = (net.node(), net.node());
-    net.capacitor(rail, GROUND, farad(1e-6)).unwrap();
-    net.nonlinear_capacitor(rail, node, &output(50)).unwrap();
+    let c_rail = net.capacitor(rail, GROUND, farad(1e-6)).unwrap();
+    let c_upper = net.nonlinear_capacitor(rail, node, &output(50)).unwrap();
     net.nonlinear_capacitor(node, GROUND, &output(50)).unwrap();
     net.current(node, GROUND, amp(amps)).unwrap();
     let circuit: SwitchedCircuit<2> = net.prepare().unwrap();
     // The states are the supply and the voltage across the upper transistor.
-    let mut run = circuit.run([bus, 0.]).unwrap();
+    let mut run = circuit
+        .run(circuit.state(&[(c_rail, volt(bus))], &[]).unwrap())
+        .unwrap();
     let curve = output(50);
     let level = Level::Voltage(node, GROUND, volt(1e-3));
     let time = run
@@ -288,7 +297,8 @@ fn flux_and_charge_follow_the_drive() {
         .unwrap()
         .unwrap()
         .into_base();
-    let [supply, upper] = *run.state();
+    let supply = circuit.voltage(run.state(), c_rail).unwrap().into_base();
+    let upper = circuit.voltage(run.state(), c_upper).unwrap().into_base();
     let q = |v: f64| curve.stored(volt(v)).into_base();
     // The upper charge comes from the supply, whose voltage sags by it.
     close(1e-6 * (bus - supply), q(upper), 1e-9);
@@ -303,17 +313,18 @@ fn step_into_a_curved_output_follows_ngspice() {
     let (rail, inner, node) = (net.node(), net.node(), net.node());
     net.voltage(rail, GROUND, volt(25.)).unwrap();
     net.resistor(rail, inner, ohm(5.)).unwrap();
-    net.inductor(inner, node, henry(0.5e-6)).unwrap();
-    net.nonlinear_capacitor(node, GROUND, &output(400)).unwrap();
+    let coil = net.inductor(inner, node, henry(0.5e-6)).unwrap();
+    let cap = net.nonlinear_capacitor(node, GROUND, &output(400)).unwrap();
     net.resistor(node, GROUND, ohm(500.)).unwrap();
     let circuit: SwitchedCircuit<2> = net.prepare().unwrap();
-    let mut run = circuit.run([0., 0.]).unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
     let mut now = 0.;
     for (time, v, i) in REFERENCE {
         run.advance(&circuit.gates(&[]), sec(time - now), |_| {})
             .unwrap();
         now = time;
-        let [a, b] = *run.state();
+        let a = circuit.voltage(run.state(), cap).unwrap().into_base();
+        let b = circuit.current(run.state(), coil).unwrap().into_base();
         assert!((a - v).abs() < 2e-4, "{a} V against {v} V at {time:e} s");
         assert!((b - i).abs() < 1e-5, "{b} A against {i} A at {time:e} s");
     }
@@ -337,18 +348,21 @@ fn limits_leave_no_trace() {
         net.voltage(rail, GROUND, volt(10.)).unwrap();
         let gate = net.switch(rail, node, ohm(20.)).unwrap();
         let other = net.switch(node, GROUND, ohm(20.)).unwrap();
-        match curve {
+        let cap = match curve {
             Some(c) => net.nonlinear_capacitor(node, GROUND, &c).unwrap(),
             None => net.capacitor(node, GROUND, farad(1e-9)).unwrap(),
         };
         let circuit: SwitchedCircuit<1> = net.prepare().unwrap();
-        (circuit, gate, other)
+        (circuit, gate, other, cap)
     };
     let limits = [-3., 0., 2.5, 5., 10.].map(|v| (volt(v), farad(1e-9)));
     let curve = CapacitanceCurve::steps(farad(1e-9), &limits).unwrap();
-    let (curved, gate, other) = build(Some(curve));
-    let (linear, ..) = build(None);
-    let (mut a, mut b) = (curved.run([0.]).unwrap(), linear.run([0.]).unwrap());
+    let (curved, gate, other, cap_c) = build(Some(curve));
+    let (linear, _, _, cap_l) = build(None);
+    let (mut a, mut b) = (
+        curved.run(curved.rest()).unwrap(),
+        linear.run(linear.rest()).unwrap(),
+    );
     let mut intervals = 0;
     for k in 0..40 {
         // Short steps, and long ones that end on the limits at 10 V and 0 V.
@@ -357,7 +371,9 @@ fn limits_leave_no_trace() {
         a.advance(&curved.gates(&closed), time, |_| intervals += 1)
             .unwrap();
         b.advance(&linear.gates(&closed), time, |_| {}).unwrap();
-        assert!((a.state()[0] - b.state()[0]).abs() < 1e-12);
+        let va = curved.voltage(a.state(), cap_c).unwrap().into_base();
+        let vb = linear.voltage(b.state(), cap_l).unwrap().into_base();
+        assert!((va - vb).abs() < 1e-12);
     }
     assert!(intervals < 200, "{intervals} intervals");
 }
@@ -404,7 +420,7 @@ fn random_bridges_balance_energy_on_their_curves() {
         )
         .unwrap();
         let coil = net.nonlinear_inductor(node, out, &core).unwrap();
-        net.capacitor(out, GROUND, farad(span(1e-9, 1e-7))).unwrap();
+        let c_out = net.capacitor(out, GROUND, farad(span(1e-9, 1e-7))).unwrap();
         let load = net.resistor(out, GROUND, ohm(span(1., 100.))).unwrap();
         let parts: Vec<Element> = vec![
             supply.into(),
@@ -416,7 +432,15 @@ fn random_bridges_balance_energy_on_their_curves() {
         ];
         // The upper voltage, the output and the current of the coil.
         let circuit = net.prepare::<3>().unwrap();
-        let start = [span(0.1, bus), span(0.1, bus), 0.];
+        let start = circuit
+            .state(
+                &[
+                    (high.2, volt(span(0.1, bus))),
+                    (c_out, volt(span(0.1, bus))),
+                ],
+                &[],
+            )
+            .unwrap();
         let mut run = circuit.run(start).unwrap();
         let (mut taken, mut size) = (0., 0.);
         let period = span(3e-7, 3e-6);
@@ -439,7 +463,7 @@ fn random_bridges_balance_energy_on_their_curves() {
                     let x = i.state(i.duration * part).unwrap();
                     let v = i.phase.voltage(node, GROUND).unwrap().at(&x);
                     // The charge current follows the piece that holds.
-                    let slope = i.phase.mode().rate(&x)[0];
+                    let slope = i.phase.mode().rate(x.as_raw())[0];
                     for (stage, across, sign) in [(&high, volt(bus) - v, 1.), (&low, v, -1.)] {
                         let amps = i.phase.current(stage.2).unwrap().at(&x).into_base();
                         let [below, above] = [-1e-6, 1e-6]
@@ -466,7 +490,7 @@ fn random_bridges_balance_energy_on_their_curves() {
         for (gates, time) in pattern.iter().cycle().take(4 * 50) {
             run.advance(gates, *time, |_| {}).unwrap();
         }
-        for (a, b) in run.state().iter().zip(settled) {
+        for (a, b) in run.state().as_raw().iter().zip(settled.as_raw()) {
             assert!((a - b).abs() < 1e-6 * (bus + b.abs()), "{a} against {b}");
         }
         let sum: f64 = parts
@@ -501,12 +525,12 @@ fn curved_coils_meet_in_one_node() {
     };
     let (net, gate) = build();
     let circuit = net.prepare::<3>().unwrap();
-    let mut run = circuit.run([0.; 3]).unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
     for k in 0..200 {
         let closed = [gate];
         let gates = circuit.gates(if k % 2 == 0 { &closed } else { &[] });
         run.advance(&gates, sec(3e-7), |i| {
-            let [a, b, c] = i.start;
+            let [a, b, c] = *i.start.as_raw();
             assert!((a - b - c).abs() < 1e-12, "{a} A into {b} A and {c} A");
         })
         .unwrap();
@@ -520,7 +544,7 @@ fn curved_coils_meet_in_one_node() {
     let curve = InductanceCurve::steps(henry(3e-6), &limits).unwrap();
     net.nonlinear_inductor(node, GROUND, &curve).unwrap();
     let circuit = net.prepare::<1>().unwrap();
-    let mut run = circuit.run([0.]).unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
     run.advance(&circuit.gates(&[gate]), sec(1e-6), |_| {})
         .unwrap();
     let off = run.advance(&circuit.gates(&[]), sec(1e-6), |_| {});
@@ -535,7 +559,7 @@ fn curved_coils_meet_in_one_node() {
     net.current(GROUND, node, amp(0.8)).unwrap();
     let gate = net.limited_switch(node, end, ohm(0.1), amp(0.5)).unwrap();
     let circuit = net.prepare::<1>().unwrap();
-    let mut run = circuit.run([0.]).unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
     let on = run.advance(&circuit.gates(&[gate]), sec(1e-6), |_| {});
     assert_eq!(on, Err(CircuitError::InterruptedCurrent));
 }
@@ -553,7 +577,7 @@ fn a_single_diode_to_the_reference_carries_nothing() {
     net.resistor(a, c, ohm(3.6174)).unwrap();
     let tie = net.diode(GROUND, b, volt(0.38578), ohm(0.039416)).unwrap();
     let circuit = net.prepare::<2>().unwrap();
-    let mut run = circuit.run([0.; 2]).unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
     run.advance(&circuit.gates(&[]), sec(1e-6), |i| {
         let amps = i.phase.current(tie).unwrap().at(&i.start).into_base();
         assert_eq!(amps, 0.);

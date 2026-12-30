@@ -581,6 +581,45 @@ impl<const STATES: usize> Stored<STATES> {
     }
 }
 
+/// Typed state of a [`SwitchedCircuit`], holding independent capacitor voltages and inductor
+/// currents behind an opaque boundary so callers cannot pass raw mixed-unit `[f64; STATES]`
+/// arrays.
+///
+/// Construct via [`SwitchedCircuit::rest`] or [`SwitchedCircuit::state`], update entries with
+/// [`SwitchedCircuit::set_voltage`] or [`SwitchedCircuit::set_current`], or read from
+/// [`Run::state`](super::Run::state) and [`Interval::start`](super::Interval::start).
+///
+/// ```compile_fail
+/// use electra_circuit::transient::circuit::SwitchedCircuit;
+/// fn raw_array_rejected(circuit: &SwitchedCircuit<2>) {
+///     let _ = circuit.run([0.0; 2]);
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(transparent)]
+pub struct CircuitState<const STATES: usize> {
+    pub(super) values: [f64; STATES],
+}
+
+impl<const STATES: usize> CircuitState<STATES> {
+    pub(super) const fn from_raw(values: [f64; STATES]) -> Self {
+        Self { values }
+    }
+
+    /// Read-only view of the underlying SI base state vector (capacitor voltages followed by
+    /// inductor currents), for interoperability with [`LinearMode`](crate::transient::LinearMode).
+    #[must_use]
+    pub const fn as_raw(&self) -> &[f64; STATES] {
+        &self.values
+    }
+
+    /// True if every entry in this state is finite.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.values.iter().all(|v| v.is_finite())
+    }
+}
+
 impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Storage with the curved parts on the given pieces of their curves.
     pub(super) fn stored(&self, pieces: &[u16]) -> Result<Arc<Stored<STATES>>, CircuitError> {
@@ -604,8 +643,8 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     }
 
     /// State with every capacitor empty and every current zero.
-    pub fn rest(&self) -> [f64; STATES] {
-        [0.; STATES]
+    pub fn rest(&self) -> CircuitState<STATES> {
+        CircuitState::from_raw([0.; STATES])
     }
 
     /// State with the given capacitor voltages and inductor currents, and every other one zero:
@@ -623,7 +662,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         &self,
         voltages: &[(Capacitor, ElectricPotential)],
         currents: &[(Inductor, ElectricCurrent)],
-    ) -> Result<[f64; STATES], CircuitError> {
+    ) -> Result<CircuitState<STATES>, CircuitError> {
         let mut state = self.rest();
         for &(part, voltage) in voltages {
             self.set_voltage(&mut state, part, voltage)?;
@@ -639,13 +678,13 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// returns [`CircuitError::State`].
     pub fn set_voltage(
         &self,
-        state: &mut [f64; STATES],
+        state: &mut CircuitState<STATES>,
         part: Capacitor,
         voltage: ElectricPotential,
     ) -> Result<(), CircuitError> {
         let index = self.tree.iter().position(|&k| k == part.0);
         match index {
-            Some(k) if voltage.into_base().is_finite() => state[k] = voltage.into_base(),
+            Some(k) if voltage.into_base().is_finite() => state.values[k] = voltage.into_base(),
             _ => return Err(CircuitError::State),
         }
         Ok(())
@@ -654,19 +693,51 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Set the current of an inductor, positive from its first node.
     pub fn set_current(
         &self,
-        state: &mut [f64; STATES],
+        state: &mut CircuitState<STATES>,
         part: Inductor,
         current: ElectricCurrent,
     ) -> Result<(), CircuitError> {
         if part.0 >= self.parts.inductors.len() || !current.into_base().is_finite() {
             return Err(CircuitError::State);
         }
-        state[self.tree.len() + part.0] = current.into_base();
+        state.values[self.tree.len() + part.0] = current.into_base();
         Ok(())
     }
 
+    /// Read the voltage of a capacitor in `state`, first node positive.
+    pub fn voltage(
+        &self,
+        state: &CircuitState<STATES>,
+        part: Capacitor,
+    ) -> Result<ElectricPotential, CircuitError> {
+        let Some(path) = self.paths.get(part.0) else {
+            return Err(CircuitError::State);
+        };
+        Ok(ElectricPotential::from_base(
+            dot(&path.weight, &state.values) + path.offset,
+        ))
+    }
+
+    /// Read the current of an inductor in `state`, positive from its first node.
+    pub fn current(
+        &self,
+        state: &CircuitState<STATES>,
+        part: Inductor,
+    ) -> Result<ElectricCurrent, CircuitError> {
+        if part.0 >= self.parts.inductors.len() {
+            return Err(CircuitError::State);
+        }
+        Ok(ElectricCurrent::from_base(
+            state.values[self.tree.len() + part.0],
+        ))
+    }
+
     /// Energy in the capacitors and inductors.
-    pub fn stored_energy(&self, state: &[f64; STATES]) -> Energy {
+    pub fn stored_energy(&self, state: &CircuitState<STATES>) -> Energy {
+        self.stored_energy_raw(&state.values)
+    }
+
+    pub(super) fn stored_energy_raw(&self, state: &[f64; STATES]) -> Energy {
         let mut joules = 0.5 * self.square(state);
         // What sources add to the voltage of a capacitor beyond the states.
         for (cap, path) in self.parts.capacitors.iter().zip(&self.paths) {

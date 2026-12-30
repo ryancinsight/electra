@@ -4,7 +4,8 @@ use electra_circuit::transient::circuit::qualify::{
     Timeline, Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
-    CapacitanceCurve, CircuitError, GROUND, Inductor, Level, Node, Switch, SwitchedNetlist,
+    CapacitanceCurve, CircuitError, CircuitState, GROUND, Inductor, Level, Node, Switch,
+    SwitchedNetlist,
 };
 use electra_circuit::transient::{Capacitance, Inductance, Instant, Time};
 use electra_circuit::{ElectricCurrent, ElectricPotential, ElectricalImpedance};
@@ -329,7 +330,7 @@ impl Buck {
         ];
         Timeline::periodic(&windows, ns(1000.), 2).unwrap()
     }
-    fn start(&self, gates: &Timeline) -> [f64; 3] {
+    fn start(&self, gates: &Timeline) -> CircuitState<3> {
         let circuit = self.net.clone().prepare::<3>().unwrap();
         let steps: Vec<_> = gates
             .steps()
@@ -509,8 +510,8 @@ fn a_check_ends_the_fault_after_its_delay() {
     let start = buck.start(&gates);
     // The swing node has to be up 12 ns after the high side turns on.
     let look = |t: f64| Check {
-        from: ns(t + 12.),
-        until: ns(t + 12.),
+        from: since(t + 12.),
+        until: since(t + 12.),
         level: Level::Voltage(buck.swing, GROUND, volt(40.)),
         above: true,
     };
@@ -541,7 +542,7 @@ fn a_check_ends_the_fault_after_its_delay() {
     assert_eq!(report.cases[0].check, None);
     let case = &report.cases[1];
     assert_eq!(case.check, Some(1));
-    assert!((case.stopped.unwrap().into_base() - 1027e-9).abs() < 1e-15);
+    assert!((case.stopped.unwrap().into_time().into_base() - 1027e-9).abs() < 1e-15);
     // 12 ns to the check and 15 ns to the gate.
     assert!((case.stress[0].over.into_base() - 27e-9).abs() < 1.1e-9);
 
@@ -587,7 +588,7 @@ fn a_stop_leaves_the_coil_to_the_reverse_conduction() {
     assert_eq!(report.cases.len(), 20);
     assert!(report.beyond(&buck.devices).is_empty());
     for (k, case) in report.cases.iter().enumerate() {
-        assert!((case.stopped.unwrap().into_base() - k as f64 * 50e-9).abs() < 1e-15);
+        assert!((case.stopped.unwrap().into_time().into_base() - k as f64 * 50e-9).abs() < 1e-15);
         assert_eq!(case.error, None);
     }
     // Without any capacitance and reverse path the current is interrupted, and the case says so.
@@ -605,7 +606,8 @@ fn a_stop_leaves_the_coil_to_the_reverse_conduction() {
         step: ns(1.),
         length: ns(400.),
     };
-    let report = bare.run([0.], [Fault::None, Fault::Stop { at: since(100.) }]);
+    let zero = net.clone().prepare::<1>().unwrap().rest();
+    let report = bare.run(zero, [Fault::None, Fault::Stop { at: since(100.) }]);
     let report = report.unwrap();
     assert_eq!(report.cases[0].error, None);
     assert_eq!(
@@ -623,7 +625,7 @@ fn shifted_and_delayed_edges_keep_whole_pulses() {
     let switch = net.switch(bus, load, ohm(1.)).unwrap();
     let resistor = net.resistor(load, GROUND, ohm(9.)).unwrap();
     // One state, as a circuit needs.
-    net.capacitor(bus, load, farad(1e-15)).unwrap();
+    let cap = net.capacitor(bus, load, farad(1e-15)).unwrap();
     let rating = Rating {
         voltage: volt(20.),
         current: amp(2.),
@@ -674,7 +676,13 @@ fn shifted_and_delayed_edges_keep_whole_pulses() {
         (Fault::Stop { at: since(60.) }, 20.),
     ];
     let list = faults.iter().map(|f| f.0.clone());
-    let report = campaign.run([10.], list).unwrap();
+    let start = net
+        .clone()
+        .prepare::<1>()
+        .unwrap()
+        .state(&[(cap, volt(10.))], &[])
+        .unwrap();
+    let report = campaign.run(start, list).unwrap();
     for ((fault, on), case) in faults.iter().zip(&report.cases) {
         // 1 A through 9 ohm, or a little more beside the short circuit.
         let time = case.stress[0].heat.into_base() / 9. * 1e9;
@@ -738,13 +746,19 @@ fn a_switch_that_is_always_on_has_no_edge() {
     net.voltage(bus, GROUND, volt(10.)).unwrap();
     let switch = net.switch(bus, load, ohm(1.)).unwrap();
     let resistor = net.resistor(load, GROUND, ohm(9.)).unwrap();
-    net.capacitor(bus, load, farad(1e-15)).unwrap();
+    let cap = net.capacitor(bus, load, farad(1e-15)).unwrap();
     let rating = Rating {
         voltage: volt(20.),
         current: amp(2.),
         spike: Time::default(),
     };
     let devices = [net.device("R", &[resistor.into()], rating).unwrap()];
+    let start = net
+        .clone()
+        .prepare::<1>()
+        .unwrap()
+        .state(&[(cap, volt(1.))], &[])
+        .unwrap();
     for (from, length) in [(0., 1000.), (-10., 370.), (250., 250.)] {
         let whole = [window(switch, from, from + length)];
         let gates = Timeline::periodic(&whole, ns(length), 10).unwrap();
@@ -757,7 +771,7 @@ fn a_switch_that_is_always_on_has_no_edge() {
             step: ns(100.),
             length: ns(10. * length),
         };
-        let report = campaign.run([1.], [Fault::None]).unwrap();
+        let report = campaign.run(start, [Fault::None]).unwrap();
         let time = report.cases[0].stress[0].heat.into_base() / 9. * 1e9;
         assert!((time / (10. * length) - 1.).abs() < 1e-6, "{time}");
     }
@@ -789,7 +803,7 @@ fn an_edge_past_its_neighbor_joins_two_pulses() {
     net.voltage(bus, GROUND, volt(10.)).unwrap();
     let switch = net.switch(bus, load, ohm(1.)).unwrap();
     let resistor = net.resistor(load, GROUND, ohm(9.)).unwrap();
-    net.capacitor(bus, load, farad(1e-15)).unwrap();
+    let cap = net.capacitor(bus, load, farad(1e-15)).unwrap();
     let rating = Rating {
         voltage: volt(20.),
         current: amp(2.),
@@ -807,7 +821,13 @@ fn an_edge_past_its_neighbor_joins_two_pulses() {
     };
     let shift = |edge, by: f64| Fault::Shift { edge, by: ns(by) };
     let faults = [shift(2, -7.), shift(1, 7.), shift(2, -3.), shift(1, 3.)];
-    let report = campaign.run([10.], faults).unwrap();
+    let start = net
+        .clone()
+        .prepare::<1>()
+        .unwrap()
+        .state(&[(cap, volt(10.))], &[])
+        .unwrap();
+    let report = campaign.run(start, faults).unwrap();
     for (case, on) in report.cases.iter().zip([70., 70., 69., 69.]) {
         let time = case.stress[0].heat.into_base() / 9. * 1e9;
         assert!((time / on - 1.).abs() < 1e-3, "{time} for {on} ns");
@@ -839,7 +859,7 @@ fn a_peak_that_decays_within_the_first_step_is_seen() {
     let circuit = net.prepare::<3>().unwrap();
     let peak = |step: f64| {
         let mut watch = Watch::new(&device, ns(step));
-        let mut run = circuit.run([0.; 3]).unwrap();
+        let mut run = circuit.run(circuit.rest()).unwrap();
         let gates = circuit.gates(&closed);
         run.advance(&gates, ns(20.), |i| watch.add(&i).unwrap())
             .unwrap();
@@ -861,7 +881,7 @@ fn the_time_above_a_limit_does_not_depend_on_the_step() {
     let mut net = SwitchedNetlist::new();
     let [node, end] = std::array::from_fn(|_| net.node());
     let coil = net.inductor(node, GROUND, henry(1e-6)).unwrap();
-    net.capacitor(node, GROUND, farad(100e-12)).unwrap();
+    let c_node = net.capacitor(node, GROUND, farad(100e-12)).unwrap();
     net.capacitor(end, GROUND, farad(1e-12)).unwrap();
     for (limit, share) in [(0.5, 2. / 3.), (0.9995, 0.020_132)] {
         let rating = |spike| Rating {
@@ -873,9 +893,10 @@ fn the_time_above_a_limit_does_not_depend_on_the_step() {
             .device("L", &[coil.into()], rating(Time::default()))
             .unwrap()];
         let circuit = net.clone().prepare::<3>().unwrap();
+        let start = circuit.state(&[(c_node, volt(100.))], &[]).unwrap();
         for step in [3., 11., 30.] {
             let mut watch = Watch::new(&part, ns(step));
-            let mut run = circuit.run([100., 0., 0.]).unwrap();
+            let mut run = circuit.run(start).unwrap();
             let period = std::f64::consts::TAU * 10.;
             run.advance(&circuit.gates(&[]), ns(period), |i| watch.add(&i).unwrap())
                 .unwrap();
@@ -904,8 +925,8 @@ fn a_campaign_refuses_what_it_cannot_decide() {
     };
     shared(&campaign);
     let check = |from: f64, until: f64| Check {
-        from: ns(from),
-        until: ns(until),
+        from: since(from),
+        until: since(until),
         level: Level::Voltage(buck.swing, GROUND, volt(1.)),
         above: true,
     };
@@ -1357,7 +1378,7 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
     net.voltage(bus, GROUND, volt(48.)).unwrap();
     let feed = net.switch(bus, node, ohm(0.05)).unwrap();
     let lead = net.resistor(node, load, ohm(0.1)).unwrap();
-    net.capacitor(node, GROUND, farad(1e-9)).unwrap();
+    let cap = net.capacitor(node, GROUND, farad(1e-9)).unwrap();
     net.resistor(load, GROUND, ohm(10.)).unwrap();
     let rating = Rating {
         voltage: volt(60.),
@@ -1378,7 +1399,12 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
         step: ns(1.),
         length: ns(800.),
     };
-    let start = [48. * 10.1 / 10.15];
+    let start = net
+        .clone()
+        .prepare::<1>()
+        .unwrap()
+        .state(&[(cap, volt(48. * 10.1 / 10.15))], &[])
+        .unwrap();
     let short = Fault::Bridged {
         nodes: [load, GROUND],
         through: ohm(0.02),
@@ -1408,8 +1434,8 @@ fn a_shorted_and_a_broken_load_match_their_closed_forms() {
     assert!((charge(broken) / wanted - 1.).abs() < 1e-4, "{broken:?}");
     // The connection carries its current until then, and a check of it does not fail before.
     let checks = [Check {
-        from: ns(100.),
-        until: ns(200.),
+        from: since(100.),
+        until: since(200.),
         level: Level::Current(lead.into(), amp(1.)),
         above: true,
     }];
@@ -1486,8 +1512,8 @@ fn a_driver_without_supply_ignores_the_pattern_and_the_stop_plan() {
     assert!(drop(0) < 0.5, "{}", drop(0));
     // A stop plan that wants the low side on does not get it.
     let checks = [Check {
-        from: ns(1012.),
-        until: ns(1012.),
+        from: since(1012.),
+        until: since(1012.),
         level: Level::Voltage(buck.swing, GROUND, volt(40.)),
         above: true,
     }];
@@ -1535,7 +1561,13 @@ fn a_broken_connection_of_a_coil_ends_the_run_and_charge_counts_both_directions(
             resistor: lead,
             from: since(300.),
         };
-        let report = campaign.run([-1.], [Fault::None, broken]).unwrap();
+        let start = net
+            .clone()
+            .prepare::<1>()
+            .unwrap()
+            .state(&[], &[(coil, amp(-1.))])
+            .unwrap();
+        let report = campaign.run(start, [Fault::None, broken]).unwrap();
         let charge = report.cases[0].stress[0].charge.into_base();
         assert!((charge / 1.25e-6 - 1.).abs() < 1e-4, "{charge}");
         assert_eq!(

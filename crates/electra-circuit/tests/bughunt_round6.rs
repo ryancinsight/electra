@@ -397,6 +397,7 @@ fn r6_15_campaign_validates_timing_and_preserves_t0_on_negative_delays() {
             delay: Time::from_base(delay),
             ..Protection::default()
         };
+        let rest = net.clone().prepare::<1>().unwrap().rest();
         let c = Campaign {
             net: &net,
             gates: &gates,
@@ -406,11 +407,12 @@ fn r6_15_campaign_validates_timing_and_preserves_t0_on_negative_delays() {
             length: Time::from_base(length),
         };
         assert!(
-            c.run([0.0], [Fault::None]).is_err(),
+            c.run(rest, [Fault::None]).is_err(),
             "expected Err for length={length}, dead={dead}, delay={delay}"
         );
     }
 
+    let rest = net.clone().prepare::<1>().unwrap().rest();
     // 2. Negative Fault::Delays shifting the `on` edge from +20 ns to -10 ns must NOT turn the
     // switch ON at t = 0 (doc: "The state at time zero is that of the pattern without it.").
     let c = Campaign {
@@ -423,9 +425,10 @@ fn r6_15_campaign_validates_timing_and_preserves_t0_on_negative_delays() {
     };
     // Check at t = 5 ns (`from == until == 5 ns`): if the -30 ns delay falsely turned the switch
     // ON at t = 0, RC ~ 0.91 ns charges `load` to ~9 V by t = 5 ns and fails the check.
+    let t_5ns = electra_circuit::Instant::new(Time::from_base(5e-9)).unwrap();
     let check_off = electra_circuit::transient::circuit::qualify::Check {
-        from: Time::from_base(5e-9),
-        until: Time::from_base(5e-9),
+        from: t_5ns,
+        until: t_5ns,
         level: electra_circuit::transient::circuit::Level::Voltage(
             load,
             GROUND,
@@ -442,7 +445,7 @@ fn r6_15_campaign_validates_timing_and_preserves_t0_on_negative_delays() {
         ..c
     };
     let rep = c_checked
-        .run([0.0], [Fault::Delays(vec![(sw, Time::from_base(-30e-9))])])
+        .run(rest, [Fault::Delays(vec![(sw, Time::from_base(-30e-9))])])
         .unwrap();
     assert!(
         rep.cases[0].check.is_none(),
