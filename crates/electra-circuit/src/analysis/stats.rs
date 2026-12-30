@@ -122,6 +122,7 @@ fn solve(
     let overrides = Overrides {
         parameters,
         celsius,
+        tnom_celsius: None,
     };
     let deck = overrides.read(deck).map_err(source)?;
     deck.operating_point(options)

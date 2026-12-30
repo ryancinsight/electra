@@ -22,11 +22,38 @@ pub enum ControlCommand {
         step: String,
     },
     /// Small-signal AC frequency sweep (`ac DEC|OCT|LIN NP FSTART FSTOP`).
-    Ac(AcSpec),
+    Ac {
+        /// Sweep spacing (`DEC`, `OCT`, or `LIN`).
+        kind: String,
+        /// Points count token (or `{expr}`).
+        points: String,
+        /// Start frequency token (or `{expr}`).
+        start: String,
+        /// Stop frequency token (or `{expr}`).
+        stop: String,
+    },
     /// Multi-port S-parameter sweep (`sp DEC|OCT|LIN NP FSTART FSTOP`).
-    Sp(AcSpec),
+    Sp {
+        /// Sweep spacing (`DEC`, `OCT`, or `LIN`).
+        kind: String,
+        /// Points count token (or `{expr}`).
+        points: String,
+        /// Start frequency token (or `{expr}`).
+        start: String,
+        /// Stop frequency token (or `{expr}`).
+        stop: String,
+    },
     /// Transient time-domain sweep (`tran TSTEP TSTOP [TSTART [TMAX]]`).
-    Tran(TranSpec),
+    Tran {
+        /// Output time step token (or `{expr}`).
+        step: String,
+        /// Stop time token (or `{expr}`).
+        stop: String,
+        /// Optional start time token (or `{expr}`).
+        start: Option<String>,
+        /// Optional maximum internal step token (or `{expr}`).
+        max_step: Option<String>,
+    },
     /// Print one or more node/branch expressions (or `all`) from the latest analysis.
     Print {
         /// Expressions (or `["all"]`) to evaluate and print.
@@ -292,7 +319,8 @@ pub(crate) fn parse_control_line(card: &str) -> Result<ControlCommand, String> {
         return Ok(ControlCommand::Op);
     }
     if is("dc") {
-        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut words = Vec::new();
+        super::split_brace_fields_into(rest, &mut words)?;
         let [source, start, stop, step] = words[..] else {
             return Err("expected dc SOURCE START STOP STEP".into());
         };
@@ -304,25 +332,58 @@ pub(crate) fn parse_control_line(card: &str) -> Result<ControlCommand, String> {
         });
     }
     if is("ac") {
-        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut words = Vec::new();
+        super::split_brace_fields_into(rest, &mut words)?;
         let [kind, points, start, stop] = words[..] else {
             return Err("ac expects DEC|OCT|LIN NP FSTART FSTOP".into());
         };
-        let spec = AcSpec::from_tokens(kind, points, start, stop)?;
-        return Ok(ControlCommand::Ac(spec));
+        if !matches!(kind.to_ascii_lowercase().as_str(), "dec" | "oct" | "lin") {
+            return Err(format!("ac expects DEC, OCT or LIN, got '{kind}'"));
+        }
+        if ![points, start, stop].iter().any(|t| t.contains('{')) {
+            AcSpec::from_tokens(kind, points, start, stop)?;
+        }
+        return Ok(ControlCommand::Ac {
+            kind: kind.to_owned(),
+            points: points.to_owned(),
+            start: start.to_owned(),
+            stop: stop.to_owned(),
+        });
     }
     if is("sp") {
-        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut words = Vec::new();
+        super::split_brace_fields_into(rest, &mut words)?;
         let [kind, points, start, stop] = words[..] else {
             return Err("sp expects DEC|OCT|LIN NP FSTART FSTOP".into());
         };
-        let spec =
+        if !matches!(kind.to_ascii_lowercase().as_str(), "dec" | "oct" | "lin") {
+            return Err(format!("sp expects DEC, OCT or LIN, got '{kind}'"));
+        }
+        if ![points, start, stop].iter().any(|t| t.contains('{')) {
             AcSpec::from_tokens(kind, points, start, stop).map_err(|e| e.replace(".ac", "sp"))?;
-        return Ok(ControlCommand::Sp(spec));
+        }
+        return Ok(ControlCommand::Sp {
+            kind: kind.to_owned(),
+            points: points.to_owned(),
+            start: start.to_owned(),
+            stop: stop.to_owned(),
+        });
     }
     if is("tran") {
-        let spec = tran_spec(rest.split_whitespace())?;
-        return Ok(ControlCommand::Tran(spec));
+        let mut words = Vec::new();
+        super::split_brace_fields_into(rest, &mut words)?;
+        if !(2..=4).contains(&words.len()) {
+            return Err(".tran expects 2 to 4 time values".into());
+        }
+        if !words.iter().any(|t| t.contains('{')) {
+            let _ = tran_spec(words.iter().copied())?;
+        }
+        return Ok(ControlCommand::Tran {
+            step: words[0].to_owned(),
+            stop: words[1].to_owned(),
+            start: words.get(2).map(|&s| s.to_owned()),
+            max_step: words.get(3).map(|&s| s.to_owned()),
+        });
     }
     if is("print") {
         let expressions = split_print_expressions(rest)?;
@@ -375,38 +436,54 @@ pub(super) const fn measure_unit(dim: Option<MeasureDim>) -> Unit {
 }
 
 /// Parse deferred `.meas` / `meas` cards using a dimension-aware numeric evaluator.
+///
+/// Each entry pairs a card location `S` with an analysis epoch (`0` for top-level `.meas`
+/// directives, incrementing for each subsequent `tran` inside `.control`). Duplicate names within
+/// the same epoch fail closed; repeated names across distinct `tran` runs replace the earlier one.
 pub(super) fn parse_measures<'a, S: Copy>(
-    cards: &[S],
+    cards: &[(S, usize)],
     text: impl Fn(S) -> &'a str,
     eval: impl Fn(&str, Unit) -> Result<f64, String>,
 ) -> Result<Vec<TranMeasure>, (S, String)> {
-    let mut measures: Vec<TranMeasure> = Vec::with_capacity(cards.len());
-    for &at in cards {
+    let mut measures: Vec<(TranMeasure, usize)> = Vec::with_capacity(cards.len());
+    for &(at, epoch) in cards {
         let card = text(at);
         let rest = card
             .split_once(char::is_whitespace)
             .map_or("", |(_, r)| r.trim());
         let meas = parse_meas_tran(rest, |tok, dim| eval(tok, measure_unit(dim)))
             .map_err(|msg| (at, msg))?;
-        if measures
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
+        if let Some(slot) = measures
+            .iter_mut()
+            .find(|(m, _)| m.name.eq_ignore_ascii_case(&meas.name))
         {
-            return Err((at, format!("duplicate measurement name '{}'", meas.name)));
+            if slot.1 == epoch {
+                return Err((at, format!("duplicate measurement name '{}'", meas.name)));
+            }
+            *slot = (meas, epoch);
+        } else {
+            measures.push((meas, epoch));
         }
-        measures.push(meas);
     }
-    Ok(measures)
+    Ok(measures.into_iter().map(|(m, _)| m).collect())
+}
+
+enum ControlTran<S> {
+    Ready(TranSpec),
+    Deferred { at: S, tokens: Vec<String> },
 }
 
 /// Analyses that a deck asks for. `S` tells where a card stands.
 pub(super) struct Requests<S> {
     pub sweep: Option<S>,
     control_sweep: Option<S>,
+    control_sweep_source: Option<String>,
     directive: Option<TranSpec>,
-    command: Option<TranSpec>,
-    altered: bool,
-    pub measures: Vec<S>,
+    command: Option<ControlTran<S>>,
+    dc_altered: bool,
+    tran_altered: bool,
+    measure_epoch: usize,
+    pub measures: Vec<(S, usize)>,
     pub commands: Vec<ControlCommand>,
     /// Last card of a `.control` block that has not ended.
     open: Option<S>,
@@ -417,9 +494,12 @@ impl<S: Copy> Requests<S> {
         Self {
             sweep: None,
             control_sweep: None,
+            control_sweep_source: None,
             directive: None,
             command: None,
-            altered: false,
+            dc_altered: false,
+            tran_altered: false,
+            measure_epoch: 0,
             measures: Vec::new(),
             commands: Vec::new(),
             open: None,
@@ -445,38 +525,57 @@ impl<S: Copy> Requests<S> {
             }
             let cmd = parse_control_line(card)?;
             match &cmd {
-                ControlCommand::Tran(spec) => {
-                    if !self.altered {
-                        once(
-                            self.command.replace(*spec).is_none(),
-                            "tran command in .control",
-                        )?;
-                    } else {
-                        self.command = Some(*spec);
+                ControlCommand::Tran {
+                    step,
+                    stop,
+                    start,
+                    max_step,
+                } => {
+                    let mut toks = vec![step.clone(), stop.clone()];
+                    if let Some(s) = start {
+                        toks.push(s.clone());
                     }
-                }
-                ControlCommand::Dc { .. } => {
-                    if !self.altered {
-                        once(
-                            self.control_sweep.replace(at).is_none(),
-                            "dc command in .control",
-                        )?;
-                    } else {
-                        self.control_sweep = Some(at);
+                    if let Some(m) = max_step {
+                        toks.push(m.clone());
                     }
+                    let parsed = if toks.iter().any(|t| t.contains('{')) {
+                        ControlTran::Deferred { at, tokens: toks }
+                    } else {
+                        ControlTran::Ready(tran_spec(toks.iter().map(String::as_str))?)
+                    };
+                    if !self.tran_altered && self.command.is_some() {
+                        return Err("duplicate tran command in .control".into());
+                    }
+                    self.command = Some(parsed);
+                    self.tran_altered = false;
+                    self.measure_epoch += 1;
                 }
-                ControlCommand::Alter { .. } | ControlCommand::AlterParam { .. } => {
-                    self.altered = true;
+                ControlCommand::Dc { source, .. } => {
+                    let same_source = self
+                        .control_sweep_source
+                        .as_deref()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(source));
+                    if !self.dc_altered && self.control_sweep.is_some() && same_source {
+                        return Err("duplicate dc command in .control".into());
+                    }
+                    self.control_sweep = Some(at);
+                    self.control_sweep_source = Some(source.clone());
+                    self.dc_altered = false;
+                }
+                ControlCommand::Alter { .. }
+                | ControlCommand::AlterParam { .. }
+                | ControlCommand::Option { .. } => {
+                    self.dc_altered = true;
+                    self.tran_altered = true;
                 }
                 ControlCommand::Meas { .. } => {
-                    self.measures.push(at);
+                    self.measures.push((at, self.measure_epoch));
                 }
                 ControlCommand::Op
-                | ControlCommand::Ac(_)
-                | ControlCommand::Sp(_)
+                | ControlCommand::Ac { .. }
+                | ControlCommand::Sp { .. }
                 | ControlCommand::Print { .. }
                 | ControlCommand::Echo { .. }
-                | ControlCommand::Option { .. }
                 | ControlCommand::Quit => {}
             }
             self.commands.push(cmd);
@@ -490,7 +589,7 @@ impl<S: Copy> Requests<S> {
             return once(self.directive.replace(spec).is_none(), ".tran directive");
         }
         if is(".meas") || is(".measure") {
-            self.measures.push(at);
+            self.measures.push((at, 0));
             return Ok(true);
         }
         if !is(".op") && !is(".control") {
@@ -513,10 +612,26 @@ impl<S: Copy> Requests<S> {
     /// The transient analysis to run. A `tran` command in a `.control` block is the executed
     /// request and wins over a `.tran` directive. A block without an end returns its last
     /// card.
-    pub fn transient(&self) -> Result<Option<TranSpec>, (S, String)> {
-        match self.open {
-            Some(at) => Err((at, "unterminated .control block (missing .endc)".to_owned())),
-            None => Ok(self.command.or(self.directive)),
+    pub fn transient_with(
+        &self,
+        eval: impl Fn(&str, Unit) -> Result<f64, String>,
+    ) -> Result<Option<TranSpec>, (S, String)> {
+        if let Some(at) = self.open {
+            return Err((at, "unterminated .control block (missing .endc)".to_owned()));
+        }
+        match &self.command {
+            Some(ControlTran::Ready(spec)) => Ok(Some(*spec)),
+            Some(ControlTran::Deferred { at, tokens }) => {
+                let mut values = Vec::with_capacity(tokens.len());
+                for tok in tokens {
+                    let v = eval(tok, Unit::Second).map_err(|msg| (*at, msg))?;
+                    values.push(v);
+                }
+                TranSpec::from_values(&values)
+                    .map(Some)
+                    .map_err(|msg| (*at, msg))
+            }
+            None => Ok(self.directive),
         }
     }
 }

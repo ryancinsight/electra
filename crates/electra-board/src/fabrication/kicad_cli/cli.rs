@@ -44,7 +44,7 @@ impl KiCadCli {
         }
         for c in DEFAULT_PROBE_PATHS {
             let p = PathBuf::from(c);
-            if p.exists() {
+            if is_executable_file(&p) {
                 return Ok(Self { path: p });
             }
         }
@@ -265,21 +265,81 @@ pub fn drc_args(pcb: &str, out_json: &str, options: DrcOptions) -> Result<Vec<St
     Ok(args)
 }
 
+/// Return true iff `path` resolves to a regular file (following symlinks) with executable
+/// permissions on Unix.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Locate an executable by name on `PATH`.
 #[must_use]
 pub fn locate_on_path(cmd: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let direct = dir.join(cmd);
-        if direct.exists() {
+        if is_executable_file(&direct) {
             return Some(direct);
         }
         if cfg!(windows) {
             let ext = dir.join(format!("{cmd}.exe"));
-            if ext.exists() {
+            if is_executable_file(&ext) {
                 return Some(ext);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r12_25_is_executable_file_rejects_directories_and_non_exec_files() {
+        let dir = std::env::temp_dir().join(format!("electra-r12-25-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let subdir = dir.join("kicad-cli");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(
+            !is_executable_file(&subdir),
+            "directory named kicad-cli must not be treated as an executable"
+        );
+
+        let file = dir.join("tool");
+        std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                !is_executable_file(&file),
+                "non-executable file (0644) must not be treated as an executable"
+            );
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                is_executable_file(&file),
+                "executable file (0755) must be accepted"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(is_executable_file(&file));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -253,10 +253,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if request.mode == Mode::Control {
         let script = electra_circuit::ControlScript::parse_file(&request.path)?;
-        let opts = electra_circuit::ControlOptions {
-            newton: settings.newton_options(Default::default())?,
-            accuracy: settings.accuracy()?,
-        };
+        let opts = settings.control_options()?;
         let report = script.run(opts)?;
         for line in &report.output {
             writeln!(out, "{line}")?;

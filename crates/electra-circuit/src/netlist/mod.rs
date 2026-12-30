@@ -84,21 +84,29 @@ pub(super) fn has_continuations(text: &str) -> bool {
 pub(super) type LogicalSpan = (usize, usize, usize);
 
 /// A line without the space around it and without a comment that begins with `;`, or with
-/// `$` between spaces. Neither begins one inside quotes.
+/// `$` between spaces. Neither begins one inside single or double quotes.
 pub(super) fn code(line: &str) -> &str {
     if !line.contains([';', '$']) {
         return line.trim();
     }
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     let mut before = ' ';
     for (at, c) in line.char_indices() {
-        quoted ^= c == '"';
-        let dollar = c == '$' && before.is_whitespace() && {
-            let after = line[at + 1..].chars().next();
-            after.is_none_or(char::is_whitespace)
-        };
-        if !quoted && (c == ';' || dollar) {
-            return line[..at].trim();
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || (c == '\'' && !before.is_ascii_alphanumeric()) => {
+                quote = Some(c);
+            }
+            None => {
+                let dollar = c == '$' && before.is_whitespace() && {
+                    let after = line[at + 1..].chars().next();
+                    after.is_none_or(char::is_whitespace)
+                };
+                if c == ';' || dollar {
+                    return line[..at].trim();
+                }
+            }
         }
         before = c;
     }

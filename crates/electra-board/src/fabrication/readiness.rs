@@ -18,11 +18,11 @@ pub struct FabReadiness {
     pub ready: bool,
 }
 
-/// Whether `fp` carries pin identifiers (`pad_names`), distinguishing real imported footprints
-/// from synthesized abstractions.
+/// Whether `fp` carries pin identifiers (`pad_names`) matching every pad, distinguishing real
+/// imported footprints from synthesized abstractions.
 #[must_use]
 pub fn is_exact_footprint(fp: &FootprintDef) -> bool {
-    !fp.pad_names.is_empty()
+    !fp.pad_names.is_empty() && fp.pad_names.len() == fp.pads.len()
 }
 
 /// Assess whether the placed design is fabrication-ready (all components on exact imported
@@ -32,13 +32,22 @@ pub fn fabrication_readiness(comps: &[Component], lib: &[FootprintDef]) -> FabRe
     let mut r = FabReadiness::default();
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     for c in comps {
-        let fp = &lib[c.fp];
-        if is_exact_footprint(fp) {
-            r.exact += 1;
-        } else {
-            r.abstraction += 1;
-            if seen.insert(c.fp) {
-                r.abstraction_footprints.push(fp.name.clone());
+        match lib.get(c.fp) {
+            Some(fp) if is_exact_footprint(fp) => {
+                r.exact += 1;
+            }
+            Some(fp) => {
+                r.abstraction += 1;
+                if seen.insert(c.fp) {
+                    r.abstraction_footprints.push(fp.name.clone());
+                }
+            }
+            None => {
+                r.abstraction += 1;
+                if seen.insert(c.fp) {
+                    r.abstraction_footprints
+                        .push(format!("<missing footprint #{}>", c.fp));
+                }
             }
         }
     }

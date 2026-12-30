@@ -186,16 +186,40 @@ impl SmallSignal<'_, '_> {
         }
         let circuit = &self.net.net.circuit;
         let n = ports.len();
+        let mut ordered: Vec<&RfPort> = ports.iter().collect();
+        ordered.sort_by_key(|port| port.port_number);
+        for (idx, port) in ordered.iter().enumerate() {
+            if port.port_number == 0 {
+                return Err(NonlinearError::Source(format!(
+                    "{}: RF port_number must be >= 1",
+                    port.name
+                )));
+            }
+            if idx > 0 && ordered[idx - 1].port_number == port.port_number {
+                return Err(NonlinearError::Source(format!(
+                    "duplicate RF port_number {}",
+                    port.port_number
+                )));
+            }
+            if port.port_number != idx + 1 {
+                return Err(NonlinearError::Source(format!(
+                    "RF port numbers must be contiguous starting at 1 (expected {}, got {})",
+                    idx + 1,
+                    port.port_number
+                )));
+            }
+        }
         struct ResolvedPort {
+            part_idx: usize,
             branch_row: usize,
             positive: usize,
             negative: usize,
             sqrt_z0: f64,
         }
-        let mut resolved = Vec::with_capacity(n);
+        let mut resolved: Vec<ResolvedPort> = Vec::with_capacity(n);
         let mut port_names = Vec::with_capacity(n);
         let mut references = Vec::with_capacity(n);
-        for port in ports {
+        for port in ordered {
             let z0 = port.reference.into_base();
             if !(z0.is_finite() && z0 > 0.0) {
                 return Err(NonlinearError::Source(format!(
@@ -209,6 +233,12 @@ impl SmallSignal<'_, '_> {
                     port.name
                 )));
             };
+            if resolved.iter().any(|r| r.part_idx == part_idx) {
+                return Err(NonlinearError::Source(format!(
+                    "{}: duplicate RF port voltage source",
+                    port.name
+                )));
+            }
             if !matches!(circuit.parts[part_idx].element, Element::Voltage { .. }) {
                 return Err(NonlinearError::Source(format!(
                     "{}: RF port must be an independent voltage source",
@@ -234,6 +264,7 @@ impl SmallSignal<'_, '_> {
                 )));
             };
             resolved.push(ResolvedPort {
+                part_idx,
                 branch_row: self.nodes + branch,
                 positive,
                 negative,
