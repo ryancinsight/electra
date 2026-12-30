@@ -521,10 +521,13 @@ impl Campaign<'_> {
         }
         let zero = Time::default();
         let len = self.length.into_base();
+        let step = self.step.into_base();
         let dead = self.protection.dead.into_base();
         let delay = self.protection.delay.into_base();
         if !(len.is_finite()
             && len > 0.
+            && step.is_finite()
+            && step > 0.
             && dead.is_finite()
             && dead >= 0.
             && delay.is_finite()
@@ -590,8 +593,11 @@ impl Campaign<'_> {
             _ => None,
         };
         // A fault after the end of the run would pass for one that does no harm.
+        // A controller stop before t = 0 would corrupt relative shutdown-plan timing.
         let within = |from: &Time| from.into_base().is_finite() && *from < self.length;
-        if onset.as_ref().is_some_and(|from| !within(from)) {
+        if onset.as_ref().is_some_and(|from| !within(from))
+            || matches!(fault, Fault::Stop { at } if at.into_time() < zero)
+        {
             return Err(CircuitError::Mode(ModeError::Interval));
         }
         // State of the switch that [`Self::beside`] adds, after the onset.
@@ -641,6 +647,13 @@ impl Campaign<'_> {
                 };
                 let stop = self.protection.stop;
                 plan = stop.map_or_else(|| vec![(zero, Vec::new())], |stop| stop(trip));
+                if !plan.iter().all(|(delay, _)| {
+                    let d = delay.into_base();
+                    d.is_finite() && d >= 0.
+                }) {
+                    done.error = Some(CircuitError::Mode(ModeError::Interval));
+                    break;
+                }
                 plan.sort_by(|a, b| b.0.into_base().total_cmp(&a.0.into_base()));
                 done.stopped = Some(at_instant);
                 commands = Vec::new().into_iter().peekable();

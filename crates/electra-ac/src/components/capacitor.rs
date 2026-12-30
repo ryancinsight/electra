@@ -471,16 +471,21 @@ impl CapacitorBranch for RealCapacitor {
             return Err(BankError::Frequency);
         }
         let omega = TAU * f;
-        let r_diel = self.spec.loss_tangent.into_base() / (omega * self.effective_c);
-        let z_cap = Complex64::new(0.0, -1.0 / (omega * self.effective_c));
+        let wc = omega * self.effective_c;
+        let tan_d = self.spec.loss_tangent.into_base();
         let r_leak = self.spec.leakage_resistance.into_base();
         let z_shunt = if r_leak.is_finite() {
-            let y = Complex64::new(1.0 / r_leak, 0.0) + Complex64::new(1.0, 0.0) / z_cap;
+            // Admittance of the lossy capacitor branch `Z_cap = (tan_d - j) / (w C)` evaluated
+            // directly without inverting `Z_cap` (avoids overflow as `f -> 0`):
+            //   Y_cap = (w C) * (tan_d + j) / (1 + tan_d^2)
+            let denom = 1.0 + tan_d * tan_d;
+            let y_cap = Complex64::new(wc * tan_d / denom, wc / denom);
+            let y = Complex64::new(1.0 / r_leak, 0.0) + y_cap;
             Complex64::new(1.0, 0.0) / y
         } else {
-            z_cap
+            Complex64::new(tan_d / wc, -1.0 / wc)
         };
-        let z = z_shunt + Complex64::new(self.effective_esr + r_diel, omega * self.esl);
+        let z = z_shunt + Complex64::new(self.effective_esr, omega * self.esl);
         if z.re.is_finite() && z.im.is_finite() {
             Ok(ElectricalImpedance::from_base(z))
         } else {

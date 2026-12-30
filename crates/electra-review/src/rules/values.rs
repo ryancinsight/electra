@@ -5,6 +5,7 @@ use crate::design::{Kind, NetId, Nominal, Part, PartId, Passive, Pin};
 use crate::finding::{Aim, Basis, Finding, Level, Verdict};
 use crate::measure::Measure;
 use crate::series::Series;
+use aequitas::systems::si::quantities::ElectricPotential;
 use electra_schematic::kicad::PinType;
 
 /// Uncritical parts whose values can be brought together.
@@ -47,6 +48,25 @@ struct Place {
     range: [f64; 2],
 }
 
+/// Voltage equivalence class for an unrated capacitor (`None` for resistors, inductors, and
+/// voltage-rated capacitors).
+type CapPlace = Option<(Option<ElectricPotential>, Option<[NetId; 2]>)>;
+
+/// Voltage equivalence class for an unrated capacitor.
+///
+/// An unrated capacitor suits the voltage of its own place, and no more is known. Two supplies
+/// of unknown voltage can differ.
+fn cap_place(subject: &Subject<'_>, part: &Part) -> CapPlace {
+    match part.spec.voltage {
+        None if part.kind == Kind::Passive(Passive::Capacitor) => part.ends().map(|mut ends| {
+            ends.sort_unstable();
+            let volts = subject.across(ends).map(|(volts, _)| volts);
+            (volts, volts.is_none().then_some(ends))
+        }),
+        _ => None,
+    }
+}
+
 fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
     // Only parts that differ in nothing but their value can take each other's.
     let mut groups = Groups::new();
@@ -55,22 +75,11 @@ fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
             continue;
         };
         if freedom(subject, part, nominal).is_some() {
-            // An unrated capacitor suits the voltage of its own place, and no more is known. Two
-            // supplies of unknown voltage can differ.
-            let place = match part.spec.voltage {
-                None if part.kind == Kind::Passive(Passive::Capacitor) => {
-                    part.ends().map(|mut ends| {
-                        ends.sort_unstable();
-                        let volts = subject.across(ends).map(|(volts, _)| volts);
-                        (volts, volts.is_none().then_some(ends))
-                    })
-                }
-                _ => None,
-            };
+            let place = cap_place(subject, part);
             groups.add((Grade::of(part), place), id);
         }
     }
-    for ((grade, _), parts) in &groups.0 {
+    for ((grade, cap_group), parts) in &groups.0 {
         if let Some(grade) = grade {
             let place = |id: &PartId| {
                 let part = subject.design.part(*id);
@@ -82,7 +91,7 @@ fn near(subject: &Subject<'_>, out: &mut Vec<Finding>) {
                 })
             };
             let places: Vec<Place> = parts.iter().filter_map(place).collect();
-            out.extend(merge(subject, grade, &places));
+            out.extend(merge(subject, grade, *cap_group, &places));
         }
     }
 }
@@ -231,14 +240,19 @@ fn fewest(places: &[Place], values: &[f64], fixed: &[bool]) -> Vec<f64> {
     chosen
 }
 
-fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<Finding> {
+fn merge(
+    subject: &Subject<'_>,
+    group: &Grade<'_>,
+    cap_group: CapPlace,
+    places: &[Place],
+) -> Option<Finding> {
     let mut values: Vec<f64> = places.iter().map(|place| place.value).collect();
     values.sort_unstable_by(f64::total_cmp);
     values.dedup();
     if values.len() < 2 {
         return None;
     }
-    // A value that another part of this size needs stays on the order list.
+    // A value that another part of this size and voltage class needs stays on the order list.
     let fixed: Vec<bool> = values
         .iter()
         .map(|value| {
@@ -247,6 +261,7 @@ fn merge(subject: &Subject<'_>, group: &Grade<'_>, places: &[Place]) -> Option<F
                     .is_some_and(|(kind, v)| kind == group.kind && v.base() == *value)
                     && part.ordered
                     && Grade::of(part) == Some(*group)
+                    && cap_place(subject, part) == cap_group
                     && !places.iter().any(|place| place.part == id)
             })
         })

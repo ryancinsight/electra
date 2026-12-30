@@ -285,21 +285,48 @@ impl Timeline {
         list
     }
 
+    /// Whether a periodic window keeps its switch on continuously for the whole period,
+    /// without any edge.
+    fn whole(&self, w: &Window) -> bool {
+        self.cycle.is_some_and(|c| w.off == w.on + c.0)
+    }
+
     /// Least mismatch with which all of the switches are on at one instant, and that
     /// instant. `None` if one of them never turns on or the set is empty.
     #[must_use]
     pub fn gap(&self, switches: &[Switch]) -> Option<(Time, Time)> {
-        let sets: Vec<Vec<[f64; 2]>> = switches
-            .iter()
-            .map(|s| {
-                // The periods before and after hold every window that reaches into this one.
-                let turns = if self.cycle.is_some() { -1..=1 } else { 0..=0 };
-                let own = self.windows.iter().filter(|w| w.switch == *s);
-                own.flat_map(|w| turns.clone().map(|k| self.image(w, k)))
-                    .map(|w| [w.on.into_base(), w.off.into_base()])
-                    .collect()
-            })
-            .collect();
+        if switches.is_empty() {
+            return None;
+        }
+        // The periods before and after hold every window that reaches into this one.
+        let turns = if self.cycle.is_some() { -1..=1 } else { 0..=0 };
+        let mut sets: Vec<Vec<[f64; 2]>> = Vec::with_capacity(switches.len());
+        for s in switches {
+            let mut has_window = false;
+            let mut always_on = false;
+            let mut intervals = Vec::new();
+            for w in self.windows.iter().filter(|w| w.switch == *s) {
+                has_window = true;
+                if self.whole(w) {
+                    always_on = true;
+                    break;
+                }
+                for k in turns.clone() {
+                    let img = self.image(w, k);
+                    intervals.push([img.on.into_base(), img.off.into_base()]);
+                }
+            }
+            if !has_window {
+                return None;
+            }
+            // An always-on periodic switch is closed at every instant with no edge (distance -inf).
+            if !always_on {
+                sets.push(intervals);
+            }
+        }
+        if sets.is_empty() {
+            return Some((Time::from_base(f64::NEG_INFINITY), Time::default()));
+        }
         // Half of the mismatch that turns one switch on at `t`. Negative inside a window.
         let away = |set: &Vec<[f64; 2]>, t: f64| {
             let distance = |[on, off]: &[f64; 2]| (on - t).max(t - off);
@@ -333,6 +360,10 @@ impl Timeline {
         let mut list = Vec::new();
         for own in self.windows.chunk_by(|a, b| a.switch == b.switch) {
             for (k, w) in own.iter().enumerate() {
+                // A periodic always-on switch has no edges and therefore no pulse or pause.
+                if self.whole(w) {
+                    continue;
+                }
                 if w.off - w.on < limit {
                     list.push((*w, true));
                 }

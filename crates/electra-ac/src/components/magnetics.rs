@@ -29,6 +29,22 @@ impl fmt::Display for MagneticsError {
 
 impl Error for MagneticsError {}
 
+/// Validate a Touchstone frequency grid: non-empty, finite, non-negative, strictly increasing.
+fn validate_touchstone_grid(frequencies: &[Frequency]) -> Result<(), MagneticsError> {
+    if frequencies.is_empty() {
+        return Err(MagneticsError::InvalidOperatingPoint);
+    }
+    let mut prev: Option<f64> = None;
+    for &freq in frequencies {
+        let f = freq.into_base();
+        if !(f.is_finite() && f >= 0.0) || prev.is_some_and(|p| f <= p) {
+            return Err(MagneticsError::InvalidOperatingPoint);
+        }
+        prev = Some(f);
+    }
+    Ok(())
+}
+
 /// Multi-pole Snoek/Debye ferrite bead specification with DC-bias inductance rolloff.
 ///
 /// Impedance: `Z(f) = (R_dc + sum_k (j w L_k(I_dc)) / (1 + j f / f_r,k)) || (1 / (j w C_p))`.
@@ -232,6 +248,7 @@ impl CommonModeChoke {
         if !(r0.is_finite() && r0 > 0.0) {
             return Err(MagneticsError::InvalidOperatingPoint);
         }
+        validate_touchstone_grid(frequencies)?;
         let ciw = self.0.interwinding_c.into_base();
         let mut points = Vec::with_capacity(frequencies.len());
         for &freq in frequencies {
@@ -363,19 +380,32 @@ impl RfBalun {
         frequencies: &[Frequency],
         z0: ElectricalImpedance,
     ) -> Result<TouchstoneNP, MagneticsError> {
+        let il_db = self.insertion_loss.in_unit::<Decibel>();
+        let amp_db = self.amplitude_imbalance.in_unit::<Decibel>();
+        let phi_rad = self.phase_imbalance.into_base();
+        if !(il_db.is_finite() && il_db >= 0.0 && amp_db.is_finite() && phi_rad.is_finite()) {
+            return Err(MagneticsError::InvalidParameter);
+        }
         let r0 = z0.into_base();
         if !(r0.is_finite() && r0 > 0.0) {
             return Err(MagneticsError::InvalidOperatingPoint);
         }
+        validate_touchstone_grid(frequencies)?;
         let (s21, s31) = self.balanced_transmission();
         // Clamp passive lossless coupling factor if amplitude imbalance pushes norm > 1.
         let p_out = s21.norm_sqr() + s31.norm_sqr();
+        if !p_out.is_finite() {
+            return Err(MagneticsError::InvalidParameter);
+        }
         let scale = if p_out > 1.0 {
             p_out.sqrt().recip()
         } else {
             1.0
         };
         let (s21, s31) = (s21 * scale, s31 * scale);
+        if !(s21.re.is_finite() && s21.im.is_finite() && s31.re.is_finite() && s31.im.is_finite()) {
+            return Err(MagneticsError::InvalidParameter);
+        }
         let zero = Complex64::new(0.0, 0.0);
         let z_bal = ElectricalImpedance::from_base(0.5 * r0 * self.impedance_ratio());
         let s_mat = vec![zero, s21, s31, s21, zero, zero, s31, zero, zero];

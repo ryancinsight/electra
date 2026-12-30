@@ -463,11 +463,18 @@ impl InductanceCurve {
     ) -> Result<Self, CircuitError> {
         let (full, rest) = (unsaturated.into_base(), saturated.into_base());
         let knee = knee.into_base();
-        if !(rest > 0. && full >= rest && knee > 0.) {
+        if pieces == 0
+            || !(rest.is_finite()
+                && full.is_finite()
+                && knee.is_finite()
+                && rest > 0.
+                && full >= rest
+                && knee > 0.)
+        {
             return Err(CircuitError::Component);
         }
         let flux = |i: f64| rest * i + (full - rest) * knee * (i / knee).tanh();
-        let half = pieces.div_ceil(2).max(1);
+        let half = pieces.div_ceil(2);
         Law::fitted([0., peak.into_base()], half, &[], flux)?
             .mirrored()
             .map(Self::from_law)

@@ -4,7 +4,10 @@ use super::super::{
     SwitchedNetlist,
     phase::{Row, value},
 };
-use crate::{ElectricCurrent, ElectricPotential, ElectricalImpedance, transient::Time};
+use crate::{
+    ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    transient::{ModeError, Time},
+};
 use aequitas::systems::si::quantities::{ElectricCharge, Energy};
 
 /// Limits of a device that a design allows, both as magnitudes.
@@ -338,11 +341,15 @@ pub(super) fn follow<const N: usize>(
     step: Time,
     mut each: impl FnMut(usize, Piece),
 ) -> Result<(), CircuitError> {
+    let step_s = step.into_base();
+    if !(step_s.is_finite() && step_s > 0.) {
+        return Err(CircuitError::Mode(ModeError::Interval));
+    }
     if outputs.is_empty() {
         return Ok(());
     }
     let duration = interval.duration.into_base();
-    let parts = (duration / step.into_base()).ceil().max(1.);
+    let parts = (duration / step_s).ceil().max(1.);
     if parts.is_nan() || parts > 1e7 {
         return Err(CircuitError::Events);
     }

@@ -46,20 +46,43 @@ impl Bus {
     }
 
     /// Pairs of places in `self` and `other` that hold the same net when the buses touch.
+    ///
+    /// Symmetric in `(self, other)`:
+    /// - Both vectors: positional pairing up to the shorter length.
+    /// - Neither vector: pairing by `member.local` name.
+    /// - One vector and one non-vector (group or single-net tap): symmetric name matching first,
+    ///   falling back to positional pairing only when zero names match.
     pub fn pairs(&self, other: &Self) -> Vec<(usize, usize)> {
-        let mut names: HashMap<&str, usize> = HashMap::new();
-        if !self.vector {
-            for (at, member) in self.members.iter().enumerate() {
-                names.entry(&member.local).or_insert(at);
-            }
-        }
-        let by_place = self.vector || other.vector;
-        let place = |(at, member): (usize, &Member)| {
-            let named = names.get(member.local.as_str()).copied();
-            let found = named.or((by_place && at < self.members.len()).then_some(at))?;
-            Some((found, at))
+        let positional = || {
+            let count = self.members.len().min(other.members.len());
+            (0..count).map(|i| (i, i)).collect()
         };
-        other.members.iter().enumerate().filter_map(place).collect()
+        if self.vector && other.vector {
+            return positional();
+        }
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        for (at, member) in self.members.iter().enumerate() {
+            names.entry(&member.local).or_insert(at);
+        }
+        let named: Vec<(usize, usize)> = other
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(at, member)| {
+                names
+                    .get(member.local.as_str())
+                    .copied()
+                    .map(|found| (found, at))
+            })
+            .collect();
+        if !self.vector && !other.vector {
+            return named;
+        }
+        if !named.is_empty() {
+            named
+        } else {
+            positional()
+        }
     }
 }
 
@@ -201,6 +224,7 @@ fn group(name: &str, aliases: &Aliases, depth: usize, out: &mut Vec<Member>) -> 
             let from = out.len();
             if group(word, aliases, depth + 1, out).is_some() {
                 for member in &mut out[from..] {
+                    member.local = member.name.clone();
                     member.name.insert_str(0, &prefix);
                 }
             } else {
@@ -389,5 +413,68 @@ mod tests {
         assert!(project_aliases("{\"a\": [").is_err());
         assert!(project_aliases("{\"a").is_err());
         assert!(project_aliases("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_groups_preserve_subgroup_prefix_in_local() {
+        let aliases = Aliases::new();
+        let outer1 = Bus::read("OUTER1{SUB1{A B} SUB2{A} CLK}", &aliases).unwrap();
+        let outer2 = Bus::read("OUTER2{SUB2{A} SUB1{A B} CLK}", &aliases).unwrap();
+        let locals1: Vec<&str> = outer1.members.iter().map(|m| m.local.as_str()).collect();
+        let names1: Vec<&str> = outer1.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(locals1, ["SUB1.A", "SUB1.B", "SUB2.A", "CLK"]);
+        assert_eq!(
+            names1,
+            [
+                "OUTER1.SUB1.A",
+                "OUTER1.SUB1.B",
+                "OUTER1.SUB2.A",
+                "OUTER1.CLK"
+            ]
+        );
+        // Pairing outer1 with outer2 must match SUB1.A<->SUB1.A and SUB2.A<->SUB2.A without collision.
+        assert_eq!(outer1.pairs(&outer2), [(2, 0), (0, 1), (1, 2), (3, 3)]);
+        let rev: Vec<(usize, usize)> = outer2
+            .pairs(&outer1)
+            .into_iter()
+            .map(|(a, b)| (b, a))
+            .collect();
+        assert_eq!(rev, [(0, 1), (1, 2), (2, 0), (3, 3)]);
+
+        // Three-level nesting preserves full sub-group chain in `local`.
+        let deep = Bus::read("A{B{C{X}}}", &aliases).unwrap();
+        assert_eq!(deep.members[0].name, "A.B.C.X");
+        assert_eq!(deep.members[0].local, "B.C.X");
+    }
+
+    #[test]
+    fn pairs_is_symmetric_and_never_shorts_single_tap_or_group_to_vector() {
+        let aliases = Aliases::new();
+        let vec_bus = Bus::read("D[0..3]", &aliases).unwrap();
+        let single_d2 = Bus {
+            vector: false,
+            members: vec![Member {
+                name: "D2".into(),
+                local: "D2".into(),
+            }],
+        };
+        // Single-net tap D2 on vector D[0..3] pairs ONLY with D2 (index 2), symmetrically.
+        assert_eq!(vec_bus.pairs(&single_d2), [(2, 0)]);
+        assert_eq!(single_d2.pairs(&vec_bus), [(0, 2)]);
+
+        // Group with partial name overlap pairs ONLY matching names, never positionally shorting CLK to D0/D1.
+        let grp_overlap = Bus::read("Q{CLK D2 D0}", &aliases).unwrap();
+        assert_eq!(vec_bus.pairs(&grp_overlap), [(2, 1), (0, 2)]);
+        assert_eq!(grp_overlap.pairs(&vec_bus), [(2, 0), (1, 2)]);
+
+        // Group with zero name overlap falls back to positional pairing symmetrically.
+        let grp_disjoint = Bus::read("Q{A B}", &aliases).unwrap();
+        assert_eq!(vec_bus.pairs(&grp_disjoint), [(0, 0), (1, 1)]);
+        assert_eq!(grp_disjoint.pairs(&vec_bus), [(0, 0), (1, 1)]);
+
+        // Both vectors pair positionally symmetrically even if names match out of order.
+        let vec_other = Bus::read("Q[0..2]", &aliases).unwrap();
+        assert_eq!(vec_bus.pairs(&vec_other), [(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(vec_other.pairs(&vec_bus), [(0, 0), (1, 1), (2, 2)]);
     }
 }

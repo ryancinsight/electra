@@ -1015,3 +1015,142 @@ fn r7_13_floating_gate_two_resistors_order_independent() {
         "two resistors to GPIO ports without rail pull-down must flag floating-gate (order B)"
     );
 }
+
+#[test]
+fn r10_3_redundant_parts_ignores_three_or_more_in_parallel() {
+    let rule = "redundant-parts";
+    // Three parallel resistors: previously R2->R3 was falsely flagged because `other > id` hid R1.
+    let bank3 = sheet()
+        .two("R1", "1k8 1%", R0402, ["A", "B"])
+        .two("R2", "2k2 1%", R0402, ["A", "B"])
+        .two("R3", "3k3 1%", R0402, ["A", "B"]);
+    assert!(
+        bank3.check(rule, "").is_empty(),
+        "3-part parallel bank must not flag its last two parts"
+    );
+
+    // Three equal parallel resistors on a low-voltage rail also must not flag last two.
+    let equal3 = sheet()
+        .two("R1", "2k", "R_1206_3216Metric", ["+3V3", "GND"])
+        .two("R2", "2k", "R_1206_3216Metric", ["+3V3", "GND"])
+        .two("R3", "2k", "R_1206_3216Metric", ["+3V3", "GND"]);
+    assert!(equal3.check(rule, "").is_empty());
+}
+
+#[test]
+fn r10_4_redundant_parts_ignores_series_chains_of_three_or_more() {
+    let rule = "redundant-parts";
+    // 3 equal series blocking capacitors must not emit overlapping pairs (C1,C2) and (C2,C3).
+    let cap_chain = sheet()
+        .two("C1", "100n", C0402, ["A", "M1"])
+        .two("C2", "100n", C0402, ["M1", "M2"])
+        .two("C3", "100n", C0402, ["M2", "B"]);
+    assert!(
+        cap_chain.check(rule, "").is_empty(),
+        "3-part series chain must not emit overlapping pairs"
+    );
+
+    // 3 series resistors must not emit overlapping pairs.
+    let res_chain = sheet()
+        .two("R1", "1k8 1%", R0402, ["A", "M1"])
+        .two("R2", "200 1%", R0402, ["M1", "M2"])
+        .two("R3", "1k8 1%", R0402, ["M2", "B"]);
+    assert!(res_chain.check(rule, "").is_empty());
+
+    // Isolated 2-resistor series pair terminating into an IC pin and a capacitor is still found.
+    let isolated = sheet()
+        .part("U1", "OpAmp", &[], &[("1", "OUT", "A")])
+        .two("R1", "1k8 1%", R0402, ["A", "M"])
+        .two("R2", "200 1%", R0402, ["M", "B"])
+        .two("C1", "100n", C0402, ["B", "GND"]);
+    assert_eq!(isolated.check(rule, "").len(), 1);
+}
+
+#[test]
+fn r10_12_redundant_parts_respects_footprint_and_ratings_and_preserves_tolerance_max() {
+    let rule = "redundant-parts";
+    let r1206 = "Resistor_SMD:R_1206_3216Metric";
+
+    // Incompatible footprints (0402 vs 1206) must not merge even when values sum cleanly.
+    let diff_fp =
+        sheet()
+            .two("R1", "1k8 1%", R0402, ["A", "M"])
+            .two("R2", "200 1%", r1206, ["M", "B"]);
+    assert!(diff_fp.check(rule, "").is_empty());
+
+    // Incompatible power ratings on same footprint must not merge.
+    let diff_pwr =
+        sheet()
+            .two("R1", "1k8 1%", R0402, ["A", "M"])
+            .two("R2", "200 1% 0.5W", R0402, ["M", "B"]);
+    assert!(diff_pwr.check(rule, "").is_empty());
+
+    // Incompatible voltage ratings must not merge.
+    let diff_v =
+        sheet()
+            .two("R1", "1k8 1%", R0402, ["A", "M"])
+            .two("R2", "200 1% 200V", R0402, ["M", "B"]);
+    assert!(diff_v.check(rule, "").is_empty());
+
+    // Incompatible capacitor dielectrics must not merge.
+    let diff_diel = sheet().two("C1", "100n 50V X7R", C0402, ["A", "B"]).two(
+        "C2",
+        "10n 50V C0G",
+        C0402,
+        ["A", "B"],
+    );
+    assert!(diff_diel.check(rule, "").is_empty());
+
+    // Compatible footprint/ratings differing only in tolerance still merge using max tolerance.
+    let diff_tol =
+        sheet()
+            .two("R1", "1k8 1%", R0402, ["A", "M"])
+            .two("R2", "200 5%", R0402, ["M", "B"]);
+    let found = diff_tol.check(rule, "");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].parts, ["R1", "R2"]);
+}
+
+#[test]
+fn r10_5_same_value_lines_does_not_replace_explicitly_rated_larger_resistor_with_unrated_small() {
+    let rule = "same-value-lines";
+    let r1206 = "Resistor_SMD:R_1206_3216Metric";
+    // Unrated 0402 must NOT replace explicitly rated 1206 200V 0.5W on a 3.3V board.
+    let rated_big = sheet()
+        .two("R1", "10k", R0402, ["+3V3", "A"])
+        .two("R2", "10k", R0402, ["+3V3", "B"])
+        .two("R3", "10k 200V 0.5W", r1206, ["+3V3", "C"]);
+    assert!(rated_big.check(rule, "").is_empty());
+
+    // Explicitly power-rated alone also stays protected.
+    let pwr_big = sheet()
+        .two("R1", "10k", R0402, ["+3V3", "A"])
+        .two("R2", "10k", R0402, ["+3V3", "B"])
+        .two("R3", "10k 0.5W", r1206, ["+3V3", "C"]);
+    assert!(pwr_big.check(rule, "").is_empty());
+
+    // Explicitly voltage-rated alone also stays protected.
+    let volt_big = sheet()
+        .two("R1", "10k", R0402, ["+3V3", "A"])
+        .two("R2", "10k", R0402, ["+3V3", "B"])
+        .two("R3", "10k 200V", r1206, ["+3V3", "C"]);
+    assert!(volt_big.check(rule, "").is_empty());
+}
+
+#[test]
+fn r10_6_near_values_does_not_deadlock_unrated_capacitors_across_rails() {
+    let rule = "near-values";
+    // Unrated 100n and 68n bypass caps on BOTH +3V3 and +12V must consolidate on each rail
+    // rather than marking each other as fixed across separate voltage groups.
+    let two_rails = sheet()
+        .two("C1", "100n", C0402, ["+3V3", "GND"])
+        .two("C2", "68n", C0402, ["+3V3", "GND"])
+        .two("C3", "100n", C0402, ["+12V", "GND"])
+        .two("C4", "68n", C0402, ["+12V", "GND"]);
+    let found = two_rails.check(rule, "");
+    assert_eq!(
+        found.len(),
+        2,
+        "each rail voltage group should consolidate independently without cross-rail deadlock"
+    );
+}
