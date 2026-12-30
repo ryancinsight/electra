@@ -423,6 +423,13 @@ impl DcSquid {
         let i_max = ic1 + ic2;
         let v_lo = 0.5 * (phi_e - coeff * i_max);
         let v_hi = 0.5 * (phi_e + coeff * i_max);
+        // The peak current occurs near sin(phi_1) = sin(phi_2) = 1 where I_1 - I_2 = ic1 - ic2,
+        // i.e. v_center = 0.5 * (phi_e + coeff * (ic1 - ic2)). Since (I_1, I_2) is pi-periodic in
+        // v, clamping the search window to +/- 2*pi around v_center captures the global maximum
+        // while keeping fixed sample resolution at arbitrarily large beta_L.
+        let v_center = 0.5 * (phi_e + coeff * (ic1 - ic2));
+        let search_lo = v_lo.max(v_center - 2.0 * PI);
+        let search_hi = v_hi.min(v_center + 2.0 * PI);
 
         let eval_v = |v: f64| -> Option<f64> {
             let a_v = (ic1 - ic2) * v.cos();
@@ -446,10 +453,10 @@ impl DcSquid {
         };
 
         let samples = 2000;
-        let mut best_v = 0.5 * (v_lo + v_hi);
+        let mut best_v = 0.5 * (search_lo + search_hi);
         let mut best_i = 0.0_f64;
         for k in 0..=samples {
-            let v = v_lo + (v_hi - v_lo) * (k as f64 / samples as f64);
+            let v = search_lo + (search_hi - search_lo) * (k as f64 / samples as f64);
             if let Some(cur) = eval_v(v)
                 && cur > best_i
             {
@@ -458,9 +465,9 @@ impl DcSquid {
             }
         }
         // Golden-section refinement around best_v.
-        let step = (v_hi - v_lo) / samples as f64;
-        let mut a = (best_v - step).max(v_lo);
-        let mut b = (best_v + step).min(v_hi);
+        let step = (search_hi - search_lo) / samples as f64;
+        let mut a = (best_v - step).max(search_lo);
+        let mut b = (best_v + step).min(search_hi);
         let gr = 0.5 * (5.0_f64.sqrt() - 1.0);
         for _ in 0..50 {
             let c1 = b - gr * (b - a);

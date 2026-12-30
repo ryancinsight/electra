@@ -32,34 +32,36 @@ fn spans_overlap(a: (u16, u16), b: (u16, u16)) -> bool {
 /// Smallest same-layer spacing between copper features (pads, vias, and routed tracks) of two
 /// *different* nets where at least one is high-voltage ([`NetClassKind::Hv`]).
 ///
-/// Considers pad-to-pad, pad/via-to-via, track-to-pad/via (subtracting half track width), and
-/// track-to-track (edge-to-edge) pairs sharing at least one copper layer. Returns `+∞` when no
-/// overlapping cross-net HV pair exists.
+/// Considers pad-to-pad, pad/via-to-via (subtracting via annular-ring radius `Via::diameter / 2`),
+/// track-to-pad/via (subtracting half track width and via radius), and track-to-track
+/// (edge-to-edge) pairs sharing at least one copper layer. Returns `+∞` when no overlapping
+/// cross-net HV pair exists.
 #[must_use]
 pub fn min_hv_spacing(board: &Board<GridSpec>) -> Length {
     const NM_TO_M: f64 = 1e-9;
     let is_hv = |n: NetId| matches!(board.class_of(n), NetClassKind::Hv);
 
-    let mut points: Vec<(Point, NetId, (u16, u16))> = Vec::new();
+    let mut points: Vec<(Point, NetId, (u16, u16), f64)> = Vec::new();
     for p in &board.pads {
         if let (Some(n), Some(span)) = (p.net, pad_layer_span(&p.layers)) {
-            points.push((p.pos, n, span));
+            points.push((p.pos, n, span, 0.0));
         }
     }
     for v in &board.vias {
         let lo = v.from.0.min(v.to.0);
         let hi = v.from.0.max(v.to.0);
-        points.push((v.pos, v.net, (lo, hi)));
+        let radius_nm = v.diameter.0.max(0) as f64 * 0.5;
+        points.push((v.pos, v.net, (lo, hi), radius_nm));
     }
 
     let mut min_m = f64::INFINITY;
     for i in 0..points.len() {
-        let (pi, ni, span_i) = points[i];
-        for &(pj, nj, span_j) in points.iter().skip(i + 1) {
+        let (pi, ni, span_i, ri_nm) = points[i];
+        for &(pj, nj, span_j, rj_nm) in points.iter().skip(i + 1) {
             if ni == nj || !(is_hv(ni) || is_hv(nj)) || !spans_overlap(span_i, span_j) {
                 continue;
             }
-            let d_m = pi.euclid(pj).into_base();
+            let d_m = (pi.euclid(pj).into_base() - (ri_nm + rj_nm) * NM_TO_M).max(0.0);
             if d_m < min_m {
                 min_m = d_m;
             }
@@ -71,11 +73,11 @@ pub fn min_hv_spacing(board: &Board<GridSpec>) -> Length {
         let t_span = (t.layer.0, t.layer.0);
         let half_w = t.width.0.max(0) as f64 * 0.5;
         let t_hv = is_hv(t.net);
-        for &(p, pn, p_span) in &points {
+        for &(p, pn, p_span, r_nm) in &points {
             if t.net == pn || !(t_hv || is_hv(pn)) || !spans_overlap(t_span, p_span) {
                 continue;
             }
-            let d_m = (dist_point_seg_nm(p, t.start, t.end) - half_w).max(0.0) * NM_TO_M;
+            let d_m = (dist_point_seg_nm(p, t.start, t.end) - half_w - r_nm).max(0.0) * NM_TO_M;
             if d_m < min_m {
                 min_m = d_m;
             }
@@ -98,7 +100,8 @@ pub fn min_hv_spacing(board: &Board<GridSpec>) -> Length {
 }
 
 /// Worst-case ampacity headroom across all current-carrying non-plane nets:
-/// `min_net (narrowest_routed_width − IPC2221_required_width)`.
+/// `min_track (routed_width − IPC2221_required_width(layer))`, using external IPC-2221 limits on
+/// outer copper layers (`0` and `nlayers - 1`) and internal limits on inner layers.
 ///
 /// Negative values indicate an under-sized track; `+∞` indicates no carrying non-plane net has
 /// routed tracks.
@@ -109,6 +112,7 @@ pub fn worst_ampacity_margin(
     temp_rise: TemperatureDifference,
     copper: CopperWeight,
 ) -> Length {
+    let nlayers = board.spec.nlayers;
     let mut worst_m = f64::INFINITY;
     for net in &board.nets {
         let current = current_of(net.id);
@@ -118,17 +122,13 @@ pub fn worst_ampacity_margin(
         if board.zones.iter().any(|z| z.net == net.id) {
             continue;
         }
-        let actual_m = board
-            .tracks
-            .iter()
-            .filter(|t| t.net == net.id)
-            .map(|t| t.width.length().into_base())
-            .fold(f64::INFINITY, f64::min);
-        if !actual_m.is_finite() {
-            continue;
+        let req_ext_m = ipc2221_min_width(current, temp_rise, copper, false).into_base();
+        let req_int_m = ipc2221_min_width(current, temp_rise, copper, true).into_base();
+        for t in board.tracks.iter().filter(|t| t.net == net.id) {
+            let internal = t.layer.0 > 0 && (t.layer.0 as usize + 1) < nlayers;
+            let required_m = if internal { req_int_m } else { req_ext_m };
+            worst_m = worst_m.min(t.width.length().into_base() - required_m);
         }
-        let required_m = ipc2221_min_width(current, temp_rise, copper, true).into_base();
-        worst_m = worst_m.min(actual_m - required_m);
     }
     Length::from_base(worst_m)
 }

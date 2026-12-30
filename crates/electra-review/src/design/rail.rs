@@ -51,12 +51,18 @@ pub(super) fn supply(name: &str) -> Option<Option<ElectricPotential>> {
         return known(sign * volts);
     }
     if signed {
-        // `+5.0` and `+12` are supplies. `+5F` is one behind a filter. `+IN` is a signal.
+        // `+5.0` and `+12` are supplies. `+5F` is one behind a filter. `+IN` and `+3V3_EN` are signals.
         if let Some(volts) = plain(bare) {
             return known(sign * volts);
         }
         return if bare.starts_with(|c: char| c.is_ascii_digit()) {
-            Some(None)
+            let num_len = bare.len()
+                - bare
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                    .len();
+            let (num, rest) = bare.split_at(num_len);
+            let suffix = rest.strip_prefix(['_', '-']).unwrap_or(rest);
+            (plain(num).is_some() && SUFFIXES[1..].contains(&suffix)).then_some(None)
         } else {
             // `-VCC_5V` and `-V12V`.
             supply(bare).map(|volts| volts.map(|volts| if sign < 0. { -volts } else { volts }))
@@ -205,6 +211,8 @@ mod tests {
             "VBUS",
             "USB/VBUS",
             "+5F",
+            "+5_AUX",
+            "-5A",
             "VCC_PLL",
             "VCC_PSPLL",
             "VDD2",
@@ -220,6 +228,14 @@ mod tests {
             "3V3_EN",
             "5V_PGOOD",
             "3V3_SW",
+            "+3V3_EN",
+            "+5V_PGOOD",
+            "+3V3_SW",
+            "+12V_FAULT",
+            "-5V_EN",
+            "+5_EN",
+            "+0.01F",
+            "+10000F",
             "VBUS_DET",
             "SDA",
             "PWR_LED",
