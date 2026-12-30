@@ -658,11 +658,18 @@ impl KicadPcb {
                     }
                 }
                 "F&B.Cu" => {
+                    let mut matched = false;
                     for side in ["F.Cu", "B.Cu"] {
-                        let s = side.to_owned();
-                        if !copper_layers.contains(&s) {
-                            copper_layers.push(s);
+                        if names.layers.contains_key(side) {
+                            matched = true;
+                            let s = side.to_owned();
+                            if !copper_layers.contains(&s) {
+                                copper_layers.push(s);
+                            }
                         }
+                    }
+                    if !matched && !copper_layers.iter().any(|l| l == "F.Cu") {
+                        copper_layers.push("F.Cu".to_owned());
                     }
                 }
                 l if is_copper(l) && !copper_layers.contains(layer) => {

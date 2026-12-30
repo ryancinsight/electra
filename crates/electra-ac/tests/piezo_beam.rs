@@ -960,3 +960,73 @@ fn post_buckling_rejects_invalid_config_and_nan_axial_load() {
         BeamError::Config
     );
 }
+
+#[test]
+fn post_buckling_near_critical_negative_branch_and_opposing_moment_unfolding() {
+    let beam = tapered_beam(Taper::Uniform, Taper::Uniform);
+    let p_cr = critical_axial_load(&beam, &SolverConfig::default())
+        .unwrap()
+        .into_base();
+
+    // Very close above P_cr must snap cleanly onto p_max on the requested branch (not trivial phi=0).
+    let mut cfg_near = PostBucklingConfig::with_max_load(Force::from_base(1.0005 * p_cr));
+    cfg_near.branch = BucklingBranch::Positive;
+    let path_near = post_buckling_path(&beam, &BeamLoad::default(), &cfg_near).unwrap();
+    let last_near = path_near.points.last().unwrap();
+    assert!((last_near.axial_load.into_base() - 1.0005 * p_cr).abs() < 1e-6 * p_cr);
+    assert!(
+        last_near
+            .solution
+            .stations()
+            .last()
+            .unwrap()
+            .slope
+            .into_base()
+            > 0.01
+    );
+
+    // Negative branch traces symmetric -phi branch.
+    let mut cfg_neg = PostBucklingConfig::with_max_load(Force::from_base(2.0 * p_cr));
+    cfg_neg.branch = BucklingBranch::Negative;
+    let path_neg = post_buckling_path(&beam, &BeamLoad::default(), &cfg_neg).unwrap();
+    assert!(
+        path_neg
+            .points
+            .last()
+            .unwrap()
+            .solution
+            .stations()
+            .last()
+            .unwrap()
+            .slope
+            .into_base()
+            < -1.0
+    );
+
+    // Opposing tip force and tip moment (S-curve unfolding with nonzero boundary moment) converges cleanly.
+    let load_s = BeamLoad {
+        tip_force: Force::from_base(0.1),
+        axial_force: Force::from_base(0.0),
+        tip_moment: Torque::from_base(-0.005),
+        drive: ElectricalDrive::Off,
+    };
+    let path_s = post_buckling_path(
+        &beam,
+        &load_s,
+        &PostBucklingConfig::with_max_load(Force::from_base(2.0 * p_cr)),
+    )
+    .unwrap();
+    assert!(path_s.points.len() >= 3);
+    assert!(
+        path_s
+            .points
+            .iter()
+            .all(|pt| pt
+                .solution
+                .stations()
+                .iter()
+                .all(|st| st.x.into_base().is_finite()
+                    && st.w.into_base().is_finite()
+                    && st.slope.into_base().is_finite()))
+    );
+}

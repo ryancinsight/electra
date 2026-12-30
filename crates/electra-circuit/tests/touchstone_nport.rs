@@ -696,3 +696,186 @@ D1 out 0 dclamp
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+/// Verifies TR-BDF2 adaptive LTE step-size control for Touchstone rational poles (matching native
+/// RLC ringing even on a coarse output grid with no explicit C/L), clean zero decay on DC turn-off
+/// (no phantom `dc_bias`), non-uniform v2.0 `[Reference] 50 75`, and shorted/open DC ports.
+#[test]
+fn touchstone_lte_step_control_turn_off_zero_decay_and_boundary_ports() {
+    // 1) 5 MHz Q=10 series RLC 1-port with coarse 100 ns output step (half-period = 100 ns).
+    //    LTE step control on SharedPole states must shrink h adaptively to match native RLC.
+    let l_val = 10e-6;
+    let c_val = 1.0 / ((TAU * 5e6).powi(2) * l_val);
+    let r_ser = (TAU * 5e6 * l_val) / 10.0;
+    let rlc_samples: Vec<(Frequency, ElectricalImpedance<Complex64>)> = (0..=400)
+        .map(|k| {
+            let f = k as f64 * 50e3;
+            let w = TAU * f;
+            let z = if f == 0.0 {
+                Complex64::new(1e12, 0.0)
+            } else {
+                Complex64::new(r_ser, w * l_val - 1.0 / (w * c_val))
+            };
+            (Frequency::from_base(f), ElectricalImpedance::from_base(z))
+        })
+        .collect();
+    let s1p_rlc =
+        Touchstone1P::from_impedances(ElectricalImpedance::from_base(50.0), &rlc_samples).unwrap();
+    let spec_rlc = TouchstoneNPortSpec::from_1p(s1p_rlc).unwrap();
+    let deck_rlc_native = parse_nonlinear(&format!(
+        "* Native RLC coarse tran
+V1 src 0 PULSE(0 1 0 1n 1n 5u 10u)
+Rs src out 50
+Rser out n1 {r_ser}
+L1 n1 n2 {l_val}
+C1 n2 0 {c_val}
+.tran 100n 2u
+.end
+"
+    ))
+    .unwrap();
+    let mut ts_rlc = NonlinearCircuit::new(
+        parse("V1 src 0 PULSE(0 1 0 1n 1n 5u 10u)\nRs src out 50\n.tran 100n 2u\n").unwrap(),
+    );
+    ts_rlc
+        .touchstone_nport("S1", &[("out", "0")], spec_rlc)
+        .unwrap();
+    let tr_nat = deck_rlc_native
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let tr_ts = ts_rlc
+        .transient_within(
+            deck_rlc_native.tran_spec().unwrap(),
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+    assert!(
+        tr_ts.stats.accepted >= 100,
+        "LTE step control should take adaptive sub-steps, took only {}",
+        tr_ts.stats.accepted
+    );
+    let in_r = node_idx(&tr_nat, "out");
+    let it_r = node_idx(&tr_ts, "out");
+    for k in 1..=10 {
+        let t = k as f64 * 100e-9;
+        let vn = sample_at(&tr_nat.samples, in_r, t);
+        let vt = sample_at(&tr_ts.samples, it_r, t);
+        assert!(
+            (vt - vn).abs() < 2e-3,
+            "RLC LTE mismatch at t={t:.0e}: native={vn:.5}, ts={vt:.5}"
+        );
+    }
+
+    // 2) Turn-off from 10 V DC to 0 V even with forced under-fitted order=1 must decay to 0.0000 V.
+    let rc2_samples: Vec<(Frequency, ElectricalImpedance<Complex64>)> = (0..=100)
+        .map(|k| {
+            let f = k as f64 * 1e6;
+            let w = TAU * f;
+            let z1 = Complex64::new(1.0, 0.0) / Complex64::new(1.0 / 100.0, w * 1e-9);
+            let z2 = Complex64::new(1.0, 0.0) / Complex64::new(1.0 / 50.0, w * 1e-10);
+            (
+                Frequency::from_base(f),
+                ElectricalImpedance::from_base(z1 + z2),
+            )
+        })
+        .collect();
+    let s1p_rc2 =
+        Touchstone1P::from_impedances(ElectricalImpedance::from_base(50.0), &rc2_samples).unwrap();
+    let spec_rc2 = TouchstoneNPortSpec::from_1p(s1p_rc2)
+        .unwrap()
+        .with_fit_order(1)
+        .unwrap();
+    let mut net_off = NonlinearCircuit::new(
+        parse("V1 src 0 DC 10 PULSE(10 0 10n 1n 1n 5u 10u)\nRs src out 50\n.tran 10n 2u\n")
+            .unwrap(),
+    );
+    net_off
+        .touchstone_nport("S1", &[("out", "0")], spec_rc2)
+        .unwrap();
+    let tr_off = net_off
+        .transient_within(
+            parse_nonlinear("* t\nV1 a 0 0\n.tran 10n 2u\n.end\n")
+                .unwrap()
+                .tran_spec()
+                .unwrap(),
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+    let io_off = node_idx(&tr_off, "out");
+    assert!((sample_at(&tr_off.samples, io_off, 0.0) - 7.5).abs() < 1e-4);
+    assert!(
+        sample_at(&tr_off.samples, io_off, 1.9e-6).abs() < 1e-4,
+        "Touchstone NPort leaked phantom DC voltage on turn-off"
+    );
+
+    // 3) Non-uniform v2.0 [Reference] 50 75 + shorted S(0)=-I + open S(0)=+I + shared non-ground return.
+    let s11 = 125.0 / 225.0;
+    let s22 = 75.0 / 225.0;
+    let s21 = 2.0 * (50.0_f64 * 75.0).sqrt() / 225.0;
+    let mut s2p_v2 = String::from(
+        "[Version] 2.0\n# MHz S RI R 50\n[Number of Ports] 2\n[Two-Port Data Order] 21_12\n[Number of Frequencies] 11\n[Reference] 50 75\n[Network Data]\n",
+    );
+    for k in 0..=10 {
+        let f = k as f64 * 10.0;
+        s2p_v2.push_str(&format!("{f} {s11} 0 {s21} 0 {s21} 0 {s22} 0\n"));
+    }
+    s2p_v2.push_str("[End]\n");
+    let spec_v2 = TouchstoneNPortSpec::parse_str(&s2p_v2, 2, None).unwrap();
+    let mut net_v2 = NonlinearCircuit::new(
+        parse("V1 src 0 DC 1 PULSE(0 1 0 1n 1n 50n 100n)\nRs src in 25\nRl out ret 75\nRret ret 0 10\n.tran 1n 40n\n").unwrap(),
+    );
+    net_v2
+        .touchstone_nport("S1", &[("in", "ret"), ("out", "ret")], spec_v2)
+        .unwrap();
+    // Series: Rs(25) + R(100) + Rl(75) + Rret(10) = 210 Ω -> V(ret)=10/210, V(out)=85/210
+    let op_v2 = net_v2.operating_point(NewtonOptions::default()).unwrap();
+    assert!((op_v2.voltage("ret").unwrap().into_base() - 10.0 / 210.0).abs() < 1e-10);
+    assert!((op_v2.voltage("out").unwrap().into_base() - 85.0 / 210.0).abs() < 1e-10);
+    let ac_v2 = net_v2
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source(
+            "V1",
+            AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1.0, 0.0))),
+        )
+        .unwrap();
+    assert!(
+        (ac_v2
+            .solve(Frequency::from_base(50e6))
+            .unwrap()
+            .voltage("out")
+            .unwrap()
+            .into_base()
+            - Complex64::new(85.0 / 210.0, 0.0))
+        .norm()
+            < 1e-10
+    );
+
+    for (s0_val, exp_v) in [(-1.0, 0.0), (1.0, 1.0)] {
+        let pts: Vec<_> = (0..=10)
+            .map(|k| {
+                (
+                    Frequency::from_base(k as f64 * 1e6),
+                    vec![Complex64::new(s0_val, 0.0)],
+                )
+            })
+            .collect();
+        let spec_b = TouchstoneNPortSpec::from_touchstone(TouchstoneNP {
+            ports: 1,
+            references: vec![ElectricalImpedance::from_base(50.0)],
+            points: pts,
+        })
+        .unwrap();
+        let mut net_b = NonlinearCircuit::new(
+            parse("V1 src 0 DC 1 PULSE(0 1 0 1n 1n 50n 100n)\nRs src out 50\n.tran 1n 20n\n")
+                .unwrap(),
+        );
+        net_b
+            .touchstone_nport("S1", &[("out", "0")], spec_b)
+            .unwrap();
+        let op_b = net_b.operating_point(NewtonOptions::default()).unwrap();
+        assert!((op_b.voltage("out").unwrap().into_base() - exp_v).abs() < 1e-10);
+    }
+}

@@ -637,3 +637,154 @@ Rl out 0 50
         "general RG late-time got {late:.5}, expected {dc_exact:.5}"
     );
 }
+
+/// Extreme RC-dominated lossy lines (`R*LEN >> Z0`, `G = 0`) remain strictly passive on open
+/// circuits, hit the exact DC divider when loaded, and decay cleanly to 0 V on turn-off from a
+/// nonzero DC operating point without any phantom DC bias or slow-pole trapping.
+#[test]
+fn lossy_ltra_extreme_rc_passivity_and_turn_off_zero_decay() {
+    // 1) Extreme RC open circuit (R_tot = 4000 Ω = 80 * Z_inf) stays strictly passive (<= 1.001 V).
+    let deck_ext = parse_nonlinear(
+        "* Extreme RC-dominated open lossy line
+.model ext_rc LTRA(R=2000 L=250n G=0 C=100p LEN=2)
+V1 src 0 PULSE(0 1 0 10p 10p 5u 10u)
+Rs src in 50
+O1 in 0 out 0 ext_rc
+.tran 20n 5u
+.end
+",
+    )
+    .unwrap();
+    let tr_ext = deck_ext
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let io_ext = node_idx(&tr_ext, "out");
+    let max_v = tr_ext
+        .samples
+        .iter()
+        .map(|s| s.volts[io_ext].1.into_base())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_v = tr_ext
+        .samples
+        .iter()
+        .map(|s| s.volts[io_ext].1.into_base())
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        max_v <= 1.002 && min_v >= -1e-3,
+        "open RC-dominated line violated passivity: [{min_v:.5}, {max_v:.5}]"
+    );
+    let end_v = sample_at(&tr_ext.samples, io_ext, 4.9e-6);
+    assert!((end_v - 1.0).abs() < 2e-3, "open RC late DC: {end_v:.5}");
+
+    // 2) Turn-off from 10 V DC to 0 V on both moderate (R_tot=20) and RC-dominated (R_tot=400) lines
+    //    must decay cleanly to 0.0000 V (no phantom dc_bias or fake millisecond slow pole).
+    for (r_per_m, expected_v0) in [(10.0, 10.0 * 50.0 / 120.0), (200.0, 1.0)] {
+        let deck_off = parse_nonlinear(&format!(
+            "* Lossy line turn-off from 10 V DC to 0 V
+.model lossy LTRA(R={r_per_m} L=250n G=0 C=100p LEN=2)
+V1 src 0 DC 10 PULSE(10 0 10n 10p 10p 10u 20u)
+Rs src in 50
+O1 in 0 out 0 lossy
+Rl out 0 50
+.tran 5n 2000n
+.end
+"
+        ))
+        .unwrap();
+        let tr_off = deck_off
+            .transient(NewtonOptions::default(), TransientAccuracy::default())
+            .unwrap();
+        let io = node_idx(&tr_off, "out");
+        assert!((sample_at(&tr_off.samples, io, 0.0) - expected_v0).abs() < 1e-4);
+        assert!(
+            sample_at(&tr_off.samples, io, 1.5e-6).abs() < 1e-4,
+            "passive lossy line (R={r_per_m}) failed to decay to 0 V on turn-off: got {:.5}",
+            sample_at(&tr_off.samples, io, 1.5e-6)
+        );
+    }
+}
+
+/// Cascaded transmission lines with disparate delays (`TD1 = 7 ns`, `TD2 = 13 ns`) propagate
+/// multi-line sum delay breakpoints (`TD1 + TD2 = 20 ns`) so a narrow `0.4 ns` pulse is never
+/// skipped on a coarse output grid; also verifies shared non-ground return nodes and behavioral
+/// `I(V2)` sensing after a stripped `T` DC short.
+#[test]
+fn cascaded_tlines_delay_sum_breakpoints_shared_return_and_behavioral_sense() {
+    // 1) Narrow 0.4 ns pulse through T1(7ns) + T2(13ns) into RC detector with coarse 2 ns output step.
+    let deck_cas = parse_nonlinear(
+        "* Cascaded T1(7ns) + T2(13ns) narrow 0.4ns pulse into RC detector
+V1 src 0 PULSE(0 1 0 10p 10p 0.4n 200n)
+Rs src n1 50
+T1 n1 0 n2 0 Z0=50 TD=7n
+T2 n2 0 out 0 Z0=50 TD=13n
+Rl out 0 50
+Rdet out cap 1k
+Cdet cap 0 10p
+.tran 2n 30n
+.end
+",
+    )
+    .unwrap();
+    let tr_cas = deck_cas
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let i_cap = node_idx(&tr_cas, "cap");
+    let v_cap_22 = sample_at(&tr_cas.samples, i_cap, 22e-9);
+    assert!(
+        (v_cap_22 - 0.0167).abs() < 2e-3,
+        "cascaded T1+T2 missed narrow pulse at TD1+TD2=20ns: V(cap, 22ns)={v_cap_22:.6}"
+    );
+
+    // 2) Shared non-ground return node `m1 == m2 != 0` across DC, AC, and transient.
+    let deck_ret = parse_nonlinear(
+        "* T1 with shared non-ground return node
+V1 src 0 DC 1 AC 1 PULSE(0 1 0 10p 10p 100n 200n)
+Rs src in 50
+T1 in ret out ret Z0=50 TD=10n
+Rl out ret 50
+Rret ret 0 10
+.tran 0.2n 25n
+.end
+",
+    )
+    .unwrap();
+    let op = deck_ret.operating_point(NewtonOptions::default()).unwrap();
+    assert!((op_voltage(&op, "ret") - 10.0 / 110.0).abs() < 1e-10);
+    assert!((op_voltage(&op, "out") - 60.0 / 110.0).abs() < 1e-10);
+    let net_ret = deck_ret.build().unwrap();
+    let ac = net_ret
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source(
+            "V1",
+            AcExcitation::Voltage(electra_circuit::ElectricPotential::from_base(
+                Complex64::new(1.0, 0.0),
+            )),
+        )
+        .unwrap();
+    let pt = ac.solve(Frequency::from_base(25e6)).unwrap();
+    let diff = pt.voltage("out").unwrap().into_base() - pt.voltage("ret").unwrap().into_base();
+    assert!((diff - Complex64::new(0.0, -50.0 / 110.0)).norm() < 1e-10);
+
+    // 3) Behavioral B source sensing I(V2) declared after T1.
+    let deck_b = parse_nonlinear(
+        "* Behavioral I(V2) after T1
+V1 src 0 DC 1 PULSE(0 1 0 10p 10p 100n 200n)
+Rs src in 50
+T1 in 0 out 0 Z0=50 TD=10n
+V2 out out2 DC 0
+Rl out2 0 50
+B1 mon 0 V=100*I(V2)
+Rmon mon 0 1k
+.tran 0.5n 25n
+.end
+",
+    )
+    .unwrap();
+    let tr_b = deck_b
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let im = node_idx(&tr_b, "mon");
+    assert!(sample_at(&tr_b.samples, im, 5e-9).abs() < 1e-4);
+    assert!((sample_at(&tr_b.samples, im, 15e-9) - 1.0).abs() < 1e-3);
+}
