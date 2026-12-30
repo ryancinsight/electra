@@ -126,13 +126,11 @@ fn covers(subject: &Subject<'_>, own: &Line<'_>, other: &Line<'_>) -> bool {
         return a.spec.covers(&b.spec);
     }
     // A smaller ceramic loses more value at the same voltage, and a larger one takes room, so
-    // only resistors change their size.
-    let mut needed = b.spec;
-    needed.power = None;
-    needed.voltage = None;
+    // only resistors change their size. Explicit power or voltage ratings stated on `b` must
+    // still be covered by `a`.
     matches!(a.passive(), Some((Passive::Resistor, _)))
         && own.parts.len() > other.parts.len()
-        && a.spec.covers(&needed)
+        && a.spec.covers(&b.spec)
         && carries(subject, a)
 }
 

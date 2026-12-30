@@ -71,7 +71,7 @@ fn check(subject: &Subject<'_>, out: &mut Vec<Finding>) {
     out.extend(found.iter().filter_map(|pairs| finding(subject, pairs)));
 }
 
-/// Report the later parts that a part is in parallel or alone in series with.
+/// Report the later parts that a part is alone in parallel or alone in series with.
 fn pairs(
     subject: &Subject<'_>,
     id: PartId,
@@ -80,15 +80,15 @@ fn pairs(
     each: &mut impl FnMut(Joint, PartId, [NetId; 2]),
 ) {
     let design = subject.design;
-    let usable = |other: PartId, like: &Part| {
+    let same_kind = |skip: PartId, other: PartId, like: &Part| {
         let same = |(k, value): (Passive, Nominal)| k == kind && value.base() > 0.;
-        other > id && like.passive().is_some_and(same)
+        other != skip && like.passive().is_some_and(same)
     };
     // Look from the net with fewer pins. Ground can have thousands.
     let near = design.net(a).pins.len() <= design.net(b).pins.len();
     let beside: Vec<PartId> = design
         .on(if near { a } else { b })
-        .filter(|(other, like, _)| usable(*other, like))
+        .filter(|(other, like, _)| same_kind(id, *other, like))
         .filter(|(_, like, _)| {
             like.ends()
                 .is_some_and(|ends| ends == [a, b] || ends == [b, a])
@@ -96,24 +96,34 @@ fn pairs(
         .map(|(other, ..)| other)
         .collect();
     let rail = |net| subject.is_ground(net) || subject.is_supply(net);
-    if let [other] = beside[..] {
+    if let [other] = beside[..]
+        && id < other
+    {
         // Capacitors to ground are there for their places and resonances.
         if kind != Passive::Capacitor || !(rail(a) || rail(b)) {
             each(Joint::Parallel, other, [a, b]);
         }
     }
+    // Whether a net continues a series chain of the same passive kind beyond `skip`.
+    let continues = |net: NetId, skip: PartId| {
+        !rail(net)
+            && design.net(net).pins.len() == 2
+            && design
+                .on(net)
+                .any(|(other, like, _)| same_kind(skip, other, like))
+    };
     for (middle, outer) in [(a, b), (b, a)] {
         if rail(middle) || design.net(middle).pins.len() != 2 {
             continue;
         }
         let next = design
             .on(middle)
-            .find(|(other, like, _)| usable(*other, like));
+            .find(|(other, like, _)| *other > id && same_kind(id, *other, like));
         if let Some((other, like, _)) = next
             && let Some([c, d]) = like.ends()
         {
             let far = if c == middle { d } else { c };
-            if far != outer {
+            if far != outer && !continues(outer, id) && !continues(far, other) {
                 each(Joint::Series, other, [outer, far]);
             }
         }
@@ -126,7 +136,15 @@ fn finding(subject: &Subject<'_>, pairs: &Pairs<'_>) -> Option<Finding> {
     } = *pairs;
     // A word such as `fusible` or `NTC` tells why a part is there, and a single one loses it.
     let marked = like.iter().any(|part| part.marks().next().is_some());
-    if marked || like[0].remarks != like[1].remarks {
+    // Parts with different footprints, packages, constructions, dielectrics, or voltage/power
+    // ratings cannot be silently collapsed into a single part of only one rating.
+    let compatible = like[0].footprint == like[1].footprint
+        && like[0].spec.chip == like[1].spec.chip
+        && like[0].spec.construction == like[1].spec.construction
+        && like[0].spec.dielectric == like[1].spec.dielectric
+        && like[0].spec.voltage == like[1].spec.voltage
+        && like[0].spec.power == like[1].spec.power;
+    if marked || like[0].remarks != like[1].remarks || !compatible {
         return None;
     }
     let (_, large) = like[0].passive()?;
@@ -269,7 +287,14 @@ fn finding(subject: &Subject<'_>, pairs: &Pairs<'_>) -> Option<Finding> {
 
 /// Order lines of the pair's values and of the single value, before and after the change.
 fn lines(subject: &Subject<'_>, pairs: &Pairs<'_>, one: f64) -> [usize; 2] {
-    let single = (one, Grade::of(pairs.like[0]));
+    let single_grade = Grade::of(pairs.like[0]).map(|mut grade| {
+        grade.spec.tolerance = match [pairs.like[0].spec.tolerance, pairs.like[1].spec.tolerance] {
+            [Some(a), Some(b)] => Some(a.max(b)),
+            [a, b] => a.or(b),
+        };
+        grade
+    });
+    let single = (one, single_grade);
     let of = |part: &Part| part.spec.nominal.map_or(0., Nominal::base);
     let mut lines = vec![single];
     for part in pairs.like {
