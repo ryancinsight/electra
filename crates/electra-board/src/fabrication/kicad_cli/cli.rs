@@ -93,8 +93,16 @@ impl KiCadCli {
     /// Returns `Err(String)` if spawning fails, `kicad-cli` exits non-zero, or the report cannot
     /// be read.
     pub fn drc(&self, pcb: &Path) -> Result<DrcReport, String> {
-        let tmp = std::env::temp_dir().join("electra-kicad-drc.json");
-        self.drc_to(pcb, &tmp)
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DRC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = DRC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "electra-kicad-drc-{}-{seq}.json",
+            std::process::id()
+        ));
+        let result = self.drc_to(pcb, &tmp);
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
 
     /// Run design-rule check and persist the KiCad JSON report at `out_json`.

@@ -161,6 +161,8 @@ impl Stack {
                             0.
                         } else if power == 1. {
                             1.
+                        } else if power > 0. {
+                            f64::INFINITY
                         } else {
                             return None;
                         };
@@ -221,6 +223,8 @@ fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
                     0.
                 } else if b == 1. {
                     1.
+                } else if b > 0. {
+                    f64::INFINITY
                 } else {
                     return None;
                 };

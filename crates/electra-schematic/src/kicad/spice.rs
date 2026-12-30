@@ -47,6 +47,7 @@ struct Part<'s> {
 /// Netlist under construction.
 struct Deck<'s> {
     nodes: HashMap<&'s str, String>,
+    used_nodes: HashSet<String>,
     includes: Vec<String>,
     models: String,
     parts: String,
@@ -128,8 +129,10 @@ impl ExtractedSchematic {
                 }
             }
         }
+        let (nodes, used_nodes) = self.nodes();
         let mut deck = Deck {
-            nodes: self.nodes(),
+            nodes,
+            used_nodes,
             includes: Vec::new(),
             models: String::new(),
             parts: String::new(),
@@ -165,8 +168,9 @@ impl ExtractedSchematic {
         Ok(out)
     }
 
-    /// SPICE node of every net. Nets whose names differ only in what SPICE ignores stay apart.
-    fn nodes(&self) -> HashMap<&str, String> {
+    /// SPICE node of every net, plus the lowercase set of all assigned node names.
+    /// Nets whose names differ only in what SPICE ignores stay apart.
+    fn nodes(&self) -> (HashMap<&str, String>, HashSet<String>) {
         let mut used = HashSet::from(["0".to_owned()]);
         let mut nodes = HashMap::new();
         let pins = self.symbols.iter().flat_map(|symbol| &symbol.pins);
@@ -186,7 +190,7 @@ impl ExtractedSchematic {
             }
             nodes.insert(net, node);
         }
-        nodes
+        (nodes, used)
     }
 }
 
@@ -463,10 +467,14 @@ impl Deck<'_> {
             self.parts.push(' ');
             match self.nodes.get(net) {
                 Some(node) => self.parts.push_str(node),
-                None => {
+                None => loop {
                     self.unconnected += 1;
-                    let _ = write!(self.parts, "NC_{}", self.unconnected);
-                }
+                    let candidate = format!("NC_{}", self.unconnected);
+                    if self.used_nodes.insert(candidate.to_ascii_lowercase()) {
+                        self.parts.push_str(&candidate);
+                        break;
+                    }
+                },
             }
         }
         let _ = writeln!(self.parts, " {}", rest.trim());

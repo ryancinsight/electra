@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::PadObstacle;
-use crate::board::{Board, Track};
-use crate::geom::{Nm, Point, dist_point_seg_nm};
+use crate::board::{Board, LayerId, NetId, Track};
+use crate::geom::{Nm, Point, dist_point_seg_nm, dist_seg_seg_nm};
 
 /// Minimum practical chamfer length (0.05 mm); smaller chamfers are plot noise.
 const MIN_CHAMFER_NM: i64 = 50_000;
@@ -39,7 +39,18 @@ pub fn miter_right_angle_corners<S>(
         ep_map.entry(ke).or_default().push((i, false));
     }
 
-    let mut miters: Vec<(usize, bool, usize, bool, Point, Point, Nm)> = Vec::new();
+    struct MiterPlan {
+        h_idx: usize,
+        h_is_start: bool,
+        v_idx: usize,
+        v_is_start: bool,
+        p1: Point,
+        p2: Point,
+        width: Nm,
+        layer: LayerId,
+        net: NetId,
+    }
+    let mut miters: Vec<MiterPlan> = Vec::new();
     let mut processed: BTreeSet<EpKey> = BTreeSet::new();
 
     for (&key, endpoints) in &ep_map {
@@ -81,22 +92,108 @@ pub fn miter_right_angle_corners<S>(
         let p1 = Point::new(Nm(apex.x.0 + h_sign * eff_cd), apex.y);
         let p2 = Point::new(apex.x, Nm(apex.y.0 + v_sign * eff_cd));
 
-        if !obstacles.is_empty() {
-            let track_net = board.tracks[h_idx].net;
-            let half_w = board.tracks[h_idx].width.0 as f64 * 0.5;
-            let guard = min_clearance.0.max(0) as f64 + half_w;
-            let blocked = obstacles.iter().any(|obs| {
-                obs.net != Some(track_net)
-                    && dist_point_seg_nm(obs.pos, p1, p2) < obs.radius.0 as f64 + guard
-            });
-            if blocked {
-                continue;
+        let track_net = board.tracks[h_idx].net;
+        let track_layer = board.tracks[h_idx].layer;
+        let half_w = board.tracks[h_idx].width.0.max(board.tracks[v_idx].width.0) as f64 * 0.5;
+        let guard = min_clearance.0.max(0) as f64 + half_w;
+
+        // Guard 1: never cut off a same-net pad or via anchored at the corner apex or along the
+        // removed corner arms `(apex, p1)` / `(apex, p2)`.
+        let pad_on_layer = |layers: &[LayerId]| layers.len() > 1 || layers.contains(&track_layer);
+        let via_on_layer = |from: LayerId, to: LayerId| {
+            let lo = from.0.min(to.0);
+            let hi = from.0.max(to.0);
+            track_layer.0 >= lo && track_layer.0 <= hi
+        };
+        let cuts_same_net_anchor = |pos: Point, radius: f64| -> bool {
+            let reach = radius + half_w;
+            if pos == apex {
+                return true;
             }
+            let on_removed = dist_point_seg_nm(pos, apex, p1) <= reach
+                || dist_point_seg_nm(pos, apex, p2) <= reach;
+            if !on_removed {
+                return false;
+            }
+            // Allow if the anchor is actually centered at a surviving endpoint or remains cleanly
+            // connected to one of the shortened straight arms.
+            pos != p1
+                && pos != p2
+                && dist_point_seg_nm(pos, p1, h_far) > reach
+                && dist_point_seg_nm(pos, p2, v_far) > reach
+        };
+
+        if board.pads.iter().any(|pad| {
+            pad.net == Some(track_net)
+                && pad_on_layer(&pad.layers)
+                && cuts_same_net_anchor(pad.pos, 0.0)
+        }) {
+            continue;
+        }
+        if obstacles.iter().any(|obs| {
+            obs.net == Some(track_net) && cuts_same_net_anchor(obs.pos, obs.radius.0 as f64)
+        }) {
+            continue;
+        }
+        if board.vias.iter().any(|via| {
+            via.net == track_net
+                && via_on_layer(via.from, via.to)
+                && cuts_same_net_anchor(via.pos, via.diameter.0 as f64 * 0.5)
+        }) {
+            continue;
+        }
+
+        // Guard 2: ensure the chamfer diagonal `(p1, p2)` clears foreign/unconnected obstacles,
+        // board pads, vias, tracks, and previously accepted foreign miters on the same layer.
+        if obstacles.iter().any(|obs| {
+            obs.net != Some(track_net)
+                && dist_point_seg_nm(obs.pos, p1, p2) < obs.radius.0 as f64 + guard
+        }) {
+            continue;
+        }
+        if board.pads.iter().any(|pad| {
+            pad.net != Some(track_net)
+                && pad_on_layer(&pad.layers)
+                && dist_point_seg_nm(pad.pos, p1, p2) < guard
+        }) {
+            continue;
+        }
+        if board.vias.iter().any(|via| {
+            via.net != track_net
+                && via_on_layer(via.from, via.to)
+                && dist_point_seg_nm(via.pos, p1, p2) < via.diameter.0 as f64 * 0.5 + guard
+        }) {
+            continue;
+        }
+        if board.tracks.iter().any(|other| {
+            other.net != track_net
+                && other.layer == track_layer
+                && dist_seg_seg_nm(p1, p2, other.start, other.end)
+                    < other.width.0 as f64 * 0.5 + guard
+        }) {
+            continue;
+        }
+        if miters.iter().any(|m| {
+            m.net != track_net
+                && m.layer == track_layer
+                && dist_seg_seg_nm(p1, p2, m.p1, m.p2) < m.width.0 as f64 * 0.5 + guard
+        }) {
+            continue;
         }
 
         processed.insert(key);
         let width = board.tracks[h_idx].width;
-        miters.push((h_idx, h_is_start, v_idx, v_is_start, p1, p2, width));
+        miters.push(MiterPlan {
+            h_idx,
+            h_is_start,
+            v_idx,
+            v_is_start,
+            p1,
+            p2,
+            width,
+            layer: track_layer,
+            net: track_net,
+        });
     }
 
     if miters.is_empty() {
@@ -112,7 +209,17 @@ pub fn miter_right_angle_corners<S>(
     let mut mods: BTreeMap<usize, TrackPatch> = BTreeMap::new();
     let mut additions: Vec<Track> = Vec::with_capacity(count);
 
-    for (h_idx, h_is_start, v_idx, v_is_start, p1, p2, width) in miters {
+    for MiterPlan {
+        h_idx,
+        h_is_start,
+        v_idx,
+        v_is_start,
+        p1,
+        p2,
+        width,
+        ..
+    } in miters
+    {
         let h_track = board.tracks[h_idx];
         let h_patch = mods.entry(h_idx).or_default();
         if h_is_start {

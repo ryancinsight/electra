@@ -150,17 +150,30 @@ impl RatingLimits {
     /// Evaluate stress ratios against derated limits.
     #[must_use]
     pub fn check(&self, v: f64, i: f64, p: f64, t_k: f64) -> DeratingCheck {
-        let d = self.derating.clamp(0.01, 1.0);
-        let rv = v.abs() / (self.v_max * d).max(1e-30);
-        let ri = i.abs() / (self.i_max * d).max(1e-30);
-        let rp = p.abs() / (self.p_max * d).max(1e-30);
-        let rt = t_k / self.t_max_k.max(1e-30);
-        let violations = [
-            (rv - 1.0).max(0.0),
-            (ri - 1.0).max(0.0),
-            (rp - 1.0).max(0.0),
-            (rt - 1.0).max(0.0),
-        ];
+        let d = if self.derating.is_finite() {
+            self.derating.clamp(0.01, 1.0)
+        } else {
+            f64::NAN
+        };
+        let safe_denom = |limit: f64| {
+            if limit.is_finite() {
+                limit.max(1e-30)
+            } else {
+                f64::NAN
+            }
+        };
+        let rv = v.abs() / safe_denom(self.v_max * d);
+        let ri = i.abs() / safe_denom(self.i_max * d);
+        let rp = p.abs() / safe_denom(self.p_max * d);
+        let rt = t_k / safe_denom(self.t_max_k);
+        let hinge = |r: f64| {
+            if r.is_nan() {
+                f64::NAN
+            } else {
+                (r - 1.0).max(0.0)
+            }
+        };
+        let violations = [hinge(rv), hinge(ri), hinge(rp), hinge(rt)];
         DeratingCheck {
             voltage_ratio: rv,
             current_ratio: ri,
@@ -190,16 +203,26 @@ impl DeratingCheck {
     /// True when all electrical and thermal limits are satisfied.
     #[must_use]
     pub fn is_within_limits(&self) -> bool {
-        self.violations.iter().all(|&v| v == 0.0)
+        self.voltage_ratio.is_finite()
+            && self.current_ratio.is_finite()
+            && self.power_ratio.is_finite()
+            && self.temperature_ratio.is_finite()
+            && self.violations.iter().all(|&v| v == 0.0)
     }
 
     /// Peak stress utilization across voltage, current, power, and temperature.
     #[must_use]
     pub fn max_utilization(&self) -> f64 {
-        self.voltage_ratio
-            .max(self.current_ratio)
-            .max(self.power_ratio)
-            .max(self.temperature_ratio)
+        let ratios = [
+            self.voltage_ratio,
+            self.current_ratio,
+            self.power_ratio,
+            self.temperature_ratio,
+        ];
+        if ratios.iter().any(|r| r.is_nan()) {
+            return f64::NAN;
+        }
+        ratios.into_iter().fold(f64::NEG_INFINITY, f64::max)
     }
 }
 

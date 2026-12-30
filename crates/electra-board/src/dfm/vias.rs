@@ -163,6 +163,9 @@ pub fn plane_distribute_net<S>(
     plane_layers: &[LayerId],
     mut resolve: impl FnMut(LayerId, LayerId) -> ResolvedVia,
 ) -> (usize, usize) {
+    if plane_layers.is_empty() {
+        return (0, 0);
+    }
     let before_tracks = board.tracks.len();
     board.tracks.retain(|t| t.net != net);
     let tracks_removed = before_tracks - board.tracks.len();

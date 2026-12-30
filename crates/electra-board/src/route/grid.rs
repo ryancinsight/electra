@@ -102,6 +102,22 @@ impl Grid {
     }
 
     #[inline]
+    fn has_owner(&self, idx: usize, net: i32) -> bool {
+        let occ = self.occ[idx];
+        if occ == 0 {
+            return false;
+        }
+        if occ == 1 {
+            return self.owner[idx] == net;
+        }
+        if let Some(list) = self.extra_owners.get(&idx) {
+            list.contains(&net)
+        } else {
+            self.owner[idx] == net
+        }
+    }
+
+    #[inline]
     fn has_foreign_occupant(&self, idx: usize, net: i32) -> bool {
         let occ = self.occ[idx];
         if occ == 0 {
@@ -116,6 +132,35 @@ impl Grid {
         } else {
             let owner = self.owner[idx];
             owner != net && owner != NO_OWNER
+        }
+    }
+
+    /// Whether `node` has at least one occupant belonging to a net other than `net`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_foreign_owner(&self, node: NodeId, net: i32) -> bool {
+        self.has_foreign_occupant(node.0, net)
+    }
+
+    /// Whether `a` and `b` share at least one common occupant belonging to a net other than `net`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn shares_foreign_owner(&self, a: NodeId, b: NodeId, net: i32) -> bool {
+        let occ_a = self.occ[a.0];
+        if occ_a == 0 || self.occ[b.0] == 0 {
+            return false;
+        }
+        if occ_a == 1 {
+            let oa = self.owner[a.0];
+            return oa != NO_OWNER && oa != net && self.has_owner(b.0, oa);
+        }
+        if let Some(list_a) = self.extra_owners.get(&a.0) {
+            list_a
+                .iter()
+                .any(|&oa| oa != NO_OWNER && oa != net && self.has_owner(b.0, oa))
+        } else {
+            let oa = self.owner[a.0];
+            oa != NO_OWNER && oa != net && self.has_owner(b.0, oa)
         }
     }
 

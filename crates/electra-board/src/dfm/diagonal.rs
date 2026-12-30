@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::board::{Board, Track};
-use crate::geom::{Nm, Point, dist_point_seg_nm};
+use crate::geom::{Nm, Point, dist_point_seg_nm, dist_seg_seg_nm};
 
 /// Replace each acid-trap diagonal segment with a two-leg orthogonal L-shape selected from the
 /// offending junction.
@@ -179,11 +179,12 @@ pub fn resolve_diagonal_via_clearance<S>(board: &mut Board<S>, min_clearance: Nm
         return 0;
     }
 
-    let mut kept: Vec<Track> = Vec::with_capacity(board.tracks.len());
+    let orig_tracks = std::mem::take(&mut board.tracks);
+    let mut kept: Vec<Track> = Vec::with_capacity(orig_tracks.len());
     let mut replacements: Vec<Track> = Vec::new();
     let mut count = 0usize;
 
-    for (i, t) in board.tracks.drain(..).enumerate() {
+    for (i, &t) in orig_tracks.iter().enumerate() {
         if !violating.contains(&i) {
             kept.push(t);
             continue;
@@ -199,17 +200,46 @@ pub fn resolve_diagonal_via_clearance<S>(board: &mut Board<S>, min_clearance: Nm
         let c2 = Point::new(t_start.x, t_end.y);
 
         let ok = |c: Point| -> bool {
-            let Some(vias) = vias_by_layer.get(&layer) else {
-                return true;
-            };
-            vias.iter().all(|via| {
-                if via.net == t_net_0 {
+            let via_ok = vias_by_layer.get(&layer).is_none_or(|vias| {
+                vias.iter().all(|via| {
+                    if via.net == t_net_0 {
+                        return true;
+                    }
+                    let d1 = dist_point_seg_nm(via.pos, t_start, c) - half - via.outer_radius;
+                    let d2 = dist_point_seg_nm(via.pos, c, t_end) - half - via.outer_radius;
+                    d1 >= mc && d2 >= mc
+                })
+            });
+            if !via_ok {
+                return false;
+            }
+            let pad_ok = board.pads.iter().all(|pad| {
+                if pad.net == Some(t.net) {
                     return true;
                 }
-                let d1 = dist_point_seg_nm(via.pos, t_start, c) - half - via.outer_radius;
-                let d2 = dist_point_seg_nm(via.pos, c, t_end) - half - via.outer_radius;
+                let on_layer = pad.layers.len() > 1 || pad.layers.contains(&t.layer);
+                if !on_layer {
+                    return true;
+                }
+                let d1 = dist_point_seg_nm(pad.pos, t_start, c) - half;
+                let d2 = dist_point_seg_nm(pad.pos, c, t_end) - half;
                 d1 >= mc && d2 >= mc
-            })
+            });
+            if !pad_ok {
+                return false;
+            }
+            let clear_of_track = |other: &Track| -> bool {
+                if other.net == t.net || other.layer != t.layer {
+                    return true;
+                }
+                let other_half = other.width.0 as f64 / 2.0;
+                let d1 = dist_seg_seg_nm(t_start, c, other.start, other.end) - half - other_half;
+                let d2 = dist_seg_seg_nm(c, t_end, other.start, other.end) - half - other_half;
+                d1 >= mc && d2 >= mc
+            };
+            kept.iter().all(clear_of_track)
+                && replacements.iter().all(clear_of_track)
+                && orig_tracks[i + 1..].iter().all(clear_of_track)
         };
 
         let corner = if ok(c1) {

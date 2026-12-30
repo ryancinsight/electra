@@ -218,11 +218,15 @@ fn kicad_export_roundtrips_and_writes_sidecars() {
     assert!(duplicate_pcb_uuids(&pcb_text).is_empty());
     assert!(pcb_text.contains("(generator \"electra\")"));
     assert!(pcb_text.contains("\"electra:PART\""));
-    assert!(pcb_text.contains("(connect_pads yes (clearance 0.130))"));
+    assert!(pcb_text.contains("(connect_pads (clearance 0.130))"));
     let parsed_back = KicadPcb::parse(&pcb_text).unwrap();
     assert_eq!(parsed_back.segments.len(), 1);
     assert_eq!(parsed_back.vias.len(), 1);
     assert_eq!(parsed_back.zones.len(), 1);
+    assert_eq!(
+        parsed_back.zones[0].connection,
+        electra_board::kicad::KicadConnection::Thermal
+    );
 
     let kw_opts = KiCadExportOptions {
         generator: "kicad-routing".to_owned(),
