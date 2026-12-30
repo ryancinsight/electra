@@ -297,6 +297,7 @@ fn linearize_behaviorals(
     states: &mut [BehavioralState],
     x: &Refined,
     warm: bool,
+    time: f64,
 ) -> Option<bool> {
     let mut exact = true;
     for (dev, state) in devices.iter().zip(states) {
@@ -308,7 +309,7 @@ fn linearize_behaviorals(
         let mut target = present.clone();
         let mut halvings = 0;
         let (current, grad) = loop {
-            if let Some(res) = dev.expr.eval_with_grad(&target) {
+            if let Some(res) = dev.expr.eval_with_grad_controls(&target, time) {
                 break res;
             }
             if !warm {
@@ -456,6 +457,8 @@ pub(super) struct Session<'c, 'm, D, P> {
     runaway: Vec<String>,
     /// Currents of the charges. Without it the solutions are those of direct current.
     pub motion: Option<Motion>,
+    /// Current transient simulation time in seconds (`0.0` during DC solves).
+    pub time: f64,
     pub point: NonlinearPoint<'c>,
 }
 
@@ -536,6 +539,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             used: 0,
             runaway: Vec::new(),
             motion: None,
+            time: 0.0,
             point: NonlinearPoint {
                 linear: MnaPoint::new(circuit),
                 names: &net.names,
@@ -922,14 +926,14 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             power_mosfets,
             behaviorals,
         } = &mut self.now;
-        let (net, started, leak) = (self.net, *warm, self.leakage);
+        let (net, started, leak, time) = (self.net, *warm, self.leakage, self.time);
         let rate = self.motion.as_ref().map(|motion| motion.rate);
         let exact = linearize(&net.diodes, diodes, x, started, leak, rate)?
             & linearize(&net.bipolars, bipolars, x, started, leak, rate)?
             & linearize(&net.mosfets, mosfets, x, started, leak, rate)?
             & linearize(&net.ekv_mosfets, ekv_mosfets, x, started, leak, rate)?
             & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?
-            & linearize_behaviorals(&net.behaviorals, behaviorals, x, started)?;
+            & linearize_behaviorals(&net.behaviorals, behaviorals, x, started, time)?;
         *warm = true;
         Some(exact)
     }

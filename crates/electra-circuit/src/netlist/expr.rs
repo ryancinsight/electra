@@ -70,6 +70,9 @@ pub(super) trait Algebra {
     }
     fn name(&mut self, name: &str) -> Result<Self::Value, String>;
     fn voltage(&mut self, node: &str) -> Self::Value;
+    fn current(&mut self, part: &str) -> Result<Self::Value, String> {
+        Err(format!("I({part}) is not supported in this expression"))
+    }
     fn negate(&mut self, value: Self::Value) -> Self::Value;
     fn not(&mut self, value: Self::Value) -> Result<Self::Value, String>;
     fn binary(
@@ -297,6 +300,8 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
                     self.algebra.name(&name)
                 } else if A::VOLTAGES && name == "v" {
                     self.voltage()
+                } else if A::VOLTAGES && name == "i" {
+                    self.current()
                 } else {
                     self.call(&name)
                 }
@@ -315,6 +320,21 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
             args.push(self.nested()?);
         }
         self.algebra.call(name, args)
+    }
+
+    /// Part name of `I(Vname)` branch-current probe.
+    fn current(&mut self) -> Result<A::Value, String> {
+        let inside = self
+            .rest()
+            .split_once(')')
+            .ok_or("expected ')' after I(")?
+            .0;
+        self.at += inside.len() + 1;
+        let part = inside.trim();
+        if part.is_empty() || part.contains(',') || part.contains(char::is_whitespace) {
+            return Err(format!("I({inside}) expects a single voltage-source name"));
+        }
+        self.algebra.current(part)
     }
 
     /// Nodes of `V(a)` or `V(a, b)`, whose names can hold any other character.

@@ -452,7 +452,66 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(())
     }
 
-    /// Connect a behavioral current source `I(plus -> minus) = expr(V(...))`.
+    /// Resolve `V(...)` node controls and synthesize hidden unity-gain CCVS (`1 Ω`) sense nodes
+    /// for any `I(Vname)` branch-current operands so exact Jacobians work across DC, AC, transient,
+    /// harmonic balance, noise, and pole-zero analyses.
+    fn resolve_behavioral_controls(
+        &mut self,
+        name: &str,
+        expr: &BehavioralExpr,
+    ) -> Result<Vec<usize>, NonlinearError> {
+        let mut controls: Vec<usize> = expr.node_names().iter().map(|n| self.node(n)).collect();
+        for (k, src_name) in expr.current_names().iter().enumerate() {
+            let buf_alias = format!("{src_name}#buf");
+            let mut slot = 0usize;
+            let mut found_slot = None;
+            for (part_name, part) in self
+                .net
+                .circuit
+                .part_names
+                .iter()
+                .zip(&self.net.circuit.parts)
+            {
+                if self.net.circuit.voltage_output(part) {
+                    let is_voltage_source = !matches!(part.element, Element::Inductor { .. });
+                    if is_voltage_source
+                        && (part_name.eq_ignore_ascii_case(src_name)
+                            || part_name.eq_ignore_ascii_case(&buf_alias))
+                    {
+                        found_slot = Some(slot);
+                        break;
+                    }
+                    slot += 1;
+                }
+            }
+            let sense_slot = found_slot.ok_or_else(|| {
+                NonlinearError::Source(format!(
+                    "{name}: I({src_name}) must name a voltage source (V, E, H, or behavioral voltage source)"
+                ))
+            })?;
+            let sense_node = self.net.circuit.names.push(name, &format!("#isense{k}"));
+            let ctrl_idx = self.net.circuit.controlled.len();
+            self.net
+                .circuit
+                .controlled
+                .push(Controlled::Transresistance(
+                    sense_slot,
+                    ElectricalImpedance::from_base(1.0),
+                ));
+            self.net.circuit.part_names.push(name, &format!("#h{k}"));
+            self.net.circuit.parts.push(Part {
+                positive: sense_node,
+                negative: 0,
+                element: Element::Controlled(ctrl_idx),
+                waveform: None,
+            });
+            self.net.circuit.constraints = crate::constraints::Constraints::General;
+            controls.push(sense_node);
+        }
+        Ok(controls)
+    }
+
+    /// Connect a behavioral current source `I(plus -> minus) = expr(V(...), I(...), time)`.
     pub fn behavioral_current(
         &mut self,
         name: &str,
@@ -462,7 +521,7 @@ impl<'m> NonlinearCircuit<'m> {
         let at = self.name(name, 2)?;
         let plus = self.node(plus);
         let minus = self.node(minus);
-        let controls = expr.node_names().iter().map(|n| self.node(n)).collect();
+        let controls = self.resolve_behavioral_controls(name, &expr)?;
         self.net.behaviorals.push(PlacedBehavioral {
             plus,
             minus,
@@ -474,7 +533,7 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(())
     }
 
-    /// Connect a behavioral voltage source `V(plus, minus) = expr(V(...))`.
+    /// Connect a behavioral voltage source `V(plus, minus) = expr(V(...), I(...), time)`.
     ///
     /// Implemented via an internal auxiliary node `{name}#aux` with a `1 Ω` shunt resistor
     /// driven by the behavioral expression and buffered to `[plus, minus]` through a unity-gain
@@ -488,7 +547,7 @@ impl<'m> NonlinearCircuit<'m> {
         let at = self.name(name, 2)?;
         let plus = self.node(plus);
         let minus = self.node(minus);
-        let controls: Vec<usize> = expr.node_names().iter().map(|n| self.node(n)).collect();
+        let controls = self.resolve_behavioral_controls(name, &expr)?;
         let aux = self.net.circuit.names.push(name, "#aux");
         let branch = self.net.circuit.branches.len();
         self.net.circuit.branches.push(Resistor {

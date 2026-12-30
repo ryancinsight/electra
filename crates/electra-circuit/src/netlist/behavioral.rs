@@ -16,6 +16,10 @@ enum Op {
     Const(f64),
     /// Place in [`BehavioralExpr::node_names`] of the node whose voltage counts.
     Voltage(usize),
+    /// Place in [`BehavioralExpr::current_names`] of the voltage source whose branch current counts.
+    Current(usize),
+    /// Current simulation time in seconds (`0.0` during DC / small-signal AC).
+    Time,
     Neg,
     Binary(Operator),
     /// Power of the magnitude, with the sign of the base.
@@ -131,13 +135,15 @@ impl Stack {
     }
 
     /// Run operations on this stack. `None` if one of them has no finite value.
-    fn run(&mut self, ops: &[Op], volts: &[f64]) -> Option<()> {
+    fn run(&mut self, ops: &[Op], volts: &[f64], currents: &[f64], time: f64) -> Option<()> {
         let mut at = 0;
         while let Some(op) = ops.get(at) {
             at += 1;
             match *op {
                 Op::Const(value) => self.push(value, None),
                 Op::Voltage(node) => self.push(volts[node], Some(node)),
+                Op::Current(idx) => self.push(currents[idx], Some(volts.len() + idx)),
+                Op::Time => self.push(time, None),
                 Op::Neg => self.map(-*self.values.last()?, -1.),
                 Op::Unary(function) => {
                     let (value, slope) = function.apply(*self.values.last()?)?;
@@ -237,7 +243,8 @@ fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
     value.is_finite().then_some((value, slopes))
 }
 
-/// Compiled behavioral source expression referencing node voltages `V(node)` / `V(a, b)`.
+/// Compiled behavioral source expression referencing node voltages `V(node)` / `V(a, b)`,
+/// voltage-source branch currents `I(Vname)`, and transient simulation `time`.
 #[derive(Clone, Debug)]
 pub struct BehavioralExpr {
     ops: Vec<Op>,
@@ -245,6 +252,10 @@ pub struct BehavioralExpr {
     height: usize,
     /// Distinct referenced node names (ASCII lowercase).
     node_names: Vec<String>,
+    /// Distinct referenced voltage-source names for `I(Vname)` (ASCII lowercase).
+    current_names: Vec<String>,
+    /// Whether the expression references simulation `time`.
+    uses_time: bool,
 }
 
 impl BehavioralExpr {
@@ -263,12 +274,17 @@ impl BehavioralExpr {
             params,
             names: Vec::new(),
             known: HashMap::new(),
+            currents: Vec::new(),
+            known_currents: HashMap::new(),
+            uses_time: false,
         };
         let ops = expr::parse(source, &mut program)?.ops;
         Ok(Self {
             height: height(&ops),
             ops,
             node_names: program.names,
+            current_names: program.currents,
+            uses_time: program.uses_time,
         })
     }
 
@@ -276,6 +292,18 @@ impl BehavioralExpr {
     #[must_use]
     pub fn node_names(&self) -> &[String] {
         &self.node_names
+    }
+
+    /// Distinct voltage-source names referenced by `I(...)` in this expression, in control order.
+    #[must_use]
+    pub fn current_names(&self) -> &[String] {
+        &self.current_names
+    }
+
+    /// Whether this expression references the transient simulation `time` variable.
+    #[must_use]
+    pub fn uses_time(&self) -> bool {
+        self.uses_time
     }
 
     /// Rename node references (used during `.subckt` flattening).
@@ -300,28 +328,100 @@ impl BehavioralExpr {
         self.node_names = new_names;
     }
 
-    /// Evaluate the expression and its exact gradient with respect to `control_volts`.
+    /// Rename branch-current source references (used during `.subckt` flattening).
+    pub(crate) fn rewrite_currents(&mut self, mut map: impl FnMut(&str) -> String) {
+        let mut new_names = Vec::with_capacity(self.current_names.len());
+        let mut new_map: HashMap<String, usize> = HashMap::new();
+        let mut remap = vec![0usize; self.current_names.len()];
+        for (i, old) in self.current_names.iter().enumerate() {
+            let mapped = map(old).to_ascii_lowercase();
+            let idx = *new_map.entry(mapped.clone()).or_insert_with(|| {
+                let id = new_names.len();
+                new_names.push(mapped);
+                id
+            });
+            remap[i] = idx;
+        }
+        for op in &mut self.ops {
+            if let Op::Current(idx) = op {
+                *idx = remap[*idx];
+            }
+        }
+        self.current_names = new_names;
+    }
+
+    /// Evaluate the expression and its exact gradient with respect to `control_volts` (at `time = 0`
+    /// and with no branch-current operands).
     ///
     /// Returns `None` if evaluation encounters a non-finite value or invalid domain.
     pub fn eval_with_grad(&self, control_volts: &[f64]) -> Option<(f64, Vec<f64>)> {
-        let (value, slopes) = self.run(control_volts, self.node_names.len())?;
+        self.eval_with_grad_at(control_volts, &[], 0.0)
+    }
+
+    /// Evaluate the expression value without its gradient (at `time = 0` and with no branch-current
+    /// operands).
+    pub fn eval(&self, control_volts: &[f64]) -> Option<f64> {
+        self.eval_at(control_volts, &[], 0.0)
+    }
+
+    /// Evaluate the expression and its exact gradient with respect to `[control_volts..., branch_currents...]`
+    /// at simulation time `time` (in seconds).
+    ///
+    /// Returns `None` if operand lengths mismatch or evaluation encounters a non-finite value/slope.
+    pub fn eval_with_grad_at(
+        &self,
+        control_volts: &[f64],
+        branch_currents: &[f64],
+        time: f64,
+    ) -> Option<(f64, Vec<f64>)> {
+        let width = self.node_names.len() + self.current_names.len();
+        let (value, slopes) = self.run(control_volts, branch_currents, time, width)?;
         slopes
             .iter()
             .all(|slope| slope.is_finite())
             .then_some((value, slopes))
     }
 
-    /// Evaluate the expression value without its gradient.
-    pub fn eval(&self, control_volts: &[f64]) -> Option<f64> {
-        self.run(control_volts, 0).map(|(value, _)| value)
+    /// Evaluate the expression value without its gradient at simulation time `time` (in seconds).
+    pub fn eval_at(
+        &self,
+        control_volts: &[f64],
+        branch_currents: &[f64],
+        time: f64,
+    ) -> Option<f64> {
+        self.run(control_volts, branch_currents, time, 0)
+            .map(|(value, _)| value)
     }
 
-    fn run(&self, control_volts: &[f64], width: usize) -> Option<(f64, Vec<f64>)> {
-        if control_volts.len() != self.node_names.len() {
+    /// Evaluate against a combined control slice `[volts..., currents...]` at simulation time `time`.
+    pub(crate) fn eval_with_grad_controls(
+        &self,
+        controls: &[f64],
+        time: f64,
+    ) -> Option<(f64, Vec<f64>)> {
+        let n_v = self.node_names.len();
+        if controls.len() != n_v + self.current_names.len() {
+            return None;
+        }
+        let (volts, currents) = controls.split_at(n_v);
+        self.eval_with_grad_at(volts, currents, time)
+    }
+
+    fn run(
+        &self,
+        control_volts: &[f64],
+        branch_currents: &[f64],
+        time: f64,
+        width: usize,
+    ) -> Option<(f64, Vec<f64>)> {
+        if control_volts.len() != self.node_names.len()
+            || branch_currents.len() != self.current_names.len()
+            || !time.is_finite()
+        {
             return None;
         }
         let mut stack = Stack::new(self.height, width);
-        stack.run(&self.ops, control_volts)?;
+        stack.run(&self.ops, control_volts, branch_currents, time)?;
         let value = *stack.values.last()?;
         value.is_finite().then_some((value, stack.slopes))
     }
@@ -341,7 +441,7 @@ fn height(ops: &[Op]) -> usize {
     let (mut now, mut most) = (0_usize, 0);
     for op in ops {
         match op {
-            Op::Const(_) | Op::Voltage(_) => now += 1,
+            Op::Const(_) | Op::Voltage(_) | Op::Current(_) | Op::Time => now += 1,
             Op::Neg | Op::Unary(_) => {}
             // Of two branches one leaves its value.
             Op::Binary(_) | Op::SignedPower | Op::MinMax(_) | Op::Unless(_) | Op::Skip(_) => {
@@ -426,6 +526,9 @@ struct Program<'p> {
     params: &'p Params<'p>,
     names: Vec<String>,
     known: HashMap<String, usize>,
+    currents: Vec<String>,
+    known_currents: HashMap<String, usize>,
+    uses_time: bool,
 }
 
 /// Operations that leave one value.
@@ -476,7 +579,7 @@ impl Branch {
         }
         if constant {
             let mut stack = Stack::new(3, 0);
-            if stack.run(&self.ops, &[]).is_some() {
+            if stack.run(&self.ops, &[], &[], 0.0).is_some() {
                 return Ok(Self::constant(stack.values[0]));
             }
         }
@@ -493,6 +596,16 @@ impl Algebra for Program<'_> {
     }
 
     fn name(&mut self, name: &str) -> Result<Branch, String> {
+        if let Ok(value) = self.params.value(name) {
+            return Ok(Branch::constant(value));
+        }
+        if name.eq_ignore_ascii_case("time") {
+            self.uses_time = true;
+            return Ok(Branch {
+                ops: vec![Op::Time],
+                positive: true,
+            });
+        }
         self.params.value(name).map(Branch::constant)
     }
 
@@ -509,6 +622,18 @@ impl Algebra for Program<'_> {
             ops: vec![Op::Voltage(place)],
             positive: false,
         }
+    }
+
+    fn current(&mut self, part: &str) -> Result<Branch, String> {
+        let name = part.to_ascii_lowercase();
+        let place = *self.known_currents.entry(name).or_insert_with_key(|name| {
+            self.currents.push(name.clone());
+            self.currents.len() - 1
+        });
+        Ok(Branch {
+            ops: vec![Op::Current(place)],
+            positive: false,
+        })
     }
 
     fn negate(&mut self, mut value: Branch) -> Branch {

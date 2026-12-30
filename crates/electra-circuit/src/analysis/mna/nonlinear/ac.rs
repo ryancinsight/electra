@@ -108,7 +108,7 @@ fn stamp_behaviorals(
 ) -> Option<()> {
     for dev in devices {
         let ctrl_v: Vec<f64> = dev.controls.iter().map(|&n| volts[n]).collect();
-        let (_, grad) = dev.expr.eval_with_grad(&ctrl_v)?;
+        let (_, grad) = dev.expr.eval_with_grad_controls(&ctrl_v, 0.0)?;
         for (&col, &g) in dev.controls.iter().zip(&grad) {
             add(dev.plus, col, [g, 0.]);
             add(dev.minus, col, [-g, 0.]);

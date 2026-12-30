@@ -818,6 +818,7 @@ impl Parts {
                     .map_err(|_| "expected Bname n+ n- I=expression or V=expression")?;
                 let (kind, mut expression) = behavioral(&rest.join(" "), &scope.params)?;
                 expression.rewrite_nodes(|node| self.node(scope, origin, node));
+                expression.rewrite_currents(|part| scope.part(part));
                 self.behavioral.push(DeviceSpec::Behavioral {
                     name: name.into(),
                     nodes,

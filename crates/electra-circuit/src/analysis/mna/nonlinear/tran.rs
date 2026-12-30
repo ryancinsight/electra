@@ -386,6 +386,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             session.refresh_matrix()?;
         }
         session.refresh_sources()?;
+        session.time = t;
         let linear = self.stores.len();
         if let Some(motion) = &mut session.motion {
             motion.rate = rate;
