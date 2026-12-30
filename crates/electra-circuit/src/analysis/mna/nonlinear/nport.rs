@@ -263,8 +263,9 @@ impl TouchstoneNPortSpec {
         let pts = &self.data.points;
         let f_min = pts.first().unwrap().0.into_base();
         let f_max = pts.last().unwrap().0.into_base();
-        let tol = 1e-12 * f_max.max(1.0);
-        if f < f_min - tol || f > f_max + tol {
+        let tol_lo = 1e-12 * f_min;
+        let tol_hi = 1e-12 * f_max;
+        if f < f_min - tol_lo || f > f_max + tol_hi {
             return Err(NonlinearError::Source(format!(
                 "AC frequency {f:.6e} Hz is out of band for Touchstone data [{f_min:.6e}, {f_max:.6e}] Hz (extrapolation forbidden)"
             )));

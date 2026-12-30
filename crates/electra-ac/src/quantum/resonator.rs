@@ -135,6 +135,7 @@ impl HangerResonator {
             feedline_impedance,
         )?;
         r.coupling_q_mag *= 2.0;
+        r.validate()?;
         Ok(r)
     }
 
@@ -247,8 +248,23 @@ pub fn fit_hanger_s21(samples: &[(Frequency, Complex64)]) -> Result<ResonatorFit
     }
     f_mean /= samples.len() as f64;
 
-    // Weighted linear least squares on w(df) = 1 / (1 - S_21) = a + b * df, where df = (f - f_mean) / f_mean,
-    // weighted by W_i = |1 - S_21|^4 (so the residual in w is equivalent to unweighted residual in S_21!).
+    // Normalize both frequency detuning `u = (f - f_mean) / df_max` and notch amplitude
+    // `d_hat = (1 - S_21) / d_scale` so the normal equations are O(1) for arbitrarily high-Q
+    // or weakly coupled resonators.
+    let mut df_max = 0.0_f64;
+    let mut d2_max = 0.0_f64;
+    for &(f, s) in samples {
+        df_max = df_max.max((f.into_base() - f_mean).abs());
+        d2_max = d2_max.max((Complex64::new(1.0, 0.0) - s).norm_sqr());
+    }
+    if !(df_max.is_finite() && df_max > 0.0 && d2_max.is_finite() && d2_max > 0.0) {
+        return Err(ResonatorError::FitFailed);
+    }
+    let d_scale = d2_max.sqrt();
+
+    // Weighted linear least squares on y_hat(u) = d_scale / (1 - S_21) = a_hat + b_hat * u,
+    // weighted by w_i = (|1 - S_21|^2 / d2_max)^2 = r_i^2 (equivalent to unweighted residual in S_21).
+    // Note that `w_i * y_hat_i = r_i * conj(d_hat_i)`, avoiding division by tiny `1 - S_21`.
     let mut s_w = 0.0;
     let mut s_wx = 0.0;
     let mut s_wxx = 0.0;
@@ -257,48 +273,46 @@ pub fn fit_hanger_s21(samples: &[(Frequency, Complex64)]) -> Result<ResonatorFit
 
     for &(f, s) in samples {
         let d = Complex64::new(1.0, 0.0) - s;
-        let d2 = d.norm_sqr();
-        if d2 < 1e-24 {
+        let d_hat = Complex64::new(d.re / d_scale, d.im / d_scale);
+        let r = d_hat.norm_sqr();
+        if r < 1e-24 {
             continue;
         }
-        let x = (f.into_base() - f_mean) / f_mean;
-        let y = Complex64::new(1.0, 0.0) / d;
-        let w = d2 * d2;
+        let u = (f.into_base() - f_mean) / df_max;
+        let w = r * r;
+        let wy = Complex64::new(d_hat.re * r, -d_hat.im * r);
         s_w += w;
-        s_wx += w * x;
-        s_wxx += w * x * x;
-        s_wy += y * w;
-        s_wxy += y * (w * x);
+        s_wx += w * u;
+        s_wxx += w * u * u;
+        s_wy += wy;
+        s_wxy += wy * u;
     }
 
     let det = s_w * s_wxx - s_wx * s_wx;
-    if !(det.is_finite() && det > 1e-30) {
+    if !(det.is_finite() && det > 1e-24 * (s_w * s_wxx).max(f64::MIN_POSITIVE)) {
         return Err(ResonatorError::FitFailed);
     }
-    // Normal equations: [s_w, s_wx; s_wx, s_wxx] [a; b] = [s_wy; s_wxy].
-    let a = (s_wy * s_wxx - s_wxy * s_wx) / det;
-    let b = (s_wxy * s_w - s_wy * s_wx) / det;
+    // Normal equations: [s_w, s_wx; s_wx, s_wxx] [a_hat; b_hat] = [s_wy; s_wxy].
+    let a_hat = (s_wy * s_wxx - s_wxy * s_wx) / det;
+    let b_hat = (s_wxy * s_w - s_wy * s_wx) / det;
 
-    // Recall w(f) = z0 * (1 + 2 j Q_l (f - f_r) / f_r)
-    //            = z0 * [1 + 2 j Q_l (f_mean - f_r) / f_r] + z0 * (2 j Q_l f_mean / f_r) * x
+    // Recall y_hat(u) = d_scale * z0 * (1 + 2 j Q_l (f - f_r) / f_r)
+    //                 = d_scale * z0 * [1 + 2 j Q_l (f_mean - f_r) / f_r]
+    //                   + d_scale * z0 * (2 j Q_l df_max / f_r) * u
     // So:
-    //   b = j * z0 * (2 Q_l f_mean / f_r)  =>  z0 = -j * b / (2 Q_l f_mean / f_r)
-    //   a / b = [1 / (2 j Q_l) + (f_mean - f_r) / f_r] * (f_r / f_mean)
-    //         = (f_mean - f_r) / f_mean - j * f_r / (2 Q_l f_mean).
-    if b.norm_sqr() < 1e-30 {
+    //   a_hat / b_hat = (f_mean - f_r) / df_max - j * f_r / (2 Q_l df_max)
+    //   z0 = -j * b_hat * f_r / (2 Q_l df_max d_scale).
+    if !(b_hat.re.is_finite() && b_hat.im.is_finite() && b_hat.norm_sqr() > 1e-30) {
         return Err(ResonatorError::FitFailed);
     }
-    let ratio = a / b;
-    // Re(a / b) = 1 - f_r / f_mean => f_r = f_mean * (1 - Re(a / b)).
-    // Im(a / b) = -f_r / (2 Q_l f_mean) => Q_l = -f_r / (2 f_mean * Im(a / b)).
-    let fr = f_mean * (1.0 - ratio.re);
-    let ql = -fr / (2.0 * f_mean * ratio.im);
+    let ratio = a_hat / b_hat;
+    let fr = f_mean - df_max * ratio.re;
+    let ql = -fr / (2.0 * df_max * ratio.im);
     if !(fr.is_finite() && fr > 0.0 && ql.is_finite() && ql > 0.0) {
         return Err(ResonatorError::FitFailed);
     }
-    // z0 = (|Q_c| / Q_l) e^{-j phi} = -j * b * f_r / (2 Q_l f_mean).
-    let scale = fr / (2.0 * ql * f_mean);
-    let z0 = Complex64::new(b.im * scale, -b.re * scale);
+    let scale = fr / (2.0 * ql * df_max * d_scale);
+    let z0 = Complex64::new(b_hat.im * scale, -b_hat.re * scale);
     let qc_mag = z0.norm() * ql;
     let phi = (-z0.im).atan2(z0.re);
     let inv_qi = ql.recip() - phi.cos() / qc_mag;

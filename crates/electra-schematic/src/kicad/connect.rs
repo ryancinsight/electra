@@ -171,27 +171,30 @@ impl<'a> Nets<'a> {
 
     /// Node of a name inside a sheet.
     fn named(&mut self, uses: &[Use<'_>], scope: usize, name: &str, kind: Scope) -> usize {
-        let node = self.key(Key::Local(scope, name.into()));
         let local = &uses[scope];
         let text = name.to_owned();
-        let (rank, text) = match kind {
+        let (node, rank, text) = match kind {
             Scope::Global => {
                 // SPICE has one ground, and calls it zero.
                 let ground = text.eq_ignore_ascii_case("gnd") || text == "0";
                 let text = if ground { "0".into() } else { text };
                 let global = self.key(Key::Global(text.clone()));
-                self.joined.join(node, global);
-                (0, text)
+                (global, 0, text)
             }
-            Scope::Local | Scope::Hierarchical if local.name.is_empty() => (1, text),
             Scope::Local | Scope::Hierarchical => {
-                (1 + local.depth, format!("{}/{text}", local.name))
+                let node = self.key(Key::Local(scope, name.into()));
+                let (rank, text) = if local.name.is_empty() {
+                    (1, text)
+                } else {
+                    (1 + local.depth, format!("{}/{text}", local.name))
+                };
+                if kind == Scope::Hierarchical {
+                    let port = self.key(Key::Port(scope, name.into()));
+                    self.joined.join(node, port);
+                }
+                (node, rank, text)
             }
         };
-        if kind == Scope::Hierarchical {
-            let port = self.key(Key::Port(scope, name.into()));
-            self.joined.join(node, port);
-        }
         self.names.push(Candidate {
             rank,
             hierarchical: kind == Scope::Hierarchical,

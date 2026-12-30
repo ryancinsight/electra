@@ -791,7 +791,7 @@ impl<'m> NonlinearCircuit<'m> {
         let mut dc_iso_nodes = Vec::new();
 
         // Optional DC shunt conductances at both ports (nonzero when lossy G > 0).
-        if g_shunt > 0.0 {
+        if g_shunt.is_finite() && g_shunt > 0.0 {
             for (tag, a, b) in [("#dc_g1", p1, m1), ("#dc_g2", p2, m2)] {
                 let branch = self.net.circuit.branches.len();
                 self.net.circuit.branches.push(Resistor {
@@ -811,116 +811,126 @@ impl<'m> NonlinearCircuit<'m> {
         }
 
         // Exact DC through-path between port 1 and port 2.
-        let (dc_series_part, dc_series_is_voltage) = if m1 == m2 {
-            if r_series > 0.0 {
-                let branch = self.net.circuit.branches.len();
-                self.net.circuit.branches.push(Resistor {
-                    from: p1,
-                    to: p2,
-                    conductance: crate::ElectricConductance::from_base(1.0 / r_series),
-                });
-                self.net.circuit.part_names.push(name, "#dc_r");
-                let idx = self.net.circuit.parts.len();
-                dc_parts.push(idx);
+        // When `r_series` is non-finite (or its reciprocal underflows to 0), ports 1 and 2 are
+        // completely DC-isolated and no series element is stamped.
+        let g_series = if r_series.is_finite() && r_series > 0.0 {
+            1.0 / r_series
+        } else {
+            0.0
+        };
+        let (dc_series_part, dc_series_is_voltage) =
+            if !r_series.is_finite() || (r_series > 0.0 && g_series == 0.0) {
+                (None, false)
+            } else if m1 == m2 {
+                if r_series > 0.0 {
+                    let branch = self.net.circuit.branches.len();
+                    self.net.circuit.branches.push(Resistor {
+                        from: p1,
+                        to: p2,
+                        conductance: crate::ElectricConductance::from_base(g_series),
+                    });
+                    self.net.circuit.part_names.push(name, "#dc_r");
+                    let idx = self.net.circuit.parts.len();
+                    dc_parts.push(idx);
+                    self.net.circuit.parts.push(Part {
+                        positive: p1,
+                        negative: p2,
+                        element: Element::Resistor { branch },
+                        waveform: None,
+                    });
+                    (Some(idx), false)
+                } else {
+                    self.net.circuit.part_names.push(name, "#dc_short");
+                    let idx = self.net.circuit.parts.len();
+                    dc_parts.push(idx);
+                    self.net.circuit.parts.push(Part {
+                        positive: p1,
+                        negative: p2,
+                        element: Element::Voltage {
+                            volts: ElectricPotential::default(),
+                        },
+                        waveform: None,
+                    });
+                    (Some(idx), true)
+                }
+            } else {
+                // Floating return: isolated 1:1 DC transformer (E_iso + V_sense + optional R_series + F_iso)
+                // enforces V(p1, m1) - V(p2, m2) = r_series * I_thru and I1_thru = -I2_thru.
+                let iso1 = self.net.circuit.names.push(name, "#dc_iso1");
+                dc_iso_nodes.push(iso1);
+                let e_ctrl = self.net.circuit.controlled.len();
+                self.net.circuit.controlled.push(Controlled::VoltageGain(
+                    [p1, m1],
+                    Dimensionless::from_base(1.0),
+                ));
+                self.net.circuit.part_names.push(name, "#dc_e");
+                dc_parts.push(self.net.circuit.parts.len());
                 self.net.circuit.parts.push(Part {
-                    positive: p1,
-                    negative: p2,
-                    element: Element::Resistor { branch },
+                    positive: iso1,
+                    negative: m2,
+                    element: Element::Controlled(e_ctrl),
                     waveform: None,
                 });
-                (idx, false)
-            } else {
-                self.net.circuit.part_names.push(name, "#dc_short");
-                let idx = self.net.circuit.parts.len();
-                dc_parts.push(idx);
+
+                // Count existing voltage-defined branches BEFORE adding V_sense so F_iso targets V_sense.
+                let sense_branch = self
+                    .net
+                    .circuit
+                    .parts
+                    .iter()
+                    .filter(|p| self.net.circuit.voltage_output(p))
+                    .count();
+                let vsense_neg = if r_series > 0.0 {
+                    let iso2 = self.net.circuit.names.push(name, "#dc_iso2");
+                    dc_iso_nodes.push(iso2);
+                    iso2
+                } else {
+                    p2
+                };
+                self.net.circuit.part_names.push(name, "#dc_vs");
+                let vsense_part = self.net.circuit.parts.len();
+                dc_parts.push(vsense_part);
                 self.net.circuit.parts.push(Part {
-                    positive: p1,
-                    negative: p2,
+                    positive: iso1,
+                    negative: vsense_neg,
                     element: Element::Voltage {
                         volts: ElectricPotential::default(),
                     },
                     waveform: None,
                 });
-                (idx, true)
-            }
-        } else {
-            // Floating return: isolated 1:1 DC transformer (E_iso + V_sense + optional R_series + F_iso)
-            // enforces V(p1, m1) - V(p2, m2) = r_series * I_thru and I1_thru = -I2_thru.
-            let iso1 = self.net.circuit.names.push(name, "#dc_iso1");
-            dc_iso_nodes.push(iso1);
-            let e_ctrl = self.net.circuit.controlled.len();
-            self.net.circuit.controlled.push(Controlled::VoltageGain(
-                [p1, m1],
-                Dimensionless::from_base(1.0),
-            ));
-            self.net.circuit.part_names.push(name, "#dc_e");
-            dc_parts.push(self.net.circuit.parts.len());
-            self.net.circuit.parts.push(Part {
-                positive: iso1,
-                negative: m2,
-                element: Element::Controlled(e_ctrl),
-                waveform: None,
-            });
 
-            // Count existing voltage-defined branches BEFORE adding V_sense so F_iso targets V_sense.
-            let sense_branch = self
-                .net
-                .circuit
-                .parts
-                .iter()
-                .filter(|p| self.net.circuit.voltage_output(p))
-                .count();
-            let vsense_neg = if r_series > 0.0 {
-                let iso2 = self.net.circuit.names.push(name, "#dc_iso2");
-                dc_iso_nodes.push(iso2);
-                iso2
-            } else {
-                p2
-            };
-            self.net.circuit.part_names.push(name, "#dc_vs");
-            let vsense_part = self.net.circuit.parts.len();
-            dc_parts.push(vsense_part);
-            self.net.circuit.parts.push(Part {
-                positive: iso1,
-                negative: vsense_neg,
-                element: Element::Voltage {
-                    volts: ElectricPotential::default(),
-                },
-                waveform: None,
-            });
+                if r_series > 0.0 {
+                    let branch = self.net.circuit.branches.len();
+                    self.net.circuit.branches.push(Resistor {
+                        from: vsense_neg,
+                        to: p2,
+                        conductance: crate::ElectricConductance::from_base(g_series),
+                    });
+                    self.net.circuit.part_names.push(name, "#dc_r");
+                    dc_parts.push(self.net.circuit.parts.len());
+                    self.net.circuit.parts.push(Part {
+                        positive: vsense_neg,
+                        negative: p2,
+                        element: Element::Resistor { branch },
+                        waveform: None,
+                    });
+                }
 
-            if r_series > 0.0 {
-                let branch = self.net.circuit.branches.len();
-                self.net.circuit.branches.push(Resistor {
-                    from: vsense_neg,
-                    to: p2,
-                    conductance: crate::ElectricConductance::from_base(1.0 / r_series),
-                });
-                self.net.circuit.part_names.push(name, "#dc_r");
+                let f_ctrl = self.net.circuit.controlled.len();
+                self.net.circuit.controlled.push(Controlled::CurrentGain(
+                    sense_branch,
+                    Dimensionless::from_base(1.0),
+                ));
+                self.net.circuit.part_names.push(name, "#dc_f");
                 dc_parts.push(self.net.circuit.parts.len());
                 self.net.circuit.parts.push(Part {
-                    positive: vsense_neg,
-                    negative: p2,
-                    element: Element::Resistor { branch },
+                    positive: p1,
+                    negative: m1,
+                    element: Element::Controlled(f_ctrl),
                     waveform: None,
                 });
-            }
-
-            let f_ctrl = self.net.circuit.controlled.len();
-            self.net.circuit.controlled.push(Controlled::CurrentGain(
-                sense_branch,
-                Dimensionless::from_base(1.0),
-            ));
-            self.net.circuit.part_names.push(name, "#dc_f");
-            dc_parts.push(self.net.circuit.parts.len());
-            self.net.circuit.parts.push(Part {
-                positive: p1,
-                negative: m1,
-                element: Element::Controlled(f_ctrl),
-                waveform: None,
-            });
-            (vsense_part, true)
-        };
+                (Some(vsense_part), true)
+            };
 
         self.net.tlines.push(PlacedLine {
             nodes,

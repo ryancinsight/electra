@@ -81,6 +81,9 @@ pub fn cooptimize_min_layers_with_audit<D: DomainAudit>(
 ) -> Option<CoOptResult> {
     let mut last: Option<CoOptResult> = None;
     for &nl in layer_options {
+        if nl == 0 {
+            continue;
+        }
         let mut tmpl = nets_template.clone();
         tmpl.spec.nlayers = nl;
         let r = cooptimize_with_audit(
@@ -193,10 +196,8 @@ pub fn cooptimize_min_area_with_audit<D: DomainAudit>(
         else {
             continue;
         };
-        let mut tmpl = Board::new(spec);
-        for n in &nets_template.nets {
-            tmpl.add_net(n.name.clone(), n.class);
-        }
+        let mut tmpl = nets_template.clone();
+        tmpl.spec = spec;
         let mut c = *cfg;
         c.place.board = (w, h);
         let r = cooptimize_with_audit(
@@ -223,13 +224,13 @@ pub fn cooptimize_min_area_with_audit<D: DomainAudit>(
                     r.legal,
                     component_clearance_clean(&r, lib, &c),
                     r.report.hard_drc_clean(),
-                    std::cmp::Reverse(r.report.risk_score as i64),
+                    std::cmp::Reverse((r.report.risk_score * 1000.0) as i64),
                 ) > (
                     p.complete,
                     p.legal,
                     component_clearance_clean(p, lib, &c),
                     p.report.hard_drc_clean(),
-                    std::cmp::Reverse(p.report.risk_score as i64),
+                    std::cmp::Reverse((p.report.risk_score * 1000.0) as i64),
                 )
             })
             .unwrap_or(true);
@@ -324,10 +325,8 @@ pub fn cooptimize_pareto_with_audit<D: DomainAudit>(
             let Ok(spec) = GridSpec::cover(w, h, nets_template.spec.pitch, nl) else {
                 continue;
             };
-            let mut tmpl = Board::new(spec);
-            for n in &nets_template.nets {
-                tmpl.add_net(n.name.clone(), n.class);
-            }
+            let mut tmpl = nets_template.clone();
+            tmpl.spec = spec;
             for &tw in thermal_weights {
                 if !(tw.is_finite() && tw >= 0.0) {
                     continue;

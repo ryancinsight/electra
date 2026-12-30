@@ -37,7 +37,14 @@ impl LosslessLineSpec {
                 "lossless transmission line requires finite positive Z0 and TD".into(),
             ));
         }
-        Ok(Self { impedance, delay })
+        let spec = Self { impedance, delay };
+        if spec.try_line().is_none() {
+            return Err(NonlinearError::Source(
+                "lossless transmission line L=Z0*TD or C=TD/Z0 overflowed or underflowed finite positive range"
+                    .into(),
+            ));
+        }
+        Ok(spec)
     }
 
     /// Construct a validated lossless transmission line from `Z0`, reference frequency `F`,
@@ -56,9 +63,7 @@ impl LosslessLineSpec {
         Self::new(impedance, Time::from_base(normalized_length / f))
     }
 
-    /// Convert to the integrated [`electra_ac::interconnect::Line`] (`L = Z0 * TD`, `C = TD / Z0`).
-    #[must_use]
-    pub fn to_line(self) -> Line {
+    fn try_line(self) -> Option<Line> {
         let z0 = self.impedance.into_base();
         let td = self.delay.into_base();
         Line::new(
@@ -67,7 +72,13 @@ impl LosslessLineSpec {
             ElectricConductance::default(),
             Capacitance::from_base(td / z0),
         )
-        .expect("validated lossless line has finite positive L and C")
+    }
+
+    /// Convert to the integrated [`electra_ac::interconnect::Line`] (`L = Z0 * TD`, `C = TD / Z0`).
+    #[must_use]
+    pub fn to_line(self) -> Line {
+        self.try_line()
+            .expect("validated lossless line has finite positive L and C")
     }
 }
 
@@ -126,6 +137,14 @@ impl LossyLineSpec {
                 "lossy transmission line totals overflowed finite range".into(),
             ));
         }
+        let z_hf = spec.high_freq_impedance().into_base();
+        let td = spec.flight_time().into_base();
+        if !(z_hf.is_finite() && z_hf > 0.0 && td.is_finite() && td > 0.0) {
+            return Err(NonlinearError::Source(
+                "lossy transmission line high-frequency impedance or flight time is out of finite positive range"
+                    .into(),
+            ));
+        }
         Ok(spec)
     }
 
@@ -154,7 +173,7 @@ impl LossyLineSpec {
     /// High-frequency characteristic impedance `sqrt(L' / C')`.
     #[must_use]
     pub fn high_freq_impedance(self) -> ElectricalImpedance {
-        ElectricalImpedance::from_base((self.l_per_length / self.c_per_length).sqrt())
+        ElectricalImpedance::from_base(self.l_per_length.sqrt() / self.c_per_length.sqrt())
     }
 }
 
@@ -208,14 +227,19 @@ impl TransmissionLine {
     #[must_use]
     pub(crate) fn dc_pi(self) -> (f64, f64) {
         let (r_tot, g_tot) = self.dc_totals();
-        let gamma = (r_tot * g_tot).sqrt();
+        let gamma = r_tot.sqrt() * g_tot.sqrt();
         let r_series = if gamma > 1e-12 {
-            r_tot * gamma.sinh() / gamma
+            let factor = gamma.sinh() / gamma;
+            if factor.is_finite() {
+                r_tot * factor
+            } else {
+                f64::INFINITY
+            }
         } else {
             r_tot
         };
         let g_shunt = if gamma > 1e-12 {
-            g_tot * (0.5 * gamma).tanh() / gamma
+            (g_tot.sqrt() / r_tot.sqrt()) * (0.5 * gamma).tanh()
         } else {
             0.5 * g_tot
         };
@@ -228,7 +252,7 @@ impl TransmissionLine {
     pub(crate) fn ac_two_port(self, frequency: Frequency) -> Option<TwoPort> {
         let z0 = self.reference_impedance_ohm();
         let f = frequency.into_base();
-        if !f.is_finite() || f < 0.0 {
+        if !f.is_finite() || f < 0.0 || !z0.is_finite() || z0 <= 0.0 {
             return None;
         }
         if f > 0.0 {
@@ -238,19 +262,46 @@ impl TransmissionLine {
         }
         // Exact DC limit (overflow-free hyperbolic form matching `Line::at`).
         let (r_tot, g_tot) = self.dc_totals();
-        let gamma = (r_tot * g_tot).sqrt();
-        let rise = -(-2.0 * gamma).exp_m1();
-        let sinhc = if gamma == 0.0 {
-            1.0
+        let gamma = r_tot.sqrt() * g_tot.sqrt();
+        let (s11, s21) = if gamma == 0.0 {
+            if r_tot == 0.0 && g_tot == 0.0 {
+                (0.0, 1.0)
+            } else if g_tot == 0.0 {
+                let u = r_tot / z0;
+                if u.is_finite() {
+                    (u / (2.0 + u), 2.0 / (2.0 + u))
+                } else {
+                    (1.0, 0.0)
+                }
+            } else {
+                let v = g_tot * z0;
+                if v.is_finite() {
+                    (-v / (2.0 + v), 2.0 / (2.0 + v))
+                } else {
+                    (-1.0, 0.0)
+                }
+            }
         } else {
-            rise * 0.5 / gamma
+            let half_rise = -0.5 * (-2.0 * gamma).exp_m1();
+            let (series, shunt) = if gamma < 1e-6 {
+                let sinhc = half_rise / gamma;
+                ((r_tot / z0) * sinhc, (g_tot * z0) * sinhc)
+            } else {
+                let z_dc = r_tot.sqrt() / g_tot.sqrt();
+                (half_rise * (z_dc / z0), half_rise * (z0 / z_dc))
+            };
+            if !series.is_finite() {
+                (1.0, 0.0)
+            } else if !shunt.is_finite() {
+                (-1.0, 0.0)
+            } else {
+                let denom = (2.0 - 2.0 * half_rise) + series + shunt;
+                ((series - shunt) / denom, (-gamma).exp() * 2.0 / denom)
+            }
         };
-        let series = r_tot / z0 * sinhc;
-        let shunt = g_tot * z0 * sinhc;
-        let denom = 2.0 - rise + series + shunt;
         Some(TwoPort {
-            reflection: Complex64::new((series - shunt) / denom, 0.0),
-            transmission: Complex64::new((-gamma).exp() * 2.0 / denom, 0.0),
+            reflection: Complex64::new(s11, 0.0),
+            transmission: Complex64::new(s21, 0.0),
         })
     }
 }
@@ -265,8 +316,9 @@ pub(crate) struct PlacedLine {
     pub dc_parts: Vec<usize>,
     /// Internal isolation nodes created only for floating-return DC bridges.
     pub dc_iso_nodes: Vec<usize>,
-    /// Part index carrying the DC through-current from port 1 to port 2 (0 V source or R_series).
-    pub dc_series_part: usize,
+    /// Part index carrying the DC through-current from port 1 to port 2 (0 V source or R_series),
+    /// or `None` when the line is DC-isolated (`r_series` infinite).
+    pub dc_series_part: Option<usize>,
     /// Whether `dc_series_part` is a 0 V `Element::Voltage` (true) or `Element::Resistor` (false).
     pub dc_series_is_voltage: bool,
     /// Series DC resistance (`r_series`, `> 0` when `!dc_series_is_voltage`).
@@ -283,9 +335,13 @@ impl PlacedLine {
         let v1 = volts[n1p] - volts[n1n];
         let v2 = volts[n2p] - volts[n2n];
         let i_thru = if self.dc_series_is_voltage {
-            amperes.get(self.dc_series_part).copied().unwrap_or(0.0)
-        } else {
+            self.dc_series_part
+                .and_then(|idx| amperes.get(idx).copied())
+                .unwrap_or(0.0)
+        } else if self.dc_series_r.is_finite() && self.dc_series_r > 0.0 {
             (v1 - v2) / self.dc_series_r
+        } else {
+            0.0
         };
         [
             i_thru + self.dc_shunt_g * v1,
@@ -517,22 +573,33 @@ impl WaveHistory {
     }
 
     fn push(&mut self, t: f64, f12: f64, f21: f64) {
-        let len = self.samples.len();
-        if len > 0 {
-            let last_t = self.samples[len - 1].0;
-            let tol = 1e-15 * last_t.abs().max(1.0);
+        if let Some(&(last_t, _, _)) = self.samples.last() {
+            let tol = 1e-15 * last_t.abs().max(t.abs());
             if t < last_t - tol {
                 // Roll back stale samples after a restart/rejection.
                 while self.samples.len() > 1 && self.samples[self.samples.len() - 1].0 > t {
                     self.samples.pop();
                 }
-            } else if (t - last_t).abs() <= tol {
-                // Keep at most two entries at a jump instant (pre-jump and post-jump).
-                if len >= 2 && (self.samples[len - 2].0 - last_t).abs() <= tol {
-                    self.samples[len - 1] = (t, f12, f21);
+                if self.samples.len() == 1 && self.samples[0].0 > t {
+                    self.samples[0] = (t, f12, f21);
                     return;
                 }
             }
+        }
+        let len = self.samples.len();
+        if len > 0 {
+            let last_t = self.samples[len - 1].0;
+            let tol = 1e-15 * last_t.abs().max(t.abs());
+            let t_clamped = if t < last_t { last_t } else { t };
+            if (t_clamped - last_t).abs() <= tol {
+                // Keep at most two entries at a jump instant (pre-jump and post-jump).
+                if len >= 2 && (self.samples[len - 2].0 - last_t).abs() <= tol {
+                    self.samples[len - 1] = (t_clamped, f12, f21);
+                    return;
+                }
+            }
+            self.samples.push((t_clamped, f12, f21));
+            return;
         }
         self.samples.push((t, f12, f21));
     }
@@ -956,4 +1023,65 @@ fn fit_lossy_scattering(
         RationalFilter::from_model(&m11),
         RationalFilter::from_model(&m21),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r8_2_dc_pi_and_ac_zero_hz_do_not_overflow_at_extreme_loss() {
+        let spec = LossyLineSpec::new(1e100, 1e-6, 1e100, 1e-10, 1e60).unwrap();
+        let line = TransmissionLine::Lossy(spec);
+        let (r_series, g_shunt) = line.dc_pi();
+        assert!(
+            r_series.is_infinite() && r_series.is_sign_positive(),
+            "expected +inf series resistance for gamma=1e160, got {r_series}"
+        );
+        assert!(
+            (g_shunt - 1.0).abs() < 1e-12,
+            "expected semi-infinite DC shunt conductance sqrt(G/R)=1 S, got {g_shunt}"
+        );
+
+        let tp = line.ac_two_port(Frequency::from_base(0.0)).unwrap();
+        let z0 = spec.high_freq_impedance().into_base(); // sqrt(1e-6 / 1e-10) = 100 Ohm
+        let expected_s11 = (1.0 - z0) / (1.0 + z0);
+        assert!(
+            (tp.reflection.re - expected_s11).abs() < 1e-12 && tp.reflection.im == 0.0,
+            "expected semi-infinite DC reflection {expected_s11}, got {:?}",
+            tp.reflection
+        );
+        assert!(
+            tp.transmission.norm() < 1e-15,
+            "expected zero DC transmission for gamma=1e160, got {:?}",
+            tp.transmission
+        );
+    }
+
+    #[test]
+    fn r8_4_wave_history_preserves_sub_ps_samples_and_sorted_order() {
+        let mut h = WaveHistory::new(0.0, 0.0);
+        // Sub-femtosecond samples must NOT be merged into t=0 by an absolute 1e-15 tol.
+        h.push(1e-16, 1.0, -1.0);
+        h.push(2e-16, 2.0, -2.0);
+        h.push(3e-16, 3.0, -3.0);
+        assert_eq!(h.samples.len(), 4);
+        let (f12, f21) = h.eval(1.5e-16);
+        assert!(
+            (f12 - 1.5).abs() < 1e-9 && (f21 + 1.5).abs() < 1e-9,
+            "expected interpolated (1.5, -1.5), got ({f12}, {f21})"
+        );
+
+        // Slightly backward timestamp within relative tolerance must preserve non-decreasing order.
+        let t_back = 3e-16 * (1.0 - 0.25e-15);
+        h.push(t_back, 3.5, -3.5);
+        for win in h.samples.windows(2) {
+            assert!(
+                win[0].0 <= win[1].0,
+                "WaveHistory timestamps became unsorted: {:?} > {:?}",
+                win[0].0,
+                win[1].0
+            );
+        }
+    }
 }

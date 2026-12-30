@@ -124,6 +124,44 @@ fn vector(name: &str) -> Option<Vec<String>> {
     Some((low..=high).map(member).collect())
 }
 
+/// Split a KiCad bus-group member list on top-level spaces or commas while keeping nested
+/// brace groups (e.g. `SUB{A B}`) and formatting spans (e.g. `~{A B}`) intact.
+fn split_group_members(inner: &str) -> Option<Vec<&str>> {
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (at, ch) in inner.char_indices() {
+        match ch {
+            '{' => {
+                if start.is_none() {
+                    start = Some(at);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.checked_sub(1)?;
+            }
+            ' ' | ',' if depth == 0 => {
+                if let Some(s) = start.take() {
+                    words.push(&inner[s..at]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(at);
+                }
+            }
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if let Some(s) = start {
+        words.push(&inner[s..]);
+    }
+    Some(words)
+}
+
 /// Append the members of `prefix{a b c}`, each of which can be a vector, a group or an alias.
 fn group(name: &str, aliases: &Aliases, depth: usize, out: &mut Vec<Member>) -> Option<()> {
     if depth > 8 {
@@ -143,8 +181,8 @@ fn group(name: &str, aliases: &Aliases, depth: usize, out: &mut Vec<Member>) -> 
     } else {
         format!("{prefix}.")
     };
-    let words = inner.split([' ', ',']).filter(|word| !word.is_empty());
-    let mut pending: Vec<(&str, usize)> = words.map(|word| (word, depth)).collect();
+    let words = split_group_members(inner)?;
+    let mut pending: Vec<(&str, usize)> = words.into_iter().map(|word| (word, depth)).collect();
     pending.reverse();
     let start = out.len();
     while let Some((word, level)) = pending.pop() {
