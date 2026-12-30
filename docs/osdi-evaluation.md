@@ -1,0 +1,91 @@
+# Compact-Model Plugin Surface Evaluation (OSDI 0.5 / CMC Models)
+
+**Issue**: `ryancinsight/electra#273`  
+**Status**: Phase 1 evaluation & architecture decision  
+**Scope**: Evaluate compact-model delivery surfaces for `electra-circuit` under Electra's architectural invariants (pure-Rust default build, `aequitas`-typed physical boundaries, zero external direct dependencies, no `dlopen` in default builds), specify the exact solver contracts a loaded model must satisfy, and select the first CMC model target and acceptance deck.
+
+---
+
+## 1. Architectural Constraints
+
+Electra enforces strict boundaries across its workspace (verified in CI by `scripts/check-dependencies.py` and `docs/architecture.md`):
+
+1. **Pure-Rust default build with zero external direct dependencies**: `electra-circuit` depends only on sibling Atlas crates (`aequitas`, `athena-core`, `electra-ac`, `electra-network`, `horae-time`, `proteus-mat`, `tyche-core`). No `libc`, `libloading`, `cc`, or `bindgen` in the default feature graph.
+2. **No `dlopen` in default builds**: Arbitrary native shared-library loading (`.osdi` / `.so` / `.dll` / `.dylib`) violates memory safety, reproducibility, and sandbox assumptions for default consumers.
+3. **Typed physical boundaries**: Model parameters, operating-point biases, temperatures (`ThermodynamicTemperature`), currents (`ElectricCurrent`), voltages (`ElectricPotential`), and charges use `aequitas` SI quantities.
+4. **Unified nonlinear solver infrastructure**: Every device model in `electra-circuit` participates simultaneously in:
+   - DC operating point & DC sweep (`solve.rs`, continuation & junction limiting),
+   - Small-signal AC, `.TF`, `.SENS`, `.PZ`, and adjoint `.NOISE` (`ac.rs`, `pz.rs`, `noise.rs`, `tf_sens_disto.rs`),
+   - TR-BDF2 adaptive transient & Shooting-Newton PSS (`tran.rs`),
+   - Single-tone & two-tone Harmonic Balance (`hb.rs`),
+   - Volterra-series small-signal `.DISTO` (`tf_sens_disto.rs`).
+
+---
+
+## 2. Candidate Compact-Model Surfaces
+
+| Option | Mechanism | Default-build safety | PDK / vendor coverage | Maintenance & perf |
+| :--- | :--- | :--- | :--- | :--- |
+| **A. Dynamic OSDI 0.5 `.osdi` (`dlopen`)** | Load OpenVAF-compiled shared objects via C ABI at runtime | Fails default-build invariant (`unsafe` FFI + `dlopen`) | Broadest (any Verilog-A compiled by OpenVAF) | High FFI & ABI-versioning overhead; requires explicit `--trust-osdi` opt-in |
+| **B. Static C-ABI OSDI 0.5 linked in** | Link pre-compiled C/LLVM static libraries (`psp103.a`, `bsimcmg.a`) | Violates pure-Rust default build; cross-compilation matrix fragility | Good for fixed CMC list | Hard to audit; breaks `cargo package` / pure-Rust CI |
+| **C. Pure-Rust `CompactModel` trait + optional out-of-tree `electra-osdi` host crate** | (1) Native Rust CMC models implementing a public `CompactModel` trait in `electra-circuit`; (2) Optional separate crate/feature (`electra-osdi`, outside default workspace build) bridging OSDI 0.5 `OsdiDescriptor` into `CompactModel` behind an explicit trust gate | **100% pure Rust & zero `dlopen` in default build** | Native CMC models in-tree + arbitrary OpenVAF `.osdi` plugins via opt-in bridge | Clean separation of concerns; zero cost to default builds |
+
+### Decision: **Option C (Two-Tier Surface)**
+
+1. **Tier 1 (Default build, pure Rust)**: Promote the internal `analysis::mna::nonlinear::device::Model<N>` contract into a documented, versioned pure-Rust compact-model surface (`CompactModel`) supporting:
+   - Compiled-in pure-Rust models (`DiodeModel`, `Bipolar`, Level-1 `Mosfet`, `EkvMosfet`, `PowerMosfet` / `VDMOS`, and upcoming CMC models such as `Psp103`),
+   - Static ahead-of-time Rust code generation from Verilog-A / OpenVAF MIR (aligning with `#178`), yielding safe, inlinable, SIMD-friendly Rust code with zero `unsafe` FFI.
+2. **Tier 2 (Opt-in plugin bridge, outside default build)**: An optional companion crate (`electra-osdi`, gated behind an explicit `unsafe` trust constructor `OsdiLibrary::load_trusted(path)`) implementing `CompactModel` over the OSDI 0.5 C descriptor (`OsdiDescriptor` v0.5: `setup_model`, `setup_instance`, `eval`, `load_resist`, `load_react`, `load_noise`, `load_spice_rhs_tran`). This allows PDK users to load vendor `.osdi` binaries without compromising Electra's pure-Rust default guarantee.
+
+---
+
+## 3. Mandatory Solver Contracts for Any Compact Model
+
+To join all Electra analyses without silent accuracy loss or solver instability, every compact model (native Rust or OSDI-bridged) must satisfy six contracts:
+
+### 3.1 Resistive Load Contract (`load(v) -> Option<Load<N>>`)
+- Inputs: terminal voltage vector `v: [f64; N]` (including internal collapsed/uncollapsed nodes such as `d'`, `s'`, `g'`, `b'`).
+- Outputs: terminal currents `i[r]` (passive sign convention: positive current enters terminal `r`, satisfying KCL `sum_r i[r] == 0`) and exact analytical conductance Jacobian `slope[r][c] = d(i[r])/d(v[c])` (row sums and column sums zero when floating).
+- Must return `None` on non-finite intermediate values so Newton damping can halve the step cleanly.
+- Must respect `GMIN` shunting (`shunted(v, leakage)`) across blocking junctions.
+
+### 3.2 Charge-Conserving Reactive Contract (`stored(v) -> Option<Stored<N>>`)
+- Outputs: terminal charges `charge[r]` (`sum_r charge[r] == 0`), exact analytical capacitance Jacobian `slope[r][c] = d(charge[r])/d(v[c])`, and floating-point rounding floor `grain[r]` for TR-BDF2 local truncation error control.
+- **Charge conservation is mandatory**: Electra's TR-BDF2 integrator (`tran.rs`) integrates terminal charges `Q(v)` directly rather than `C(v) dV/dt`. OSDI 0.5 models expose `eval(..., CALC_REACT_LIM_RHS | CALC_REACT_JACOBIAN)` which directly provides `Q` and `dQ/dV`, mapping cleanly onto `Stored<N>`.
+- Models with `uncharged` capacitance parameters must be flagged explicitly (matching `NonlinearDeck::charged()`), failing closed for `.tran` and `.ac` rather than silently dropping reactance.
+
+### 3.3 Initialization & Voltage-Limiting Contract (`start()`, `limit(new, old)`, `runaway_junction`)
+- `start()` provides a safe initial terminal bias vector (avoiding zero-division or exponential overflow at Newton iteration 0).
+- `limit(new, old)` applies SPICE-compatible junction/channel limiting (`pnjlim`, `fetlim`) during Newton iterations. For OSDI 0.5, this maps to `EVAL_RET_FLAG_LIM` and `state` vectors managed by the host.
+- `runaway_junction(v)` flags zero-`RS` forward-biased junctions exceeding numerical clamping limits.
+
+### 3.4 Temperature & Physical Constants Contract
+- Every model accepts `ThermodynamicTemperature` (ambient `T` and model reference `TNOM`, default `300.15 K = 27 °C`).
+- `electra-circuit` uses CODATA 2018 constants via `aequitas`; ngspice-42..47 oracle comparisons reconcile `k/q` via the documented temperature scaling factor in `tests/ngspice/mod.rs` and `tests/ngspice_conformance.rs`.
+
+### 3.5 Noise Contract (`NoiseGenerator`)
+- Models expose bias-dependent spectral density contributors at the converged DC operating point:
+  - White thermal & shot noise (`4 k T g`, `2 q |I|`) between terminal pairs `(a, b)`,
+  - Flicker (`1/f`) noise parameters `(KF, AF)` scaled by device geometry (`W`, `L`, `C_ox`),
+  - Correlated noise pairs (supported by OSDI 0.5 `noise_sources` table) via complex cross-correlation stamping into the adjoint noise solver (`noise.rs`).
+
+### 3.6 Smoothness Contract for HB, PSS, and `.DISTO`
+- Harmonic Balance (`hb.rs`) and Volterra-series `.DISTO` (`tf_sens_disto.rs`) require continuous first derivatives `C^1` (for HB/PSS) and smooth second/third derivatives `C^3` around the DC operating point (for Volterra `HD2`/`HD3`/`DIM3`).
+- Models with discontinuous regime switches (such as Level-1 Shichman-Hodges at `V_gs = V_th` or `V_ds = V_dsat`) are acceptable for DC/AC/transient, whereas RF/analog CMC targets must be `C^\infty` across all operating regions.
+
+---
+
+## 4. Phased Delivery Plan & First Model Target
+
+### Phase 1 (Completed / Immediate)
+1. **Evaluation & contracts documented** (this document).
+2. **Conformance harness landed** (`crates/electra-circuit/tests/ngspice_conformance.rs`, `#176`): enforces the 2% relative / `1e-12` absolute pointwise bar against committed ngspice `.dat` oracles with explicit `ExpectedUnsupported` contracts.
+3. **Near-term deck unlock (`VDMOS` `.model` bridge)**: `PowerMosfet` (`crates/electra-circuit/src/semiconductor/power.rs`) is already implemented and tested in Rust; wiring `.model ... VDMOS(...)` into `netlist/model.rs` and `netlist/nonlinear.rs` immediately unlocks 6 existing ngspice oracle decks (`clamp.cir`, `half-bridge.cir`, `source.cir`, `power-mosfet.cir`, `gate-charge.cir`, `reverse-channel.cir`).
+
+### Phase 2 (First CMC Target: **PSP 103**)
+- **Chosen first CMC model**: **PSP 103** (surface-potential compact MOSFET, Si2 CMC standard).
+  - **Why PSP 103 over BSIM4 / BSIM-CMG for Increment 1**:
+    1. **Board & RF relevance**: PSP 103 covers planar CMOS / RF / analog circuits cleanly, with exact surface-potential symmetry at `V_ds = 0` (critical for passive mixers, switches, and Volterra `.DISTO` / HB intermodulation tests where BSIM3/BSIM4 show `V_ds = 0` derivative kinks).
+    2. **Charge conservation & noise**: Exact Ward-Dutton charge partitioning (`Q_g`, `Q_d`, `Q_s`, `Q_b`) and physics-based induced gate noise align directly with Electra's TR-BDF2 and adjoint noise solvers.
+    3. **Pure-Rust implementation path**: PSP 103's core surface-potential solver (`sp_s`, `sp_d`) is compact, algebraic, and well-suited to pure-Rust implementation (`crates/electra-circuit/src/semiconductor/psp103.rs`) with `aequitas` parameter types, before adding the optional out-of-tree `electra-osdi` bridge for arbitrary vendor `.osdi` binaries.
+- **Acceptance case**: An ngspice-47 reference deck (PSP 103 inverter + common-source amplifier) exercised through DC transfer, small-signal AC, and TR-BDF2 transient in `tests/ngspice_conformance.rs`, matching ngspice-47 within the established 2% relative / `1e-12` absolute pointwise tolerance bar.
