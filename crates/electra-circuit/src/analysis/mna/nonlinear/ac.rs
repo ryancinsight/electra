@@ -150,13 +150,20 @@ fn stamp_behaviorals(
 }
 
 /// Equations of one circuit at changing frequencies.
-struct Work {
+pub(super) struct Work {
     matrix: Pattern,
     factor: Option<Replay>,
-    rhs: Vec<f64>,
+    pub(super) rhs: Vec<f64>,
     residual: Vec<f64>,
     scale: Vec<f64>,
     step: Vec<f64>,
+}
+
+/// Frequency-evaluated distributed/tabulated element data paired with the factored matrix.
+pub(super) struct FactoredAt {
+    pub(super) angular: f64,
+    pub(super) tline_ports: Vec<electra_ac::interconnect::TwoPort>,
+    pub(super) nport_s: Vec<Vec<Complex64>>,
 }
 
 impl<'c, 'm> SmallSignal<'c, 'm> {
@@ -485,7 +492,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         points.map(|f| self.at(&mut work, f)).collect()
     }
 
-    fn work(&self) -> Result<Work, MnaError> {
+    pub(super) fn work(&self) -> Result<Work, MnaError> {
         let order = 2 * (self.units[0].len() - 1);
         let matrix = Pattern::new(order, |add| {
             for (row, column) in self.stamps.iter().map(Stamp::place) {
@@ -559,11 +566,11 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         })
     }
 
-    fn at(
+    pub(super) fn factor_at(
         &self,
         work: &mut Work,
         frequency: Frequency,
-    ) -> Result<SmallSignalPoint<'_>, NonlinearError> {
+    ) -> Result<FactoredAt, NonlinearError> {
         let angular = AngularFrequency::from_frequency(frequency).into_base();
         if !(angular.is_finite() && angular >= 0.) {
             return Err(MnaError::InvalidOptions.into());
@@ -649,10 +656,28 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         {
             work.factor = Some(Replay::new(&work.matrix)?);
         }
+        Ok(FactoredAt {
+            angular,
+            tline_ports,
+            nport_s,
+        })
+    }
+
+    pub(super) fn solve_rhs(
+        &self,
+        work: &mut Work,
+        factored: &FactoredAt,
+    ) -> Result<(Vec<Complex64>, [f64; 2]), MnaError> {
         let mut x = vec![0.; work.rhs.len()];
         let mut checked = Err(MnaError::RankDeficient);
         for _ in 0..=REFINEMENTS {
-            checked = self.check(work, angular, &tline_ports, &nport_s, &x);
+            checked = self.check(
+                work,
+                factored.angular,
+                &factored.tline_ports,
+                &factored.nport_s,
+                &x,
+            );
             if checked.is_ok() {
                 break;
             }
@@ -663,16 +688,28 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 *x += step;
             }
         }
-        let [amperes, volts] = checked?;
+        let residuals = checked?;
         let pairs = x.chunks_exact(2).zip(&self.units[0][1..]);
-        let solution = pairs.map(|(z, unit)| Complex64::new(z[0], z[1]) * *unit);
+        let solution = std::iter::once(ZERO)
+            .chain(pairs.map(|(z, unit)| Complex64::new(z[0], z[1]) * *unit))
+            .collect();
+        Ok((solution, residuals))
+    }
+
+    fn at(
+        &self,
+        work: &mut Work,
+        frequency: Frequency,
+    ) -> Result<SmallSignalPoint<'_>, NonlinearError> {
+        let factored = self.factor_at(work, frequency)?;
+        let (solution, [amperes, volts]) = self.solve_rhs(work, &factored)?;
         Ok(SmallSignalPoint {
             nodes: &self.net.net.circuit,
             branches: &self.branches,
             sources: &self.sources,
             first: self.nodes,
             frequency,
-            solution: std::iter::once(ZERO).chain(solution).collect(),
+            solution,
             residual_amperes: ElectricCurrent::from_base(amperes),
             residual_volts: ElectricPotential::from_base(volts),
         })

@@ -134,8 +134,17 @@ impl<'a> SourceLevel<'a> {
     }
 }
 
+/// RF port attributes (`portnum`, `z0`) parsed from an independent voltage source card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PortAttr {
+    /// 1-based port number (`portnum`).
+    pub number: usize,
+    /// Reference impedance in ohms (`z0`, default `50.0`).
+    pub z0: f64,
+}
+
 /// Excitation of an independent source:
-/// `[[DC] value] [SIN|PULSE|PWL(...)] [AC magnitude [degrees]] [DISTOF1 [mag [deg]]] [DISTOF2 [mag [deg]]]`.
+/// `[[DC] value] [SIN|PULSE|PWL(...)] [AC magnitude [degrees]] [DISTOF1 [mag [deg]]] [DISTOF2 [mag [deg]]] [portnum N [z0 R]]`.
 pub(super) struct Source<'a> {
     /// Unread constant value.
     pub level: Option<SourceLevel<'a>>,
@@ -147,14 +156,67 @@ pub(super) struct Source<'a> {
     pub distof2: Option<(f64, f64)>,
     /// Transient waveform specification.
     pub waveform: Option<Waveform>,
+    /// Optional RF port attributes (`portnum`, `z0`) for `.sp` analysis.
+    pub port: Option<PortAttr>,
+}
+
+/// Parse a `key=value` prefix case-insensitively.
+fn strip_eq_key<'a>(word: &'a str, key: &str) -> Option<&'a str> {
+    let (lhs, rhs) = word.split_once('=')?;
+    lhs.eq_ignore_ascii_case(key).then_some(rhs)
+}
+
+/// Remove `portnum` and `z0`/`zo` clauses from source tokens while preserving DC/AC/waveform fields.
+pub(super) fn strip_port_tokens<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    while at < tokens.len() {
+        let word = tokens[at];
+        if strip_eq_key(word, "portnum").is_some()
+            || strip_eq_key(word, "z0").is_some()
+            || strip_eq_key(word, "zo").is_some()
+        {
+            at += 1;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("portnum") {
+            at = (at + 2).min(tokens.len());
+            continue;
+        }
+        if word.eq_ignore_ascii_case("z0") || word.eq_ignore_ascii_case("zo") {
+            at += 1;
+            if let Some(&val) = tokens.get(at) {
+                at += 1;
+                if parse_plain_number(val).is_some()
+                    && tokens.get(at).is_some_and(|u| is_unit_token(u))
+                {
+                    at += 1;
+                }
+            }
+            continue;
+        }
+        kept.push(word);
+        at += 1;
+    }
+    kept
 }
 
 impl<'a> Source<'a> {
+    fn is_port_keyword(word: &str) -> bool {
+        word.eq_ignore_ascii_case("portnum")
+            || word.eq_ignore_ascii_case("z0")
+            || word.eq_ignore_ascii_case("zo")
+            || strip_eq_key(word, "portnum").is_some()
+            || strip_eq_key(word, "z0").is_some()
+            || strip_eq_key(word, "zo").is_some()
+    }
+
     fn is_source_keyword(word: &str) -> bool {
         word.eq_ignore_ascii_case("AC")
             || word.eq_ignore_ascii_case("DC")
             || word.eq_ignore_ascii_case("DISTOF1")
             || word.eq_ignore_ascii_case("DISTOF2")
+            || Self::is_port_keyword(word)
             || opens(word)
     }
 
@@ -165,10 +227,80 @@ impl<'a> Source<'a> {
             distof1: None,
             distof2: None,
             waveform: None,
+            port: None,
         };
+        let mut port_num: Option<usize> = None;
+        let mut port_z0: Option<f64> = None;
         let mut at = 0;
         while at < tokens.len() {
             let word = tokens[at];
+            if word.eq_ignore_ascii_case("portnum") || strip_eq_key(word, "portnum").is_some() {
+                if unit != Unit::Volt {
+                    return Err("portnum is only supported on voltage sources".into());
+                }
+                let raw = if let Some(rhs) = strip_eq_key(word, "portnum") {
+                    at += 1;
+                    rhs
+                } else {
+                    at += 1;
+                    *tokens
+                        .get(at)
+                        .ok_or("expected a positive integer after portnum")
+                        .inspect(|_| at += 1)?
+                };
+                if raw.is_empty() {
+                    return Err("expected a positive integer after portnum".into());
+                }
+                let num = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("portnum must be a positive integer, got '{raw}'"))?;
+                if port_num.replace(num).is_some() {
+                    return Err("duplicate portnum".into());
+                }
+                continue;
+            }
+            if word.eq_ignore_ascii_case("z0")
+                || word.eq_ignore_ascii_case("zo")
+                || strip_eq_key(word, "z0").is_some()
+                || strip_eq_key(word, "zo").is_some()
+            {
+                if unit != Unit::Volt {
+                    return Err("z0 is only supported on voltage sources".into());
+                }
+                let z0 = if let Some(rhs) =
+                    strip_eq_key(word, "z0").or_else(|| strip_eq_key(word, "zo"))
+                {
+                    at += 1;
+                    if rhs.is_empty() {
+                        return Err("expected a positive resistance after z0".into());
+                    }
+                    Unit::Ohm.number(rhs)?
+                } else {
+                    at += 1;
+                    let val_tok = *tokens
+                        .get(at)
+                        .ok_or("expected a positive resistance after z0")?;
+                    if parse_plain_number(val_tok).is_some()
+                        && tokens.get(at + 1).is_some_and(|u| is_unit_token(u))
+                    {
+                        let unit_tok = tokens[at + 1];
+                        at += 2;
+                        Unit::Ohm.number_spaced(val_tok, unit_tok)?
+                    } else {
+                        at += 1;
+                        Unit::Ohm.number(val_tok)?
+                    }
+                };
+                if !(z0.is_finite() && z0 > 0.) {
+                    return Err("z0 must be finite and positive".into());
+                }
+                if port_z0.replace(z0).is_some() {
+                    return Err("duplicate z0".into());
+                }
+                continue;
+            }
             if word.eq_ignore_ascii_case("AC") {
                 at += 1;
                 let size_tok = *tokens.get(at).ok_or("expected a magnitude after AC")?;
@@ -254,6 +386,7 @@ impl<'a> Source<'a> {
                 if next.eq_ignore_ascii_case("AC")
                     || next.eq_ignore_ascii_case("DISTOF1")
                     || next.eq_ignore_ascii_case("DISTOF2")
+                    || Self::is_port_keyword(next)
                 {
                     return Err("expected a value after DC".into());
                 }
@@ -280,6 +413,8 @@ impl<'a> Source<'a> {
                 && source.distof1.is_none()
                 && source.distof2.is_none()
                 && source.waveform.is_none()
+                && port_num.is_none()
+                && port_z0.is_none()
             {
                 let level = if parse_plain_number(word).is_some()
                     && tokens.get(at + 1).is_some_and(|u| is_unit_token(u))
@@ -296,13 +431,24 @@ impl<'a> Source<'a> {
                 return Err(format!("unexpected field '{word}'"));
             }
         }
+        if let Some(number) = port_num {
+            source.port = Some(PortAttr {
+                number,
+                z0: port_z0.unwrap_or(50.0),
+            });
+        } else if port_z0.is_some() {
+            return Err("z0 requires portnum on a voltage source".into());
+        }
         if source.level.is_none()
             && source.phasor.is_none()
             && source.distof1.is_none()
             && source.distof2.is_none()
             && source.waveform.is_none()
+            && source.port.is_none()
         {
-            return Err("expected [DC] value, waveform or AC magnitude [degrees]".into());
+            return Err(
+                "expected [DC] value, waveform, AC magnitude [degrees], or portnum N [z0 R]".into(),
+            );
         }
         Ok(source)
     }

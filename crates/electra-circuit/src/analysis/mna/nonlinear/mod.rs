@@ -31,6 +31,7 @@ mod nport;
 pub mod pnoise;
 mod pz;
 mod solve;
+mod sp;
 mod sweep;
 mod tf_sens_disto;
 mod tline;
@@ -54,6 +55,7 @@ pub use pnoise::{
     PnoisePoint, isf_phase_noise, leeson_phase_noise, solve_pnoise_conversion_matrix,
 };
 pub use pz::{DcGain, PoleZeroResult, PoleZeroSpec};
+pub use sp::{RfPort, SParameterPoint, SParameterResult};
 pub use sweep::{NonlinearSample, NonlinearSweep};
 pub use tf_sens_disto::{
     AcSensitivityEntry, AcSensitivityPoint, DcSensitivityEntry, DcSensitivityResult, DistoPoint,
