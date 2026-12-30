@@ -13,10 +13,21 @@
 
 use super::NonlinearError;
 use crate::{Capacitance, ElectricConductance, ElectricalImpedance, Inductance, Time};
+use aequitas::systems::si::quantities::Length;
 use electra_ac::interconnect::{Line, TwoPort};
 use electra_ac::vector_fit::{RationalModel, VectorFitOptions, fit_rational};
 use electra_ac::{Complex64, Frequency};
 use std::f64::consts::TAU;
+use std::ops::Div;
+
+/// Series resistance per unit length (`Ω/m`).
+pub type ResistancePerLength = <ElectricalImpedance as Div<Length>>::Output;
+/// Series inductance per unit length (`H/m`).
+pub type InductancePerLength = <Inductance as Div<Length>>::Output;
+/// Shunt conductance per unit length (`S/m`).
+pub type ConductancePerLength = <ElectricConductance as Div<Length>>::Output;
+/// Shunt capacitance per unit length (`F/m`).
+pub type CapacitancePerLength = <Capacitance as Div<Length>>::Output;
 
 /// Parameters of a lossless two-port transmission line (`T` card).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,43 +94,56 @@ impl LosslessLineSpec {
 }
 
 /// Parameters of a uniform lossy RLGC transmission line (`O` card / `.model ... LTRA`).
+///
+/// ```compile_fail
+/// use aequitas::systems::si::quantities::Length;
+/// use electra_circuit::nonlinear::{
+///     CapacitancePerLength, ConductancePerLength, InductancePerLength, LossyLineSpec,
+///     ResistancePerLength,
+/// };
+/// // Swapping R' and L' fails at compile time.
+/// let _ = LossyLineSpec::new(
+///     InductancePerLength::from_base(250e-9),
+///     ResistancePerLength::from_base(1.0),
+///     ConductancePerLength::from_base(0.0),
+///     CapacitancePerLength::from_base(100e-12),
+///     Length::from_base(1.0),
+/// );
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LossyLineSpec {
-    /// Series resistance per unit length (`Ohm / m`, `>= 0`).
-    pub r_per_length: f64,
-    /// Series inductance per unit length (`H / m`, `> 0`).
-    pub l_per_length: f64,
-    /// Shunt conductance per unit length (`S / m`, `>= 0`).
-    pub g_per_length: f64,
-    /// Shunt capacitance per unit length (`F / m`, `> 0`).
-    pub c_per_length: f64,
-    /// Physical length (`m`, `> 0`).
-    pub length: f64,
+    /// Series resistance per unit length (`>= 0`).
+    pub r_per_length: ResistancePerLength,
+    /// Series inductance per unit length (`> 0`).
+    pub l_per_length: InductancePerLength,
+    /// Shunt conductance per unit length (`>= 0`).
+    pub g_per_length: ConductancePerLength,
+    /// Shunt capacitance per unit length (`> 0`).
+    pub c_per_length: CapacitancePerLength,
+    /// Physical length (`> 0`).
+    pub length: Length,
 }
 
 impl LossyLineSpec {
     /// Construct a validated uniform RLGC line specification.
     pub fn new(
-        r_per_length: f64,
-        l_per_length: f64,
-        g_per_length: f64,
-        c_per_length: f64,
-        length: f64,
+        r_per_length: ResistancePerLength,
+        l_per_length: InductancePerLength,
+        g_per_length: ConductancePerLength,
+        c_per_length: CapacitancePerLength,
+        length: Length,
     ) -> Result<Self, NonlinearError> {
-        if !([
-            r_per_length,
-            l_per_length,
-            g_per_length,
-            c_per_length,
-            length,
-        ]
-        .iter()
-        .all(|v| v.is_finite())
-            && r_per_length >= 0.0
-            && g_per_length >= 0.0
-            && l_per_length > 0.0
-            && c_per_length > 0.0
-            && length > 0.0)
+        let r = r_per_length.into_base();
+        let l = l_per_length.into_base();
+        let g = g_per_length.into_base();
+        let c = c_per_length.into_base();
+        let len = length.into_base();
+        if !([r, l, g, c, len].iter().all(|v| v.is_finite())
+            && r >= 0.0
+            && g >= 0.0
+            && l > 0.0
+            && c > 0.0
+            && len > 0.0)
         {
             return Err(NonlinearError::Source(
                 "lossy transmission line requires finite R>=0, G>=0, L>0, C>0, LEN>0".into(),
@@ -149,11 +173,12 @@ impl LossyLineSpec {
     }
 
     fn try_line(self) -> Option<Line> {
+        let len = self.length.into_base();
         Line::new(
-            ElectricalImpedance::from_base(self.r_per_length * self.length),
-            Inductance::from_base(self.l_per_length * self.length),
-            ElectricConductance::from_base(self.g_per_length * self.length),
-            Capacitance::from_base(self.c_per_length * self.length),
+            ElectricalImpedance::from_base(self.r_per_length.into_base() * len),
+            Inductance::from_base(self.l_per_length.into_base() * len),
+            ElectricConductance::from_base(self.g_per_length.into_base() * len),
+            Capacitance::from_base(self.c_per_length.into_base() * len),
         )
     }
 
@@ -173,7 +198,9 @@ impl LossyLineSpec {
     /// High-frequency characteristic impedance `sqrt(L' / C')`.
     #[must_use]
     pub fn high_freq_impedance(self) -> ElectricalImpedance {
-        ElectricalImpedance::from_base(self.l_per_length.sqrt() / self.c_per_length.sqrt())
+        ElectricalImpedance::from_base(
+            self.l_per_length.into_base().sqrt() / self.c_per_length.into_base().sqrt(),
+        )
     }
 }
 
@@ -196,37 +223,44 @@ impl TransmissionLine {
         }
     }
 
-    /// Reference impedance (`Z0` for lossless, `sqrt(L'/C')` for lossy) in Ohms.
+    /// Reference impedance (`Z0` for lossless, `sqrt(L'/C')` for lossy).
     #[must_use]
-    pub fn reference_impedance_ohm(self) -> f64 {
+    pub fn reference_impedance(self) -> ElectricalImpedance {
         match self {
-            Self::Lossless(s) => s.impedance.into_base(),
-            Self::Lossy(s) => s.high_freq_impedance().into_base(),
+            Self::Lossless(s) => s.impedance,
+            Self::Lossy(s) => s.high_freq_impedance(),
         }
     }
 
-    /// High-frequency one-way flight time `TD` in seconds.
+    /// High-frequency one-way flight time `TD`.
     #[must_use]
-    pub fn flight_time_s(self) -> f64 {
+    pub fn flight_time(self) -> Time {
         match self {
-            Self::Lossless(s) => s.delay.into_base(),
-            Self::Lossy(s) => s.flight_time().into_base(),
+            Self::Lossless(s) => s.delay,
+            Self::Lossy(s) => s.flight_time(),
         }
     }
 
     /// Total integrated DC series resistance and shunt conductance `(R_tot, G_tot)`.
     #[must_use]
-    pub fn dc_totals(self) -> (f64, f64) {
+    pub fn dc_totals(self) -> (ElectricalImpedance, ElectricConductance) {
         match self {
-            Self::Lossless(_) => (0.0, 0.0),
-            Self::Lossy(s) => (s.r_per_length * s.length, s.g_per_length * s.length),
+            Self::Lossless(_) => (
+                ElectricalImpedance::default(),
+                ElectricConductance::default(),
+            ),
+            Self::Lossy(s) => (
+                ElectricalImpedance::from_base(s.r_per_length.into_base() * s.length.into_base()),
+                ElectricConductance::from_base(s.g_per_length.into_base() * s.length.into_base()),
+            ),
         }
     }
 
     /// Exact DC Pi equivalent `(r_series, g_shunt)` of the uniform line.
     #[must_use]
     pub(crate) fn dc_pi(self) -> (f64, f64) {
-        let (r_tot, g_tot) = self.dc_totals();
+        let (r_qty, g_qty) = self.dc_totals();
+        let (r_tot, g_tot) = (r_qty.into_base(), g_qty.into_base());
         let gamma = r_tot.sqrt() * g_tot.sqrt();
         let r_series = if gamma > 1e-12 {
             let factor = gamma.sinh() / gamma;
@@ -247,21 +281,21 @@ impl TransmissionLine {
     }
 
     /// Exact power-wave scattering [`TwoPort`] at `frequency` (including `f = 0`)
-    /// with reference impedance `self.reference_impedance_ohm()`.
+    /// with reference impedance `self.reference_impedance()`.
     #[must_use]
     pub(crate) fn ac_two_port(self, frequency: Frequency) -> Option<TwoPort> {
-        let z0 = self.reference_impedance_ohm();
+        let z0_qty = self.reference_impedance();
+        let z0 = z0_qty.into_base();
         let f = frequency.into_base();
         if !f.is_finite() || f < 0.0 || !z0.is_finite() || z0 <= 0.0 {
             return None;
         }
         if f > 0.0 {
-            return self
-                .to_line()
-                .at(frequency, ElectricalImpedance::from_base(z0));
+            return self.to_line().at(frequency, z0_qty);
         }
         // Exact DC limit (overflow-free hyperbolic form matching `Line::at`).
-        let (r_tot, g_tot) = self.dc_totals();
+        let (r_qty, g_qty) = self.dc_totals();
+        let (r_tot, g_tot) = (r_qty.into_base(), g_qty.into_base());
         let gamma = r_tot.sqrt() * g_tot.sqrt();
         let (s11, s21) = if gamma == 0.0 {
             if r_tot == 0.0 && g_tot == 0.0 {
@@ -723,8 +757,8 @@ impl LineCompanion {
         let v1_dc = dc_volts[n1p] - dc_volts[n1n];
         let v2_dc = dc_volts[n2p] - dc_volts[n2n];
         let [i1_dc, i2_dc] = placed.dc_port_currents(dc_volts, dc_amperes);
-        let delay = placed.spec.flight_time_s();
-        let z_inf = placed.spec.reference_impedance_ohm();
+        let delay = placed.spec.flight_time().into_base();
+        let z_inf = placed.spec.reference_impedance().into_base();
         let y0 = 1.0 / z_inf;
 
         let (mut s11_proto, mut s21_proto) = match placed.spec {
@@ -732,10 +766,11 @@ impl LineCompanion {
                 (RationalFilter::constant(0.0), RationalFilter::constant(1.0))
             }
             TransmissionLine::Lossy(s) => {
-                let r_tot = s.r_per_length * s.length;
-                let l_tot = s.l_per_length * s.length;
-                let g_tot = s.g_per_length * s.length;
-                let c_tot = s.c_per_length * s.length;
+                let len = s.length.into_base();
+                let r_tot = s.r_per_length.into_base() * len;
+                let l_tot = s.l_per_length.into_base() * len;
+                let g_tot = s.g_per_length.into_base() * len;
+                let c_tot = s.c_per_length.into_base() * len;
                 if r_tot == 0.0 && g_tot == 0.0 {
                     (RationalFilter::constant(0.0), RationalFilter::constant(1.0))
                 } else if (r_tot / l_tot - g_tot / c_tot).abs()
@@ -1031,7 +1066,14 @@ mod tests {
 
     #[test]
     fn r8_2_dc_pi_and_ac_zero_hz_do_not_overflow_at_extreme_loss() {
-        let spec = LossyLineSpec::new(1e100, 1e-6, 1e100, 1e-10, 1e60).unwrap();
+        let spec = LossyLineSpec::new(
+            ResistancePerLength::from_base(1e100),
+            InductancePerLength::from_base(1e-6),
+            ConductancePerLength::from_base(1e100),
+            CapacitancePerLength::from_base(1e-10),
+            Length::from_base(1e60),
+        )
+        .unwrap();
         let line = TransmissionLine::Lossy(spec);
         let (r_series, g_shunt) = line.dc_pi();
         assert!(

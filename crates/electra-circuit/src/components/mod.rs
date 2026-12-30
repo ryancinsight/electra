@@ -35,8 +35,8 @@ pub use diode_thyristor::{
     Thyristor, ThyristorKind, TunnelDiode, TvsDiode,
 };
 pub use electromechanical::{
-    DcMotor, ElectromechanicalRelay, FrequencyReferenceKind, FrequencyStability, Fuse,
-    GasDischargeTube, HallSensor, ImageSensorPixel, InductionMotor, PptcPolyfuse,
+    DcMotor, ElectromechanicalRelay, ForcePerCurrent, FrequencyReferenceKind, FrequencyStability,
+    Fuse, GasDischargeTube, HallSensor, ImageSensorPixel, InductionMotor, PptcPolyfuse,
     PyroelectricSensor, QuartzCrystal, RtdSensor, SolidStateRelay, StepperMotor, Thermocouple,
     ThermocoupleType, VoiceCoilActuator,
 };

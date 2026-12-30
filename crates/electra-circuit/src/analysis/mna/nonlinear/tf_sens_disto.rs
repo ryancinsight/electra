@@ -13,7 +13,7 @@ use super::error::NonlinearError;
 use super::{MnaError, NewtonOptions};
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
-use crate::{ElectricConductance, ElectricalImpedance, Element};
+use crate::{Dimensionless, ElectricConductance, ElectricPotential, ElectricalImpedance, Element};
 
 const ZERO: Complex64 = Complex64::new(0.0, 0.0);
 
@@ -80,11 +80,69 @@ pub struct TransferFunctionSpec {
     pub input_source: String,
 }
 
+/// Small-signal DC transfer ratio of [`TransferFunctionResult`], typed by input/output kind.
+///
+/// ```compile_fail
+/// use electra_circuit::{Dimensionless, ElectricalImpedance};
+/// use electra_circuit::nonlinear::TransferFunction;
+/// let tf = TransferFunction::VoltageGain(Dimensionless::from_base(2.0));
+/// let _: ElectricalImpedance = tf.voltage_gain().unwrap();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransferFunction {
+    /// Dimensionless voltage-to-voltage gain (`V/V`): voltage output for a voltage source input.
+    VoltageGain(Dimensionless),
+    /// Dimensionless current-to-current gain (`A/A`): current output for a current source input.
+    CurrentGain(Dimensionless),
+    /// Transimpedance (`V/A` = `Ω`): voltage output for a current source input.
+    Transimpedance(ElectricalImpedance),
+    /// Transadmittance (`A/V` = `S`): current output for a voltage source input.
+    Transadmittance(ElectricConductance),
+}
+
+impl TransferFunction {
+    /// Dimensionless voltage gain when output is a voltage and input is a voltage source.
+    #[must_use]
+    pub fn voltage_gain(self) -> Option<Dimensionless> {
+        match self {
+            Self::VoltageGain(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Dimensionless current gain when output is a current and input is a current source.
+    #[must_use]
+    pub fn current_gain(self) -> Option<Dimensionless> {
+        match self {
+            Self::CurrentGain(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Transimpedance when output is a voltage and input is a current source.
+    #[must_use]
+    pub fn transimpedance(self) -> Option<ElectricalImpedance> {
+        match self {
+            Self::Transimpedance(z) => Some(z),
+            _ => None,
+        }
+    }
+
+    /// Transadmittance when output is a current and input is a voltage source.
+    #[must_use]
+    pub fn transadmittance(self) -> Option<ElectricConductance> {
+        match self {
+            Self::Transadmittance(y) => Some(y),
+            _ => None,
+        }
+    }
+}
+
 /// Result of a small-signal DC transfer function analysis (`.TF`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransferFunctionResult {
-    /// Small-signal DC transfer ratio `d(outvar) / d(insrc)` (in `V/V`, `Ω`, `S`, or `A/A`).
-    pub transfer_function: f64,
+    /// Small-signal DC transfer ratio `d(outvar) / d(insrc)`, typed by input/output kind.
+    pub transfer_function: TransferFunction,
     /// Small-signal DC input resistance seen at `insrc` (`∞` for an open-circuit input).
     pub input_resistance: ElectricalImpedance,
     /// Small-signal DC output resistance seen at `outvar` (`∞` for an ideal current output).
@@ -175,21 +233,24 @@ pub struct DistoPoint {
     /// Secondary tone frequency `f2 = f2_over_f1 * f1` when two-tone mode is enabled.
     pub f2: Option<Frequency>,
     /// Linear fundamental (`f1`) node voltage phasors.
-    pub fundamental: Vec<(String, Complex64)>,
+    pub fundamental: Vec<(String, ElectricPotential<Complex64>)>,
     /// 2nd-harmonic (`2 * f1`) node voltage phasors (`HD2`).
-    pub hd2: Vec<(String, Complex64)>,
+    pub hd2: Vec<(String, ElectricPotential<Complex64>)>,
     /// 3rd-harmonic (`3 * f1`) node voltage phasors (`HD3`).
-    pub hd3: Vec<(String, Complex64)>,
+    pub hd3: Vec<(String, ElectricPotential<Complex64>)>,
     /// Sum-frequency (`f1 + f2`) 2nd-order intermodulation phasors (`SIM2`), in two-tone mode.
-    pub sim2: Option<Vec<(String, Complex64)>>,
+    pub sim2: Option<Vec<(String, ElectricPotential<Complex64>)>>,
     /// Difference-frequency (`f1 - f2`) 2nd-order intermodulation phasors (`DIM2`), in two-tone mode.
-    pub dim2: Option<Vec<(String, Complex64)>>,
+    pub dim2: Option<Vec<(String, ElectricPotential<Complex64>)>>,
     /// 3rd-order intermodulation (`2 * f1 - f2`) phasors (`DIM3`), in two-tone mode.
-    pub dim3: Option<Vec<(String, Complex64)>>,
+    pub dim3: Option<Vec<(String, ElectricPotential<Complex64>)>>,
 }
 
 impl DistoPoint {
-    fn find_node(list: &[(String, Complex64)], name: &str) -> Option<Complex64> {
+    fn find_node(
+        list: &[(String, ElectricPotential<Complex64>)],
+        name: &str,
+    ) -> Option<ElectricPotential<Complex64>> {
         list.iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| *v)
@@ -197,25 +258,25 @@ impl DistoPoint {
 
     /// Fundamental (`f1`) voltage phasor at `node`.
     #[must_use]
-    pub fn fundamental_node(&self, node: &str) -> Option<Complex64> {
+    pub fn fundamental_node(&self, node: &str) -> Option<ElectricPotential<Complex64>> {
         Self::find_node(&self.fundamental, node)
     }
 
     /// 2nd-harmonic (`2 * f1`) voltage phasor at `node`.
     #[must_use]
-    pub fn hd2_node(&self, node: &str) -> Option<Complex64> {
+    pub fn hd2_node(&self, node: &str) -> Option<ElectricPotential<Complex64>> {
         Self::find_node(&self.hd2, node)
     }
 
     /// 3rd-harmonic (`3 * f1`) voltage phasor at `node`.
     #[must_use]
-    pub fn hd3_node(&self, node: &str) -> Option<Complex64> {
+    pub fn hd3_node(&self, node: &str) -> Option<ElectricPotential<Complex64>> {
         Self::find_node(&self.hd3, node)
     }
 
     /// Sum intermodulation (`f1 + f2`) voltage phasor at `node` (two-tone mode only).
     #[must_use]
-    pub fn sim2_node(&self, node: &str) -> Option<Complex64> {
+    pub fn sim2_node(&self, node: &str) -> Option<ElectricPotential<Complex64>> {
         self.sim2
             .as_deref()
             .and_then(|list| Self::find_node(list, node))
@@ -223,7 +284,7 @@ impl DistoPoint {
 
     /// Difference intermodulation (`f1 - f2`) voltage phasor at `node` (two-tone mode only).
     #[must_use]
-    pub fn dim2_node(&self, node: &str) -> Option<Complex64> {
+    pub fn dim2_node(&self, node: &str) -> Option<ElectricPotential<Complex64>> {
         self.dim2
             .as_deref()
             .and_then(|list| Self::find_node(list, node))
@@ -231,13 +292,14 @@ impl DistoPoint {
 
     /// 3rd-order intermodulation (`2 * f1 - f2`) voltage phasor at `node` (two-tone mode only).
     #[must_use]
-    pub fn dim3_node(&self, node: &str) -> Option<Complex64> {
+    pub fn dim3_node(&self, node: &str) -> Option<ElectricPotential<Complex64>> {
         self.dim3
             .as_deref()
             .and_then(|list| Self::find_node(list, node))
     }
 }
 
+#[derive(Clone, Copy)]
 enum ResolvedOutput {
     Voltage(usize, usize),
     Current(usize), // physical unknown index `self.nodes + branch`
@@ -470,9 +532,19 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         let mut factor = self.factor_dc(false)?;
         let x_in = self.solve_dc_forward(&mut factor, &rhs_in);
 
-        let transfer_function = match out {
-            ResolvedOutput::Voltage(p, n) => x_in[p] - x_in[n],
-            ResolvedOutput::Current(br_unknown) => x_in[br_unknown],
+        let transfer_function = match (out, is_voltage_input) {
+            (ResolvedOutput::Voltage(p, n), true) => {
+                TransferFunction::VoltageGain(Dimensionless::from_base(x_in[p] - x_in[n]))
+            }
+            (ResolvedOutput::Voltage(p, n), false) => {
+                TransferFunction::Transimpedance(ElectricalImpedance::from_base(x_in[p] - x_in[n]))
+            }
+            (ResolvedOutput::Current(br_unknown), true) => {
+                TransferFunction::Transadmittance(ElectricConductance::from_base(x_in[br_unknown]))
+            }
+            (ResolvedOutput::Current(br_unknown), false) => {
+                TransferFunction::CurrentGain(Dimensionless::from_base(x_in[br_unknown]))
+            }
         };
 
         let r_in = if is_voltage_input {
@@ -835,9 +907,14 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         };
 
         let user_node_count = circuit.names.len();
-        let extract_nodes = |sol: &[Complex64]| -> Vec<(String, Complex64)> {
+        let extract_nodes = |sol: &[Complex64]| -> Vec<(String, ElectricPotential<Complex64>)> {
             (1..user_node_count)
-                .map(|i| (circuit.names.get(i).to_owned(), sol[i]))
+                .map(|i| {
+                    (
+                        circuit.names.get(i).to_owned(),
+                        ElectricPotential::from_base(sol[i]),
+                    )
+                })
                 .collect()
         };
 
@@ -956,15 +1033,19 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 let mut fac_dim3 = self.factor_complex(w_dim3, false)?;
                 let v_dim3 = self.solve_complex_forward(&mut fac_dim3, &rhs_dim3);
 
-                let report_nodes =
-                    |sol: &[Complex64], flip_conj: bool| -> Vec<(String, Complex64)> {
-                        (1..user_node_count)
-                            .map(|i| {
-                                let val = if flip_conj { sol[i].conj() } else { sol[i] };
-                                (circuit.names.get(i).to_owned(), val)
-                            })
-                            .collect()
-                    };
+                let report_nodes = |sol: &[Complex64],
+                                    flip_conj: bool|
+                 -> Vec<(String, ElectricPotential<Complex64>)> {
+                    (1..user_node_count)
+                        .map(|i| {
+                            let val = if flip_conj { sol[i].conj() } else { sol[i] };
+                            (
+                                circuit.names.get(i).to_owned(),
+                                ElectricPotential::from_base(val),
+                            )
+                        })
+                        .collect()
+                };
 
                 (
                     Some(Frequency::from_base(f2)),
