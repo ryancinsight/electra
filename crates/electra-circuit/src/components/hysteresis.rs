@@ -143,7 +143,7 @@ impl HystereticCapacitor {
             let conductance = play.capacitance.into_base() / tau;
             circuit.add_capacitor(&format!("{name}_C{k}"), [pos, &node], play.capacitance)?;
             circuit.add_resistor(
-                &format!("{name}_R{k}#leak"),
+                &format!("{name}_R{k}#load"),
                 [&node, neg],
                 ElectricalImpedance::from_base((LEAK * conductance).recip()),
             )?;

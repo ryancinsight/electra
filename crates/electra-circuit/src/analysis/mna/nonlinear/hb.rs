@@ -1223,6 +1223,7 @@ impl Solver<'_, '_> {
         let mut step = vec![0.; x.len()];
         let mut following = step.clone();
         let mut share = 1_f64;
+        let mut switch_steps = 0usize;
         for _ in 0..max_iterations.max(1) {
             self.iterations += 1;
             equations.fill(grid, &self.sampled, &mut self.matrix);
@@ -1259,6 +1260,32 @@ impl Solver<'_, '_> {
                 if share < 1e-6 {
                     break None;
                 }
+            };
+            let taken = match taken {
+                Some(pair) => Some(pair),
+                None if switch_steps < 8 => {
+                    // On C^0 piecewise-smooth kinks (e.g. HystereticCapacitor play operators
+                    // whose slope jumps by ~10^9 across the threshold), the frozen-Jacobian
+                    // Deuflhard test rejects active-set switching steps. Allow a bounded number
+                    // of damped active-set steps so the next iteration reassembles J(x_next)
+                    // on the new active set.
+                    let mut fallback = None;
+                    for alpha in [0.5, 0.25, 0.125, 0.0625, 1.0] {
+                        let next: Vec<f64> =
+                            x.iter().zip(&step).map(|(x, s)| x + alpha * s).collect();
+                        if equations.sample(grid, &next, &mut self.sampled).is_some() {
+                            let found = equations.residual(grid, &next, rhs, &self.sampled);
+                            if found.iter().all(|v| v.is_finite()) {
+                                switch_steps += 1;
+                                share = alpha;
+                                fallback = Some((next, found));
+                                break;
+                            }
+                        }
+                    }
+                    fallback
+                }
+                None => None,
             };
             let Some(taken) = taken else {
                 return Ok(false);

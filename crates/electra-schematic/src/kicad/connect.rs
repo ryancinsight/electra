@@ -340,7 +340,7 @@ impl<'a> Nets<'a> {
                 self.joined.join(node, end);
             }
             if is_bus {
-                let bus = bus.unwrap_or_else(|| single(&label.name));
+                let bus = bus.unwrap_or_else(|| Bus::single(&label.name));
                 let names = bus.members.iter();
                 let members = names.map(|m| self.named(uses, scope, &m.name, label.scope));
                 taps.push(Tap {
@@ -527,17 +527,6 @@ impl<'a> Nets<'a> {
             power: drawing.power.is_some(),
             pins,
         })
-    }
-}
-
-/// A single net that stands on a bus.
-fn single(name: &str) -> Bus {
-    Bus {
-        vector: false,
-        members: vec![super::bus::Member {
-            name: name.into(),
-            local: name.into(),
-        }],
     }
 }
 

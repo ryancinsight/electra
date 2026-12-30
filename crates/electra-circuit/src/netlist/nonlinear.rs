@@ -136,6 +136,8 @@ pub(crate) struct Overrides<'a> {
     pub parameters: &'a [(String, f64)],
     /// Temperature of the circuit in °C.
     pub celsius: Option<f64>,
+    /// Reference model temperature (`tnom`) in °C.
+    pub tnom_celsius: Option<f64>,
 }
 
 impl Overrides<'_> {
@@ -176,10 +178,6 @@ pub fn parse_nonlinear_file(path: impl AsRef<Path>) -> Result<NonlinearDeck, Fil
         path: path.to_path_buf(),
         error,
     })
-}
-
-pub(super) fn deck_has_title(text: &str) -> bool {
-    nonlinear_title(text).is_some()
 }
 
 fn nonlinear_title(text: &str) -> Option<&str> {
@@ -339,6 +337,18 @@ const METHOD_OPTIONS: [&str; 26] = [
     "klu",
 ];
 
+/// Evaluated updates produced by a single `.control` `option` / `options` command.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OptionUpdates {
+    pub current_absolute: Option<ElectricCurrent>,
+    pub voltage_absolute: Option<ElectricPotential>,
+    pub relative: Option<Dimensionless>,
+    pub leakage: Option<ElectricConductance>,
+    pub max_iterations: Option<usize>,
+    pub temp_celsius: Option<f64>,
+    pub tnom_celsius: Option<f64>,
+}
+
 /// Temperatures and tolerances that `.options` and `.temp` set.
 struct Settings {
     solver: NewtonOptions,
@@ -358,7 +368,35 @@ impl Settings {
     }
 
     fn read(&mut self, rest: &str, params: &Params<'_>) -> Result<(), String> {
-        for word in rest.split_whitespace() {
+        let updates = Self::parse_updates(rest, params)?;
+        if let Some(c) = updates.temp_celsius {
+            self.temperature(0, c)?;
+        }
+        if let Some(c) = updates.tnom_celsius {
+            self.temperature(1, c)?;
+        }
+        if let Some(v) = updates.leakage {
+            self.solver.leakage = v;
+        }
+        if let Some(v) = updates.relative {
+            self.solver.relative = v;
+        }
+        if let Some(v) = updates.current_absolute {
+            self.solver.current_absolute = v;
+        }
+        if let Some(v) = updates.voltage_absolute {
+            self.solver.voltage_absolute = v;
+        }
+        if let Some(v) = updates.max_iterations {
+            self.solver.max_iterations = v;
+        }
+        Ok(())
+    }
+
+    fn parse_updates(rest: &str, params: &Params<'_>) -> Result<OptionUpdates, String> {
+        let expanded = expand(rest, params)?;
+        let mut out = OptionUpdates::default();
+        for word in expanded.split_whitespace() {
             let (name, value) = word
                 .split_once('=')
                 .map_or((word, None), |(name, value)| (name, Some(value)));
@@ -372,19 +410,36 @@ impl Settings {
                 return Err(format!("option '{name}' must be positive"));
             }
             match name.as_str() {
-                "temp" => self.temperature(0, value)?,
-                "tnom" => self.temperature(1, value)?,
-                "gmin" => self.solver.leakage = ElectricConductance::from_base(value),
-                "reltol" => self.solver.relative = Dimensionless::from_base(value),
-                "abstol" => self.solver.current_absolute = ElectricCurrent::from_base(value),
-                "vntol" => self.solver.voltage_absolute = ElectricPotential::from_base(value),
+                "temp" => {
+                    if !(value.is_finite() && value > -CELSIUS_OFFSET) {
+                        return Err("a temperature must be above -273.15 C".into());
+                    }
+                    if out.temp_celsius.replace(value).is_some() {
+                        return Err("the temperature is given twice".into());
+                    }
+                }
+                "tnom" => {
+                    if !(value.is_finite() && value > -CELSIUS_OFFSET) {
+                        return Err("a temperature must be above -273.15 C".into());
+                    }
+                    if out.tnom_celsius.replace(value).is_some() {
+                        return Err("the temperature is given twice".into());
+                    }
+                }
+                "gmin" => out.leakage = Some(ElectricConductance::from_base(value)),
+                "reltol" => out.relative = Some(Dimensionless::from_base(value)),
+                "abstol" => out.current_absolute = Some(ElectricCurrent::from_base(value)),
+                "vntol" => out.voltage_absolute = Some(ElectricPotential::from_base(value)),
                 "itl1" | "itl2" => {
-                    self.solver.max_iterations = self.solver.max_iterations.max(value as usize);
+                    if value < 1.0 || value.fract() != 0.0 || value > usize::MAX as f64 {
+                        return Err(format!("option '{name}' must be a positive integer"));
+                    }
+                    out.max_iterations = Some(value as usize);
                 }
                 _ => return Err(format!("option '{name}' is not supported")),
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -413,9 +468,9 @@ impl Request {
 
 /// Where a card comes from: a line of the root file, and the place inside an included file.
 #[derive(Clone, Debug)]
-struct Origin {
-    line: usize,
-    file: String,
+pub(super) struct Origin {
+    pub(super) line: usize,
+    pub(super) file: String,
 }
 
 impl Origin {
@@ -427,16 +482,38 @@ impl Origin {
         }
     }
 
-    fn error(&self, message: impl std::fmt::Display) -> ParseError {
+    pub(super) fn error(&self, message: impl std::fmt::Display) -> ParseError {
         ParseError::new(self.line, format!("{}{message}", self.file))
     }
 }
 
 /// A card without its comment, joined with its continuation lines.
 #[derive(Clone, Debug)]
-struct Line {
-    origin: Origin,
-    text: String,
+pub(super) struct Line {
+    pub(super) origin: Origin,
+    pub(super) text: String,
+}
+
+/// Gather a deck and all `.include`d files into logical cards preserving original source origins.
+pub(super) fn gather_deck(
+    text: &str,
+    path: Option<&Path>,
+) -> Result<(Option<String>, Vec<Line>), ParseError> {
+    let deck_title = nonlinear_title(text).map(str::to_owned);
+    let mut lines = Vec::new();
+    let mut open: Vec<PathBuf> = path
+        .and_then(|p| fs::canonicalize(p).ok())
+        .into_iter()
+        .collect();
+    gather(
+        text,
+        deck_title.is_some(),
+        path,
+        None,
+        &mut open,
+        &mut lines,
+    )?;
+    Ok((deck_title, lines))
 }
 
 /// Read the cards of a file and of the files that it includes.
@@ -1360,12 +1437,13 @@ impl NonlinearDeck {
         Self::read(text, None, Overrides::default())
     }
 
-    pub(super) fn read_with_overrides(
-        text: &str,
+    pub(super) fn read_gathered_with_overrides(
+        deck_title: Option<&str>,
+        lines: Vec<Line>,
         path: Option<&Path>,
         overrides: Overrides<'_>,
     ) -> Result<Self, ParseError> {
-        Self::read(text, path, overrides)
+        Self::read_gathered(deck_title, lines, path, overrides)
     }
 
     pub(super) fn linear_deck_mut(&mut self) -> &mut String {
@@ -1376,23 +1454,14 @@ impl NonlinearDeck {
         &mut self.ac_sources
     }
 
-    pub(super) fn parse_option_updates(
-        &self,
-        rest: &str,
-        current: NewtonOptions,
-    ) -> Result<(NewtonOptions, Option<f64>), String> {
+    pub(super) fn parse_option_updates(&self, rest: &str) -> Result<OptionUpdates, String> {
         let entries: Vec<(String, String)> = self
             .parameters
             .iter()
             .map(|(k, v)| (k.clone(), format!("{v:.17e}")))
             .collect();
         let params = expr::Params::new(None, HashMap::new(), &entries).map_err(|(_, e)| e)?;
-        let mut settings = Settings {
-            solver: current,
-            celsius: [None; 2],
-        };
-        settings.read(rest, &params)?;
-        Ok((settings.solver, settings.celsius[0]))
+        Settings::parse_updates(rest, &params)
     }
 
     pub(super) fn run_dc_card(
@@ -1471,20 +1540,16 @@ impl NonlinearDeck {
     }
 
     fn read(text: &str, path: Option<&Path>, overrides: Overrides<'_>) -> Result<Self, ParseError> {
-        let deck_title = nonlinear_title(text);
-        let mut lines = Vec::new();
-        let mut open: Vec<PathBuf> = path
-            .and_then(|p| fs::canonicalize(p).ok())
-            .into_iter()
-            .collect();
-        gather(
-            text,
-            deck_title.is_some(),
-            path,
-            None,
-            &mut open,
-            &mut lines,
-        )?;
+        let (deck_title, lines) = gather_deck(text, path)?;
+        Self::read_gathered(deck_title.as_deref(), lines, path, overrides)
+    }
+
+    fn read_gathered(
+        deck_title: Option<&str>,
+        lines: Vec<Line>,
+        path: Option<&Path>,
+        overrides: Overrides<'_>,
+    ) -> Result<Self, ParseError> {
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
@@ -1633,6 +1698,11 @@ impl NonlinearDeck {
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
             } else if inside {
+                if is("alter") || is("alterparam") {
+                    return Err(err(format!(
+                        "unsupported .control command '{word}' in static deck parser (use ControlScript / 'electra control' to execute control scripts)"
+                    )));
+                }
                 return Err(err(format!("unsupported .control command '{word}'")));
             } else if is(".ic") {
                 parse_ic_directive(rest, params, &mut ic).map_err(err)?;
@@ -1693,6 +1763,11 @@ impl NonlinearDeck {
             let set = settings.temperature(0, celsius);
             set.map_err(|message| ParseError::new(1, message))?;
         }
+        if let Some(tnom) = overrides.tnom_celsius {
+            settings.celsius[1] = None;
+            let set = settings.temperature(1, tnom);
+            set.map_err(|message| ParseError::new(1, message))?;
+        }
         let [celsius, reference] = settings.celsius;
         let kelvin = |celsius: Option<f64>| celsius.map_or(ROOM_K, |c| c + CELSIUS_OFFSET);
         let kelvin = [kelvin(celsius), kelvin(reference)];
@@ -1713,6 +1788,16 @@ impl NonlinearDeck {
                 let kind = name.as_bytes().first()?.to_ascii_uppercase();
                 if kind != b'V' && kind != b'I' {
                     return None;
+                }
+                if kind == b'V'
+                    && let Some(port) = ports.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+                {
+                    return Some((
+                        name.to_owned(),
+                        kind,
+                        port.positive.to_string(),
+                        port.negative.to_string(),
+                    ));
                 }
                 let a = w.next()?;
                 let b = w.next()?;

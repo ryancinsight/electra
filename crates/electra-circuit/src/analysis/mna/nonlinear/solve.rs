@@ -86,7 +86,11 @@ struct BehavioralState {
     time: f64,
     /// Consecutive clamped iterations in the same argument direction.
     periodic_streak: u8,
-    /// Sign (`-1`, `0`, `+1`) of the dominant periodic argument delta during `periodic_streak`.
+    /// Consecutive clamped iterations whose dominant periodic argument sign reversed.
+    periodic_osc: u8,
+    /// Cumulative clamped iterations since the last small converging step.
+    periodic_clamps: u8,
+    /// Sign (`-1`, `0`, `+1`) of the dominant periodic argument delta during recent steps.
     periodic_sign: i8,
 }
 
@@ -99,6 +103,8 @@ impl BehavioralState {
             periodic_args: Vec::new(),
             time: 0.,
             periodic_streak: 0,
+            periodic_osc: 0,
+            periodic_clamps: 0,
             periodic_sign: 0,
         }
     }
@@ -170,6 +176,8 @@ impl Clone for Iterate {
             dst.periodic_args.clone_from(&src.periodic_args);
             dst.time = src.time;
             dst.periodic_streak = src.periodic_streak;
+            dst.periodic_osc = src.periodic_osc;
+            dst.periodic_clamps = src.periodic_clamps;
             dst.periodic_sign = src.periodic_sign;
         }
     }
@@ -375,6 +383,7 @@ fn linearize_behaviorals(
     x: &Refined,
     warm: bool,
     time: f64,
+    skip_periodic_clamp: bool,
     scratch: &mut BehavioralScratch,
 ) -> Option<bool> {
     let mut exact = true;
@@ -422,8 +431,10 @@ fn linearize_behaviorals(
                     *t = 0.5 * *t + 0.5 * old;
                 }
             }
-        } else if !warm {
+        } else if !warm || skip_periodic_clamp {
             state.periodic_streak = 0;
+            state.periodic_osc = 0;
+            state.periodic_clamps = 0;
             state.periodic_sign = 0;
             if let Some(value) =
                 dev.expr
@@ -432,7 +443,9 @@ fn linearize_behaviorals(
                 value
             } else {
                 new_periodic.clear();
-                exact = false;
+                if !skip_periodic_clamp {
+                    exact = false;
+                }
                 grad.fill(0.);
                 0.
             }
@@ -472,6 +485,7 @@ fn linearize_behaviorals(
                 }
             };
             let (delta, sign) = max_periodic_delta(old_args, new_periodic);
+            let reversed = sign != 0 && state.periodic_sign != 0 && sign == -state.periodic_sign;
             let next_streak = if sign != 0 && sign == state.periodic_sign {
                 state.periodic_streak.saturating_add(1)
             } else if sign != 0 {
@@ -479,18 +493,47 @@ fn linearize_behaviorals(
             } else {
                 0
             };
-            let cap = if next_streak > PERIODIC_RELAX_AFTER {
+            let next_osc = if reversed {
+                state.periodic_osc.saturating_add(1)
+            } else if sign != 0 && sign == state.periodic_sign {
+                0
+            } else {
+                state.periodic_osc
+            };
+            let next_clamps = state.periodic_clamps.saturating_add(1);
+            let cap = if (1..=4).contains(&next_osc) && next_clamps <= PERIODIC_RELAX_AFTER + 2 {
+                // Sign reversal across a root or extremum: damp step geometrically to break
+                // period-2 limit cycles and bisect into a local basin.
+                MAX_PERIODIC_STEP * 0.5_f64.powi(i32::from(next_osc))
+            } else if next_streak > PERIODIC_RELAX_AFTER {
+                // Monotonic walk toward a distant operating point: relax step cap exponentially.
                 MAX_PERIODIC_STEP
                     * 2.0_f64.powi(i32::from(next_streak - PERIODIC_RELAX_AFTER).min(30))
+            } else if next_osc > 4 || next_clamps > PERIODIC_RELAX_AFTER + 2 {
+                // Sustained oscillation around a fold extremum (f' = 0, f != 0): relax step cap
+                // so Newton can escape the local extremum well.
+                let over = next_clamps.saturating_sub(PERIODIC_RELAX_AFTER + 2);
+                MAX_PERIODIC_STEP * 2.0_f64.powi(i32::from(over.max(1)).min(30))
             } else {
                 MAX_PERIODIC_STEP
             };
             if delta <= cap * (1.0 + 1e-9) {
                 state.periodic_streak = 0;
-                state.periodic_sign = 0;
+                if delta <= 0.25 * MAX_PERIODIC_STEP {
+                    state.periodic_osc = 0;
+                    state.periodic_clamps = 0;
+                    state.periodic_sign = 0;
+                } else if sign != 0 {
+                    if reversed {
+                        state.periodic_osc = state.periodic_osc.saturating_add(1);
+                    }
+                    state.periodic_sign = sign;
+                }
                 value
             } else {
                 state.periodic_streak = next_streak;
+                state.periodic_osc = next_osc;
+                state.periodic_clamps = next_clamps;
                 state.periodic_sign = sign;
                 let mut alpha_lo = 0.0_f64;
                 let mut alpha_hi = alpha;
@@ -609,13 +652,23 @@ fn currents_behaviorals(
     devices: &[PlacedBehavioral],
     states: &[BehavioralState],
     x: &Refined,
+    periodic_scale: f64,
     add: &mut dyn FnMut(usize, f64),
 ) {
     for (dev, state) in devices.iter().zip(states) {
+        let scale = if dev.expr.has_periodic() {
+            periodic_scale
+        } else {
+            1.0
+        };
+        if scale == 0.0 {
+            continue;
+        }
         let mut i = state.current;
         for ((&node, &g), &v0) in dev.controls.iter().zip(&state.grad).zip(&state.volts) {
             i += g * (x.difference(node, 0) - v0);
         }
+        i *= scale;
         add(dev.plus, i);
         add(dev.minus, -i);
     }
@@ -639,9 +692,15 @@ fn stamp_behaviorals(
     devices: &[PlacedBehavioral],
     states: &[BehavioralState],
     system: &System,
+    periodic_scale: f64,
     matrix: &mut Pattern,
 ) {
     for (dev, state) in devices.iter().zip(states) {
+        let scale = if dev.expr.has_periodic() {
+            periodic_scale
+        } else {
+            1.0
+        };
         for (row, sign) in [(dev.plus, 1.), (dev.minus, -1.)] {
             if row == 0 {
                 continue;
@@ -649,7 +708,7 @@ fn stamp_behaviorals(
             let unit = system.unit(row);
             for (&col, &g) in dev.controls.iter().zip(&state.grad) {
                 if col != 0 {
-                    matrix.add(sign * g / unit);
+                    matrix.add(sign * scale * g / unit);
                 }
             }
         }
@@ -664,12 +723,15 @@ struct Stage {
     /// Conductance that holds each node at its voltage before the stage, over the unit of
     /// the node.
     hold: f64,
+    /// Homotopy scale (`0.0..=1.0`) applied to periodic behavioral sources.
+    periodic_scale: f64,
 }
 
 impl Stage {
     const END: Self = Self {
         sources: 1.,
         hold: 0.,
+        periodic_scale: 1.,
     };
 }
 
@@ -872,10 +934,12 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             }
             state.periodic_args.clear();
             state.periodic_streak = 0;
+            state.periodic_osc = 0;
+            state.periodic_clamps = 0;
             state.periodic_sign = 0;
         }
         now.warm = true;
-        self.linearize().map(drop)
+        self.linearize(false).map(drop)
     }
 
     /// Charges of the devices at the last solution, each with the size of the numbers that it
@@ -1018,14 +1082,21 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         })
     }
 
-    /// Newton's method from the last solution, then with nodes that move in steps, and at
-    /// last with sources that rise from zero.
+    /// Newton's method from the last solution, then periodic-source homotopy (when periodic
+    /// behavioral sources are present), then with nodes that move in steps, and at last with
+    /// sources that rise from zero.
     fn search(&mut self, excitation: Excitation) -> Result<(), Stop> {
         self.before.clone_from(&self.now);
         let mut lost = match self.newton(Stage::END, ATTEMPT, excitation) {
             Err(Stop::Lost(error)) => error,
             other => return other,
         };
+        if self.net.behaviorals.iter().any(|b| b.expr.has_periodic()) {
+            match self.periodic_homotopy(excitation) {
+                Err(Stop::Lost(error)) => lost = error.or(lost),
+                other => return other,
+            }
+        }
         let ways = [Self::settle, Self::rise];
         for way in ways {
             match way(self, excitation) {
@@ -1034,6 +1105,55 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             }
         }
         Err(Stop::Lost(lost))
+    }
+
+    /// Ramp periodic behavioral sources from 0 (linear/non-periodic DC bias) to 1 so Newton
+    /// starts inside the root band rather than marching across distant `2π` fold bifurcations.
+    fn periodic_homotopy(&mut self, excitation: Excitation) -> Result<(), Stop> {
+        self.now.rest();
+        self.newton(
+            Stage {
+                sources: 1.,
+                hold: 0.,
+                periodic_scale: 0.,
+            },
+            STAGE,
+            None,
+        )?;
+        self.saved.clone_from(&self.now);
+        let (mut at, mut step) = (0.0_f64, 0.25_f64);
+        loop {
+            let next = f64::min(at + step, 1.0);
+            let result = if next == 1.0 {
+                self.newton(Stage::END, STAGE, excitation)
+            } else {
+                self.newton(
+                    Stage {
+                        sources: 1.,
+                        hold: 0.,
+                        periodic_scale: next,
+                    },
+                    STAGE,
+                    None,
+                )
+            };
+            match result {
+                Ok(()) if next == 1.0 => return Ok(()),
+                Ok(()) => {
+                    at = next;
+                    step = (step * 1.5).min(1.0);
+                    self.saved.clone_from(&self.now);
+                }
+                Err(Stop::Lost(error)) => {
+                    self.now.clone_from(&self.saved);
+                    step *= 0.25;
+                    if step < 1e-4 {
+                        return Err(Stop::Lost(error));
+                    }
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Hold every node at its last voltage by a conductance that falls from step to step.
@@ -1045,22 +1165,67 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         let [mut hold, most, least] = HOLDS;
         self.saved.clone_from(&self.before);
         self.now.clone_from(&self.saved);
+        let mut ever_succeeded = false;
+        let mut backed_off = false;
+        let mut cooldown: u8 = 0;
+        let mut backoff_streak: u8 = 0;
+        let reserve = self.limits.max_iterations / 4;
         while hold > least {
+            if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
+                return Err(Stop::Lost(None));
+            }
             self.held.copy_from_slice(&self.saved.x.head);
             let start = self.used;
-            let stage = Stage { sources: 1., hold };
+            let stage = Stage {
+                sources: 1.,
+                hold,
+                periodic_scale: 1.,
+            };
             match self.newton(stage, STAGE, None) {
                 Ok(()) => {
+                    ever_succeeded = true;
+                    let moved = self
+                        .now
+                        .x
+                        .head
+                        .iter()
+                        .zip(&self.saved.x.head)
+                        .fold(0.0_f64, |acc, (a, b)| acc.max((a - b).abs()));
+                    let scale = Refined::size(&self.now.x.head).max(1.0);
                     self.saved.clone_from(&self.now);
-                    hold *= match self.used - start {
-                        0..=6 => 0.1,
-                        7..=12 => 0.3,
-                        _ => 0.7,
-                    };
+                    if cooldown > 0 && hold * moved > 1e-3 * scale {
+                        // Actively marching along a stiff pseudo-transient trajectory (e.g. across
+                        // multi-well periodic folds): hold the stable time step while `|f(x)| =
+                        // hold * |dx|` remains large.
+                        cooldown -= 1;
+                    } else {
+                        cooldown = 0;
+                        backoff_streak = 0;
+                        hold *= if backed_off {
+                            match self.used - start {
+                                0..=6 => 0.5,
+                                7..=12 => 0.7,
+                                _ => 0.85,
+                            }
+                        } else {
+                            match self.used - start {
+                                0..=6 => 0.1,
+                                7..=12 => 0.3,
+                                _ => 0.7,
+                            }
+                        };
+                    }
                 }
                 Err(Stop::Lost(error)) => {
                     self.now.clone_from(&self.saved);
-                    hold *= 8.;
+                    if ever_succeeded {
+                        backed_off = true;
+                        backoff_streak = backoff_streak.saturating_add(1);
+                        cooldown = 8u8.saturating_mul(1u8 << backoff_streak.min(4));
+                        hold *= 2.0;
+                    } else {
+                        hold *= 8.0;
+                    }
                     if hold > most {
                         return Err(Stop::Lost(error));
                     }
@@ -1085,6 +1250,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             Stage {
                 sources: at,
                 hold: 0.,
+                periodic_scale: 1.,
             },
             STAGE,
             None,
@@ -1098,6 +1264,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 let stage = Stage {
                     sources: next,
                     hold: 0.,
+                    periodic_scale: 1.,
                 };
                 self.newton(stage, STAGE, None)
             };
@@ -1128,7 +1295,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         attempts: usize,
         excitation: Excitation,
     ) -> Result<(), Stop> {
-        let last = stage.sources == 1. && stage.hold == 0.;
+        let last = stage.sources == 1. && stage.hold == 0. && stage.periodic_scale == 1.;
         let [full, scaled] = &mut self.rhs;
         for (to, from) in scaled.iter_mut().zip(full.iter()) {
             *to = stage.sources * from;
@@ -1143,7 +1310,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 return Err(Stop::Budget);
             }
             self.used += 1;
-            let Some(exact) = self.linearize() else {
+            let Some(exact) = self.linearize(stage.periodic_scale == 0.0) else {
                 self.record_runaway();
                 return Err(Stop::Lost(None));
             };
@@ -1201,7 +1368,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         Err(Stop::Lost(failed))
     }
 
-    fn linearize(&mut self) -> Option<bool> {
+    fn linearize(&mut self, skip_periodic_clamp: bool) -> Option<bool> {
         let Iterate {
             x,
             warm,
@@ -1222,7 +1389,15 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             & linearize(&net.ekv_mosfets, ekv_mosfets, x, started, leak, rate)?
             & linearize(&net.psp103_mosfets, psp103_mosfets, x, started, leak, rate)?
             & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?
-            & linearize_behaviorals(&net.behaviorals, behaviorals, x, started, time, scratch)?;
+            & linearize_behaviorals(
+                &net.behaviorals,
+                behaviorals,
+                x,
+                started,
+                time,
+                skip_periodic_clamp,
+                scratch,
+            )?;
         *warm = true;
         Some(exact)
     }
@@ -1249,7 +1424,13 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             currents(&net.ekv_mosfets, &now.ekv_mosfets, x, &mut add);
             currents(&net.psp103_mosfets, &now.psp103_mosfets, x, &mut add);
             currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
-            currents_behaviorals(&net.behaviorals, &now.behaviorals, x, &mut add);
+            currents_behaviorals(
+                &net.behaviorals,
+                &now.behaviorals,
+                x,
+                stage.periodic_scale,
+                &mut add,
+            );
             flows(net, now, motion, &mut add);
             if stage.hold != 0. {
                 let volts = x.head[..system.node_count()].iter().zip(held);
@@ -1279,7 +1460,13 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         stamp(&net.ekv_mosfets, &now.ekv_mosfets, system, matrix);
         stamp(&net.psp103_mosfets, &now.psp103_mosfets, system, matrix);
         stamp(&net.power_mosfets, &now.power_mosfets, system, matrix);
-        stamp_behaviorals(&net.behaviorals, &now.behaviorals, system, matrix);
+        stamp_behaviorals(
+            &net.behaviorals,
+            &now.behaviorals,
+            system,
+            stage.periodic_scale,
+            matrix,
+        );
         let factor = match self.factor.take() {
             Some(mut factor) => factor.refresh(matrix).then_some(factor),
             None => None,
@@ -1324,7 +1511,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 currents(&net.ekv_mosfets, &now.ekv_mosfets, x, &mut add);
                 currents(&net.psp103_mosfets, &now.psp103_mosfets, x, &mut add);
                 currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
-                currents_behaviorals(&net.behaviorals, &now.behaviorals, x, &mut add);
+                currents_behaviorals(&net.behaviorals, &now.behaviorals, x, 1.0, &mut add);
                 flows(net, now, &self.motion, &mut add);
                 if let Some(motion) = &self.motion {
                     // The reference has no equation of its own. It takes what is left over at
@@ -1480,6 +1667,7 @@ mod tests {
             &x,
             true,
             0.0,
+            false,
             &mut scratch,
         )
         .expect("domain-hole step should remain valid on alpha_lo");
@@ -1512,6 +1700,7 @@ mod tests {
             &jx,
             true,
             0.0,
+            false,
             &mut scratch,
         )
         .expect("jump discontinuity should succeed");
@@ -1544,6 +1733,7 @@ mod tests {
                 &ex,
                 true,
                 0.0,
+                false,
                 &mut scratch,
             )
             .is_none(),

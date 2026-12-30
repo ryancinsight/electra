@@ -7,6 +7,8 @@ pub struct DrcReport {
     pub violations: usize,
     /// Number of `unconnected_items[]` (open pins / dangling copper).
     pub unconnected_items: usize,
+    /// Number of `schematic_parity[]` hard errors (KiCad 8/9/10).
+    pub schematic_parity: usize,
     /// Number of `warnings[]` (best-practice hits, not hard rejects).
     pub warnings: usize,
     /// Per-KiCad defect-type counts from `type` fields in `violations[]` and `unconnected_items[]`.
@@ -25,10 +27,10 @@ pub struct DrcDefectCount {
 }
 
 impl DrcReport {
-    /// True iff both hard-error `violations` and `unconnected_items` are zero.
+    /// True iff hard-error `violations`, `unconnected_items`, and `schematic_parity` are all zero.
     #[must_use]
     pub fn passes(&self) -> bool {
-        self.violations == 0 && self.unconnected_items == 0
+        self.violations == 0 && self.unconnected_items == 0 && self.schematic_parity == 0
     }
 }
 
@@ -49,6 +51,7 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     }
 
     struct Parser<'a> {
+        text: &'a str,
         bytes: &'a [u8],
         pos: usize,
         depth: usize,
@@ -57,6 +60,7 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     impl<'a> Parser<'a> {
         fn new(text: &'a str) -> Self {
             Self {
+                text,
                 bytes: text.as_bytes(),
                 pos: 0,
                 depth: 0,
@@ -103,13 +107,16 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
             }
             self.pos += 1;
             let mut out = String::new();
+            let mut start = self.pos;
             while self.pos < self.bytes.len() {
                 let b = self.bytes[self.pos];
                 if b == b'"' {
+                    out.push_str(&self.text[start..self.pos]);
                     self.pos += 1;
                     return Some(out);
                 }
                 if b == b'\\' {
+                    out.push_str(&self.text[start..self.pos]);
                     self.pos += 1;
                     let esc = *self.bytes.get(self.pos)?;
                     self.pos += 1;
@@ -123,8 +130,7 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
-                                .ok()?;
+                            let hex = self.text.get(self.pos..self.pos + 4)?;
                             let code = u32::from_str_radix(hex, 16).ok()?;
                             self.pos += 4;
                             if let Some(ch) = char::from_u32(code) {
@@ -133,11 +139,12 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
                         }
                         _ => return None,
                     }
+                    start = self.pos;
                 } else {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-                    let ch = rest.chars().next()?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    // `b'"'` and `b'\\'` are ASCII (< 0x80) and never appear inside multi-byte
+                    // UTF-8 sequences, so slicing `self.text[start..self.pos]` on them is always
+                    // on valid UTF-8 char boundaries in O(N) total time.
+                    self.pos += 1;
                 }
             }
             None
@@ -253,6 +260,7 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     let fail_closed = || DrcReport {
         violations: 1,
         unconnected_items: 0,
+        schematic_parity: 0,
         warnings: 0,
         defect_counts: vec![DrcDefectCount {
             kind: "drc_json_parse_error".to_string(),
@@ -273,10 +281,11 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
 
     let v_field = obj_field(&root, &["violations", "violation_count"]);
     let u_field = obj_field(&root, &["unconnected_items", "unconnected"]);
+    let p_field = obj_field(&root, &["schematic_parity"]);
     let w_field = obj_field(&root, &["warnings", "warning_count"]);
     // Fail closed on unrecognized / error-wrapper JSON objects (e.g. `{}` or `{"error":"..."}`)
-    // that carry neither a violations nor an unconnected_items field.
-    if v_field.is_none() && u_field.is_none() {
+    // that carry none of violations, unconnected_items, or schematic_parity.
+    if v_field.is_none() && u_field.is_none() && p_field.is_none() {
         return fail_closed();
     }
 
@@ -321,16 +330,64 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
         }
     }
 
+    let mut schematic_parity = 0usize;
+    if let Some(p_val) = p_field {
+        match p_val {
+            JsonVal::Array(items) => {
+                for item in items {
+                    if let JsonVal::Object(fields) = item {
+                        match obj_str(fields, "severity")
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("warning") => {
+                                warnings += 1;
+                            }
+                            Some("exclusion" | "ignore") => {}
+                            _ => {
+                                schematic_parity += 1;
+                            }
+                        }
+                    } else {
+                        schematic_parity += 1;
+                    }
+                }
+            }
+            other => {
+                let Some(count) = as_count(other) else {
+                    return fail_closed();
+                };
+                schematic_parity = count;
+            }
+        }
+    }
+
     let mut unconnected_items = 0usize;
     if let Some(u_val) = u_field {
         match u_val {
             JsonVal::Array(items) => {
-                unconnected_items = items.len();
                 for item in items {
-                    if let JsonVal::Object(fields) = item
-                        && let Some(kind) = obj_str(fields, "type")
-                    {
-                        *defect_map.entry(kind.to_owned()).or_default() += 1;
+                    if let JsonVal::Object(fields) = item {
+                        match obj_str(fields, "severity")
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("exclusion" | "ignore") => {}
+                            Some("warning") => {
+                                warnings += 1;
+                                if let Some(kind) = obj_str(fields, "type") {
+                                    *defect_map.entry(kind.to_owned()).or_default() += 1;
+                                }
+                            }
+                            _ => {
+                                unconnected_items += 1;
+                                if let Some(kind) = obj_str(fields, "type") {
+                                    *defect_map.entry(kind.to_owned()).or_default() += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        unconnected_items += 1;
                     }
                 }
             }
@@ -358,6 +415,7 @@ pub fn parse_drc_json(text: &str) -> DrcReport {
     DrcReport {
         violations,
         unconnected_items,
+        schematic_parity,
         warnings,
         defect_counts,
         raw_json: text.to_string(),

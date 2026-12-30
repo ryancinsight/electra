@@ -179,11 +179,16 @@ pub(super) fn strip_port_tokens<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
     let mut at = 0;
     while at < tokens.len() {
         let word = tokens[at];
-        if strip_eq_key(word, "portnum").is_some()
-            || strip_eq_key(word, "z0").is_some()
-            || strip_eq_key(word, "zo").is_some()
-        {
+        if strip_eq_key(word, "portnum").is_some() {
             at += 1;
+            continue;
+        }
+        if let Some(rhs) = strip_eq_key(word, "z0").or_else(|| strip_eq_key(word, "zo")) {
+            at += 1;
+            if parse_plain_number(rhs).is_some() && tokens.get(at).is_some_and(|u| is_unit_token(u))
+            {
+                at += 1;
+            }
             continue;
         }
         if word.eq_ignore_ascii_case("portnum") {
@@ -311,6 +316,17 @@ impl<'a> Source<'a> {
                 let num = raw
                     .parse::<usize>()
                     .ok()
+                    .or_else(|| {
+                        raw.parse::<f64>()
+                            .ok()
+                            .filter(|v| {
+                                v.is_finite()
+                                    && *v >= 1.0
+                                    && v.fract() == 0.0
+                                    && *v <= usize::MAX as f64
+                            })
+                            .map(|v| v as usize)
+                    })
                     .filter(|&n| n >= 1)
                     .ok_or_else(|| format!("portnum must be a positive integer, got '{raw}'"))?;
                 if port_num.replace(num).is_some() {
@@ -333,7 +349,15 @@ impl<'a> Source<'a> {
                     if rhs.is_empty() {
                         return Err("expected a positive resistance after z0".into());
                     }
-                    eval_ohm(rhs)?
+                    if parse_plain_number(rhs).is_some()
+                        && tokens.get(at).is_some_and(|u| is_unit_token(u))
+                    {
+                        let unit_tok = tokens[at];
+                        at += 1;
+                        Unit::Ohm.number_spaced(rhs, unit_tok)?
+                    } else {
+                        eval_ohm(rhs)?
+                    }
                 } else {
                     at += 1;
                     if tokens.get(at).copied() == Some("=") {

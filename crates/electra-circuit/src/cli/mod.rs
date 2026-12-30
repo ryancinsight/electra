@@ -156,6 +156,21 @@ impl Settings {
         })
     }
 
+    /// Control-script options: applies `--max-iterations` to Newton solves while carrying
+    /// tolerance overrides into any transient analyses invoked by the script.
+    pub fn control_options(
+        &self,
+    ) -> Result<electra_circuit::ControlOptions, Box<dyn std::error::Error>> {
+        let newton = self.newton_options(Default::default())?;
+        let defaults = TransientAccuracy::LINEAR;
+        let accuracy = TransientAccuracy {
+            voltage_absolute: self.volts.unwrap_or(defaults.voltage_absolute),
+            current_absolute: self.absolute.unwrap_or(defaults.current_absolute),
+            relative: self.relative.unwrap_or(defaults.relative),
+        };
+        Ok(electra_circuit::ControlOptions { newton, accuracy })
+    }
+
     pub fn select(self, controlled: bool) -> Result<Solver, Box<dyn std::error::Error>> {
         let Self {
             solver,

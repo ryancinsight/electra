@@ -17,14 +17,35 @@ pub(super) struct Member {
     pub local: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BusKind {
+    /// Vector bus such as `D[0..7]`.
+    Vector,
+    /// Named group bus such as `USB{DP DM}`.
+    Group,
+    /// Single-net tap label placed on a bus (matches only by member name, never positionally).
+    Single,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Bus {
-    /// The members of a vector match by their place, and not by their name.
-    pub vector: bool,
+    /// Classification of the bus for pairing semantics.
+    pub kind: BusKind,
     pub members: Vec<Member>,
 }
 
 impl Bus {
+    /// A single net that stands on a bus.
+    pub fn single(name: &str) -> Self {
+        Self {
+            kind: BusKind::Single,
+            members: vec![Member {
+                name: name.into(),
+                local: name.into(),
+            }],
+        }
+    }
+
     /// Read a bus. `None` for the name of a single net.
     pub fn read(name: &str, aliases: &Aliases) -> Option<Self> {
         let plain = |name: String| Member {
@@ -33,14 +54,14 @@ impl Bus {
         };
         if let Some(members) = vector(name) {
             return Some(Self {
-                vector: true,
+                kind: BusKind::Vector,
                 members: members.into_iter().map(plain).collect(),
             });
         }
         let mut members = Vec::new();
         group(name, aliases, 0, &mut members)?;
         Some(Self {
-            vector: false,
+            kind: BusKind::Group,
             members,
         })
     }
@@ -49,15 +70,16 @@ impl Bus {
     ///
     /// Symmetric in `(self, other)`:
     /// - Both vectors: positional pairing up to the shorter length.
-    /// - Neither vector: pairing by `member.local` name.
-    /// - One vector and one non-vector (group or single-net tap): symmetric name matching first,
-    ///   falling back to positional pairing only when zero names match.
+    /// - Either single-net tap, or both groups: pairing strictly by `member.local` name (never
+    ///   shorting a non-member single-net label onto `D0`).
+    /// - One vector and one group: symmetric name matching first, falling back to positional
+    ///   pairing only when zero names match.
     pub fn pairs(&self, other: &Self) -> Vec<(usize, usize)> {
         let positional = || {
             let count = self.members.len().min(other.members.len());
             (0..count).map(|i| (i, i)).collect()
         };
-        if self.vector && other.vector {
+        if self.kind == BusKind::Vector && other.kind == BusKind::Vector {
             return positional();
         }
         let mut names: HashMap<&str, usize> = HashMap::new();
@@ -75,7 +97,10 @@ impl Bus {
                     .map(|found| (found, at))
             })
             .collect();
-        if !self.vector && !other.vector {
+        if self.kind == BusKind::Single
+            || other.kind == BusKind::Single
+            || (self.kind == BusKind::Group && other.kind == BusKind::Group)
+        {
             return named;
         }
         if !named.is_empty() {
@@ -451,16 +476,15 @@ mod tests {
     fn pairs_is_symmetric_and_never_shorts_single_tap_or_group_to_vector() {
         let aliases = Aliases::new();
         let vec_bus = Bus::read("D[0..3]", &aliases).unwrap();
-        let single_d2 = Bus {
-            vector: false,
-            members: vec![Member {
-                name: "D2".into(),
-                local: "D2".into(),
-            }],
-        };
+        let single_d2 = Bus::single("D2");
         // Single-net tap D2 on vector D[0..3] pairs ONLY with D2 (index 2), symmetrically.
         assert_eq!(vec_bus.pairs(&single_d2), [(2, 0)]);
         assert_eq!(single_d2.pairs(&vec_bus), [(0, 2)]);
+
+        // R12-11: Single-net non-member tap CLK on vector D[0..3] must NEVER short to D0.
+        let single_clk = Bus::single("CLK");
+        assert!(vec_bus.pairs(&single_clk).is_empty());
+        assert!(single_clk.pairs(&vec_bus).is_empty());
 
         // Group with partial name overlap pairs ONLY matching names, never positionally shorting CLK to D0/D1.
         let grp_overlap = Bus::read("Q{CLK D2 D0}", &aliases).unwrap();

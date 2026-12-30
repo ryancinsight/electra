@@ -162,10 +162,6 @@ impl<'a> Definitions<'a> {
             block.eval_order = eval_order;
         }
         d.sweep = requests.dc_sweep();
-        d.tran = requests
-            .transient()
-            .map_err(|(span, message)| deck.error(span.at, message))?;
-        d.control = requests.commands;
         let root = &d.blocks[0];
         let mut root_env = vec![
             DimValue {
@@ -182,15 +178,16 @@ impl<'a> Definitions<'a> {
                     .map_err(|msg| deck.error(root.raw_params[idx].at, msg))?,
             };
         }
-        d.measures = control::parse_measures(
-            &requests.measures,
-            |span| deck.text(span),
-            |tok, unit| {
-                let op = Operand::bind_unit(tok, unit, &root.params)?;
-                Ok(op.eval_dim(&root_env)?.value)
-            },
-        )
-        .map_err(|(span, message)| deck.error(span.at, message))?;
+        let eval_root = |tok: &str, unit: super::super::value::Unit| {
+            let op = Operand::bind_unit(tok, unit, &root.params)?;
+            Ok(op.eval_dim(&root_env)?.value)
+        };
+        d.tran = requests
+            .transient_with(eval_root)
+            .map_err(|(span, message)| deck.error(span.at, message))?;
+        d.control = requests.commands;
+        d.measures = control::parse_measures(&requests.measures, |span| deck.text(span), eval_root)
+            .map_err(|(span, message)| deck.error(span.at, message))?;
         Ok(d)
     }
 }
