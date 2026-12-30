@@ -297,137 +297,207 @@ pub fn remove_orphan_copper(board: &mut Board<GridSpec>) -> usize {
         return 0;
     }
     let stride = spec.nx * spec.ny;
-    let n = stride * spec.nlayers;
     let node = |ix: usize, iy: usize, l: usize| ix + iy * spec.nx + l * stride;
 
-    let mut parent: Vec<u32> = (0..n as u32).collect();
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            parent[x as usize] = parent[parent[x as usize] as usize];
-            x = parent[x as usize];
-        }
-        x
-    }
-    let union = |parent: &mut Vec<u32>, a: usize, b: usize| {
-        let (ra, rb) = (find(parent, a as u32), find(parent, b as u32));
-        if ra != rb {
-            parent[ra as usize] = rb;
-        }
-    };
-
-    for t in &board.tracks {
-        let (sx, sy) = spec.cell_of(t.start);
-        let (ex, ey) = spec.cell_of(t.end);
-        let l = t.layer.0 as usize;
-        if l >= spec.nlayers {
-            continue;
-        }
-        if sx == ex {
-            for y in sy.min(ey)..sy.max(ey) {
-                union(&mut parent, node(sx, y, l), node(sx, y + 1, l));
-            }
-        } else if sy == ey {
-            for x in sx.min(ex)..sx.max(ex) {
-                union(&mut parent, node(x, sy, l), node(x + 1, sy, l));
-            }
-        } else if (ex as i64 - sx as i64).unsigned_abs() == (ey as i64 - sy as i64).unsigned_abs() {
-            let dx: i64 = if ex >= sx { 1 } else { -1 };
-            let dy: i64 = if ey >= sy { 1 } else { -1 };
-            let (mut cx, mut cy) = (sx as i64, sy as i64);
-            for _ in 0..(ex as i64 - sx as i64).unsigned_abs() {
-                union(
-                    &mut parent,
-                    node(cx as usize, cy as usize, l),
-                    node((cx + dx) as usize, (cy + dy) as usize, l),
-                );
-                cx += dx;
-                cy += dy;
-            }
-        } else {
-            union(&mut parent, node(sx, sy, l), node(ex, ey, l));
-        }
-    }
-
-    for v in &board.vias {
-        let (vx, vy) = spec.cell_of(v.pos);
-        let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
-        let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
-        for l in lo..hi {
-            union(&mut parent, node(vx, vy, l), node(vx, vy, l + 1));
-        }
-    }
-
-    for p in &board.pads {
-        let (px, py) = spec.cell_of(p.pos);
-        let layers: Vec<usize> = if p.layers.len() > 1 {
-            (0..spec.nlayers).collect()
-        } else {
-            p.layers
-                .iter()
-                .map(|l| l.0 as usize)
-                .filter(|&l| l < spec.nlayers)
-                .collect()
-        };
-        if let Some((&first, rest)) = layers.split_first() {
-            for &l in rest {
-                union(&mut parent, node(px, py, first), node(px, py, l));
-            }
-        }
-    }
-
-    let mut by_net_layer: HashMap<(u32, u16), Vec<usize>> = HashMap::new();
+    let mut tracks_by_net: HashMap<u32, Vec<usize>> = HashMap::new();
     for (i, t) in board.tracks.iter().enumerate() {
         if (t.layer.0 as usize) < spec.nlayers {
-            by_net_layer
-                .entry((t.net.0, t.layer.0))
-                .or_default()
-                .push(i);
+            tracks_by_net.entry(t.net.0).or_default().push(i);
         }
     }
-    for idxs in by_net_layer.values() {
-        for a in 0..idxs.len() {
-            let ta = &board.tracks[idxs[a]];
-            let (ax, ay) = spec.cell_of(ta.start);
-            let l = ta.layer.0 as usize;
-            let ha = ta.width.0 as f64 / 2.0;
-            for &j in &idxs[a + 1..] {
-                let tb = &board.tracks[j];
-                if dist_seg_seg_nm(ta.start, ta.end, tb.start, tb.end)
-                    <= ha + tb.width.0 as f64 / 2.0
-                {
-                    let (bx, by) = spec.cell_of(tb.start);
-                    union(&mut parent, node(ax, ay, l), node(bx, by, l));
+    let mut vias_by_net: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, v) in board.vias.iter().enumerate() {
+        vias_by_net.entry(v.net.0).or_default().push(i);
+    }
+    let mut pads_by_net: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, p) in board.pads.iter().enumerate() {
+        if let Some(net) = p.net {
+            pads_by_net.entry(net.0).or_default().push(i);
+        }
+    }
+
+    let mut nets: HashSet<u32> = HashSet::new();
+    nets.extend(tracks_by_net.keys().copied());
+    nets.extend(vias_by_net.keys().copied());
+
+    let mut keep_track = vec![false; board.tracks.len()];
+    let mut keep_via = vec![false; board.vias.len()];
+
+    struct NetUf {
+        cell_to_id: HashMap<usize, u32>,
+        parent: Vec<u32>,
+    }
+    impl NetUf {
+        fn new() -> Self {
+            Self {
+                cell_to_id: HashMap::new(),
+                parent: Vec::new(),
+            }
+        }
+        fn intern(&mut self, key: usize) -> u32 {
+            if let Some(&id) = self.cell_to_id.get(&key) {
+                id
+            } else {
+                let id = self.parent.len() as u32;
+                self.parent.push(id);
+                self.cell_to_id.insert(key, id);
+                id
+            }
+        }
+        fn find(&mut self, mut x: u32) -> u32 {
+            while self.parent[x as usize] != x {
+                let p = self.parent[x as usize];
+                self.parent[x as usize] = self.parent[p as usize];
+                x = self.parent[x as usize];
+            }
+            x
+        }
+        fn union_ids(&mut self, a: u32, b: u32) {
+            let (ra, rb) = (self.find(a), self.find(b));
+            if ra != rb {
+                self.parent[ra as usize] = rb;
+            }
+        }
+        fn union_cells(&mut self, a: usize, b: usize) {
+            let ia = self.intern(a);
+            let ib = self.intern(b);
+            self.union_ids(ia, ib);
+        }
+    }
+
+    for net_id in nets {
+        let Some(net_pads) = pads_by_net.get(&net_id) else {
+            continue;
+        };
+        let mut uf = NetUf::new();
+
+        let net_tracks = tracks_by_net.get(&net_id).map_or(&[][..], Vec::as_slice);
+        let mut by_layer: HashMap<u16, Vec<usize>> = HashMap::new();
+        for &ti in net_tracks {
+            let t = &board.tracks[ti];
+            let (sx, sy) = spec.cell_of(t.start);
+            let (ex, ey) = spec.cell_of(t.end);
+            let l = t.layer.0 as usize;
+            by_layer.entry(t.layer.0).or_default().push(ti);
+            if sx == ex {
+                for y in sy.min(ey)..sy.max(ey) {
+                    uf.union_cells(node(sx, y, l), node(sx, y + 1, l));
+                }
+            } else if sy == ey {
+                for x in sx.min(ex)..sx.max(ex) {
+                    uf.union_cells(node(x, sy, l), node(x + 1, sy, l));
+                }
+            } else if (ex as i64 - sx as i64).unsigned_abs()
+                == (ey as i64 - sy as i64).unsigned_abs()
+            {
+                let dx: i64 = if ex >= sx { 1 } else { -1 };
+                let dy: i64 = if ey >= sy { 1 } else { -1 };
+                let (mut cx, mut cy) = (sx as i64, sy as i64);
+                for _ in 0..(ex as i64 - sx as i64).unsigned_abs() {
+                    uf.union_cells(
+                        node(cx as usize, cy as usize, l),
+                        node((cx + dx) as usize, (cy + dy) as usize, l),
+                    );
+                    cx += dx;
+                    cy += dy;
+                }
+            } else {
+                uf.union_cells(node(sx, sy, l), node(ex, ey, l));
+            }
+            let _ = uf.intern(node(sx, sy, l));
+        }
+
+        let net_vias = vias_by_net.get(&net_id).map_or(&[][..], Vec::as_slice);
+        for &vi in net_vias {
+            let v = &board.vias[vi];
+            let (vx, vy) = spec.cell_of(v.pos);
+            let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
+            let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
+            let _ = uf.intern(node(vx, vy, lo));
+            for l in lo..hi {
+                uf.union_cells(node(vx, vy, l), node(vx, vy, l + 1));
+            }
+        }
+
+        // Preserve the workspace-wide `p.layers.len() > 1` through-hole pad convention while
+        // keeping Union-Find strictly per-net and never bridging across no-net mechanical pads.
+        let mut pad_nodes: Vec<u32> = Vec::new();
+        for &pi in net_pads {
+            let p = &board.pads[pi];
+            let (px, py) = spec.cell_of(p.pos);
+            let layers: Vec<usize> = if p.layers.len() > 1 {
+                (0..spec.nlayers).collect()
+            } else {
+                p.layers
+                    .iter()
+                    .map(|l| l.0 as usize)
+                    .filter(|&l| l < spec.nlayers)
+                    .collect()
+            };
+            if let Some((&first, rest)) = layers.split_first() {
+                let first_id = uf.intern(node(px, py, first));
+                pad_nodes.push(first_id);
+                for &l in rest {
+                    let next_id = uf.intern(node(px, py, l));
+                    uf.union_ids(first_id, next_id);
                 }
             }
         }
-    }
 
-    let mut pad_roots = HashSet::new();
-    for p in &board.pads {
-        if p.net.is_none() {
-            continue;
+        for idxs in by_layer.values() {
+            for a in 0..idxs.len() {
+                let ta = &board.tracks[idxs[a]];
+                let (ax, ay) = spec.cell_of(ta.start);
+                let l = ta.layer.0 as usize;
+                let ha = ta.width.0 as f64 / 2.0;
+                for &j in &idxs[a + 1..] {
+                    let tb = &board.tracks[j];
+                    if dist_seg_seg_nm(ta.start, ta.end, tb.start, tb.end)
+                        <= ha + tb.width.0 as f64 / 2.0
+                    {
+                        let (bx, by) = spec.cell_of(tb.start);
+                        uf.union_cells(node(ax, ay, l), node(bx, by, l));
+                    }
+                }
+            }
         }
-        let (px, py) = spec.cell_of(p.pos);
-        let l = p
-            .layers
-            .first()
-            .map_or(0, |x| (x.0 as usize).min(spec.nlayers - 1));
-        pad_roots.insert(find(&mut parent, node(px, py, l) as u32));
+
+        let pad_roots: HashSet<u32> = pad_nodes.into_iter().map(|id| uf.find(id)).collect();
+
+        for &ti in net_tracks {
+            let t = &board.tracks[ti];
+            let (sx, sy) = spec.cell_of(t.start);
+            let l = t.layer.0 as usize;
+            if let Some(&id) = uf.cell_to_id.get(&node(sx, sy, l))
+                && pad_roots.contains(&uf.find(id))
+            {
+                keep_track[ti] = true;
+            }
+        }
+        for &vi in net_vias {
+            let v = &board.vias[vi];
+            let (vx, vy) = spec.cell_of(v.pos);
+            let l = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
+            if let Some(&id) = uf.cell_to_id.get(&node(vx, vy, l))
+                && pad_roots.contains(&uf.find(id))
+            {
+                keep_via[vi] = true;
+            }
+        }
     }
 
     let before = board.tracks.len() + board.vias.len();
-    board.tracks.retain(|t| {
-        let l = t.layer.0 as usize;
-        if l >= spec.nlayers {
-            return false;
-        }
-        let (sx, sy) = spec.cell_of(t.start);
-        pad_roots.contains(&find(&mut parent, node(sx, sy, l) as u32))
+    let mut track_idx = 0usize;
+    board.tracks.retain(|_| {
+        let keep = keep_track[track_idx];
+        track_idx += 1;
+        keep
     });
-    board.vias.retain(|v| {
-        let (vx, vy) = spec.cell_of(v.pos);
-        let l = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
-        pad_roots.contains(&find(&mut parent, node(vx, vy, l) as u32))
+    let mut via_idx = 0usize;
+    board.vias.retain(|_| {
+        let keep = keep_via[via_idx];
+        via_idx += 1;
+        keep
     });
     before - (board.tracks.len() + board.vias.len())
 }

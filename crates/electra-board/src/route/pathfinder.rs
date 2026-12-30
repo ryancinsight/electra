@@ -260,6 +260,7 @@ impl<C: RoutingCost> Router<C> {
         });
 
         let mut prev_overused = usize::MAX;
+        let mut prev_connected = 0usize;
         let mut stall_count = 0u32;
 
         for iter in 0..self.params.max_iter {
@@ -279,6 +280,7 @@ impl<C: RoutingCost> Router<C> {
 
             for &i in &route_order {
                 let needs_reroute = overuse_bits.is_empty()
+                    || !routes[i].connected
                     || routes[i].nodes.is_empty()
                     || routes[i].nodes.iter().any(|n| overuse_bits[n.0])
                     || via_shadow_nodes(&routes[i], &spec)
@@ -318,6 +320,7 @@ impl<C: RoutingCost> Router<C> {
                 .accumulate_history(self.params.history_gain, self.params.history_decay);
             iterations = iter + 1;
 
+            let was_legal = prev_overused == 0;
             if overused < prev_overused {
                 stall_count = 0;
             } else {
@@ -325,10 +328,16 @@ impl<C: RoutingCost> Router<C> {
             }
             prev_overused = overused;
 
-            if overused == 0 {
+            let connected_now = routes.iter().filter(|r| r.connected).count();
+            let all_connected = connected_now == routes.len();
+            if overused == 0 && (all_connected || (was_legal && connected_now <= prev_connected)) {
                 legal = true;
                 break;
             }
+            prev_connected = connected_now;
+        }
+        if overused == 0 {
+            legal = true;
         }
 
         let complete = routes.iter().all(|r| r.connected);

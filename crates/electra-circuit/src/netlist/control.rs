@@ -6,11 +6,12 @@ use crate::{
 use aequitas::Quantity;
 
 /// Map a `.meas tran` field dimension to its expected SI [`Unit`].
-pub(super) const fn measure_unit(dim: MeasureDim) -> Unit {
+pub(super) const fn measure_unit(dim: Option<MeasureDim>) -> Unit {
     match dim {
-        MeasureDim::Time => Unit::Second,
-        MeasureDim::Voltage => Unit::Volt,
-        MeasureDim::Current => Unit::Ampere,
+        None => Unit::Gain,
+        Some(MeasureDim::Time) => Unit::Second,
+        Some(MeasureDim::Voltage) => Unit::Volt,
+        Some(MeasureDim::Current) => Unit::Ampere,
     }
 }
 

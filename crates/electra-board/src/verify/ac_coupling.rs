@@ -92,7 +92,6 @@ pub fn parasitic_ac_coupling_check_with(
 
     for i in 0..tr.len() {
         let ti = &tr[i];
-        let w_i = ti.width.to_mm();
         let is_i_sw = is_switching(ti.net);
         let is_i_gnd = is_ground(ti.net);
 
@@ -107,62 +106,74 @@ pub fn parasitic_ac_coupling_check_with(
             let is_j_sw = is_switching(tj.net);
             let is_j_gnd = is_ground(tj.net);
 
-            let (sw_net, gnd_net) = if is_i_sw && is_j_gnd {
-                (ti.net, tj.net)
+            let (sw_net, gnd_net, w_sw) = if is_i_sw && is_j_gnd {
+                (ti.net, tj.net, ti.width.to_mm())
             } else if is_j_sw && is_i_gnd {
-                (tj.net, ti.net)
+                (tj.net, ti.net, tj.width.to_mm())
             } else {
                 continue;
             };
 
             let (a, b) = (ti.start, ti.end);
             let (c_pt, d_pt) = (tj.start, tj.end);
-            let horiz_i = a.y.0 == b.y.0;
-            let vert_i = a.x.0 == b.x.0;
-            let horiz_j = c_pt.y.0 == d_pt.y.0;
-            let vert_j = c_pt.x.0 == d_pt.x.0;
-
-            let mut overlap_nm = 0.0;
-            let mut spacing_nm = 0.0;
-            let mut midpoint = Point::new(Nm(0), Nm(0));
-
-            if horiz_i && horiz_j {
-                let overlap_min = a.x.0.min(b.x.0).max(c_pt.x.0.min(d_pt.x.0));
-                let overlap_max = a.x.0.max(b.x.0).min(c_pt.x.0.max(d_pt.x.0));
-                let overlap = (overlap_max - overlap_min) as f64;
-                if overlap > 0.0 {
-                    overlap_nm = overlap;
-                    spacing_nm = ((a.y.0 - c_pt.y.0).abs() as f64)
-                        - (ti.width.0 as f64 + tj.width.0 as f64) / 2.0;
-                    let mid_x = (overlap_min + overlap_max) / 2;
-                    let mid_y = (a.y.0 + c_pt.y.0) / 2;
-                    midpoint = Point::new(Nm(mid_x), Nm(mid_y));
-                }
-            } else if vert_i && vert_j {
-                let overlap_min = a.y.0.min(b.y.0).max(c_pt.y.0.min(d_pt.y.0));
-                let overlap_max = a.y.0.max(b.y.0).min(c_pt.y.0.max(d_pt.y.0));
-                let overlap = (overlap_max - overlap_min) as f64;
-                if overlap > 0.0 {
-                    overlap_nm = overlap;
-                    spacing_nm = ((a.x.0 - c_pt.x.0).abs() as f64)
-                        - (ti.width.0 as f64 + tj.width.0 as f64) / 2.0;
-                    let mid_x = (a.x.0 + c_pt.x.0) / 2;
-                    let mid_y = (overlap_min + overlap_max) / 2;
-                    midpoint = Point::new(Nm(mid_x), Nm(mid_y));
-                }
+            let d1x = (b.x.0 - a.x.0) as f64;
+            let d1y = (b.y.0 - a.y.0) as f64;
+            let d2x = (d_pt.x.0 - c_pt.x.0) as f64;
+            let d2y = (d_pt.y.0 - c_pt.y.0) as f64;
+            let len1 = d1x.hypot(d1y);
+            let len2 = d2x.hypot(d2y);
+            if len1 <= 0.0 || len2 <= 0.0 {
+                continue;
+            }
+            let ux = d1x / len1;
+            let uy = d1y / len1;
+            let vx = d2x / len2;
+            let vy = d2y / len2;
+            // Require parallel (or anti-parallel) segments.
+            if (ux * vy - uy * vx).abs() > 1.0e-6 {
+                continue;
             }
 
-            if overlap_nm > 0.0 && spacing_nm > 0.0 {
-                let spacing = MeasuredNm::from_nm(spacing_nm).to_mm();
-                if spacing > 0.0 && spacing <= 2.0 {
-                    let len = MeasuredNm::from_nm(overlap_nm).to_mm();
-                    let c_seg = len * 0.008 * (1.0 + 2.0 * w_i / spacing).ln();
-                    *net_caps_pf.entry(sw_net).or_default() += c_seg;
-                    net_ground_name
-                        .entry(sw_net)
-                        .or_insert_with(|| board.nets[gnd_net.0 as usize].name.clone());
-                    net_hotspots.entry(sw_net).or_default().push(midpoint);
-                }
+            let acx = (c_pt.x.0 - a.x.0) as f64;
+            let acy = (c_pt.y.0 - a.y.0) as f64;
+            let adx = (d_pt.x.0 - a.x.0) as f64;
+            let ady = (d_pt.y.0 - a.y.0) as f64;
+            let proj_c = acx * ux + acy * uy;
+            let proj_d = adx * ux + ady * uy;
+
+            let overlap_min = 0.0_f64.max(proj_c.min(proj_d));
+            let overlap_max = len1.min(proj_c.max(proj_d));
+            let overlap_nm = overlap_max - overlap_min;
+            if overlap_nm <= 0.0 {
+                continue;
+            }
+
+            let perp_nm = (acx * uy - acy * ux).abs();
+            let spacing_nm = perp_nm - (ti.width.0 as f64 + tj.width.0 as f64) / 2.0;
+
+            let mid_s = 0.5 * (overlap_min + overlap_max);
+            // Midpoint halfway between the two parallel centerlines at the overlap center.
+            let m1x = a.x.0 as f64 + ux * mid_s;
+            let m1y = a.y.0 as f64 + uy * mid_s;
+            let m2x = c_pt.x.0 as f64 + ux * (mid_s - proj_c);
+            let m2y = c_pt.y.0 as f64 + uy * (mid_s - proj_c);
+            let midpoint = Point::new(
+                Nm((0.5 * (m1x + m2x)).round() as i64),
+                Nm((0.5 * (m1y + m2y)).round() as i64),
+            );
+
+            // Treat touching or overlapping copper (`spacing_nm <= 0`) as a 1 nm floor gap so
+            // severe coupling is flagged rather than silently ignored.
+            let eff_spacing_nm = spacing_nm.max(1.0);
+            let spacing = MeasuredNm::from_nm(eff_spacing_nm).to_mm();
+            if spacing <= 2.0 {
+                let len = MeasuredNm::from_nm(overlap_nm).to_mm();
+                let c_seg = len * 0.008 * (1.0 + 2.0 * w_sw / spacing).ln();
+                *net_caps_pf.entry(sw_net).or_default() += c_seg;
+                net_ground_name
+                    .entry(sw_net)
+                    .or_insert_with(|| board.nets[gnd_net.0 as usize].name.clone());
+                net_hotspots.entry(sw_net).or_default().push(midpoint);
             }
         }
     }

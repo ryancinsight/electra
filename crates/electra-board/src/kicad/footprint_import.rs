@@ -133,7 +133,20 @@ pub fn parse_kicad_mod(
                 let layers = if pad_type.contains("thru") || pad_type == "np_thru_hole" {
                     vec![LayerId(0), LayerId(1)]
                 } else {
-                    vec![LayerId(0)]
+                    let layer_atoms: Vec<&str> = child(item, "layers")
+                        .and_then(|l| l.as_list())
+                        .map(|l| l.iter().skip(1).filter_map(|s| s.as_atom()).collect())
+                        .unwrap_or_default();
+                    let has_all = layer_atoms.iter().any(|s| *s == "*.Cu" || *s == "F&B.Cu");
+                    let has_front = layer_atoms.contains(&"F.Cu");
+                    let has_back = layer_atoms.contains(&"B.Cu");
+                    if has_all || (has_front && has_back) {
+                        vec![LayerId(0), LayerId(1)]
+                    } else if has_back {
+                        vec![LayerId(1)]
+                    } else {
+                        vec![LayerId(0)]
+                    }
                 };
                 pad_min = (pad_min.0.min(x - w / 2.0), pad_min.1.min(y - h / 2.0));
                 pad_max = (pad_max.0.max(x + w / 2.0), pad_max.1.max(y + h / 2.0));
@@ -158,6 +171,17 @@ pub fn parse_kicad_mod(
                         crtyd_max = (crtyd_max.0.max(px), crtyd_max.1.max(py));
                     }
                 }
+                if let Some(pts) = child(item, "pts").and_then(|n| n.as_list()) {
+                    for pt in pts.iter().skip(1) {
+                        if pt.head() == Some("xy")
+                            && let Some(xy) = pt.as_list()
+                            && let (Some(px), Some(py)) = (num(xy, 1), num(xy, 2))
+                        {
+                            crtyd_min = (crtyd_min.0.min(px), crtyd_min.1.min(py));
+                            crtyd_max = (crtyd_max.0.max(px), crtyd_max.1.max(py));
+                        }
+                    }
+                }
             }
             Some("model") => {
                 if let Some(p) = item
@@ -178,7 +202,11 @@ pub fn parse_kicad_mod(
         return Err(ImportError::NoPads { path: None });
     }
 
-    let (w, h, cx, cy) = if crtyd_min.0.is_finite() && crtyd_max.0 > crtyd_min.0 {
+    let (w, h, cx, cy) = if crtyd_min.0.is_finite()
+        && crtyd_min.1.is_finite()
+        && crtyd_max.0 > crtyd_min.0
+        && crtyd_max.1 > crtyd_min.1
+    {
         (
             crtyd_max.0 - crtyd_min.0,
             crtyd_max.1 - crtyd_min.1,

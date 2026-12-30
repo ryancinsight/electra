@@ -21,6 +21,7 @@ fn emit_footprint_body(
     s: &mut String,
     fp: &FootprintDef,
     refdes: &str,
+    ang: f64,
     nlayers: usize,
     uuid: &mut UuidSeq,
     pad_net: impl Fn(usize) -> String,
@@ -69,7 +70,7 @@ fn emit_footprint_body(
             };
             let _ = writeln!(
                 s,
-                "    (pad {} {kind} circle (at {:.4} {:.4}) (size {sx:.4} {sy:.4}) (drill {drill:.4}) (layers {layers}){} (uuid \"{}\"))",
+                "    (pad {} {kind} circle (at {:.4} {:.4} {ang}) (size {sx:.4} {sy:.4}) (drill {drill:.4}) (layers {layers}){} (uuid \"{}\"))",
                 quote(&pad_name),
                 mm(off.x.0),
                 mm(off.y.0),
@@ -80,7 +81,7 @@ fn emit_footprint_body(
             let ln = layer_name(pad.layers.first().map_or(0, |l| l.0), nlayers);
             let _ = writeln!(
                 s,
-                "    (pad {} smd rect (at {:.4} {:.4}) (size {sx:.4} {sy:.4}) (layers \"{ln}\"){net_ref} (uuid \"{}\"))",
+                "    (pad {} smd rect (at {:.4} {:.4} {ang}) (size {sx:.4} {sy:.4}) (layers \"{ln}\"){net_ref} (uuid \"{}\"))",
                 quote(&pad_name),
                 mm(off.x.0),
                 mm(off.y.0),
@@ -158,11 +159,13 @@ pub fn write_kicad_pcb_with_options(
         let _ = writeln!(s, "  (net {} {})", net.id.0 + 1, quote(&net.name));
     }
 
+    let ox = spec.origin.x.to_mm();
+    let oy = spec.origin.y.to_mm();
     let outline = [
-        (0.0, 0.0, w, 0.0),
-        (w, 0.0, w, h),
-        (w, h, 0.0, h),
-        (0.0, h, 0.0, 0.0),
+        (ox, oy, ox + w, oy),
+        (ox + w, oy, ox + w, oy + h),
+        (ox + w, oy + h, ox, oy + h),
+        (ox, oy + h, ox, oy),
     ];
     for (x1, y1, x2, y2) in outline {
         let _ = writeln!(
@@ -184,21 +187,24 @@ pub fn write_kicad_pcb_with_options(
             quote(&format!("{lib_prefix}:{}", fp.name)),
             uuid.next()
         );
-        emit_footprint_body(&mut s, fp, &c.refdes, nlayers, &mut uuid, |k| {
-            match c.nets.get(k).copied().flatten() {
-                Some(n) => format!(
-                    " (net {} {})",
-                    n.0 + 1,
-                    quote(&board.nets[n.0 as usize].name)
-                ),
-                None => String::new(),
-            }
+        emit_footprint_body(&mut s, fp, &c.refdes, ang, nlayers, &mut uuid, |k| match c
+            .nets
+            .get(k)
+            .copied()
+            .flatten()
+        {
+            Some(n) => format!(
+                " (net {} {})",
+                n.0 + 1,
+                quote(&board.nets[n.0 as usize].name)
+            ),
+            None => String::new(),
         });
         s.push_str("  )\n");
     }
 
     for f in mechanical_features(w_nm, h_nm) {
-        let (fx, fy) = (f.pos.x.to_mm(), f.pos.y.to_mm());
+        let (fx, fy) = (ox + f.pos.x.to_mm(), oy + f.pos.y.to_mm());
         match f.kind {
             MechKind::Fiducial => {
                 let _ = writeln!(
@@ -294,7 +300,7 @@ fn emit_zones(
         let net_name = &board.nets[z.net.0 as usize].name;
         let (connect, hatch, priority, island) = match z.fill {
             ZoneFill::ThermalRelief => (
-                format!("(connect_pads yes (clearance {zone_clearance:.3}))"),
+                format!("(connect_pads (clearance {zone_clearance:.3}))"),
                 "(hatch edge 0.5)",
                 0,
                 "(island_removal_mode 0)",

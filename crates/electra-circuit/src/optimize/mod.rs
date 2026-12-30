@@ -68,7 +68,7 @@ pub struct AdjointPartSensitivity {
     pub part_name: String,
     /// Complex derivative `dV_out / d(value)` where `value` is `R` (Ω), `C` (F), or `L` (H).
     pub dv_dvalue: Complex64,
-    /// Real derivative `d|V_out| / d(value)` (for DC real signals, matches `dV_out / d(value)`).
+    /// Real derivative `d|V_out| / d(value)` (for DC real signals, `sign(V_out) * dV_out / d(value)` when `V_out != 0`).
     pub dmag_dvalue: f64,
 }
 
@@ -139,6 +139,9 @@ pub fn adjoint_dc_sensitivities(
         }
     };
 
+    let v_out = v_dc(out_p) - v_dc(out_n);
+    let dmag = |dv: f64| -> f64 { if v_out < 0.0 { -dv } else { dv } };
+
     let mut out = Vec::new();
     for (idx, part) in circuit.parts.iter().enumerate() {
         let name = circuit.part_names.get(idx);
@@ -153,7 +156,7 @@ pub fn adjoint_dc_sensitivities(
             out.push(AdjointPartSensitivity {
                 part_name: name.to_owned(),
                 dv_dvalue: Complex64::new(dv_dr, 0.0),
-                dmag_dvalue: dv_dr,
+                dmag_dvalue: dmag(dv_dr),
             });
         }
     }
@@ -163,7 +166,7 @@ pub fn adjoint_dc_sensitivities(
         out.push(AdjointPartSensitivity {
             part_name: name,
             dv_dvalue: Complex64::new(dv_dbeta, 0.0),
-            dmag_dvalue: dv_dbeta,
+            dmag_dvalue: dmag(dv_dbeta),
         });
     }
     Ok(out)
@@ -395,12 +398,23 @@ where
             .collect()
     };
 
+    if initial.iter().any(|v| !v.is_finite()) {
+        return Err(OptimizeError::InvalidSpec(
+            "initial parameter values must be finite".into(),
+        ));
+    }
+
     let mut u = to_norm(initial);
     let mut x = from_norm(&u);
     let (mut f_val, g_raw) = eval_value_and_grad(&x)?;
     if g_raw.len() != d {
         return Err(OptimizeError::InvalidSpec(
             "gradient dimension mismatch".into(),
+        ));
+    }
+    if !f_val.is_finite() || g_raw.iter().any(|gi| !gi.is_finite()) {
+        return Err(OptimizeError::InvalidSpec(
+            "initial objective and gradient must be finite".into(),
         ));
     }
     let mut g: Vec<f64> = g_raw
@@ -449,17 +463,24 @@ where
                 .map(|((&uc, &ui), &gi)| gi * (uc - ui))
                 .sum();
             let x_cand = from_norm(&u_cand);
-            if let Ok((f_cand, g_cand_raw)) = eval_value_and_grad(&x_cand)
-                && f_cand.is_finite()
-                && f_cand <= f_val + 1e-4 * dir_dot
-            {
-                let g_cand: Vec<f64> = g_cand_raw
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &gi)| gi * span[i])
-                    .collect();
-                accepted = Some((u_cand, x_cand, f_cand, g_cand));
-                break;
+            if let Ok((f_cand, g_cand_raw)) = eval_value_and_grad(&x_cand) {
+                if g_cand_raw.len() != d {
+                    return Err(OptimizeError::InvalidSpec(
+                        "gradient dimension mismatch".into(),
+                    ));
+                }
+                if f_cand.is_finite()
+                    && g_cand_raw.iter().all(|gi| gi.is_finite())
+                    && f_cand <= f_val + 1e-4 * dir_dot
+                {
+                    let g_cand: Vec<f64> = g_cand_raw
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &gi)| gi * span[i])
+                        .collect();
+                    accepted = Some((u_cand, x_cand, f_cand, g_cand));
+                    break;
+                }
             }
             alpha *= 0.5;
         }

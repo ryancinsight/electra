@@ -802,7 +802,11 @@ fn parse_signal(token: &str) -> Result<TranSignal, String> {
     }
 }
 
-fn parse_edge_count(kind: &str, raw: &str) -> Result<CrossingEdge, String> {
+fn parse_edge_count(
+    kind: &str,
+    raw: &str,
+    eval_number: &impl Fn(&str, Option<MeasureDim>) -> Result<f64, String>,
+) -> Result<CrossingEdge, String> {
     if raw.eq_ignore_ascii_case("last") {
         return Ok(match kind {
             "rise" => CrossingEdge::RiseLast,
@@ -810,9 +814,20 @@ fn parse_edge_count(kind: &str, raw: &str) -> Result<CrossingEdge, String> {
             _ => CrossingEdge::CrossLast,
         });
     }
-    let n: usize = raw
-        .parse()
-        .map_err(|_| format!("invalid {kind} count '{raw}'"))?;
+    let n: usize = match raw.parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => {
+            let v = eval_number(raw, None).map_err(|_| format!("invalid {kind} count '{raw}'"))?;
+            if !v.is_finite() || v < 0.0 || v > (usize::MAX as f64) {
+                return Err(format!("invalid {kind} count '{raw}'"));
+            }
+            let rounded = v.round();
+            if (v - rounded).abs() > 1e-9 {
+                return Err(format!("invalid {kind} count '{raw}'"));
+            }
+            rounded as usize
+        }
+    };
     if n == 0 {
         return Err(format!("{kind} occurrence must be >= 1"));
     }
@@ -825,7 +840,7 @@ fn parse_edge_count(kind: &str, raw: &str) -> Result<CrossingEdge, String> {
 
 fn parse_crossing_clause(
     tokens: &[String],
-    eval_number: &impl Fn(&str, MeasureDim) -> Result<f64, String>,
+    eval_number: &impl Fn(&str, Option<MeasureDim>) -> Result<f64, String>,
     stop_on_targ: bool,
 ) -> Result<(CrossingSpec, usize), String> {
     let Some(first) = tokens.first() else {
@@ -839,7 +854,7 @@ fn parse_crossing_clause(
         } else {
             MeasureDim::Voltage
         };
-        let val = eval_number(rhs, dim)?;
+        let val = eval_number(rhs, Some(dim))?;
         (signal, Some(val))
     } else {
         (parse_signal(first)?, None)
@@ -860,11 +875,11 @@ fn parse_crossing_clause(
             return Err(format!("unexpected token '{tok}' in crossing clause"));
         };
         match key.to_ascii_lowercase().as_str() {
-            "val" => target = Some(eval_number(val, sig_dim)?),
-            "rise" => edge = parse_edge_count("rise", val)?,
-            "fall" => edge = parse_edge_count("fall", val)?,
-            "cross" => edge = parse_edge_count("cross", val)?,
-            "td" => td = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
+            "val" => target = Some(eval_number(val, Some(sig_dim))?),
+            "rise" => edge = parse_edge_count("rise", val, eval_number)?,
+            "fall" => edge = parse_edge_count("fall", val, eval_number)?,
+            "cross" => edge = parse_edge_count("cross", val, eval_number)?,
+            "td" => td = Some(Time::from_base(eval_number(val, Some(MeasureDim::Time))?)),
             _ => return Err(format!("unsupported crossing qualifier '{key}'")),
         }
         idx += 1;
@@ -892,7 +907,7 @@ fn parse_crossing_clause(
 /// Parse the argument text after `.meas` / `.measure` (or `meas` / `measure` inside `.control`).
 pub(crate) fn parse_meas_tran(
     rest: &str,
-    eval_number: impl Fn(&str, MeasureDim) -> Result<f64, String>,
+    eval_number: impl Fn(&str, Option<MeasureDim>) -> Result<f64, String>,
 ) -> Result<TranMeasure, String> {
     let tokens = tokenize_meas(rest);
     if tokens.len() < 3 {
@@ -942,8 +957,10 @@ pub(crate) fn parse_meas_tran(
                     return Err(format!("{name}: unexpected token '{tok}'"));
                 };
                 match key.to_ascii_lowercase().as_str() {
-                    "from" => from = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
-                    "to" => to = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
+                    "from" => {
+                        from = Some(Time::from_base(eval_number(val, Some(MeasureDim::Time))?))
+                    }
+                    "to" => to = Some(Time::from_base(eval_number(val, Some(MeasureDim::Time))?)),
                     _ => return Err(format!("{name}: unsupported window qualifier '{key}'")),
                 }
             }

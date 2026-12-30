@@ -36,251 +36,286 @@ impl DrcReport {
 /// external JSON dependencies.
 #[must_use]
 pub fn parse_drc_json(text: &str) -> DrcReport {
-    fn array_body_after<'a>(text: &'a str, needles: &[&str]) -> Option<&'a str> {
-        for n in needles {
-            let Some(idx) = text.find(n) else {
-                continue;
-            };
-            let after = text[idx + n.len()..].trim_start();
-            let Some(array) = after.strip_prefix('[') else {
-                continue;
-            };
-            let mut depth = 1;
-            let mut in_string = false;
-            let mut escaped = false;
-            for (i, c) in array.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if c == '\\' {
-                    escaped = true;
-                    continue;
-                }
-                if c == '"' {
-                    in_string = !in_string;
-                    continue;
-                }
-                if !in_string {
-                    if c == '[' {
-                        depth += 1;
-                    } else if c == ']' {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(&array[..i]);
-                        }
-                    }
-                }
-            }
-        }
-        None
+    use std::collections::BTreeMap;
+
+    #[derive(Debug)]
+    enum JsonVal {
+        Null,
+        Bool,
+        Number(f64),
+        Str(String),
+        Array(Vec<JsonVal>),
+        Object(Vec<(String, JsonVal)>),
     }
 
-    fn count_top_level_objects_matching(body: &str, needle: &str) -> usize {
-        let mut count = 0;
-        let mut depth = 0;
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut start = None;
-        for (i, c) in body.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if c == '\\' {
-                escaped = true;
-                continue;
-            }
-            if c == '"' {
-                in_string = !in_string;
-                continue;
-            }
-            if in_string {
-                continue;
-            }
-            if c == '{' {
-                if depth == 0 {
-                    start = Some(i);
-                }
-                depth += 1;
-            } else if c == '}' {
-                depth -= 1;
-                if depth == 0
-                    && let Some(s) = start.take()
-                    && body[s..=i].contains(needle)
-                {
-                    count += 1;
-                }
-            }
-        }
-        count
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        depth: usize,
     }
 
-    fn count_after(text: &str, needles: &[&str]) -> usize {
-        for n in needles {
-            if let Some(idx) = text.find(n) {
-                let after = text[idx + n.len()..].trim_start();
-                if after.starts_with('[') {
-                    let Some(body) = array_body_after(text, &[*n]) else {
-                        return 0;
-                    };
-                    let mut count = 0;
-                    let mut obj_depth = 0;
-                    let mut body_in_string = false;
-                    let mut body_escaped = false;
-                    let mut has_elements = false;
-                    for c in body.chars() {
-                        if body_escaped {
-                            body_escaped = false;
-                            continue;
-                        }
-                        if c == '\\' {
-                            body_escaped = true;
-                            continue;
-                        }
-                        if c == '"' {
-                            body_in_string = !body_in_string;
-                            continue;
-                        }
-                        if !body_in_string {
-                            if c == '{' {
-                                if obj_depth == 0 {
-                                    count += 1;
-                                    has_elements = true;
-                                }
-                                obj_depth += 1;
-                            } else if c == '}' {
-                                obj_depth -= 1;
-                            } else if c == '[' {
-                                obj_depth += 1;
-                            } else if c == ']' {
-                                obj_depth -= 1;
-                            }
-                        }
-                    }
-                    if has_elements {
-                        return count;
-                    }
-                    let trimmed = body.trim();
-                    if trimmed.is_empty() {
-                        return 0;
-                    }
-                    let mut comma_count = 0;
-                    let mut comma_depth = 0;
-                    let mut comma_in_string = false;
-                    let mut comma_escaped = false;
-                    for c in trimmed.chars() {
-                        if comma_escaped {
-                            comma_escaped = false;
-                            continue;
-                        }
-                        if c == '\\' {
-                            comma_escaped = true;
-                            continue;
-                        }
-                        if c == '"' {
-                            comma_in_string = !comma_in_string;
-                            continue;
-                        }
-                        if !comma_in_string {
-                            if c == '[' || c == '{' {
-                                comma_depth += 1;
-                            } else if c == ']' || c == '}' {
-                                comma_depth -= 1;
-                            } else if c == ',' && comma_depth == 0 {
-                                comma_count += 1;
-                            }
-                        }
-                    }
-                    return comma_count + 1;
-                }
-                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(v) = digits.parse::<usize>() {
-                    return v;
-                }
+    impl<'a> Parser<'a> {
+        fn new(text: &'a str) -> Self {
+            Self {
+                bytes: text.as_bytes(),
+                pos: 0,
+                depth: 0,
             }
         }
-        0
-    }
 
-    fn type_counts(text: &str) -> Vec<DrcDefectCount> {
-        let mut counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        let needle = "\"type\"";
-        let mut rest = text;
-        while let Some(idx) = rest.find(needle) {
-            rest = &rest[idx + needle.len()..];
-            let Some(colon) = rest.find(':') else {
-                break;
-            };
-            rest = rest[colon + 1..].trim_start();
-            let Some(after_quote) = rest.strip_prefix('"') else {
-                continue;
-            };
-            let mut escaped = false;
-            let mut end = None;
-            for (i, c) in after_quote.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if c == '\\' {
-                    escaped = true;
-                    continue;
-                }
-                if c == '"' {
-                    end = Some(i);
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
                     break;
                 }
             }
-            let Some(end) = end else {
-                break;
-            };
-            let kind = after_quote[..end].to_string();
-            *counts.entry(kind).or_default() += 1;
-            rest = &after_quote[end + 1..];
         }
-        counts
-            .into_iter()
-            .map(|(kind, count)| DrcDefectCount { kind, count })
-            .collect()
+
+        fn parse_value(&mut self) -> Option<JsonVal> {
+            self.skip_ws();
+            let &b = self.bytes.get(self.pos)?;
+            match b {
+                b'{' => self.parse_object(),
+                b'[' => self.parse_array(),
+                b'"' => self.parse_string().map(JsonVal::Str),
+                b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                    self.pos += 4;
+                    Some(JsonVal::Bool)
+                }
+                b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                    self.pos += 5;
+                    Some(JsonVal::Bool)
+                }
+                b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                    self.pos += 4;
+                    Some(JsonVal::Null)
+                }
+                b'-' | b'0'..=b'9' => self.parse_number().map(JsonVal::Number),
+                _ => None,
+            }
+        }
+
+        fn parse_string(&mut self) -> Option<String> {
+            if *self.bytes.get(self.pos)? != b'"' {
+                return None;
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                                .ok()?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            None
+        }
+
+        fn parse_number(&mut self) -> Option<f64> {
+            let start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .ok()?
+                .parse::<f64>()
+                .ok()
+        }
+
+        fn parse_array(&mut self) -> Option<JsonVal> {
+            if self.depth >= 128 {
+                return None;
+            }
+            self.depth += 1;
+            self.pos += 1; // '['
+            let mut items = Vec::new();
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b']') {
+                self.pos += 1;
+                self.depth -= 1;
+                return Some(JsonVal::Array(items));
+            }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.bytes.get(self.pos)? {
+                    b',' => self.pos += 1,
+                    b']' => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Some(JsonVal::Array(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        fn parse_object(&mut self) -> Option<JsonVal> {
+            if self.depth >= 128 {
+                return None;
+            }
+            self.depth += 1;
+            self.pos += 1; // '{'
+            let mut fields = Vec::new();
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'}') {
+                self.pos += 1;
+                self.depth -= 1;
+                return Some(JsonVal::Object(fields));
+            }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if *self.bytes.get(self.pos)? != b':' {
+                    return None;
+                }
+                self.pos += 1;
+                let val = self.parse_value()?;
+                fields.push((key, val));
+                self.skip_ws();
+                match self.bytes.get(self.pos)? {
+                    b',' => self.pos += 1,
+                    b'}' => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Some(JsonVal::Object(fields));
+                    }
+                    _ => return None,
+                }
+            }
+        }
     }
 
-    let violation_needles = ["\"violations\":", "\"violation_count\":", "violations\":"];
-    let raw_violations = count_after(text, &violation_needles);
-    let severity_errors = array_body_after(text, &violation_needles)
-        .map(|body| count_top_level_objects_matching(body, "\"severity\":\"error\""))
-        .unwrap_or(0)
-        + array_body_after(text, &violation_needles)
-            .map(|body| count_top_level_objects_matching(body, "\"severity\": \"error\""))
-            .unwrap_or(0);
-    let severity_warnings = array_body_after(text, &violation_needles)
-        .map(|body| count_top_level_objects_matching(body, "\"severity\":\"warning\""))
-        .unwrap_or(0)
-        + array_body_after(text, &violation_needles)
-            .map(|body| count_top_level_objects_matching(body, "\"severity\": \"warning\""))
-            .unwrap_or(0);
-    let severity_classified = severity_errors + severity_warnings > 0;
+    fn obj_field<'a>(fields: &'a [(String, JsonVal)], keys: &[&str]) -> Option<&'a JsonVal> {
+        keys.iter()
+            .find_map(|k| fields.iter().find(|(fk, _)| fk == k).map(|(_, v)| v))
+    }
+
+    fn obj_str<'a>(fields: &'a [(String, JsonVal)], key: &str) -> Option<&'a str> {
+        fields.iter().find_map(|(k, v)| {
+            if k == key
+                && let JsonVal::Str(s) = v
+            {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn as_count(val: &JsonVal) -> usize {
+        match val {
+            JsonVal::Array(items) => items.len(),
+            JsonVal::Number(n) if n.is_finite() && *n >= 0.0 => n.round() as usize,
+            _ => 0,
+        }
+    }
+
+    let mut parser = Parser::new(text);
+    let Some(JsonVal::Object(root)) = parser.parse_value() else {
+        return DrcReport {
+            raw_json: text.to_string(),
+            ..Default::default()
+        };
+    };
+
+    let mut violations = 0usize;
+    let mut warnings = 0usize;
+    let mut defect_map: BTreeMap<String, usize> = BTreeMap::new();
+
+    if let Some(v_val) = obj_field(&root, &["violations", "violation_count"]) {
+        match v_val {
+            JsonVal::Array(items) => {
+                for item in items {
+                    if let JsonVal::Object(fields) = item {
+                        if let Some(kind) = obj_str(fields, "type") {
+                            *defect_map.entry(kind.to_owned()).or_default() += 1;
+                        }
+                        match obj_str(fields, "severity")
+                            .map(str::to_ascii_lowercase)
+                            .as_deref()
+                        {
+                            Some("warning") => warnings += 1,
+                            Some("exclusion" | "ignore") => {}
+                            _ => violations += 1,
+                        }
+                    } else {
+                        violations += 1;
+                    }
+                }
+            }
+            other => violations = as_count(other),
+        }
+    }
+
+    let mut unconnected_items = 0usize;
+    if let Some(u_val) = obj_field(&root, &["unconnected_items", "unconnected"]) {
+        match u_val {
+            JsonVal::Array(items) => {
+                unconnected_items = items.len();
+                for item in items {
+                    if let JsonVal::Object(fields) = item
+                        && let Some(kind) = obj_str(fields, "type")
+                    {
+                        *defect_map.entry(kind.to_owned()).or_default() += 1;
+                    }
+                }
+            }
+            other => unconnected_items = as_count(other),
+        }
+    }
+
+    if let Some(w_val) = obj_field(&root, &["warnings", "warning_count"]) {
+        warnings += as_count(w_val);
+    }
+
+    let defect_counts = defect_map
+        .into_iter()
+        .map(|(kind, count)| DrcDefectCount { kind, count })
+        .collect();
 
     DrcReport {
-        violations: if severity_classified {
-            severity_errors
-        } else {
-            raw_violations
-        },
-        unconnected_items: count_after(
-            text,
-            &[
-                "\"unconnected_items\":",
-                "\"unconnected\":",
-                "unconnected_items\":",
-            ],
-        ),
-        warnings: count_after(
-            text,
-            &["\"warnings\":", "\"warning_count\":", "warnings\":"],
-        ) + severity_warnings,
-        defect_counts: type_counts(text),
+        violations,
+        unconnected_items,
+        warnings,
+        defect_counts,
         raw_json: text.to_string(),
     }
 }

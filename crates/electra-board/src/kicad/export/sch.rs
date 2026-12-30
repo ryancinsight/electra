@@ -44,6 +44,13 @@ pub fn write_kicad_sch_with_options(
     let pin_x = -(hw + 2.54);
     let top = |n: usize| (n as f64 - 1.0) * pitch / 2.0;
     let is_mech = |fp: &FootprintDef, k: usize| fp.pad_names.get(k).is_some_and(|nm| nm.is_empty());
+    let pin_number = |fp: &FootprintDef, k: usize| -> String {
+        fp.pad_names
+            .get(k)
+            .filter(|name| !name.is_empty() && name.as_str() != "None")
+            .cloned()
+            .unwrap_or_else(|| (k + 1).to_string())
+    };
     let lib_prefix = &options.generator;
 
     s.push_str("  (lib_symbols\n");
@@ -81,10 +88,11 @@ pub fn write_kicad_sch_with_options(
                 continue;
             }
             let py = top(n) - k as f64 * pitch;
+            let num = pin_number(fp, k);
             let _ = writeln!(
                 s,
-                "        (pin passive line (at {pin_x:.2} {py:.2} 0) (length 2.54) (name \"P{k}\" (effects (font (size 1.0 1.0)))) (number \"{}\" (effects (font (size 1.0 1.0)))))",
-                k + 1
+                "        (pin passive line (at {pin_x:.2} {py:.2} 0) (length 2.54) (name \"P{k}\" (effects (font (size 1.0 1.0)))) (number {} (effects (font (size 1.0 1.0)))))",
+                quote(&num)
             );
         }
         s.push_str("      )\n    )\n");
@@ -93,12 +101,35 @@ pub fn write_kicad_sch_with_options(
 
     let cols = 6usize;
     let col_w = 38.1;
-    let row_h = 63.5;
+    let min_row_half_h: f64 = 63.5 / 2.0;
+    let num_rows = comps.len().div_ceil(cols);
+    let mut row_half_h = vec![min_row_half_h; num_rows];
+    for (i, c) in comps.iter().enumerate() {
+        let r = i / cols;
+        let n = lib[c.fp].pads.len().max(1);
+        let needed_half_h = top(n) + 6.35;
+        row_half_h[r] = row_half_h[r].max(needed_half_h);
+    }
+    let mut row_y = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        if r == 0 {
+            let y0 = if row_half_h[0] > min_row_half_h {
+                row_half_h[0] + 6.35
+            } else {
+                12.7
+            };
+            row_y.push(y0);
+        } else {
+            let prev = row_y[r - 1];
+            row_y.push(prev + row_half_h[r - 1] + row_half_h[r]);
+        }
+    }
+
     for (i, c) in comps.iter().enumerate() {
         let fp = &lib[c.fp];
         let n = fp.pads.len().max(1);
         let sx = 12.7 + (i % cols) as f64 * col_w;
-        let sy = 12.7 + (i / cols) as f64 * row_h;
+        let sy = row_y[i / cols];
         let _ = writeln!(
             s,
             "  (symbol (lib_id {}) (at {sx:.2} {sy:.2} 0) (unit 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (uuid \"{}\")",
@@ -121,7 +152,8 @@ pub fn write_kicad_sch_with_options(
             if is_mech(fp, k) {
                 continue;
             }
-            let _ = writeln!(s, "    (pin \"{}\" (uuid \"{}\"))", k + 1, uuid.next());
+            let num = pin_number(fp, k);
+            let _ = writeln!(s, "    (pin {} (uuid \"{}\"))", quote(&num), uuid.next());
         }
         let _ = writeln!(
             s,
@@ -130,6 +162,9 @@ pub fn write_kicad_sch_with_options(
         );
 
         for k in 0..n {
+            if is_mech(fp, k) {
+                continue;
+            }
             let ly = top(n) - k as f64 * pitch;
             let lx_sheet = sx + pin_x;
             let ly_sheet = sy - ly;

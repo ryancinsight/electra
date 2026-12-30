@@ -170,10 +170,23 @@ pub fn schematic_isolation_bfs_with(
         false
     };
 
+    // Traverse Signal, Power, and Hv nets; Ground reference returns are intentionally excluded
+    // from both endpoint seeding and graph traversal so common-ground boards with pull-down /
+    // bleed resistors or decoupling capacitors do not report false-positive paths through GND.
+    let is_traversable = |n: NetId| {
+        let class = board.class_of(n);
+        matches!(
+            class,
+            NetClassKind::Signal | NetClassKind::Power | NetClassKind::Hv
+        )
+    };
+
     for c in comps {
         if is_hv_component(c) {
             for &net in c.nets.iter().flatten() {
-                hv_nets.insert(net);
+                if is_traversable(net) {
+                    hv_nets.insert(net);
+                }
             }
         }
     }
@@ -209,17 +222,12 @@ pub fn schematic_isolation_bfs_with(
                     && matches!(lib[c.fp].role, Role::ActiveIc | Role::Connector)));
         if explicit_control || inferred_control {
             for &net in c.nets.iter().flatten() {
-                if board.class_of(net).is_low_voltage() {
+                if board.class_of(net).is_low_voltage() && is_traversable(net) {
                     control_nets.insert(net);
                 }
             }
         }
     }
-
-    let is_traversable = |n: NetId| {
-        let class = board.class_of(n);
-        matches!(class, NetClassKind::Signal | NetClassKind::Hv)
-    };
 
     let mut adj: HashMap<NetId, Vec<(NetId, String)>> = HashMap::new();
     for c in comps {
