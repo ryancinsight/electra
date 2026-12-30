@@ -140,10 +140,11 @@ fn finding(subject: &Subject<'_>, pairs: &Pairs<'_>) -> Option<Finding> {
     }
     let blocks = kind == Passive::Capacitor && joint == Joint::Series && x == y;
     // Equal parts share a load. That is the reason for them unless the load is known.
-    let known = pairs
-        .all
-        .iter()
-        .all(|(_, nets)| load_fits(subject, sum, like[0], *nets) == Some(true));
+    let known = kind == Passive::Resistor
+        && pairs
+            .all
+            .iter()
+            .all(|(_, nets)| load_fits(subject, sum, like[0], *nets) == Some(true));
     if x == y && !blocks && !known {
         return None;
     }

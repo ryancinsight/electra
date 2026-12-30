@@ -33,17 +33,6 @@ pub(super) fn identifier(name: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn assignment(token: &str) -> Result<(&str, &str), String> {
-    let (key, value) = token
-        .split_once('=')
-        .ok_or_else(|| format!("expected name=value, got '{token}'"))?;
-    identifier(key)?;
-    if value.is_empty() {
-        return Err(format!("{key}: missing value"));
-    }
-    Ok((key, value))
-}
-
 /// Split a `.param` card body into `(name, raw_value)` assignments, keeping `{...}`
 /// and `(...)` expressions intact across internal whitespace.
 pub(super) fn parse_param_assignments(body: &str) -> Result<Vec<(&str, &str)>, String> {
@@ -137,23 +126,28 @@ pub(super) fn declare_raw<'a>(
 
 /// True when a `.param` RHS should be compiled as a dimensional arithmetic expression
 /// rather than a single literal token (so bare untyped `.param r=5` still reports `needs a unit`).
-fn is_param_expr(raw: &str) -> bool {
+pub(super) fn is_param_expr(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.contains([
-        '{', '}', '(', ')', '*', '/', '^', '?', ':', '<', '>', '&', '|',
+        '{', '}', '(', ')', '*', '/', '^', '?', ':', '<', '>', '&', '|', '!',
     ]) {
         return true;
     }
-    // Check for binary `+` or `-` outside scientific notation exponents (`1e-3`, `1E+3`).
+    // Check for binary `+` or `-` (or repeated unary signs) outside scientific notation exponents (`1e-3`, `1E+3`).
     let bytes = trimmed.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
         if idx > 0 && (b == b'+' || b == b'-') && !matches!(bytes[idx - 1], b'e' | b'E') {
             return true;
         }
     }
-    // Pure identifier referencing another parameter (e.g. `.param b=a`).
-    trimmed
-        .bytes()
+    // Pure identifier or unary-signed identifier referencing another parameter
+    // (e.g. `.param b=a`, `.param b=-v1`, `.param b=+v1`), while keeping signed
+    // bare numbers like `-5` on the literal path so untyped `.param r=-5` still
+    // reports `needs a unit`.
+    let body = trimmed
+        .strip_prefix(['+', '-'])
+        .map_or(trimmed, str::trim_start);
+    body.bytes()
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
 }
@@ -356,6 +350,26 @@ impl Operand {
                 .map(|v| Self::Constant(DimValue::from_value(v)))
         } else {
             // Subcircuit formal parameter whose dimension is a general SI `Dim` (e.g. `Hz`, `m`, `W`).
+            let mut parts = token.split_whitespace();
+            if let (Some(num), Some(unit_tok), None) = (parts.next(), parts.next(), parts.next())
+                && parse_plain_number(num).is_some()
+                && is_unit_token(unit_tok)
+            {
+                return Self::bind_dim_spaced(num, unit_tok, want_dim);
+            }
+            if is_param_expr(token) {
+                let expr = DimExpr::compile(token, |ident| {
+                    params
+                        .iter()
+                        .position(|p| p.name.eq_ignore_ascii_case(ident))
+                        .map(|i| (i, params[i].dim))
+                        .ok_or_else(|| format!("unknown local parameter {ident}"))
+                })?;
+                if expr.dim() != want_dim {
+                    return Err(format!("expected {want_dim}, got {}", expr.dim()));
+                }
+                return Ok(Self::Expr(expr));
+            }
             if let Some(dim_val) = DimValue::parse_labelled(token)? {
                 if dim_val.dim != want_dim {
                     return Err(format!("expected {want_dim}, got {}", dim_val.dim));

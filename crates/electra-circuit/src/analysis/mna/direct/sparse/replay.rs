@@ -266,12 +266,18 @@ impl Replay {
             let (columns, values) = matrix.row(step[0] as usize);
             let mut size = 0_f64;
             for (&column, &value) in columns.iter().zip(values) {
+                if !value.is_finite() {
+                    return false;
+                }
                 work[self.place[column as usize] as usize] = value;
                 size = size.max(value.abs());
             }
             for k in from[0]..to[0] {
                 let pivot = lower_index[k] as usize;
                 let factor = work[pivot] / self.pivots[pivot];
+                if !factor.is_finite() {
+                    return false;
+                }
                 lower[k] = factor;
                 if factor != 0. {
                     let range = self.ends[pivot][1]..self.ends[pivot + 1][1];
@@ -281,9 +287,15 @@ impl Replay {
                 }
             }
             let pivot = work[at];
+            if !pivot.is_finite() {
+                return false;
+            }
             let mut largest = pivot.abs();
             for k in from[1]..to[1] {
                 let value = work[upper_index[k] as usize];
+                if !value.is_finite() {
+                    return false;
+                }
                 upper[k] = value;
                 largest = largest.max(value.abs());
             }

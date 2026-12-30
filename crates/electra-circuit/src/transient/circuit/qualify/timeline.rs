@@ -265,6 +265,13 @@ impl Timeline {
         let mut list: Vec<Gap> = shorts
             .iter()
             .filter_map(|short| {
+                if short.closed.is_empty() {
+                    return Some(Gap {
+                        short: short.clone(),
+                        at: Time::default(),
+                        gap: Time::from_base(f64::NEG_INFINITY),
+                    });
+                }
                 let (gap, at) = self.gap(&short.closed)?;
                 let short = short.clone();
                 (gap <= driver.mismatch).then_some(Gap { short, at, gap })

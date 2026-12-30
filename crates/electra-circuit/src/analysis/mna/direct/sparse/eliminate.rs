@@ -152,7 +152,15 @@ fn key(count: u32, row: usize) -> u64 {
 
 fn magnitude(row: &[CompactEntry]) -> f64 {
     let sizes = row.iter().map(|entry| entry.value().abs());
-    sizes.fold(0., |m, size| if size > m { size } else { m })
+    sizes.fold(0., |m, size| {
+        if !m.is_finite() || !size.is_finite() {
+            f64::NAN
+        } else if size > m {
+            size
+        } else {
+            m
+        }
+    })
 }
 
 /// Rows ready for elimination, and the size at which an entry of each counts as rounding.
@@ -167,6 +175,9 @@ pub(super) fn prepare(rows: &Rows) -> (Vec<Line>, Vec<f64>) {
 
 /// Factor merged rows, or report that they are dependent.
 pub(in crate::analysis::mna) fn eliminate(rows: Rows) -> Result<Factors, MnaError> {
+    if rows.entries().iter().any(|e| !e.value().is_finite()) {
+        return Err(MnaError::Arithmetic);
+    }
     let n = rows.len();
     let (mut active, floor) = prepare(&rows);
     // Removal is lazy, so that a hub joined to many leaves costs little work
@@ -213,7 +224,7 @@ pub(in crate::analysis::mna) fn eliminate(rows: Rows) -> Result<Factors, MnaErro
             // so its fill stays that of a minimum degree order.
             let diagonal = active[i].find(i as u32).filter(|&at| {
                 let size = active[i].entries[at].value().abs();
-                size >= limit && size > floor[i]
+                size.is_finite() && limit.is_finite() && size >= limit && size > floor[i]
             });
             let eligible = match diagonal {
                 Some(at) => &active[i].entries[at..=at],
@@ -221,7 +232,7 @@ pub(in crate::analysis::mna) fn eliminate(rows: Rows) -> Result<Factors, MnaErro
             };
             for entry in eligible {
                 let (j, size) = (entry.index(), entry.value().abs());
-                if size < limit || size <= floor[i] {
+                if !size.is_finite() || !limit.is_finite() || size < limit || size <= floor[i] {
                     continue;
                 }
                 let cost = u64::from(count - 1) * u64::from(columns.counts[j as usize] - 1);
@@ -280,6 +291,9 @@ pub(in crate::analysis::mna) fn eliminate(rows: Rows) -> Result<Factors, MnaErro
                 continue;
             };
             let factor = line.entries[at].value() / value;
+            if !factor.is_finite() {
+                return Err(MnaError::Arithmetic);
+            }
             part.lower.push(i as u32, factor);
             let before = row_count[i];
             row_count[i] -= 1;

@@ -65,7 +65,8 @@ pub(super) trait Algebra {
     }
     /// Parse a spaced quantity literal `number unit` (e.g. `10 kOhm`) when `SPACED_UNITS` is true.
     fn spaced_literal(&mut self, number: &str, unit: &str) -> Result<Self::Value, String> {
-        self.literal(&format!("{number}{unit}"))
+        let dim_val = super::value::DimValue::parse_spaced(number, unit)?;
+        Ok(self.number(dim_val.value))
     }
     fn name(&mut self, name: &str) -> Result<Self::Value, String>;
     fn voltage(&mut self, node: &str) -> Self::Value;
@@ -345,6 +346,15 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
 /// A number with a scale and, after it, the letters of a unit.
 fn number(token: &str) -> Option<f64> {
     let letters = token.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let suffix = &token[letters.len()..];
+    if suffix == "cm" {
+        let raw = super::value::parse_plain_number(letters)?;
+        let scaled = raw * 1e-2;
+        if scaled == 0.0 && raw != 0.0 {
+            return None;
+        }
+        return scaled.is_finite().then_some(scaled);
+    }
     (letters.len()..=token.len())
         .rev()
         .find_map(|end| magnitude(&token[..end]))
@@ -357,6 +367,7 @@ struct Numbers<F>(F);
 impl<F: FnMut(&str) -> Result<f64, String>> Algebra for Numbers<F> {
     type Value = Result<f64, String>;
     const VOLTAGES: bool = false;
+    const SPACED_UNITS: bool = true;
 
     fn number(&mut self, value: f64) -> Self::Value {
         Ok(value)
@@ -375,7 +386,13 @@ impl<F: FnMut(&str) -> Result<f64, String>> Algebra for Numbers<F> {
     }
 
     fn not(&mut self, value: Self::Value) -> Result<Self::Value, String> {
-        Ok(value.map(|value| f64::from(value == 0.)))
+        Ok(value.and_then(|value| {
+            if value.is_nan() {
+                Err("expression evaluated to NaN".into())
+            } else {
+                Ok(f64::from(value == 0.))
+            }
+        }))
     }
 
     fn binary(
@@ -388,7 +405,10 @@ impl<F: FnMut(&str) -> Result<f64, String>> Algebra for Numbers<F> {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
-        Ok(match operator {
+        if a.is_nan() || b.is_nan() {
+            return Ok(Err("expression evaluated to NaN".into()));
+        }
+        let result = match operator {
             Operator::Add => Ok(a + b),
             Operator::Sub => Ok(a - b),
             Operator::Mul => Ok(a * b),
@@ -399,11 +419,26 @@ impl<F: FnMut(&str) -> Result<f64, String>> Algebra for Numbers<F> {
             }
             Operator::Pow => Ok(a.powf(b)),
             _ => Ok(f64::from(operator.test(a, b).unwrap_or_default())),
-        })
+        };
+        Ok(result.and_then(|v| {
+            if v.is_nan() {
+                Err("expression evaluated to NaN".into())
+            } else {
+                Ok(v)
+            }
+        }))
     }
 
     fn choose(&mut self, [condition, yes, no]: [Self::Value; 3]) -> Result<Self::Value, String> {
-        Ok(condition.and_then(|condition| if condition != 0. { yes } else { no }))
+        Ok(condition.and_then(|condition| {
+            if condition.is_nan() {
+                Err("expression evaluated to NaN".into())
+            } else if condition != 0. {
+                yes
+            } else {
+                no
+            }
+        }))
     }
 
     fn call(&mut self, name: &str, args: Vec<Self::Value>) -> Result<Self::Value, String> {
@@ -610,21 +645,45 @@ fn take_param_value(s: &str) -> Result<(&str, &str), String> {
     if paren != 0 {
         return Err(".param: unterminated '('".into());
     }
-    Ok((&s[..i], &s[i..]))
+    let val = &s[..i];
+    let after = &s[i..];
+    if super::value::parse_plain_number(val).is_some() {
+        let trimmed = after.trim_start();
+        let next_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let next_tok = &trimmed[..next_end];
+        let is_next_assign =
+            next_tok.contains('=') || trimmed[next_end..].trim_start().starts_with('=');
+        if !next_tok.is_empty() && !is_next_assign && super::value::is_unit_token(next_tok) {
+            let lead_ws = after.len() - trimmed.len();
+            let total_end = i + lead_ws + next_end;
+            return Ok((&s[..total_end], &s[total_end..]));
+        }
+    }
+    Ok((val, after))
 }
 
 fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
+    if args.iter().any(|x| x.is_nan()) {
+        return Err(format!("function '{name}' received NaN"));
+    }
+    let check = |value: f64| -> Result<f64, String> {
+        if value.is_nan() {
+            Err(format!("function '{name}' evaluated to NaN"))
+        } else {
+            Ok(value)
+        }
+    };
     let one = |f: fn(f64) -> f64| -> Result<f64, String> {
         if args.len() != 1 {
             return Err(format!("function '{name}' expects 1 argument"));
         }
-        Ok(f(args[0]))
+        check(f(args[0]))
     };
     let two = |f: fn(f64, f64) -> f64| -> Result<f64, String> {
         if args.len() != 2 {
             return Err(format!("function '{name}' expects 2 arguments"));
         }
-        Ok(f(args[0], args[1]))
+        check(f(args[0], args[1]))
     };
     match name {
         "abs" => one(f64::abs),
@@ -632,26 +691,36 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
             if args.len() != 1 || args[0] < 0. {
                 return Err("sqrt expects one nonnegative argument".into());
             }
-            Ok(args[0].sqrt())
+            check(args[0].sqrt())
         }
         "exp" => one(f64::exp),
         "ln" | "log" => {
             if args.len() != 1 || args[0] <= 0. {
                 return Err(format!("{name} expects one positive argument"));
             }
-            Ok(args[0].ln())
+            check(args[0].ln())
         }
         "log10" => {
             if args.len() != 1 || args[0] <= 0. {
                 return Err("log10 expects one positive argument".into());
             }
-            Ok(args[0].log10())
+            check(args[0].log10())
         }
         "sin" => one(f64::sin),
         "cos" => one(f64::cos),
         "tan" => one(f64::tan),
-        "asin" | "arcsin" => one(f64::asin),
-        "acos" | "arccos" => one(f64::acos),
+        "asin" | "arcsin" => {
+            if args.len() != 1 || !(-1.0..=1.0).contains(&args[0]) {
+                return Err(format!("{name} expects one argument in [-1, 1]"));
+            }
+            check(args[0].asin())
+        }
+        "acos" | "arccos" => {
+            if args.len() != 1 || !(-1.0..=1.0).contains(&args[0]) {
+                return Err(format!("{name} expects one argument in [-1, 1]"));
+            }
+            check(args[0].acos())
+        }
         "atan" | "arctan" => one(f64::atan),
         "sinh" => one(f64::sinh),
         "cosh" => one(f64::cosh),
@@ -669,7 +738,7 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64, String> {
             if args.len() != 2 {
                 return Err("function 'pwr' expects 2 arguments".into());
             }
-            Ok(args[0].abs().powf(args[1]))
+            check(args[0].abs().powf(args[1]))
         }
         _ => Err(format!("unknown function '{name}'")),
     }

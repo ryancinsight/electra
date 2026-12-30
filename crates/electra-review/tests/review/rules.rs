@@ -895,3 +895,78 @@ fn a_value_that_nobody_makes_is_found() {
     }
     assert!(r("5.3k NTC").is_empty());
 }
+
+#[test]
+fn redundant_equal_capacitors_and_inductors_do_not_use_resistor_load_check() {
+    // Two equal parallel capacitors or inductors between two non-supply nets with known
+    // voltage (where resistor `load_fits` evaluates `0^2 / sum <= 0.5 * P_rated` -> `Some(true)`)
+    // must NOT be falsely flagged as redundant.
+    let cond = "net A voltage 3.3V\nnet B voltage 3.3V";
+    let caps = sheet()
+        .two("C1", "10uF", C0805, ["A", "B"])
+        .two("C2", "10uF", C0805, ["A", "B"]);
+    assert!(caps.check("redundant-parts", cond).is_empty());
+
+    let inductors = sheet()
+        .two("L1", "10uH", "L_0805_2012Metric", ["A", "B"])
+        .two("L2", "10uH", "L_0805_2012Metric", ["A", "B"]);
+    assert!(inductors.check("redundant-parts", cond).is_empty());
+}
+
+#[test]
+fn i2c_pullup_handles_unknown_first_rail_and_distinct_equal_voltage_rails() {
+    use electra_review::Level;
+
+    // 1. Unknown-voltage first pull-up followed by conflicting 3V3 and 5V pulls must still
+    //    report the split-voltage warning.
+    let split_unknown_first = sheet()
+        .part(
+            "U1",
+            "MCU",
+            &[],
+            &[("1", "SDA", "I2C_SDA"), ("2", "GND", "GND")],
+        )
+        .part(
+            "U2",
+            "SENS",
+            &[],
+            &[("1", "SDA", "I2C_SDA"), ("2", "GND", "GND")],
+        )
+        .two("R1", "4.7k", R0402, ["I2C_SDA", "VCC_AUX"])
+        .two("R2", "4.7k", R0402, ["I2C_SDA", "+3V3"])
+        .two("R3", "4.7k", R0402, ["I2C_SDA", "+5V"]);
+    let found = split_unknown_first.check("i2c-pull-up", "");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].level, Level::Warning);
+    assert!(
+        found[0].message.contains("different voltages"),
+        "{}",
+        found[0].message
+    );
+
+    // 2. Two pull-ups to distinct equal-voltage rails (+3V3 and VCC_3V3) whose parallel value
+    //    is too low (500 Ohm) must still trigger the strong-pull-up sink-current warning.
+    let strong_two_rails = sheet()
+        .part(
+            "U1",
+            "MCU",
+            &[],
+            &[("1", "SDA", "I2C_SDA"), ("2", "GND", "GND")],
+        )
+        .part(
+            "U2",
+            "SENS",
+            &[],
+            &[("1", "SDA", "I2C_SDA"), ("2", "GND", "GND")],
+        )
+        .two("R1", "1k", R0402, ["I2C_SDA", "+3V3"])
+        .two("R2", "1k", R0402, ["I2C_SDA", "VCC_3V3"]);
+    let found = strong_two_rails.check("i2c-pull-up", "");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].level, Level::Warning);
+    assert!(
+        found[0].message.contains("below the least of"),
+        "{}",
+        found[0].message
+    );
+}

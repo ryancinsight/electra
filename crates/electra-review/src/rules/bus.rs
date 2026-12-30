@@ -115,13 +115,17 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
     }
     let parts: Vec<PartId> = pulls.iter().map(|(id, ..)| *id).collect();
     let total = parallel(pulls.iter())?;
-    let supply = pulls[0].1;
     if let Some(finding) = split(subject, nets, &pulls) {
         return Some(finding);
     }
     let mut least = None;
-    if pulls.iter().all(|(_, net, _)| *net == supply)
-        && let Some((range, basis)) = subject.volts(supply)
+    if let Some(rails) = pulls
+        .iter()
+        .map(|(_, net, _)| subject.volts(*net))
+        .collect::<Option<Vec<_>>>()
+        && let Some((range, basis)) = rails
+            .into_iter()
+            .max_by(|(a, _), (b, _)| a[1].into_base().total_cmp(&b[1].into_base()))
     {
         let sink = Sink::of(range[1], clock(subject, nets));
         least = Some(sink.least);
@@ -187,13 +191,24 @@ fn parallel<'a>(pulls: impl Iterator<Item = &'a Pull>) -> Option<ElectricalImped
 
 /// Finding for a line with pull-ups to supplies whose voltages are never the same.
 fn split(subject: &Subject<'_>, nets: &[NetId], pulls: &[Pull]) -> Option<Finding> {
-    let (_, first, _) = pulls[0];
-    let (own, low_basis) = subject.volts(first)?;
-    let (other, (far, high_basis)) = pulls[1..].iter().find_map(|(_, net, _)| {
-        let found = subject.volts(*net)?;
-        let apart = found.0[0] > own[1] || found.0[1] < own[0];
-        apart.then_some((*net, found))
-    })?;
+    let mut known: Vec<(NetId, [ElectricPotential; 2], Basis)> = Vec::new();
+    let mut conflict = None;
+    for &(_, net, _) in pulls {
+        let Some((far, high_basis)) = subject.volts(net) else {
+            continue;
+        };
+        if let Some((first, own, low_basis)) = known
+            .iter()
+            .find(|(_, own, _)| far[0] > own[1] || far[1] < own[0])
+        {
+            conflict = Some((*first, *own, low_basis.clone(), net, far, high_basis));
+            break;
+        }
+        if !known.iter().any(|(seen, ..)| *seen == net) {
+            known.push((net, far, high_basis));
+        }
+    }
+    let (first, own, low_basis, other, far, high_basis) = conflict?;
     // The ends of the two ranges that are closest.
     let [low, high] = if far[0] > own[1] {
         [own[1], far[0]]

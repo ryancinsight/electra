@@ -1007,3 +1007,117 @@ fn verify_board_aggregates_all_axes_into_board_verification() {
     );
     assert!(v2.all_pass);
 }
+
+#[test]
+fn lvs_detects_cross_net_x_crossing_copper_overlap_and_non_45_intermediate_cells() {
+    let s = GridSpec::cover(Nm::from_mm(20.0), Nm::from_mm(20.0), Nm::from_mm(1.0), 2).unwrap();
+
+    // 1. Cross-net 45° X-crossing with no shared grid cell: (2,2)-(3,3) vs (3,2)-(2,3).
+    {
+        let mut b = Board::new(s);
+        let a = b.add_net("A", NetClassKind::Signal);
+        let c = b.add_net("B", NetClassKind::Signal);
+        let p = |x: f64, y: f64| Point::new(Nm::from_mm(x), Nm::from_mm(y));
+        for (pos, net) in [
+            (p(2.0, 2.0), a),
+            (p(3.0, 3.0), a),
+            (p(3.0, 2.0), c),
+            (p(2.0, 3.0), c),
+        ] {
+            b.add_pad(Pad {
+                pos,
+                layers: vec![LayerId(0)],
+                net: Some(net),
+            });
+        }
+        b.tracks.push(Track {
+            start: p(2.0, 2.0),
+            end: p(3.0, 3.0),
+            width: Nm::from_mm(0.2),
+            layer: LayerId(0),
+            net: a,
+        });
+        b.tracks.push(Track {
+            start: p(3.0, 2.0),
+            end: p(2.0, 3.0),
+            width: Nm::from_mm(0.2),
+            layer: LayerId(0),
+            net: c,
+        });
+        let r = lvs(&b);
+        assert_eq!(r.shorts, vec![("A".to_string(), "B".to_string())]);
+        assert!(!r.pass);
+    }
+
+    // 2. Cross-net parallel tracks whose copper widths overlap vs non-overlapping.
+    {
+        let mut b = Board::new(s);
+        let a = b.add_net("A", NetClassKind::Signal);
+        let c = b.add_net("B", NetClassKind::Signal);
+        let p = |x: f64, y: f64| Point::new(Nm::from_mm(x), Nm::from_mm(y));
+        for (pos, net) in [
+            (p(2.0, 2.0), a),
+            (p(6.0, 2.0), a),
+            (p(2.0, 3.0), c),
+            (p(6.0, 3.0), c),
+        ] {
+            b.add_pad(Pad {
+                pos,
+                layers: vec![LayerId(0)],
+                net: Some(net),
+            });
+        }
+        // Centerlines 1.0 mm apart: width 0.4 mm each (touch = 0.4 mm < 1.0 mm) => clean.
+        b.tracks.push(Track {
+            start: p(2.0, 2.0),
+            end: p(6.0, 2.0),
+            width: Nm::from_mm(0.4),
+            layer: LayerId(0),
+            net: a,
+        });
+        b.tracks.push(Track {
+            start: p(2.0, 3.0),
+            end: p(6.0, 3.0),
+            width: Nm::from_mm(0.4),
+            layer: LayerId(0),
+            net: c,
+        });
+        assert!(lvs(&b).pass);
+
+        // Widen both to 1.2 mm (touch = 1.2 mm >= 1.0 mm) => copper overlap short.
+        b.tracks[0].width = Nm::from_mm(1.2);
+        b.tracks[1].width = Nm::from_mm(1.2);
+        let r = lvs(&b);
+        assert_eq!(r.shorts, vec![("A".to_string(), "B".to_string())]);
+        assert!(!r.pass);
+    }
+
+    // 3. Non-45° track (2,2)->(6,4) connects intermediate pad at (4,3) (no false open)
+    //    and detects a foreign pad at (4,3) as a short.
+    {
+        let mut b = Board::new(s);
+        let a = b.add_net("A", NetClassKind::Signal);
+        let p = |x: f64, y: f64| Point::new(Nm::from_mm(x), Nm::from_mm(y));
+        for pos in [p(2.0, 2.0), p(4.0, 3.0), p(6.0, 4.0)] {
+            b.add_pad(Pad {
+                pos,
+                layers: vec![LayerId(0)],
+                net: Some(a),
+            });
+        }
+        b.tracks.push(Track {
+            start: p(2.0, 2.0),
+            end: p(6.0, 4.0),
+            width: Nm::from_mm(0.2),
+            layer: LayerId(0),
+            net: a,
+        });
+        assert!(lvs(&b).pass);
+
+        let c = b.add_net("B", NetClassKind::Signal);
+        b.pads[1].net = Some(c);
+        let r = lvs(&b);
+        assert_eq!(r.shorts, vec![("A".to_string(), "B".to_string())]);
+        assert!(!r.pass);
+    }
+}

@@ -237,4 +237,44 @@ mod tests {
         }
         assert!(singular > 1000 && regular > 1000);
     }
+
+    #[test]
+    fn non_finite_off_diagonal_entries_are_rejected_across_sparse_dense_and_replay() {
+        use super::replay::{Pattern, Replay};
+
+        // Case 1: off-diagonal NaN in row 0 while row 1 is clean [0, 1].
+        let nan_rows = vec![vec![(0, 1.0), (1, f64::NAN)], vec![(1, 1.0)]];
+        assert!(eliminate(merged(&nan_rows)).is_err());
+        assert!(all_dense(&merged(&nan_rows)).is_err());
+
+        // Case 2: NaN on diagonal must not be chosen as pivot.
+        let diag_nan = vec![vec![(0, f64::NAN), (1, 1.0)], vec![(0, 1.0), (1, 2.0)]];
+        assert!(eliminate(merged(&diag_nan)).is_err());
+        assert!(all_dense(&merged(&diag_nan)).is_err());
+
+        // Case 3: Replay::refresh must reject off-diagonal NaN even when pivot is finite.
+        let mut pat = Pattern::new(2, |visit| {
+            for r in 0..2 {
+                for c in 0..2 {
+                    visit(r, c);
+                }
+            }
+        })
+        .unwrap();
+        let set = |p: &mut Pattern, vals: [[f64; 2]; 2]| {
+            p.clear();
+            for row in vals {
+                for v in row {
+                    p.add(v);
+                }
+            }
+        };
+        set(&mut pat, [[2.0, 1.0], [1.0, 3.0]]);
+        let mut replay = Replay::new(&pat).unwrap();
+        assert!(replay.refresh(&pat));
+        set(&mut pat, [[2.0, f64::NAN], [0.0, 3.0]]);
+        assert!(!replay.refresh(&pat));
+        set(&mut pat, [[2.0, f64::INFINITY], [0.0, 3.0]]);
+        assert!(!replay.refresh(&pat));
+    }
 }
