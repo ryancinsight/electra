@@ -43,13 +43,21 @@ pub(crate) struct DrillHit {
     pub(crate) diameter_nm: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    BeforeHeader,
+    Header,
+    Body,
+}
+
 pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, FabricationError> {
-    let mut header = false;
+    let mut section = Section::BeforeHeader;
     let mut metric = false;
     let mut decimal_format = false;
     let mut absolute = false;
     let mut drill_mode = false;
     let mut ended = false;
+    let mut saw_end_percent = false;
     let mut plating = None;
     let mut tools = BTreeMap::<u32, i64>::new();
     let mut selected = None;
@@ -59,8 +67,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, Fabri
         if line.is_empty() {
             continue;
         }
-        // A percent sign is a common end mark.
-        if ended && line != "%" {
+        // A single trailing percent sign is a common end mark after M30.
+        if ended {
+            if line == "%" && !saw_end_percent {
+                saw_end_percent = true;
+                continue;
+            }
             return Err(invalid(artifact, "command after the end of the file"));
         }
         if let Some(comment) = line.strip_prefix(';') {
@@ -82,13 +94,14 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, Fabri
             continue;
         }
         match line {
-            "M48" if !header => header = true,
-            "METRIC" if header => metric = true,
-            "G90" => absolute = true,
-            "G05" => drill_mode = true,
-            "%" | "FMAT,2" => {}
-            "M30" => ended = true,
-            _ if line.starts_with('T') && line.contains('C') && header => {
+            "M48" if section == Section::BeforeHeader => section = Section::Header,
+            "FMAT,2" if section == Section::Header => {}
+            "METRIC" if section == Section::Header => metric = true,
+            "%" if section == Section::Header => section = Section::Body,
+            "G90" if section == Section::Body => absolute = true,
+            "G05" if section == Section::Body => drill_mode = true,
+            "M30" if section == Section::Body => ended = true,
+            _ if line.starts_with('T') && line.contains('C') && section == Section::Header => {
                 let (tool, diameter) = line[1..]
                     .split_once('C')
                     .ok_or_else(|| invalid(artifact, "malformed drill tool"))?;
@@ -100,15 +113,18 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, Fabri
                     return Err(invalid(artifact, "duplicate or invalid drill tool"));
                 }
             }
-            _ if line.starts_with('T') && !line.contains('C') => {
+            _ if line.starts_with('T') && !line.contains('C') && section == Section::Body => {
                 let tool = line[1..]
                     .parse::<u32>()
                     .map_err(|_| invalid(artifact, "invalid selected drill tool"))?;
                 selected = Some(tool);
             }
-            _ if line.starts_with('X') => {
-                if !drill_mode {
-                    return Err(invalid(artifact, "drill hit outside drill mode"));
+            _ if line.starts_with('X') && section == Section::Body => {
+                if !metric || !absolute || !drill_mode {
+                    return Err(invalid(
+                        artifact,
+                        "drill hit before metric absolute drill mode",
+                    ));
                 }
                 let (x, y) = line[1..]
                     .split_once('Y')
@@ -136,7 +152,7 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<Vec<DrillHit>, Fabri
             }
         }
     }
-    if !header
+    if section != Section::Body
         || !metric
         || !decimal_format
         || !absolute
@@ -204,5 +220,37 @@ mod tests {
             parse(&inches, "fixture"),
             Err(FabricationError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn r11_5_enforces_header_close_and_command_ordering() {
+        // Missing `%` header terminator.
+        let missing_percent = XNC_EXAMPLE.replace("%\n", "");
+        assert!(parse(&missing_percent, "missing %").is_err());
+
+        // Tool definition `T..C..` after `%` header close.
+        let late_tool = XNC_EXAMPLE.replace("G90\n", "G90\nT02C0.8\n");
+        assert!(parse(&late_tool, "late tool").is_err());
+
+        // `METRIC` after `%` header close.
+        let late_metric = XNC_EXAMPLE
+            .replace("METRIC\n", "")
+            .replace("G90\n", "METRIC\nG90\n");
+        assert!(parse(&late_metric, "late metric").is_err());
+
+        // Drill hit before `G90` (absolute mode).
+        let hit_before_g90 = XNC_EXAMPLE.replace(
+            "G90\nG05\nT01\nX9.01Y3.3375\n",
+            "G05\nT01\nX9.01Y3.3375\nG90\n",
+        );
+        assert!(parse(&hit_before_g90, "hit before G90").is_err());
+
+        // Drill hit before `METRIC` (missing METRIC entirely).
+        let no_metric = XNC_EXAMPLE.replace("METRIC\n", "");
+        assert!(parse(&no_metric, "no metric").is_err());
+
+        // Body command `G90` inside header before `%`.
+        let g90_in_header = XNC_EXAMPLE.replace("T01C0.6\n%\nG90\n", "T01C0.6\nG90\n%\n");
+        assert!(parse(&g90_in_header, "G90 in header").is_err());
     }
 }

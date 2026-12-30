@@ -125,7 +125,7 @@ fn export_created(
     let bom = output.join("bom.csv");
     std::fs::write(
         &bom,
-        assembly::write_bom(&assembly::bom_from_snapshot(snapshot)),
+        assembly::write_bom(&assembly::bom_from_snapshot(snapshot))?,
     )
     .map_err(|source| FabricationError::Io { path: bom, source })?;
     write_layer_map(output, &snapshot.layers)?;

@@ -13,6 +13,12 @@ use std::fmt;
 const KB: f64 = *BOLTZMANN_CONSTANT.as_base();
 const G_ACCEL: f64 = 9.806_65;
 
+/// Clamp `x` from below by `lo` while propagating `NaN` instead of swallowing it.
+#[inline]
+fn floor_propagate_nan(x: f64, lo: f64) -> f64 {
+    if x.is_nan() { f64::NAN } else { x.max(lo) }
+}
+
 /// Invalid inertial or acoustic MEMS parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InertialMemsError {
@@ -121,7 +127,7 @@ impl MemsAccelerometer {
     /// `a_n = sqrt(4 k_B T b) / (m * g_0)`.
     #[must_use]
     pub fn brownian_noise_g_per_rt_hz(&self, temperature: ThermodynamicTemperature) -> f64 {
-        let t = temperature.into_base().max(0.0);
+        let t = floor_propagate_nan(temperature.into_base(), 0.0);
         let b = self.damping.into_base();
         let m = self.proof_mass.into_base();
         (4.0 * KB * t * b).sqrt() / (m * G_ACCEL)
@@ -201,7 +207,7 @@ impl CoriolisGyroscope {
     /// `Omega_n = sqrt(4 k_B T w_s / (m_s Q_s)) / (2 A_g w_d x_0)`.
     #[must_use]
     pub fn angle_random_walk_deg_per_rt_hr(&self, temperature: ThermodynamicTemperature) -> f64 {
-        let t = temperature.into_base().max(0.0);
+        let t = floor_propagate_nan(temperature.into_base(), 0.0);
         let wd = TAU * self.drive_frequency.into_base();
         let ws = TAU * self.sense_frequency.into_base();
         let ms = self.sense_mass.into_base();
@@ -238,12 +244,15 @@ impl LorentzMagnetometer {
         Length::from_base(f_lorentz * self.quality_factor.into_base() / self.stiffness.into_base())
     }
 
-    /// Brownian noise-equivalent magnetic field `B_n = sqrt(4 k_B T b) / (I_drive * L)` (`T / sqrt(Hz)`).
+    /// Brownian noise-equivalent magnetic field `B_n = sqrt(4 k_B T b) / (|I_drive * L|)` (`T / sqrt(Hz)`).
     #[must_use]
     pub fn thermal_noise_t_per_rt_hz(&self, temperature: ThermodynamicTemperature) -> f64 {
-        let t = temperature.into_base().max(0.0);
-        (4.0 * KB * t * self.damping.into_base()).sqrt()
-            / (self.drive_current.into_base() * self.beam_length.into_base()).max(1e-30)
+        let t = floor_propagate_nan(temperature.into_base(), 0.0);
+        let il = floor_propagate_nan(
+            (self.drive_current.into_base() * self.beam_length.into_base()).abs(),
+            1e-30,
+        );
+        (4.0 * KB * t * self.damping.into_base()).sqrt() / il
     }
 }
 
@@ -277,19 +286,19 @@ impl MemsMicrophone {
     /// Sensitivity in `dBV / Pa` (`20 log10(V/Pa)`).
     #[must_use]
     pub fn sensitivity_dbv(&self) -> f64 {
-        20.0 * self.sensitivity_v_per_pa.abs().max(1e-30).log10()
+        20.0 * floor_propagate_nan(self.sensitivity_v_per_pa.abs(), 1e-30).log10()
     }
 
     /// Dynamic range / SNR relative to 94 dB SPL (`1 Pa` RMS) in dB.
     #[must_use]
     pub fn snr_db(&self) -> f64 {
-        20.0 * (1.0 / self.noise_floor_pa.into_base().max(1e-30)).log10()
+        20.0 * (1.0 / floor_propagate_nan(self.noise_floor_pa.into_base(), 1e-30)).log10()
     }
 
     /// Acoustic overload point in dB SPL (re `20 uPa`).
     #[must_use]
     pub fn aop_db_spl(&self) -> f64 {
-        20.0 * (self.overload_pressure_pa.into_base().max(1e-30) / 20e-6).log10()
+        20.0 * (floor_propagate_nan(self.overload_pressure_pa.into_base(), 1e-30) / 20e-6).log10()
     }
 }
 
@@ -318,7 +327,8 @@ impl MemsMicroSpeaker {
     #[must_use]
     pub fn spl_db_at(&self, frequency: Frequency, distance: Length) -> f64 {
         let q = self.volume_velocity_rms(frequency).into_base();
-        let p_rms = 1.204 * frequency.into_base() * q / (2.0 * distance.into_base().max(1e-6));
-        20.0 * (p_rms.max(1e-30) / 20e-6).log10()
+        let r = floor_propagate_nan(distance.into_base(), 1e-6);
+        let p_rms = 1.204 * frequency.into_base() * q / (2.0 * r);
+        20.0 * (floor_propagate_nan(p_rms, 1e-30) / 20e-6).log10()
     }
 }

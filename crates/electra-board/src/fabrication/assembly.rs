@@ -60,7 +60,13 @@ pub(crate) fn parse_placements(
     let mut placements = Vec::new();
     for line in source.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("###") {
+        if line.is_empty() {
+            continue;
+        }
+        if ended {
+            return Err(invalid(artifact, "content after placement end marker"));
+        }
+        if line.starts_with("###") {
             continue;
         }
         if line == "## Unit = mm, Angle = deg." {
@@ -154,9 +160,30 @@ pub(crate) fn bom_from_snapshot(snapshot: &BoardSnapshot) -> Vec<BomGroup> {
     result
 }
 
-pub(crate) fn write_bom(groups: &[BomGroup]) -> String {
+pub(crate) fn write_bom(groups: &[BomGroup]) -> Result<String, FabricationError> {
     let mut output = String::from("Designators,Value,Footprint,Quantity\n");
     for group in groups {
+        if group.designators.is_empty() {
+            return Err(invalid("bom.csv", "BOM group has no designators"));
+        }
+        for d in &group.designators {
+            if d.is_empty() || d.contains(';') || d.chars().any(char::is_control) {
+                return Err(invalid(
+                    "bom.csv",
+                    format!(
+                        "invalid BOM designator `{d}`: must be non-empty and free of `;` and control characters"
+                    ),
+                ));
+            }
+        }
+        if group.value.chars().any(char::is_control)
+            || group.footprint.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "bom.csv",
+                "BOM value and footprint must not contain control characters",
+            ));
+        }
         let fields = [
             group.designators.join(";"),
             group.value.clone(),
@@ -172,7 +199,7 @@ pub(crate) fn write_bom(groups: &[BomGroup]) -> String {
         );
         output.push('\n');
     }
-    output
+    Ok(output)
 }
 
 pub(crate) fn parse_bom(source: &str, artifact: &str) -> Result<Vec<BomGroup>, FabricationError> {
@@ -259,5 +286,64 @@ mod tests {
             parse_bom(bom, "bom.csv"),
             Err(FabricationError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn r11_7_placement_rejects_after_end_and_bom_validates_roundtrip() {
+        // Content after `## End` must be rejected.
+        let trailing_row = format!("{POS}J4 Dual Dual 10.0000 20.0000 0.0000 top\n");
+        assert!(parse_placements(&trailing_row, "placement.pos").is_err());
+        let trailing_comment = format!("{POS}### late comment\n");
+        assert!(parse_placements(&trailing_comment, "placement.pos").is_err());
+        // Blank lines after `## End` remain valid.
+        let blank_after = format!("{POS}\n   \n");
+        assert_eq!(
+            parse_placements(&blank_after, "placement.pos")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // `write_bom` must reject `;` in designators and control characters (`\n`, `\r`, `\0`).
+        let bad_semi = vec![BomGroup {
+            designators: vec!["U1;A".into()],
+            value: "10k".into(),
+            footprint: "R_0603".into(),
+        }];
+        assert!(write_bom(&bad_semi).is_err());
+
+        for bad_group in [
+            BomGroup {
+                designators: vec!["R1\nR2".into()],
+                value: "10k".into(),
+                footprint: "R_0603".into(),
+            },
+            BomGroup {
+                designators: vec!["R1".into()],
+                value: "10k\r\n20k".into(),
+                footprint: "R_0603".into(),
+            },
+            BomGroup {
+                designators: vec!["R1".into()],
+                value: "10k".into(),
+                footprint: "R_0603\x00".into(),
+            },
+            BomGroup {
+                designators: vec![],
+                value: "10k".into(),
+                footprint: "R_0603".into(),
+            },
+        ] {
+            assert!(write_bom(&[bad_group]).is_err());
+        }
+
+        // Valid BOM with quotes, commas, and semicolons in value/footprint round-trips exactly.
+        let good = vec![BomGroup {
+            designators: vec!["R1".into(), "R2".into()],
+            value: "10k, \"1%\"; thin-film".into(),
+            footprint: "R_0603".into(),
+        }];
+        let csv = write_bom(&good).unwrap();
+        assert_eq!(parse_bom(&csv, "bom.csv").unwrap(), good);
     }
 }

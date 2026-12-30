@@ -15,14 +15,17 @@ use crate::ampacity::ipc2221_min_width;
 
 use super::check::{Bound, Check};
 
-fn pad_layer_span(layers: &[LayerId]) -> Option<(u16, u16)> {
-    let mut lo = u16::MAX;
-    let mut hi = u16::MIN;
-    for &l in layers {
-        lo = lo.min(l.0);
-        hi = hi.max(l.0);
+fn pad_layer_span(layers: &[LayerId], nlayers: usize) -> Option<(u16, u16)> {
+    if layers.is_empty() {
+        return None;
     }
-    (!layers.is_empty()).then_some((lo, hi))
+    if layers.len() > 1 {
+        // Preserve the workspace-wide `pad.layers.len() > 1` through-hole convention (`0..nlayers`).
+        let top = u16::try_from(nlayers.saturating_sub(1)).unwrap_or(u16::MAX);
+        let max_listed = layers.iter().map(|l| l.0).max().unwrap_or(0);
+        return Some((0, top.max(max_listed)));
+    }
+    Some((layers[0].0, layers[0].0))
 }
 
 fn spans_overlap(a: (u16, u16), b: (u16, u16)) -> bool {
@@ -41,9 +44,10 @@ pub fn min_hv_spacing(board: &Board<GridSpec>) -> Length {
     const NM_TO_M: f64 = 1e-9;
     let is_hv = |n: NetId| matches!(board.class_of(n), NetClassKind::Hv);
 
+    let nlayers = board.spec.nlayers;
     let mut points: Vec<(Point, NetId, (u16, u16), f64)> = Vec::new();
     for p in &board.pads {
-        if let (Some(n), Some(span)) = (p.net, pad_layer_span(&p.layers)) {
+        if let (Some(n), Some(span)) = (p.net, pad_layer_span(&p.layers, nlayers)) {
             points.push((p.pos, n, span, 0.0));
         }
     }
@@ -115,19 +119,34 @@ pub fn worst_ampacity_margin(
     let nlayers = board.spec.nlayers;
     let mut worst_m = f64::INFINITY;
     for net in &board.nets {
-        let current = current_of(net.id);
-        if current.into_base() <= 0.0 {
+        let amps = current_of(net.id).into_base();
+        if amps == 0.0 {
             continue;
         }
         if board.zones.iter().any(|z| z.net == net.id) {
             continue;
         }
-        let req_ext_m = ipc2221_min_width(current, temp_rise, copper, false).into_base();
-        let req_int_m = ipc2221_min_width(current, temp_rise, copper, true).into_base();
+        if !amps.is_finite() {
+            if board.tracks.iter().any(|t| t.net == net.id) {
+                return Length::from_base(if amps.is_nan() {
+                    f64::NAN
+                } else {
+                    f64::NEG_INFINITY
+                });
+            }
+            continue;
+        }
+        let mag = ElectricCurrent::from_base(amps.abs());
+        let req_ext_m = ipc2221_min_width(mag, temp_rise, copper, false).into_base();
+        let req_int_m = ipc2221_min_width(mag, temp_rise, copper, true).into_base();
         for t in board.tracks.iter().filter(|t| t.net == net.id) {
             let internal = t.layer.0 > 0 && (t.layer.0 as usize + 1) < nlayers;
             let required_m = if internal { req_int_m } else { req_ext_m };
-            worst_m = worst_m.min(t.width.length().into_base() - required_m);
+            let margin = t.width.length().into_base() - required_m;
+            if margin.is_nan() {
+                return Length::from_base(f64::NAN);
+            }
+            worst_m = worst_m.min(margin);
         }
     }
     Length::from_base(worst_m)

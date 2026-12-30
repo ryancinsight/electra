@@ -175,11 +175,18 @@ impl Tape {
                 }
                 Op::MinMax(largest) => {
                     let (b, a) = (self.pop(), self.pop());
+                    if !(a.0.is_finite() && b.0.is_finite()) {
+                        return None;
+                    }
                     let first = if largest { a.0 >= b.0 } else { a.0 <= b.0 };
                     self.stack.push(if first { a } else { b });
                 }
                 Op::Unless(count) => {
-                    if self.pop().0 == 0. {
+                    let cond = self.pop().0;
+                    if !cond.is_finite() {
+                        return None;
+                    }
+                    if cond == 0. {
                         at += count;
                     }
                 }
@@ -476,6 +483,8 @@ impl BehavioralExpr {
         if control_volts.len() != self.node_names.len()
             || branch_currents.len() != self.current_names.len()
             || !time.is_finite()
+            || !control_volts.iter().all(|v| v.is_finite())
+            || !branch_currents.iter().all(|i| i.is_finite())
         {
             return None;
         }
@@ -499,6 +508,9 @@ impl UnaryFn {
 
     /// Value and slope, if the value is finite.
     fn apply(self, x: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() {
+            return None;
+        }
         let (value, slope) = match self {
             UnaryFn::Abs => (x.abs(), if x >= 0. { 1. } else { -1. }),
             UnaryFn::Sqrt => {

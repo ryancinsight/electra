@@ -508,6 +508,9 @@ fn linearize_behaviorals(
                     else {
                         last_valid = false;
                         alpha_hi = trial;
+                        if alpha_hi - alpha_lo <= 1e-6 * alpha_hi.max(1e-12) {
+                            break;
+                        }
                         trial = 0.5 * (alpha_lo + alpha_hi);
                         continue;
                     };
@@ -520,33 +523,35 @@ fn linearize_behaviorals(
                         }
                         alpha_lo = trial;
                         if alpha_hi - alpha_lo <= 1e-6 * alpha_hi.max(1e-12) {
-                            // Jump discontinuity detected: step cleanly across to `valid_hi`.
-                            for ((t, &old), &new) in
-                                target.iter_mut().zip(&state.volts).zip(present.iter())
-                            {
-                                *t = old + valid_hi * (new - old);
-                            }
-                            if let Some(v_hi) = dev.expr.eval_with_grad_on_periodic(
-                                target,
-                                time,
-                                tape,
-                                grad,
-                                new_periodic,
-                            ) {
-                                value = v_hi;
-                            } else {
+                            if valid_hi == alpha_hi {
+                                // Jump discontinuity detected: step cleanly across to `valid_hi`.
                                 for ((t, &old), &new) in
                                     target.iter_mut().zip(&state.volts).zip(present.iter())
                                 {
-                                    *t = old + alpha_lo * (new - old);
+                                    *t = old + valid_hi * (new - old);
                                 }
-                                value = dev.expr.eval_with_grad_on_periodic(
+                                if let Some(v_hi) = dev.expr.eval_with_grad_on_periodic(
                                     target,
                                     time,
                                     tape,
                                     grad,
                                     new_periodic,
-                                )?;
+                                ) {
+                                    value = v_hi;
+                                } else {
+                                    for ((t, &old), &new) in
+                                        target.iter_mut().zip(&state.volts).zip(present.iter())
+                                    {
+                                        *t = old + alpha_lo * (new - old);
+                                    }
+                                    value = dev.expr.eval_with_grad_on_periodic(
+                                        target,
+                                        time,
+                                        tape,
+                                        grad,
+                                        new_periodic,
+                                    )?;
+                                }
                             }
                             break;
                         }
@@ -1436,6 +1441,80 @@ mod tests {
         assert!(
             ln_session.place(&invalid).is_none(),
             "place() must reject out-of-domain behavioral voltages"
+        );
+    }
+
+    #[test]
+    fn r11_3_periodic_domain_hole_keeps_alpha_lo_instead_of_teleporting() {
+        // Expression is valid for V <= 0.4 and V >= 1.6, and returns None inside (0.4, 1.6).
+        // Starting from old = 0.0 and stepping to present = 2.0:
+        // - alpha = 1.0 (V = 2.0) is valid with periodic delta = 2.0 > MAX_PERIODIC_STEP (pi/2).
+        // - First trial (0.5 -> V = 1.0) and second trial (0.25 -> V = 0.5) hit the domain hole.
+        // - Bisection converges onto the domain boundary at alpha = 0.2 (V = 0.4), where
+        //   d = 0.4 < 0.5 * MAX_PERIODIC_STEP and valid_hi (1.0) != alpha_hi (~0.2).
+        // - Must keep alpha_lo (~0.2 -> V <= 0.4), NOT teleport across the hole to valid_hi (2.0)!
+        let mut ckt = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt.behavioral_current(
+            "Bhole",
+            ["out", "0"],
+            BehavioralExpr::parse("sin(V(out)) + sqrt((V(out) - 1.0)^2 - 0.36)").unwrap(),
+        )
+        .unwrap();
+        let mut session = Session::new(&ckt.net, NewtonOptions::default(), None).unwrap();
+        let out_node = ckt.net.behaviorals[0].controls[0];
+        let mut x = Refined::new(session.now.x.head.len());
+        // Seed warm state at V(out) = 0.0.
+        assert!(session.place(&x.head).is_some());
+        assert_eq!(session.now.behaviorals[0].volts, vec![0.0]);
+
+        // Now step toward V(out) = 2.0 (across the domain hole).
+        x.head[out_node] = 2.0;
+        let mut scratch = BehavioralScratch::default();
+        let exact = linearize_behaviorals(
+            &ckt.net.behaviorals,
+            &mut session.now.behaviorals,
+            &x,
+            true,
+            0.0,
+            &mut scratch,
+        )
+        .expect("domain-hole step should remain valid on alpha_lo");
+        assert!(!exact, "step should be damped to the domain boundary");
+        let landed = session.now.behaviorals[0].volts[0];
+        assert!(
+            (0.39..=0.400_001).contains(&landed),
+            "expected domain-hole bracket to stop near V=0.4, not teleport to valid_hi=2.0; got {landed}"
+        );
+
+        // Contrast: a genuine jump discontinuity (valid on both sides, `valid_hi == alpha_hi`)
+        // must still step cleanly across to `valid_hi`.
+        let mut jump_ckt = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        jump_ckt
+            .behavioral_current(
+                "Bjump",
+                ["out", "0"],
+                BehavioralExpr::parse("sin(if(V(out) > 0.4, 10.0 + 0.1 * V(out), V(out)))")
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut jsession = Session::new(&jump_ckt.net, NewtonOptions::default(), None).unwrap();
+        let jnode = jump_ckt.net.behaviorals[0].controls[0];
+        let mut jx = Refined::new(jsession.now.x.head.len());
+        assert!(jsession.place(&jx.head).is_some());
+        jx.head[jnode] = 2.0;
+        let _ = linearize_behaviorals(
+            &jump_ckt.net.behaviorals,
+            &mut jsession.now.behaviorals,
+            &jx,
+            true,
+            0.0,
+            &mut scratch,
+        )
+        .expect("jump discontinuity should succeed");
+        let jlanded = jsession.now.behaviorals[0].volts[0];
+        assert!(
+            jlanded > 0.4 && jlanded < 0.41,
+            "genuine jump discontinuity should step just past 0.4, got {jlanded}"
         );
     }
 }

@@ -7,7 +7,7 @@ pub(super) fn consume<'a>(
     declaration: &'a str,
     lines: &mut std::str::Lines<'a>,
     artifact: &str,
-) -> Result<(), FabricationError> {
+) -> Result<&'a str, FabricationError> {
     let (name, first) = declaration
         .split_once('*')
         .ok_or_else(|| invalid(artifact, "aperture macro lacks a name terminator"))?;
@@ -38,8 +38,8 @@ pub(super) fn consume<'a>(
             saw_block = true;
         }
         if let Some(rest) = suffix {
-            return if rest.trim().is_empty() && saw_block && pending.trim().is_empty() {
-                Ok(())
+            return if saw_block && pending.trim().is_empty() {
+                Ok(rest)
             } else {
                 Err(invalid(artifact, "invalid aperture macro delimiter"))
             };
@@ -55,7 +55,7 @@ fn valid_block(block: &str) -> bool {
     if let Some(variable) = block.strip_prefix('$') {
         return variable
             .split_once('=')
-            .is_some_and(|(n, expr)| index(n) && expression(expr));
+            .is_some_and(|(n, expr)| index(n.trim_end()) && expression(expr));
     }
     let mut fields = block.split(',').map(str::trim);
     let Some(code) = fields.next() else {

@@ -511,10 +511,10 @@ impl PmutMembrane {
         if !(f.is_finite() && f >= 0.0) {
             return Err(BankError::Frequency.into());
         }
+        let summary = self.modal_summary(fluid)?;
         if f == 0.0 {
             return Ok(PortImpedance::Open);
         }
-        let summary = self.modal_summary(fluid)?;
         let omega = TAU * f;
         let (m_vac, _) = self.modal_integrals();
         let k_eff = summary.effective_stiffness.into_base();

@@ -512,7 +512,10 @@ impl DcSquid {
         name: &str,
         [pos, neg]: [&str; 2],
     ) -> Result<JosephsonNodes, NonlinearError> {
-        let phi_ext_rad = TAU * (self.0.external_flux.into_base() / PHI_0_WB);
+        // Reduce external flux modulo Phi_0 via exact IEEE-754 remainder so macroscopic
+        // |Phi_ext| preserves full phase and Jacobian precision inside sin(phi + phi_ext).
+        let f_ext = self.0.external_flux.into_base().rem_euclid(PHI_0_WB) / PHI_0_WB;
+        let phi_ext_rad = TAU * f_ext;
         let l_loop = self.0.loop_inductance.into_base();
 
         if l_loop == 0.0 {
