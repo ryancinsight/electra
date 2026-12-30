@@ -280,24 +280,27 @@ impl<C: RoutingCost> Router<C> {
             for &i in &route_order {
                 let needs_reroute = overuse_bits.is_empty()
                     || routes[i].nodes.is_empty()
-                    || routes[i].nodes.iter().any(|n| overuse_bits[n.0]);
+                    || routes[i].nodes.iter().any(|n| overuse_bits[n.0])
+                    || via_shadow_nodes(&routes[i], &spec)
+                        .into_iter()
+                        .any(|sn| overuse_bits[sn.0]);
                 if !needs_reroute {
                     continue;
                 }
 
                 let net = &nets[i];
+                let nid = net.net.0 as i32;
                 for &n in &routes[i].nodes {
-                    self.grid.release(n);
+                    self.grid.release_net(n, nid);
                 }
                 for sn in via_shadow_nodes(&routes[i], &spec) {
-                    self.grid.release(sn);
+                    self.grid.release_net(sn, nid);
                 }
                 for vn in via_nodes(&routes[i], &spec) {
                     self.grid.clear_via(vn);
                 }
                 let route =
                     self.route_one(net, &forbidden[i], &via_forbidden[i], present, &mut scratch);
-                let nid = net.net.0 as i32;
                 for &n in &route.nodes {
                     self.grid.claim(n, nid);
                 }
@@ -335,6 +338,81 @@ impl<C: RoutingCost> Router<C> {
             complete,
             overused_nodes: overused,
             iterations,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::LayerId;
+    use crate::geom::{GridSpec, Nm, Point};
+
+    struct FlatCost;
+    impl RoutingCost for FlatCost {
+        fn node_base(&self, _p: Point, _layer: LayerId, _class: NetClassKind) -> f64 {
+            1.0
+        }
+        fn via_cost(&self, _class: NetClassKind) -> f64 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn pathfinder_reroutes_net_whose_via_shadow_node_is_overused() {
+        // 3-layer grid: Net 0 connects (0,2,L0) -> (4,2,L1), placing a through-via whose
+        // shadow node lies on L2. Net 1 connects (2,0,L2) -> (2,4,L2) directly across L2.
+        // Block L2 around the ends of Net 0's corridor so Net 0's via shadow on L2 initially
+        // collides with Net 1's straight path; PathFinder must detect overuse on the via
+        // shadow node and negotiate a legal, complete 3-layer routing.
+        let spec = GridSpec {
+            nx: 5,
+            ny: 5,
+            nlayers: 3,
+            pitch: Nm::from_mm(1.0),
+            origin: Point::default(),
+        };
+        let mut grid = Grid::new(spec);
+        // Restrict Net 1 on L2 so it prefers column x=2, and restrict L0/L1 minimally so
+        // both nets can legally negotiate around each other once via-shadow overuse triggers reroute.
+        for x in 0..5 {
+            if x != 2 {
+                grid.block(NodeId(spec.node_index(x, 0, 2)));
+                grid.block(NodeId(spec.node_index(x, 4, 2)));
+            }
+        }
+        let nets = vec![
+            NetTerminals {
+                net: NetId(0),
+                class: NetClassKind::Signal,
+                terminal_groups: vec![
+                    vec![NodeId(spec.node_index(0, 2, 0))],
+                    vec![NodeId(spec.node_index(4, 2, 1))],
+                ],
+            },
+            NetTerminals {
+                net: NetId(1),
+                class: NetClassKind::Signal,
+                terminal_groups: vec![
+                    vec![NodeId(spec.node_index(2, 0, 2))],
+                    vec![NodeId(spec.node_index(2, 4, 2))],
+                ],
+            },
+        ];
+        let mut router = Router::new(grid, FlatCost);
+        let outcome = router.route(&nets);
+        assert!(outcome.complete, "both nets must connect");
+        assert!(outcome.legal, "via-shadow overuse must resolve to legal");
+        assert_eq!(outcome.overused_nodes, 0);
+        // Verify no via shadow node of Net 0 coincides with any occupied node of Net 1.
+        let n0_shadows: HashSet<NodeId> = via_shadow_nodes(&outcome.routes[0], &spec)
+            .into_iter()
+            .collect();
+        for n in &outcome.routes[1].nodes {
+            assert!(
+                !n0_shadows.contains(n),
+                "Net 1 must not share Net 0's via shadow node {n:?}"
+            );
         }
     }
 }

@@ -5,6 +5,7 @@
 //! and history terms until the routing is legal (every node at or under capacity).
 
 use crate::geom::{GridSpec, Nm};
+use std::collections::HashMap;
 
 /// A flat grid-node index `(ix, iy, layer)` packed by [`GridSpec::node_index`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,6 +33,9 @@ pub struct Grid {
     hist: Vec<f32>,
     blocked: Vec<bool>,
     owner: Vec<i32>,
+    /// Multi-occupant net list for overused nodes (`occ >= 2`), kept sparse so legal
+    /// single-occupant nodes pay zero overhead.
+    extra_owners: HashMap<usize, Vec<i32>>,
     clearance_radius: usize,
     via_owner: Vec<i32>,
     via_clearance_limit: Option<Nm>,
@@ -54,6 +58,7 @@ impl Grid {
             hist: vec![0.0; n],
             blocked: vec![false; n],
             owner: vec![NO_OWNER; n],
+            extra_owners: HashMap::new(),
             clearance_radius: 0,
             via_owner: vec![NO_VIA; spec.nx * spec.ny],
             via_clearance_limit: None,
@@ -96,6 +101,24 @@ impl Grid {
         self.owner[node.0]
     }
 
+    #[inline]
+    fn has_foreign_occupant(&self, idx: usize, net: i32) -> bool {
+        let occ = self.occ[idx];
+        if occ == 0 {
+            return false;
+        }
+        if occ == 1 {
+            let owner = self.owner[idx];
+            return owner != net && owner != NO_OWNER;
+        }
+        if let Some(list) = self.extra_owners.get(&idx) {
+            list.iter().any(|&o| o != net && o != NO_OWNER)
+        } else {
+            let owner = self.owner[idx];
+            owner != net && owner != NO_OWNER
+        }
+    }
+
     /// How much **foreign** copper sits inside this node's clearance halo: the count of cells within
     /// `clearance_radius` (Chebyshev, in-plane on the node's layer, excluding the node itself) that
     /// are occupied by a net other than `net`.
@@ -124,7 +147,7 @@ impl Grid {
                     continue;
                 }
                 let idx = self.spec.node_index(cx as usize, cy as usize, layer);
-                if self.occ[idx] > 0 && self.owner[idx] != net && self.owner[idx] != NO_OWNER {
+                if self.has_foreign_occupant(idx, net) {
                     load += 1;
                 }
             }
@@ -278,19 +301,72 @@ impl Grid {
         self.hist[node.0]
     }
 
-    /// Claim one unit of a node for `net`, recording it as the node's owner.
+    /// Claim one unit of a node for `net`, recording it as an owner of the node.
     #[inline]
     pub fn claim(&mut self, node: NodeId, net: i32) {
-        self.occ[node.0] += 1;
-        self.owner[node.0] = net;
+        let idx = node.0;
+        let prev = self.occ[idx];
+        if prev == 0 {
+            self.occ[idx] = 1;
+            self.owner[idx] = net;
+        } else {
+            let first = self.owner[idx];
+            let entry = self.extra_owners.entry(idx).or_insert_with(|| vec![first]);
+            entry.push(net);
+            self.occ[idx] = prev + 1;
+            self.owner[idx] = net;
+        }
     }
 
-    /// Release one unit of a node previously claimed; clears ownership once the node is empty.
+    /// Release one unit of a node previously claimed (LIFO); restores the previous owner when
+    /// occupancy drops to `1` and clears ownership once the node is empty.
     #[inline]
     pub fn release(&mut self, node: NodeId) {
-        self.occ[node.0] = self.occ[node.0].saturating_sub(1);
-        if self.occ[node.0] == 0 {
-            self.owner[node.0] = NO_OWNER;
+        let idx = node.0;
+        if self.occ[idx] == 0 {
+            return;
+        }
+        self.occ[idx] -= 1;
+        if self.occ[idx] == 0 {
+            self.owner[idx] = NO_OWNER;
+            self.extra_owners.remove(&idx);
+        } else if let Some(list) = self.extra_owners.get_mut(&idx) {
+            list.pop();
+            if self.occ[idx] == 1 {
+                let remaining = list.first().copied().unwrap_or(NO_OWNER);
+                self.owner[idx] = remaining;
+                self.extra_owners.remove(&idx);
+            } else {
+                self.owner[idx] = list.last().copied().unwrap_or(NO_OWNER);
+            }
+        }
+    }
+
+    /// Release one unit of a node claimed by a specific `net`, restoring the true remaining
+    /// owner regardless of claim/release order.
+    #[inline]
+    pub(crate) fn release_net(&mut self, node: NodeId, net: i32) {
+        let idx = node.0;
+        if self.occ[idx] == 0 {
+            return;
+        }
+        self.occ[idx] -= 1;
+        if self.occ[idx] == 0 {
+            self.owner[idx] = NO_OWNER;
+            self.extra_owners.remove(&idx);
+        } else if let Some(list) = self.extra_owners.get_mut(&idx) {
+            if let Some(pos) = list.iter().rposition(|&o| o == net) {
+                list.swap_remove(pos);
+            } else {
+                list.pop();
+            }
+            if self.occ[idx] == 1 {
+                let remaining = list.first().copied().unwrap_or(NO_OWNER);
+                self.owner[idx] = remaining;
+                self.extra_owners.remove(&idx);
+            } else {
+                self.owner[idx] = list.last().copied().unwrap_or(NO_OWNER);
+            }
         }
     }
 
@@ -501,5 +577,40 @@ mod tests {
         assert!(h_after_decay < h_after_overuse);
         g.accumulate_history(1.0, 0.0);
         assert_eq!(g.history(n), h_after_decay);
+    }
+
+    #[test]
+    fn release_restores_remaining_owner_and_foreign_halo_load() {
+        let spec =
+            GridSpec::cover(Nm::from_mm(3.0), Nm::from_mm(3.0), Nm::from_mm(1.0), 1).unwrap();
+        let mut g = Grid::new(spec);
+        g.set_clearance_radius(1);
+        let n = NodeId(spec.node_index(1, 1, 0));
+        let adj = NodeId(spec.node_index(2, 1, 0));
+
+        // LIFO release: claim A(1), claim B(2), release B -> owner must revert to A(1).
+        g.claim(n, 1);
+        g.claim(n, 2);
+        // While both occupy `n`, net 2 still sees foreign net 1 in halo.
+        assert_eq!(g.foreign_halo_load(adj, 2), 1);
+        g.release(n);
+        assert_eq!(g.occupancy(n), 1);
+        assert_eq!(g.owner(n), 1);
+        assert_eq!(g.foreign_halo_load(adj, 2), 1);
+        assert_eq!(g.foreign_halo_load(adj, 1), 0);
+        g.release(n);
+        assert_eq!(g.owner(n), NO_OWNER);
+
+        // Non-LIFO release_net: claim A(1), claim B(2), release A(1) -> owner must remain B(2).
+        g.claim(n, 1);
+        g.claim(n, 2);
+        g.release_net(n, 1);
+        assert_eq!(g.occupancy(n), 1);
+        assert_eq!(g.owner(n), 2);
+        assert_eq!(g.foreign_halo_load(adj, 1), 1);
+        assert_eq!(g.foreign_halo_load(adj, 2), 0);
+        g.release_net(n, 2);
+        assert_eq!(g.occupancy(n), 0);
+        assert_eq!(g.owner(n), NO_OWNER);
     }
 }

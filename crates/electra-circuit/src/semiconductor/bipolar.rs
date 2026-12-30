@@ -314,6 +314,16 @@ impl Bipolar {
             .then_some(model)
     }
 
+    /// Transistor polarity (`Polarity::N` for NPN, `Polarity::P` for PNP).
+    #[must_use]
+    pub const fn polarity(&self) -> Polarity {
+        if self.sign > 0. {
+            Polarity::N
+        } else {
+            Polarity::P
+        }
+    }
+
     /// Resistance of the emitter lead.
     #[must_use]
     pub fn emitter_resistance(&self) -> ElectricalImpedance {

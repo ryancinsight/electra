@@ -90,7 +90,11 @@ impl Stack {
             .last_mut()
             .expect("an operation has its operand") = value;
         let row = self.slopes.len() - self.width;
-        self.slopes[row..].iter_mut().for_each(|s| *s *= slope);
+        if slope == 0. {
+            self.slopes[row..].fill(0.);
+        } else {
+            self.slopes[row..].iter_mut().for_each(|s| *s *= slope);
+        }
     }
 
     /// Replace the last two values by a function of them with the slopes `a` and `b`.
@@ -99,12 +103,10 @@ impl Stack {
         let (front, last) = self.slopes.split_at_mut(end - self.width);
         let own = front.len() - self.width;
         for (own, last) in front[own..].iter_mut().zip(last) {
-            // A step has no slope, also where that of its operands is beyond all numbers.
-            *own = if a == 0. && b == 0. {
-                0.
-            } else {
-                a * *own + b * *last
-            };
+            // Zero slopes must not multiply an overflowing operand slope into NaN.
+            let left = if a == 0. { 0. } else { a * *own };
+            let right = if b == 0. { 0. } else { b * *last };
+            *own = left + right;
         }
         self.pop();
         *self
@@ -141,10 +143,23 @@ impl Stack {
                     // As in the B source of ngspice, the result has the sign of the base.
                     let [base, power] = self.last_two();
                     let size = base.abs();
-                    let value = size.powf(power).copysign(base);
-                    let slope = power * size.powf(power - 1.);
+                    let (value, slope) = if power == 0. {
+                        (1.0_f64.copysign(base), 0.)
+                    } else {
+                        let value = size.powf(power).copysign(base);
+                        let slope = if size > 0. {
+                            power * size.powf(power - 1.)
+                        } else if power > 1. {
+                            0.
+                        } else if power == 1. {
+                            1.
+                        } else {
+                            return None;
+                        };
+                        (value, slope)
+                    };
                     let other = if size > 0. { value * size.ln() } else { 0. };
-                    if !(value.is_finite() && slope.is_finite()) {
+                    if !(value.is_finite() && slope.is_finite() && other.is_finite()) {
                         return None;
                     }
                     self.merge(value, [slope, other]);
@@ -186,17 +201,30 @@ fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
             (value, [1. / b, -value / b])
         }
         Operator::Pow => {
-            let value = a.powf(b);
-            let slope = if a != 0. {
-                b * a.powf(b - 1.)
-            } else if b > 1. {
-                0.
-            } else if b == 1. {
-                1.
+            if b == 0. {
+                let value = 1.;
+                let other = if a > 0. { a.ln() } else { 0. };
+                if !other.is_finite() {
+                    return None;
+                }
+                (value, [0., other])
             } else {
-                return None;
-            };
-            (value, [slope, if a > 0. { value * a.ln() } else { 0. }])
+                let value = a.powf(b);
+                let slope = if a != 0. {
+                    b * a.powf(b - 1.)
+                } else if b > 1. {
+                    0.
+                } else if b == 1. {
+                    1.
+                } else {
+                    return None;
+                };
+                let other = if a > 0. { value * a.ln() } else { 0. };
+                if !(slope.is_finite() && other.is_finite()) {
+                    return None;
+                }
+                (value, [slope, other])
+            }
         }
         _ => (f64::from(operator.test(a, b)?), [0., 0.]),
     };

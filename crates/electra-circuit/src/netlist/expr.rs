@@ -192,13 +192,29 @@ impl<'s, A: Algebra> Parser<'s, '_, A> {
     }
 
     fn signed(&mut self) -> Result<A::Value, String> {
-        if self.take("!") {
-            let value = self.primary()?;
-            return self.algebra.not(value);
+        #[derive(Clone, Copy)]
+        enum Prefix {
+            Neg,
+            Not,
         }
-        let negative = self.sign();
-        let value = self.power()?;
-        Ok(self.with_sign(negative, value))
+        let mut prefixes = Vec::new();
+        loop {
+            if self.take("!") {
+                prefixes.push(Prefix::Not);
+            } else if self.take("-") {
+                prefixes.push(Prefix::Neg);
+            } else if !self.take("+") {
+                break;
+            }
+        }
+        let mut value = self.power()?;
+        for op in prefixes.into_iter().rev() {
+            value = match op {
+                Prefix::Neg => self.algebra.negate(value),
+                Prefix::Not => self.algebra.not(value)?,
+            };
+        }
+        Ok(value)
     }
 
     /// Whether the signs that come next make a value negative.

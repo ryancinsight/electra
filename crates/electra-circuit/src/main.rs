@@ -71,6 +71,26 @@ fn write_transient(out: &mut impl Write, run: &Transient) -> io::Result<()> {
     Ok(())
 }
 
+fn write_tran_measures(
+    out: &mut impl Write,
+    measures: &[electra_circuit::MeasuredValue],
+) -> io::Result<()> {
+    for m in measures {
+        match m.value {
+            electra_circuit::MeasureValue::Time(v) => {
+                writeln!(out, "meas {} = {:.9e} s", m.name, v.into_base())?;
+            }
+            electra_circuit::MeasureValue::Voltage(v) => {
+                writeln!(out, "meas {} = {:.9e} V", m.name, v.into_base())?;
+            }
+            electra_circuit::MeasureValue::Current(v) => {
+                writeln!(out, "meas {} = {:.9e} A", m.name, v.into_base())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_ac_sweep(
     out: &mut impl Write,
     points: &[electra_circuit::OwnedAcPoint],
@@ -280,8 +300,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Tran => {
                 let accuracy = settings.accuracy()?;
                 let tran = deck.transient(opts, accuracy)?;
+                let measures = tran.measure_all(deck.tran_measures())?;
                 raw.write(|| RawFile::from_transient(title, &tran))?;
                 write_transient(&mut out, &tran)?;
+                write_tran_measures(&mut out, &measures)?;
             }
             Mode::Pz => {
                 let pz = deck.run_pole_zero(opts)?;
@@ -301,8 +323,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Ac | Mode::Pz | Mode::Noise => unreachable!(),
         Mode::Tran => {
             let tran = circuit.transient_within(settings.accuracy()?)?;
+            let measures = tran.measure_all(circuit.tran_measures())?;
             raw.write(|| RawFile::from_transient(title, &tran))?;
             write_transient(&mut out, &tran)?;
+            write_tran_measures(&mut out, &measures)?;
         }
         Mode::OperatingPoint => match settings.select(circuit.requires_mna())? {
             Solver::Reduced(options) => {

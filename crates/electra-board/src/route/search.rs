@@ -21,6 +21,21 @@ use crate::route::grid::{Grid, NO_VIA, NodeId, Step};
 /// the incoming direction at the expansion node.
 const ACUTE_ANGLE_PENALTY: f64 = 0.5;
 
+/// Compute the bend penalty between an incoming step `(dx_in, dy_in)` into a node and an outgoing
+/// step `(dx_out, dy_out)` leaving it.
+///
+/// The interior angle between the two segments is acute (`< 90°`) iff `(-in) · out > 0`,
+/// i.e. `dx_in * dx_out + dy_in * dy_out < 0`. Straight continuations (`180°`), gentle 135°
+/// obtuse turns (`45°` deflection), and `90°` bends incur zero penalty.
+#[inline]
+fn bend_penalty(dx_in: i64, dy_in: i64, dx_out: i64, dy_out: i64) -> f64 {
+    if dx_in * dx_out + dy_in * dy_out < 0 {
+        ACUTE_ANGLE_PENALTY
+    } else {
+        0.0
+    }
+}
+
 struct Frontier {
     f: f64,
     g: f64,
@@ -246,13 +261,7 @@ pub fn grow_tree(
             let bend = if let (Some((dx_in, dy_in)), false) = (incoming_dir, step.via) {
                 let dx_out = ix as i64 - ux as i64;
                 let dy_out = iy as i64 - uy as i64;
-                let dot = dx_in * dx_out + dy_in * dy_out;
-                let cross = dx_in * dy_out - dy_in * dx_out;
-                if dot > 0 && cross != 0 {
-                    ACUTE_ANGLE_PENALTY
-                } else {
-                    0.0
-                }
+                bend_penalty(dx_in, dy_in, dx_out, dy_out)
             } else {
                 0.0
             };
@@ -413,5 +422,65 @@ mod tests {
                 DIAGONAL_VIA_CLEARANCE_BUDGET_NM,
             ));
         }
+    }
+
+    #[test]
+    fn bend_penalty_penalizes_acute_bends_not_obtuse_135_degree_turns() {
+        // Incoming East (+1, 0):
+        assert_eq!(bend_penalty(1, 0, 1, 0), 0.0); // 180° straight
+        assert_eq!(bend_penalty(1, 0, 1, 1), 0.0); // 135° obtuse bend (45° deflection)
+        assert_eq!(bend_penalty(1, 0, 1, -1), 0.0); // 135° obtuse bend
+        assert_eq!(bend_penalty(1, 0, 0, 1), 0.0); // 90° bend
+        assert_eq!(bend_penalty(1, 0, -1, 1), ACUTE_ANGLE_PENALTY); // 45° acute hairpin
+        assert_eq!(bend_penalty(1, 0, -1, -1), ACUTE_ANGLE_PENALTY); // 45° acute hairpin
+        assert_eq!(bend_penalty(1, 0, -1, 0), ACUTE_ANGLE_PENALTY); // 0° reversal
+
+        // Incoming NE (+1, +1):
+        assert_eq!(bend_penalty(1, 1, 1, 1), 0.0); // 180° straight
+        assert_eq!(bend_penalty(1, 1, 1, 0), 0.0); // 135° obtuse bend
+        assert_eq!(bend_penalty(1, 1, 0, 1), 0.0); // 135° obtuse bend
+        assert_eq!(bend_penalty(1, 1, -1, 1), 0.0); // 90° bend
+        assert_eq!(bend_penalty(1, 1, -1, 0), ACUTE_ANGLE_PENALTY); // 45° acute hairpin
+        assert_eq!(bend_penalty(1, 1, 0, -1), ACUTE_ANGLE_PENALTY); // 45° acute hairpin
+
+        // End-to-end A* check: a 45°-chamfered path with two 135° obtuse bends (len = 3 + sqrt(2)
+        // ≈ 4.414) must beat the 5-step 90° orthogonal path (len = 5.0), and incur zero bend penalty.
+        let mut grid = grid_1l(5, 4);
+        grid.set_diagonal_routing(true);
+        grid.block(node(&grid, 0, 3));
+        grid.block(node(&grid, 1, 3));
+        grid.block(node(&grid, 2, 3));
+        let path = route(&mut grid, 0, 2, 4, 3);
+        assert!(
+            path.contains(&node(&grid, 3, 3)),
+            "135° obtuse chamfer should not incur ACUTE_ANGLE_PENALTY; got {path:?}"
+        );
+        assert_eq!(path.len(), 5);
+
+        let mut g2 = grid_1l(4, 4);
+        g2.set_diagonal_routing(true);
+        g2.block(node(&g2, 0, 1));
+        g2.block(node(&g2, 1, 1));
+        let mut scratch = Scratch::new(g2.len());
+        let tgt = node(&g2, 2, 1);
+        let p_obtuse = grow_tree(
+            &g2,
+            &FlatCost,
+            NetClassKind::Signal,
+            1,
+            &HashSet::from([node(&g2, 0, 0)]),
+            &HashSet::from([tgt]),
+            &HashSet::new(),
+            &HashSet::new(),
+            0.0,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(p_obtuse, vec![node(&g2, 0, 0), node(&g2, 1, 0), tgt]);
+        assert!(
+            (scratch.dist[tgt.0] - (1.0 + std::f64::consts::SQRT_2)).abs() < 1e-9,
+            "obtuse 135° bend must have 0.0 bend penalty, got dist {}",
+            scratch.dist[tgt.0]
+        );
     }
 }

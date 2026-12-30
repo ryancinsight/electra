@@ -140,10 +140,14 @@ pub fn cooptimize_with_audit<D: DomainAudit>(
             );
         }
         if round > 0 {
+            let mut place_cfg = cfg.place;
+            if place_cfg.weights.mech_keepout == 0.0 {
+                place_cfg.weights.mech_keepout = place_cfg.weights.overlap;
+            }
             anneal(
                 &mut comps,
                 lib,
-                &cfg.place,
+                &place_cfg,
                 &movable,
                 &cfg.anneal,
                 feedback.as_ref(),

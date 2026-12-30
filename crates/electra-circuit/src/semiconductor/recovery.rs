@@ -132,6 +132,14 @@ impl Recovery {
             return None;
         }
         let sum = self.lifetime + self.diffusion;
+        let decay = Time::from_base(self.diffusion * (self.lifetime / sum));
+        if forward == 0. {
+            return Some(TurnOff {
+                peak: ElectricCurrent::default(),
+                rise: Time::default(),
+                decay,
+            });
+        }
         let fall = forward / ramp;
         let reach = self.lifetime * (self.lifetime / sum);
         let whole = peak_time(fall, self.lifetime, reach);
@@ -141,7 +149,7 @@ impl Recovery {
         peak.is_finite().then(|| TurnOff {
             peak: ElectricCurrent::from_base(peak),
             rise: Time::from_base(rise),
-            decay: Time::from_base(self.diffusion * (self.lifetime / sum)),
+            decay,
         })
     }
 }
@@ -153,12 +161,26 @@ impl TurnOff {
     pub fn current(&self, time: Time) -> ElectricCurrent {
         let (t, rise) = (time.into_base(), self.rise.into_base());
         let peak = self.peak.into_base();
-        ElectricCurrent::from_base(if t <= rise {
+        if peak == 0. {
+            return ElectricCurrent::default();
+        }
+        let decay = self.decay.into_base();
+        ElectricCurrent::from_base(if rise == 0. {
+            if t < 0. {
+                0.
+            } else if t == 0. {
+                -peak
+            } else if decay == 0. {
+                0.
+            } else {
+                -peak * (-t / decay).exp()
+            }
+        } else if t <= rise {
             -peak * (t / rise)
-        } else if self.decay.into_base() == 0. {
+        } else if decay == 0. {
             0.
         } else {
-            -peak * ((rise - t) / self.decay.into_base()).exp()
+            -peak * ((rise - t) / decay).exp()
         })
     }
     /// Charge that flows backwards after the zero crossing. Data sheets call it Qrr.

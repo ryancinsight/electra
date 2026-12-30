@@ -187,7 +187,9 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
                             features.push((name.clone(), current));
                             features.push((name.clone(), point));
                         }
-                        profile_segments.push(Segment::new(current, point));
+                        if !matches!(function.as_ref(), Some(FileFunction::Copper { .. })) {
+                            profile_segments.push(Segment::new(current, point));
+                        }
                     }
                 }
                 2 => {}
@@ -218,8 +220,12 @@ pub(crate) fn parse(source: &str, artifact: &str) -> Result<GerberLayer, Fabrica
     if !metric || !format || !ended || in_region {
         return Err(invalid(artifact, "missing metric format or end command"));
     }
+    let function = function.ok_or_else(|| invalid(artifact, "missing file function"))?;
+    if !matches!(function, FileFunction::Profile) {
+        profile_segments.clear();
+    }
     Ok(GerberLayer {
-        function: function.ok_or_else(|| invalid(artifact, "missing file function"))?,
+        function,
         pads,
         features,
         profile_segments,
@@ -562,5 +568,20 @@ mod tests {
             parse(&arc, "unsupported arc"),
             Err(FabricationError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn copper_tracks_do_not_populate_profile_segments() {
+        let copper_tracks = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%TO.N,SIG1*%\nX0Y0D02*\nX5000000Y0D01*\nX5000000Y3000000D01*\nM02*\n";
+        let layer = parse(copper_tracks, "copper tracks").expect("valid copper Gerber");
+        assert_eq!(layer.function, FileFunction::Copper { index: 1 });
+        assert_eq!(layer.features.len(), 4);
+        assert!(
+            layer.profile_segments.is_empty(),
+            "copper D01* draws must not be reported as profile segments"
+        );
+        let summary = summarize(layer);
+        assert_eq!(summary.profile_segment_count, 0);
+        assert_eq!(summary.feature_count, 4);
     }
 }
