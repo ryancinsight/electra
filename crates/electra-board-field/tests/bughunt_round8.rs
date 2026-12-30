@@ -270,3 +270,76 @@ fn r8_14_multilayer_thermal_via_usize_max_does_not_overflow() {
         solve_multilayer_3d_cg(&spec, &sources, &bad_vias, &[], SolveOptions::default()).unwrap();
     assert!(f_cg.peak().into_base().is_finite());
 }
+
+/// R8-10 hardening: `grid_occupancy_shorts` must detect 45-degree diagonal X-crossings on the
+/// same copper layer while allowing parallel diagonal tracks on adjacent squares.
+#[test]
+fn r8_10_grid_occupancy_shorts_detects_diagonal_x_crossing() {
+    let spec = GridSpec::cover(Nm::from_mm(4.0), Nm::from_mm(4.0), Nm::from_mm(1.0), 2).unwrap();
+    let mut x_cross = Board::new(spec);
+    let n0 = x_cross.add_net("N0", NetClassKind::Signal);
+    let n1 = x_cross.add_net("N1", NetClassKind::Signal);
+    // Track 0: (1, 1) -> (2, 2); Track 1: (1, 2) -> (2, 1) — X-crossing at (1.5, 1.5)!
+    x_cross.tracks.push(Track {
+        start: pt(1.0, 1.0),
+        end: pt(2.0, 2.0),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: n0,
+    });
+    x_cross.tracks.push(Track {
+        start: pt(1.0, 2.0),
+        end: pt(2.0, 1.0),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: n1,
+    });
+    assert!(
+        grid_occupancy_shorts(&x_cross) >= 1,
+        "45-degree X-crossing on the same layer must be detected as a short"
+    );
+
+    // Parallel diagonal tracks on adjacent unit squares must NOT false-positive.
+    let mut parallel = Board::new(spec);
+    let p0 = parallel.add_net("P0", NetClassKind::Signal);
+    let p1 = parallel.add_net("P1", NetClassKind::Signal);
+    parallel.tracks.push(Track {
+        start: pt(0.0, 0.0),
+        end: pt(1.0, 1.0),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: p0,
+    });
+    parallel.tracks.push(Track {
+        start: pt(1.0, 0.0),
+        end: pt(2.0, 1.0),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: p1,
+    });
+    assert_eq!(
+        grid_occupancy_shorts(&parallel),
+        0,
+        "parallel diagonal tracks on adjacent unit squares must NOT be flagged as shorts"
+    );
+}
+
+/// R8-13 hardening: `CpwSection::solve` must not overflow `sqrt(L_tot / C_g)` on large finite
+/// kinetic inductance where `L_tot` and `C_g` are both finite, and must still reject overflowed
+/// geometries.
+#[test]
+fn r8_13_cpw_handles_large_finite_kinetic_inductance_without_z0_overflow() {
+    let geom = CpwGeometry {
+        center_width: Length::from_base(10e-6),
+        slot_gap: Length::from_base(6e-6),
+        substrate_thickness: Length::from_base(500e-6),
+        film_thickness: Length::from_base(100e-9),
+        relative_permittivity: Dimensionless::from_base(11.45),
+        kind: CpwKind::Unbacked,
+    };
+    let sec = CpwSection::solve(geom, Inductance::from_base(1e293))
+        .expect("finite L_tot ~ 1e299 H/m and C_g ~ 1.6e-10 F/m have finite Z0 ~ 1e154 Ohm");
+    assert!(sec.characteristic_impedance.into_base().is_finite());
+    assert!(sec.phase_velocity.into_base().is_finite());
+    assert!(sec.phase_velocity.into_base() > 0.0);
+}

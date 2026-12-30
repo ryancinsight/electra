@@ -221,13 +221,17 @@ impl CpwSection {
         let log_k = ((1.0 + k0) / (1.0 - k0)).ln();
         let g_c = (PI + (4.0 * PI * w / t).ln().max(0.0) - k0 * log_k) / denom;
         let g_g = (k0 * (PI + (4.0 * PI * b / t).ln().max(0.0)) - log_k) / denom;
-        let g_kin = (g_c + g_g).max(1.0 / w);
+        let g_sum = g_c + g_g;
+        if !g_sum.is_finite() {
+            return Err(CpwError::InvalidGeometry);
+        }
+        let g_kin = g_sum.max(1.0 / w);
 
         let l_k = g_kin * l_s;
         let l_tot = l_g + l_k;
         let alpha_k = l_k / l_tot;
-        let z0 = (l_tot / c_g).sqrt();
-        let vp = (l_tot * c_g).sqrt().recip();
+        let z0 = l_tot.sqrt() / c_g.sqrt();
+        let vp = (l_tot.sqrt() * c_g.sqrt()).recip();
 
         if !(eps_eff.is_finite()
             && eps_eff >= 1.0
