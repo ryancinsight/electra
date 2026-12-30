@@ -243,14 +243,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request = Request::parse(args)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     let settings = request.settings;
-    if request.raw_out.is_some() && matches!(request.mode, Mode::Pz | Mode::Noise) {
+    if request.raw_out.is_some() && matches!(request.mode, Mode::Sp | Mode::Pz | Mode::Noise) {
         return Err("--raw is only for op, dc, ac and tran".into());
     }
     let mut raw = RawOut {
         path: request.raw_out,
         points: Vec::new(),
     };
-    if matches!(request.mode, Mode::Ac | Mode::Pz | Mode::Noise)
+    if matches!(request.mode, Mode::Ac | Mode::Sp | Mode::Pz | Mode::Noise)
         || electra_circuit::file_looks_nonlinear(&request.path)?
     {
         let deck = electra_circuit::parse_nonlinear_file(&request.path)?;
@@ -262,6 +262,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let points = deck.ac_sweep(opts)?;
                 raw.write(|| RawFile::from_ac_sweep(title, &points))?;
                 write_ac_sweep(&mut out, &points)?;
+            }
+            Mode::Sp => {
+                let sp = deck.sp_sweep(opts)?;
+                sp.write_touchstone(
+                    electra_ac::touchstone::FreqUnit::Hz,
+                    electra_ac::touchstone::DataFormat::Ri,
+                    &mut out,
+                )?;
             }
             Mode::OperatingPoint => {
                 let pt = deck.operating_point(opts)?;
@@ -320,7 +328,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let title = circuit.title().unwrap_or("electra");
     cli::note_title(circuit.title());
     match request.mode {
-        Mode::Ac | Mode::Pz | Mode::Noise => unreachable!(),
+        Mode::Ac | Mode::Sp | Mode::Pz | Mode::Noise => unreachable!(),
         Mode::Tran => {
             let tran = circuit.transient_within(settings.accuracy()?)?;
             let measures = tran.measure_all(circuit.tran_measures())?;

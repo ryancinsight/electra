@@ -6,7 +6,7 @@
 use super::{
     Cards, FileError, ParseError,
     behavioral::{BehavioralExpr, BehavioralSource},
-    device::Source,
+    device::{PortAttr, Source, strip_port_tokens},
     expr::{self, Params},
     flat,
     model::{Arguments, Card, Fields, Kind, MosfetModel, MosfetParts, Setting, VdmosParts},
@@ -18,8 +18,8 @@ use crate::analysis::mna::nonlinear::{
     AcExcitation, AddedNoise, DistoPoint, DistoSpec, FlickerNoise, HarmonicBalancePoint,
     HarmonicBalanceSpec, InitialConditions, LosslessLineSpec, NewtonOptions, NoiseSpec,
     NoiseSummary, NonlinearCircuit, NonlinearError, NonlinearPoint, PoleZeroResult, PoleZeroSpec,
-    SensitivityResult, SensitivitySpec, ShootingResult, ShootingSpec, SmallSignal,
-    SmallSignalOutput, SmallSignalPoint, TouchstoneDcPolicy, TouchstoneNPortSpec,
+    RfPort, SParameterResult, SensitivityResult, SensitivitySpec, ShootingResult, ShootingSpec,
+    SmallSignal, SmallSignalOutput, SmallSignalPoint, TouchstoneDcPolicy, TouchstoneNPortSpec,
     TransferFunctionResult, TransferFunctionSpec, TransientAccuracy, TransmissionLine,
     TwoToneHbPoint, TwoToneHbSpec,
 };
@@ -100,6 +100,7 @@ pub struct NonlinearDeck {
     linear_deck: String,
     temperature: ThermodynamicTemperature,
     ac: Option<AcSpec>,
+    sp: Option<AcSpec>,
     tran: Option<TranSpec>,
     measures: Vec<TranMeasure>,
     noise: Option<(NoiseSpec, AcSpec)>,
@@ -113,6 +114,7 @@ pub struct NonlinearDeck {
     ac_sources: Vec<(Box<str>, AcExcitation)>,
     distof1_sources: Vec<(Box<str>, AcExcitation)>,
     distof2_sources: Vec<(Box<str>, AcExcitation)>,
+    ports: Vec<RfPort>,
     diodes: Vec<DiodeModel>,
     bipolars: Vec<Bipolar>,
     mosfets: Vec<Mosfet>,
@@ -254,15 +256,22 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             in_control = is(&[".control"]);
         } else if in_control {
             found |= is(&[
-                "ac", "noise", "pz", "tf", "sens", "disto", "option", "options",
+                "ac", "sp", "noise", "pz", "tf", "sens", "disto", "option", "options",
             ]);
         } else {
+            let has_portnum = head.starts_with(['V', 'v'])
+                && card.split_whitespace().skip(3).any(|w| {
+                    w.eq_ignore_ascii_case("portnum")
+                        || w.split_once('=')
+                            .is_some_and(|(k, _)| k.eq_ignore_ascii_case("portnum"))
+                });
             found |= is(&[
-                ".model", ".options", ".option", ".temp", ".ac", ".noise", ".pz", ".tf", ".sens",
-                ".disto", ".ic",
+                ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
+                ".sens", ".disto", ".ic",
             ]) || head.starts_with([
                 'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
-            ]) || computes(card);
+            ]) || has_portnum
+                || computes(card);
         }
     }
     found
@@ -736,11 +745,12 @@ fn split_quoted_tokens(text: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// Excitations (`AC`, `DISTOF1`, `DISTOF2`) of a V or I card.
+/// Excitations (`AC`, `DISTOF1`, `DISTOF2`) and optional RF port attributes of a V or I card.
 struct SourceExcitations {
     ac: Option<AcExcitation>,
     distof1: Option<AcExcitation>,
     distof2: Option<AcExcitation>,
+    port: Option<PortAttr>,
 }
 
 fn to_excitation(kind: u8, (size, degrees): (f64, f64)) -> AcExcitation {
@@ -753,7 +763,7 @@ fn to_excitation(kind: u8, (size, degrees): (f64, f64)) -> AcExcitation {
     }
 }
 
-/// Extract `AC`, `DISTOF1`, and `DISTOF2` excitations of a V or I card.
+/// Extract `AC`, `DISTOF1`, `DISTOF2` excitations and RF port attributes of a V or I card.
 fn excitations(kind: u8, words: &str) -> Result<SourceExcitations, String> {
     let unit = if kind == b'V' {
         Unit::Volt
@@ -767,6 +777,7 @@ fn excitations(kind: u8, words: &str) -> Result<SourceExcitations, String> {
             ac: None,
             distof1: None,
             distof2: None,
+            port: None,
         });
     }
     let parsed = Source::read(&fields[2..], unit)?;
@@ -774,6 +785,7 @@ fn excitations(kind: u8, words: &str) -> Result<SourceExcitations, String> {
         ac: parsed.phasor.map(|p| to_excitation(kind, p)),
         distof1: parsed.distof1.map(|p| to_excitation(kind, p)),
         distof2: parsed.distof2.map(|p| to_excitation(kind, p)),
+        port: parsed.port,
     })
 }
 
@@ -797,6 +809,7 @@ struct Parts {
     sources: Vec<(Box<str>, AcExcitation)>,
     distof1_sources: Vec<(Box<str>, AcExcitation)>,
     distof2_sources: Vec<(Box<str>, AcExcitation)>,
+    ports: Vec<(Origin, RfPort)>,
     names: HashSet<String>,
     instances: usize,
     /// Nodes of the deck that could have the name of an inner node, and the inner nodes.
@@ -1085,6 +1098,38 @@ impl Parts {
                 .extend(found.distof1.map(|e| (name.into(), e)));
             self.distof2_sources
                 .extend(found.distof2.map(|e| (name.into(), e)));
+            if let Some(port) = found.port {
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let pos = fields[0];
+                let neg = fields[1];
+                let kept = strip_port_tokens(&fields[2..]);
+                let tail = if kept.is_empty() {
+                    "0".to_owned()
+                } else {
+                    kept.join(" ")
+                };
+                let inner = format!("{name}#port");
+                self.inner.insert(inner.to_ascii_lowercase());
+                self.linear.push(Line {
+                    origin: origin.clone(),
+                    text: format!("{name} {inner} {neg} {tail}"),
+                });
+                self.linear.push(Line {
+                    origin: origin.clone(),
+                    text: format!("R{name}#z0 {inner} {pos} {:e}", port.z0),
+                });
+                self.ports.push((
+                    origin.clone(),
+                    RfPort {
+                        name: name.into(),
+                        port_number: port.number,
+                        positive: pos.into(),
+                        negative: neg.into(),
+                        reference: ElectricalImpedance::from_base(port.z0),
+                    },
+                ));
+                return Ok(());
+            }
         }
         // The reader of the linear part reports what is missing.
         self.linear.push(Line {
@@ -1359,12 +1404,13 @@ impl NonlinearDeck {
             mut dc,
             mut tran,
             mut ac,
+            mut sp_req,
             mut noise_req,
             mut pz_req,
             mut tf_req,
             mut sens_req,
             mut disto_req,
-        ] = [const { Request([const { None }; 2]) }; 8];
+        ] = [const { Request([const { None }; 2]) }; 9];
         let mut ic = InitialConditions::default();
         let mut measures: Vec<TranMeasure> = Vec::new();
         let mut control: Option<Origin> = None;
@@ -1454,6 +1500,8 @@ impl NonlinearDeck {
                 tran.put(inside, origin, rest).map_err(err)?;
             } else if request("ac") {
                 ac.put(inside, origin, rest).map_err(err)?;
+            } else if request("sp") {
+                sp_req.put(inside, origin, rest).map_err(err)?;
             } else if request("noise") {
                 noise_req.put(inside, origin, rest).map_err(err)?;
             } else if request("pz") {
@@ -1493,6 +1541,34 @@ impl NonlinearDeck {
             AcSpec::from_tokens(kind, points, start, stop).map_err(|e| origin.error(e))
         });
         let ac = ac.transpose()?;
+        let sp = sp_req.take().map(|Line { origin, text }| {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let [kind, points, start, stop] = words[..] else {
+                let message = ".sp expects DEC|OCT|LIN, points, first and last frequency";
+                return Err(origin.error(message));
+            };
+            AcSpec::from_tokens(kind, points, start, stop)
+                .map_err(|e| origin.error(e.replace(".ac", ".sp")))
+        });
+        let sp = sp.transpose()?;
+        let mut raw_ports = std::mem::take(&mut parts.ports);
+        raw_ports.sort_by_key(|(_, port)| port.port_number);
+        let mut ports = Vec::with_capacity(raw_ports.len());
+        for (idx, (origin, port)) in raw_ports.into_iter().enumerate() {
+            if let Some(prev) = ports.last()
+                && prev_port_num(prev) == port.port_number
+            {
+                return Err(origin.error(format!("duplicate RF portnum {}", port.port_number)));
+            }
+            if port.port_number != idx + 1 {
+                return Err(origin.error(format!(
+                    "RF port numbers must be contiguous starting at 1 (expected {}, got {})",
+                    idx + 1,
+                    port.port_number
+                )));
+            }
+            ports.push(port);
+        }
 
         if let Some(celsius) = overrides.celsius {
             settings.celsius[0] = None;
@@ -1549,6 +1625,7 @@ impl NonlinearDeck {
             linear_deck: String::new(),
             temperature,
             ac,
+            sp,
             tran: None,
             measures,
             noise,
@@ -1562,6 +1639,7 @@ impl NonlinearDeck {
             ac_sources: Vec::new(),
             distof1_sources: Vec::new(),
             distof2_sources: Vec::new(),
+            ports,
             diodes: Vec::new(),
             bipolars: Vec::new(),
             mosfets: Vec::new(),
@@ -1775,6 +1853,18 @@ impl NonlinearDeck {
         self.ac
     }
 
+    /// Parsed `.sp` S-parameter sweep specification, if present.
+    #[must_use]
+    pub fn sp_spec(&self) -> Option<AcSpec> {
+        self.sp
+    }
+
+    /// RF port sources (`portnum`, `z0`) parsed from the deck, ordered by port number `1..=N`.
+    #[must_use]
+    pub fn sp_ports(&self) -> &[RfPort] {
+        &self.ports
+    }
+
     /// Parsed `.tran` specification, if present.
     #[must_use]
     pub fn tran_spec(&self) -> Option<TranSpec> {
@@ -1944,6 +2034,31 @@ impl NonlinearDeck {
             .into_iter()
             .map(|pt| OwnedAcPoint::from_point(&pt, &node_names))
             .collect())
+    }
+
+    /// Execute the deck's `.sp` S-parameter sweep around its converged DC operating point.
+    pub fn sp_sweep(&self, options: NewtonOptions) -> Result<SParameterResult, NonlinearError> {
+        let spec = self.sp.ok_or_else(|| {
+            NonlinearError::Source("deck carries no .sp directive or sp control command".into())
+        })?;
+        self.sp_sweep_at(&spec.frequencies(), options)
+    }
+
+    /// Compute N-port S-parameters at caller-specified `frequencies` using the deck's RF ports.
+    pub fn sp_sweep_at(
+        &self,
+        frequencies: &[Frequency],
+        options: NewtonOptions,
+    ) -> Result<SParameterResult, NonlinearError> {
+        if self.ports.is_empty() {
+            return Err(NonlinearError::Source(
+                "deck carries no RF port sources (portnum)".into(),
+            ));
+        }
+        self.charged()?;
+        let net = self.build()?;
+        let ss = net.small_signal(options)?;
+        ss.s_parameters(&self.ports, frequencies.iter().copied())
     }
 
     /// Execute the deck's `.tran` analysis (applying `.ic` initial conditions when present).
@@ -2134,6 +2249,10 @@ impl NonlinearDeck {
         };
         ss.noise_sweep_with(spec, &added, frequencies)
     }
+}
+
+fn prev_port_num(port: &RfPort) -> usize {
+    port.port_number
 }
 
 fn is_global_node(node: &str) -> bool {
