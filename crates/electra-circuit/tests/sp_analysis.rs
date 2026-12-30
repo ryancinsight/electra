@@ -421,3 +421,110 @@ fn cli_sp_mode_writes_valid_touchstone_stdout() {
         "CLI S11",
     );
 }
+
+#[test]
+fn parameterized_z0_spaced_eq_and_linear_parser_fail_closed() {
+    // `.param` + braced expression for `z0` and spaced `=` syntax (`portnum = 1 z0 = {zref}`).
+    let deck = "\
+Parameterized port impedance
+.param zbase=25
+V1 a 0 portnum = 1 z0 = {zbase * 3}
+R1 a 0 150
+.sp lin 2 1e6 2e6
+";
+    let res = parse_nonlinear(deck)
+        .unwrap()
+        .sp_sweep(NewtonOptions::default())
+        .unwrap();
+    // Z0 = 75 Ohm, Rload = 150 Ohm => S11 = (150 - 75) / (150 + 75) = 1/3.
+    assert!((res.references[0].into_base() - 75.0).abs() < 1e-12);
+    assert_c_close(
+        res.s(0, 0, 0).unwrap(),
+        Complex64::new(1.0 / 3.0, 0.0),
+        1e-12,
+        "param z0 S11",
+    );
+
+    // Linear `parse()` must fail closed on RF port sources instead of silently dropping z0.
+    let err = electra_circuit::parse("V1 a 0 DC 5 portnum 1 z0 50\nR1 a 0 50\n").unwrap_err();
+    assert!(
+        err.message.contains("portnum") || err.message.contains("parse_nonlinear"),
+        "expected linear parse to reject RF port source, got: {err}"
+    );
+}
+
+#[test]
+fn active_biased_common_emitter_bjt_rf_amplifier_matches_analytic_hybrid_pi_sp() {
+    // Biased common-emitter NPN stage with large coupling caps (short at 10 MHz, open at DC)
+    // and simple Gummel-Poon model (BF=100, IS=1e-14, VAF=inf, no parasitics) so the
+    // small-signal hybrid-pi Y-matrix is exact:
+    //   y11 = 1/R_B + 1/r_pi,  y12 = 0,  y21 = g_m,  y22 = 1/R_C
+    // where g_m = I_C / V_T and r_pi = BF / g_m.
+    let deck_src = "\
+Active CE BJT RF amplifier
+Vcc vcc 0 10
+Rb vcc b 470k
+Rc vcc c 1k
+Q1 c b 0 npn
+.model npn NPN(IS=1e-14 BF=100)
+Cin in b 100u
+Cout c out 100u
+V1 in 0 portnum 1 z0 50
+V2 out 0 portnum 2 z0 50
+.sp lin 1 10e6 10e6
+";
+    let deck = parse_nonlinear(deck_src).unwrap();
+    let op = deck.operating_point(NewtonOptions::default()).unwrap();
+    let v_c = op
+        .volts
+        .iter()
+        .find(|(n, _)| n.as_ref() == "c")
+        .unwrap()
+        .1
+        .into_base();
+    let i_c = (10.0 - v_c) / 1000.0;
+    assert!(i_c > 1e-3 && i_c < 5e-3, "unexpected bias Ic = {i_c}");
+
+    // Thermal voltage at default SPICE temperature 27 C = 300.15 K.
+    let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+    let gm = i_c / vt;
+    let r_pi = 100.0 / gm;
+    let z0 = 50.0_f64;
+    let y11 = 1.0 / 470e3 + 1.0 / r_pi;
+    let y21 = gm;
+    let y22 = 1.0 / 1e3;
+    // Standard Y -> S conversion for unilateral (y12 = 0) 2-port with common z0:
+    let d1 = 1.0 + y11 * z0;
+    let d2 = 1.0 + y22 * z0;
+    let s11_exp = (1.0 - y11 * z0) / d1;
+    let s22_exp = (1.0 - y22 * z0) / d2;
+    let s21_exp = -2.0 * y21 * z0 / (d1 * d2);
+
+    let res = deck.sp_sweep(NewtonOptions::default()).unwrap();
+    // Active stage must exhibit |S21| > 1 (forward gain) and near-zero reverse isolation S12.
+    assert!(res.s(0, 1, 0).unwrap().norm() > 1.0);
+    assert_c_close(
+        res.s(0, 0, 0).unwrap(),
+        Complex64::new(s11_exp, 0.0),
+        1e-3,
+        "CE S11",
+    );
+    assert_c_close(
+        res.s(0, 0, 1).unwrap(),
+        Complex64::new(0.0, 0.0),
+        1e-6,
+        "CE S12",
+    );
+    assert_c_close(
+        res.s(0, 1, 0).unwrap(),
+        Complex64::new(s21_exp, 0.0),
+        1e-2,
+        "CE S21",
+    );
+    assert_c_close(
+        res.s(0, 1, 1).unwrap(),
+        Complex64::new(s22_exp, 0.0),
+        1e-3,
+        "CE S22",
+    );
+}

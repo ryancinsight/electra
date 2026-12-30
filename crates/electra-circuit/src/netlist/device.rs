@@ -78,6 +78,11 @@ impl<'a> Device<'a> {
         let rest = &words[idx..];
         if matches!(kind, b'V' | b'I') {
             let source = Source::read(rest, unit).map_err(|e| format!("{name}: {e}"))?;
+            if source.port.is_some() {
+                return Err(format!(
+                    "{name}: RF port sources (portnum/z0) require parse_nonlinear / .sp analysis"
+                ));
+            }
             let magnitude = if let Some(level) = source.level {
                 level.into_magnitude()
             } else if let Some(ref waveform) = source.waveform {
@@ -158,6 +163,8 @@ pub(super) struct Source<'a> {
     pub waveform: Option<Waveform>,
     /// Optional RF port attributes (`portnum`, `z0`) for `.sp` analysis.
     pub port: Option<PortAttr>,
+    /// Token span `[start, end)` of any explicit `[DC] value` or positional DC clause.
+    dc_span: Option<(usize, usize)>,
 }
 
 /// Parse a `key=value` prefix case-insensitively.
@@ -180,11 +187,20 @@ pub(super) fn strip_port_tokens<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
             continue;
         }
         if word.eq_ignore_ascii_case("portnum") {
-            at = (at + 2).min(tokens.len());
+            at += 1;
+            if tokens.get(at).copied() == Some("=") {
+                at += 1;
+            }
+            if at < tokens.len() {
+                at += 1;
+            }
             continue;
         }
         if word.eq_ignore_ascii_case("z0") || word.eq_ignore_ascii_case("zo") {
             at += 1;
+            if tokens.get(at).copied() == Some("=") {
+                at += 1;
+            }
             if let Some(&val) = tokens.get(at) {
                 at += 1;
                 if parse_plain_number(val).is_some()
@@ -199,6 +215,35 @@ pub(super) fn strip_port_tokens<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
         at += 1;
     }
     kept
+}
+
+/// Replace (or insert) the DC value on a `V` or `I` source token tail while preserving
+/// transient waveforms (`SIN`/`PULSE`/`PWL`), `AC`, `DISTOF1`, `DISTOF2`, and port clauses.
+pub(super) fn replace_dc_level(
+    tokens: &[&str],
+    unit: Unit,
+    new_dc: f64,
+) -> Result<Vec<String>, String> {
+    let parsed = Source::read(tokens, unit)?;
+    let dc_str = format!("{new_dc:.17e}");
+    let mut out = Vec::with_capacity(tokens.len() + 2);
+    if let Some((start, end)) = parsed.dc_span {
+        for &tok in &tokens[..start] {
+            out.push(tok.to_owned());
+        }
+        out.push("DC".to_owned());
+        out.push(dc_str);
+        for &tok in &tokens[end..] {
+            out.push(tok.to_owned());
+        }
+    } else {
+        out.push("DC".to_owned());
+        out.push(dc_str);
+        for &tok in tokens {
+            out.push(tok.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 impl<'a> Source<'a> {
@@ -221,6 +266,14 @@ impl<'a> Source<'a> {
     }
 
     pub fn read(tokens: &[&'a str], unit: Unit) -> Result<Self, String> {
+        Self::read_with_ohm(tokens, unit, |tok| Unit::Ohm.number(tok))
+    }
+
+    pub fn read_with_ohm(
+        tokens: &[&'a str],
+        unit: Unit,
+        mut eval_ohm: impl FnMut(&str) -> Result<f64, String>,
+    ) -> Result<Self, String> {
         let mut source = Self {
             level: None,
             phasor: None,
@@ -228,6 +281,7 @@ impl<'a> Source<'a> {
             distof2: None,
             waveform: None,
             port: None,
+            dc_span: None,
         };
         let mut port_num: Option<usize> = None;
         let mut port_z0: Option<f64> = None;
@@ -243,6 +297,9 @@ impl<'a> Source<'a> {
                     rhs
                 } else {
                     at += 1;
+                    if tokens.get(at).copied() == Some("=") {
+                        at += 1;
+                    }
                     *tokens
                         .get(at)
                         .ok_or("expected a positive integer after portnum")
@@ -276,9 +333,12 @@ impl<'a> Source<'a> {
                     if rhs.is_empty() {
                         return Err("expected a positive resistance after z0".into());
                     }
-                    Unit::Ohm.number(rhs)?
+                    eval_ohm(rhs)?
                 } else {
                     at += 1;
+                    if tokens.get(at).copied() == Some("=") {
+                        at += 1;
+                    }
                     let val_tok = *tokens
                         .get(at)
                         .ok_or("expected a positive resistance after z0")?;
@@ -290,7 +350,7 @@ impl<'a> Source<'a> {
                         Unit::Ohm.number_spaced(val_tok, unit_tok)?
                     } else {
                         at += 1;
-                        Unit::Ohm.number(val_tok)?
+                        eval_ohm(val_tok)?
                     }
                 };
                 if !(z0.is_finite() && z0 > 0.) {
@@ -379,6 +439,7 @@ impl<'a> Source<'a> {
                 continue;
             }
             if word.eq_ignore_ascii_case("DC") {
+                let dc_start = at;
                 at += 1;
                 let Some(&next) = tokens.get(at) else {
                     return Err("expected a value after DC".into());
@@ -391,6 +452,9 @@ impl<'a> Source<'a> {
                     return Err("expected a value after DC".into());
                 }
                 if opens(next) {
+                    if source.dc_span.is_none() {
+                        source.dc_span = Some((dc_start, at));
+                    }
                     continue;
                 }
                 let level = if parse_plain_number(next).is_some()
@@ -406,6 +470,7 @@ impl<'a> Source<'a> {
                 if source.level.replace(level).is_some() {
                     return Err("duplicate DC value".into());
                 }
+                source.dc_span = Some((dc_start, at));
                 continue;
             }
             if source.level.is_none()
@@ -416,6 +481,7 @@ impl<'a> Source<'a> {
                 && port_num.is_none()
                 && port_z0.is_none()
             {
+                let dc_start = at;
                 let level = if parse_plain_number(word).is_some()
                     && tokens.get(at + 1).is_some_and(|u| is_unit_token(u))
                 {
@@ -427,6 +493,7 @@ impl<'a> Source<'a> {
                     SourceLevel::Token(word)
                 };
                 source.level = Some(level);
+                source.dc_span = Some((dc_start, at));
             } else {
                 return Err(format!("unexpected field '{word}'"));
             }

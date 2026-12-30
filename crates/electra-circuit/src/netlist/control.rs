@@ -23,6 +23,8 @@ pub enum ControlCommand {
     },
     /// Small-signal AC frequency sweep (`ac DEC|OCT|LIN NP FSTART FSTOP`).
     Ac(AcSpec),
+    /// Multi-port S-parameter sweep (`sp DEC|OCT|LIN NP FSTART FSTOP`).
+    Sp(AcSpec),
     /// Transient time-domain sweep (`tran TSTEP TSTOP [TSTART [TMAX]]`).
     Tran(TranSpec),
     /// Print one or more node/branch expressions (or `all`) from the latest analysis.
@@ -154,17 +156,8 @@ pub(super) fn split_print_expressions(rest: &str) -> Result<Vec<String>, String>
     Ok(exprs)
 }
 
-/// Parse an `alter` argument tail:
-/// - `alter R2 2k`
-/// - `alter R2 = 2k`
-/// - `alter R2 resistance 2k` / `alter R2 resistance = 2k` / `alter R2 resistance=2k`
-/// - `alter @R2[resistance] = 2k` / `alter @R2[resistance] 2k`
-fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return Err("alter expects DEVICE [PARAM] [=] VALUE".into());
-    }
-    // Split on whitespace while keeping `=` tokens distinct.
+/// Split `rest` on whitespace and standalone `=` at brace depth 0 while keeping `{...}` intact.
+fn tokenize_eq_braced(rest: &str, cmd: &str) -> Result<Vec<String>, String> {
     let mut toks: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut brace = 0usize;
@@ -175,7 +168,10 @@ fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
                 cur.push(ch);
             }
             '}' => {
-                brace = brace.saturating_sub(1);
+                if brace == 0 {
+                    return Err(format!("{cmd}: unmatched '}}'"));
+                }
+                brace -= 1;
                 cur.push(ch);
             }
             '=' if brace == 0 => {
@@ -192,14 +188,30 @@ fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
             c => cur.push(c),
         }
     }
+    if brace != 0 {
+        return Err(format!("{cmd}: unterminated '{{'"));
+    }
     if !cur.is_empty() {
         toks.push(cur);
     }
-    // Filter out standalone `=` separators after validating positions.
-    let first = toks
-        .first()
-        .ok_or_else(|| "alter expects DEVICE [PARAM] [=] VALUE".to_owned())?;
-    if let Some(at_body) = first.strip_prefix('@') {
+    Ok(toks)
+}
+
+/// Parse an `alter` argument tail:
+/// - `alter R2 2k`
+/// - `alter R2 = 2k`
+/// - `alter R2 resistance 2k` / `alter R2 resistance = 2k` / `alter R2 resistance=2k`
+/// - `alter @R2[resistance] = 2k` / `alter @R2[resistance] 2k`
+fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Err("alter expects DEVICE [PARAM] [=] VALUE".into());
+    }
+    let toks = tokenize_eq_braced(rest, "alter")?;
+    let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    if let Some(first) = refs.first()
+        && let Some(at_body) = first.strip_prefix('@')
+    {
         let Some((dev, bracket_rest)) = at_body.split_once('[') else {
             return Err(format!("alter: expected @DEVICE[PARAM], got '{first}'"));
         };
@@ -209,13 +221,9 @@ fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
         if dev.is_empty() || param.is_empty() {
             return Err(format!("alter: empty device or parameter in '{first}'"));
         }
-        let tail: Vec<&str> = toks[1..]
-            .iter()
-            .map(String::as_str)
-            .filter(|t| *t != "=")
-            .collect();
-        let [val] = tail[..] else {
-            return Err("alter @DEVICE[PARAM] expects exactly one value".into());
+        let val = match &refs[1..] {
+            [v] | ["=", v] if *v != "=" => *v,
+            _ => return Err("alter @DEVICE[PARAM] expects [=] VALUE".into()),
         };
         return Ok(ControlCommand::Alter {
             device: dev.to_owned(),
@@ -223,22 +231,23 @@ fn parse_alter(rest: &str) -> Result<ControlCommand, String> {
             value: val.to_owned(),
         });
     }
-    let clean: Vec<&str> = toks
-        .iter()
-        .map(String::as_str)
-        .filter(|t| *t != "=")
-        .collect();
-    match clean.as_slice() {
-        [device, value] => Ok(ControlCommand::Alter {
-            device: (*device).to_owned(),
-            param: None,
-            value: (*value).to_owned(),
-        }),
-        [device, param, value] => Ok(ControlCommand::Alter {
-            device: (*device).to_owned(),
-            param: Some((*param).to_owned()),
-            value: (*value).to_owned(),
-        }),
+    match refs.as_slice() {
+        [device, value] | [device, "=", value] if *device != "=" && *value != "=" => {
+            Ok(ControlCommand::Alter {
+                device: (*device).to_owned(),
+                param: None,
+                value: (*value).to_owned(),
+            })
+        }
+        [device, param, value] | [device, param, "=", value]
+            if *device != "=" && *param != "=" && *value != "=" =>
+        {
+            Ok(ControlCommand::Alter {
+                device: (*device).to_owned(),
+                param: Some((*param).to_owned()),
+                value: (*value).to_owned(),
+            })
+        }
         _ => Err("alter expects DEVICE [PARAM] [=] VALUE".into()),
     }
 }
@@ -249,28 +258,16 @@ fn parse_alterparam(rest: &str) -> Result<ControlCommand, String> {
     if rest.is_empty() {
         return Err("alterparam expects NAME = VALUE".into());
     }
-    let (name, value) = if let Some((lhs, rhs)) = rest.split_once('=') {
-        (lhs.trim(), rhs.trim())
-    } else {
-        let mut parts = rest.split_whitespace();
-        let Some(name) = parts.next() else {
-            return Err("alterparam expects NAME = VALUE".into());
-        };
-        let Some(value) = parts.next() else {
-            return Err("alterparam expects NAME = VALUE".into());
-        };
-        if parts.next().is_some() {
-            return Err("alterparam expects NAME = VALUE".into());
+    let toks = tokenize_eq_braced(rest, "alterparam")?;
+    let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    let (name, value) = match refs.as_slice() {
+        [name, value] | [name, "=", value]
+            if *name != "=" && !name.starts_with('{') && *value != "=" =>
+        {
+            (*name, *value)
         }
-        (name, value)
+        _ => return Err("alterparam expects NAME = VALUE".into()),
     };
-    if name.is_empty()
-        || value.is_empty()
-        || name.contains(char::is_whitespace)
-        || value.contains(char::is_whitespace)
-    {
-        return Err("alterparam expects NAME = VALUE".into());
-    }
     Ok(ControlCommand::AlterParam {
         name: name.to_owned(),
         value: value.to_owned(),
@@ -313,6 +310,15 @@ pub(crate) fn parse_control_line(card: &str) -> Result<ControlCommand, String> {
         };
         let spec = AcSpec::from_tokens(kind, points, start, stop)?;
         return Ok(ControlCommand::Ac(spec));
+    }
+    if is("sp") {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let [kind, points, start, stop] = words[..] else {
+            return Err("sp expects DEC|OCT|LIN NP FSTART FSTOP".into());
+        };
+        let spec =
+            AcSpec::from_tokens(kind, points, start, stop).map_err(|e| e.replace(".ac", "sp"))?;
+        return Ok(ControlCommand::Sp(spec));
     }
     if is("tran") {
         let spec = tran_spec(rest.split_whitespace())?;
@@ -467,6 +473,7 @@ impl<S: Copy> Requests<S> {
                 }
                 ControlCommand::Op
                 | ControlCommand::Ac(_)
+                | ControlCommand::Sp(_)
                 | ControlCommand::Print { .. }
                 | ControlCommand::Echo { .. }
                 | ControlCommand::Option { .. }
