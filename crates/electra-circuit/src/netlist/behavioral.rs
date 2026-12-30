@@ -1,4 +1,4 @@
-//! Behavioral source (`B`) expressions with exact derivatives by forward differentiation.
+//! Behavioral source (`B`) expressions with exact derivatives by differentiation in reverse.
 //!
 //! [`super::expr`] reads the text. Beside its operators, there are `V(node)`, differential
 //! `V(a, b)`, `.param` values, and the functions `abs`, `sqrt`, `exp`, `ln`, `log`, `log10`,
@@ -55,86 +55,48 @@ enum UnaryFn {
     Not,
 }
 
-/// Values with their slopes over the distinct control nodes of an expression.
-struct Stack {
-    values: Vec<f64>,
-    /// One row of `width` slopes for each value.
-    slopes: Vec<f64>,
-    width: usize,
+/// Place of an operand without a slope: a constant or the time.
+const FLAT: usize = usize::MAX;
+
+/// One operation of an evaluation: places of its operands and its slopes over them.
+#[derive(Clone, Copy)]
+struct Link {
+    operands: [usize; 2],
+    slopes: [f64; 2],
 }
 
-impl Stack {
-    fn new(height: usize, width: usize) -> Self {
-        Self {
-            values: Vec::with_capacity(height),
-            slopes: Vec::with_capacity(height * width),
-            width,
-        }
+/// Memory of an evaluation, kept from one to the next so that none of them allocates.
+///
+/// The value runs forward and leaves one [`Link`] for each operation. The slopes run back over the
+/// links once, whatever the number of controls. The first places are those of the controls.
+#[derive(Default)]
+pub(crate) struct Tape {
+    /// Values on the stack, with their places.
+    stack: Vec<(f64, usize)>,
+    links: Vec<Link>,
+    /// Slope of the result over the value at each place.
+    shares: Vec<f64>,
+}
+
+impl Tape {
+    /// Take the last value away.
+    fn pop(&mut self) -> (f64, usize) {
+        self.stack.pop().expect("an operation has its operands")
     }
 
-    fn push(&mut self, value: f64, node: Option<usize>) {
-        self.values.push(value);
-        let row = self.slopes.len();
-        self.slopes.resize(row + self.width, 0.);
-        if let Some(node) = node.filter(|node| *node < self.width) {
-            self.slopes[row + node] = 1.;
-        }
-    }
-
-    /// Take the last value away with its slopes.
-    fn pop(&mut self) -> f64 {
-        self.slopes.truncate(self.slopes.len() - self.width);
-        self.values.pop().expect("an operation has its operands")
-    }
-
-    /// Replace the last value by a function of it with the slope `slope`.
-    fn map(&mut self, value: f64, slope: f64) {
-        *self
-            .values
-            .last_mut()
-            .expect("an operation has its operand") = value;
-        let row = self.slopes.len() - self.width;
-        if slope == 0. {
-            self.slopes[row..].fill(0.);
+    /// Put a function of the operands on the stack.
+    fn link(&mut self, controls: usize, value: f64, operands: [usize; 2], slopes: [f64; 2]) {
+        let live = |k: usize| operands[k] != FLAT && slopes[k] != 0.;
+        let place = if live(0) || live(1) {
+            self.links.push(Link { operands, slopes });
+            controls + self.links.len() - 1
         } else {
-            self.slopes[row..].iter_mut().for_each(|s| {
-                if *s != 0. {
-                    *s *= slope;
-                }
-            });
-        }
+            FLAT
+        };
+        self.stack.push((value, place));
     }
 
-    /// Replace the last two values by a function of them with the slopes `a` and `b`.
-    fn merge(&mut self, value: f64, [a, b]: [f64; 2]) {
-        let end = self.slopes.len();
-        let (front, last) = self.slopes.split_at_mut(end - self.width);
-        let own = front.len() - self.width;
-        for (own, last) in front[own..].iter_mut().zip(last) {
-            // Zero on either side must not multiply an overflowing slope into NaN.
-            let left = if a == 0. || *own == 0. { 0. } else { a * *own };
-            let right = if b == 0. || *last == 0. {
-                0.
-            } else {
-                b * *last
-            };
-            *own = left + right;
-        }
-        self.pop();
-        *self
-            .values
-            .last_mut()
-            .expect("an operation has its operands") = value;
-    }
-
-    fn last_two(&self) -> [f64; 2] {
-        *self
-            .values
-            .last_chunk()
-            .expect("an operation has its operands")
-    }
-
-    /// Run operations on this stack. `None` if one of them has no finite value.
+    /// Run operations. `None` if one of them has no finite value.
     ///
     /// When `periodic` is `Some(out)`, records `(op_index, arg, depends_on_controls)` for each
     /// executed periodic unary function (`sin`, `cos`, `tan`).
@@ -145,39 +107,44 @@ impl Stack {
         currents: &[f64],
         time: f64,
         mut periodic: Option<&mut Vec<(usize, f64, bool)>>,
-    ) -> Option<()> {
+    ) -> Option<f64> {
         if let Some(out) = periodic.as_deref_mut() {
             out.clear();
         }
+        let controls = volts.len() + currents.len();
+        self.stack.clear();
+        self.links.clear();
         let mut at = 0;
         while let Some(op) = ops.get(at) {
             let op_index = at;
             at += 1;
             match *op {
-                Op::Const(value) => self.push(value, None),
-                Op::Voltage(node) => self.push(volts[node], Some(node)),
-                Op::Current(idx) => self.push(currents[idx], Some(volts.len() + idx)),
-                Op::Time => self.push(time, None),
-                Op::Neg => self.map(-*self.values.last()?, -1.),
+                Op::Const(value) => self.stack.push((value, FLAT)),
+                Op::Voltage(node) => self.stack.push((volts[node], node)),
+                Op::Current(idx) => self.stack.push((currents[idx], volts.len() + idx)),
+                Op::Time => self.stack.push((time, FLAT)),
+                Op::Neg => {
+                    let (x, place) = self.pop();
+                    self.link(controls, -x, [place, FLAT], [-1., 0.]);
+                }
                 Op::Unary(function) => {
-                    let arg = *self.values.last()?;
+                    let (x, place) = self.pop();
                     if function.is_periodic()
                         && let Some(out) = periodic.as_deref_mut()
                     {
-                        let row = self.slopes.len() - self.width;
-                        let depends = self.slopes[row..].iter().any(|&s| s != 0.);
-                        out.push((op_index, arg, depends));
+                        out.push((op_index, x, place != FLAT));
                     }
-                    let (value, slope) = function.apply(arg)?;
-                    self.map(value, slope);
+                    let (value, slope) = function.apply(x)?;
+                    self.link(controls, value, [place, FLAT], [slope, 0.]);
                 }
                 Op::Binary(operator) => {
-                    let (value, slopes) = binary(operator, self.last_two())?;
-                    self.merge(value, slopes);
+                    let ((b, second), (a, first)) = (self.pop(), self.pop());
+                    let (value, slopes) = binary(operator, [a, b])?;
+                    self.link(controls, value, [first, second], slopes);
                 }
                 Op::SignedPower => {
                     // As in the B source of ngspice, the result has the sign of the base.
-                    let [base, power] = self.last_two();
+                    let ((power, second), (base, first)) = (self.pop(), self.pop());
                     let size = base.abs();
                     let (value, slope) = if power == 0. {
                         (1.0_f64.copysign(base), 0.)
@@ -196,32 +163,56 @@ impl Stack {
                         };
                         (value, slope)
                     };
-                    let other = if size > 0. { value * size.ln() } else { 0. };
+                    let other = if size > 0. && second != FLAT {
+                        value * size.ln()
+                    } else {
+                        0.
+                    };
                     if !value.is_finite() {
                         return None;
                     }
-                    self.merge(value, [slope, other]);
+                    self.link(controls, value, [first, second], [slope, other]);
                 }
                 Op::MinMax(largest) => {
-                    let [a, b] = self.last_two();
-                    let first = if largest { a >= b } else { a <= b };
-                    if !first {
-                        let end = self.slopes.len();
-                        let own = end - 2 * self.width;
-                        self.slopes.copy_within(end - self.width.., own);
-                    }
-                    self.pop();
-                    *self.values.last_mut()? = if first { a } else { b };
+                    let (b, a) = (self.pop(), self.pop());
+                    let first = if largest { a.0 >= b.0 } else { a.0 <= b.0 };
+                    self.stack.push(if first { a } else { b });
                 }
                 Op::Unless(count) => {
-                    if self.pop() == 0. {
+                    if self.pop().0 == 0. {
                         at += count;
                     }
                 }
                 Op::Skip(count) => at += count,
             }
         }
-        Some(())
+        let value = self.stack.last()?.0;
+        value.is_finite().then_some(value)
+    }
+
+    /// Slopes of the last result over the controls. `None` if one of them is not finite.
+    fn slopes(&mut self, into: &mut [f64]) -> Option<()> {
+        let controls = into.len();
+        self.shares.clear();
+        self.shares.resize(controls + self.links.len(), 0.);
+        let place = self.stack.last()?.1;
+        if place != FLAT {
+            self.shares[place] = 1.;
+        }
+        for (k, link) in self.links.iter().enumerate().rev() {
+            let share = self.shares[controls + k];
+            // Zero on either side must not multiply an overflowing slope into NaN.
+            if share == 0. {
+                continue;
+            }
+            for (&operand, &slope) in link.operands.iter().zip(&link.slopes) {
+                if operand != FLAT && slope != 0. {
+                    self.shares[operand] += share * slope;
+                }
+            }
+        }
+        into.copy_from_slice(&self.shares[..controls]);
+        into.iter().all(|slope| slope.is_finite()).then_some(())
     }
 }
 
@@ -270,8 +261,6 @@ fn binary(operator: Operator, [a, b]: [f64; 2]) -> Option<(f64, [f64; 2])> {
 #[derive(Clone, Debug)]
 pub struct BehavioralExpr {
     ops: Vec<Op>,
-    /// Largest number of values on the stack.
-    height: usize,
     /// Distinct referenced node names (ASCII lowercase).
     node_names: Vec<String>,
     /// Distinct referenced voltage-source names for `I(Vname)` (ASCII lowercase).
@@ -307,7 +296,6 @@ impl BehavioralExpr {
             .iter()
             .any(|op| matches!(op, Op::Unary(f) if f.is_periodic()));
         Ok(Self {
-            height: height(&ops),
             ops,
             node_names: program.names,
             current_names: program.currents,
@@ -402,12 +390,11 @@ impl BehavioralExpr {
         branch_currents: &[f64],
         time: f64,
     ) -> Option<(f64, Vec<f64>)> {
-        let width = self.node_names.len() + self.current_names.len();
-        let (value, slopes) = self.run(control_volts, branch_currents, time, width)?;
-        slopes
-            .iter()
-            .all(|slope| slope.is_finite())
-            .then_some((value, slopes))
+        let mut tape = Tape::default();
+        let mut slopes = vec![0.; self.node_names.len() + self.current_names.len()];
+        let value = self.run(control_volts, branch_currents, time, &mut tape)?;
+        tape.slopes(&mut slopes)?;
+        Some((value, slopes))
     }
 
     /// Evaluate the expression value without its gradient at simulation time `time` (in seconds).
@@ -417,14 +404,7 @@ impl BehavioralExpr {
         branch_currents: &[f64],
         time: f64,
     ) -> Option<f64> {
-        self.run(control_volts, branch_currents, time, 0)
-            .map(|(value, _)| value)
-    }
-
-    /// Whether this expression contains a periodic unary function (`sin`, `cos`, `tan`).
-    #[must_use]
-    pub(crate) fn has_periodic(&self) -> bool {
-        self.has_periodic
+        self.run(control_volts, branch_currents, time, &mut Tape::default())
     }
 
     /// Evaluate against a combined control slice `[volts..., currents...]` at simulation time `time`.
@@ -433,34 +413,46 @@ impl BehavioralExpr {
         controls: &[f64],
         time: f64,
     ) -> Option<(f64, Vec<f64>)> {
-        let n_v = self.node_names.len();
-        if controls.len() != n_v + self.current_names.len() {
-            return None;
-        }
-        let (volts, currents) = controls.split_at(n_v);
-        self.eval_with_grad_at(volts, currents, time)
+        let mut slopes = vec![0.; controls.len()];
+        let value = self.eval_with_grad_on(controls, time, &mut Tape::default(), &mut slopes)?;
+        Some((value, slopes))
     }
 
-    /// Evaluate against a combined control slice `[volts..., currents...]` at `time`, also
-    /// recording `(op_index, arg, depends_on_controls)` for each executed periodic function.
-    pub(crate) fn eval_with_grad_and_periodic(
+    /// Whether this expression contains a periodic unary function (`sin`, `cos`, `tan`).
+    #[must_use]
+    pub(crate) fn has_periodic(&self) -> bool {
+        self.has_periodic
+    }
+
+    /// As [`Self::eval_with_grad_controls`], with the memory of an earlier evaluation and the slopes
+    /// written in place. On `None` the slopes hold nothing of use.
+    pub(crate) fn eval_with_grad_on(
         &self,
         controls: &[f64],
         time: f64,
+        tape: &mut Tape,
+        slopes: &mut [f64],
+    ) -> Option<f64> {
+        let (volts, currents) = controls.split_at_checked(self.node_names.len())?;
+        let value = self.run_with_periodic(volts, currents, time, tape, None)?;
+        tape.slopes(slopes)?;
+        Some(value)
+    }
+
+    /// As [`Self::eval_with_grad_on`], also recording `(op_index, arg, depends_on_controls)` for
+    /// each executed periodic unary function (`sin`, `cos`, `tan`).
+    pub(crate) fn eval_with_grad_on_periodic(
+        &self,
+        controls: &[f64],
+        time: f64,
+        tape: &mut Tape,
+        slopes: &mut [f64],
         periodic: &mut Vec<(usize, f64, bool)>,
-    ) -> Option<(f64, Vec<f64>)> {
-        let n_v = self.node_names.len();
-        if controls.len() != n_v + self.current_names.len() {
-            return None;
-        }
-        let (volts, currents) = controls.split_at(n_v);
-        let width = controls.len();
-        let (value, slopes) =
-            self.run_with_periodic(volts, currents, time, width, Some(periodic))?;
-        slopes
-            .iter()
-            .all(|slope| slope.is_finite())
-            .then_some((value, slopes))
+    ) -> Option<f64> {
+        let (volts, currents) = controls.split_at_checked(self.node_names.len())?;
+        let value = self.run_with_periodic(volts, currents, time, tape, Some(periodic))?;
+        tape.slopes(slopes)?;
+        Some(value)
     }
 
     fn run(
@@ -468,9 +460,9 @@ impl BehavioralExpr {
         control_volts: &[f64],
         branch_currents: &[f64],
         time: f64,
-        width: usize,
-    ) -> Option<(f64, Vec<f64>)> {
-        self.run_with_periodic(control_volts, branch_currents, time, width, None)
+        tape: &mut Tape,
+    ) -> Option<f64> {
+        self.run_with_periodic(control_volts, branch_currents, time, tape, None)
     }
 
     fn run_with_periodic(
@@ -478,19 +470,16 @@ impl BehavioralExpr {
         control_volts: &[f64],
         branch_currents: &[f64],
         time: f64,
-        width: usize,
+        tape: &mut Tape,
         periodic: Option<&mut Vec<(usize, f64, bool)>>,
-    ) -> Option<(f64, Vec<f64>)> {
+    ) -> Option<f64> {
         if control_volts.len() != self.node_names.len()
             || branch_currents.len() != self.current_names.len()
             || !time.is_finite()
         {
             return None;
         }
-        let mut stack = Stack::new(self.height, width);
-        stack.run(&self.ops, control_volts, branch_currents, time, periodic)?;
-        let value = *stack.values.last()?;
-        value.is_finite().then_some((value, stack.slopes))
+        tape.run(&self.ops, control_volts, branch_currents, time, periodic)
     }
 }
 
@@ -501,23 +490,6 @@ pub enum BehavioralSource {
     Current(BehavioralExpr),
     /// Voltage across positive to negative terminal: `V(+, -) = expr`.
     Voltage(BehavioralExpr),
-}
-
-/// Largest number of values that operations leave on the stack.
-fn height(ops: &[Op]) -> usize {
-    let (mut now, mut most) = (0_usize, 0);
-    for op in ops {
-        match op {
-            Op::Const(_) | Op::Voltage(_) | Op::Current(_) | Op::Time => now += 1,
-            Op::Neg | Op::Unary(_) => {}
-            // Of two branches one leaves its value.
-            Op::Binary(_) | Op::SignedPower | Op::MinMax(_) | Op::Unless(_) | Op::Skip(_) => {
-                now -= 1
-            }
-        }
-        most = most.max(now);
-    }
-    most
 }
 
 impl UnaryFn {
@@ -648,11 +620,8 @@ impl Branch {
         if self.ops.len() > MOST {
             return Err("a behavioral expression has too many operations".into());
         }
-        if constant {
-            let mut stack = Stack::new(3, 0);
-            if stack.run(&self.ops, &[], &[], 0.0, None).is_some() {
-                return Ok(Self::constant(stack.values[0]));
-            }
+        if constant && let Some(value) = Tape::default().run(&self.ops, &[], &[], 0.0, None) {
+            return Ok(Self::constant(value));
         }
         Ok(self)
     }
@@ -944,7 +913,6 @@ mod tests {
         assert_eq!(value(&long), 120_000.);
         let read = BehavioralExpr::parse(&long).unwrap();
         assert_eq!(read.eval_with_grad(&[4.]), Some((120_000., vec![30_000.])));
-        assert_eq!(read.height, 2);
         assert!(BehavioralExpr::parse(&vec!["V(a)"; 200_000].join("+")).is_err());
     }
 }
