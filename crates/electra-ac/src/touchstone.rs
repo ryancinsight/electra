@@ -1639,10 +1639,17 @@ fn solve_complex_multi(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Op
 }
 
 /// Largest singular value `σ_max(S)` of an `n × n` complex matrix via cyclic Jacobi
-/// eigendecomposition of the real symmetric `2n × 2n` representation of `S^H S`.
+/// eigendecomposition of the real symmetric `2n × 2n` representation of `(S / scale)^H (S / scale)`.
 pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
     if n == 0 || s.len() != n * n || !finite(s) {
         return f64::NAN;
+    }
+    let scale = s
+        .iter()
+        .map(|z| z.re.abs().max(z.im.abs()))
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return 0.0;
     }
     let m = 2 * n;
     let mut h = vec![0.; m * m];
@@ -1652,7 +1659,9 @@ pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
             for k in 0..n {
                 let sik = s[k * n + i];
                 let skj = s[k * n + j];
-                sum += Complex64::new(sik.re, -sik.im) * skj;
+                let sik_s = Complex64::new(sik.re / scale, -sik.im / scale);
+                let skj_s = Complex64::new(skj.re / scale, skj.im / scale);
+                sum += sik_s * skj_s;
             }
             h[i * m + j] = sum.re;
             h[(i + n) * m + (j + n)] = sum.re;
@@ -1660,11 +1669,20 @@ pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
             h[(i + n) * m + j] = sum.im;
         }
     }
-    jacobi_max_eigenvalue(m, &mut h).max(0.0).sqrt()
+    let max_ev = jacobi_max_eigenvalue(m, &mut h);
+    if max_ev.is_nan() {
+        return f64::NAN;
+    }
+    max_ev.max(0.0).sqrt() * scale
 }
 
 /// Cyclic Jacobi eigensolver returning the largest eigenvalue of a real symmetric `n × n` matrix.
 fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
+    let diag_scale = (0..n).map(|i| a[i * n + i].abs()).fold(0.0_f64, f64::max);
+    if diag_scale.is_nan() {
+        return f64::NAN;
+    }
+    let off_tol = 1e-14 * diag_scale.max(f64::MIN_POSITIVE);
     for _ in 0..(12 * n * n).max(32) {
         let mut p = 0;
         let mut q = 1;
@@ -1672,6 +1690,9 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
         for i in 0..n {
             for j in (i + 1)..n {
                 let v = a[i * n + j].abs();
+                if v.is_nan() {
+                    return f64::NAN;
+                }
                 if v > max_off {
                     max_off = v;
                     p = i;
@@ -1679,7 +1700,7 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
                 }
             }
         }
-        if max_off < 1e-14 {
+        if max_off <= off_tol {
             break;
         }
         let app = a[p * n + p];
@@ -1702,7 +1723,15 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
         a[p * n + q] = 0.;
         a[q * n + p] = 0.;
     }
-    (0..n)
-        .map(|i| a[i * n + i])
-        .fold(f64::NEG_INFINITY, f64::max)
+    let mut max_ev = f64::NEG_INFINITY;
+    for i in 0..n {
+        let v = a[i * n + i];
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        if v > max_ev {
+            max_ev = v;
+        }
+    }
+    max_ev
 }

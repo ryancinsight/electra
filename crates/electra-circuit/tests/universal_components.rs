@@ -2,9 +2,10 @@
 //! diode/thyristor, IC/memory, vacuum-tube, and electromechanical/sensor/protection/timing models.
 use aequitas::systems::si::quantities::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency,
-    Inductance, Mass, MomentOfInertia, Power, TemperatureDifference, ThermodynamicTemperature,
-    Time,
+    Inductance, MagneticFieldStrength, MagneticFluxDensity, Mass, MomentOfInertia, Power,
+    TemperatureDifference, ThermodynamicTemperature, Time, Torque,
 };
+use aequitas::systems::si::units::DegreeCelsius;
 use electra_ac::Complex64;
 use electra_ac::components::{
     CapacitorSpec, CapacitorTechnology, ChokeSpec, CommonModeChoke, FerriteBead, FerriteBeadSpec,
@@ -13,16 +14,17 @@ use electra_ac::components::{
 use electra_circuit::components::{
     ActiveGyrator, AdcArchitecture, AdcModel, AnalogSwitch, ChanHysteresis, ComparatorMacro,
     ComputePowerProfile, ConverterKind, DacModel, DcMotor, DdsModel, DigitalGate,
-    ElectromechanicalRelay, FrequencyReferenceKind, FrequencyStability, Fuse, GasDischargeTube,
-    GeigerTube, GunnDiode, HallSensor, ImageSensorPixel, InAmpMacro, InductionMotor, LaserDiode,
-    LdoRegulator, Led, LogicFamily, MemoryCell, MemoryTechnology, Memristor, MemristorWindow,
-    MicrowaveTube, MicrowaveTubeKind, OpAmpMacro, Pentode, Photodiode, PhotodiodeKind,
-    Photomultiplier, PinDiode, PllModel, Potentiometer, PptcPolyfuse, PyroelectricSensor,
-    QuartzCrystal, RealResistor, ResistorTechnology, RtdSensor, SaturableInductor, SensorResistor,
-    SolarCell, SolidStateRelay, StepperMotor, SwitchingRegulator, ThermionicDiode, Thermistor,
-    ThermistorKind, Thermocouple, ThermocoupleType, Thyristor, ThyristorKind, TransformerKind,
-    TransformerStamp, Triode, TunnelDiode, TvsDiode, Varistor, VoiceCoilActuator, VoltageReference,
-    stamp_common_mode_choke, stamp_ferrite_bead, stamp_real_capacitor, stamp_supercapacitor,
+    ElectromechanicalRelay, ForcePerCurrent, FrequencyReferenceKind, FrequencyStability, Fuse,
+    GasDischargeTube, GeigerTube, GunnDiode, HallSensor, ImageSensorPixel, InAmpMacro,
+    InductionMotor, LaserDiode, LdoRegulator, Led, LogicFamily, MemoryCell, MemoryTechnology,
+    Memristor, MemristorWindow, MicrowaveTube, MicrowaveTubeKind, OpAmpMacro, Pentode, Photodiode,
+    PhotodiodeKind, Photomultiplier, PinDiode, PllModel, Potentiometer, PptcPolyfuse,
+    PyroelectricSensor, QuartzCrystal, RealResistor, ResistorTechnology, RtdSensor,
+    SaturableInductor, SensorResistor, SolarCell, SolidStateRelay, StepperMotor,
+    SwitchingRegulator, ThermionicDiode, Thermistor, ThermistorKind, Thermocouple,
+    ThermocoupleType, Thyristor, ThyristorKind, TransformerKind, TransformerStamp, Triode,
+    TunnelDiode, TvsDiode, Varistor, VoiceCoilActuator, VoltageReference, stamp_common_mode_choke,
+    stamp_ferrite_bead, stamp_real_capacitor, stamp_supercapacitor,
 };
 use electra_circuit::nonlinear::{AcExcitation, NewtonOptions, NonlinearCircuit};
 use electra_circuit::{Transient, parse};
@@ -263,11 +265,12 @@ fn nonlinear_capacitor_supercap_and_magnetics_mna() {
     assert!((dphi - l_diff).abs() / l_diff < 1e-6);
     assert!(l_diff < sat.l_zero.into_base() && l_diff > sat.l_sat.into_base());
     let chan = ChanHysteresis {
-        b_sat_t: 0.4,
-        b_rem_t: 0.15,
-        h_coercive_a_per_m: 20.0,
+        b_sat: MagneticFluxDensity::from_base(0.4),
+        b_rem: MagneticFluxDensity::from_base(0.15),
+        h_coercive: MagneticFieldStrength::from_base(20.0),
     };
-    assert!(chan.flux_density_t(0.0, false) > chan.flux_density_t(0.0, true));
+    let h0 = MagneticFieldStrength::from_base(0.0);
+    assert!(chan.flux_density(h0, false) > chan.flux_density(h0, true));
 
     // Ferrite bead AC impedance matches electra_ac::components::FerriteBead::impedance
     let bead = FerriteBead::new(FerriteBeadSpec {
@@ -678,10 +681,10 @@ fn ic_vacuum_tubes_and_electromechanical_models() {
         },
         StepperMotor {
             steps_per_rev: 200,
-            holding_torque_nm: 0.4,
+            holding_torque: Torque::from_base(0.4),
         },
         VoiceCoilActuator {
-            force_constant_n_per_a: 5.0,
+            force_constant: ForcePerCurrent::from_base(5.0),
             coil_r: ElectricalImpedance::from_base(8.0),
         },
         HallSensor {
@@ -745,8 +748,9 @@ fn ic_vacuum_tubes_and_electromechanical_models() {
         r0: ElectricalImpedance::from_base(100.0),
     };
     for t_c in [-150.0, -50.0, 0.0, 100.0, 500.0] {
-        let r = rtd.resistance_at_c(t_c);
-        let t_inv = rtd.temperature_c_from_r(r);
+        let temp = ThermodynamicTemperature::from_affine_unit::<DegreeCelsius>(t_c);
+        let r = rtd.resistance_at(temp);
+        let t_inv = rtd.temperature_from_r(r).in_affine_unit::<DegreeCelsius>();
         assert!(
             (t_inv - t_c).abs() < 1e-6,
             "RTD round-trip err at {t_c}: {t_inv}"
@@ -1045,20 +1049,23 @@ fn regression_issue_297_nonlinear_component_edge_cases() {
         "high-overdrive triode mismatch: sim={ip_sim} ref={ip_ref}"
     );
 
-    // 7. RtdSensor::temperature_c_from_r extreme inputs stay finite and clamped.
+    // 7. RtdSensor::temperature_from_r extreme inputs stay finite and clamped.
     let rtd = RtdSensor {
         r0: ElectricalImpedance::from_base(100.0),
     };
     assert!(
-        rtd.temperature_c_from_r(ElectricalImpedance::from_base(0.0))
+        rtd.temperature_from_r(ElectricalImpedance::from_base(0.0))
+            .into_base()
             .is_finite()
     );
     assert!(
-        rtd.temperature_c_from_r(ElectricalImpedance::from_base(10_000.0))
+        rtd.temperature_from_r(ElectricalImpedance::from_base(10_000.0))
+            .into_base()
             .is_finite()
     );
     assert!(
-        rtd.temperature_c_from_r(ElectricalImpedance::from_base(f64::NAN))
+        rtd.temperature_from_r(ElectricalImpedance::from_base(f64::NAN))
+            .into_base()
             .is_nan()
     );
 }

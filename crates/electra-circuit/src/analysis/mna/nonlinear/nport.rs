@@ -263,8 +263,9 @@ impl TouchstoneNPortSpec {
         let pts = &self.data.points;
         let f_min = pts.first().unwrap().0.into_base();
         let f_max = pts.last().unwrap().0.into_base();
-        let tol = 1e-12 * f_max.max(1.0);
-        if f < f_min - tol || f > f_max + tol {
+        let tol_lo = 1e-12 * f_min;
+        let tol_hi = 1e-12 * f_max;
+        if f < f_min - tol_lo || f > f_max + tol_hi {
             return Err(NonlinearError::Source(format!(
                 "AC frequency {f:.6e} Hz is out of band for Touchstone data [{f_min:.6e}, {f_max:.6e}] Hz (extrapolation forbidden)"
             )));
@@ -488,7 +489,7 @@ impl SharedPole {
         let mut poles = Vec::new();
         let mut i = 0usize;
         while i < model.poles.len() {
-            let p = model.poles[i];
+            let p = model.poles[i].into_base();
             let r = &model.residues[i];
             if p.im.abs() > 1e-12 * p.re.abs().max(1.0) && i + 1 < model.poles.len() {
                 let c: Vec<Complex64> = r.iter().map(|&z| z * 2.0).collect();

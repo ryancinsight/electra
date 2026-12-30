@@ -6,7 +6,7 @@
 
 use crate::{Basis, Evidence, Finding, Level, Measure, Report, Verdict};
 use aequitas::systems::si::quantities::{Angle, Length};
-use aequitas::systems::si::units::{Degree, Millimeter};
+use aequitas::systems::si::units::{Degree, Millimeter, Nanometer};
 use electra_board::fabrication::gdsii::GdsCell;
 use electra_board::rules::mask_drc::{MaskDesignRules, MaskViolationKind, check_mask_drc};
 
@@ -89,7 +89,7 @@ pub fn review_mask(cell: &GdsCell, rules: &MaskDesignRules) -> Report {
                     let um = measured_len.in_unit::<Millimeter>() * 1e3;
                     format!(
                         "measured geometry: {um:.3} µm ({:.1} nm)",
-                        measured_len.into_base() * 1e9
+                        measured_len.in_unit::<Nanometer>()
                     )
                 } else {
                     match v.kind {
@@ -112,7 +112,7 @@ pub fn review_mask(cell: &GdsCell, rules: &MaskDesignRules) -> Report {
                 evidence.push(Evidence {
                     what: format!(
                         "rule limit: {required_um:.3} µm ({:.1} nm)",
-                        required_len.into_base() * 1e9
+                        required_len.in_unit::<Nanometer>()
                     ),
                     value: None,
                     basis: Basis::Limit("MaskDesignRules"),

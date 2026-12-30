@@ -20,9 +20,9 @@
 //! - J. Roychowdhury, D. Long & P. Feldmann, *IEEE J. Solid-State Circuits* 33(3):324–336 (1998).
 //! - D. B. Leeson, *Proc. IEEE* 54(2):329–330 (1966).
 use crate::semiconductor::{ElectricCharge, ThermodynamicTemperature};
-use crate::{Dimensionless, Frequency, Time};
+use crate::{Capacitance, Dimensionless, ElectricConductance, Frequency, Time};
 use aequitas::systems::si::constants::BOLTZMANN_CONSTANT;
-use aequitas::systems::si::quantities::{Power, VoltageNoisePsd};
+use aequitas::systems::si::quantities::{Angle, CurrentNoisePsd, Power, VoltageNoisePsd};
 use electra_ac::Complex64;
 use std::error::Error;
 use std::f64::consts::TAU;
@@ -52,16 +52,29 @@ impl Error for PnoiseError {}
 
 /// One-port time-periodic linearized network and cyclostationary noise trajectory over one period
 /// `t_n = (n / N) * T_0` (`n = 0..N`).
+///
+/// ```compile_fail
+/// use electra_circuit::{Capacitance, ElectricConductance, Frequency};
+/// use electra_circuit::nonlinear::PeriodicNoiseOrbit;
+/// use aequitas::systems::si::quantities::CurrentNoisePsd;
+/// // Swapping conductance and capacitance arrays fails at compile time.
+/// let _ = PeriodicNoiseOrbit {
+///     fundamental: Frequency::from_base(1e9),
+///     conductance: vec![Capacitance::from_base(1e-12)],
+///     capacitance: vec![ElectricConductance::from_base(1e-3)],
+///     current_noise_psd: vec![CurrentNoisePsd::from_base(1e-24)],
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub struct PeriodicNoiseOrbit {
     /// Fundamental large-signal pumping frequency `f_0`.
     pub fundamental: Frequency,
-    /// Sampled instantaneous small-signal conductance `G(t_n)` in siemens (`N >= 2H + 1`).
-    pub conductance_s: Vec<f64>,
-    /// Sampled instantaneous small-signal capacitance `C(t_n)` in farads (same length as `conductance_s`).
-    pub capacitance_f: Vec<f64>,
-    /// Sampled instantaneous cyclostationary white current noise PSD `S_i(t_n)` in `A^2/Hz` (same length).
-    pub current_noise_psd_a2_hz: Vec<f64>,
+    /// Sampled instantaneous small-signal conductance `G(t_n)` (`N >= 2H + 1`).
+    pub conductance: Vec<ElectricConductance>,
+    /// Sampled instantaneous small-signal capacitance `C(t_n)` (same length as `conductance`).
+    pub capacitance: Vec<Capacitance>,
+    /// Sampled instantaneous cyclostationary white current noise PSD `S_i(t_n)` (same length).
+    pub current_noise_psd: Vec<CurrentNoisePsd>,
 }
 
 /// Folded cyclostationary PNOISE result at one offset frequency `Delta_f`.
@@ -86,24 +99,24 @@ pub fn solve_pnoise_conversion_matrix(
     offsets: &[Frequency],
 ) -> Result<Vec<PnoisePoint>, PnoiseError> {
     let f0 = orbit.fundamental.into_base();
-    let n_pts = orbit.conductance_s.len();
+    let n_pts = orbit.conductance.len();
     let m = 2 * harmonics + 1;
     if !(f0.is_finite() && f0 > 0.0)
         || n_pts < m
-        || orbit.capacitance_f.len() != n_pts
-        || orbit.current_noise_psd_a2_hz.len() != n_pts
+        || orbit.capacitance.len() != n_pts
+        || orbit.current_noise_psd.len() != n_pts
     {
         return Err(PnoiseError::InvalidParameter);
     }
-    if !orbit
-        .conductance_s
+    let g_raw: Vec<f64> = orbit.conductance.iter().map(|q| q.into_base()).collect();
+    let c_raw: Vec<f64> = orbit.capacitance.iter().map(|q| q.into_base()).collect();
+    let s_raw: Vec<f64> = orbit
+        .current_noise_psd
         .iter()
-        .chain(&orbit.capacitance_f)
-        .all(|x| x.is_finite())
-        || !orbit
-            .current_noise_psd_a2_hz
-            .iter()
-            .all(|x| x.is_finite() && *x >= 0.0)
+        .map(|q| q.into_base())
+        .collect();
+    if !g_raw.iter().chain(&c_raw).all(|x| x.is_finite())
+        || !s_raw.iter().all(|x| x.is_finite() && *x >= 0.0)
     {
         return Err(PnoiseError::InvalidParameter);
     }
@@ -125,9 +138,9 @@ pub fn solve_pnoise_conversion_matrix(
         out
     };
 
-    let g_hat = dft(&orbit.conductance_s);
-    let c_hat = dft(&orbit.capacitance_f);
-    let s_hat = dft(&orbit.current_noise_psd_a2_hz);
+    let g_hat = dft(&g_raw);
+    let c_hat = dft(&c_raw);
+    let s_hat = dft(&s_raw);
     let coeff = |table: &[Complex64], k: i32| table[(k + max_k) as usize];
 
     let h_i32 = harmonics as i32;
@@ -207,8 +220,8 @@ pub struct IsfPhaseNoiseSpec {
     /// DC (mean) value of the dimensionless ISF `Gamma_dc` (`0` for a perfectly symmetric waveform;
     /// non-zero `Gamma_dc` upconverts device `1/f` flicker noise into `1/f^3` phase noise!).
     pub isf_dc: Dimensionless,
-    /// One-sided white current noise PSD `i_n^2 / df` injected into the tank (`A^2/Hz`).
-    pub white_current_noise_a2_hz: f64,
+    /// One-sided white current noise PSD `i_n^2 / df` injected into the tank.
+    pub white_current_noise: CurrentNoisePsd,
     /// Device `1/f` flicker noise corner frequency `f_{1/f}` (`0` to disable `1/f^3` upconversion).
     pub flicker_corner: Frequency,
     /// Additive output buffer white phase-noise floor `L_floor` in linear `rad^2/Hz` (`>= 0`).
@@ -233,8 +246,8 @@ pub struct PhaseNoiseResult {
     pub carrier_frequency: Frequency,
     /// Evaluated phase-noise points.
     pub points: Vec<PhaseNoisePoint>,
-    /// Integrated RMS phase jitter `sigma_phi` (radians) across the swept offset band.
-    pub rms_phase_jitter_rad: f64,
+    /// Integrated RMS phase jitter `sigma_phi` across the swept offset band.
+    pub rms_phase_jitter: Angle,
     /// Integrated RMS timing jitter `sigma_t = sigma_phi / (2 pi f_0)`.
     pub rms_timing_jitter: Time,
 }
@@ -250,7 +263,7 @@ pub fn isf_phase_noise(
     let qmax = spec.max_charge_swing.into_base();
     let g_rms = spec.isf_rms.into_base();
     let g_dc = spec.isf_dc.into_base();
-    let i2 = spec.white_current_noise_a2_hz;
+    let i2 = spec.white_current_noise.into_base();
     let f_1f = spec.flicker_corner.into_base();
     if !(f0.is_finite()
         && f0 > 0.0
@@ -295,7 +308,7 @@ pub fn isf_phase_noise(
     Ok(PhaseNoiseResult {
         carrier_frequency: spec.carrier_frequency,
         points,
-        rms_phase_jitter_rad: rms_phi,
+        rms_phase_jitter: Angle::from_base(rms_phi),
         rms_timing_jitter: Time::from_base(rms_t),
     })
 }
@@ -351,7 +364,7 @@ pub fn leeson_phase_noise(
     Ok(PhaseNoiseResult {
         carrier_frequency,
         points,
-        rms_phase_jitter_rad: rms_phi,
+        rms_phase_jitter: Angle::from_base(rms_phi),
         rms_timing_jitter: Time::from_base(rms_t),
     })
 }

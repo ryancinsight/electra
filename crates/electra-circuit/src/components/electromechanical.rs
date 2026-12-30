@@ -7,10 +7,15 @@ use crate::{
     ElectricalImpedance, Frequency, Inductance, Time,
 };
 use aequitas::systems::si::quantities::{
-    MomentOfInertia, TemperatureDifference, ThermodynamicTemperature,
+    Force, MomentOfInertia, TemperatureDifference, ThermodynamicTemperature, Torque,
 };
+use aequitas::systems::si::units::DegreeCelsius;
 use electra_ac::piezo::{BvdLoad, MotionalBranch};
 use std::f64::consts::TAU;
+use std::ops::Div;
+
+/// Electromagnetic actuator force constant (`N / A`).
+pub type ForcePerCurrent = <Force as Div<ElectricCurrent>>::Output;
 
 /// Mechanical / reed / latching relay with coil `(R_c, L_c)` and smooth contact switch.
 #[derive(Clone, Copy, Debug)]
@@ -135,8 +140,8 @@ impl DcMotor {
 pub struct StepperMotor {
     /// Full steps per revolution (e.g. `200` for `1.8°`).
     pub steps_per_rev: u32,
-    /// Holding torque (`N·m`).
-    pub holding_torque_nm: f64,
+    /// Holding torque.
+    pub holding_torque: Torque,
 }
 
 /// AC Induction Motor Steinmetz exact slip-dependent equivalent circuit.
@@ -176,8 +181,8 @@ impl InductionMotor {
 /// Voice coil actuator / solenoid summary.
 #[derive(Clone, Copy, Debug)]
 pub struct VoiceCoilActuator {
-    /// Force constant `K_f` (`N / A`).
-    pub force_constant_n_per_a: f64,
+    /// Force constant `K_f`.
+    pub force_constant: ForcePerCurrent,
     /// Coil resistance.
     pub coil_r: ElectricalImpedance,
 }
@@ -244,9 +249,9 @@ impl RtdSensor {
 
     /// Exact IEC 60751 resistance `R(T)` for `-200 °C <= T <= 850 °C`.
     #[must_use]
-    pub fn resistance_at_c(&self, temp_c: f64) -> ElectricalImpedance {
+    pub fn resistance_at(&self, temperature: ThermodynamicTemperature) -> ElectricalImpedance {
         let r0 = self.r0.into_base();
-        let t = temp_c;
+        let t = temperature.in_affine_unit::<DegreeCelsius>();
         let factor = if t >= 0.0 {
             1.0 + Self::A * t + Self::B * t * t
         } else {
@@ -255,18 +260,23 @@ impl RtdSensor {
         ElectricalImpedance::from_base(r0 * factor)
     }
 
-    /// High-precision inverse temperature `T(R)` in `°C` via Newton iteration.
+    /// High-precision inverse temperature `T(R)` via Newton iteration.
     #[must_use]
-    pub fn temperature_c_from_r(&self, r: ElectricalImpedance) -> f64 {
+    pub fn temperature_from_r(&self, r: ElectricalImpedance) -> ThermodynamicTemperature {
         let target = r.into_base();
         let r0 = self.r0.into_base();
         if !(target.is_finite() && r0.is_finite() && r0 > 0.0) {
-            return f64::NAN;
+            return ThermodynamicTemperature::from_base(f64::NAN);
         }
-        // Initial linear guess clamped to the physical Callendar-Van Dusen domain.
+        // Initial linear guess clamped to the physical Callendar-Van Dusen domain (°C).
         let mut t = ((target / r0 - 1.0) / Self::A).clamp(-250.0, 1000.0);
         for _ in 0..16 {
-            let f = self.resistance_at_c(t).into_base() - target;
+            let f = self
+                .resistance_at(ThermodynamicTemperature::from_affine_unit::<DegreeCelsius>(
+                    t,
+                ))
+                .into_base()
+                - target;
             let df = if t >= 0.0 {
                 r0 * (Self::A + 2.0 * Self::B * t)
             } else {
@@ -285,7 +295,7 @@ impl RtdSensor {
                 break;
             }
         }
-        t
+        ThermodynamicTemperature::from_affine_unit::<DegreeCelsius>(t)
     }
 }
 

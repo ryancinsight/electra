@@ -336,6 +336,7 @@ fn matrix_passivity_enforcement_preserves_non_reciprocity_with_zero_feedthrough(
 
 #[test]
 fn passivity_report_detects_high_q_inter_sample_pole_violation() {
+    use electra_ac::AngularFrequency;
     use electra_ac::vector_fit::RationalMatrixModel;
     let f0 = 100.37123e6;
     let w0 = std::f64::consts::TAU * f0;
@@ -345,7 +346,10 @@ fn passivity_report_detects_high_q_inter_sample_pole_violation() {
     let model = RationalMatrixModel {
         rows: 1,
         cols: 1,
-        poles: vec![p, p.conj()],
+        poles: vec![
+            AngularFrequency::from_base(p),
+            AngularFrequency::from_base(p.conj()),
+        ],
         residues: vec![vec![r], vec![r.conj()]],
         constant: vec![0.8],
         proportional: vec![0.0],

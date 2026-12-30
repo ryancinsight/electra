@@ -7,7 +7,11 @@ use electra_circuit::receiver::{
     AdcQuantizer, AdcResolution, BackgroundRail, BlankingWindow, GainBlankingStage,
     ReceiveSensitivity, ReceiverError, ReceiverState, ThermalNoiseSpec, UltrasoundReceiverChain,
 };
-use electra_circuit::{Dimensionless, ElectricPotential, Frequency, Time};
+use electra_circuit::{Dimensionless, ElectricPotential, Frequency, Instant, Time};
+
+fn inst(s: f64) -> Instant {
+    Instant::new(Time::from_base(s)).unwrap()
+}
 
 fn rel_close(a: f64, b: f64, tol: f64) {
     assert!(
@@ -59,21 +63,18 @@ fn thermal_noise_matches_analytic_kbtzf_df_over_a_and_is_deterministic() {
 
 #[test]
 fn gain_and_blanking_zero_transmit_dead_zone_and_scale_active_samples() {
-    let blank = BlankingWindow::new(Time::from_base(0.0), Time::from_base(5.0e-6)).unwrap();
+    let blank = BlankingWindow::new(inst(0.0), inst(5.0e-6)).unwrap();
     let stage = GainBlankingStage::from_gain_db(20.0, vec![blank]).unwrap(); // +20 dB = 10x
     rel_close(stage.gain().into_base(), 10.0, 1e-13);
 
-    assert_eq!(stage.state_at(Time::from_base(0.0)), ReceiverState::Blanked);
-    assert_eq!(
-        stage.state_at(Time::from_base(4.99e-6)),
-        ReceiverState::Blanked
-    );
+    assert_eq!(stage.state_at(inst(0.0)), ReceiverState::Blanked);
+    assert_eq!(stage.state_at(inst(4.99e-6)), ReceiverState::Blanked);
     assert!(matches!(
-        stage.state_at(Time::from_base(5.0e-6)),
+        stage.state_at(inst(5.0e-6)),
         ReceiverState::Active { .. }
     ));
 
-    let times: Vec<Time> = (0..10).map(|i| Time::from_base(i as f64 / 1.0e6)).collect();
+    let times: Vec<Instant> = (0..10).map(|i| inst(i as f64 / 1.0e6)).collect();
     let input: Vec<Pressure> = (0..10)
         .map(|i| Pressure::from_base((i + 1) as f64 * 2.0))
         .collect();
@@ -151,7 +152,7 @@ fn single_rounding_adc_with_background_rail_across_14_16_and_unquantized() {
 #[test]
 fn full_receiver_chain_integrates_blanking_noise_rail_adc_and_voltage_interface() {
     let area = Area::from_base(1.0e-6);
-    let blank = BlankingWindow::new(Time::from_base(0.0), Time::from_base(2.0e-6)).unwrap();
+    let blank = BlankingWindow::new(inst(0.0), inst(2.0e-6)).unwrap();
     let frontend = GainBlankingStage::new(Dimensionless::from_base(2.0), vec![blank]).unwrap();
     let noise = ThermalNoiseSpec::twsim_reference(area).unwrap();
     let chain = UltrasoundReceiverChain::new(
@@ -162,9 +163,7 @@ fn full_receiver_chain_integrates_blanking_noise_rail_adc_and_voltage_interface(
     )
     .unwrap();
 
-    let times: Vec<Time> = (0..100)
-        .map(|i| Time::from_base(i as f64 * 0.5e-6))
-        .collect();
+    let times: Vec<Instant> = (0..100).map(|i| inst(i as f64 * 0.5e-6)).collect();
     let mut pressure = vec![Pressure::from_base(0.0); 100];
     // Background region [10..50] has moderate clutter (~20 Pa); target echo at 70 is 60 Pa.
     for (i, p) in pressure.iter_mut().enumerate().take(50).skip(10) {
@@ -204,8 +203,8 @@ fn full_receiver_chain_integrates_blanking_noise_rail_adc_and_voltage_interface(
     let bg_rail = BackgroundRail::from_time_gate(
         &times,
         &out.analog_samples,
-        Time::from_base(5.0e-6),
-        Time::from_base(24.5e-6),
+        inst(5.0e-6),
+        inst(24.5e-6),
         Dimensionless::from_base(2.0),
     )
     .unwrap();
@@ -323,15 +322,16 @@ fn adc_extreme_bit_depths_ties_to_even_and_underflow_overflow_guards() {
     assert_eq!(q52.codes.as_ref().unwrap(), &[0, 2, 2, 0, -2]);
     assert_eq!(q52.clipped_samples, 0);
 
-    // `BackgroundRail::from_time_gate` must reject NaN timestamps instead of silently ignoring them.
-    let times = [Time::from_base(f64::NAN), Time::from_base(1.0)];
+    // `Instant::new` rejects NaN timestamps at construction time, and inverted gates fail closed.
+    assert!(Instant::new(Time::from_base(f64::NAN)).is_err());
+    let times = [inst(0.0), inst(1.0)];
     let bg = [Pressure::from_base(1.0), Pressure::from_base(2.0)];
     assert!(matches!(
         BackgroundRail::from_time_gate(
             &times,
             &bg,
-            Time::from_base(0.0),
-            Time::from_base(2.0),
+            inst(2.0),
+            inst(0.0),
             Dimensionless::from_base(2.0),
         )
         .unwrap_err(),
@@ -342,7 +342,7 @@ fn adc_extreme_bit_depths_ties_to_even_and_underflow_overflow_guards() {
     let stage = GainBlankingStage::new(Dimensionless::from_base(1e20), vec![]).unwrap();
     assert_eq!(
         stage
-            .apply(&[Time::from_base(0.0)], &[Pressure::from_base(1e300)])
+            .apply(&[inst(0.0)], &[Pressure::from_base(1e300)])
             .unwrap_err(),
         ReceiverError::NonFiniteSample { index: 0 }
     );

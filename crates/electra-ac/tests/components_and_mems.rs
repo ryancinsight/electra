@@ -1,11 +1,13 @@
 //! Integration tests for `electra-ac` realistic capacitors, supercapacitors, EMI/RF magnetics,
 //! and expanded inertial, acoustic, RF, optical, environmental, and energy-harvesting MEMS.
+use aequitas::systems::si::levels::{Decibel, PowerLevel};
 use aequitas::systems::si::quantities::{
-    Area, Capacitance, DampingCoefficient, Dimensionless, ElectricCurrent, ElectricPotential,
-    ElectricalImpedance, Frequency, Inductance, Length, MagneticFluxDensity, Mass, MomentOfInertia,
-    Power, Pressure, SpringStiffness, TemperatureDifference, ThermalConductivity,
-    ThermodynamicTemperature,
+    Acceleration, Angle, Area, Capacitance, DampingCoefficient, Dimensionless, ElasticModulus,
+    ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Inductance, Length,
+    MagneticFluxDensity, Mass, MomentOfInertia, Power, Pressure, SpringStiffness,
+    TemperatureDifference, ThermalConductivity, ThermodynamicTemperature, Time, Torque,
 };
+use aequitas::systems::si::units::Degree;
 use electra_ac::components::{
     BalunTopology, CapacitorSpec, CapacitorTechnology, ChokeSpec, CommonModeChoke, FerriteBead,
     FerriteBeadSpec, RealCapacitor, RfBalun, Supercapacitor, SupercapacitorKind,
@@ -15,8 +17,8 @@ use electra_ac::mems::{
     AccelerometerKind, AcousticResonator, AcousticResonatorKind, CoriolisGyroscope, FabryPerotMems,
     GyroscopeKind, LadderAcousticFilter, LorentzMagnetometer, MemsAccelerometer, MemsMicroSpeaker,
     MemsMicrophone, MemsPressureSensor, MicroHotplate, MicroTeg, MicrofluidicActuator,
-    PressureMode, RfMemsSwitch, RfMemsSwitchKind, ScanningMicromirror, TunableMemsCapacitor,
-    VibrationHarvester,
+    PressureMode, RfMemsSwitch, RfMemsSwitchKind, ScanningMicromirror, TorsionalDamping,
+    TorsionalStiffness, TunableMemsCapacitor, VibrationHarvester,
 };
 use electra_ac::pdn::{CapacitorBranch, PortImpedance};
 use std::f64::consts::TAU;
@@ -161,6 +163,12 @@ fn supercapacitor_multi_branch_and_energy() {
                 > sc.total_capacitance(ElectricPotential::from_base(0.0))
                     .into_base()
         );
+        let se = sc.specific_energy();
+        let expected_se = sc
+            .stored_energy(ElectricPotential::from_base(2.7))
+            .into_base()
+            / 0.015;
+        assert!((se.into_base() - expected_se).abs() < 1e-9);
         let PortImpedance::Finite(z_dc) = sc.impedance(Frequency::from_base(0.0), v).unwrap()
         else {
             panic!("expected finite DC resistance");
@@ -221,14 +229,26 @@ fn ferrite_bead_choke_and_balun_touchstone() {
             > choke.dm_impedance(freqs[1]).unwrap().into_base().norm() * 100.0
     );
 
-    let balun = RfBalun::new(BalunTopology::Ratio1To1Guanella, 0.5, 0.2, 2.0).unwrap();
+    let balun = RfBalun::new(
+        BalunTopology::Ratio1To1Guanella,
+        PowerLevel::from_unit::<Decibel>(0.5),
+        PowerLevel::from_unit::<Decibel>(0.2),
+        Angle::from_unit::<Degree>(2.0),
+    )
+    .unwrap();
     let ts3 = balun
         .to_touchstone_3p(&freqs, ElectricalImpedance::from_base(50.0))
         .unwrap();
     assert_eq!(ts3.ports, 3);
     assert!(balun.cmrr_db() > 25.0);
     assert!((balun.impedance_ratio() - 1.0).abs() < 1e-12);
-    let r_balun = RfBalun::new(BalunTopology::Ratio1To4Ruthroff, 0.0, 0.0, 0.0).unwrap();
+    let r_balun = RfBalun::new(
+        BalunTopology::Ratio1To4Ruthroff,
+        PowerLevel::from_unit::<Decibel>(0.0),
+        PowerLevel::from_unit::<Decibel>(0.0),
+        Angle::from_unit::<Degree>(0.0),
+    )
+    .unwrap();
     assert!((r_balun.impedance_ratio() - 4.0).abs() < 1e-12);
     assert!(r_balun.cmrr_db().is_infinite());
 }
@@ -387,12 +407,17 @@ fn expanded_mems_inertial_acoustic_rf_optical_env() {
     // Optical & environmental MEMS
     let mirror = ScanningMicromirror {
         inertia: MomentOfInertia::from_base(1e-13),
-        torsional_stiffness_nm_per_rad: 1e-4,
-        torsional_damping_nms_per_rad: 1e-11,
+        torsional_stiffness: TorsionalStiffness::from_base(1e-4),
+        torsional_damping: TorsionalDamping::from_base(1e-11),
         diameter: Length::from_base(1e-3),
     };
     assert!((mirror.resonant_frequency().into_base() - (1e9_f64).sqrt() / TAU).abs() < 1.0);
-    assert!(mirror.optical_scan_angle_at_resonance(1e-9).into_base() > 0.0);
+    assert!(
+        mirror
+            .optical_scan_angle_at_resonance(Torque::from_base(1e-9))
+            .into_base()
+            > 0.0
+    );
 
     let fp = FabryPerotMems {
         reflectance: Dimensionless::from_base(0.92),
@@ -414,8 +439,8 @@ fn expanded_mems_inertial_acoustic_rf_optical_env() {
         mode: PressureMode::Differential,
         radius: Length::from_base(5e-4),
         thickness: Length::from_base(20e-6),
-        youngs_modulus_pa: 160e9,
-        poisson_ratio: 0.28,
+        youngs_modulus: ElasticModulus::from_base(160e9),
+        poisson_ratio: Dimensionless::from_base(0.28),
         gap: Length::from_base(5e-6),
         bridge_sensitivity_per_pa: 1e-6,
     };
@@ -454,7 +479,10 @@ fn expanded_mems_inertial_acoustic_rf_optical_env() {
         stroke: Length::from_base(5e-6),
         shape_factor: Dimensionless::from_base(1.0 / 3.0),
     };
-    assert!(mf.displaced_volume_m3() > 0.0 && mf.ejection_velocity_m_per_s(1e-5) > 1.0);
+    assert!(
+        mf.displaced_volume_m3() > 0.0
+            && mf.ejection_velocity(Time::from_base(1e-5)).into_base() > 1.0
+    );
 
     let harv = VibrationHarvester {
         mass: Mass::from_base(1e-3),
@@ -462,9 +490,10 @@ fn expanded_mems_inertial_acoustic_rf_optical_env() {
         mechanical_damping: DampingCoefficient::from_base(0.01),
         electrical_damping: DampingCoefficient::from_base(0.01),
     };
-    assert!(harv.harvested_power(9.81).into_base() > 0.0);
+    let a_1g = Acceleration::from_base(9.81);
+    assert!(harv.harvested_power(a_1g).into_base() > 0.0);
     assert!(
-        (harv.harvested_power(9.81).into_base() - harv.max_power(9.81).into_base()).abs() < 1e-12
+        (harv.harvested_power(a_1g).into_base() - harv.max_power(a_1g).into_base()).abs() < 1e-12
     );
 
     let teg = MicroTeg {

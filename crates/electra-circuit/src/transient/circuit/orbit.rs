@@ -1,6 +1,7 @@
 //! Periodic state of a gate pattern by Newton's method through its events.
 use super::{
-    CircuitError, Conduction, Element, Interval, Run, SwitchedCircuit, phase::value, run::End,
+    CircuitError, CircuitState, Conduction, Element, Interval, Run, SwitchedCircuit, phase::value,
+    run::End,
 };
 use crate::transient::{Time, switched::product};
 use aequitas::systems::si::quantities::{Energy, Power};
@@ -423,7 +424,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     pub fn periodic(
         &self,
         pattern: &[(Conduction, Time)],
-        start: [f64; STATES],
+        start: CircuitState<STATES>,
     ) -> Result<Orbit<'_, STATES>, CircuitError> {
         self.run(start)?.periodic(pattern, start)
     }
@@ -434,6 +435,14 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     /// prepared. Use one run for a series of gate patterns of one circuit. The run is
     /// left at the end of a period.
     pub fn periodic(
+        &mut self,
+        pattern: &[(Conduction, Time)],
+        start: CircuitState<STATES>,
+    ) -> Result<Orbit<'a, STATES>, CircuitError> {
+        self.periodic_raw(pattern, start.values)
+    }
+
+    pub(super) fn periodic_raw(
         &mut self,
         pattern: &[(Conduction, Time)],
         start: [f64; STATES],
@@ -449,7 +458,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let rest = [0.; STATES];
         let mut rested = start == rest;
         // Refuses a start that is no state at all.
-        self.restart(start)?;
+        self.restart_raw(start)?;
         let (mut x, mut lap) = match self.lap(pattern, start) {
             Err(_) if !rested => {
                 rested = true;
@@ -892,13 +901,13 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         start: [f64; STATES],
         laps: u32,
     ) -> Result<([f64; STATES], Lap<'a, STATES>), CircuitError> {
-        self.restart(start)?;
+        self.restart_raw(start)?;
         for _ in 1..laps {
             for (gates, time) in pattern {
                 self.advance(gates, *time, |_| {})?;
             }
         }
-        let end = *self.state();
+        let end = self.state().values;
         Ok((end, self.lap(pattern, end)?))
     }
 
@@ -921,7 +930,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         start: [f64; STATES],
         mut each: impl FnMut(Option<&Matrix<STATES>>, Option<&Interval<'a, STATES>>, &Matrix<STATES>),
     ) -> Result<Lap<'a, STATES>, CircuitError> {
-        self.restart(start)?;
+        self.restart_raw(start)?;
         let mut intervals: Vec<Interval<'a, STATES>> = Vec::new();
         let mut delta: Matrix<STATES> = [[0.; STATES]; STATES];
         let mut largest = start.map(f64::abs);
@@ -935,7 +944,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         for (gates, time) in pattern {
             self.follow::<true>(gates, *time, None, |interval, end, map| {
                 if let Some(previous) = intervals.last() {
-                    let state = &interval.start;
+                    let state = &interval.start.values;
                     widen(state);
                     // An event that comes later by dt keeps the old rate for dt longer.
                     if let Some(weight) = event {
@@ -966,7 +975,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             })?;
             each(None, intervals.last(), &delta);
         }
-        let end = *self.state();
+        let end = self.state().values;
         widen(&end);
         let closure = (0..STATES)
             .map(|i| (end[i] - start[i]).abs() / largest[i].max(f64::MIN_POSITIVE))

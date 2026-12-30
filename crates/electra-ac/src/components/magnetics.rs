@@ -1,9 +1,10 @@
 //! Frequency-domain EMI and RF magnetic components: ferrite beads, common-mode chokes,
 //! and RF baluns with `TouchstoneNP` multi-port S-parameter export.
 use crate::{
-    Capacitance, Complex64, Dimensionless, ElectricCurrent, ElectricalImpedance, Frequency,
-    Inductance, touchstone::TouchstoneNP,
+    Angle, Capacitance, Complex64, Decibel, Dimensionless, ElectricCurrent, ElectricalImpedance,
+    Frequency, Inductance, touchstone::TouchstoneNP,
 };
+use aequitas::systems::si::levels::PowerLevel;
 use std::error::Error;
 use std::f64::consts::TAU;
 use std::fmt;
@@ -286,34 +287,33 @@ pub enum BalunTopology {
 pub struct RfBalun {
     /// Balun topology and impedance ratio.
     pub topology: BalunTopology,
-    /// Insertion loss in dB (`>= 0`).
-    pub insertion_loss_db: f64,
-    /// Amplitude imbalance between `+` and `-` balanced ports in dB.
-    pub amplitude_imbalance_db: f64,
-    /// Phase deviation from ideal `180°` differential phasing in degrees.
-    pub phase_imbalance_deg: f64,
+    /// Insertion loss (`>= 0`, e.g. `PowerLevel::from_unit::<Decibel>(0.8)`).
+    pub insertion_loss: PowerLevel,
+    /// Amplitude imbalance between `+` and `-` balanced ports.
+    pub amplitude_imbalance: PowerLevel,
+    /// Phase deviation from ideal `180°` differential phasing.
+    pub phase_imbalance: Angle,
 }
 
 impl RfBalun {
     /// Validate balun specification.
     pub fn new(
         topology: BalunTopology,
-        insertion_loss_db: f64,
-        amplitude_imbalance_db: f64,
-        phase_imbalance_deg: f64,
+        insertion_loss: PowerLevel,
+        amplitude_imbalance: PowerLevel,
+        phase_imbalance: Angle,
     ) -> Result<Self, MagneticsError> {
-        if !(insertion_loss_db.is_finite()
-            && insertion_loss_db >= 0.0
-            && amplitude_imbalance_db.is_finite()
-            && phase_imbalance_deg.is_finite())
-        {
+        let il_db = insertion_loss.in_unit::<Decibel>();
+        let amp_db = amplitude_imbalance.in_unit::<Decibel>();
+        let phi_rad = phase_imbalance.into_base();
+        if !(il_db.is_finite() && il_db >= 0.0 && amp_db.is_finite() && phi_rad.is_finite()) {
             return Err(MagneticsError::InvalidParameter);
         }
         Ok(Self {
             topology,
-            insertion_loss_db,
-            amplitude_imbalance_db,
-            phase_imbalance_deg,
+            insertion_loss,
+            amplitude_imbalance,
+            phase_imbalance,
         })
     }
 
@@ -329,13 +329,13 @@ impl RfBalun {
     /// Balanced forward transmission phasors `(S_21, S_31)` normalized to power split `1/sqrt(2)`.
     #[must_use]
     pub fn balanced_transmission(&self) -> (Complex64, Complex64) {
-        let il_lin = 10.0_f64.powf(-self.insertion_loss_db / 20.0);
-        let amp_half = 10.0_f64.powf(self.amplitude_imbalance_db / 40.0);
+        let il_lin = 10.0_f64.powf(-self.insertion_loss.in_unit::<Decibel>() / 20.0);
+        let amp_half = 10.0_f64.powf(self.amplitude_imbalance.in_unit::<Decibel>() / 40.0);
         let s21_mag = std::f64::consts::FRAC_1_SQRT_2 * il_lin * amp_half;
         let s31_mag = std::f64::consts::FRAC_1_SQRT_2 * il_lin / amp_half;
-        let phi_err = self.phase_imbalance_deg.to_radians();
+        let phi_err = self.phase_imbalance.into_base();
         let s21 = Complex64::new(s21_mag, 0.0);
-        let s31 = if self.phase_imbalance_deg == 0.0 {
+        let s31 = if phi_err == 0.0 {
             Complex64::new(-s31_mag, 0.0)
         } else {
             let ph3 = std::f64::consts::PI + phi_err;

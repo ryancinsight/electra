@@ -438,7 +438,7 @@ impl Converter {
         circuit: &SwitchedCircuit<STATES>,
         parts: &Parts,
         duty: f64,
-    ) -> Result<[f64; STATES], CircuitError> {
+    ) -> Result<crate::transient::circuit::CircuitState<STATES>, CircuitError> {
         let mean = match self.topology {
             Topology::Buck => self.load,
             Topology::Boost => self.load / Dimensionless::from_base(1. - duty),

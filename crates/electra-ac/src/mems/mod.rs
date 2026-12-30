@@ -26,7 +26,7 @@ pub use inertial::{
 };
 pub use optical_env::{
     FabryPerotMems, MemsPressureSensor, MicroHotplate, MicroTeg, MicrofluidicActuator,
-    PressureMode, ScanningMicromirror, VibrationHarvester,
+    PressureMode, ScanningMicromirror, TorsionalDamping, TorsionalStiffness, VibrationHarvester,
 };
 pub use pmut::{
     BimorphWiring, PiezoLayerSpec, PmutError, PmutFluidLoad, PmutGeometry, PmutLayer, PmutMembrane,

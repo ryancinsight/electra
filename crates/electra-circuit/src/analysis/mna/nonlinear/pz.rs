@@ -83,7 +83,8 @@ impl PoleZeroResult {
     pub fn poles_hz(&self) -> Vec<Frequency<Complex64>> {
         self.poles
             .iter()
-            .map(|&p| Frequency::from_base(p.into_base() / TAU))
+            .copied()
+            .map(AngularFrequency::frequency)
             .collect()
     }
 
@@ -92,7 +93,8 @@ impl PoleZeroResult {
     pub fn zeros_hz(&self) -> Vec<Frequency<Complex64>> {
         self.zeros
             .iter()
-            .map(|&z| Frequency::from_base(z.into_base() / TAU))
+            .copied()
+            .map(AngularFrequency::frequency)
             .collect()
     }
 }

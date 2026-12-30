@@ -1,8 +1,8 @@
 //! Runs of a gate pattern with one thing that goes wrong.
 use super::{
     super::{
-        CircuitError, Interval, Level, Node, Phase, Resistor, Switch, SwitchedCircuit,
-        SwitchedNetlist,
+        CircuitError, CircuitState, Interval, Level, Node, Phase, Resistor, Switch,
+        SwitchedCircuit, SwitchedNetlist,
         phase::{Row, value},
     },
     Device, Edge, Stress, Timeline, Watch,
@@ -98,9 +98,9 @@ const GAP: f64 = 1e-6;
 #[derive(Clone, Copy, Debug)]
 pub struct Check {
     /// Start of the look.
-    pub from: Time,
+    pub from: Instant,
     /// End of the look, at which the controller decides.
-    pub until: Time,
+    pub until: Instant,
     /// Threshold.
     pub level: Level,
     /// The voltage or current has to be above the threshold, else below it.
@@ -126,12 +126,12 @@ pub struct Trip<'a> {
     /// The check that failed. `None` for [`Fault::Stop`].
     pub check: Option<usize>,
     /// Instant at which the gates can change.
-    pub at: Time,
+    pub at: Instant,
     /// Switches whose gates are on then.
     pub closed: &'a [Switch],
 }
 
-/// Gate states after a [`Trip`], each with a time of its own after the trip.
+/// Gate states after a [`Trip`], each with a relative elapsed delay after the trip.
 pub type Stop<'a> = dyn Fn(Trip<'_>) -> Vec<(Time, Vec<Switch>)> + Sync + 'a;
 
 /// What stands between a fault and the devices.
@@ -174,7 +174,7 @@ pub struct Case {
     /// First check that failed.
     pub check: Option<usize>,
     /// Instant at which the gates left the pattern.
-    pub stopped: Option<Time>,
+    pub stopped: Option<Instant>,
     /// The run ended early, and the other values are those until then.
     /// [`CircuitError::InterruptedCurrent`] is a result of its own: a coil was left without a
     /// path.
@@ -458,7 +458,7 @@ impl Campaign<'_> {
     /// it would pass for a fault without effect.
     pub fn run<const STATES: usize>(
         &self,
-        start: [f64; STATES],
+        start: CircuitState<STATES>,
         faults: impl IntoIterator<Item = Fault>,
     ) -> Result<Report, CircuitError> {
         let circuit = self.net.clone().prepare::<STATES>()?;
@@ -533,7 +533,9 @@ impl Campaign<'_> {
             return Err(CircuitError::Mode(ModeError::Interval));
         }
         let decided = |c: &Check| {
-            zero <= c.from && c.from <= c.until && zero < c.until && c.until <= self.length
+            let from = c.from.into_time();
+            let until = c.until.into_time();
+            zero <= from && from <= until && zero < until && until <= self.length
         };
         if self.protection.checks.iter().all(decided) {
             Ok(())
@@ -545,7 +547,7 @@ impl Campaign<'_> {
     fn case<const STATES: usize>(
         &self,
         circuit: &SwitchedCircuit<STATES>,
-        start: [f64; STATES],
+        start: CircuitState<STATES>,
         fault: Fault,
     ) -> Result<Case, CircuitError> {
         let count = self.net.switches.len();
@@ -627,20 +629,25 @@ impl Campaign<'_> {
                 && at <= now
                 && done.stopped.is_none()
             {
+                let Ok(at_instant) = Instant::new(at) else {
+                    done.error = Some(CircuitError::Mode(ModeError::Interval));
+                    break;
+                };
                 let closed = gates.closed();
                 let trip = Trip {
                     check,
-                    at,
+                    at: at_instant,
                     closed: &closed,
                 };
                 let stop = self.protection.stop;
                 plan = stop.map_or_else(|| vec![(zero, Vec::new())], |stop| stop(trip));
                 plan.sort_by(|a, b| b.0.into_base().total_cmp(&a.0.into_base()));
-                done.stopped = Some(at);
+                done.stopped = Some(at_instant);
                 commands = Vec::new().into_iter().peekable();
             }
             if let Some(stopped) = done.stopped {
-                while plan.last().is_some_and(|step| stopped + step.0 <= now) {
+                let stopped_t = stopped.into_time();
+                while plan.last().is_some_and(|step| stopped_t + step.0 <= now) {
                     if let Some((_, closed)) = plan.pop() {
                         for (k, on) in gates.command.iter_mut().enumerate() {
                             *on = closed.contains(&Switch(k));
@@ -657,7 +664,7 @@ impl Campaign<'_> {
                     .filter(own)
                     .try_fold(true, |all, permit| {
                         let (weight, offset) = distance(permit.level, permit.above, phase)?;
-                        Ok(all && value(&weight, offset, run.state()) >= 0.)
+                        Ok(all && value(&weight, offset, &run.state().values) >= 0.)
                     })
             });
             let wake = match update {
@@ -672,13 +679,16 @@ impl Campaign<'_> {
             }
             // The next instant at which something happens.
             let checks = self.protection.checks.iter();
-            let marks = checks.flat_map(|c| [c.from, c.until]);
+            let marks = checks.flat_map(|c| [c.from.into_time(), c.until.into_time()]);
             let next = commands
                 .peek()
                 .map(|e| e.at)
                 .into_iter()
                 .chain(trip.map(|t| t.1))
-                .chain(plan.last().and_then(|p| Some(done.stopped? + p.0)))
+                .chain(
+                    plan.last()
+                        .and_then(|p| Some(done.stopped?.into_time() + p.0)),
+                )
                 .chain(wake)
                 .chain(onset)
                 .chain(marks)
@@ -696,8 +706,10 @@ impl Campaign<'_> {
                 let mut both = || {
                     watch.add(&interval)?;
                     for (check, held) in checks.iter().zip(&mut held) {
-                        let looks = check.from <= now && next <= check.until;
-                        let decides = check.from == check.until && next == check.until;
+                        let from = check.from.into_time();
+                        let until = check.until.into_time();
+                        let looks = from <= now && next <= until;
+                        let decides = from == until && next == until;
                         if looks && !*held {
                             *held = met(check, &interval, self.step)?;
                         } else if decides {
@@ -718,7 +730,7 @@ impl Campaign<'_> {
             let failed = checks
                 .iter()
                 .zip(&held)
-                .position(|(c, held)| c.until == now && !held);
+                .position(|(c, held)| c.until.into_time() == now && !held);
             if let (Some(k), None) = (failed, trip) {
                 trip = Some((Some(k), now + self.protection.delay));
                 done.check = Some(k);
@@ -755,7 +767,7 @@ fn met_at_end<const STATES: usize>(
     interval: &Interval<'_, STATES>,
 ) -> Result<bool, CircuitError> {
     let (weight, offset) = distance(check.level, check.above, &interval.phase)?;
-    Ok(value(&weight, offset, &interval.state(interval.duration)?) >= 0.)
+    Ok(value(&weight, offset, &interval.state(interval.duration)?.values) >= 0.)
 }
 
 /// Whether the condition of a check holds at some instant of an interval.

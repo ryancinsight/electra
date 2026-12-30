@@ -263,6 +263,7 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
         .switch(fn0, GROUND, ElectricalImpedance::from_base(1.0))
         .unwrap();
 
+    let rest = net.clone().prepare::<1>().unwrap().rest();
     let campaign = Campaign {
         net: &net,
         gates: &gates,
@@ -275,7 +276,7 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
     // Out-of-range Fault::Shift edge index.
     assert_eq!(
         campaign.run(
-            [0.0],
+            rest,
             [Fault::Shift {
                 edge: 99,
                 by: Time::from_base(1e-9),
@@ -287,7 +288,7 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
     // Non-finite Fault::Shift delta.
     assert_eq!(
         campaign.run(
-            [0.0],
+            rest,
             [Fault::Shift {
                 edge: 0,
                 by: Time::from_base(f64::NAN),
@@ -298,14 +299,14 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
 
     // Out-of-range Fault::Lost edge index.
     assert_eq!(
-        campaign.run([0.0], [Fault::Lost { edge: 99 }]),
+        campaign.run(rest, [Fault::Lost { edge: 99 }]),
         Err(CircuitError::Mode(ModeError::Interval))
     );
 
     // Foreign Switch in Fault::Delays.
     assert_eq!(
         campaign.run(
-            [0.0],
+            rest,
             [Fault::Delays(vec![(foreign_sw, Time::from_base(2e-9))])]
         ),
         Err(CircuitError::Connection)
@@ -314,7 +315,7 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
     // Non-finite delay in Fault::Delays.
     assert_eq!(
         campaign.run(
-            [0.0],
+            rest,
             [Fault::Delays(vec![(sw, Time::from_base(f64::INFINITY))])]
         ),
         Err(CircuitError::Mode(ModeError::Interval))
@@ -323,7 +324,7 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
     // Fault::Stop at or after campaign length.
     assert_eq!(
         campaign.run(
-            [0.0],
+            rest,
             [Fault::Stop {
                 at: Instant::new(Time::from_base(100e-9)).unwrap(),
             }]
@@ -332,7 +333,7 @@ fn issue_332_campaign_rejects_invalid_edge_foreign_delay_switch_and_late_stop() 
     );
     assert_eq!(
         campaign.run(
-            [0.0],
+            rest,
             [Fault::Stop {
                 at: Instant::new(Time::from_base(200e-9)).unwrap(),
             }]

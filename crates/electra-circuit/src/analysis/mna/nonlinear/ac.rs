@@ -16,9 +16,9 @@ use super::{
 use crate::analysis::mna::System;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element, SourceValue};
+use aequitas::systems::si::quantities::AngularFrequency;
 use athena_core::LinearOperator;
 use electra_ac::{Complex64, Frequency};
-use std::f64::consts::TAU;
 
 /// Solutions of the same factor, each for the remainder of the last one.
 const REFINEMENTS: usize = 4;
@@ -191,7 +191,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         for line in &open.tlines {
             let b1 = columns.len();
             let b2 = b1 + 1;
-            let z_ref = line.spec.reference_impedance_ohm();
+            let z_ref = line.spec.reference_impedance().into_base();
             let inv_z = z_ref.recip();
             // Unknown u_k = Z_ref * I_k has unit `1 / Z_ref` A per 1 V-equivalent unit.
             columns.push(inv_z);
@@ -564,7 +564,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         work: &mut Work,
         frequency: Frequency,
     ) -> Result<SmallSignalPoint<'_>, NonlinearError> {
-        let angular = TAU * frequency.into_base();
+        let angular = AngularFrequency::from_frequency(frequency).into_base();
         if !(angular.is_finite() && angular >= 0.) {
             return Err(MnaError::InvalidOptions.into());
         }
@@ -900,7 +900,7 @@ impl SmallSignalPoint<'_> {
                 across * self.nodes.branches[branch].conductance.into_base()
             }
             (Element::Capacitor { farads }, _) => {
-                let angular = TAU * self.frequency.into_base();
+                let angular = AngularFrequency::from_frequency(self.frequency).into_base();
                 across * Complex64::new(0., angular * farads.into_base())
             }
             (Element::Controlled(law), _) => {

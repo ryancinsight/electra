@@ -4,7 +4,7 @@
 //! down by hand. Here the modes follow from the circuit, and its diodes, current limits and
 //! curved parts change them on the way.
 use super::{
-    CircuitError, Conduction, Level, Orbit, Run, SwitchedCircuit,
+    CircuitError, CircuitState, Conduction, Level, Orbit, Run, SwitchedCircuit,
     orbit::{CLOSED, Entry, LEAP, Lap, Matrix, consistent, eliminate},
 };
 use crate::transient::Time;
@@ -200,7 +200,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     pub fn timed<const U: usize>(
         &self,
         search: &Search<'_, U>,
-        start: [f64; STATES],
+        start: CircuitState<STATES>,
     ) -> Result<TimedOrbit<'_, STATES, U>, CircuitError> {
         self.run(start)?.timed(search, start)
     }
@@ -222,13 +222,13 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     pub fn timed<const U: usize>(
         &mut self,
         search: &Search<'_, U>,
-        start: [f64; STATES],
+        start: CircuitState<STATES>,
     ) -> Result<TimedOrbit<'a, STATES, U>, CircuitError> {
         if !search.is_valid() {
             return Err(CircuitError::Aims);
         }
         let mut u = search.guess.map(Time::into_base);
-        let mut x = start;
+        let mut x = start.values;
         let mut steps = search.pattern.to_vec();
         let mut best = self.trial(search, &mut steps, &x, &u).ok();
         let mut restarts = 0;
@@ -256,8 +256,10 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 break;
             }
             restarts += 1;
-            let orbit = self.periodic(&steps, x).map_err(|_| CircuitError::Times)?;
-            x = orbit.intervals().first().map_or(x, |i| i.start);
+            let orbit = self
+                .periodic_raw(&steps, x)
+                .map_err(|_| CircuitError::Times)?;
+            x = orbit.intervals().first().map_or(x, |i| i.start.values);
             best = self.trial(search, &mut steps, &x, &u).ok();
         }
         let trial = best.ok_or(CircuitError::Times)?;
@@ -350,7 +352,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             }
             let Some(interval) = interval else { return };
             let state = match interval.state(interval.duration) {
-                Ok(state) => state,
+                Ok(state) => state.values,
                 Err(error) => {
                     failed = Some(error);
                     return;

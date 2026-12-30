@@ -1,5 +1,6 @@
 use super::{BoardSnapshot, FabricationError, Point, Side, decimal_scaled, invalid};
 use crate::fabrication::snapshot::csv_row;
+use crate::geom::Nm;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -8,8 +9,8 @@ use std::path::Path;
 pub struct PlacementSummary {
     /// Placement row count across both board sides.
     pub placement_count: usize,
-    /// Position grid emitted by KiCad's ASCII writer, in nanometres.
-    pub grid_nm: i64,
+    /// Position grid emitted by KiCad's ASCII writer.
+    pub grid_nm: Nm,
 }
 
 /// Independently inspect one millimetre/degrees KiCad placement file.
@@ -27,7 +28,7 @@ pub fn inspect_placement(path: &Path) -> Result<PlacementSummary, FabricationErr
 fn placement_summary(placements: Vec<Placement>) -> PlacementSummary {
     PlacementSummary {
         placement_count: placements.len(),
-        grid_nm: 100,
+        grid_nm: Nm(100),
     }
 }
 

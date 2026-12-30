@@ -57,10 +57,13 @@ pub use pz::{DcGain, PoleZeroResult, PoleZeroSpec};
 pub use sweep::{NonlinearSample, NonlinearSweep};
 pub use tf_sens_disto::{
     AcSensitivityEntry, AcSensitivityPoint, DcSensitivityEntry, DcSensitivityResult, DistoPoint,
-    DistoSpec, SensitivityResult, SensitivitySpec, SmallSignalOutput, TransferFunctionResult,
-    TransferFunctionSpec,
+    DistoSpec, SensitivityResult, SensitivitySpec, SmallSignalOutput, TransferFunction,
+    TransferFunctionResult, TransferFunctionSpec,
 };
-pub use tline::{LosslessLineSpec, LossyLineSpec, TransmissionLine};
+pub use tline::{
+    CapacitancePerLength, ConductancePerLength, InductancePerLength, LosslessLineSpec,
+    LossyLineSpec, ResistancePerLength, TransmissionLine,
+};
 pub use tran::{InitialConditions, ShootingResult, ShootingSpec, TranState};
 pub(crate) use varied::{Output, Slope, Varied};
 

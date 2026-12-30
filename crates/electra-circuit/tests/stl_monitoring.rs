@@ -1,11 +1,15 @@
 //! Signal Temporal Logic (STL) quantitative robustness monitoring tests (#267).
 use electra_circuit::{
-    ElectricCurrent, ElectricPotential, RobustnessReport, SignalDim, StlError, StlExpr, StlFormula,
-    StlPredicate, StlTrace, StlValue, Time, TimeInterval, parse,
+    ElectricCurrent, ElectricPotential, Instant, RobustnessReport, SignalDim, StlError, StlExpr,
+    StlFormula, StlPredicate, StlTrace, StlValue, Time, TimeInterval, parse,
 };
 
 fn ns(val: f64) -> Time {
     Time::from_base(val * 1e-9)
+}
+
+fn at_ns(val: f64) -> Instant {
+    Instant::new(ns(val)).unwrap()
 }
 
 fn volts(val: f64) -> ElectricPotential {
@@ -25,7 +29,7 @@ fn settling_and_overshoot_acceptance_margins_match_reference() {
     // 21-sample trace on 0..=20 ns (1 ns spacing).
     // Before 10 ns the waveform overshoots to 1.03 V; inside [10 ns, 20 ns] it stays
     // within ±4 mV of 1.0 V (worst deviation 1.004 V at 10 ns, 0.996 V at 11 ns).
-    let times: Vec<Time> = (0..=20).map(|k| ns(k as f64)).collect();
+    let times: Vec<Instant> = (0..=20).map(|k| at_ns(k as f64)).collect();
     let v_out: Vec<ElectricPotential> = [
         0.000, 0.250, 0.550, 0.820, 0.980, 1.030, 1.022, 1.015, 1.009, 1.006, 1.004, 0.996, 1.003,
         0.998, 1.002, 0.999, 1.001, 1.000, 1.000, 1.000, 1.000,
@@ -78,7 +82,7 @@ fn settling_and_overshoot_acceptance_margins_match_reference() {
 
 #[test]
 fn temporal_duality_and_de_morgan_hold_at_every_sample_index() {
-    let times: Vec<Time> = (0..=20).map(|k| ns(k as f64)).collect();
+    let times: Vec<Instant> = (0..=20).map(|k| at_ns(k as f64)).collect();
     let v_vals: Vec<ElectricPotential> = (0..=20)
         .map(|k| volts(0.5 + 0.4 * (k as f64 * 0.45).sin()))
         .collect();
@@ -211,7 +215,7 @@ fn dimension_mismatch_refuses_at_construction_naming_both_dimensions() {
     assert!(add_msg.contains("voltage (V)") && add_msg.contains("current (A)"));
 
     // Runtime trace channel dimension mismatch also refuses naming both dimensions.
-    let mut trace = StlTrace::new(vec![ns(0.0), ns(1.0)]).unwrap();
+    let mut trace = StlTrace::new(vec![at_ns(0.0), at_ns(1.0)]).unwrap();
     trace
         .add_currents("V_out", &[amps(0.1), amps(0.2)])
         .unwrap();
@@ -229,7 +233,7 @@ fn dimension_mismatch_refuses_at_construction_naming_both_dimensions() {
 fn empty_window_and_zero_margin_conventions_are_pinned() {
     // (4) Pin both documented semantic choices:
     // Choice A: empty window -> Always = +inf, Eventually = -inf, Until = -inf.
-    let times: Vec<Time> = (0..=5).map(|k| ns(k as f64)).collect();
+    let times: Vec<Instant> = (0..=5).map(|k| at_ns(k as f64)).collect();
     let mut trace = StlTrace::new(times).unwrap();
     trace
         .add_voltages(
@@ -293,19 +297,16 @@ fn empty_window_and_zero_margin_conventions_are_pinned() {
 fn trace_and_interval_validation_fail_closed() {
     assert_eq!(StlTrace::new(vec![]).unwrap_err(), StlError::EmptyTrace);
     assert!(matches!(
-        StlTrace::new(vec![ns(0.0), ns(1.0), ns(1.0)]).unwrap_err(),
+        StlTrace::new(vec![at_ns(0.0), at_ns(1.0), at_ns(1.0)]).unwrap_err(),
         StlError::NonMonotonicTime { index: 2, .. }
     ));
     assert!(matches!(
-        StlTrace::new(vec![ns(2.0), ns(1.0)]).unwrap_err(),
+        StlTrace::new(vec![at_ns(2.0), at_ns(1.0)]).unwrap_err(),
         StlError::NonMonotonicTime { index: 1, .. }
     ));
-    assert!(matches!(
-        StlTrace::new(vec![Time::from_base(f64::NAN)]).unwrap_err(),
-        StlError::NonFinite { .. }
-    ));
+    assert!(Instant::new(Time::from_base(f64::NAN)).is_err());
 
-    let mut trace = StlTrace::new(vec![ns(0.0), ns(1.0)]).unwrap();
+    let mut trace = StlTrace::new(vec![at_ns(0.0), at_ns(1.0)]).unwrap();
     assert!(matches!(
         trace
             .add_channel("V", SignalDim::Voltage, vec![1.0])
@@ -445,7 +446,7 @@ C1 out 0 1pF
     // Overflowing `t_i + a = +inf` must produce an empty window (Always = +inf, Eventually = -inf),
     // NOT include the entire trace!
     let huge_trace = {
-        let mut t = StlTrace::new(vec![Time::from_base(1.0e308)]).unwrap();
+        let mut t = StlTrace::new(vec![Instant::new(Time::from_base(1.0e308)).unwrap()]).unwrap();
         t.add_voltages("V", &[volts(-5.0)]).unwrap();
         t
     };
@@ -474,8 +475,8 @@ C1 out 0 1pF
 
     // Point interval [0, 0] on closely spaced adaptive steps must include ONLY index `i`.
     let mut dense = StlTrace::new(vec![
-        Time::from_base(1.0),
-        Time::from_base(1.0 + 2.0 * f64::EPSILON),
+        Instant::new(Time::from_base(1.0)).unwrap(),
+        Instant::new(Time::from_base(1.0 + 2.0 * f64::EPSILON)).unwrap(),
     ])
     .unwrap();
     dense

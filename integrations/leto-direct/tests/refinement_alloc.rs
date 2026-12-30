@@ -257,11 +257,11 @@ fn prepared_ac_refinement_and_timing_newton_steps_perform_zero_per_round_allocat
         8,
     )
     .unwrap();
-    snet.nonlinear_capacitor(rail, node, &curve).unwrap();
+    let c_upper = snet.nonlinear_capacitor(rail, node, &curve).unwrap();
     snet.nonlinear_capacitor(node, GROUND, &curve).unwrap();
     let core = InductanceCurve::saturating(henry(4e-6), henry(5e-7), amp(1.), amp(20.), 8).unwrap();
-    snet.nonlinear_inductor(node, out, &core).unwrap();
-    snet.capacitor(out, GROUND, farad(1e-7)).unwrap();
+    let l_out = snet.nonlinear_inductor(node, out, &core).unwrap();
+    let c_out = snet.capacitor(out, GROUND, farad(1e-7)).unwrap();
     snet.resistor(out, GROUND, ohm(5.)).unwrap();
     let scircuit = snet.prepare::<3>().unwrap();
     let spattern = [
@@ -270,7 +270,13 @@ fn prepared_ac_refinement_and_timing_newton_steps_perform_zero_per_round_allocat
         (scircuit.gates(&[low_sw]), sec(500e-9)),
         (scircuit.gates(&[]), sec(50e-9)),
     ];
-    let mut srun = scircuit.run([12., 12., 0.]).unwrap();
+    let sstart = scircuit
+        .state(
+            &[(c_upper, volt(12.)), (c_out, volt(12.))],
+            &[(l_out, amp(0.))],
+        )
+        .unwrap();
+    let mut srun = scircuit.run(sstart).unwrap();
     for (gates, dt) in spattern.iter().cycle().take(40) {
         srun.advance(gates, *dt, |_| {}).unwrap();
     }

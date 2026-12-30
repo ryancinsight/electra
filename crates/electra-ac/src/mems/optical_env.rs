@@ -1,14 +1,20 @@
 //! Optical MEMS (MOEMS), environmental/pressure/gas/microfluidic MEMS, and
 //! power/energy-harvesting MEMS (`VibrationHarvester`, `MicroTeg`).
 use crate::{
-    Angle, Capacitance, Dimensionless, ElectricPotential, ElectricalImpedance, Frequency, Length,
-    Power, Pressure,
+    Angle, AngularFrequency, Capacitance, Dimensionless, ElasticModulus, ElectricPotential,
+    ElectricalImpedance, Frequency, Length, Power, Pressure, Time, Torque,
 };
 use aequitas::systems::si::quantities::{
-    Area, DampingCoefficient, Mass, MomentOfInertia, SpringStiffness, TemperatureDifference,
-    ThermalConductivity,
+    Acceleration, Area, DampingCoefficient, Mass, MomentOfInertia, SpringStiffness,
+    TemperatureDifference, ThermalConductivity, Velocity,
 };
 use std::f64::consts::{PI, TAU};
+
+/// Torsional spring stiffness (`N·m / rad`), defined as `Torque / Angle`.
+pub type TorsionalStiffness = <Torque as std::ops::Div<Angle>>::Output;
+
+/// Torsional viscous damping (`N·m·s / rad`), defined as `TorsionalStiffness * Time`.
+pub type TorsionalDamping = <TorsionalStiffness as std::ops::Mul<Time>>::Output;
 
 /// 1D/2D torsional scanning micromirror (DMD / LiDAR / AR-VR MOEMS).
 #[derive(Clone, Copy, Debug)]
@@ -16,9 +22,9 @@ pub struct ScanningMicromirror {
     /// Mirror plate moment of inertia `J`.
     pub inertia: MomentOfInertia,
     /// Torsional spring stiffness `k_theta` (`N·m/rad`).
-    pub torsional_stiffness_nm_per_rad: f64,
+    pub torsional_stiffness: TorsionalStiffness,
     /// Torsional viscous damping `b_theta` (`N·m·s/rad`).
-    pub torsional_damping_nms_per_rad: f64,
+    pub torsional_damping: TorsionalDamping,
     /// Mirror plate diameter `D`.
     pub diameter: Length,
 }
@@ -27,25 +33,26 @@ impl ScanningMicromirror {
     /// Torsional resonant frequency `f_0 = sqrt(k_theta / J) / (2 pi)`.
     #[must_use]
     pub fn resonant_frequency(&self) -> Frequency {
-        Frequency::from_base(
-            (self.torsional_stiffness_nm_per_rad / self.inertia.into_base()).sqrt() / TAU,
+        AngularFrequency::from_base(
+            (self.torsional_stiffness.into_base() / self.inertia.into_base()).sqrt(),
         )
+        .frequency()
     }
 
     /// Mechanical quality factor `Q = sqrt(k_theta J) / b_theta`.
     #[must_use]
     pub fn quality_factor(&self) -> Dimensionless {
         Dimensionless::from_base(
-            (self.torsional_stiffness_nm_per_rad * self.inertia.into_base()).sqrt()
-                / self.torsional_damping_nms_per_rad.max(1e-30),
+            (self.torsional_stiffness.into_base() * self.inertia.into_base()).sqrt()
+                / self.torsional_damping.into_base().max(1e-30),
         )
     }
 
-    /// Peak optical scan angle (`2 * theta_mech`) under sinusoidal torque amplitude `torque_nm` at resonance.
+    /// Peak optical scan angle (`2 * theta_mech`) under sinusoidal torque amplitude `torque` at resonance.
     #[must_use]
-    pub fn optical_scan_angle_at_resonance(&self, torque_nm: f64) -> Angle {
-        let theta_mech =
-            (torque_nm / self.torsional_stiffness_nm_per_rad) * self.quality_factor().into_base();
+    pub fn optical_scan_angle_at_resonance(&self, torque: Torque) -> Angle {
+        let theta_mech = (torque.into_base() / self.torsional_stiffness.into_base())
+            * self.quality_factor().into_base();
         Angle::from_base(2.0 * theta_mech)
     }
 }
@@ -106,9 +113,9 @@ pub struct MemsPressureSensor {
     /// Diaphragm thickness `h`.
     pub thickness: Length,
     /// Young's modulus `E`.
-    pub youngs_modulus_pa: f64,
+    pub youngs_modulus: ElasticModulus,
     /// Poisson's ratio `nu`.
-    pub poisson_ratio: f64,
+    pub poisson_ratio: Dimensionless,
     /// Nominal gap `g_0` (for capacitive readout).
     pub gap: Length,
     /// Piezoresistive Wheatstone gauge factor sensitivity (`V / (V·Pa)`).
@@ -122,8 +129,9 @@ impl MemsPressureSensor {
         let a = self.radius.into_base();
         let h = self.thickness.into_base();
         let p = pressure.into_base();
-        let w = 3.0 * (1.0 - self.poisson_ratio.powi(2)) * p * a.powi(4)
-            / (16.0 * self.youngs_modulus_pa * h.powi(3));
+        let nu = self.poisson_ratio.into_base();
+        let w = 3.0 * (1.0 - nu * nu) * p * a.powi(4)
+            / (16.0 * self.youngs_modulus.into_base() * h.powi(3));
         Length::from_base(w)
     }
 
@@ -206,10 +214,13 @@ impl MicrofluidicActuator {
         self.area.into_base() * self.stroke.into_base() * self.shape_factor.into_base()
     }
 
-    /// Estimated average droplet ejection velocity for actuation pulse duration `pulse_s`.
+    /// Estimated average droplet ejection velocity for actuation pulse duration `pulse`.
     #[must_use]
-    pub fn ejection_velocity_m_per_s(&self, pulse_s: f64) -> f64 {
-        self.displaced_volume_m3() / (self.nozzle_area.into_base() * pulse_s.max(1e-12))
+    pub fn ejection_velocity(&self, pulse: Time) -> Velocity {
+        Velocity::from_base(
+            self.displaced_volume_m3()
+                / (self.nozzle_area.into_base() * pulse.into_base().max(1e-12)),
+        )
     }
 }
 
@@ -230,25 +241,26 @@ impl VibrationHarvester {
     /// Resonant frequency `f_0 = sqrt(k / m) / (2 pi)`.
     #[must_use]
     pub fn resonant_frequency(&self) -> Frequency {
-        Frequency::from_base((self.stiffness.into_base() / self.mass.into_base()).sqrt() / TAU)
+        AngularFrequency::from_base((self.stiffness.into_base() / self.mass.into_base()).sqrt())
+            .frequency()
     }
 
-    /// Harvested average electrical power at resonance for base acceleration amplitude `a_base_m_s2`.
+    /// Harvested average electrical power at resonance for base acceleration amplitude `base_acceleration`.
     #[must_use]
-    pub fn harvested_power(&self, a_base_m_s2: f64) -> Power {
+    pub fn harvested_power(&self, base_acceleration: Acceleration) -> Power {
         let m = self.mass.into_base();
         let bm = self.mechanical_damping.into_base();
         let be = self.electrical_damping.into_base();
-        let f_eq = m * a_base_m_s2;
+        let f_eq = m * base_acceleration.into_base();
         Power::from_base(0.5 * be * (f_eq / (bm + be)).powi(2))
     }
 
     /// Theoretical maximum harvested power when `b_e == b_m`: `P_max = (m a)^2 / (8 b_m)`.
     #[must_use]
-    pub fn max_power(&self, a_base_m_s2: f64) -> Power {
+    pub fn max_power(&self, base_acceleration: Acceleration) -> Power {
         let m = self.mass.into_base();
         let bm = self.mechanical_damping.into_base().max(1e-30);
-        Power::from_base((m * a_base_m_s2).powi(2) / (8.0 * bm))
+        Power::from_base((m * base_acceleration.into_base()).powi(2) / (8.0 * bm))
     }
 }
 

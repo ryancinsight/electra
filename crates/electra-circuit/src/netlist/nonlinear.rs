@@ -658,11 +658,14 @@ fn tighten(card: &str) -> String {
 }
 
 /// Split whitespace-separated tokens while preserving single- or double-quoted spans
-/// (for Touchstone `file="path with spaces.s2p"` arguments).
+/// (for Touchstone `file="path with spaces.s2p"` arguments) and `{expr}` brace spans,
+/// coalescing whitespace around top-level `=` key-value separators without mutating
+/// spaces inside quotes or braces.
 fn split_quoted_tokens(text: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
+    let mut raw = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut brace_depth = 0usize;
     for c in text.chars() {
         match quote {
             Some(q) => {
@@ -675,9 +678,19 @@ fn split_quoted_tokens(text: &str) -> Result<Vec<String>, String> {
                 quote = Some(c);
                 current.push(c);
             }
-            None if c.is_whitespace() => {
+            None if c == '{' => {
+                brace_depth += 1;
+                current.push(c);
+            }
+            None if c == '}' => {
+                brace_depth = brace_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unmatched '}' in card expression".to_owned())?;
+                current.push(c);
+            }
+            None if c.is_whitespace() && brace_depth == 0 => {
                 if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
+                    raw.push(std::mem::take(&mut current));
                 }
             }
             None => current.push(c),
@@ -686,8 +699,39 @@ fn split_quoted_tokens(text: &str) -> Result<Vec<String>, String> {
     if quote.is_some() {
         return Err("unterminated quoted string".into());
     }
+    if brace_depth != 0 {
+        return Err("unterminated '{' expression".into());
+    }
     if !current.is_empty() {
-        tokens.push(current);
+        raw.push(current);
+    }
+
+    let mut tokens: Vec<String> = Vec::with_capacity(raw.len());
+    for tok in raw {
+        if tok == "=" {
+            if let Some(prev) = tokens.last_mut()
+                && !prev.contains('=')
+            {
+                prev.push('=');
+                continue;
+            }
+            tokens.push(tok);
+        } else if tok.starts_with('=') {
+            if let Some(prev) = tokens.last_mut()
+                && !prev.contains('=')
+            {
+                prev.push_str(&tok);
+                continue;
+            }
+            tokens.push(tok);
+        } else if let Some(prev) = tokens.last_mut()
+            && prev.ends_with('=')
+            && prev.find('=') == Some(prev.len() - 1)
+        {
+            prev.push_str(&tok);
+        } else {
+            tokens.push(tok);
+        }
     }
     Ok(tokens)
 }
@@ -1059,7 +1103,7 @@ impl Parts {
         name: &str,
         tail: &str,
     ) -> Result<(), String> {
-        let tokens = split_quoted_tokens(&tighten(tail))?;
+        let tokens = split_quoted_tokens(tail)?;
         let mut raw_nodes = Vec::new();
         let mut kv_start = tokens.len();
         for (idx, tok) in tokens.iter().enumerate() {

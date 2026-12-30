@@ -25,6 +25,7 @@ use crate::{Capacitance, Complex64, Dimensionless, Frequency, Inductance, Time};
 use aequitas::systems::si::constants::{
     ELEMENTARY_CHARGE, PLANCK_CONSTANT, REDUCED_PLANCK_CONSTANT,
 };
+use aequitas::systems::si::quantities::DecayConstant;
 use std::error::Error;
 use std::f64::consts::TAU;
 use std::fmt;
@@ -76,10 +77,10 @@ pub struct BbqMode {
     pub participation_ratio: Dimensionless,
     /// Dimensionless zero-point junction phase fluctuation `phi_zpf,m`.
     pub phi_zpf: Dimensionless,
-    /// Self-Kerr anharmonicity `chi_mm / (2 pi)` in Hz (negative for cosine Josephson potential).
-    pub self_kerr_hz: f64,
-    /// Purcell radiative/loss decay rate `kappa_m = Re(Y_tot(j omega_m)) / C_eff,m` (rad/s).
-    pub decay_rate_rad_per_s: f64,
+    /// Self-Kerr anharmonicity `chi_mm / (2 pi)` (negative for cosine Josephson potential).
+    pub self_kerr: Frequency,
+    /// Purcell radiative/loss decay rate `kappa_m = Re(Y_tot(j omega_m)) / C_eff,m`.
+    pub decay_rate: DecayConstant,
     /// Purcell relaxation lifetime `T_1,m = 1 / kappa_m` (`infinity` if lossless).
     pub purcell_t1: Time,
 }
@@ -261,8 +262,8 @@ pub fn extract_bbq_from_rational(
             effective_inductance: Inductance::from_base(l_eff),
             participation_ratio: Dimensionless::from_base(epr),
             phi_zpf: Dimensionless::from_base(phi_zpf),
-            self_kerr_hz,
-            decay_rate_rad_per_s: kappa,
+            self_kerr: Frequency::from_base(self_kerr_hz),
+            decay_rate: DecayConstant::from_base(kappa),
             purcell_t1: Time::from_base(t1),
         });
     }
@@ -270,7 +271,7 @@ pub fn extract_bbq_from_rational(
     let m_cnt = modes.len();
     let mut kerr_matrix_hz = vec![0.0; m_cnt * m_cnt];
     for m in 0..m_cnt {
-        kerr_matrix_hz[m * m_cnt + m] = modes[m].self_kerr_hz;
+        kerr_matrix_hz[m * m_cnt + m] = modes[m].self_kerr.into_base();
         let pm2 = modes[m].phi_zpf.into_base().powi(2);
         for n in (m + 1)..m_cnt {
             let pn2 = modes[n].phi_zpf.into_base().powi(2);
@@ -309,11 +310,15 @@ pub fn extract_bbq_from_admittance(
     let f_min = frequencies
         .iter()
         .map(|f| f.into_base())
+        .filter(|&f| f > 0.0)
         .fold(f64::INFINITY, f64::min);
     let f_max = frequencies
         .iter()
         .map(|f| f.into_base())
         .fold(0.0_f64, f64::max);
+    if !(f_min.is_finite() && f_max.is_finite() && f_min > 0.0 && f_min < f_max) {
+        return Err(BbqError::InvalidInput);
+    }
     extract_bbq_from_rational(
         &model,
         josephson_inductance,

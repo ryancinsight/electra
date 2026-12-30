@@ -6,6 +6,7 @@
 //! integer-nanometre quantization (`< 50 nm`).
 use crate::geom::{CircularArc, EulerBend, Nm, Point, length_from_nm};
 use aequitas::systems::si::quantities::{Angle, Length};
+use aequitas::systems::si::units::Nanometer;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 /// Bend style for meander turns.
@@ -90,9 +91,9 @@ impl std::fmt::Display for MeanderError {
 
 impl std::error::Error for MeanderError {}
 
-/// Measure total Euclidean length of a polyline in nanometres.
+/// Measure total Euclidean length of a polyline in nanometres (internal helper).
 #[must_use]
-pub fn polyline_length_nm(points: &[Point]) -> f64 {
+pub(crate) fn polyline_length_nm(points: &[Point]) -> f64 {
     points.windows(2).map(|w| w[0].euclid_nm(w[1])).sum()
 }
 
@@ -119,7 +120,7 @@ pub fn synthesize_meander_sided(
     spec: MeanderSpec,
     side: MeanderSide,
 ) -> Result<SynthesizedMeander, MeanderError> {
-    let target_nm = spec.target_length.into_base() * 1e9;
+    let target_nm = spec.target_length.in_unit::<Nanometer>();
     let r = spec.bend_radius.0 as f64;
     let max_amp = spec.max_amplitude.0 as f64;
     let lead = spec.lead_margin.0 as f64;

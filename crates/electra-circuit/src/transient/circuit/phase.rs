@@ -1,6 +1,6 @@
 //! State equations and outputs of one conduction pattern.
 use super::{
-    CircuitError, Conduction, Element, Level, Node, SwitchedCircuit,
+    CircuitError, CircuitState, Conduction, Element, Level, Node, SwitchedCircuit,
     dense::Factor,
     netlist::{Groups, Link, Storage, Stored},
     run::SwitchState,
@@ -36,8 +36,8 @@ impl<const STATES: usize, D> Output<STATES, D> {
         }
     }
     /// Value at a state.
-    pub fn at(&self, state: &[f64; STATES]) -> Quantity<f64, D> {
-        Quantity::from_base(value(&self.weight, self.offset, state))
+    pub fn at(&self, state: &CircuitState<STATES>) -> Quantity<f64, D> {
+        Quantity::from_base(value(&self.weight, self.offset, &state.values))
     }
     /// Weights in SI base units, for the methods of [`LinearMode`].
     pub fn weight(&self) -> &[f64; STATES] {
@@ -564,8 +564,16 @@ impl<const STATES: usize> Phase<'_, STATES> {
 
     /// State `after` from `start`. The phase keeps what the first call prepares, so
     /// many instants cost much less than a map of [`Self::mode`] for each.
-    pub fn state(&self, start: &[f64; STATES], after: Time) -> Result<[f64; STATES], CircuitError> {
-        Ok(self.flow.state(&self.mode, start, after)?)
+    pub fn state(
+        &self,
+        start: &CircuitState<STATES>,
+        after: Time,
+    ) -> Result<CircuitState<STATES>, CircuitError> {
+        Ok(CircuitState::from_raw(self.flow.state(
+            &self.mode,
+            &start.values,
+            after,
+        )?))
     }
 
     /// Conducting diodes and switch states.
@@ -684,9 +692,10 @@ impl<const STATES: usize> Phase<'_, STATES> {
     pub fn energy(
         &self,
         part: impl Into<Element>,
-        state: &[f64; STATES],
+        state: &CircuitState<STATES>,
         dt: Time,
     ) -> Result<Energy, CircuitError> {
+        let state = &state.values;
         let part = part.into();
         let net = &self.circuit.parts;
         let current = self.current(part)?;
@@ -731,7 +740,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
                 source.value.into_base() * flux(source.ends)?
             }
             Element::Capacitor(c) => {
-                let end = self.state(state, dt)?;
+                let end = self.flow.state(&self.mode, state, dt)?;
                 let path = &self.circuit.paths[c.0];
                 let v = |x: &[f64; STATES]| value(&path.weight, path.offset, x);
                 let (first, last) = (v(state), v(&end));
@@ -740,7 +749,7 @@ impl<const STATES: usize> Phase<'_, STATES> {
                 0.5 * value * (last - first) * (last + first)
             }
             Element::Inductor(l) => {
-                let end = self.state(state, dt)?;
+                let end = self.flow.state(&self.mode, state, dt)?;
                 let row = self.circuit.tree.len() + l.0;
                 // Its own terminal: half of the mutual terms belongs to each winding.
                 let own =

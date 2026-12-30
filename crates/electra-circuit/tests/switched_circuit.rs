@@ -10,8 +10,8 @@ use electra_circuit::{
     transient::{
         Capacitance, Inductance, LinearMode, PortDrive, Time,
         circuit::{
-            CircuitError, Diode, Element, GROUND, Level, Node, SwitchState, SwitchedCircuit,
-            SwitchedNetlist,
+            Capacitor, CircuitError, CircuitState, Diode, Element, GROUND, Level, Node,
+            SwitchState, SwitchedCircuit, SwitchedNetlist,
         },
         piezo_mode,
     },
@@ -83,7 +83,8 @@ fn piezo_part_reproduces_the_hand_derived_port() {
     }
     let phase = circuit.phase(&circuit.gates(&[gate])).unwrap();
     let i = phase.current(element.motion[1]).unwrap();
-    assert_eq!(i.at(&[0., 0., 0., 0., 7.]).into_base(), 7.);
+    let s = circuit.state(&[], &[(element.motion[1], amp(7.))]).unwrap();
+    assert_eq!(i.at(&s).into_base(), 7.);
 }
 
 #[test]
@@ -112,12 +113,14 @@ fn capacitor_loops_share_charge() {
     let t = 200e-9;
     let end = circuit.advance(&gates, x, sec(t)).unwrap();
     let decay = (-t / (1e3 * 124e-12)).exp();
-    close(end[0], 5. * decay, 1e-13);
-    close(end[1], 3. + 0.6 * (end[0] - 5.), 1e-13);
+    let v0 = circuit.voltage(&end, first).unwrap().into_base();
+    let v1 = circuit.voltage(&end, second).unwrap().into_base();
+    close(v0, 5. * decay, 1e-13);
+    close(v1, 3. + 0.6 * (v0 - 5.), 1e-13);
     let phase = circuit.phase(&gates).unwrap();
     // The bridge current is 24 pF dva/dt and enters b.
     let i = phase.current(bridge).unwrap().at(&x).into_base();
-    close(i, 24e-12 * phase.mode().rate(&x)[0], 1e-13);
+    close(i, 24e-12 * phase.mode().rate(x.as_raw())[0], 1e-13);
     close(phase.current(second).unwrap().at(&x).into_base(), i, 1e-13);
     let lost = circuit.stored_energy(&x) - circuit.stored_energy(&end);
     close(
@@ -136,7 +139,7 @@ fn current_limit_ramps_then_settles() {
     let gate = net.limited_switch(rail, out, ohm(5.), amp(1.2)).unwrap();
     let load = net.capacitor(out, GROUND, farad(1e-9)).unwrap();
     let circuit = net.prepare::<1>().unwrap();
-    let mut run = circuit.run([0.]).unwrap();
+    let mut run = circuit.run(circuit.rest()).unwrap();
     let mut seen = Vec::new();
     let gates = circuit.gates(&[gate]);
     let mut supplied = 0.;
@@ -152,21 +155,28 @@ fn current_limit_ramps_then_settles() {
     close(seen[0].1, 54. * 1e-9 / 1.2, 1e-12);
     assert_eq!(seen[1].0, SwitchState::Closed);
     let v = 60. - 6. * (-(100e-9 - seen[0].1) / 5e-9_f64).exp();
-    close(run.state()[0], v, 1e-13);
+    close(
+        circuit.voltage(run.state(), load).unwrap().into_base(),
+        v,
+        1e-13,
+    );
     close(supplied, 60. * 1e-9 * v, 1e-12);
     close(heat, supplied - 0.5e-9 * v * v, 1e-12);
-    let _ = load;
     // The reverse limit mirrors it.
     let mut net = SwitchedNetlist::new();
     let (rail, out) = (net.node(), net.node());
     net.voltage(rail, GROUND, volt(-60.)).unwrap();
     let gate = net.limited_switch(rail, out, ohm(5.), amp(1.2)).unwrap();
-    net.capacitor(out, GROUND, farad(1e-9)).unwrap();
+    let load_rev = net.capacitor(out, GROUND, farad(1e-9)).unwrap();
     let circuit = net.prepare::<1>().unwrap();
     let end = circuit
-        .advance(&circuit.gates(&[gate]), [0.], sec(100e-9))
+        .advance(&circuit.gates(&[gate]), circuit.rest(), sec(100e-9))
         .unwrap();
-    close(end[0], -v, 1e-13);
+    close(
+        circuit.voltage(&end, load_rev).unwrap().into_base(),
+        -v,
+        1e-13,
+    );
 }
 
 #[test]
@@ -195,12 +205,20 @@ fn resonant_transition_ends_at_zero_current() {
     let alpha = r / (2. * l);
     let w = (1. / (l * c) - alpha * alpha).sqrt();
     close(t, PI / w, 1e-12);
-    close(run.state()[0], -v0 * (-alpha * PI / w).exp(), 1e-12);
+    close(
+        circuit.voltage(run.state(), store).unwrap().into_base(),
+        -v0 * (-alpha * PI / w).exp(),
+        1e-12,
+    );
     // The switch then opens at rounding-level current, and the node holds its voltage.
-    let held = run.state()[0];
+    let held = circuit.voltage(run.state(), store).unwrap().into_base();
     run.advance(&circuit.gates(&[]), sec(1e-6), |_| {}).unwrap();
-    close(run.state()[0], held, 1e-15);
-    assert!(run.state()[1].abs() < 1e-14);
+    close(
+        circuit.voltage(run.state(), store).unwrap().into_base(),
+        held,
+        1e-15,
+    );
+    assert!(circuit.current(run.state(), leg).unwrap().into_base().abs() < 1e-14);
 }
 
 #[test]
@@ -210,23 +228,31 @@ fn opening_a_live_inductor_is_an_error_without_a_path() {
         let (rail, swing) = (net.node(), net.node());
         net.voltage(rail, GROUND, volt(10.)).unwrap();
         let gate = net.switch(rail, swing, ohm(1.)).unwrap();
-        net.inductor(swing, GROUND, henry(1e-3)).unwrap();
+        let coil = net.inductor(swing, GROUND, henry(1e-3)).unwrap();
         if diode {
             net.diode(GROUND, swing, volt(0.5), ohm(0.1)).unwrap();
         }
-        (net.prepare::<1>().unwrap(), gate)
+        (net.prepare::<1>().unwrap(), gate, coil)
     };
     for diode in [false, true] {
-        let (circuit, gate) = build(diode);
-        let mut run = circuit.run([0.]).unwrap();
+        let (circuit, gate, coil) = build(diode);
+        let mut run = circuit.run(circuit.rest()).unwrap();
         run.advance(&circuit.gates(&[gate]), sec(1e-3), |_| {})
             .unwrap();
-        let i0 = run.state()[0];
+        let i0 = circuit.current(run.state(), coil).unwrap().into_base();
         let off = run.advance(&circuit.gates(&[]), sec(1e-2), |_| {});
         if diode {
             // i falls from i0 toward -0.5 V / 0.1 ohm and stops at zero.
             off.unwrap();
-            assert!(i0 > 6. && run.state()[0].abs() < 1e-12);
+            assert!(
+                i0 > 6.
+                    && circuit
+                        .current(run.state(), coil)
+                        .unwrap()
+                        .into_base()
+                        .abs()
+                        < 1e-12
+            );
         } else {
             assert_eq!(off, Err(CircuitError::InterruptedCurrent));
         }
@@ -275,7 +301,7 @@ fn buck_reaches_the_textbook_ratio_in_both_modes() {
         ];
         let orbit = c.circuit.periodic(&pattern, c.circuit.rest()).unwrap();
         assert_eq!(orbit.intervals().len(), phases);
-        let mean: f64 = orbit.intervals()[0].start[0] / 12.;
+        let mean: f64 = orbit.intervals()[0].start.as_raw()[0] / 12.;
         // The formulas hold for a stiff output and lossless switches.
         close(mean, ratio, 4e-3);
         balance(&orbit, &c.parts, 1e-9);
@@ -322,7 +348,7 @@ fn flyback_transfers_through_coupled_windings() {
     ];
     let orbit = circuit.periodic(&pattern, circuit.rest()).unwrap();
     // n Vin D / (1 - D) = 48 V less the diode drop and the leakage.
-    let v = orbit.intervals()[0].start[1];
+    let v = orbit.intervals()[0].start.as_raw()[1];
     assert!((44. ..48.).contains(&v), "{v}");
     let parts: Vec<Element> = vec![
         supply.into(),
@@ -354,8 +380,11 @@ fn bridge_rectifies_a_floating_source() {
     })
     .unwrap();
     assert_eq!(on, [false, true, true, false]);
-    close(run.state()[0], 18.8, 1e-13);
-    let _ = store;
+    close(
+        circuit.voltage(run.state(), store).unwrap().into_base(),
+        18.8,
+        1e-13,
+    );
 }
 
 #[test]
@@ -456,13 +485,20 @@ fn random_circuits_balance_energy_through_events() {
         let two = net.inductor(n[2], n[3], henry(span(1e-7, 1e-4))).unwrap();
         net.couple(one, two, Dimensionless::from_base(span(0.01, 0.9)))
             .unwrap();
-        net.capacitor(n[2], GROUND, farad(span(1e-11, 1e-8)))
+        let c2 = net
+            .capacitor(n[2], GROUND, farad(span(1e-11, 1e-8)))
             .unwrap();
-        net.capacitor(n[3], GROUND, farad(span(1e-11, 1e-8)))
+        let c3 = net
+            .capacitor(n[3], GROUND, farad(span(1e-11, 1e-8)))
             .unwrap();
         net.capacitor(n[2], n[3], farad(span(1e-12, 1e-9))).unwrap();
         let circuit = net.prepare::<4>().unwrap();
-        let start = [span(1., 50.), -span(1., 50.), 0., 0.];
+        let start = circuit
+            .state(
+                &[(c2, volt(span(1., 50.))), (c3, volt(-span(1., 50.)))],
+                &[],
+            )
+            .unwrap();
         let mut run = circuit.run(start).unwrap();
         let (mut taken, mut size) = (0., 0.);
         for k in 0..6 {
@@ -612,7 +648,7 @@ fn settle(s: &Stage, period: f64) -> (f64, f64) {
             least = least.min(i.phase.current(s.diode).unwrap().at(&x).into_base());
         }
     }
-    (orbit.intervals()[0].start[1], least)
+    (orbit.intervals()[0].start.as_raw()[1], least)
 }
 
 /// Milliohms beside picofarads: the diode must stop although its current changes
@@ -663,7 +699,7 @@ fn a_level_that_coincides_with_an_event_is_reached() {
         let x = *run.state();
         run.advance(&circuit.gates(&[]), sec(1e-6), |_| {})
             .unwrap_or_else(|e| panic!("case {k}: {e} at {x:?} {run:?}"));
-        close(run.state()[0], 2. * (v - 0.6), 5e-2);
+        close(run.state().as_raw()[0], 2. * (v - 0.6), 5e-2);
     }
 }
 
@@ -678,13 +714,14 @@ fn bleed_resistors_survive_beside_a_closed_switch() {
         net.resistor(b, GROUND, ohm(bleed)).unwrap();
         let circuit = net.prepare::<0>().unwrap();
         let phase = circuit.phase(&circuit.gates(&[gate])).unwrap();
+        let zero = circuit.rest();
         close(
-            phase.voltage(a, GROUND).unwrap().at(&[]).into_base(),
+            phase.voltage(a, GROUND).unwrap().at(&zero).into_base(),
             10. * (bleed + 1e-3) / (2. * bleed + 1e-3),
             1e-14,
         );
         close(
-            phase.current(gate).unwrap().at(&[]).into_base(),
+            phase.current(gate).unwrap().at(&zero).into_base(),
             10. / (2. * bleed + 1e-3),
             1e-12,
         );
@@ -702,7 +739,7 @@ fn energy_needs_a_defined_voltage() {
     let circuit = net.prepare::<0>().unwrap();
     let phase = circuit.phase(&circuit.gates(&[])).unwrap();
     assert_eq!(
-        phase.energy(one, &[], sec(1.)).unwrap_err(),
+        phase.energy(one, &circuit.rest(), sec(1.)).unwrap_err(),
         CircuitError::Floating
     );
 }
@@ -739,20 +776,30 @@ fn sampled_states_follow_the_exact_map() {
     let [bus, swing, out] = [(); 3].map(|()| net.node());
     net.voltage(bus, GROUND, volt(48.)).unwrap();
     let gate = net.switch(bus, swing, ohm(0.01)).unwrap();
-    net.capacitor(swing, GROUND, farad(200e-12)).unwrap();
-    net.inductor(swing, out, henry(10e-6)).unwrap();
-    net.capacitor(out, GROUND, farad(20e-6)).unwrap();
+    let c_swing = net.capacitor(swing, GROUND, farad(200e-12)).unwrap();
+    let coil = net.inductor(swing, out, henry(10e-6)).unwrap();
+    let c_out = net.capacitor(out, GROUND, farad(20e-6)).unwrap();
     net.resistor(out, GROUND, ohm(50.)).unwrap();
     let circuit = net.prepare::<3>().unwrap();
-    let start = [-0.7, 20., 1.5];
+    let start = circuit
+        .state(
+            &[(c_swing, volt(-0.7)), (c_out, volt(20.))],
+            &[(coil, amp(1.5))],
+        )
+        .unwrap();
     for closed in [&[gate][..], &[]] {
         let phase = circuit.phase(&circuit.gates(closed)).unwrap();
         for exponent in [-6, -15, -9, -12, -7, -10, -8, -13, -11, -14] {
             for part in [1., 2.3, 7.1] {
                 let time = sec(part * 10_f64.powi(exponent));
-                let exact = phase.mode().over(time).unwrap().apply(&start).unwrap();
+                let exact = phase
+                    .mode()
+                    .over(time)
+                    .unwrap()
+                    .apply(start.as_raw())
+                    .unwrap();
                 let sampled = phase.state(&start, time).unwrap();
-                for ((a, b), size) in sampled.iter().zip(exact).zip([48., 48., 5.]) {
+                for ((a, b), size) in sampled.as_raw().iter().zip(exact).zip([48., 48., 5.]) {
                     assert!((a - b).abs() < 1e-10 * size, "{time:?}: {a} {b}");
                 }
             }
@@ -761,7 +808,11 @@ fn sampled_states_follow_the_exact_map() {
         for time in [-1e-9, f64::NAN, f64::INFINITY, 1e300] {
             assert!(phase.state(&start, sec(time)).is_err(), "{time}");
         }
-        assert!(phase.state(&[f64::NAN, 0., 0.], sec(1e-9)).is_err());
+        let mut bad = circuit.rest();
+        assert_eq!(
+            circuit.set_voltage(&mut bad, c_swing, volt(f64::NAN)),
+            Err(CircuitError::State)
+        );
     }
 }
 
@@ -770,13 +821,12 @@ type Placed = (Diode, Node, Node, f64);
 
 /// Follow a pattern from a state and check every diode in every interval.
 fn conforms<const N: usize>(
-    net: SwitchedNetlist,
+    circuit: &SwitchedCircuit<N>,
     diodes: &[Placed],
-    start: [f64; N],
+    start: CircuitState<N>,
     closed: &[electra_circuit::transient::circuit::Switch],
     length: f64,
 ) -> usize {
-    let circuit = net.prepare::<N>().unwrap();
     let mut run = circuit.run(start).unwrap();
     let (mut count, mut time) = (0, 0.);
     run.advance(&circuit.gates(closed), sec(length), |i| {
@@ -859,14 +909,16 @@ fn idle_windings_do_not_stall_a_run() {
     ];
     let windings = [0.318e-6, 7.66e-6, 2.26e-6, 0.356];
     let (net, high, list) = rectifier(51.3, 0.703, windings, drops, [0.229e-6, 41.9], None);
-    let count = conforms::<4>(net, &list, [0.; 4], &[high], 19.8e-6);
+    let circuit = net.prepare::<4>().unwrap();
+    let count = conforms(&circuit, &list, circuit.rest(), &[high], 19.8e-6);
     assert!(count < 1000, "{count}");
 
     let drops = [(0.26, 0.04), (0.46, 3.4e-3), (0.69, 0.053), (0.46, 0.0133)];
     let windings = [44.7e-9, 18.9e-6, 333e-6, -0.947];
     let store = [0.449e-6, 99.4];
     let (net, high, list) = rectifier(5.1, 5.22, windings, drops, store, Some(17e-12));
-    let count = conforms::<5>(net, &list, [0.; 5], &[high], 10.1e-6);
+    let circuit = net.prepare::<5>().unwrap();
+    let count = conforms(&circuit, &list, circuit.rest(), &[high], 10.1e-6);
     assert!(count < 1000, "{count}");
 }
 
@@ -889,9 +941,11 @@ fn a_diode_beside_a_large_resistor_lets_go() {
         net.couple(coils[a], coils[b], Dimensionless::from_base(k))
             .unwrap();
     }
-    net.capacitor(left, GROUND, farad(2.514459184712662e-12))
+    let c_left = net
+        .capacitor(left, GROUND, farad(2.514459184712662e-12))
         .unwrap();
-    net.capacitor(right, GROUND, farad(2.101894318378399e-12))
+    let c_right = net
+        .capacitor(right, GROUND, farad(2.101894318378399e-12))
         .unwrap();
     let list: Vec<_> = [
         (hot, plus, 0.5583165433140241, 0.01612132172572728),
@@ -903,19 +957,23 @@ fn a_diode_beside_a_large_resistor_lets_go() {
         (part, p, n, drop)
     })
     .collect();
-    net.capacitor(plus, GROUND, farad(1.453737631756612e-7))
+    let c_plus = net
+        .capacitor(plus, GROUND, farad(1.453737631756612e-7))
         .unwrap();
     net.resistor(plus, GROUND, ohm(163.0449524167355)).unwrap();
     net.resistor(hot, GROUND, ohm(10000.)).unwrap();
-    let start = [
-        -27.710042068873296,
-        46.75711916938056,
-        -13.087562599288782,
-        0.,
-        0.,
-        0.6634180188094945,
-    ];
-    let count = conforms::<6>(net, &list, start, &[], 1e-6);
+    let circuit = net.prepare::<6>().unwrap();
+    let start = circuit
+        .state(
+            &[
+                (c_left, volt(-27.710042068873296)),
+                (c_right, volt(46.75711916938056)),
+                (c_plus, volt(-13.087562599288782)),
+            ],
+            &[(coils[2], amp(0.6634180188094945))],
+        )
+        .unwrap();
+    let count = conforms(&circuit, &list, start, &[], 1e-6);
     assert!(count > 100, "{count}");
 }
 
@@ -944,13 +1002,19 @@ fn a_slow_current_meets_its_limit_beside_a_fast_node() {
         (part, p, n, drop)
     })
     .collect();
-    net.capacitor(left, GROUND, farad(2.263e-12)).unwrap();
-    net.inductor(left, mid, henry(2.695e-7)).unwrap();
+    let c_left = net.capacitor(left, GROUND, farad(2.263e-12)).unwrap();
+    let l1 = net.inductor(left, mid, henry(2.695e-7)).unwrap();
     net.resistor(mid, end, ohm(0.8997)).unwrap();
-    net.capacitor(end, right, farad(1.0098e-9)).unwrap();
-    net.inductor(end, right, henry(9.46e-6)).unwrap();
-    let start = [-23.85, 6.043, 0., 0.2428];
-    let count = conforms::<4>(net, &list, start, &gates, 25e-6);
+    let c_end = net.capacitor(end, right, farad(1.0098e-9)).unwrap();
+    let l2 = net.inductor(end, right, henry(9.46e-6)).unwrap();
+    let circuit = net.prepare::<4>().unwrap();
+    let start = circuit
+        .state(
+            &[(c_left, volt(-23.85)), (c_end, volt(6.043))],
+            &[(l1, amp(0.)), (l2, amp(0.2428))],
+        )
+        .unwrap();
+    let count = conforms(&circuit, &list, start, &gates, 25e-6);
     assert!((3..1000).contains(&count), "{count}");
 }
 
@@ -968,16 +1032,17 @@ fn a_ringing_node_turns_on_its_diode() {
     .map(|(p, n, l)| net.inductor(p, n, henry(l)).unwrap());
     net.couple(coils[0], coils[1], Dimensionless::from_base(0.2667))
         .unwrap();
-    for (p, n, value) in [
+    let caps: Vec<Capacitor> = [
         (d, f, 25.47e-9),
         (a, f, 52.48e-9),
         (GROUND, d, 10.61e-9),
         (c, d, 1.593e-9),
         (a, e, 250e-9),
         (b, d, 50.74e-9),
-    ] {
-        net.capacitor(p, n, farad(value)).unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(p, n, value)| net.capacitor(p, n, farad(value)).unwrap())
+    .collect();
     for (p, n, value) in [(c, d, 137.68), (a, f, 179.53), (b, a, 5226.)] {
         net.resistor(p, n, ohm(value)).unwrap();
     }
@@ -988,9 +1053,24 @@ fn a_ringing_node_turns_on_its_diode() {
             (part, p, n, drop)
         })
         .collect();
-    let start = [
-        10.93, -20.04, -48.9, -28.42, -33.78, 3.562, -1.946, 0., -1.501,
-    ];
-    let count = conforms::<9>(net, &list, start, &[], 20e-6);
+    let circuit = net.prepare::<9>().unwrap();
+    let start = circuit
+        .state(
+            &[
+                (caps[0], volt(10.93)),
+                (caps[1], volt(-20.04)),
+                (caps[2], volt(-48.9)),
+                (caps[3], volt(-28.42)),
+                (caps[4], volt(-33.78)),
+                (caps[5], volt(3.562)),
+            ],
+            &[
+                (coils[0], amp(-1.946)),
+                (coils[1], amp(0.)),
+                (coils[2], amp(-1.501)),
+            ],
+        )
+        .unwrap();
+    let count = conforms(&circuit, &list, start, &[], 20e-6);
     assert!(count > 25, "{count}");
 }

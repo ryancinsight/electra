@@ -11,7 +11,7 @@ pub mod magnetics;
 
 pub use capacitor::{
     CapacitorError, CapacitorSpec, CapacitorTechnology, RealCapacitor, Supercapacitor,
-    SupercapacitorKind, SupercapacitorSpec,
+    SupercapacitorKind, SupercapacitorSpec, ThermalResistance,
 };
 pub use magnetics::{
     BalunTopology, ChokeSpec, CommonModeChoke, FerriteBead, FerriteBeadSpec, MagneticsError,

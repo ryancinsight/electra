@@ -1,20 +1,23 @@
 //! Regression tests for Bug Hunt Round 5 findings in `electra-circuit` (#343–#344).
 
+use aequitas::systems::si::quantities::{Power, ThermodynamicTemperature};
 use electra_circuit::optimize::{
     DesignVariable, OptimizeError, RatingLimits, SizingOptions, adjoint_dc_sensitivities,
     optimize_sizing,
 };
-use electra_circuit::{BehavioralExpr, CrossingEdge, MeasureKind, parse_nonlinear};
+use electra_circuit::{
+    BehavioralExpr, CrossingEdge, ElectricCurrent, ElectricPotential, MeasureKind, parse_nonlinear,
+};
 
 /// R5-8 (#343): `RatingLimits::check` and `DeratingCheck::max_utilization` must never swallow
 /// `NaN` stress inputs or limits.
 #[test]
 fn r5_8_rating_limits_and_max_utilization_propagate_nan() {
     let limits = RatingLimits {
-        v_max: 50.0,
-        i_max: 2.0,
-        p_max: 1.0,
-        t_max_k: 400.0,
+        v_max: ElectricPotential::from_base(50.0),
+        i_max: ElectricCurrent::from_base(2.0),
+        p_max: Power::from_base(1.0),
+        t_max: ThermodynamicTemperature::from_base(400.0),
         derating: 0.8,
     };
 
@@ -24,7 +27,12 @@ fn r5_8_rating_limits_and_max_utilization_propagate_nan() {
         (5.0, 0.1, f64::NAN, 300.0),
         (5.0, 0.1, 0.1, f64::NAN),
     ] {
-        let chk = limits.check(v, i, p, t);
+        let chk = limits.check(
+            ElectricPotential::from_base(v),
+            ElectricCurrent::from_base(i),
+            Power::from_base(p),
+            ThermodynamicTemperature::from_base(t),
+        );
         assert!(
             !chk.is_within_limits(),
             "NaN stress ({v}, {i}, {p}, {t}) must NOT report is_within_limits == true"
@@ -39,7 +47,12 @@ fn r5_8_rating_limits_and_max_utilization_propagate_nan() {
         derating: f64::NAN,
         ..limits
     };
-    let chk_bad = bad_limits.check(5.0, 0.1, 0.1, 300.0);
+    let chk_bad = bad_limits.check(
+        ElectricPotential::from_base(5.0),
+        ElectricCurrent::from_base(0.1),
+        Power::from_base(0.1),
+        ThermodynamicTemperature::from_base(300.0),
+    );
     assert!(!chk_bad.is_within_limits());
     assert!(chk_bad.max_utilization().is_nan());
 }

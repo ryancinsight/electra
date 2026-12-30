@@ -1,6 +1,6 @@
 //! Follow a switched circuit through the events that it decides itself.
 use super::{
-    CircuitError, Element, Node, Phase, Switch, SwitchedCircuit,
+    CircuitError, CircuitState, Element, Node, Phase, Switch, SwitchedCircuit,
     netlist::Storage,
     phase::{Change, Guard, Sized, value},
 };
@@ -92,13 +92,13 @@ pub struct Interval<'a, const STATES: usize> {
     /// conduction share it.
     pub phase: Arc<Phase<'a, STATES>>,
     /// State at the start.
-    pub start: [f64; STATES],
+    pub start: CircuitState<STATES>,
     /// Length of the interval.
     pub duration: Time,
 }
 impl<const STATES: usize> Interval<'_, STATES> {
     /// State at `after` from the start of the interval.
-    pub fn state(&self, after: Time) -> Result<[f64; STATES], CircuitError> {
+    pub fn state(&self, after: Time) -> Result<CircuitState<STATES>, CircuitError> {
         self.phase.state(&self.start, after)
     }
     /// Energy that a part takes up during the interval, see [`Phase::energy`].
@@ -337,7 +337,7 @@ impl<const STATES: usize> std::fmt::Debug for SeenPhases<'_, STATES> {
 #[derive(Clone, Debug)]
 pub struct Run<'a, const STATES: usize> {
     circuit: &'a SwitchedCircuit<STATES>,
-    state: [f64; STATES],
+    pub(super) state: CircuitState<STATES>,
     /// Largest terms that added up in each state so far.
     pub(super) reach: [f64; STATES],
     /// Rounding error of each state: the largest so far.
@@ -375,7 +375,11 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Put every nonlinear capacitor and inductor of a pattern on the piece of its
     /// curve that holds at `state`. A run does so by itself; use it for a
     /// [`Self::phase`] of your own.
-    pub fn place(&self, conduction: &mut Conduction, state: &[f64; STATES]) {
+    pub fn place(&self, conduction: &mut Conduction, state: &CircuitState<STATES>) {
+        self.place_raw(conduction, &state.values);
+    }
+
+    pub(super) fn place_raw(&self, conduction: &mut Conduction, state: &[f64; STATES]) {
         let curves = self.parts.curved.iter().zip(&self.curves);
         for ((curved, axis), piece) in curves.zip(&mut conduction.pieces) {
             let x = axis.at(state);
@@ -388,7 +392,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     }
 
     /// Start a run from a state.
-    pub fn run(&self, state: [f64; STATES]) -> Result<Run<'_, STATES>, CircuitError> {
+    pub fn run(&self, state: CircuitState<STATES>) -> Result<Run<'_, STATES>, CircuitError> {
         let mut run = Run {
             circuit: self,
             state,
@@ -411,9 +415,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     pub fn advance(
         &self,
         gates: &Conduction,
-        state: [f64; STATES],
+        state: CircuitState<STATES>,
         duration: Time,
-    ) -> Result<[f64; STATES], CircuitError> {
+    ) -> Result<CircuitState<STATES>, CircuitError> {
         let mut run = self.run(state)?;
         run.advance(gates, duration, |_| {})?;
         Ok(run.state)
@@ -444,7 +448,7 @@ enum Fit {
 
 impl<'a, const STATES: usize> Run<'a, STATES> {
     /// Present state.
-    pub fn state(&self) -> &[f64; STATES] {
+    pub fn state(&self) -> &CircuitState<STATES> {
         &self.state
     }
 
@@ -462,15 +466,19 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     }
 
     /// Start again from a state.
-    pub fn restart(&mut self, state: [f64; STATES]) -> Result<(), CircuitError> {
+    pub fn restart(&mut self, state: CircuitState<STATES>) -> Result<(), CircuitError> {
+        self.restart_raw(state.values)
+    }
+
+    pub(super) fn restart_raw(&mut self, state: [f64; STATES]) -> Result<(), CircuitError> {
         if !state.iter().all(|v| v.is_finite()) {
             return Err(CircuitError::State);
         }
         // No state holds more than the stored energy, whose rounding error comes
         // with a state that was computed before.
-        let twice = 2. * self.circuit.stored_energy(&state).into_base();
+        let twice = 2. * self.circuit.stored_energy_raw(&state).into_base();
         let twice = twice.max(self.circuit.square(&state));
-        self.state = state;
+        self.state = CircuitState::from_raw(state);
         self.reach = self.largest(twice);
         self.noise = self.reach.map(|v| relative::<STATES>() * v);
         Ok(())
@@ -543,7 +551,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         phase.network.excess.iter().any(|(w, d)| {
             let size = weighted(w, &self.reach) + d.abs();
             let noise = weighted(w, &self.noise).clamp(LEFT * size, 10. * LEFT * size);
-            value(w, *d, &self.state).abs() > noise.max(floor)
+            value(w, *d, &self.state.values).abs() > noise.max(floor)
         })
     }
 
@@ -552,8 +560,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
     /// windings at once, so the other terms are taken after that jump.
     fn fit(&self, phase: &Phase<'_, STATES>, slack: f64) -> Fit {
         let interrupted = self.interrupted(phase);
-        let change = phase.correction(&self.state);
-        let state = std::array::from_fn(|i| self.state[i] + change[i]);
+        let change = phase.correction(&self.state.values);
+        let state = std::array::from_fn(|i| self.state.values[i] + change[i]);
         let wrong = phase.guards().find(|guard| {
             if interrupted {
                 // The jump of the currents says nothing about the curves, and such a
@@ -562,9 +570,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                     return false;
                 }
                 let impulse = &guard.impulse;
-                let y = impulse.at(&self.state);
+                let y = impulse.at(&self.state.values);
                 let noise = weighted(&impulse.weight, &self.noise)
-                    + relative::<STATES>() * impulse.terms(&self.state);
+                    + relative::<STATES>() * impulse.terms(&self.state.values);
                 if y.abs() > noise {
                     return y > 0.;
                 }
@@ -684,7 +692,9 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                         none = false;
                         let worst = phase
                             .guards()
-                            .map(|g| g.output.at(&self.state) / g.output.terms(&self.state))
+                            .map(|g| {
+                                g.output.at(&self.state.values) / g.output.terms(&self.state.values)
+                            })
                             .fold(0., f64::max);
                         if worst <= FLOOR * relative::<STATES>() {
                             let drifts = !matches!(self.fit(&phase, FLOOR), Fit::Good);
@@ -740,7 +750,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         stop: Option<Level>,
         each: &mut impl FnMut(Interval<'a, STATES>, End<STATES>, Option<&StateMap<STATES>>),
     ) -> Result<(Time, bool), CircuitError> {
-        self.circuit.place(conduction, &self.state);
+        self.circuit.place_raw(conduction, &self.state.values);
         let mut left = duration;
         // Side of the stop level, zero until the output leaves it.
         let mut side = 0.;
@@ -750,8 +760,8 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
         let pieces: usize = self.circuit.parts.curved.iter().map(|c| c.law.len()).sum();
         for _ in 0..MAX_EVENTS * (pieces as u64).max(1) {
             let phase = self.settle(conduction)?;
-            let change = phase.correction(&self.state);
-            let start: [f64; STATES] = std::array::from_fn(|i| self.state[i] + change[i]);
+            let change = phase.correction(&self.state.values);
+            let start: [f64; STATES] = std::array::from_fn(|i| self.state.values[i] + change[i]);
             let mode = phase.mode();
             let metric = &phase.stored.metric;
             let ladder = phase.flow.ladder(mode, left)?;
@@ -807,12 +817,12 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
                 self.reach[i] = self.reach[i].max(terms);
                 self.noise[i] = self.noise[i].max(relative * terms);
             }
-            self.state = phase.flow.state(mode, &start, time)?;
+            self.state = CircuitState::from_raw(phase.flow.state(mode, &start, time)?);
             left = Time::from_base((left - time).into_base().max(0.));
             if let (Some((output, _)), false) = (&level, stopped) {
-                let y = output.at(&self.state);
+                let y = output.at(&self.state.values);
                 let noise = weighted(&output.weight, &self.noise)
-                    + 4. * relative * output.terms(&self.state);
+                    + 4. * relative * output.terms(&self.state.values);
                 if y.abs() > noise {
                     side = y.signum();
                 } else if side != 0. && first.is_some() {
@@ -832,7 +842,7 @@ impl<'a, const STATES: usize> Run<'a, STATES> {
             };
             let interval = Interval {
                 phase: phase.clone(),
-                start,
+                start: CircuitState::from_raw(start),
                 duration: time,
             };
             each(interval, end, map);

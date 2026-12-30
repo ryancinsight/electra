@@ -170,7 +170,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     pub fn closings(
         &self,
         gates: &Timeline,
-        start: [f64; STATES],
+        start: crate::transient::circuit::CircuitState<STATES>,
         drift: Drift,
     ) -> Result<Vec<Closing>, CircuitError> {
         let (fixed, share) = (drift.edge.into_base(), drift.ring);
@@ -326,7 +326,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         steps: &[(Vec<Switch>, Time)],
         first: usize,
         periodic: bool,
-        state: [f64; STATES],
+        state: crate::transient::circuit::CircuitState<STATES>,
     ) -> Result<Closing, CircuitError> {
         let ends = self.parts.nodes_of(edge.switch);
         let ends = [ends.ok_or(CircuitError::Connection)?];

@@ -19,9 +19,32 @@ R2 out 0 1k
 ";
     let parsed = parse_nonlinear(div_deck).unwrap();
     let tf = parsed.run_tf(parsed.options()).unwrap();
-    assert!((tf.transfer_function - 0.25).abs() < 1e-12);
+    assert!((tf.transfer_function.voltage_gain().unwrap().into_base() - 0.25).abs() < 1e-12);
+    assert!(tf.transfer_function.transimpedance().is_none());
     assert!((tf.input_resistance.into_base() - 4000.0).abs() < 1e-9);
     assert!((tf.output_resistance.into_base() - 750.0).abs() < 1e-9);
+
+    // 1b. Transimpedance .TF (V(out) / I1 = 1 kOhm).
+    let transz_deck = "\
+* Transimpedance .TF
+I1 0 out 1m
+R1 out 0 1k
+.tf V(out) I1
+.end
+";
+    let parsed_tz = parse_nonlinear(transz_deck).unwrap();
+    let tf_tz = parsed_tz.run_tf(parsed_tz.options()).unwrap();
+    assert!(
+        (tf_tz
+            .transfer_function
+            .transimpedance()
+            .unwrap()
+            .into_base()
+            - 1000.0)
+            .abs()
+            < 1e-9
+    );
+    assert!(tf_tz.transfer_function.voltage_gain().is_none());
 
     // 2. Current-source input with ideal Norton open-circuit output and loaded current divider.
     let cur_ideal = "\
@@ -34,7 +57,7 @@ Vsense mid 0 0
 ";
     let parsed_ci = parse_nonlinear(cur_ideal).unwrap();
     let tf_ci = parsed_ci.run_tf(parsed_ci.options()).unwrap();
-    assert!((tf_ci.transfer_function - 1.0).abs() < 1e-12);
+    assert!((tf_ci.transfer_function.current_gain().unwrap().into_base() - 1.0).abs() < 1e-12);
     assert!((tf_ci.input_resistance.into_base() - 1000.0).abs() < 1e-9);
     assert!(
         tf_ci.output_resistance.into_base().is_infinite()
@@ -54,7 +77,7 @@ Vsense mid 0 0
     let parsed_c = parse_nonlinear(cur_deck).unwrap();
     let tf_c = parsed_c.run_tf(parsed_c.options()).unwrap();
     // Current splits between Rshunt=2k and R1=1k => I(Vsense)/I1 = 2/3, Rin = 2k||1k = 2000/3, Rout = 2k+1k = 3000.
-    assert!((tf_c.transfer_function - 2.0 / 3.0).abs() < 1e-12);
+    assert!((tf_c.transfer_function.current_gain().unwrap().into_base() - 2.0 / 3.0).abs() < 1e-12);
     assert!((tf_c.input_resistance.into_base() - 2000.0 / 3.0).abs() < 1e-9);
     assert!((tf_c.output_resistance.into_base() - 3000.0).abs() < 1e-9);
 
@@ -104,11 +127,10 @@ Q1 col base 0 QNPN
         .1
         .into_base();
     let fd_rin = (2.0 * h) / (i_in_p - i_in_m);
+    let bjt_gain = tf_bjt.transfer_function.voltage_gain().unwrap().into_base();
     assert!(
-        (tf_bjt.transfer_function - fd_gain).abs() / fd_gain.abs() < 1e-5,
-        "BJT .TF gain {} vs FD {}",
-        tf_bjt.transfer_function,
-        fd_gain
+        (bjt_gain - fd_gain).abs() / fd_gain.abs() < 1e-5,
+        "BJT .TF gain {bjt_gain} vs FD {fd_gain}"
     );
     assert!(
         (tf_bjt.input_resistance.into_base() - fd_rin).abs() / fd_rin.abs() < 1e-5,
@@ -117,7 +139,7 @@ Q1 col base 0 QNPN
         fd_rin
     );
     assert!(
-        tf_bjt.transfer_function < -10.0,
+        bjt_gain < -10.0,
         "CE stage should invert with substantial gain"
     );
     assert!(
@@ -248,12 +270,12 @@ Rload out 0 1k
     let pts = parsed.run_disto(parsed.options()).unwrap();
     assert_eq!(pts.len(), 1);
     let p = &pts[0];
-    assert!((p.fundamental_node("out").unwrap().re - 0.5).abs() < 1e-9);
-    assert!((p.hd2_node("out").unwrap().re - 0.025).abs() < 1e-7);
-    assert!((p.hd3_node("out").unwrap().re - 0.0125).abs() < 1e-6);
-    assert!((p.sim2_node("out").unwrap().re - 0.05).abs() < 1e-7);
-    assert!((p.dim2_node("out").unwrap().re - 0.05).abs() < 1e-7);
-    assert!((p.dim3_node("out").unwrap().re - 0.0375).abs() < 1e-6);
+    assert!((p.fundamental_node("out").unwrap().into_base().re - 0.5).abs() < 1e-9);
+    assert!((p.hd2_node("out").unwrap().into_base().re - 0.025).abs() < 1e-7);
+    assert!((p.hd3_node("out").unwrap().into_base().re - 0.0125).abs() < 1e-6);
+    assert!((p.sim2_node("out").unwrap().into_base().re - 0.05).abs() < 1e-7);
+    assert!((p.dim2_node("out").unwrap().into_base().re - 0.05).abs() < 1e-7);
+    assert!((p.dim3_node("out").unwrap().into_base().re - 0.0375).abs() < 1e-6);
 
     // 2. Real nonlinear diode + resistor + junction-capacitance circuit:
     //    Cross-check Volterra .DISTO (HD2, HD3, SIM2, DIM2, DIM3) against small-amplitude
@@ -294,9 +316,9 @@ D1 out 0 DMOD
     let hb_h2 = hb.harmonic("out", 2).unwrap().into_base();
     let hb_h3 = hb.harmonic("out", 3).unwrap().into_base();
 
-    let d_h1 = dp.fundamental_node("out").unwrap();
-    let d_h2 = dp.hd2_node("out").unwrap();
-    let d_h3 = dp.hd3_node("out").unwrap();
+    let d_h1 = dp.fundamental_node("out").unwrap().into_base();
+    let d_h2 = dp.hd2_node("out").unwrap().into_base();
+    let d_h3 = dp.hd3_node("out").unwrap().into_base();
 
     assert!(
         (d_h1.norm() - hb_h1.norm()).abs() / hb_h1.norm() < 5e-3,
@@ -334,8 +356,8 @@ D1 out 0 DMOD
         .unwrap();
     let hb_sim2 = tt.tone("out", 1, 1).unwrap().into_base();
     let hb_dim3 = tt.tone("out", 2, -1).unwrap().into_base();
-    let d_sim2 = dp.sim2_node("out").unwrap();
-    let d_dim3 = dp.dim3_node("out").unwrap();
+    let d_sim2 = dp.sim2_node("out").unwrap().into_base();
+    let d_dim3 = dp.dim3_node("out").unwrap().into_base();
 
     assert!(
         (d_sim2.norm() - hb_sim2.norm()).abs() / hb_sim2.norm() < 5e-3,
@@ -367,7 +389,7 @@ disto lin 1 1k 1k
 ";
     let parsed = parse_nonlinear(deck).unwrap();
     let tf = parsed.run_tf(parsed.options()).unwrap();
-    assert!((tf.transfer_function - 0.5).abs() < 1e-12);
+    assert!((tf.transfer_function.voltage_gain().unwrap().into_base() - 0.5).abs() < 1e-12);
     assert!(matches!(
         parsed.run_sens(parsed.options()).unwrap(),
         SensitivityResult::Dc(_)
@@ -375,8 +397,8 @@ disto lin 1 1k 1k
     let disto = parsed.run_disto(parsed.options()).unwrap();
     assert_eq!(disto.len(), 1);
     // Purely linear circuit has zero harmonic distortion!
-    assert!(disto[0].hd2_node("out").unwrap().norm() < 1e-12);
-    assert!(disto[0].hd3_node("out").unwrap().norm() < 1e-12);
+    assert!(disto[0].hd2_node("out").unwrap().into_base().norm() < 1e-12);
+    assert!(disto[0].hd3_node("out").unwrap().into_base().norm() < 1e-12);
 
     // Invalid f2overf1 == 1.0 or == 2.0 must fail cleanly.
     assert!(parse_nonlinear("V1 in 0 AC 1\nR1 in 0 1k\n.disto lin 1 1k 1k 1.0\n.end\n").is_err());
@@ -424,13 +446,13 @@ R1 out 0 1k
     for (label, d_val, hb_val, tol) in [
         (
             "HD2",
-            d_sd.hd2_node("out").unwrap(),
+            d_sd.hd2_node("out").unwrap().into_base(),
             hb_sd.harmonic("out", 2).unwrap().into_base(),
             1e-2,
         ),
         (
             "HD3",
-            d_sd.hd3_node("out").unwrap(),
+            d_sd.hd3_node("out").unwrap().into_base(),
             hb_sd.harmonic("out", 3).unwrap().into_base(),
             2e-2,
         ),
@@ -475,9 +497,9 @@ Q1 c b e QN
             parsed_bjt.options(),
         )
         .unwrap();
-    let d_c2 = d_bjt.hd2_node("c").unwrap();
+    let d_c2 = d_bjt.hd2_node("c").unwrap().into_base();
     let hb_c2 = hb_bjt.harmonic("c", 2).unwrap().into_base();
-    let d_c3 = d_bjt.hd3_node("c").unwrap();
+    let d_c3 = d_bjt.hd3_node("c").unwrap().into_base();
     let hb_c3 = hb_bjt.harmonic("c", 3).unwrap().into_base();
     assert!(
         (d_c2 - hb_c2).norm() / hb_c2.norm() < 1e-2,
@@ -512,10 +534,10 @@ D1 out 0 DMOD
         .unwrap()
         .run_disto(Default::default())
         .unwrap()[0];
-    let hd2_ratio = (d_1uv.hd2_node("out").unwrap().norm() / a_uv.powi(2))
-        / d_1v.hd2_node("out").unwrap().norm();
-    let hd3_ratio = (d_1uv.hd3_node("out").unwrap().norm() / a_uv.powi(3))
-        / d_1v.hd3_node("out").unwrap().norm();
+    let hd2_ratio = (d_1uv.hd2_node("out").unwrap().into_base().norm() / a_uv.powi(2))
+        / d_1v.hd2_node("out").unwrap().into_base().norm();
+    let hd3_ratio = (d_1uv.hd3_node("out").unwrap().into_base().norm() / a_uv.powi(3))
+        / d_1v.hd3_node("out").unwrap().into_base().norm();
     assert!((hd2_ratio - 1.0).abs() < 1e-6, "1uV HD2 ratio {hd2_ratio}");
     assert!((hd3_ratio - 1.0).abs() < 1e-5, "1uV HD3 ratio {hd3_ratio}");
 
@@ -550,13 +572,13 @@ D1 out 0 DMOD
             p_hf.options(),
         )
         .unwrap();
-    let d_dim2 = d_hf.dim2_node("out").unwrap();
+    let d_dim2 = d_hf.dim2_node("out").unwrap().into_base();
     let hb_dim2 = tt_hf.tone("out", -1, 1).unwrap().into_base();
     assert!(
         (d_dim2 - hb_dim2).norm() / hb_dim2.norm() < 2e-2,
         "f2 > f1 reactive DIM2 complex mismatch: disto={d_dim2:?} vs hb={hb_dim2:?}"
     );
-    let d_dim3 = d_hf.dim3_node("out").unwrap();
+    let d_dim3 = d_hf.dim3_node("out").unwrap().into_base();
     let hb_dim3 = tt_hf.tone("out", 2, -1).unwrap().into_base();
     assert!(
         (d_dim3 - hb_dim3).norm() / hb_dim3.norm() < 3e-2,
@@ -581,9 +603,9 @@ Rload out 0 1k
     // HD2 = 0.5 * a2 * A1^2 * R = 0.5 * 2e-4 * 0.25 * 1000 = 0.025 + 0j
     // SIM2 = a2 * V1 * V2 * R = 2e-4 * 0.5 * (0.25j) * 1000 = 0 + 0.025j
     // DIM2 = a2 * V1 * V2* * R = 2e-4 * 0.5 * (-0.25j) * 1000 = 0 - 0.025j
-    let hd2 = d_df.hd2_node("out").unwrap();
-    let sim2 = d_df.sim2_node("out").unwrap();
-    let dim2 = d_df.dim2_node("out").unwrap();
+    let hd2 = d_df.hd2_node("out").unwrap().into_base();
+    let sim2 = d_df.sim2_node("out").unwrap().into_base();
+    let dim2 = d_df.dim2_node("out").unwrap().into_base();
     assert!((hd2.re - 0.025).abs() < 1e-7 && hd2.im.abs() < 1e-9);
     assert!(sim2.re.abs() < 1e-9 && (sim2.im - 0.025).abs() < 1e-7);
     assert!(dim2.re.abs() < 1e-9 && (dim2.im + 0.025).abs() < 1e-7);
@@ -601,7 +623,16 @@ Rload out 0 1k
     let p_btf = parse_nonlinear(b_tf_deck).unwrap();
     let tf_b = p_btf.run_tf(p_btf.options()).unwrap();
     // V(out) = 3*V1, current out of B1+ is 3*V1/1k => I(B1) = -3*V1/1k => dI(B1)/dV1 = -3e-3 S, Rout = 1k.
-    assert!((tf_b.transfer_function + 3e-3).abs() < 1e-12);
+    assert!(
+        (tf_b
+            .transfer_function
+            .transadmittance()
+            .unwrap()
+            .into_base()
+            + 3e-3)
+            .abs()
+            < 1e-12
+    );
     assert!((tf_b.output_resistance.into_base() - 1000.0).abs() < 1e-9);
     let SensitivityResult::Dc(sens_b) = p_btf.run_sens(p_btf.options()).unwrap() else {
         panic!("expected DC sens");

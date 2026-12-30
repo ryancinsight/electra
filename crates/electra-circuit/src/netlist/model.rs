@@ -3,7 +3,10 @@
 //! A parameter is either used, or known to have no part in any analysis here, or refused by
 //! name. A parameter that only stores charge is refused by the analyses that need it.
 use super::expr::Params;
-use crate::analysis::mna::nonlinear::LossyLineSpec;
+use crate::analysis::mna::nonlinear::{
+    CapacitancePerLength, ConductancePerLength, InductancePerLength, LossyLineSpec,
+    ResistancePerLength,
+};
 use crate::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
     EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
@@ -926,6 +929,13 @@ impl Card {
         let model_len = self.fields.find(&["len"])?;
         let len = inst_len.or(model_len).unwrap_or(1.0);
         self.finish()?;
-        LossyLineSpec::new(r, l, g, c, len).map_err(|e| e.to_string())
+        LossyLineSpec::new(
+            ResistancePerLength::from_base(r),
+            InductancePerLength::from_base(l),
+            ConductancePerLength::from_base(g),
+            CapacitancePerLength::from_base(c),
+            Length::from_base(len),
+        )
+        .map_err(|e| e.to_string())
     }
 }

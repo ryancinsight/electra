@@ -1,6 +1,7 @@
 mod aperture;
 mod attribute;
 use super::{FabricationError, Point, Segment, invalid, snapshot::Names};
+use crate::geom::Nm;
 use std::{borrow::Cow, path::Path, sync::Arc};
 
 /// Counts and physical role recovered from one Gerber file.
@@ -14,8 +15,8 @@ pub struct GerberSummary {
     pub feature_count: usize,
     /// Linear profile segments.
     pub profile_segment_count: usize,
-    /// Coordinate grid declared by format 4.6, in nanometres.
-    pub grid_nm: i64,
+    /// Coordinate grid declared by format 4.6.
+    pub grid_nm: Nm,
 }
 
 /// Independently inspect one metric Gerber X2 copper or profile file.
@@ -36,7 +37,7 @@ fn summarize(layer: GerberLayer) -> GerberSummary {
         pad_count: layer.pads.len(),
         feature_count: layer.features.len(),
         profile_segment_count: layer.profile_segments.len(),
-        grid_nm: 1,
+        grid_nm: Nm(1),
     }
 }
 
