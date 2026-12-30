@@ -732,9 +732,8 @@ impl Igbt {
         let vc = vce.into_base();
         let (v_ov, _) = smooth_pos(vg - self.0.threshold.into_base(), 0.15);
         let (vc_fwd, _) = smooth_pos(vc - self.0.knee_voltage.into_base(), 0.10);
-        let i_mos = self.0.mos_gain.into_base()
-            * v_ov
-            * (vc_fwd / (1.0 + self.0.drift_resistance.into_base() * v_ov));
+        let g_mos = self.0.mos_gain.into_base() * v_ov;
+        let i_mos = g_mos * (vc_fwd / (1.0 + self.0.drift_resistance.into_base() * g_mos));
         let mut ic = i_mos / (1.0 - self.0.alpha_pnp.into_base());
         if self.0.architecture == IgbtArchitecture::ReverseConducting {
             let (v_rev, _) = smooth_pos(-vc - 0.7, 0.08);
@@ -764,7 +763,7 @@ impl Igbt {
             "0.5 * (({vce} - {vbi:.17e}) + sqrt(({vce} - {vbi:.17e}) * ({vce} - {vbi:.17e}) + 0.01))"
         );
         let mut expr_str = format!(
-            "{gain_mult:.17e} * {beta:.17e} * ({vov}) * ({vcf}) / (1 + {rd:.17e} * ({vov}))"
+            "{gain_mult:.17e} * {beta:.17e} * ({vov}) * ({vcf}) / (1 + {rd:.17e} * {beta:.17e} * ({vov}))"
         );
         if self.0.architecture == IgbtArchitecture::ReverseConducting {
             let vrev = format!(

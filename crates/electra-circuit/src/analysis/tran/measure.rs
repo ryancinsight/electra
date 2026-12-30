@@ -534,23 +534,33 @@ fn find_crossing(
     for sample in &samples[1..] {
         let curr_t = sample.time.into_base();
         let curr_y = spec.signal.eval(sample, measure)?;
-        if curr_t > prev_t && curr_t >= t_min {
-            let (t0, y0) = if prev_t < t_min {
-                let frac = (t_min - prev_t) / (curr_t - prev_t);
-                (t_min, prev_y + (curr_y - prev_y) * frac)
-            } else {
-                (prev_t, prev_y)
-            };
-            let d0 = y0 - spec.target;
+        let eps = if t_min.is_finite() {
+            1e-12 * t_min.abs().max(curr_t.abs()).max(1e-30)
+        } else {
+            0.
+        };
+        if curr_t > prev_t && curr_t + eps >= t_min {
+            let d0 = prev_y - spec.target;
             let d1 = curr_y - spec.target;
             let hit = if want_rise && d0 < 0. && d1 >= 0. {
-                Some(t0 + (curr_t - t0) * (-d0 / (d1 - d0)))
+                Some(if d1 == 0. {
+                    curr_t
+                } else {
+                    prev_t + (curr_t - prev_t) * (-d0 / (d1 - d0))
+                })
             } else if want_fall && d0 > 0. && d1 <= 0. {
-                Some(t0 + (curr_t - t0) * (d0 / (d0 - d1)))
+                Some(if d1 == 0. {
+                    curr_t
+                } else {
+                    prev_t + (curr_t - prev_t) * (d0 / (d0 - d1))
+                })
             } else {
                 None
             };
-            if let Some(t_cross) = hit {
+            if let Some(t_cross) = hit
+                && t_cross + eps >= t_min
+            {
+                let t_cross = t_cross.max(t_min);
                 count += 1;
                 last_hit = Some(t_cross);
                 if nth == Some(count) {
@@ -684,31 +694,42 @@ fn windowed(
     })
 }
 
-/// Normalize whitespace around `=` and inside `V(a, b)` / `I(a)` tokens.
+/// Normalize whitespace around `=` and inside `V(a, b)` / `I(a)` / `{expr}` tokens.
 fn tokenize_meas(text: &str) -> Vec<String> {
-    let mut compact = String::with_capacity(text.len());
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
     let chars: Vec<char> = text.chars().collect();
-    let mut in_paren = false;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == '(' {
-            in_paren = true;
-            compact.push(c);
+        if c == '(' && brace_depth == 0 {
+            paren_depth += 1;
+            cur.push(c);
             i += 1;
             continue;
         }
-        if c == ')' {
-            in_paren = false;
-            compact.push(c);
+        if c == ')' && brace_depth == 0 {
+            paren_depth = paren_depth.saturating_sub(1);
+            cur.push(c);
             i += 1;
             continue;
         }
-        if c == '=' {
-            while compact.ends_with(' ') {
-                compact.pop();
-            }
-            compact.push('=');
+        if c == '{' {
+            brace_depth += 1;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '=' && paren_depth == 0 && brace_depth == 0 {
+            cur.push('=');
             i += 1;
             while i < chars.len() && chars[i].is_ascii_whitespace() {
                 i += 1;
@@ -716,16 +737,37 @@ fn tokenize_meas(text: &str) -> Vec<String> {
             continue;
         }
         if c.is_ascii_whitespace() {
-            if !in_paren && !compact.ends_with(' ') && !compact.ends_with('=') {
-                compact.push(' ');
+            if brace_depth > 0 {
+                cur.push(c);
+                i += 1;
+                continue;
             }
-            i += 1;
+            if paren_depth > 0 {
+                i += 1;
+                continue;
+            }
+            // Peek ahead: if the next non-whitespace char is `=`, attach it to `cur`.
+            let mut next = i;
+            while next < chars.len() && chars[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if next < chars.len() && chars[next] == '=' {
+                i = next;
+                continue;
+            }
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            i = next;
             continue;
         }
-        compact.push(c);
+        cur.push(c);
         i += 1;
     }
-    compact.split_whitespace().map(str::to_owned).collect()
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 fn parse_signal(token: &str) -> Result<TranSignal, String> {
@@ -783,7 +825,7 @@ fn parse_edge_count(kind: &str, raw: &str) -> Result<CrossingEdge, String> {
 
 fn parse_crossing_clause(
     tokens: &[String],
-    eval_number: &impl Fn(&str) -> Result<f64, String>,
+    eval_number: &impl Fn(&str, MeasureDim) -> Result<f64, String>,
     stop_on_targ: bool,
 ) -> Result<(CrossingSpec, usize), String> {
     let Some(first) = tokens.first() else {
@@ -791,10 +833,21 @@ fn parse_crossing_clause(
     };
     let mut idx = 1usize;
     let (signal, mut target) = if let Some((sig, rhs)) = first.split_once('=') {
-        let val = eval_number(rhs)?;
-        (parse_signal(sig)?, Some(val))
+        let signal = parse_signal(sig)?;
+        let dim = if signal.is_current() {
+            MeasureDim::Current
+        } else {
+            MeasureDim::Voltage
+        };
+        let val = eval_number(rhs, dim)?;
+        (signal, Some(val))
     } else {
         (parse_signal(first)?, None)
+    };
+    let sig_dim = if signal.is_current() {
+        MeasureDim::Current
+    } else {
+        MeasureDim::Voltage
     };
     let mut edge = CrossingEdge::Cross(1);
     let mut td = None;
@@ -807,11 +860,11 @@ fn parse_crossing_clause(
             return Err(format!("unexpected token '{tok}' in crossing clause"));
         };
         match key.to_ascii_lowercase().as_str() {
-            "val" => target = Some(eval_number(val)?),
+            "val" => target = Some(eval_number(val, sig_dim)?),
             "rise" => edge = parse_edge_count("rise", val)?,
             "fall" => edge = parse_edge_count("fall", val)?,
             "cross" => edge = parse_edge_count("cross", val)?,
-            "td" => td = Some(Time::from_base(eval_number(val)?)),
+            "td" => td = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
             _ => return Err(format!("unsupported crossing qualifier '{key}'")),
         }
         idx += 1;
@@ -839,7 +892,7 @@ fn parse_crossing_clause(
 /// Parse the argument text after `.meas` / `.measure` (or `meas` / `measure` inside `.control`).
 pub(crate) fn parse_meas_tran(
     rest: &str,
-    eval_number: impl Fn(&str) -> Result<f64, String>,
+    eval_number: impl Fn(&str, MeasureDim) -> Result<f64, String>,
 ) -> Result<TranMeasure, String> {
     let tokens = tokenize_meas(rest);
     if tokens.len() < 3 {
@@ -889,8 +942,8 @@ pub(crate) fn parse_meas_tran(
                     return Err(format!("{name}: unexpected token '{tok}'"));
                 };
                 match key.to_ascii_lowercase().as_str() {
-                    "from" => from = Some(Time::from_base(eval_number(val)?)),
-                    "to" => to = Some(Time::from_base(eval_number(val)?)),
+                    "from" => from = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
+                    "to" => to = Some(Time::from_base(eval_number(val, MeasureDim::Time)?)),
                     _ => return Err(format!("{name}: unsupported window qualifier '{key}'")),
                 }
             }

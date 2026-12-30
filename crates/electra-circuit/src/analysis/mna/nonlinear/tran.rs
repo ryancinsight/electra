@@ -1046,10 +1046,15 @@ pub(super) fn run_with_ic(
         }
     };
     for part in &open.circuit.parts {
-        if matches!(
-            part.element,
-            Element::Voltage { .. } | Element::Controlled(_)
-        ) {
+        let constrains_voltage = match part.element {
+            Element::Voltage { .. } => true,
+            Element::Controlled(idx) => matches!(
+                open.circuit.controlled[idx],
+                Controlled::VoltageGain(..) | Controlled::Transresistance(..)
+            ),
+            _ => false,
+        };
+        if constrains_voltage {
             uf_union(&mut uf, part.positive, part.negative);
         }
     }

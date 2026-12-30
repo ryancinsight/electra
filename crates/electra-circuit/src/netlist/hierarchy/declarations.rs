@@ -1,14 +1,18 @@
 use super::{
     parameters::{
-        CompiledParam, RawParameter, compile_block_params, declare_raw, identifier,
-        parse_param_assignments,
+        CompiledParam, Operand, ParamInit, RawParameter, compile_block_params, declare_raw,
+        identifier, parse_param_assignments,
     },
     source::{Deck, Loc, Span},
 };
 use crate::{
     TranMeasure, TranSpec,
     names::Folded,
-    netlist::{FileError, control::Requests},
+    netlist::{
+        FileError,
+        control::{self, Requests},
+        value::{Dim, DimValue},
+    },
 };
 use std::collections::HashMap;
 
@@ -141,7 +145,31 @@ impl<'a> Definitions<'a> {
         d.tran = requests
             .transient()
             .map_err(|(span, message)| deck.error(span.at, message))?;
-        d.measures = requests.measures;
+        let root = &d.blocks[0];
+        let mut root_env = vec![
+            DimValue {
+                value: 0.0,
+                dim: Dim::DIMENSIONLESS,
+            };
+            root.params.len()
+        ];
+        for &idx in &root.eval_order {
+            root_env[idx] = match &root.params[idx].init {
+                ParamInit::Const(v) => *v,
+                ParamInit::Expr(expr) => expr
+                    .eval(&root_env)
+                    .map_err(|msg| deck.error(root.raw_params[idx].at, msg))?,
+            };
+        }
+        d.measures = control::parse_measures(
+            &requests.measures,
+            |span| deck.text(span),
+            |tok, unit| {
+                let op = Operand::bind_unit(tok, unit, &root.params)?;
+                Ok(op.eval_dim(&root_env)?.value)
+            },
+        )
+        .map_err(|(span, message)| deck.error(span.at, message))?;
         Ok(d)
     }
 }

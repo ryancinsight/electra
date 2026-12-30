@@ -1057,6 +1057,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// Terminal currents in the order in which the terminals were given.
     fn report(&mut self) {
         let (net, now) = (self.net, &self.now);
+        let linear_amperes = &self.point.linear.probes.amperes;
         let out = &mut self.point.currents;
         let mut set = |at: usize, currents: &[f64]| {
             for (to, &current) in out[at..].iter_mut().zip(currents) {
@@ -1083,7 +1084,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             set(d.at, &s.load.current);
         }
         for (d, s) in net.behaviorals.iter().zip(&now.behaviorals) {
-            set(d.at, &[s.current, -s.current]);
+            let current = match d.buffer_part {
+                Some(part) => linear_amperes[part].1.into_base(),
+                None => s.current,
+            };
+            set(d.at, &[current, -current]);
         }
     }
 }

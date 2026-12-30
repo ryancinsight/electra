@@ -276,7 +276,7 @@ pub fn synthesize_meander_sided(
         let nf = n as f64;
         let min_extra = nf * base_extra_per_lobe;
         let max_extra = nf * (base_extra_per_lobe + 2.0 * leg_max);
-        if extra_needed <= max_extra + 1.0 {
+        if extra_needed + 1.0 >= min_extra && extra_needed <= max_extra + 1.0 {
             let leg = ((extra_needed - min_extra) / (2.0 * nf)).clamp(0.0, leg_max);
             chosen = Some((n, leg));
             break;
@@ -830,7 +830,7 @@ pub fn synthesize_cpw_resonator(
     }
 
     let achieved = polyline_length_nm(&pts);
-    if (target_nm - achieved) > 100.0 {
+    if (target_nm - achieved).abs() > 100.0 {
         return Err(MeanderError::CannotFitLength);
     }
     Ok(SynthesizedMeander {
@@ -840,4 +840,45 @@ pub fn synthesize_cpw_resonator(
         achieved_length: length_from_nm(achieved),
         length_error: length_from_nm(achieved - target_nm),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meander_rejects_lobe_count_dead_zone_instead_of_overshooting() {
+        // Choose bend_radius = 1 mm, max_amplitude = 2.05 mm so `leg_max` is tiny (~0.05 mm),
+        // creating a dead zone between 1-lobe max_extra and 2-lobe min_extra.
+        let base_spec = MeanderSpec {
+            start: Point::new(Nm(0), Nm(0)),
+            end: Point::new(Nm::from_mm(20.0), Nm(0)),
+            target_length: Nm::from_mm(20.0).length(),
+            bend_radius: Nm::from_mm(1.0),
+            max_amplitude: Nm::from_mm(2.05),
+            lead_margin: Nm::from_mm(0.5),
+            bend_style: BendStyle::Circular,
+            chord_error: Nm(1_000),
+        };
+        // For Circular R=1mm: base_extra_per_lobe = 2*pi*1 - 4*1 ≈ 2.283 mm, 2*leg_max ≈ 0.1 mm.
+        // 1 lobe covers extra in [2.283, 2.383] mm; 2 lobes cover extra in [4.566, 4.766] mm.
+        // Target extra = 3.5 mm (total 23.5 mm) sits squarely inside the dead zone.
+        let dead_zone = MeanderSpec {
+            target_length: Nm::from_mm(23.5).length(),
+            ..base_spec
+        };
+        assert_eq!(
+            synthesize_meander(dead_zone).unwrap_err(),
+            MeanderError::CannotFitLength
+        );
+
+        // Meanwhile, target inside the 2-lobe band (extra = 4.65 mm -> total 24.65 mm) succeeds accurately.
+        let feasible = MeanderSpec {
+            target_length: Nm::from_mm(24.65).length(),
+            ..base_spec
+        };
+        let ok = synthesize_meander(feasible).expect("target inside 2-lobe band must fit");
+        assert_eq!(ok.lobes, 2);
+        assert!(ok.length_error.into_base().abs() < 1e-6);
+    }
 }

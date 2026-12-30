@@ -31,7 +31,9 @@ impl<M, const N: usize> Placed<M, N> {
     }
 }
 
-/// A placed behavioral current source `I(plus -> minus) = expr(V(controls))`.
+/// A placed behavioral source (`I(plus -> minus) = expr(V(controls))`, or the internal
+/// auxiliary current source backing a behavioral voltage source whose output branch is
+/// `buffer_part`).
 #[derive(Clone)]
 pub(super) struct PlacedBehavioral {
     pub plus: usize,
@@ -39,6 +41,8 @@ pub(super) struct PlacedBehavioral {
     pub controls: Vec<usize>,
     pub expr: BehavioralExpr,
     pub at: usize,
+    /// Part index of the unity-gain `{name}#buf` VCVS when backing `behavioral_voltage`.
+    pub buffer_part: Option<usize>,
 }
 
 /// Linear parts and devices, with `D` as the model of a diode and `P` as that of a power
@@ -449,6 +453,7 @@ impl<'m> NonlinearCircuit<'m> {
             controls,
             expr,
             at,
+            buffer_part: None,
         });
         Ok(())
     }
@@ -488,6 +493,7 @@ impl<'m> NonlinearCircuit<'m> {
             Dimensionless::from_base(1.),
         ));
         self.net.circuit.part_names.push(name, "#buf");
+        let buffer_part = self.net.circuit.parts.len();
         self.net.circuit.parts.push(Part {
             positive: plus,
             negative: minus,
@@ -501,6 +507,7 @@ impl<'m> NonlinearCircuit<'m> {
             controls,
             expr,
             at,
+            buffer_part: Some(buffer_part),
         });
         Ok(())
     }

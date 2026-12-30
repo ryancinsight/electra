@@ -1,16 +1,50 @@
 use super::{ParseError, number::magnitude, value::Unit};
 use crate::{
-    Circuit, Element, LinearSweep, SweepError, SweepRange, TranMeasure, TranSpec,
+    Circuit, Element, LinearSweep, MeasureDim, SweepError, SweepRange, TranMeasure, TranSpec,
     analysis::sweep::SweepPlan, analysis::tran::parse_meas_tran,
 };
 use aequitas::Quantity;
+
+/// Map a `.meas tran` field dimension to its expected SI [`Unit`].
+pub(super) const fn measure_unit(dim: MeasureDim) -> Unit {
+    match dim {
+        MeasureDim::Time => Unit::Second,
+        MeasureDim::Voltage => Unit::Volt,
+        MeasureDim::Current => Unit::Ampere,
+    }
+}
+
+/// Parse deferred `.meas` / `meas` cards using a dimension-aware numeric evaluator.
+pub(super) fn parse_measures<'a, S: Copy>(
+    cards: &[S],
+    text: impl Fn(S) -> &'a str,
+    eval: impl Fn(&str, Unit) -> Result<f64, String>,
+) -> Result<Vec<TranMeasure>, (S, String)> {
+    let mut measures: Vec<TranMeasure> = Vec::with_capacity(cards.len());
+    for &at in cards {
+        let card = text(at);
+        let rest = card
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim());
+        let meas = parse_meas_tran(rest, |tok, dim| eval(tok, measure_unit(dim)))
+            .map_err(|msg| (at, msg))?;
+        if measures
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
+        {
+            return Err((at, format!("duplicate measurement name '{}'", meas.name)));
+        }
+        measures.push(meas);
+    }
+    Ok(measures)
+}
 
 /// Analyses that a deck asks for. `S` tells where a card stands.
 pub(super) struct Requests<S> {
     pub sweep: Option<S>,
     directive: Option<TranSpec>,
     command: Option<TranSpec>,
-    pub measures: Vec<TranMeasure>,
+    pub measures: Vec<S>,
     /// Last card of a `.control` block that has not ended.
     open: Option<S>,
 }
@@ -26,27 +60,6 @@ impl<S: Copy> Requests<S> {
         }
     }
 
-    fn push_measure(&mut self, rest: &str) -> Result<bool, String> {
-        let meas = parse_meas_tran(rest, |tok| {
-            magnitude(tok)
-                .or_else(|| {
-                    [Unit::Second, Unit::Volt, Unit::Ampere]
-                        .into_iter()
-                        .find_map(|u| u.number(tok).ok())
-                })
-                .ok_or_else(|| format!("invalid measurement numeric literal '{tok}'"))
-        })?;
-        if self
-            .measures
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&meas.name))
-        {
-            return Err(format!("duplicate measurement name '{}'", meas.name));
-        }
-        self.measures.push(meas);
-        Ok(true)
-    }
-
     /// Read a card that asks for an analysis or belongs to a `.control` block. Returns false
     /// for any other card.
     pub fn read(&mut self, card: &str, at: S) -> Result<bool, String> {
@@ -54,9 +67,6 @@ impl<S: Copy> Requests<S> {
         let word = words.next().unwrap_or("");
         let is = |name: &str| word.eq_ignore_ascii_case(name);
         let alone = words.clone().next().is_none();
-        let rest = card
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, r)| r.trim());
         let once = |fresh: bool, what: &str| {
             let error = || format!("duplicate {what}");
             fresh.then_some(true).ok_or_else(error)
@@ -75,7 +85,8 @@ impl<S: Copy> Requests<S> {
                 );
             }
             if is("meas") || is("measure") {
-                return self.push_measure(rest);
+                self.measures.push(at);
+                return Ok(true);
             }
             return Err(format!(
                 "unsupported control command '{word}': only tran and meas are supported"
@@ -89,7 +100,8 @@ impl<S: Copy> Requests<S> {
             return once(self.directive.replace(spec).is_none(), ".tran directive");
         }
         if is(".meas") || is(".measure") {
-            return self.push_measure(rest);
+            self.measures.push(at);
+            return Ok(true);
         }
         if !is(".op") && !is(".control") {
             return Ok(false);

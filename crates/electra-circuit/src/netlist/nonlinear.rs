@@ -1099,17 +1099,18 @@ impl NonlinearDeck {
             } else if request("options") || request("option") {
                 settings.read(rest, params).map_err(err)?;
             } else if request("meas") || request("measure") {
-                let meas = crate::analysis::tran::parse_meas_tran(rest, |tok| {
-                    params.eval_token(tok).or_else(|e| {
-                        [
-                            super::value::Unit::Second,
-                            super::value::Unit::Volt,
-                            super::value::Unit::Ampere,
-                        ]
-                        .into_iter()
-                        .find_map(|u| u.number(tok).ok())
-                        .ok_or(e)
-                    })
+                let meas = crate::analysis::tran::parse_meas_tran(rest, |tok, dim| {
+                    let unit = super::control::measure_unit(dim);
+                    if let Ok(Some(dim_val)) = super::value::DimValue::parse_labelled(tok) {
+                        return if dim_val.dim == unit.dim() {
+                            Ok(dim_val.value)
+                        } else {
+                            Err(format!("expected {}, got {}", unit.symbol(), dim_val.dim))
+                        };
+                    }
+                    params
+                        .eval_token(tok)
+                        .or_else(|e| unit.number(tok).map_err(|_| e))
                 })
                 .map_err(err)?;
                 if measures

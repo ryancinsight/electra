@@ -76,16 +76,62 @@ fn column_scale(rows: &Rows) -> Vec<f64> {
     shift.into_iter().map(power).collect()
 }
 
-/// Factor additive coefficients, given by row, and test that the rows are independent.
-pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent, MnaError> {
-    if stamps.entries().iter().any(|e| !e.value().is_finite()) {
-        return Err(MnaError::Arithmetic);
+/// Infinity-norm (Ruiz) power-of-two column equilibration.
+///
+/// Immune to ultra-small off-diagonal conductances (e.g. `1e-70 S` reverse-biased junctions
+/// beside `1 S` links) that can drag down geometric-mean column scales.
+fn column_scale_ruiz(rows: &Rows) -> Vec<f64> {
+    let entries = rows.entries().iter();
+    let logs: Vec<f64> = entries.map(|e| e.value().abs().log2()).collect();
+    let n = rows.len();
+    let mut row_shift = vec![0_f64; n];
+    let mut col_shift = vec![0_f64; n];
+    let mut col_max = vec![f64::NEG_INFINITY; n];
+    for _ in 0..SWEEPS {
+        let mut change = 0_f64;
+        let mut rest = &logs[..];
+        for (i, row) in rows.iter().enumerate() {
+            let sizes;
+            (sizes, rest) = rest.split_at(row.len());
+            let mut rmax = f64::NEG_INFINITY;
+            for (entry, &size) in row.iter().zip(sizes) {
+                rmax = rmax.max(size + col_shift[entry.index() as usize]);
+            }
+            if rmax.is_finite() {
+                let next = -rmax;
+                change = change.max((next - row_shift[i]).abs());
+                row_shift[i] = next;
+            }
+        }
+        col_max.fill(f64::NEG_INFINITY);
+        let mut rest = &logs[..];
+        for (i, row) in rows.iter().enumerate() {
+            let sizes;
+            (sizes, rest) = rest.split_at(row.len());
+            let rs = row_shift[i];
+            for (entry, &size) in row.iter().zip(sizes) {
+                let j = entry.index() as usize;
+                col_max[j] = col_max[j].max(size + rs);
+            }
+        }
+        for (cs, &cm) in col_shift.iter_mut().zip(&col_max) {
+            if cm.is_finite() {
+                let delta = -0.5 * (cm + *cs);
+                change = change.max(delta.abs());
+                *cs += delta;
+            }
+        }
+        if change < SETTLED {
+            break;
+        }
     }
-    // Scale the summed coefficients. A leak stamped beside a much larger link must not
-    // shift its column.
-    let mut rows = stamps.clone();
-    rows.merge();
-    let scale = column_scale(&rows);
+    let middle = col_shift.iter().sum::<f64>() / col_shift.len().max(1) as f64;
+    let power = |s: f64| 2_f64.powi((s - middle).round().clamp(-1000., 1000.) as i32);
+    col_shift.into_iter().map(power).collect()
+}
+
+fn verify_scaled(stamps: &Rows, merged: &Rows, scale: Vec<f64>) -> Result<Independent, MnaError> {
+    let mut rows = merged.clone();
     rows.scale(&scale);
     // Start each bound with the stamps, so that it covers their cancellation too.
     let size = |row: &[CompactEntry]| {
@@ -95,7 +141,6 @@ pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent,
         sizes.sum::<f64>()
     };
     let mut bound: Vec<f64> = stamps.iter().map(size).collect();
-    drop(stamps);
     let factors = eliminate(rows)?;
     let mut roundings = vec![ROUNDINGS; bound.len()];
     for (p, upper, lower) in factors.steps() {
@@ -118,6 +163,26 @@ pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent,
         Ok(Independent { factors, scale })
     } else {
         Err(MnaError::RankDeficient)
+    }
+}
+
+/// Factor additive coefficients, given by row, and test that the rows are independent.
+pub(in crate::analysis::mna) fn independent(stamps: Rows) -> Result<Independent, MnaError> {
+    if stamps.entries().iter().any(|e| !e.value().is_finite()) {
+        return Err(MnaError::Arithmetic);
+    }
+    // Scale the summed coefficients. A leak stamped beside a much larger link must not
+    // shift its column.
+    let mut merged = stamps.clone();
+    merged.merge();
+    let scale = column_scale(&merged);
+    match verify_scaled(&stamps, &merged, scale) {
+        Ok(ok) => Ok(ok),
+        Err(MnaError::RankDeficient) => {
+            let ruiz = column_scale_ruiz(&merged);
+            verify_scaled(&stamps, &merged, ruiz)
+        }
+        Err(other) => Err(other),
     }
 }
 

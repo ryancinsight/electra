@@ -84,7 +84,11 @@ impl<'a> SchottkyBipolar<'a> {
             [collector, base, emitter],
             self.transistor,
         )?;
-        circuit.diode(&format!("{name}_Ds"), [base, collector], self.clamp_diode)
+        let clamp_pins = match self.transistor.polarity() {
+            Polarity::N => [base, collector],
+            Polarity::P => [collector, base],
+        };
+        circuit.diode(&format!("{name}_Ds"), clamp_pins, self.clamp_diode)
     }
 }
 
@@ -176,7 +180,11 @@ impl<'a> Phototransistor<'a> {
         let i_ph = (self.responsivity_a_per_w * optical_power_w.max(0.0)).max(0.0);
         let expr =
             BehavioralExpr::parse(&format!("{i_ph:.17e}")).map_err(NonlinearError::Source)?;
-        circuit.behavioral_current(&format!("{name}_Bph"), [collector, &base], expr)?;
+        let ph_pins = match self.transistor.polarity() {
+            Polarity::N => [collector, base.as_str()],
+            Polarity::P => [base.as_str(), collector],
+        };
+        circuit.behavioral_current(&format!("{name}_Bph"), ph_pins, expr)?;
         circuit.bipolar(
             &format!("{name}_Q"),
             [collector, &base, emitter],

@@ -311,6 +311,17 @@ impl<'c, 'm> Study<'c, 'm> {
                 deviations.into_base() >= 0.1 && deviations.into_base().is_finite()
             }
         };
+        let sizes = half.iter().all(|h| h.is_finite() && *h >= 0.);
+        if !(sizes && spread_fits && half[0] < 1.) {
+            let label = parts
+                .first()
+                .map(|&p| names.get(p).to_owned())
+                .unwrap_or_default();
+            return Err(StudyError::Tolerance(label));
+        }
+        if parts.is_empty() {
+            return Ok(self);
+        }
         for &part in &parts {
             let is_reactive = matches!(
                 self.net.linear().parts[part].element,
@@ -323,8 +334,7 @@ impl<'c, 'm> Study<'c, 'm> {
             let others = self.factors.iter().filter(|f| f.parts.contains(&part));
             let whole = others.map(|f| f.half[0]).sum::<f64>() + half[0];
             let once = parts.iter().filter(|p| **p == part).count() == 1;
-            let sizes = half.iter().all(|h| h.is_finite() && *h >= 0.);
-            if !(sizes && once && spread_fits && whole < 1.) {
+            if !(once && whole < 1.) {
                 return Err(StudyError::Tolerance(names.get(part).to_owned()));
             }
         }

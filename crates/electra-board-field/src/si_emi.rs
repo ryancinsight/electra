@@ -340,6 +340,29 @@ fn polygon_area(poly: &[Point]) -> Area {
     (nm * nm) * (acc.unsigned_abs() as f64 / 2.0)
 }
 
+fn orient2d(a: Point, b: Point, c: Point) -> i128 {
+    (i128::from(b.x.0) - i128::from(a.x.0)) * (i128::from(c.y.0) - i128::from(a.y.0))
+        - (i128::from(b.y.0) - i128::from(a.y.0)) * (i128::from(c.x.0) - i128::from(a.x.0))
+}
+
+fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let o1 = orient2d(a, b, c);
+    let o2 = orient2d(a, b, d);
+    let o3 = orient2d(c, d, a);
+    let o4 = orient2d(c, d, b);
+    ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+}
+
+fn commutation_quad_area([p0, p1, p2, p3]: [Point; 4]) -> Area {
+    if segments_cross(p0, p1, p2, p3) {
+        polygon_area(&[p0, p2, p1, p3])
+    } else if segments_cross(p1, p2, p3, p0) {
+        polygon_area(&[p0, p1, p3, p2])
+    } else {
+        polygon_area(&[p0, p1, p2, p3])
+    }
+}
+
 fn pad_on_net(comp: &Component, lib: &[FootprintDef], net: NetId) -> Option<Point> {
     comp.placed_pads(lib)
         .find(|(_, _, n)| *n == Some(net))
@@ -376,7 +399,7 @@ pub fn commutation_loops(comps: &[Component], lib: &[FootprintDef]) -> Vec<Commu
         else {
             continue;
         };
-        let area = polygon_area(&[cap_a, ic_a, ic_b, cap_b]);
+        let area = commutation_quad_area([cap_a, ic_a, ic_b, cap_b]);
         loops.push(CommutationLoop {
             area,
             inductance: loop_inductance(area),
@@ -398,5 +421,84 @@ mod tests {
         triangle.reverse();
         assert_eq!(polygon_area(&triangle), area);
         assert_eq!(polygon_area(&triangle[..2]), Area::default());
+    }
+
+    #[test]
+    fn commutation_loop_handles_180_degree_rotated_decoupling_cap() {
+        use electra_board::board::LayerId;
+        use electra_board::place::{PadDef, Placement, Rot};
+
+        let pad = |x: i64| PadDef {
+            offset: Point::new(Nm(x), Nm(0)),
+            size: (Nm(500_000), Nm(500_000)),
+            layers: vec![LayerId(0)],
+            power_pin: true,
+        };
+        let lib = [
+            FootprintDef::new(
+                "IC",
+                (Nm(4_000_000), Nm(4_000_000)),
+                Role::ActiveIc,
+                vec![pad(-1_000_000), pad(1_000_000)],
+            ),
+            FootprintDef::new(
+                "CAP",
+                (Nm(2_000_000), Nm(1_000_000)),
+                Role::Decoupling,
+                vec![pad(-1_000_000), pad(1_000_000)],
+            ),
+        ];
+        let ic = Component {
+            refdes: "U1".into(),
+            fp: 0,
+            placement: Placement {
+                pos: Point::new(Nm(0), Nm(0)),
+                rot: Rot::R0,
+            },
+            nets: vec![Some(NetId(1)), Some(NetId(2))],
+            ..Component::default()
+        };
+        let cap_r0 = Component {
+            refdes: "C1".into(),
+            fp: 1,
+            placement: Placement {
+                pos: Point::new(Nm(0), Nm(5_000_000)),
+                rot: Rot::R0,
+            },
+            nets: vec![Some(NetId(1)), Some(NetId(2))],
+            assoc_ic: Some(0),
+            ..Component::default()
+        };
+        let cap_r180 = Component {
+            refdes: "C2".into(),
+            fp: 1,
+            placement: Placement {
+                pos: Point::new(Nm(0), Nm(5_000_000)),
+                rot: Rot::R180,
+            },
+            nets: vec![Some(NetId(1)), Some(NetId(2))],
+            assoc_ic: Some(0),
+            ..Component::default()
+        };
+        let cap_r180_offset = Component {
+            refdes: "C3".into(),
+            fp: 1,
+            placement: Placement {
+                pos: Point::new(Nm(1_500_000), Nm(5_000_000)),
+                rot: Rot::R180,
+            },
+            nets: vec![Some(NetId(1)), Some(NetId(2))],
+            assoc_ic: Some(0),
+            ..Component::default()
+        };
+
+        let loops = commutation_loops(&[ic, cap_r0, cap_r180, cap_r180_offset], &lib);
+        assert_eq!(loops.len(), 3);
+        assert!((loops[0].area.into_base() - 1e-5).abs() < 1e-12);
+        assert!((loops[1].area.into_base() - 1e-5).abs() < 1e-12);
+        assert!(loops[1].inductance.into_base() > 0.0);
+        assert_eq!(loops[1].inductance, loops[0].inductance);
+        assert!((loops[2].area.into_base() - 1e-5).abs() < 1e-12);
+        assert!(loops[2].inductance.into_base() > 0.0);
     }
 }

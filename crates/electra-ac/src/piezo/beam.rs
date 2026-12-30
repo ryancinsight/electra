@@ -167,6 +167,9 @@ impl Taper {
             Self::Uniform => 1.0,
             Self::Linear { tip_ratio } => 1.0 + (tip_ratio - 1.0) * s_bar,
             Self::Sampled(values) => {
+                if values.is_empty() {
+                    return 1.0;
+                }
                 if values.len() == 1 {
                     return values[0];
                 }
@@ -1027,4 +1030,26 @@ pub fn critical_axial_load(beam: &Bimorph, config: &SolverConfig) -> Result<Forc
         }
     }
     Err(BeamError::BucklingNotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taper_sampled_empty_does_not_panic() {
+        let empty = Taper::Sampled(Vec::new());
+        assert_eq!(empty.at(0.0), 1.0);
+        assert_eq!(empty.at(0.5), 1.0);
+        assert_eq!(empty.at(1.0), 1.0);
+        assert_eq!(empty.validate(), Err(BeamError::Taper));
+
+        let single = Taper::Sampled(vec![2.5]);
+        assert_eq!(single.at(0.5), 2.5);
+        assert_eq!(single.validate(), Err(BeamError::Taper));
+
+        let pair = Taper::Sampled(vec![1.0, 3.0]);
+        assert_eq!(pair.at(0.5), 2.0);
+        assert_eq!(pair.validate(), Ok(()));
+    }
 }

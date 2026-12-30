@@ -87,7 +87,23 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         circuit.sweep = Some(control::parse_card(&circuit, line, card)?);
     }
     circuit.tran = tran;
-    circuit.measures = requests.measures;
+    circuit.measures = control::parse_measures(
+        &requests.measures,
+        |(_, card)| card,
+        |tok, unit| {
+            if super::value::strip_outer_braces(tok).is_some() {
+                let expr = super::value::DimExpr::compile(tok, |name| {
+                    Err(format!("unknown local parameter {name}"))
+                })?;
+                let val = expr.eval(&[])?;
+                val.into_unit(unit)?;
+                Ok(val.value)
+            } else {
+                unit.number(tok)
+            }
+        },
+    )
+    .map_err(|((line, _), message)| ParseError::new(line, message))?;
     circuit.title = title.map(Into::into);
     Ok(circuit)
 }

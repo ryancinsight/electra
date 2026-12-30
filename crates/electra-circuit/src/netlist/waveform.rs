@@ -67,8 +67,9 @@ pub(crate) enum Piece {
         carrier_phase: f64,
         signal_phase: f64,
     },
-    /// Amplitude modulation from `delay`: `sa * (oc + sin(wm*u + pm)) * sin(wc*u + pc)`.
+    /// Amplitude modulation from `delay`: `dc_offset + sa * (oc + sin(wm*u + pm)) * sin(wc*u + pc)`.
     Am {
+        dc_offset: f64,
         amplitude: f64,
         offset: f64,
         mod_omega: f64,
@@ -136,6 +137,7 @@ impl Piece {
                         * (carrier_omega * t + carrier_phase + mod_index * mod_angle.sin()).sin()
             }
             Self::Am {
+                dc_offset,
                 amplitude,
                 offset,
                 mod_omega,
@@ -147,7 +149,7 @@ impl Piece {
                 let u = t - delay;
                 let m = offset + (mod_omega * u + mod_phase).sin();
                 let c = (carrier_omega * u + carrier_phase).sin();
-                amplitude * m * c
+                dc_offset + amplitude * m * c
             }
         }
     }
@@ -170,8 +172,11 @@ impl Piece {
                 offset, amplitude, ..
             } => offset.abs() + amplitude.abs(),
             Self::Am {
-                amplitude, offset, ..
-            } => amplitude.abs() * (offset.abs() + 1.),
+                dc_offset,
+                amplitude,
+                offset,
+                ..
+            } => dc_offset.abs() + amplitude.abs() * (offset.abs() + 1.),
         }
     }
 
@@ -227,6 +232,7 @@ impl Piece {
                 amplitude * carrier_arg.cos() * (carrier_omega + mod_index * signal_omega * mod_cos)
             }
             Self::Am {
+                dc_offset: _,
                 amplitude,
                 offset,
                 mod_omega,
@@ -316,6 +322,8 @@ pub(crate) enum Waveform {
     },
     /// `AM(sa oc fm fc [td [phasec [phasem]]])`, phases in degrees.
     Am {
+        /// Additive DC shift applied by tolerance perturbations (`0` for parsed SPICE `AM`).
+        dc_offset: f64,
         /// Carrier amplitude.
         amplitude: f64,
         /// Modulating offset.
@@ -450,6 +458,7 @@ impl Waveform {
                 signal_phase: *signal_phase,
             },
             Self::Am {
+                dc_offset,
                 amplitude,
                 offset: base,
                 mod_frequency,
@@ -458,6 +467,7 @@ impl Waveform {
                 carrier_phase,
                 mod_phase,
             } => Self::Am {
+                dc_offset: map(*dc_offset),
                 amplitude: amplitude * factor,
                 offset: *base,
                 mod_frequency: *mod_frequency,
@@ -659,6 +669,7 @@ impl Waveform {
         }
         let get = |i: usize| args.get(i).copied();
         Ok(Self::Am {
+            dc_offset: 0.,
             amplitude: args[0],
             offset: args[1],
             mod_frequency: args[2],
@@ -788,6 +799,7 @@ impl Waveform {
                 signal_phase: signal_phase.to_radians(),
             },
             Self::Am {
+                dc_offset,
                 amplitude,
                 offset,
                 mod_frequency,
@@ -798,6 +810,7 @@ impl Waveform {
             } => {
                 if past(t, delay) {
                     Piece::Am {
+                        dc_offset,
                         amplitude,
                         offset,
                         mod_omega: TAU * mod_frequency,
@@ -807,7 +820,7 @@ impl Waveform {
                         mod_phase: mod_phase.to_radians(),
                     }
                 } else {
-                    Piece::Constant(0.)
+                    Piece::Constant(dc_offset)
                 }
             }
             Self::Pwl { ref points } => {
