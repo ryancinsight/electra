@@ -35,7 +35,8 @@
 use super::measure::TranSignal;
 use super::solve::Transient;
 use crate::{
-    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Time,
+    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Instant,
+    Time,
 };
 use aequitas::systems::si::quantities::Power;
 use std::collections::HashMap;
@@ -598,7 +599,12 @@ impl StlPredicate {
     }
 }
 
-/// Relative time interval `[start, end]` (optionally unbounded above) for temporal operators.
+/// Relative duration interval `[start, end]` (optionally unbounded above) for STL temporal
+/// operators, measured as non-negative elapsed offsets from each evaluation instant `t_i`
+/// (selecting trace instants `t_j` with `t_i + start <= t_j <= t_i + end`).
+///
+/// Because these bounds are relative durations rather than absolute timestamps, they use
+/// `aequitas` [`Time`] while trace timestamps use [`Instant`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimeInterval {
     start: Time,
@@ -902,20 +908,20 @@ fn window_indices(times: &[f64], i: usize, interval: TimeInterval) -> std::ops::
 /// uniform physical dimension per channel, and finite samples throughout.
 #[derive(Clone, Debug)]
 pub struct StlTrace {
-    times: Vec<Time>,
+    times: Vec<Instant>,
     times_s: Vec<f64>,
     channels: HashMap<String, (SignalDim, Vec<f64>)>,
 }
 
 impl StlTrace {
-    /// Construct an empty-channel trace validated for strictly monotonic finite timestamps.
-    pub fn new(times: Vec<Time>) -> Result<Self, StlError> {
+    /// Construct an empty-channel trace validated for strictly monotonic timestamps.
+    pub fn new(times: Vec<Instant>) -> Result<Self, StlError> {
         if times.is_empty() {
             return Err(StlError::EmptyTrace);
         }
         let mut times_s = Vec::with_capacity(times.len());
         for (idx, t) in times.iter().enumerate() {
-            let s = t.into_base();
+            let s = t.into_time().into_base();
             if !s.is_finite() {
                 return Err(StlError::NonFinite {
                     context: format!("STL trace timestamp at index {idx}"),
@@ -1017,7 +1023,13 @@ impl StlTrace {
     /// Registers every non-ground node voltage as `"V(<node>)"` and every voltage-defined branch
     /// current as `"I(<part>)"`.
     pub fn from_transient(transient: &Transient) -> Result<Self, StlError> {
-        let times: Vec<Time> = transient.samples.iter().map(|s| s.time).collect();
+        let mut times = Vec::with_capacity(transient.samples.len());
+        for (idx, sample) in transient.samples.iter().enumerate() {
+            let instant = Instant::new(sample.time).map_err(|_| StlError::NonFinite {
+                context: format!("STL trace timestamp at index {idx}"),
+            })?;
+            times.push(instant);
+        }
         let mut trace = Self::new(times)?;
         let Some(first) = transient.samples.first() else {
             return Err(StlError::EmptyTrace);
@@ -1055,7 +1067,7 @@ impl StlTrace {
 
     /// Strictly increasing timestamps of the trace.
     #[must_use]
-    pub fn times(&self) -> &[Time] {
+    pub fn times(&self) -> &[Instant] {
         &self.times
     }
 }
@@ -1063,7 +1075,7 @@ impl StlTrace {
 /// Quantitative robustness result of evaluating an [`StlFormula`] over an [`StlTrace`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RobustnessReport {
-    times: Vec<Time>,
+    times: Vec<Instant>,
     series: Vec<f64>,
     dimension: Option<SignalDim>,
 }
@@ -1071,7 +1083,7 @@ pub struct RobustnessReport {
 impl RobustnessReport {
     /// Timestamps corresponding to each entry in [`Self::series`].
     #[must_use]
-    pub fn times(&self) -> &[Time] {
+    pub fn times(&self) -> &[Instant] {
         &self.times
     }
 

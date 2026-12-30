@@ -4,7 +4,7 @@
 //! [`MeasuredValue`]) are reused by tolerance studies (`Study::measure_time`,
 //! `Study::measure_voltage`, `Study::measure_current`).
 use super::solve::{TranSample, Transient};
-use crate::{ElectricCurrent, ElectricPotential, Time};
+use crate::{ElectricCurrent, ElectricPotential, Instant, Time};
 use std::error::Error;
 use std::fmt;
 
@@ -171,46 +171,46 @@ pub enum MeasureKind {
     Max {
         /// Signal to inspect.
         signal: TranSignal,
-        /// Optional window start time.
-        from: Option<Time>,
-        /// Optional window end time.
-        to: Option<Time>,
+        /// Optional window start instant.
+        from: Option<Instant>,
+        /// Optional window end instant.
+        to: Option<Instant>,
     },
     /// Minimum value of `signal` over `[from, to]`.
     Min {
         /// Signal to inspect.
         signal: TranSignal,
-        /// Optional window start time.
-        from: Option<Time>,
-        /// Optional window end time.
-        to: Option<Time>,
+        /// Optional window start instant.
+        from: Option<Instant>,
+        /// Optional window end instant.
+        to: Option<Instant>,
     },
     /// Peak-to-peak (`max - min`) of `signal` over `[from, to]`.
     Pp {
         /// Signal to inspect.
         signal: TranSignal,
-        /// Optional window start time.
-        from: Option<Time>,
-        /// Optional window end time.
-        to: Option<Time>,
+        /// Optional window start instant.
+        from: Option<Instant>,
+        /// Optional window end instant.
+        to: Option<Instant>,
     },
     /// Time-weighted trapezoidal average of `signal` over `[from, to]`.
     Avg {
         /// Signal to inspect.
         signal: TranSignal,
-        /// Optional window start time.
-        from: Option<Time>,
-        /// Optional window end time.
-        to: Option<Time>,
+        /// Optional window start instant.
+        from: Option<Instant>,
+        /// Optional window end instant.
+        to: Option<Instant>,
     },
     /// Time-weighted RMS of `signal` over `[from, to]`.
     Rms {
         /// Signal to inspect.
         signal: TranSignal,
-        /// Optional window start time.
-        from: Option<Time>,
-        /// Optional window end time.
-        to: Option<Time>,
+        /// Optional window start instant.
+        from: Option<Instant>,
+        /// Optional window end instant.
+        to: Option<Instant>,
     },
 }
 
@@ -247,8 +247,8 @@ impl TranMeasure {
     pub fn max(
         name: impl Into<String>,
         signal: TranSignal,
-        from: Option<Time>,
-        to: Option<Time>,
+        from: Option<Instant>,
+        to: Option<Instant>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -261,8 +261,8 @@ impl TranMeasure {
     pub fn min(
         name: impl Into<String>,
         signal: TranSignal,
-        from: Option<Time>,
-        to: Option<Time>,
+        from: Option<Instant>,
+        to: Option<Instant>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -275,8 +275,8 @@ impl TranMeasure {
     pub fn pp(
         name: impl Into<String>,
         signal: TranSignal,
-        from: Option<Time>,
-        to: Option<Time>,
+        from: Option<Instant>,
+        to: Option<Instant>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -289,8 +289,8 @@ impl TranMeasure {
     pub fn avg(
         name: impl Into<String>,
         signal: TranSignal,
-        from: Option<Time>,
-        to: Option<Time>,
+        from: Option<Instant>,
+        to: Option<Instant>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -303,8 +303,8 @@ impl TranMeasure {
     pub fn rms(
         name: impl Into<String>,
         signal: TranSignal,
-        from: Option<Time>,
-        to: Option<Time>,
+        from: Option<Instant>,
+        to: Option<Instant>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -596,15 +596,15 @@ enum StatOp {
 fn windowed(
     samples: &[TranSample],
     signal: &TranSignal,
-    from: Option<Time>,
-    to: Option<Time>,
+    from: Option<Instant>,
+    to: Option<Instant>,
     measure: &str,
     op: StatOp,
 ) -> Result<f64, MeasureError> {
     let t_first = samples[0].time.into_base();
     let t_last = samples[samples.len() - 1].time.into_base();
-    let lo_req = from.map_or(t_first, Time::into_base);
-    let hi_req = to.map_or(t_last, Time::into_base);
+    let lo_req = from.map_or(t_first, |t| t.into_time().into_base());
+    let hi_req = to.map_or(t_last, |t| t.into_time().into_base());
     if !(lo_req.is_finite() && hi_req.is_finite() && lo_req <= hi_req) {
         return Err(MeasureError::EmptyWindow {
             measure: measure.to_owned(),
@@ -958,9 +958,19 @@ pub(crate) fn parse_meas_tran(
                 };
                 match key.to_ascii_lowercase().as_str() {
                     "from" => {
-                        from = Some(Time::from_base(eval_number(val, Some(MeasureDim::Time))?))
+                        let t = Time::from_base(eval_number(val, Some(MeasureDim::Time))?);
+                        from = Some(
+                            Instant::new(t)
+                                .map_err(|_| format!("{name}: FROM instant must be finite"))?,
+                        );
                     }
-                    "to" => to = Some(Time::from_base(eval_number(val, Some(MeasureDim::Time))?)),
+                    "to" => {
+                        let t = Time::from_base(eval_number(val, Some(MeasureDim::Time))?);
+                        to = Some(
+                            Instant::new(t)
+                                .map_err(|_| format!("{name}: TO instant must be finite"))?,
+                        );
+                    }
                     _ => return Err(format!("{name}: unsupported window qualifier '{key}'")),
                 }
             }

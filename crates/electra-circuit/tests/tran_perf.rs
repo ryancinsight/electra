@@ -63,12 +63,12 @@ fn multipiece_nonlinear_storage_run_matches_periodic_and_stays_bounded() {
         16,
     )
     .unwrap();
-    net.nonlinear_capacitor(rail, node, &curve).unwrap();
+    let c_upper = net.nonlinear_capacitor(rail, node, &curve).unwrap();
     net.nonlinear_capacitor(node, GROUND, &curve).unwrap();
     let core =
         InductanceCurve::saturating(henry(4e-6), henry(5e-7), amp(1.), amp(20.), 16).unwrap();
-    net.nonlinear_inductor(node, out, &core).unwrap();
-    net.capacitor(out, GROUND, farad(1e-7)).unwrap();
+    let l_out = net.nonlinear_inductor(node, out, &core).unwrap();
+    let c_out = net.capacitor(out, GROUND, farad(1e-7)).unwrap();
     net.resistor(out, GROUND, ohm(5.)).unwrap();
 
     let circuit = net.prepare::<3>().unwrap();
@@ -78,11 +78,17 @@ fn multipiece_nonlinear_storage_run_matches_periodic_and_stays_bounded() {
         (circuit.gates(&[low]), sec(500e-9)),
         (circuit.gates(&[]), sec(50e-9)),
     ];
-    let mut run = circuit.run([12., 12., 0.]).unwrap();
+    let start = circuit
+        .state(
+            &[(c_upper, volt(12.)), (c_out, volt(12.))],
+            &[(l_out, amp(0.))],
+        )
+        .unwrap();
+    let mut run = circuit.run(start).unwrap();
     let mut intervals = 0usize;
     for (gates, dt) in pattern.iter().cycle().take(200) {
         run.advance(gates, *dt, |_| intervals += 1).unwrap();
     }
     assert!(intervals > 500);
-    assert!(run.state().iter().all(|v| v.is_finite()));
+    assert!(run.state().is_finite());
 }

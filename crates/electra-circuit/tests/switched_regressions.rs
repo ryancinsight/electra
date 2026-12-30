@@ -37,18 +37,21 @@ fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
         let [bus, a, b] = [(); 3].map(|()| net.node());
         net.voltage(bus, GROUND, volt(10.)).unwrap();
         net.resistor(bus, a, ohm(100.)).unwrap();
-        net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+        let ca = net.capacitor(a, GROUND, farad(1e-9)).unwrap();
         net.diode(a, b, volt(0.), ohm(0.01)).unwrap();
         net.diode(b, a, volt(0.), ohm(0.02)).unwrap();
-        net.capacitor(b, GROUND, farad(1e-9)).unwrap();
+        let cb = net.capacitor(b, GROUND, farad(1e-9)).unwrap();
         let c = net.prepare::<2>().unwrap();
-        let mut run = c.run([v_init, v_init]).unwrap();
+        let start = c
+            .state(&[(ca, volt(v_init)), (cb, volt(v_init))], &[])
+            .unwrap();
+        let mut run = c.run(start).unwrap();
         let mut events = 0usize;
         run.advance(&c.gates(&[]), sec(1e-2), |_| events += 1)
             .unwrap();
         assert_eq!(events, 1, "expected single settled step at v_init={v_init}");
         let tol = if v_init == 0. { 1e-9 } else { 1e-12 };
-        for v in run.state() {
+        for v in run.state().as_raw() {
             assert!(
                 (v - 10.).abs() < tol,
                 "v_init={v_init} state={:?}",
@@ -61,18 +64,19 @@ fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
     for (v1, v2) in [(0., 0.), (5., 5.), (12., 12.)] {
         let mut net = SwitchedNetlist::new();
         let [a, b, c_n] = [(); 3].map(|()| net.node());
-        net.capacitor(a, GROUND, farad(1e-6)).unwrap();
+        let ca = net.capacitor(a, GROUND, farad(1e-6)).unwrap();
         net.diode(a, b, volt(0.), ohm(0.1)).unwrap();
         net.diode(b, c_n, volt(0.), ohm(0.2)).unwrap();
-        net.capacitor(c_n, GROUND, farad(1e-6)).unwrap();
+        let cc = net.capacitor(c_n, GROUND, farad(1e-6)).unwrap();
         let c = net.prepare::<2>().unwrap();
-        let mut run = c.run([v1, v2]).unwrap();
+        let start = c.state(&[(ca, volt(v1)), (cc, volt(v2))], &[]).unwrap();
+        let mut run = c.run(start).unwrap();
         let mut events = 0usize;
         run.advance(&c.gates(&[]), sec(1e-3), |_| events += 1)
             .unwrap();
         assert_eq!(events, 1);
-        assert!((run.state()[0] - v1).abs() < 1e-12);
-        assert!((run.state()[1] - v2).abs() < 1e-12);
+        assert!((c.voltage(run.state(), ca).unwrap().into_base() - v1).abs() < 1e-12);
+        assert!((c.voltage(run.state(), cc).unwrap().into_base() - v2).abs() < 1e-12);
     }
 
     // 3. Full bridge of four zero-drop diodes on an idle secondary winding while primary operates.
@@ -98,11 +102,11 @@ fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
         net.capacitor(plus, GROUND, farad(0.229e-6)).unwrap();
         net.resistor(plus, GROUND, ohm(41.9)).unwrap();
         let c = net.prepare::<4>().unwrap();
-        let off = c.advance(&c.gates(&[]), [0.; 4], sec(20e-6)).unwrap();
-        for s in off {
+        let off = c.advance(&c.gates(&[]), c.rest(), sec(20e-6)).unwrap();
+        for s in off.as_raw() {
             assert!(s.abs() < 1e-12);
         }
-        c.advance(&c.gates(&[high]), [0.; 4], sec(20e-6)).unwrap();
+        c.advance(&c.gates(&[high]), c.rest(), sec(20e-6)).unwrap();
     }
 
     // 4. Two zero-drop diodes clamped around an inductor/capacitor reaching post-pulse zero rest.
@@ -116,10 +120,10 @@ fn two_zero_drop_diodes_at_rest_settle_without_chattering() {
         net.diode(b, GROUND, volt(0.), ohm(0.05)).unwrap();
         net.capacitor(b, GROUND, farad(1e-6)).unwrap();
         let c = net.prepare::<2>().unwrap();
-        let mut run = c.run([0., 0.]).unwrap();
+        let mut run = c.run(c.rest()).unwrap();
         run.advance(&c.gates(&[sw]), sec(1e-6), |_| {}).unwrap();
         run.advance(&c.gates(&[]), sec(1e-3), |_| {}).unwrap();
-        for s in run.state() {
+        for s in run.state().as_raw() {
             assert!(s.abs() < 1e-9);
         }
     }
@@ -141,8 +145,8 @@ fn a_slow_rise_in_a_stiff_circuit_meets_its_diode() {
         net.diode(b, limit, volt(0.), ohm(1e-3)).unwrap();
         let c = net.prepare::<2>().unwrap();
         let settled = sec(100. * feed * 2e-9);
-        let end = c.advance(&c.gates(&[]), [0.; 2], settled).unwrap();
-        for v in end {
+        let end = c.advance(&c.gates(&[]), c.rest(), settled).unwrap();
+        for v in end.as_raw() {
             assert!((v - clamp).abs() < 1e-6, "{feed:e} {clamp} {v}");
         }
     }
@@ -151,14 +155,15 @@ fn a_slow_rise_in_a_stiff_circuit_meets_its_diode() {
     let mut net = SwitchedNetlist::new();
     let [a, b, limit] = [(); 3].map(|()| net.node());
     net.voltage(limit, GROUND, volt(10.)).unwrap();
-    net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+    let ca = net.capacitor(a, GROUND, farad(1e-9)).unwrap();
     net.resistor(a, b, ohm(1e-3)).unwrap();
-    net.capacitor(b, GROUND, farad(1e-9)).unwrap();
+    let cb = net.capacitor(b, GROUND, farad(1e-9)).unwrap();
     net.resistor(b, GROUND, ohm(1e11)).unwrap();
     net.diode(limit, b, volt(0.), ohm(1e-3)).unwrap();
     let c = net.prepare::<2>().unwrap();
-    let end = c.advance(&c.gates(&[]), [10.; 2], sec(1e3)).unwrap();
-    for v in end {
+    let start = c.state(&[(ca, volt(10.)), (cb, volt(10.))], &[]).unwrap();
+    let end = c.advance(&c.gates(&[]), start, sec(1e3)).unwrap();
+    for v in end.as_raw() {
         assert!((v - 10.).abs() < 1e-6, "{v}");
     }
 }
@@ -182,8 +187,8 @@ fn a_state_of_rounding_does_not_hide_a_period() {
         (c.gates(&[second]), sec(41.4e-9)),
         (c.gates(&[first, second]), sec(109.6e-9)),
     ];
-    let orbit = c.periodic(&pattern, [0.; 3]).unwrap();
-    let [upper, lower, current] = orbit.intervals()[0].start;
+    let orbit = c.periodic(&pattern, c.rest()).unwrap();
+    let [upper, lower, current] = *orbit.intervals()[0].start.as_raw();
     assert!((upper - 25.366).abs() < 1e-12 && (lower - 6.4505).abs() < 1e-12);
     assert!(current.abs() < 1e-12 && orbit.closure() < 1e-9);
 }
@@ -210,8 +215,8 @@ fn filters_behind_a_converter_do_not_hide_its_period() {
         }
         let c = net.prepare::<6>().unwrap();
         let pattern = [(c.gates(&[gate]), sec(0.4e-6)), (c.gates(&[]), sec(0.6e-6))];
-        let orbit = c.periodic(&pattern, [0.; 6]).unwrap();
-        let [first, .., end, _] = orbit.intervals()[0].start;
+        let orbit = c.periodic(&pattern, c.rest()).unwrap();
+        let [first, .., end, _] = *orbit.intervals()[0].start.as_raw();
         assert!(orbit.closure() < 1e-9 && first > 4. && (first - end).abs() < 0.05);
     }
 }
@@ -228,15 +233,25 @@ fn a_current_that_grows_for_ever_has_no_period() {
         let mut net = SwitchedNetlist::new();
         let [bus, a, b] = [(); 3].map(|()| net.node());
         net.voltage(bus, GROUND, volt(5.)).unwrap();
-        net.inductor(bus, a, henry(1e-6)).unwrap();
-        net.inductor(a, b, henry(second)).unwrap();
-        net.inductor(b, GROUND, henry(third)).unwrap();
-        net.capacitor(a, GROUND, farad(capacitance)).unwrap();
+        let l1 = net.inductor(bus, a, henry(1e-6)).unwrap();
+        let l2 = net.inductor(a, b, henry(second)).unwrap();
+        let l3 = net.inductor(b, GROUND, henry(third)).unwrap();
+        let ca = net.capacitor(a, GROUND, farad(capacitance)).unwrap();
         net.resistor(b, GROUND, ohm(1e3)).unwrap();
         let gate = net.switch(b, GROUND, ohm(1.)).unwrap();
         let c = net.prepare::<4>().unwrap();
         let pattern = [(c.gates(&[gate]), sec(100e-9)), (c.gates(&[]), sec(off))];
-        for start in [[0.; 4], [3., 40., -20., 7.], [0., 2e3, 2e3, 2e3]] {
+        let starts = [
+            c.rest(),
+            c.state(
+                &[(ca, volt(3.))],
+                &[(l1, amp(40.)), (l2, amp(-20.)), (l3, amp(7.))],
+            )
+            .unwrap(),
+            c.state(&[], &[(l1, amp(2e3)), (l2, amp(2e3)), (l3, amp(2e3))])
+                .unwrap(),
+        ];
+        for start in starts {
             let search = c.periodic(&pattern, start);
             assert!(matches!(search, Err(CircuitError::Periodic)));
         }
@@ -249,16 +264,19 @@ fn a_periodic_search_needs_a_finite_start() {
     let [bus, a] = [(); 2].map(|()| net.node());
     net.voltage(bus, GROUND, volt(5.)).unwrap();
     let gate = net.switch(bus, a, ohm(0.1)).unwrap();
-    net.capacitor(a, GROUND, farad(1e-6)).unwrap();
+    let cap = net.capacitor(a, GROUND, farad(1e-6)).unwrap();
     net.resistor(a, GROUND, ohm(10.)).unwrap();
     let c = net.prepare::<1>().unwrap();
     let pattern = [(c.gates(&[gate]), sec(1e-6)), (c.gates(&[]), sec(1e-6))];
-    let mut run = c.run([0.]).unwrap();
+    let mut run = c.run(c.rest()).unwrap();
     for start in [f64::NAN, f64::INFINITY] {
-        let search = run.periodic(&pattern, [start]);
-        assert!(matches!(search, Err(CircuitError::State)));
+        assert_eq!(
+            c.state(&[(cap, volt(start))], &[]),
+            Err(CircuitError::State)
+        );
     }
-    assert!(run.periodic(&pattern, [1e3]).is_ok());
+    let big = c.state(&[(cap, volt(1e3))], &[]).unwrap();
+    assert!(run.periodic(&pattern, big).is_ok());
 }
 
 #[test]
@@ -267,12 +285,13 @@ fn genuine_excessive_switching_and_interrupted_current_fail_closed() {
     // ~159 MHz ring over 1 ms exceeds MAX_EVENTS (4096) legitimately and must return Events.
     let mut net = SwitchedNetlist::new();
     let [a, b] = [(); 2].map(|()| net.node());
-    net.capacitor(a, GROUND, farad(1e-9)).unwrap();
+    let ca = net.capacitor(a, GROUND, farad(1e-9)).unwrap();
     net.inductor(b, GROUND, henry(1e-9)).unwrap();
     net.diode(a, b, volt(0.), ohm(1e-3)).unwrap();
     net.diode(b, a, volt(0.), ohm(1e-3)).unwrap();
     let c = net.prepare::<2>().unwrap();
-    let err = c.advance(&c.gates(&[]), [5., 0.], sec(1e-3)).unwrap_err();
+    let start = c.state(&[(ca, volt(5.))], &[]).unwrap();
+    let err = c.advance(&c.gates(&[]), start, sec(1e-3)).unwrap_err();
     assert_eq!(err, CircuitError::Events);
 
     // Opening a live inductor with no freewheeling path must fail closed with InterruptedCurrent.
@@ -282,7 +301,7 @@ fn genuine_excessive_switching_and_interrupted_current_fail_closed() {
     let sw = net.switch(bus, a, ohm(0.1)).unwrap();
     net.inductor(a, GROUND, henry(1e-3)).unwrap();
     let c = net.prepare::<1>().unwrap();
-    let mut run = c.run([0.]).unwrap();
+    let mut run = c.run(c.rest()).unwrap();
     run.advance(&c.gates(&[sw]), sec(1e-4), |_| {}).unwrap();
     let err = run.advance(&c.gates(&[]), sec(1e-4), |_| {}).unwrap_err();
     assert_eq!(err, CircuitError::InterruptedCurrent);
@@ -298,19 +317,21 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
         net.voltage(bus, GROUND, volt(12.)).unwrap();
         let gate = net.switch(bus, swing, ohm(1e-3)).unwrap();
         net.diode(GROUND, swing, volt(0.7), ohm(1e-3)).unwrap();
-        net.inductor(swing, out, henry(20e-6)).unwrap();
-        net.capacitor(out, GROUND, farad(200e-6)).unwrap();
+        let coil = net.inductor(swing, out, henry(20e-6)).unwrap();
+        let cap = net.capacitor(out, GROUND, farad(200e-6)).unwrap();
         net.resistor(out, GROUND, ohm(1000.)).unwrap();
         let c = net.prepare::<2>().unwrap();
         let pattern = [(c.gates(&[gate]), sec(2.5e-6)), (c.gates(&[]), sec(7.5e-6))];
-        let reference = c.periodic(&pattern, [0., 0.]).unwrap();
-        for start in [[5., 0.], [100., 50.], [-2., 0.]] {
+        let reference = c.periodic(&pattern, c.rest()).unwrap();
+        for (v0, i0) in [(5., 0.), (100., 50.), (-2., 0.)] {
+            let start = c.state(&[(cap, volt(v0))], &[(coil, amp(i0))]).unwrap();
             let orbit = c.periodic(&pattern, start).unwrap();
             assert!(orbit.closure() < 1e-9);
             for (got, want) in orbit.intervals()[0]
                 .start
+                .as_raw()
                 .iter()
-                .zip(reference.intervals()[0].start)
+                .zip(reference.intervals()[0].start.as_raw())
             {
                 assert!(
                     (got - want).abs() < 1e-6,
@@ -333,20 +354,27 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
         let gate = net.switch(drain, GROUND, ohm(5e-3)).unwrap();
         net.diode(hot, out, volt(0.7), ohm(0.02)).unwrap();
         net.diode(drain, clamp, volt(0.7), ohm(0.05)).unwrap();
-        net.capacitor(clamp, GROUND, farad(1e-6)).unwrap();
+        let c_clamp = net.capacitor(clamp, GROUND, farad(1e-6)).unwrap();
         net.resistor(clamp, bus, ohm(500.)).unwrap();
-        net.capacitor(out, GROUND, farad(100e-6)).unwrap();
+        let c_out = net.capacitor(out, GROUND, farad(100e-6)).unwrap();
         net.resistor(out, GROUND, ohm(50.)).unwrap();
         let c = net.prepare::<4>().unwrap();
         let pattern = [(c.gates(&[gate]), sec(5e-6)), (c.gates(&[]), sec(5e-6))];
-        let reference = c.periodic(&pattern, [0., 0., 0., 0.]).unwrap();
-        for start in [[10., 10., 0., 0.], [24., 48., 1., 0.], [100., 100., 0., 0.]] {
+        let reference = c.periodic(&pattern, c.rest()).unwrap();
+        for [vc, vo, ip, is] in [[10., 10., 0., 0.], [24., 48., 1., 0.], [100., 100., 0., 0.]] {
+            let start = c
+                .state(
+                    &[(c_clamp, volt(vc)), (c_out, volt(vo))],
+                    &[(primary, amp(ip)), (secondary, amp(is))],
+                )
+                .unwrap();
             let orbit = c.periodic(&pattern, start).unwrap();
             assert!(orbit.closure() < 1e-9);
             for (got, want) in orbit.intervals()[0]
                 .start
+                .as_raw()
                 .iter()
-                .zip(reference.intervals()[0].start)
+                .zip(reference.intervals()[0].start.as_raw())
             {
                 assert!(
                     (got - want).abs() < 1e-6,
@@ -365,7 +393,7 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
         net.inductor(bus, GROUND, henry(1e-3)).unwrap();
         let c = net.prepare::<1>().unwrap();
         let pattern = [(c.gates(&[]), sec(1e-5))];
-        let Err(err) = c.periodic(&pattern, [0.]) else {
+        let Err(err) = c.periodic(&pattern, c.rest()) else {
             panic!("ramping inductor across ideal source must not converge to a periodic orbit");
         };
         assert_eq!(err, CircuitError::Periodic);
@@ -373,18 +401,25 @@ fn periodic_converges_from_displaced_starts_and_rejects_unbounded_circuits() {
 }
 
 /// State after many periods from a start, by running them all.
-fn settled(circuit: &SwitchedCircuit<1>, pattern: &[(Conduction, Time)], start: f64) -> f64 {
-    let mut run = circuit.run([start]).unwrap();
+fn settled(
+    circuit: &SwitchedCircuit<1>,
+    cap: Capacitor,
+    pattern: &[(Conduction, Time)],
+    start: f64,
+) -> f64 {
+    let init = circuit.state(&[(cap, volt(start))], &[]).unwrap();
+    let mut run = circuit.run(init).unwrap();
     for _ in 0..20_000 {
-        let before = run.state()[0];
+        let before = circuit.voltage(run.state(), cap).unwrap().into_base();
         for (gates, time) in pattern {
             run.advance(gates, *time, |_| {}).unwrap();
         }
-        if (run.state()[0] - before).abs() <= 1e-12 * before.abs() {
+        let after = circuit.voltage(run.state(), cap).unwrap().into_base();
+        if (after - before).abs() <= 1e-12 * before.abs() {
             break;
         }
     }
-    run.state()[0]
+    circuit.voltage(run.state(), cap).unwrap().into_base()
 }
 
 #[test]
@@ -398,7 +433,8 @@ fn a_capacitor_that_nothing_discharges_keeps_its_voltage() {
         net.resistor(node, out, ohm(0.416 + 1.7 * part(1, 5)))
             .unwrap();
         net.resistor(out, open, ohm(0.36)).unwrap();
-        net.capacitor(out, GROUND, farad(1e-9 * 10_f64.powf(part(5, 4))))
+        let cap = net
+            .capacitor(out, GROUND, farad(1e-9 * 10_f64.powf(part(5, 4))))
             .unwrap();
         let c = net.prepare::<1>().unwrap();
         let pattern = [
@@ -406,8 +442,12 @@ fn a_capacitor_that_nothing_discharges_keeps_its_voltage() {
             (c.gates(&[]), sec(0.7e-6 + 1e-6 * part(20, 3))),
         ];
         let start = 18.485 + 0.37 * f64::from(k);
-        let orbit = c.periodic(&pattern, [start]).unwrap();
-        let state = orbit.intervals()[0].start[0];
+        let init = c.state(&[(cap, volt(start))], &[]).unwrap();
+        let orbit = c.periodic(&pattern, init).unwrap();
+        let state = c
+            .voltage(&orbit.intervals()[0].start, cap)
+            .unwrap()
+            .into_base();
         assert!(
             (state / start - 1.).abs() < 1e-9,
             "{k}: {state} is not {start}"
@@ -425,13 +465,17 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
     let gate = net.switch(bus, node, ohm(1.)).unwrap();
     net.resistor(node, GROUND, ohm(1e3)).unwrap();
     net.diode(node, out, volt(0.5), ohm(0.1)).unwrap();
-    net.capacitor(out, GROUND, farad(1e-6)).unwrap();
+    let cap = net.capacitor(out, GROUND, farad(1e-6)).unwrap();
     let c = net.prepare::<1>().unwrap();
     let pattern = [(c.gates(&[gate]), sec(1e-6)), (c.gates(&[]), sec(1e-6))];
     let peak = 12e3 / 1001. - 0.5;
     for (start, end) in [(0., peak), (5., peak), (peak - 1e-3, peak), (20., 20.)] {
-        let orbit = c.periodic(&pattern, [start]).unwrap();
-        let state = orbit.intervals()[0].start[0];
+        let init = c.state(&[(cap, volt(start))], &[]).unwrap();
+        let orbit = c.periodic(&pattern, init).unwrap();
+        let state = c
+            .voltage(&orbit.intervals()[0].start, cap)
+            .unwrap()
+            .into_base();
         assert!(
             (state - end).abs() < 1e-9,
             "from {start}: {state} is not {end}"
@@ -455,14 +499,18 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
         net.resistor(node, GROUND, ohm(shunt)).unwrap();
         net.diode(node, out, volt(0.4), ohm(0.1)).unwrap();
         net.diode(node, out, volt(0.7), ohm(0.01)).unwrap();
-        net.capacitor(out, GROUND, farad([0.5e-6, 2.2e-6][part(6, 2) as usize]))
+        let cap = net
+            .capacitor(out, GROUND, farad([0.5e-6, 2.2e-6][part(6, 2) as usize]))
             .unwrap();
         let c = net.prepare::<1>().unwrap();
         let on = [0.3e-6, 1.5e-6][part(12, 2) as usize];
         let pattern = [(c.gates(&[gate]), sec(on)), (c.gates(&[]), sec(5e-6 - on))];
-        let orbit = c.periodic(&pattern, [0.]).unwrap();
-        let state = orbit.intervals()[0].start[0];
-        let end = settled(&c, &pattern, 0.);
+        let orbit = c.periodic(&pattern, c.rest()).unwrap();
+        let state = c
+            .voltage(&orbit.intervals()[0].start, cap)
+            .unwrap()
+            .into_base();
+        let end = settled(&c, cap, &pattern, 0.);
         assert!(
             (state - end).abs() < 1e-6 * end,
             "{k}: {state} is not {end}"
@@ -483,7 +531,7 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
             .unwrap();
         net.diode(out, low, volt(0.3), ohm(0.5 + part(12, 2)))
             .unwrap();
-        net.capacitor(out, GROUND, farad(1e-6)).unwrap();
+        let cap = net.capacitor(out, GROUND, farad(1e-6)).unwrap();
         let c = net.prepare::<1>().unwrap();
         let share = 0.2 + 0.5 * part(24, 2);
         let pattern = [
@@ -491,9 +539,13 @@ fn a_circuit_with_one_state_stays_at_the_first_periodic_state_ahead() {
             (c.gates(&[]), sec((1. - share) * 2e-6)),
         ];
         for start in [0., 4., 40.] {
-            let orbit = c.periodic(&pattern, [start]).unwrap();
-            let state = orbit.intervals()[0].start[0];
-            let end = settled(&c, &pattern, start);
+            let init = c.state(&[(cap, volt(start))], &[]).unwrap();
+            let orbit = c.periodic(&pattern, init).unwrap();
+            let state = c
+                .voltage(&orbit.intervals()[0].start, cap)
+                .unwrap()
+                .into_base();
+            let end = settled(&c, cap, &pattern, start);
             assert!(
                 (state - end).abs() < 1e-3 * end,
                 "{k} from {start}: {state} is not {end}"
@@ -522,11 +574,10 @@ fn beside_a_converter<const N: usize>(
         (circuit.gates(&[]), sec(7.5e-6)),
     ];
     let pattern: Vec<_> = std::iter::repeat_n(cycle, cycles).flatten().collect();
-    let mut one = circuit.rest();
-    circuit.set_voltage(&mut one, slow, volt(1.)).unwrap();
-    let index = one.iter().position(|v| *v == 1.).unwrap();
-    let orbit = circuit.periodic(&pattern, circuit.rest());
-    orbit.map(|o| o.intervals()[0].start[index])
+    let orbit = circuit.periodic(&pattern, circuit.rest())?;
+    Ok(circuit
+        .voltage(&orbit.intervals()[0].start, slow)?
+        .into_base())
 }
 
 /// A state that settles within some 1e10 to 1e13 periods changes by less than the rounding of a
@@ -644,12 +695,14 @@ fn a_leap_ends_where_free_periods_end() {
         ];
         let mut start = circuit.rest();
         circuit.set_voltage(&mut start, store, volt(from)).unwrap();
-        let mut mark = circuit.rest();
-        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
-        let index = mark.iter().position(|v| *v == 1.).unwrap();
         let level = circuit
             .periodic(&pattern, start)
-            .map(|o| o.intervals()[0].start[index])
+            .map(|o| {
+                circuit
+                    .voltage(&o.intervals()[0].start, store)
+                    .unwrap()
+                    .into_base()
+            })
             .unwrap_or_else(|e| panic!("{rise} V from {from} V: {e}"));
         assert!(
             (level - 11.6).abs() < 1e-6,
@@ -679,7 +732,10 @@ fn a_leap_ends_where_free_periods_end() {
         let mut start = circuit.rest();
         circuit.set_voltage(&mut start, store, volt(-300.)).unwrap();
         let orbit = circuit.periodic(&pattern, start).unwrap();
-        let level = orbit.intervals()[0].start[0];
+        let level = circuit
+            .voltage(&orbit.intervals()[0].start, store)
+            .unwrap()
+            .into_base();
         assert!(
             (level - 11.6).abs() < 1e-4,
             "1-state 1e8 periods from -300 V: {level}"
@@ -708,11 +764,11 @@ fn a_leap_ends_where_free_periods_end() {
         let pattern: Vec<_> = std::iter::repeat_n(cycle, 20).flatten().collect();
         let mut start = circuit.rest();
         circuit.set_voltage(&mut start, store, volt(-300.)).unwrap();
-        let mut mark = circuit.rest();
-        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
-        let index = mark.iter().position(|v| *v == 1.).unwrap();
         let orbit = circuit.periodic(&pattern, start).unwrap();
-        let level = orbit.intervals()[0].start[index];
+        let level = circuit
+            .voltage(&orbit.intervals()[0].start, store)
+            .unwrap()
+            .into_base();
         assert!(
             (level - 11.6).abs() < 1e-4,
             "3-state buck + 1e8 periods from -300 V: {level}"
@@ -773,13 +829,13 @@ fn a_leap_ends_where_free_periods_end() {
         ];
         let mut start = circuit.rest();
         circuit.set_voltage(&mut start, cap, volt(-300.)).unwrap();
-        let mut mark = circuit.rest();
-        circuit.set_voltage(&mut mark, cap, volt(1.)).unwrap();
-        let index = mark.iter().position(|v| *v == 1.).unwrap();
         let orbit = circuit
             .periodic(&pattern, start)
             .unwrap_or_else(|e| panic!("slow exp R={r:e} failed: {e}"));
-        let level = orbit.intervals()[0].start[index];
+        let level = circuit
+            .voltage(&orbit.intervals()[0].start, cap)
+            .unwrap()
+            .into_base();
         assert!(
             (level - 9.6).abs() < tol,
             "slow exp R={r:e} from -300 V: {level} (expected 9.6 within {tol:e})"
@@ -820,13 +876,13 @@ fn a_leap_ends_where_free_periods_end() {
             ];
             let mut start = circuit.rest();
             circuit.set_voltage(&mut start, store, volt(from)).unwrap();
-            let mut mark = circuit.rest();
-            circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
-            let index = mark.iter().position(|v| *v == 1.).unwrap();
             let orbit = circuit.periodic(&pattern, start).unwrap_or_else(|e| {
                 panic!("sweep case {case} (rise={rise:.4e}, from={from:.3}, C={cap_f:.3e}): {e}")
             });
-            let level = orbit.intervals()[0].start[index];
+            let level = circuit
+                .voltage(&orbit.intervals()[0].start, store)
+                .unwrap()
+                .into_base();
             assert!(
                 (level - 11.6).abs() < 1e-6,
                 "sweep case {case} (rise={rise:.4e}, from={from:.3}, C={cap_f:.3e}): {level}"
@@ -853,13 +909,13 @@ fn a_leap_ends_where_free_periods_end() {
             ];
             let mut start = circuit.rest();
             circuit.set_voltage(&mut start, store, volt(from)).unwrap();
-            let mut mark = circuit.rest();
-            circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
-            let index = mark.iter().position(|v| *v == 1.).unwrap();
             let orbit = circuit
                 .periodic(&pattern, start)
                 .unwrap_or_else(|e| panic!("downward fall={fall} from={from}: {e}"));
-            let level = orbit.intervals()[0].start[index];
+            let level = circuit
+                .voltage(&orbit.intervals()[0].start, store)
+                .unwrap()
+                .into_base();
             assert!(
                 (level - 0.4).abs() < 1e-6,
                 "downward fall={fall} from={from}: {level}"
@@ -980,8 +1036,9 @@ fn levels_of<const N: usize>(
     }
     let orbit = circuit.periodic(&pattern, start).unwrap();
     stores.map(|store| {
-        let mut mark = circuit.rest();
-        circuit.set_voltage(&mut mark, store, volt(1.)).unwrap();
-        orbit.intervals()[0].start[mark.iter().position(|v| *v == 1.).unwrap()]
+        circuit
+            .voltage(&orbit.intervals()[0].start, store)
+            .unwrap()
+            .into_base()
     })
 }

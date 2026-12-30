@@ -54,8 +54,8 @@ mod times;
 use super::ModeError;
 pub use curve::{CapacitanceCurve, CurvePoint, InductanceCurve, StorageCurve};
 pub use netlist::{
-    Capacitor, CurrentSource, Diode, Element, GROUND, Inductor, Node, Piezo, Resistor, Switch,
-    SwitchedCircuit, SwitchedNetlist, VoltageSource,
+    Capacitor, CircuitState, CurrentSource, Diode, Element, GROUND, Inductor, Node, Piezo,
+    Resistor, Switch, SwitchedCircuit, SwitchedNetlist, VoltageSource,
 };
 pub use orbit::Orbit;
 pub use phase::{CurrentOutput, Output, Phase, VoltageOutput};

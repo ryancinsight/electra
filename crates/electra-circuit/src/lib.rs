@@ -35,6 +35,7 @@ pub use analysis::{
 };
 pub use electra_ac::Frequency;
 use electra_network::Branch;
+pub use horae::time::Instant;
 /// Electrical convergence limits measured in amperes and dimensionless relative error.
 /// ```compile_fail
 /// use electra_circuit::{ElectricPotential, SolveOptions};
