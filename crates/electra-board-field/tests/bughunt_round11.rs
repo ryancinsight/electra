@@ -168,7 +168,22 @@ fn r11_11_worst_ampacity_margin_negative_return_currents_and_nan() {
         assert_eq!(m_inf, f64::NEG_INFINITY);
     }
 
-    // (d) Zero (`+0.0` / `-0.0`) currents continue returning `+Inf`.
+    // (d) `±Inf` on an earlier net must NOT mask `NaN` on a later net.
+    for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+        let m_inf_then_nan = worst_ampacity_margin(
+            &board,
+            |id| ElectricCurrent::from_base(if id == ret { inf } else { f64::NAN }),
+            dt,
+            cu,
+        )
+        .into_base();
+        assert!(
+            m_inf_then_nan.is_nan(),
+            "earlier {inf} net must not hide later NaN net, got {m_inf_then_nan}"
+        );
+    }
+
+    // (e) Zero (`+0.0` / `-0.0`) currents continue returning `+Inf`.
     let m_zero =
         worst_ampacity_margin(&board, |_| ElectricCurrent::from_base(-0.0), dt, cu).into_base();
     assert!(m_zero.is_infinite() && m_zero.is_sign_positive());

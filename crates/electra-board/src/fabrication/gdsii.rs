@@ -242,6 +242,11 @@ impl GdsLibrary {
             })
         };
         for track in &board.tracks {
+            if track.width.0 < 0 {
+                return Err(GdsError::InvalidFormat(
+                    "track width must be non-negative".into(),
+                ));
+            }
             top.add_nm_path(
                 layer_i16(track.layer.0)?,
                 0,
@@ -318,15 +323,10 @@ impl GdsLibrary {
     /// Serialize the library into GDSII v6.0 binary stream bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, GdsError> {
         let dbu_m = self.dbu.into_base();
-        if !(self.dbu_in_user_units.is_finite()
-            && self.dbu_in_user_units > 0.0
-            && dbu_m.is_finite()
-            && dbu_m > 0.0
-            && encode_ibm_real8(self.dbu_in_user_units) != [0u8; 8]
-            && encode_ibm_real8(dbu_m) != [0u8; 8])
-        {
+        if !(is_positive_ibm_real8(self.dbu_in_user_units) && is_positive_ibm_real8(dbu_m)) {
             return Err(GdsError::InvalidFormat(
-                "units must be positive, finite, and representable in IBM REAL8 (>= 16^-65)".into(),
+                "units must be positive, finite, and representable in IBM REAL8 (16^-65 <= v < 16^63)"
+                    .into(),
             ));
         }
         let mut buf = Vec::with_capacity(256);
@@ -342,6 +342,11 @@ impl GdsLibrary {
         write_real8_rec(&mut buf, REC_UNITS, &[self.dbu_in_user_units, dbu_m]);
 
         for cell in &self.cells {
+            if cell.name.is_empty() {
+                return Err(GdsError::InvalidFormat(
+                    "cell STRNAME must be non-empty".into(),
+                ));
+            }
             write_i16_rec(
                 &mut buf,
                 REC_BGNSTR,
@@ -396,6 +401,11 @@ impl GdsLibrary {
                         origin,
                         transform,
                     } => {
+                        if cell_name.is_empty() {
+                            return Err(GdsError::InvalidFormat(
+                                "SREF cell_name must be non-empty".into(),
+                            ));
+                        }
                         validate_transform(*transform)?;
                         write_empty_rec(&mut buf, REC_SREF);
                         write_ascii_rec(&mut buf, REC_SNAME, cell_name)?;
@@ -410,6 +420,11 @@ impl GdsLibrary {
                         reference_points,
                         transform,
                     } => {
+                        if cell_name.is_empty() {
+                            return Err(GdsError::InvalidFormat(
+                                "AREF cell_name must be non-empty".into(),
+                            ));
+                        }
                         if *columns <= 0 || *rows <= 0 {
                             return Err(GdsError::InvalidFormat(
                                 "AREF columns and rows must be > 0".into(),
@@ -440,6 +455,8 @@ impl GdsLibrary {
         let mut dbu_m = 1e-9;
         let mut cells = Vec::new();
         let mut seen_header = false;
+        let mut seen_bgnlib = false;
+        let mut seen_libname = false;
         let mut seen_units = false;
         let mut seen_endlib = false;
         let mut seen_strname = false;
@@ -450,20 +467,42 @@ impl GdsLibrary {
             let (code, payload) = read_record(bytes, &mut cursor)?;
             match code {
                 REC_HEADER => {
+                    if cur_cell.is_some() || seen_header {
+                        return Err(GdsError::InvalidFormat(
+                            "duplicate or misplaced HEADER record".into(),
+                        ));
+                    }
                     if payload.len() != 2 {
                         return Err(GdsError::InvalidFormat("HEADER must be 2 bytes".into()));
                     }
                     seen_header = true;
                 }
                 REC_BGNLIB => {
+                    if cur_cell.is_some() || seen_bgnlib {
+                        return Err(GdsError::InvalidFormat(
+                            "duplicate or misplaced BGNLIB record".into(),
+                        ));
+                    }
                     if payload.len() != 24 {
                         return Err(GdsError::InvalidFormat("BGNLIB must be 24 bytes".into()));
                     }
+                    seen_bgnlib = true;
                 }
                 REC_LIBNAME => {
+                    if cur_cell.is_some() || seen_libname {
+                        return Err(GdsError::InvalidFormat(
+                            "duplicate or misplaced LIBNAME record".into(),
+                        ));
+                    }
                     lib_name = read_ascii(payload);
+                    seen_libname = true;
                 }
                 REC_UNITS => {
+                    if cur_cell.is_some() || seen_units {
+                        return Err(GdsError::InvalidFormat(
+                            "duplicate or misplaced UNITS record".into(),
+                        ));
+                    }
                     if payload.len() != 16 {
                         return Err(GdsError::InvalidFormat("UNITS must be 16 bytes".into()));
                     }
@@ -491,10 +530,22 @@ impl GdsLibrary {
                     let cell = cur_cell.as_mut().ok_or_else(|| {
                         GdsError::InvalidFormat("STRNAME outside structure".into())
                     })?;
-                    cell.name = read_ascii(payload);
+                    if seen_strname {
+                        return Err(GdsError::InvalidFormat("duplicate STRNAME record".into()));
+                    }
+                    let name = read_ascii(payload);
+                    if name.is_empty() {
+                        return Err(GdsError::InvalidFormat("STRNAME must be non-empty".into()));
+                    }
+                    cell.name = name;
                     seen_strname = true;
                 }
                 REC_ENDSTR => {
+                    if !payload.is_empty() {
+                        return Err(GdsError::InvalidFormat(
+                            "ENDSTR must have empty payload".into(),
+                        ));
+                    }
                     let cell = cur_cell
                         .take()
                         .ok_or_else(|| GdsError::InvalidFormat("ENDSTR without BGNSTR".into()))?;
@@ -506,6 +557,11 @@ impl GdsLibrary {
                     cells.push(cell);
                 }
                 REC_BOUNDARY | REC_PATH | REC_SREF | REC_AREF => {
+                    if !payload.is_empty() {
+                        return Err(GdsError::InvalidFormat(
+                            "element header record must have empty payload".into(),
+                        ));
+                    }
                     let cell = cur_cell.as_mut().ok_or_else(|| {
                         GdsError::InvalidFormat("element outside structure".into())
                     })?;
@@ -513,6 +569,11 @@ impl GdsLibrary {
                     cell.elements.push(elem);
                 }
                 REC_ENDLIB => {
+                    if !payload.is_empty() {
+                        return Err(GdsError::InvalidFormat(
+                            "ENDLIB must have empty payload".into(),
+                        ));
+                    }
                     if cur_cell.is_some() {
                         return Err(GdsError::InvalidFormat(
                             "unclosed BGNSTR before ENDLIB".into(),
@@ -563,10 +624,13 @@ fn read_record<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<(u16, &'a [u8]
 fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElement, GdsError> {
     let mut layer: Option<i16> = None;
     let mut datatype: Option<i16> = None;
-    let mut width = 0_i32;
-    let mut path_type = GdsPathType::Flush;
+    let mut width: Option<i32> = None;
+    let mut path_type: Option<GdsPathType> = None;
     let mut sname: Option<String> = None;
     let mut colrow: Option<(i16, i16)> = None;
+    let mut seen_strans = false;
+    let mut seen_mag = false;
+    let mut seen_angle = false;
     let mut transform = GdsTransform::default();
     let mut points = Vec::new();
 
@@ -574,28 +638,42 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
         let (code, payload) = read_record(bytes, cursor)?;
         match code {
             REC_LAYER => {
+                if layer.is_some() {
+                    return Err(GdsError::InvalidFormat("duplicate LAYER record".into()));
+                }
                 if payload.len() != 2 {
                     return Err(GdsError::InvalidFormat("LAYER must be 2 bytes".into()));
                 }
                 layer = Some(i16::from_be_bytes([payload[0], payload[1]]));
             }
             REC_DATATYPE => {
+                if datatype.is_some() {
+                    return Err(GdsError::InvalidFormat("duplicate DATATYPE record".into()));
+                }
                 if payload.len() != 2 {
                     return Err(GdsError::InvalidFormat("DATATYPE must be 2 bytes".into()));
                 }
                 datatype = Some(i16::from_be_bytes([payload[0], payload[1]]));
             }
             REC_WIDTH => {
+                if width.is_some() {
+                    return Err(GdsError::InvalidFormat("duplicate WIDTH record".into()));
+                }
                 if payload.len() != 4 {
                     return Err(GdsError::InvalidFormat("WIDTH must be 4 bytes".into()));
                 }
-                width = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                width = Some(i32::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
             }
             REC_PATHTYPE => {
+                if path_type.is_some() {
+                    return Err(GdsError::InvalidFormat("duplicate PATHTYPE record".into()));
+                }
                 if payload.len() != 2 {
                     return Err(GdsError::InvalidFormat("PATHTYPE must be 2 bytes".into()));
                 }
-                path_type = match i16::from_be_bytes([payload[0], payload[1]]) {
+                path_type = Some(match i16::from_be_bytes([payload[0], payload[1]]) {
                     0 => GdsPathType::Flush,
                     1 => GdsPathType::Round,
                     2 => GdsPathType::HalfWidthExtend,
@@ -604,12 +682,22 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                             "unsupported PATHTYPE {other}"
                         )));
                     }
-                };
+                });
             }
             REC_SNAME => {
-                sname = Some(read_ascii(payload));
+                if sname.is_some() {
+                    return Err(GdsError::InvalidFormat("duplicate SNAME record".into()));
+                }
+                let name = read_ascii(payload);
+                if name.is_empty() {
+                    return Err(GdsError::InvalidFormat("SNAME must be non-empty".into()));
+                }
+                sname = Some(name);
             }
             REC_COLROW => {
+                if colrow.is_some() {
+                    return Err(GdsError::InvalidFormat("duplicate COLROW record".into()));
+                }
                 if payload.len() != 4 {
                     return Err(GdsError::InvalidFormat("COLROW must be 4 bytes".into()));
                 }
@@ -619,25 +707,42 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                 ));
             }
             REC_STRANS => {
+                if seen_strans {
+                    return Err(GdsError::InvalidFormat("duplicate STRANS record".into()));
+                }
                 if payload.len() != 2 {
                     return Err(GdsError::InvalidFormat("STRANS must be 2 bytes".into()));
                 }
                 let flags = u16::from_be_bytes([payload[0], payload[1]]);
+                if (flags & !0x8000) != 0 {
+                    return Err(GdsError::InvalidFormat(format!(
+                        "unsupported STRANS flags 0x{flags:04x}"
+                    )));
+                }
                 transform.reflect_x = (flags & 0x8000) != 0;
+                seen_strans = true;
             }
             REC_MAG => {
+                if seen_mag {
+                    return Err(GdsError::InvalidFormat("duplicate MAG record".into()));
+                }
                 if payload.len() != 8 {
                     return Err(GdsError::InvalidFormat("MAG must be 8 bytes".into()));
                 }
                 transform.magnification =
                     Dimensionless::from_base(decode_ibm_real8(payload.try_into().unwrap()));
+                seen_mag = true;
             }
             REC_ANGLE => {
+                if seen_angle {
+                    return Err(GdsError::InvalidFormat("duplicate ANGLE record".into()));
+                }
                 if payload.len() != 8 {
                     return Err(GdsError::InvalidFormat("ANGLE must be 8 bytes".into()));
                 }
                 transform.angle =
                     Angle::from_unit::<Degree>(decode_ibm_real8(payload.try_into().unwrap()));
+                seen_angle = true;
             }
             REC_XY => {
                 if payload.len() % 8 != 0 {
@@ -651,7 +756,14 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
                     points.push((x, y));
                 }
             }
-            REC_ENDEL => break,
+            REC_ENDEL => {
+                if !payload.is_empty() {
+                    return Err(GdsError::InvalidFormat(
+                        "ENDEL must have empty payload".into(),
+                    ));
+                }
+                break;
+            }
             REC_ENDSTR | REC_ENDLIB | REC_BGNSTR | REC_BOUNDARY | REC_PATH | REC_SREF
             | REC_AREF => {
                 return Err(GdsError::InvalidFormat(
@@ -698,8 +810,8 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
             Ok(GdsElement::Path {
                 layer,
                 datatype,
-                width,
-                path_type,
+                width: width.unwrap_or(0),
+                path_type: path_type.unwrap_or(GdsPathType::Flush),
                 points,
             })
         }
@@ -746,12 +858,20 @@ fn read_element(kind: u16, bytes: &[u8], cursor: &mut usize) -> Result<GdsElemen
     }
 }
 
+/// Whether `v` is strictly positive, finite, and representable in IBM REAL8 without underflow
+/// (`< 16^-65`) or overflow saturation (`>= 16^63`).
+fn is_positive_ibm_real8(v: f64) -> bool {
+    v.is_finite() && v > 0.0 && v < 16.0_f64.powi(63) && encode_ibm_real8(v) != [0u8; 8]
+}
+
 fn validate_transform(tr: GdsTransform) -> Result<(), GdsError> {
     let mag = tr.magnification.into_base();
-    let ang = tr.angle.into_base();
-    if !(mag.is_finite() && mag > 0.0 && encode_ibm_real8(mag) != [0u8; 8] && ang.is_finite()) {
+    let angle_deg = tr.angle.in_unit::<Degree>();
+    if !(is_positive_ibm_real8(mag) && angle_deg.is_finite() && angle_deg.abs() < 16.0_f64.powi(63))
+    {
         return Err(GdsError::InvalidFormat(
-            "GdsTransform magnification must be finite, > 0, and representable in IBM REAL8 (>= 16^-65), and angle must be finite".into(),
+            "GdsTransform magnification must be in IBM REAL8 range (16^-65 <= mag < 16^63), and angle must be finite and < 16^63 deg"
+                .into(),
         ));
     }
     Ok(())
@@ -782,6 +902,11 @@ fn write_i32_rec(buf: &mut Vec<u8>, code: u16, vals: &[i32]) {
 
 fn write_ascii_rec(buf: &mut Vec<u8>, code: u16, text: &str) -> Result<(), GdsError> {
     let raw = text.as_bytes();
+    if raw.contains(&0) {
+        return Err(GdsError::InvalidFormat(
+            "ASCII string must not contain embedded NUL bytes".into(),
+        ));
+    }
     let padded_len = raw.len() + (raw.len() & 1);
     let rec_len = u16::try_from(4 + padded_len)
         .map_err(|_| GdsError::InvalidFormat("ASCII string too long for GDSII record".into()))?;

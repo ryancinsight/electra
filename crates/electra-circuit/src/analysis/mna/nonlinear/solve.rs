@@ -497,7 +497,7 @@ fn linearize_behaviorals(
                 let mut valid_hi = alpha;
                 let mut trial = (alpha * (0.95 * cap / delta).min(0.5)).max(1e-12 * alpha_hi);
                 let mut last_valid = true;
-                for _ in 0..24 {
+                for _ in 0..48 {
                     for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(present.iter())
                     {
                         *t = old + trial * (new - old);
@@ -571,10 +571,14 @@ fn linearize_behaviorals(
                     }
                 }
                 if !last_valid {
-                    let fallback = if alpha_lo > 0.0 { alpha_lo } else { valid_hi };
+                    if alpha_lo == 0.0 {
+                        // Every trial in `(0, alpha_hi]` hit a domain hole; refuse to teleport
+                        // across the hole to unclamped `valid_hi`.
+                        return None;
+                    }
                     for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(present.iter())
                     {
-                        *t = old + fallback * (new - old);
+                        *t = old + alpha_lo * (new - old);
                     }
                     value = dev.expr.eval_with_grad_on_periodic(
                         target,
@@ -1515,6 +1519,35 @@ mod tests {
         assert!(
             jlanded > 0.4 && jlanded < 0.41,
             "genuine jump discontinuity should step just past 0.4, got {jlanded}"
+        );
+
+        // Domain hole starting right at `old` (`V in (0.0, 1.6)` is invalid while `V = 0.0` and
+        // `V = 2.0` are valid): `alpha_lo` stays `0.0` and `last_valid` is `false`. Must return
+        // `None` instead of teleporting across the hole to unclamped `valid_hi` (`V = 2.0`).
+        let mut edge_ckt = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        edge_ckt
+            .behavioral_current(
+                "Bedge",
+                ["out", "0"],
+                BehavioralExpr::parse("sin(V(out)) + sqrt(V(out) * (V(out) - 1.6))").unwrap(),
+            )
+            .unwrap();
+        let mut esession = Session::new(&edge_ckt.net, NewtonOptions::default(), None).unwrap();
+        let enode = edge_ckt.net.behaviorals[0].controls[0];
+        let mut ex = Refined::new(esession.now.x.head.len());
+        assert!(esession.place(&ex.head).is_some());
+        ex.head[enode] = 2.0;
+        assert!(
+            linearize_behaviorals(
+                &edge_ckt.net.behaviorals,
+                &mut esession.now.behaviorals,
+                &ex,
+                true,
+                0.0,
+                &mut scratch,
+            )
+            .is_none(),
+            "domain hole immediately adjacent to old (alpha_lo == 0) must return None, not teleport to valid_hi"
         );
     }
 }

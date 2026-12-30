@@ -128,11 +128,10 @@ pub fn worst_ampacity_margin(
         }
         if !amps.is_finite() {
             if board.tracks.iter().any(|t| t.net == net.id) {
-                return Length::from_base(if amps.is_nan() {
-                    f64::NAN
-                } else {
-                    f64::NEG_INFINITY
-                });
+                if amps.is_nan() {
+                    return Length::from_base(f64::NAN);
+                }
+                worst_m = f64::NEG_INFINITY;
             }
             continue;
         }
