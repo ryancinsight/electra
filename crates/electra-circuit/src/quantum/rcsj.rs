@@ -406,7 +406,10 @@ impl DcSquid {
         let ic1 = self.0.junction_1.spec().critical_current.into_base();
         let ic2 = self.0.junction_2.spec().critical_current.into_base();
         let l = self.0.loop_inductance.into_base();
-        let f_ext = self.0.external_flux.into_base() / PHI_0_WB;
+        // Critical current is strictly Phi_0-periodic in external flux; reduce via exact IEEE-754
+        // remainder modulo Phi_0 before trig/phase arithmetic so arbitrarily large |Phi_ext|
+        // retains full precision.
+        let f_ext = self.0.external_flux.into_base().rem_euclid(PHI_0_WB) / PHI_0_WB;
 
         if l == 0.0 {
             let c = (PI * f_ext).cos();

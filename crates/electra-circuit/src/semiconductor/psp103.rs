@@ -630,13 +630,9 @@ fn smooth_pos(x: Dual3, eps: f64) -> Dual3 {
 /// `S(x, x_n) = sgn(x) * sqrt(F(x, x_n))` (globally `C^∞`, strictly increasing, `S'(0) > 0`).
 #[inline]
 fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
-    let e_neg_xn = (-xn).exp();
     // Small-|x| Taylor series eliminates 0/0 cancellation near flatband x = 0 and keeps S through
     // d³S/dx³ smooth to machine precision across the |x| = 0.05 transition.
     if x.abs() < 0.05 {
-        let a = 1.0 + e_neg_xn;
-        let b = 1.0 - e_neg_xn;
-        // F(x) / x^2 = sum_{n=0}^{10} c_n * x^n / (n + 2)!, where c_{2k} = a, c_{2k+1} = -b.
         const INV_FACT: [f64; 11] = [
             1.0 / 2.0,
             1.0 / 6.0,
@@ -650,6 +646,15 @@ fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
             1.0 / 39_916_800.0,
             1.0 / 479_001_600.0,
         ];
+        // Factor exp(-x_n) when -x_n > 300 so extreme forward-bulk calls never overflow exp(-x_n).
+        let (a, b, scale, xn_factor) = if -xn > 300.0 {
+            let e_pos_xn = xn.exp();
+            (e_pos_xn + 1.0, e_pos_xn - 1.0, (-0.5 * xn).exp(), 1.0)
+        } else {
+            let e_neg_xn = (-xn).exp();
+            (1.0 + e_neg_xn, 1.0 - e_neg_xn, 1.0, e_neg_xn)
+        };
+        // F(x) / (scale^2 * x^2) = sum_{n=0}^{10} c_n * x^n / (n + 2)!, c_{2k} = a, c_{2k+1} = -b.
         let mut g = 0.0_f64;
         let mut dg_dx = 0.0_f64;
         let mut h_xn = 0.0_f64;
@@ -662,13 +667,15 @@ fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
             h_xn = h_xn * x + INV_FACT[n];
         }
         let sqrt_g = g.sqrt();
-        let s = x * sqrt_g;
-        let ds_dx = sqrt_g + 0.5 * x * dg_dx / sqrt_g;
-        // ∂(F/x^2)/∂x_n = -e^{-x_n} * sum_{n=0}^{10} x^n / (n + 2)!
-        let dg_dxn = -e_neg_xn * h_xn;
-        let ds_dxn = 0.5 * x * dg_dxn / sqrt_g;
+        let s = scale * x * sqrt_g;
+        let ds_dx = scale * (sqrt_g + 0.5 * x * dg_dx / sqrt_g);
+        // ∂(F/(scale^2 * x^2))/∂x_n = -xn_factor * sum_{n=0}^{10} x^n / (n + 2)!
+        let dg_dxn = -xn_factor * h_xn;
+        let ds_dxn = scale * 0.5 * x * dg_dxn / sqrt_g;
         return (s, ds_dx, ds_dxn);
     }
+
+    let e_neg_xn = (-xn).exp();
 
     // Overflow-safe evaluation: factor `exp(m)` when any exponent exceeds 300 so trial steps
     // under large gate or bulk swings never compute `INF / INF = NaN`.
@@ -787,30 +794,91 @@ fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
 /// accumulation smoothly decays as `exp(x - x_n)` with zero branch discontinuities.
 fn inversion_charge_dual(x: Dual3, xn: Dual3, g: f64) -> Dual3 {
     let x_eff = smooth_pos(x, 0.05);
-    // Small-x_eff Taylor series prevents 1 - (1+t)e^{-t} and e^{-t}+t-1 cancellation in deep
-    // accumulation where x_eff << 1.
-    let (one_minus_lin, f_dep) = if x_eff.v < 1e-3 {
-        let t2 = x_eff.mul(x_eff);
-        let t3 = t2.mul(x_eff);
-        let oml = t2.mul(
-            Dual3::constant(0.5)
-                .sub(x_eff.scale(1.0 / 3.0))
-                .add(t2.scale(0.125))
-                .sub(t3.scale(1.0 / 30.0)),
-        );
-        let fd = t2.mul(
-            Dual3::constant(0.5)
-                .sub(x_eff.scale(1.0 / 6.0))
-                .add(t2.scale(1.0 / 24.0))
-                .sub(t3.scale(1.0 / 120.0)),
-        );
-        (oml, fd)
+    // Small-x_eff Taylor series prevents 1 - (1+t)e^{-t} and e^{-t}+t-1 cancellation in
+    // accumulation while keeping value and derivatives smooth to machine precision across t = 0.05.
+    let (one_minus_lin, f_dep) = if x_eff.v < 0.05 {
+        const INV_FACT: [f64; 11] = [
+            1.0 / 2.0,
+            1.0 / 6.0,
+            1.0 / 24.0,
+            1.0 / 120.0,
+            1.0 / 720.0,
+            1.0 / 5_040.0,
+            1.0 / 40_320.0,
+            1.0 / 362_880.0,
+            1.0 / 3_628_800.0,
+            1.0 / 39_916_800.0,
+            1.0 / 479_001_600.0,
+        ];
+        // (1 - (1 + t)e^{-t}) / t^2 = sum_{n=0}^{10} (-1)^n (n + 1) t^n / (n + 2)!
+        // (e^{-t} + t - 1) / t^2     = sum_{n=0}^{10} (-1)^n t^n / (n + 2)!
+        let t = x_eff.v;
+        let mut p_oml = 0.0_f64;
+        let mut dp_oml = 0.0_f64;
+        let mut p_fd = 0.0_f64;
+        let mut dp_fd = 0.0_f64;
+        for n in (0..INV_FACT.len()).rev() {
+            let sgn = if n % 2 == 0 { 1.0 } else { -1.0 };
+            let c_fd = sgn * INV_FACT[n];
+            let c_oml = c_fd * ((n + 1) as f64);
+            p_oml = p_oml * t + c_oml;
+            p_fd = p_fd * t + c_fd;
+            if n > 0 {
+                dp_oml = dp_oml * t + (n as f64) * c_oml;
+                dp_fd = dp_fd * t + (n as f64) * c_fd;
+            }
+        }
+        let t2 = t * t;
+        let oml_v = t2 * p_oml;
+        let doml_dt = 2.0 * t * p_oml + t2 * dp_oml;
+        let fd_v = t2 * p_fd;
+        let dfd_dt = 2.0 * t * p_fd + t2 * dp_fd;
+        (
+            Dual3 {
+                v: oml_v,
+                d: [
+                    x_eff.d[0] * doml_dt,
+                    x_eff.d[1] * doml_dt,
+                    x_eff.d[2] * doml_dt,
+                ],
+            },
+            Dual3 {
+                v: fd_v,
+                d: [
+                    x_eff.d[0] * dfd_dt,
+                    x_eff.d[1] * dfd_dt,
+                    x_eff.d[2] * dfd_dt,
+                ],
+            },
+        )
     } else {
-        let e_neg_xeff = x_eff.scale(-1.0).exp();
-        // 1 - (1 + x_eff) * exp(-x_eff) > 0 for all x_eff > 0; equals F_inv / exp(x - xn) for x > 0.
-        let oml = Dual3::constant(1.0).sub(x_eff.add_const(1.0).mul(e_neg_xeff));
-        let fd = e_neg_xeff.add(x_eff).add_const(-1.0);
-        (oml, fd)
+        let t = x_eff.v;
+        let neg_em1 = (-t).exp_m1();
+        let e_neg = neg_em1 + 1.0;
+        // 1 - (1 + t) * exp(-t) = -(exp(-t) - 1) - t * exp(-t); d/dt = t * exp(-t).
+        let oml_v = -neg_em1 - t * e_neg;
+        let doml_dt = t * e_neg;
+        // exp(-t) + t - 1 = (exp(-t) - 1) + t; d/dt = 1 - exp(-t) = -(exp(-t) - 1).
+        let fd_v = neg_em1 + t;
+        let dfd_dt = -neg_em1;
+        (
+            Dual3 {
+                v: oml_v,
+                d: [
+                    x_eff.d[0] * doml_dt,
+                    x_eff.d[1] * doml_dt,
+                    x_eff.d[2] * doml_dt,
+                ],
+            },
+            Dual3 {
+                v: fd_v,
+                d: [
+                    x_eff.d[0] * dfd_dt,
+                    x_eff.d[1] * dfd_dt,
+                    x_eff.d[2] * dfd_dt,
+                ],
+            },
+        )
     };
     let u = x.sub(xn);
     if u.v > 300.0 {
@@ -996,7 +1064,7 @@ mod tests {
                     "dS/dxn jump at x={x_in}, xn={xn}: {dsdxn_in} vs {dsdxn_out}"
                 );
             }
-            // Verify smooth 1st/2nd/3rd derivatives across x = 0 and x = +-1e-4.
+            // Verify smooth 1st/2nd/3rd derivatives across x = 0, x = +-1e-4, and x = +-0.05.
             let h = 1e-5;
             let ds = |x: f64| eval_field_s(x, xn).1;
             let d3 = |x: f64| (ds(x + h) - 2.0 * ds(x) + ds(x - h)) / (h * h);
@@ -1006,6 +1074,14 @@ mod tests {
                 (d3_1e4 - d3_0).abs() < 1e-3,
                 "d3S/dx3 jump near flatband at xn={xn}: d3(0)={d3_0} vs d3(1e-4)={d3_1e4}"
             );
+            for sign in [-1.0_f64, 1.0_f64] {
+                let d3_seam = d3(sign * 0.05);
+                let d3_nearby = d3(sign * (0.05 + 2.0 * h));
+                assert!(
+                    (d3_seam - d3_nearby).abs() < 1e-2,
+                    "d3S/dx3 jump across |x|=0.05 seam at xn={xn}: seam={d3_seam} vs nearby={d3_nearby}"
+                );
+            }
         }
         // Large x and xn with x - xn <= 300 must not overflow exp(x).
         let (s, dsdx, dsdxn) = eval_field_s(750.0, 500.0);
@@ -1013,5 +1089,35 @@ mod tests {
             s.is_finite() && dsdx.is_finite() && dsdxn.is_finite() && s > 0.0,
             "large (x=750, xn=500) must stay finite: ({s}, {dsdx}, {dsdxn})"
         );
+        // Small |x| < 0.05 with extreme negative xn < -700 must not overflow exp(-xn).
+        for x in [-0.01_f64, 0.01_f64] {
+            let (s, dsdx, dsdxn) = eval_field_s(x, -750.0);
+            assert!(
+                s.is_finite() && dsdx.is_finite() && dsdxn.is_finite(),
+                "small x={x} with xn=-750 must stay finite: ({s}, {dsdx}, {dsdxn})"
+            );
+            assert!(
+                (s > 0.0) == (x > 0.0) && dsdx > 0.0,
+                "unexpected sign at x={x}, xn=-750: ({s}, {dsdx}, {dsdxn})"
+            );
+        }
+    }
+
+    #[test]
+    fn inversion_charge_dual_continuous_across_taylor_seam() {
+        // x_eff = smooth_pos(x, 0.05) equals 0.05 at x = 0.075 (since 0.5*(x+sqrt(x^2+0.0025))=0.05 => x=0.0375).
+        // Verify smooth value, 1st, and 2nd derivatives across both x_eff = 0.05 and x_eff = 1e-3.
+        let g = 15.0;
+        let xn = Dual3::constant(25.0);
+        for x_target in [0.0375_f64, -0.624_f64] {
+            let q_lo = inversion_charge_dual(Dual3::var(x_target - 1e-12, 0), xn, g);
+            let q_hi = inversion_charge_dual(Dual3::var(x_target + 1e-12, 0), xn, g);
+            let rel_v = (q_hi.v - q_lo.v).abs() / q_hi.v.abs().max(1e-300);
+            let rel_d = (q_hi.d[0] - q_lo.d[0]).abs() / q_hi.d[0].abs().max(1e-300);
+            assert!(
+                rel_v < 1e-10 && rel_d < 1e-10,
+                "inversion_charge_dual jump at x={x_target}: rel_v={rel_v:.3e}, rel_d={rel_d:.3e}"
+            );
+        }
     }
 }
