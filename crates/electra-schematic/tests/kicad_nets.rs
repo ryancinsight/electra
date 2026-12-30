@@ -619,3 +619,60 @@ fn a_chosen_function_sets_the_name_the_type_and_the_net() {
     let error = try_pin("input", others, "(alternate \"SCL\")").unwrap_err();
     assert_eq!(error.to_string(), "U1: pin 5 has no function 'SCL'");
 }
+
+/// End-to-end KiCad `.kicad_sch` hierarchy verification for R10-1 (nested bus group `local`
+/// sub-group prefix preservation) and R10-11 (symmetric single-net tap on a vector bus).
+#[test]
+fn r10_1_and_r10_11_nested_bus_groups_and_single_tap_extract_cleanly() {
+    // Child sheet exposes a nested bus group with sub-groups in reversed order (`SUB2` then `SUB1`).
+    let child = file(
+        &(part(
+            "R",
+            "R11",
+            "1k",
+            "10 12.54 0",
+            "(instances (project \"p\" (path \"/root/c1\" (reference \"R11\") (unit 1))))",
+        ) + &part(
+            "R",
+            "R12",
+            "1k",
+            "30 12.54 0",
+            "(instances (project \"p\" (path \"/root/c1\" (reference \"R12\") (unit 1))))",
+        ) + "(hierarchical_label \"OUTER2{SUB2{A} SUB1{A}}\" (at 60 40 0))
+               (bus (pts (xy 60 40) (xy 70 40)))
+               (label \"OUTER2.SUB1.A\" (at 10 10 0))
+               (label \"OUTER2.SUB2.A\" (at 30 10 0))"),
+    );
+    // Root sheet connects `OUTER1{SUB1{A} SUB2{A}}` to child's `OUTER2{SUB2{A} SUB1{A}}`,
+    // and places a single-net label `D2` directly on a `D[0..3]` vector bus.
+    let root = file(
+        &(part("R", "R1", "1k", "10 12.54 0", "")
+            + &part("R", "R2", "1k", "30 12.54 0", "")
+            + &part("R", "R3", "1k", "10 52.54 0", "")
+            + &part("R", "R4", "1k", "30 52.54 0", "")
+            + "(label \"OUTER1.SUB1.A\" (at 10 10 0))
+               (label \"OUTER1.SUB2.A\" (at 30 10 0))
+               (sheet (at 100 20) (size 10 10) (uuid \"c1\") (property \"Sheetname\" \"Child\")
+                (property \"Sheetfile\" \"child.kicad_sch\")
+                (pin \"OUTER2{SUB2{A} SUB1{A}}\" input (at 100 20 180)))
+               (bus (pts (xy 90 20) (xy 100 20)))
+               (label \"OUTER1{SUB1{A} SUB2{A}}\" (at 90 20 0))
+               (label \"D0\" (at 10 50 0))
+               (label \"D2\" (at 30 50 0))
+               (bus (pts (xy 80 60) (xy 100 60)))
+               (label \"D2\" (at 80 60 0))
+               (label \"D[0..3]\" (at 100 60 0))"),
+    );
+    let doc = Document::parse(&root).unwrap();
+    let flat = extract_hierarchy(&doc, &mut |name| {
+        assert_eq!(name, "child.kicad_sch");
+        Ok(child.clone())
+    })
+    .unwrap();
+    // R10-1: SUB1.A pairs only with SUB1.A, SUB2.A pairs only with SUB2.A, never shorted together.
+    assert_eq!(net(&flat, "R1.1"), net(&flat, "R11.1"));
+    assert_eq!(net(&flat, "R2.1"), net(&flat, "R12.1"));
+    assert_ne!(net(&flat, "R1.1"), net(&flat, "R2.1"));
+    // R10-11: single-net tap `D2` on `D[0..3]` must NOT short `D2` to `D0`.
+    assert_ne!(net(&flat, "R3.1"), net(&flat, "R4.1"));
+}

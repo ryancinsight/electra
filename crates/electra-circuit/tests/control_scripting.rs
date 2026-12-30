@@ -294,3 +294,204 @@ fn runtime_error_paths_and_cli_control_mode() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(stdout.trim(), "v(out) = 3.000000e+00");
 }
+
+#[test]
+fn alter_canonical_alias_dedup_preserves_waveforms_and_supports_braced_expressions() {
+    // BUG-1: Mixing parameter aliases (`resistance` vs positional) must update the same slot.
+    let alias_deck = "\
+V1 in 0 9
+R1 in out 2k
+R2 out 0 1k
+.control
+alter R2 resistance 2k
+alter R2 4k
+alter R2 resistance 1k
+op
+print v(out)
+.endc
+";
+    let rep = run_control(alias_deck).unwrap();
+    match rep.prints[0].data {
+        PrintedData::Scalar(v) => assert!((v - 3.0).abs() < 1e-12, "got {v}, expected 3.0"),
+        ref other => panic!("expected scalar, got {other:?}"),
+    }
+
+    // BUG-2: `alter V1 dc = X` must preserve transient PULSE waveform (not strip it).
+    let wf_deck = "\
+V1 in 0 DC 0 PULSE(0 5 0 1u 1u 50u 100u)
+R1 in out 1k
+C1 out 0 1n
+.control
+alter V1 dc = 2
+op
+print v(out)
+tran 1u 40u
+meas tran peak MAX V(out)
+.endc
+";
+    let wf_rep = run_control(wf_deck).unwrap();
+    match wf_rep.prints[0].data {
+        PrintedData::Scalar(v) => assert!((v - 2.0).abs() < 1e-12, "DC op got {v}"),
+        ref other => panic!("expected scalar, got {other:?}"),
+    }
+    match wf_rep.measures[0].value {
+        electra_circuit::MeasureValue::Voltage(v) => {
+            assert!(
+                v.into_base() > 4.5,
+                "PULSE waveform was stripped by alter V1 dc: peak = {}",
+                v.into_base()
+            );
+        }
+        other => panic!("expected voltage measure, got {other:?}"),
+    }
+
+    // BUG-5a/5c: `alterparam` with spaced `{expr}` and `dc` with `{param}` bounds.
+    let param_dc_deck = "\
+.param vmax=2
+V1 in 0 0
+R1 in out 1k
+R2 out 0 1k
+.control
+alterparam vmax = {2 + 2}
+dc V1 0 {vmax} 1
+print all
+.endc
+";
+    let dc_rep = run_control(param_dc_deck).unwrap();
+    assert_eq!(dc_rep.dc_results[0].1.len(), 5);
+    // BUG-7d: `print all` on `dc` must include both node voltages and branch currents `i(...)`.
+    assert!(
+        dc_rep.prints.iter().any(|p| p.expression.starts_with("v(")),
+        "expected voltages in dc print all"
+    );
+    assert!(
+        dc_rep.prints.iter().any(|p| p.expression.starts_with("i(")),
+        "expected branch currents in dc print all"
+    );
+
+    // BUG-5b: malformed `alter` with extra/misplaced `=` must fail at parse.
+    for bad in [
+        "V1 a 0 5\nR1 a 0 1k\n.control\nalter = R1 = = 2k =\n.endc\n",
+        "V1 a 0 5\nR1 a 0 1k\n.control\nalter R1 = resistance 2k\n.endc\n",
+        "V1 a 0 5\nR1 a 0 1k\n.control\nalter R1 {1k + 2k\n.endc\n",
+        "V1 a 0 5\nR1 a 0 1k\n.control\nalterparam = 2k\n.endc\n",
+    ] {
+        assert!(
+            ControlScript::parse(bad).is_err(),
+            "expected parse error for malformed alter/alterparam:\n{bad}"
+        );
+    }
+}
+
+#[test]
+fn sp_in_control_script_ac_currents_precedence_and_option_reset() {
+    // BUG-4: `sp` command inside `.control` + `print s(1,1)` + `alter` + re-run `sp`.
+    let sp_ctrl = "\
+V1 a 0 portnum 1 z0 50
+R1 a 0 100
+.control
+sp lin 2 1e6 2e6
+print s(1,1) sm(1,1)
+alter R1 50
+sp lin 1 1e6 1e6
+print all
+.endc
+";
+    let sp_rep = run_control(sp_ctrl).unwrap();
+    assert_eq!(sp_rep.sp_results.len(), 2);
+    match &sp_rep.prints[0].data {
+        PrintedData::ComplexVector(pts) => {
+            assert_eq!(pts.len(), 2);
+            assert!((pts[0].1.re - 1.0 / 3.0).abs() < 1e-12);
+        }
+        other => panic!("expected ComplexVector, got {other:?}"),
+    }
+    match &sp_rep.prints[2].data {
+        PrintedData::ComplexVector(pts) => {
+            assert_eq!(pts.len(), 1);
+            assert!(
+                pts[0].1.norm() < 1e-12,
+                "matched 50 Ohm load must give S11=0"
+            );
+        }
+        other => panic!("expected ComplexVector, got {other:?}"),
+    }
+
+    // BUG-7a/7b/7c/7e: `-2^2 = -4`, `2^-3 = 0.125`, `log10(-10)` complex, AC `i(v1)`/`im(r1)`,
+    // and `echo` with multiple quoted segments.
+    let expr_deck = "\
+V1 in 0 DC 4 AC 1
+R1 in out 1k
+R2 out 0 1k
+.control
+echo \"a\" \"b\"
+op
+print -2^2 2^-3 (-2)^2
+ac lin 1 1e3 1e3
+print i(v1) im(r1) log10(-10)
+.endc
+";
+    let rep = run_control(expr_deck).unwrap();
+    assert_eq!(rep.output[0], "\"a\" \"b\"");
+    match rep.prints[0].data {
+        PrintedData::Scalar(v) => assert!((v - (-4.0)).abs() < 1e-12, "-2^2 got {v}"),
+        ref other => panic!("expected scalar, got {other:?}"),
+    }
+    match rep.prints[1].data {
+        PrintedData::Scalar(v) => assert!((v - 0.125).abs() < 1e-12, "2^-3 got {v}"),
+        ref other => panic!("expected scalar, got {other:?}"),
+    }
+    match rep.prints[2].data {
+        PrintedData::Scalar(v) => assert!((v - 4.0).abs() < 1e-12, "(-2)^2 got {v}"),
+        ref other => panic!("expected scalar, got {other:?}"),
+    }
+    // AC branch current: V1=1V across R1+R2=2k -> I(V1) = -0.5 mA, |I(R1)| = 0.5 mA.
+    match &rep.prints[3].data {
+        PrintedData::ComplexVector(pts) => {
+            assert!(
+                (pts[0].1.re - (-5e-4)).abs() < 1e-12,
+                "AC i(v1) = {:?}",
+                pts[0].1
+            );
+        }
+        other => panic!("expected ComplexVector, got {other:?}"),
+    }
+    match &rep.prints[4].data {
+        PrintedData::ComplexVector(pts) => {
+            assert!(
+                (pts[0].1.re - 5e-4).abs() < 1e-12,
+                "AC im(r1) = {:?}",
+                pts[0].1
+            );
+        }
+        other => panic!("expected ComplexVector, got {other:?}"),
+    }
+    match &rep.prints[5].data {
+        PrintedData::ComplexVector(pts) => {
+            assert!((pts[0].1.re - 1.0).abs() < 1e-12);
+            assert!(
+                (pts[0].1.im - std::f64::consts::PI / std::f64::consts::LN_10).abs() < 1e-12,
+                "log10(-10) = {:?}",
+                pts[0].1
+            );
+        }
+        other => panic!("expected ComplexVector, got {other:?}"),
+    }
+
+    // BUG-3: `option itl1=100` (which equals NewtonOptions::default().max_iterations) must
+    // override a deck's `.options itl1=1` (which would otherwise fail diode convergence!).
+    let opt_reset_deck = "\
+V1 in 0 5
+R1 in a 1k
+D1 a 0 dmod
+.model dmod D(IS=1e-14 N=1)
+.options itl1=1
+.control
+option itl1=100
+op
+print v(a)
+.endc
+";
+    let opt_rep = run_control(opt_reset_deck).unwrap();
+    assert_eq!(opt_rep.op_results.len(), 1);
+}

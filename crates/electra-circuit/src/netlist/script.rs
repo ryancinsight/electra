@@ -6,12 +6,12 @@
 use super::{
     Cards, FileError, NonlinearDeck, Overrides, OwnedAcPoint, OwnedNonlinearPoint, ParseError,
     control::{ControlCommand, measure_unit, parse_control_line},
-    device::Source,
+    device::replace_dc_level,
     number::magnitude,
     value::Unit,
 };
 use crate::analysis::mna::nonlinear::{
-    AcExcitation, NewtonOptions, NonlinearError, TransientAccuracy,
+    AcExcitation, NewtonOptions, NonlinearError, SParameterResult, TransientAccuracy,
 };
 use crate::analysis::tran::parse_meas_tran;
 use crate::{MeasureError, MeasuredValue, SourceValue, Transient};
@@ -134,6 +134,8 @@ pub struct ControlReport {
     pub dc_results: Vec<(String, Vec<DcControlPoint>)>,
     /// AC sweeps executed by `ac`, in order.
     pub ac_results: Vec<Vec<OwnedAcPoint>>,
+    /// S-parameter sweeps executed by `sp`, in order.
+    pub sp_results: Vec<SParameterResult>,
     /// Transient analyses executed by `tran`, in order.
     pub tran_results: Vec<Transient>,
     /// Transient measurements evaluated by `meas`/`measure`, in order.
@@ -269,11 +271,13 @@ impl ControlScript {
             base_path: self.base_path.as_deref(),
             param_overrides: Vec::new(),
             device_overrides: Vec::new(),
+            option_commands: Vec::new(),
             celsius_override: None,
-            newton: options.newton,
+            caller_newton: options.newton,
             accuracy: options.accuracy,
             active: None,
             cached_deck: None,
+            ac_currents: Vec::new(),
         };
 
         for cmd in &self.commands {
@@ -292,7 +296,11 @@ impl ControlScript {
                     step,
                 } => {
                     let (deck, opts) = state.deck_and_opts()?;
-                    let dc_card = format!(".dc {source} {start} {stop} {step}");
+                    let start_v = eval_alter_value(start, deck)?;
+                    let stop_v = eval_alter_value(stop, deck)?;
+                    let step_v = eval_alter_value(step, deck)?;
+                    let dc_card =
+                        format!(".dc {source} {start_v:.17e} {stop_v:.17e} {step_v:.17e}");
                     let (swept_name, pts) = deck.run_dc_card(&dc_card, opts)?;
                     let idx = report.dc_results.len();
                     report.dc_results.push((swept_name, pts));
@@ -300,10 +308,18 @@ impl ControlScript {
                 }
                 ControlCommand::Ac(spec) => {
                     let (deck, opts) = state.deck_and_opts()?;
-                    let pts = deck.ac_sweep_spec(*spec, opts)?;
+                    let (pts, currents) = deck.ac_sweep_spec(*spec, opts)?;
                     let idx = report.ac_results.len();
                     report.ac_results.push(pts);
+                    state.ac_currents.push(currents);
                     state.active = Some(ActivePlot::Ac(idx));
+                }
+                ControlCommand::Sp(spec) => {
+                    let (deck, opts) = state.deck_and_opts()?;
+                    let res = deck.sp_sweep_at(&spec.frequencies(), opts)?;
+                    let idx = report.sp_results.len();
+                    report.sp_results.push(res);
+                    state.active = Some(ActivePlot::Sp(idx));
                 }
                 ControlCommand::Tran(spec) => {
                     let accuracy = state.accuracy;
@@ -316,10 +332,10 @@ impl ControlScript {
                 ControlCommand::Print { expressions } => {
                     let active = state.active.ok_or_else(|| {
                         ControlError::Runtime(
-                            "print requires a prior analysis (op, dc, ac, or tran)".into(),
+                            "print requires a prior analysis (op, dc, ac, sp, or tran)".into(),
                         )
                     })?;
-                    eval_print(active, expressions, &mut report)?;
+                    eval_print(active, expressions, &state.ac_currents, &mut report)?;
                 }
                 ControlCommand::Echo { text } => {
                     let deck = state.ensure_deck()?;
@@ -335,16 +351,20 @@ impl ControlScript {
                     let val = eval_alter_value(value, deck)?;
                     let dev_key = device.to_ascii_lowercase();
                     let param_key = param.as_ref().map(|p| p.to_ascii_lowercase());
+                    let slot = canonical_override_slot(device, param_key.as_deref());
                     if let Some(existing) = state
                         .device_overrides
                         .iter_mut()
-                        .find(|o| o.device_lower == dev_key && o.param_lower == param_key)
+                        .find(|o| o.device_lower == dev_key && o.slot == slot)
                     {
+                        existing.param = param.clone();
+                        existing.param_lower = param_key;
                         existing.value = val;
                     } else {
                         state.device_overrides.push(DeviceOverride {
                             device: device.clone(),
                             device_lower: dev_key,
+                            slot,
                             param: param.clone(),
                             param_lower: param_key,
                             value: val,
@@ -389,12 +409,11 @@ impl ControlScript {
                     report.measures.push(measured);
                 }
                 ControlCommand::Option { raw } => {
-                    let cur_newton = state.newton;
-                    let deck = state.ensure_deck()?;
-                    let (new_newton, new_celsius) = deck
-                        .parse_option_updates(raw, cur_newton)
+                    let (deck, effective) = state.deck_and_opts()?;
+                    let (_, new_celsius) = deck
+                        .parse_option_updates(raw, effective)
                         .map_err(ControlError::Runtime)?;
-                    state.newton = new_newton;
+                    state.option_commands.push(raw.clone());
                     if let Some(c) = new_celsius {
                         state.celsius_override = Some(c);
                         state.cached_deck = None;
@@ -425,49 +444,83 @@ enum ActivePlot {
     Op(usize),
     Dc(usize),
     Ac(usize),
+    Sp(usize),
     Tran(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverrideSlot {
+    Primary,
+    Ac,
+}
+
+fn canonical_override_slot(device: &str, param_lower: Option<&str>) -> OverrideSlot {
+    let kind = device
+        .as_bytes()
+        .first()
+        .copied()
+        .unwrap_or(0)
+        .to_ascii_uppercase();
+    if matches!(kind, b'V' | b'I') && matches!(param_lower, Some("ac" | "acmag")) {
+        OverrideSlot::Ac
+    } else {
+        OverrideSlot::Primary
+    }
 }
 
 struct DeviceOverride {
     device: String,
     device_lower: String,
+    slot: OverrideSlot,
     param: Option<String>,
     param_lower: Option<String>,
     value: f64,
 }
+
+type AcPointCurrents = Vec<(Box<str>, Complex64)>;
+type AcSweepCurrents = Vec<AcPointCurrents>;
 
 struct RunState<'a> {
     circuit_source: &'a str,
     base_path: Option<&'a Path>,
     param_overrides: Vec<(String, f64)>,
     device_overrides: Vec<DeviceOverride>,
+    option_commands: Vec<String>,
     celsius_override: Option<f64>,
-    newton: NewtonOptions,
+    caller_newton: NewtonOptions,
     accuracy: TransientAccuracy,
     active: Option<ActivePlot>,
     cached_deck: Option<NonlinearDeck>,
+    ac_currents: Vec<AcSweepCurrents>,
 }
 
 impl RunState<'_> {
     fn deck_and_opts(&mut self) -> Result<(&NonlinearDeck, NewtonOptions), ControlError> {
-        let cur = self.newton;
-        let deck = self.ensure_deck()?;
+        let caller = self.caller_newton;
+        let _ = self.ensure_deck()?;
+        let deck = self.cached_deck.as_ref().expect("cached_deck populated");
         let mut opts = deck.options();
         let def = NewtonOptions::default();
-        if cur.current_absolute != def.current_absolute {
-            opts.current_absolute = cur.current_absolute;
+        if caller.current_absolute != def.current_absolute {
+            opts.current_absolute = caller.current_absolute;
         }
-        if cur.voltage_absolute != def.voltage_absolute {
-            opts.voltage_absolute = cur.voltage_absolute;
+        if caller.voltage_absolute != def.voltage_absolute {
+            opts.voltage_absolute = caller.voltage_absolute;
         }
-        if cur.relative != def.relative {
-            opts.relative = cur.relative;
+        if caller.relative != def.relative {
+            opts.relative = caller.relative;
         }
-        if cur.leakage != def.leakage {
-            opts.leakage = cur.leakage;
+        if caller.leakage != def.leakage {
+            opts.leakage = caller.leakage;
         }
-        if cur.max_iterations != def.max_iterations {
-            opts.max_iterations = cur.max_iterations;
+        if caller.max_iterations != def.max_iterations {
+            opts.max_iterations = caller.max_iterations;
+        }
+        for raw in &self.option_commands {
+            let (updated, _) = deck
+                .parse_option_updates(raw, opts)
+                .map_err(ControlError::Runtime)?;
+            opts = updated;
         }
         Ok((deck, opts))
     }
@@ -573,7 +626,9 @@ fn apply_device_override(
         }
         matched = true;
         let kind = head.as_bytes()[0].to_ascii_uppercase();
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut tokens = Vec::new();
+        super::split_brace_fields_into(line, &mut tokens)
+            .map_err(|e| ControlError::Runtime(format!("alter {}: {e}", ov.device)))?;
         let param = ov.param_lower.as_deref();
         match kind {
             b'R' => {
@@ -684,14 +739,15 @@ fn apply_device_override(
                     } else {
                         Unit::Ampere
                     };
-                    let parsed = Source::read(&tokens[3..], unit)
+                    let tail = replace_dc_level(&tokens[3..], unit, val)
                         .map_err(|e| ControlError::Runtime(format!("alter {}: {e}", ov.device)))?;
-                    let mut rewritten =
-                        format!("{} {} {} DC {val:.17e}", tokens[0], tokens[1], tokens[2]);
-                    if let Some((mag, deg)) = parsed.phasor {
-                        rewritten.push_str(&format!(" AC {mag:.17e} {deg:.17e}"));
-                    }
-                    out_lines.push(rewritten);
+                    out_lines.push(format!(
+                        "{} {} {} {}",
+                        tokens[0],
+                        tokens[1],
+                        tokens[2],
+                        tail.join(" ")
+                    ));
                 } else {
                     return Err(ControlError::Runtime(format!(
                         "alter {}: unsupported parameter '{}'",
@@ -734,8 +790,12 @@ fn apply_device_override(
 fn format_echo(text: &str, deck: &NonlinearDeck) -> String {
     let trimmed = text.trim();
     if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        && ((trimmed.starts_with('"')
+            && trimmed.ends_with('"')
+            && !trimmed[1..trimmed.len() - 1].contains('"'))
+            || (trimmed.starts_with('\'')
+                && trimmed.ends_with('\'')
+                && !trimmed[1..trimmed.len() - 1].contains('\'')))
     {
         return trimmed[1..trimmed.len() - 1].to_owned();
     }
@@ -782,6 +842,7 @@ fn format_measured(m: &MeasuredValue) -> String {
 fn eval_print(
     active: ActivePlot,
     expressions: &[String],
+    ac_currents: &[AcSweepCurrents],
     report: &mut ControlReport,
 ) -> Result<(), ControlError> {
     match active {
@@ -848,12 +909,58 @@ fn eval_print(
         }
         ActivePlot::Ac(idx) => {
             let pts = &report.ac_results[idx];
+            let cur_table = &ac_currents[idx];
             let expanded = expand_all_ac(expressions, pts);
             for expr in &expanded {
                 let mut pairs = Vec::with_capacity(pts.len());
-                for sample in pts {
+                for (pt_idx, sample) in pts.iter().enumerate() {
                     let f = sample.frequency.into_base();
-                    let z = eval_expr_on_point(expr, &AcLookup(sample))?;
+                    let currents = cur_table.get(pt_idx).map(Vec::as_slice).unwrap_or(&[]);
+                    let z = eval_expr_on_point(
+                        expr,
+                        &AcLookup {
+                            point: sample,
+                            currents,
+                        },
+                    )?;
+                    pairs.push((f, z));
+                }
+                for &(f, z) in &pairs {
+                    if z.im == 0.0 {
+                        report.output.push(format!(
+                            "{} {expr} = {}",
+                            format_sci(f),
+                            format_sci(z.re)
+                        ));
+                    } else {
+                        report.output.push(format!(
+                            "{} {expr} = {}, {}",
+                            format_sci(f),
+                            format_sci(z.re),
+                            format_sci(z.im)
+                        ));
+                    }
+                }
+                report.prints.push(ControlPrint {
+                    expression: expr.clone(),
+                    data: PrintedData::ComplexVector(pairs),
+                });
+            }
+        }
+        ActivePlot::Sp(idx) => {
+            let res = &report.sp_results[idx];
+            let expanded = expand_all_sp(expressions, res);
+            for expr in &expanded {
+                let mut pairs = Vec::with_capacity(res.points.len());
+                for (pt_idx, sample) in res.points.iter().enumerate() {
+                    let f = sample.frequency.into_base();
+                    let z = eval_expr_on_point(
+                        expr,
+                        &SpLookup {
+                            result: res,
+                            point_idx: pt_idx,
+                        },
+                    )?;
                     pairs.push((f, z));
                 }
                 for &(f, z) in &pairs {
@@ -908,13 +1015,15 @@ fn expand_all_dc(expressions: &[String], pts: &[DcControlPoint]) -> Vec<String> 
         && expressions[0].eq_ignore_ascii_case("all")
         && let Some(first) = pts.first()
     {
-        return first
+        let mut out: Vec<String> = first
             .point
             .volts
             .iter()
             .filter(|(n, _)| n.as_ref() != "0" && !n.eq_ignore_ascii_case("gnd"))
             .map(|(n, _)| format!("v({n})"))
             .collect();
+        out.extend(first.point.amperes.iter().map(|(n, _)| format!("i({n})")));
+        return out;
     }
     expressions.to_vec()
 }
@@ -934,17 +1043,32 @@ fn expand_all_ac(expressions: &[String], pts: &[OwnedAcPoint]) -> Vec<String> {
     expressions.to_vec()
 }
 
+fn expand_all_sp(expressions: &[String], res: &SParameterResult) -> Vec<String> {
+    if expressions.len() == 1 && expressions[0].eq_ignore_ascii_case("all") {
+        let mut out = Vec::with_capacity(res.ports * res.ports);
+        for r in 1..=res.ports {
+            for c in 1..=res.ports {
+                out.push(format!("s({r},{c})"));
+            }
+        }
+        return out;
+    }
+    expressions.to_vec()
+}
+
 fn expand_all_tran(expressions: &[String], tran: &Transient) -> Vec<String> {
     if expressions.len() == 1
         && expressions[0].eq_ignore_ascii_case("all")
         && let Some(first) = tran.samples.first()
     {
-        return first
+        let mut out: Vec<String> = first
             .volts
             .iter()
             .filter(|(n, _)| n.as_ref() != "0" && !n.eq_ignore_ascii_case("gnd"))
             .map(|(n, _)| format!("v({n})"))
             .collect();
+        out.extend(first.amperes.iter().map(|(n, _)| format!("i({n})")));
+        return out;
     }
     expressions.to_vec()
 }
@@ -952,6 +1076,11 @@ fn expand_all_tran(expressions: &[String], tran: &Transient) -> Vec<String> {
 trait SignalLookup {
     fn voltage(&self, node: &str) -> Result<Complex64, ControlError>;
     fn current(&self, branch: &str) -> Result<Complex64, ControlError>;
+    fn sparam(&self, row: usize, col: usize) -> Result<Complex64, ControlError> {
+        Err(ControlError::Runtime(format!(
+            "print: s({row},{col}) is only available after an sp analysis"
+        )))
+    }
 }
 
 struct OpLookup<'a>(&'a OwnedNonlinearPoint);
@@ -979,14 +1108,17 @@ impl SignalLookup for OpLookup<'_> {
     }
 }
 
-struct AcLookup<'a>(&'a OwnedAcPoint);
+struct AcLookup<'a> {
+    point: &'a OwnedAcPoint,
+    currents: &'a [(Box<str>, Complex64)],
+}
 
 impl SignalLookup for AcLookup<'_> {
     fn voltage(&self, node: &str) -> Result<Complex64, ControlError> {
         if node == "0" || node.eq_ignore_ascii_case("gnd") {
             return Ok(Complex64::new(0.0, 0.0));
         }
-        self.0
+        self.point
             .volts
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(node))
@@ -995,9 +1127,42 @@ impl SignalLookup for AcLookup<'_> {
     }
 
     fn current(&self, branch: &str) -> Result<Complex64, ControlError> {
+        self.currents
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(branch))
+            .map(|(_, i)| *i)
+            .ok_or_else(|| ControlError::Runtime(format!("print: unknown branch '{branch}'")))
+    }
+}
+
+struct SpLookup<'a> {
+    result: &'a SParameterResult,
+    point_idx: usize,
+}
+
+impl SignalLookup for SpLookup<'_> {
+    fn voltage(&self, node: &str) -> Result<Complex64, ControlError> {
         Err(ControlError::Runtime(format!(
-            "print: AC branch current i({branch}) is not tabulated on OwnedAcPoint"
+            "print: node voltage v({node}) is not available on an sp plot (use s(i,j))"
         )))
+    }
+
+    fn current(&self, branch: &str) -> Result<Complex64, ControlError> {
+        Err(ControlError::Runtime(format!(
+            "print: branch current i({branch}) is not available on an sp plot (use s(i,j))"
+        )))
+    }
+
+    fn sparam(&self, row: usize, col: usize) -> Result<Complex64, ControlError> {
+        if row == 0 || col == 0 || row > self.result.ports || col > self.result.ports {
+            return Err(ControlError::Runtime(format!(
+                "print: s({row},{col}) out of range for {}-port network",
+                self.result.ports
+            )));
+        }
+        self.result
+            .s(self.point_idx, row - 1, col - 1)
+            .ok_or_else(|| ControlError::Runtime(format!("print: missing s({row},{col})")))
     }
 }
 
@@ -1080,17 +1245,17 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_mul(&mut self) -> Result<Complex64, ControlError> {
-        let mut lhs = self.parse_pow()?;
+        let mut lhs = self.parse_unary()?;
         loop {
             self.skip_ws();
             match self.peek() {
                 Some(b'*') => {
                     self.pos += 1;
-                    lhs *= self.parse_pow()?;
+                    lhs *= self.parse_unary()?;
                 }
                 Some(b'/') => {
                     self.pos += 1;
-                    let rhs = self.parse_pow()?;
+                    let rhs = self.parse_unary()?;
                     if rhs.norm_sqr() == 0.0 {
                         return Err(ControlError::Runtime("print: division by zero".into()));
                     }
@@ -1102,23 +1267,6 @@ impl<'a> ExprParser<'a> {
         Ok(lhs)
     }
 
-    fn parse_pow(&mut self) -> Result<Complex64, ControlError> {
-        let base = self.parse_unary()?;
-        self.skip_ws();
-        if self.peek() == Some(b'^') {
-            self.pos += 1;
-            let exp = self.parse_pow()?;
-            if base.im == 0.0 && exp.im == 0.0 {
-                return Ok(Complex64::new(base.re.powf(exp.re), 0.0));
-            }
-            if base.norm_sqr() == 0.0 {
-                return Ok(Complex64::new(0.0, 0.0));
-            }
-            return Ok((exp * base.ln()).exp());
-        }
-        Ok(base)
-    }
-
     fn parse_unary(&mut self) -> Result<Complex64, ControlError> {
         self.skip_ws();
         match self.peek() {
@@ -1128,10 +1276,31 @@ impl<'a> ExprParser<'a> {
             }
             Some(b'-') => {
                 self.pos += 1;
-                Ok(-self.parse_unary()?)
+                let v = self.parse_unary()?;
+                Ok(Complex64::new(
+                    if v.re == 0.0 { 0.0 } else { -v.re },
+                    if v.im == 0.0 { 0.0 } else { -v.im },
+                ))
             }
-            _ => self.parse_primary(),
+            _ => self.parse_pow(),
         }
+    }
+
+    fn parse_pow(&mut self) -> Result<Complex64, ControlError> {
+        let base = self.parse_primary()?;
+        self.skip_ws();
+        if self.peek() == Some(b'^') {
+            self.pos += 1;
+            let exp = self.parse_unary()?;
+            if base.im == 0.0 && exp.im == 0.0 {
+                return Ok(Complex64::new(base.re.powf(exp.re), 0.0));
+            }
+            if base.norm_sqr() == 0.0 {
+                return Ok(Complex64::new(0.0, 0.0));
+            }
+            return Ok((exp * base.ln()).exp());
+        }
+        Ok(base)
     }
 
     fn parse_primary(&mut self) -> Result<Complex64, ControlError> {
@@ -1241,14 +1410,47 @@ impl<'a> ExprParser<'a> {
                     _ => unreachable!(),
                 })
             }
-            "i" => {
+            "i" | "im" | "ip" | "ir" | "ii" | "idb" => {
                 let args = self.read_raw_paren_args()?;
                 let [branch] = args[..] else {
-                    return Err(ControlError::Runtime(
-                        "print: i() expects 1 source/branch name".into(),
-                    ));
+                    return Err(ControlError::Runtime(format!(
+                        "print: {name}() expects 1 source/branch name"
+                    )));
                 };
-                self.lookup.current(branch)
+                let val = self.lookup.current(branch)?;
+                Ok(match lower.as_str() {
+                    "i" => val,
+                    "im" => Complex64::new(val.norm(), 0.0),
+                    "ip" => Complex64::new(val.arg(), 0.0),
+                    "ir" => Complex64::new(val.re, 0.0),
+                    "ii" => Complex64::new(val.im, 0.0),
+                    "idb" => Complex64::new(20.0 * val.norm().log10(), 0.0),
+                    _ => unreachable!(),
+                })
+            }
+            "s" | "sm" | "sp" | "sr" | "si" | "sdb" => {
+                let args = self.read_raw_paren_args()?;
+                let [r_tok, c_tok] = args[..] else {
+                    return Err(ControlError::Runtime(format!(
+                        "print: {name}() expects 2 1-based port indices, e.g. {name}(1,1)"
+                    )));
+                };
+                let row = r_tok.parse::<usize>().map_err(|_| {
+                    ControlError::Runtime(format!("print: invalid port index '{r_tok}'"))
+                })?;
+                let col = c_tok.parse::<usize>().map_err(|_| {
+                    ControlError::Runtime(format!("print: invalid port index '{c_tok}'"))
+                })?;
+                let val = self.lookup.sparam(row, col)?;
+                Ok(match lower.as_str() {
+                    "s" => val,
+                    "sm" => Complex64::new(val.norm(), 0.0),
+                    "sp" => Complex64::new(val.arg(), 0.0),
+                    "sr" => Complex64::new(val.re, 0.0),
+                    "si" => Complex64::new(val.im, 0.0),
+                    "sdb" => Complex64::new(20.0 * val.norm().log10(), 0.0),
+                    _ => unreachable!(),
+                })
             }
             "mag" | "abs" | "ph" | "phase" | "re" | "real" | "imag" | "db" | "sqrt" | "ln"
             | "log" | "log10" | "exp" | "sin" | "cos" => {
@@ -1269,7 +1471,13 @@ impl<'a> ExprParser<'a> {
                     "db" => Complex64::new(20.0 * arg.norm().log10(), 0.0),
                     "sqrt" => arg.sqrt(),
                     "ln" | "log" => arg.ln(),
-                    "log10" => Complex64::new(arg.norm().log10(), 0.0),
+                    "log10" => {
+                        if arg.im == 0.0 && arg.re > 0.0 {
+                            Complex64::new(arg.re.log10(), 0.0)
+                        } else {
+                            arg.ln() / std::f64::consts::LN_10
+                        }
+                    }
                     "exp" => arg.exp(),
                     "sin" => arg.sin(),
                     "cos" => arg.cos(),

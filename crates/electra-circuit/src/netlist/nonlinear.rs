@@ -768,14 +768,15 @@ fn to_excitation(kind: u8, (size, degrees): (f64, f64)) -> AcExcitation {
 }
 
 /// Extract `AC`, `DISTOF1`, `DISTOF2` excitations and RF port attributes of a V or I card.
-fn excitations(kind: u8, words: &str) -> Result<SourceExcitations, String> {
+fn excitations(kind: u8, words: &str, params: &Params<'_>) -> Result<SourceExcitations, String> {
     let unit = if kind == b'V' {
         Unit::Volt
     } else {
         Unit::Ampere
     };
     // The nodes come before the values. The linear reader reports missing ones.
-    let fields: Vec<&str> = words.split_whitespace().collect();
+    let mut fields = Vec::new();
+    super::split_brace_fields_into(words, &mut fields)?;
     if fields.len() < 3 {
         return Ok(SourceExcitations {
             ac: None,
@@ -784,7 +785,9 @@ fn excitations(kind: u8, words: &str) -> Result<SourceExcitations, String> {
             port: None,
         });
     }
-    let parsed = Source::read(&fields[2..], unit)?;
+    let parsed = Source::read_with_ohm(&fields[2..], unit, |tok| {
+        Unit::Ohm.number(tok).or_else(|_| params.eval_token(tok))
+    })?;
     Ok(SourceExcitations {
         ac: parsed.phasor.map(|p| to_excitation(kind, p)),
         distof1: parsed.distof1.map(|p| to_excitation(kind, p)),
@@ -1096,14 +1099,15 @@ impl Parts {
         }));
         let rest = nodes.join(" ");
         if matches!(kind, b'V' | b'I') {
-            let found = excitations(kind, &rest)?;
+            let found = excitations(kind, &rest, &scope.params)?;
             self.sources.extend(found.ac.map(|e| (name.into(), e)));
             self.distof1_sources
                 .extend(found.distof1.map(|e| (name.into(), e)));
             self.distof2_sources
                 .extend(found.distof2.map(|e| (name.into(), e)));
             if let Some(port) = found.port {
-                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let mut fields = Vec::new();
+                super::split_brace_fields_into(&rest, &mut fields)?;
                 let pos = fields[0];
                 let neg = fields[1];
                 let kept = strip_port_tokens(&fields[2..]);
@@ -1423,11 +1427,12 @@ impl NonlinearDeck {
         Ok((name, out))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn ac_sweep_spec(
         &self,
         spec: AcSpec,
         options: NewtonOptions,
-    ) -> Result<Vec<OwnedAcPoint>, NonlinearError> {
+    ) -> Result<(Vec<OwnedAcPoint>, Vec<Vec<(Box<str>, Complex64)>>), NonlinearError> {
         if self.ac_sources.is_empty() {
             return Err(NonlinearError::Source("no source has an AC part".into()));
         }
@@ -1436,10 +1441,18 @@ impl NonlinearDeck {
         let freqs = spec.frequencies();
         let points = ac.sweep(freqs)?;
         let node_names: Vec<String> = net.linear().names.iter().map(str::to_owned).collect();
-        Ok(points
-            .into_iter()
-            .map(|pt| OwnedAcPoint::from_point(&pt, &node_names))
-            .collect())
+        let part_names: Vec<String> = net.linear().part_names.iter().map(str::to_owned).collect();
+        let mut owned = Vec::with_capacity(points.len());
+        let mut currents = Vec::with_capacity(points.len());
+        for pt in &points {
+            owned.push(OwnedAcPoint::from_point(pt, &node_names));
+            let branch_currents = part_names
+                .iter()
+                .filter_map(|p| pt.current(p).map(|i| (p.as_str().into(), i.into_base())))
+                .collect();
+            currents.push(branch_currents);
+        }
+        Ok((owned, currents))
     }
 
     pub(super) fn transient_spec(
