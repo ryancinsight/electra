@@ -243,8 +243,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let request = Request::parse(args)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     let settings = request.settings;
-    if request.raw_out.is_some() && matches!(request.mode, Mode::Sp | Mode::Pz | Mode::Noise) {
+    if request.raw_out.is_some()
+        && matches!(
+            request.mode,
+            Mode::Sp | Mode::Pz | Mode::Noise | Mode::Control
+        )
+    {
         return Err("--raw is only for op, dc, ac and tran".into());
+    }
+    if request.mode == Mode::Control {
+        let script = electra_circuit::ControlScript::parse_file(&request.path)?;
+        let opts = electra_circuit::ControlOptions {
+            newton: settings.newton_options(Default::default())?,
+            accuracy: settings.accuracy()?,
+        };
+        let report = script.run(opts)?;
+        for line in &report.output {
+            writeln!(out, "{line}")?;
+        }
+        return Ok(out.flush()?);
     }
     let mut raw = RawOut {
         path: request.raw_out,
@@ -321,6 +338,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let noise = deck.run_noise(opts)?;
                 write_noise(&mut out, &noise)?;
             }
+            Mode::Control => unreachable!(),
         }
         return Ok(out.flush()?);
     }
@@ -328,7 +346,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let title = circuit.title().unwrap_or("electra");
     cli::note_title(circuit.title());
     match request.mode {
-        Mode::Ac | Mode::Sp | Mode::Pz | Mode::Noise => unreachable!(),
+        Mode::Ac | Mode::Sp | Mode::Pz | Mode::Noise | Mode::Control => unreachable!(),
         Mode::Tran => {
             let tran = circuit.transient_within(settings.accuracy()?)?;
             let measures = tran.measure_all(circuit.tran_measures())?;

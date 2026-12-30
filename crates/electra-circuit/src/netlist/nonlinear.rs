@@ -178,6 +178,10 @@ pub fn parse_nonlinear_file(path: impl AsRef<Path>) -> Result<NonlinearDeck, Fil
     })
 }
 
+pub(super) fn deck_has_title(text: &str) -> bool {
+    nonlinear_title(text).is_some()
+}
+
 fn nonlinear_title(text: &str) -> Option<&str> {
     if let Some(t) = title::title(text) {
         return Some(t);
@@ -1352,6 +1356,107 @@ impl NonlinearDeck {
         Self::read(text, None, Overrides::default())
     }
 
+    pub(super) fn read_with_overrides(
+        text: &str,
+        path: Option<&Path>,
+        overrides: Overrides<'_>,
+    ) -> Result<Self, ParseError> {
+        Self::read(text, path, overrides)
+    }
+
+    pub(super) fn linear_deck_mut(&mut self) -> &mut String {
+        &mut self.linear_deck
+    }
+
+    pub(super) fn ac_sources_mut(&mut self) -> &mut Vec<(Box<str>, AcExcitation)> {
+        &mut self.ac_sources
+    }
+
+    pub(super) fn parse_option_updates(
+        &self,
+        rest: &str,
+        current: NewtonOptions,
+    ) -> Result<(NewtonOptions, Option<f64>), String> {
+        let entries: Vec<(String, String)> = self
+            .parameters
+            .iter()
+            .map(|(k, v)| (k.clone(), format!("{v:.17e}")))
+            .collect();
+        let params = expr::Params::new(None, HashMap::new(), &entries).map_err(|(_, e)| e)?;
+        let mut settings = Settings {
+            solver: current,
+            celsius: [None; 2],
+        };
+        settings.read(rest, &params)?;
+        Ok((settings.solver, settings.celsius[0]))
+    }
+
+    pub(super) fn run_dc_card(
+        &self,
+        dc_card: &str,
+        options: NewtonOptions,
+    ) -> Result<(String, Vec<super::script::DcControlPoint>), NonlinearError> {
+        let mut deck_text = String::with_capacity(self.linear_deck.len() + dc_card.len() + 2);
+        for line in self.linear_deck.lines() {
+            let head = line.split_whitespace().next().unwrap_or("");
+            if head.eq_ignore_ascii_case(".dc") {
+                continue;
+            }
+            deck_text.push_str(line);
+            deck_text.push('\n');
+        }
+        deck_text.push_str(dc_card);
+        deck_text.push('\n');
+        let mut base = flat::parse(&deck_text).map_err(|e| NonlinearError::Source(e.message))?;
+        base.measures = self.measures.clone();
+        let mut net = NonlinearCircuit::new(base);
+        self.attach_devices(&mut net)?;
+        let mut sweep = net.dc_sweep(options)?;
+        let name = sweep.source_name().to_owned();
+        let mut out = Vec::new();
+        while let Some(sample) = sweep.next_point()? {
+            out.push(super::script::DcControlPoint {
+                excitation: sample.excitation,
+                point: OwnedNonlinearPoint::from_point(sample.result),
+            });
+        }
+        Ok((name, out))
+    }
+
+    pub(super) fn ac_sweep_spec(
+        &self,
+        spec: AcSpec,
+        options: NewtonOptions,
+    ) -> Result<Vec<OwnedAcPoint>, NonlinearError> {
+        if self.ac_sources.is_empty() {
+            return Err(NonlinearError::Source("no source has an AC part".into()));
+        }
+        let net = self.build()?;
+        let ac = self.configure_small_signal(&net, options)?;
+        let freqs = spec.frequencies();
+        let points = ac.sweep(freqs)?;
+        let node_names: Vec<String> = net.linear().names.iter().map(str::to_owned).collect();
+        Ok(points
+            .into_iter()
+            .map(|pt| OwnedAcPoint::from_point(&pt, &node_names))
+            .collect())
+    }
+
+    pub(super) fn transient_spec(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<Transient, NonlinearError> {
+        self.charged()?;
+        let net = self.build()?;
+        if self.ic.is_empty() {
+            net.transient_within(spec, options, accuracy)
+        } else {
+            net.transient_with_ic(spec, &self.ic, options, accuracy)
+        }
+    }
+
     fn read(text: &str, path: Option<&Path>, overrides: Overrides<'_>) -> Result<Self, ParseError> {
         let deck_title = nonlinear_title(text);
         let mut lines = Vec::new();
@@ -1907,6 +2012,11 @@ impl NonlinearDeck {
             flat::parse(&self.linear_deck).map_err(|e| NonlinearError::Source(e.message))?;
         base.measures = self.measures.clone();
         let mut net = NonlinearCircuit::new(base);
+        self.attach_devices(&mut net)?;
+        Ok(net)
+    }
+
+    fn attach_devices<'a>(&'a self, net: &mut NonlinearCircuit<'a>) -> Result<(), NonlinearError> {
         let mut pending_b_volts = Vec::new();
         let mut pending_b_currs = Vec::new();
         for dev in &self.devices {
@@ -1989,7 +2099,7 @@ impl NonlinearDeck {
         for (name, node_refs, expression) in pending_b_currs {
             net.behavioral_current(name, node_refs, expression.clone())?;
         }
-        Ok(net)
+        Ok(())
     }
 
     /// Solve the DC operating point of this deck.

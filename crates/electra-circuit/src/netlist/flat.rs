@@ -83,10 +83,11 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             ParseError::new(line, format!("{source}: {reason}"))
         },
     )?;
-    if let Some((line, card)) = requests.sweep {
+    if let Some((line, card)) = requests.dc_sweep() {
         circuit.sweep = Some(control::parse_card(&circuit, line, card)?);
     }
     circuit.tran = tran;
+    circuit.control = requests.commands;
     circuit.measures = control::parse_measures(
         &requests.measures,
         |(_, card)| card,

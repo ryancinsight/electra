@@ -11,17 +11,23 @@ mod hierarchy;
 mod model;
 mod nonlinear;
 pub(crate) mod number;
+mod script;
 mod title;
 mod value;
 pub(crate) mod waveform;
 
 use crate::Circuit;
 pub use behavioral::{BehavioralExpr, BehavioralSource};
+pub use control::ControlCommand;
 pub use error::{FileError, ParseError};
 pub(crate) use nonlinear::Overrides;
 pub use nonlinear::{
     NonlinearDeck, OwnedAcPoint, OwnedNonlinearPoint, file_looks_nonlinear, looks_nonlinear,
     parse_nonlinear, parse_nonlinear_file,
+};
+pub use script::{
+    ControlError, ControlOptions, ControlPrint, ControlReport, ControlScript, DcControlPoint,
+    PrintedData, run_control, run_control_with,
 };
 use std::{fs, path::Path};
 

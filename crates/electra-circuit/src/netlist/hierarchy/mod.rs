@@ -14,6 +14,7 @@ pub(super) fn parse(text: &str, path: Option<&Path>) -> Result<Circuit, FileErro
     let sweep = definitions.sweep;
     let tran = definitions.tran;
     let measures = definitions.measures.clone();
+    let control = definitions.control.clone();
     let mut models = definitions
         .blocks
         .iter()
@@ -30,6 +31,7 @@ pub(super) fn parse(text: &str, path: Option<&Path>) -> Result<Circuit, FileErro
     }
     circuit.tran = tran;
     circuit.measures = measures;
+    circuit.control = control;
     circuit.title = title(text).map(Into::into);
     Ok(circuit)
 }

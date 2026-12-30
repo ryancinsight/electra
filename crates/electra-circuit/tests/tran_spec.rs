@@ -56,7 +56,7 @@ fn malformed_requests_fail_at_parse() {
         "V1 a 0 5\nR1 a 0 50\n.tran 1u 20m 0 0",
         "V1 a 0 5\nR1 a 0 50\n.tran 1u 20m\n.tran 1u 30m",
         "V1 a 0 5\nR1 a 0 50\n.tran 1u 20m UIC",
-        "V1 a 0 5\nR1 a 0 50\n.control\nop\n.endc",
+        "V1 a 0 5\nR1 a 0 50\n.control\nforeach x 1 2\n.endc",
         "V1 a 0 5\nR1 a 0 50\n.control\ntran 1u 20m",
         "V1 a 0 5\nR1 a 0 50\n.control\ntran 1u 20m\ntran 1u 30m\n.endc",
         ".subckt load a b\n.tran 1u 1m\nR1 a b 50\n.ends\nX1 in 0 load\nV1 in 0 5",
