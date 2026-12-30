@@ -9,7 +9,7 @@ use super::{
     device::Source,
     expr::{self, Params},
     flat,
-    model::{Arguments, Card, Kind, MosfetModel, MosfetParts, Setting},
+    model::{Arguments, Card, Kind, MosfetModel, MosfetParts, Setting, VdmosParts},
     title,
     value::{Unit, Value},
 };
@@ -22,7 +22,9 @@ use crate::analysis::mna::nonlinear::{
     SmallSignalOutput, SmallSignalPoint, TransferFunctionResult, TransferFunctionSpec,
     TransientAccuracy, TwoToneHbPoint, TwoToneHbSpec,
 };
-use crate::semiconductor::{Bipolar, DiodeModel, EkvMosfet, Mosfet, ThermodynamicTemperature};
+use crate::semiconductor::{
+    Bipolar, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, ThermodynamicTemperature,
+};
 use crate::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, TranMeasure, TranSpec,
     Transient,
@@ -63,6 +65,11 @@ enum DeviceSpec {
         nodes: [String; 4],
         model: usize,
     },
+    PowerMosfet {
+        name: String,
+        nodes: [String; 3],
+        model: usize,
+    },
     Behavioral {
         name: String,
         nodes: [String; 2],
@@ -88,10 +95,13 @@ pub struct NonlinearDeck {
     flicker: Vec<FlickerNoise>,
     options: NewtonOptions,
     ac_sources: Vec<(Box<str>, AcExcitation)>,
+    distof1_sources: Vec<(Box<str>, AcExcitation)>,
+    distof2_sources: Vec<(Box<str>, AcExcitation)>,
     diodes: Vec<DiodeModel>,
     bipolars: Vec<Bipolar>,
     mosfets: Vec<Mosfet>,
     ekv_mosfets: Vec<EkvMosfet>,
+    power_mosfets: Vec<PowerMosfet>,
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
@@ -628,8 +638,25 @@ fn tighten(card: &str) -> String {
     parts.join("=")
 }
 
-/// Excitation of the AC part of a V or I card.
-fn excitation(kind: u8, words: &str) -> Result<Option<AcExcitation>, String> {
+/// Excitations (`AC`, `DISTOF1`, `DISTOF2`) of a V or I card.
+struct SourceExcitations {
+    ac: Option<AcExcitation>,
+    distof1: Option<AcExcitation>,
+    distof2: Option<AcExcitation>,
+}
+
+fn to_excitation(kind: u8, (size, degrees): (f64, f64)) -> AcExcitation {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let phasor = Complex64::new(size * cos, size * sin);
+    if kind == b'V' {
+        AcExcitation::Voltage(ElectricPotential::from_base(phasor))
+    } else {
+        AcExcitation::Current(ElectricCurrent::from_base(phasor))
+    }
+}
+
+/// Extract `AC`, `DISTOF1`, and `DISTOF2` excitations of a V or I card.
+fn excitations(kind: u8, words: &str) -> Result<SourceExcitations, String> {
     let unit = if kind == b'V' {
         Unit::Volt
     } else {
@@ -638,19 +665,18 @@ fn excitation(kind: u8, words: &str) -> Result<Option<AcExcitation>, String> {
     // The nodes come before the values. The linear reader reports missing ones.
     let fields: Vec<&str> = words.split_whitespace().collect();
     if fields.len() < 3 {
-        return Ok(None);
+        return Ok(SourceExcitations {
+            ac: None,
+            distof1: None,
+            distof2: None,
+        });
     }
-    Ok(Source::read(&fields[2..], unit)?
-        .phasor
-        .map(|(size, degrees)| {
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            let phasor = Complex64::new(size * cos, size * sin);
-            if kind == b'V' {
-                AcExcitation::Voltage(ElectricPotential::from_base(phasor))
-            } else {
-                AcExcitation::Current(ElectricCurrent::from_base(phasor))
-            }
-        }))
+    let parsed = Source::read(&fields[2..], unit)?;
+    Ok(SourceExcitations {
+        ac: parsed.phasor.map(|p| to_excitation(kind, p)),
+        distof1: parsed.distof1.map(|p| to_excitation(kind, p)),
+        distof2: parsed.distof2.map(|p| to_excitation(kind, p)),
+    })
 }
 
 /// A device card whose model waits for the temperatures of the whole deck.
@@ -670,6 +696,8 @@ struct Parts {
     behavioral: Vec<DeviceSpec>,
     linear: Vec<Line>,
     sources: Vec<(Box<str>, AcExcitation)>,
+    distof1_sources: Vec<(Box<str>, AcExcitation)>,
+    distof2_sources: Vec<(Box<str>, AcExcitation)>,
     names: HashSet<String>,
     instances: usize,
     /// Nodes of the deck that could have the name of an inner node, and the inner nodes.
@@ -810,7 +838,18 @@ impl Parts {
         let count = match kind {
             b'K' => 0,
             b'Q' => 3,
-            b'M' | b'E' | b'G' => 4,
+            b'M' => {
+                if words
+                    .get(3)
+                    .and_then(|word| scope.model(word))
+                    .is_some_and(|m| matches!(self.models[m].kind, Kind::Vdmos(_)))
+                {
+                    3
+                } else {
+                    4
+                }
+            }
+            b'E' | b'G' => 4,
             _ => 2,
         };
         let count = count.min(words.len());
@@ -857,7 +896,7 @@ impl Parts {
                 let fits = match found {
                     Kind::Diode => kind == b'D',
                     Kind::Bipolar(_) => kind == b'Q',
-                    Kind::Mosfet(_) => kind == b'M',
+                    Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
                 };
                 if !fits {
                     return Err(format!("model '{word}' is of another kind"));
@@ -888,8 +927,12 @@ impl Parts {
         }));
         let rest = nodes.join(" ");
         if matches!(kind, b'V' | b'I') {
-            let found = excitation(kind, &rest)?;
-            self.sources.extend(found.map(|found| (name.into(), found)));
+            let found = excitations(kind, &rest)?;
+            self.sources.extend(found.ac.map(|e| (name.into(), e)));
+            self.distof1_sources
+                .extend(found.distof1.map(|e| (name.into(), e)));
+            self.distof2_sources
+                .extend(found.distof2.map(|e| (name.into(), e)));
         }
         // The reader of the linear part reports what is missing.
         self.linear.push(Line {
@@ -1242,10 +1285,13 @@ impl NonlinearDeck {
             flicker: Vec::new(),
             options: settings.solver,
             ac_sources: Vec::new(),
+            distof1_sources: Vec::new(),
+            distof2_sources: Vec::new(),
             diodes: Vec::new(),
             bipolars: Vec::new(),
             mosfets: Vec::new(),
             ekv_mosfets: Vec::new(),
+            power_mosfets: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
             parameters: HashMap::new(),
@@ -1285,6 +1331,8 @@ impl NonlinearDeck {
         deck.tran = read.tran_spec();
         deck.linear_deck = text;
         deck.ac_sources = parts.sources;
+        deck.distof1_sources = parts.distof1_sources;
+        deck.distof2_sources = parts.distof2_sources;
         deck.parameters = scope.params.into_values();
         Ok(deck)
     }
@@ -1362,6 +1410,29 @@ impl NonlinearDeck {
                     }
                 }
                 uncharged
+            }
+            Kind::Vdmos(polarity) => {
+                let VdmosParts {
+                    model,
+                    gate_resistance,
+                } = card.vdmos(polarity, &arguments, setting)?;
+                if nodes.len() != 3 {
+                    return Err("VDMOS expects 3 terminals (drain gate source)".into());
+                }
+                if gate_resistance > 0. {
+                    let inner = format!("{name}#gate");
+                    series.push(format!("R{inner} {} {inner} {gate_resistance:e}", nodes[1]));
+                    parts.inner.insert(inner.to_ascii_lowercase());
+                    nodes[1] = inner;
+                }
+                let nodes: [String; 3] = nodes.try_into().map_err(missing)?;
+                self.power_mosfets.push(model);
+                self.devices.push(DeviceSpec::PowerMosfet {
+                    name: name.clone(),
+                    nodes,
+                    model: self.power_mosfets.len() - 1,
+                });
+                None
             }
         };
         if let Some((kf, af)) = card.flicker()? {
@@ -1452,6 +1523,8 @@ impl NonlinearDeck {
             flat::parse(&self.linear_deck).map_err(|e| NonlinearError::Source(e.message))?;
         base.measures = self.measures.clone();
         let mut net = NonlinearCircuit::new(base);
+        let mut pending_b_volts = Vec::new();
+        let mut pending_b_currs = Vec::new();
         for dev in &self.devices {
             match dev {
                 DeviceSpec::Diode { name, nodes, model } => {
@@ -1478,22 +1551,38 @@ impl NonlinearDeck {
                         &self.ekv_mosfets[*model],
                     )?;
                 }
+                DeviceSpec::PowerMosfet { name, nodes, model } => {
+                    net.power_mosfet(
+                        name,
+                        [&nodes[0], &nodes[1], &nodes[2]],
+                        &self.power_mosfets[*model],
+                    )?;
+                }
                 DeviceSpec::Behavioral {
                     name,
                     nodes,
                     source,
                 } => {
-                    let nodes = [&*nodes[0], &*nodes[1]];
+                    let node_refs = [&*nodes[0], &*nodes[1]];
                     match source {
                         BehavioralSource::Current(expression) => {
-                            net.behavioral_current(name, nodes, expression.clone())?;
+                            pending_b_currs.push((name.as_str(), node_refs, expression));
                         }
                         BehavioralSource::Voltage(expression) => {
-                            net.behavioral_voltage(name, nodes, expression.clone())?;
+                            let handle = net.reserve_behavioral_voltage(name, node_refs)?;
+                            pending_b_volts.push((name.as_str(), handle, expression));
                         }
                     }
                 }
             }
+        }
+        // Resolve behavioral `I(...)` controls after every behavioral voltage source buffer exists
+        // so forward-referenced `I(B_other)` and self-referenced `I(B_self)` work in any order.
+        for (name, handle, expression) in pending_b_volts {
+            net.finish_behavioral_voltage(name, handle, expression.clone())?;
+        }
+        for (name, node_refs, expression) in pending_b_currs {
+            net.behavioral_current(name, node_refs, expression.clone())?;
         }
         Ok(net)
     }
@@ -1634,19 +1723,41 @@ impl NonlinearDeck {
     }
 
     /// Compute Volterra-series small-signal harmonic & intermodulation distortion using `.disto`.
+    ///
+    /// Uses `DISTOF1` source excitations when specified on `V`/`I` cards, falling back to `AC`
+    /// excitations otherwise. In two-tone mode, uses `DISTOF2` excitations when present, falling
+    /// back to the `f1` excitations.
     pub fn run_disto(&self, options: NewtonOptions) -> Result<Vec<DistoPoint>, NonlinearError> {
         let spec = self
             .disto
             .as_ref()
             .ok_or_else(|| NonlinearError::Source("deck carries no .disto directive".into()))?;
-        if self.ac_sources.is_empty() {
+        let f1_list = if !self.distof1_sources.is_empty() {
+            &self.distof1_sources
+        } else if !self.ac_sources.is_empty() {
+            &self.ac_sources
+        } else {
             return Err(NonlinearError::Source(
-                ".disto requires at least one source with an AC excitation".into(),
+                ".disto requires at least one source with a DISTOF1 or AC excitation".into(),
             ));
-        }
+        };
+        self.charged()?;
         let net = self.build()?;
-        let ss = self.configure_small_signal(&net, options)?;
-        ss.disto(spec, options.leakage, None)
+        let mut ss = net.small_signal(options)?;
+        for (name, exc) in f1_list {
+            ss.set_source(name, *exc)?;
+        }
+        let f2_owned: Option<Vec<(String, AcExcitation)>> = if !self.distof2_sources.is_empty() {
+            Some(
+                self.distof2_sources
+                    .iter()
+                    .map(|(n, e)| (n.to_string(), *e))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        ss.disto(spec, options.leakage, f2_owned.as_deref())
     }
 
     /// Compute small-signal adjoint noise using the deck's `.noise` directive.
@@ -2042,8 +2153,12 @@ fn parse_disto_directive(text: &str) -> Result<DistoSpec, String> {
             let sweep = AcSpec::from_tokens(kind, np, fstart, fstop)?;
             let ratio = super::number::magnitude(ratio_tok)
                 .ok_or_else(|| format!("invalid .disto f2overf1 ratio '{ratio_tok}'"))?;
-            if !(ratio.is_finite() && ratio > 0.0 && (ratio - 1.0).abs() > 1e-12) {
-                return Err(".disto f2overf1 must be finite, > 0, and != 1".into());
+            if !(ratio.is_finite()
+                && ratio > 0.0
+                && (ratio - 1.0).abs() > 1e-12
+                && (ratio - 2.0).abs() > 1e-12)
+            {
+                return Err(".disto f2overf1 must be finite, > 0, != 1, and != 2".into());
             }
             Ok(DistoSpec {
                 sweep,

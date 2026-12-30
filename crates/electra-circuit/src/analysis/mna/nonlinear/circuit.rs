@@ -533,21 +533,17 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(())
     }
 
-    /// Connect a behavioral voltage source `V(plus, minus) = expr(V(...), I(...), time)`.
-    ///
-    /// Implemented via an internal auxiliary node `{name}#aux` with a `1 Ω` shunt resistor
-    /// driven by the behavioral expression and buffered to `[plus, minus]` through a unity-gain
-    /// linear VCVS, keeping the exact Jacobian across DC, AC, transient, and harmonic balance.
-    pub fn behavioral_voltage(
+    /// Reserve the auxiliary node, shunt load, and unity-gain `{name}#buf` VCVS for a behavioral
+    /// voltage source without resolving its control expression yet (enables forward- and
+    /// self-referenced `I(Bname)` across behavioral sources).
+    pub(crate) fn reserve_behavioral_voltage(
         &mut self,
         name: &str,
         [plus, minus]: [&str; 2],
-        expr: BehavioralExpr,
-    ) -> Result<(), NonlinearError> {
+    ) -> Result<(usize, usize, usize), NonlinearError> {
         let at = self.name(name, 2)?;
         let plus = self.node(plus);
         let minus = self.node(minus);
-        let controls = self.resolve_behavioral_controls(name, &expr)?;
         let aux = self.net.circuit.names.push(name, "#aux");
         let branch = self.net.circuit.branches.len();
         self.net.circuit.branches.push(Resistor {
@@ -575,6 +571,18 @@ impl<'m> NonlinearCircuit<'m> {
             element: Element::Controlled(ctrl_idx),
             waveform: None,
         });
+        Ok((at, aux, buffer_part))
+    }
+
+    /// Complete a previously reserved behavioral voltage source once all voltage-source branches
+    /// exist in the circuit.
+    pub(crate) fn finish_behavioral_voltage(
+        &mut self,
+        name: &str,
+        (at, aux, buffer_part): (usize, usize, usize),
+        expr: BehavioralExpr,
+    ) -> Result<(), NonlinearError> {
+        let controls = self.resolve_behavioral_controls(name, &expr)?;
         // Current flowing 0 -> aux injects +expr(v) into aux, so V(aux) = expr(v).
         self.net.behaviorals.push(PlacedBehavioral {
             plus: 0,
@@ -585,6 +593,21 @@ impl<'m> NonlinearCircuit<'m> {
             buffer_part: Some(buffer_part),
         });
         Ok(())
+    }
+
+    /// Connect a behavioral voltage source `V(plus, minus) = expr(V(...), I(...), time)`.
+    ///
+    /// Implemented via an internal auxiliary node `{name}#aux` with a `1 Ω` shunt resistor
+    /// driven by the behavioral expression and buffered to `[plus, minus]` through a unity-gain
+    /// linear VCVS, keeping the exact Jacobian across DC, AC, transient, and harmonic balance.
+    pub fn behavioral_voltage(
+        &mut self,
+        name: &str,
+        nodes: [&str; 2],
+        expr: BehavioralExpr,
+    ) -> Result<(), NonlinearError> {
+        let handle = self.reserve_behavioral_voltage(name, nodes)?;
+        self.finish_behavioral_voltage(name, handle, expr)
     }
 
     /// Reserve a linear part name without adding a nonlinear device current slot.

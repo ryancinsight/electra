@@ -733,6 +733,29 @@ fn r5_14_drc_json_whitespace_scope_and_parallel_temp_paths() {
         "defect_counts must only reflect top-level objects in violations[] and unconnected_items[]"
     );
 
+    // Malformed, empty, truncated, or trailing-garbage DRC JSON must fail closed (never false-pass).
+    for bad in [
+        "",
+        "not json",
+        "[]",
+        r#"{"violations":[{"severity":"error""#,
+        r#"{"violations":[]} trailing"#,
+    ] {
+        let rep = parse_drc_json(bad);
+        assert!(
+            !rep.passes(),
+            "malformed DRC JSON {bad:?} must fail closed, not pass"
+        );
+        assert_eq!(rep.violations, 1);
+        assert_eq!(
+            rep.defect_counts,
+            vec![DrcDefectCount {
+                kind: "drc_json_parse_error".into(),
+                count: 1,
+            }]
+        );
+    }
+
     // Parallel KiCadCli::drc calls with a mock script that echoes its `--output` path into the
     // report JSON to prove each concurrent call receives a distinct temp path and cleans it up.
     #[cfg(unix)]

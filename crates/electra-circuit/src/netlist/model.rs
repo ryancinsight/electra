@@ -5,8 +5,8 @@
 use super::expr::Params;
 use crate::semiconductor::{
     Bipolar, BipolarSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
-    EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, SaturationLaw,
-    ThermodynamicTemperature,
+    EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
+    PowerMosfetSpec, SaturationLaw, ThermodynamicTemperature, VoltPerKelvin,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
@@ -23,6 +23,7 @@ pub(super) enum Kind {
     Diode,
     Bipolar(Polarity),
     Mosfet(Polarity),
+    Vdmos(Polarity),
 }
 
 /// Parameters of the noise model and the ratings and names that vendors add.
@@ -105,7 +106,7 @@ impl Arguments {
             .by_ref()
             .filter(|w| !w.eq_ignore_ascii_case("off"))
             .peekable();
-        let bare = !matches!(kind, Kind::Mosfet(_));
+        let bare = !matches!(kind, Kind::Mosfet(_) | Kind::Vdmos(_));
         let area = words.next_if(|word| bare && !word.contains('='));
         Ok(Self {
             area: area.map(|token| params.eval_token(token)).transpose()?,
@@ -176,6 +177,13 @@ pub(super) struct MosfetParts {
     pub series: [f64; 2],
 }
 
+/// Power MOSFET (`VDMOS`) with optional external gate series resistance `RG`.
+pub(super) struct VdmosParts {
+    pub model: PowerMosfet,
+    /// Gate series resistance in ohm (`0.0` when absent).
+    pub gate_resistance: f64,
+}
+
 /// Name of a parameter whose charge the model leaves out, so that only DC results hold.
 pub(super) type Uncharged = Option<&'static str>;
 
@@ -186,15 +194,42 @@ impl Card {
         let mut words = text.split_whitespace();
         let name = words.next().ok_or("expected a model name")?;
         let kind = words.next().ok_or("expected a model type")?;
-        let kind = match kind.to_ascii_lowercase().as_str() {
+        let mut kind = match kind.to_ascii_lowercase().as_str() {
             "d" => Kind::Diode,
             "npn" => Kind::Bipolar(Polarity::N),
             "pnp" => Kind::Bipolar(Polarity::P),
             "nmos" => Kind::Mosfet(Polarity::N),
             "pmos" => Kind::Mosfet(Polarity::P),
+            "vdmos" => Kind::Vdmos(Polarity::N),
             _ => return Err(format!("model type '{kind}' is not supported")),
         };
-        let fields = Fields::new(words, params)?;
+        let mut param_words = Vec::new();
+        for w in words {
+            if matches!(kind, Kind::Vdmos(_)) {
+                if w.eq_ignore_ascii_case("pchan") {
+                    kind = Kind::Vdmos(Polarity::P);
+                    continue;
+                }
+                if w.eq_ignore_ascii_case("nchan") {
+                    kind = Kind::Vdmos(Polarity::N);
+                    continue;
+                }
+            }
+            param_words.push(w);
+        }
+        let fields = Fields::new(param_words.into_iter(), params)?;
+        if matches!(kind, Kind::Vdmos(_)) {
+            if let Some(p) = fields.find(&["pchan"])?
+                && p != 0.0
+            {
+                kind = Kind::Vdmos(Polarity::P);
+            }
+            if let Some(n) = fields.find(&["nchan"])?
+                && n != 0.0
+            {
+                kind = Kind::Vdmos(Polarity::N);
+            }
+        }
         let card = Self {
             kind,
             place,
@@ -645,5 +680,113 @@ impl Card {
             },
             None,
         ))
+    }
+
+    /// Build a vertical power MOSFET (`VDMOS`) model and optional external gate resistance `RG`.
+    pub fn vdmos(
+        &self,
+        polarity: Polarity,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<VdmosParts, String> {
+        self.level()?;
+        let instance = setting.instance(args)?;
+        args.fields.finish()?;
+        let (scale, temperature) = (instance.scale, instance.temperature);
+        let get = |names: &[&str], default: f64| {
+            let value = self.fields.find(names);
+            value.map(|value| value.unwrap_or(default))
+        };
+        let reference = self.reference(setting)?;
+
+        let law = SaturationLaw {
+            reference,
+            gap: ElectricPotential::from_base(get(&["eg"], 1.11)?),
+            exponent: Dimensionless::from_base(get(&["xti"], 3.0)?),
+        };
+        let emission = get(&["n"], 1.0)?;
+        let mut junction = JunctionDiode::at_temperature(
+            ElectricCurrent::from_base(get(&["is", "js"], 1e-14)? * scale),
+            Dimensionless::from_base(emission),
+            temperature,
+            &law,
+        )
+        .ok_or("VDMOS body diode IS, N, EG, XTI or temperature is out of range")?;
+
+        let (current, slope) = (get(&["ibv"], 1e-3)?, get(&["nbv"], emission)?);
+        if let Some(voltage) = self.fields.find(&["bv"])? {
+            let leakage = junction.saturation().into_base();
+            let thermal = junction.thermal_voltage().into_base();
+            let ratio = (current * instance.parallel / leakage).max(voltage / thermal);
+            let mut share = 1. + ratio;
+            for _ in 0..25 {
+                share = 1. + ratio - (voltage - slope * thermal * share.ln()) / thermal;
+            }
+            if ratio * thermal <= voltage {
+                share = 1.;
+            }
+            junction = junction
+                .with_breakdown(
+                    ElectricPotential::from_base(voltage),
+                    ElectricCurrent::from_base(leakage * share),
+                    Dimensionless::from_base(slope),
+                )
+                .ok_or("VDMOS body diode BV, IBV or NBV is out of range")?;
+        }
+        let layer = Depletion::at_temperature(
+            &DepletionSpec {
+                zero_bias: Capacitance::from_base(get(&["cjo", "cj0", "cj"], 0.0)? * scale),
+                built_in: ElectricPotential::from_base(get(&["vj", "pb"], 0.8)?),
+                grading: Dimensionless::from_base(get(&["m", "mj"], 0.5)?),
+                forward: Dimensionless::from_base(get(&["fc"], 0.5)?),
+            },
+            temperature,
+            reference,
+        )
+        .ok_or("VDMOS body diode CJO, VJ, M or FC is out of range")?;
+        let body = DiodeModel::new(junction)
+            .with_series(ElectricalImpedance::from_base(get(&["rb"], 0.0)? / scale))
+            .ok_or("VDMOS RB is out of range")?
+            .with_depletion(layer)
+            .with_transit(Time::from_base(get(&["tt"], 0.0)?))
+            .ok_or("VDMOS TT is out of range")?;
+
+        let vto = get(&["vto", "vt0"], 0.0)?;
+        let gate_resistance = get(&["rg"], 0.0)? / scale;
+        if !(gate_resistance.is_finite() && gate_resistance >= 0.0) {
+            return Err("VDMOS RG must be finite and non-negative".into());
+        }
+        let threshold = match polarity {
+            Polarity::N => vto,
+            Polarity::P => -vto,
+        };
+        let spec = PowerMosfetSpec {
+            polarity,
+            threshold: ElectricPotential::from_base(threshold),
+            gain: ChannelGain::from_base(get(&["kp"], 1.0)? * scale),
+            modulation: PerVolt::from_base(get(&["lambda"], 0.0)?),
+            mobility: PerVolt::from_base(get(&["theta"], 0.0)?),
+            triode: Dimensionless::from_base(get(&["mtriode"], 1.0)?),
+            transition: ElectricPotential::from_base(get(&["ksubthres"], 0.0)?),
+            drain_resistance: ElectricalImpedance::from_base(get(&["rd"], 0.0)? / scale),
+            source_resistance: ElectricalImpedance::from_base(get(&["rs"], 0.0)? / scale),
+            gate_source: Capacitance::from_base(get(&["cgs"], 0.0)? * scale),
+            gate_drain: [
+                Capacitance::from_base(get(&["cgdmin"], 0.0)? * scale),
+                Capacitance::from_base(get(&["cgdmax"], 0.0)? * scale),
+            ],
+            gate_drain_slope: PerVolt::from_base(get(&["a"], 1.0)?),
+            threshold_drift: VoltPerKelvin::from_base(get(&["tcvth"], 0.0)?),
+            gain_exponent: Dimensionless::from_base(get(&["mu"], -1.5)?),
+            drain_exponent: Dimensionless::from_base(get(&["texp0"], 1.5)?),
+            reference,
+        };
+        self.finish()?;
+        let model = PowerMosfet::new(&spec, body, temperature)
+            .ok_or("a VDMOS parameter is out of range")?;
+        Ok(VdmosParts {
+            model,
+            gate_resistance,
+        })
     }
 }

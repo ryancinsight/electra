@@ -150,12 +150,15 @@ fn ngspice_adjusted_deck(raw: &str) -> String {
     let t_c = 300.15 * (there / here) - 273.15;
     let mut adjusted = if raw.contains("TNOM=27") {
         raw.replace("TNOM=27", &format!("TNOM={t_c:.15}"))
+    } else if raw.contains("TNOM=") {
+        raw.to_owned()
     } else {
         raw.replace("D(", &format!("D(TNOM={t_c:.15} "))
             .replace("NPN(", &format!("NPN(TNOM={t_c:.15} "))
             .replace("PNP(", &format!("PNP(TNOM={t_c:.15} "))
             .replace("NMOS(", &format!("NMOS(TNOM={t_c:.15} "))
             .replace("PMOS(", &format!("PMOS(TNOM={t_c:.15} "))
+            .replace("VDMOS(", &format!("VDMOS(TNOM={t_c:.15} "))
     };
     // Replace explicit `.temp 27` so `.temp` is not specified twice.
     if adjusted.contains("\n.temp 27") {
@@ -393,11 +396,12 @@ C1 out 0 159.15494309189535n
     }
 }
 
-/// 3. All 11 runnable committed ngspice `.cir`/`.dat` oracle decks (6 nonlinear DC sweeps,
-///    1 semiconductor DC sweep, 1 semiconductor AC sweep, 1 BJT AC + transient deck, and
-///    2 nonlinear transient decks) verified pointwise under the 2% / 1e-12 conformance bar.
+/// 3. All 15 runnable committed ngspice `.cir`/`.dat` oracle decks (7 nonlinear DC sweeps
+///    including VDMOS half-bridge, 1 semiconductor DC sweep, 2 AC sweeps including VDMOS
+///    common-source, 1 BJT AC + transient deck, and 4 nonlinear transient decks including VDMOS
+///    inductive clamp and VDMOS gate-charge) verified pointwise under the 2% / 1e-12 conformance bar.
 #[test]
-fn conformance_eleven_runnable_ngspice_oracle_decks() {
+fn conformance_fifteen_runnable_ngspice_oracle_decks() {
     let default_tol = Tolerance::default();
 
     // Helper for DC sweep decks whose `.dat` columns are `[scale, col_0, col_1, ...]`.
@@ -615,8 +619,12 @@ fn conformance_eleven_runnable_ngspice_oracle_decks() {
     // Helper for transient decks compared pointwise at every `.dat` timestamp.
     let run_tran = |name: &str, cir: &str, dat: &str, cols: &[&str], abs_floor: f64| {
         let deck = parse_nonlinear(&ngspice_adjusted_deck(cir)).unwrap();
-        let tran = deck
-            .transient(deck.options(), TransientAccuracy::default())
+        let net = deck.build().unwrap();
+        let mut spec = deck.tran_spec().expect("transient deck carries .tran");
+        // Use TR-BDF2's adaptive step control rather than ngspice's tiny Gear ceiling (e.g. 5 ps).
+        spec.max_step = None;
+        let tran = net
+            .transient_within(spec, deck.options(), TransientAccuracy::default())
             .unwrap();
         let rows = parse_dat_rows(dat);
         let t_oracle: Vec<f64> = rows.iter().map(|r| r[0]).collect();
@@ -688,13 +696,110 @@ fn conformance_eleven_runnable_ngspice_oracle_decks() {
         &["a", "out", "VIN"],
         5e-3,
     );
+
+    // Deck 12 (VDMOS #273): `nonlinear/half-bridge.cir` DC sweep -> `half-bridge.dat`.
+    run_dc_sweep(
+        "nonlinear/half-bridge.cir",
+        include_str!("../../../examples/nonlinear/half-bridge.cir"),
+        include_str!("../../../examples/nonlinear/half-bridge.dat"),
+        &[("out", false), ("VBUS", false)],
+    );
+
+    // Deck 13 (VDMOS #273): `nonlinear/source.cir` AC sweep -> `source-ac.dat`.
+    {
+        let deck = parse_nonlinear(&ngspice_adjusted_deck(include_str!(
+            "../../../examples/nonlinear/source.cir"
+        )))
+        .unwrap();
+        let ac = deck.ac_sweep(deck.options()).unwrap();
+        let rows = parse_dat_rows(include_str!("../../../examples/nonlinear/source-ac.dat"));
+        let scale: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+        let nodes = ["drain", "gate"];
+        let mut got = vec![Vec::new(); 4];
+        let mut want = vec![Vec::new(); 4];
+        for (pt, row) in ac.iter().zip(&rows) {
+            for (k, node) in nodes.iter().enumerate() {
+                let v = pt
+                    .volts
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(node))
+                    .unwrap()
+                    .1
+                    .into_base();
+                got[2 * k].push(v.re);
+                got[2 * k + 1].push(v.im);
+                want[2 * k].push(row[1 + 2 * k]);
+                want[2 * k + 1].push(row[2 + 2 * k]);
+            }
+        }
+        let labels = ["Vr(drain)", "Vi(drain)", "Vr(gate)", "Vi(gate)"];
+        let series: Vec<MetricSeries<'_>> = (0..4)
+            .map(|i| MetricSeries {
+                name: labels[i],
+                scale: &scale,
+                got: &got[i],
+                want: &want[i],
+                tol: Tolerance {
+                    rel: 0.02,
+                    abs: 1e-6,
+                },
+            })
+            .collect();
+        assert_passed("nonlinear/source.cir (AC)", compare_series(&series));
+    }
+
+    // Deck 14 (VDMOS #273): `nonlinear/clamp.cir` transient -> `clamp.dat`.
+    run_tran(
+        "nonlinear/clamp.cir",
+        include_str!("../../../examples/nonlinear/clamp.cir"),
+        include_str!("../../../examples/nonlinear/clamp.dat"),
+        &["gate", "tap", "top", "LL", "LD"],
+        5e-2,
+    );
+
+    // Deck 15 (VDMOS #273): `semiconductor/gate-charge.cir` transient -> `gate-charge.dat`.
+    run_tran(
+        "semiconductor/gate-charge.cir",
+        include_str!("../../../examples/semiconductor/gate-charge.cir"),
+        include_str!("../../../examples/semiconductor/gate-charge.dat"),
+        &["g", "d"],
+        5e-2,
+    );
 }
 
-/// 4. Explicit `ExpectedUnsupported` contracts for the 15 committed ngspice oracle decks that
-///    rely on features not yet wired into `parse_nonlinear` (`VDMOS` `.model`, `.control`
-///    `foreach`/`alter` scripting, 2D `dc` sweeps, or `uic`/`IC=`).
 #[test]
-fn conformance_fifteen_expected_unsupported_contracts() {
+fn vdmos_pchan_rg_and_parallel_multiplier() {
+    // Verify P-channel VDMOS (`pchan`, negative VTO), external RG > 0, and parallel multiplier M=2.
+    let deck = "\
+* P-channel VDMOS with RG and M=2
+VDD vdd 0 12
+VG g_in 0 2
+M1 d g_in vdd PFET M=2
+Rload d 0 10
+.model PFET VDMOS(pchan VTO=-3 KP=5 RD=50m RS=20m RG=10 CGS=1n CGDMAX=1n CGDMIN=50p A=0.5 IS=1e-12 N=1.1)
+.end
+";
+    let parsed = parse_nonlinear(deck).unwrap();
+    let op = parsed.operating_point(parsed.options()).unwrap();
+    let vd = op
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("d"))
+        .unwrap()
+        .1
+        .into_base();
+    // Strongly turned on (Vsg = 10 V >> |Vto| = 3 V) => drain sits very close to 12 V supply.
+    assert!(
+        vd > 11.5 && vd < 12.0,
+        "P-channel VDMOS should conduct strongly into 10 Ω load, got V(d)={vd}"
+    );
+}
+
+/// 4. Explicit `ExpectedUnsupported` contracts for the 11 remaining committed ngspice oracle decks
+///    that rely on features not yet wired into `parse_nonlinear` (`.control` `foreach`/`alter`
+///    scripting, 2D `dc` sweeps, or `uic`/`IC=`).
+#[test]
+fn conformance_eleven_expected_unsupported_contracts() {
     struct UnsupportedContract {
         name: &'static str,
         deck: &'static str,
@@ -703,21 +808,6 @@ fn conformance_fifteen_expected_unsupported_contracts() {
 
     let contracts = [
         UnsupportedContract {
-            name: "nonlinear/clamp.cir",
-            deck: include_str!("../../../examples/nonlinear/clamp.cir"),
-            reason: "VDMOS .model not yet wired into deck grammar (#273)",
-        },
-        UnsupportedContract {
-            name: "nonlinear/half-bridge.cir",
-            deck: include_str!("../../../examples/nonlinear/half-bridge.cir"),
-            reason: "VDMOS .model not yet wired into deck grammar (#273)",
-        },
-        UnsupportedContract {
-            name: "nonlinear/source.cir",
-            deck: include_str!("../../../examples/nonlinear/source.cir"),
-            reason: "VDMOS .model not yet wired into deck grammar (#273)",
-        },
-        UnsupportedContract {
             name: "nonlinear/sensitivity.cir",
             deck: include_str!("../../../examples/nonlinear/sensitivity.cir"),
             reason: ".control alter scripting loop",
@@ -725,17 +815,12 @@ fn conformance_fifteen_expected_unsupported_contracts() {
         UnsupportedContract {
             name: "semiconductor/power-mosfet.cir",
             deck: include_str!("../../../examples/semiconductor/power-mosfet.cir"),
-            reason: "VDMOS .model + .control foreach/alter scripting",
-        },
-        UnsupportedContract {
-            name: "semiconductor/gate-charge.cir",
-            deck: include_str!("../../../examples/semiconductor/gate-charge.cir"),
-            reason: "VDMOS .model + .control foreach/alter scripting",
+            reason: ".control foreach/alter scripting",
         },
         UnsupportedContract {
             name: "semiconductor/reverse-channel.cir",
             deck: include_str!("../../../examples/semiconductor/reverse-channel.cir"),
-            reason: "VDMOS .model + .control foreach/alter scripting",
+            reason: ".control foreach/alter scripting",
         },
         UnsupportedContract {
             name: "semiconductor/diode-charge.cir",
@@ -779,7 +864,7 @@ fn conformance_fifteen_expected_unsupported_contracts() {
         },
     ];
 
-    assert_eq!(contracts.len(), 15);
+    assert_eq!(contracts.len(), 11);
     for c in &contracts {
         let res = parse_nonlinear(c.deck);
         assert!(
