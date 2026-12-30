@@ -9,5 +9,7 @@ mod bvd;
 mod plate;
 
 pub use bender::{Bender, BenderError, BenderMode, BenderSpec, ForceFactor, TipMass, Wiring};
-pub use bvd::{BvdLoad, MotionalBranch};
+pub use bvd::{
+    BvdLoad, ElectromechanicalBvd, ElectromechanicalFrequencyPoint, MechanicalMode, MotionalBranch,
+};
 pub use plate::{Faces, Plate, PlateError, PlateMode, PlateSpec};

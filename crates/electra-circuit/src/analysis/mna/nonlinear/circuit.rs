@@ -1042,6 +1042,35 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(branch_idx)
     }
 
+    /// Stamp a linear voltage-controlled voltage source `V(out_p, out_n) = gain * V(ctrl_p, ctrl_n)`.
+    pub(crate) fn add_vcvs(
+        &mut self,
+        name: &str,
+        [out_p, out_n]: [&str; 2],
+        [ctrl_p, ctrl_n]: [&str; 2],
+        gain: Dimensionless,
+    ) -> Result<(), NonlinearError> {
+        self.reserve_part(name)?;
+        let positive = self.node(out_p);
+        let negative = self.node(out_n);
+        let cp = self.node(ctrl_p);
+        let cn = self.node(ctrl_n);
+        let idx = self.net.circuit.controlled.len();
+        self.net
+            .circuit
+            .controlled
+            .push(Controlled::VoltageGain([cp, cn], gain));
+        self.net.circuit.part_names.push("", name);
+        self.net.circuit.parts.push(Part {
+            positive,
+            negative,
+            element: Element::Controlled(idx),
+            waveform: None,
+        });
+        self.net.circuit.constraints = crate::constraints::Constraints::General;
+        Ok(())
+    }
+
     /// Stamp a linear voltage-controlled current source `I(out_p -> out_n) = g * V(ctrl_p, ctrl_n)`.
     pub(crate) fn add_vccs(
         &mut self,

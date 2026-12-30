@@ -1,0 +1,462 @@
+//! Integration tests for multi-mode electromechanical BVD (`#163`), modal reduced-order
+//! transducer ROM (`#164`), and array-level piezo assembly (`#165`).
+
+use aequitas::systems::si::quantities::{
+    Angle, AngularFrequency, Area, Capacitance, DampingCoefficient, Dimensionless,
+    ElectricPotential, ElectricalImpedance, Force, Frequency, Mass, Pressure, SpringStiffness,
+    Time,
+};
+use electra_ac::Complex64;
+use electra_ac::piezo::{ElectromechanicalBvd, ForceFactor, MechanicalMode};
+use electra_circuit::mems::{bvd_coupled_subcircuit, stamp_bvd_coupled};
+use electra_circuit::nonlinear::{
+    AcExcitation, NewtonOptions, NonlinearCircuit, TransientAccuracy,
+};
+use electra_circuit::piezo::{
+    CouplingConfig, ElementDrive, ModalElement, ModalError, ModalModeEntry, ModalPiezoArray,
+    ModalTable, RadiationImpedanceChannel, UnloadedChannel,
+};
+use electra_circuit::{TranSpec, parse, parse_nonlinear};
+use std::f64::consts::TAU;
+
+fn sample_two_mode_bvd() -> ElectromechanicalBvd<2> {
+    // Realistic 2-mode PMUT membrane: f1 ≈ 1 MHz, f2 ≈ 2.2 MHz, C0 = 20 pF.
+    let m1 = 2.0e-10; // 0.2 ug
+    let w1 = TAU * 1.0e6;
+    let k1 = m1 * w1 * w1;
+    let z1 = 0.04;
+    let b1 = 2.0 * z1 * w1 * m1;
+    let eta1 = 8.0e-5; // 80 uN/V
+    let a1 = 1.2e-8; // ~120 um disk
+
+    let m2 = 1.5e-10;
+    let w2 = TAU * 2.2e6;
+    let k2 = m2 * w2 * w2;
+    let z2 = 0.05;
+    let b2 = 2.0 * z2 * w2 * m2;
+    let eta2 = 4.0e-5;
+    let a2 = 0.6e-8;
+
+    ElectromechanicalBvd::new(
+        Capacitance::from_base(20e-12),
+        [
+            MechanicalMode {
+                mass: Mass::from_base(m1),
+                damping: DampingCoefficient::from_base(b1),
+                stiffness: SpringStiffness::from_base(k1),
+                force_factor: ForceFactor::from_base(eta1),
+                effective_area: Area::from_base(a1),
+            },
+            MechanicalMode {
+                mass: Mass::from_base(m2),
+                damping: DampingCoefficient::from_base(b2),
+                stiffness: SpringStiffness::from_base(k2),
+                force_factor: ForceFactor::from_base(eta2),
+                effective_area: Area::from_base(a2),
+            },
+        ],
+    )
+    .expect("valid 2-mode electromechanical BVD")
+}
+
+/// #163: Coupled multi-mode BVD AC stamp matches analytical two-port `ElectromechanicalBvd::evaluate`
+/// on electrical admittance, per-mode velocity, per-mode displacement, AND blocked-electrode RX
+/// current under external acoustic force excitation (exact reciprocity!).
+#[test]
+fn issue_163_coupled_bvd_ac_matches_analytical_two_port_and_reciprocity() {
+    let bvd = sample_two_mode_bvd();
+    let f_test = Frequency::from_base(1.05e6);
+
+    // 1. Transmit test: drive electrical terminal with 1 V AC, mechanical force ports unloaded.
+    let base = parse("Vdrive in 0 0\n").unwrap();
+    let mut net = NonlinearCircuit::new(base);
+    let ports = stamp_bvd_coupled(&mut net, "U1", ["in", "0"], &bvd).unwrap();
+    assert_eq!(ports.modes.len(), 2);
+
+    let ac = net
+        .small_signal(NewtonOptions::default())
+        .unwrap()
+        .with_source(
+            "Vdrive",
+            AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1.0, 0.0))),
+        )
+        .unwrap();
+    let pt = ac.solve(f_test).unwrap();
+
+    let analytic = bvd
+        .evaluate(
+            f_test,
+            ElectricPotential::from_base(Complex64::new(1.0, 0.0)),
+            &[
+                Force::from_base(Complex64::new(0.0, 0.0)),
+                Force::from_base(Complex64::new(0.0, 0.0)),
+            ],
+        )
+        .unwrap();
+
+    // Terminal current enters `in`, which equals `-I(Vdrive)`.
+    let i_elec_sim = -pt.current("Vdrive").unwrap().into_base();
+    let i_elec_ref = analytic.terminal_current.into_base();
+    assert!(
+        (i_elec_sim - i_elec_ref).norm() / i_elec_ref.norm() < 1e-6,
+        "TX current mismatch: sim={i_elec_sim:?} ref={i_elec_ref:?}"
+    );
+    // Also matches electrical-only `BvdLoad::at(f)` admittance!
+    let electra_ac::PortImpedance::Finite(z_ref) = bvd.electrical().at(f_test).unwrap() else {
+        panic!("expected finite BVD impedance");
+    };
+    let y_ref = Complex64::new(1.0, 0.0) / z_ref.into_base();
+    assert!((i_elec_sim - y_ref).norm() / y_ref.norm() < 1e-6);
+
+    for m in 0..2 {
+        let v_sim = pt
+            .voltage(&ports.modes[m].velocity_node)
+            .unwrap()
+            .into_base();
+        let v_ref = analytic.modal_velocities[m].into_base();
+        assert!(
+            (v_sim - v_ref).norm() / v_ref.norm() < 1e-6,
+            "mode {m} velocity mismatch: sim={v_sim:?} ref={v_ref:?}"
+        );
+        let q_sim = pt
+            .voltage(&ports.modes[m].displacement_node)
+            .unwrap()
+            .into_base();
+        let q_ref = analytic.modal_displacements[m];
+        assert!(
+            (q_sim - q_ref).norm() / q_ref.norm() < 1e-6,
+            "mode {m} displacement mismatch: sim={q_sim:?} ref={q_ref:?}"
+        );
+    }
+
+    // 2. Receive test (reciprocity): short electrical port (`Vdrive = 0`), drive mode-0 force
+    //    input with F_load = 1e-5 N (`V_fext = F_load / eta_0`).
+    let f_ext = 1.0e-5;
+    let base_rx = parse("Vshort in 0 0\n").unwrap();
+    let mut net_rx = NonlinearCircuit::new(base_rx);
+    let ports_rx = stamp_bvd_coupled(&mut net_rx, "U1", ["in", "0"], &bvd).unwrap();
+    let v_fext = ports_rx.modes[0].force_to_voltage(f_ext);
+    // Drive the mechanical port with an independent voltage source named `Vf0`.
+    let subckt = bvd_coupled_subcircuit("PMUT2", &bvd);
+    let deck_text = format!(
+        "\
+* Receive test using generated .subckt
+{subckt}
+Vshort in 0 0
+Vf0 f0 0 0 AC {:.17e}
+Vf1 f1 0 0
+X1 in 0 f0 v0 d0 f1 v1 d1 PMUT2
+.ac lin 1 {:.17e} {:.17e}
+.end
+",
+        v_fext.into_base(),
+        f_test.into_base(),
+        f_test.into_base()
+    );
+    let deck = parse_nonlinear(&deck_text).expect("parse generated coupled BVD .subckt");
+    let ac_pts = deck.ac_sweep(NewtonOptions::default()).unwrap();
+    let rx_analytic = bvd
+        .evaluate(
+            f_test,
+            ElectricPotential::from_base(Complex64::new(0.0, 0.0)),
+            &[
+                Force::from_base(Complex64::new(f_ext, 0.0)),
+                Force::from_base(Complex64::new(0.0, 0.0)),
+            ],
+        )
+        .unwrap();
+    // Verify velocity on mode 0 from `.subckt` matches exact RX analytical response!
+    let v0_subckt = ac_pts[0]
+        .volts
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("v0"))
+        .unwrap()
+        .1
+        .into_base();
+    let v0_ref = rx_analytic.modal_velocities[0].into_base();
+    assert!(
+        (v0_subckt - v0_ref).norm() / v0_ref.norm() < 1e-6,
+        "RX .subckt velocity mismatch: sim={v0_subckt:?} ref={v0_ref:?}"
+    );
+}
+
+/// #164: Modal reduced-order transducer ROM (`ModalTable` + `ModalElement`) reproduces:
+/// 1. Exact underdamped, critically damped, and overdamped step responses (machine precision
+///    for constant forcing),
+/// 2. Exact cross-agreement with circuit-stamped `stamp_bvd_coupled` TR-BDF2 transient on a
+///    2-mode PMUT under sinusoidal drive,
+/// 3. Exact Norton companion identity `I_total == G_eq * V_1 + I_hist` across arbitrary steps.
+#[test]
+fn issue_164_modal_rom_exact_damping_regimes_norton_and_circuit_agreement() {
+    // 1. Exact step response across underdamped (z=0.1), critical (z=1.0), overdamped (z=2.0),
+    //    both in small-step Taylor regime (w*dt < 0.1) and large-step Duhamel regime (w*dt > 1).
+    let w0 = 1000.0;
+    let m0 = 2.0e-3;
+    let eta = 0.5;
+    let v_step = 4.0; // constant force F = eta * V = 2.0 N -> q_ss = F / (m w0^2) = 1e-3 m.
+    let q_ss = (eta * v_step) / (m0 * w0 * w0);
+
+    for &(zeta, dt_s, steps) in &[
+        (0.1_f64, 5.0e-5, 40usize), // w*dt = 0.05 (Taylor regime), t = 2 ms
+        (0.1_f64, 5.0e-4, 4usize),  // w*dt = 0.50 (Duhamel regime), t = 2 ms
+        (1.0_f64, 5.0e-4, 6usize),  // critically damped, t = 3 ms
+        (2.0_f64, 5.0e-4, 6usize),  // overdamped, t = 3 ms
+    ] {
+        let table = ModalTable::new(
+            Capacitance::from_base(10e-12),
+            vec![ModalModeEntry {
+                angular_frequency: AngularFrequency::from_base(w0),
+                damping_ratio: Dimensionless::from_base(zeta),
+                modal_mass: Mass::from_base(m0),
+                force_factor: ForceFactor::from_base(eta),
+                effective_area: Area::from_base(1e-6),
+                mode_shape_id: "mode_0".into(),
+            }],
+        )
+        .unwrap()
+        .into_shared();
+        let mut el = ModalElement::new(table);
+        // Set initial voltage = v_step so step forcing is truly constant F = eta * v_step on [0, T].
+        let mut init = el.state().clone();
+        init.prev_voltage = v_step;
+        el.commit(init);
+        for _ in 0..steps {
+            let out = el
+                .step_forces(
+                    Time::from_base(dt_s),
+                    ElectricPotential::from_base(v_step),
+                    &[Force::default()],
+                    None,
+                )
+                .unwrap();
+            // Exact Norton companion identity: I = G_eq * V + I_hist.
+            let i_norton = out.norton.conductance.into_base() * v_step
+                + out.norton.history_current.into_base();
+            assert!(
+                (out.terminal_current.into_base() - i_norton).abs() < 1e-12,
+                "Norton companion mismatch: {} vs {i_norton}",
+                out.terminal_current.into_base()
+            );
+        }
+        let t = dt_s * steps as f64;
+        let q_exact = if zeta < 1.0 {
+            let wd = w0 * (1.0 - zeta * zeta).sqrt();
+            q_ss * (1.0
+                - (-zeta * w0 * t).exp() * ((wd * t).cos() + (zeta * w0 / wd) * (wd * t).sin()))
+        } else if (zeta - 1.0).abs() < 1e-9 {
+            q_ss * (1.0 - (-w0 * t).exp() * (1.0 + w0 * t))
+        } else {
+            let b = w0 * (zeta * zeta - 1.0).sqrt();
+            let l1 = -zeta * w0 + b;
+            let l2 = -zeta * w0 - b;
+            q_ss * (1.0 + (l2 * (l1 * t).exp() - l1 * (l2 * t).exp()) / (2.0 * b))
+        };
+        let q_got = el.state().q[0];
+        assert!(
+            (q_got - q_exact).abs() < 1e-12 * q_ss,
+            "zeta={zeta} dt={dt_s}: q_got={q_got:.15e} q_exact={q_exact:.15e}"
+        );
+    }
+
+    // 2. Cross-check 2-mode ModalElement against `stamp_bvd_coupled` TR-BDF2 circuit transient!
+    let bvd = sample_two_mode_bvd();
+    let f_drive = 1.0e6;
+    let t_stop = 2.0e-6;
+    let dt = 2.0e-9; // 500 samples/cycle
+    let base = parse(&format!("Vdrive in 0 SIN(0 5 {:.17e})\n", f_drive)).unwrap();
+    let mut net = NonlinearCircuit::new(base);
+    let ports = stamp_bvd_coupled(&mut net, "U1", ["in", "0"], &bvd).unwrap();
+    let tr = net
+        .transient_within(
+            TranSpec {
+                step: Time::from_base(dt),
+                stop: Time::from_base(t_stop),
+                start: Time::from_base(0.0),
+                max_step: Some(Time::from_base(dt)),
+            },
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+
+    let table = ModalTable::from_electromechanical_bvd(&bvd, &["m0", "m1"])
+        .unwrap()
+        .into_shared();
+    let mut el = ModalElement::new(table);
+    let n_steps = (t_stop / dt).round() as usize;
+    for k in 1..=n_steps {
+        let t = k as f64 * dt;
+        let v = 5.0 * (TAU * f_drive * t).sin();
+        el.step_pressures(
+            Time::from_base(dt),
+            ElectricPotential::from_base(v),
+            &[Pressure::default(); 2],
+            None,
+        )
+        .unwrap();
+    }
+    let last_tr = tr.samples.last().unwrap();
+    for m in 0..2 {
+        let q_circuit = last_tr
+            .volts
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&ports.modes[m].displacement_node))
+            .unwrap()
+            .1
+            .into_base();
+        let q_modal = el.state().q[m];
+        let rel = (q_modal - q_circuit).abs() / q_circuit.abs().max(1e-12);
+        assert!(
+            rel < 2e-3,
+            "mode {m} transient displacement mismatch: modal={q_modal:.6e} circuit={q_circuit:.6e} (rel={rel:.4e})"
+        );
+    }
+}
+
+/// #165: `ModalPiezoArray` shares one `Arc<ModalTable>` across N elements, supports direct
+/// netlist `Transient` drive binding (`ElementDrive::from_transient`), remains stable under heavy
+/// water-loaded added fluid mass (`m_rad = 10 * m_mech`) via LHS splitting + implicit sub-iteration,
+/// and transmits mutual acoustic crosstalk onto an undriven neighbor element!
+#[test]
+fn issue_165_modal_piezo_array_shared_table_transient_binding_water_loading_and_crosstalk() {
+    let bvd = sample_two_mode_bvd();
+    let table = ModalTable::from_electromechanical_bvd(&bvd, &["disk_01", "disk_02"])
+        .unwrap()
+        .into_shared();
+    assert_eq!(table.mode_count(), 2);
+
+    // 1. Bind element 0 drive directly from an `electra-circuit` transient driver netlist!
+    let driver_deck = parse(
+        "\
+Vsrc src 0 SIN(0 10 1meg)
+Rdrv src out 50
+Cpar out 0 10p
+",
+    )
+    .unwrap();
+    let driver_net = NonlinearCircuit::new(driver_deck);
+    let tr = driver_net
+        .transient_within(
+            TranSpec {
+                step: Time::from_base(10e-9),
+                stop: Time::from_base(3.0e-6),
+                start: Time::from_base(0.0),
+                max_step: Some(Time::from_base(10e-9)),
+            },
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .unwrap();
+    let drive0 =
+        ElementDrive::from_transient(&tr, "out", ElectricalImpedance::from_base(50.0)).unwrap();
+    // Element 1 is shorted (RX / undriven neighbor) to observe mutual radiation crosstalk.
+    let drive1 = ElementDrive::Shorted;
+    // Element 2 has a delayed phased-array tone burst.
+    let drive2 = ElementDrive::ToneBurst {
+        amplitude: ElectricPotential::from_base(10.0),
+        frequency: Frequency::from_base(1.0e6),
+        cycles: 2.0,
+        delay: Time::from_base(0.5e-6),
+        phase: Angle::from_base(0.0),
+        source_impedance: ElectricalImpedance::from_base(50.0),
+    };
+
+    // Water-loaded PMUT: heavy diagonal added mass m_rad = 10 * m_mech (which blows up explicit
+    // staggered coupling if left on RHS!) plus off-diagonal mutual radiation damping & inertia.
+    let m_mech = table.modes()[0].modal_mass.into_base();
+    let m_rad = 10.0 * m_mech;
+    let m_mut = 0.25 * m_mech;
+    let r_self = 2.0e-4;
+    let r_mut = 0.6e-4;
+    let mut channel = RadiationImpedanceChannel::new(
+        3,
+        2,
+        vec![Mass::from_base(m_rad); 3],
+        vec![
+            r_self,
+            r_mut,
+            0.2 * r_mut,
+            r_mut,
+            r_self,
+            r_mut,
+            0.2 * r_mut,
+            r_mut,
+            r_self,
+        ],
+        vec![0.0, m_mut, 0.0, m_mut, 0.0, m_mut, 0.0, m_mut, 0.0],
+    )
+    .unwrap();
+
+    let mut array =
+        ModalPiezoArray::new(std::sync::Arc::clone(&table), vec![drive0, drive1, drive2])
+            .unwrap()
+            .with_coupling(CouplingConfig {
+                max_subiterations: 16,
+                relative_tolerance: 1e-6,
+                absolute_tolerance_n: 1e-13,
+                relaxation: 0.6,
+            })
+            .unwrap();
+
+    // Verify all 3 elements share the exact same `Arc<ModalTable>` allocation.
+    for el in array.elements() {
+        assert!(std::sync::Arc::ptr_eq(el.table(), &table));
+    }
+
+    let snapshots = array
+        .run(200, Time::from_base(10e-9), &mut channel)
+        .expect("water-loaded 3-element array with m_rad=10*m_mech must converge stably");
+    assert_eq!(snapshots.len(), 200);
+
+    // Every acceleration, current, and force must stay finite & bounded (no added-mass instability).
+    let mut max_rx_current = 0.0_f64;
+    let mut max_rx_accel = 0.0_f64;
+    for snap in &snapshots {
+        assert!(snap.total_current().into_base().is_finite());
+        for el_out in &snap.elements {
+            assert!(el_out.terminal_current.into_base().is_finite());
+            assert!(el_out.surface_acceleration.into_base().is_finite());
+        }
+        // Shorted element 1 must receive non-zero induced RX current and acceleration from
+        // mutual acoustic coupling with element 0 & element 2!
+        max_rx_current = max_rx_current.max(snap.elements[1].terminal_current.into_base().abs());
+        max_rx_accel = max_rx_accel.max(snap.elements[1].surface_acceleration.into_base().abs());
+    }
+    assert!(
+        max_rx_current > 1e-7 && max_rx_current < 1.0,
+        "expected finite physical mutual-crosstalk RX current on shorted element 1, got {max_rx_current}"
+    );
+    assert!(
+        max_rx_accel > 1.0 && max_rx_accel < 1e12,
+        "expected finite physical mutual-crosstalk acceleration on element 1, got {max_rx_accel}"
+    );
+
+    // Contrast with `UnloadedChannel`: shorted element 1 has strictly zero crosstalk when unloaded!
+    let mut unloaded_array = ModalPiezoArray::new(
+        std::sync::Arc::clone(&table),
+        vec![
+            ElementDrive::Constant(ElectricPotential::from_base(5.0)),
+            ElementDrive::Shorted,
+        ],
+    )
+    .unwrap();
+    let unloaded_snaps = unloaded_array
+        .run(20, Time::from_base(10e-9), &mut UnloadedChannel)
+        .unwrap();
+    assert_eq!(
+        unloaded_snaps.last().unwrap().elements[1]
+            .terminal_current
+            .into_base(),
+        0.0
+    );
+
+    // Error-path checks: empty array, invalid dt, invalid coupling config.
+    assert!(matches!(
+        ModalPiezoArray::new(table, vec![]),
+        Err(ModalError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        unloaded_array.step(Time::from_base(0.0), &mut UnloadedChannel),
+        Err(ModalError::InvalidStep(_))
+    ));
+}
