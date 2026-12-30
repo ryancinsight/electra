@@ -193,3 +193,103 @@ fn differentiator_maps_one_megahertz_to_radians_per_second() {
     assert!((s.im - 6_283_185.307_179_586).abs() <= 1e-9);
     assert_eq!(model.at(Frequency::from_base(0.)).im, 0.);
 }
+
+#[test]
+fn r6_16_extreme_frequency_sweeps_non_relaxed_and_overflow_checks() {
+    use electra_ac::Complex64;
+    use electra_ac::vector_fit::{VectorFitError, VectorFitOptions, fit_rational};
+
+    // 1. Extreme low & high frequency sweeps where `fmin * fmax` would underflow/overflow.
+    for (f_lo, f_hi) in [(1e-180_f64, 1e-170_f64), (1e155_f64, 1e165_f64)] {
+        let f_mid = f_lo.sqrt() * f_hi.sqrt();
+        let p = -std::f64::consts::TAU * f_mid;
+        let samples: Vec<(Frequency, Complex64)> = (0..16)
+            .map(|i| {
+                let t = i as f64 / 15.0;
+                let f = f_lo * (f_hi / f_lo).powf(t);
+                let s = Complex64::new(0.0, std::f64::consts::TAU * f);
+                let h = Complex64::new(1.0, 0.0) / (Complex64::new(1.0, 0.0) - s / p);
+                (Frequency::from_base(f), h)
+            })
+            .collect();
+        let model = fit_rational(
+            &samples,
+            VectorFitOptions {
+                order: 2,
+                iterations: 5,
+                fit_constant: true,
+                fit_proportional: false,
+                relax: true,
+                ..VectorFitOptions::default()
+            },
+        )
+        .expect("extreme frequency sweep must not underflow/overflow w_scale");
+        assert!(model.rms_error.is_finite());
+        assert!(model.max_error < 1e-6, "max_error={}", model.max_error);
+    }
+
+    // 2. `relax: false` must converge cleanly without allocating a rank-deficient zero column.
+    let samples: Vec<(Frequency, Complex64)> = (0..24)
+        .map(|i| {
+            let f = 10.0_f64.powf(1.0 + 4.0 * i as f64 / 23.0);
+            let s = Complex64::new(0.0, std::f64::consts::TAU * f);
+            let p1 = Complex64::new(-2.0 * std::f64::consts::PI * 500.0, 0.0);
+            let p2 = Complex64::new(-2.0 * std::f64::consts::PI * 5_000.0, 0.0);
+            let h = Complex64::new(1000.0, 0.0) / (s - p1)
+                + Complex64::new(5000.0, 0.0) / (s - p2)
+                + Complex64::new(0.25, 0.0);
+            (Frequency::from_base(f), h)
+        })
+        .collect();
+    let model = fit_rational(
+        &samples,
+        VectorFitOptions {
+            order: 2,
+            iterations: 8,
+            fit_constant: true,
+            fit_proportional: false,
+            relax: false,
+            ..VectorFitOptions::default()
+        },
+    )
+    .expect("relax=false should fit cleanly");
+    assert!(model.rms_error < 1e-6, "rms_error={}", model.rms_error);
+
+    // 3. Near-f64::MAX amplitude scaling where un-scaling residues overflows must return Err, not Ok(Inf).
+    let huge_samples: Vec<(Frequency, Complex64)> = (0..16)
+        .map(|i| {
+            let f = 1e6 + 1e5 * i as f64;
+            let s = Complex64::new(0.0, std::f64::consts::TAU * f);
+            let p = Complex64::new(-1e6, 0.0);
+            let h = Complex64::new(1e307, 0.0) / (Complex64::new(1.0, 0.0) - s / p);
+            (Frequency::from_base(f), h)
+        })
+        .collect();
+    let res = fit_rational(
+        &huge_samples,
+        VectorFitOptions {
+            order: 2,
+            iterations: 5,
+            fit_constant: true,
+            fit_proportional: false,
+            relax: true,
+            ..VectorFitOptions::default()
+        },
+    );
+    match res {
+        Err(VectorFitError::Convergence) => {}
+        Ok(m) => {
+            assert!(
+                m.residues
+                    .iter()
+                    .all(|r| r.re.is_finite() && r.im.is_finite())
+                    && m.constant.is_finite()
+                    && m.proportional.is_finite()
+                    && m.rms_error.is_finite()
+                    && m.max_error.is_finite(),
+                "fit_rational returned non-finite un-scaled model: {m:?}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+}

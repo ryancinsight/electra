@@ -103,15 +103,23 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
     let pitch_nm = spec.pitch.into_base() * 1e9;
     let diam_nm = spec.element_diameter.into_base() * 1e9;
     let margin_nm = spec.bond_pad_margin.into_base() * 1e9;
+    const MAX_COORD_NM: f64 = (i64::MAX / 4) as f64;
     if !(pitch_nm.is_finite()
         && pitch_nm > 0.0
+        && pitch_nm <= MAX_COORD_NM
         && diam_nm.is_finite()
-        && diam_nm > 0.0
+        && diam_nm >= 1.0
         && diam_nm < pitch_nm
         && margin_nm.is_finite()
-        && margin_nm >= 0.0)
+        && (0.0..=MAX_COORD_NM).contains(&margin_nm))
     {
         return Err(FloorplanError::InvalidSpec);
+    }
+    if let Some(lam) = spec.wavelength {
+        let lam_nm = lam.into_base() * 1e9;
+        if !(lam_nm.is_finite() && lam_nm > 0.0) {
+            return Err(FloorplanError::InvalidSpec);
+        }
     }
 
     let mut raw_centers: Vec<(f64, f64)> = Vec::new();
@@ -133,7 +141,12 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
                 return Err(FloorplanError::InvalidSpec);
             }
             let dy = pitch_nm * (3.0_f64.sqrt() / 2.0);
-            let x0 = -0.5 * (columns as f64 - 0.5) * pitch_nm;
+            let x_span = if rows > 1 {
+                columns as f64 - 0.5
+            } else {
+                (columns - 1) as f64
+            };
+            let x0 = -0.5 * x_span * pitch_nm;
             let y0 = -0.5 * (rows - 1) as f64 * dy;
             for r in 0..rows {
                 let x_shift = if r % 2 == 1 { 0.5 * pitch_nm } else { 0.0 };
@@ -173,22 +186,41 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
         }
     }
 
-    let centers: Vec<Point> = raw_centers
-        .iter()
-        .map(|&(x, y)| Point::new(Nm(x.round() as i64), Nm(y.round() as i64)))
-        .collect();
+    let mut centers = Vec::with_capacity(raw_centers.len());
+    for &(x, y) in &raw_centers {
+        if !(x.is_finite() && y.is_finite() && x.abs() <= MAX_COORD_NM && y.abs() <= MAX_COORD_NM) {
+            return Err(FloorplanError::InvalidSpec);
+        }
+        centers.push(Point::new(Nm(x.round() as i64), Nm(y.round() as i64)));
+    }
 
     // Compute active array bounding box and minimum nearest-neighbor distance.
     let mut min_x = i64::MAX;
     let mut max_x = i64::MIN;
     let mut min_y = i64::MAX;
     let mut max_y = i64::MIN;
-    let half_d = (0.5 * diam_nm).round() as i64;
+    let half_d = (0.5 * diam_nm).ceil() as i64;
     for &p in &centers {
-        min_x = min_x.min(p.x.0 - half_d);
-        max_x = max_x.max(p.x.0 + half_d);
-        min_y = min_y.min(p.y.0 - half_d);
-        max_y = max_y.max(p.y.0 + half_d);
+        min_x = min_x.min(
+            p.x.0
+                .checked_sub(half_d)
+                .ok_or(FloorplanError::InvalidSpec)?,
+        );
+        max_x = max_x.max(
+            p.x.0
+                .checked_add(half_d)
+                .ok_or(FloorplanError::InvalidSpec)?,
+        );
+        min_y = min_y.min(
+            p.y.0
+                .checked_sub(half_d)
+                .ok_or(FloorplanError::InvalidSpec)?,
+        );
+        max_y = max_y.max(
+            p.y.0
+                .checked_add(half_d)
+                .ok_or(FloorplanError::InvalidSpec)?,
+        );
     }
 
     let mut min_sep_nm = f64::INFINITY;
@@ -209,10 +241,19 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
 
     // Allocate bond pads evenly around the 4 die perimeter edges, ordered by polar angle so fanout
     // traces remain radially non-crossing!
-    let pad_min_x = min_x - margin_nm.round() as i64;
-    let pad_max_x = max_x + margin_nm.round() as i64;
-    let pad_min_y = min_y - margin_nm.round() as i64;
-    let pad_max_y = max_y + margin_nm.round() as i64;
+    let margin_i64 = margin_nm.round() as i64;
+    let pad_min_x = min_x
+        .checked_sub(margin_i64)
+        .ok_or(FloorplanError::InvalidSpec)?;
+    let pad_max_x = max_x
+        .checked_add(margin_i64)
+        .ok_or(FloorplanError::InvalidSpec)?;
+    let pad_min_y = min_y
+        .checked_sub(margin_i64)
+        .ok_or(FloorplanError::InvalidSpec)?;
+    let pad_max_y = max_y
+        .checked_add(margin_i64)
+        .ok_or(FloorplanError::InvalidSpec)?;
 
     let mut order: Vec<usize> = (0..centers.len()).collect();
     order.sort_by(|&a, &b| {
@@ -222,10 +263,16 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
     });
 
     let n = centers.len();
-    let perim_w = (pad_max_x - pad_min_x).max(1) as f64;
-    let perim_h = (pad_max_y - pad_min_y).max(1) as f64;
+    let span_x = pad_max_x
+        .checked_sub(pad_min_x)
+        .ok_or(FloorplanError::InvalidSpec)?;
+    let span_y = pad_max_y
+        .checked_sub(pad_min_y)
+        .ok_or(FloorplanError::InvalidSpec)?;
+    let perim_w = span_x.max(1) as f64;
+    let perim_h = span_y.max(1) as f64;
     let half_h = 0.5 * perim_h;
-    let mid_y = 0.5 * (pad_min_y + pad_max_y) as f64;
+    let mid_y = 0.5 * (pad_min_y as f64 + pad_max_y as f64);
     let perim = 2.0 * (perim_w + perim_h);
     let mut pads = vec![Point::default(); n];
     for (rank, &elem_idx) in order.iter().enumerate() {
@@ -254,7 +301,9 @@ pub fn floorplan_array(spec: ArrayFloorplanSpec) -> Result<ArrayFloorplan, Floor
                 pad_max_y as f64 - (s - half_h - 2.0 * perim_w - perim_h),
             )
         };
-        pads[elem_idx] = Point::new(Nm(px.round() as i64), Nm(py.round() as i64));
+        let ix = (px.round() as i64).clamp(pad_min_x, pad_max_x);
+        let iy = (py.round() as i64).clamp(pad_min_y, pad_max_y);
+        pads[elem_idx] = Point::new(Nm(ix), Nm(iy));
     }
 
     let elements = centers

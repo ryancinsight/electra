@@ -54,8 +54,25 @@ impl<'a> Block<'a> {
         let name = next_word(&mut rest).ok_or("missing .subckt name")?;
         identifier(name)?;
         let mut block = Self::new(name);
-        while let Some(word) = next_word(&mut rest) {
-            if word.eq_ignore_ascii_case("params:") {
+        while !rest.trim_start().is_empty() {
+            rest = rest.trim_start();
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..end];
+            let after = rest[end..].trim_start();
+            if word.len() >= 7 && word[..7].eq_ignore_ascii_case("params:") {
+                let tail = if word.len() == 7 {
+                    after.trim()
+                } else {
+                    rest[7..].trim()
+                };
+                if !tail.is_empty() {
+                    for (key, val) in parse_param_assignments(tail)? {
+                        declare_raw(&mut block.raw_params, key, val, at)?;
+                    }
+                }
+                break;
+            }
+            if word.contains('=') || after.starts_with('=') {
                 let tail = rest.trim();
                 if !tail.is_empty() {
                     for (key, val) in parse_param_assignments(tail)? {
@@ -64,6 +81,7 @@ impl<'a> Block<'a> {
                 }
                 break;
             }
+            rest = after;
             identifier(word)?;
             if word == "0"
                 || word.eq_ignore_ascii_case("gnd")

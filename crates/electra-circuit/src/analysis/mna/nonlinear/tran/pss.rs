@@ -419,9 +419,7 @@ impl Shooting<'_, '_, '_, '_> {
         acts: &[Act],
     ) -> Result<Option<Lap>, NonlinearError> {
         let tolerance = self.spec.tolerance.into_base();
-        let stall_floor = (0.05 * self.course.accuracy[0])
-            .clamp(1e-5, 1e-4)
-            .max(tolerance);
+        let stall_floor = (0.05 * self.course.accuracy[0]).min(1e-4).max(tolerance);
         let Ok(mut lap) = self.lap(charges, acts) else {
             return Ok(None);
         };
@@ -760,6 +758,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let mut halvings = 1;
     let mut max_step = step;
     let mut best: Option<Vec<TranSample>> = None;
+    let mut best_extrapolated = false;
     let (error, mut slope) = loop {
         for _ in 0..halvings {
             if acts.len() > LONGEST / 2 || max_step * 0.5 < period / LONGEST as f64 {
@@ -827,7 +826,10 @@ pub(in crate::analysis::mna::nonlinear) fn run(
             let error = shooting.change(&lap.samples, &finer.samples, target_accuracy);
             (error, finer.samples.clone(), finer.slope.clone())
         };
-        if extrapolated_grid && let Some(best) = &best {
+        if extrapolated_grid
+            && best_extrapolated
+            && let Some(best) = &best
+        {
             let change = shooting
                 .change(best, &next, target_accuracy)
                 .map(|change| change / 3.);
@@ -837,6 +839,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
         }
         lap = finer;
         best = Some(next);
+        best_extrapolated = extrapolated_grid;
         if error[2] <= 1. {
             break (error, slope);
         }

@@ -333,12 +333,29 @@ pub(super) fn run_two_tone(
     let highest = highest.ok_or_else(|| {
         NonlinearError::Source("two-tone harmonic balance requires max_order from 1 to 32".into())
     })?;
+    let (f1, f2) = (spec.f1.into_base(), spec.f2.into_base());
+    if !(f1.is_finite() && f1 > 0. && f2.is_finite() && f2 > 0.) {
+        return Err(MnaError::InvalidOptions.into());
+    }
     let mut tones = Vec::new();
     for k1 in 0..=highest {
         let rest = highest - k1;
         // The other half of the plane holds the conjugates.
         let from = if k1 == 0 { 1 } else { -rest };
         tones.extend((from..=rest).map(|k2| [k1, k2]));
+    }
+    // Reject commensurate fundamentals where any intermodulation product collides with DC or another tone.
+    let mut freqs: Vec<f64> = Vec::with_capacity(tones.len() + 1);
+    freqs.push(0.);
+    for &[k1, k2] in &tones {
+        freqs.push((f64::from(k1) * f1 + f64::from(k2) * f2).abs());
+    }
+    freqs.sort_by(f64::total_cmp);
+    let min_gap = 1e-12 * f1.max(f2);
+    if freqs.windows(2).any(|w| (w[1] - w[0]) <= min_gap) {
+        return Err(NonlinearError::Source(
+            "two-tone harmonic balance requires incommensurate fundamentals".into(),
+        ));
     }
     let amplitudes = [spec.amp1, spec.amp2].map(ElectricPotential::into_base);
     let drive = Drive {
@@ -806,7 +823,12 @@ impl<const D: usize> Problem<D> {
         let fundamentals = self.fundamentals.map(Frequency::into_base);
         let tolerance = self.tolerance.into_base();
         let positive = |v: &f64| v.is_finite() && *v > 0.;
-        if !(fundamentals.iter().all(positive) && positive(&tolerance)) {
+        let finite_drive = drive.dc.is_finite()
+            && drive
+                .tones
+                .iter()
+                .all(|(_, amplitude, phase)| amplitude.is_finite() && phase.is_finite());
+        if !(fundamentals.iter().all(positive) && positive(&tolerance) && finite_drive) {
             return Err(MnaError::InvalidOptions.into());
         }
         if self.tones.len() > 2048 {
@@ -997,6 +1019,9 @@ impl<const D: usize> Problem<D> {
             modes,
         };
         let (iterations, aliasing) = self.newton(&equations, [&still, &tones], &mut x)?;
+        if !x.iter().all(|v| v.is_finite()) || !aliasing.is_finite() {
+            return Err(MnaError::Arithmetic.into());
+        }
 
         let index = (1..nodes).map(|node| (circuit.names.get(node).to_ascii_lowercase(), node - 1));
         Ok(Spectrum {

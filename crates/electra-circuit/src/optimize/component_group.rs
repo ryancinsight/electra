@@ -80,12 +80,13 @@ impl PreferredSeries {
     /// Snap a positive finite value to the nearest preferred value in log space.
     #[must_use]
     pub fn snap_nearest(self, value: f64) -> f64 {
-        let [lo, hi] = self.snap_neighbors(value);
         if value <= 0.0 || !value.is_finite() {
             return value;
         }
-        let d_lo = (value / lo).ln().abs();
-        let d_hi = (hi / value).ln().abs();
+        let [lo, hi] = self.snap_neighbors(value);
+        let lv = value.ln();
+        let d_lo = (lv - lo.ln()).abs();
+        let d_hi = (hi.ln() - lv).abs();
         if d_lo <= d_hi { lo } else { hi }
     }
 
@@ -95,26 +96,44 @@ impl PreferredSeries {
         if !(value.is_finite() && value > 0.0) {
             return [value, value];
         }
-        let exp = value.log10().floor();
+        // Rescale subnormal inputs into normal range so `10^exp` never underflows to 0.
+        let subnormal_shift = value < 1e-300;
+        let shifted = if subnormal_shift { value * 1e20 } else { value };
+        let exp = shifted.log10().floor();
         let scale = 10.0_f64.powf(exp);
-        let m = value / scale;
+        let m = shifted / scale;
+        let unshift = |x: f64| if subnormal_shift { x * 1e-20 } else { x };
         let table = self.mantissas();
-        let mut lo = table[table.len() - 1] * 0.1 * scale;
-        let mut hi = table[0] * 10.0 * scale;
+        let mut lo = unshift(table[table.len() - 1] * 0.1 * scale);
+        let mut hi = unshift(table[0] * 10.0 * scale);
         for (i, &t) in table.iter().enumerate() {
             if t <= m * (1.0 + 1e-12) {
-                lo = t * scale;
+                lo = unshift(t * scale);
                 hi = if i + 1 < table.len() {
-                    table[i + 1] * scale
+                    unshift(table[i + 1] * scale)
                 } else {
-                    table[0] * 10.0 * scale
+                    unshift(table[0] * 10.0 * scale)
                 };
             } else if i == 0 {
-                lo = table[table.len() - 1] * 0.1 * scale;
-                hi = t * scale;
+                lo = unshift(table[table.len() - 1] * 0.1 * scale);
+                hi = unshift(t * scale);
                 break;
             } else {
                 break;
+            }
+        }
+        // Clamp overflow/underflow at IEEE-754 boundaries so neighbors remain positive and finite.
+        if !hi.is_finite() || hi <= 0.0 {
+            hi = if lo.is_finite() && lo > 0.0 {
+                lo
+            } else {
+                value
+            };
+        }
+        if !lo.is_finite() || lo <= 0.0 {
+            lo = hi.min(value);
+            if lo <= 0.0 {
+                lo = value;
             }
         }
         [lo, hi]
@@ -284,33 +303,43 @@ where
     let mut b = if use_log { spec.upper.ln() } else { spec.upper };
     let map = |u: f64| if use_log { u.exp() } else { u };
 
-    let mut c = b - phi * (b - a);
-    let mut d = a + phi * (b - a);
+    let mut c = (1.0 - phi) * b + phi * a;
+    let mut d = (1.0 - phi) * a + phi * b;
     let mut fc = eval_objective(map(c))?;
     let mut fd = eval_objective(map(d))?;
     let mut evals = 2usize;
+    let prefer_left = |l: f64, r: f64| match (l.is_finite(), r.is_finite()) {
+        (true, true) => l <= r,
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => true,
+    };
 
     for _ in 0..spec.max_iterations.max(8) {
-        if (b - a).abs() < 1e-10 * (1.0 + a.abs().max(b.abs())) {
+        if (0.5 * b - 0.5 * a).abs() < 0.5e-10 * (1.0 + a.abs().max(b.abs())) {
             break;
         }
-        if fc <= fd {
+        if prefer_left(fc, fd) {
             b = d;
             d = c;
             fd = fc;
-            c = b - phi * (b - a);
+            c = (1.0 - phi) * b + phi * a;
             fc = eval_objective(map(c))?;
         } else {
             a = c;
             c = d;
             fc = fd;
-            d = a + phi * (b - a);
+            d = (1.0 - phi) * a + phi * b;
             fd = eval_objective(map(d))?;
         }
         evals += 1;
     }
 
-    let (cont_u, cont_f) = if fc <= fd { (c, fc) } else { (d, fd) };
+    let (cont_u, cont_f) = if prefer_left(fc, fd) {
+        (c, fc)
+    } else {
+        (d, fd)
+    };
     let cont_x = map(cont_u).clamp(spec.lower, spec.upper);
 
     let (sel_x, sel_f, feasible) = if let Some(series) = spec.series {
@@ -323,7 +352,8 @@ where
             best = match best {
                 None => Some((cand, f_cand, ok)),
                 Some((bx, bf, bok)) => {
-                    let take = (ok && !bok) || (ok == bok && f_cand < bf);
+                    let take = (ok && !bok)
+                        || (ok == bok && f_cand.is_finite() && (!bf.is_finite() || f_cand < bf));
                     if take {
                         Some((cand, f_cand, ok))
                     } else {
@@ -332,10 +362,15 @@ where
                 }
             };
         }
-        best.unwrap_or((cont_x, cont_f, is_feasible(cont_x)))
+        best.unwrap_or((cont_x, cont_f, is_feasible(cont_x) && cont_f.is_finite()))
     } else {
-        (cont_x, cont_f, is_feasible(cont_x))
+        (cont_x, cont_f, is_feasible(cont_x) && cont_f.is_finite())
     };
+    if !sel_f.is_finite() {
+        return Err(OptimizeError::Circuit(
+            "single-component objective evaluated to non-finite value".into(),
+        ));
+    }
 
     Ok(SingleComponentResult {
         continuous_value: cont_x,
@@ -381,6 +416,25 @@ pub fn rank_component_catalog<T: Clone>(
         return Err(OptimizeError::InvalidSpec(
             "catalog must be non-empty".into(),
         ));
+    }
+    if !weights.iter().all(|w| w.is_finite() && *w >= 0.0) {
+        return Err(OptimizeError::InvalidSpec(
+            "catalog weights must be finite and non-negative".into(),
+        ));
+    }
+    let mut expected_dim: Option<usize> = None;
+    for c in candidates {
+        if !c.objectives.is_empty() {
+            match expected_dim {
+                None => expected_dim = Some(c.objectives.len()),
+                Some(dim) if dim != c.objectives.len() => {
+                    return Err(OptimizeError::InvalidSpec(
+                        "catalog candidates must have uniform objective vector length".into(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
     }
     let mut ranked = Vec::new();
     let mut rejected = 0usize;
@@ -665,9 +719,9 @@ where
                 let stratum = perms.get(i).and_then(|p| p.get(k)).copied().unwrap_or(k);
                 let u = (stratum as f64 + next_f64(&mut next_u64)) / (n_pop as f64);
                 if lo > 0.0 && hi / lo > 5.0 {
-                    (lo.ln() + u * (hi.ln() - lo.ln())).exp()
+                    ((1.0 - u) * lo.ln() + u * hi.ln()).exp()
                 } else {
-                    lo + u * (hi - lo)
+                    (1.0 - u) * lo + u * hi
                 }
             })
             .collect();
@@ -713,11 +767,13 @@ where
                 let bhi = if use_log { hi.ln() } else { hi };
                 let min_ab = a.min(b);
                 let max_ab = a.max(b);
-                let ext = 0.25 * (max_ab - min_ab);
-                let mut u =
-                    (min_ab - ext) + next_f64(&mut next_u64) * ((max_ab - min_ab) + 2.0 * ext);
+                let mid_ab = 0.5 * min_ab + 0.5 * max_ab;
+                let half_ab = 0.5 * max_ab - 0.5 * min_ab;
+                let r = next_f64(&mut next_u64);
+                let mut u = mid_ab + (3.0 * r - 1.5) * half_ab;
                 if next_f64(&mut next_u64) < options.mutation_prob {
-                    u += (next_f64(&mut next_u64) - 0.5) * 0.2 * (bhi - blo);
+                    let half_bounds = 0.5 * bhi - 0.5 * blo;
+                    u += (next_f64(&mut next_u64) - 0.5) * 0.4 * half_bounds;
                 }
                 u = u.clamp(blo, bhi);
                 cont.push(if use_log { u.exp() } else { u }.clamp(lo, hi));
@@ -761,7 +817,12 @@ where
                     } else {
                         cand.continuous[i]
                     };
-                    let delta = frac * if use_log { hi.ln() - lo.ln() } else { hi - lo };
+                    let delta = (2.0 * frac)
+                        * if use_log {
+                            0.5 * hi.ln() - 0.5 * lo.ln()
+                        } else {
+                            0.5 * hi - 0.5 * lo
+                        };
                     for dir in [-1.0_f64, 1.0_f64] {
                         let u = base + dir * delta;
                         let val = if use_log { u.exp() } else { u }.clamp(lo, hi);
@@ -1092,6 +1153,8 @@ pub fn optimize_power_stage_group(
     let isat = spec.i_sat.into_base();
     if !(vin.is_finite()
         && vout.is_finite()
+        && (vout * 2.0).is_finite()
+        && (vin - vout).is_finite()
         && iout.is_finite()
         && tamb.is_finite()
         && max_ripple.is_finite()
@@ -1111,7 +1174,7 @@ pub fn optimize_power_stage_group(
         && spec.voltage_derating <= 1.0)
     {
         return Err(OptimizeError::InvalidSpec(
-            "power stage requires finite v_in > v_out > 0, i_out > 0, ambient_temp > 0, max_ripple > 0, 0 < f_sw_min < f_sw_max, i_sat > 0, 0 < voltage_derating <= 1".into(),
+            "power stage requires finite v_in > v_out > 0 (with 2 * v_out finite), i_out > 0, ambient_temp > 0, max_ripple > 0, 0 < f_sw_min < f_sw_max, i_sat > 0, 0 < voltage_derating <= 1".into(),
         ));
     }
     let duty = (vout / vin).clamp(0.01, 0.99);
@@ -1145,7 +1208,7 @@ pub fn optimize_power_stage_group(
         },
     ];
 
-    let decode = |cont: &[f64], disc: &[usize]| -> PowerStageSolution {
+    let decode = |cont: &[f64], disc: &[usize]| -> Result<PowerStageSolution, OptimizeError> {
         let f_sw = cont[0];
         let l_nom = cont[1];
         let c_nom = cont[2];
@@ -1175,7 +1238,8 @@ pub fn optimize_power_stage_group(
                     Inductance::from_base(0.8e-9),
                     ElectricPotential::from_base((vout * 2.0).max(16.0)),
                 );
-                let rc = RealCapacitor::new(c_spec, spec.v_out, spec.ambient_temp).unwrap();
+                let rc = RealCapacitor::new(c_spec, spec.v_out, spec.ambient_temp)
+                    .map_err(|err| OptimizeError::InvalidSpec(err.to_string()))?;
                 (
                     rc.effective_capacitance().into_base(),
                     rc.effective_esr().into_base(),
@@ -1190,7 +1254,8 @@ pub fn optimize_power_stage_group(
                     Inductance::from_base(3e-9),
                     ElectricPotential::from_base((vout * 1.8).max(16.0)),
                 );
-                let rc = RealCapacitor::new(c_spec, spec.v_out, spec.ambient_temp).unwrap();
+                let rc = RealCapacitor::new(c_spec, spec.v_out, spec.ambient_temp)
+                    .map_err(|err| OptimizeError::InvalidSpec(err.to_string()))?;
                 (
                     rc.effective_capacitance().into_base(),
                     rc.effective_esr().into_base(),
@@ -1205,7 +1270,8 @@ pub fn optimize_power_stage_group(
                     Inductance::from_base(8e-9),
                     ElectricPotential::from_base((vout * 1.8).max(16.0)),
                 );
-                let rc = RealCapacitor::new(c_spec, spec.v_out, spec.ambient_temp).unwrap();
+                let rc = RealCapacitor::new(c_spec, spec.v_out, spec.ambient_temp)
+                    .map_err(|err| OptimizeError::InvalidSpec(err.to_string()))?;
                 (
                     rc.effective_capacitance().into_base(),
                     rc.effective_esr().into_base(),
@@ -1226,7 +1292,7 @@ pub fn optimize_power_stage_group(
                     rated_voltage: ElectricPotential::from_base((vout * 1.5).max(5.5)),
                     mass: aequitas::systems::si::quantities::Mass::from_base(0.01),
                 })
-                .unwrap();
+                .map_err(|err| OptimizeError::InvalidSpec(err.to_string()))?;
                 (
                     sc.total_capacitance(spec.v_out).into_base(),
                     sc.spec().immediate_r.into_base(),
@@ -1252,7 +1318,7 @@ pub fn optimize_power_stage_group(
         let t_ok = tj <= t_jmax;
         let r_ok = ripple_v <= spec.max_ripple.into_base();
 
-        PowerStageSolution {
+        Ok(PowerStageSolution {
             switch_tech: sw,
             cap_tech: ct,
             f_sw_hz: f_sw,
@@ -1263,11 +1329,11 @@ pub fn optimize_power_stage_group(
             cost_area,
             junction_temp_k: tj,
             feasible: v_ok && i_ok && t_ok && r_ok,
-        }
+        })
     };
 
     let pf = pareto_optimize_component_group(&vars, options, |cont, disc| {
-        let s = decode(cont, disc);
+        let s = decode(cont, disc)?;
         let (v_rat, _, _, _, t_jmax, _, _) = s.switch_tech.params();
         let ind = SaturableInductor {
             l_zero: Inductance::from_base(s.inductance_h),
@@ -1287,11 +1353,11 @@ pub fn optimize_power_stage_group(
             constraint_violations: vec![v_viol, i_viol, t_viol, r_viol],
         })
     })?;
-    let sols = pf
+    let sols: Vec<PowerStageSolution> = pf
         .front
         .iter()
         .map(|c| decode(&c.continuous, &c.discrete))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((pf, sols))
 }
 
@@ -1643,6 +1709,16 @@ pub fn optimize_capacitor_bank_group(
         || v_min > v_nom
         || temp <= 0.0
         || spec.min_holdup_j < 0.0
+        || !spec.entries.iter().all(|e| {
+            e.max_count.checked_add(1).is_some()
+                && e.unit_cost.is_finite()
+                && e.unit_cost >= 0.0
+                && e.unit_area_mm2.is_finite()
+                && e.unit_area_mm2 >= 0.0
+        })
+        || spec.supercap.is_some_and(|(_, sc_cost, sc_area)| {
+            !(sc_cost.is_finite() && sc_cost >= 0.0 && sc_area.is_finite() && sc_area >= 0.0)
+        })
         || !spec.target_mask.iter().all(|&(f, z)| {
             f.into_base().is_finite()
                 && f.into_base() >= 0.0
@@ -1651,7 +1727,7 @@ pub fn optimize_capacitor_bank_group(
         })
     {
         return Err(OptimizeError::InvalidSpec(
-            "capacitor bank optimization requires >= 1 entry, >= 1 valid (f >= 0, Z > 0) target, v_nom > 0, 0 <= v_min <= v_nom, temperature > 0, and min_holdup_j >= 0".into(),
+            "capacitor bank optimization requires >= 1 valid entry (finite non-negative cost/area, max_count < usize::MAX), >= 1 valid (f >= 0, Z > 0) target, v_nom > 0, 0 <= v_min <= v_nom, temperature > 0, and min_holdup_j >= 0".into(),
         ));
     }
     let mut vars: Vec<GroupVariable> = spec

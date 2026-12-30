@@ -263,11 +263,11 @@ fn initial_poles(freqs: &[f64], order: usize) -> Vec<Complex64> {
     let pairs = order / 2;
     let has_real = order % 2 == 1;
     if has_real {
-        poles.push(Complex64::new(-(wmin * wmax).sqrt(), 0.));
+        poles.push(Complex64::new(-(wmin.sqrt() * wmax.sqrt()), 0.));
     }
     for k in 0..pairs {
         let beta = if pairs == 1 {
-            (wmin * wmax).sqrt()
+            wmin.sqrt() * wmax.sqrt()
         } else {
             let t = k as f64 / (pairs - 1) as f64;
             wmin * (wmax / wmin).powf(t)
@@ -303,6 +303,9 @@ pub fn fit_rational(
     let mut model = fit_normalized(&samples, options)?;
     for residue in &mut model.residues {
         *residue = both(*residue, exponent);
+        if !residue.re.is_finite() || !residue.im.is_finite() {
+            return Err(VectorFitError::Convergence);
+        }
     }
     for value in [
         &mut model.constant,
@@ -311,6 +314,9 @@ pub fn fit_rational(
         &mut model.max_error,
     ] {
         *value = scale(*value, exponent);
+        if !value.is_finite() {
+            return Err(VectorFitError::Convergence);
+        }
     }
     Ok(model)
 }
@@ -356,8 +362,13 @@ fn fit_normalized(
     }
     let fmax = freqs.iter().copied().fold(0_f64, f64::max);
     // Normalize frequency variable s_hat = s / w_scale so |s_hat| ~ O(1) for optimal conditioning.
-    let scale = crate::angular::angular(Frequency::from_base((fmin * fmax).sqrt()));
+    // Use `fmin.sqrt() * fmax.sqrt()` to avoid underflow/overflow on extreme frequency sweeps.
+    let f_mid = fmin.sqrt() * fmax.sqrt();
+    let scale = crate::angular::angular(Frequency::from_base(f_mid));
     let w_scale = scale.into_base();
+    if !(w_scale.is_finite() && w_scale > 0.) {
+        return Err(VectorFitError::NonFiniteData);
+    }
     let inv_w = 1. / w_scale;
     let s_norm: Vec<Complex64> = s_vals.iter().map(|&s| s * inv_w).collect();
     let freqs_norm: Vec<f64> = freqs
@@ -484,7 +495,7 @@ fn fit_normalized(
                 PoleKind::Pair { .. } => 2,
             })
             .sum();
-        let n_sigma = n_basis + 1; // c_tilde (n_basis) + d_tilde (1)
+        let n_sigma = n_basis + usize::from(options.relax); // c_tilde (n_basis) + optional d_tilde (1)
         let n_cols = n_basis + extra + n_sigma;
         let relax_row = usize::from(options.relax);
         let n_rows = 2 * k_pts + relax_row;

@@ -5,8 +5,15 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 /// Largest distance between a curve and its pieces, in nm.
 const TOLERANCE: f64 = 1_000.;
 
+/// Maximum chord segments generated for a single circular arc or full circle.
+const MAX_SEGMENTS: f64 = 10_000.;
+
 fn xy(p: Point) -> [f64; 2] {
     [p.x.0 as f64, p.y.0 as f64]
+}
+
+fn delta_xy(a: Point, b: Point) -> [f64; 2] {
+    [b.x.0 as f64 - a.x.0 as f64, b.y.0 as f64 - a.y.0 as f64]
 }
 
 fn point([x, y]: [f64; 2]) -> Point {
@@ -15,9 +22,9 @@ fn point([x, y]: [f64; 2]) -> Point {
 
 /// Centre of the circle through three points. `None` if they are on a line.
 fn centre(a: Point, b: Point, c: Point) -> Option<[f64; 2]> {
-    // Differences from the first point keep all digits.
-    let [bx, by] = xy(Point::new(b.x - a.x, b.y - a.y));
-    let [cx, cy] = xy(Point::new(c.x - a.x, c.y - a.y));
+    // Differences from the first point keep all digits without overflowing i64.
+    let [bx, by] = delta_xy(a, b);
+    let [cx, cy] = delta_xy(a, c);
     let twice = 2. * (bx * cy - by * cx);
     let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
     let [ax, ay] = xy(a);
@@ -59,21 +66,34 @@ pub(super) fn arc(start: Point, middle: Point, end: Point) -> Vec<Point> {
 
 /// Points of a full circle, of which the first is also the last.
 pub(super) fn circle(centre: Point, rim: Point) -> Vec<Point> {
-    let [x, y] = xy(Point::new(rim.x - centre.x, rim.y - centre.y));
+    let [x, y] = delta_xy(centre, rim);
+    let radius = x.hypot(y);
+    if !(radius.is_finite() && radius > 0.) {
+        return vec![rim];
+    }
     let mut points = vec![rim];
-    points.extend(between(xy(centre), x.hypot(y), y.atan2(x), TAU));
+    points.extend(between(xy(centre), radius, y.atan2(x), TAU));
     points.push(rim);
     points
 }
 
 /// Points inside a sweep, with those where the curve is level or upright.
 fn between(centre: [f64; 2], radius: f64, first: f64, sweep: f64) -> Vec<Point> {
+    if !(radius.is_finite() && radius > 0. && sweep.is_finite() && sweep != 0.) {
+        return Vec::new();
+    }
     let step = if radius > TOLERANCE {
-        2. * (1. - TOLERANCE / radius).acos()
+        2. * (1. - TOLERANCE / radius).clamp(-1., 1.).acos()
     } else {
         FRAC_PI_2
     };
-    let count = (sweep.abs() / step.min(FRAC_PI_2)).ceil().max(1.);
+    let count = if step > 0. && step.is_finite() {
+        (sweep.abs() / step.min(FRAC_PI_2))
+            .ceil()
+            .clamp(1., MAX_SEGMENTS)
+    } else {
+        MAX_SEGMENTS
+    };
     let mut turns: Vec<f64> = (1..count as usize)
         .map(|at| sweep * at as f64 / count)
         .collect();
@@ -164,5 +184,33 @@ mod tests {
         }
         let curve = bezier([at(0., 0.), at(0., 1.), at(1., 1.), at(1., 0.)]);
         assert!((length(&curve) - 2e-3).abs() < 2e-6, "{}", length(&curve));
+    }
+
+    #[test]
+    fn r6_13_extreme_coordinates_and_huge_radii_do_not_panic_or_oom() {
+        // Huge radius circle must cap segment count rather than OOMing.
+        let huge = circle(
+            Point::new(Nm(0), Nm(0)),
+            Point::new(Nm(100_000_000_000), Nm(0)),
+        );
+        assert!(huge.len() <= MAX_SEGMENTS as usize + 10);
+        assert!(huge.len() >= 4);
+
+        // Extreme i64 coordinates must not overflow Nm subtraction in circle() or centre()/arc().
+        let c_pts = circle(
+            Point::new(Nm(i64::MIN / 2), Nm(0)),
+            Point::new(Nm(i64::MAX / 2), Nm(0)),
+        );
+        assert!(c_pts.len() <= MAX_SEGMENTS as usize + 10);
+
+        let a_pts = arc(
+            Point::new(Nm(i64::MIN / 2), Nm(0)),
+            Point::new(Nm(0), Nm(i64::MAX / 2)),
+            Point::new(Nm(i64::MAX / 2), Nm(0)),
+        );
+        assert!(a_pts.len() <= MAX_SEGMENTS as usize + 10);
+
+        // Degenerate zero-radius circle returns a single point.
+        assert_eq!(circle(at(1., 1.), at(1., 1.)), vec![at(1., 1.)]);
     }
 }

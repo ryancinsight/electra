@@ -136,6 +136,10 @@ impl Timeline {
     /// The same pattern with every edge on the nearest multiple of `step`, as a digital
     /// timer makes it. A window that becomes empty returns an error.
     pub fn rounded(&self, step: Time) -> Result<Self, CircuitError> {
+        let step_s = step.into_base();
+        if !(step_s.is_finite() && step_s > 0.) {
+            return Err(INTERVAL);
+        }
         let near = |t: Time| {
             let count: f64 = (t.into_base() / step.into_base()).round();
             Time::from_base(count * step.into_base())
