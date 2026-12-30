@@ -165,17 +165,31 @@ fn drawing(kind: &str, body: &str, names: &mut Names) -> Result<Drawing> {
     Ok(drawing)
 }
 
+/// Distance between two points in nanometres as `f64`, avoiding `i64` overflow.
+fn reach(a: Point, b: Point) -> f64 {
+    (b.x.0 as f64 - a.x.0 as f64).hypot(b.y.0 as f64 - a.y.0 as f64)
+}
+
 /// Sides of a rectangle with round corners.
 fn rounded(corners: [Point; 4], radius: Nm) -> Vec<Point> {
-    let reach = |a: Point, b: Point| ((b.x - a.x).0 as f64).hypot((b.y - a.y).0 as f64);
-    let short = reach(corners[0], corners[1]).min(reach(corners[1], corners[2]));
+    let short = (0..4)
+        .map(|i| reach(corners[i], corners[(i + 1) % 4]))
+        .fold(f64::INFINITY, f64::min);
+    if !(short.is_finite() && short > 0.0) {
+        let mut closed = corners.to_vec();
+        closed.push(corners[0]);
+        return closed;
+    }
     let radius = (radius.0 as f64).min(0.5 * short);
     let mut sides = Vec::new();
     for (at, corner) in corners.iter().enumerate() {
         // Steps from the corner along its two sides.
         let steps = [corners[(at + 3) % 4], corners[(at + 1) % 4]].map(|other| {
             let share = radius / reach(*corner, other);
-            [(other.x - corner.x).0, (other.y - corner.y).0].map(|v| v as f64 * share)
+            [
+                (other.x.0 as f64 - corner.x.0 as f64) * share,
+                (other.y.0 as f64 - corner.y.0 as f64) * share,
+            ]
         });
         let place = |[a, b]: [f64; 2]| {
             let [x, y] = [0, 1].map(|k| Nm((a * steps[0][k] + b * steps[1][k]).round() as i64));
@@ -201,7 +215,13 @@ fn sides(kind: &str, points: &[Point], radius: Nm) -> Result<Vec<Point>> {
         ("circle", &[centre, rim]) => curve::circle(centre, rim),
         ("curve", &[a, b, c, d]) => curve::bezier([a, b, c, d]),
         ("line", _) => closed,
-        ("rect", &[a, b, c, d]) if radius.0 > 0 && a.x != c.x && a.y != c.y => {
+        ("rect", &[a, b, c, d])
+            if radius.0 > 0
+                && reach(a, b) > 0.
+                && reach(b, c) > 0.
+                && reach(c, d) > 0.
+                && reach(d, a) > 0. =>
+        {
             rounded([a, b, c, d], radius)
         }
         ("rect" | "poly", &[first, _, _, ..]) => {
@@ -230,21 +250,77 @@ fn drawn(tag: &str) -> Option<&str> {
         .then_some(kind)
 }
 
-/// Layer of an object. One on copper can be on the solder mask over it, too.
-fn layer_of(body: &str) -> Result<String> {
-    let mut found = String::new();
+/// All distinct layers declared on an object via `(layer ...)` or `(layers ...)`.
+fn layers_of(body: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     lists(body, |tag, mut inner| {
         if tag == "layer" || tag == "layers" {
             while let Some(layer) = next(&mut inner)? {
                 let layer = unquote(layer);
-                if found.is_empty() || is_copper(&layer) {
-                    found = layer;
+                if !found.contains(&layer) {
+                    found.push(layer);
                 }
             }
         }
         Ok(())
     })?;
     Ok(found)
+}
+
+/// All distinct layers on a KiCad 8+ `(table ...)`, including nested `(cells (table_cell ...))`
+/// and `(border ...)`.
+fn table_layers(body: &str) -> Result<Vec<String>> {
+    let mut found = layers_of(body)?;
+    lists(body, |tag, inner| {
+        if tag == "cells" {
+            lists(inner, |cell_tag, cell_body| {
+                if cell_tag == "table_cell" {
+                    for layer in layers_of(cell_body)? {
+                        if !found.contains(&layer) {
+                            found.push(layer);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        } else if tag == "border" {
+            for layer in layers_of(inner)? {
+                if !found.contains(&layer) {
+                    found.push(layer);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Layer of an object that belongs on a single layer (preferring copper over mask).
+fn layer_of(body: &str) -> Result<String> {
+    let layers = layers_of(body)?;
+    if let Some(copper) = layers.iter().find(|l| is_copper(l)) {
+        return Ok(copper.clone());
+    }
+    Ok(layers.into_iter().next().unwrap_or_default())
+}
+
+/// Whether a text/property element is hidden (bare `hide` atom in KiCad 6/7, `(hide yes)` or
+/// `(effects ... (hide yes))` in KiCad 8/9/10).
+fn is_hidden(mut body: &str) -> Result<bool> {
+    let mut hidden = false;
+    while let Some(token) = next(&mut body)? {
+        if token == "hide" {
+            hidden = true;
+        } else if token.starts_with('(') {
+            let (tag, mut inner) = split(token)?;
+            if tag == "hide" {
+                hidden = next(&mut inner)? != Some("no");
+            } else if tag == "effects" && is_hidden(inner)? {
+                hidden = true;
+            }
+        }
+    }
+    Ok(hidden)
 }
 
 /// Whether a switch is on. One without a word is.
@@ -529,10 +605,27 @@ impl KicadPcb {
                     self.zones.push(zone);
                 }
             }
-            "gr_text" | "gr_text_box" | "table" | "barcode" | "dimension" | "image" | "target" => {
-                let layer = layer_of(body)?;
-                if is_copper(&layer) {
-                    self.omitted.push(format!("{tag} on {layer}"));
+            "gr_text" | "gr_text_box" => {
+                if !is_hidden(body)? {
+                    for layer in layers_of(body)? {
+                        if is_copper(&layer) {
+                            self.omitted.push(format!("{tag} on {layer}"));
+                        }
+                    }
+                }
+            }
+            "table" => {
+                for layer in table_layers(body)? {
+                    if is_copper(&layer) {
+                        self.omitted.push(format!("{tag} on {layer}"));
+                    }
+                }
+            }
+            "barcode" | "dimension" | "image" | "target" => {
+                for layer in layers_of(body)? {
+                    if is_copper(&layer) {
+                        self.omitted.push(format!("{tag} on {layer}"));
+                    }
                 }
             }
             _ => {
@@ -552,8 +645,33 @@ impl KicadPcb {
         names: &mut Names,
         owner: Option<(Frame, &str)>,
     ) -> Result<()> {
-        let layer = layer_of(body)?;
-        if layer != "Edge.Cuts" && !is_copper(&layer) {
+        let raw_layers = layers_of(body)?;
+        let has_edge = raw_layers.iter().any(|l| l == "Edge.Cuts");
+        let mut copper_layers = Vec::new();
+        for layer in &raw_layers {
+            match layer.as_str() {
+                "*.Cu" => {
+                    for name in names.layers.keys().filter(|n| is_copper(n)) {
+                        if !copper_layers.contains(name) {
+                            copper_layers.push(name.clone());
+                        }
+                    }
+                }
+                "F&B.Cu" => {
+                    for side in ["F.Cu", "B.Cu"] {
+                        let s = side.to_owned();
+                        if !copper_layers.contains(&s) {
+                            copper_layers.push(s);
+                        }
+                    }
+                }
+                l if is_copper(l) && !copper_layers.contains(layer) => {
+                    copper_layers.push(layer.clone());
+                }
+                _ => {}
+            }
+        }
+        if !has_edge && copper_layers.is_empty() {
             return Ok(());
         }
         let mut drawing = drawing(kind, body, names)?;
@@ -562,31 +680,32 @@ impl KicadPcb {
                 *point = frame.place(*point);
             }
         }
-        if layer == "Edge.Cuts" {
+        if has_edge {
             let sides = sides(kind, &drawing.points, drawing.radius)?;
             self.outline.extend(sides.windows(2).map(|p| (p[0], p[1])));
-            return Ok(());
         }
-        let ordinal = names.layer(&layer)?;
-        match (kind, &drawing.points[..], owner) {
-            ("line", &[start, end], None) => self.segments.push(KicadSegment {
-                start,
-                end,
-                width: drawing.width,
-                layer: ordinal,
-                net: drawing.net.unwrap_or(0),
-            }),
-            ("arc", &[start, mid, end], None) => self.arcs.push(KicadArc {
-                start,
-                mid,
-                end,
-                width: drawing.width,
-                layer: ordinal,
-                net: drawing.net.unwrap_or(0),
-            }),
-            (_, _, owner) => {
-                let place = owner.map_or(String::new(), |(_, name)| format!("{name}: "));
-                self.omitted.push(format!("{place}{kind} on {layer}"));
+        for layer in copper_layers {
+            let ordinal = names.layer(&layer)?;
+            match (kind, &drawing.points[..], owner) {
+                ("line", &[start, end], None) => self.segments.push(KicadSegment {
+                    start,
+                    end,
+                    width: drawing.width,
+                    layer: ordinal,
+                    net: drawing.net.unwrap_or(0),
+                }),
+                ("arc", &[start, mid, end], None) => self.arcs.push(KicadArc {
+                    start,
+                    mid,
+                    end,
+                    width: drawing.width,
+                    layer: ordinal,
+                    net: drawing.net.unwrap_or(0),
+                }),
+                (_, _, owner) => {
+                    let place = owner.map_or(String::new(), |(_, name)| format!("{name}: "));
+                    self.omitted.push(format!("{place}{kind} on {layer}"));
+                }
             }
         }
         Ok(())
@@ -641,18 +760,43 @@ impl KicadPcb {
                     footprint.pads.push(pad);
                 }
                 "zone" => {
-                    if zone(inner, names)?.is_some_and(|(zone, _)| zone.keepout.is_none()) {
-                        self.omitted.push(format!("{name}: zone"));
+                    if let Some((mut z, _)) = zone(inner, names)? {
+                        if z.keepout.is_none() {
+                            self.omitted.push(format!("{name}: zone"));
+                        } else {
+                            for p in &mut z.vertices {
+                                *p = frame.place(*p);
+                            }
+                            for hole in &mut z.holes {
+                                for p in hole {
+                                    *p = frame.place(*p);
+                                }
+                            }
+                            self.zones.push(z);
+                        }
                     }
                 }
-                "fp_text" | "property" | "fp_text_box" | "table" | "barcode" | "dimension" => {
-                    let (layer, mut hidden) = (layer_of(inner)?, false);
-                    lists(inner, |tag, mut inner| {
-                        hidden |= tag == "hide" && next(&mut inner)? != Some("no");
-                        Ok(())
-                    })?;
-                    if is_copper(&layer) && !hidden {
-                        self.omitted.push(format!("{name}: text on {layer}"));
+                "fp_text" | "property" | "fp_text_box" => {
+                    if !is_hidden(inner)? {
+                        for layer in layers_of(inner)? {
+                            if is_copper(&layer) {
+                                self.omitted.push(format!("{name}: text on {layer}"));
+                            }
+                        }
+                    }
+                }
+                "table" => {
+                    for layer in table_layers(inner)? {
+                        if is_copper(&layer) {
+                            self.omitted.push(format!("{name}: table on {layer}"));
+                        }
+                    }
+                }
+                "barcode" | "dimension" => {
+                    for layer in layers_of(inner)? {
+                        if is_copper(&layer) {
+                            self.omitted.push(format!("{name}: {tag} on {layer}"));
+                        }
                     }
                 }
                 _ => {
@@ -743,8 +887,12 @@ fn zone(body: &str, names: &mut Names) -> Result<Option<(KicadZone, Option<&'sta
                             zone.layers.extend(copper.map(|(_, ordinal)| *ordinal));
                         }
                         "F&B.Cu" => {
-                            zone.layers
-                                .extend([names.layer("F.Cu")?, names.layer("B.Cu")?]);
+                            for side in ["F.Cu", "B.Cu"] {
+                                match names.layer(side) {
+                                    Ok(ordinal) => zone.layers.push(ordinal),
+                                    Err(e) => unknown = Some(e),
+                                }
+                            }
                         }
                         layer if is_copper(layer) => match names.layer(layer) {
                             Ok(ordinal) => zone.layers.push(ordinal),

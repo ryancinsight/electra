@@ -236,6 +236,7 @@ fn read_layer_map(path: &Path) -> Result<Vec<(usize, String, String)>, Fabricati
     }
     let mut rows = Vec::new();
     let mut fields = Vec::new();
+    let mut seen_layers = std::collections::BTreeSet::new();
     for line in lines {
         crate::fabrication::snapshot::csv_row(line, &"layer-map.csv", &mut fields)?;
         if fields.len() != 3 {
@@ -244,7 +245,21 @@ fn read_layer_map(path: &Path) -> Result<Vec<(usize, String, String)>, Fabricati
         let index = fields[0]
             .parse::<usize>()
             .map_err(|_| invalid("layer-map.csv", "invalid layer index"))?;
+        let layer = fields[1].trim();
+        let file = fields[2].trim();
+        if layer.is_empty() || file.is_empty() {
+            return Err(invalid(
+                "layer-map.csv",
+                "layer name and file name must be non-empty",
+            ));
+        }
+        if !seen_layers.insert(layer.to_owned()) {
+            return Err(invalid("layer-map.csv", "duplicate copper layer name"));
+        }
         rows.push((index, fields[1].to_string(), fields[2].to_string()));
+    }
+    if rows.is_empty() {
+        return Err(invalid("layer-map.csv", "no copper layers listed"));
     }
     rows.sort_by_key(|row| row.0);
     if rows
@@ -257,6 +272,51 @@ fn read_layer_map(path: &Path) -> Result<Vec<(usize, String, String)>, Fabricati
     Ok(rows)
 }
 
+/// Maximum-cardinality bipartite matching (greedy seed + Kuhn augmenting paths) so nearby
+/// identical-type features within `2 * tick_nm` cannot fail matching due to traversal order.
+fn bipartite_match(adj: &[Vec<usize>], right_count: usize) -> Vec<Option<usize>> {
+    let mut match_right: Vec<Option<usize>> = vec![None; right_count];
+    let mut match_left: Vec<Option<usize>> = vec![None; adj.len()];
+    for (u, neighbors) in adj.iter().enumerate() {
+        if let Some(&v) = neighbors.iter().find(|&&v| match_right[v].is_none()) {
+            match_left[u] = Some(v);
+            match_right[v] = Some(u);
+        }
+    }
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        seen: &mut [u32],
+        stamp: u32,
+        match_right: &mut [Option<usize>],
+        match_left: &mut [Option<usize>],
+    ) -> bool {
+        for &v in &adj[u] {
+            if seen[v] == stamp {
+                continue;
+            }
+            seen[v] = stamp;
+            if match_right[v]
+                .is_none_or(|prev| dfs(prev, adj, seen, stamp, match_right, match_left))
+            {
+                match_right[v] = Some(u);
+                match_left[u] = Some(v);
+                return true;
+            }
+        }
+        false
+    }
+    let mut seen = vec![0u32; right_count];
+    let mut stamp = 0u32;
+    for u in 0..adj.len() {
+        if match_left[u].is_none() && !adj[u].is_empty() {
+            stamp += 1;
+            dfs(u, adj, &mut seen, stamp, &mut match_right, &mut match_left);
+        }
+    }
+    match_left
+}
+
 fn compare_pads(package: &Package, expected: &BoardSnapshot, differences: &mut Vec<String>) {
     if package.pads.len() != expected.pads.len() {
         differences.push(format!(
@@ -265,23 +325,27 @@ fn compare_pads(package: &Package, expected: &BoardSnapshot, differences: &mut V
             expected.pads.len()
         ));
     }
-    let mut matched = vec![false; package.pads.len()];
     let positions = package.pads.iter().map(|(_, pad)| pad.position);
     let nearby = Nearby::new(positions.enumerate(), GERBER_TICK_NM);
-    for pad in &expected.pads {
-        let expected_position = board_point(pad.position);
-        let found = nearby.first(expected_position, |index| {
-            let (layer, actual) = &package.pads[index];
-            !matched[index]
-                && actual.position.near(expected_position, GERBER_TICK_NM)
-                && layer == &pad.layer
-                && actual.reference == pad.reference
-                && actual.number == pad.number
-                && actual.net == pad.net
-        });
-        if let Some(index) = found {
-            matched[index] = true;
-        } else {
+    let adj: Vec<Vec<usize>> = expected
+        .pads
+        .iter()
+        .map(|pad| {
+            let expected_position = board_point(pad.position);
+            nearby.candidates(expected_position, |index| {
+                let (layer, actual) = &package.pads[index];
+                actual.position.near(expected_position, GERBER_TICK_NM)
+                    && layer == &pad.layer
+                    && actual.reference == pad.reference
+                    && actual.number == pad.number
+                    && actual.net == pad.net
+            })
+        })
+        .collect();
+    let matched = bipartite_match(&adj, package.pads.len());
+    for (pad, hit) in expected.pads.iter().zip(matched) {
+        if hit.is_none() {
+            let expected_position = board_point(pad.position);
             differences.push(format!(
                 "missing pad {}.{} net `{}` on {} at {},{}",
                 pad.reference,
@@ -303,21 +367,26 @@ fn compare_holes(package: &Package, expected: &BoardSnapshot, differences: &mut 
             expected.holes.len()
         ));
     }
-    let mut matched = vec![false; package.holes.len()];
     let positions = package.holes.iter().map(|hole| hole.position);
     let nearby = Nearby::new(positions.enumerate(), EXCELLON_TICK_NM);
-    for hole in &expected.holes {
-        let position = board_point(hole.position);
-        let found = nearby.first(position, |index| {
-            let actual = &package.holes[index];
-            !matched[index]
-                && actual.plating == hole.plating
-                && actual.diameter_nm.abs_diff(hole.diameter_nm) <= EXCELLON_TICK_NM.unsigned_abs()
-                && actual.position.near(position, EXCELLON_TICK_NM)
-        });
-        if let Some(index) = found {
-            matched[index] = true;
-        } else {
+    let adj: Vec<Vec<usize>> = expected
+        .holes
+        .iter()
+        .map(|hole| {
+            let position = board_point(hole.position);
+            nearby.candidates(position, |index| {
+                let actual = &package.holes[index];
+                actual.plating == hole.plating
+                    && actual.diameter_nm.abs_diff(hole.diameter_nm)
+                        <= EXCELLON_TICK_NM.unsigned_abs()
+                    && actual.position.near(position, EXCELLON_TICK_NM)
+            })
+        })
+        .collect();
+    let matched = bipartite_match(&adj, package.holes.len());
+    for (hole, hit) in expected.holes.iter().zip(matched) {
+        if hit.is_none() {
+            let position = board_point(hole.position);
             differences.push(format!(
                 "missing {:?} {} nm hole at {},{}",
                 hole.plating, hole.diameter_nm, position.x_nm, position.y_nm
@@ -335,21 +404,26 @@ fn compare_outline(package: &Package, expected: &BoardSnapshot, differences: &mu
         ));
         return;
     }
-    let mut matched = vec![false; package.outline.len()];
     // Rounding can swap the ends of a segment, so either end can lie at the start of an edge.
     let ends = package.outline.iter().enumerate();
     let nearby = Nearby::new(
         ends.flat_map(|(index, actual)| [(index, actual.start), (index, actual.end)]),
         GERBER_TICK_NM,
     );
-    for edge in &expected.edges {
-        let edge = Segment::new(board_point(edge.start), board_point(edge.end));
-        let found = nearby.first(edge.start, |index| {
-            !matched[index] && package.outline[index].near(edge, GERBER_TICK_NM)
-        });
-        if let Some(index) = found {
-            matched[index] = true;
-        } else {
+    let adj: Vec<Vec<usize>> = expected
+        .edges
+        .iter()
+        .map(|edge| {
+            let edge = Segment::new(board_point(edge.start), board_point(edge.end));
+            nearby.candidates(edge.start, |index| {
+                package.outline[index].near(edge, GERBER_TICK_NM)
+            })
+        })
+        .collect();
+    let matched = bipartite_match(&adj, package.outline.len());
+    for (edge, hit) in expected.edges.iter().zip(matched) {
+        if hit.is_none() {
+            let edge = Segment::new(board_point(edge.start), board_point(edge.end));
             differences.push(format!("missing outline segment {edge:?}"));
         }
     }
@@ -363,21 +437,23 @@ fn compare_features(package: &Package, expected: &BoardSnapshot, differences: &m
             expected.features.len()
         ));
     }
-    let mut matched = vec![false; package.features.len()];
     let positions = package.features.iter().map(|&(_, _, position)| position);
     let nearby = Nearby::new(positions.enumerate(), GERBER_TICK_NM);
-    for feature in &expected.features {
-        let point = board_point(feature.position);
-        let found = nearby.first(point, |index| {
-            let (layer, net, actual) = &package.features[index];
-            !matched[index]
-                && actual.near(point, GERBER_TICK_NM)
-                && layer == &feature.layer
-                && net == &feature.net
-        });
-        if let Some(index) = found {
-            matched[index] = true;
-        } else {
+    let adj: Vec<Vec<usize>> = expected
+        .features
+        .iter()
+        .map(|feature| {
+            let point = board_point(feature.position);
+            nearby.candidates(point, |index| {
+                let (layer, net, actual) = &package.features[index];
+                actual.near(point, GERBER_TICK_NM) && layer == &feature.layer && net == &feature.net
+            })
+        })
+        .collect();
+    let matched = bipartite_match(&adj, package.features.len());
+    for (feature, hit) in expected.features.iter().zip(matched) {
+        if hit.is_none() {
+            let point = board_point(feature.position);
             differences.push(format!(
                 "missing {} feature for `{}` at {},{}",
                 feature.layer, feature.net, point.x_nm, point.y_nm

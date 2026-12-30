@@ -447,3 +447,76 @@ Rdump2 swb 0 10k
         );
     }
 }
+
+/// R6-17: Fast synthetic regression exercising tight accuracy (unclamped `stall_floor`) and
+/// the `extrapolated_grid == false` adaptive fallback path without mixing un-extrapolated
+/// and Richardson-extrapolated grids.
+#[test]
+fn r6_17_tight_accuracy_and_sharp_switch_fallback_refinement() {
+    // 1. Tight accuracy test: unclamped `stall_floor` (`0.05 * 1e-5 = 5e-7 < 1e-5`) allows
+    // periodicity_error_volts well below the old 1e-5 clamp floor.
+    let tight_deck = "\
+* Fast diode clamp with tight accuracy
+V1 in 0 SIN(0 3 1e6)
+R1 in mid 100
+D1 mid out DFAST
+C1 out 0 1n
+R2 out 0 1k
+.model DFAST D(IS=1e-12 N=1.0 CJO=2p VJ=0.7 M=0.5 TT=0.5n)
+.end
+";
+    let parsed = parse_nonlinear(tight_deck).unwrap();
+    let spec = ShootingSpec {
+        period: Time::from_base(1e-6),
+        samples_per_period: 32,
+        pre_cycles: 2,
+        max_iterations: 60,
+        tolerance: Dimensionless::from_base(1e-8),
+    };
+    let tight = TransientAccuracy {
+        relative: Dimensionless::from_base(1e-5),
+        voltage_absolute: ElectricPotential::from_base(1e-7),
+        current_absolute: electra_circuit::ElectricCurrent::from_base(1e-10),
+    };
+    let res = parsed
+        .shooting_pss(&spec, NewtonOptions::default(), tight)
+        .expect("tight-accuracy PSS must converge");
+    assert!(res.is_stable);
+    assert!(
+        res.periodicity_error_volts.into_base() < 1e-6,
+        "unclamped stall_floor should allow periodicity_error_volts < 1e-6, got {}",
+        res.periodicity_error_volts.into_base()
+    );
+
+    // 2. Steep diode cliff driven via RC delay: halving shifts the turn-on instant across a
+    // fixed-grid boundary so the halved fixed grid fails and falls back to a fresh adaptive grid.
+    let fallback_deck = "\
+* Sharp algebraic-coupled hysteretic snap exercising extrapolated_grid == false fallback
+V1 in 0 SIN(0 5 1e6)
+R1 in c 1k
+C1 c 0 100p
+B1 drv 0 V=2.5*(1 + tanh((V(c) + 0.45*V(mid) - 2.0)/5e-4))
+Rdrv drv mid 10
+C2 mid 0 0.5p
+Rmid mid 0 1k
+.end
+";
+    let parsed_fb = parse_nonlinear(fallback_deck).unwrap();
+    let fb_spec = ShootingSpec {
+        period: Time::from_base(1e-6),
+        samples_per_period: 16,
+        pre_cycles: 1,
+        max_iterations: 60,
+        tolerance: Dimensionless::from_base(1e-6),
+    };
+    let fb_acc = TransientAccuracy {
+        relative: Dimensionless::from_base(1e-3),
+        voltage_absolute: ElectricPotential::from_base(1e-3),
+        current_absolute: electra_circuit::ElectricCurrent::from_base(1e-6),
+    };
+    let fb_res = parsed_fb
+        .shooting_pss(&fb_spec, NewtonOptions::default(), fb_acc)
+        .expect("steep diode cliff PSS must converge");
+    assert!(fb_res.is_stable);
+    assert!(fb_res.waveform_error_volts.into_base().is_finite());
+}

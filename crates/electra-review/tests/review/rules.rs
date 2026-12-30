@@ -303,6 +303,16 @@ fn a_bus_needs_one_pull_up_of_the_right_size() {
 
     // Even without wiring, 100 kΩ is too weak for two devices.
     assert_eq!(check(&[("R1", "100k")], "")[0].verdict, Verdict::Review);
+
+    // R6-10: an unknown-voltage second pull-up rail must not blind strong() on a known rail.
+    let mixed = bus(&[("R1", "820")]).two("R2", "10k", R0402, ["VCC", "I2C_SDA"]);
+    let found = mixed.check(rule, "");
+    assert_eq!(found.len(), 1, "expected strong pull-up finding: {found:?}");
+    assert!(
+        found[0].advice.contains("966.7 Ω"),
+        "expected strong() finding despite unknown VCC rail, got: {}",
+        found[0].advice
+    );
 }
 
 #[test]

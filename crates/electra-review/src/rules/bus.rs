@@ -119,13 +119,10 @@ fn bus(subject: &Subject<'_>, nets: &[NetId]) -> Option<Finding> {
         return Some(finding);
     }
     let mut least = None;
-    if let Some(rails) = pulls
+    if let Some((range, basis)) = pulls
         .iter()
-        .map(|(_, net, _)| subject.volts(*net))
-        .collect::<Option<Vec<_>>>()
-        && let Some((range, basis)) = rails
-            .into_iter()
-            .max_by(|(a, _), (b, _)| a[1].into_base().total_cmp(&b[1].into_base()))
+        .filter_map(|(_, net, _)| subject.volts(*net))
+        .max_by(|(a, _), (b, _)| a[1].into_base().total_cmp(&b[1].into_base()))
     {
         let sink = Sink::of(range[1], clock(subject, nets));
         least = Some(sink.least);

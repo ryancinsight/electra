@@ -227,8 +227,8 @@ impl<'a> Template<'a> {
             let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let tok = &rest[..tok_end];
             let after = rest[tok_end..].trim_start();
-            if tok.eq_ignore_ascii_case("params:") {
-                override_str = after;
+            if tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("params:") {
+                override_str = if tok.len() == 7 { after } else { &rest[7..] };
                 break;
             }
             if tok.contains('=') || after.starts_with('=') {

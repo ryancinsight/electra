@@ -115,7 +115,11 @@ impl BoardSnapshot {
                 Some("grid") if row.len() == 2 && snapshot.grid_nm == 0 => {
                     snapshot.grid_nm = positive(&row[1], &artifact)?;
                 }
-                Some("layer") if row.len() == 2 => snapshot.layers.push(row[1].to_string()),
+                Some("layer") if row.len() == 2 => {
+                    snapshot
+                        .layers
+                        .push(required(&row[1], &artifact)?.to_owned());
+                }
                 Some("component") if row.len() == 12 => {
                     snapshot.components.push(Component {
                         reference: required(&row[1], &artifact)?.to_owned(),

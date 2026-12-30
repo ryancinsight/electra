@@ -388,10 +388,23 @@ impl Campaign<'_> {
                 if delays.iter().any(|(_, dt)| !dt.into_base().is_finite()) {
                     return Err(CircuitError::Mode(ModeError::Interval));
                 }
-                for edge in &mut edges {
+                let zero = Time::default();
+                let mut shifted_edges = Vec::with_capacity(edges.len());
+                for mut edge in edges {
                     let own = delays.iter().filter(|d| d.0 == edge.switch);
-                    edge.at = own.fold(edge.at, |at, d| at + d.1);
+                    let shifted = own.fold(edge.at, |at, d| at + d.1);
+                    if !shifted.into_base().is_finite() {
+                        return Err(CircuitError::Mode(ModeError::Interval));
+                    }
+                    // Preserve the t = 0 state of the pattern without the fault: an edge that
+                    // originally lay after t = 0 and was shifted across t = 0 must not alter t = 0.
+                    if edge.at > zero && shifted <= zero {
+                        continue;
+                    }
+                    edge.at = shifted;
+                    shifted_edges.push(edge);
                 }
+                edges = shifted_edges;
             }
             Fault::Shift { edge, by } => {
                 if *edge >= edges.len() || !by.into_base().is_finite() {
@@ -507,6 +520,18 @@ impl Campaign<'_> {
             return Err(CircuitError::Connection);
         }
         let zero = Time::default();
+        let len = self.length.into_base();
+        let dead = self.protection.dead.into_base();
+        let delay = self.protection.delay.into_base();
+        if !(len.is_finite()
+            && len > 0.
+            && dead.is_finite()
+            && dead >= 0.
+            && delay.is_finite()
+            && delay >= 0.)
+        {
+            return Err(CircuitError::Mode(ModeError::Interval));
+        }
         let decided = |c: &Check| {
             zero <= c.from && c.from <= c.until && zero < c.until && c.until <= self.length
         };

@@ -124,18 +124,17 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
         }
     }
 
-    for v in &board.vias {
-        let (vx, vy) = spec.cell_of(v.pos);
-        let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
-        let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
-        for l in lo..hi {
-            uf.union(node(vx, vy, l), node(vx, vy, l + 1));
+    let via_span = |v: &crate::board::Via| -> Option<(usize, usize)> {
+        let lo = v.from.0.min(v.to.0) as usize;
+        let hi = v.from.0.max(v.to.0) as usize;
+        if lo >= spec.nlayers || hi >= spec.nlayers {
+            return None;
         }
-    }
-
-    for p in &board.pads {
-        let (px, py) = spec.cell_of(p.pos);
-        let layers: Vec<usize> = if p.layers.len() > 1 {
+        Some((lo, hi))
+    };
+    let pad_layers = |p: &crate::board::Pad| -> Vec<usize> {
+        if p.layers.len() > 1 {
+            // Preserve the workspace-wide `p.layers.len() > 1` through-hole convention.
             (0..spec.nlayers).collect()
         } else {
             p.layers
@@ -143,7 +142,22 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
                 .map(|l| l.0 as usize)
                 .filter(|&l| l < spec.nlayers)
                 .collect()
+        }
+    };
+
+    for v in &board.vias {
+        let Some((lo, hi)) = via_span(v) else {
+            continue;
         };
+        let (vx, vy) = spec.cell_of(v.pos);
+        for l in lo..hi {
+            uf.union(node(vx, vy, l), node(vx, vy, l + 1));
+        }
+    }
+
+    for p in &board.pads {
+        let (px, py) = spec.cell_of(p.pos);
+        let layers = pad_layers(p);
         if let Some((&first, rest)) = layers.split_first() {
             for &l in rest {
                 uf.union(node(px, py, first), node(px, py, l));
@@ -157,12 +171,9 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
         for p in &board.pads {
             if let Some(n) = p.net
                 && zone_nets.contains(&n.0)
+                && let Some(&layer) = pad_layers(p).first()
             {
                 let (px, py) = spec.cell_of(p.pos);
-                let layer = p
-                    .layers
-                    .first()
-                    .map_or(0, |l| (l.0 as usize).min(spec.nlayers - 1));
                 let pad_node = node(px, py, layer);
                 match rep.get(&n.0) {
                     Some(&first) => uf.union(first, pad_node),
@@ -229,15 +240,7 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
         let (px, py) = spec.cell_of(p.pos);
         let px_nm = p.pos.x.0 as i128;
         let py_nm = p.pos.y.0 as i128;
-        let layers: Vec<usize> = if p.layers.len() > 1 {
-            (0..spec.nlayers).collect()
-        } else {
-            p.layers
-                .iter()
-                .map(|l| l.0 as usize)
-                .filter(|&l| l < spec.nlayers)
-                .collect()
-        };
+        let layers = pad_layers(p);
         for l in layers {
             let pnode = node(px, py, l);
             for tb in &by_layer[l] {
@@ -256,14 +259,15 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
         }
     }
     for (vi, v) in board.vias.iter().enumerate() {
+        let Some((lo, hi)) = via_span(v) else {
+            continue;
+        };
         let (vx, vy) = spec.cell_of(v.pos);
         let vx_nm = v.pos.x.0 as i128;
         let vy_nm = v.pos.y.0 as i128;
         let via_d = v.diameter.0.max(0);
         let via_r_ceil = (via_d as i128 + 1) / 2;
         let via_r = via_d as f64 / 2.0;
-        let lo = (v.from.0.min(v.to.0) as usize).min(spec.nlayers - 1);
-        let hi = (v.from.0.max(v.to.0) as usize).min(spec.nlayers - 1);
         for (l, tracks) in by_layer.iter().enumerate().take(hi + 1).skip(lo) {
             let vnode = node(vx, vy, l);
             for tb in tracks {
@@ -281,10 +285,26 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
                 }
             }
         }
+        // Check via-to-pad annular-ring copper overlap on any shared layer.
+        for p in &board.pads {
+            let px_nm = p.pos.x.0 as i128;
+            let py_nm = p.pos.y.0 as i128;
+            if (vx_nm - px_nm).abs() > via_r_ceil || (vy_nm - py_nm).abs() > via_r_ceil {
+                continue;
+            }
+            let Some(shared_l) = pad_layers(p).into_iter().find(|&l| (lo..=hi).contains(&l)) else {
+                continue;
+            };
+            if dist_seg_seg_nm(v.pos, v.pos, p.pos, p.pos) <= via_r {
+                let (px, py) = spec.cell_of(p.pos);
+                uf.union(node(vx, vy, shared_l), node(px, py, shared_l));
+            }
+        }
         // Check via-to-via annular-ring copper overlap on any shared layer.
         for vb in &board.vias[vi + 1..] {
-            let blo = (vb.from.0.min(vb.to.0) as usize).min(spec.nlayers - 1);
-            let bhi = (vb.from.0.max(vb.to.0) as usize).min(spec.nlayers - 1);
+            let Some((blo, bhi)) = via_span(vb) else {
+                continue;
+            };
             let shared_lo = lo.max(blo);
             let shared_hi = hi.min(bhi);
             if shared_lo > shared_hi {
@@ -308,12 +328,10 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
     let mut net_islands: HashMap<u32, HashSet<u32>> = HashMap::new();
     let mut island_nets: HashMap<u32, HashSet<u32>> = HashMap::new();
     for p in &board.pads {
-        if let Some(n) = p.net {
+        if let Some(n) = p.net
+            && let Some(&layer) = pad_layers(p).first()
+        {
             let (px, py) = spec.cell_of(p.pos);
-            let layer = p
-                .layers
-                .first()
-                .map_or(0, |l| (l.0 as usize).min(spec.nlayers - 1));
             let root = uf.find(node(px, py, layer));
             net_islands.entry(n.0).or_default().insert(root);
             island_nets.entry(root).or_default().insert(n.0);

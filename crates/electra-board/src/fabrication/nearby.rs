@@ -29,12 +29,34 @@ impl Nearby {
     /// Lowest record that `accept` takes, among all records within the tolerance of a
     /// point. `accept` also sees records just outside it and must check the distance.
     pub(super) fn first(&self, point: Point, accept: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut found = None;
+        self.visit(point, |record| {
+            if found.is_none_or(|best| record < best) && accept(record) {
+                found = Some(record);
+            }
+        });
+        found
+    }
+
+    /// All distinct records accepted by `accept` within the tolerance window of `point`, sorted.
+    pub(super) fn candidates(&self, point: Point, accept: impl Fn(usize) -> bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.visit(point, |record| {
+            if accept(record) {
+                out.push(record);
+            }
+        });
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn visit(&self, point: Point, mut f: impl FnMut(usize)) {
         let tick = self.window / 2;
         let span = |v: i64| {
             [v.saturating_sub(tick), v.saturating_add(tick)].map(|v| v.div_euclid(self.window))
         };
         let ([left, right], [low, high]) = (span(point.x_nm), span(point.y_nm));
-        let mut found = None;
         for column in left..=right {
             let start = self
                 .cells
@@ -43,12 +65,9 @@ impl Nearby {
                 .iter()
                 .take_while(|(cell, _)| *cell <= [column, high])
             {
-                if found.is_none_or(|best| record < best) && accept(record) {
-                    found = Some(record);
-                }
+                f(record);
             }
         }
-        found
     }
 }
 

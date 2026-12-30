@@ -620,8 +620,9 @@ fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_end];
         let after = rest[tok_end..].trim_start();
-        if tok.eq_ignore_ascii_case("params:") {
-            return (positional, after);
+        if tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("params:") {
+            let params_tail = if tok.len() == 7 { after } else { &rest[7..] };
+            return (positional, params_tail);
         }
         if tok.contains('=') || after.starts_with('=') {
             return (positional, rest);
