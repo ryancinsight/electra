@@ -684,9 +684,9 @@ impl<'m> NonlinearCircuit<'m> {
                 terminals.len()
             )));
         }
-        if total < 2 {
+        if num_ext == 0 || total < 2 {
             return Err(NonlinearError::Source(format!(
-                "{name}: compact model '{}' must declare at least 2 total nodes",
+                "{name}: compact model '{}' must declare at least 1 terminal and 2 total nodes",
                 model.model_name()
             )));
         }

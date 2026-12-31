@@ -880,3 +880,61 @@ fn compact_model_registration_validates_contract() {
         .unwrap_err();
     assert!(matches!(dup, NonlinearError::DuplicateName(_)));
 }
+
+/// Verifies `CompactModelPlugin::runaway_junction` surfaces `NonlinearError::UnboundedJunction`
+/// naming the offending plugin device instance.
+#[test]
+fn compact_model_plugin_runaway_junction_reports_unbounded_junction() {
+    struct RunawayDiodePlugin;
+    impl CompactModelPlugin for RunawayDiodePlugin {
+        fn model_name(&self) -> &'static str {
+            "runaway_diode"
+        }
+        fn num_terminals(&self) -> usize {
+            2
+        }
+        fn paths(&self) -> &[[usize; 2]] {
+            &[[0, 1]]
+        }
+        fn junctions(&self) -> &[[usize; 2]] {
+            &[[0, 1]]
+        }
+        fn stores(&self) -> &[[usize; 2]] {
+            &[]
+        }
+        fn load(&self, volts: &[f64]) -> Option<DynCompactLoad> {
+            let v = volts[0] - volts[1];
+            let vt = 0.02585;
+            let arg = v / vt;
+            if arg > 100.0 {
+                return None;
+            }
+            let is = 1e-14;
+            let e = arg.exp();
+            let i = is * (e - 1.0);
+            let g = is * e / vt;
+            Some(DynCompactLoad {
+                currents: vec![i, -i],
+                jacobian: vec![g, -g, -g, g],
+            })
+        }
+        fn stored(&self, _volts: &[f64]) -> Option<DynCompactCharge> {
+            Some(DynCompactCharge::zeros(2, 0))
+        }
+        fn runaway_junction(&self, volts: &[f64]) -> bool {
+            (volts[0] - volts[1]) > 2.0
+        }
+    }
+
+    // Driving an ideal zero-Rs diode plugin directly from a 10 V voltage source triggers runaway.
+    let mut ckt = NonlinearCircuit::new(parse("V1 a 0 10\n").unwrap());
+    ckt.compact_model("UD1", &["a", "0"], Arc::new(RunawayDiodePlugin))
+        .unwrap();
+    let err = ckt
+        .operating_point(NewtonOptions::default())
+        .expect_err("unbounded forward-biased diode plugin must fail");
+    assert!(
+        matches!(&err, NonlinearError::UnboundedJunction { devices, .. } if devices.iter().any(|d| d == "UD1")),
+        "expected UnboundedJunction naming UD1, got: {err:?}"
+    );
+}
