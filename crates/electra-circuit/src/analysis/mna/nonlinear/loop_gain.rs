@@ -363,15 +363,19 @@ impl SmallSignal<'_, '_> {
                     if t_val.re.is_infinite() || t_val.im.is_infinite() || !t_val.norm().is_finite()
                     {
                         let rotated = wrap_pi(t_val.arg() + phase);
-                        infinite_phase = Some(rotated);
-                        let (s, c) = rotated.sin_cos();
-                        t_val = if c.abs() < 1e-15 {
-                            Complex64::new(0.0, f64::INFINITY.copysign(s))
-                        } else if s.abs() < 1e-15 {
-                            Complex64::new(f64::INFINITY.copysign(c), 0.0)
+                        if !rotated.is_finite() {
+                            t_val = Complex64::new(f64::NAN, f64::NAN);
                         } else {
-                            Complex64::new(f64::INFINITY.copysign(c), f64::INFINITY.copysign(s))
-                        };
+                            infinite_phase = Some(rotated);
+                            let (s, c) = rotated.sin_cos();
+                            t_val = if c.abs() < 1e-15 {
+                                Complex64::new(0.0, f64::INFINITY.copysign(s))
+                            } else if s.abs() < 1e-15 {
+                                Complex64::new(f64::INFINITY.copysign(c), 0.0)
+                            } else {
+                                Complex64::new(f64::INFINITY.copysign(c), f64::INFINITY.copysign(s))
+                            };
+                        }
                     } else {
                         t_val *= Complex64::from_polar(1.0, phase);
                     }
@@ -515,26 +519,34 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
     let mut gain_crossings = Vec::new();
     let mut phase_crossings = Vec::new();
 
-    // Check exact boundary crossing at the lowest swept point (points[0]).
-    {
-        let p0 = points[0];
-        let f0 = p0.frequency.into_base();
-        if f0.is_finite() && f0 > 0.0 {
-            let m0 = p0.loop_gain.norm();
-            if m0.is_finite() && m0 == 1.0 {
-                gain_crossings.push((p0.frequency, (PI + unwrapped_rad[0]).to_degrees()));
-            }
-            if p0.loop_gain.im == 0.0 && p0.loop_gain.re.is_finite() && p0.loop_gain.re < 0.0 {
-                let mag = -p0.loop_gain.re;
-                let gm = AmplitudeLevel::from_ratio(
-                    Dimensionless::from_base(1.0),
-                    Dimensionless::from_base(mag),
-                )
-                .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
-                phase_crossings.push((p0.frequency, gm));
-            }
+    let push_exact_gain = |p: LoopGainPoint, phi: f64, out: &mut Vec<(Frequency, f64)>| {
+        let f = p.frequency.into_base();
+        let m = p.loop_gain.norm();
+        if f.is_finite() && f > 0.0 && m.is_finite() && m == 1.0 {
+            out.push((p.frequency, (PI + phi).to_degrees()));
         }
-    }
+    };
+    let push_exact_phase = |p: LoopGainPoint, out: &mut Vec<(Frequency, AmplitudeLevel)>| {
+        let f = p.frequency.into_base();
+        if f.is_finite()
+            && f > 0.0
+            && p.loop_gain.im == 0.0
+            && p.loop_gain.re.is_finite()
+            && p.loop_gain.re < 0.0
+        {
+            let mag = -p.loop_gain.re;
+            let gm = AmplitudeLevel::from_ratio(
+                Dimensionless::from_base(1.0),
+                Dimensionless::from_base(mag),
+            )
+            .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+            out.push((p.frequency, gm));
+        }
+    };
+
+    // Check exact boundary crossing at the lowest swept point (points[0]).
+    push_exact_gain(points[0], unwrapped_rad[0], &mut gain_crossings);
+    push_exact_phase(points[0], &mut phase_crossings);
 
     for i in 0..points.len().saturating_sub(1) {
         let p0 = points[i];
@@ -542,6 +554,10 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
         let f0 = p0.frequency.into_base();
         let f1 = p1.frequency.into_base();
         if !(f0.is_finite() && f1.is_finite() && f0 > 0.0 && f1 > f0) {
+            if f1 != f0 {
+                push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
+                push_exact_phase(p1, &mut phase_crossings);
+            }
             continue;
         }
         let interp_freq = |frac: f64| -> Frequency {
@@ -563,6 +579,18 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                 let pm_deg = (PI + phi_c).to_degrees();
                 gain_crossings.push((f_c, pm_deg));
             }
+        } else if m0 == 0.0 && m1.is_finite() && m1 >= 1.0 {
+            let frac = (1.0 / m1).clamp(0.0, 1.0);
+            let f_c = interp_freq(frac);
+            let phi_c = unwrapped_rad[i] + frac * (unwrapped_rad[i + 1] - unwrapped_rad[i]);
+            gain_crossings.push((f_c, (PI + phi_c).to_degrees()));
+        } else if m0.is_finite() && m0 > 1.0 && m1 == 0.0 {
+            let frac = ((m0 - 1.0) / m0).clamp(0.0, 1.0);
+            let f_c = interp_freq(frac);
+            let phi_c = unwrapped_rad[i] + frac * (unwrapped_rad[i + 1] - unwrapped_rad[i]);
+            gain_crossings.push((f_c, (PI + phi_c).to_degrees()));
+        } else {
+            push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
         }
 
         // 2. Phase crossing: odd-multiple-of-pi unwrapped-phase crossing with log-magnitude
@@ -576,22 +604,22 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
         let re1 = p1.loop_gain.re;
         if phi0.is_finite() && phi1.is_finite() {
             let dphi = phi1 - phi0;
-            if dphi.abs() > 0.0 && m0.is_finite() && m1.is_finite() {
+            if dphi.is_finite() && dphi.abs() > 0.0 && m0.is_finite() && m1.is_finite() {
                 let (k_lo, k_hi) = if dphi < 0.0 {
                     // Crossings in [phi1, phi0): odd multiples (2k + 1) * pi.
                     (
-                        ((phi1 / PI - 1.0) * 0.5).ceil() as i64,
-                        ((phi0 / PI - 1.0) * 0.5).ceil() as i64 - 1,
+                        ((phi1 / PI - 1.0) * 0.5).ceil(),
+                        ((phi0 / PI - 1.0) * 0.5).ceil() - 1.0,
                     )
                 } else {
                     // Crossings in (phi0, phi1]: odd multiples (2k + 1) * pi.
                     (
-                        ((phi0 / PI - 1.0) * 0.5).floor() as i64 + 1,
-                        ((phi1 / PI - 1.0) * 0.5).floor() as i64,
+                        ((phi0 / PI - 1.0) * 0.5).floor() + 1.0,
+                        ((phi1 / PI - 1.0) * 0.5).floor(),
                     )
                 };
-                let push_crossing = |k: i64, out: &mut Vec<(Frequency, AmplitudeLevel)>| {
-                    let target = (2.0 * (k as f64) + 1.0) * PI;
+                let push_crossing = |k: f64, out: &mut Vec<(Frequency, AmplitudeLevel)>| {
+                    let target = (2.0 * k + 1.0) * PI;
                     let frac = ((target - phi0) / dphi).clamp(0.0, 1.0);
                     let mag = if m0 > 0.0 && m1 > 0.0 {
                         (m0.ln() + frac * (m1.ln() - m0.ln())).exp()
@@ -605,15 +633,17 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                     .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
                     out.push((interp_freq(frac), gm));
                 };
-                if k_lo <= k_hi {
-                    if k_hi.checked_sub(k_lo).is_some_and(|span| span <= 64) {
+                if k_lo.is_finite() && k_hi.is_finite() && k_lo <= k_hi {
+                    let span = k_hi - k_lo;
+                    if span <= 64.0 {
+                        let steps = span as u64;
                         if dphi < 0.0 {
-                            for k in (k_lo..=k_hi).rev() {
-                                push_crossing(k, &mut phase_crossings);
+                            for step in (0..=steps).rev() {
+                                push_crossing(k_lo + step as f64, &mut phase_crossings);
                             }
                         } else {
-                            for k in k_lo..=k_hi {
-                                push_crossing(k, &mut phase_crossings);
+                            for step in 0..=steps {
+                                push_crossing(k_lo + step as f64, &mut phase_crossings);
                             }
                         }
                     } else if dphi < 0.0 {
@@ -624,6 +654,8 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                         push_crossing(k_hi, &mut phase_crossings);
                     }
                 }
+            } else if !m0.is_finite() && m1.is_finite() {
+                push_exact_phase(p1, &mut phase_crossings);
             }
         } else if im0.is_finite() && im1.is_finite() && re0.is_finite() && re1.is_finite() {
             let crosses_im = (im0 > 0.0 && im1 <= 0.0) || (im0 < 0.0 && im1 >= 0.0);
@@ -640,6 +672,8 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                     phase_crossings.push((interp_freq(frac), gm));
                 }
             }
+        } else {
+            push_exact_phase(p1, &mut phase_crossings);
         }
     }
 

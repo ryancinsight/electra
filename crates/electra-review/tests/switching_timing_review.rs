@@ -1055,4 +1055,32 @@ Vprobe fb out 0
             rep_nan.findings
         );
     }
+
+    // Defect E: When min_delay_margin is required and margins.phase_margin_deg is Some(60.0)
+    // but margins.delay_margin is None, LoopMarginLimits::satisfied_by returns false, so
+    // review_switching_timing must emit a finding instead of silently passing.
+    let mut m_missing_dm = m_pos_inf.clone();
+    m_missing_dm.phase_margin_deg = Some(60.0);
+    m_missing_dm.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(3.0));
+    m_missing_dm.peak_sensitivity = 1.2;
+    m_missing_dm.peak_complementary_sensitivity = 1.1;
+    m_missing_dm.delay_margin = None;
+    let lim_req_dm = LoopMarginLimits::default().with_min_delay_margin(ns(500.));
+    assert!(!lim_req_dm.satisfied_by(&m_missing_dm));
+    let missing_dm_check = [ContinuousLoopCheck::new(
+        "cont_missing_dm",
+        &m_missing_dm,
+        lim_req_dm,
+    )];
+    let rep_missing_dm = review_switching_timing(
+        &SwitchingTimingSubject::new(base).with_continuous_loops(&missing_dm_check),
+    );
+    assert!(
+        rep_missing_dm
+            .findings
+            .iter()
+            .any(|f| f.rule == "feedback-loop-margin" && f.parts == ["cont_missing_dm"]),
+        "Defect E: missing delay_margin when min_delay_margin is configured must emit a finding: {:?}",
+        rep_missing_dm.findings
+    );
 }

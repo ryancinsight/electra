@@ -1745,3 +1745,175 @@ Vprobe fb out 0
     assert!(lp.is_finite() && (0.0..1e-15).contains(&lp), "got {lp}");
     assert!(c.robust_margin(0.5, usize::MAX, &[]).is_none());
 }
+
+#[test]
+fn round15_defect_a_huge_unwrapped_phase_no_i64_overflow() {
+    // Defect A: Large unwrapped phase (|phi| >= 1e20) in compute_stability_margins_with_unwrapped_phase
+    // via a PlantModel corner with huge transport delay must not panic on i64::MIN - 1 / i64::MAX + 1.
+    let make_plant = |k_cs: f64, delay_s: f64| PlantModel::CurrentMode {
+        k_cs,
+        load_resistance: ohm(3.3),
+        capacitance: farad(100e-6),
+        esr: ohm(0.02),
+        switching_frequency: khz(400.0),
+        q_p: 1.2,
+        rhp_zero: None,
+        delay: sec(delay_s),
+    };
+    let nom_plant = make_plant(5.0, 100e-9);
+    let huge_delay_corner = make_plant(5.0, 1e16);
+    let target = CompensatorTarget::new(CompensatorKind::TypeII, khz(35.0), 60.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.0, 0.0);
+    let design_huge_delay = synthesize_compensator(&nom_plant, &target, &[huge_delay_corner])
+        .expect("huge-delay corner must not panic with i64 overflow");
+    assert!(!design_huge_delay.all_corners_pass);
+}
+
+#[test]
+fn round15_defect_b_infinite_gain_overflowing_delay_phase_is_nan() {
+    // Defect B: Infinite-gain transport_delay with overflowing phase (-TAU * f * td = -inf)
+    // must produce NaN loop_gain/sensitivity/magnitude (consistent with the finite-gain branch),
+    // not (+inf, +inf) with sensitivity_mag = 0.0.
+    let deck_inf = "\
+Eamp out 0 0 fb 1e20
+Vprobe fb out 0
+";
+    let nl_inf = NonlinearCircuit::new(parse(deck_inf).unwrap());
+    let ss_inf = nl_inf.small_signal(NewtonOptions::default()).unwrap();
+    let pts_ovf = ss_inf
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_transport_delay(sec(1e305)),
+            [hz(1e10)],
+        )
+        .unwrap();
+    assert!(
+        pts_ovf[0].loop_gain.re.is_nan() && pts_ovf[0].loop_gain.im.is_nan(),
+        "Defect B: overflowing delay phase on infinite gain must yield NaN loop_gain, got {:?}",
+        pts_ovf[0].loop_gain
+    );
+    assert!(
+        pts_ovf[0].sensitivity_mag.is_nan()
+            && pts_ovf[0].complementary_sensitivity_mag.is_nan()
+            && pts_ovf[0].phase_deg.is_nan(),
+        "Defect B: overflowing delay phase must yield NaN sensitivities & phase: {:?}",
+        pts_ovf[0]
+    );
+}
+
+#[test]
+fn round15_defect_c_exact_crossings_after_skipped_segments() {
+    // Defect C1: Exact 0 dB gain crossing at p1 preceded by zero-gain p0 (bandpass start)
+    // or infinite-gain p0 (resonant pole) or f0 == 0 Hz (DC start) must NOT be missed.
+    let bp_pts = [
+        LoopGainPoint::from_complex(hz(10.0), Complex64::new(0.0, 0.0)),
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(1.0, (-120.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(0.5, (-150.0_f64).to_radians()),
+        ),
+    ];
+    let m_bp = compute_stability_margins(&bp_pts);
+    assert!(
+        m_bp.phase_margin_deg
+            .is_some_and(|pm| (pm - 60.0).abs() < 1e-9),
+        "Defect C1: exact 0 dB crossing after m0 == 0 must be detected, got {:?}",
+        m_bp.phase_margin_deg
+    );
+
+    let dc_start_pts = [
+        LoopGainPoint::from_complex(hz(0.0), Complex64::new(10.0, 0.0)),
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(1.0, (-135.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(0.2, (-170.0_f64).to_radians()),
+        ),
+    ];
+    let m_dc_start = compute_stability_margins(&dc_start_pts);
+    assert!(
+        m_dc_start
+            .phase_margin_deg
+            .is_some_and(|pm| (pm - 45.0).abs() < 1e-9),
+        "Defect C1: exact 0 dB crossing after f0 == 0 must be detected, got {:?}",
+        m_dc_start.phase_margin_deg
+    );
+
+    // Defect C2: Exact -180 deg phase crossing at p1 preceded by infinite-gain p0 (lossless pole)
+    // must NOT be missed.
+    let pole_pts = [
+        LoopGainPoint::from_complex(hz(10.0), Complex64::new(f64::INFINITY, 0.0)),
+        LoopGainPoint::from_complex(hz(100.0), Complex64::new(-2.0, 0.0)),
+        LoopGainPoint::from_complex(hz(1000.0), Complex64::new(-2.0, -0.5)),
+    ];
+    let m_pole = compute_stability_margins(&pole_pts);
+    let gm_pole_db =
+        to_db(m_pole.gain_margin.expect(
+            "Defect C2: exact -180 deg crossing after infinite-gain point must be detected",
+        ));
+    assert!(
+        (gm_pole_db - (-20.0 * 2.0_f64.log10())).abs() < 1e-9,
+        "Defect C2: expected GM -6.02 dB, got {gm_pole_db}"
+    );
+}
+
+#[test]
+fn round15_defect_d_unstable_corner_not_downgraded_by_none_crossover() {
+    // Defect D: In synthesize_compensator, an unstable corner with negative phase margin
+    // (Level::Error) must NOT be overwritten/downgraded to None (Warning/Open) by another
+    // corner that has no 0 dB crossover.
+    let make_plant = |k_cs: f64, delay_s: f64| PlantModel::CurrentMode {
+        k_cs,
+        load_resistance: ohm(3.3),
+        capacitance: farad(100e-6),
+        esr: ohm(0.02),
+        switching_frequency: khz(400.0),
+        q_p: 1.2,
+        rhp_zero: None,
+        delay: sec(delay_s),
+    };
+    let nom_plant = make_plant(5.0, 100e-9);
+    let unstable_corner = make_plant(5.0, 25e-6); // large delay -> negative PM at crossover
+    let dead_corner = make_plant(1e-9, 100e-9); // < 0 dB everywhere -> no 0 dB crossover (None)
+    let target = CompensatorTarget::new(CompensatorKind::TypeII, khz(35.0), 60.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.0, 0.0);
+
+    let design_mixed = synthesize_compensator(
+        &nom_plant,
+        &target,
+        &[unstable_corner.clone(), dead_corner.clone()],
+    )
+    .unwrap();
+    assert!(!design_mixed.all_corners_pass);
+    assert!(
+        design_mixed
+            .worst_corner_margins
+            .phase_margin_deg
+            .is_some_and(|pm| pm <= 0.0),
+        "Defect D: unstable negative-PM corner must not be downgraded to None by dead corner, got {:?}",
+        design_mixed.worst_corner_margins.phase_margin_deg
+    );
+    assert!(
+        design_mixed
+            .worst_corner_margins
+            .delay_margin
+            .is_some_and(|dm| dm.into_base() <= 0.0),
+        "Defect D: negative delay margin must not be downgraded to None, got {:?}",
+        design_mixed.worst_corner_margins.delay_margin
+    );
+    // Order independence: [dead_corner, unstable_corner] must also preserve the negative PM!
+    let design_mixed_rev =
+        synthesize_compensator(&nom_plant, &target, &[dead_corner, unstable_corner]).unwrap();
+    assert!(
+        design_mixed_rev
+            .worst_corner_margins
+            .phase_margin_deg
+            .is_some_and(|pm| pm <= 0.0),
+        "Defect D (reversed order): unstable negative-PM corner must beat None regardless of order, got {:?}",
+        design_mixed_rev.worst_corner_margins.phase_margin_deg
+    );
+}

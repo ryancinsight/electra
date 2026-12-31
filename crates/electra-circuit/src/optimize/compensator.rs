@@ -1277,7 +1277,11 @@ pub fn synthesize_compensator(
         let pm_err = m.phase_margin_deg.map_or(180.0, |pm| {
             (pm - target.target_phase_margin_deg).abs() / 45.0
         });
-        let ms_pen = (m.peak_sensitivity - target.margin_limits.max_sensitivity_peak).max(0.0);
+        let ms_pen = if m.peak_sensitivity.is_nan() {
+            f64::NAN
+        } else {
+            (m.peak_sensitivity - target.margin_limits.max_sensitivity_peak).max(0.0)
+        };
         (passes, fc_err + 0.5 * pm_err + 2.0 * ms_pen)
     };
 
@@ -1314,17 +1318,9 @@ pub fn synthesize_compensator(
             if !target.margin_limits.satisfied_by(&m) {
                 all_corners_pass = false;
             }
-            match (worst.phase_margin_deg, m.phase_margin_deg) {
-                (None, _) | (_, None) => {
-                    worst.phase_margin_deg = None;
-                    worst.crossover_frequency = None;
-                }
-                (Some(w), Some(pm)) => {
-                    if pm.is_nan() || (!w.is_nan() && pm < w) {
-                        worst.phase_margin_deg = Some(pm);
-                        worst.crossover_frequency = m.crossover_frequency;
-                    }
-                }
+            if is_worse_lower_margin(worst.phase_margin_deg, m.phase_margin_deg) {
+                worst.phase_margin_deg = m.phase_margin_deg;
+                worst.crossover_frequency = m.crossover_frequency;
             }
             if let Some(gm) = m.gain_margin {
                 let gm_db = gm.square_law_power().in_unit::<Decibel>();
@@ -1340,17 +1336,11 @@ pub fn synthesize_compensator(
                     worst.phase_crossover_frequency = m.phase_crossover_frequency;
                 }
             }
-            match (worst.delay_margin, m.delay_margin) {
-                (None, _) | (_, None) => {
-                    worst.delay_margin = None;
-                }
-                (Some(w), Some(dm)) => {
-                    let dm_s = dm.into_base();
-                    let w_s = w.into_base();
-                    if dm_s.is_nan() || (!w_s.is_nan() && dm_s < w_s) {
-                        worst.delay_margin = Some(dm);
-                    }
-                }
+            if is_worse_lower_margin(
+                worst.delay_margin.map(Time::into_base),
+                m.delay_margin.map(Time::into_base),
+            ) {
+                worst.delay_margin = m.delay_margin;
             }
             if m.peak_sensitivity.is_nan()
                 || (!worst.peak_sensitivity.is_nan() && m.peak_sensitivity > worst.peak_sensitivity)
@@ -1378,4 +1368,32 @@ pub fn synthesize_compensator(
         corners_checked,
         all_corners_pass,
     })
+}
+
+/// Return `true` when `cand` is strictly worse than `worst` for a lower-is-worse stability
+/// margin (`phase_margin_deg` or `delay_margin`).
+///
+/// Severity ranking (worst first):
+/// 1. `Some(x)` with `x.is_nan()` (corrupted sweep -> `Level::Error`)
+/// 2. `Some(x)` with `!x.is_finite() || x <= 0.0` (unstable -> `Level::Error`; smaller is worse)
+/// 3. `None` (missing `0 dB` crossover -> fails `satisfied_by`, `Level::Warning / Open`)
+/// 4. `Some(x)` with `x.is_finite() && x > 0.0` (positive finite margin; smaller is worse)
+fn is_worse_lower_margin(worst: Option<f64>, cand: Option<f64>) -> bool {
+    let rank = |v: Option<f64>| -> u8 {
+        match v {
+            Some(x) if x.is_nan() => 0,
+            Some(x) if !x.is_finite() || x <= 0.0 => 1,
+            None => 2,
+            Some(_) => 3,
+        }
+    };
+    let rw = rank(worst);
+    let rc = rank(cand);
+    if rc != rw {
+        return rc < rw;
+    }
+    match (worst, cand) {
+        (Some(w), Some(c)) if !w.is_nan() && !c.is_nan() => c < w,
+        _ => false,
+    }
 }
