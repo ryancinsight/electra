@@ -1229,6 +1229,12 @@ impl Card {
                 "HICUM/L2 FLSH={flsh} is not supported (expected 0, 1, or 2)"
             ));
         }
+        let flcomp = get(&["flcomp"], 0.0)?;
+        if !(flcomp.is_finite() && flcomp >= 0.0) {
+            return Err(format!(
+                "HICUM/L2 FLCOMP={flcomp} is not supported (expected non-negative finite value)"
+            ));
+        }
         for aux in ["flnqs", "fgeo", "fbcpar", "fbepar", "tunode", "alqf"] {
             let _ = find(&[aux])?;
         }
@@ -1318,6 +1324,7 @@ impl Card {
         };
         self.finish()?;
         HicumL2::new(&spec, instance.temperature)
+            .and_then(|m| m.with_flcomp(flcomp))
             .ok_or_else(|| "a LEVEL=8 HICUM/L2 parameter is out of range".into())
     }
 

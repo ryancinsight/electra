@@ -1271,3 +1271,364 @@ Q1 c b 0 QH
         .expect("two-tone HB on HICUM/L2 must converge");
     assert!(tt_hi.tone("c", 2, -1).unwrap().into_base().norm() > 0.0);
 }
+
+#[test]
+fn hicum_l2_forward_depletion_ajei_ajep_temp_scaling_and_self_heating_jacobian() {
+    let t_27 = ThermodynamicTemperature::from_base(300.15);
+    let t_150 = ThermodynamicTemperature::from_base(423.15);
+    let t_250 = ThermodynamicTemperature::from_base(523.15);
+
+    let base_cap_spec = || {
+        let mut s = HicumL2Spec::default_for(Polarity::N, 4);
+        s.c10 = 1.0e-40;
+        s.t0 = 0.0;
+        s.thcs = 0.0;
+        s.tr = 0.0;
+        s.ibeis = 0.0;
+        s.ireis = 0.0;
+        s.ibeps = 0.0;
+        s.ireps = 0.0;
+        s.ibcis = 0.0;
+        s.ibcxs = 0.0;
+        s.iscs = 0.0;
+        s.itsf = 0.0;
+        s.cjei0 = 0.0;
+        s.cjep0 = 0.0;
+        s.cjci0 = 0.0;
+        s.cjcx0 = 0.0;
+        s.cjs0 = 0.0;
+        s.vgb = 1.17;
+        s
+    };
+
+    // 1. Internal B-E depletion capacitance C_jei at V_b = V_c = +1.5 V, V_e = 0 V:
+    //    ngspice-47 live values: 250.00 fF at 27 C, 226.22 fF at 150 C (negative dC_max/dT).
+    let mut s_jei = base_cap_spec();
+    s_jei.cjei0 = 100.0e-15;
+    s_jei.vdei = 0.9;
+    s_jei.zei = 0.5;
+    s_jei.ajei = 2.5;
+    let c_jei_27 = HicumL2::new(&s_jei, t_27)
+        .unwrap()
+        .stored(&[1.5, 1.5, 0.0, 0.0])
+        .unwrap()
+        .capacitance[5]; // dQ[b]/dV[b] on 4-node [c, b, e, s]
+    let c_jei_150 = HicumL2::new(&s_jei, t_150)
+        .unwrap()
+        .stored(&[1.5, 1.5, 0.0, 0.0])
+        .unwrap()
+        .capacitance[5];
+    assert!(
+        c_jei_150 < c_jei_27,
+        "AJEI(T) scaling must give negative dC_max/dT: C(27C)={:.3}fF, C(150C)={:.3}fF",
+        c_jei_27 * 1e15,
+        c_jei_150 * 1e15
+    );
+    let ngspice_cjei_150 = 226.2165e-15;
+    let rel_jei = (c_jei_150 - ngspice_cjei_150).abs() / ngspice_cjei_150;
+    assert!(
+        rel_jei < 0.015,
+        "HICUM C_jei(150C, Vb=1.5V)={:.4} fF vs ngspice-47 {:.4} fF (rel={:.2}%)",
+        c_jei_150 * 1e15,
+        ngspice_cjei_150 * 1e15,
+        rel_jei * 100.0
+    );
+
+    // 2. Perimeter B-E depletion capacitance C_jep at 150 C, V_b = +1.5 V:
+    //    ngspice-47 live value: 135.73 fF (150.00 fF at 27 C).
+    let mut s_jep = base_cap_spec();
+    s_jep.cjep0 = 50.0e-15;
+    s_jep.vdep = 0.9;
+    s_jep.zep = 0.5;
+    s_jep.ajep = 3.0;
+    let c_jep_150 = HicumL2::new(&s_jep, t_150)
+        .unwrap()
+        .stored(&[1.5, 1.5, 0.0, 0.0])
+        .unwrap()
+        .capacitance[5];
+    let ngspice_cjep_150 = 135.7299e-15;
+    let rel_jep = (c_jep_150 - ngspice_cjep_150).abs() / ngspice_cjep_150;
+    assert!(
+        rel_jep < 0.015,
+        "HICUM C_jep(150C, Vb=1.5V)={:.4} fF vs ngspice-47 {:.4} fF (rel={:.2}%)",
+        c_jep_150 * 1e15,
+        ngspice_cjep_150 * 1e15,
+        rel_jep * 100.0
+    );
+
+    // 3. Internal B-C depletion capacitance keeps ajc = 2.4 fixed (increases with T):
+    //    ngspice-47 live values: 96.00 fF at 27 C, 114.06 fF at 150 C.
+    let mut s_jci = base_cap_spec();
+    s_jci.cjci0 = 40.0e-15;
+    s_jci.vdci = 0.7;
+    s_jci.zci = 0.4;
+    let c_jci_27 = HicumL2::new(&s_jci, t_27)
+        .unwrap()
+        .stored(&[0.0, 1.5, 0.0, 0.0])
+        .unwrap()
+        .capacitance[5];
+    let c_jci_150 = HicumL2::new(&s_jci, t_150)
+        .unwrap()
+        .stored(&[0.0, 1.5, 0.0, 0.0])
+        .unwrap()
+        .capacitance[5];
+    assert!(c_jci_150 > c_jci_27);
+    let ngspice_cjci_150 = 114.0578e-15;
+    let rel_jci = (c_jci_150 - ngspice_cjci_150).abs() / ngspice_cjci_150;
+    assert!(
+        rel_jci < 0.015,
+        "HICUM C_jci(150C, Vbc=1.5V)={:.4} fF vs ngspice-47 {:.4} fF (rel={:.2}%)",
+        c_jci_150 * 1e15,
+        ngspice_cjci_150 * 1e15,
+        rel_jci * 100.0
+    );
+
+    // 4. Electro-thermal self-heating (5-terminal [C, B, E, S, T], RTH > 0):
+    //    dQ/dT through ajei_t / ajep_t Dual6 must match finite differences to < 1e-4.
+    let mut s_sh = HicumL2Spec::default_for(Polarity::N, 5);
+    s_sh.cjei0 = 100.0e-15;
+    s_sh.cjep0 = 50.0e-15;
+    s_sh.cjci0 = 40.0e-15;
+    s_sh.ajei = 2.5;
+    s_sh.ajep = 3.0;
+    s_sh.rth = 300.0;
+    s_sh.cth = 1.0e-9;
+    s_sh.flsh = 1;
+    let m_sh = HicumL2::new(&s_sh, t_27).unwrap();
+    // 5 external [c, b, e, s, dt] + gnd = 6 nodes; test at forward bias with dT = 80 K.
+    verify_plugin_jacobians_and_conservation(
+        "HicumL2(self-heating ajei_t/ajep_t forward)",
+        &m_sh,
+        &[1.8, 1.35, 0.0, 0.0, 80.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+
+    // 5. Extreme edge case: small zei=0.01 and low ajei=1.2 at 250 C (ajei_t < 1.0) stays finite
+    //    with exact analytical Jacobian.
+    let mut s_edge = base_cap_spec();
+    s_edge.cjei0 = 100.0e-15;
+    s_edge.vdei = 0.9;
+    s_edge.zei = 0.01;
+    s_edge.ajei = 1.2;
+    let m_edge = HicumL2::new(&s_edge, t_250).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "HicumL2(zei=0.01, ajei=1.2 at 250C)",
+        &m_edge,
+        &[1.5, 1.5, 0.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+}
+
+#[test]
+fn hicum_l2_zetabet_flcomp_policy_matches_ngspice47() {
+    let t_150 = ThermodynamicTemperature::from_base(423.15);
+    let rt = 423.15_f64 / 300.15_f64;
+    let expected_ratio = rt.powf(6.0 - 3.5); // ngspice-47 live ratio = 2.3599
+
+    let make_diode_spec = |zetabet: f64| {
+        let mut s = HicumL2Spec::default_for(Polarity::N, 4);
+        s.c10 = 1.0e-45;
+        s.ibeis = 0.0;
+        s.ireis = 0.0;
+        s.ibeps = 0.0;
+        s.ireps = 0.0;
+        s.ibcis = 0.0;
+        s.ibcxs = 0.0;
+        s.iscs = 0.0;
+        s.itsf = 0.0;
+        s.zetabet = zetabet;
+        s
+    };
+
+    // Helper: measure diode current ratio I(ZETABET=6.0) / I(ZETABET=3.5) at T=150 C.
+    let diode_ratio = |flcomp: f64, configure: fn(&mut HicumL2Spec), v: [f64; 4], term: usize| {
+        let mut s35 = make_diode_spec(3.5);
+        configure(&mut s35);
+        let mut s60 = make_diode_spec(6.0);
+        configure(&mut s60);
+        let i35 = HicumL2::new(&s35, t_150)
+            .unwrap()
+            .with_flcomp(flcomp)
+            .unwrap()
+            .load(&v)
+            .unwrap()
+            .currents[term]
+            .abs();
+        let i60 = HicumL2::new(&s60, t_150)
+            .unwrap()
+            .with_flcomp(flcomp)
+            .unwrap()
+            .load(&v)
+            .unwrap()
+            .currents[term]
+            .abs();
+        i60 / i35
+    };
+
+    type DiodeCase = (&'static str, fn(&mut HicumL2Spec), [f64; 4], usize, bool);
+    let cases: [DiodeCase; 7] = [
+        ("IBEIS", |s| s.ibeis = 1e-18, [0.5, 0.5, 0.0, 0.0], 1, true),
+        ("IREIS", |s| s.ireis = 1e-15, [0.5, 0.5, 0.0, 0.0], 1, false),
+        ("IBEPS", |s| s.ibeps = 1e-18, [0.5, 0.5, 0.0, 0.0], 1, true),
+        ("IREPS", |s| s.ireps = 1e-15, [0.5, 0.5, 0.0, 0.0], 1, false),
+        ("IBCIS", |s| s.ibcis = 1e-16, [0.0, 0.5, 0.0, 0.0], 1, false),
+        ("IBCXS", |s| s.ibcxs = 1e-16, [0.0, 0.5, 0.0, 0.0], 1, false),
+        ("ISCS", |s| s.iscs = 1e-16, [0.0, 0.0, 0.0, 0.5], 3, false),
+    ];
+
+    // Under FLCOMP = 0.0 (ngspice default) and FLCOMP = 2.2, ALL diodes ignore ZETABET.
+    for flcomp in [0.0, 2.2] {
+        for &(name, cfg, v, term, _) in &cases {
+            let r = diode_ratio(flcomp, cfg, v, term);
+            assert!(
+                (r - 1.0).abs() < 1e-12,
+                "FLCOMP={flcomp} {name} must ignore ZETABET, got ratio {r}"
+            );
+        }
+    }
+
+    // Under FLCOMP = 2.3 and FLCOMP = 2.4, ONLY IBEIS and IBEPS scale with ZETABET.
+    for flcomp in [2.3, 2.4] {
+        for &(name, cfg, v, term, uses_zetabet) in &cases {
+            let r = diode_ratio(flcomp, cfg, v, term);
+            let want = if uses_zetabet { expected_ratio } else { 1.0 };
+            assert!(
+                (r - want).abs() / want < 1e-12,
+                "FLCOMP={flcomp} {name}: got ratio {r:.6}, expected {want:.6}"
+            );
+        }
+    }
+
+    // Invalid negative / non-finite FLCOMP is rejected cleanly.
+    let s0 = make_diode_spec(3.5);
+    assert!(
+        HicumL2::new(&s0, t_150)
+            .unwrap()
+            .with_flcomp(-0.1)
+            .is_none()
+    );
+    assert!(
+        HicumL2::new(&s0, t_150)
+            .unwrap()
+            .with_flcomp(f64::NAN)
+            .is_none()
+    );
+
+    // SPICE netlist parses FLCOMP=2.4 and scales IBEIS with ZETABET, while rejecting FLCOMP=-1.
+    let run_ib = |flcomp: f64, zetabet: f64| -> f64 {
+        let deck = format!(
+            "\
+.TEMP 150
+VC c 0 0.5
+VB b 0 0.5
+Q1 c b 0 0 QH
+.model QH NPN(LEVEL=8 FLCOMP={flcomp} ZETABET={zetabet} C10=1e-45 QP0=2e-14 IBEIS=1e-18 IBCIS=0)
+.end
+"
+        );
+        let op = parse_nonlinear(&deck)
+            .unwrap()
+            .operating_point(NewtonOptions::default())
+            .unwrap();
+        op.amperes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("VB"))
+            .unwrap()
+            .1
+            .into_base()
+            .abs()
+    };
+    let ratio_0 = run_ib(0.0, 6.0) / run_ib(0.0, 3.5);
+    let ratio_24 = run_ib(2.4, 6.0) / run_ib(2.4, 3.5);
+    assert!((ratio_0 - 1.0).abs() < 1e-9, "FLCOMP=0 ratio={ratio_0}");
+    assert!(
+        (ratio_24 - expected_ratio).abs() / expected_ratio < 1e-6,
+        "FLCOMP=2.4 netlist ratio={ratio_24} vs {expected_ratio}"
+    );
+    assert!(
+        parse_nonlinear("Q1 c b 0 Q\n.model Q NPN(LEVEL=8 FLCOMP=-1)\n.end\n").is_err(),
+        "negative FLCOMP must be rejected"
+    );
+}
+
+#[test]
+fn bsim3_capmod3_flatband_cv_at_150c_includes_kt1_term() {
+    let t_27 = ThermodynamicTemperature::from_base(300.15);
+    let t_150 = ThermodynamicTemperature::from_base(423.15);
+
+    let make_spec = |kt1: f64, kt1l: f64| {
+        let mut s = Bsim3Spec::default_for(Polarity::N);
+        s.capmod = 3;
+        s.tox = 9.0e-9;
+        s.vth0 = Some(0.45);
+        s.nch = 1.7e17;
+        s.nch_given = true;
+        s.kt1 = kt1;
+        s.kt1l = kt1l;
+        s.width = 10.0e-6;
+        s.length = 1.0e-6;
+        s.cgso = 0.0;
+        s.cgdo = 0.0;
+        s.cgbo = 0.0;
+        s.cf = 0.0;
+        s.cj = 0.0;
+        s.cjsw = 0.0;
+        s
+    };
+
+    // Nodes: [0=D, 1=G, 2=S, 3=B]; C_gg = dQ[G]/dV[G] = capacitance[1*4 + 1] = capacitance[5].
+    let cgg = |spec: &Bsim3Spec, temp: ThermodynamicTemperature, vg: f64| -> f64 {
+        Bsim3::new(spec, temp)
+            .unwrap()
+            .stored(&[0.0, vg, 0.0, 0.0])
+            .unwrap()
+            .capacitance[5]
+    };
+
+    // Live ngspice-47 references (CAPMOD=3, Vg=-1.2 V, W=10u, L=1u, TOX=9n, VTH0=0.45, NCH=1.7e17):
+    //   T=27 C:                   28.964 fF
+    //   T=150 C, KT1=-0.11 (def): 27.983 fF  (was +3.60% off without kt1_term)
+    //   T=150 C, KT1=-0.50:       24.850 fF  (was +15.39% off without kt1_term)
+    let s_def = make_spec(-0.11, 0.0);
+    let c27 = cgg(&s_def, t_27, -1.2);
+    let c150_def = cgg(&s_def, t_150, -1.2);
+    let s_strong = make_spec(-0.50, 0.0);
+    let c150_strong = cgg(&s_strong, t_150, -1.2);
+
+    assert!(
+        (c27 - 28.964e-15).abs() / 28.964e-15 < 0.01,
+        "BSIM3 CAPMOD=3 Cgg(27C)={:.3} fF vs ngspice-47 28.964 fF",
+        c27 * 1e15
+    );
+    assert!(
+        (c150_def - 27.983e-15).abs() / 27.983e-15 < 0.01,
+        "BSIM3 CAPMOD=3 Cgg(150C, KT1=-0.11)={:.3} fF vs ngspice-47 27.983 fF",
+        c150_def * 1e15
+    );
+    assert!(
+        (c150_strong - 24.850e-15).abs() / 24.850e-15 < 0.01,
+        "BSIM3 CAPMOD=3 Cgg(150C, KT1=-0.50)={:.3} fF vs ngspice-47 24.850 fF",
+        c150_strong * 1e15
+    );
+
+    // KT1L length-dependent term also shifts vfb_zb at 150 C.
+    let s_kt1l = make_spec(-0.11, -0.39e-6); // kt1 + kt1l / 1e-6 = -0.50
+    let c150_kt1l = cgg(&s_kt1l, t_150, -1.2);
+    assert!(
+        (c150_kt1l - c150_strong).abs() / c150_strong < 1e-12,
+        "KT1L/Leff must enter vth_zb identically to KT1: {c150_kt1l:.6e} vs {c150_strong:.6e}"
+    );
+
+    // Exact analytical-vs-FD Jacobian check at 150 C in accumulation (small nonzero Vds away from
+    // the Vds = 0 drain/source swap boundary).
+    let m150 = Bsim3::new(&s_strong, t_150).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "Bsim3(CAPMOD=3, 150C, KT1=-0.50, accumulation)",
+        &m150,
+        &[0.05, -1.2, 0.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+}

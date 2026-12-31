@@ -716,7 +716,8 @@ impl Bsim3 {
         let theta_w_zb = exp_theta(-0.5 * spec.dvt1w * weff_prime * leff / lt0);
         let nlx_zb = k1 * ((1.0 + spec.nlx / leff).sqrt() - 1.0) * sqrt_phi;
         let k3_zb = spec.k3 * spec.tox * phi / (weff_prime + spec.w0);
-        let vth_zb = vth0_int + nlx_zb + k3_zb
+        let kt1_term = (spec.kt1 + spec.kt1l / leff) * (tratio - 1.0);
+        let vth_zb = vth0_int + kt1_term + nlx_zb + k3_zb
             - theta0_zb * (spec.dvt0 * (vbi - phi))
             - theta_w_zb * (spec.dvt0w * (vbi - phi));
         let vfb_zb = vth_zb - phi - k1 * sqrt_phi;
@@ -768,7 +769,7 @@ impl Bsim3 {
             dvt0w: spec.dvt0w,
             dvt1w: spec.dvt1w,
             dvt2w: spec.dvt2w,
-            kt1_term: (spec.kt1 + spec.kt1l / leff) * (tratio - 1.0),
+            kt1_term,
             kt2_term: spec.kt2 * (tratio - 1.0),
             mobmod: spec.mobmod,
             u0_t,

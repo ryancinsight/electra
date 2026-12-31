@@ -370,7 +370,8 @@ impl TransducerArray {
     }
 }
 
-/// Dense complex Gaussian elimination with partial pivoting (`size` equations, row stride `width`).
+/// Dense complex Gaussian elimination with scaled partial pivoting (`size` equations, row stride
+/// `width`).
 ///
 /// The left `size x size` block holds `A` and columns `size..width` hold the right-hand sides `B`.
 /// On return, columns `size..width` contain the solution `X` satisfying `A X = B` without forming
@@ -402,15 +403,23 @@ pub(crate) fn solve_complex(
     }
     let mut pivot_row = vec![Complex64::new(0.0, 0.0); width];
     for column in 0..size {
-        let pivot = (column..size)
-            .max_by(|&a, &b| {
-                let norm = |r: usize| m[r * width + column].norm_sqr();
-                norm(a).total_cmp(&norm(b))
-            })
-            .ok_or(ArrayError::Singular)?;
+        let mut pivot = column;
+        let mut best_scaled = -1.0_f64;
+        for row in column..size {
+            let ns = m[row * width + column].norm_sqr();
+            let scale = row_scale[row];
+            if !(ns.is_finite() && scale.is_finite() && scale > 0.0) {
+                return Err(ArrayError::Singular);
+            }
+            let scaled = ns / scale;
+            if scaled > best_scaled {
+                best_scaled = scaled;
+                pivot = row;
+            }
+        }
         let value = m[pivot * width + column];
         let norm = value.norm_sqr();
-        if !(norm.is_finite() && norm > 0.0 && norm > row_scale[pivot] * 1e-28) {
+        if !(norm.is_finite() && norm > 0.0 && best_scaled > 1e-28) {
             return Err(ArrayError::Singular);
         }
         if pivot != column {
