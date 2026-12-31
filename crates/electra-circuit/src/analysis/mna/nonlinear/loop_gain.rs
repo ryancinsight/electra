@@ -569,6 +569,16 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
             && p.loop_gain.re.is_finite()
             && p.loop_gain.re < 0.0
     };
+    let is_near_neg_real = |p: LoopGainPoint| -> bool {
+        let f = p.frequency.into_base();
+        f.is_finite()
+            && f > 0.0
+            && p.loop_gain.re.is_finite()
+            && p.loop_gain.re < 0.0
+            && p.loop_gain.im.is_finite()
+            && p.loop_gain.im != 0.0
+            && p.loop_gain.im.abs() <= p.loop_gain.re.abs() * 1e-12
+    };
     let push_exact_phase = |p: LoopGainPoint, out: &mut Vec<(Frequency, AmplitudeLevel)>| -> bool {
         if is_exact_neg_real(p) {
             let mag = -p.loop_gain.re;
@@ -583,9 +593,11 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
             false
         }
     };
+    // Largest |k| for which k - 1, k, k + 1, and 2*(k ± 1) + 1 are all exact IEEE 754 f64 integers.
+    const MAX_EXACT_ODD_K: f64 = ((1u64 << 52) - 2) as f64;
     let exact_odd_pi_index = |phi: f64| -> Option<f64> {
         let k = ((phi / PI - 1.0) * 0.5).round();
-        if k.is_finite() && (k + 1.0) > k && (k - 1.0) < k {
+        if k.is_finite() && k.abs() <= MAX_EXACT_ODD_K {
             let target = (2.0 * k + 1.0) * PI;
             if (phi - target).abs() < FRAC_PI_2 {
                 return Some(k);
@@ -593,10 +605,24 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
         }
         None
     };
+    let near_odd_pi_index = |phi: f64| -> Option<(f64, f64)> {
+        let k = exact_odd_pi_index(phi)?;
+        let target = (2.0 * k + 1.0) * PI;
+        if (phi - target).abs() <= 1e-12 * (1.0 + target.abs()) {
+            Some((k, target))
+        } else {
+            None
+        }
+    };
 
     // Check exact boundary crossing at the lowest swept point (points[0]).
     push_exact_gain(points[0], unwrapped_rad[0], &mut gain_crossings);
     let mut prev_exact_phase_emitted = push_exact_phase(points[0], &mut phase_crossings);
+    let mut prev_emitted_odd_k = if prev_exact_phase_emitted {
+        exact_odd_pi_index(unwrapped_rad[0])
+    } else {
+        None
+    };
 
     for i in 0..points.len().saturating_sub(1) {
         let p0 = points[i];
@@ -607,14 +633,27 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
             if f1 != f0 {
                 push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
                 prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
+            } else if !prev_exact_phase_emitted {
+                prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
             } else {
-                prev_exact_phase_emitted = prev_exact_phase_emitted && is_exact_neg_real(p1);
+                prev_exact_phase_emitted = is_exact_neg_real(p1);
             }
+            prev_emitted_odd_k = if prev_exact_phase_emitted {
+                exact_odd_pi_index(unwrapped_rad[i + 1])
+            } else {
+                None
+            };
             continue;
         }
         let interp_freq = |frac: f64| -> Frequency {
-            let ln_f = f0.ln() + frac.clamp(0.0, 1.0) * (f1.ln() - f0.ln());
-            Frequency::from_base(ln_f.exp())
+            if frac <= 0.0 {
+                return p0.frequency;
+            }
+            if frac >= 1.0 {
+                return p1.frequency;
+            }
+            let ln_f = f0.ln() + frac * (f1.ln() - f0.ln());
+            Frequency::from_base(ln_f.exp().clamp(f0, f1))
         };
 
         // 1. Gain crossing: |T(f)| crosses 1.0 (0 dB).
@@ -681,6 +720,20 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                     } else {
                         k_lo = k_lo.max(k0 + 1.0);
                     }
+                } else if is_near_neg_real(p0)
+                    && let Some((k0, target0)) = near_odd_pi_index(phi0)
+                {
+                    if prev_emitted_odd_k == Some(k0) {
+                        if dphi < 0.0 {
+                            k_hi = k_hi.min(k0 - 1.0);
+                        } else {
+                            k_lo = k_lo.max(k0 + 1.0);
+                        }
+                    } else if im0 < 0.0 && dphi < 0.0 && phi0 <= target0 && phi1 < target0 {
+                        k_hi = k_hi.max(k0);
+                    } else if im0 > 0.0 && dphi > 0.0 && phi0 >= target0 && phi1 > target0 {
+                        k_lo = k_lo.min(k0);
+                    }
                 }
                 let mut k1_excluded = false;
                 if p1_exact && let Some(k1) = exact_odd_pi_index(phi1) {
@@ -737,12 +790,36 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                 } else {
                     false
                 };
+                prev_emitted_odd_k = if prev_exact_phase_emitted {
+                    exact_odd_pi_index(phi1)
+                } else if emitted_interior
+                    && is_near_neg_real(p1)
+                    && let Some((k1, _)) = near_odd_pi_index(phi1)
+                    && k1 >= k_lo
+                    && k1 <= k_hi
+                {
+                    Some(k1)
+                } else {
+                    None
+                };
             } else {
                 prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
+                prev_emitted_odd_k = if prev_exact_phase_emitted {
+                    exact_odd_pi_index(phi1)
+                } else if dphi == 0.0 && is_near_neg_real(p1) {
+                    prev_emitted_odd_k
+                } else {
+                    None
+                };
             }
         } else if im0.is_finite() && im1.is_finite() && re0.is_finite() && re1.is_finite() {
             if p1_exact {
                 prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
+                prev_emitted_odd_k = if prev_exact_phase_emitted {
+                    exact_odd_pi_index(phi1)
+                } else {
+                    None
+                };
             } else {
                 let crosses_im = (im0 > 0.0 && im1 < 0.0) || (im0 < 0.0 && im1 > 0.0);
                 if crosses_im && (im0 - im1).abs() > 0.0 {
@@ -759,9 +836,15 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
                     }
                 }
                 prev_exact_phase_emitted = false;
+                prev_emitted_odd_k = None;
             }
         } else {
             prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
+            prev_emitted_odd_k = if prev_exact_phase_emitted {
+                exact_odd_pi_index(phi1)
+            } else {
+                None
+            };
         }
     }
 
@@ -905,5 +988,177 @@ mod tests {
                 m_cont.phase_crossings
             );
         }
+    }
+
+    #[test]
+    fn sub_ulp_near_neg_real_crossings_large_phi_and_duplicate_freq_hardening() {
+        let f = |hz: f64| Frequency::from_base(hz);
+        let expected_gm_2 = -20.0 * 2.0_f64.log10();
+
+        // 1. Unambiguous Q3 -> Q2 crossing starting at p0 = from_polar(2.0, -PI) (im = -2.45e-16 < 0,
+        //    yet arg(p0) == -PI exact, e.g. pure transport delay at f = 1 / (2 * Td)).
+        let p0_q3 = LoopGainPoint::from_complex(f(1000.0), Complex64::from_polar(2.0, -PI));
+        let p1_q2 = LoopGainPoint::from_complex(
+            f(1100.0),
+            Complex64::from_polar(2.0, (-190.0_f64).to_radians()),
+        );
+        assert!(p0_q3.loop_gain.im < 0.0 && p1_q2.loop_gain.im > 0.0);
+        let m_q3_q2 = compute_stability_margins(&[p0_q3, p1_q2]);
+        assert_eq!(
+            m_q3_q2.phase_crossings.len(),
+            1,
+            "Q3 (arg=-PI) -> Q2 must detect 1 crossing: {:?}",
+            m_q3_q2.phase_crossings
+        );
+        assert_eq!(m_q3_q2.phase_crossings[0].0, f(1000.0));
+        assert!((amplitude_db(m_q3_q2.phase_crossings[0].1) - expected_gm_2).abs() < 1e-12);
+
+        // Staying in Q3 (p0_q3 -> -170 deg) must NOT emit a false crossing.
+        let p1_q3 = LoopGainPoint::from_complex(
+            f(1100.0),
+            Complex64::from_polar(2.0, (-170.0_f64).to_radians()),
+        );
+        let m_q3_q3 = compute_stability_margins(&[p0_q3, p1_q3]);
+        assert!(
+            m_q3_q3.phase_crossings.is_empty(),
+            "Q3 (arg=-PI) -> Q3 must not emit a crossing: {:?}",
+            m_q3_q3.phase_crossings
+        );
+
+        // 2. Symmetric Q2 -> Q3 crossing starting at p0 = from_polar(2.0, +PI) (im = +2.45e-16 > 0,
+        //    yet arg(p0) == +PI exact).
+        let p0_q2 = LoopGainPoint::from_complex(f(10.0), Complex64::from_polar(2.0, PI));
+        let p1_q3_from_q2 = LoopGainPoint::from_complex(
+            f(100.0),
+            Complex64::from_polar(2.0, (190.0_f64).to_radians()),
+        );
+        assert!(p0_q2.loop_gain.im > 0.0 && p1_q3_from_q2.loop_gain.im < 0.0);
+        let m_q2_q3 = compute_stability_margins(&[p0_q2, p1_q3_from_q2]);
+        assert_eq!(
+            m_q2_q3.phase_crossings.len(),
+            1,
+            "Q2 (arg=+PI) -> Q3 must detect 1 crossing: {:?}",
+            m_q2_q3.phase_crossings
+        );
+        assert_eq!(m_q2_q3.phase_crossings[0].0, f(10.0));
+        assert!((amplitude_db(m_q2_q3.phase_crossings[0].1) - expected_gm_2).abs() < 1e-12);
+
+        // Staying in Q2 (p0_q2 -> -190 deg) must NOT emit a false crossing.
+        let m_q2_q2 = compute_stability_margins(&[p0_q2, p1_q2]);
+        assert!(
+            m_q2_q2.phase_crossings.is_empty(),
+            "Q2 (arg=+PI) -> Q2 must not emit a crossing: {:?}",
+            m_q2_q2.phase_crossings
+        );
+
+        // 3. Turnaround at sub-ULP Q3 point from_polar(2.0, -PI) with -1..-5 ULP drift at -3*PI
+        //    must never double-emit, while a genuine Q3 -> Q2 (-541 deg) -> Q3 turnaround emits 2.
+        let p_a = LoopGainPoint::from_complex(
+            f(10.0),
+            Complex64::from_polar(2.0, (-530.0_f64).to_radians()),
+        );
+        let p_b = LoopGainPoint::from_complex(f(100.0), Complex64::from_polar(2.0, -PI));
+        let p_c = LoopGainPoint::from_complex(
+            f(1000.0),
+            Complex64::from_polar(2.0, (-530.0_f64).to_radians()),
+        );
+        let phi_a = (-530.0_f64).to_radians();
+        let mut phi_b = -3.0 * PI;
+        for ulp in 1..=5 {
+            phi_b = phi_b.next_down();
+            let m = compute_stability_margins_with_unwrapped_phase(
+                &[p_a, p_b, p_c],
+                &[phi_a, phi_b, phi_a],
+            );
+            assert_eq!(
+                m.phase_crossings.len(),
+                1,
+                "Q3 sub-ULP turnaround -{ulp} ULP must not double-emit: {:?}",
+                m.phase_crossings
+            );
+        }
+        let p_b_real_q2 = LoopGainPoint::from_complex(
+            f(100.0),
+            Complex64::from_polar(2.0, (-541.0_f64).to_radians()),
+        );
+        let m_real_turn = compute_stability_margins_with_unwrapped_phase(
+            &[p_a, p_b_real_q2, p_c],
+            &[phi_a, (-541.0_f64).to_radians(), phi_a],
+        );
+        assert_eq!(
+            m_real_turn.phase_crossings.len(),
+            2,
+            "genuine Q3 -> Q2 (-541 deg) -> Q3 turnaround must emit 2 crossings: {:?}",
+            m_real_turn.phase_crossings
+        );
+
+        // 4. Astronomical |phi| >= 2^52 * TAU where 2*k+1 loses f64 integer precision must not
+        //    double-emit p1 alongside the span > 64 representative endpoint.
+        let p_start = LoopGainPoint::from_complex(f(10.0), Complex64::new(2.0, 0.0));
+        let p_exact = LoopGainPoint::from_complex(f(100.0), Complex64::new(-4.0, 0.0));
+        let m_huge =
+            compute_stability_margins_with_unwrapped_phase(&[p_start, p_exact], &[0.0, -1e17]);
+        assert_eq!(
+            m_huge.phase_crossings.len(),
+            2,
+            "huge |phi| = 1e17 must emit 2 representative crossings without duplicating p1: {:?}",
+            m_huge.phase_crossings
+        );
+
+        // 5. Duplicate frequency f1 == f0: non-neg -> exact neg -> Q2 must emit 1 crossing,
+        //    while identical exact neg duplicate must not double-emit.
+        let p_pos = LoopGainPoint::from_complex(f(100.0), Complex64::new(2.0, 0.0));
+        let p_neg = LoopGainPoint::from_complex(f(100.0), Complex64::new(-2.0, 0.0));
+        let p_after = LoopGainPoint::from_complex(
+            f(200.0),
+            Complex64::from_polar(2.0, (-190.0_f64).to_radians()),
+        );
+        let m_dup_diff = compute_stability_margins(&[p_pos, p_neg, p_after]);
+        assert_eq!(
+            m_dup_diff.phase_crossings.len(),
+            1,
+            "duplicate freq non-neg -> exact neg -> Q2 must emit 1 crossing: {:?}",
+            m_dup_diff.phase_crossings
+        );
+        let m_dup_same = compute_stability_margins(&[p_neg, p_neg, p_after]);
+        assert_eq!(
+            m_dup_same.phase_crossings.len(),
+            1,
+            "identical duplicate exact neg must not double-emit: {:?}",
+            m_dup_same.phase_crossings
+        );
+
+        // 6. Mixed finite / NaN unwrapped_rad transitions with exact negative-real p1.
+        let p_m0 = LoopGainPoint::from_complex(
+            f(10.0),
+            Complex64::from_polar(2.0, (-170.0_f64).to_radians()),
+        );
+        let p_m2_turn = LoopGainPoint::from_complex(
+            f(1000.0),
+            Complex64::from_polar(2.0, (-170.0_f64).to_radians()),
+        );
+        let p_m2_cont = LoopGainPoint::from_complex(
+            f(1000.0),
+            Complex64::from_polar(2.0, (-190.0_f64).to_radians()),
+        );
+        let m_nan_in = compute_stability_margins_with_unwrapped_phase(
+            &[p_m0, p_neg, p_m2_turn],
+            &[f64::NAN, (-PI).next_down(), (-170.0_f64).to_radians()],
+        );
+        assert_eq!(m_nan_in.phase_crossings.len(), 1);
+        let m_nan_mid = compute_stability_margins_with_unwrapped_phase(
+            &[p_m0, p_neg, p_m2_cont],
+            &[
+                (-170.0_f64).to_radians(),
+                f64::NAN,
+                (-190.0_f64).to_radians(),
+            ],
+        );
+        assert_eq!(m_nan_mid.phase_crossings.len(), 1);
+        let m_nan_out = compute_stability_margins_with_unwrapped_phase(
+            &[p_m0, p_neg, p_m2_cont],
+            &[(-170.0_f64).to_radians(), -PI, f64::NAN],
+        );
+        assert_eq!(m_nan_out.phase_crossings.len(), 1);
     }
 }
