@@ -5,15 +5,18 @@ use std::collections::HashMap;
 
 use aequitas::systems::si::quantities::Length;
 use electra_board::{
-    board::{Board, LayerId, NetClassKind, NetId},
+    board::{Board, LayerId, NetClassKind, NetId, Pad, Track},
     geom::{GridError, GridSpec, MechKind, Nm, Point, mechanical_features},
     place::{
         AnnealParams, Component, FootprintDef, PadDef, PlaceConfig, Placement, Role, Rot, anneal,
         component_clearance_violations, energy,
     },
     verify::{
+        ac_coupling::parasitic_ac_coupling_check,
         assembly::{assembly, model_dims_mm},
         decoupling_proximity, erc,
+        isolation::schematic_isolation_bfs,
+        lvs,
     },
 };
 
@@ -160,6 +163,17 @@ fn r15_3_assembly_mixed_smd_th_and_model_dims_parsing() {
     assert_eq!(model_dims_mm("Bad_5x5x0mm.step"), None);
     assert_eq!(model_dims_mm("Bad_5x5xNaNmm.step"), None);
     assert_eq!(model_dims_mm("Bad_1x2x3x4mm.step"), None);
+    // Leading/unary negative signs after delimiters must be rejected, while scientific exponents
+    // and hyphen-separated package names still parse accurately.
+    assert_eq!(model_dims_mm("Bad_-2x5mm.step"), None);
+    assert_eq!(model_dims_mm("-2x5mm.step"), None);
+    assert_eq!(model_dims_mm("Bad--2x5mm.step"), None);
+    assert_eq!(model_dims_mm("Bad_2x-5mm.step"), None);
+    assert_eq!(model_dims_mm("Part_1.5e-2x3.0mm.step"), Some((0.015, 3.0)));
+    assert_eq!(
+        model_dims_mm("Package_Case-10x10mm.step"),
+        Some((10.0, 10.0))
+    );
 }
 
 #[test]
@@ -183,7 +197,7 @@ fn r15_5_and_r15_6_oob_indices_do_not_panic_and_anneal_respects_locked() {
         ),
     ];
 
-    // ERC with out-of-bounds NetId on power_pin must not panic.
+    // ERC, isolation BFS, AC coupling, and LVS with out-of-bounds NetId must not panic.
     let oob_net_comp = Component {
         fp: 0,
         nets: vec![Some(NetId(99))],
@@ -194,8 +208,39 @@ fn r15_5_and_r15_6_oob_indices_do_not_panic_and_anneal_respects_locked() {
         },
         ..Default::default()
     };
-    let erc_rep = erc(&board, &[oob_net_comp], &lib, &HashMap::new());
+    let erc_rep = erc(
+        &board,
+        std::slice::from_ref(&oob_net_comp),
+        &lib,
+        &HashMap::new(),
+    );
     assert!(erc_rep.pass);
+    let iso_rep = schematic_isolation_bfs(&board, std::slice::from_ref(&oob_net_comp), &lib);
+    assert!(iso_rep.pass);
+
+    let mut oob_board = Board::new(spec);
+    oob_board.tracks.push(Track {
+        net: NetId(99),
+        layer: LayerId(0),
+        start: pt(0.0, 0.0),
+        end: pt(10.0, 0.0),
+        width: Nm::from_mm(0.2),
+    });
+    oob_board.add_pad(Pad {
+        pos: pt(2.0, 2.0),
+        layers: vec![LayerId(0)],
+        net: Some(NetId(99)),
+    });
+    oob_board.add_pad(Pad {
+        pos: pt(8.0, 8.0),
+        layers: vec![LayerId(0)],
+        net: Some(NetId(99)),
+    });
+    let ac_rep = parasitic_ac_coupling_check(&oob_board);
+    assert!(ac_rep.pass);
+    let lvs_rep = lvs(&oob_board);
+    assert!(!lvs_rep.pass);
+    assert_eq!(lvs_rep.opens.len(), 1);
 
     // Invalid fp and assoc_ic must not panic in assembly, clearance, Component helpers, energy, anneal.
     let bad_fp = Component {
@@ -274,6 +319,15 @@ fn r15_9_gridspec_cover_extents_ceiling_and_empty_cells_in_rect() {
     }
     let single = GridSpec::cover(Nm(0), Nm(0), Nm::from_mm(0.5), 1).unwrap();
     assert_eq!((single.nx, single.ny), (1, 1));
+    // Total node count / i64 axis overflow must be rejected instead of panicking in len()/cell_of().
+    assert_eq!(
+        GridSpec::cover(Nm(i64::MAX), Nm(1), Nm(1), 1),
+        Err(GridError::EmptyGrid)
+    );
+    assert_eq!(
+        GridSpec::cover(Nm(1_000_000_000_000), Nm(1_000_000_000_000), Nm(1), 1),
+        Err(GridError::EmptyGrid)
+    );
 
     // Non-divisible size must round up so the grid covers [0, width] x [0, height].
     let w = Nm::from_mm(10.4);

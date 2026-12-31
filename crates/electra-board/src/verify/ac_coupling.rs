@@ -75,15 +75,22 @@ pub fn parasitic_ac_coupling_check_with(
     policy: &AcCouplingPolicy,
 ) -> AcCouplingReport {
     let is_switching = |net: NetId| {
-        let name = &board.nets[net.0 as usize].name;
-        board.class_of(net) == NetClassKind::Hv
+        let Some(net_info) = board.nets.get(net.0 as usize) else {
+            return false;
+        };
+        net_info.class == NetClassKind::Hv
             || policy
                 .switching_prefixes
                 .iter()
-                .any(|prefix| name.starts_with(prefix))
+                .any(|prefix| net_info.name.starts_with(prefix))
     };
 
-    let is_ground = |net: NetId| board.class_of(net) == NetClassKind::Ground;
+    let is_ground = |net: NetId| {
+        board
+            .nets
+            .get(net.0 as usize)
+            .is_some_and(|n| n.class == NetClassKind::Ground)
+    };
 
     let mut net_caps_pf: HashMap<NetId, f64> = HashMap::new();
     let mut net_ground_name: HashMap<NetId, String> = HashMap::new();
@@ -170,9 +177,12 @@ pub fn parasitic_ac_coupling_check_with(
                 let len = MeasuredNm::from_nm(overlap_nm).to_mm();
                 let c_seg = len * 0.008 * (1.0 + 2.0 * w_sw / spacing).ln();
                 *net_caps_pf.entry(sw_net).or_default() += c_seg;
-                net_ground_name
-                    .entry(sw_net)
-                    .or_insert_with(|| board.nets[gnd_net.0 as usize].name.clone());
+                net_ground_name.entry(sw_net).or_insert_with(|| {
+                    board
+                        .nets
+                        .get(gnd_net.0 as usize)
+                        .map_or_else(|| "GND".to_string(), |n| n.name.clone())
+                });
                 net_hotspots.entry(sw_net).or_default().push(midpoint);
             }
         }
@@ -185,7 +195,10 @@ pub fn parasitic_ac_coupling_check_with(
         if c_total_pf > 0.0 {
             let z_ohm = policy.edge_coupling_factor / c_total_pf;
             if z_ohm < min_z_ohm {
-                let sw_name = board.nets[sw_net.0 as usize].name.clone();
+                let sw_name = board
+                    .nets
+                    .get(sw_net.0 as usize)
+                    .map_or_else(|| format!("<net {}>", sw_net.0), |n| n.name.clone());
                 let ground_net = net_ground_name
                     .remove(&sw_net)
                     .unwrap_or_else(|| "GND".to_string());

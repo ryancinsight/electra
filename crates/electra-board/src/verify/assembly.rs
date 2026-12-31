@@ -52,29 +52,55 @@ pub fn model_dims_mm(path: &str) -> Option<(f64, f64)> {
         .or_else(|| strip_ext(path, ".stp"))
         .or_else(|| strip_ext(path, ".wrl"))
         .unwrap_or(path);
-    for token in stem.split(['_', '/', '-', '\\']) {
-        let Some(dims) = strip_ext(token, "mm") else {
-            continue;
-        };
-        let mut parts = dims.split(['x', 'X']);
-        let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let third_ok = match parts.next() {
-            None => true,
-            Some(c) => {
-                parts.next().is_none() && c.parse::<f64>().is_ok_and(|z| z.is_finite() && z > 0.0)
+    let bytes = stem.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        let is_sep = if i == bytes.len() {
+            true
+        } else {
+            match bytes[i] {
+                b'_' | b'/' | b'\\' => true,
+                b'-' => {
+                    let is_unary_sign = i == start || matches!(bytes[i - 1], b'x' | b'X');
+                    let is_sci_exp = i >= start + 2
+                        && matches!(bytes[i - 1], b'e' | b'E')
+                        && bytes[i - 2].is_ascii_digit();
+                    !is_unary_sign && !is_sci_exp
+                }
+                _ => false,
             }
         };
-        if third_ok
-            && let (Ok(w), Ok(h)) = (a.parse::<f64>(), b.parse::<f64>())
-            && w.is_finite()
-            && w > 0.0
-            && h.is_finite()
-            && h > 0.0
-        {
-            return Some((w, h));
+        if is_sep {
+            let token = &stem[start..i];
+            start = i + 1;
+            let Some(dims) = strip_ext(token, "mm") else {
+                i += 1;
+                continue;
+            };
+            let mut parts = dims.split(['x', 'X']);
+            let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+                i += 1;
+                continue;
+            };
+            let third_ok = match parts.next() {
+                None => true,
+                Some(c) => {
+                    parts.next().is_none()
+                        && c.parse::<f64>().is_ok_and(|z| z.is_finite() && z > 0.0)
+                }
+            };
+            if third_ok
+                && let (Ok(w), Ok(h)) = (a.parse::<f64>(), b.parse::<f64>())
+                && w.is_finite()
+                && w > 0.0
+                && h.is_finite()
+                && h > 0.0
+            {
+                return Some((w, h));
+            }
         }
+        i += 1;
     }
     None
 }

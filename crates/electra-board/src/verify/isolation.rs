@@ -174,11 +174,12 @@ pub fn schematic_isolation_bfs_with(
     // from both endpoint seeding and graph traversal so common-ground boards with pull-down /
     // bleed resistors or decoupling capacitors do not report false-positive paths through GND.
     let is_traversable = |n: NetId| {
-        let class = board.class_of(n);
-        matches!(
-            class,
-            NetClassKind::Signal | NetClassKind::Power | NetClassKind::Hv
-        )
+        board.nets.get(n.0 as usize).is_some_and(|net| {
+            matches!(
+                net.class,
+                NetClassKind::Signal | NetClassKind::Power | NetClassKind::Hv
+            )
+        })
     };
 
     for c in comps {
@@ -260,29 +261,35 @@ pub fn schematic_isolation_bfs_with(
         if !is_traversable(start) {
             continue;
         }
+        let Some(start_net) = board.nets.get(start.0 as usize) else {
+            continue;
+        };
         let mut visited = HashSet::new();
         visited.insert(start);
         let mut queue = VecDeque::new();
-        let start_name = board.nets[start.0 as usize].name.clone();
-        queue.push_back((start, vec![start_name]));
+        let start_name = start_net.name.clone();
+        queue.push_back((start, vec![start_name.clone()]));
 
         while let Some((curr, path)) = queue.pop_front() {
             if hv_nets.contains(&curr) {
-                let end_name = board.nets[curr.0 as usize].name.clone();
+                let Some(end_net) = board.nets.get(curr.0 as usize) else {
+                    break;
+                };
                 violations.push(IsolationViolation {
-                    control_net: board.nets[start.0 as usize].name.clone(),
-                    hv_net: end_name,
+                    control_net: start_name.clone(),
+                    hv_net: end_net.name.clone(),
                     path,
                 });
                 break;
             }
             if let Some(neighbors) = adj.get(&curr) {
                 for &(next, ref component) in neighbors {
-                    if visited.insert(next) {
-                        let next_name = board.nets[next.0 as usize].name.clone();
+                    if let Some(next_net) = board.nets.get(next.0 as usize)
+                        && visited.insert(next)
+                    {
                         let mut new_path = path.clone();
                         new_path.push(component.clone());
-                        new_path.push(next_name);
+                        new_path.push(next_net.name.clone());
                         queue.push_back((next, new_path));
                     }
                 }

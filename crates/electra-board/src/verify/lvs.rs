@@ -337,11 +337,16 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
             island_nets.entry(root).or_default().insert(n.0);
         }
     }
+    let net_name = |id: u32| {
+        board
+            .nets
+            .get(id as usize)
+            .map_or_else(|| format!("<net {id}>"), |n| n.name.clone())
+    };
     let mut r = LvsReport::default();
     for (net, islands) in &net_islands {
         if islands.len() > 1 {
-            r.opens
-                .push((board.nets[*net as usize].name.clone(), islands.len()));
+            r.opens.push((net_name(*net), islands.len()));
         }
     }
     let mut seen_short: HashSet<(u32, u32)> = HashSet::new();
@@ -352,10 +357,7 @@ pub fn lvs(board: &Board<GridSpec>) -> LvsReport {
             for i in 0..v.len() {
                 for &b in &v[i + 1..] {
                     if seen_short.insert((v[i], b)) {
-                        r.shorts.push((
-                            board.nets[v[i] as usize].name.clone(),
-                            board.nets[b as usize].name.clone(),
-                        ));
+                        r.shorts.push((net_name(v[i]), net_name(b)));
                     }
                 }
             }
