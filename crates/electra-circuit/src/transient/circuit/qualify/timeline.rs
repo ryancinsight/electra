@@ -501,6 +501,20 @@ impl Timeline {
         }
         let turns = if self.cycle.is_some() { -1..=1 } else { 0..=0 };
         let period = self.cycle.map(|(p, _)| p.into_base());
+        let merge_sorted = |mut raw: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+            raw.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+            let mut merged: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
+            for [on, off] in raw {
+                if let Some(last) = merged.last_mut()
+                    && on <= last[1]
+                {
+                    last[1] = last[1].max(off);
+                } else {
+                    merged.push([on, off]);
+                }
+            }
+            merged
+        };
         let mut sets: Vec<Vec<[f64; 2]>> = Vec::with_capacity(switches.len());
         for s in switches {
             let sh = shift(*s);
@@ -510,7 +524,7 @@ impl Timeline {
             }
             let mut has_active_window = false;
             let mut always_on = false;
-            let mut intervals = Vec::new();
+            let mut raw = Vec::new();
             for w in self.windows.iter().filter(|w| w.switch == *s) {
                 if self.whole(w) {
                     has_active_window = true;
@@ -533,24 +547,58 @@ impl Timeline {
                         always_on = true;
                         break;
                     }
-                    // Normalize modulo period so arbitrary multi-period propagation delays
-                    // (|shift| >= period) map cleanly into [0, period) before tiling turns.
+                    // Normalize modulo period into [0, p) and split arcs crossing p into [0, p]
+                    // so overlapping/adjacent shifted pulses merge cleanly before tiling turns.
                     let wrap = (s_on / p).floor() * p;
-                    let base_on = s_on - wrap;
-                    let base_off = s_off - wrap;
-                    for k in turns.clone() {
-                        let k_shift = (k as f64) * p;
-                        intervals.push([base_on + k_shift, base_off + k_shift]);
+                    let mut base_on = (s_on - wrap).max(0.0);
+                    if base_on >= p {
+                        base_on = 0.0;
+                    }
+                    let base_off = base_on + shifted_dur;
+                    if base_off <= p {
+                        raw.push([base_on, base_off]);
+                    } else {
+                        raw.push([base_on, p]);
+                        raw.push([0.0, (base_off - p).min(p)]);
                     }
                 } else {
-                    intervals.push([s_on, s_off]);
+                    raw.push([s_on, s_off]);
                 }
             }
             if !has_active_window {
                 return Ok(None);
             }
             if !always_on {
-                sets.push(intervals);
+                let mut merged = merge_sorted(raw);
+                if let Some(p) = period {
+                    if merged.len() == 1 && merged[0][0] <= 0.0 && merged[0][1] >= p {
+                        always_on = true;
+                    } else if merged.len() >= 2
+                        && merged[0][0] <= 0.0
+                        && merged.last().is_some_and(|w| w[1] >= p)
+                    {
+                        let first = merged.remove(0);
+                        let last = merged.pop().unwrap();
+                        let wrapped = [last[0], p + first[1]];
+                        if wrapped[1] - wrapped[0] >= p {
+                            always_on = true;
+                        } else {
+                            merged.push(wrapped);
+                        }
+                    }
+                    if !always_on {
+                        let mut tiled = Vec::with_capacity(merged.len() * 3);
+                        for [a, b] in merged {
+                            for k in turns.clone() {
+                                let k_shift = (k as f64) * p;
+                                tiled.push([a + k_shift, b + k_shift]);
+                            }
+                        }
+                        sets.push(tiled);
+                    }
+                } else {
+                    sets.push(merged);
+                }
             }
         }
         if sets.is_empty() {

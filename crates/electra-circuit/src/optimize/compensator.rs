@@ -12,7 +12,7 @@ use crate::{
     Capacitance, Dimensionless, ElectricPotential, ElectricalImpedance, Frequency, Inductance, Time,
 };
 use electra_ac::{Complex64, Decibel, LogSweep};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const ZERO: Complex64 = Complex64::new(0.0, 0.0);
 const ONE: Complex64 = Complex64::new(1.0, 0.0);
@@ -389,40 +389,120 @@ impl PlantModel {
         }
     }
 
-    /// Unwrapped plant phase in degrees at `target_freq` starting from a low reference frequency.
+    /// Unwrapped plant phase in degrees at `target_freq`.
+    ///
+    /// For analytic converter models, computes the exact unwrapped phase of each rational factor
+    /// and adds `-2 pi f T_d` analytically so high-Q LC resonances and large transport delays
+    /// never alias by `±360 deg`. For [`Self::Tabulated`], unwraps along the tabulated knots with
+    /// second-quadrant initial unwrapping (`arg > +90 deg` mapped to `(-270 deg, -180 deg]`).
     fn unwrapped_phase_deg(&self, target_freq: Frequency) -> f64 {
-        let f_hi = target_freq.into_base();
-        let f_lo = (f_hi * 1e-4).max(1e-6).min(f_hi * 0.5);
-        if f_lo >= f_hi {
-            return self.eval(target_freq).arg().to_degrees();
-        }
-        let n = 64u32;
-        let Ok(sweep) = LogSweep::new(Frequency::from_base(f_lo), Frequency::from_base(f_hi), n)
-        else {
-            return self.eval(target_freq).arg().to_degrees();
-        };
-        let Ok(freqs) = sweep.collect::<Result<Vec<_>, _>>() else {
-            return self.eval(target_freq).arg().to_degrees();
-        };
-        let mut iter = freqs.into_iter();
-        let Some(first) = iter.next() else {
-            return self.eval(target_freq).arg().to_degrees();
-        };
-        let mut prev = self.eval(first).arg();
-        let mut acc = prev;
-        for f in iter {
-            let a = self.eval(f).arg();
-            let mut d = a - prev;
-            while d <= -PI {
-                d += TAU;
+        let f = target_freq.into_base();
+        let w = TAU * f;
+        match self {
+            Self::BuckVoltageMode {
+                inductance,
+                capacitance,
+                esr,
+                dcr,
+                load_resistance,
+                delay,
+                ..
+            } => {
+                let l = inductance.into_base();
+                let c = capacitance.into_base();
+                let r_esr = esr.into_base();
+                let r_l = dcr.into_base();
+                let r_load = load_resistance.into_base();
+                let phi_esr = (w * r_esr * c).atan2(1.0);
+                let re_d = (r_load + r_l) - w * w * l * c * (r_load + r_esr);
+                let im_d = w * (l + c * (r_load * r_esr + r_l * (r_load + r_esr)));
+                let phi_den = im_d.atan2(re_d);
+                (phi_esr - phi_den - w * delay.into_base()).to_degrees()
             }
-            while d > PI {
-                d -= TAU;
+            Self::BoostVoltageMode {
+                duty,
+                inductance,
+                capacitance,
+                esr,
+                dcr,
+                load_resistance,
+                delay,
+                ..
+            } => {
+                let dp = 1.0 - duty.into_base();
+                let l = inductance.into_base();
+                let c = capacitance.into_base();
+                let r_esr = esr.into_base();
+                let r_l = dcr.into_base();
+                let r_load = load_resistance.into_base();
+                let phi_rhp = (-w * l).atan2(r_load * dp * dp - r_l);
+                let phi_esr = (w * r_esr * c).atan2(1.0);
+                let re_d = (r_load * dp * dp + r_l) - w * w * l * c * (r_load + r_esr);
+                let im_d = w * (l + c * (r_load * dp * dp * r_esr + r_l * (r_load + r_esr)));
+                let phi_den = im_d.atan2(re_d);
+                (phi_rhp + phi_esr - phi_den - w * delay.into_base()).to_degrees()
             }
-            acc += d;
-            prev = a;
+            Self::CurrentMode {
+                load_resistance,
+                capacitance,
+                esr,
+                switching_frequency,
+                q_p,
+                rhp_zero,
+                delay,
+                ..
+            } => {
+                let r_load = load_resistance.into_base();
+                let c = capacitance.into_base();
+                let r_esr = esr.into_base();
+                let w_n = PI * switching_frequency.into_base();
+                let wn_ratio = w / w_n;
+                let mut phi = (w * r_esr * c).atan2(1.0)
+                    - (w * (r_load + r_esr) * c).atan2(1.0)
+                    - (wn_ratio / *q_p).atan2(1.0 - wn_ratio * wn_ratio);
+                if let Some(f_rhp) = rhp_zero {
+                    phi += (-w).atan2(TAU * f_rhp.into_base());
+                }
+                phi -= w * delay.into_base();
+                phi.to_degrees()
+            }
+            Self::Tabulated { points, .. } => {
+                let wrap_pi = |mut d: f64| {
+                    while d <= -PI {
+                        d += TAU;
+                    }
+                    while d > PI {
+                        d -= TAU;
+                    }
+                    d
+                };
+                let mut prev = points[0].1.arg();
+                let mut acc = if prev > FRAC_PI_2 { prev - TAU } else { prev };
+                if f <= points[0].0.into_base() {
+                    return acc.to_degrees();
+                }
+                for idx in 1..points.len() {
+                    let (f0, g0) = points[idx - 1];
+                    let (f1, g1) = points[idx];
+                    let a1 = g1.arg();
+                    let d = wrap_pi(a1 - prev);
+                    let f1_hz = f1.into_base();
+                    if f <= f1_hz {
+                        let f0_hz = f0.into_base();
+                        let frac =
+                            ((f.ln() - f0_hz.ln()) / (f1_hz.ln() - f0_hz.ln())).clamp(0.0, 1.0);
+                        if g0.norm() > 0.0 && g1.norm() > 0.0 {
+                            return (acc + frac * d).to_degrees();
+                        }
+                        let g_interp = g0 * (1.0 - frac) + g1 * frac;
+                        return (acc + wrap_pi(g_interp.arg() - prev)).to_degrees();
+                    }
+                    acc += d;
+                    prev = a1;
+                }
+                acc.to_degrees()
+            }
         }
-        acc.to_degrees()
     }
 }
 
@@ -595,9 +675,10 @@ impl CompensatorComponents {
         let w_p1 = TAU * oa.dominant_pole().into_base();
         let a_s = Complex64::new(oa.dc_gain, 0.0) / Complex64::new(1.0, w / w_p1);
         let y_in_op = Complex64::new(oa.r_in.into_base().recip(), 0.0);
-        let y_out_op = Complex64::new(oa.r_out.into_base().recip(), 0.0);
-        let num = y1 * (yf - y_out_op * a_s);
-        let den = (y1 + yf + y_in_op) * (yf + y_out_op) - yf * (yf - y_out_op * a_s);
+        let r_out = Complex64::new(oa.r_out.into_base(), 0.0);
+        let r_out_yf = r_out * yf;
+        let num = y1 * (r_out_yf - a_s);
+        let den = (y1 + yf + y_in_op) * (r_out_yf + ONE) - yf * (r_out_yf - a_s);
         if den == ZERO { ZERO } else { num / den }
     }
 
@@ -973,6 +1054,17 @@ pub fn synthesize_compensator(
     {
         return Err(OptimizeError::InvalidSpec(
             "invalid compensator target parameters or passive tolerances".into(),
+        ));
+    }
+
+    if let Some(oa) = target.opamp.as_ref()
+        && !(finite_pos(oa.dc_gain)
+            && finite_pos(oa.gbw.into_base())
+            && finite_pos(oa.r_in.into_base())
+            && finite_nonneg(oa.r_out.into_base()))
+    {
+        return Err(OptimizeError::InvalidSpec(
+            "invalid compensator op-amp parameters (require finite dc_gain > 0, gbw > 0, r_in > 0, r_out >= 0)".into(),
         ));
     }
 

@@ -767,15 +767,21 @@ impl Converter {
 
         // 1. Control-on / rectifier-off commutation edge.
         let (e_ctrl_on, e_rect_off, e_rr_rect, e_coss, control_zvs) = if second_opens < 0. {
-            // Forced-CCM negative valley current: synchronous rectifier turns off hard and the
-            // reverse current commutates the node for zero-voltage control turn-on (no Q_rr).
+            // Forced-CCM negative valley current: synchronous rectifier turns off hard.
+            // Control turn-on achieves ZVS (zeroing C_oss loss) only if reverse current
+            // persists through the dead time until control closing (`close < 0`).
             let i_rev = ElectricCurrent::from_base(-second_opens);
+            let zvs = close < 0.;
             (
                 Energy::default(),
                 swing * i_rev * edges.rectifier_turn_off * half,
                 Energy::default(),
-                Energy::default(),
-                true,
+                if zvs {
+                    Energy::default()
+                } else {
+                    edges.c_oss_energy
+                },
+                zvs,
             )
         } else if close > 0. {
             // Hard CCM turn-on of the control switch against conducting rectifier diode.
@@ -800,13 +806,15 @@ impl Converter {
 
         // 2. Control-off / rectifier-on commutation edge.
         let (e_ctrl_off, e_rect_on, e_rr_ctrl, rectifier_zvs) = if open > 0. {
-            // Positive peak current: hard control turn-off, ZVS for synchronous rectifier.
+            // Positive peak current: hard control turn-off; synchronous rectifier achieves ZVS
+            // only if positive inductor current persists through the dead time (`second_closes > 0`).
             let i_pos = ElectricCurrent::from_base(open);
+            let zvs = !parts.synchronous || second_closes > 0.;
             (
                 swing * i_pos * edges.control_turn_off * half,
                 Energy::default(),
                 Energy::default(),
-                true,
+                zvs,
             )
         } else if second_closes < 0. {
             // Negative current at rectifier closing: hard rectifier turn-on + control body Q_rr.
