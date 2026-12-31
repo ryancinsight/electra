@@ -101,7 +101,7 @@ struct Edge {
 }
 
 /// Advance a run and hand every piece of the voltages between the given nodes to `each`.
-fn watch<'a, const STATES: usize>(
+pub(super) fn watch<'a, const STATES: usize>(
     run: &mut Run<'a, STATES>,
     gates: &Conduction,
     duration: Time,

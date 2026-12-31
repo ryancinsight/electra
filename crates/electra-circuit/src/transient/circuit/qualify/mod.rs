@@ -17,6 +17,12 @@
 //!   beside its [`Rating`].
 //! - [`SwitchedCircuit::closings`] gives the voltage against which each switch closes, and
 //!   how much it changes if the edge or the ring of the node moves a little.
+//! - [`CurrentSense::error`] turns the offset, the wires and the delay of a real current reading
+//!   into an error in ampere at the slope of the circuit.
+//! - [`Correction::largest_part`] tells which part of a computed correction a controller may
+//!   apply before it swings.
+//! - [`SwitchedCircuit::references`] follows the reference of a control interface and tells
+//!   whether a command reaches it.
 //! - [`SwitchedNetlist::unrated`] names the switches and diodes that no rating covers,
 //!   so that a part without a check is seen.
 //!
@@ -47,13 +53,19 @@
 //! ```
 mod campaign;
 mod closing;
+mod command;
+mod feedback;
 mod hazard;
+mod sense;
 mod stress;
 mod timeline;
 
 pub use campaign::{Campaign, Case, Check, Fault, Permit, Protection, Report, Stop, Trip, Worst};
 pub use closing::{Closing, Drift};
+pub use command::{CommandLink, Reference, Refused};
+pub use feedback::Correction;
 pub use hazard::{Short, Stranded, Wiring};
+pub use sense::{CurrentSense, SenseError};
 pub use stress::{Device, Rating, Stress, Transistor, TransistorSpec, Watch};
 pub use timeline::{Edge, Gap, GateDriver, Timeline, Window};
 
