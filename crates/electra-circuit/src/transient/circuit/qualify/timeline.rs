@@ -508,26 +508,45 @@ impl Timeline {
             if !(on_sh.is_finite() && off_sh.is_finite()) {
                 return Err(INTERVAL);
             }
-            let mut has_window = false;
+            let mut has_active_window = false;
             let mut always_on = false;
             let mut intervals = Vec::new();
             for w in self.windows.iter().filter(|w| w.switch == *s) {
-                has_window = true;
                 if self.whole(w) {
+                    has_active_window = true;
                     always_on = true;
                     break;
                 }
-                let shifted_dur = (w.off.into_base() + off_sh) - (w.on.into_base() + on_sh);
-                if period.is_some_and(|p| shifted_dur >= p) {
-                    always_on = true;
-                    break;
+                let s_on = w.on.into_base() + on_sh;
+                let s_off = w.off.into_base() + off_sh;
+                if !(s_on.is_finite() && s_off.is_finite()) {
+                    return Err(INTERVAL);
                 }
-                for k in turns.clone() {
-                    let img = self.image(w, k);
-                    intervals.push([img.on.into_base() + on_sh, img.off.into_base() + off_sh]);
+                let shifted_dur = s_off - s_on;
+                if shifted_dur <= 0. {
+                    // Shifted conduction envelope vanished; this pulse never conducts.
+                    continue;
+                }
+                has_active_window = true;
+                if let Some(p) = period {
+                    if shifted_dur >= p {
+                        always_on = true;
+                        break;
+                    }
+                    // Normalize modulo period so arbitrary multi-period propagation delays
+                    // (|shift| >= period) map cleanly into [0, period) before tiling turns.
+                    let wrap = (s_on / p).floor() * p;
+                    let base_on = s_on - wrap;
+                    let base_off = s_off - wrap;
+                    for k in turns.clone() {
+                        let k_shift = (k as f64) * p;
+                        intervals.push([base_on + k_shift, base_off + k_shift]);
+                    }
+                } else {
+                    intervals.push([s_on, s_off]);
                 }
             }
-            if !has_window {
+            if !has_active_window {
                 return Ok(None);
             }
             if !always_on {

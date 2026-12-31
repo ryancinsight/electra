@@ -730,4 +730,60 @@ Vprobe fb out 0
         }),
         "expected continuous gain-margin Error: {fl:?}"
     );
+
+    // Edge cases: empty continuous sweep must emit Verdict::Open (never silently pass!),
+    // infinite sensitivity peak must emit Error without NaN/Inf formatting issues,
+    // and inverted TX window / NaN peak_rating must emit Error.
+    let empty_margins = compute_stability_margins(&[]);
+    let open_c = [ContinuousLoopCheck::new(
+        "vloop_empty",
+        &empty_margins,
+        limits,
+    )];
+    let bad_tx = [(
+        Instant::new(ns(200.)).unwrap(),
+        Instant::new(ns(100.)).unwrap(),
+    )];
+    let bad_blank = [BlankingCheck::new("tx_inv", &bad_tx, ns(10.), &[])];
+    let nan_sense =
+        CurrentSense::new(ohm(0.05), 0.05, henry(1e-9), volt(1e-3), ns(10.), ns(1.)).unwrap();
+    let bad_sense = [SenseDelayCheck::new(
+        "isense_nan",
+        nan_sense,
+        amp(10.),
+        amp(f64::NAN),
+        amp(5.),
+        volt(12.),
+        henry(10e-6),
+    )];
+    let rep_edge = review_switching_timing(
+        &SwitchingTimingSubject::new(base)
+            .with_lead_budgets(&lookup)
+            .with_continuous_loops(&open_c)
+            .with_blanking(&bad_blank)
+            .with_sense_delays(&bad_sense),
+    );
+    assert!(
+        rep_edge.findings.iter().any(|f| {
+            f.rule == "feedback-loop-margin"
+                && f.parts == ["vloop_empty"]
+                && f.verdict == Verdict::Open
+        }),
+        "empty Bode sweep must emit Verdict::Open: {:?}",
+        rep_edge.findings
+    );
+    assert!(
+        rep_edge.findings.iter().any(|f| {
+            f.rule == "pulse-blanking-collision" && f.parts == ["tx_inv"] && f.level == Level::Error
+        }),
+        "inverted TX window must emit Error: {:?}",
+        rep_edge.findings
+    );
+    assert!(
+        rep_edge.findings.iter().any(|f| {
+            f.rule == "sense-delay-trip" && f.parts == ["isense_nan"] && f.level == Level::Error
+        }),
+        "NaN peak_rating must emit Error: {:?}",
+        rep_edge.findings
+    );
 }

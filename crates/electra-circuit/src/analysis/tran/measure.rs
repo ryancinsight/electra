@@ -925,32 +925,32 @@ impl Transient {
         }
 
         // High-to-low transitions: pair each interior H turn-off with the first L pulse that
-        // ends after H turn-off (and begins before the next H pulse).
+        // starts at or after H turned on, ends after H turn-off, and begins before the next H pulse.
         let mut high_to_low = Vec::new();
-        for (i, &(_, h_off, _, end_int)) in h_ints.iter().enumerate() {
+        for (i, &(h_on, h_off, _, end_int)) in h_ints.iter().enumerate() {
             if !end_int {
                 continue;
             }
             let next_h_on = h_ints.get(i + 1).map_or(f64::INFINITY, |x| x.0);
             if let Some(&(l_on, _, _, _)) = l_ints
                 .iter()
-                .find(|&&(l_on, l_off, _, _)| l_off > h_off && l_on < next_h_on)
+                .find(|&&(l_on, l_off, _, _)| l_on >= h_on && l_off > h_off && l_on < next_h_on)
             {
                 high_to_low.push(Time::from_base(l_on - h_off));
             }
         }
 
         // Low-to-high transitions: pair each interior L turn-off with the first H pulse that
-        // ends after L turn-off (and begins before the next L pulse).
+        // starts at or after L turned on, ends after L turn-off, and begins before the next L pulse.
         let mut low_to_high = Vec::new();
-        for (j, &(_, l_off, _, end_int)) in l_ints.iter().enumerate() {
+        for (j, &(l_on, l_off, _, end_int)) in l_ints.iter().enumerate() {
             if !end_int {
                 continue;
             }
             let next_l_on = l_ints.get(j + 1).map_or(f64::INFINITY, |x| x.0);
             if let Some(&(h_on, _, _, _)) = h_ints
                 .iter()
-                .find(|&&(h_on, h_off, _, _)| h_off > l_off && h_on < next_l_on)
+                .find(|&&(h_on, h_off, _, _)| h_on >= l_on && h_off > l_off && h_on < next_l_on)
             {
                 low_to_high.push(Time::from_base(h_on - l_off));
             }
@@ -1217,9 +1217,7 @@ fn find_all_crossings(series: &[(f64, f64)], target: f64, t_min: f64) -> Vec<(f6
     let mut zero_start_t: Option<f64> = (d_init == 0.).then_some(prev_t);
 
     for &(curr_t, curr_y) in &series[1..] {
-        if curr_t <= prev_t {
-            prev_t = curr_t;
-            prev_y = curr_y;
+        if curr_t < prev_t {
             continue;
         }
         let d0 = prev_y - target;
@@ -1236,6 +1234,8 @@ fn find_all_crossings(series: &[(f64, f64)], target: f64, t_min: f64) -> Vec<(f6
             let hit = if prev_nonzero_sign < 0 {
                 if let Some(tz) = zero_start_t {
                     Some(tz)
+                } else if curr_t == prev_t || !(d0 < 0. && d1 > d0) {
+                    Some(curr_t)
                 } else {
                     Some(prev_t + (curr_t - prev_t) * (-d0 / (d1 - d0)))
                 }
@@ -1258,6 +1258,8 @@ fn find_all_crossings(series: &[(f64, f64)], target: f64, t_min: f64) -> Vec<(f6
             let hit = if prev_nonzero_sign > 0 {
                 if let Some(tz) = zero_start_t {
                     Some(tz)
+                } else if curr_t == prev_t || !(d0 > 0. && d0 > d1) {
+                    Some(curr_t)
                 } else {
                     Some(prev_t + (curr_t - prev_t) * (d0 / (d0 - d1)))
                 }
@@ -1312,9 +1314,7 @@ fn extract_active_intervals(
     let (mut prev_t, mut prev_y) = clipped[0];
 
     for &(curr_t, curr_y) in &clipped[1..] {
-        if curr_t <= prev_t {
-            prev_t = curr_t;
-            prev_y = curr_y;
+        if curr_t < prev_t {
             continue;
         }
         let d0 = prev_y - threshold;
@@ -1322,8 +1322,8 @@ fn extract_active_intervals(
         match cur_start {
             None => {
                 if d1 > 0. {
-                    let t_on = if d0 >= 0. {
-                        prev_t
+                    let t_on = if curr_t == prev_t || d0 >= 0. {
+                        curr_t.min(prev_t)
                     } else {
                         prev_t + (curr_t - prev_t) * (-d0 / (d1 - d0))
                     };
@@ -1332,8 +1332,8 @@ fn extract_active_intervals(
             }
             Some((t_on, start_int)) => {
                 if d1 < 0. {
-                    let t_off = if d0 <= 0. {
-                        prev_t
+                    let t_off = if curr_t == prev_t || d0 <= 0. {
+                        curr_t.min(prev_t)
                     } else {
                         prev_t + (curr_t - prev_t) * (d0 / (d0 - d1))
                     };

@@ -4,7 +4,7 @@ use super::ac::SmallSignal;
 use super::{MnaError, NonlinearError};
 use crate::{Dimensionless, Element, Frequency, Time};
 use electra_ac::{AmplitudeLevel, Complex64, Decibel, Neper};
-use std::f64::consts::{LN_10, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, LN_10, PI, TAU};
 
 fn amplitude_db(level: AmplitudeLevel) -> f64 {
     level.square_law_power().in_unit::<Decibel>()
@@ -259,8 +259,13 @@ impl SmallSignal<'_, '_> {
         let Some(branch) = self.branches[at] else {
             return fault("loop probe has no MNA branch equation");
         };
-        if part.positive == 0 {
-            return fault("loop probe positive terminal cannot be ground (0)");
+        if part.positive == 0 && part.negative == 0 {
+            return fault("loop probe cannot have both terminals at ground (0)");
+        }
+        if part.positive == 0 && matches!(spec.method, LoopInjectionMethod::Middlebrook) {
+            return fault(
+                "Middlebrook loop probe positive terminal cannot be ground (0); use Tian or swap probe terminals",
+            );
         }
         if let Some(td) = spec.transport_delay {
             let td_s = td.into_base();
@@ -269,11 +274,16 @@ impl SmallSignal<'_, '_> {
             }
         }
 
-        let pos = part.positive;
-        let neg = part.negative;
+        // For Tian bilateral extraction when positive == 0 and negative != 0, inject at `negative`
+        // with flipped voltage/current signs (Tian Eq. 17 is polarity-invariant).
+        let (inj, other, sign) = if part.positive != 0 {
+            (part.positive, part.negative, 1.0)
+        } else {
+            (part.negative, part.positive, -1.0)
+        };
         let branch_row = self.nodes + branch;
         let v_unit = self.units[1][branch_row];
-        let i_unit = self.units[1][pos];
+        let i_unit = self.units[1][inj];
         let one = Complex64::new(1.0, 0.0);
 
         let mut work = self.work()?;
@@ -283,18 +293,18 @@ impl SmallSignal<'_, '_> {
 
             // Solve 1: Unit AC voltage injection across probe_source (I_inj = 0).
             work.rhs.fill(0.0);
-            work.rhs[2 * branch_row - 2] = 1.0 / v_unit;
+            work.rhs[2 * branch_row - 2] = sign / v_unit;
             let (sol_v, _) = self.solve_rhs(&mut work, &factored)?;
-            let vx_v = sol_v[pos];
-            let vy_v = sol_v[neg];
-            let ip_v = sol_v[branch_row];
+            let vx_v = sol_v[inj];
+            let vy_v = sol_v[other];
+            let ip_v = sol_v[branch_row] * sign;
 
-            // Solve 2: Unit AC current injection into probe_source positive node (V_inj = 0).
+            // Solve 2: Unit AC current injection into the non-ground probe terminal (V_inj = 0).
             work.rhs.fill(0.0);
-            work.rhs[2 * pos - 2] = 1.0 / i_unit;
+            work.rhs[2 * inj - 2] = 1.0 / i_unit;
             let (sol_i, _) = self.solve_rhs(&mut work, &factored)?;
-            let vx_i = sol_i[pos];
-            let ip_i = sol_i[branch_row];
+            let vx_i = sol_i[inj];
+            let ip_i = sol_i[branch_row] * sign;
 
             let mut t_val = match spec.method {
                 LoopInjectionMethod::Tian => {
@@ -383,9 +393,16 @@ pub fn compute_stability_margins(points: &[LoopGainPoint]) -> StabilityMargins {
     let dc_loop_gain = Some(points[0].magnitude);
 
     // Unwrap phase along the sweep starting from the lowest frequency.
+    // For negative-feedback loops, an initial principal angle in (pi/2, pi] (second quadrant,
+    // e.g. double integrator past -180 deg or T = -1 at +180 deg) represents lag in (-3*pi/2, -pi]
+    // rather than > +90 deg phase lead.
     let mut unwrapped_rad = Vec::with_capacity(points.len());
     let mut prev_arg = points[0].loop_gain.arg();
-    let mut acc_arg = prev_arg;
+    let mut acc_arg = if prev_arg > FRAC_PI_2 {
+        prev_arg - TAU
+    } else {
+        prev_arg
+    };
     unwrapped_rad.push(acc_arg);
     for p in &points[1..] {
         let arg = p.loop_gain.arg();
@@ -413,6 +430,27 @@ pub fn compute_stability_margins(points: &[LoopGainPoint]) -> StabilityMargins {
 
     let mut gain_crossings = Vec::new();
     let mut phase_crossings = Vec::new();
+
+    // Check exact boundary crossing at the lowest swept point (points[0]).
+    {
+        let p0 = points[0];
+        let f0 = p0.frequency.into_base();
+        if f0.is_finite() && f0 > 0.0 {
+            let m0 = p0.loop_gain.norm();
+            if m0.is_finite() && m0 == 1.0 {
+                gain_crossings.push((p0.frequency, (PI + unwrapped_rad[0]).to_degrees()));
+            }
+            if p0.loop_gain.im == 0.0 && p0.loop_gain.re.is_finite() && p0.loop_gain.re < 0.0 {
+                let mag = -p0.loop_gain.re;
+                let gm = AmplitudeLevel::from_ratio(
+                    Dimensionless::from_base(1.0),
+                    Dimensionless::from_base(mag),
+                )
+                .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+                phase_crossings.push((p0.frequency, gm));
+            }
+        }
+    }
 
     for i in 0..points.len().saturating_sub(1) {
         let p0 = points[i];

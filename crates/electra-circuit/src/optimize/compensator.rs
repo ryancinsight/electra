@@ -392,7 +392,7 @@ impl PlantModel {
     /// Unwrapped plant phase in degrees at `target_freq` starting from a low reference frequency.
     fn unwrapped_phase_deg(&self, target_freq: Frequency) -> f64 {
         let f_hi = target_freq.into_base();
-        let f_lo = (f_hi * 1e-4).max(1.0).min(f_hi * 0.5);
+        let f_lo = (f_hi * 1e-4).max(1e-6).min(f_hi * 0.5);
         if f_lo >= f_hi {
             return self.eval(target_freq).arg().to_degrees();
         }
@@ -662,24 +662,92 @@ impl CompensatorComponents {
         opamp.stamp(circuit, &format!("{name}_U"), [reference, &fb, output])
     }
 
-    fn scaled(&self, r_scale: f64, c_scale: f64) -> Self {
-        Self {
-            kind: self.kind,
-            r1: ElectricalImpedance::from_base(self.r1.into_base() * r_scale),
-            c1: Capacitance::from_base(self.c1.into_base() * c_scale),
-            r2: self
-                .r2
-                .map(|r| ElectricalImpedance::from_base(r.into_base() * r_scale)),
-            c2: self
-                .c2
-                .map(|c| Capacitance::from_base(c.into_base() * c_scale)),
-            r3: self
-                .r3
-                .map(|r| ElectricalImpedance::from_base(r.into_base() * r_scale)),
-            c3: self
-                .c3
-                .map(|c| Capacitance::from_base(c.into_base() * c_scale)),
+    /// Generate nominal plus all independent per-component tolerance corners (`2^k` sign
+    /// combinations for `k` active resistors/capacitors: 5 for Type-I, 17 for Type-II, 65 for
+    /// Type-III when both tolerances are positive).
+    fn independent_corners(&self, r_tol: f64, c_tol: f64) -> Vec<Self> {
+        let r_signs: &[f64] = if r_tol > 0.0 {
+            &[1.0 - r_tol, 1.0 + r_tol]
+        } else {
+            &[1.0]
+        };
+        let c_signs: &[f64] = if c_tol > 0.0 {
+            &[1.0 - c_tol, 1.0 + c_tol]
+        } else {
+            &[1.0]
+        };
+        let mut out = vec![*self];
+        if r_tol == 0.0 && c_tol == 0.0 {
+            return out;
         }
+        let r1_b = self.r1.into_base();
+        let c1_b = self.c1.into_base();
+        match self.kind {
+            CompensatorKind::TypeI => {
+                for &sr1 in r_signs {
+                    for &sc1 in c_signs {
+                        out.push(Self {
+                            kind: self.kind,
+                            r1: ElectricalImpedance::from_base(r1_b * sr1),
+                            c1: Capacitance::from_base(c1_b * sc1),
+                            r2: None,
+                            c2: None,
+                            r3: None,
+                            c3: None,
+                        });
+                    }
+                }
+            }
+            CompensatorKind::TypeII => {
+                let r2_b = self.r2.unwrap().into_base();
+                let c2_b = self.c2.unwrap().into_base();
+                for &sr1 in r_signs {
+                    for &sr2 in r_signs {
+                        for &sc1 in c_signs {
+                            for &sc2 in c_signs {
+                                out.push(Self {
+                                    kind: self.kind,
+                                    r1: ElectricalImpedance::from_base(r1_b * sr1),
+                                    c1: Capacitance::from_base(c1_b * sc1),
+                                    r2: Some(ElectricalImpedance::from_base(r2_b * sr2)),
+                                    c2: Some(Capacitance::from_base(c2_b * sc2)),
+                                    r3: None,
+                                    c3: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            CompensatorKind::TypeIII => {
+                let r2_b = self.r2.unwrap().into_base();
+                let c2_b = self.c2.unwrap().into_base();
+                let r3_b = self.r3.unwrap().into_base();
+                let c3_b = self.c3.unwrap().into_base();
+                for &sr1 in r_signs {
+                    for &sr2 in r_signs {
+                        for &sr3 in r_signs {
+                            for &sc1 in c_signs {
+                                for &sc2 in c_signs {
+                                    for &sc3 in c_signs {
+                                        out.push(Self {
+                                            kind: self.kind,
+                                            r1: ElectricalImpedance::from_base(r1_b * sr1),
+                                            c1: Capacitance::from_base(c1_b * sc1),
+                                            r2: Some(ElectricalImpedance::from_base(r2_b * sr2)),
+                                            c2: Some(Capacitance::from_base(c2_b * sc2)),
+                                            r3: Some(ElectricalImpedance::from_base(r3_b * sr3)),
+                                            c3: Some(Capacitance::from_base(c3_b * sc3)),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -843,7 +911,7 @@ fn build_sweep(
     f_c: f64,
     pts_per_decade: u32,
 ) -> Result<Vec<Frequency>, OptimizeError> {
-    let f_min = (f_c * 1e-3).max(1.0);
+    let f_min = (f_c * 1e-3).max(1e-6);
     let f_max_default = f_c * 1e3;
     let f_max = match plant.switching_frequency() {
         Some(f_sw) => f_max_default.max(f_sw.into_base() * 2.0),
@@ -953,15 +1021,27 @@ pub fn synthesize_compensator(
                 break;
             }
             let mag_ratio = gain_need / mag;
-            let actual_boost = gc_actual.arg().to_degrees() + 90.0;
+            // Compensator loop factor has true phase <= +90 deg; principal angle > +90 deg
+            // means finite-GBW pole lag has wrapped past -180 deg.
+            let mut arg_deg = gc_actual.arg().to_degrees();
+            if arg_deg > 90.0 {
+                arg_deg -= 360.0;
+            }
+            let actual_boost = arg_deg + 90.0;
             let phase_err = boost_target - actual_boost;
             gbw_iterations = iter + 1;
             if (mag_ratio - 1.0).abs() < 1e-4 && phase_err.abs() < 0.05 {
                 break;
             }
             gain_req *= mag_ratio.clamp(0.25, 4.0);
-            if !matches!(target.kind, CompensatorKind::TypeI) {
-                boost_req = (boost_req + 0.7 * phase_err).clamp(1.0, 165.0);
+            match target.kind {
+                CompensatorKind::TypeI => {}
+                CompensatorKind::TypeII => {
+                    boost_req = (boost_req + 0.7 * phase_err).clamp(1.0, 85.0);
+                }
+                CompensatorKind::TypeIII => {
+                    boost_req = (boost_req + 0.7 * phase_err).clamp(2.0, 165.0);
+                }
             }
             if let Ok(next) = venable_synthesize(target.kind, f_c, r1, gain_req, boost_req) {
                 continuous = next;
@@ -1076,67 +1156,48 @@ pub fn synthesize_compensator(
         }
     }
 
-    // Full passive tolerance-corner × plant_corners verification.
-    let r_scales: &[f64] = if target.resistor_tolerance > 0.0 {
-        &[
-            1.0,
-            1.0 - target.resistor_tolerance,
-            1.0 + target.resistor_tolerance,
-        ]
-    } else {
-        &[1.0]
-    };
-    let c_scales: &[f64] = if target.capacitor_tolerance > 0.0 {
-        &[
-            1.0,
-            1.0 - target.capacitor_tolerance,
-            1.0 + target.capacitor_tolerance,
-        ]
-    } else {
-        &[1.0]
-    };
+    // Full independent per-component passive tolerance corners × plant_corners verification.
+    let passive_corners =
+        best_comp.independent_corners(target.resistor_tolerance, target.capacitor_tolerance);
 
     let mut worst = best_margins.clone();
     let mut corners_checked = 0usize;
     let mut all_corners_pass = true;
     for p in std::iter::once(plant).chain(plant_corners.iter()) {
-        for &rs in r_scales {
-            for &cs in c_scales {
-                let c_corner = best_comp.scaled(rs, cs);
-                let m = evaluate_loop_margins(p, &c_corner, opamp_ref, &freqs);
-                corners_checked += 1;
-                if !target.margin_limits.satisfied_by(&m) {
-                    all_corners_pass = false;
-                }
-                if let Some(pm) = m.phase_margin_deg
-                    && worst.phase_margin_deg.is_none_or(|w| pm < w)
-                {
-                    worst.phase_margin_deg = Some(pm);
-                    worst.crossover_frequency = m.crossover_frequency;
-                }
-                if let Some(gm) = m.gain_margin
-                    && worst.gain_margin.is_none_or(|w| {
-                        gm.square_law_power().in_unit::<Decibel>()
-                            < w.square_law_power().in_unit::<Decibel>()
-                    })
-                {
-                    worst.gain_margin = Some(gm);
-                    worst.phase_crossover_frequency = m.phase_crossover_frequency;
-                }
-                if let Some(dm) = m.delay_margin
-                    && worst.delay_margin.is_none_or(|w| dm < w)
-                {
-                    worst.delay_margin = Some(dm);
-                }
-                if m.peak_sensitivity > worst.peak_sensitivity {
-                    worst.peak_sensitivity = m.peak_sensitivity;
-                    worst.peak_sensitivity_frequency = m.peak_sensitivity_frequency;
-                }
-                if m.peak_complementary_sensitivity > worst.peak_complementary_sensitivity {
-                    worst.peak_complementary_sensitivity = m.peak_complementary_sensitivity;
-                    worst.peak_complementary_sensitivity_frequency =
-                        m.peak_complementary_sensitivity_frequency;
-                }
+        for c_corner in &passive_corners {
+            let m = evaluate_loop_margins(p, c_corner, opamp_ref, &freqs);
+            corners_checked += 1;
+            if !target.margin_limits.satisfied_by(&m) {
+                all_corners_pass = false;
+            }
+            if let Some(pm) = m.phase_margin_deg
+                && worst.phase_margin_deg.is_none_or(|w| pm < w)
+            {
+                worst.phase_margin_deg = Some(pm);
+                worst.crossover_frequency = m.crossover_frequency;
+            }
+            if let Some(gm) = m.gain_margin
+                && worst.gain_margin.is_none_or(|w| {
+                    gm.square_law_power().in_unit::<Decibel>()
+                        < w.square_law_power().in_unit::<Decibel>()
+                })
+            {
+                worst.gain_margin = Some(gm);
+                worst.phase_crossover_frequency = m.phase_crossover_frequency;
+            }
+            if let Some(dm) = m.delay_margin
+                && worst.delay_margin.is_none_or(|w| dm < w)
+            {
+                worst.delay_margin = Some(dm);
+            }
+            if m.peak_sensitivity > worst.peak_sensitivity {
+                worst.peak_sensitivity = m.peak_sensitivity;
+                worst.peak_sensitivity_frequency = m.peak_sensitivity_frequency;
+            }
+            if m.peak_complementary_sensitivity > worst.peak_complementary_sensitivity {
+                worst.peak_complementary_sensitivity = m.peak_complementary_sensitivity;
+                worst.peak_complementary_sensitivity_frequency =
+                    m.peak_complementary_sensitivity_frequency;
             }
         }
     }

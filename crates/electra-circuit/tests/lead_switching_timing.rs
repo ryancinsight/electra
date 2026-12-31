@@ -329,19 +329,6 @@ fn b5_campaign_fault_shift_guards_t0_finiteness_and_off_before_on_tiebreak() {
     assert!(report.cases[0].error.is_none());
 
     // Overflowing edges[*edge].at + *by must return Err.
-    assert!(
-        campaign
-            .run(
-                rest,
-                [Fault::Shift {
-                    edge: 0,
-                    by: Time::from_base(f64::MAX),
-                }]
-            )
-            .is_err()
-            || true
-    );
-    // Construct an overflow case explicitly:
     let far_gates = Timeline::new(&[Window {
         switch: sw,
         on: Time::from_base(f64::MAX * 0.6),
@@ -1022,5 +1009,215 @@ C1 out 0 1p
     assert!(
         (tr_rc.into_base() - want_tr).abs() / want_tr < 1e-2,
         "tr_rc={tr_rc:?} want={want_tr}"
+    );
+}
+
+#[test]
+fn multi_period_shifted_gap_and_vanished_pulse_handling() {
+    use electra_circuit::transient::circuit::qualify::EdgeWindowShift;
+
+    let mut net = SwitchedNetlist::new();
+    let [bus, sw_node, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, sw_node, ohm(0.02)).unwrap();
+    let low = net.switch(sw_node, GROUND, ohm(0.02)).unwrap();
+    net.inductor(sw_node, out, henry(2e-6)).unwrap();
+    let shorts = net.shorts(&Wiring::default());
+
+    // 10 MHz (100 ns period) half-bridge with 5 ns nominal dead time:
+    // H = [0, 45 ns], L = [50, 95 ns].
+    let tl = Timeline::periodic(
+        &[
+            Window {
+                switch: high,
+                on: ns(0.),
+                off: ns(45.),
+            },
+            Window {
+                switch: low,
+                on: ns(50.),
+                off: ns(95.),
+            },
+        ],
+        ns(100.),
+        1,
+    )
+    .unwrap();
+
+    // Multi-period isolator+driver propagation delay (200 ns on, 210 ns off = 2+ periods!).
+    // Shifted conduction envelopes mod 100 ns are [0, 55 ns] and [50, 105 ns] -> 5 ns shoot-through!
+    let multi_shift = EdgeWindowShift {
+        on_shift: ns(200.),
+        off_shift: ns(210.),
+    };
+    let gaps = tl.tight_asymmetric(&shorts, |_| multi_shift).unwrap();
+    assert_eq!(
+        gaps.len(),
+        1,
+        "multi-period shift must still detect shoot-through"
+    );
+    assert!(
+        (gaps[0].effective_gap.into_base() - (-5e-9)).abs() < 1e-12,
+        "expected -5 ns effective gap, got {:?}",
+        gaps[0].effective_gap
+    );
+
+    // A pulse completely swallowed by shifts (shifted_dur <= 0) never conducts -> no shoot-through.
+    let swallowed = tl
+        .tight_asymmetric(&shorts, |s| {
+            if s == high {
+                EdgeWindowShift {
+                    on_shift: ns(60.),
+                    off_shift: ns(0.),
+                }
+            } else {
+                EdgeWindowShift::default()
+            }
+        })
+        .unwrap();
+    assert!(swallowed.is_empty());
+}
+
+#[test]
+fn step_discontinuity_crossings_and_contained_dead_time_overlap() {
+    let make_trace = |pts: &[(f64, f64, f64)]| Transient {
+        step: ns(1.),
+        samples: pts
+            .iter()
+            .map(|&(t, vh, vl)| TranSample {
+                time: Time::from_base(t),
+                volts: vec![("h".into(), volt(vh)), ("l".into(), volt(vl))],
+                amperes: Vec::new(),
+            })
+            .collect(),
+        residual_amperes: amp(0.),
+        residual_volts: volt(0.),
+        stats: TranStats::default(),
+    };
+
+    // 1. Step discontinuity with duplicate timestamp (1 ns, -1 V) -> (1 ns, +1 V).
+    let step_trace = make_trace(&[
+        (0.0, -1.0, 0.0),
+        (1e-9, -1.0, 0.0),
+        (1e-9, 1.0, 0.0),
+        (2e-9, 1.5, 0.0),
+        (3e-9, 1.5, 0.0),
+        (3e-9, -1.0, 0.0),
+        (4e-9, -1.0, 0.0),
+    ]);
+    let s_h = TranSignal::Voltage("h".into());
+    let s_l = TranSignal::Voltage("l".into());
+    let t_rise = step_trace
+        .measure(&TranMeasure::when(
+            "step_rise",
+            CrossingSpec::voltage(s_h.clone(), volt(0.0), CrossingEdge::Rise(1), None),
+        ))
+        .unwrap();
+    assert!((t_rise.into_base() - 1e-9).abs() < 1e-15, "got {t_rise:?}");
+    let t_fall = step_trace
+        .measure(&TranMeasure::when(
+            "step_fall",
+            CrossingSpec::voltage(s_h.clone(), volt(0.0), CrossingEdge::Fall(1), None),
+        ))
+        .unwrap();
+    assert!((t_fall.into_base() - 3e-9).abs() < 1e-15, "got {t_fall:?}");
+
+    // 2. Contained shoot-through: H = [100 ns, 300 ns], L = [200 ns, 250 ns] -> overlap = 50 ns,
+    //    min_dead_time must be -50 ns (not -150 ns!).
+    let contained = make_trace(&[
+        (0.0, 0.0, 0.0),
+        (100e-9, 0.0, 0.0),
+        (100e-9, 5.0, 0.0),
+        (200e-9, 5.0, 0.0),
+        (200e-9, 5.0, 5.0),
+        (250e-9, 5.0, 5.0),
+        (250e-9, 5.0, 0.0),
+        (300e-9, 5.0, 0.0),
+        (300e-9, 0.0, 0.0),
+        (400e-9, 0.0, 0.0),
+    ]);
+    let dt = contained.measure_dead_time(&s_h, &s_l, 2.5, None).unwrap();
+    assert!(dt.has_shoot_through);
+    assert!(
+        (dt.max_overlap.into_base() - 50e-9).abs() < 1e-12,
+        "max_overlap={:?}",
+        dt.max_overlap
+    );
+    assert!(
+        (dt.min_dead_time.into_base() - (-50e-9)).abs() < 1e-12,
+        "min_dead_time={:?}",
+        dt.min_dead_time
+    );
+}
+
+#[test]
+fn nonlinear_coss_resonant_zvs_uses_exact_energy_balance() {
+    // Super-junction MOSFET style C_oss(V): 2000 pF below 25 V, 40 pF above 25 V.
+    // At V_bus = 400 V:
+    //   Q_oss(400 V) = 2000p * 25 + 40p * 375 = 65 nC -> C_q = 162.5 pF -> 0.5*C_q*V^2 = 13.0 uJ
+    //   E_oss(400 V) = 0.5*2000p*25^2 + 0.5*40p*(400^2 - 25^2) = 0.625 uJ + 3.1875 uJ = 3.8125 uJ!
+    // Notice 0.5*C_q*V^2 is >3.4x larger than the true stored energy E_oss(400 V)!
+    let curve = CapacitanceCurve::steps(farad(2000e-12), &[(volt(25.0), farad(40e-12))]).unwrap();
+    let v_bus = volt(400.0);
+    let e_oss = curve.energy(v_bus).into_base();
+    assert!((e_oss - 3.8125e-6).abs() < 1e-12);
+
+    // Choose L = 10 uH and i0 = 1.0 A -> E_ind = 0.5 * 10u * 1^2 = 5.0 uJ > E_oss (3.8125 uJ),
+    // yet E_ind (5.0 uJ) << 0.5 * C_q * V^2 (13.0 uJ)!
+    let l = henry(10e-6);
+    let spec_hit =
+        ZvsTransitionSpec::resonant_lc_curve(v_bus, amp(1.0), l, curve.clone(), volt(0.0)).unwrap();
+    let res = spec_hit.evaluate().unwrap();
+    assert!(
+        res.achieved,
+        "exact energy balance (5.0 uJ > 3.8125 uJ) must achieve ZVS"
+    );
+    // Exact remaining current: 0.5 * L * i_zvs^2 = 5.0 uJ - 3.8125 uJ = 1.1875 uJ.
+    let want_i_zvs = (2.0 * (5.0e-6 - e_oss) / 10e-6).sqrt();
+    assert!(
+        (res.i_at_zvs.unwrap().into_base() - want_i_zvs).abs() < 1e-12,
+        "got={:?} want={want_i_zvs}",
+        res.i_at_zvs
+    );
+    // Cross-check t_zvs against analytic 2-piece integration:
+    //   Piece 1 [0, 25]: C1 = 2000 pF, w1 = 1/sqrt(L C1), Z1 = sqrt(L/C1), t1 = asin(25/(1*Z1))/w1
+    //   Piece 2 [25, 400]: C2 = 40 pF, i_25 = sqrt(2*(5u - 0.625u)/L), A2 = hypot(25, i_25*Z2)
+    let w1 = (10e-6 * 2000e-12_f64).sqrt().recip();
+    let z1 = (10e-6 / 2000e-12_f64).sqrt();
+    let t1 = (25.0 / z1).asin() / w1;
+    let i_25 = (2.0_f64 * (5.0e-6 - 0.625e-6) / 10e-6).sqrt();
+    let w2 = (10e-6 * 40e-12_f64).sqrt().recip();
+    let z2 = (10e-6 / 40e-12_f64).sqrt();
+    let a2 = 25.0_f64.hypot(i_25 * z2);
+    let t2 = ((400.0 / a2).asin() - 25.0_f64.atan2(i_25 * z2)) / w2;
+    assert!(
+        (res.t_zvs.unwrap().into_base() - (t1 + t2)).abs() < 1e-15,
+        "t_zvs={:?} want={}",
+        res.t_zvs,
+        t1 + t2
+    );
+
+    // Miss case: E_ind = 2.0 uJ < E_oss (3.8125 uJ) -> peaks above 25 V in piece 2:
+    // 0.625 uJ + 0.5*40p*(v_peak^2 - 25^2) = 2.0 uJ -> v_peak = sqrt(25^2 + 1.375e-6 / 20e-12)
+    let i_miss = (2.0 * 2.0e-6 / 10e-6_f64).sqrt();
+    let spec_miss =
+        ZvsTransitionSpec::resonant_lc_curve(v_bus, amp(i_miss), l, curve.clone(), volt(0.0))
+            .unwrap();
+    let miss = spec_miss.evaluate().unwrap();
+    assert!(!miss.achieved);
+    let want_vpeak = (25.0_f64 * 25.0 + (2.0e-6 - 0.625e-6) / (0.5 * 40e-12)).sqrt();
+    assert!(
+        (miss.v_peak.into_base() - want_vpeak).abs() < 1e-9,
+        "got={:?} want={want_vpeak}",
+        miss.v_peak
+    );
+    let q_bus = curve.stored(v_bus).into_base();
+    let q_pk = curve.stored(volt(want_vpeak)).into_base();
+    let e_pk = curve.energy(volt(want_vpeak)).into_base();
+    let want_hard_e = 400.0 * (q_bus - q_pk) - (e_oss - e_pk);
+    assert!(
+        (miss.hard_switch_energy.into_base() - want_hard_e).abs() < 1e-15,
+        "got={:?} want={want_hard_e}",
+        miss.hard_switch_energy
     );
 }

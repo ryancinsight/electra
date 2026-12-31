@@ -623,8 +623,13 @@ impl<const N: usize> Correction<N> {
         // Augmented state [e_k; e_{k-1}; ...; e_{k-d}] of dimension M = N * (d + 1):
         // Row block 0:  e_{k+1} = I * e_k - part * K * S * e_{k-d}
         // Row block r:  e_{k+1-r} = I * e_{k-(r-1)}  for r = 1..=d
-        let dim = N * (delay + 1);
-        let mut comp = vec![0.0_f64; dim * dim];
+        let Some(dim) = delay.checked_add(1).and_then(|d1| N.checked_mul(d1)) else {
+            return f64::INFINITY;
+        };
+        let Some(entries) = dim.checked_mul(dim) else {
+            return f64::INFINITY;
+        };
+        let mut comp = vec![0.0_f64; entries];
         for i in 0..N {
             comp[i * dim + i] = 1.0;
             for j in 0..N {
@@ -686,31 +691,38 @@ impl<const N: usize> Correction<N> {
         if part >= p0 {
             return None;
         }
-        let mut best = usize::MAX;
+        const MAX_SAFE_DELAY: usize = usize::MAX / 2 - 1;
+        let mut best: Option<usize> = None;
         for z in &roots {
             let r = z.norm();
             let phi = z.im.abs().atan2(z.re);
             let sin_arg = (0.5 * part * r).min(1.0);
             let alpha = sin_arg.asin();
             if !(alpha.is_finite() && alpha > 0.) {
+                best = Some(best.map_or(MAX_SAFE_DELAY, |b| b.min(MAX_SAFE_DELAY)));
                 continue;
             }
             let max_d_real = ((FRAC_PI_2 - phi) / alpha - 1.0) * 0.5;
             if max_d_real < 0.0 {
                 return None;
             }
-            let mut d = max_d_real.floor() as usize;
-            // Guard exact unit-circle boundary where floor equals the marginal delay.
-            let p_bound = 2.0 * ((FRAC_PI_2 - phi) / (2 * d + 1) as f64).sin() / r;
-            if part >= p_bound * (1.0 - 1e-12) {
-                if d == 0 {
-                    return None;
+            let d = if !max_d_real.is_finite() || max_d_real >= MAX_SAFE_DELAY as f64 {
+                MAX_SAFE_DELAY
+            } else {
+                let mut d = max_d_real.floor() as usize;
+                // Guard exact unit-circle boundary where floor equals the marginal delay.
+                let p_bound = 2.0 * ((FRAC_PI_2 - phi) / (2 * d + 1) as f64).sin() / r;
+                if part >= p_bound * (1.0 - 1e-12) {
+                    if d == 0 {
+                        return None;
+                    }
+                    d -= 1;
                 }
-                d -= 1;
-            }
-            best = best.min(d);
+                d
+            };
+            best = Some(best.map_or(d, |b| b.min(d)));
         }
-        (best < usize::MAX).then_some(best)
+        best
     }
 
     /// Frequency-domain `H_infinity` and multi-corner robustness analysis of the delayed
@@ -736,6 +748,7 @@ impl<const N: usize> Correction<N> {
         }
 
         let mut worst_corner_rest = nominal_rest;
+        let mut worst_only_corner_rest = f64::NEG_INFINITY;
         let mut worst_corner_index = None;
         let mut all_corners_stable = nominal_rest < 1.0;
         for (idx, &corner_s) in corners.iter().enumerate() {
@@ -747,15 +760,19 @@ impl<const N: usize> Correction<N> {
             if !r.is_finite() {
                 all_corners_stable = false;
                 worst_corner_rest = f64::INFINITY;
-                worst_corner_index = Some(idx);
+                if worst_only_corner_rest.is_finite() {
+                    worst_only_corner_rest = f64::INFINITY;
+                    worst_corner_index = Some(idx);
+                }
             } else {
                 if r >= 1.0 {
                     all_corners_stable = false;
                 }
-                if worst_corner_index.is_none() || r > worst_corner_rest {
-                    worst_corner_rest = worst_corner_rest.max(r);
+                if r > worst_only_corner_rest {
+                    worst_only_corner_rest = r;
                     worst_corner_index = Some(idx);
                 }
+                worst_corner_rest = worst_corner_rest.max(r);
             }
         }
 
@@ -811,16 +828,24 @@ impl<const N: usize> Correction<N> {
         let n_grid = 128_usize.max(32 * (delay + 1));
         let mut grid_vals = Vec::with_capacity(n_grid + 1);
         let mut peak_s = 0.0_f64;
+        let mut peak_s_idx = 0usize;
         let mut peak_t = 0.0_f64;
+        let mut peak_t_idx = 0usize;
         for k in 0..=n_grid {
             let theta = PI * (k as f64) / (n_grid as f64);
             let (g_sv, s_sv, t_sv) = eval_at(theta)?;
-            grid_vals.push((theta, g_sv));
-            peak_s = peak_s.max(s_sv);
-            peak_t = peak_t.max(t_sv);
+            grid_vals.push((theta, g_sv, s_sv, t_sv));
+            if s_sv > peak_s {
+                peak_s = s_sv;
+                peak_s_idx = k;
+            }
+            if t_sv > peak_t {
+                peak_t = t_sv;
+                peak_t_idx = k;
+            }
         }
 
-        // Collect local maxima (plus endpoints) and golden-section refine the top 3 peaks.
+        // Collect local maxima (plus endpoints) of ||G_d|| and golden-section refine the top 3 peaks.
         let mut candidates: Vec<(usize, f64)> = Vec::new();
         for k in 0..=n_grid {
             let v = grid_vals[k].1;
@@ -833,6 +858,47 @@ impl<const N: usize> Correction<N> {
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let phi_inv = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let refine_peak =
+            |idx: usize, metric: fn((f64, f64, f64)) -> f64| -> Option<(f64, f64, f64, f64)> {
+                let mut lo = if idx > 0 { grid_vals[idx - 1].0 } else { 0.0 };
+                let mut hi = if idx < n_grid {
+                    grid_vals[idx + 1].0
+                } else {
+                    PI
+                };
+                let mut x1 = hi - phi_inv * (hi - lo);
+                let mut x2 = lo + phi_inv * (hi - lo);
+                let mut v1 = eval_at(x1)?;
+                let mut v2 = eval_at(x2)?;
+                let mut max_s = v1.1.max(v2.1);
+                let mut max_t = v1.2.max(v2.2);
+                for _ in 0..24 {
+                    if metric(v1) < metric(v2) {
+                        lo = x1;
+                        x1 = x2;
+                        v1 = v2;
+                        x2 = lo + phi_inv * (hi - lo);
+                        v2 = eval_at(x2)?;
+                        max_s = max_s.max(v2.1);
+                        max_t = max_t.max(v2.2);
+                    } else {
+                        hi = x2;
+                        x2 = x1;
+                        v2 = v1;
+                        x1 = hi - phi_inv * (hi - lo);
+                        v1 = eval_at(x1)?;
+                        max_s = max_s.max(v1.1);
+                        max_t = max_t.max(v1.2);
+                    }
+                }
+                let (cand_theta, cand_g) = if metric(v1) >= metric(v2) {
+                    (x1, v1.0)
+                } else {
+                    (x2, v2.0)
+                };
+                Some((cand_theta, cand_g, max_s, max_t))
+            };
+
         let mut best_g = 0.0_f64;
         let mut best_theta = 0.0_f64;
         for &(idx, val) in candidates.iter().take(3) {
@@ -840,40 +906,28 @@ impl<const N: usize> Correction<N> {
                 best_g = val;
                 best_theta = grid_vals[idx].0;
             }
-            let mut lo = if idx > 0 { grid_vals[idx - 1].0 } else { 0.0 };
-            let mut hi = if idx < n_grid {
-                grid_vals[idx + 1].0
-            } else {
-                PI
-            };
-            let mut x1 = hi - phi_inv * (hi - lo);
-            let mut x2 = lo + phi_inv * (hi - lo);
-            let (mut f1, s1, t1) = eval_at(x1)?;
-            let (mut f2, s2, t2) = eval_at(x2)?;
-            peak_s = peak_s.max(s1).max(s2);
-            peak_t = peak_t.max(t1).max(t2);
-            for _ in 0..24 {
-                if f1 < f2 {
-                    lo = x1;
-                    x1 = x2;
-                    f1 = f2;
-                    x2 = lo + phi_inv * (hi - lo);
-                    let (fn2, sn2, tn2) = eval_at(x2)?;
-                    f2 = fn2;
-                    peak_s = peak_s.max(sn2);
-                    peak_t = peak_t.max(tn2);
-                } else {
-                    hi = x2;
-                    x2 = x1;
-                    f2 = f1;
-                    x1 = hi - phi_inv * (hi - lo);
-                    let (fn1, sn1, tn1) = eval_at(x1)?;
-                    f1 = fn1;
-                    peak_s = peak_s.max(sn1);
-                    peak_t = peak_t.max(tn1);
-                }
+            let (cand_theta, cand_g, s_ref, t_ref) = refine_peak(idx, |v| v.0)?;
+            peak_s = peak_s.max(s_ref);
+            peak_t = peak_t.max(t_ref);
+            if cand_g > best_g {
+                best_g = cand_g;
+                best_theta = cand_theta;
             }
-            let (cand_theta, cand_g) = if f1 >= f2 { (x1, f1) } else { (x2, f2) };
+        }
+        // Also refine the peaks of S_d and T_d independently for non-normal K S.
+        for (idx, metric) in [
+            (
+                peak_s_idx,
+                (|v: (f64, f64, f64)| v.1) as fn((f64, f64, f64)) -> f64,
+            ),
+            (
+                peak_t_idx,
+                (|v: (f64, f64, f64)| v.2) as fn((f64, f64, f64)) -> f64,
+            ),
+        ] {
+            let (cand_theta, cand_g, s_ref, t_ref) = refine_peak(idx, metric)?;
+            peak_s = peak_s.max(s_ref);
+            peak_t = peak_t.max(t_ref);
             if cand_g > best_g {
                 best_g = cand_g;
                 best_theta = cand_theta;
