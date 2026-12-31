@@ -355,7 +355,7 @@ fn a_source_can_drive_a_winding_directly() {
         "V1 a 0 SIN(0 1 1meg)\nL1 a 0 10u\nL2 c 0 40u\nK1 L1 L2 0.9\nR2 c 0 200",
         "V1 a 0 PULSE(0 1 10n 1n 1n 1 2)\nR1 a c 50\nL1 c 0 10u\nL2 c 0 30u",
         "V1 a 0 SIN(0 1 1meg)\nL1 a 0 10u\nF1 0 c L1 1\nVs a b 0\nR1 b 0 50\nH1 d 0 Vs 1\nR3 d 0 1\n\
-         R2 c 0 1k",
+         R2 c 0 10",
     ] {
         let deck = format!("* loop\n{parts}\n.tran 10n 2u\n.end");
         let linear = parse(&deck).unwrap().transient().unwrap();
