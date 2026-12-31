@@ -75,6 +75,7 @@ fn summarize(
                     pair.iter().copied().for_each(&mut mark);
                 }
             }
+            Operation::Coupling { .. } => {}
             Operation::Instance { target, pins, .. } => {
                 for (&node, &connected) in model.pins[pins.clone()]
                     .iter()

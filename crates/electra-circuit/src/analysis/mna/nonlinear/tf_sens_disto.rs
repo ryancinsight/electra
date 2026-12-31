@@ -796,7 +796,13 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                         if let Some(br) = self.branches[idx] {
                             let i_l = sol[self.nodes + br];
                             let lam_br = lambda[self.nodes + br];
-                            ("L", Complex64::new(0.0, omega) * lam_br * i_l)
+                            // Mutual inductances follow the square root of this inductance.
+                            let shared = circuit.shared(idx).filter_map(|(other, slope)| {
+                                let at = self.nodes + self.branches[other]?;
+                                Some((lam_br * sol[at] + lambda[at] * i_l) * slope)
+                            });
+                            let sum = shared.fold(lam_br * i_l, |sum, x| sum + x);
+                            ("L", Complex64::new(0.0, omega) * sum)
                         } else {
                             continue;
                         }

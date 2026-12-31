@@ -125,6 +125,16 @@ impl<'a> Expansion<'a> {
                         .emit([&self.path, card.name], a, b, input, val, waveform.clone())
                         .map_err(|msg| deck.error(card.at, msg))?;
                 }
+                Operation::Coupling { inductors, factor } => {
+                    use crate::netlist::value::Unit;
+                    factor
+                        .eval_value(Unit::Gain, &self.params[params..])
+                        .and_then(|value| {
+                            self.builder
+                                .couple([&self.path, card.name], inductors, value)
+                        })
+                        .map_err(|msg| deck.error(card.at, msg))?;
+                }
                 Operation::Instance {
                     target,
                     pins,
@@ -172,7 +182,7 @@ fn origin(models: &[Template], qualified: &str) -> Loc {
             .expect("qualified path came from compiled cards");
         match card.op {
             Operation::Instance { target, .. } => model = &models[target],
-            Operation::Device { .. } => return card.at,
+            Operation::Device { .. } | Operation::Coupling { .. } => return card.at,
         }
     }
     unreachable!("qualified path ends at a primitive")

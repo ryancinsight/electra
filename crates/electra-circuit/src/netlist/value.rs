@@ -582,6 +582,15 @@ impl Unit {
         Ok(self.base(value))
     }
 
+    /// Read a magnitude, or an expression in braces without parameters.
+    pub fn base_of(self, token: &str) -> Result<Value, String> {
+        if strip_outer_braces(token).is_none() {
+            return self.value(token);
+        }
+        let unknown = |name: &str| Err(format!("unknown local parameter {name}"));
+        DimExpr::compile(token, unknown)?.eval(&[])?.into_unit(self)
+    }
+
     pub fn value_spaced(self, number_token: &str, unit_token: &str) -> Result<Value, String> {
         let value = self.number_spaced(number_token, unit_token)?;
         Ok(self.base(value))

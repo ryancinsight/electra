@@ -316,6 +316,11 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 _ => (),
             }
         }
+        for (parts, henries) in circuit.mutuals() {
+            let [a, b] = parts.map(|part| nodes + branches[part].expect("branch of an inductor"));
+            add(a, b, [0., -henries * columns[b]]);
+            add(b, a, [0., -henries * columns[a]]);
+        }
         let leakage = options.leakage.into_base();
         stamp_devices(&open.diodes, &volts, leakage, &mut add)
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))

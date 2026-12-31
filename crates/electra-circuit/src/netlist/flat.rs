@@ -2,8 +2,9 @@ use super::{
     Cards, Circuit, ParseError,
     builder::Builder,
     control::{self, Requests},
-    device::Device,
+    device::{Device, coupling, is_coupling},
     title::title,
+    value::Unit,
 };
 use crate::names::Folded;
 use std::collections::{HashMap, HashSet};
@@ -36,20 +37,17 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
         if !names.insert(Folded(name)) {
             return Err(ParseError::new(line, "duplicate element name"));
         }
+        if is_coupling(name) {
+            let (inductors, factor) = coupling(name, &fields[1..]).map_err(err)?;
+            let factor = Unit::Gain
+                .base_of(factor)
+                .and_then(|value| builder.couple(["", name], inductors, value));
+            factor.map_err(err)?;
+            continue;
+        }
         let card = Device::read(name, &fields[1..]).map_err(err)?;
         let value = match card.magnitude {
-            super::device::Magnitude::Token(token)
-                if super::value::strip_outer_braces(token).is_some() =>
-            {
-                let expr = super::value::DimExpr::compile(token, |name| {
-                    Err(format!("unknown local parameter {name}"))
-                })
-                .map_err(err)?;
-                expr.eval(&[])
-                    .and_then(|v| v.into_unit(card.unit))
-                    .map_err(err)?
-            }
-            super::device::Magnitude::Token(token) => card.unit.value(token).map_err(err)?,
+            super::device::Magnitude::Token(token) => card.unit.base_of(token).map_err(err)?,
             super::device::Magnitude::Spaced(num, unit_tok) => {
                 card.unit.value_spaced(num, unit_tok).map_err(err)?
             }

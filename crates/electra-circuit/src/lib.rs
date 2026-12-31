@@ -5,6 +5,7 @@
 mod analysis;
 pub mod components;
 mod constraints;
+mod coupling;
 mod device;
 pub mod mems;
 mod names;
@@ -92,6 +93,7 @@ pub struct Circuit {
     branches: Vec<Resistor>,
     parts: Vec<Part>,
     controlled: Vec<device::Controlled>,
+    couplings: Vec<coupling::Coupling>,
     waveforms: Vec<netlist::waveform::Waveform>,
 }
 
@@ -148,6 +150,7 @@ impl Circuit {
             branches: self.branches.clone(),
             parts: self.parts.clone(),
             controlled: self.controlled.clone(),
+            couplings: self.couplings.clone(),
             waveforms: Vec::new(),
         }
     }
