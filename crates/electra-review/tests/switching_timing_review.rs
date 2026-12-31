@@ -1083,4 +1083,140 @@ Vprobe fb out 0
         "Defect E: missing delay_margin when min_delay_margin is configured must emit a finding: {:?}",
         rep_missing_dm.findings
     );
+
+    // Round 16: LoopMarginLimits::satisfied_by and review_switching_timing must agree on every
+    // negative, infinite, or NaN limit across all 5 fields (with both gain_margin=None and Some).
+    let mut m_no_gm = m_pos_inf.clone();
+    m_no_gm.phase_margin_deg = Some(60.0);
+    m_no_gm.gain_margin = None;
+    m_no_gm.peak_sensitivity = 1.2;
+    m_no_gm.peak_complementary_sensitivity = 1.1;
+    m_no_gm.delay_margin = Some(ns(1000.));
+
+    let invalid_limit_cases: [(&str, LoopMarginLimits); 15] = [
+        (
+            "neg_pm",
+            LoopMarginLimits::new(-1.0, AmplitudeLevel::from_unit::<Neper>(1.0), 2.0, 1.5),
+        ),
+        (
+            "neg_inf_pm",
+            LoopMarginLimits::new(
+                f64::NEG_INFINITY,
+                AmplitudeLevel::from_unit::<Neper>(1.0),
+                2.0,
+                1.5,
+            ),
+        ),
+        (
+            "pos_inf_pm",
+            LoopMarginLimits::new(
+                f64::INFINITY,
+                AmplitudeLevel::from_unit::<Neper>(1.0),
+                2.0,
+                1.5,
+            ),
+        ),
+        (
+            "neg_gm",
+            LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(-1.0), 2.0, 1.5),
+        ),
+        (
+            "neg_inf_gm",
+            LoopMarginLimits::new(
+                45.0,
+                AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY),
+                2.0,
+                1.5,
+            ),
+        ),
+        (
+            "pos_inf_gm",
+            LoopMarginLimits::new(
+                45.0,
+                AmplitudeLevel::from_unit::<Neper>(f64::INFINITY),
+                2.0,
+                1.5,
+            ),
+        ),
+        (
+            "neg_ms",
+            LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(1.0), -1.0, 1.5),
+        ),
+        (
+            "neg_inf_ms",
+            LoopMarginLimits::new(
+                45.0,
+                AmplitudeLevel::from_unit::<Neper>(1.0),
+                f64::NEG_INFINITY,
+                1.5,
+            ),
+        ),
+        (
+            "pos_inf_ms",
+            LoopMarginLimits::new(
+                45.0,
+                AmplitudeLevel::from_unit::<Neper>(1.0),
+                f64::INFINITY,
+                1.5,
+            ),
+        ),
+        (
+            "neg_mt",
+            LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(1.0), 2.0, -1.0),
+        ),
+        (
+            "neg_inf_mt",
+            LoopMarginLimits::new(
+                45.0,
+                AmplitudeLevel::from_unit::<Neper>(1.0),
+                2.0,
+                f64::NEG_INFINITY,
+            ),
+        ),
+        (
+            "pos_inf_mt",
+            LoopMarginLimits::new(
+                45.0,
+                AmplitudeLevel::from_unit::<Neper>(1.0),
+                2.0,
+                f64::INFINITY,
+            ),
+        ),
+        (
+            "neg_dm",
+            LoopMarginLimits::default().with_min_delay_margin(Time::from_base(-1e-6)),
+        ),
+        (
+            "neg_inf_dm",
+            LoopMarginLimits::default().with_min_delay_margin(Time::from_base(f64::NEG_INFINITY)),
+        ),
+        (
+            "pos_inf_dm",
+            LoopMarginLimits::default().with_min_delay_margin(Time::from_base(f64::INFINITY)),
+        ),
+    ];
+    for margins_case in [&m_no_gm, &m_pos_inf] {
+        let checks: Vec<ContinuousLoopCheck<'_>> = invalid_limit_cases
+            .iter()
+            .map(|&(name, lim)| {
+                assert!(
+                    !lim.satisfied_by(margins_case),
+                    "LoopMarginLimits::satisfied_by must reject {name}"
+                );
+                ContinuousLoopCheck::new(name, margins_case, lim)
+            })
+            .collect();
+        let rep = review_switching_timing(
+            &SwitchingTimingSubject::new(base).with_continuous_loops(&checks),
+        );
+        for &(name, _) in &invalid_limit_cases {
+            assert!(
+                rep.findings.iter().any(|f| {
+                    f.rule == "feedback-loop-margin" && f.parts == [name] && f.level == Level::Error
+                }),
+                "review_switching_timing must emit Level::Error for {name}: {:?}",
+                rep.findings
+            );
+        }
+    }
 }
