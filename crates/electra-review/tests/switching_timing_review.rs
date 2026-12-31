@@ -787,3 +787,201 @@ Vprobe fb out 0
         rep_edge.findings
     );
 }
+
+#[test]
+fn hardening_delayed_noise_inf_gain_margin_and_nan_input_validation() {
+    let (net, high, low) = half_bridge();
+    let timeline = Timeline::periodic(
+        &[
+            Window {
+                switch: high,
+                on: ns(0.),
+                off: ns(200.),
+            },
+            Window {
+                switch: low,
+                on: ns(250.),
+                off: ns(450.),
+            },
+        ],
+        ns(500.),
+        1,
+    )
+    .unwrap();
+    let name = |s: Switch| if s == high { "HS" } else { "LS" }.to_owned();
+    let base = SwitchingSubject {
+        net: &net,
+        gates: &timeline,
+        name: &name,
+        wiring: Wiring::default(),
+        driver: None,
+        interlock: &[],
+        coils: &[],
+        devices: &[],
+        closings: None,
+        faults: None,
+    };
+
+    // 1. Regression #2: delayed discrete loop (part = 0.9, delay = 1) amplifies noise by ~2.4283x
+    //    (exceeding default 2.0x limit), which review_switching_timing must flag as Warning!
+    let c = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+    let delayed_audit = c.audit(0.9, 1, &[], Some([1.0]));
+    assert!(
+        (delayed_audit.noise_amplification.unwrap() - (0.9_f64 * 1.9 / (0.1 * 2.9)).sqrt()).abs()
+            < 1e-9
+    );
+    let discrete = [DiscreteLoopCheck::new("delay1_loop", &delayed_audit)];
+    let rep_d =
+        review_switching_timing(&SwitchingTimingSubject::new(base).with_discrete_loops(&discrete));
+    assert!(
+        rep_d.findings.iter().any(|f| {
+            f.rule == "feedback-loop-margin"
+                && f.parts == ["delay1_loop"]
+                && f.level == Level::Warning
+                && f.message.contains("amplifies measurement noise")
+        }),
+        "delayed 2.43x noise amplification must be flagged: {:?}",
+        rep_d.findings
+    );
+
+    // 2. Regression #8b: +inf dB gain margin passes review cleanly, while -inf dB and NaN emit Error.
+    let c_stage = 1.0 / (std::f64::consts::TAU * 1000.0 * 1000.0);
+    let deck_stable = format!(
+        "\
+Eamp p0 0 fb 0 -10
+R1 p0 out 1k
+C1 out 0 {c_stage:.16e}
+Vprobe fb out 0
+"
+    );
+    let nl = NonlinearCircuit::new(parse(&deck_stable).unwrap());
+    let ss = nl.small_signal(NewtonOptions::default()).unwrap();
+    let freqs: Vec<Frequency> = (0..120)
+        .map(|k| Frequency::from_base(10.0 * (10_000.0_f64).powf(k as f64 / 119.0)))
+        .collect();
+    let pts = ss.loop_gain(&LoopProbeSpec::new("Vprobe"), freqs).unwrap();
+    let mut m_pos_inf = compute_stability_margins(&pts);
+    m_pos_inf.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+    let mut m_neg_inf = m_pos_inf.clone();
+    m_neg_inf.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
+    let mut m_nan = m_pos_inf.clone();
+    m_nan.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::NAN));
+    let limits = LoopMarginLimits::default();
+
+    let cont = [
+        ContinuousLoopCheck::new("gm_pos_inf", &m_pos_inf, limits),
+        ContinuousLoopCheck::new("gm_neg_inf", &m_neg_inf, limits),
+        ContinuousLoopCheck::new("gm_nan", &m_nan, limits),
+    ];
+    let rep_gm =
+        review_switching_timing(&SwitchingTimingSubject::new(base).with_continuous_loops(&cont));
+    assert!(
+        !rep_gm.findings.iter().any(|f| f.parts == ["gm_pos_inf"]),
+        "+inf dB gain margin must NOT be rejected as unstable: {:?}",
+        rep_gm.findings
+    );
+    assert!(
+        rep_gm.findings.iter().any(|f| {
+            f.rule == "feedback-loop-margin" && f.parts == ["gm_neg_inf"] && f.level == Level::Error
+        }),
+        "-inf dB gain margin must emit Error: {:?}",
+        rep_gm.findings
+    );
+    assert!(
+        rep_gm.findings.iter().any(|f| {
+            f.rule == "feedback-loop-margin" && f.parts == ["gm_nan"] && f.level == Level::Error
+        }),
+        "NaN gain margin must emit Error: {:?}",
+        rep_gm.findings
+    );
+
+    // 3. Regression #9c: NaN/non-finite inputs in DeadTimeLossCheck and SenseDelayCheck emit Error.
+    let bud_sw = LeadTimeBudget::new(
+        DelayCorners::new(ns(10.), ns(15.), ns(20.)).unwrap(),
+        DelayCorners::new(ns(10.), ns(15.), ns(20.)).unwrap(),
+    )
+    .unwrap();
+    let zvs = ZvsTransitionSpec::constant_current(volt(48.), amp(4.), farad(200e-12))
+        .unwrap()
+        .evaluate()
+        .unwrap();
+    let dt_bud = DeadTimeBudget::new(&bud_sw, &bud_sw, ns(5.), ns(0.), Some(zvs)).unwrap();
+    let bad_dt = [
+        DeadTimeLossCheck::new(
+            "dt_nan_cmd",
+            Time::from_base(f64::NAN),
+            dt_bud,
+            khz(100.),
+            volt(0.7),
+            amp(4.),
+        ),
+        DeadTimeLossCheck::new(
+            "dt_nan_limit",
+            ns(40.),
+            dt_bud,
+            khz(100.),
+            volt(0.7),
+            amp(4.),
+        )
+        .with_max_loss(Power::from_base(f64::NAN)),
+        DeadTimeLossCheck::new(
+            "dt_neg_limit",
+            ns(40.),
+            dt_bud,
+            khz(100.),
+            volt(0.7),
+            amp(4.),
+        )
+        .with_max_loss(Power::from_base(-0.1)),
+    ];
+
+    let good_sense =
+        CurrentSense::new(ohm(0.05), 0.01, henry(1e-9), volt(1e-3), ns(20.), ns(2.)).unwrap();
+    let bad_sense = [
+        SenseDelayCheck::new(
+            "sense_nan_fc",
+            good_sense,
+            amp(10.),
+            amp(20.),
+            amp(5.),
+            volt(12.),
+            henry(10e-6),
+        )
+        .with_crossover(Frequency::from_base(f64::NAN), None),
+        SenseDelayCheck::new(
+            "sense_nan_lag",
+            good_sense,
+            amp(10.),
+            amp(20.),
+            amp(5.),
+            volt(12.),
+            henry(10e-6),
+        )
+        .with_crossover(khz(10.), Some(f64::NAN)),
+    ];
+
+    let rep_nan = review_switching_timing(
+        &SwitchingTimingSubject::new(base)
+            .with_dead_time_losses(&bad_dt)
+            .with_sense_delays(&bad_sense),
+    );
+    for (rule, part) in [
+        ("dead-time-loss", "dt_nan_cmd"),
+        ("dead-time-loss", "dt_nan_limit"),
+        ("dead-time-loss", "dt_neg_limit"),
+        ("sense-delay-trip", "sense_nan_fc"),
+        ("sense-delay-trip", "sense_nan_lag"),
+    ] {
+        assert!(
+            rep_nan
+                .findings
+                .iter()
+                .any(|f| f.rule == rule && f.parts == [part] && f.level == Level::Error),
+            "expected Level::Error ({rule}) for {part}: {:?}",
+            rep_nan.findings
+        );
+    }
+}

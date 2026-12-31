@@ -6,8 +6,8 @@ use electra_circuit::receiver::BlankingWindow;
 use electra_circuit::semiconductor::Recovery;
 use electra_circuit::transient::circuit::qualify::{
     Campaign, CommandLink, CurrentSense, DeadTimeBudget, DelayCorners, Drift, DriverTiming,
-    EdgeCompensation, Fault, GateDriver, LeadTimeBudget, Protection, Refused, SwitchChargeSpec,
-    Timeline, Window, Wiring, ZvsTransitionSpec,
+    EdgeCompensation, EdgeWindowShift, Fault, GateDriver, LeadTimeBudget, Protection, Refused,
+    SwitchChargeSpec, Timeline, Window, Wiring, ZvsTransitionSpec,
 };
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, CircuitError, GROUND, SwitchedNetlist,
@@ -1219,5 +1219,251 @@ fn nonlinear_coss_resonant_zvs_uses_exact_energy_balance() {
         (miss.hard_switch_energy.into_base() - want_hard_e).abs() < 1e-15,
         "got={:?} want={want_hard_e}",
         miss.hard_switch_energy
+    );
+}
+
+#[test]
+fn converter_steady_asymmetric_zvs_requires_surviving_current_at_both_edges() {
+    let sw = PowerSwitch {
+        on: ohm(0.05),
+        gate: nc(10.),
+    };
+    let edges = SwitchingEdges::new(ns(8.), ns(20.), ns(10.), ns(15.))
+        .unwrap()
+        .with_reverse_recovery(nc(15.), nc(5.))
+        .unwrap()
+        .with_c_oss_energy(Energy::from_base(1e-7))
+        .unwrap();
+
+    // 1. Control-on edge: second_opens < 0, but dead time is long enough that negative current
+    //    ramps back to 0.0 before control closes (`close == 0.0`) -> NO control_zvs, C_oss NOT zeroed!
+    //    With V_in=12V, V_out=3.3V, L=10uH: di/dt during dead time = (12+0.7-3.3)/10uH ~ 0.94 A/us.
+    //    At f_sw=500 kHz (T=2us), dead=250ns -> delta_i ~ 0.235 A. Light load I_load=0.1A gives
+    //    small negative second_opens that hits zero before t=period.
+    let buck_lose_ctrl_zvs = Converter {
+        topology: Topology::Buck,
+        input: volt(12.),
+        output: volt(3.3),
+        load: amp(0.1),
+        frequency: khz(500.),
+        inductance: henry(10e-6),
+        winding: ohm(0.02),
+        capacitance: farad(47e-6),
+        control: sw,
+        edge: ns(12.),
+        rectifier: Rectifier::Synchronous {
+            switch: sw,
+            body: volt(0.7),
+            dead: ns(250.),
+        },
+        drive: volt(5.),
+        quiescent: amp(1e-4),
+    };
+    let pt1 = buck_lose_ctrl_zvs.steady_asymmetric(&edges).unwrap();
+    let [close1, _open1, _sec_close1, sec_open1] =
+        pt1.edge_currents.map(ElectricCurrent::into_base);
+    assert!(
+        sec_open1 < 0.0 && close1 == 0.0,
+        "expected second_opens < 0 and close == 0, got edge_currents={:?}",
+        pt1.edge_currents
+    );
+    assert!(
+        !pt1.breakdown.control_zvs,
+        "control_zvs must be false when reverse current decays to 0 before control closes"
+    );
+    assert!(
+        pt1.breakdown.c_oss.into_base() > 0.0,
+        "c_oss loss must not be zeroed when control_zvs is lost"
+    );
+    assert!(
+        pt1.breakdown.rectifier_turn_off.into_base() > 0.0,
+        "rectifier still turned off hard against negative second_opens"
+    );
+
+    // 2. Rectifier-on edge: open > 0 and synchronous rectifier, but dead time is long enough that
+    //    positive inductor current decays to 0.0 before rectifier closes (`second_closes == 0.0`)
+    //    -> NO rectifier_zvs!
+    //    Use V_in=12V, V_out=8V, L=10uH: di/dt during control-off dead time = -(8+0.7)/10uH = -0.87 A/us.
+    //    At f_sw=500 kHz, dead=350ns -> delta_i ~ -0.30 A; very light load so open > 0 is smaller than 0.30 A!
+    let buck_lose_rect_zvs = Converter {
+        topology: Topology::Buck,
+        input: volt(12.),
+        output: volt(8.0),
+        load: amp(0.02),
+        frequency: khz(500.),
+        inductance: henry(15e-6),
+        winding: ohm(0.02),
+        capacitance: farad(47e-6),
+        control: sw,
+        edge: ns(12.),
+        rectifier: Rectifier::Synchronous {
+            switch: sw,
+            body: volt(0.7),
+            dead: ns(350.),
+        },
+        drive: volt(5.),
+        quiescent: amp(1e-4),
+    };
+    let pt2 = buck_lose_rect_zvs.steady_asymmetric(&edges).unwrap();
+    let [_close2, open2, sec_close2, _sec_open2] =
+        pt2.edge_currents.map(ElectricCurrent::into_base);
+    assert!(
+        open2 > 0.0 && sec_close2 == 0.0,
+        "expected open > 0 and second_closes == 0, got edge_currents={:?}",
+        pt2.edge_currents
+    );
+    assert!(
+        !pt2.breakdown.rectifier_zvs,
+        "rectifier_zvs must be false when positive current decays to 0 before sync rectifier closes"
+    );
+
+    // 3. Diode rectifier with open > 0 still reports rectifier_zvs = true (passive diode commutation).
+    let buck_diode = Converter {
+        rectifier: Rectifier::Diode {
+            drop: volt(0.5),
+            on: ohm(0.05),
+        },
+        ..buck_lose_rect_zvs
+    };
+    let pt3 = buck_diode.steady_asymmetric(&edges).unwrap();
+    assert!(pt3.edge_currents[1].into_base() > 0.0);
+    assert!(pt3.breakdown.rectifier_zvs);
+}
+
+#[test]
+fn timeline_shifted_gap_merges_overlapping_adjacent_and_full_period_intervals() {
+    let mut net = SwitchedNetlist::new();
+    let [bus, sw, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(48.)).unwrap();
+    let high = net.switch(bus, sw, ohm(0.01)).unwrap();
+    let low = net.switch(sw, GROUND, ohm(0.01)).unwrap();
+    net.inductor(sw, out, henry(10e-6)).unwrap();
+    let shorts = net.shorts(&Wiring::default());
+
+    // 1. Aperiodic: high has two pulses [0, 50 ns] and [60, 110 ns].
+    //    Extending off_shift by +20 ns makes them [0, 70 ns] and [60, 130 ns] -> merged [0, 130 ns].
+    //    Low is [0, 130 ns] with zero shift -> exact overlap depth must be -130 ns (not understated!).
+    let aperiodic = Timeline::new(&[
+        Window {
+            switch: high,
+            on: ns(0.),
+            off: ns(50.),
+        },
+        Window {
+            switch: high,
+            on: ns(60.),
+            off: ns(110.),
+        },
+        Window {
+            switch: low,
+            on: ns(0.),
+            off: ns(130.),
+        },
+    ])
+    .unwrap();
+    let gaps = aperiodic
+        .tight_asymmetric(&shorts, |s| {
+            if s == high {
+                EdgeWindowShift {
+                    on_shift: ns(0.),
+                    off_shift: ns(20.),
+                }
+            } else {
+                EdgeWindowShift::default()
+            }
+        })
+        .unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert!(
+        (gaps[0].effective_gap.into_base() - (-130e-9)).abs() < 1e-18,
+        "merged aperiodic overlap must be -130 ns, got {:?}",
+        gaps[0].effective_gap
+    );
+
+    // 2. Periodic full-period merge: period = 100 ns, high has [0, 45 ns] and [50, 95 ns].
+    //    With off_shift = +10 ns, shifted pulses [0, 55 ns] and [50, 105 ns] cover the full period
+    //    -> high becomes always-on!
+    //    Against low [20, 40 ns] (zero shift), overlap must equal low's full duration -20 ns.
+    let periodic = Timeline::periodic(
+        &[
+            Window {
+                switch: high,
+                on: ns(0.),
+                off: ns(45.),
+            },
+            Window {
+                switch: high,
+                on: ns(50.),
+                off: ns(95.),
+            },
+            Window {
+                switch: low,
+                on: ns(20.),
+                off: ns(40.),
+            },
+        ],
+        ns(100.),
+        1,
+    )
+    .unwrap();
+    let pgaps = periodic
+        .tight_asymmetric(&shorts, |s| {
+            if s == high {
+                EdgeWindowShift {
+                    on_shift: ns(0.),
+                    off_shift: ns(10.),
+                }
+            } else {
+                EdgeWindowShift::default()
+            }
+        })
+        .unwrap();
+    assert_eq!(pgaps.len(), 1);
+    assert!(
+        (pgaps[0].effective_gap.into_base() - (-20e-9)).abs() < 1e-18,
+        "always-on high vs 20 ns low must yield -20 ns overlap, got {:?}",
+        pgaps[0].effective_gap
+    );
+
+    // When BOTH switches merge to cover the full period, effective_gap must be -inf!
+    let both_full = Timeline::periodic(
+        &[
+            Window {
+                switch: high,
+                on: ns(0.),
+                off: ns(45.),
+            },
+            Window {
+                switch: high,
+                on: ns(50.),
+                off: ns(95.),
+            },
+            Window {
+                switch: low,
+                on: ns(0.),
+                off: ns(45.),
+            },
+            Window {
+                switch: low,
+                on: ns(50.),
+                off: ns(95.),
+            },
+        ],
+        ns(100.),
+        1,
+    )
+    .unwrap();
+    let bgaps = both_full
+        .tight_asymmetric(&shorts, |_| EdgeWindowShift {
+            on_shift: ns(0.),
+            off_shift: ns(10.),
+        })
+        .unwrap();
+    assert_eq!(bgaps.len(), 1);
+    assert!(
+        bgaps[0].effective_gap.into_base().is_infinite()
+            && bgaps[0].effective_gap.into_base().is_sign_negative(),
+        "both switches merged to full period must yield -inf gap, got {:?}",
+        bgaps[0].effective_gap
     );
 }

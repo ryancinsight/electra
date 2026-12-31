@@ -1193,7 +1193,24 @@ fn asymmetric_dead_time(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Find
 
 fn dead_time_loss(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
     for check in subject.dead_time_losses {
+        let cmd_dt = check.commanded_dead_time.into_base();
         let t_eff = check.budget.effective_dead_time(check.commanded_dead_time);
+        if !(cmd_dt.is_finite() && cmd_dt >= 0. && t_eff.into_base().is_finite()) {
+            out.push(say(
+                finding(
+                    "dead-time-loss",
+                    Level::Error,
+                    Verdict::Found,
+                    vec![check.name.to_owned()],
+                ),
+                format!(
+                    "Invalid commanded dead time for {} (negative or non-finite).",
+                    check.name
+                ),
+                "Provide a finite non-negative commanded dead time and valid dead-time budget.",
+            ));
+            continue;
+        }
         if let Some(zvs) = check.budget.zvs {
             if !zvs.achieved {
                 out.push(
@@ -1273,6 +1290,23 @@ fn dead_time_loss(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) 
             }
         }
         if let Some(limit) = check.max_body_diode_loss {
+            let limit_w = limit.into_base();
+            if !(limit_w.is_finite() && limit_w >= 0.) {
+                out.push(say(
+                    finding(
+                        "dead-time-loss",
+                        Level::Error,
+                        Verdict::Found,
+                        vec![check.name.to_owned()],
+                    ),
+                    format!(
+                        "Invalid body-diode loss limit for {} (negative or non-finite).",
+                        check.name
+                    ),
+                    "Provide a finite non-negative body-diode conduction loss budget.",
+                ));
+                continue;
+            }
             match check.budget.body_diode_loss(
                 check.commanded_dead_time,
                 check.body_diode_drop,
@@ -1953,7 +1987,16 @@ fn sense_delay_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Findin
         if let Some(fc) = check.crossover_frequency {
             let f_hz = fc.into_base();
             let max_lag = check.max_phase_lag_deg.unwrap_or(10.0);
-            if f_hz.is_finite() && f_hz > 0. && max_lag.is_finite() && max_lag > 0. {
+            if !(f_hz.is_finite() && f_hz > 0. && max_lag.is_finite() && max_lag > 0.) {
+                out.push(say(
+                    finding("sense-delay-trip", Level::Error, Verdict::Found, parts),
+                    format!(
+                        "Invalid crossover frequency or phase-lag limit for {}.",
+                        check.name
+                    ),
+                    "Provide finite positive crossover frequency and phase-lag budget.",
+                ));
+            } else {
                 let lag_deg = 360.0 * f_hz * check.sense.delay.into_base();
                 if lag_deg > max_lag {
                     let limit_basis = if check.max_phase_lag_deg.is_some() {
@@ -2233,7 +2276,7 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
         if let Some(gm) = m.gain_margin {
             let gm_db = gm.square_law_power().in_unit::<Decibel>();
             let lim_db = lim.min_gain_margin.square_law_power().in_unit::<Decibel>();
-            if !gm_db.is_finite() || gm_db <= 0.0 {
+            if gm_db.is_nan() || gm_db <= 0.0 {
                 let mut f = say(
                     finding(
                         "feedback-loop-margin",

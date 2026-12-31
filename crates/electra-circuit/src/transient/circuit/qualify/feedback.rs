@@ -464,24 +464,24 @@ impl<const N: usize> Correction<N> {
             return None;
         }
 
-        // For each eigenvalue lambda_i, q_i(p) = |1 - p lambda_i|^2 = c_i p^2 - 2 a_i p + 1.
-        // The global minimum of max_i q_i(p) lies at a parabola vertex a_i / c_i or a pairwise
-        // intersection 2(a_i - a_j) / (c_i - c_j) inside (0, largest).
+        // For each eigenvalue lambda_i, |1 - p lambda_i|^2 = c_i p^2 - 2 a_i p + 1.
+        // The global minimum of max_i |1 - p lambda_i| lies at a parabola vertex a_i / c_i or a
+        // pairwise intersection 2(a_i - a_j) / (c_i - c_j) inside (0, largest).
         let coeffs: Vec<(f64, f64)> = roots.iter().map(|z| (z.re, z.norm_sqr())).collect();
-        let eval_q = |p: f64| -> f64 {
-            coeffs
+        let eval_rho = |p: f64| -> f64 {
+            roots
                 .iter()
-                .map(|&(a, c)| (c * p * p - 2. * a * p + 1.).max(0.))
+                .map(|z| (1.0 - p * z.re).hypot(p * z.im))
                 .fold(0.0_f64, f64::max)
         };
 
         let mut best_p = 0.5 * largest;
-        let mut best_q = eval_q(best_p);
+        let mut best_rho = eval_rho(best_p);
         let mut try_candidate = |p: f64| {
             if p.is_finite() && p > 0. && p < largest {
-                let q = eval_q(p);
-                if q < best_q {
-                    best_q = q;
+                let rho = eval_rho(p);
+                if rho < best_rho {
+                    best_rho = rho;
                     best_p = p;
                 }
             }
@@ -497,7 +497,7 @@ impl<const N: usize> Correction<N> {
             }
         }
 
-        let rho = best_q.sqrt();
+        let rho = best_rho;
         let settling_cycles = if rho <= 1e-15 {
             0.0
         } else if rho < 1.0 {
@@ -597,6 +597,161 @@ impl<const N: usize> Correction<N> {
 
         Some(NoisePropagation {
             timing_covariance: p,
+            timing_rms,
+            reading_rms,
+            max_timing_rms,
+            noise_amplification,
+        })
+    }
+
+    /// Steady-state white reading-noise covariance and RMS jitter under the `delay`-cycle
+    /// delayed loop `e_{k+1} = e_k - part * K * S * e_{k-d} - part * K * w_{k-d}`.
+    ///
+    /// For `delay == 0`, equals [`Self::noise_rms`]. For `delay > 0`, solves the augmented
+    /// `N * (delay + 1)`-dimensional discrete Lyapunov equation via Smith's quadratic doubling
+    /// and extracts the top-left `N x N` steady-state covariance block `E[e_k e_k^T]`.
+    /// Returns `None` if `rest_delayed(part, delay) >= 1.0`, `N == 0`, or any input is invalid.
+    #[must_use]
+    pub fn noise_rms_delayed(
+        &self,
+        part: f64,
+        delay: usize,
+        reading_sigma: [f64; N],
+    ) -> Option<NoisePropagation<N>> {
+        if delay == 0 {
+            return self.noise_rms(part, reading_sigma);
+        }
+        if N == 0 || !part.is_finite() || !reading_sigma.iter().all(|s| s.is_finite() && *s >= 0.) {
+            return None;
+        }
+        let rho = self.rest_delayed(part, delay);
+        if !(rho.is_finite() && rho < 1.0) {
+            return None;
+        }
+        let dim = delay.checked_add(1)?.checked_mul(N)?;
+        let entries = dim.checked_mul(dim)?;
+
+        let ks = mat_mul_real(&self.gain, &self.effect);
+        let mut a_pow = vec![0.0_f64; entries];
+        for i in 0..N {
+            a_pow[i * dim + i] = 1.0;
+            for j in 0..N {
+                let v = -part * ks[i][j];
+                if !v.is_finite() {
+                    return None;
+                }
+                a_pow[i * dim + (delay * N + j)] = v;
+            }
+        }
+        for r in 1..=delay {
+            let row_off = r * N;
+            let col_off = (r - 1) * N;
+            for i in 0..N {
+                a_pow[(row_off + i) * dim + (col_off + i)] = 1.0;
+            }
+        }
+
+        let b: [[f64; N]; N] =
+            std::array::from_fn(|i| std::array::from_fn(|j| -part * self.gain[i][j]));
+        let sigma_y: [[f64; N]; N] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                if i == j {
+                    reading_sigma[i] * reading_sigma[i]
+                } else {
+                    0.
+                }
+            })
+        });
+        let q0 = propagate_covariance::<f64, N, N>(&b, &sigma_y).ok()?;
+
+        let mut p = vec![0.0_f64; entries];
+        for i in 0..N {
+            for j in 0..N {
+                p[i * dim + j] = q0[i][j];
+            }
+        }
+
+        let mut tmp = vec![0.0_f64; entries];
+        let mut term = vec![0.0_f64; entries];
+        let mut a_next = vec![0.0_f64; entries];
+        for _ in 0..32 {
+            // tmp = A_pow * P
+            for i in 0..dim {
+                for j in 0..dim {
+                    let mut sum = 0.0_f64;
+                    for k in 0..dim {
+                        sum += a_pow[i * dim + k] * p[k * dim + j];
+                    }
+                    tmp[i * dim + j] = sum;
+                }
+            }
+            // term = tmp * A_pow^T
+            for i in 0..dim {
+                for j in 0..dim {
+                    let mut sum = 0.0_f64;
+                    for k in 0..dim {
+                        sum += tmp[i * dim + k] * a_pow[j * dim + k];
+                    }
+                    term[i * dim + j] = sum;
+                }
+            }
+            let mut max_diff = 0.0_f64;
+            let mut max_val = 0.0_f64;
+            for idx in 0..entries {
+                let next = p[idx] + term[idx];
+                if !next.is_finite() {
+                    return None;
+                }
+                max_diff = max_diff.max(term[idx].abs());
+                max_val = max_val.max(next.abs());
+                p[idx] = next;
+            }
+            for i in 0..dim {
+                for j in (i + 1)..dim {
+                    let sym = 0.5 * (p[i * dim + j] + p[j * dim + i]);
+                    p[i * dim + j] = sym;
+                    p[j * dim + i] = sym;
+                }
+            }
+            // a_next = A_pow * A_pow
+            let mut a_norm = 0.0_f64;
+            for i in 0..dim {
+                for j in 0..dim {
+                    let mut sum = 0.0_f64;
+                    for k in 0..dim {
+                        sum += a_pow[i * dim + k] * a_pow[k * dim + j];
+                    }
+                    if !sum.is_finite() {
+                        return None;
+                    }
+                    a_norm = a_norm.max(sum.abs());
+                    a_next[i * dim + j] = sum;
+                }
+            }
+            std::mem::swap(&mut a_pow, &mut a_next);
+            if max_diff <= 1e-13 * max_val.max(1.0) && a_norm <= 1e-14 {
+                break;
+            }
+        }
+
+        let p_top: [[f64; N]; N] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let v = p[i * dim + j];
+                if i == j { v.max(0.0) } else { v }
+            })
+        });
+        let p_y = propagate_covariance::<f64, N, N>(&self.effect, &p_top).ok()?;
+        let timing_rms: [f64; N] = std::array::from_fn(|i| p_top[i][i].max(0.).sqrt());
+        let reading_rms: [f64; N] = std::array::from_fn(|i| p_y[i][i].max(0.).sqrt());
+        let max_timing_rms = timing_rms.iter().copied().fold(0.0_f64, f64::max);
+        let noise_amplification = reading_rms
+            .iter()
+            .zip(&reading_sigma)
+            .filter_map(|(&r, &s)| (s > 0.).then_some(r / s))
+            .fold(0.0_f64, f64::max);
+
+        Some(NoisePropagation {
+            timing_covariance: p_top,
             timing_rms,
             reading_rms,
             max_timing_rms,
@@ -760,7 +915,7 @@ impl<const N: usize> Correction<N> {
             if !r.is_finite() {
                 all_corners_stable = false;
                 worst_corner_rest = f64::INFINITY;
-                if worst_only_corner_rest.is_finite() {
+                if worst_only_corner_rest < f64::INFINITY {
                     worst_only_corner_rest = f64::INFINITY;
                     worst_corner_index = Some(idx);
                 }
@@ -967,7 +1122,7 @@ impl<const N: usize> Correction<N> {
         let max_delay = self.max_delay(part);
         let optimal = self.optimal_part();
         let robust = self.robust_margin(part, delay, corners);
-        let noise = reading_sigma.and_then(|sigma| self.noise_rms(part, sigma));
+        let noise = reading_sigma.and_then(|sigma| self.noise_rms_delayed(part, delay, sigma));
         DiscreteLoopAudit {
             dimension: N,
             part,

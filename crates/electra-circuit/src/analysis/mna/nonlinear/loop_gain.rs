@@ -91,16 +91,38 @@ impl LoopGainPoint {
     /// Construct a [`LoopGainPoint`] from a frequency and complex loop gain `T(j omega)`.
     #[must_use]
     pub fn from_complex(frequency: Frequency, loop_gain: Complex64) -> Self {
+        if loop_gain.re.is_nan() || loop_gain.im.is_nan() {
+            return Self {
+                frequency,
+                loop_gain,
+                magnitude: AmplitudeLevel::from_unit::<Neper>(f64::NAN),
+                phase_deg: f64::NAN,
+                sensitivity_mag: f64::NAN,
+                complementary_sensitivity_mag: f64::NAN,
+            };
+        }
         let mag = loop_gain.norm();
+        let phase_deg = loop_gain.arg().to_degrees();
+        if loop_gain.re.is_infinite() || loop_gain.im.is_infinite() || !mag.is_finite() {
+            return Self {
+                frequency,
+                loop_gain,
+                magnitude: AmplitudeLevel::from_unit::<Neper>(f64::INFINITY),
+                phase_deg,
+                sensitivity_mag: 0.0,
+                complementary_sensitivity_mag: 1.0,
+            };
+        }
         let magnitude = AmplitudeLevel::from_ratio(
             Dimensionless::from_base(mag),
             Dimensionless::from_base(1.0),
         )
         .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
-        let phase_deg = loop_gain.arg().to_degrees();
         let one_plus_t = Complex64::new(1.0, 0.0) + loop_gain;
         let denom = one_plus_t.norm();
-        let (sensitivity_mag, complementary_sensitivity_mag) = if denom > 0.0 {
+        let (sensitivity_mag, complementary_sensitivity_mag) = if !denom.is_finite() {
+            (0.0, 1.0)
+        } else if denom > 0.0 {
             (1.0 / denom, mag / denom)
         } else {
             (f64::INFINITY, f64::INFINITY)
@@ -209,7 +231,7 @@ impl LoopMarginLimits {
             .is_some_and(|pm| pm.is_finite() && pm >= self.min_phase_margin_deg);
         let gm_ok = margins.gain_margin.is_none_or(|gm| {
             let v = amplitude_db(gm);
-            v.is_finite() && v >= amplitude_db(self.min_gain_margin)
+            !v.is_nan() && v >= amplitude_db(self.min_gain_margin)
         });
         let ms_ok = margins.peak_sensitivity.is_finite()
             && margins.peak_sensitivity <= self.max_sensitivity_peak;
@@ -276,10 +298,10 @@ impl SmallSignal<'_, '_> {
 
         // For Tian bilateral extraction when positive == 0 and negative != 0, inject at `negative`
         // with flipped voltage/current signs (Tian Eq. 17 is polarity-invariant).
-        let (inj, other, sign) = if part.positive != 0 {
-            (part.positive, part.negative, 1.0)
+        let (inj, sign) = if part.positive != 0 {
+            (part.positive, 1.0)
         } else {
-            (part.negative, part.positive, -1.0)
+            (part.negative, -1.0)
         };
         let branch_row = self.nodes + branch;
         let v_unit = self.units[1][branch_row];
@@ -296,7 +318,6 @@ impl SmallSignal<'_, '_> {
             work.rhs[2 * branch_row - 2] = sign / v_unit;
             let (sol_v, _) = self.solve_rhs(&mut work, &factored)?;
             let vx_v = sol_v[inj];
-            let vy_v = sol_v[other];
             let ip_v = sol_v[branch_row] * sign;
 
             // Solve 2: Unit AC current injection into the non-ground probe terminal (V_inj = 0).
@@ -319,20 +340,11 @@ impl SmallSignal<'_, '_> {
                     }
                 }
                 LoopInjectionMethod::Middlebrook => {
-                    // Middlebrook (1975): T_v = -V_y / V_x, T_i = I_p / (1 - I_p).
-                    let tv = if vx_v.norm() == 0.0 {
-                        Complex64::new(f64::INFINITY, 0.0)
-                    } else {
-                        -vy_v / vx_v
-                    };
-                    let denom_i = one - ip_i;
-                    let ti = if denom_i.norm() == 0.0 {
-                        Complex64::new(f64::INFINITY, 0.0)
-                    } else {
-                        ip_i / denom_i
-                    };
-                    let num = tv * ti - one;
-                    let den = tv + ti + Complex64::new(2.0, 0.0);
+                    // Middlebrook (1975): algebraically exact singularity-free identity for
+                    // (T_v T_i - 1) / (T_v + T_i + 2) using V_x - V_y = 1:
+                    //   T = (I_p - V_x) / (1 - I_p + V_x).
+                    let num = ip_i - vx_v;
+                    let den = one - ip_i + vx_v;
                     if den.norm() == 0.0 {
                         Complex64::new(f64::INFINITY, 0.0)
                     } else {
@@ -342,8 +354,22 @@ impl SmallSignal<'_, '_> {
             };
 
             if let Some(td) = spec.transport_delay {
-                let phase = -TAU * freq.into_base() * td.into_base();
-                t_val *= Complex64::from_polar(1.0, phase);
+                let td_s = td.into_base();
+                if td_s > 0.0 && !(t_val.re.is_nan() || t_val.im.is_nan()) {
+                    let phase = -TAU * freq.into_base() * td_s;
+                    if t_val.re.is_infinite() || t_val.im.is_infinite() {
+                        let (s, c) = (t_val.arg() + phase).sin_cos();
+                        t_val = if c.abs() < 1e-15 {
+                            Complex64::new(0.0, f64::INFINITY.copysign(s))
+                        } else if s.abs() < 1e-15 {
+                            Complex64::new(f64::INFINITY.copysign(c), 0.0)
+                        } else {
+                            Complex64::new(f64::INFINITY.copysign(c), f64::INFINITY.copysign(s))
+                        };
+                    } else {
+                        t_val *= Complex64::from_polar(1.0, phase);
+                    }
+                }
             }
             points.push(LoopGainPoint::from_complex(freq, t_val));
         }

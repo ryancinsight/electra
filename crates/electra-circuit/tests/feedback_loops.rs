@@ -927,3 +927,420 @@ Vprobe gnd_ret 0 0
     assert!(rm16.nominal_rest < 1.0);
     assert!(rm16.h_inf_gain.is_finite() && rm16.h_inf_gain > 0.0);
 }
+
+#[test]
+fn middlebrook_ideal_unilateral_vcvs_loop_no_nan() {
+    // Ideal VCVS unity-feedback follower: Z_in = inf, Z_out = 0 -> ip_i == 1.0.
+    // Previously (tv * ti - 1) / (tv + ti + 2) produced inf/inf = NaN + j NaN.
+    let deck = "\
+Eamp out 0 0 fb 100
+Vprobe fb out 0
+";
+    let nl = NonlinearCircuit::new(parse(deck).unwrap());
+    let ss = nl.small_signal(NewtonOptions::default()).unwrap();
+    let freqs = [hz(1.0), khz(1.0), mhz(1.0)];
+
+    let mb = ss
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Middlebrook),
+            freqs,
+        )
+        .unwrap();
+    let tian = ss
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Tian),
+            freqs,
+        )
+        .unwrap();
+    for (m, t) in mb.iter().zip(&tian) {
+        assert!(
+            m.loop_gain.is_finite(),
+            "Middlebrook on ideal VCVS must not be NaN/inf: {:?}",
+            m.loop_gain
+        );
+        assert!(
+            (m.loop_gain - Complex64::new(100.0, 0.0)).norm() < 1e-10,
+            "expected T = 100, got {:?}",
+            m.loop_gain
+        );
+        assert!(
+            (m.loop_gain - t.loop_gain).norm() < 1e-10,
+            "Middlebrook must match Tian on unilateral VCVS: mb={:?} tian={:?}",
+            m.loop_gain,
+            t.loop_gain
+        );
+    }
+
+    // Ideal VCVS with single-pole RC inside the loop (Z_in = inf at fb -> ip_i == 1.0).
+    let deck_rc = "\
+Eamp drv 0 0 fb 50
+R1 drv out 1k
+C1 out 0 1u
+Vprobe fb out 0
+";
+    let nl_rc = NonlinearCircuit::new(parse(deck_rc).unwrap());
+    let ss_rc = nl_rc.small_signal(NewtonOptions::default()).unwrap();
+    let f_rc = log_freqs(hz(10.0), khz(100.0), 15);
+    let mb_rc = ss_rc
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Middlebrook),
+            f_rc.iter().copied(),
+        )
+        .unwrap();
+    let tian_rc = ss_rc
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Tian),
+            f_rc.iter().copied(),
+        )
+        .unwrap();
+    for ((f, m), t) in f_rc.iter().zip(&mb_rc).zip(&tian_rc) {
+        let want = Complex64::new(50.0, 0.0) / Complex64::new(1.0, TAU * f.into_base() * 1e-3);
+        assert!((m.loop_gain - want).norm() < 1e-10);
+        assert!((m.loop_gain - t.loop_gain).norm() < 1e-10);
+    }
+}
+
+#[test]
+fn delayed_audit_lyapunov_noise_amplification_and_unstable_none() {
+    let c = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+    // Exact 1D delayed variance for e_{k+1} = e_k - p e_{k-1} - p w_{k-1}:
+    // P0 = p (1 + p) / ((1 - p)(2 + p)).
+    // At p = 0.9, delay = 1: P0 = 0.9 * 1.9 / (0.1 * 2.9) = 1.71 / 0.29 => RMS = 2.42828164...
+    let want_rms = (0.9_f64 * 1.9 / (0.1 * 2.9)).sqrt();
+    let audit = c.audit(0.9, 1, &[], Some([1.0]));
+    let amp = audit.noise_amplification.expect("stable delayed loop");
+    let rms = audit.max_timing_rms.expect("stable delayed loop");
+    assert!(
+        (amp - want_rms).abs() < 1e-9,
+        "expected delayed amplification ~{want_rms:.6}x, got {amp:.6}x"
+    );
+    assert!((rms - want_rms).abs() < 1e-9);
+    let prop = c.noise_rms_delayed(0.9, 1, [1.0]).unwrap();
+    assert!((prop.noise_amplification - want_rms).abs() < 1e-9);
+    assert!((prop.timing_covariance[0][0] - want_rms * want_rms).abs() < 1e-9);
+
+    // At p = 1.2, delay = 1: rest_delayed = sqrt(1.2) > 1.0 (unstable) -> must return None!
+    let audit_unstable = c.audit(1.2, 1, &[], Some([1.0]));
+    assert!(audit_unstable.spectral_radius >= 1.0);
+    assert!(
+        audit_unstable.noise_amplification.is_none(),
+        "unstable delayed loop must not report undelayed noise amplification"
+    );
+    assert!(audit_unstable.max_timing_rms.is_none());
+    assert!(c.noise_rms_delayed(1.2, 1, [1.0]).is_none());
+
+    // Delay == 0 matches noise_rms bit-for-bit.
+    assert_eq!(
+        c.noise_rms_delayed(0.5, 0, [0.25]),
+        c.noise_rms(0.5, [0.25])
+    );
+
+    // 2x2 coupled loop with delay = 2 amplifies noise strictly more than delay = 0.
+    let s2 = [[1.0, 0.3], [-0.2, 1.1]];
+    let c2 = Correction::regularized(s2, 0.05).unwrap();
+    let n0 = c2.noise_rms_delayed(0.4, 0, [1e-3, 2e-3]).unwrap();
+    let n2 = c2.noise_rms_delayed(0.4, 2, [1e-3, 2e-3]).unwrap();
+    assert!(
+        n2.noise_amplification > n0.noise_amplification,
+        "delayed 2x2 noise amp {} should exceed undelayed {}",
+        n2.noise_amplification,
+        n0.noise_amplification
+    );
+}
+
+#[test]
+fn optimal_part_deadbeat_no_cancellation_and_robust_margin_nan_corner_zero() {
+    // Regression #4: 100 deadbeat scales must have spectral_radius <= 1e-14 and settling_cycles == 0.0
+    // (previously sqrt((c*p^2 - 2*a*p + 1).max(0.)) produced ~1e-8 error in ~22/100 cases).
+    for k in 1..=100 {
+        let lam = 0.13 * (k as f64);
+        let c = Correction {
+            effect: [[lam]],
+            gain: [[1.0]],
+        };
+        let opt = c.optimal_part().unwrap();
+        assert!(
+            opt.spectral_radius <= 1e-14,
+            "k={k} lam={lam}: expected deadbeat spectral_radius <= 1e-14, got {:e}",
+            opt.spectral_radius
+        );
+        assert_eq!(
+            opt.settling_cycles, 0.0,
+            "k={k} lam={lam}: deadbeat settling_cycles should be 0.0"
+        );
+    }
+
+    // 2x2 exact decoupled deadbeat: K = S^-1 -> eigenvalues both 1.0.
+    let s2 = [[2.3, 0.7], [-0.4, 1.9]];
+    let c2 = Correction::regularized(s2, 0.0).unwrap();
+    let opt2 = c2.optimal_part().unwrap();
+    assert!(
+        opt2.spectral_radius <= 1e-13,
+        "rho={:e}",
+        opt2.spectral_radius
+    );
+
+    // Regression #6: robust_margin with corners[0] = NaN and corners[1] = stable must report
+    // worst_corner_index = Some(0), NOT Some(1).
+    let c1 = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+    let rm = c1.robust_margin(0.5, 0, &[[[f64::NAN]], [[1.0]]]).unwrap();
+    assert!(!rm.all_corners_stable);
+    assert!(rm.worst_corner_rest.is_infinite() && rm.worst_corner_rest.is_sign_positive());
+    assert_eq!(
+        rm.worst_corner_index,
+        Some(0),
+        "NaN at corners[0] must be reported as worst_corner_index = Some(0)"
+    );
+
+    // Single NaN corner also reports Some(0).
+    let rm_single = c1.robust_margin(0.5, 0, &[[[f64::NAN]]]).unwrap();
+    assert_eq!(rm_single.worst_corner_index, Some(0));
+}
+
+#[test]
+fn compensator_high_q_delay_phase_unwrapping_q2_tabulated_and_opamp_validation() {
+    // Regression #5a: High-Q LC buck + transport delay must NOT suffer +360 deg phase wrap
+    // (previously produced unstable PM = -100.3 deg compensator!).
+    let high_q_buck = PlantModel::BuckVoltageMode {
+        v_in: volt(48.0),
+        v_ramp: volt(2.0),
+        inductance: henry(22e-6),
+        capacitance: farad(100e-6),
+        esr: ohm(0.002),
+        dcr: ohm(0.005),
+        load_resistance: ohm(20.0),
+        switching_frequency: khz(200.0),
+        delay: sec(5e-6),
+    };
+    let target_hq = CompensatorTarget::new(CompensatorKind::TypeIII, khz(15.0), 55.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05)
+        .with_margin_limits(LoopMarginLimits::new(30.0, amp_db(6.0), 3.0, 2.0));
+    let des_hq = synthesize_compensator(&high_q_buck, &target_hq, &[]).unwrap();
+    let pm_hq = des_hq.nominal_margins.phase_margin_deg.unwrap();
+    assert!(
+        pm_hq > 35.0,
+        "high-Q LC + delay must synthesize stable compensator, got PM = {pm_hq:.2} deg"
+    );
+
+    // Also test BoostVoltageMode and CurrentMode with high Q and delay.
+    let boost_d = PlantModel::BoostVoltageMode {
+        v_in: volt(12.0),
+        duty: Dimensionless::from_base(0.5),
+        v_ramp: volt(1.0),
+        inductance: henry(20e-6),
+        capacitance: farad(220e-6),
+        esr: ohm(0.002),
+        dcr: ohm(0.005),
+        load_resistance: ohm(15.0),
+        switching_frequency: khz(200.0),
+        delay: sec(4e-6),
+    };
+    let target_bd = CompensatorTarget::new(CompensatorKind::TypeIII, khz(4.0), 55.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05)
+        .with_margin_limits(LoopMarginLimits::new(30.0, amp_db(6.0), 3.5, 2.5));
+    let des_bd = synthesize_compensator(&boost_d, &target_bd, &[]).unwrap();
+    assert!(
+        des_bd.nominal_margins.phase_margin_deg.unwrap() > 35.0,
+        "boost high-Q + delay PM={:?}",
+        des_bd.nominal_margins.phase_margin_deg
+    );
+
+    // Regression #5b: Q2-initial Tabulated plant (first sample at -200 deg, principal arg = +160 deg > +90 deg).
+    let tab_q2_pts: Vec<(Frequency, Complex64)> = log_freqs(hz(100.0), khz(100.0), 40)
+        .into_iter()
+        .map(|f| {
+            // Two poles at 10 Hz -> at 100 Hz phase is ~-169 deg; add small delay / 3rd pole or
+            // explicit smooth response starting at -195 deg (principal +165 deg).
+            let ratio = f.into_base() / 100.0;
+            let mag = 20.0 / (ratio * ratio);
+            let phase_rad = (-195.0 - 10.0 * ratio.log10()).to_radians();
+            (f, Complex64::from_polar(mag, phase_rad))
+        })
+        .collect();
+    let tab_q2 = PlantModel::Tabulated {
+        points: tab_q2_pts,
+        switching_frequency: Some(khz(200.0)),
+        rhp_zero: None,
+    };
+    let target_q2 = CompensatorTarget::new(CompensatorKind::TypeIII, khz(1.0), 55.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05)
+        .with_margin_limits(LoopMarginLimits::new(25.0, amp_db(6.0), 4.0, 3.0));
+    let des_q2 = synthesize_compensator(&tab_q2, &target_q2, &[]).unwrap();
+    let gc_q2 = des_q2.continuous.eval_loop_factor(khz(1.0), None);
+    let boost_q2 = gc_q2.arg().to_degrees() + 90.0;
+    assert!(
+        boost_q2 > 140.0,
+        "Q2-initial tabulated plant (-205 deg) must unwrap to negative lag and apply large boost, got boost={boost_q2:.2} deg"
+    );
+    let t_fc = tab_q2.eval(khz(1.0)) * gc_q2;
+    let pm_at_fc = 180.0 + t_fc.arg().to_degrees();
+    assert!(
+        (t_fc.norm() - 1.0).abs() < 1e-6 && pm_at_fc > 45.0 && pm_at_fc < 65.0,
+        "Q2-initial tabulated loop at f_c must hit unity gain with ~50 deg PM, got |T|={} PM={pm_at_fc:.2}",
+        t_fc.norm()
+    );
+
+    // Regression #9a: ideal r_out == 0 evaluates cleanly and matches closed-form nodal equation.
+    let comp =
+        CompensatorComponents::type_ii(ohm(10e3), ohm(20e3), farad(10e-9), farad(1e-9)).unwrap();
+    let ideal_oa = OpAmpMacro {
+        dc_gain: 1e4,
+        gbw: mhz(5.0),
+        r_in: ohm(1e6),
+        r_out: ohm(0.0),
+        ..OpAmpMacro::default()
+    };
+    let f_test = khz(10.0);
+    let h_zero_rout = comp.eval_inverting_transfer(f_test, Some(&ideal_oa));
+    assert!(
+        h_zero_rout.is_finite(),
+        "r_out == 0 must not produce NaN: {h_zero_rout:?}"
+    );
+    // Exact limit as r_out -> 0: should match r_out = 1e-9 ohm to < 1e-9 relative error.
+    let tiny_oa = OpAmpMacro {
+        r_out: ohm(1e-9),
+        ..ideal_oa
+    };
+    let h_tiny_rout = comp.eval_inverting_transfer(f_test, Some(&tiny_oa));
+    assert!(
+        (h_zero_rout - h_tiny_rout).norm() / h_tiny_rout.norm() < 1e-9,
+        "r_out=0 ({h_zero_rout:?}) must match limit r_out->0 ({h_tiny_rout:?})"
+    );
+
+    // synthesize_compensator with r_out == 0 succeeds.
+    let target_zero_rout =
+        CompensatorTarget::new(CompensatorKind::TypeII, khz(2.0), 60.0, ohm(10e3))
+            .with_opamp(ideal_oa);
+    let cm = PlantModel::CurrentMode {
+        k_cs: 5.0,
+        load_resistance: ohm(3.3),
+        capacitance: farad(100e-6),
+        esr: ohm(0.02),
+        switching_frequency: khz(200.0),
+        q_p: 1.0,
+        rhp_zero: None,
+        delay: sec(0.0),
+    };
+    assert!(synthesize_compensator(&cm, &target_zero_rout, &[]).is_ok());
+
+    // Invalid OpAmpMacro fields rejected by synthesize_compensator.
+    let bad_opamps = [
+        OpAmpMacro {
+            dc_gain: 0.0,
+            ..ideal_oa
+        },
+        OpAmpMacro {
+            dc_gain: f64::NAN,
+            ..ideal_oa
+        },
+        OpAmpMacro {
+            gbw: hz(0.0),
+            ..ideal_oa
+        },
+        OpAmpMacro {
+            r_in: ohm(-1.0),
+            ..ideal_oa
+        },
+        OpAmpMacro {
+            r_out: ohm(-1.0),
+            ..ideal_oa
+        },
+        OpAmpMacro {
+            r_out: ohm(f64::INFINITY),
+            ..ideal_oa
+        },
+    ];
+    for oa in bad_opamps {
+        let t = CompensatorTarget::new(CompensatorKind::TypeII, khz(2.0), 60.0, ohm(10e3))
+            .with_opamp(oa);
+        assert!(
+            synthesize_compensator(&cm, &t, &[]).is_err(),
+            "invalid opamp {oa:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn infinite_and_nan_loop_gain_point_and_inf_gain_margin_limits() {
+    // Regression #7: infinite loop_gain -> +inf dB, S = 0.0, T/(1+T) = 1.0; NaN stays NaN.
+    let p_inf = LoopGainPoint::from_complex(hz(100.0), Complex64::new(f64::INFINITY, 0.0));
+    assert_eq!(to_db(p_inf.magnitude), f64::INFINITY);
+    assert_eq!(p_inf.phase_deg, 0.0);
+    assert_eq!(p_inf.sensitivity_mag, 0.0);
+    assert_eq!(p_inf.complementary_sensitivity_mag, 1.0);
+
+    let p_nan = LoopGainPoint::from_complex(hz(100.0), Complex64::new(f64::NAN, 0.0));
+    assert!(to_db(p_nan.magnitude).is_nan());
+    assert!(p_nan.phase_deg.is_nan());
+    assert!(p_nan.sensitivity_mag.is_nan());
+    assert!(p_nan.complementary_sensitivity_mag.is_nan());
+
+    let p_inf_nan = LoopGainPoint::from_complex(hz(100.0), Complex64::new(f64::INFINITY, f64::NAN));
+    assert!(to_db(p_inf_nan.magnitude).is_nan());
+    assert!(p_inf_nan.sensitivity_mag.is_nan());
+    assert!(p_inf_nan.complementary_sensitivity_mag.is_nan());
+
+    // Transport delay on an infinite loop-gain extraction (sin(phase) == 0 at td = 0 and f*td = 1)
+    // must not yield Complex64(inf, NaN) or -inf dB magnitude.
+    let deck_inf = "\
+Eamp out 0 0 fb 1e20
+Vprobe fb out 0
+";
+    let nl_inf = NonlinearCircuit::new(parse(deck_inf).unwrap());
+    let ss_inf = nl_inf.small_signal(NewtonOptions::default()).unwrap();
+    for td in [sec(0.0), sec(1e-3), sec(2.5e-4)] {
+        let pts = ss_inf
+            .loop_gain(
+                &LoopProbeSpec::new("Vprobe").with_transport_delay(td),
+                [khz(1.0)],
+            )
+            .unwrap();
+        let pt = pts[0];
+        assert!(
+            !pt.loop_gain.re.is_nan() && !pt.loop_gain.im.is_nan(),
+            "infinite loop_gain with delay {td:?} must not produce NaN: {:?}",
+            pt.loop_gain
+        );
+        assert_eq!(to_db(pt.magnitude), f64::INFINITY);
+        assert_eq!(pt.sensitivity_mag, 0.0);
+        assert_eq!(pt.complementary_sensitivity_mag, 1.0);
+    }
+
+    // Regression #8a: LoopMarginLimits::satisfied_by accepts +inf dB GM, rejects -inf dB and NaN.
+    let pts_inf_gm = [
+        LoopGainPoint::from_complex(
+            hz(10.0),
+            Complex64::from_polar(10.0, (-80.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(1.0, (-120.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(hz(1000.0), Complex64::new(-1e-320, 0.0)),
+    ];
+    let mut margins = compute_stability_margins(&pts_inf_gm);
+    margins.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+    let limits = LoopMarginLimits::default();
+    assert!(
+        limits.satisfied_by(&margins),
+        "+inf dB gain margin must satisfy LoopMarginLimits"
+    );
+
+    margins.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
+    assert!(
+        !limits.satisfied_by(&margins),
+        "-inf dB gain margin must fail LoopMarginLimits"
+    );
+
+    margins.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::NAN));
+    assert!(
+        !limits.satisfied_by(&margins),
+        "NaN gain margin must fail LoopMarginLimits"
+    );
+}
