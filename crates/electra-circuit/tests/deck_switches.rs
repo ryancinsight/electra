@@ -145,7 +145,7 @@ fn wrong_switches_are_named() {
             Err(error) => error.to_string(),
             Ok(deck) => {
                 let point = deck.operating_point(NewtonOptions::default());
-                point.err().expect(cards).to_string()
+                point.map(|_| ()).expect_err(cards).to_string()
             }
         };
         let found = found.to_ascii_lowercase();

@@ -168,20 +168,18 @@ fn r7_17_dc_squid_symmetric_small_beta_l_integer_flux_quanta() {
     }
 }
 
-/// R7-18 (#365): `F`/`H` sensing an inductor must be rejected cleanly at parse/build time, while
-/// `F`/`H` sensing a voltage source placed *after* an inductor keeps the exact branch slot.
+/// R7-18 (#365): `F`/`H` sensing an inductor sees its current and no other branch, and `F`/`H`
+/// sensing a voltage source placed *after* an inductor keeps the exact branch slot.
 #[test]
-fn r7_18_f_h_inductor_sense_rejected_and_post_inductor_vsource_slot_preserved() {
-    let bad_f = "V1 in 0 5\nL1 in mid 1m\nR1 mid 0 10\nF1 out 0 L1 2\nR2 out 0 10\n.end\n";
-    assert!(
-        parse(bad_f).is_err(),
-        "CCCS (F) sensing inductor L1 must be rejected"
-    );
-    let bad_h = "V1 in 0 5\nL1 in mid 1m\nR1 mid 0 10\nH1 out 0 L1 10\nR2 out 0 10\n.end\n";
-    assert!(
-        parse(bad_h).is_err(),
-        "CCVS (H) sensing inductor L1 must be rejected"
-    );
+fn r7_18_f_h_sense_the_named_inductor_and_post_inductor_vsource_slot_preserved() {
+    for (card, want) in [("F1 out 0 L1 2", -10.), ("H1 out 0 L1 10", 5.)] {
+        let deck = format!("V1 in 0 5\nL1 in mid 1m\nR1 mid 0 10\n{card}\nR2 out 0 10\n.end\n");
+        let deck = parse_nonlinear(&deck).unwrap();
+        let dc = deck.operating_point(NewtonOptions::default()).unwrap();
+        // The inductor carries 0.5 A.
+        let found = owned_voltage(&dc, "out");
+        assert!((found - want).abs() < 1e-6, "{card}: {found}");
+    }
 
     // Valid: L1 appears BEFORE Vsense, and F1 senses Vsense!
     let good = "\
