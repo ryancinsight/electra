@@ -1,0 +1,1162 @@
+//! Pure-Rust HICUM/L2 v2.40 compact bipolar transistor model (`LEVEL=8`, `#273`).
+//!
+//! Implements the HICUM/L2 v2.40 (High-Current Model) physics with zero `unsafe` code and zero
+//! external dependencies:
+//! - Collapsible internal nodes `ci, bp, bi, ei, si` (keeping temperature-modulated extrinsic
+//!   resistances `RCX`/`RBX`/`RE`/`RSU` internal when self-heating `RTH > 0` is active, and
+//!   opening constant isothermal leads when `RTH == 0`).
+//! - 3-terminal `[C, B, E]` (implicit substrate grounded), 4-terminal `[C, B, E, S]`, and
+//!   5-terminal electro-thermal `[C, B, E, S, T]` configurations (with `GMIN` shunting on `[T, 0]`
+//!   when `RTH == 0`).
+//! - Generalized Integral Charge Control Relation (GICCR) transfer current `I_T = i_Tf - i_Tr`
+//!   distinguishing GICCR-weighted hole charge `Q_pT` (`HJEI`, `HJCI`, `HF0`, `HFE`) from
+//!   unweighted hole charge `Q_p` (modulating internal base resistance `R_bi`).
+//! - Smooth Kirk critical current `I_ck(V_cei)` (`RCI0`, `VLIM`, `VCES`, `VPT`, `AHC`, `THCS`)
+//!   with exact self-consistent scalar Newton solve for `i_Tf` and exact Implicit Function Theorem
+//!   differentiation in [`Dual<6>`].
+//! - Internal and perimeter B-E and B-C diodes (`IBEIS`/`IREIS`, `IBEPS`/`IREPS`, `IBCIS`,
+//!   `IBCXS`), weak avalanche (`FAVL`, `QAVL`), parasitic substrate transistor (`ITSF`, `MSF`),
+//!   collector-substrate diode (`ISCS`, `MSC`), smooth `C^∞` depletion + diffusion + overlap
+//!   charges, and electro-thermal self-heating (`RTH`, `CTH`).
+//!
+//! Reference: M. Schröter and A. Chakravorty, *Compact Hierarchical Bipolar Transistor Modeling
+//! with HICUM*, World Scientific (2010); HICUM/L2 v2.40 Documentation.
+
+use super::compact::{CompactModelPlugin, DynCompactCharge, DynCompactLoad, PluginNoiseSource};
+use super::dual::Dual;
+use super::{Polarity, ThermodynamicTemperature, not_negative, positive};
+use crate::ElectricalImpedance;
+
+type Dual6 = Dual<6>;
+
+const K_B: f64 = 1.380_649e-23;
+const Q_E: f64 = 1.602_176_634e-19;
+const EXP_MAX: f64 = 40.0;
+
+/// Parameters of a HICUM/L2 v2.40 bipolar transistor (`LEVEL=8`) at reference temperature `TNOM`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HicumL2Spec {
+    /// NPN (`Polarity::N`) or PNP (`Polarity::P`).
+    pub polarity: Polarity,
+    /// Number of external caller terminals (`3`, `4`, or `5` for `[C, B, E, [S, [T]]]`).
+    pub external_terminals: usize,
+    /// Device area/parallel scale factor (`AREA * M > 0`).
+    pub scale: f64,
+    /// Reference temperature `TNOM` (`K`, default `300.15`).
+    pub tnom: ThermodynamicTemperature,
+    /// GICCR constant `C10` (`A·C`, default `2.0e-30`).
+    pub c10: f64,
+    /// Zero-bias hole charge `QP0` (`C`, default `2.0e-14`).
+    pub qp0: f64,
+    /// Forward transfer ideality factor `MCF` (default `1.0`).
+    pub mcf: f64,
+    /// B-E depletion charge GICCR weight `HJEI` (default `1.0`).
+    pub hjei: f64,
+    /// B-C depletion charge GICCR weight `HJCI` (default `1.0`).
+    pub hjci: f64,
+    /// Low-current minority charge GICCR weight `HF0` (default `1.0`).
+    pub hf0: f64,
+    /// High-current emitter minority charge GICCR weight `HFE` (default `1.0`).
+    pub hfe: f64,
+    /// High-current collector minority charge GICCR weight `HFC` (default `1.0`).
+    pub hfc: f64,
+    /// Low-current forward transit time `T0` (`s`, default `5.0e-12`).
+    pub t0: f64,
+    /// High-current storage transit time `THCS` (`s`, default `0.0`).
+    pub thcs: f64,
+    /// Smoothing factor for Kirk width `AHC` (default `0.1`).
+    pub ahc: f64,
+    /// Reverse transit time `TR` (`s`, default `0.0`).
+    pub tr: f64,
+    /// Internal collector resistance at low field `RCI0` (`Ω`, default `150.0`).
+    pub rci0: f64,
+    /// Collector velocity saturation voltage `VLIM` (`V`, default `0.5`).
+    pub vlim: f64,
+    /// Internal collector-emitter saturation voltage `VCES` (`V`, default `0.1`).
+    pub vces: f64,
+    /// Collector punch-through voltage `VPT` (`V`, `0.0` = disabled).
+    pub vpt: f64,
+    /// Internal B-E saturation current `IBEIS` (`A`, default `1.0e-18`).
+    pub ibeis: f64,
+    /// Internal B-E ideality factor `MBEI` (default `1.0`).
+    pub mbei: f64,
+    /// Internal B-E recombination current `IREIS` (`A`, default `0.0`).
+    pub ireis: f64,
+    /// Internal B-E recombination ideality `MREI` (default `2.0`).
+    pub mrei: f64,
+    /// Perimeter B-E saturation current `IBEPS` (`A`, default `0.0`).
+    pub ibeps: f64,
+    /// Perimeter B-E ideality factor `MBEP` (default `1.0`).
+    pub mbep: f64,
+    /// Perimeter B-E recombination current `IREPS` (`A`, default `0.0`).
+    pub ireps: f64,
+    /// Perimeter B-E recombination ideality `MREP` (default `2.0`).
+    pub mrep: f64,
+    /// Internal B-C saturation current `IBCIS` (`A`, default `1.0e-16`).
+    pub ibcis: f64,
+    /// Internal B-C ideality factor `MBCI` (default `1.0`).
+    pub mbci: f64,
+    /// External B-C saturation current `IBCXS` (`A`, default `0.0`).
+    pub ibcxs: f64,
+    /// External B-C ideality factor `MBCX` (default `1.0`).
+    pub mbcx: f64,
+    /// Weak avalanche prefactor `FAVL` (`V^-1`, default `0.0`).
+    pub favl: f64,
+    /// Weak avalanche charge parameter `QAVL` (`C`, default `0.0`).
+    pub qavl: f64,
+    /// Parasitic substrate transistor transfer current `ITSF` (`A`, default `0.0`).
+    pub itsf: f64,
+    /// Parasitic substrate transistor ideality `MSF` (default `1.0`).
+    pub msf: f64,
+    /// Collector-substrate diode saturation current `ISCS` (`A`, default `0.0`).
+    pub iscs: f64,
+    /// Collector-substrate diode ideality `MSC` (default `1.0`).
+    pub msc: f64,
+    /// Zero-bias internal base resistance `RBI0` (`Ω`, default `0.0`).
+    pub rbi0: f64,
+    /// External base resistance `RBX` (`Ω`, default `0.0`).
+    pub rbx: f64,
+    /// External collector resistance `RCX` (`Ω`, default `0.0`).
+    pub rcx: f64,
+    /// Emitter series resistance `RE` (`Ω`, default `0.0`).
+    pub re: f64,
+    /// Substrate series resistance `RSU` (`Ω`, default `0.0`).
+    pub rsu: f64,
+    /// Zero-bias internal B-E depletion capacitance `CJEI0` (`F`, default `1.0e-15`).
+    pub cjei0: f64,
+    /// Internal B-E built-in voltage `VDEI` (`V`, default `0.9`).
+    pub vdei: f64,
+    /// Internal B-E grading coefficient `ZEI` (default `0.5`).
+    pub zei: f64,
+    /// Internal B-E max capacitance ratio `AJEI` (default `2.5`).
+    pub ajei: f64,
+    /// Zero-bias perimeter B-E depletion capacitance `CJEP0` (`F`, default `0.0`).
+    pub cjep0: f64,
+    /// Perimeter B-E built-in voltage `VDEP` (`V`, default `0.9`).
+    pub vdep: f64,
+    /// Perimeter B-E grading coefficient `ZEP` (default `0.5`).
+    pub zep: f64,
+    /// Perimeter B-E max capacitance ratio `AJEP` (default `2.5`).
+    pub ajep: f64,
+    /// Zero-bias internal B-C depletion capacitance `CJCI0` (`F`, default `1.0e-15`).
+    pub cjci0: f64,
+    /// Internal B-C built-in voltage `VDCI` (`V`, default `0.7`).
+    pub vdci: f64,
+    /// Internal B-C grading coefficient `ZCI` (default `0.333`).
+    pub zci: f64,
+    /// Internal B-C punch-through voltage `VPTCI` (`V`, default `100.0`).
+    pub vptci: f64,
+    /// Zero-bias external B-C depletion capacitance `CJCX0` (`F`, default `0.0`).
+    pub cjcx0: f64,
+    /// External B-C built-in voltage `VDCX` (`V`, default `0.7`).
+    pub vdcx: f64,
+    /// External B-C grading coefficient `ZCX` (default `0.333`).
+    pub zcx: f64,
+    /// External B-C punch-through voltage `VPTCX` (`V`, default `100.0`).
+    pub vptcx: f64,
+    /// Zero-bias collector-substrate depletion capacitance `CJS0` (`F`, default `0.0`).
+    pub cjs0: f64,
+    /// Collector-substrate built-in voltage `VDS` (`V`, default `0.6`).
+    pub vds: f64,
+    /// Collector-substrate grading coefficient `ZS` (default `0.5`).
+    pub zs: f64,
+    /// Collector-substrate punch-through voltage `VPTS` (`V`, default `100.0`).
+    pub vpts: f64,
+    /// Parasitic B-E capacitance `CBEPAR` (`F`, default `0.0`).
+    pub cbepar: f64,
+    /// Parasitic B-C capacitance `CBCPAR` (`F`, default `0.0`).
+    pub cbcpar: f64,
+    /// Thermal resistance `RTH` (`K/W`, `0.0` = isothermal).
+    pub rth: f64,
+    /// Thermal capacitance `CTH` (`J/K`, default `0.0`).
+    pub cth: f64,
+    /// Bandgap voltage `VGB` (`V`, default `1.17`).
+    pub vgb: f64,
+    /// Transfer current temperature exponent `ZETACT` (default `3.0`).
+    pub zetact: f64,
+    /// Base diode temperature exponent `ZETABET` (default `3.5`).
+    pub zetabet: f64,
+    /// Epilayer resistance temperature exponent `ZETACI` (default `0.0`).
+    pub zetaci: f64,
+    /// Base resistance temperature exponent `ZETARBI` (default `0.0`).
+    pub zetarbi: f64,
+    /// Extrinsic base resistance temperature exponent `ZETARBX` (default `0.0`).
+    pub zetarbx: f64,
+    /// Extrinsic collector resistance temperature exponent `ZETARCX` (default `0.0`).
+    pub zetarcx: f64,
+    /// Emitter resistance temperature exponent `ZETARE` (default `0.0`).
+    pub zetare: f64,
+    /// Flicker noise coefficient `KF` (default `0.0`).
+    pub kf: f64,
+    /// Flicker noise current exponent `AF` (default `2.0`).
+    pub af: f64,
+}
+
+impl HicumL2Spec {
+    /// Default HICUM/L2 v2.40 parameters for the given polarity and terminal count (`3..=5`).
+    #[must_use]
+    pub fn default_for(polarity: Polarity, external_terminals: usize) -> Self {
+        Self {
+            polarity,
+            external_terminals,
+            scale: 1.0,
+            tnom: ThermodynamicTemperature::from_base(300.15),
+            c10: 2.0e-30,
+            qp0: 2.0e-14,
+            mcf: 1.0,
+            hjei: 1.0,
+            hjci: 1.0,
+            hf0: 1.0,
+            hfe: 1.0,
+            hfc: 1.0,
+            t0: 5.0e-12,
+            thcs: 0.0,
+            ahc: 0.1,
+            tr: 0.0,
+            rci0: 150.0,
+            vlim: 0.5,
+            vces: 0.1,
+            vpt: 0.0,
+            ibeis: 1.0e-18,
+            mbei: 1.0,
+            ireis: 0.0,
+            mrei: 2.0,
+            ibeps: 0.0,
+            mbep: 1.0,
+            ireps: 0.0,
+            mrep: 2.0,
+            ibcis: 1.0e-16,
+            mbci: 1.0,
+            ibcxs: 0.0,
+            mbcx: 1.0,
+            favl: 0.0,
+            qavl: 0.0,
+            itsf: 0.0,
+            msf: 1.0,
+            iscs: 0.0,
+            msc: 1.0,
+            rbi0: 0.0,
+            rbx: 0.0,
+            rcx: 0.0,
+            re: 0.0,
+            rsu: 0.0,
+            cjei0: 1.0e-15,
+            vdei: 0.9,
+            zei: 0.5,
+            ajei: 2.5,
+            cjep0: 0.0,
+            vdep: 0.9,
+            zep: 0.5,
+            ajep: 2.5,
+            cjci0: 1.0e-15,
+            vdci: 0.7,
+            zci: 0.333,
+            vptci: 100.0,
+            cjcx0: 0.0,
+            vdcx: 0.7,
+            zcx: 0.333,
+            vptcx: 100.0,
+            cjs0: 0.0,
+            vds: 0.6,
+            zs: 0.5,
+            vpts: 100.0,
+            cbepar: 0.0,
+            cbcpar: 0.0,
+            rth: 0.0,
+            cth: 0.0,
+            vgb: 1.17,
+            zetact: 3.0,
+            zetabet: 3.5,
+            zetaci: 0.0,
+            zetarbi: 0.0,
+            zetarbx: 0.0,
+            zetarcx: 0.0,
+            zetare: 0.0,
+            kf: 0.0,
+            af: 2.0,
+        }
+    }
+}
+
+impl Default for HicumL2Spec {
+    fn default() -> Self {
+        Self::default_for(Polarity::N, 4)
+    }
+}
+
+/// Prepared pure-Rust HICUM/L2 v2.40 bipolar transistor implementing [`CompactModelPlugin`].
+#[derive(Clone, Debug)]
+pub struct HicumL2 {
+    spec: HicumL2Spec,
+    t_amb: f64,
+    t_nom: f64,
+    sign: f64,
+    self_heating: bool,
+    use_gnd: bool,
+    total: usize,
+    internal_names: Vec<&'static str>,
+    idx_c: usize,
+    idx_b: usize,
+    idx_e: usize,
+    idx_s: usize,
+    idx_ci: usize,
+    idx_bp: usize,
+    idx_bi: usize,
+    idx_ei: usize,
+    idx_si: usize,
+    idx_dt: Option<usize>,
+    idx_gnd: Option<usize>,
+    leads: Vec<(usize, &'static str, ElectricalImpedance)>,
+    paths: Vec<[usize; 2]>,
+    junctions: Vec<[usize; 2]>,
+    stores: Vec<[usize; 2]>,
+}
+
+impl HicumL2 {
+    /// Construct a HICUM/L2 v2.40 instance at ambient `temperature`. Returns `None` if any
+    /// parameter is invalid or out of physical range.
+    #[must_use]
+    pub fn new(spec: &HicumL2Spec, temperature: ThermodynamicTemperature) -> Option<Self> {
+        let t_amb = temperature.into_base();
+        let t_nom = spec.tnom.into_base();
+        if !((3..=5).contains(&spec.external_terminals)
+            && positive(t_amb)
+            && positive(t_nom)
+            && positive(spec.scale)
+            && positive(spec.c10)
+            && positive(spec.qp0)
+            && positive(spec.mcf)
+            && positive(spec.rci0)
+            && positive(spec.vlim)
+            && positive(spec.ahc)
+            && positive(spec.mbei)
+            && positive(spec.mrei)
+            && positive(spec.mbep)
+            && positive(spec.mrep)
+            && positive(spec.mbci)
+            && positive(spec.mbcx)
+            && positive(spec.msf)
+            && positive(spec.msc)
+            && positive(spec.vdei)
+            && positive(spec.vdep)
+            && positive(spec.vdci)
+            && positive(spec.vdcx)
+            && positive(spec.vds)
+            && spec.zei < 0.99
+            && spec.zep < 0.99
+            && spec.zci < 0.99
+            && spec.zcx < 0.99
+            && spec.zs < 0.99
+            && spec.ajei > 1.0
+            && spec.ajep > 1.0
+            && not_negative(spec.t0)
+            && not_negative(spec.thcs)
+            && not_negative(spec.tr)
+            && not_negative(spec.vpt)
+            && not_negative(spec.ibeis)
+            && not_negative(spec.ireis)
+            && not_negative(spec.ibeps)
+            && not_negative(spec.ireps)
+            && not_negative(spec.ibcis)
+            && not_negative(spec.ibcxs)
+            && not_negative(spec.favl)
+            && not_negative(spec.qavl)
+            && not_negative(spec.itsf)
+            && not_negative(spec.iscs)
+            && not_negative(spec.rbi0)
+            && not_negative(spec.rbx)
+            && not_negative(spec.rcx)
+            && not_negative(spec.re)
+            && not_negative(spec.rsu)
+            && not_negative(spec.cjei0)
+            && not_negative(spec.cjep0)
+            && not_negative(spec.cjci0)
+            && not_negative(spec.cjcx0)
+            && not_negative(spec.cjs0)
+            && not_negative(spec.cbepar)
+            && not_negative(spec.cbcpar)
+            && not_negative(spec.rth)
+            && not_negative(spec.cth)
+            && not_negative(spec.kf)
+            && spec.af.is_finite())
+        {
+            return None;
+        }
+
+        let self_heating = spec.rth > 0.0;
+        let has_ext_s = spec.external_terminals >= 4;
+        let has_ext_t = spec.external_terminals == 5;
+        let use_gnd = !has_ext_s || has_ext_t || self_heating;
+
+        let mut internal_names: Vec<&'static str> = Vec::new();
+        let mut next_node = spec.external_terminals;
+        let mut alloc_internal = |name: &'static str| -> usize {
+            internal_names.push(name);
+            let idx = next_node;
+            next_node += 1;
+            idx
+        };
+
+        let idx_c = 0usize;
+        let idx_b = 1usize;
+        let idx_e = 2usize;
+
+        let r_ratio = |exp: f64| (t_amb / t_nom).powf(exp);
+        let mut leads = Vec::new();
+
+        let idx_ci = if spec.rcx > 0.0 {
+            if self_heating {
+                alloc_internal("ci")
+            } else {
+                leads.push((
+                    idx_c,
+                    "rcx",
+                    ElectricalImpedance::from_base(spec.rcx * r_ratio(spec.zetarcx) / spec.scale),
+                ));
+                idx_c
+            }
+        } else {
+            idx_c
+        };
+        let idx_bp = if spec.rbx > 0.0 {
+            if self_heating {
+                alloc_internal("bp")
+            } else {
+                leads.push((
+                    idx_b,
+                    "rbx",
+                    ElectricalImpedance::from_base(spec.rbx * r_ratio(spec.zetarbx) / spec.scale),
+                ));
+                idx_b
+            }
+        } else {
+            idx_b
+        };
+        let idx_bi = if spec.rbi0 > 0.0 {
+            alloc_internal("bi")
+        } else {
+            idx_bp
+        };
+        let idx_ei = if spec.re > 0.0 {
+            if self_heating {
+                alloc_internal("ei")
+            } else {
+                leads.push((
+                    idx_e,
+                    "re",
+                    ElectricalImpedance::from_base(spec.re * r_ratio(spec.zetare) / spec.scale),
+                ));
+                idx_e
+            }
+        } else {
+            idx_e
+        };
+        let idx_si_internal = if has_ext_s && spec.rsu > 0.0 && self_heating {
+            Some(alloc_internal("si"))
+        } else {
+            None
+        };
+        let idx_dt_internal = if self_heating && !has_ext_t {
+            Some(alloc_internal("dt"))
+        } else {
+            None
+        };
+
+        let idx_gnd = if use_gnd {
+            let g = next_node;
+            next_node += 1;
+            Some(g)
+        } else {
+            None
+        };
+        let total = next_node;
+
+        let idx_s = if has_ext_s { 3usize } else { idx_gnd.unwrap() };
+        let idx_si = if has_ext_s && spec.rsu > 0.0 {
+            if let Some(si) = idx_si_internal {
+                si
+            } else {
+                leads.push((
+                    idx_s,
+                    "rsu",
+                    ElectricalImpedance::from_base(spec.rsu / spec.scale),
+                ));
+                idx_s
+            }
+        } else {
+            idx_s
+        };
+        let idx_dt = if has_ext_t {
+            Some(4usize)
+        } else {
+            idx_dt_internal
+        };
+
+        let mut paths = Vec::new();
+        let push_pair = |vec: &mut Vec<[usize; 2]>, a: usize, b: usize| {
+            if a != b && !vec.contains(&[a, b]) && !vec.contains(&[b, a]) {
+                vec.push([a, b]);
+            }
+        };
+        push_pair(&mut paths, idx_c, idx_ci);
+        push_pair(&mut paths, idx_b, idx_bp);
+        push_pair(&mut paths, idx_bp, idx_bi);
+        push_pair(&mut paths, idx_e, idx_ei);
+        push_pair(&mut paths, idx_s, idx_si);
+        push_pair(&mut paths, idx_ci, idx_ei);
+        push_pair(&mut paths, idx_bi, idx_ei);
+        push_pair(&mut paths, idx_bp, idx_ei);
+        push_pair(&mut paths, idx_bi, idx_ci);
+        push_pair(&mut paths, idx_bp, idx_ci);
+        push_pair(&mut paths, idx_bp, idx_si);
+        push_pair(&mut paths, idx_si, idx_ci);
+
+        let mut junctions = Vec::new();
+        push_pair(&mut junctions, idx_bi, idx_ei);
+        push_pair(&mut junctions, idx_bi, idx_ci);
+        push_pair(&mut junctions, idx_si, idx_ci);
+
+        if let (Some(dt), Some(gnd)) = (idx_dt, idx_gnd) {
+            push_pair(&mut paths, dt, gnd);
+            if !self_heating {
+                push_pair(&mut junctions, dt, gnd);
+            }
+        }
+
+        let stores = DynCompactCharge::star_stores(total);
+
+        Some(Self {
+            spec: *spec,
+            t_amb,
+            t_nom,
+            sign: spec.polarity.sign(),
+            self_heating,
+            use_gnd,
+            total,
+            internal_names,
+            idx_c,
+            idx_b,
+            idx_e,
+            idx_s,
+            idx_ci,
+            idx_bp,
+            idx_bi,
+            idx_ei,
+            idx_si,
+            idx_dt,
+            idx_gnd,
+            leads,
+            paths,
+            junctions,
+            stores,
+        })
+    }
+
+    /// Evaluate HICUM/L2 core in `Dual<6>` over `[0=ci, 1=bp, 2=bi, 3=ei, 4=si, 5=dt]`.
+    fn eval_core(
+        &self,
+        volts: &[f64],
+        load_out: Option<&mut DynCompactLoad>,
+        charge_out: Option<&mut DynCompactCharge>,
+    ) -> Option<()> {
+        let m = self.total;
+        if volts.len() != m {
+            return None;
+        }
+        let core_nodes = [
+            self.idx_ci,
+            self.idx_bp,
+            self.idx_bi,
+            self.idx_ei,
+            self.idx_si,
+            self.idx_dt.unwrap_or(0),
+        ];
+
+        let s = self.sign;
+        let v_ci = Dual6::var(s * volts[self.idx_ci], 0);
+        let v_bp = Dual6::var(s * volts[self.idx_bp], 1);
+        let v_bi = Dual6::var(s * volts[self.idx_bi], 2);
+        let v_ei = Dual6::var(s * volts[self.idx_ei], 3);
+        let v_si = Dual6::var(s * volts[self.idx_si], 4);
+
+        let dt = if self.self_heating {
+            let raw_dt = Dual6::var(volts[self.idx_dt.unwrap()], 5);
+            let min_dt = 50.0 - self.t_amb;
+            let max_dt = 1000.0 - self.t_amb;
+            if raw_dt.v < min_dt {
+                Dual6::constant(min_dt)
+            } else if raw_dt.v > max_dt {
+                Dual6::constant(max_dt)
+            } else {
+                raw_dt
+            }
+        } else {
+            Dual6::constant(0.0)
+        };
+
+        let t_k = dt + self.t_amb;
+        let rt = t_k / self.t_nom;
+        let vt = t_k * (K_B / Q_E);
+        let vt_nom = self.t_nom * (K_B / Q_E);
+        let sp = &self.spec;
+        let area = sp.scale;
+
+        let temp_exp = |vgap: f64, zeta: f64| -> Dual6 {
+            let arg = (Dual6::constant(1.0) - rt.recip()) * (vgap / vt_nom);
+            rt.powf(zeta) * arg.exp_clamped(EXP_MAX)
+        };
+
+        let c10_t = temp_exp(sp.vgb, sp.zetact) * (sp.c10 * area * area);
+        let qp0_t = Dual6::constant(sp.qp0 * area);
+        let rci0_t = rt.powf(sp.zetaci) * (sp.rci0 / area);
+        let rbi0_t = rt.powf(sp.zetarbi) * (sp.rbi0 / area);
+
+        let ibeis_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibeis * area);
+        let ireis_t = temp_exp(0.5 * sp.vgb, 0.5 * sp.zetabet) * (sp.ireis * area);
+        let ibeps_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibeps * area);
+        let ireps_t = temp_exp(0.5 * sp.vgb, 0.5 * sp.zetabet) * (sp.ireps * area);
+        let ibcis_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibcis * area);
+        let ibcxs_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibcxs * area);
+        let itsf_t = temp_exp(sp.vgb, sp.zetact) * (sp.itsf * area);
+        let iscs_t = temp_exp(sp.vgb, sp.zetabet) * (sp.iscs * area);
+
+        // Internal junction voltages.
+        let vbiei = v_bi - v_ei;
+        let vbpei = v_bp - v_ei;
+        let vbici = v_bi - v_ci;
+        let vbpci = v_bp - v_ci;
+        let vcei = v_ci - v_ei;
+        let vsici = v_si - v_ci;
+
+        // Smooth C^∞ HICUM depletion charges.
+        let qjei = hicum_depletion(vbiei, sp.cjei0 * area, sp.vdei, sp.zei, sp.ajei, 0.0);
+        let qjep = hicum_depletion(vbpei, sp.cjep0 * area, sp.vdep, sp.zep, sp.ajep, 0.0);
+        let qjci = hicum_depletion(vbici, sp.cjci0 * area, sp.vdci, sp.zci, 2.5, sp.vptci);
+        let qjcx = hicum_depletion(vbpci, sp.cjcx0 * area, sp.vdcx, sp.zcx, 2.5, sp.vptcx);
+        let qjs = hicum_depletion(vsici, sp.cjs0 * area, sp.vds, sp.zs, 2.5, sp.vpts);
+
+        // Kirk critical current I_ck(Vcei).
+        let x_vce = (vcei - sp.vces) / vt - 1.0;
+        let vceff = vt * ((x_vce + (x_vce * x_vce + 1.921_812).sqrt()) * 0.5 + 1.0);
+        let mut ick = (vceff / rci0_t)
+            / (Dual6::constant(1.0) + (vceff / sp.vlim) * (vceff / sp.vlim)).sqrt();
+        if sp.vpt > 0.0 {
+            let pt_fac =
+                Dual6::constant(1.0) + (vceff + (vceff * vceff + sp.ahc).sqrt()) / (2.0 * sp.vpt);
+            ick = ick * pt_fac;
+        }
+
+        // Low-current unweighted Q_p and GICCR-weighted Q_pT (smooth positive floor 0.05 * Q_p0).
+        let qp_floor = sp.qp0 * area * 0.05;
+        let qp_low = (qp0_t + qjei + qjci - qp_floor).smooth_pos(qp_floor) + qp_floor;
+        let qpt_low =
+            (qp0_t + qjei * sp.hjei + qjci * sp.hjci - qp_floor).smooth_pos(qp_floor) + qp_floor;
+
+        // Forward/reverse exponential drives for GICCR.
+        let rhs_f = c10_t * (vbiei / (vt * sp.mcf)).exp_clamped(EXP_MAX);
+        let rhs_r = c10_t * (vbici / (vt * sp.mcf)).exp_clamped(EXP_MAX);
+        let itr_est = rhs_r / qpt_low;
+        let qr_est = itr_est * sp.tr;
+
+        // Helper for Kirk normalized injection width w(i_tf, ick) and weighted/unweighted minority charges.
+        let ahc = sp.ahc;
+        let denom_w = 1.0 + (1.0 + ahc).sqrt();
+        let eval_qf_scalar = |itf: f64, ick_v: f64| -> (f64, f64, f64, f64) {
+            let qf_low = sp.t0 * itf;
+            let dqf_low = sp.t0;
+            if sp.thcs > 0.0 {
+                let x = (itf - ick_v) / ick_v;
+                let r = (x * x + ahc).sqrt();
+                let w = (x + r) / denom_w;
+                let dw_di = (1.0 + x / r) / (denom_w * ick_v);
+                let qf_hc = sp.thcs * itf * w * w;
+                let dqf_hc = sp.thcs * (w * w + 2.0 * itf * w * dw_di);
+                (
+                    qf_low + qf_hc,
+                    dqf_low + dqf_hc,
+                    sp.hf0 * qf_low + sp.hfe * qf_hc,
+                    sp.hf0 * dqf_low + sp.hfe * dqf_hc,
+                )
+            } else {
+                (qf_low, dqf_low, sp.hf0 * qf_low, sp.hf0 * dqf_low)
+            }
+        };
+
+        // Self-consistent scalar Newton solve for i_Tf > 0 satisfying:
+        //   F(i_Tf) = i_Tf * (Q_pT_low + Q_fT(i_Tf, I_ck) + Q_r_est) - rhs_f = 0.
+        let qpt0_v = qpt_low.v + qr_est.v;
+        let tau_lin = sp.hf0 * sp.t0;
+        let mut itf_v = if tau_lin > 0.0 {
+            2.0 * rhs_f.v / (qpt0_v + (qpt0_v * qpt0_v + 4.0 * tau_lin * rhs_f.v).sqrt())
+        } else {
+            rhs_f.v / qpt0_v
+        };
+        for _ in 0..16 {
+            let (_, _, qft_v, dqft_di) = eval_qf_scalar(itf_v, ick.v);
+            let qpt_v = qpt0_v + qft_v;
+            let f_val = itf_v * qpt_v - rhs_f.v;
+            let df_di_iter = qpt_v + itf_v * dqft_di;
+            let step = f_val / df_di_iter;
+            itf_v = (itf_v - step).max(0.0);
+            if step.abs() <= 1.0e-14 * itf_v.max(1.0e-30) {
+                break;
+            }
+        }
+        // Final df_di at converged root and exact Implicit Function Theorem lift to Dual<6>.
+        let (_, _, _, dqft_di_final) = eval_qf_scalar(itf_v, ick.v);
+        let qft_at_fixed_itf = {
+            let qf_low = Dual6::constant(sp.t0 * itf_v);
+            if sp.thcs > 0.0 {
+                let x = (Dual6::constant(itf_v) - ick) / ick;
+                let w = (x + (x * x + ahc).sqrt()) / denom_w;
+                let qf_hc = w * w * (sp.thcs * itf_v);
+                qf_low * sp.hf0 + qf_hc * sp.hfe
+            } else {
+                qf_low * sp.hf0
+            }
+        };
+        let qpt_fixed = qpt_low + qr_est + qft_at_fixed_itf;
+        let f_dual = qpt_fixed * itf_v - rhs_f;
+        let df_di = qpt_fixed.v + itf_v * dqft_di_final;
+        let itf = Dual6 {
+            v: itf_v,
+            d: f_dual.d.map(|x| -x / df_di),
+        };
+
+        // Compute final dual Q_f, Q_fT, Q_pT, Q_p, i_Tr, Q_r, I_T.
+        let qf_low_d = itf * sp.t0;
+        let qf_hc_d = if sp.thcs > 0.0 {
+            let x = (itf - ick) / ick;
+            let w = (x + (x * x + ahc).sqrt()) / denom_w;
+            itf * w * w * sp.thcs
+        } else {
+            Dual6::constant(0.0)
+        };
+        let qf = qf_low_d + qf_hc_d;
+        let qft = qf_low_d * sp.hf0 + qf_hc_d * sp.hfe;
+        let qpt = qpt_low + qft + qr_est;
+        let itr = rhs_r / qpt;
+        let qr = itr * sp.tr;
+        let qp = qp_low + qf + qr;
+        let i_t = itf - itr;
+
+        // Internal & perimeter B-E and B-C diodes.
+        let i_bei = ibeis_t * (vbiei / (vt * sp.mbei)).exp_m1_clamped(EXP_MAX)
+            + ireis_t * (vbiei / (vt * sp.mrei)).exp_m1_clamped(EXP_MAX);
+        let i_bep = ibeps_t * (vbpei / (vt * sp.mbep)).exp_m1_clamped(EXP_MAX)
+            + ireps_t * (vbpei / (vt * sp.mrep)).exp_m1_clamped(EXP_MAX);
+        let i_bci = ibcis_t * (vbici / (vt * sp.mbci)).exp_m1_clamped(EXP_MAX);
+        let i_bcx = ibcxs_t * (vbpci / (vt * sp.mbcx)).exp_m1_clamped(EXP_MAX);
+
+        // Weak avalanche I_avl (flows ci -> bi when FAVL > 0, QAVL > 0, Vbici < VDCI).
+        let i_avl =
+            if sp.favl > 0.0 && sp.qavl > 0.0 && sp.cjci0 > 0.0 && vbici.v < sp.vdci - 1.0e-6 {
+                let v_avl = Dual6::constant(sp.vdci) - vbici;
+                let q_avl_arg = Dual6::constant(-sp.qavl / (sp.cjci0 * area)) / v_avl;
+                let k_avl = v_avl * q_avl_arg.exp_clamped(EXP_MAX) * sp.favl;
+                itf * k_avl
+            } else {
+                Dual6::constant(0.0)
+            };
+
+        // Substrate transistor (bp -> si) and collector-substrate diode (si -> ci).
+        let i_ts = itsf_t
+            * ((vbpci / (vt * sp.msf)).exp_m1_clamped(EXP_MAX)
+                - (vsici / (vt * sp.msf)).exp_m1_clamped(EXP_MAX));
+        let i_sc = iscs_t * (vsici / (vt * sp.msc)).exp_m1_clamped(EXP_MAX);
+
+        // Internal base resistance R_bi modulated by unweighted hole charge Q_p.
+        let i_rbi = if sp.rbi0 > 0.0 {
+            let rbi = rbi0_t * (qp0_t / qp);
+            (v_bp - v_bi) / rbi
+        } else {
+            Dual6::constant(0.0)
+        };
+
+        if let Some(out) = load_out {
+            out.reset(m);
+            let mut stamp_branch = |na: usize, nb: usize, cur: Dual6| {
+                if na == nb {
+                    return;
+                }
+                let i_signed = s * cur.v;
+                out.currents[na] += i_signed;
+                out.currents[nb] -= i_signed;
+                for (k, &col) in core_nodes.iter().enumerate() {
+                    let g = cur.d[k];
+                    if g != 0.0 {
+                        let jac = if k == 5 { s * g } else { g };
+                        out.jacobian[na * m + col] += jac;
+                        out.jacobian[nb * m + col] -= jac;
+                    }
+                }
+            };
+
+            stamp_branch(self.idx_ci, self.idx_ei, i_t);
+            stamp_branch(self.idx_bi, self.idx_ei, i_bei);
+            stamp_branch(self.idx_bp, self.idx_ei, i_bep);
+            stamp_branch(self.idx_bi, self.idx_ci, i_bci - i_avl);
+            stamp_branch(self.idx_bp, self.idx_ci, i_bcx);
+            stamp_branch(self.idx_bp, self.idx_si, i_ts);
+            stamp_branch(self.idx_si, self.idx_ci, i_sc);
+            stamp_branch(self.idx_bp, self.idx_bi, i_rbi);
+
+            // Extrinsic temperature-modulated resistors + self-heating power when RTH > 0.
+            let mut p_ext_val = 0.0;
+            let mut p_ext_d = [0.0_f64; 6];
+            let mut p_ext_outer: Vec<(usize, f64)> = Vec::new();
+            if self.self_heating {
+                for (outer, inner, inner_k, r0, exp) in [
+                    (self.idx_c, self.idx_ci, 0usize, sp.rcx, sp.zetarcx),
+                    (self.idx_b, self.idx_bp, 1usize, sp.rbx, sp.zetarbx),
+                    (self.idx_e, self.idx_ei, 3usize, sp.re, sp.zetare),
+                    (self.idx_s, self.idx_si, 4usize, sp.rsu, 0.0),
+                ] {
+                    if r0 > 0.0 && outer != inner {
+                        let g_d = rt.powf(-exp) * (area / r0);
+                        let dv = volts[outer] - volts[inner];
+                        let i_r = g_d.v * dv;
+                        let di_ddt = g_d.d[5] * dv;
+                        out.currents[outer] += i_r;
+                        out.currents[inner] -= i_r;
+                        out.jacobian[outer * m + outer] += g_d.v;
+                        out.jacobian[outer * m + inner] -= g_d.v;
+                        out.jacobian[inner * m + outer] -= g_d.v;
+                        out.jacobian[inner * m + inner] += g_d.v;
+                        let dt_node = self.idx_dt.unwrap();
+                        out.jacobian[outer * m + dt_node] += di_ddt;
+                        out.jacobian[inner * m + dt_node] -= di_ddt;
+
+                        p_ext_val += g_d.v * dv * dv;
+                        let dp_dout = 2.0 * g_d.v * dv;
+                        p_ext_outer.push((outer, dp_dout));
+                        p_ext_d[inner_k] -= s * dp_dout;
+                        p_ext_d[5] += g_d.d[5] * dv * dv;
+                    }
+                }
+
+                let p_core = i_t * vcei
+                    + i_bei * vbiei
+                    + i_bep * vbpei
+                    + i_bci * vbici
+                    + i_avl * (v_ci - v_bi)
+                    + i_bcx * vbpci
+                    + i_ts * (v_bp - v_si)
+                    + i_sc * vsici
+                    + i_rbi * (v_bp - v_bi);
+                let gth = area / sp.rth;
+                let dt_node = self.idx_dt.unwrap();
+                let gnd = self.idx_gnd.unwrap();
+                let i_th = gth * volts[dt_node] - (p_core.v + p_ext_val);
+                out.currents[dt_node] += i_th;
+                out.currents[gnd] -= i_th;
+                out.jacobian[dt_node * m + dt_node] += gth;
+                out.jacobian[gnd * m + dt_node] -= gth;
+                for (k, &col) in core_nodes.iter().enumerate() {
+                    let dp = p_core.d[k] + p_ext_d[k];
+                    if dp != 0.0 {
+                        let dpdv = if k == 5 { dp } else { s * dp };
+                        out.jacobian[dt_node * m + col] -= dpdv;
+                        out.jacobian[gnd * m + col] += dpdv;
+                    }
+                }
+                for (outer, dp_dout) in p_ext_outer {
+                    out.jacobian[dt_node * m + outer] -= dp_dout;
+                    out.jacobian[gnd * m + outer] += dp_dout;
+                }
+            }
+            if !out.is_finite() {
+                return None;
+            }
+        }
+
+        if let Some(out) = charge_out {
+            let stores = m - 1;
+            let mut q = vec![0.0_f64; stores];
+            let mut dq = vec![0.0_f64; stores * m];
+            let mut stamp_q = |na: usize, nb: usize, qd: Dual6| {
+                if na == nb {
+                    return;
+                }
+                let q_signed = s * qd.v;
+                if na < stores {
+                    q[na] += q_signed;
+                }
+                if nb < stores {
+                    q[nb] -= q_signed;
+                }
+                for (k, &col) in core_nodes.iter().enumerate() {
+                    let c = qd.d[k];
+                    if c != 0.0 {
+                        let cap = if k == 5 { s * c } else { c };
+                        if na < stores {
+                            dq[na * m + col] += cap;
+                        }
+                        if nb < stores {
+                            dq[nb * m + col] -= cap;
+                        }
+                    }
+                }
+            };
+
+            stamp_q(self.idx_bi, self.idx_ei, qjei + qf);
+            stamp_q(self.idx_bp, self.idx_ei, qjep);
+            stamp_q(self.idx_bi, self.idx_ci, qjci + qr);
+            stamp_q(self.idx_bp, self.idx_ci, qjcx);
+            stamp_q(self.idx_si, self.idx_ci, qjs);
+
+            // Parasitic overlap capacitances CBEPAR (b-e) and CBCPAR (b-c).
+            for (na, nb, c0) in [
+                (self.idx_b, self.idx_e, sp.cbepar * area),
+                (self.idx_b, self.idx_c, sp.cbcpar * area),
+            ] {
+                if c0 > 0.0 && na != nb {
+                    let q_ov = c0 * (volts[na] - volts[nb]);
+                    if na < stores {
+                        q[na] += q_ov;
+                        dq[na * m + na] += c0;
+                        dq[na * m + nb] -= c0;
+                    }
+                    if nb < stores {
+                        q[nb] -= q_ov;
+                        dq[nb * m + na] -= c0;
+                        dq[nb * m + nb] += c0;
+                    }
+                }
+            }
+
+            if self.self_heating && sp.cth > 0.0 {
+                let cth = sp.cth * area;
+                let dt_node = self.idx_dt.unwrap();
+                let gnd = self.idx_gnd.unwrap();
+                let q_th = cth * (volts[dt_node] - volts[gnd]);
+                if dt_node < stores {
+                    q[dt_node] += q_th;
+                    dq[dt_node * m + dt_node] += cth;
+                    dq[dt_node * m + gnd] -= cth;
+                }
+            }
+
+            out.fill_from_terminal_charges(m, volts, &q, &dq);
+            if !out.is_finite() {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+impl CompactModelPlugin for HicumL2 {
+    fn model_name(&self) -> &'static str {
+        "hicum_l2"
+    }
+
+    fn num_terminals(&self) -> usize {
+        self.spec.external_terminals
+    }
+
+    fn internal_nodes(&self) -> &[&'static str] {
+        &self.internal_names
+    }
+
+    fn uses_ground_reference(&self) -> bool {
+        self.use_gnd
+    }
+
+    fn lead_resistances(&self) -> Vec<(usize, &'static str, ElectricalImpedance)> {
+        self.leads.clone()
+    }
+
+    fn paths(&self) -> &[[usize; 2]] {
+        &self.paths
+    }
+
+    fn junctions(&self) -> &[[usize; 2]] {
+        &self.junctions
+    }
+
+    fn stores(&self) -> &[[usize; 2]] {
+        &self.stores
+    }
+
+    fn load(&self, volts: &[f64]) -> Option<DynCompactLoad> {
+        let mut out = DynCompactLoad::zeros(self.total);
+        self.load_into(volts, &mut out)?;
+        Some(out)
+    }
+
+    fn load_into(&self, volts: &[f64], out: &mut DynCompactLoad) -> Option<()> {
+        self.eval_core(volts, Some(out), None)
+    }
+
+    fn stored(&self, volts: &[f64]) -> Option<DynCompactCharge> {
+        let mut out = DynCompactCharge::default();
+        self.stored_into(volts, &mut out)?;
+        Some(out)
+    }
+
+    fn stored_into(&self, volts: &[f64], out: &mut DynCompactCharge) -> Option<()> {
+        self.eval_core(volts, None, Some(out))
+    }
+
+    fn limit(&self, new: &[f64], old: &[f64], out: &mut [f64]) {
+        out.copy_from_slice(new);
+        if new.len() != self.total || old.len() != self.total {
+            return;
+        }
+        let s = self.sign;
+        let vt = K_B * self.t_amb / Q_E;
+        let is_est = (self.spec.c10 / self.spec.qp0) * self.spec.scale;
+        let vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is_est.max(1e-30))).ln();
+        let vbe_new = s * (new[self.idx_bi] - new[self.idx_ei]);
+        let vbe_old = s * (old[self.idx_bi] - old[self.idx_ei]);
+        let vbe_lim = hicum_pnjlim(vbe_new, vbe_old, vt * self.spec.mcf, vcrit);
+        if (vbe_lim - vbe_new).abs() > 0.0 {
+            out[self.idx_bi] = out[self.idx_ei] + s * vbe_lim;
+        }
+        let vbc_new = s * (out[self.idx_bi] - out[self.idx_ci]);
+        let vbc_old = s * (old[self.idx_bi] - old[self.idx_ci]);
+        let vbc_lim = hicum_pnjlim(vbc_new, vbc_old, vt * self.spec.mcf, vcrit);
+        if (vbc_lim - vbc_new).abs() > 0.0 {
+            out[self.idx_ci] = out[self.idx_bi] - s * vbc_lim;
+        }
+        if let Some(dt) = self.idx_dt
+            && self.self_heating
+        {
+            let d = out[dt] - old[dt];
+            if d.abs() > 25.0 {
+                out[dt] = old[dt] + d.signum() * 25.0;
+            }
+        }
+    }
+
+    fn noise_sources(
+        &self,
+        volts: &[f64],
+        temperature: ThermodynamicTemperature,
+    ) -> Vec<PluginNoiseSource> {
+        let mut load = DynCompactLoad::zeros(self.total);
+        if self.eval_core(volts, Some(&mut load), None).is_none() {
+            return Vec::new();
+        }
+        let t = temperature.into_base().max(0.0);
+        let four_kt = 4.0 * K_B * t;
+        let two_q = 2.0 * Q_E;
+        let ic = load.currents[self.idx_c].abs();
+        let ib = load.currents[self.idx_b].abs();
+        let mut out = vec![
+            PluginNoiseSource::white("ic_shot", [self.idx_ci, self.idx_ei], two_q * ic, 0.0),
+            PluginNoiseSource {
+                label: "ib_shot",
+                terminals: [self.idx_bi, self.idx_ei],
+                white_psd_a2_per_hz: two_q * ib,
+                flicker_current_a: ib,
+                flicker_psd_1hz: if self.spec.kf > 0.0 && ib > 0.0 {
+                    self.spec.kf * ib.powf(self.spec.af)
+                } else {
+                    0.0
+                },
+                flicker_exp: 1.0,
+            },
+        ];
+        let area = self.spec.scale;
+        if self.spec.rbi0 > 0.0 && self.idx_bp != self.idx_bi {
+            out.push(PluginNoiseSource::white(
+                "rbi_th",
+                [self.idx_bp, self.idx_bi],
+                four_kt * area / self.spec.rbi0,
+                0.0,
+            ));
+        }
+        if self.self_heating {
+            for (label, a, b, r0) in [
+                ("rcx_th", self.idx_c, self.idx_ci, self.spec.rcx),
+                ("rbx_th", self.idx_b, self.idx_bp, self.spec.rbx),
+                ("re_th", self.idx_e, self.idx_ei, self.spec.re),
+                ("rsu_th", self.idx_s, self.idx_si, self.spec.rsu),
+            ] {
+                if r0 > 0.0 && a != b {
+                    out.push(PluginNoiseSource::white(
+                        label,
+                        [a, b],
+                        four_kt * area / r0,
+                        0.0,
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Smooth `C^∞` HICUM/L2 depletion charge with high-forward ratio cap `a_j` and optional
+/// collector/substrate punch-through clamp `v_pt`.
+fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Dual6 {
+    if cj0 <= 0.0 {
+        return Dual6::constant(0.0);
+    }
+    let vf = vd * (1.0 - aj.powf(-1.0 / z));
+    let smooth_dv = 0.05 * vd;
+    // Smooth upper clamp v_j <= vf: v_j = vf - smooth_pos(vf - v, smooth_dv).
+    let vj_upper = Dual6::constant(vf) - (Dual6::constant(vf) - v).smooth_pos(smooth_dv);
+    // Optional punch-through lower clamp v_j >= -vpt:
+    let (vj, q_pt) = if vpt > 0.0 && vpt < 1.0e5 {
+        let vp = -vpt;
+        let v_clamped = Dual6::constant(vp) + (vj_upper - vp).smooth_pos(0.05 * vpt.min(5.0));
+        let c_pt = cj0 * (1.0 + vpt / vd).powf(-z);
+        (v_clamped, (vj_upper - v_clamped) * c_pt)
+    } else {
+        (vj_upper, Dual6::constant(0.0))
+    };
+
+    let one_z = 1.0 - z;
+    let s = Dual6::constant(1.0) - vj / vd;
+    let q_dep = if one_z.abs() > 1e-9 {
+        (Dual6::constant(1.0) - s.powf(one_z)) * (cj0 * vd / one_z)
+    } else {
+        -s.ln() * (cj0 * vd)
+    };
+    let q_fwd = (v - vj_upper) * (aj * cj0);
+
+    // Zero-bias offset so Q_j(0) == 0 exactly.
+    let vj0_u = vf - 0.5 * (vf + vf.hypot(smooth_dv));
+    let (vj0, q0_pt) = if vpt > 0.0 && vpt < 1.0e5 {
+        let vp = -vpt;
+        let eps = 0.05 * vpt.min(5.0);
+        let d0 = vj0_u - vp;
+        let vc0 = vp + 0.5 * (d0 + d0.hypot(eps));
+        let c_pt = cj0 * (1.0 + vpt / vd).powf(-z);
+        (vc0, (vj0_u - vc0) * c_pt)
+    } else {
+        (vj0_u, 0.0)
+    };
+    let s0 = 1.0 - vj0 / vd;
+    let q0_dep = if one_z.abs() > 1e-9 {
+        cj0 * vd * (1.0 - s0.powf(one_z)) / one_z
+    } else {
+        -cj0 * vd * s0.ln()
+    };
+    let q0 = q0_dep + (-vj0_u) * (aj * cj0) + q0_pt;
+
+    q_dep + q_fwd + q_pt - q0
+}
+
+/// SPICE `DEVpnjlim` p-n junction Newton step limiter.
+fn hicum_pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
+    if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
+        if vold > 0.0 {
+            let arg = 1.0 + (vnew - vold) / vt;
+            if arg > 0.0 {
+                vold + vt * arg.ln()
+            } else {
+                vcrit
+            }
+        } else {
+            vt * (vnew / vt).ln()
+        }
+    } else if vnew < 0.0 && (vnew - vold).abs() > 5.0 {
+        vold + (vnew - vold).signum() * 5.0
+    } else {
+        vnew
+    }
+}
