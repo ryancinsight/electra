@@ -1,0 +1,31 @@
+* VBIC LEVEL=4 4-terminal common-emitter amplifier, DC, AC and pulse
+* Oracle generated with live ngspice-47 (TEMP=27, TNOM=27).
+* Rows of vbic-amp-dc.dat: VIN, v(out), v(base), v(emit), i(VCC).
+* Rows of vbic-amp-ac.dat: frequency, vr(out), vi(out).
+* Rows of vbic-amp-tran.dat: time, v(in), v(out), i(VCC).
+VCC supply 0 5.0
+VIN in 0 DC 0.78 AC 1 PULSE(0.78 0.82 5n 1n 1n 15n 40n)
+RB in base 1k
+RC supply out 1k
+RE emit 0 100
+CL out 0 1p
+Q1 out base emit 0 QMOD
+.model QMOD NPN(LEVEL=4 IS=1e-16 NF=1.0 NR=1.0 VEF=50 VER=10 IKF=10m
++ IBEI=1e-18 NEI=1.0 IBEN=1e-15 NEN=2.0 IBCI=1e-16 NCI=1.0
++ RCX=5 RCI=20 RBX=10 RBI=40 RE=2
++ CJE=200f PE=0.75 ME=0.33 CJC=100f PC=0.65 MC=0.33 CJCP=50f PS=0.6 MS=0.33
++ TF=15p TR=200p)
+.options gmin=1e-15 reltol=1e-9 abstol=1e-15 vntol=1e-12
+.control
+set numdgt=12
+set wr_singlescale
+dc VIN 0.5 1.1 0.02
+wrdata vbic-amp-dc.dat v(out) v(base) v(emit) i(VCC)
+ac dec 4 1e4 1e9
+wrdata vbic-amp-ac.dat vr(out) vi(out)
+tran 0.5n 30n 0 20p
+linearize v(in) v(out) i(VCC)
+wrdata vbic-amp-tran.dat v(in) v(out) i(VCC)
+quit
+.endc
+.end

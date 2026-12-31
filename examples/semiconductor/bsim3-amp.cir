@@ -1,0 +1,27 @@
+* BSIM3v3.3 LEVEL=8 common-source amplifier, DC sweep, AC and pulse
+* Oracle generated with live ngspice-47 (KLU/SPARSE, TEMP=27, TNOM=27).
+* Rows of bsim3-amp-dc.dat: VIN, v(out), i(VDD).
+* Rows of bsim3-amp-ac.dat: frequency, vr(out), vi(out), vr(gate), vi(gate).
+* Rows of bsim3-amp-tran.dat: time, v(gate), v(out), i(VDD).
+VDD supply 0 1.8
+VIN in 0 DC 0.85 AC 1 PULSE(0.85 0.95 2n 0.5n 0.5n 5n 12n)
+RG in gate 1k
+RD supply out 2k
+CL out 0 50f
+M1 out gate 0 0 NMOD W=10u L=0.5u AD=10p AS=10p PD=12u PS=12u
+.model NMOD NMOS(LEVEL=8 VERSION=3.3.0 TOX=9e-9 VTH0=0.45 U0=500 UA=2.25e-9 UB=5.87e-19
++ UC=-4.65e-11 VSAT=8e4 RDSW=150 CGSO=2e-10 CGDO=2e-10 CGBO=1e-10 XPART=0.5)
+.options gmin=1e-15 reltol=1e-9 abstol=1e-15 vntol=1e-12
+.control
+set numdgt=12
+set wr_singlescale
+dc VIN 0 1.8 0.05
+wrdata bsim3-amp-dc.dat v(out) i(VDD)
+ac dec 4 1e5 1e10
+wrdata bsim3-amp-ac.dat vr(out) vi(out) vr(gate) vi(gate)
+tran 0.2n 10n 0 10p
+linearize v(gate) v(out) i(VDD)
+wrdata bsim3-amp-tran.dat v(gate) v(out) i(VDD)
+quit
+.endc
+.end

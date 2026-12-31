@@ -204,7 +204,8 @@ fn bsim3_gummel_symmetry_k1_branching_and_default_id_sanity() {
     }
 
     // 2. Default BSIM3v3.3 NMOS at Vgs = Vds = 2.5 V: check long-channel (W=L=100u, SPICE default)
-    //    matches the ~1.26775e-4 A ngspice-47 default BSIM3v3.3 level-8 operating current!
+    //    matches the live ngspice-47 default BSIM3v3.3 level-8 operating current (1.93692e-5 A,
+    //    with b3temp.c-derived k1/k2 and Vth = 1.60529 V).
     let mut spec_long = Bsim3Spec::default_for(Polarity::N);
     spec_long.width = 100.0e-6;
     spec_long.length = 100.0e-6;
@@ -217,7 +218,10 @@ fn bsim3_gummel_symmetry_k1_branching_and_default_id_sanity() {
         .currents[0];
     let id_1u = model.load(&[2.5, 2.5, 0.0, 0.0]).unwrap().currents[0];
     assert!(
-        (1.0e-4..1.5e-4).contains(&id_100u) && id_100u > id_5u && id_5u > id_1u && id_1u > 5e-5,
+        ((id_100u - 1.936_92e-5).abs() / 1.936_92e-5) < 1e-3
+            && id_100u > id_5u
+            && id_5u > id_1u
+            && id_1u > 5e-6,
         "BSIM3v3.3 scaling mismatch: 100u={id_100u:.6e}, 5u={id_5u:.6e}, 1u={id_1u:.6e}"
     );
 
@@ -253,9 +257,10 @@ M1 out g 0 0 NCH W=10u L=0.5u
     let deck = parse_nonlinear(amp_deck).expect("LEVEL=8 VERSION=3.3.0 deck must parse");
     let op = deck.operating_point(NewtonOptions::default()).unwrap();
     let vout = owned_v(&op, "out");
+    // Live ngspice-47 operating point on this exact deck: V(out) = 1.625385 V.
     assert!(
-        (0.2..1.6).contains(&vout),
-        "expected active bias V(out)={vout}"
+        (vout - 1.625_385).abs() < 1e-3,
+        "expected ngspice-47 active bias V(out)=1.625385 V, got {vout}"
     );
 
     let tf = deck.run_tf(NewtonOptions::default()).unwrap();

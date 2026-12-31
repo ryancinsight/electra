@@ -1,0 +1,25 @@
+* BSIM3v3.3 LEVEL=49 CMOS inverter, DC transfer and transient switching
+* Oracle generated with live ngspice-47 (TEMP=27, TNOM=27).
+* Rows of bsim3-inverter-dc.dat: VIN, v(out), i(VDD).
+* Rows of bsim3-inverter-tran.dat: time, v(in), v(out), i(VDD).
+VDD supply 0 1.8
+VIN in 0 DC 0 PULSE(0 1.8 1n 0.2n 0.2n 4n 10n)
+MP out in supply supply P49 W=8u L=0.5u AD=8p AS=8p PD=10u PS=10u
+MN out in 0 0 N49 W=4u L=0.5u AD=4p AS=4p PD=6u PS=6u
+CL out 0 50f
+.model N49 NMOS(LEVEL=49 VERSION=3.3.0 TOX=9e-9 VTH0=0.45 U0=500 RDSW=150
++ CGSO=2e-10 CGDO=2e-10 XPART=0.5)
+.model P49 PMOS(LEVEL=49 VERSION=3.3.0 TOX=9e-9 VTH0=-0.45 U0=220 RDSW=200
++ CGSO=2e-10 CGDO=2e-10 XPART=0.5)
+.options gmin=1e-15 reltol=1e-9 abstol=1e-15 vntol=1e-12
+.control
+set numdgt=12
+set wr_singlescale
+dc VIN 0 1.8 0.05
+wrdata bsim3-inverter-dc.dat v(out) i(VDD)
+tran 0.1n 8n 0 10p
+linearize v(in) v(out) i(VDD)
+wrdata bsim3-inverter-tran.dat v(in) v(out) i(VDD)
+quit
+.endc
+.end
