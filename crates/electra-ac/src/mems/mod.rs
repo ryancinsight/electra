@@ -6,11 +6,14 @@
 //!   in-plane stress, partial electrode coverage, Lamb fluid loading, and BVD conversion.
 //! - [`mod@array`]: `N x N` mutual-radiation acoustic array port matrix (`Y_elec`, `Z_rad`, `S` /
 //!   `TouchstoneNP`) for multi-element transducer front ends.
+//! - [`plate_array`]: many clamped plates on a few channels in a fluid, with the coupling, the
+//!   damping and the added mass computed from the layers.
 
 pub mod array;
 pub mod cmut;
 pub mod inertial;
 pub mod optical_env;
+pub mod plate_array;
 pub mod pmut;
 pub mod rf_mems;
 mod special;
@@ -28,6 +31,7 @@ pub use optical_env::{
     FabryPerotMems, MemsPressureSensor, MicroHotplate, MicroTeg, MicrofluidicActuator,
     PressureMode, ScanningMicromirror, TorsionalDamping, TorsionalStiffness, VibrationHarvester,
 };
+pub use plate_array::{PlateArray, PlateMode, PlatePlace, PlateResponse};
 pub use pmut::{
     BimorphWiring, PiezoLayerSpec, PmutError, PmutFluidLoad, PmutGeometry, PmutLayer, PmutMembrane,
     PmutModalSummary,
