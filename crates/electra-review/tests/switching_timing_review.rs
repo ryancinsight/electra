@@ -1,18 +1,23 @@
 //! Integration tests for `review_switching_timing` and `B1`/`B3`/`B7`/`B9` review flagging.
+use aequitas::systems::si::levels::{AmplitudeLevel, Neper};
 use aequitas::systems::si::quantities::Power;
+use electra_circuit::nonlinear::{
+    LoopMarginLimits, LoopProbeSpec, NewtonOptions, NonlinearCircuit, compute_stability_margins,
+};
 use electra_circuit::receiver::BlankingWindow;
 use electra_circuit::transient::circuit::qualify::{
-    CommandLink, CurrentSense, DeadTimeBudget, DelayCorners, Drift, DriverTiming, GateDriver,
-    LeadTimeBudget, Timeline, Window, Wiring, ZvsTransitionSpec,
+    CommandLink, Correction, CurrentSense, DeadTimeBudget, DelayCorners, Drift, DriverTiming,
+    GateDriver, LeadTimeBudget, Timeline, Window, Wiring, ZvsTransitionSpec,
 };
 use electra_circuit::transient::circuit::{GROUND, Switch, SwitchedNetlist};
 use electra_circuit::transient::{Capacitance, Inductance, Time};
 use electra_circuit::{
-    ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Instant,
+    ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Instant, parse,
 };
 use electra_review::{
-    BlankingCheck, CommandLinkCheck, DeadTimeLossCheck, Level, SenseDelayCheck, SwitchingSubject,
-    SwitchingTimingSubject, Verdict, review_switching, review_switching_timing,
+    BlankingCheck, CommandLinkCheck, ContinuousLoopCheck, DeadTimeLossCheck, DiscreteLoopCheck,
+    Level, SenseDelayCheck, SwitchingSubject, SwitchingTimingSubject, Verdict, review_switching,
+    review_switching_timing,
 };
 
 fn ns(v: f64) -> Time {
@@ -601,5 +606,128 @@ fn rule_6_sense_delay_trip_flags_overshoot_false_trip_leb_and_phase_lag() {
     assert!(
         sd.iter().any(|f| f.message.contains("phase lag")),
         "expected phase-lag Warning: {sd:?}"
+    );
+}
+
+#[test]
+fn rule_7_feedback_loop_margin_flags_discrete_and_continuous_instability_and_peaking() {
+    let (net, high, low) = half_bridge();
+    let gates = Timeline::periodic(
+        &[
+            Window {
+                switch: high,
+                on: ns(0.),
+                off: ns(200.),
+            },
+            Window {
+                switch: low,
+                on: ns(250.),
+                off: ns(450.),
+            },
+        ],
+        ns(500.),
+        1,
+    )
+    .unwrap();
+    let name = |s: Switch| if s == high { "Q1" } else { "Q2" }.to_owned();
+    let base = SwitchingSubject {
+        net: &net,
+        gates: &gates,
+        name: &name,
+        wiring: Wiring::default(),
+        driver: None,
+        interlock: &[],
+        coils: &[],
+        devices: &[],
+        closings: None,
+        faults: None,
+    };
+    let fast_bud = LeadTimeBudget::new(
+        DelayCorners::fixed(ns(5.)).unwrap(),
+        DelayCorners::fixed(ns(5.)).unwrap(),
+    )
+    .unwrap();
+    let lookup = |_: Switch| fast_bud;
+
+    // 1. Discrete timing loop: unstable at delay = 1 with part = 1.2 (ceiling is 1.0).
+    let corr = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+    let bad_discrete = corr.audit(1.2, 1, &[], None);
+    let good_discrete = corr.audit(0.4, 1, &[[[1.1]]], Some([1e-3]));
+
+    // 2. Continuous loop via SmallSignal::loop_gain on an unstable 3-pole loop:
+    //    3 cascaded RC stages (f0 = 1 kHz, R=1k, C=159.15n) with inverting gain -20.
+    let c_stage = 1.0 / (std::f64::consts::TAU * 1000.0 * 1000.0);
+    let deck = format!(
+        "\
+Eamp p0 0 fb 0 -20
+R1 p0 p1 1k
+C1 p1 0 {c_stage:.16e}
+E1 b1 0 p1 0 1
+R2 b1 p2 1k
+C2 p2 0 {c_stage:.16e}
+E2 b2 0 p2 0 1
+R3 b2 out 1k
+C3 out 0 {c_stage:.16e}
+Vprobe fb out 0
+"
+    );
+    let nl = NonlinearCircuit::new(parse(&deck).unwrap());
+    let ss = nl.small_signal(NewtonOptions::default()).unwrap();
+    let freqs: Vec<Frequency> = (0..180)
+        .map(|k| Frequency::from_base(10.0 * (10_000.0_f64).powf(k as f64 / 179.0)))
+        .collect();
+    let pts = ss.loop_gain(&LoopProbeSpec::new("Vprobe"), freqs).unwrap();
+    let bad_margins = compute_stability_margins(&pts);
+    let limits = LoopMarginLimits::new(
+        45.0,
+        AmplitudeLevel::from_unit::<Neper>(10.0 * (std::f64::consts::LN_10 / 20.0)),
+        2.0,
+        1.5,
+    )
+    .with_min_delay_margin(us(10.));
+
+    let d_checks = [
+        DiscreteLoopCheck::new("timing_bad", &bad_discrete),
+        DiscreteLoopCheck::new("timing_good", &good_discrete),
+    ];
+    let c_checks = [ContinuousLoopCheck::new("vloop_bad", &bad_margins, limits)];
+
+    let rep = review_switching_timing(
+        &SwitchingTimingSubject::new(base)
+            .with_lead_budgets(&lookup)
+            .with_discrete_loops(&d_checks)
+            .with_continuous_loops(&c_checks),
+    );
+    let fl: Vec<_> = rep
+        .findings
+        .iter()
+        .filter(|f| f.rule == "feedback-loop-margin")
+        .collect();
+
+    assert!(
+        fl.iter()
+            .any(|f| f.parts == ["timing_bad"] && f.level == Level::Error),
+        "expected discrete instability Error: {fl:?}"
+    );
+    assert!(
+        !fl.iter().any(|f| f.parts == ["timing_good"]),
+        "well-damped discrete loop should pass: {fl:?}"
+    );
+    assert!(
+        fl.iter().any(|f| {
+            f.parts == ["vloop_bad"]
+                && f.level == Level::Error
+                && f.message.contains("phase margin")
+        }),
+        "expected continuous phase-margin Error: {fl:?}"
+    );
+    assert!(
+        fl.iter().any(|f| {
+            f.parts == ["vloop_bad"] && f.level == Level::Error && f.message.contains("gain margin")
+        }),
+        "expected continuous gain-margin Error: {fl:?}"
     );
 }

@@ -1,0 +1,503 @@
+//! Small-signal feedback loop-gain extraction (Tian 2001 Eq. 17 bilateral and Middlebrook 1975
+//! unilateral double injection) and continuous-time stability-margin computation.
+use super::ac::SmallSignal;
+use super::{MnaError, NonlinearError};
+use crate::{Dimensionless, Element, Frequency, Time};
+use electra_ac::{AmplitudeLevel, Complex64, Decibel, Neper};
+use std::f64::consts::{LN_10, PI, TAU};
+
+fn amplitude_db(level: AmplitudeLevel) -> f64 {
+    level.square_law_power().in_unit::<Decibel>()
+}
+
+fn amplitude_from_db(db: f64) -> AmplitudeLevel {
+    AmplitudeLevel::from_unit::<Neper>(db * (LN_10 / 20.0))
+}
+
+/// Double-injection extraction method for [`SmallSignal::loop_gain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopInjectionMethod {
+    /// Tian et al. (2001) Eq. (17) bilateral return-ratio extraction.
+    ///
+    /// Exact in the presence of reverse transmission and finite input/output impedances, and
+    /// invariant to probe voltage-source polarity.
+    #[default]
+    Tian,
+    /// Middlebrook (1975) unilateral double-injection formula `(T_v T_i - 1) / (T_v + T_i + 2)`.
+    ///
+    /// Assumes forward transmission from the probe's positive terminal to its negative terminal.
+    Middlebrook,
+}
+
+/// Specification of a loop-gain double-injection probe for [`SmallSignal::loop_gain`].
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LoopProbeSpec {
+    /// Name of a 0 V independent series voltage source inserted inside the feedback loop.
+    pub probe_source: String,
+    /// Double-injection extraction method (default: [`LoopInjectionMethod::Tian`]).
+    pub method: LoopInjectionMethod,
+    /// Optional pure transport / modulator / digital delay `T_d >= 0` applied as `e^{-j 2 pi f T_d}`.
+    pub transport_delay: Option<Time>,
+}
+
+impl LoopProbeSpec {
+    /// Construct a default Tian bilateral loop-gain probe referencing `probe_source`.
+    #[must_use]
+    pub fn new(probe_source: impl Into<String>) -> Self {
+        Self {
+            probe_source: probe_source.into(),
+            method: LoopInjectionMethod::Tian,
+            transport_delay: None,
+        }
+    }
+
+    /// Select the double-injection method ([`LoopInjectionMethod::Tian`] or
+    /// [`LoopInjectionMethod::Middlebrook`]).
+    #[must_use]
+    pub const fn with_method(mut self, method: LoopInjectionMethod) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// Apply an additional pure transport delay `T_d >= 0` to the extracted loop gain.
+    #[must_use]
+    pub const fn with_transport_delay(mut self, delay: Time) -> Self {
+        self.transport_delay = Some(delay);
+        self
+    }
+}
+
+/// Small-signal loop gain `T(j 2 pi f)` evaluated at one frequency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LoopGainPoint {
+    /// Frequency `f`.
+    pub frequency: Frequency,
+    /// Complex open-loop gain `T(j omega)` (positive real at DC for negative feedback;
+    /// critical Nyquist instability point is `T = -1`).
+    pub loop_gain: Complex64,
+    /// Open-loop magnitude `|T(j omega)|` as an [`AmplitudeLevel`].
+    pub magnitude: AmplitudeLevel,
+    /// Principal phase `arg(T(j omega))` in degrees in `(-180, 180]`.
+    pub phase_deg: f64,
+    /// Sensitivity magnitude `|S(j omega)| = |1 / (1 + T(j omega))|`.
+    pub sensitivity_mag: f64,
+    /// Complementary sensitivity magnitude `|T(j omega) / (1 + T(j omega))|`.
+    pub complementary_sensitivity_mag: f64,
+}
+
+impl LoopGainPoint {
+    /// Construct a [`LoopGainPoint`] from a frequency and complex loop gain `T(j omega)`.
+    #[must_use]
+    pub fn from_complex(frequency: Frequency, loop_gain: Complex64) -> Self {
+        let mag = loop_gain.norm();
+        let magnitude = AmplitudeLevel::from_ratio(
+            Dimensionless::from_base(mag),
+            Dimensionless::from_base(1.0),
+        )
+        .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY));
+        let phase_deg = loop_gain.arg().to_degrees();
+        let one_plus_t = Complex64::new(1.0, 0.0) + loop_gain;
+        let denom = one_plus_t.norm();
+        let (sensitivity_mag, complementary_sensitivity_mag) = if denom > 0.0 {
+            (1.0 / denom, mag / denom)
+        } else {
+            (f64::INFINITY, f64::INFINITY)
+        };
+        Self {
+            frequency,
+            loop_gain,
+            magnitude,
+            phase_deg,
+            sensitivity_mag,
+            complementary_sensitivity_mag,
+        }
+    }
+}
+
+/// Classical and robust continuous-time feedback-loop stability margins extracted from a
+/// frequency sweep of [`LoopGainPoint`]s.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct StabilityMargins {
+    /// Loop-gain magnitude at the lowest swept frequency.
+    pub dc_loop_gain: Option<AmplitudeLevel>,
+    /// Crossover frequency of the worst-case (minimum) phase margin gain crossing.
+    pub crossover_frequency: Option<Frequency>,
+    /// Minimum phase margin (in degrees) across all `0 dB` gain crossings.
+    pub phase_margin_deg: Option<f64>,
+    /// Frequency of the worst-case (minimum) gain margin `-180 deg` phase crossing.
+    pub phase_crossover_frequency: Option<Frequency>,
+    /// Minimum gain margin `20 log10(1 / |T(f_pc)|)` across all signed `-180 deg` phase crossings.
+    pub gain_margin: Option<AmplitudeLevel>,
+    /// Minimum delay margin `min_k (PM_k / (2 pi f_{c,k}))` across all `0 dB` gain crossings.
+    pub delay_margin: Option<Time>,
+    /// Peak sensitivity `M_s = max |1 / (1 + T(j omega))|`.
+    pub peak_sensitivity: f64,
+    /// Frequency at which `M_s` attains its peak.
+    pub peak_sensitivity_frequency: Option<Frequency>,
+    /// Peak complementary sensitivity `M_t = max |T(j omega) / (1 + T(j omega))|`.
+    pub peak_complementary_sensitivity: f64,
+    /// Frequency at which `M_t` attains its peak.
+    pub peak_complementary_sensitivity_frequency: Option<Frequency>,
+    /// All detected `0 dB` gain crossings `(f_c, phase_margin_deg)`.
+    pub gain_crossings: Vec<(Frequency, f64)>,
+    /// All detected `-180 deg` phase crossings `(f_pc, gain_margin)`.
+    pub phase_crossings: Vec<(Frequency, AmplitudeLevel)>,
+}
+
+/// Minimum acceptable stability-margin thresholds for continuous-time feedback-loop review
+/// and compensator verification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LoopMarginLimits {
+    /// Minimum required phase margin in degrees (default `45.0 deg`).
+    pub min_phase_margin_deg: f64,
+    /// Minimum required gain margin (default `10.0 dB`).
+    pub min_gain_margin: AmplitudeLevel,
+    /// Maximum allowed sensitivity peak `M_s` (default `2.0`).
+    pub max_sensitivity_peak: f64,
+    /// Maximum allowed complementary sensitivity peak `M_t` (default `1.5`).
+    pub max_complementary_peak: f64,
+    /// Optional minimum required delay margin.
+    pub min_delay_margin: Option<Time>,
+}
+
+impl Default for LoopMarginLimits {
+    fn default() -> Self {
+        Self {
+            min_phase_margin_deg: 45.0,
+            min_gain_margin: amplitude_from_db(10.0),
+            max_sensitivity_peak: 2.0,
+            max_complementary_peak: 1.5,
+            min_delay_margin: None,
+        }
+    }
+}
+
+impl LoopMarginLimits {
+    /// Construct custom continuous-time feedback-loop margin limits.
+    #[must_use]
+    pub const fn new(
+        min_phase_margin_deg: f64,
+        min_gain_margin: AmplitudeLevel,
+        max_sensitivity_peak: f64,
+        max_complementary_peak: f64,
+    ) -> Self {
+        Self {
+            min_phase_margin_deg,
+            min_gain_margin,
+            max_sensitivity_peak,
+            max_complementary_peak,
+            min_delay_margin: None,
+        }
+    }
+
+    /// Require a minimum delay margin `min_delay_margin`.
+    #[must_use]
+    pub const fn with_min_delay_margin(mut self, min_delay_margin: Time) -> Self {
+        self.min_delay_margin = Some(min_delay_margin);
+        self
+    }
+
+    /// True when `margins` meets all configured phase, gain, sensitivity, and delay criteria.
+    #[must_use]
+    pub fn satisfied_by(&self, margins: &StabilityMargins) -> bool {
+        let pm_ok = margins
+            .phase_margin_deg
+            .is_some_and(|pm| pm.is_finite() && pm >= self.min_phase_margin_deg);
+        let gm_ok = margins.gain_margin.is_none_or(|gm| {
+            let v = amplitude_db(gm);
+            v.is_finite() && v >= amplitude_db(self.min_gain_margin)
+        });
+        let ms_ok = margins.peak_sensitivity.is_finite()
+            && margins.peak_sensitivity <= self.max_sensitivity_peak;
+        let mt_ok = margins.peak_complementary_sensitivity.is_finite()
+            && margins.peak_complementary_sensitivity <= self.max_complementary_peak;
+        let dm_ok = match self.min_delay_margin {
+            Some(min_dm) => margins
+                .delay_margin
+                .is_some_and(|dm| dm.into_base().is_finite() && dm >= min_dm),
+            None => true,
+        };
+        pm_ok && gm_ok && ms_ok && mt_ok && dm_ok
+    }
+}
+
+impl SmallSignal<'_, '_> {
+    /// Extract open-loop gain `T(j 2 pi f)` across `frequencies` using double injection on the
+    /// 0 V series voltage source named in `spec.probe_source`.
+    ///
+    /// At each frequency the sparse AC Jacobian `(G + j omega C)` is factored **once** and solved
+    /// twice with cleanly zeroed right-hand sides (`work.rhs.fill(0.0)`):
+    /// 1. Unit AC voltage injection (`1 V`) across `probe_source`.
+    /// 2. Unit AC current injection (`1 A`) into `probe_source`'s positive terminal.
+    pub fn loop_gain(
+        &self,
+        spec: &LoopProbeSpec,
+        frequencies: impl IntoIterator<Item = Frequency>,
+    ) -> Result<Vec<LoopGainPoint>, NonlinearError> {
+        let circuit = &self.net.net.circuit;
+        let fault = |reason: &str| {
+            Err(NonlinearError::Source(format!(
+                "{}: {reason}",
+                spec.probe_source
+            )))
+        };
+        let Some(at) = circuit
+            .part_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&spec.probe_source))
+        else {
+            return fault("no such probe source");
+        };
+        let part = circuit.parts[at];
+        if !matches!(part.element, Element::Voltage { .. }) {
+            return fault("loop probe must be a 0 V independent voltage source");
+        }
+        let Some(branch) = self.branches[at] else {
+            return fault("loop probe has no MNA branch equation");
+        };
+        if part.positive == 0 {
+            return fault("loop probe positive terminal cannot be ground (0)");
+        }
+        if let Some(td) = spec.transport_delay {
+            let td_s = td.into_base();
+            if !(td_s.is_finite() && td_s >= 0.0) {
+                return Err(MnaError::InvalidOptions.into());
+            }
+        }
+
+        let pos = part.positive;
+        let neg = part.negative;
+        let branch_row = self.nodes + branch;
+        let v_unit = self.units[1][branch_row];
+        let i_unit = self.units[1][pos];
+        let one = Complex64::new(1.0, 0.0);
+
+        let mut work = self.work()?;
+        let mut points = Vec::new();
+        for freq in frequencies {
+            let factored = self.factor_at(&mut work, freq)?;
+
+            // Solve 1: Unit AC voltage injection across probe_source (I_inj = 0).
+            work.rhs.fill(0.0);
+            work.rhs[2 * branch_row - 2] = 1.0 / v_unit;
+            let (sol_v, _) = self.solve_rhs(&mut work, &factored)?;
+            let vx_v = sol_v[pos];
+            let vy_v = sol_v[neg];
+            let ip_v = sol_v[branch_row];
+
+            // Solve 2: Unit AC current injection into probe_source positive node (V_inj = 0).
+            work.rhs.fill(0.0);
+            work.rhs[2 * pos - 2] = 1.0 / i_unit;
+            let (sol_i, _) = self.solve_rhs(&mut work, &factored)?;
+            let vx_i = sol_i[pos];
+            let ip_i = sol_i[branch_row];
+
+            let mut t_val = match spec.method {
+                LoopInjectionMethod::Tian => {
+                    // Tian (2001) Eq. (17): exact bilateral loop gain, polarity-invariant.
+                    let det = ip_i * vx_v - vx_i * ip_v;
+                    let num = vx_v + ip_i - det * 2.0;
+                    let den = det * 2.0 - vx_v - ip_i + one;
+                    if den.norm() == 0.0 {
+                        Complex64::new(f64::INFINITY, 0.0)
+                    } else {
+                        num / den
+                    }
+                }
+                LoopInjectionMethod::Middlebrook => {
+                    // Middlebrook (1975): T_v = -V_y / V_x, T_i = I_p / (1 - I_p).
+                    let tv = if vx_v.norm() == 0.0 {
+                        Complex64::new(f64::INFINITY, 0.0)
+                    } else {
+                        -vy_v / vx_v
+                    };
+                    let denom_i = one - ip_i;
+                    let ti = if denom_i.norm() == 0.0 {
+                        Complex64::new(f64::INFINITY, 0.0)
+                    } else {
+                        ip_i / denom_i
+                    };
+                    let num = tv * ti - one;
+                    let den = tv + ti + Complex64::new(2.0, 0.0);
+                    if den.norm() == 0.0 {
+                        Complex64::new(f64::INFINITY, 0.0)
+                    } else {
+                        num / den
+                    }
+                }
+            };
+
+            if let Some(td) = spec.transport_delay {
+                let phase = -TAU * freq.into_base() * td.into_base();
+                t_val *= Complex64::from_polar(1.0, phase);
+            }
+            points.push(LoopGainPoint::from_complex(freq, t_val));
+        }
+
+        Ok(points)
+    }
+}
+
+fn wrap_pi(mut angle: f64) -> f64 {
+    while angle <= -PI {
+        angle += TAU;
+    }
+    while angle > PI {
+        angle -= TAU;
+    }
+    angle
+}
+
+/// Compute classical and robust stability margins from a frequency-ordered slice of
+/// [`LoopGainPoint`]s.
+///
+/// - Gain crossings (`|T| = 1`, `0 dB`) are interpolated in `(ln f, ln |T|)` with unwrapped
+///   phase so multi-pole unstable loops report negative phase margin rather than wrapping to
+///   `+360 deg + PM`.
+/// - Delay margin is computed across **all** gain crossings as `min_k (PM_k / (2 pi f_{c,k}))`.
+/// - Phase crossings detect signed `Im(T)` zero-crossings with `Re(T) < 0` and compute gain
+///   margin via `AmplitudeLevel::from_ratio(1.0, |T|)`.
+#[must_use]
+pub fn compute_stability_margins(points: &[LoopGainPoint]) -> StabilityMargins {
+    if points.is_empty() {
+        return StabilityMargins {
+            dc_loop_gain: None,
+            crossover_frequency: None,
+            phase_margin_deg: None,
+            phase_crossover_frequency: None,
+            gain_margin: None,
+            delay_margin: None,
+            peak_sensitivity: 0.0,
+            peak_sensitivity_frequency: None,
+            peak_complementary_sensitivity: 0.0,
+            peak_complementary_sensitivity_frequency: None,
+            gain_crossings: Vec::new(),
+            phase_crossings: Vec::new(),
+        };
+    }
+
+    let dc_loop_gain = Some(points[0].magnitude);
+
+    // Unwrap phase along the sweep starting from the lowest frequency.
+    let mut unwrapped_rad = Vec::with_capacity(points.len());
+    let mut prev_arg = points[0].loop_gain.arg();
+    let mut acc_arg = prev_arg;
+    unwrapped_rad.push(acc_arg);
+    for p in &points[1..] {
+        let arg = p.loop_gain.arg();
+        let delta = wrap_pi(arg - prev_arg);
+        acc_arg += delta;
+        unwrapped_rad.push(acc_arg);
+        prev_arg = arg;
+    }
+
+    // Track M_s and M_t peaks across the sweep.
+    let mut peak_sensitivity = 0.0_f64;
+    let mut peak_sensitivity_frequency = None;
+    let mut peak_complementary_sensitivity = 0.0_f64;
+    let mut peak_complementary_sensitivity_frequency = None;
+    for p in points {
+        if p.sensitivity_mag > peak_sensitivity {
+            peak_sensitivity = p.sensitivity_mag;
+            peak_sensitivity_frequency = Some(p.frequency);
+        }
+        if p.complementary_sensitivity_mag > peak_complementary_sensitivity {
+            peak_complementary_sensitivity = p.complementary_sensitivity_mag;
+            peak_complementary_sensitivity_frequency = Some(p.frequency);
+        }
+    }
+
+    let mut gain_crossings = Vec::new();
+    let mut phase_crossings = Vec::new();
+
+    for i in 0..points.len().saturating_sub(1) {
+        let p0 = points[i];
+        let p1 = points[i + 1];
+        let f0 = p0.frequency.into_base();
+        let f1 = p1.frequency.into_base();
+        if !(f0.is_finite() && f1.is_finite() && f0 > 0.0 && f1 > f0) {
+            continue;
+        }
+        let interp_freq = |frac: f64| -> Frequency {
+            let ln_f = f0.ln() + frac.clamp(0.0, 1.0) * (f1.ln() - f0.ln());
+            Frequency::from_base(ln_f.exp())
+        };
+
+        // 1. Gain crossing: |T(f)| crosses 1.0 (0 dB).
+        let m0 = p0.loop_gain.norm();
+        let m1 = p1.loop_gain.norm();
+        if m0.is_finite() && m1.is_finite() && m0 > 0.0 && m1 > 0.0 {
+            let l0 = m0.ln();
+            let l1 = m1.ln();
+            let crosses = (l0 > 0.0 && l1 <= 0.0) || (l0 < 0.0 && l1 >= 0.0);
+            if crosses && (l1 - l0).abs() > 0.0 {
+                let frac = (-l0 / (l1 - l0)).clamp(0.0, 1.0);
+                let f_c = interp_freq(frac);
+                let phi_c = unwrapped_rad[i] + frac * (unwrapped_rad[i + 1] - unwrapped_rad[i]);
+                let pm_deg = (PI + phi_c).to_degrees();
+                gain_crossings.push((f_c, pm_deg));
+            }
+        }
+
+        // 2. Phase crossing: signed Im(T) crosses 0 with Re(T) < 0.
+        let im0 = p0.loop_gain.im;
+        let im1 = p1.loop_gain.im;
+        let re0 = p0.loop_gain.re;
+        let re1 = p1.loop_gain.re;
+        if im0.is_finite() && im1.is_finite() && re0.is_finite() && re1.is_finite() {
+            let crosses_im = (im0 > 0.0 && im1 <= 0.0) || (im0 < 0.0 && im1 >= 0.0);
+            if crosses_im && (im0 - im1).abs() > 0.0 {
+                let frac = (im0 / (im0 - im1)).clamp(0.0, 1.0);
+                let re_c = re0 + frac * (re1 - re0);
+                if re_c < 0.0 {
+                    let mag = -re_c;
+                    let gm = AmplitudeLevel::from_ratio(
+                        Dimensionless::from_base(1.0),
+                        Dimensionless::from_base(mag),
+                    )
+                    .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+                    phase_crossings.push((interp_freq(frac), gm));
+                }
+            }
+        }
+    }
+
+    let worst_gain = gain_crossings
+        .iter()
+        .copied()
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let crossover_frequency = worst_gain.map(|(f, _)| f);
+    let phase_margin_deg = worst_gain.map(|(_, pm)| pm);
+
+    let delay_margin = gain_crossings
+        .iter()
+        .map(|&(f_c, pm_deg)| pm_deg.to_radians() / (TAU * f_c.into_base()))
+        .min_by(f64::total_cmp)
+        .map(Time::from_base);
+
+    let worst_phase = phase_crossings
+        .iter()
+        .copied()
+        .min_by(|a, b| amplitude_db(a.1).total_cmp(&amplitude_db(b.1)));
+    let phase_crossover_frequency = worst_phase.map(|(f, _)| f);
+    let gain_margin = worst_phase.map(|(_, gm)| gm);
+
+    StabilityMargins {
+        dc_loop_gain,
+        crossover_frequency,
+        phase_margin_deg,
+        phase_crossover_frequency,
+        gain_margin,
+        delay_margin,
+        peak_sensitivity,
+        peak_sensitivity_frequency,
+        peak_complementary_sensitivity,
+        peak_complementary_sensitivity_frequency,
+        gain_crossings,
+        phase_crossings,
+    }
+}

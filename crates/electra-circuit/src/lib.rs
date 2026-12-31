@@ -22,7 +22,10 @@ pub use aequitas::systems::si::quantities::{
     Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
     ElectricalImpedance, Inductance, Time,
 };
-pub use analysis::mna::nonlinear::{RfPort, SParameterPoint, SParameterResult};
+pub use analysis::mna::nonlinear::{
+    LoopGainPoint, LoopInjectionMethod, LoopMarginLimits, LoopProbeSpec, RfPort, SParameterPoint,
+    SParameterResult, StabilityMargins, compute_stability_margins,
+};
 pub use analysis::mna::{MnaError, MnaOptions, MnaPoint, MnaSample, MnaSweep};
 pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
