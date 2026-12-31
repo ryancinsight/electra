@@ -1,7 +1,7 @@
 //! Checks beyond the nominal run: shorts, stranded coils, driver margins, ratings and faults.
 use electra_circuit::transient::circuit::qualify::{
-    Campaign, Check, Closing, Device, Drift, Fault, GateDriver, Permit, Protection, Rating,
-    Timeline, Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
+    Campaign, Check, Closing, CommandLink, Correction, Device, Drift, Fault, GateDriver, Permit,
+    Protection, Rating, Refused, Timeline, Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, CircuitError, CircuitState, GROUND, Inductor, Level, Node, Switch,
@@ -1575,4 +1575,107 @@ fn a_broken_connection_of_a_coil_ends_the_run_and_charge_counts_both_directions(
             Some(CircuitError::InterruptedCurrent)
         );
     }
+}
+
+#[test]
+fn a_loop_settles_exactly_up_to_its_largest_part() {
+    // Three times that act on the readings after them, corrected by their own slopes only.
+    let effect = [[1.2, 0.3, -0.4], [0.9, 1.1, 0.2], [0.6, 0.8, 0.7]];
+    let gain = std::array::from_fn(|i| {
+        std::array::from_fn(|j| if i == j { 1. / effect[i][i] } else { 0. })
+    });
+    let loop_ = Correction { effect, gain };
+    let part = loop_.largest_part().unwrap();
+    // The iteration itself, from an error of one in each reading.
+    let left = |part: f64| {
+        let mut t = [1f64, -1., 0.5];
+        for _ in 0..4000 {
+            let e: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| effect[i][j] * t[j]).sum());
+            t = std::array::from_fn(|i| {
+                t[i] - part * (0..3).map(|j| gain[i][j] * e[j]).sum::<f64>()
+            });
+        }
+        t.iter().fold(0f64, |a, x| a.max(x.abs()))
+    };
+    assert!(
+        left(0.98 * part) < 1e-6 && left(1.02 * part) > 1e3,
+        "{part}"
+    );
+    // The factor of one round, against the ratio of late rounds of a loop with one real root.
+    let one = Correction {
+        effect: [[2.]],
+        gain: [[0.5]],
+    };
+    assert!((one.rest(0.4) - 0.6).abs() < 1e-12);
+    assert!((one.largest_part().unwrap() - 2.).abs() < 1e-9);
+    assert_eq!(
+        Correction {
+            effect: [[-1.]],
+            gain: [[1.]]
+        }
+        .largest_part(),
+        None
+    );
+    assert_eq!(
+        Correction {
+            effect: [[0.]],
+            gain: [[1.]]
+        }
+        .largest_part(),
+        None
+    );
+}
+
+#[test]
+fn an_interface_on_the_output_sees_the_swing_and_its_windows() {
+    // An output between +40 V and -40 V with edges of 50 ns through a coil at half swing.
+    let mut net = SwitchedNetlist::new();
+    let [up, down, out] = std::array::from_fn(|_| net.node());
+    net.voltage(up, GROUND, volt(40.)).unwrap();
+    net.voltage(down, GROUND, volt(-40.)).unwrap();
+    let high = net.switch(up, out, ohm(0.5)).unwrap();
+    let low = net.switch(out, down, ohm(0.5)).unwrap();
+    let rest = net.switch(out, GROUND, ohm(0.5)).unwrap();
+    net.capacitor(out, GROUND, farad(400e-12)).unwrap();
+    let windows = [
+        window(high, 0., 150.),
+        window(rest, 160., 240.),
+        window(low, 250., 490.),
+    ];
+    let gates = Timeline::periodic(&windows, ns(500.), 1).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut start = circuit.rest();
+    for _ in 0..3 {
+        for (closed, duration) in gates.steps() {
+            start = circuit
+                .advance(&circuit.gates(&closed), start, duration)
+                .unwrap();
+        }
+    }
+    let link = |withstand, frame, passes| CommandLink {
+        withstand: volt(withstand),
+        slew_v_per_s: 5e7,
+        frame: ns(frame),
+        passes: volt(passes),
+    };
+    let see = |l| {
+        circuit
+            .references(&gates, start, &[out], &l, ns(0.5))
+            .unwrap()
+            .remove(0)
+    };
+    let logic = see(link(60., 60., 0.5));
+    assert!((logic.range[1] - logic.range[0]).into_base() > 79.9);
+    // The rest at ground: 80 ns and the 10 ns in which nothing moves the node, less the edge.
+    let window = logic.window.into_base() * 1e9;
+    assert!((85. ..90.).contains(&window), "{window}");
+    assert!((160. ..165.).contains(&(logic.at.into_base() * 1e9)));
+    assert_eq!(logic.refused, None);
+    assert_eq!(see(link(60., 120., 0.5)).refused, Some(Refused::Window));
+    assert_eq!(see(link(30., 60., 0.5)).refused, Some(Refused::Voltage));
+    // An isolator passes at any level, but not through the edges. The hold at the lower level
+    // and the pause after it are its longest window.
+    let isolator = see(link(60., 200., f64::INFINITY));
+    assert!((240. ..251.).contains(&(isolator.window.into_base() * 1e9)));
+    assert_eq!(isolator.refused, None);
 }
