@@ -17,6 +17,8 @@
 //!   beside its [`Rating`].
 //! - [`SwitchedCircuit::closings`] gives the voltage against which each switch closes, and
 //!   how much it changes if the edge or the ring of the node moves a little.
+//! - [`WindingSense::reading`] gives what a winding with a leaking integrator sees of a periodic
+//!   coil current.
 //! - [`CurrentSense::error`] turns the offset, the wires and the delay of a real current reading
 //!   into an error in ampere at the slope of the circuit.
 //! - [`Correction::largest_part`] tells which part of a computed correction a controller may
@@ -60,6 +62,7 @@ mod sense;
 mod stress;
 mod switching_time;
 mod timeline;
+mod winding;
 
 pub use campaign::{Campaign, Case, Check, Fault, Permit, Protection, Report, Stop, Trip, Worst};
 pub use closing::{Closing, Drift};
@@ -75,6 +78,7 @@ pub use switching_time::{
 pub use timeline::{
     AsymmetricGap, Edge, EdgeCompensation, EdgeWindowShift, Gap, GateDriver, Timeline, Window,
 };
+pub use winding::WindingSense;
 
 #[cfg(doc)]
 use super::{SwitchedCircuit, SwitchedNetlist};
