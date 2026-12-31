@@ -1633,6 +1633,13 @@ fn a_loop_settles_exactly_up_to_its_largest_part() {
     assert!((units - 2.).abs() < 1e-9);
     assert!((two([[1., 0.], [0., 1e-8]], one).unwrap() - 2.).abs() < 1e-9);
     assert_eq!(two([[1., 1.], [1., 1.]], one), None);
+    // Rank two with entries that are not exact: the third combination is never corrected.
+    let effect: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        let [a, b] = [[0.1, 0.7, -0.3], [0.9, -0.2, 0.37]].map(|r| r[i]);
+        [a + 0.3 * b, 0.7 * a - 0.11 * b, 0.13 * a + 1.7 * b]
+    });
+    let gain = std::array::from_fn(|i| std::array::from_fn(|j| f64::from(u8::from(i == j))));
+    assert_eq!(Correction { effect, gain }.largest_part(), None);
     let broken = Correction {
         effect: [[f64::NAN]],
         gain: [[1.]],

@@ -18,12 +18,13 @@ pub struct Correction<const N: usize> {
 }
 
 impl<const N: usize> Correction<N> {
-    /// Eigenvalues of `K S`. `None` if an entry is not finite.
-    fn roots(&self) -> Option<Vec<Complex64>> {
+    /// Eigenvalues of `K S` and its Frobenius norm. `None` if an entry is not finite.
+    fn roots(&self) -> Option<(Vec<Complex64>, f64)> {
         let product =
             |i: usize, j: usize| (0..N).map(|k| self.gain[i][k] * self.effect[k][j]).sum();
         let mut m: Vec<f64> = (0..N * N).map(|n| product(n / N, n % N)).collect();
-        real_eigenvalues(N, &mut m)
+        let norm = m.iter().fold(0f64, |a, x| a.hypot(*x));
+        Some((real_eigenvalues(N, &mut m)?, norm))
     }
 
     /// Factor by which the error falls from round to round in the end, at the part `part`. One or
@@ -33,7 +34,7 @@ impl<const N: usize> Correction<N> {
     pub fn rest(&self, part: f64) -> f64 {
         let one = Complex64::new(1., 0.);
         match self.roots().filter(|_| part.is_finite()) {
-            Some(roots) => roots
+            Some((roots, _)) => roots
                 .iter()
                 .map(|x| (one - *x * part).norm())
                 .fold(0., f64::max),
@@ -43,7 +44,8 @@ impl<const N: usize> Correction<N> {
 
     /// Bound of the parts of the correction with which the loop comes to rest: every part above
     /// zero and below it does. `None` if no part does. Then the correction makes some error
-    /// larger, or it leaves some combination of the times as it is.
+    /// larger, or it leaves some combination of the times as it is. A combination that is left out
+    /// twice over can hide in rounding, about 1e-8 of the largest correction.
     ///
     /// ```
     /// use electra_circuit::transient::circuit::qualify::Correction;
@@ -57,12 +59,9 @@ impl<const N: usize> Correction<N> {
     /// ```
     #[must_use]
     pub fn largest_part(&self) -> Option<f64> {
-        let roots = self.roots()?;
-        // |1 - p x| < 1 for 0 < p < 2 Re x / |x|^2. A root that is rounding against the largest
-        // one counts as zero.
-        let most = roots.iter().map(|x| x.norm()).fold(0., f64::max);
-        let least = 16. * N as f64 * f64::EPSILON * most;
-        if roots.iter().any(|x| x.re <= least) {
+        let (roots, norm) = self.roots()?;
+        // |1 - p x| < 1 for 0 < p < 2 Re x / |x|^2. The rounding of a root grows with the norm.
+        if roots.iter().any(|x| x.re <= 1e-12 * norm) {
             return None;
         }
         Some(

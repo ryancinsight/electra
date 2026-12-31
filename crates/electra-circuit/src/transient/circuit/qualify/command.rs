@@ -9,6 +9,9 @@ use crate::{
     transient::{ModeError, Time},
 };
 
+/// Change in V that no interface sees, so that the ripple of a quiet node is no jump.
+const SMALL: f64 = 1e-6;
+
 /// What a control interface needs and bears.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CommandLink {
@@ -111,7 +114,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             /// Whether two voltages at one instant differ by more than rounding.
             fn jumps(&self, from: f64, to: f64) -> bool {
                 let [low, high] = self.range;
-                (from - to).abs() > 1e-6 * low.abs().max(high.abs()).max(to.abs())
+                (from - to).abs() > SMALL + 1e-6 * low.abs().max(high.abs()).max(to.abs())
             }
             fn close(&mut self) {
                 if let Some(open) = self.open.take().filter(|open| *open < self.now) {
