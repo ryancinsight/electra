@@ -107,6 +107,9 @@ impl IbisTable {
                 .map(|current| (v.into_base(), current.into_base()))
         };
         let x = voltage.into_base();
+        if !x.is_finite() {
+            return None;
+        }
         // The two nearest points, one on each side of the voltage except at the ends.
         let place = self.entries.partition_point(|&(v, _)| v.into_base() < x);
         let (below, above) = self.entries.split_at(place);
@@ -120,7 +123,7 @@ impl IbisTable {
         };
         let dv = p1.0 - p0.0;
         if dv == 0. {
-            return Some(ElectricCurrent::from_base(p0.1));
+            return p0.1.is_finite().then_some(ElectricCurrent::from_base(p0.1));
         }
         let i = p0.1 + (p1.1 - p0.1) * ((x - p0.0) / dv);
         i.is_finite().then_some(ElectricCurrent::from_base(i))
@@ -405,8 +408,12 @@ fn parse_ratio(token: &str) -> Result<Option<f64>, String> {
     if rise.is_none() && time.is_none() {
         return Ok(None);
     }
-    let ratio = rise.zip(time).filter(|&(_, time)| time > 0.);
-    ratio.map(|(rise, time)| Some(rise / time)).ok_or_else(bad)
+    let ratio = rise
+        .zip(time)
+        .filter(|&(_, time)| time > 0.)
+        .map(|(rise, time)| rise / time)
+        .filter(|rate| rate.is_finite());
+    ratio.map(Some).ok_or_else(bad)
 }
 
 /// The rows that follow a keyword of a model.

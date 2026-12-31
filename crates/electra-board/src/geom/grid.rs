@@ -48,17 +48,19 @@ impl GridSpec {
     ///
     /// # Errors
     ///
-    /// Returns [`GridError::EmptyGrid`] when `pitch <= 0`, `nlayers == 0`, or the computed cell
-    /// count on either axis is zero.
+    /// Returns [`GridError::EmptyGrid`] when `width < 0`, `height < 0`, `pitch <= 0`,
+    /// `nlayers == 0`, or the computed cell count overflows.
     pub fn cover(width: Nm, height: Nm, pitch: Nm, nlayers: usize) -> Result<Self, GridError> {
-        if pitch.0 <= 0 || nlayers == 0 {
+        if width.0 < 0 || height.0 < 0 || pitch.0 <= 0 || nlayers == 0 {
             return Err(GridError::EmptyGrid);
         }
-        let nx = (width.0 / pitch.0).max(0) as usize + 1;
-        let ny = (height.0 / pitch.0).max(0) as usize + 1;
-        if nx == 0 || ny == 0 {
+        let steps = |extent: i64| -> Option<usize> {
+            let q = (i128::from(extent) + i128::from(pitch.0) - 1) / i128::from(pitch.0);
+            usize::try_from(q).ok()?.checked_add(1)
+        };
+        let (Some(nx), Some(ny)) = (steps(width.0), steps(height.0)) else {
             return Err(GridError::EmptyGrid);
-        }
+        };
         Ok(GridSpec {
             nx,
             ny,
@@ -118,6 +120,15 @@ impl GridSpec {
     /// `center` with half-extents `(half_w, half_h)`. Used to inflate a pad into a clearance halo.
     #[must_use]
     pub fn cells_in_rect(&self, center: Point, half_w: Nm, half_h: Nm) -> Vec<(usize, usize)> {
+        if self.nx == 0
+            || self.ny == 0
+            || self.nlayers == 0
+            || self.pitch.0 <= 0
+            || half_w.0 < 0
+            || half_h.0 < 0
+        {
+            return Vec::new();
+        }
         let lo = self.cell_of(Point::new(center.x - half_w, center.y - half_h));
         let hi = self.cell_of(Point::new(center.x + half_w, center.y + half_h));
         let mut out = Vec::new();

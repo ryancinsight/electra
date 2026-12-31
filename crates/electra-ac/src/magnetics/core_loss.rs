@@ -122,12 +122,18 @@ impl Steinmetz {
             return Err(CoreLossError::Material);
         }
         // Integral of |cos|^alpha over a turn is 2 B((alpha + 1)/2, 1/2).
-        let turn = 2. * (0.5 * (alpha + 1.)).ln_beta(0.5).exp();
+        let ln_denom = (alpha - 1.) * TAU.ln()
+            + (beta - alpha + 1.) * core::f64::consts::LN_2
+            + (0.5 * (alpha + 1.)).ln_beta(0.5);
+        let coefficient = (-ln_denom).exp();
+        if !(coefficient.is_finite() && coefficient > 0.) {
+            return Err(CoreLossError::DynamicRange);
+        }
         Ok(Self {
             reference,
             alpha,
             beta,
-            coefficient: (TAU.powf(alpha - 1.) * (beta - alpha).exp2() * turn).recip(),
+            coefficient,
         })
     }
 

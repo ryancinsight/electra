@@ -88,15 +88,15 @@ pub(crate) fn slab(depth: f64) -> [Complex64; 2] {
     ]
 }
 
-/// Field `u` and enclosed current moment `g = integral of r u dr` at one surface of a
-/// tube whose other surface carries no field, with `u = 1` there. The march runs from
-/// that surface to the outer one if `outwards`, otherwise to the bore. Lengths are in
-/// units of the skin depth.
+/// Field `u`, scaled enclosed current moment `g / r_ref` (where `g = integral of r u dr`),
+/// and reference radius `r_ref` at one surface of a tube whose other surface carries no field,
+/// with `u = 1` there. The march runs from that surface to the outer one if `outwards`,
+/// otherwise to the bore. Lengths are in units of the skin depth.
 ///
 /// The solution grows along the march, so successive Taylor series are stable. A wall
 /// thicker than 20 skin depths starts inside the metal, because the far surface
 /// contributes less than `exp(-40)`.
-pub(super) fn march(bore: f64, wall: f64, outwards: bool) -> (Complex64, Complex64) {
+pub(super) fn march(bore: f64, wall: f64, outwards: bool) -> (Complex64, Complex64, f64) {
     // A smaller bore is the same as none. Its square would leave the numeric range.
     let bore = bore.max(1e-100);
     let mut left = wall.min(20.);
@@ -104,38 +104,36 @@ pub(super) fn march(bore: f64, wall: f64, outwards: bool) -> (Complex64, Complex
     let mut out = bore + (wall - left);
     let sign = if outwards { -1. } else { 1. };
     let mut u = Complex64::from(1.);
-    let mut g = Complex64::default();
+    let mut g_over_r = Complex64::default();
+    let mut r_ref = 1.;
     while left > 0. {
         let r = if outwards { out } else { bore + left };
-        // Series in s with r' = r (1 - s). Terms fall like s^n and |M s|^n / n!.
+        // Series in s with r' = r (1 - s). Absorbing s^n and one factor of r into the
+        // recurrence keeps every term O(1) even for arbitrarily large r / delta.
         let step = left.min(0.25 * r).min(4.);
         let s = step / r;
         left -= step;
         out += step;
-        // (1 - s) u' = M^2 G and G' = (1 - s) u, with M^2 = 2 j r^2 and G = g / r^2.
-        // A march outwards reverses the sign of s and G.
-        let square = 2. * r * r;
         let (mut before, mut last) = (Complex64::default(), u);
-        let mut moment = g / (r * r);
-        let (mut sum, mut total, mut power) = (u, moment, 1.);
+        let mut moment = g_over_r * (r_ref / r);
+        let (mut sum, mut total) = (u, moment);
         for n in 0..60_u32 {
             let inverse = f64::from(n + 1).recip();
-            let driven = Complex64::new(-moment.im, moment.re) * square;
-            let next = (last * (sign * f64::from(n)) + driven) * inverse;
-            moment = (last - before * sign) * inverse;
+            let driven = Complex64::new(-moment.im, moment.re) * (2. * step);
+            let next = (last * (sign * f64::from(n) * s) + driven) * inverse;
+            moment = (last - before * (sign * s)) * (step * inverse);
             (before, last) = (last, next);
-            power *= s;
-            let (du, dg) = (next * power, moment * power);
-            sum += du;
-            total += dg;
-            if n > 2 && settled(du, sum) && settled(dg, total) {
+            sum += next;
+            total += moment;
+            if n > 2 && settled(next, sum) && settled(moment, total) {
                 break;
             }
         }
         u = sum;
-        g = total * (r * r);
+        g_over_r = total;
+        r_ref = r;
     }
-    (u, g)
+    (u, g_over_r, r_ref)
 }
 
 /// Each component of the last term is below the rounding of its sum.

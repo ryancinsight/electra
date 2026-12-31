@@ -96,22 +96,35 @@ impl<P: Winding, S: Winding> Transformer<P, S> {
         let core = self.core.admittance(w);
         let one = Complex64::from(1.);
         // Unknowns for one volt at the input: core voltage e and secondary current i,
-        // which enters the winding at its terminal. The input current is the sum of
-        // the physical branch currents, so a high magnetizing impedance keeps its digits.
+        // which enters the winding at its terminal. Eliminating `1 / (1 + zs * shunt)`
+        // avoids the removable singularity at secondary resonance. The input current is
+        // the sum of the physical branch currents, so a high magnetizing impedance keeps
+        // its digits.
+        let n = self.ratio;
+        let n2 = n * n;
         let shunt = load + cs + between;
-        let divider = one / (one + zs * shunt);
-        let reflected = shunt * divider * (self.ratio * self.ratio);
-        let e = (one + zp * between * divider * self.ratio) / (one + zp * (core + reflected));
-        let i = (between - e * shunt * self.ratio) * divider;
-        let output = (e * self.ratio + zs * between) * divider;
-        let input = e * core - i * self.ratio + cp + between * (one - output);
-        let port = one / input;
-        if !output.is_finite() || !port.is_finite() {
+        let d = one + zs * shunt;
+        let zp_core = one + zp * core;
+        let denom = d * zp_core + zp * shunt * n2;
+        let e = (d + zp * between * n) / denom;
+        let i = (between * zp_core - shunt * n) / denom;
+        let output = (Complex64::from(n) + between * (zs * zp_core + zp * n2)) / denom;
+        let input = e * core - i * n + cp + between * (one - output);
+        if !output.is_finite() || !input.is_finite() {
             return Err(ComponentError::DynamicRange);
         }
+        let input_impedance = if input == Complex64::default() {
+            PortImpedance::Open
+        } else {
+            let port = one / input;
+            if !port.is_finite() {
+                return Err(ComponentError::DynamicRange);
+            }
+            PortImpedance::Finite(ElectricalImpedance::from_base(port))
+        };
         Ok(TransformerPoint {
             gain: Dimensionless::from_base(output),
-            input_impedance: PortImpedance::Finite(ElectricalImpedance::from_base(port)),
+            input_impedance,
         })
     }
 }

@@ -130,20 +130,18 @@ pub fn erc(
                 }
                 Some(n) => {
                     let idx = n.0 as usize;
-                    if idx < term_count.len() {
-                        term_count[idx] += 1;
-                    }
+                    let Some(net) = board.nets.get(idx) else {
+                        continue;
+                    };
+                    term_count[idx] += 1;
                     if pad.power_pin
                         && !matches!(
-                            board.class_of(n),
+                            net.class,
                             NetClassKind::Power | NetClassKind::Ground | NetClassKind::Hv
                         )
                     {
-                        r.power_pin_on_signal.push((
-                            c.refdes.clone(),
-                            k,
-                            board.nets[idx].name.clone(),
-                        ));
+                        r.power_pin_on_signal
+                            .push((c.refdes.clone(), k, net.name.clone()));
                     }
                 }
             }

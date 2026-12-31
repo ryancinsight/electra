@@ -99,8 +99,14 @@ pub fn component_clearance_violations(
     let half = Nm(clearance.0 / 2);
     let mut violations = Vec::new();
     for (i, a) in comps.iter().enumerate() {
+        if a.fp >= lib.len() {
+            continue;
+        }
         let ar = a.courtyard(lib).inflate(half);
         for b in comps.iter().skip(i + 1) {
+            if b.fp >= lib.len() {
+                continue;
+            }
             let overlap_nm2 = ar.overlap_area(b.courtyard(lib).inflate(half));
             if overlap_nm2 > 0.0 {
                 violations.push(ComponentClearanceViolation {
@@ -115,20 +121,25 @@ pub fn component_clearance_violations(
 }
 
 impl Component {
-    /// Absolute position of pad `k` under the current placement.
+    /// Absolute position of pad `k` under the current placement (falls back to the component
+    /// centre if `self.fp` or `k` is out of range).
     #[must_use]
     pub fn pad_pos(&self, lib: &[FootprintDef], k: usize) -> Point {
-        let off = self.placement.rot.apply(lib[self.fp].pads[k].offset);
+        let Some(pad) = lib.get(self.fp).and_then(|fp| fp.pads.get(k)) else {
+            return self.placement.pos;
+        };
+        let off = self.placement.rot.apply(pad.offset);
         Point::new(self.placement.pos.x + off.x, self.placement.pos.y + off.y)
     }
 
-    /// Iterate `(absolute position, layers, net)` for every pad.
+    /// Iterate `(absolute position, layers, net)` for every pad (empty if `self.fp` is out of
+    /// range).
     pub fn placed_pads<'a>(
         &'a self,
         lib: &'a [FootprintDef],
     ) -> impl Iterator<Item = (Point, &'a [LayerId], Option<NetId>)> + 'a {
-        let fp = &lib[self.fp];
-        fp.pads.iter().enumerate().map(move |(k, pad)| {
+        let pads = lib.get(self.fp).map_or(&[][..], |fp| fp.pads.as_slice());
+        pads.iter().enumerate().map(move |(k, pad)| {
             (
                 self.pad_pos(lib, k),
                 pad.layers.as_slice(),
@@ -137,10 +148,17 @@ impl Component {
         })
     }
 
-    /// Courtyard rectangle under the current placement.
+    /// Courtyard rectangle under the current placement (zero-area at the component centre if
+    /// `self.fp` is out of range).
     #[must_use]
     pub fn courtyard(&self, lib: &[FootprintDef]) -> Rect {
-        let (w, h) = self.placement.rot.apply_size(lib[self.fp].courtyard);
+        let Some(fp) = lib.get(self.fp) else {
+            return Rect {
+                min: self.placement.pos,
+                max: self.placement.pos,
+            };
+        };
+        let (w, h) = self.placement.rot.apply_size(fp.courtyard);
         let hw = Nm(w.0 / 2);
         let hh = Nm(h.0 / 2);
         Rect {

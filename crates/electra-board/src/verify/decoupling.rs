@@ -48,13 +48,13 @@ pub fn decoupling_proximity(
             d = c.placement.pos.euclid(ic_comp.placement.pos);
         }
 
-        if d > max_dist {
+        if d.partial_cmp(&max_dist).is_none_or(|ord| ord.is_gt()) {
             far_caps.push((c.refdes.clone(), d, max_dist));
         }
     }
     far_caps.sort_by(|a, b| a.0.cmp(&b.0));
     DecouplingReport {
-        pass: far_caps.is_empty(),
+        pass: max_dist.into_base() >= 0.0 && far_caps.is_empty(),
         far_caps,
     }
 }

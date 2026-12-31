@@ -39,6 +39,9 @@ pub fn energy(
 
     let mut active: Vec<Point> = Vec::new();
     for (i, c) in comps.iter().enumerate() {
+        let Some(fp) = lib.get(c.fp) else {
+            continue;
+        };
         let rect = c.courtyard(lib);
         let rect_clear = rect.inflate(half_clear);
         let (x1, y1) = (rect.min.x.to_mm(), rect.min.y.to_mm());
@@ -49,7 +52,7 @@ pub fn energy(
             + (m - y1).max(0.0)
             + (y2 - (h - m)).max(0.0);
 
-        match lib[c.fp].role {
+        match fp.role {
             Role::Connector => {
                 let to_edge = x1.min(w - x2).min(y1).min(h - y2).max(0.0);
                 t.periphery += to_edge;
@@ -72,6 +75,9 @@ pub fn energy(
         }
 
         for d in comps.iter().skip(i + 1) {
+            if d.fp >= lib.len() {
+                continue;
+            }
             let area = rect_clear.overlap_area(d.courtyard(lib).inflate(half_clear));
             if area > 0.0 {
                 t.overlap += crate::geom::square_mm(area);

@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use crate::board::NetId;
-use crate::geom::{Nm, Point, segments_cross};
+use crate::geom::polygon::{Bounds, meets};
+use crate::geom::{Nm, Point};
 use crate::place::Rot;
 use crate::place::component::{Component, Rect};
 use crate::place::footprint::FootprintDef;
@@ -20,6 +21,9 @@ pub(crate) fn rect_contains_point(rect: Rect, p: Point) -> bool {
 }
 
 pub(crate) fn segment_intersects_rect(a: Point, b: Point, rect: Rect) -> bool {
+    if rect.min.x > rect.max.x || rect.min.y > rect.max.y {
+        return false;
+    }
     if rect_contains_point(rect, a) || rect_contains_point(rect, b) {
         return true;
     }
@@ -27,10 +31,11 @@ pub(crate) fn segment_intersects_rect(a: Point, b: Point, rect: Rect) -> bool {
     let p1 = Point::new(rect.max.x, rect.min.y);
     let p2 = rect.max;
     let p3 = Point::new(rect.min.x, rect.max.y);
-    segments_cross(a, b, p0, p1)
-        || segments_cross(a, b, p1, p2)
-        || segments_cross(a, b, p2, p3)
-        || segments_cross(a, b, p3, p0)
+    let seg = [a, b];
+    let seg_bounds = Bounds::new(seg);
+    [(p0, p1), (p1, p2), (p2, p3), (p3, p0)]
+        .into_iter()
+        .any(|(e0, e1)| seg_bounds.overlaps([e0, e1]) && meets(seg, [e0, e1]))
 }
 
 pub(crate) fn rect_gap_mm(a: Rect, b: Rect) -> f64 {
@@ -118,5 +123,43 @@ pub(crate) fn connector_ingress_unit(p: Point, width: f64, height: f64) -> (f64,
         1 => (-1.0, 0.0),
         2 => (0.0, 1.0),
         _ => (0.0, -1.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f64, y: f64) -> Point {
+        Point::new(Nm::from_mm(x), Nm::from_mm(y))
+    }
+
+    #[test]
+    fn segment_intersects_rect_catches_diagonals_corners_and_collinear_edges() {
+        let rect = Rect {
+            min: pt(1.0, 1.0),
+            max: pt(3.0, 3.0),
+        };
+        // Corner-to-corner diagonal bisection.
+        assert!(segment_intersects_rect(pt(0.0, 0.0), pt(4.0, 4.0), rect));
+        assert!(segment_intersects_rect(pt(0.0, 4.0), pt(4.0, 0.0), rect));
+        // Single-corner graze.
+        assert!(segment_intersects_rect(pt(0.0, 2.0), pt(2.0, 0.0), rect));
+        // Edge-collinear spanning the bottom and left edges.
+        assert!(segment_intersects_rect(pt(0.0, 1.0), pt(4.0, 1.0), rect));
+        assert!(segment_intersects_rect(pt(1.0, 0.0), pt(1.0, 4.0), rect));
+        // Disjoint collinear and parallel segments must not intersect.
+        assert!(!segment_intersects_rect(pt(4.0, 1.0), pt(6.0, 1.0), rect));
+        assert!(!segment_intersects_rect(pt(0.0, 0.0), pt(4.0, 0.0), rect));
+        // Inverted rect returns false.
+        let inverted = Rect {
+            min: pt(3.0, 3.0),
+            max: pt(1.0, 1.0),
+        };
+        assert!(!segment_intersects_rect(
+            pt(0.0, 0.0),
+            pt(4.0, 4.0),
+            inverted
+        ));
     }
 }
