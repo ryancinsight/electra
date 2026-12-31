@@ -14,9 +14,18 @@ on:
         default: windows-2022
         type: choice
         options: [windows-2022, windows-2025]
-  pull_request:
-    paths:
-      - '.github/workflows/windows-resources.yml'
+  workflow_call:
+    inputs:
+      revision:
+        description: Full Electra candidate commit
+        required: false
+        default: a5412114e8de2715751134331d9d29ad7a54e8f5
+        type: string
+      runner:
+        description: GitHub Windows image to measure
+        required: false
+        default: windows-2022
+        type: string
 
 permissions:
   contents: read

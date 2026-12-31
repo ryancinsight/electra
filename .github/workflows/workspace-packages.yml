@@ -7,21 +7,13 @@ on:
         description: Full Electra commit to package
         required: true
         type: string
-  pull_request:
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/**'
-      - 'integrations/*/Cargo.toml'
-      - 'integrations/*/Cargo.lock'
-      - 'scripts/tests/test_consumer_packages.py'
-      - 'scripts/tests/test_integration_lock_versions.py'
-      - 'scripts/tests/test_release_cohort.py'
-      - 'scripts/release_identity.py'
-      - 'scripts/verify-consumer-packages.py'
-      - 'scripts/verify-release-packages.py'
-      - '.github/workflows/rust-release.yml'
-      - '.github/workflows/workspace-packages.yml'
+  workflow_call:
+    inputs:
+      revision:
+        description: Full Electra commit to package (defaults to merge candidate github.sha)
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -33,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.revision || github.event.pull_request.head.sha }}
+          ref: ${{ inputs.revision }}
           persist-credentials: false
           fetch-depth: 0
       - name: Test package and consumer identity checks
@@ -43,7 +35,7 @@ jobs:
           python3 -B -m unittest scripts/tests/test_release_cohort.py
       - name: Rebuild packages and compare their locked sources
         env:
-          REQUESTED_REVISION: ${{ inputs.revision || github.event.pull_request.head.sha }}
+          REQUESTED_REVISION: ${{ inputs.revision || github.sha }}
         run: |
           set -euo pipefail
           revision=$(git rev-parse HEAD)
