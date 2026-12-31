@@ -61,6 +61,19 @@ impl WindingSense {
         &self,
         wave: &[(Time, ElectricCurrent)],
     ) -> Result<Vec<ElectricCurrent>, CircuitError> {
+        let (points, lost) = self.lost(wave)?;
+        let seen = points.iter().zip(lost);
+        Ok(seen
+            .map(|(p, m)| ElectricCurrent::from_base(p[1] - m))
+            .collect())
+    }
+
+    /// The points of the wave, and the part of the current that the reading lacks at each of them:
+    /// the current behind a low pass with the time of the leak.
+    ///
+    /// All weights are positive, so a slow leak does not magnify the rounding or a period that
+    /// closes with a small error.
+    fn lost(&self, wave: &[(Time, ElectricCurrent)]) -> Result<Lost, CircuitError> {
         self.validate()?;
         let points: Vec<[f64; 2]> = wave
             .iter()
@@ -77,52 +90,74 @@ impl WindingSense {
             return Err(invalid());
         }
         let leak = self.leak.into_base();
-        // Along a straight piece the integrator tends to slope times leak.
-        let step = |y: f64, p: &[[f64; 2]]| {
-            let h = p[1][0] - p[0][0];
-            let lost = -(-h / leak).exp_m1();
-            y + lost * ((p[1][1] - p[0][1]) / h).mul_add(leak, -y)
+        let step = |m: f64, p: &[[f64; 2]]| {
+            let x = (p[1][0] - p[0][0]) / leak;
+            let gone = -(-x).exp_m1();
+            let late = late_weight(x, gone);
+            (-x).exp() * m + (gone - late) * p[0][1] + late * p[1][1]
         };
         // The course from zero, and the start that comes back after a period.
         let end = points.windows(2).fold(0., step);
-        let lost = -(-(last[0] - first[0]) / leak).exp_m1();
-        let mut y = end / lost;
-        let mut seen = Vec::with_capacity(points.len());
-        seen.push(ElectricCurrent::from_base(y));
+        let mut m = end / -(-(last[0] - first[0]) / leak).exp_m1();
+        let mut lost = Vec::with_capacity(points.len());
+        lost.push(m);
         for p in points.windows(2) {
-            y = step(y, p);
-            seen.push(ElectricCurrent::from_base(y));
+            m = step(m, p);
+            lost.push(m);
         }
-        if seen.iter().all(|x| x.into_base().is_finite()) {
-            Ok(seen)
+        if lost.iter().all(|x| x.is_finite()) {
+            Ok((points, lost))
         } else {
             Err(invalid())
         }
     }
 
-    /// Largest error of the reading over the period: the mean and the sag, the spread of the gain
-    /// and the offset, all in one direction.
+    /// Bound of the error of the reading at any instant of the period: the largest part that the
+    /// leak takes, the spread of the gain at the largest reading, and the offset, all in one
+    /// direction.
     pub fn largest_error(
         &self,
         wave: &[(Time, ElectricCurrent)],
     ) -> Result<ElectricCurrent, CircuitError> {
+        let (points, lost) = self.lost(wave)?;
+        let leak = self.leak.into_base();
+        let ends = lost.iter().fold(0_f64, |a, m| a.max(m.abs()));
+        // Within a piece the lost part is largest where it meets the current.
+        let inside = points.windows(2).zip(lost.windows(2)).map(|(p, m)| {
+            let (from, to) = (p[0][1] - m[0], p[1][1] - m[1]);
+            if from * to >= 0. {
+                return 0.;
+            }
+            let slope = (p[1][1] - p[0][1]) / (p[1][0] - p[0][0]);
+            let after = leak * (-from / (slope * leak)).ln_1p();
+            slope.mul_add(after, p[0][1]).abs()
+        });
+        let most = inside.fold(ends, f64::max);
+        let seen = points.iter().zip(&lost);
+        let largest = seen.fold(0_f64, |a, (p, m)| a.max((p[1] - m).abs()));
         let offset = self.offset.into_base() / self.gain.into_base();
-        let seen = self.reading(wave)?;
-        let worst = seen
-            .iter()
-            .zip(wave)
-            .map(|(y, (_, i))| {
-                let y = y.into_base();
-                self.spread
-                    .mul_add(y.abs(), (y - i.into_base()).abs() + offset)
-            })
-            .fold(0., f64::max);
-        if worst.is_finite() {
-            Ok(ElectricCurrent::from_base(worst))
+        let bound = self.spread.mul_add(largest, most + offset);
+        if bound.is_finite() {
+            Ok(ElectricCurrent::from_base(bound))
         } else {
             Err(invalid())
         }
     }
+}
+
+/// Points of a wave as time and current, and the lost part at each of them.
+type Lost = (Vec<[f64; 2]>, Vec<f64>);
+
+/// Weight of the end of a straight piece of the length `x`, in times of the leak:
+/// `1 - (1 - exp(-x)) / x`, with `gone = 1 - exp(-x)`.
+fn late_weight(x: f64, gone: f64) -> f64 {
+    if x > 0.1 {
+        return 1. - gone / x;
+    }
+    // x/2! - x^2/3! + x^3/4! - ..., from the last term.
+    (2..=10)
+        .rev()
+        .fold(0., |rest, k| x / f64::from(k) * (1. - rest))
 }
 
 const fn invalid() -> CircuitError {
@@ -170,6 +205,40 @@ mod tests {
         let error = sense(10.).largest_error(&points).unwrap().into_base();
         // Mean of 1 A, 1 % of the reading of 0.5 A, 5 mV over 0.5 ohms.
         assert!((error - 1.015).abs() < 1e-5, "{error}");
+    }
+
+    /// A slow leak magnifies neither rounding nor a small gap between two periods.
+    #[test]
+    fn a_slow_leak_leaves_the_current_less_its_mean() {
+        for gap in [0., 3e-6] {
+            let points = [(0., 1.), (0.7e-6, 3.1), (2e-6, 1. + gap)];
+            for leak in [1., 1e4, 1e10] {
+                let seen = sense(leak).reading(&wave(&points)).unwrap();
+                assert!((seen[0].into_base() + 1.05).abs() < 1e-5, "{gap} {leak}");
+            }
+        }
+    }
+
+    /// The error is largest inside a piece, where the reading crosses zero.
+    #[test]
+    fn the_largest_error_lies_between_the_points() {
+        let points = [(0., -1.), (1e-6, 1.), (2e-6, -1.)];
+        for leak in [0.05e-6, 1e-6, 2e-6] {
+            let s = WindingSense {
+                spread: 0.,
+                offset: ElectricPotential::from_base(0.),
+                ..sense(leak)
+            };
+            let bound = s.largest_error(&wave(&points)).unwrap().into_base();
+            let fine: Vec<_> = (0..=4000)
+                .map(|k| f64::from(k) / 4000.)
+                .map(|x| (2e-6 * x, 1. - 4. * (x - 0.5).abs()))
+                .collect();
+            let seen = s.reading(&wave(&fine)).unwrap();
+            let errors = seen.iter().zip(&fine);
+            let worst = errors.fold(0_f64, |a, (y, (_, i))| a.max((y.into_base() - i).abs()));
+            assert!((bound - worst).abs() < 1e-4, "{leak} {bound} {worst}");
+        }
     }
 
     #[test]
