@@ -110,35 +110,38 @@ Verified against live `/opt/homebrew/bin/ngspice` (`ngspice-47`, compiled with K
 1. **BSIM3v3.3 (`src/semiconductor/bsim3.rs`, `src/netlist/model.rs`)**:
    - Unconditional `b3temp.c` `k1`/`k2` derivation from `gamma1`, `gamma2`, `vbx = phi - 7.7348e-4 * nch * xt^2`, and `vbm` whenever both `K1` and `K2` are omitted, and unconditional `vth0 = vfb + phi + k1 * sqrt(phi)` when `VTH0` is omitted (fixed >30% DC `V(out)` and >1400% subthreshold `I(VDD)` errors).
    - Removed spurious `(1 + wvcox_rds * abulk)` multiplier from `VACLM` (`cclm`) to match `b3ld.c` (`Id` saturation error dropped from `-0.26%` to `<0.0001%`).
-   - Implemented `b3set.c` default fringing (`CF = 2 * EPS_OX / pi * ln(1 + 4e-7 / tox)`) and overlap (`CGSO`/`CGDO = dlc * Cox` or `0.6 * xj * Cox`) capacitances when omitted on `.model` cards, plus `VgsteffCV`, `AbulkCV = Abulk0 * (1 + (1e-7 / LeffCV)^0.6)`, and `CAPMOD=3` charge-thickness (`Coxeff`, Debye accumulation centroid, `MOIN=15` `DeltaPhi`).
-2. **HICUM/L2 (`src/semiconductor/hicum.rs`, `src/netlist/model.rs`)**:
-   - Aligned default collector grading coefficients `ZCI = 0.4`, `ZCX = 0.4` with HICUM/L2 v2.4.0 (`ngspice-47`).
-   - Updated `hicum_depletion` to exact HICUM/L2 `QJMODF` thermal-voltage smoothing (`sqrt(1.921812) * Vt`) without subtracting `q0`, and updated the `Q_p`/`Q_pT` smooth floor radius to `sqrt(1.921812) * 0.05 * Q_p0` (reduced 4-pin DC `I(VCC)` error from `4.45%` to `0.009%`).
-   - Added `FLSH` power-mode support (`FLSH=1` core transfer + avalanche power matching `ngspice-47`, `FLSH=2` full branch + series-resistor power, `FLSH=0` disabled; reduced 5-pin `V(dt)` error from `234.6%` to `0.13%`).
+   - Implemented `b3set.c` default fringing (`CF = 2 * EPS_OX / pi * ln(1 + 4e-7 / tox)`) and overlap (`CGSO`/`CGDO = dlc * Cox` or `0.6 * xj * Cox`) capacitances when omitted on `.model` cards, plus `VgsteffCV`, `AbulkCV = Abulk0 * (1 + (1e-7 / LeffCV)^0.6)`, and `CAPMOD=3` charge-thickness (`Coxeff`, Debye accumulation/depletion centroid using `Vfbeff - Vfbzb <= 0`, zero-bias `k1 * sqrt(phi)` in `Xdc_inv`, and `MOIN=15` `DeltaPhi`; reduced `bsim3-amp` AC worst error from `5.91%` / `1.25e-3` to `0.052%` / `6.70e-5`, passing strict `1e-12` floor).
+   - Fixed `Bsim3::limit` to preserve bit-exact `new` when no limiting fires (fixing a 1-ULP rounding mismatch `Vs + (Vd - Vs) != Vd` that prevented Newton convergence when `Vs != 0`, e.g., reverse-mode `Vds < 0`).
+2. **VBIC (`src/semiconductor/vbic.rs`)**:
+   - Fixed Kull quasi-saturation epilayer velocity-saturation `HRCF` equation to exact VBIC 1.1.5 `V_o_eff = V_o + 0.5 * sqrt(vrci^2 + 0.01) / HRCF` inside the denominator (reduced `VO=1.0 HRCF=2.0` error from `+4.84%` to `<0.1%` and restored monotone `I_epi <= I_ohm` across `HRCF = 0..5`).
+3. **HICUM/L2 (`src/semiconductor/hicum.rs`, `src/netlist/model.rs`)**:
+   - Aligned default parameters `ZCI = 0.4`, `ZCX = 0.4`, `CJEI0 = 1e-20`, `CJCI0 = 1e-20`, and `T0 = 0.0` with HICUM/L2 v2.4.0 (`ngspice-47`).
+   - Updated `hicum_depletion` to exact HICUM/L2 `QJMODF` thermal-voltage smoothing (`sqrt(1.921812) * Vt`) without subtracting `q0`, added `V_d(T)`/`C_j0(T)` depletion temperature scaling and `mg = 3.0` diode saturation-current temperature scaling (fixing `TEMP=85°C` error from `-3.41%` to `<0.5%` and dropping `hicum-thermal` DC error from `0.128%` to `0.019%`), and updated the `Q_p`/`Q_pT` smooth floor radius to `sqrt(1.921812) * 0.05 * Q_p0`.
+   - Added `FLSH` power-mode support (`FLSH=1` core transfer + avalanche power matching `ngspice-47`, `FLSH=2` full branch + series-resistor power, `FLSH=0` disabled; reduced 5-pin `V(dt)` error from `234.6%` to `0.019%`).
    - Added charge-conserving `ALIT` (`0.333` default) quasi-static excess-phase charge (`-ALIT * Q_f` across `(ci, ei)`), reducing high-frequency 562 MHz `AC Vr(out)` error by 12× (`6.46 mV` -> `0.53 mV`).
 
 ### 5.3 Committed Oracle Decks & Worst-Case Pointwise Error (`tests/ngspice_conformance.rs`)
 
-All 6 decks (15 committed `.dat` oracle tables, 1,532 pointwise comparisons) run unmodified in both `ngspice-47` and `electra-circuit` and pass the `2%` relative pointwise bar:
+All 6 decks (15 committed `.dat` oracle tables, 1,532 pointwise comparisons with per-column voltage/current floors, plus 7 BSIM3 `CAPMOD=3` C-V regime points and 14 extended OP corners across `MOBMOD=2/3`, `TEMP=85°C`, reverse mode `Vds < 0`, VBIC PNP / `HRCF` / `AVC1` / `ISP`, and HICUM Kirk saturation) run unmodified in both `ngspice-47` and `electra-circuit` and pass the `2%` relative pointwise bar:
 
 | Deck | Model | Analysis | Points | Worst Rel. Error | Worst Abs. Error |
 | :--- | :--- | :--- | ---: | ---: | ---: |
 | `examples/semiconductor/bsim3-amp.cir` | BSIM3v3.3 (`LEVEL=8`) | DC OP | 2 | `0.00003%` | `3.82e-8` |
 | `examples/semiconductor/bsim3-amp.cir` | BSIM3v3.3 (`LEVEL=8`) | DC Sweep | 74 | `0.00012%` | `6.93e-8` |
-| `examples/semiconductor/bsim3-amp.cir` | BSIM3v3.3 (`LEVEL=8`) | AC (100 kHz–10 GHz) | 84 | `0.32%` (`5.9%` at `Vi=-6.8e-5` zero crossing) | `1.25e-3` |
-| `examples/semiconductor/bsim3-amp.cir` | BSIM3v3.3 (`LEVEL=8`) | TR-BDF2 TRAN | 153 | `0.0077%` | `3.26e-5` |
+| `examples/semiconductor/bsim3-amp.cir` | BSIM3v3.3 (`LEVEL=8`) | AC (100 kHz–10 GHz) | 84 | `0.0515%` (`1e-12` floor) | `6.70e-5` |
+| `examples/semiconductor/bsim3-amp.cir` | BSIM3v3.3 (`LEVEL=8`) | TR-BDF2 TRAN | 153 | `0.0138%` (`VDD` `1e-6` floor) | `2.18e-5` |
 | `examples/semiconductor/bsim3-inverter.cir` | BSIM3v3.3 (`LEVEL=49`) | DC OP | 2 | `0.00000%` | `2.32e-13` |
 | `examples/semiconductor/bsim3-inverter.cir` | BSIM3v3.3 (`LEVEL=49`) | DC Sweep | 74 | `0.00078%` | `2.52e-7` |
-| `examples/semiconductor/bsim3-inverter.cir` | BSIM3v3.3 (`LEVEL=49`) | TR-BDF2 TRAN | 243 | `2.00%` (switching edge) | `5.29e-4` |
+| `examples/semiconductor/bsim3-inverter.cir` | BSIM3v3.3 (`LEVEL=49`) | TR-BDF2 TRAN | 243 | `0.8587%` (`VDD` `5e-6` floor) | `5.34e-4` |
 | `examples/semiconductor/vbic-amp.cir` | VBIC (`LEVEL=4`, 4-pin) | DC OP | 4 | `0.0021%` | `6.26e-6` |
 | `examples/semiconductor/vbic-amp.cir` | VBIC (`LEVEL=4`, 4-pin) | DC Sweep | 124 | `0.0041%` | `1.04e-5` |
 | `examples/semiconductor/vbic-amp.cir` | VBIC (`LEVEL=4`, 4-pin) | AC (10 kHz–1 GHz) | 42 | `0.0023%` | `4.64e-5` |
-| `examples/semiconductor/vbic-amp.cir` | VBIC (`LEVEL=4`, 4-pin) | TR-BDF2 TRAN | 183 | `0.0129%` | `5.55e-5` |
+| `examples/semiconductor/vbic-amp.cir` | VBIC (`LEVEL=4`, 4-pin) | TR-BDF2 TRAN | 183 | `0.0129%` (`VCC` `1e-6` floor) | `5.55e-5` |
 | `examples/semiconductor/vbic-thermal.cir` | VBIC (`LEVEL=4`, 5-pin) | DC Sweep (`V(out)`,`V(dt)`,`I(VCC)`) | 45 | `0.0166%` | `5.15e-4` |
 | `examples/semiconductor/vbic-thermal.cir` | VBIC (`LEVEL=4`, 5-pin) | TR-BDF2 Thermal TRAN | 102 | `0.0178%` | `7.33e-4` |
-| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | DC OP | 4 | `0.0035%` | `9.63e-6` |
-| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | DC Sweep | 124 | `0.0092%` | `1.16e-4` |
-| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | AC (10 kHz–1 GHz) | 42 | `0.08%` of `\|V\|` (`2.13%` at `Vr=0.025` zero crossing) | `1.18e-3` |
-| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | TR-BDF2 TRAN | 183 | `0.0219%` | `7.31e-5` |
-| `examples/semiconductor/hicum-thermal.cir` | HICUM/L2 (`LEVEL=8`, 5-pin) | DC Sweep (`V(out)`,`V(dt)`,`I(VCC)`) | 45 | `0.1282%` | `2.02e-3` |
-| `examples/semiconductor/hicum-thermal.cir` | HICUM/L2 (`LEVEL=8`, 5-pin) | TR-BDF2 Thermal TRAN | 102 | `0.0337%` | `3.73e-4` |
+| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | DC OP | 4 | `0.0026%` | `7.20e-6` |
+| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | DC Sweep | 124 | `0.0086%` | `1.09e-4` |
+| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | AC (10 kHz–1 GHz) | 42 | `0.08%` of `\|V\|` (`2.11%` at `Vr=0.025` zero crossing) | `1.18e-3` |
+| `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | TR-BDF2 TRAN | 183 | `0.0210%` (`VCC` `1e-6` floor) | `7.03e-5` |
+| `examples/semiconductor/hicum-thermal.cir` | HICUM/L2 (`LEVEL=8`, 5-pin) | DC Sweep (`V(out)`,`V(dt)`,`I(VCC)`) | 45 | `0.0189%` | `2.35e-4` |
+| `examples/semiconductor/hicum-thermal.cir` | HICUM/L2 (`LEVEL=8`, 5-pin) | TR-BDF2 Thermal TRAN | 102 | `0.0195%` | `3.10e-4` |
