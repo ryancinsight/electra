@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           candidate_sha=$(git -C candidate rev-parse --verify HEAD)
           test "$candidate_sha" = "$CANDIDATE_REVISION"
-          read -r -a parent_list <<< "$(git -C candidate rev-list --parents -n 1 HEAD)"
+          read -r -a parent_list <<< "$(git -C candidate rev-list --parents -n 1 HEAD --)"
           if [ -n "$REQUESTED_BASE_REVISION" ]; then
             base_sha=$(git -C candidate rev-parse --verify --end-of-options "${REQUESTED_BASE_REVISION}^{commit}")
             git -C candidate merge-base --is-ancestor "$base_sha" HEAD

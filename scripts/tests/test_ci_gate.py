@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -117,6 +119,49 @@ class GlobMatchingTests(unittest.TestCase):
         self.assertTrue(ci_gate.match_path("a/x/y/b", "a/**/**/b"))
         self.assertTrue(ci_gate.match_path("b", "**/**/b"))
         self.assertTrue(ci_gate.match_path("a/x/b", "a/**/**"))
+
+    def test_newline_filenames_cannot_bypass_double_star_globs(self) -> None:
+        self.assertTrue(ci_gate.match_path("crates/evil\nfile.rs", "crates/**"))
+        self.assertTrue(ci_gate.match_path(".github/workflows/bad\n.yml", ".github/workflows/**"))
+        self.assertTrue(ci_gate.match_path("a/x\ny/b", "a/**/b"))
+        self.assertTrue(ci_gate.match_path("x\ny/b", "**/b"))
+
+        applicable_crate, _ = ci_gate.plan_applicability(["crates/evil\nfile.rs"])
+        self.assertEqual(
+            {k for k in ci_gate.OPTIONAL_CHECK_PATTERNS if applicable_crate[k]},
+            {"packages", "native-schematic"},
+        )
+        applicable_wf, _ = ci_gate.plan_applicability([".github/workflows/bad\n.yml"])
+        self.assertEqual(
+            {k for k in ci_gate.OPTIONAL_CHECK_PATTERNS if applicable_wf[k]},
+            {"workflow-lint"},
+        )
+
+    def test_literal_backslash_in_posix_paths_cannot_bypass_single_star_globs(self) -> None:
+        self.assertEqual(
+            ci_gate.normalize_path(r"integrations/a\b/Cargo.toml"),
+            r"integrations/a\b/Cargo.toml",
+        )
+        self.assertTrue(
+            ci_gate.match_path(r"integrations/a\b/Cargo.toml", "integrations/*/Cargo.toml")
+        )
+        self.assertTrue(
+            ci_gate.match_path(
+                r"integrations/metis-probe/Cargo.foo\bar",
+                "integrations/metis-probe/Cargo.*",
+            )
+        )
+
+        applicable_pkg, _ = ci_gate.plan_applicability([r"integrations/a\b/Cargo.toml"])
+        self.assertEqual(
+            {k for k in ci_gate.OPTIONAL_CHECK_PATTERNS if applicable_pkg[k]},
+            {"packages", "native-schematic"},
+        )
+        applicable_mech, _ = ci_gate.plan_applicability([r"integrations/metis-probe/Cargo.foo\bar"])
+        self.assertEqual(
+            {k for k in ci_gate.OPTIONAL_CHECK_PATTERNS if applicable_mech[k]},
+            {"native-schematic", "mechanical-preview"},
+        )
 
 
 class ScopeAndVerdictScenariosTests(unittest.TestCase):
@@ -338,6 +383,49 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
             self.assertEqual(plan.changed_files, ("docs/guide.md",))
             self.assertEqual(plan.applicable_optional, ())
 
+            # Valid open PR when main advances (B0 -> B1) while webhook pr_base still lags at B0:
+            # first_parent (B1) descends from pr_base (B0), so scope MUST succeed and diff vs B1.
+            advanced_plan = ci_gate.resolve_git_scope(
+                repo,
+                event_name="pull_request",
+                candidate=fresh_merge,
+                pr_base=b0,
+                pr_head=pr_head,
+            )
+            self.assertEqual(advanced_plan.base_sha, b1)
+            self.assertEqual(advanced_plan.candidate_sha, fresh_merge)
+            self.assertEqual(advanced_plan.changed_files, ("docs/guide.md",))
+            self.assertEqual(advanced_plan.applicable_optional, ())
+
+            # Ancestry MUST be checked against first_parent, NOT head_sha:
+            # if pr_head itself merged B1, B1 is an ancestor of head_sha via second_parent,
+            # but a synthetic merge whose first_parent is still stale B0 MUST fail closed.
+            _git(repo, "checkout", "-b", "feature-merged-main", pr_head)
+            _git(repo, "merge", "--no-ff", "--no-edit", b1)
+            pr_head_with_b1 = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "--detach", b0)
+            _git(repo, "merge", "--no-ff", "--no-edit", pr_head_with_b1)
+            stale_first_parent_merge = _git(repo, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(ci_gate.ScopeError, "first parent"):
+                ci_gate.resolve_git_scope(
+                    repo,
+                    event_name="pull_request",
+                    candidate=stale_first_parent_merge,
+                    pr_base=b1,
+                    pr_head=pr_head_with_b1,
+                )
+
+            # Non-existent PR base SHA must fail closed.
+            _git(repo, "checkout", fresh_merge)
+            with self.assertRaises(ci_gate.ScopeError):
+                ci_gate.resolve_git_scope(
+                    repo,
+                    event_name="pull_request",
+                    candidate=fresh_merge,
+                    pr_base="f" * 40,
+                    pr_head=pr_head,
+                )
+
             # Local mode without --base automatically uses HEAD^1 on a 2-parent merge commit.
             local_plan = ci_gate.resolve_git_scope(repo, event_name="local")
             self.assertEqual(local_plan.base_sha, b1)
@@ -448,7 +536,24 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
 
             # Missing --candidate on merge_group must fail closed.
             with self.assertRaisesRegex(ci_gate.ScopeError, "explicit --candidate"):
-                ci_gate.resolve_git_scope(repo, event_name="merge_group", base=b0)
+                ci_gate.resolve_git_scope(
+                    repo,
+                    event_name="merge_group",
+                    base=b0,
+                    merge_group_head=queue_head,
+                )
+
+            # Missing or empty --merge-group-head on merge_group must fail closed.
+            for missing_mgh in (None, ""):
+                with self.subTest(merge_group_head=missing_mgh):
+                    with self.assertRaisesRegex(ci_gate.ScopeError, "explicit --merge-group-head"):
+                        ci_gate.resolve_git_scope(
+                            repo,
+                            event_name="merge_group",
+                            candidate=queue_head,
+                            base=b0,
+                            merge_group_head=missing_mgh,
+                        )
 
             # Mismatched --merge-group-head on merge_group must fail closed.
             with self.assertRaisesRegex(ci_gate.ScopeError, "merge_group head"):
@@ -462,7 +567,12 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
 
             # Missing --base on merge_group must fail closed.
             with self.assertRaisesRegex(ci_gate.ScopeError, "explicit --base"):
-                ci_gate.resolve_git_scope(repo, event_name="merge_group", candidate=queue_head)
+                ci_gate.resolve_git_scope(
+                    repo,
+                    event_name="merge_group",
+                    candidate=queue_head,
+                    merge_group_head=queue_head,
+                )
 
             # Non-ancestor --base on merge_group must fail closed.
             _git(repo, "checkout", b0)
@@ -475,6 +585,7 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
                     event_name="merge_group",
                     candidate=queue_head,
                     base=unrelated,
+                    merge_group_head=queue_head,
                 )
 
     def test_cli_end_to_end_plan_github_output_and_verdict(self) -> None:
@@ -561,6 +672,42 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
                 )
             self.assertEqual(rc_fail, 1)
 
+            # Verify non-zero exit when verdict fails on empty --expected-candidate.
+            verdict_empty_candidate = io.StringIO()
+            with redirect_stdout(verdict_empty_candidate):
+                rc_empty_candidate = ci_gate.main(
+                    [
+                        "verdict",
+                        "--scope-result",
+                        "success",
+                        "--plan-json",
+                        output_lines["plan_json"],
+                        "--needs-json",
+                        needs_json,
+                        "--expected-candidate",
+                        "",
+                    ]
+                )
+            self.assertEqual(rc_empty_candidate, 1)
+
+            # Verify zero exit when --expected-candidate matches.
+            verdict_matched_candidate = io.StringIO()
+            with redirect_stdout(verdict_matched_candidate):
+                rc_matched_candidate = ci_gate.main(
+                    [
+                        "verdict",
+                        "--scope-result",
+                        "success",
+                        "--plan-json",
+                        output_lines["plan_json"],
+                        "--needs-json",
+                        needs_json,
+                        "--expected-candidate",
+                        merge_sha,
+                    ]
+                )
+            self.assertEqual(rc_matched_candidate, 0)
+
             # Verify non-zero exit when plan fails on invalid SHA.
             err = io.StringIO()
             with redirect_stderr(err):
@@ -607,6 +754,44 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
             self.assertIn("docs/moved.rs", plan.changed_files)
             self.assertEqual(set(plan.applicable_optional), {"packages", "native-schematic"})
 
+    @unittest.skipIf(os.name == "nt", "POSIX special filenames (newline, backslash) test")
+    def test_posix_special_filenames_and_head_named_file_in_git_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            b0 = _init_repo(repo)
+            _git(repo, "checkout", "-b", "special-paths")
+            pr_head = _commit_files(
+                repo,
+                {
+                    "HEAD": "not a git ref\n",
+                    "crates/evil\nfile.rs": "pub fn evil() {}\n",
+                    ".github/workflows/bad\n.yml": "name: bad\n",
+                    r"integrations/a\b/Cargo.toml": "[package]\n",
+                    r"integrations/metis-probe/Cargo.foo\bar": "x\n",
+                },
+                "add special filenames",
+            )
+            _git(repo, "checkout", "main")
+            _git(repo, "merge", "--no-ff", "--no-edit", "special-paths")
+            merge_sha = _git(repo, "rev-parse", "HEAD")
+
+            plan = ci_gate.resolve_git_scope(
+                repo,
+                event_name="pull_request",
+                candidate=merge_sha,
+                pr_base=b0,
+                pr_head=pr_head,
+            )
+            self.assertIn("HEAD", plan.changed_files)
+            self.assertIn("crates/evil\nfile.rs", plan.changed_files)
+            self.assertIn(".github/workflows/bad\n.yml", plan.changed_files)
+            self.assertIn(r"integrations/a\b/Cargo.toml", plan.changed_files)
+            self.assertIn(r"integrations/metis-probe/Cargo.foo\bar", plan.changed_files)
+            self.assertEqual(
+                set(plan.applicable_optional),
+                {"packages", "native-schematic", "mechanical-preview", "workflow-lint"},
+            )
+
     def test_verdict_fail_closed_on_malformed_inputs_and_extra_jobs(self) -> None:
         applicable, _ = ci_gate.plan_applicability([])
         plan_dict = {
@@ -640,10 +825,12 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
         bad_status["packages"] = "neutral"
         self.assertFalse(ci_gate.evaluate_verdict("success", plan_dict, bad_status).passed)
 
-        # Extra unexpected failing job fails closed.
-        extra_fail = dict(plain_needs)
-        extra_fail["mystery-job"] = "failure"
-        self.assertFalse(ci_gate.evaluate_verdict("success", plan_dict, extra_fail).passed)
+        # Extra unexpected job fails closed regardless of status.
+        for status in ("failure", "cancelled", "skipped", "success"):
+            with self.subTest(extra_status=status):
+                extra_job = dict(plain_needs)
+                extra_job["mystery-job"] = status
+                self.assertFalse(ci_gate.evaluate_verdict("success", plan_dict, extra_job).passed)
 
         # Missing scope job in needs map fails closed.
         missing_scope = dict(plain_needs)
@@ -661,17 +848,19 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
             with self.subTest(bad_field=bad_field):
                 self.assertFalse(ci_gate.evaluate_verdict("success", bad_plan, plain_needs).passed)
 
-        # Expected candidate SHA cross-check passes on exact match and fails on mismatch.
+        # Expected candidate SHA cross-check passes on exact match and fails on mismatch or empty string.
         self.assertTrue(
             ci_gate.evaluate_verdict(
                 "success", plan_dict, plain_needs, expected_candidate="a" * 40
             ).passed
         )
-        self.assertFalse(
-            ci_gate.evaluate_verdict(
-                "success", plan_dict, plain_needs, expected_candidate="c" * 40
-            ).passed
-        )
+        for bad_candidate in ("c" * 40, "", "   "):
+            with self.subTest(expected_candidate=bad_candidate):
+                self.assertFalse(
+                    ci_gate.evaluate_verdict(
+                        "success", plan_dict, plain_needs, expected_candidate=bad_candidate
+                    ).passed
+                )
 
         # Malformed CLI JSON exits non-zero.
         buf = io.StringIO()
@@ -691,9 +880,58 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
 
 
 class WorkflowWiringTests(unittest.TestCase):
+    @staticmethod
+    def _parse_pr_gate_jobs_and_needs(pr_gate_text: str) -> tuple[set[str], set[str]]:
+        jobs: set[str] = set()
+        pr_gate_needs: set[str] = set()
+        in_jobs = False
+        in_pr_gate_job = False
+        in_pr_gate_needs = False
+        for line in pr_gate_text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line.startswith(" "):
+                in_jobs = line.strip() == "jobs:"
+                in_pr_gate_job = False
+                in_pr_gate_needs = False
+                continue
+            if not in_jobs:
+                continue
+            job_match = re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*(?:#.*)?", line)
+            if job_match:
+                job_name = job_match.group(1)
+                jobs.add(job_name)
+                in_pr_gate_job = job_name == "pr-gate"
+                in_pr_gate_needs = False
+                continue
+            if in_pr_gate_job:
+                if re.fullmatch(r"    needs:\s*(?:#.*)?", line):
+                    in_pr_gate_needs = True
+                    continue
+                if in_pr_gate_needs:
+                    need_match = re.fullmatch(r"      -\s+([A-Za-z0-9_-]+)\s*(?:#.*)?", line)
+                    if need_match:
+                        pr_gate_needs.add(need_match.group(1))
+                    else:
+                        in_pr_gate_needs = False
+        return jobs, pr_gate_needs
+
     def test_workflows_match_gate_contract(self) -> None:
         workflows = SCRIPTS_DIR.parent / ".github" / "workflows"
         pr_gate = (workflows / "pr-gate.yml").read_text(encoding="utf-8")
+
+        pr_gate_jobs, pr_gate_needs = self._parse_pr_gate_jobs_and_needs(pr_gate)
+        self.assertEqual(pr_gate_jobs, {"scope", "pr-gate", *ci_gate.ALL_CHECKS})
+        self.assertEqual(pr_gate_needs, {"scope", *ci_gate.ALL_CHECKS})
+
+        try:
+            import yaml
+        except ImportError:
+            yaml = None
+        if yaml is not None:
+            parsed_pr_gate = yaml.safe_load(pr_gate)
+            self.assertEqual(set(parsed_pr_gate["jobs"].keys()), {"scope", "pr-gate", *ci_gate.ALL_CHECKS})
+            self.assertEqual(set(parsed_pr_gate["jobs"]["pr-gate"]["needs"]), {"scope", *ci_gate.ALL_CHECKS})
 
         for check in ci_gate.ALL_CHECKS:
             self.assertIn(f"\n  {check}:\n", pr_gate, f"pr-gate.yml missing job {check}")
@@ -723,9 +961,13 @@ class WorkflowWiringTests(unittest.TestCase):
                 self.assertNotIn("\n  pull_request:", text)
                 self.assertNotIn("github.event.pull_request.head.sha", text)
 
-        # Every workflow in .github/workflows/ other than pr-gate.yml must not subscribe to
-        # pull_request or merge_group or reference stale github.event.pull_request.head.sha.
-        for workflow_path in sorted(workflows.glob("*.yml")):
+        # Every workflow in .github/workflows/ (*.yml and *.yaml) other than pr-gate.yml must not
+        # subscribe to pull_request or merge_group or reference stale github.event.pull_request.head.sha.
+        workflow_paths = sorted(
+            path for pattern in ("*.yml", "*.yaml") for path in workflows.glob(pattern)
+        )
+        self.assertTrue(workflow_paths)
+        for workflow_path in workflow_paths:
             if workflow_path.name == "pr-gate.yml":
                 continue
             text = workflow_path.read_text(encoding="utf-8")
@@ -746,9 +988,13 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("\n  tyche-replay:\n", tyche_replay)
         self.assertNotIn("\n  replay:\n", tyche_replay)
         self.assertIn('"$EVENT_NAME" != "merge_group"', tyche_replay)
+        self.assertIn("rev-list --parents -n 1 HEAD --", tyche_replay)
 
         ac_tree = (workflows / "ac-tree-qualification.yml").read_text(encoding="utf-8")
         self.assertIn('"$EVENT_NAME" != "merge_group"', ac_tree)
+        self.assertIn("rev-list --parents -n 1 HEAD --", ac_tree)
+        self.assertIn("BASE_REVISION=%s", ac_tree)
+        self.assertIn("$GITHUB_ENV", ac_tree)
 
         self.assertIn("--merge-group-head", pr_gate)
         self.assertIn("--expected-candidate", pr_gate)

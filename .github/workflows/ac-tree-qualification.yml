@@ -37,7 +37,7 @@ jobs:
           set -euo pipefail
           candidate_sha=$(git rev-parse --verify HEAD)
           test "$candidate_sha" = "$CANDIDATE_REVISION"
-          read -r -a parent_list <<< "$(git rev-list --parents -n 1 HEAD)"
+          read -r -a parent_list <<< "$(git rev-list --parents -n 1 HEAD --)"
           if [ -n "$REQUESTED_BASE_REVISION" ]; then
             base_sha=$(git rev-parse --verify --end-of-options "${REQUESTED_BASE_REVISION}^{commit}")
             git merge-base --is-ancestor "$base_sha" HEAD
@@ -55,6 +55,7 @@ jobs:
           fi
           git worktree add --detach "$RUNNER_TEMP/electra-base" "$base_sha"
           test "$(git -C "$RUNNER_TEMP/electra-base" rev-parse HEAD)" = "$base_sha"
+          printf 'BASE_REVISION=%s\n' "$base_sha" >> "$GITHUB_ENV"
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends valgrind python3-numpy python3-scipy
