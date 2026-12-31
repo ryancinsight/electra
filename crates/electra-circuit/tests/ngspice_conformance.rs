@@ -918,11 +918,13 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         check_outcome(&format!("{name} (AC)"), compare_series(&series));
     };
 
-    let run_tran = |name: &str, cir: &str, dat: &str, cols: &[&str], abs_floor: f64| {
+    let run_tran = |name: &str, cir: &str, dat: &str, cols: &[(&str, f64)], keep_max_step: bool| {
         let deck = parse_nonlinear(cir).unwrap();
         let net = deck.build().unwrap();
         let mut spec = deck.tran_spec().expect("transient deck carries .tran");
-        spec.max_step = None;
+        if !keep_max_step {
+            spec.max_step = None;
+        }
         let tran = net
             .transient_within(spec, deck.options(), TransientAccuracy::default())
             .unwrap();
@@ -932,7 +934,7 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
 
         let mut got_cols: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
         let mut want_cols: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
-        for (c_idx, &col_name) in cols.iter().enumerate() {
+        for (c_idx, &(col_name, _)) in cols.iter().enumerate() {
             let y_sim: Vec<f64> = tran
                 .samples
                 .iter()
@@ -956,7 +958,7 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         let series: Vec<MetricSeries<'_>> = cols
             .iter()
             .enumerate()
-            .map(|(i, &col_name)| MetricSeries {
+            .map(|(i, &(col_name, abs_floor))| MetricSeries {
                 name: col_name,
                 scale: &t_oracle,
                 got: &got_cols[i],
@@ -984,14 +986,14 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         bsim3_amp,
         include_str!("../../../examples/semiconductor/bsim3-amp-ac.dat"),
         &["out", "gate"],
-        5e-4,
+        1e-12,
     );
     run_tran(
         "semiconductor/bsim3-amp.cir",
         bsim3_amp,
         include_str!("../../../examples/semiconductor/bsim3-amp-tran.dat"),
-        &["gate", "out", "VDD"],
-        1e-4,
+        &[("gate", 1e-4), ("out", 1e-4), ("VDD", 1e-6)],
+        false,
     );
 
     // 2. BSIM3v3.3 LEVEL=49 CMOS inverter (NMOS + PMOS: OP + DC sweep + TR-BDF2 TRAN).
@@ -1007,8 +1009,8 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         "semiconductor/bsim3-inverter.cir",
         bsim3_inv,
         include_str!("../../../examples/semiconductor/bsim3-inverter-tran.dat"),
-        &["in", "out", "VDD"],
-        2e-3,
+        &[("in", 1e-4), ("out", 1e-3), ("VDD", 5e-6)],
+        true,
     );
 
     // 3. VBIC LEVEL=4 4-pin common-emitter amplifier (OP + DC sweep + AC + TR-BDF2 TRAN).
@@ -1031,8 +1033,8 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         "semiconductor/vbic-amp.cir",
         vbic_amp,
         include_str!("../../../examples/semiconductor/vbic-amp-tran.dat"),
-        &["in", "out", "VCC"],
-        1e-4,
+        &[("in", 1e-4), ("out", 1e-4), ("VCC", 1e-6)],
+        false,
     );
 
     // 4. VBIC LEVEL=4 5-pin electro-thermal stage (DC sweep + TR-BDF2 thermal TRAN).
@@ -1048,8 +1050,8 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         "semiconductor/vbic-thermal.cir",
         vbic_th,
         include_str!("../../../examples/semiconductor/vbic-thermal-tran.dat"),
-        &["out", "dt"],
-        1e-3,
+        &[("out", 1e-3), ("dt", 1e-3)],
+        false,
     );
 
     // 5. HICUM/L2 LEVEL=8 4-pin common-emitter amplifier (OP + DC sweep + AC + TR-BDF2 TRAN).
@@ -1072,8 +1074,8 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         "semiconductor/hicum-amp.cir",
         hicum_amp,
         include_str!("../../../examples/semiconductor/hicum-amp-tran.dat"),
-        &["in", "out", "VCC"],
-        1e-4,
+        &[("in", 1e-4), ("out", 1e-4), ("VCC", 1e-6)],
+        false,
     );
 
     // 6. HICUM/L2 LEVEL=8 5-pin electro-thermal stage (DC sweep + TR-BDF2 thermal TRAN).
@@ -1089,9 +1091,286 @@ fn conformance_six_compact_model_ngspice47_oracle_decks() {
         "semiconductor/hicum-thermal.cir",
         hicum_th,
         include_str!("../../../examples/semiconductor/hicum-thermal-tran.dat"),
-        &["out", "dt"],
-        1e-3,
+        &[("out", 1e-3), ("dt", 1e-3)],
+        false,
     );
+}
+
+/// 3c. Extended live `ngspice-47` differential regression coverage for BSIM3v3.3 (`CAPMOD=3` C-V
+///     across accumulation/depletion/inversion, reverse mode `Vds < 0` with `Vs != 0`, `MOBMOD=2/3`,
+///     `TEMP=85`, `LINT` overlap defaulting), VBIC (PNP, `TEMP=85`, Kull `VO`/`HRCF` epilayer
+///     velocity saturation + `AVC1`/`AVC2` weak avalanche + `ISP`), and HICUM/L2 (`TEMP=85`,
+///     high-current Kirk saturation).
+#[test]
+fn conformance_compact_model_ngspice47_extended_corners() {
+    use aequitas::systems::si::quantities::ThermodynamicTemperature;
+    use electra_circuit::semiconductor::{Bsim3, Bsim3Spec, CompactModelPlugin, Polarity};
+
+    // 1. BSIM3 CAPMOD=3 intrinsic C-V across accumulation, depletion, linear, and saturation
+    //    compared against live `ngspice-47` (`show m1`, `CGSO=CGDO=CGBO=CF=0`).
+    let mut spec = Bsim3Spec::default_for(Polarity::N);
+    spec.width = 10e-6;
+    spec.length = 0.5e-6;
+    spec.tox = 9e-9;
+    spec.vth0 = Some(0.45);
+    spec.u0 = 500.0;
+    spec.ua = 2.25e-9;
+    spec.ub = 5.87e-19;
+    spec.uc = Some(-4.65e-11);
+    spec.vsat = 8e4;
+    spec.rdsw = 150.0;
+    spec.cgso = 0.0;
+    spec.cgdo = 0.0;
+    spec.cgbo = 0.0;
+    spec.cf = 0.0;
+    spec.xpart = 0.5;
+    spec.capmod = 3;
+    let mos = Bsim3::new(&spec, ThermodynamicTemperature::from_base(300.15)).unwrap();
+    // (vgs, vds, ngspice cgg, ngspice cbg, ngspice cgs)
+    let ng_cv: [(f64, f64, f64, f64, Option<f64>); 7] = [
+        (-5.00, 0.0, 1.946_95e-14, -1.946_95e-14, None),
+        (-3.00, 0.0, 1.925_23e-14, -1.925_23e-14, None),
+        (-1.50, 0.0, 1.736_23e-14, -1.736_23e-14, None),
+        (-0.50, 0.0, 9.590_04e-15, -9.590_04e-15, None),
+        (0.20, 0.0, 7.417_40e-15, -7.417_35e-15, None),
+        (0.85, 1.8, 1.460_29e-14, -2.951_98e-15, Some(-1.131_46e-14)),
+        (1.50, 1.8, 1.515_34e-14, -3.030_43e-15, Some(-1.257_75e-14)),
+    ];
+    for &(vgs, vds, ng_cgg, ng_cbg, ng_cgs) in &ng_cv {
+        let ch = mos.stored(&[vds, vgs, 0.0, 0.0]).unwrap();
+        let cgg = ch.capacitance[4 + 1];
+        let cbg = ch.capacitance[3 * 4 + 1];
+        let cgs = ch.capacitance[4 + 2];
+        assert!(
+            ((cgg - ng_cgg) / ng_cgg).abs() < 0.02,
+            "BSIM3 CAPMOD=3 Cgg mismatch at Vgs={vgs}, Vds={vds}: got={cgg:.5e}, ng={ng_cgg:.5e}"
+        );
+        assert!(
+            ((cbg - ng_cbg) / ng_cbg).abs() < 0.02,
+            "BSIM3 CAPMOD=3 Cbg mismatch at Vgs={vgs}, Vds={vds}: got={cbg:.5e}, ng={ng_cbg:.5e}"
+        );
+        if let Some(want_cgs) = ng_cgs {
+            assert!(
+                ((cgs - want_cgs) / want_cgs).abs() < 0.02,
+                "BSIM3 CAPMOD=3 Cgs mismatch at Vgs={vgs}, Vds={vds}: got={cgs:.5e}, ng={want_cgs:.5e}"
+            );
+        }
+    }
+
+    // 2. Live `ngspice-47` OP corners across BSIM3, VBIC, and HICUM/L2 (strict 2% relative bar).
+    type Corner<'a> = (&'a str, &'a str, &'a [(&'a str, f64)]);
+    let corners: [Corner<'_>; 14] = [
+        (
+            "BSIM3 MOBMOD=2",
+            "\
+VDD d 0 1.8
+VGS g 0 1.2
+M1 d g 0 0 NM W=10u L=0.5u
+.model NM NMOS(LEVEL=8 VERSION=3.3.0 MOBMOD=2 TOX=9e-9 VTH0=0.45 U0=500 UA=1e-9 UB=1e-18 UC=-4e-11 VSAT=8e4 RDSW=150)
+.end
+",
+            &[("VDD", -4.081_05e-4)],
+        ),
+        (
+            "BSIM3 MOBMOD=3",
+            "\
+VDD d 0 1.8
+VGS g 0 1.2
+M1 d g 0 0 NM W=10u L=0.5u
+.model NM NMOS(LEVEL=8 VERSION=3.3.0 MOBMOD=3 TOX=9e-9 VTH0=0.45 U0=500 UA=2e-9 UB=5e-19 UC=-0.04 VSAT=8e4 RDSW=150)
+.end
+",
+            &[("VDD", -3.193_34e-4)],
+        ),
+        (
+            "BSIM3 TEMP=85",
+            "\
+.temp 85
+VDD d 0 1.8
+VGS g 0 0.85
+RD d out 2k
+M1 out g 0 0 NM W=10u L=0.5u
+.model NM NMOS(LEVEL=8 VERSION=3.3.0 TOX=9e-9 VTH0=0.45 U0=500 UA=2.25e-9 UB=5.87e-19 UC=-4.65e-11 VSAT=8e4 RDSW=150)
+.end
+",
+            &[("out", 1.696_884), ("VDD", -5.155_82e-5)],
+        ),
+        (
+            "BSIM3 reverse Vds<0 (Vs=1.2V)",
+            "\
+VS s 0 1.2
+VD d 0 0.2
+VG g 0 1.5
+M1 d g s 0 NM W=10u L=0.5u
+.model NM NMOS(LEVEL=8 VERSION=3.3.0 TOX=9e-9 VTH0=0.45 U0=500 RDSW=150)
+.end
+",
+            &[("VD", 3.131_114e-4), ("VS", -3.131_11e-4)],
+        ),
+        (
+            "VBIC PNP",
+            "\
+VEE e 0 5.0
+VIN in 0 4.2
+RB in b 1k
+RC c 0 1k
+Q1 c b e 0 QP
+.model QP PNP(LEVEL=4 IS=1e-16 NF=1.0 VEF=50 IKF=10m IBEI=1e-18 NEI=1.0 RCX=5 RBX=10 RE=2)
+.end
+",
+            &[("c", 1.297_249), ("VEE", -1.311_35e-3)],
+        ),
+        (
+            "VBIC TEMP=85",
+            "\
+.temp 85
+VCC s 0 5.0
+VIN in 0 0.72
+RB in b 1k
+RC s out 1k
+RE e 0 100
+Q1 out b e 0 QN
+.model QN NPN(LEVEL=4 IS=1e-16 NF=1.0 VEF=50 IKF=10m IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0 RCX=5 RCI=20 RBX=10 RBI=40 RE=2)
+.end
+",
+            &[("out", 4.535_22), ("VCC", -4.647_8e-4)],
+        ),
+        (
+            "VBIC quasi-sat+avl+pnp",
+            "\
+VCC s 0 8.0
+VIN in 0 0.88
+RB in b 1k
+RC s out 500
+Q1 out b 0 0 QN
+.model QN NPN(LEVEL=4 IS=1e-16 NF=1.0 VEF=50 IKF=10m IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0
++ RCX=5 RCI=100 RBX=10 RBI=40 RE=2 GAMM=1e-10 VO=1.0 HRCF=2.0 AVC1=1.0 AVC2=15.0 ISP=1e-17)
+.end
+",
+            &[("out", 4.853_828), ("VCC", -6.292_34e-3)],
+        ),
+        (
+            "VBIC HRCF=0.0",
+            "\
+Vc c 0 2.0
+Vb b 0 0.90
+Q1 c b 0 0 QN
+.model QN NPN(LEVEL=4 IS=1e-16 NF=1.0 IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0 RCI=200 VO=1.0 HRCF=0.0 GAMM=1e-10)
+.end
+",
+            &[("Vc", -4.957_77e-3)],
+        ),
+        (
+            "VBIC HRCF=0.5",
+            "\
+Vc c 0 2.0
+Vb b 0 0.90
+Q1 c b 0 0 QN
+.model QN NPN(LEVEL=4 IS=1e-16 NF=1.0 IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0 RCI=200 VO=1.0 HRCF=0.5 GAMM=1e-10)
+.end
+",
+            &[("Vc", -1.383_29e-2)],
+        ),
+        (
+            "VBIC HRCF=1.0",
+            "\
+Vc c 0 2.0
+Vb b 0 0.90
+Q1 c b 0 0 QN
+.model QN NPN(LEVEL=4 IS=1e-16 NF=1.0 IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0 RCI=200 VO=1.0 HRCF=1.0 GAMM=1e-10)
+.end
+",
+            &[("Vc", -9.624_79e-3)],
+        ),
+        (
+            "VBIC HRCF=2.0",
+            "\
+Vc c 0 2.0
+Vb b 0 0.90
+Q1 c b 0 0 QN
+.model QN NPN(LEVEL=4 IS=1e-16 NF=1.0 IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0 RCI=200 VO=1.0 HRCF=2.0 GAMM=1e-10)
+.end
+",
+            &[("Vc", -7.337_25e-3)],
+        ),
+        (
+            "HICUM TEMP=85 (default caps)",
+            "\
+.temp 85
+VCC s 0 3.3
+VIN in 0 0.72
+RB in b 1k
+RC s out 1k
+RE e 0 100
+Q1 out b e 0 QN
+.model QN NPN(LEVEL=8 C10=2e-30 QP0=2e-14 MCF=1.0 IBEIS=1e-18 MBEI=1.0 IBCIS=1e-16 MBCI=1.0 RCI0=50 VLIM=0.5 VCES=0.1 RBI0=30 RBX=10 RCX=5 RE=2 FLSH=0)
+.end
+",
+            &[("out", 2.785_756), ("VCC", -5.142_44e-4)],
+        ),
+        (
+            "HICUM TEMP=85 (explicit caps)",
+            "\
+.temp 85
+VCC s 0 3.3
+VIN in 0 0.72
+RB in b 1k
+RC s out 1k
+RE e 0 100
+Q1 out b e 0 QN
+.model QN NPN(LEVEL=8 C10=2e-30 QP0=2e-14 MCF=1.0 IBEIS=1e-18 MBEI=1.0 IBCIS=1e-16 MBCI=1.0 RCI0=50 VLIM=0.5 VCES=0.1 RBI0=30 RBX=10 RCX=5 RE=2 CJEI0=20f CJCI0=10f FLSH=0)
+.end
+",
+            &[("out", 2.819_922), ("VCC", -4.800_78e-4)],
+        ),
+        (
+            "HICUM Kirk high-Ic",
+            "\
+VCC s 0 3.3
+VIN in 0 1.05
+RB in b 500
+RC s out 100
+Q1 out b 0 0 QN
+.model QN NPN(LEVEL=8 C10=2e-30 QP0=2e-14 MCF=1.0 IBEIS=1e-18 MBEI=1.0 IBCIS=1e-16 MBCI=1.0 RCI0=80 VLIM=0.5 VCES=0.1 RBI0=30 RBX=10 RCX=5 RE=2 T0=10p THCS=50p AHC=0.1 FLSH=0)
+.end
+",
+            &[("out", 2.628_946), ("VCC", -6.710_54e-3)],
+        ),
+    ];
+
+    let default_tol = Tolerance::default();
+    for &(name, cir, wants) in &corners {
+        let deck = parse_nonlinear(cir).unwrap();
+        let op = deck.operating_point(NewtonOptions::default()).unwrap();
+        let got: Vec<f64> = wants
+            .iter()
+            .map(|&(col, _)| {
+                op.volts
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(col))
+                    .map(|(_, v)| v.into_base())
+                    .or_else(|| {
+                        op.amperes
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(col))
+                            .map(|(_, a)| a.into_base())
+                    })
+                    .unwrap_or_else(|| panic!("{name}: missing {col}"))
+            })
+            .collect();
+        let want: Vec<f64> = wants.iter().map(|&(_, w)| w).collect();
+        let scale: Vec<f64> = (0..wants.len()).map(|i| i as f64).collect();
+        assert_passed(
+            name,
+            compare_series(&[MetricSeries {
+                name,
+                scale: &scale,
+                got: &got,
+                want: &want,
+                tol: default_tol,
+            }]),
+        );
+    }
 }
 
 #[test]

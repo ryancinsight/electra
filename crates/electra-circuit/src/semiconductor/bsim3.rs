@@ -1095,14 +1095,17 @@ impl Bsim3 {
         let abulk_cv = abulk0 * (1.0 + (1.0e-7 / self.leff_cv).powf(0.6));
         let (q_acc, q_sub0, cox_wl_inv, vgst_eff_inv) = if self.capmod == 3 {
             // BSIM3v3.3 CAPMOD=3 charge-thickness model (`b3ld.c`):
-            // accumulation Debye centroid, inversion quantum-mechanical centroid, and `moin=15` DeltaPhi.
-            let t0_acc = ((Dual3::constant(vfb_zb) - vgb) * (self.acde / (1.0e8 * self.tox)))
-                .exp_clamped(EXP_THRESHOLD);
+            // accumulation/depletion Debye centroid (`Vfbeff - Vfbzb <= 0`), inversion
+            // quantum-mechanical centroid (using zero-bias `Vth_zb - Vfbzb - phi = k1 * sqrt(phi)`),
+            // and `moin=15` `DeltaPhi`.
+            let v_acc = vfbeff - vfb_zb;
+            let t0_acc = (v_acc * (self.acde / (1.0e8 * self.tox))).exp_clamped(EXP_THRESHOLD);
             let xdc_acc = t0_acc * self.ldeb;
             let cox_acc = Dual3::constant(self.cox * EPS_SI) / (xdc_acc * self.cox + EPS_SI);
-            let q_acc = (vfbeff - vfb_zb) * cox_acc * (-self.weff_cv * self.leff_cv);
+            let cox_wl_acc = cox_acc * (self.weff_cv * self.leff_cv);
+            let q_acc = v_acc * cox_wl_acc * (-1.0);
 
-            let t0_inv_raw = (vgsteff_cv + (vth - vfb_zb - self.phi) * 4.0) / (2.0e8 * self.tox);
+            let t0_inv_raw = (vgsteff_cv + 4.0 * self.k1 * self.sqrt_phi) / (2.0e8 * self.tox);
             let t0_inv = t0_inv_raw.smooth_pos(1.0e-3);
             let xdc_inv = Dual3::constant(1.9e-9) / (Dual3::constant(1.0) + t0_inv.powf(0.7));
             let cox_eff = Dual3::constant(self.cox * EPS_SI) / (xdc_inv * self.cox + EPS_SI);
@@ -1110,7 +1113,7 @@ impl Bsim3 {
 
             let k1_sq = (self.k1 * self.k1).max(1e-4);
             let s_dep = (Dual3::constant(1.0) + v_dep_arg * (4.0 / k1_sq)).sqrt() - 1.0;
-            let q_sub0 = s_dep * cox_wl_eff * (-0.5 * k1_sq);
+            let q_sub0 = s_dep * cox_wl_acc * (-0.5 * k1_sq);
 
             let moin = 15.0;
             let dp_arg = vgsteff_cv * (vgsteff_cv + 2.0 * self.k1 * self.sqrt_phi)
@@ -1436,29 +1439,28 @@ impl CompactModelPlugin for Bsim3 {
     }
 
     fn limit(&self, new: &[f64], old: &[f64], out: &mut [f64]) {
+        out.copy_from_slice(new);
         if new.len() != 4 || old.len() != 4 || out.len() != 4 {
-            out.copy_from_slice(new);
             return;
         }
         let s = self.sign;
         let vgs_new = s * (new[1] - new[2]);
         let vgs_old = s * (old[1] - old[2]);
         let vgs_lim = bsim3_fet_limit(vgs_new, vgs_old, self.vth0_int);
+        // Only overwrite `out` when limiting actually fired; recomputing `vs + (vx - vs)`
+        // unconditionally can differ from `new` by 1 ULP when `vs != 0`, preventing Newton's
+        // exact-step check (`target == present`) from terminating.
+        if vgs_lim != vgs_new {
+            out[1] = new[2] + s * vgs_lim;
+        }
 
         let vds_new = s * (new[0] - new[2]);
         let vds_old = s * (old[0] - old[2]);
         let dvds = vds_new - vds_old;
-        let vds_lim = if dvds.abs() > 5.0 {
-            vds_old + dvds.signum() * 5.0
-        } else {
-            vds_new
-        };
-
-        let vs = new[2];
-        out[0] = vs + s * vds_lim;
-        out[1] = vs + s * vgs_lim;
-        out[2] = vs;
-        out[3] = new[3];
+        if dvds.abs() > 5.0 {
+            let vds_lim = vds_old + dvds.signum() * 5.0;
+            out[0] = new[2] + s * vds_lim;
+        }
     }
 
     fn noise_sources(

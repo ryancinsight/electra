@@ -790,15 +790,15 @@ impl Vbic {
             let rkp1 = (kbci + 1.0) / (kbcx + 1.0);
             let iepi0 = (vrci + vtv * (kbci - kbcx - rkp1.ln())) / rci_t;
             let iepi = if sp.vo > 0.0 {
-                let x_ihc = iepi0 * rci_t / vo_t;
-                let base = iepi0 / (Dual8::constant(1.0) + x_ihc * x_ihc).sqrt();
-                if sp.hrcf > 0.0 {
-                    let xv = vrci / vo_t;
-                    let xv2 = xv * xv;
-                    base * (Dual8::constant(1.0) + xv2 / (Dual8::constant(1.0) + xv2) * sp.hrcf)
+                // Exact VBIC 1.1.5 / 1.2 (`vbicload.c`) epilayer velocity saturation:
+                // `V_o_eff = V_o * (1 + 0.5 * sqrt(vrci^2 + 0.01) / (V_o * HRCF))` when `HRCF > 0`.
+                let vo_eff = if sp.hrcf > 0.0 {
+                    vo_t + (vrci * vrci + 0.01).sqrt() * (0.5 / sp.hrcf)
                 } else {
-                    base
-                }
+                    vo_t
+                };
+                let x_ihc = iepi0 * rci_t / vo_eff;
+                iepi0 / (Dual8::constant(1.0) + x_ihc * x_ihc).sqrt()
             } else {
                 iepi0
             };

@@ -60,7 +60,7 @@ pub struct HicumL2Spec {
     pub hfe: f64,
     /// High-current collector minority charge GICCR weight `HFC` (default `1.0`).
     pub hfc: f64,
-    /// Low-current forward transit time `T0` (`s`, default `5.0e-12`).
+    /// Low-current forward transit time `T0` (`s`, default `0.0`).
     pub t0: f64,
     /// High-current storage transit time `THCS` (`s`, default `0.0`).
     pub thcs: f64,
@@ -124,7 +124,7 @@ pub struct HicumL2Spec {
     pub re: f64,
     /// Substrate series resistance `RSU` (`Ω`, default `0.0`).
     pub rsu: f64,
-    /// Zero-bias internal B-E depletion capacitance `CJEI0` (`F`, default `1.0e-15`).
+    /// Zero-bias internal B-E depletion capacitance `CJEI0` (`F`, default `1.0e-20`).
     pub cjei0: f64,
     /// Internal B-E built-in voltage `VDEI` (`V`, default `0.9`).
     pub vdei: f64,
@@ -140,11 +140,11 @@ pub struct HicumL2Spec {
     pub zep: f64,
     /// Perimeter B-E max capacitance ratio `AJEP` (default `2.5`).
     pub ajep: f64,
-    /// Zero-bias internal B-C depletion capacitance `CJCI0` (`F`, default `1.0e-15`).
+    /// Zero-bias internal B-C depletion capacitance `CJCI0` (`F`, default `1.0e-20`).
     pub cjci0: f64,
     /// Internal B-C built-in voltage `VDCI` (`V`, default `0.7`).
     pub vdci: f64,
-    /// Internal B-C grading coefficient `ZCI` (default `0.333`).
+    /// Internal B-C grading coefficient `ZCI` (default `0.4`).
     pub zci: f64,
     /// Internal B-C punch-through voltage `VPTCI` (`V`, default `100.0`).
     pub vptci: f64,
@@ -152,7 +152,7 @@ pub struct HicumL2Spec {
     pub cjcx0: f64,
     /// External B-C built-in voltage `VDCX` (`V`, default `0.7`).
     pub vdcx: f64,
-    /// External B-C grading coefficient `ZCX` (default `0.333`).
+    /// External B-C grading coefficient `ZCX` (default `0.4`).
     pub zcx: f64,
     /// External B-C punch-through voltage `VPTCX` (`V`, default `100.0`).
     pub vptcx: f64,
@@ -214,7 +214,7 @@ impl HicumL2Spec {
             hf0: 1.0,
             hfe: 1.0,
             hfc: 1.0,
-            t0: 5.0e-12,
+            t0: 0.0,
             thcs: 0.0,
             ahc: 0.1,
             tr: 0.0,
@@ -246,7 +246,7 @@ impl HicumL2Spec {
             rcx: 0.0,
             re: 0.0,
             rsu: 0.0,
-            cjei0: 1.0e-15,
+            cjei0: 1.0e-20,
             vdei: 0.9,
             zei: 0.5,
             ajei: 2.5,
@@ -254,7 +254,7 @@ impl HicumL2Spec {
             vdep: 0.9,
             zep: 0.5,
             ajep: 2.5,
-            cjci0: 1.0e-15,
+            cjci0: 1.0e-20,
             vdci: 0.7,
             zci: 0.4,
             vptci: 100.0,
@@ -642,14 +642,17 @@ impl HicumL2 {
         let rci0_t = rt.powf(sp.zetaci) * (sp.rci0 / area);
         let rbi0_t = rt.powf(sp.zetarbi) * (sp.rbi0 / area);
 
-        let ibeis_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibeis * area);
-        let ireis_t = temp_exp(0.5 * sp.vgb, 0.5 * sp.zetabet) * (sp.ireis * area);
-        let ibeps_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibeps * area);
-        let ireps_t = temp_exp(0.5 * sp.vgb, 0.5 * sp.zetabet) * (sp.ireps * area);
-        let ibcis_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibcis * area);
-        let ibcxs_t = temp_exp(sp.vgb, sp.zetabet) * (sp.ibcxs * area);
+        // HICUM/L2 v2.4.0 (`ngspice-47`) scales diode saturation currents with `mg = 3.0`
+        // and `VGB` (`(T/Tnom)^3 * exp(VGB / Vt_nom * (1 - Tnom/T))`).
+        const MG_DIODE: f64 = 3.0;
+        let ibeis_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibeis * area);
+        let ireis_t = temp_exp(0.5 * sp.vgb, 0.5 * MG_DIODE) * (sp.ireis * area);
+        let ibeps_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibeps * area);
+        let ireps_t = temp_exp(0.5 * sp.vgb, 0.5 * MG_DIODE) * (sp.ireps * area);
+        let ibcis_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibcis * area);
+        let ibcxs_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibcxs * area);
         let itsf_t = temp_exp(sp.vgb, sp.zetact) * (sp.itsf * area);
-        let iscs_t = temp_exp(sp.vgb, sp.zetabet) * (sp.iscs * area);
+        let iscs_t = temp_exp(sp.vgb, MG_DIODE) * (sp.iscs * area);
 
         // Internal junction voltages.
         let vbiei = v_bi - v_ei;
@@ -659,12 +662,31 @@ impl HicumL2 {
         let vcei = v_ci - v_ei;
         let vsici = v_si - v_ci;
 
+        // HICUM/L2 v2.4.0 temperature scaling of junction built-in potentials `V_d(T)` and
+        // zero-bias depletion capacitances `C_j0(T) = C_j0 * (V_d / V_d(T))^z`.
+        let ln_rt = rt.ln();
+        let one_minus_rt = Dual6::constant(1.0) - rt;
+        let vd_cj_temp = |vd0: f64, cj0: f64, z: f64| -> (Dual6, Dual6) {
+            if cj0 <= 0.0 {
+                return (Dual6::constant(vd0), Dual6::constant(0.0));
+            }
+            let vd_raw = rt * vd0 - vt * ln_rt * 3.0 + one_minus_rt * sp.vgb;
+            let vd_t = (vd_raw - 0.05).smooth_pos(0.01) + 0.05;
+            let cj_t = (Dual6::constant(vd0) / vd_t).powf(z) * (cj0 * area);
+            (vd_t, cj_t)
+        };
+        let (vdei_t, cjei0_t) = vd_cj_temp(sp.vdei, sp.cjei0, sp.zei);
+        let (vdep_t, cjep0_t) = vd_cj_temp(sp.vdep, sp.cjep0, sp.zep);
+        let (vdci_t, cjci0_t) = vd_cj_temp(sp.vdci, sp.cjci0, sp.zci);
+        let (vdcx_t, cjcx0_t) = vd_cj_temp(sp.vdcx, sp.cjcx0, sp.zcx);
+        let (vds_t, cjs0_t) = vd_cj_temp(sp.vds, sp.cjs0, sp.zs);
+
         // Smooth C^∞ HICUM depletion charges (HICUM/L2 v2.40 QJMODF/QJMOD smoothing).
-        let qjei = hicum_depletion(vbiei, sp.cjei0 * area, sp.vdei, sp.zei, sp.ajei, 0.0, vt);
-        let qjep = hicum_depletion(vbpei, sp.cjep0 * area, sp.vdep, sp.zep, sp.ajep, 0.0, vt);
-        let qjci = hicum_depletion(vbici, sp.cjci0 * area, sp.vdci, sp.zci, 2.4, sp.vptci, vt);
-        let qjcx = hicum_depletion(vbpci, sp.cjcx0 * area, sp.vdcx, sp.zcx, 2.4, sp.vptcx, vt);
-        let qjs = hicum_depletion(vsici, sp.cjs0 * area, sp.vds, sp.zs, 2.4, sp.vpts, vt);
+        let qjei = hicum_depletion(vbiei, cjei0_t, vdei_t, sp.zei, sp.ajei, 0.0, vt);
+        let qjep = hicum_depletion(vbpei, cjep0_t, vdep_t, sp.zep, sp.ajep, 0.0, vt);
+        let qjci = hicum_depletion(vbici, cjci0_t, vdci_t, sp.zci, 2.4, sp.vptci, vt);
+        let qjcx = hicum_depletion(vbpci, cjcx0_t, vdcx_t, sp.zcx, 2.4, sp.vptcx, vt);
+        let qjs = hicum_depletion(vsici, cjs0_t, vds_t, sp.zs, 2.4, sp.vpts, vt);
 
         // Kirk critical current I_ck(Vcei).
         let x_vce = (vcei - sp.vces) / vt - 1.0;
@@ -1154,37 +1176,38 @@ impl CompactModelPlugin for HicumL2 {
 ///
 /// Applies the lower punch-through clamp BEFORE the forward upper clamp (with `v_f <= 0.95 * v_d`)
 /// so `1 - v_j / v_d > 0.05` holds for all real `v`, guaranteeing finiteness across all biases.
-fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64, vt: Dual6) -> Dual6 {
-    if cj0 <= 0.0 {
+fn hicum_depletion(v: Dual6, cj0: Dual6, vd: Dual6, z: f64, aj: f64, vpt: f64, vt: Dual6) -> Dual6 {
+    if cj0.v <= 0.0 {
         return Dual6::constant(0.0);
     }
     if z == 0.0 {
         return v * cj0;
     }
-    let vf = (vd * (1.0 - aj.powf(-1.0 / z))).min(0.95 * vd);
+    let vf_fac = (1.0 - aj.powf(-1.0 / z)).min(0.95);
+    let vf = vd * vf_fac;
 
     // 1. Optional punch-through lower clamp FIRST: v_lo >= -vpt.
     let (v_lo, q_pt) = if vpt > 0.0 && vpt < 1.0e5 {
         let vp = -vpt;
         let eps_pt = 0.05 * vpt.min(5.0);
         let v_clamped = Dual6::constant(vp) + (v - vp).smooth_pos(eps_pt);
-        let c_pt = cj0 * (1.0 + vpt / vd).powf(-z);
+        let c_pt = cj0 * (Dual6::constant(1.0) + Dual6::constant(vpt) / vd).powf(-z);
         (v_clamped, (v - v_clamped) * c_pt)
     } else {
         (v, Dual6::constant(0.0))
     };
 
     // 2. Smooth forward upper clamp SECOND (HICUM/L2 QJMODF): v_j < vf <= 0.95 * vd ALWAYS.
-    let dx = (Dual6::constant(vf) - v_lo) / vt;
-    let vj = Dual6::constant(vf) - vt * ((dx + (dx * dx + 1.921_812).sqrt()) * 0.5);
+    let dx = (vf - v_lo) / vt;
+    let vj = vf - vt * ((dx + (dx * dx + 1.921_812).sqrt()) * 0.5);
     let one_z = 1.0 - z;
     let s = Dual6::constant(1.0) - vj / vd;
     let q_dep = if one_z.abs() > 1e-9 {
-        (Dual6::constant(1.0) - s.powf(one_z)) * (cj0 * vd / one_z)
+        (Dual6::constant(1.0) - s.powf(one_z)) * (cj0 * vd * (1.0 / one_z))
     } else {
         -s.ln() * (cj0 * vd)
     };
-    let q_fwd = (v_lo - vj) * (aj * cj0);
+    let q_fwd = (v_lo - vj) * (cj0 * aj);
 
     q_dep + q_fwd + q_pt
 }
