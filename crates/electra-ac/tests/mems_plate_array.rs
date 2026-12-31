@@ -2,10 +2,10 @@
 //! published devices.
 use aequitas::systems::si::quantities::{MassDensity, Stress, Velocity};
 use electra_ac::mems::{
-    AcousticMedium, BimorphWiring, PiezoLayerSpec, PlateArray, PlatePlace, PmutFluidLoad,
-    PmutGeometry, PmutLayer, PmutMembrane,
+    AcousticMedium, BimorphWiring, PiezoLayerSpec, PlateArray, PlatePlace, PlateResponse,
+    PmutFluidLoad, PmutGeometry, PmutLayer, PmutMembrane,
 };
-use electra_ac::{Dimensionless, ElasticModulus, Frequency, Length, Permittivity};
+use electra_ac::{Complex64, Dimensionless, ElasticModulus, Frequency, Length, Permittivity};
 use std::f64::consts::PI;
 
 const E0: f64 = 8.854_187_812_8e-12;
@@ -51,6 +51,10 @@ fn medium() -> AcousticMedium {
         density: MassDensity::from_base(1000.0),
         sound_speed: Velocity::from_base(1500.0),
     }
+}
+
+fn motional(r: &PlateResponse, row: usize, column: usize) -> Complex64 {
+    r.motional(row, column).unwrap().into_base()
 }
 
 fn place(x: f64, y: f64, channel: usize) -> PlatePlace {
@@ -129,7 +133,7 @@ fn an_outer_electrode_of_opposite_sign_doubles_the_coupling() {
 }
 
 #[test]
-fn published_scandium_plate_reaches_its_measured_coupling() {
+fn published_scandium_plate_coupling_agrees_with_the_measurement() {
     // Q. Wang et al., J. Microelectromech. Syst. 26:1132 (2017): Si 2.5, Mo 0.2, ScAlN 1.0 and
     // Al 0.2 um, 50 um wide, electrode 70 %, e31,f 1.6 C/m^2, permittivity 12, 200 GPa. Measured
     // kt^2 = (pi^2/4) (fr/fa) (1 - fr/fa) = 1.8 %, that is 1 - (fr/fa)^2 = 1.47 %. Rigid clamping
@@ -159,6 +163,40 @@ fn published_scandium_plate_reaches_its_measured_coupling() {
 }
 
 #[test]
+fn residual_stress_moves_shape_and_limit() {
+    let at = |tau: f64, g: f64| {
+        // N a^2 / D = tau for one layer: sigma = tau E' h^2 / (12 a^2).
+        let (a, h) = (50e-6, 2e-6);
+        let mut l = layer(ALN, h * 1e6, Some((-1.0, 10.0)));
+        l.residual_stress = Stress::from_base(tau * ALN.0 / (1.0 - 0.09) * h * h / (12.0 * a * a));
+        // The film lies off the neutral plane of its own only with a second layer; a thin one does.
+        let top = layer(AL, 0.01, None);
+        PmutMembrane::new(
+            PmutGeometry::Circular {
+                radius: Length::from_base(a),
+            },
+            &[l, top],
+            Dimensionless::from_base(g),
+            Dimensionless::from_base(200.0),
+            BimorphWiring::Parallel,
+        )
+    };
+    let share = |tau, g| {
+        let p = at(tau, g).unwrap();
+        ratio(&p) / p.stack_limit().into_base()
+    };
+    for tau in [-14.0, -7.9, -2.0, 0.0, 5.0, 200.0] {
+        for g in [0.3, 0.5, 0.7, 0.9] {
+            assert!(share(tau, g) < 1.0, "{tau} {g} {}", share(tau, g));
+        }
+    }
+    // Just below the buckling load the plate keeps its first mode: the frequency falls smoothly.
+    let f = |tau| at(tau, 0.7).unwrap().vacuum_frequency().into_base();
+    assert!(f(-14.0) > f(-14.4) && f(-14.4) > f(-14.55) && f(-14.55) < 0.2 * f(0.0));
+    assert!(at(-16.0, 0.7).is_err());
+}
+
+#[test]
 fn fluid_mass_of_the_exact_shape_matches_kwak() {
     // Kwak (1991), first axisymmetric mode of a clamped plate, water on one face: 0.6538.
     let p = plate(50e-6, &[layer(ALN, 2.0, Some((-1.0, 10.0)))], 0.7);
@@ -183,33 +221,36 @@ fn power_into_the_plates_leaves_as_sound() {
         BimorphWiring::Parallel,
     )
     .unwrap();
-    for rings in [0, 1] {
+    // Eight rings hold pairs beyond the range in which both faces are integrated.
+    for rings in [0, 1, 8] {
         let at: Vec<_> = hexagon(143e-6, rings)
             .iter()
             .map(|&(x, y)| place(x, y, 0))
             .collect();
         let array = PlateArray::new(&p, &at, medium(), 6).unwrap();
-        for f in [1.5e6, 2.6e6, 5e6] {
+        for f in [1.5e6, 2.5e6, 5e6] {
             let r = array.respond(Frequency::from_base(f)).unwrap();
             let (far, mut power) = (0.5, 0.0);
-            let (polar, turn) = (60, 24);
+            let (polar, turn) = if rings < 8 { (60, 24) } else { (240, 72) };
             for i in 0..polar {
                 let t = 0.5 * PI * (f64::from(i) + 0.5) / f64::from(polar);
                 for j in 0..turn {
                     let u = 2.0 * PI * f64::from(j) / f64::from(turn);
                     let l = Length::from_base;
-                    let v = array.pressure_pa_per_v(
-                        &r,
-                        0,
-                        l(far * t.sin() * u.cos()),
-                        l(far * t.sin() * u.sin()),
-                        l(far * t.cos()),
-                    );
+                    let v = array
+                        .pressure_pa_per_v(
+                            &r,
+                            0,
+                            l(far * t.sin() * u.cos()),
+                            l(far * t.sin() * u.sin()),
+                            l(far * t.cos()),
+                        )
+                        .unwrap();
                     power += v.norm_sqr() / 3e6 * far * far * t.sin();
                 }
             }
             power *= 0.5 * PI / f64::from(polar) * 2.0 * PI / f64::from(turn);
-            let input = 0.5 * r.motional(0, 0).re;
+            let input = 0.5 * motional(&r, 0, 0).re;
             assert!(
                 (power / input - 1.0).abs() < 2e-3,
                 "{rings} {f} {power} {input}"
@@ -235,18 +276,39 @@ fn symmetry_changes_no_result_and_channels_are_reciprocal() {
     let (a, b) = (folded.respond(f).unwrap(), whole.respond(f).unwrap());
     assert_eq!((folded.plates(0), folded.plates(1)), (7, 30));
     for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-        let (x, y) = (a.motional(i, j), b.motional(i, j));
+        let (x, y) = (motional(&a, i, j), motional(&b, i, j));
         assert!((x - y).norm() < 1e-9 * y.norm(), "{x} {y}");
-        assert!((b.motional(i, j) - b.motional(j, i)).norm() < 1e-6 * y.norm());
+        assert!((motional(&b, i, j) - motional(&b, j, i)).norm() < 1e-6 * y.norm());
     }
-    // A place without its image is refused.
+    // No third channel, no point next to a plate, no response of another array.
+    assert!(a.motional(0, 2).is_none() && a.motional(2, 0).is_none());
+    let l = Length::from_base;
+    let near = folded.pressure_pa_per_v(&a, 0, l(0.0), l(0.0), l(10e-6));
+    assert!(near.is_err());
+    assert!(
+        folded
+            .pressure_pa_per_v(&a, 2, l(0.0), l(0.0), l(1e-2))
+            .is_err()
+    );
+    assert!(
+        folded
+            .pressure_pa_per_v(&b, 0, l(0.0), l(0.0), l(1e-2))
+            .is_err()
+    );
+    // Channels count from zero without gaps.
+    assert!(PlateArray::new(&p, &[place(0.0, 0.0, 1)], medium(), 1).is_err());
+    assert!(PlateArray::new(&p, &[place(0.0, 0.0, usize::MAX)], medium(), 1).is_err());
+    // A place without its image is refused, and one that lies 1 um aside.
+    let mut moved = at.clone();
+    moved[0].x = l(moved[0].x.into_base() + 1e-6);
+    assert!(PlateArray::new(&p, &moved, medium(), 6).is_err());
     assert!(PlateArray::new(&p, &at[1..], medium(), 6).is_err());
     let near = [place(0.0, 0.0, 0), place(90e-6, 0.0, 0)];
     assert!(PlateArray::new(&p, &near, medium(), 1).is_err());
 }
 
 #[test]
-fn published_array_pressure_is_reached_without_a_fitted_coupling() {
+fn published_array_pressure_within_half_without_a_fitted_coupling() {
     // Micromachines 14:539 (2023): 91 plates of radius 43 um at a pitch of 119 um; polysilicon
     // 2.0, oxide 0.2, Mo 0.2, AlN 1.0, Mo 0.2 um; e31,f 1.08 C/m^2. Measured: 5.94 MHz in air
     // and 463 Pa/V at 15 mm in water. The authors' finite elements gave 825 Pa/V.
@@ -272,9 +334,11 @@ fn published_array_pressure_is_reached_without_a_fitted_coupling() {
                 .unwrap();
             array
                 .pressure_pa_per_v(&r, 0, z, z, Length::from_base(15e-3))
+                .unwrap()
                 .norm()
         })
         .fold(0.0, f64::max);
     // Clamping taken as rigid makes the plate stiffer than the real one (7.6 against 5.9 MHz).
-    assert!((463.0..825.0).contains(&best), "{best}");
+    // The value of this model, 46 % above the measurement.
+    assert!((best / 675.0 - 1.0).abs() < 0.02, "{best}");
 }

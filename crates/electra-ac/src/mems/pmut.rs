@@ -24,10 +24,8 @@
 //! - H. Lamb, *Proc. R. Soc. Lond. A* 98:205–216 (1921).
 //! - P. Muralt et al., *IEEE Trans. UFFC* 52(12):2276–2288 (2005).
 //! - K. Smyth & S.-G. Kim, *IEEE Trans. UFFC* 62(4):744–765 (2015).
-use super::plate_array::{PlateMode, Shape};
-use super::special::{
-    bessel_i0_scaled, bessel_i1_scaled, bessel_j0, bessel_j1, piston_r1, piston_x1,
-};
+use super::plate_array::{BUCKLING, PlateMode, Shape};
+use super::special::{piston_r1, piston_x1};
 use crate::{
     Capacitance, Complex64, Dimensionless, ElasticModulus, ElectricalImpedance, Frequency,
     Inductance, Length, Permittivity, PortImpedance,
@@ -501,16 +499,26 @@ impl PmutMembrane {
             + self.outer_from.map_or(0.0, |s| shape.curvature(s))
     }
 
-    /// Largest `eta^2 / (C K)` that any electrode and any mode of a clamped plate without
-    /// residual stress can reach with these layers: `M^2 / (c D)`, `M` the piezoelectric moment
-    /// per volt and `c` the capacitance per area. It holds neither radius nor frequency. The
-    /// proof stands in [`super::plate_array`].
+    /// Largest `eta^2 / (C K)` that any electrode and any mode of a clamped plate can reach with
+    /// these layers: `M^2 / (c D)`, `M` the piezoelectric moment per volt and `c` the capacitance
+    /// per area. Without compression it holds neither radius nor frequency. Compression raises it
+    /// by `1 / (1 - N / N_buckling)`. The proof stands in [`super::plate_array`].
     #[must_use]
     pub fn stack_limit(&self) -> Dimensionless {
+        // Share of the buckling load, negative; none under tension. The clamped square of side L
+        // buckles at N L^2 / D = -5.3036 pi^2 (Taylor 1933).
+        let (length, buckling) = match self.geometry {
+            PmutGeometry::Circular { radius } => (radius.into_base(), BUCKLING),
+            PmutGeometry::Square { side } => (side.into_base(), 5.3036 * PI * PI),
+        };
+        let pressed = (self.stress_resultant * length * length
+            / (self.flexural_rigidity * buckling))
+            .min(0.0);
         let per_area =
             self.clamped_capacitance / (self.electrode_share() * self.membrane_area().into_base());
         Dimensionless::from_base(
-            self.piezo_moment_per_volt.powi(2) / (per_area * self.flexural_rigidity),
+            self.piezo_moment_per_volt.powi(2)
+                / (per_area * self.flexural_rigidity * (1.0 + pressed)),
         )
     }
 
@@ -706,96 +714,8 @@ fn solve_vacuum_omega(geometry: PmutGeometry, d: f64, mu: f64, n_r: f64) -> Resu
     match geometry {
         PmutGeometry::Circular { radius } => {
             let a = radius.into_base();
-            // Dimensionless tension parameter tau = N_r a^2 / D.
-            // Critical buckling load for a clamped circular plate is tau_crit = -j_{1,1}^2 = -14.68197.
-            let tau = n_r * a * a / d;
-            const BUCKLE_CIRC: f64 = -14.681_970_642;
-            if tau <= BUCKLE_CIRC + 1e-6 {
-                return Err(PmutError::Buckled);
-            }
-            // Exact characteristic equation:
-            //   x1 = k1 * a, x2 = k2 * a, with x2^2 - x1^2 = tau, and x1^2 * x2^2 = mu omega^2 a^4 / D.
-            //   f(x1) = x1 J_1(x1) (e^{-x2} I_0(x2)) + x2 J_0(x1) (e^{-x2} I_1(x2)) = 0
-            // Note: for tau >= 0, x1 in (2.4048255577, 3.1962206165].
-            // For BUCKLE_CIRC < tau < 0, x1^2 > -tau so x2 = sqrt(x1^2 + tau) > 0, and
-            // x1 lies in (sqrt(-tau), 3.8317059702).
-            let eval_char = |x1: f64| -> f64 {
-                let x2_sq = x1 * x1 + tau;
-                if x2_sq <= 0.0 {
-                    // Below buckling cutoff: imaginary x2 => I_n(j y) = j^n J_n(y).
-                    let y = (-x2_sq).sqrt();
-                    x1 * bessel_j1(x1) * bessel_j0(y) - y * bessel_j0(x1) * bessel_j1(y)
-                } else {
-                    let x2 = x2_sq.sqrt();
-                    x1 * bessel_j1(x1) * bessel_i0_scaled(x2)
-                        + x2 * bessel_j0(x1) * bessel_i1_scaled(x2)
-                }
-            };
-
-            // For tau >= 0: at x1 = j_{0,1} = 2.4048255577, J_0 = 0 and J_1 > 0 => f > 0.
-            // At x1 = 3.1962206166 (pure plate root for tau = 0), J_0 < 0 and f <= 0.
-            // For BUCKLE_CIRC < tau < 0: physical omega^2 > 0 requires x1 > sqrt(-tau),
-            // where f(sqrt(-tau)) > 0 and f(j_{1,1}) < 0 strictly!
-            let mut lo = if tau < 0.0 {
-                (-tau).sqrt().max(3.196_220_616_5)
-            } else {
-                2.404_825_557_695_773
-            };
-            let mut hi = if tau >= 0.0 {
-                3.196_220_616_6
-            } else {
-                3.831_705_970_207_512
-            };
-            // Ensure bracket contains sign change (handles tau == 0 cleanly).
-            let f_lo = eval_char(lo);
-            let f_hi = eval_char(hi);
-            let x1 = if f_lo.abs() < 1e-13 {
-                lo
-            } else if f_hi.abs() < 1e-13 {
-                hi
-            } else {
-                if f_lo * f_hi > 0.0 {
-                    // Fallback scan strictly within the physical omega^2 > 0 interval (scan_lo, j_{1,1}).
-                    let scan_lo = if tau < 0.0 {
-                        (-tau).sqrt() + 1e-12
-                    } else {
-                        0.05
-                    };
-                    let mut found = None;
-                    let steps = 200;
-                    let mut prev_x = scan_lo;
-                    let mut prev_f = eval_char(prev_x);
-                    for i in 1..=steps {
-                        let x = scan_lo + (3.8317 - scan_lo) * (i as f64 / steps as f64);
-                        let fx = eval_char(x);
-                        if prev_f * fx <= 0.0 {
-                            found = Some((prev_x, x));
-                            break;
-                        }
-                        prev_x = x;
-                        prev_f = fx;
-                    }
-                    let (a_b, b_b) = found.ok_or(PmutError::Buckled)?;
-                    lo = a_b;
-                    hi = b_b;
-                }
-                let sign_lo = eval_char(lo).signum();
-                for _ in 0..80 {
-                    let mid = 0.5 * (lo + hi);
-                    if eval_char(mid) * sign_lo > 0.0 {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                0.5 * (lo + hi)
-            };
-            let x2_sq = x1 * x1 + tau;
-            let lambda4 = x1 * x1 * x2_sq;
-            if !(lambda4.is_finite() && lambda4 > 0.0) {
-                return Err(PmutError::Buckled);
-            }
-            Ok((lambda4 * d / (mu * a.powi(4))).sqrt())
+            let [shape] = Shape::first::<1>(n_r * a * a / d)?;
+            Ok((shape.eigenvalue() * d / (mu * a.powi(4))).sqrt())
         }
         PmutGeometry::Square { side } => {
             let l = side.into_base();

@@ -15,16 +15,28 @@
 //! # What limits the coupling
 //!
 //! With force per volt `eta = M int_S lap W dS` (`M` the piezoelectric moment per volt, `S` the
-//! electrode) and `C = c S` its capacitance, Cauchy–Schwarz gives
-//! `eta^2 / C <= (M^2 / c) int (lap W)^2 dS`, and a clamped plate without stress stores
+//! electrode, whose parts may carry either sign) and `C = c S` its capacitance, Cauchy–Schwarz
+//! gives `eta^2 / C <= (M^2 / c) int (lap W)^2 dS`, and a clamped plate without stress stores
 //! `K = D int (lap W)^2 dS`. So for every mode, radius and electrode
 //!
 //! ```text
 //! eta^2 / (C K) <= M^2 / (c D)            (PmutMembrane::stack_limit)
 //! ```
 //!
-//! The right side holds only the layers. One central electrode reaches 0.37 to 0.50 of it in the
-//! first mode, two electrodes of opposite sign 0.74 at most with 0.7 and 0.7. Capacitance that moves nothing divides the ratio again by `C_total / C`.
+//! The right side holds only the layers. Tension adds to `K` and keeps the limit valid. With
+//! compression `tau = N_r a^2 / D < 0`, `int |grad W|^2 <= (a^2 / 14.682) int (lap W)^2` for a
+//! clamped plate raises the limit to `M^2 / (c D) / (1 + tau / 14.682)`; `stack_limit` holds this
+//! factor.
+//!
+//! In the first mode without stress one central electrode reaches 0.37 of the limit at 0.70 radii
+//! and at most 0.50, at 0.53 radii. Two electrodes of opposite sign without a gap reach 0.73 at
+//! 0.70 radii and at most 0.74, at 0.67. Capacitance that moves nothing divides the ratio again by
+//! `C_total / C`.
+//!
+//! # Range
+//!
+//! The face rule and [`NEAR`] keep the interaction of two plates within 2 % in the first mode up
+//! to `k a = 2` (10 MHz in water for a radius of 50 um); at `k a = 6` single pairs are 20 % off.
 //!
 //! References: H. Lamb, *Proc. R. Soc. A* 98:205 (1921); M. K. Kwak, *J. Appl. Mech.* 58:480
 //! (1991); M. Greenspan, *J. Acoust. Soc. Am.* 65:608 (1979); P. Muralt et al., *IEEE Trans.
@@ -32,7 +44,7 @@
 use super::array::{AcousticMedium, ArrayError};
 use super::pmut::{PmutError, PmutGeometry, PmutMembrane};
 use super::special::{bessel_i0_scaled, bessel_i1_scaled, bessel_j0, bessel_j1};
-use crate::{Capacitance, Complex64, Frequency, Length};
+use crate::{Capacitance, Complex64, ElectricConductance, Frequency, Length};
 use aequitas::systems::si::quantities::{Mass, SpringStiffness};
 use std::f64::consts::{PI, TAU};
 
@@ -64,6 +76,9 @@ fn gauss<const N: usize>() -> [(f64, f64); N] {
     })
 }
 
+/// `-N_r a^2 / D` at which a clamped circular plate buckles, the square of the first zero of `J1`.
+pub(crate) const BUCKLING: f64 = 14.681_970_642_123_893;
+
 /// One clamped axisymmetric shape, `W(0) = 1`, radius 1.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Shape {
@@ -81,19 +96,26 @@ impl Shape {
             let x2 = second(x1);
             x1 * bessel_j1(x1) * bessel_i0_scaled(x2) + x2 * bessel_j0(x1) * bessel_i1_scaled(x2)
         };
-        let mut x = (-tau).max(0.0).sqrt() + 1e-6;
+        if tau.is_nan() || tau <= -BUCKLING {
+            return Err(PmutError::Buckled);
+        }
+        // Between sqrt(-tau) and the zero of J1 lies the first root, however close they are.
+        let edge = BUCKLING.sqrt();
+        let mut x = (-tau).max(0.0).sqrt();
         let mut out = [None; N];
-        for slot in &mut out {
+        for (index, slot) in out.iter_mut().enumerate() {
+            // Roots lie about pi apart, one between each pair of zeros of J1.
             let step = 0.02;
-            let limit = x + 20.0;
-            while f(x).signum() == f(x + step).signum() {
-                x += step;
-                if x > limit {
-                    return Err(PmutError::Buckled);
+            let (mut lo, mut hi) = if index == 0 {
+                (x, edge)
+            } else {
+                while f(x).signum() == f(x + step).signum() {
+                    x += step;
                 }
-            }
-            let (mut lo, mut hi) = (x, x + step);
-            let sign = f(lo).signum();
+                (x, x + step)
+            };
+            // At x1 = sqrt(-tau) itself x2 is zero and f has the sign that it keeps to the root.
+            let sign = if index == 0 { 1.0 } else { f(lo).signum() };
             for _ in 0..60 {
                 let mid = 0.5 * (lo + hi);
                 if f(mid).signum() == sign {
@@ -229,10 +251,12 @@ pub struct PlateResponse {
 }
 
 impl PlateResponse {
-    /// Admittance from channel `column` to channel `row` through the motion of the plates only.
+    /// Admittance from channel `column` to channel `row` through the motion of the plates only,
+    /// or `None` if the array has no such channel.
     #[must_use]
-    pub fn motional(&self, row: usize, column: usize) -> Complex64 {
-        self.admittance[row * self.channels + column]
+    pub fn motional(&self, row: usize, column: usize) -> Option<ElectricConductance<Complex64>> {
+        (row < self.channels && column < self.channels)
+            .then(|| ElectricConductance::from_base(self.admittance[row * self.channels + column]))
     }
 }
 
@@ -243,7 +267,7 @@ impl PlateArray {
     ///
     /// # Errors
     ///
-    /// Overlapping plates, a place without its mirror image or its rotated image on the same
+    /// Overlapping plates, channels that do not count from zero without gaps, a place without its mirror image or its rotated image on the same
     /// channel, a square plate, or a fluid without density.
     pub fn new(
         plate: &PmutMembrane,
@@ -275,7 +299,12 @@ impl PlateArray {
                 return Err(PmutError::InvalidGeometry);
             }
         }
-        let near = 0.1 * radius;
+        let channels = at.iter().map(|p| p.2).max().unwrap_or(0).saturating_add(1);
+        if channels > at.len() || (0..channels).any(|c| at.iter().all(|p| p.2 != c)) {
+            return Err(PmutError::InvalidGeometry);
+        }
+        // The rotated image of a place given in double precision.
+        let near = 1e-6 * radius;
         let mut used = vec![false; at.len()];
         let mut xy = Vec::with_capacity(at.len());
         let mut classes = Vec::new();
@@ -310,7 +339,7 @@ impl PlateArray {
             modes,
             capacitance: plate.clamped_capacitance().into_base(),
             medium,
-            channels: at.iter().map(|p| p.2 + 1).max().unwrap_or(0),
+            channels,
             xy,
             classes,
             face: gauss::<FACE>().map(|(r, w)| shapes.map(|s| s.at(r) * r * w)),
@@ -495,7 +524,13 @@ impl PlateArray {
     }
 
     /// Pressure amplitude in the fluid for each volt on `channel`, at `z` in front of the face.
-    #[must_use]
+    ///
+    /// Each plate acts with its far-field directivity, so the point must lie at least
+    /// [`NEAR`] radii and `2 k a^2` from every plate (the array itself may be near).
+    ///
+    /// # Errors
+    ///
+    /// A point closer than that, a channel that does not exist, or a response of another array.
     pub fn pressure_pa_per_v(
         &self,
         response: &PlateResponse,
@@ -503,17 +538,27 @@ impl PlateArray {
         x: Length,
         y: Length,
         z: Length,
-    ) -> Complex64 {
+    ) -> Result<Complex64, ArrayError> {
+        if channel >= self.channels
+            || response.channels != self.channels
+            || response.velocity.len() != self.classes.len() * MODES * self.channels
+        {
+            return Err(ArrayError::InvalidGeometry);
+        }
         let omega = TAU * response.frequency;
         let k = omega / self.medium.sound_speed.into_base();
         let rho = self.medium.density.into_base();
         let (x, y, z) = (x.into_base(), y.into_base(), z.into_base());
         let nodes = gauss::<FACE>();
+        let least = (NEAR * self.radius).max(2.0 * k * self.radius * self.radius);
         let mut sum = Complex64::new(0.0, 0.0);
         for (row, &(start, count, _)) in self.classes.iter().enumerate() {
             for p in &self.xy[start..start + count] {
                 let aside = (x - p.0).hypot(y - p.1);
                 let d = aside.hypot(z);
+                if d.is_nan() || d < least {
+                    return Err(ArrayError::InvalidGeometry);
+                }
                 let open = self.transform(k * aside / d, &nodes);
                 let (s, c) = (k * d).sin_cos();
                 let g = Complex64::new(s, c) * (omega * rho / d);
@@ -523,7 +568,7 @@ impl PlateArray {
                 }
             }
         }
-        sum
+        Ok(sum)
     }
 }
 
