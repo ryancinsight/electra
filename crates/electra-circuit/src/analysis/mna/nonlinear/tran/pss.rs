@@ -215,10 +215,13 @@ impl Integrator<'_, '_, '_> {
                 let middle = &middle[own.clone()];
                 session.respond(|leave| {
                     for (k, &[from, to]) in self.ends.iter().enumerate() {
-                        let past = first[k] + known(k, middle);
-                        let current = match size(k) {
-                            Some(Size::Inductor(l)) => past / l.into_base(),
-                            _ => -rate * past,
+                        let past = |k: usize| first[k] + known(k, middle);
+                        let current = match self.stores.get(k) {
+                            Some(store) => match store.size {
+                                Size::Inductor(l) => store.through(k, l, past),
+                                Size::Capacitor(_) => -rate * past(k),
+                            },
+                            None => -rate * past(k),
                         };
                         leave(from, current);
                         leave(to, -current);
@@ -405,7 +408,11 @@ impl Shooting<'_, '_, '_, '_> {
         let device = largest(&course.grain[linear..]) / ROUNDING;
         let stores = course.stores.iter().map(|store| match store.size {
             Size::Capacitor(c) => c.into_base() * volts,
-            Size::Inductor(l) => l.into_base() * amperes,
+            Size::Inductor(l) if store.links.is_empty() => l.into_base() * amperes,
+            Size::Inductor(_) => {
+                let shares = store.links.iter().map(|link| link.henries.abs());
+                shares.sum::<f64>() * amperes
+            }
         });
         let devices = std::iter::repeat_n(device, course.grain.len() - linear);
         stores.chain(devices).collect()
@@ -538,8 +545,14 @@ impl Shooting<'_, '_, '_, '_> {
             .capacitances(&mut slopes)
             .ok_or(MnaError::Arithmetic)?;
         let mut worst = [0_f64; 2];
-        let changes = charges.iter().zip(end).map(|(a, b)| (b - a).abs());
-        for (k, change) in changes.enumerate() {
+        let changes: Vec<f64> = charges.iter().zip(end).map(|(a, b)| b - a).collect();
+        for (k, change) in changes.iter().map(|change| change.abs()).enumerate() {
+            if let Some(store) = course.stores.get(k)
+                && !store.links.is_empty()
+            {
+                worst[1] = worst[1].max(store.linked(|k| changes[k]).abs());
+                continue;
+            }
             let (kind, unit) = match course.stores.get(k).map(|store| store.size) {
                 Some(Size::Capacitor(c)) => (0, c.into_base()),
                 Some(Size::Inductor(l)) => (1, l.into_base()),
