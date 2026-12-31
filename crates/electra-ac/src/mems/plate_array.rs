@@ -629,10 +629,10 @@ mod tests {
     fn the_first_shape_stays_the_first_up_to_the_buckling_load() {
         for left in [1e-1, 1e-3, 1e-5, 1e-8] {
             let [shape] = Shape::first::<1>(-BUCKLING + left).unwrap();
-            // Close to the load the eigenvalue falls to zero in proportion to the rest.
+            // There W = J0(b r) - J0(b) with J1(b) = 0, and Rayleigh's quotient gives b^2 / 2.
             let ratio = shape.eigenvalue() / left;
             assert!(
-                (BUCKLING - 0.2..BUCKLING + 0.2).contains(&ratio),
+                (ratio / (0.5 * BUCKLING) - 1.0).abs() < 1e-3,
                 "{left} {ratio}"
             );
         }
