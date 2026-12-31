@@ -1,12 +1,12 @@
 use super::{device::Input, value::Value, waveform::Waveform};
-use crate::coupling::{Coupling, passive};
+use crate::coupling::{Coupling, active};
 use crate::device::Controlled;
 use crate::names::{Folded, Names};
 use crate::{
     Capacitance, Circuit, ElectricConductance, ElectricalImpedance, Element, Inductance, Part,
     Resistor, constraints::Constraints,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Builder {
     nodes: Names,
@@ -229,6 +229,7 @@ impl Builder {
                 .map(|(at, (name, _))| (Folded(name), at))
                 .collect();
             let mut couplings: Vec<Coupling> = Vec::with_capacity(self.couplings.len());
+            let mut known = HashSet::with_capacity(self.couplings.len());
             for ([first, second, card], factor) in &self.couplings {
                 let find = |name: &str| {
                     let known = inductors.get(&Folded(name)).copied();
@@ -236,7 +237,7 @@ impl Builder {
                 };
                 let mut parts = [find(first)?, find(second)?];
                 parts.sort_unstable();
-                if couplings.iter().any(|known| known.parts == parts) {
+                if !known.insert(parts) {
                     return Err(locate(
                         card,
                         format!("{first} and {second} are already coupled"),
@@ -247,8 +248,9 @@ impl Builder {
                     factor: *factor,
                 });
             }
-            if !passive(&couplings) {
-                let (names, _) = &self.couplings[self.couplings.len() - 1];
+            if let Some(first) = active(&couplings) {
+                let at = couplings.iter().rposition(|c| c.parts.contains(&first));
+                let (names, _) = &self.couplings[at.expect("a coupling of its group")];
                 return Err(locate(
                     &names[2],
                     "the coupling factors of these inductors would let them give energy without end"

@@ -173,6 +173,28 @@ impl SmallSignal<'_, '_> {
                 [(st.steady, st.rest[0]), (st.moving, st.rest[1])].map(|(v, r)| Tracked::new(v, r));
             full.set(place, steady, moving);
         }
+        // Perfectly coupled windings share a flux only if their inductances cancel in all digits.
+        let exact = |value: Wide, [row, column]: [usize; 2]| {
+            let value = value.times(Wide(-columns[column], 0.));
+            Tracked::from(value.over(Wide(rows[row], 0.)))
+        };
+        for (parts, (own, mutual)) in circuit.windings() {
+            let at = |part: usize| self.branches[part].map(|branch| self.nodes + branch);
+            let [Some(a), Some(b)] = parts.map(at) else {
+                continue;
+            };
+            let [first, second] = own.map(|henries| Wide(henries, 0.));
+            let shared = first.root().times(second.root()).times(Wide(mutual, 0.));
+            for (row, column, value) in [
+                (a, a, first),
+                (b, b, second),
+                (a, b, shared),
+                (b, a, shared),
+            ] {
+                let place = (row - 1, column - 1);
+                full.set(place, Tracked::default(), exact(value, [row, column]));
+            }
+        }
         for (row, value) in apart(input) {
             full.set(
                 (row - 1, m),
@@ -248,6 +270,13 @@ impl Wide {
         let high = self.0 * by.0;
         let low = self.0.mul_add(by.0, -high) + (self.0 * by.1 + self.1 * by.0);
         Self::sum(high, low)
+    }
+
+    /// Square root of a positive number.
+    fn root(self) -> Self {
+        let first = self.0.sqrt();
+        let rest = self.minus(Self(first, 0.).times(Self(first, 0.)));
+        Self::sum(first, 0.5 * rest.0 / first)
     }
 
     fn over(self, by: Self) -> Self {
@@ -331,6 +360,15 @@ impl std::ops::Div for Point {
 struct Tracked {
     value: Wide,
     size: f64,
+}
+
+impl From<Wide> for Tracked {
+    fn from(value: Wide) -> Self {
+        Self {
+            value,
+            size: value.0.abs(),
+        }
+    }
 }
 
 impl Tracked {

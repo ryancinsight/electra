@@ -46,20 +46,30 @@ fn cholesky(matrix: &[Vec<f64>], least: Option<f64>) -> Option<Vec<Vec<f64>>> {
 
 /// Inductors that couplings join, directly or through others, in the order of the parts.
 fn groups(couplings: &[Coupling]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut parts: Vec<usize> = couplings.iter().flat_map(|c| c.parts).collect();
+    parts.sort_unstable();
+    parts.dedup();
+    // Each inductor points to an earlier one of its group, and the first one to itself.
+    let mut heads: Vec<usize> = (0..parts.len()).collect();
+    let find = |heads: &mut Vec<usize>, mut at: usize| {
+        while heads[at] != at {
+            heads[at] = heads[heads[at]];
+            at = heads[at];
+        }
+        at
+    };
     for coupling in couplings {
-        let mut joined = coupling.parts.to_vec();
-        groups.retain(|group| {
-            let apart = !group.iter().any(|part| coupling.parts.contains(part));
-            if !apart {
-                joined.extend(group);
-            }
-            apart
-        });
-        joined.sort_unstable();
-        joined.dedup();
-        groups.push(joined);
+        let [a, b] = coupling
+            .parts
+            .map(|part| parts.partition_point(|p| *p < part));
+        let (a, b) = (find(&mut heads, a), find(&mut heads, b));
+        heads[a.max(b)] = a.min(b);
     }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+    for (at, part) in parts.iter().enumerate() {
+        groups[find(&mut heads, at)].push(*part);
+    }
+    groups.retain(|group| !group.is_empty());
     groups
 }
 
@@ -79,15 +89,14 @@ fn factors(group: &[usize], couplings: &[Coupling]) -> Vec<Vec<f64>> {
     matrix
 }
 
-/// Whether windings with these factors store energy of one sign for all currents.
-pub(crate) fn passive(couplings: &[Coupling]) -> bool {
-    groups(couplings).iter().all(|group| {
-        cholesky(
-            &factors(group, couplings),
-            Some(PERFECT * group.len() as f64),
-        )
-        .is_some()
-    })
+/// First inductor of a group whose windings with these factors could give energy without end.
+pub(crate) fn active(couplings: &[Coupling]) -> Option<usize> {
+    let passive = |group: &Vec<usize>| {
+        let least = PERFECT * group.len() as f64;
+        cholesky(&factors(group, couplings), Some(least)).is_some()
+    };
+    let groups = groups(couplings);
+    groups.iter().find(|group| !passive(group)).map(|g| g[0])
 }
 
 /// Coupled inductors with the inverse of their inductance matrix.
@@ -112,6 +121,14 @@ impl Circuit {
         self.couplings.iter().map(|coupling| {
             let [a, b] = coupling.parts.map(|part| self.henries(part).sqrt());
             (coupling.parts, coupling.factor * a * b)
+        })
+    }
+
+    /// Places of two coupled inductors, their inductances in henry, and the coupling factor.
+    pub(crate) fn windings(&self) -> impl Iterator<Item = ([usize; 2], ([f64; 2], f64))> + '_ {
+        self.couplings.iter().map(|coupling| {
+            let own = coupling.parts.map(|part| self.henries(part));
+            (coupling.parts, (own, coupling.factor))
         })
     }
 

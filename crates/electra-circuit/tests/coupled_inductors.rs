@@ -110,6 +110,41 @@ fn poles_are_those_of_the_two_modes() {
     }
 }
 
+/// Perfectly coupled windings have one flux and so one pole, whatever their inductances.
+#[test]
+fn perfect_coupling_leaves_one_pole() {
+    for (first, second, k) in [
+        (1e-5, 4e-5, 1.),
+        (3e-6, 7e-6, -1.),
+        (1e-3, 0.1, 1.),
+        (1e-6, 1e-6, 1.),
+    ] {
+        let deck = format!(
+            "* pz\nV1 a 0 0\nR1 a b 10\nL1 b 0 {first:e}\nL2 c 0 {second:e}\nK1 L1 L2 {k}\n\
+             R2 c 0 200\n.pz a 0 c 0 vol pz\n.end"
+        );
+        let found = parse_nonlinear(&deck)
+            .unwrap()
+            .run_pole_zero(NewtonOptions::default())
+            .unwrap();
+        // The magnetizing inductance beside R1 and the load seen from the first winding.
+        let load = 200. * first / second;
+        let want = -(10. * load / (10. + load)) / first;
+        let poles: Vec<f64> = found.poles.iter().map(|p| p.into_base().re).collect();
+        assert_eq!(poles.len(), 1, "{first:e} {second:e} {k}: {poles:?}");
+        assert!((poles[0] / want - 1.).abs() < 1e-9, "{poles:?} {want}");
+        assert_eq!(found.zeros.len(), 1);
+    }
+    let deck = "* three\nV1 a 0 0\nR1 a b 10\nL1 b 0 10u\nL2 c 0 40u\nL3 d 0 7u\n\
+                K1 L1 L2 L3 1\nR2 c 0 200\nC1 d 0 1n\nR3 d 0 1k\n.pz a 0 c 0 vol pz\n.end";
+    let found = parse_nonlinear(deck)
+        .unwrap()
+        .run_pole_zero(NewtonOptions::default())
+        .unwrap();
+    assert!(found.is_stable());
+    assert_eq!(found.poles.len(), 2, "{:?}", found.poles);
+}
+
 /// A perfect transformer keeps the ratio of its voltages at every instant.
 #[test]
 fn perfect_coupling_gives_the_ratio_of_turns() {
@@ -300,6 +335,11 @@ fn wrong_cards_are_named() {
         };
         assert!(general.contains(reason), "{cards}: {general}");
     }
+    // The message points to a card of the group at fault.
+    let deck_error = parse(&deck(
+        "K1 L1 L2 L3 -0.6\nL4 e 0 1u\nL5 f 0 1u\nR4 e 0 1\nR5 f 0 1\nK2 L4 L5 0.5",
+    ));
+    assert!(deck_error.unwrap_err().to_string().contains("K1"));
     // Factors that only the last card makes passive are fine in any order.
     assert!(parse(&deck("K1 L1 L2 1\nK2 L2 L3 1\nK3 L1 L3 1")).is_ok());
     let hidden =
