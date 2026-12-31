@@ -2040,6 +2040,24 @@ use electra_circuit::transient::circuit::SwitchedCircuit;
 fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
     for check in subject.discrete_loops {
         let parts = vec![check.name.to_owned()];
+        let limits_ok = check.max_spectral_radius.is_finite()
+            && (0.0..=1.0).contains(&check.max_spectral_radius)
+            && check.max_sensitivity_peak.is_finite()
+            && check.max_sensitivity_peak >= 0.0
+            && check.max_noise_amplification.is_finite()
+            && check.max_noise_amplification >= 0.0;
+        if !limits_ok {
+            out.push(say(
+                finding("feedback-loop-margin", Level::Error, Verdict::Found, parts),
+                format!(
+                    "Invalid margin limits for discrete timing feedback loop {}.",
+                    check.name
+                ),
+                "Provide finite non-negative spectral-radius (<= 1), sensitivity-peak, and \
+                 noise-amplification limits.",
+            ));
+            continue;
+        }
         let audit = check.audit;
         if !audit.spectral_radius.is_finite() || audit.spectral_radius >= 1.0 {
             let mut f = say(
@@ -2203,6 +2221,28 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
         let parts = vec![check.name.to_owned()];
         let m = check.margins;
         let lim = check.limits;
+        let min_gm_db = lim.min_gain_margin.square_law_power().in_unit::<Decibel>();
+        let delay_limit_ok = lim
+            .min_delay_margin
+            .is_none_or(|min_dm| min_dm.into_base().is_finite() && min_dm.into_base() >= 0.0);
+        let limits_ok = lim.min_phase_margin_deg.is_finite()
+            && lim.min_phase_margin_deg >= 0.0
+            && min_gm_db.is_finite()
+            && min_gm_db >= 0.0
+            && lim.max_sensitivity_peak.is_finite()
+            && lim.max_sensitivity_peak >= 0.0
+            && lim.max_complementary_peak.is_finite()
+            && lim.max_complementary_peak >= 0.0
+            && delay_limit_ok;
+        if !limits_ok {
+            out.push(say(
+                finding("feedback-loop-margin", Level::Error, Verdict::Found, parts),
+                format!("Invalid margin limits for feedback loop {}.", check.name),
+                "Provide finite non-negative phase-margin, gain-margin, sensitivity-peak, \
+                 complementary-peak, and delay-margin limits.",
+            ));
+            continue;
+        }
 
         if let Some(pm) = m.phase_margin_deg {
             if !pm.is_finite() || pm <= 0.0 {

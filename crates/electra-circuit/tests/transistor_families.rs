@@ -52,7 +52,14 @@ fn mosfet_architecture_presets_and_specialized_gates() {
         temperature: t,
     };
     let dv = isfet.threshold_at_ph(7.0).into_base() - isfet.threshold_at_ph(6.0).into_base();
-    assert!(dv < -0.05 && dv > -0.062, "near-Nernstian shift: {dv}");
+    assert!(
+        dv > 0.05 && dv < 0.062,
+        "R14-3: n-channel ISFET V_th(pH) must increase ~+58 mV/pH: {dv}"
+    );
+    assert!(
+        (isfet.threshold_at_ph(isfet.ph_pzc).into_base() - 0.5).abs() < 1e-15,
+        "V_th(pH_pzc) must equal base_threshold"
+    );
 
     let fg = FloatingGateMosfet {
         base_threshold: ElectricPotential::from_base(0.5),

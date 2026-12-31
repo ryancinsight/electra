@@ -1074,11 +1074,11 @@ pub struct IsfetBioFet {
 
 impl IsfetBioFet {
     /// Effective threshold voltage shifted by electrolyte `pH`:
-    /// `V_th(pH) = V_th0 - ln(10) * (k_B T / q) * alpha_s * (pH - pH_pzc)`.
+    /// `V_th(pH) = V_th0 + ln(10) * (k_B T / q) * alpha_s * (pH - pH_pzc)`.
     #[must_use]
     pub fn threshold_at_ph(&self, ph: f64) -> ElectricPotential {
         let vt = K_OVER_Q * self.temperature.into_base();
-        let shift = -LN_10 * vt * self.sensitivity_factor * (ph - self.ph_pzc);
+        let shift = LN_10 * vt * self.sensitivity_factor * (ph - self.ph_pzc);
         ElectricPotential::from_base(self.base_threshold.into_base() + shift)
     }
 }

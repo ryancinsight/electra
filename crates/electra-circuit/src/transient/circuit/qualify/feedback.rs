@@ -826,7 +826,7 @@ impl<const N: usize> Correction<N> {
         if roots.is_empty() || roots.iter().any(|x| x.re <= 1e-12 * norm) {
             return None;
         }
-        let denom = (2 * delay + 1) as f64;
+        let denom = 2.0 * (delay as f64) + 1.0;
         Some(
             roots
                 .iter()
@@ -876,7 +876,7 @@ impl<const N: usize> Correction<N> {
             } else {
                 let mut d = max_d_real.floor() as usize;
                 // Guard exact unit-circle boundary where floor equals the marginal delay.
-                let p_bound = 2.0 * ((FRAC_PI_2 - phi) / (2 * d + 1) as f64).sin() / r;
+                let p_bound = 2.0 * ((FRAC_PI_2 - phi) / (2.0 * (d as f64) + 1.0)).sin() / r;
                 if part >= p_bound * (1.0 - 1e-12) {
                     if d == 0 {
                         return None;
@@ -990,8 +990,12 @@ impl<const N: usize> Correction<N> {
             Some((g_sv, s_sv, t_sv))
         };
 
-        let n_grid = 128_usize.max(32 * (delay + 1));
-        let mut grid_vals = Vec::with_capacity(n_grid + 1);
+        let n_grid = delay
+            .checked_add(1)
+            .and_then(|d1| d1.checked_mul(32))?
+            .max(128);
+        let grid_len = n_grid.checked_add(1)?;
+        let mut grid_vals = Vec::with_capacity(grid_len);
         let mut peak_s = 0.0_f64;
         let mut peak_s_idx = 0usize;
         let mut peak_t = 0.0_f64;
