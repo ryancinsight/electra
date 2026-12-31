@@ -52,6 +52,11 @@ impl<'a> Device<'a> {
     pub fn read(name: &str, words: &[&'a str]) -> Result<Self, String> {
         let unit = Unit::device(name)?;
         let kind = name.as_bytes()[0].to_ascii_uppercase();
+        if kind == b'K' {
+            return Err(format!(
+                "{name}: mutual inductance cards (K) require parse_nonlinear"
+            ));
+        }
         let missing = || {
             format!(
                 "{name}: expected output terminals, control operands for the source type, and one value"

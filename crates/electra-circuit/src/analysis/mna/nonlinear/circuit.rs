@@ -1,4 +1,5 @@
 //! Connection of devices to the nodes of a linear circuit.
+use super::coupled::MutualCoupling;
 use super::device::Model;
 use super::nport::{PlacedNPort, TouchstoneNPortSpec, stamp_nport_wave_block};
 use super::solve::Session;
@@ -98,6 +99,7 @@ pub(super) struct Network<'m, D, P> {
     pub behaviorals: Vec<PlacedBehavioral>,
     pub(crate) tlines: Vec<PlacedLine>,
     pub(crate) nports: Vec<PlacedNPort>,
+    pub(crate) couplings: Vec<MutualCoupling>,
 }
 
 /// Network whose models solve their series resistances themselves. This is the quickest way
@@ -226,6 +228,7 @@ impl<'m> Closed<'m> {
             behaviorals: self.behaviorals.clone(),
             tlines: self.tlines.clone(),
             nports: self.nports.clone(),
+            couplings: self.couplings.clone(),
         };
         let mut volts = volts.to_vec();
         for (d, ideal_name) in self.diodes.iter().zip(&self.ideal_diode_names) {
@@ -444,6 +447,7 @@ impl<'m> NonlinearCircuit<'m> {
                 behaviorals: Vec::new(),
                 tlines: Vec::new(),
                 nports: Vec::new(),
+                couplings: Vec::new(),
             },
         }
     }
@@ -498,6 +502,18 @@ impl<'m> NonlinearCircuit<'m> {
                 }
             }
         }
+        let mut couplings = self.net.couplings.clone();
+        for coupling in &mut couplings {
+            let l1 = match circuit.parts[coupling.first].element {
+                Element::Inductor { henries } => henries.into_base(),
+                _ => unreachable!("coupled part must be a linear inductor"),
+            };
+            let l2 = match circuit.parts[coupling.second].element {
+                Element::Inductor { henries } => henries.into_base(),
+                _ => unreachable!("coupled part must be a linear inductor"),
+            };
+            coupling.mutual_henries = coupling.k * (l1 * l2).sqrt();
+        }
         Self {
             net: Network {
                 circuit,
@@ -514,6 +530,7 @@ impl<'m> NonlinearCircuit<'m> {
                 behaviorals: self.net.behaviorals.clone(),
                 tlines: self.net.tlines.clone(),
                 nports: self.net.nports.clone(),
+                couplings,
             },
             nodes: self.nodes.clone(),
             labels: self.labels.clone(),
@@ -1134,6 +1151,94 @@ impl<'m> NonlinearCircuit<'m> {
             hist_parts: slots.hist_parts,
         });
         Ok(())
+    }
+
+    /// Couple two linear inductors by name (ASCII case-insensitive) with dimensionless coupling
+    /// coefficient `k` (`M = k * sqrt(L1 * L2)`).
+    ///
+    /// Positive `k` assigns equal dot polarity to the first (`positive`) terminal of each
+    /// inductor. Rejects duplicate element names, unknown or non-inductor targets, self-coupling,
+    /// duplicate inductor pairs, non-finite `k`, and `|k| >= 1` immediately. Full-matrix
+    /// positive-definiteness across multi-winding connected components (e.g. a 3-winding
+    /// transformer with `k = 0.9` on all three pairs) is checked when an analysis starts so
+    /// coupled edges may be added in any order.
+    pub fn couple_inductors(
+        &mut self,
+        name: &str,
+        first: &str,
+        second: &str,
+        coupling: Dimensionless,
+    ) -> Result<(), NonlinearError> {
+        let name_lower = name.to_ascii_lowercase();
+        if self.labels.contains(&name_lower) {
+            return Err(NonlinearError::DuplicateName(name.to_owned()));
+        }
+        let k = coupling.into_base();
+        if !k.is_finite() {
+            return Err(NonlinearError::Source(format!(
+                "{name}: coupling factor must be finite"
+            )));
+        }
+        if k.abs() >= 1.0 {
+            return Err(NonlinearError::Source(format!(
+                "{name}: coupling factor k={k} must satisfy |k| < 1"
+            )));
+        }
+        let resolve = |target: &str| -> Result<(usize, f64), NonlinearError> {
+            let idx = self
+                .net
+                .circuit
+                .part_names
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(target))
+                .ok_or_else(|| {
+                    NonlinearError::Source(format!("{name}: unknown inductor '{target}'"))
+                })?;
+            match self.net.circuit.parts[idx].element {
+                Element::Inductor { henries } => Ok((idx, henries.into_base())),
+                _ => Err(NonlinearError::Source(format!(
+                    "{name}: '{target}' is not an inductor"
+                ))),
+            }
+        };
+        let (idx1, l1) = resolve(first)?;
+        let (idx2, l2) = resolve(second)?;
+        if idx1 == idx2 {
+            return Err(NonlinearError::Source(format!(
+                "{name}: cannot couple inductor '{first}' to itself"
+            )));
+        }
+        if self
+            .net
+            .couplings
+            .iter()
+            .any(|c| (c.first == idx1 && c.second == idx2) || (c.first == idx2 && c.second == idx1))
+        {
+            return Err(NonlinearError::Source(format!(
+                "{name}: duplicate coupling between '{first}' and '{second}'"
+            )));
+        }
+        let mutual_henries = k * (l1 * l2).sqrt();
+        if !mutual_henries.is_finite() {
+            return Err(NonlinearError::Source(format!(
+                "{name}: mutual inductance is not finite"
+            )));
+        }
+        self.labels.insert(name_lower);
+        self.net.circuit.constraints = crate::constraints::Constraints::General;
+        self.net.couplings.push(MutualCoupling {
+            name: name.to_owned(),
+            first: idx1,
+            second: idx2,
+            k,
+            mutual_henries,
+        });
+        Ok(())
+    }
+
+    /// Validate that the full mutual-inductance coupling matrix is strictly positive definite.
+    pub(crate) fn validate_couplings(&self) -> Result<(), NonlinearError> {
+        super::coupled::validate_couplings(&self.net.couplings)
     }
 
     /// Reserve a linear part name without adding a nonlinear device current slot.

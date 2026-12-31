@@ -13,7 +13,7 @@ use super::{
         Arguments, BipolarModel, Card, Fields, Kind, MosfetModel, MosfetParts, Setting, VdmosParts,
     },
     title,
-    value::{Unit, Value},
+    value::{Unit, Value, is_unit_token, parse_plain_number},
 };
 use crate::analysis::ac_spec::AcSpec;
 use crate::analysis::mna::nonlinear::{
@@ -23,7 +23,7 @@ use crate::analysis::mna::nonlinear::{
     RfPort, SParameterResult, SensitivityResult, SensitivitySpec, ShootingResult, ShootingSpec,
     SmallSignal, SmallSignalOutput, SmallSignalPoint, TouchstoneDcPolicy, TouchstoneNPortSpec,
     TransferFunctionResult, TransferFunctionSpec, TransientAccuracy, TransmissionLine,
-    TwoToneHbPoint, TwoToneHbSpec,
+    TwoToneHbPoint, TwoToneHbSpec, coupled::validate_correlation_spd,
 };
 use crate::semiconductor::{
     Bipolar, CompactModelPlugin, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103,
@@ -103,6 +103,15 @@ enum DeviceSpec {
     },
 }
 
+/// Validated mutual inductance coupling `K<name> <L1> <L2> <k>` stored on [`NonlinearDeck`].
+#[derive(Clone, Debug)]
+struct CouplingSpec {
+    name: String,
+    first: String,
+    second: String,
+    k: f64,
+}
+
 /// Parsed SPICE deck with semiconductor models, `.param` expressions, `.temp`, `.ac`, `.tran`,
 /// `.options`, and pre-extracted small-signal AC source phasors.
 pub struct NonlinearDeck {
@@ -133,6 +142,7 @@ pub struct NonlinearDeck {
     power_mosfets: Vec<PowerMosfet>,
     plugins: Vec<AssertUnwindSafe<Arc<dyn CompactModelPlugin>>>,
     devices: Vec<DeviceSpec>,
+    couplings: Vec<CouplingSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
     /// Values of the parameters outside subcircuits.
@@ -282,7 +292,7 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
                 ".sens", ".disto", ".ic",
             ]) || head.starts_with([
-                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
+                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'K', 'k',
             ]) || has_portnum
                 || computes(card);
         }
@@ -893,6 +903,15 @@ struct Device {
     arguments: Arguments,
 }
 
+/// A parsed `K<name> <L1> <L2> <k>` card awaiting resolution against the flat inductor list.
+struct ParsedCoupling {
+    origin: Origin,
+    name: String,
+    first: String,
+    second: String,
+    k: f64,
+}
+
 /// Parts of the flat deck.
 #[derive(Default)]
 struct Parts {
@@ -900,6 +919,7 @@ struct Parts {
     models: HashMap<String, Card>,
     devices: Vec<Device>,
     behavioral: Vec<DeviceSpec>,
+    couplings: Vec<ParsedCoupling>,
     linear: Vec<Line>,
     sources: Vec<(Box<str>, AcExcitation)>,
     distof1_sources: Vec<(Box<str>, AcExcitation)>,
@@ -1196,12 +1216,45 @@ impl Parts {
                 });
                 return Ok(());
             }
+            b'K' => {
+                let unit = Unit::device(name)?;
+                let (l1, l2, k) = match rest {
+                    [a, b, tok] => (a, b, unit.number(tok)?),
+                    [a, b, num, unit_tok]
+                        if parse_plain_number(num).is_some() && is_unit_token(unit_tok) =>
+                    {
+                        (a, b, unit.number_spaced(num, unit_tok)?)
+                    }
+                    [] | [_] | [_, _] => {
+                        return Err("expected Kname L1 L2 coupling".into());
+                    }
+                    _ => return Err("unexpected trailing fields".into()),
+                };
+                if !k.is_finite() {
+                    return Err("coupling factor must be finite".into());
+                }
+                if k.abs() >= 1.0 {
+                    return Err(format!("coupling factor k={k} must satisfy |k| < 1"));
+                }
+                let first = scope.part(l1);
+                let second = scope.part(l2);
+                if first.eq_ignore_ascii_case(&second) {
+                    return Err(format!("cannot couple inductor '{l1}' to itself"));
+                }
+                self.couplings.push(ParsedCoupling {
+                    origin: origin.clone(),
+                    name: name.into(),
+                    first,
+                    second,
+                    k,
+                });
+                return Ok(());
+            }
             _ => {}
         }
-        // The branches that F, H and K name are parts of the same scope.
+        // The branches that F and H name are parts of the same scope.
         let branches = match kind {
             b'F' | b'H' => 1,
-            b'K' => 2,
             _ => 0,
         };
         nodes.extend(rest.iter().enumerate().map(|(at, word)| {
@@ -1489,6 +1542,31 @@ impl NonlinearDeck {
 
     pub(super) fn ac_sources_mut(&mut self) -> &mut Vec<(Box<str>, AcExcitation)> {
         &mut self.ac_sources
+    }
+
+    pub(super) fn alter_coupling(&mut self, name: &str, new_k: f64) -> Result<bool, String> {
+        let Some(pos) = self
+            .couplings
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+        else {
+            return Ok(false);
+        };
+        if !new_k.is_finite() {
+            return Err("coupling factor must be finite".into());
+        }
+        if new_k.abs() >= 1.0 {
+            return Err(format!("coupling factor k={new_k} must satisfy |k| < 1"));
+        }
+        let old_k = self.couplings[pos].k;
+        self.couplings[pos].k = new_k;
+        // Re-validate full coupling SPD matrix against the current linear deck.
+        let check = self.build().and_then(|net| net.validate_couplings());
+        if let Err(err) = check {
+            self.couplings[pos].k = old_k;
+            return Err(err.to_string());
+        }
+        Ok(true)
     }
 
     pub(super) fn parse_option_updates(&self, rest: &str) -> Result<OptionUpdates, String> {
@@ -1888,6 +1966,7 @@ impl NonlinearDeck {
             power_mosfets: Vec::new(),
             plugins: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
+            couplings: Vec::new(),
             uncharged: None,
             parameters: HashMap::new(),
         };
@@ -1923,6 +2002,62 @@ impl NonlinearDeck {
                 None => e,
             }
         })?;
+        // Resolve and validate all `K` mutual-inductance cards against the parsed inductors.
+        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(parts.couplings.len());
+        let mut validated_couplings: Vec<CouplingSpec> = Vec::with_capacity(parts.couplings.len());
+        for c in &parts.couplings {
+            let resolve = |target: &str| -> Result<usize, ParseError> {
+                let idx = read
+                    .part_names
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(target))
+                    .ok_or_else(|| {
+                        c.origin
+                            .error(format!("{}: unknown inductor '{target}'", c.name))
+                    })?;
+                if !matches!(read.parts[idx].element, crate::Element::Inductor { .. }) {
+                    return Err(c
+                        .origin
+                        .error(format!("{}: '{target}' is not an inductor", c.name)));
+                }
+                Ok(idx)
+            };
+            let idx1 = resolve(&c.first)?;
+            let idx2 = resolve(&c.second)?;
+            if idx1 == idx2 {
+                return Err(c.origin.error(format!(
+                    "{}: cannot couple inductor '{}' to itself",
+                    c.name, c.first
+                )));
+            }
+            let pair = if idx1 < idx2 {
+                (idx1, idx2)
+            } else {
+                (idx2, idx1)
+            };
+            if !seen_pairs.insert(pair) {
+                return Err(c.origin.error(format!(
+                    "{}: duplicate coupling between '{}' and '{}'",
+                    c.name, c.first, c.second
+                )));
+            }
+            edges.push((idx1, idx2, c.k));
+            validated_couplings.push(CouplingSpec {
+                name: c.name.clone(),
+                first: c.first.clone(),
+                second: c.second.clone(),
+                k: c.k,
+            });
+        }
+        if let Err(offending) = validate_correlation_spd(&edges) {
+            let bad = &parts.couplings[offending];
+            return Err(bad.origin.error(format!(
+                "{}: mutual inductance coupling matrix is not positive definite",
+                bad.name
+            )));
+        }
+        deck.couplings = validated_couplings;
         deck.tran = read.tran_spec();
         deck.linear_deck = text;
         deck.ac_sources = parts.sources;
@@ -2276,6 +2411,9 @@ impl NonlinearDeck {
         }
         for (name, node_refs, expression) in pending_b_currs {
             net.behavioral_current(name, node_refs, expression.clone())?;
+        }
+        for c in &self.couplings {
+            net.couple_inductors(&c.name, &c.first, &c.second, Dimensionless::from_base(c.k))?;
         }
         Ok(())
     }

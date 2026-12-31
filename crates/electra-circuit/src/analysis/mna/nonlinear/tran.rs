@@ -7,6 +7,7 @@
 //! is a conductance with a current source, so Newton's method, the limits of the devices and
 //! the checks are those of the operating point.
 use super::circuit::{Open, strip_tline_dc_placeholders};
+use super::coupled::{MutualCoupling, build_coupled_components};
 use super::nport::NPortCompanion;
 use super::solve::{Iterate, Motion, Session, Slopes};
 use super::tline::{LineCompanion, PlacedLine};
@@ -107,6 +108,24 @@ impl TransientAccuracy {
 enum Size {
     Capacitor(Capacitance),
     Inductor(Inductance),
+    CoupledInductor { group: usize, local: usize },
+}
+
+/// Connected component of mutually coupled linear inductors stamped into the transient companion
+/// network via `I = (1/rate) * Gamma * v + (1/rate) * Gamma * past`, where `Gamma = L^{-1}`.
+struct CoupledTranGroup {
+    /// Indices into `Integrator::stores` for each local winding `0..m`.
+    stores: Vec<usize>,
+    /// Part indices in the original `Circuit` for each local winding `0..m`.
+    parts: Vec<usize>,
+    /// Terminal node pairs `[positive, negative]` for each local winding `0..m`.
+    nodes: Vec<[usize; 2]>,
+    /// Row-major `m x m` symmetric inductance matrix `L` (Henries), for `Phi(0) = L * I(0)`.
+    l_matrix: Vec<f64>,
+    /// Row-major `m x m` symmetric inverse inductance matrix `Gamma = L^{-1}` (`H^{-1}`).
+    gamma: Vec<f64>,
+    /// Off-diagonal VCCS entries `(local_i, local_j, controlled_law_idx)` with `gamma[i * m + j] != 0`.
+    vccs: Vec<(usize, usize, usize)>,
 }
 
 /// Linear part that stores charge or flux, as a conductance beside a current source.
@@ -119,24 +138,48 @@ struct Store {
 }
 
 impl Store {
-    /// Conductance at a rate.
+    /// Conductance at a rate (for uncoupled stores).
     fn conductance(&self, rate: f64) -> ElectricConductance {
         ElectricConductance::from_base(match self.size {
             Size::Capacitor(c) => rate * c.into_base(),
             Size::Inductor(l) => (rate * l.into_base()).recip(),
+            Size::CoupledInductor { .. } => unreachable!("coupled stores use CoupledTranGroup"),
         })
     }
-    /// Current that the past adds to the one through the conductance.
+    /// Current that the past adds to the one through the conductance (for uncoupled stores).
     fn current(&self, rate: f64, past: f64) -> ElectricCurrent {
         ElectricCurrent::from_base(match self.size {
             Size::Capacitor(_) => -past,
             Size::Inductor(l) => past / (rate * l.into_base()),
+            Size::CoupledInductor { .. } => unreachable!("coupled stores use CoupledTranGroup"),
         })
     }
 }
 
-/// Replace every capacitor and inductor by its conductance and source.
-fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError> {
+/// Replace every capacitor and inductor by its companion conductance, optional off-diagonal
+/// coupling transconductances (`Gamma / rate`), and history current source.
+fn store(
+    circuit: &mut Circuit,
+    couplings: &[MutualCoupling],
+    rate: f64,
+) -> Result<(Vec<Store>, Vec<CoupledTranGroup>), NonlinearError> {
+    let components = build_coupled_components(circuit, couplings)?;
+    let mut part_to_coupled = std::collections::HashMap::new();
+    let mut groups: Vec<CoupledTranGroup> = Vec::with_capacity(components.len());
+    for (group_idx, comp) in components.into_iter().enumerate() {
+        let m = comp.parts.len();
+        for (local, &part_idx) in comp.parts.iter().enumerate() {
+            part_to_coupled.insert(part_idx, (group_idx, local));
+        }
+        groups.push(CoupledTranGroup {
+            stores: vec![0; m],
+            parts: comp.parts,
+            nodes: vec![[0, 0]; m],
+            l_matrix: comp.l_matrix,
+            gamma: comp.gamma,
+            vccs: Vec::new(),
+        });
+    }
     // An inductor is no longer a voltage-defined branch, which moves the ones after it.
     let mut moved: Vec<Option<usize>> = Vec::new();
     let mut kept = 0;
@@ -159,12 +202,30 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
             })?;
         }
     }
+    let orig_parts = circuit.parts.len();
     let mut stores = Vec::new();
-    for at in 0..circuit.parts.len() {
+    for at in 0..orig_parts {
         let part = &mut circuit.parts[at];
-        let size = match part.element {
-            Element::Capacitor { farads } => Size::Capacitor(farads),
-            Element::Inductor { henries } => Size::Inductor(henries),
+        let (size, init_g) = match part.element {
+            Element::Capacitor { farads } => (
+                Size::Capacitor(farads),
+                ElectricConductance::from_base(rate * farads.into_base()),
+            ),
+            Element::Inductor { henries } => {
+                if let Some(&(group, local)) = part_to_coupled.get(&at) {
+                    let m = groups[group].parts.len();
+                    let diag = groups[group].gamma[local * m + local];
+                    (
+                        Size::CoupledInductor { group, local },
+                        ElectricConductance::from_base(diag / rate),
+                    )
+                } else {
+                    (
+                        Size::Inductor(henries),
+                        ElectricConductance::from_base((rate * henries.into_base()).recip()),
+                    )
+                }
+            }
             _ => continue,
         };
         let branch = circuit.branches.len();
@@ -176,6 +237,11 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
             },
             ..*part
         };
+        let store_idx = stores.len();
+        if let Size::CoupledInductor { group, local } = size {
+            groups[group].stores[local] = store_idx;
+            groups[group].nodes[local] = nodes;
+        }
         let store = Store {
             part: at,
             nodes,
@@ -186,13 +252,43 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
         circuit.branches.push(Resistor {
             from: nodes[0],
             to: nodes[1],
-            conductance: store.conductance(rate),
+            conductance: init_g,
         });
         circuit.parts.push(source);
         circuit.part_names.push("", "");
         stores.push(store);
     }
-    Ok(stores)
+    for group in &mut groups {
+        let m = group.parts.len();
+        for i in 0..m {
+            for j in 0..m {
+                if i == j {
+                    continue;
+                }
+                let gamma_ij = group.gamma[i * m + j];
+                if gamma_ij == 0.0 {
+                    continue;
+                }
+                let law_idx = circuit.controlled.len();
+                circuit.controlled.push(Controlled::Transconductance(
+                    group.nodes[j],
+                    ElectricConductance::from_base(gamma_ij / rate),
+                ));
+                circuit.part_names.push("", "");
+                circuit.parts.push(Part {
+                    positive: group.nodes[i][0],
+                    negative: group.nodes[i][1],
+                    element: Element::Controlled(law_idx),
+                    waveform: None,
+                });
+                group.vccs.push((i, j, law_idx));
+            }
+        }
+        if !group.vccs.is_empty() {
+            circuit.constraints = crate::constraints::Constraints::General;
+        }
+    }
+    Ok((stores, groups))
 }
 
 /// Attach transient companion conductances and history current sources for every placed
@@ -328,6 +424,7 @@ struct Integrator<'n, 'm, 'w> {
     /// The last accepted solution, and the one before a [`restart`](Self::restart).
     kept: [Iterate; 2],
     stores: Vec<Store>,
+    coupled: Vec<CoupledTranGroup>,
     lines: Vec<LineCompanion>,
     nports: Vec<NPortCompanion>,
     waves: Vec<Wave<'w>>,
@@ -376,6 +473,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn new(
         net: &'n Open<'m>,
         stores: Vec<Store>,
+        coupled: Vec<CoupledTranGroup>,
         lines: Vec<LineCompanion>,
         nports: Vec<NPortCompanion>,
         waves: Vec<Wave<'w>>,
@@ -409,6 +507,15 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             match store.size {
                 Size::Capacitor(c) => c.into_base() * (volts[a] - volts[b]),
                 Size::Inductor(l) => l.into_base() * amperes[store.part],
+                Size::CoupledInductor { group, local } => {
+                    let grp = &coupled[group];
+                    let m = grp.parts.len();
+                    grp.l_matrix[local * m..(local + 1) * m]
+                        .iter()
+                        .zip(&grp.parts)
+                        .map(|(&l_ij, &p_j)| l_ij * amperes[p_j])
+                        .sum()
+                }
             }
         });
         let start: Vec<f64> = linear.chain(session.stored().map(|[q, _]| q)).collect();
@@ -421,6 +528,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             kept: [session.now.clone(), session.now.clone()],
             session,
             stores,
+            coupled,
             lines,
             nports,
             waves,
@@ -479,12 +587,44 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let mut size = 0.;
         if let Some((circuit, _)) = &mut session.values {
             for (k, store) in self.stores.iter().enumerate() {
-                if changed {
-                    circuit.branches[store.branch].conductance = store.conductance(rate);
+                match store.size {
+                    Size::Capacitor(_) | Size::Inductor(_) => {
+                        if changed {
+                            circuit.branches[store.branch].conductance = store.conductance(rate);
+                        }
+                        let amperes = store.current(rate, past(k));
+                        size += amperes.into_base().abs();
+                        circuit.parts[store.source].element = Element::Current { amperes };
+                    }
+                    Size::CoupledInductor { group, local } => {
+                        let grp = &self.coupled[group];
+                        let m = grp.stores.len();
+                        if changed {
+                            circuit.branches[store.branch].conductance =
+                                ElectricConductance::from_base(grp.gamma[local * m + local] / rate);
+                        }
+                        let row = &grp.gamma[local * m..(local + 1) * m];
+                        let hist: f64 = row
+                            .iter()
+                            .zip(&grp.stores)
+                            .map(|(&g_ij, &s_j)| g_ij * past(s_j))
+                            .sum::<f64>()
+                            / rate;
+                        let amperes = ElectricCurrent::from_base(hist);
+                        size += hist.abs();
+                        circuit.parts[store.source].element = Element::Current { amperes };
+                    }
                 }
-                let amperes = store.current(rate, past(k));
-                size += amperes.into_base().abs();
-                circuit.parts[store.source].element = Element::Current { amperes };
+            }
+            if changed {
+                for grp in &self.coupled {
+                    let m = grp.stores.len();
+                    for &(i, j, law_idx) in &grp.vccs {
+                        let g_ij = ElectricConductance::from_base(grp.gamma[i * m + j] / rate);
+                        circuit.controlled[law_idx] =
+                            Controlled::Transconductance(grp.nodes[j], g_ij);
+                    }
+                }
             }
             for line in &mut self.lines {
                 let (g_eq, [ih1, ih2]) = line.stage_companion(t, rate, stage_kind, AHEAD);
@@ -555,7 +695,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     self.grain[k] = self.grain[k].max(ROUNDING * q.abs());
                     (q, rate * ((q - first[k]) - self.known[k]))
                 }
-                Size::Inductor(_) => (first[k] + (self.known[k] + across / rate), across),
+                Size::Inductor(_) | Size::CoupledInductor { .. } => {
+                    (first[k] + (self.known[k] + across / rate), across)
+                }
             };
         }
         for (k, [q, grain]) in session.stored().enumerate() {
@@ -618,6 +760,16 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let rate = self.rate;
         let through = |k: usize| match self.stores.get(k).map(|store| store.size) {
             Some(Size::Inductor(l)) => -error(k) / (rate * l.into_base()),
+            Some(Size::CoupledInductor { group, local }) => {
+                let grp = &self.coupled[group];
+                let m = grp.stores.len();
+                let row = &grp.gamma[local * m..(local + 1) * m];
+                -row.iter()
+                    .zip(&grp.stores)
+                    .map(|(&g_ij, &s_j)| g_ij * error(s_j))
+                    .sum::<f64>()
+                    / rate
+            }
             _ => error(k),
         };
         let lines = &self.lines;
@@ -654,11 +806,32 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             meet(*change, allowed, peak);
         }
         for (k, (store, peak)) in self.stores.iter().zip(&self.peaks[1]).enumerate() {
-            if let Size::Inductor(l) = store.size {
-                let [a, b] = store.nodes;
-                let by_drop = (change[a] - change[b]) / (rate * l.into_base());
-                let present = (self.charge[2][k] / l.into_base()).abs();
-                meet(by_drop + through(k), ampere, peak.max(present));
+            match store.size {
+                Size::Inductor(l) => {
+                    let [a, b] = store.nodes;
+                    let by_drop = (change[a] - change[b]) / (rate * l.into_base());
+                    let present = (self.charge[2][k] / l.into_base()).abs();
+                    meet(by_drop + through(k), ampere, peak.max(present));
+                }
+                Size::CoupledInductor { group, local } => {
+                    let grp = &self.coupled[group];
+                    let m = grp.stores.len();
+                    let row = &grp.gamma[local * m..(local + 1) * m];
+                    let by_drop: f64 = row
+                        .iter()
+                        .zip(&grp.nodes)
+                        .map(|(&g_ij, &[a, b])| g_ij * (change[a] - change[b]))
+                        .sum::<f64>()
+                        / rate;
+                    let present: f64 = row
+                        .iter()
+                        .zip(&grp.stores)
+                        .map(|(&g_ij, &s_j)| g_ij * self.charge[2][s_j])
+                        .sum::<f64>()
+                        .abs();
+                    meet(by_drop + through(k), ampere, peak.max(present));
+                }
+                Size::Capacitor(_) => {}
             }
         }
         worst
@@ -683,6 +856,23 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         self.volts[0].copy_from_slice(&self.session.now.x.head);
     }
 
+    /// Current through an uncoupled or coupled inductor store `k` given state vector `charges`.
+    fn inductor_current(&self, k: usize, charges: &[f64]) -> f64 {
+        match self.stores[k].size {
+            Size::Inductor(l) => charges[k] / l.into_base(),
+            Size::CoupledInductor { group, local } => {
+                let grp = &self.coupled[group];
+                let m = grp.stores.len();
+                grp.gamma[local * m..(local + 1) * m]
+                    .iter()
+                    .zip(&grp.stores)
+                    .map(|(&g_ij, &s_j)| g_ij * charges[s_j])
+                    .sum()
+            }
+            Size::Capacitor(_) => 0.,
+        }
+    }
+
     /// Take the sizes and what is left over at the last accepted solution into the largest
     /// ones so far.
     fn record(&mut self) {
@@ -690,10 +880,14 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         for (peak, v) in self.peaks[0].iter_mut().zip(head) {
             *peak = peak.max(v.abs());
         }
-        for (k, store) in self.stores.iter().enumerate() {
-            if let Size::Inductor(l) = store.size {
+        for k in 0..self.stores.len() {
+            if matches!(
+                self.stores[k].size,
+                Size::Inductor(_) | Size::CoupledInductor { .. }
+            ) {
+                let current = self.inductor_current(k, &self.charge[0]).abs();
                 let peak = &mut self.peaks[1][k];
-                *peak = peak.max((self.charge[0][k] / l.into_base()).abs());
+                *peak = peak.max(current);
             }
         }
         let point = &self.session.point.linear;
@@ -833,7 +1027,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn ampere(&self, part: usize) -> f64 {
         let store = self.stores.binary_search_by_key(&part, |store| store.part);
         match store.map(|k| (k, self.stores[k].size)) {
-            Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
+            Ok((k, Size::Inductor(_) | Size::CoupledInductor { .. })) => {
+                self.inductor_current(k, &self.charge[0])
+            }
             _ => self.session.point.linear.probes.amperes[part].1.into_base(),
         }
     }
@@ -1743,6 +1939,7 @@ fn solve_clamped_open_state(
         behaviorals: open.behaviorals.clone(),
         tlines: open.tlines.clone(),
         nports: open.nports.clone(),
+        couplings: open.couplings.clone(),
     };
     let mut session = Session::new(&clamped_open, options, None)?;
     session.run(None)?;
@@ -1810,10 +2007,10 @@ fn run_from_open_state(
         comp.apply_stage(&mut open.circuit, rate0, 2, 0.0);
         nports.push(comp);
     }
-    let stores = store(&mut open.circuit, rate0)?;
+    let (stores, coupled) = store(&mut open.circuit, &open.couplings, rate0)?;
     let state = [init_volts, init_amperes];
     let mut course = Integrator::new(
-        &open, stores, lines, nports, waves, state, spec, options, accuracy,
+        &open, stores, coupled, lines, nports, waves, state, spec, options, accuracy,
     )?;
     course.stats.newton_iterations += init_newton_iterations;
 

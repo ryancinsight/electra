@@ -218,6 +218,15 @@ impl Integrator<'_, '_, '_> {
                         let past = first[k] + known(k, middle);
                         let current = match size(k) {
                             Some(Size::Inductor(l)) => past / l.into_base(),
+                            Some(Size::CoupledInductor { group, local }) => {
+                                let grp = &self.coupled[group];
+                                let m = grp.stores.len();
+                                grp.gamma[local * m..(local + 1) * m]
+                                    .iter()
+                                    .zip(&grp.stores)
+                                    .map(|(&g_ij, &s_j)| g_ij * (first[s_j] + known(s_j, middle)))
+                                    .sum()
+                            }
                             _ => -rate * past,
                         };
                         leave(from, current);
@@ -234,7 +243,7 @@ impl Integrator<'_, '_, '_> {
                     volts[a] - volts[b]
                 };
                 let (charge, change) = match size(k) {
-                    Some(Size::Inductor(_)) => {
+                    Some(Size::Inductor(_) | Size::CoupledInductor { .. }) => {
                         let across = across();
                         (first + known + across / rate, across)
                     }
@@ -406,6 +415,15 @@ impl Shooting<'_, '_, '_, '_> {
         let stores = course.stores.iter().map(|store| match store.size {
             Size::Capacitor(c) => c.into_base() * volts,
             Size::Inductor(l) => l.into_base() * amperes,
+            Size::CoupledInductor { group, local } => {
+                let grp = &course.coupled[group];
+                let m = grp.parts.len();
+                let l_scale: f64 = grp.l_matrix[local * m..(local + 1) * m]
+                    .iter()
+                    .map(|v| v.abs())
+                    .sum();
+                l_scale * amperes
+            }
         });
         let devices = std::iter::repeat_n(device, course.grain.len() - linear);
         stores.chain(devices).collect()
@@ -540,16 +558,36 @@ impl Shooting<'_, '_, '_, '_> {
         let mut worst = [0_f64; 2];
         let changes = charges.iter().zip(end).map(|(a, b)| (b - a).abs());
         for (k, change) in changes.enumerate() {
-            let (kind, unit) = match course.stores.get(k).map(|store| store.size) {
-                Some(Size::Capacitor(c)) => (0, c.into_base()),
-                Some(Size::Inductor(l)) => (1, l.into_base()),
+            match course.stores.get(k).map(|store| store.size) {
+                Some(Size::Capacitor(c)) => {
+                    let unit = c.into_base();
+                    if unit > 0. {
+                        worst[0] = worst[0].max(change / unit);
+                    }
+                }
+                Some(Size::Inductor(l)) => {
+                    let unit = l.into_base();
+                    if unit > 0. {
+                        worst[1] = worst[1].max(change / unit);
+                    }
+                }
+                Some(Size::CoupledInductor { group, local }) => {
+                    let grp = &course.coupled[group];
+                    let m = grp.stores.len();
+                    let di: f64 = grp.gamma[local * m..(local + 1) * m]
+                        .iter()
+                        .zip(&grp.stores)
+                        .map(|(&g_ij, &s_j)| g_ij * (end[s_j] - charges[s_j]))
+                        .sum();
+                    worst[1] = worst[1].max(di.abs());
+                }
                 None => {
                     let slopes = slopes.of(k - course.stores.len()).iter();
-                    (0, slopes.fold(0_f64, |most, (_, c)| most.max(c.abs())))
+                    let unit = slopes.fold(0_f64, |most, (_, c)| most.max(c.abs()));
+                    if unit > 0. {
+                        worst[0] = worst[0].max(change / unit);
+                    }
                 }
-            };
-            if unit > 0. {
-                worst[kind] = worst[kind].max(change / unit);
             }
         }
         Ok(worst)
@@ -719,12 +757,13 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
     let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
-    let stores = store(&mut open.circuit, RATE / longest(seconds))?;
+    let (stores, coupled) = store(&mut open.circuit, &open.couplings, RATE / longest(seconds))?;
     let waves = Wave::of(&circuit);
     let state = [&volts[..], &amperes[..]];
     let course = Integrator::new(
         &open,
         stores,
+        coupled,
         Vec::new(),
         Vec::new(),
         waves,

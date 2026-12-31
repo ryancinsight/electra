@@ -634,7 +634,7 @@ fn expected_alter_dim(device: &str, _param: Option<&str>) -> Option<Dim> {
         b'V' => Some(Dim::VOLT),
         b'I' => Some(Dim::AMPERE),
         b'G' => Some(Dim::SIEMENS),
-        b'E' | b'F' => Some(Dim::DIMENSIONLESS),
+        b'E' | b'F' | b'K' => Some(Dim::DIMENSIONLESS),
         _ => None,
     }
 }
@@ -926,6 +926,28 @@ fn apply_device_override(
         }
     }
     if !matched {
+        let param = ov.param_lower.as_deref();
+        if ov
+            .device
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'K'))
+        {
+            if !matches!(param, None | Some("k" | "coupling" | "value")) {
+                return Err(ControlError::Runtime(format!(
+                    "alter {}: unsupported parameter '{}'",
+                    ov.device,
+                    ov.param.as_deref().unwrap_or("")
+                )));
+            }
+            match deck.alter_coupling(&ov.device, val) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(msg) => {
+                    return Err(ControlError::Runtime(format!("alter {}: {msg}", ov.device)));
+                }
+            }
+        }
         return Err(ControlError::Runtime(format!(
             "alter: unknown device '{}'",
             ov.device

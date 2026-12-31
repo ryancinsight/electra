@@ -23,6 +23,7 @@
 //! ```
 mod ac;
 mod circuit;
+pub(crate) mod coupled;
 mod device;
 mod error;
 mod hb;

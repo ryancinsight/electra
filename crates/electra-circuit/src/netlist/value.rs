@@ -536,7 +536,7 @@ impl Unit {
     pub fn device(name: &str) -> Result<Self, String> {
         match name.as_bytes().first().map(u8::to_ascii_uppercase) {
             Some(b'R' | b'H') => Ok(Self::Ohm),
-            Some(b'E' | b'F') => Ok(Self::Gain),
+            Some(b'E' | b'F' | b'K') => Ok(Self::Gain),
             Some(b'G') => Ok(Self::Siemens),
             Some(b'V') => Ok(Self::Volt),
             Some(b'I') => Ok(Self::Ampere),

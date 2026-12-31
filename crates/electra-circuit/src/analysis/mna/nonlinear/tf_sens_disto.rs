@@ -792,11 +792,30 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                         ("R", lam_ab * v_ab * (g * g))
                     }
                     Element::Capacitor { .. } => ("C", -Complex64::new(0.0, omega) * lam_ab * v_ab),
-                    Element::Inductor { .. } => {
+                    Element::Inductor { henries } => {
                         if let Some(br) = self.branches[idx] {
                             let i_l = sol[self.nodes + br];
                             let lam_br = lambda[self.nodes + br];
-                            ("L", Complex64::new(0.0, omega) * lam_br * i_l)
+                            let l_val = henries.into_base();
+                            let mut term = lam_br * i_l;
+                            for c in &self.net.net.couplings {
+                                let other = if c.first == idx {
+                                    Some(c.second)
+                                } else if c.second == idx {
+                                    Some(c.first)
+                                } else {
+                                    None
+                                };
+                                if let Some(other_idx) = other
+                                    && let Some(other_br) = self.branches[other_idx]
+                                {
+                                    let dm_dl = c.mutual_henries / (2.0 * l_val);
+                                    let i_other = sol[self.nodes + other_br];
+                                    let lam_other = lambda[self.nodes + other_br];
+                                    term += (lam_br * i_other + lam_other * i_l) * dm_dl;
+                                }
+                            }
+                            ("L", Complex64::new(0.0, omega) * term)
                         } else {
                             continue;
                         }
@@ -814,6 +833,32 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     sensitivity: dv,
                     mag_sensitivity: dmag,
                 });
+            }
+            for c in &self.net.net.couplings {
+                if let (Some(br1), Some(br2)) = (self.branches[c.first], self.branches[c.second])
+                    && let (Element::Inductor { henries: l1 }, Element::Inductor { henries: l2 }) = (
+                        circuit.parts[c.first].element,
+                        circuit.parts[c.second].element,
+                    )
+                {
+                    let dm_dk = (l1.into_base() * l2.into_base()).sqrt();
+                    let i1 = sol[self.nodes + br1];
+                    let i2 = sol[self.nodes + br2];
+                    let lam1 = lambda[self.nodes + br1];
+                    let lam2 = lambda[self.nodes + br2];
+                    let dv = Complex64::new(0.0, omega) * (lam1 * i2 + lam2 * i1) * dm_dk;
+                    let dmag = if out_mag > 0.0 {
+                        (output_phasor.conj() * dv).re / out_mag
+                    } else {
+                        dv.norm()
+                    };
+                    entries.push(AcSensitivityEntry {
+                        part_name: c.name.clone(),
+                        parameter: "K".to_owned(),
+                        sensitivity: dv,
+                        mag_sensitivity: dmag,
+                    });
+                }
             }
             out_points.push(AcSensitivityPoint {
                 frequency: freq,

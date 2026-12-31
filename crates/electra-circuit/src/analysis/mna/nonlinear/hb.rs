@@ -969,11 +969,13 @@ impl<const D: usize> Problem<D> {
         });
         let mut branch = nodes;
         let mut driven = None;
+        let mut part_branch = vec![None; circuit.parts.len()];
         for (k, part) in circuit.parts.iter().enumerate() {
             let own = circuit.voltage_output(part).then(|| {
                 branch += 1;
                 branch - 1
             });
+            part_branch[k] = own;
             if k == at {
                 driven = own;
             }
@@ -1001,6 +1003,26 @@ impl<const D: usize> Problem<D> {
                     add(own, own, -henries.into_base() * unit);
                 }
                 _ => (),
+            }
+        }
+        for coupling in &open.couplings {
+            if let (Some(own1), Some(own2)) =
+                (part_branch[coupling.first], part_branch[coupling.second])
+            {
+                let unit1 = system.sources[own1 - nodes].current_unit.into_base();
+                let unit2 = system.sources[own2 - nodes].current_unit.into_base();
+                linear.push(Linear {
+                    row: own1 - 1,
+                    column: own2 - 1,
+                    steady: 0.,
+                    moving: -coupling.mutual_henries * unit2 / units[own1],
+                });
+                linear.push(Linear {
+                    row: own2 - 1,
+                    column: own1 - 1,
+                    steady: 0.,
+                    moving: -coupling.mutual_henries * unit1 / units[own2],
+                });
             }
         }
 

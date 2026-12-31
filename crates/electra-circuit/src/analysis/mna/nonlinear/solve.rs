@@ -1070,6 +1070,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         if !(leakage.is_finite() && options.leakage >= ElectricConductance::default()) {
             return Err(MnaError::InvalidOptions.into());
         }
+        super::coupled::validate_couplings(&net.couplings)?;
         let circuit = &net.circuit;
         let system =
             System::new(circuit, u32::MAX as usize, &net.paths()).map_err(|e| match e {

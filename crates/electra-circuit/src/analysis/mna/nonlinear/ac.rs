@@ -316,6 +316,14 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 _ => (),
             }
         }
+        for coupling in &open.couplings {
+            if let (Some(b1), Some(b2)) = (branches[coupling.first], branches[coupling.second]) {
+                let at1 = nodes + b1;
+                let at2 = nodes + b2;
+                add(at1, at2, [0., -coupling.mutual_henries * columns[at2]]);
+                add(at2, at1, [0., -coupling.mutual_henries * columns[at1]]);
+            }
+        }
         let leakage = options.leakage.into_base();
         stamp_devices(&open.diodes, &volts, leakage, &mut add)
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))
