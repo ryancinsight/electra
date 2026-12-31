@@ -47,6 +47,7 @@ pub use error::NonlinearError;
 pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,
 };
+pub(crate) use loop_gain::compute_stability_margins_with_unwrapped_phase;
 pub use loop_gain::{
     LoopGainPoint, LoopInjectionMethod, LoopMarginLimits, LoopProbeSpec, StabilityMargins,
     compute_stability_margins,

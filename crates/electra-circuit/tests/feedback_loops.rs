@@ -1163,6 +1163,14 @@ fn compensator_high_q_delay_phase_unwrapping_q2_tabulated_and_opamp_validation()
             (f, Complex64::from_polar(mag, phase_rad))
         })
         .collect();
+    let tab_q2_unstable = PlantModel::Tabulated {
+        points: tab_q2_pts
+            .iter()
+            .map(|&(f, g)| (f, g * Complex64::from_polar(1.0, (-65.0_f64).to_radians())))
+            .collect(),
+        switching_frequency: Some(khz(200.0)),
+        rhp_zero: None,
+    };
     let tab_q2 = PlantModel::Tabulated {
         points: tab_q2_pts,
         switching_frequency: Some(khz(200.0)),
@@ -1171,7 +1179,7 @@ fn compensator_high_q_delay_phase_unwrapping_q2_tabulated_and_opamp_validation()
     let target_q2 = CompensatorTarget::new(CompensatorKind::TypeIII, khz(1.0), 55.0, ohm(10e3))
         .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05)
         .with_margin_limits(LoopMarginLimits::new(25.0, amp_db(6.0), 4.0, 3.0));
-    let des_q2 = synthesize_compensator(&tab_q2, &target_q2, &[]).unwrap();
+    let des_q2 = synthesize_compensator(&tab_q2, &target_q2, &[tab_q2_unstable]).unwrap();
     let gc_q2 = des_q2.continuous.eval_loop_factor(khz(1.0), None);
     let boost_q2 = gc_q2.arg().to_degrees() + 90.0;
     assert!(
@@ -1184,6 +1192,63 @@ fn compensator_high_q_delay_phase_unwrapping_q2_tabulated_and_opamp_validation()
         (t_fc.norm() - 1.0).abs() < 1e-6 && pm_at_fc > 45.0 && pm_at_fc < 65.0,
         "Q2-initial tabulated loop at f_c must hit unity gain with ~50 deg PM, got |T|={} PM={pm_at_fc:.2}",
         t_fc.norm()
+    );
+    // Reported Bode margins must NOT wrap by +360 deg when combining Q2-initial plant with integrator!
+    let nom_pm_q2 = des_q2.nominal_margins.phase_margin_deg.unwrap();
+    assert!(
+        nom_pm_q2 > 40.0 && nom_pm_q2 < 65.0,
+        "Q2-initial nominal_margins.phase_margin_deg must not wrap by +360 deg, got {nom_pm_q2:.2} deg"
+    );
+    let nom_dm_q2 = des_q2.nominal_margins.delay_margin.unwrap().into_base();
+    assert!(
+        nom_dm_q2 > 50e-6 && nom_dm_q2 < 250e-6,
+        "Q2-initial nominal delay_margin must match ~50 deg at 1 kHz (~140 us), got {nom_dm_q2:.6e} s"
+    );
+    let worst_pm_q2 = des_q2.worst_corner_margins.phase_margin_deg.unwrap();
+    assert!(
+        worst_pm_q2 < 0.0,
+        "unstable Q2-initial corner (-65 deg extra lag) must report negative PM, got {worst_pm_q2:.2} deg"
+    );
+    assert!(
+        !des_q2.all_corners_pass,
+        "unstable Q2-initial corner must fail all_corners_pass"
+    );
+
+    // Regression #5c: Extreme high-Q LC + large transport delay (115 us) must NOT wrap +360 deg
+    // inside evaluate_loop_margins and report false-positive stability.
+    let extreme_hq = PlantModel::BuckVoltageMode {
+        v_in: volt(48.0),
+        v_ramp: volt(2.0),
+        inductance: henry(22e-6),
+        capacitance: farad(100e-6),
+        esr: ohm(1e-6),
+        dcr: ohm(1e-6),
+        load_resistance: ohm(20_000.0),
+        switching_frequency: khz(200.0),
+        delay: sec(115e-6),
+    };
+    let target_extreme =
+        CompensatorTarget::new(CompensatorKind::TypeIII, khz(10.0), 55.0, ohm(10e3))
+            .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05)
+            .with_margin_limits(LoopMarginLimits::new(20.0, amp_db(6.0), 5.0, 5.0));
+    let des_extreme = synthesize_compensator(&extreme_hq, &target_extreme, &[]).unwrap();
+    let pm_extreme = des_extreme.nominal_margins.phase_margin_deg.unwrap();
+    assert!(
+        pm_extreme < -200.0,
+        "high-Q + 115 us delay must report true negative PM (~ -335 deg), not wrapped positive PM = {pm_extreme:.2} deg"
+    );
+    assert!(!des_extreme.all_corners_pass);
+    // Also verify with a finite-GBW op-amp attached.
+    let des_extreme_oa = synthesize_compensator(
+        &extreme_hq,
+        &target_extreme.with_opamp(OpAmpMacro::default()),
+        &[],
+    )
+    .unwrap();
+    let pm_extreme_oa = des_extreme_oa.nominal_margins.phase_margin_deg.unwrap();
+    assert!(
+        pm_extreme_oa < -200.0,
+        "high-Q + 115 us delay with finite-GBW opamp must report true negative PM, got {pm_extreme_oa:.2} deg"
     );
 
     // Regression #9a: ideal r_out == 0 evaluates cleanly and matches closed-form nodal equation.
@@ -1343,4 +1408,111 @@ Vprobe fb out 0
         !limits.satisfied_by(&margins),
         "NaN gain margin must fail LoopMarginLimits"
     );
+}
+
+#[test]
+fn lyapunov_doubling_converges_near_unit_circle_and_middlebrook_ideal_cccs() {
+    let c = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+
+    // 1. Undelayed near unit circle: p = 2 - 1e-10 (rho = 1 - 1e-10).
+    let p0: f64 = 2.0 - 1e-10;
+    let exact0 = (p0 * p0 / (1.0 - (1.0 - p0) * (1.0 - p0))).sqrt();
+    let got0 = c
+        .noise_rms(p0, [1.0])
+        .expect("must converge for rho = 1-1e-10");
+    let err0 = (got0.noise_amplification - exact0).abs() / exact0;
+    assert!(
+        err0 < 1e-5,
+        "undelayed Lyapunov near unit circle: exact={exact0:.4} got={:.4} rel_err={err0:.3e}",
+        got0.noise_amplification
+    );
+
+    // 2. Delayed (d = 1) near unit circle: p = 1 - 1e-10 (rho = sqrt(p) ~ 1 - 0.5e-10).
+    let p1: f64 = 1.0 - 1e-10;
+    let exact1 = (p1 * (1.0 + p1) / ((1.0 - p1) * (2.0 + p1))).sqrt();
+    let got1 = c
+        .noise_rms_delayed(p1, 1, [1.0])
+        .expect("must converge for d=1, p=1-1e-10");
+    let err1 = (got1.noise_amplification - exact1).abs() / exact1;
+    assert!(
+        err1 < 1e-5,
+        "delayed d=1 Lyapunov near unit circle: exact={exact1:.4} got={:.4} rel_err={err1:.3e}",
+        got1.noise_amplification
+    );
+
+    // 3. Delayed (d = 8) near unit circle: compare against exact 10x10 Yule-Walker system.
+    let p8 = c.largest_part_delayed(8).unwrap() * (1.0 - 1e-9);
+    let got8 = c
+        .noise_rms_delayed(p8, 8, [1.0])
+        .expect("must converge for d=8 near unit circle");
+    let mut a = [[0.0_f64; 10]; 10];
+    let mut b = [0.0_f64; 10];
+    a[0][0] = 1.0;
+    a[0][1] = -1.0;
+    a[0][9] = p8;
+    b[0] = p8 * p8;
+    for m in 1..=9 {
+        a[m][m] += 1.0;
+        a[m][m - 1] -= 1.0;
+        a[m][9 - m] += p8;
+    }
+    for col in 0..10 {
+        let mut piv = col;
+        for r in (col + 1)..10 {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let piv_row = a[col];
+        for r in (col + 1)..10 {
+            let f = a[r][col] / piv_row[col];
+            for (dst, &src) in a[r][col..].iter_mut().zip(&piv_row[col..]) {
+                *dst -= f * src;
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut yw = [0.0_f64; 10];
+    for i in (0..10).rev() {
+        let mut s = b[i];
+        for k in (i + 1)..10 {
+            s -= a[i][k] * yw[k];
+        }
+        yw[i] = s / a[i][i];
+    }
+    let exact8 = yw[0].sqrt();
+    let err8 = (got8.noise_amplification - exact8).abs() / exact8;
+    assert!(
+        err8 < 1e-5,
+        "delayed d=8 Lyapunov near unit circle: exact={exact8:.4} got={:.4} rel_err={err8:.3e}",
+        got8.noise_amplification
+    );
+
+    // 4. Middlebrook on ideal unilateral CCCS (Z_in = 0, Z_out = inf -> vx_v == 0).
+    let deck_cccs = "\
+Vsense n_in 0 0
+Vprobe n_in n_out 0
+Famp n_out 0 Vsense 50
+";
+    let nl = NonlinearCircuit::new(parse(deck_cccs).unwrap());
+    let ss = nl.small_signal(NewtonOptions::default()).unwrap();
+    let mb = ss
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Middlebrook),
+            [hz(100.0)],
+        )
+        .unwrap();
+    let tian = ss
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Tian),
+            [hz(100.0)],
+        )
+        .unwrap();
+    assert!((mb[0].loop_gain - Complex64::new(50.0, 0.0)).norm() < 1e-10);
+    assert!((mb[0].loop_gain - tian[0].loop_gain).norm() < 1e-10);
 }
