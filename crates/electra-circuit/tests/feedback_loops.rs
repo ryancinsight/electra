@@ -2200,4 +2200,92 @@ fn round16_wrap_pi_exact_crossings_dedup_and_margin_limit_validation() {
             "invalid limit #{idx} ({lim:?}) must fail satisfied_by on +inf gain_margin"
         );
     }
+
+    // Sub-ULP near-negative-real Q3->Q2 (e.g. pure transport delay at f = 1/(2*Td)) and Q2->Q3
+    // crossings, both at points[0] and after a skipped DC point, plus consecutive exact neg-real
+    // points and negative-zero imaginary parts (-0.0).
+    let td = 0.5e-3;
+    let delay_pt = |f_hz: f64| {
+        let phase = -2.0 * PI * f_hz * td;
+        LoopGainPoint::from_complex(
+            hz(f_hz),
+            Complex64::new(2.0, 0.0) * Complex64::from_polar(1.0, phase),
+        )
+    };
+    let p_td_1000 = delay_pt(1000.0); // im = -2.45e-16 < 0 (Q3), arg == -PI
+    let p_td_1100 = delay_pt(1100.0); // im = +0.618 > 0 (Q2)
+    assert!(p_td_1000.loop_gain.im < 0.0 && p_td_1100.loop_gain.im > 0.0);
+    let m_td_start = compute_stability_margins(&[p_td_1000, p_td_1100]);
+    assert_eq!(m_td_start.phase_crossings.len(), 1);
+    assert_eq!(m_td_start.phase_crossings[0].0, hz(1000.0));
+    assert!((to_db(m_td_start.phase_crossings[0].1) - expected_gm_db).abs() < 1e-12);
+
+    let p_dc = LoopGainPoint::from_complex(hz(0.0), Complex64::new(2.0, 0.0));
+    let m_td_after_dc = compute_stability_margins(&[p_dc, p_td_1000, p_td_1100]);
+    assert_eq!(m_td_after_dc.phase_crossings.len(), 1);
+    assert_eq!(m_td_after_dc.phase_crossings[0].0, hz(1000.0));
+
+    // Consecutive distinct-frequency exact negative-real points followed by turnaround/continuation.
+    for im_sign in [0.0_f64, -0.0_f64] {
+        let p_c0 = LoopGainPoint::from_complex(hz(100.0), Complex64::new(-0.5, im_sign));
+        let p_c1 = LoopGainPoint::from_complex(hz(200.0), Complex64::new(-2.0, im_sign));
+        for next_deg in [-170.0_f64, -190.0_f64] {
+            let p_c2 = LoopGainPoint::from_complex(
+                hz(300.0),
+                Complex64::from_polar(2.0, next_deg.to_radians()),
+            );
+            let m = compute_stability_margins(&[p_c0, p_c1, p_c2]);
+            assert_eq!(
+                m.phase_crossings.len(),
+                2,
+                "consecutive exact neg-real (im={im_sign:?}, next={next_deg}) must emit both crossings: {:?}",
+                m.phase_crossings
+            );
+            assert_eq!(m.phase_crossings[0].0, hz(100.0));
+            assert_eq!(m.phase_crossings[1].0, hz(200.0));
+            assert!((to_db(m.phase_crossings[0].1) - (20.0 * 2.0_f64.log10())).abs() < 1e-12);
+            assert!((to_db(m.phase_crossings[1].1) - expected_gm_db).abs() < 1e-12);
+        }
+    }
+
+    // Negative-zero imaginary part (-2.0, -0.0) in Case A (-179 -> -180) and Case B (0 -> +1.1 -> +180).
+    let p_neg0 = LoopGainPoint::from_complex(hz(1000.0), Complex64::new(-2.0, -0.0));
+    let p_m179 = LoopGainPoint::from_complex(
+        hz(10.0),
+        Complex64::from_polar(2.0, (-179.0_f64).to_radians()),
+    );
+    let p_p1_1 =
+        LoopGainPoint::from_complex(hz(100.0), Complex64::from_polar(2.0, 1.1_f64.to_radians()));
+    let p_m179_after = LoopGainPoint::from_complex(
+        hz(10_000.0),
+        Complex64::from_polar(2.0, (-179.0_f64).to_radians()),
+    );
+    let p_p179_after = LoopGainPoint::from_complex(
+        hz(10_000.0),
+        Complex64::from_polar(2.0, 179.0_f64.to_radians()),
+    );
+    assert_eq!(
+        compute_stability_margins(&[p_m179, p_neg0])
+            .phase_crossings
+            .len(),
+        1
+    );
+    assert_eq!(
+        compute_stability_margins(&[p_m179, p_neg0, p_m179_after])
+            .phase_crossings
+            .len(),
+        1
+    );
+    assert_eq!(
+        compute_stability_margins(&[p_zero, p_p1_1, p_neg0])
+            .phase_crossings
+            .len(),
+        1
+    );
+    assert_eq!(
+        compute_stability_margins(&[p_zero, p_p1_1, p_neg0, p_p179_after])
+            .phase_crossings
+            .len(),
+        1
+    );
 }
