@@ -1917,3 +1917,287 @@ fn round15_defect_d_unstable_corner_not_downgraded_by_none_crossover() {
         design_mixed_rev.worst_corner_margins.phase_margin_deg
     );
 }
+
+#[test]
+fn round16_wrap_pi_exact_crossings_dedup_and_margin_limit_validation() {
+    // Case A: Decreasing dphi < 0 onto exact negative real -180 deg across all 1799 tenth-degree
+    // starting angles (-0.1 deg .. -179.9 deg), including -179 deg -> -180 deg, plus continuation
+    // and turnaround deduplication.
+    let expected_gm_db = -20.0 * 2.0_f64.log10();
+    for k in 1..1800 {
+        let deg0 = -(k as f64) / 10.0;
+        let p0 =
+            LoopGainPoint::from_complex(hz(10.0), Complex64::from_polar(2.0, deg0.to_radians()));
+        let p1 = LoopGainPoint::from_complex(hz(100.0), Complex64::new(-2.0, 0.0));
+        let m_end = compute_stability_margins(&[p0, p1]);
+        assert_eq!(
+            m_end.phase_crossings.len(),
+            1,
+            "Case A endpoint deg0={deg0}: dropped or duplicated -180 deg crossing: {:?}",
+            m_end.phase_crossings
+        );
+        assert_eq!(m_end.phase_crossings[0].0, hz(100.0));
+        assert!((to_db(m_end.phase_crossings[0].1) - expected_gm_db).abs() < 1e-12);
+
+        if k == 1790 {
+            // Specific -179 deg -> -180 deg turnaround (-179 deg) and continuation (-181 deg).
+            let p2_turn = LoopGainPoint::from_complex(
+                hz(1000.0),
+                Complex64::from_polar(2.0, (-179.0_f64).to_radians()),
+            );
+            let p2_cont = LoopGainPoint::from_complex(
+                hz(1000.0),
+                Complex64::from_polar(2.0, (-181.0_f64).to_radians()),
+            );
+            let m_turn = compute_stability_margins(&[p0, p1, p2_turn]);
+            assert_eq!(
+                m_turn.phase_crossings.len(),
+                1,
+                "Case A turnaround (-179 -> -180 -> -179) must not double-emit: {:?}",
+                m_turn.phase_crossings
+            );
+            let m_cont = compute_stability_margins(&[p0, p1, p2_cont]);
+            assert_eq!(
+                m_cont.phase_crossings.len(),
+                1,
+                "Case A continuation (-179 -> -180 -> -181) must not double-emit: {:?}",
+                m_cont.phase_crossings
+            );
+        }
+    }
+
+    // Case B: Zero-wraparound increasing dphi > 0 (0 deg -> +deg1 -> +180 deg) across all 1799
+    // tenth-degree intermediate angles (+0.1 deg .. +179.9 deg), including 0 -> +1.1 -> +180 deg,
+    // plus turnaround and continuation deduplication.
+    let p_zero = LoopGainPoint::from_complex(hz(10.0), Complex64::new(2.0, 0.0));
+    let p_neg = LoopGainPoint::from_complex(hz(1000.0), Complex64::new(-2.0, 0.0));
+    for k in 1..1800 {
+        let deg1 = (k as f64) / 10.0;
+        let p_mid =
+            LoopGainPoint::from_complex(hz(100.0), Complex64::from_polar(2.0, deg1.to_radians()));
+        let m_end = compute_stability_margins(&[p_zero, p_mid, p_neg]);
+        assert_eq!(
+            m_end.phase_crossings.len(),
+            1,
+            "Case B endpoint deg1={deg1}: dropped or duplicated +180 deg crossing: {:?}",
+            m_end.phase_crossings
+        );
+        assert_eq!(m_end.phase_crossings[0].0, hz(1000.0));
+        assert!((to_db(m_end.phase_crossings[0].1) - expected_gm_db).abs() < 1e-12);
+
+        if k == 11 {
+            // Specific 0 -> +1.1 -> +180 deg turnaround (+179 deg) and continuation (+181 deg).
+            let p_turn = LoopGainPoint::from_complex(
+                hz(10_000.0),
+                Complex64::from_polar(2.0, 179.0_f64.to_radians()),
+            );
+            let p_cont = LoopGainPoint::from_complex(
+                hz(10_000.0),
+                Complex64::from_polar(2.0, 181.0_f64.to_radians()),
+            );
+            let m_turn = compute_stability_margins(&[p_zero, p_mid, p_neg, p_turn]);
+            assert_eq!(
+                m_turn.phase_crossings.len(),
+                1,
+                "Case B turnaround (0 -> +1.1 -> +180 -> +179) must not double-emit: {:?}",
+                m_turn.phase_crossings
+            );
+            let m_cont = compute_stability_margins(&[p_zero, p_mid, p_neg, p_cont]);
+            assert_eq!(
+                m_cont.phase_crossings.len(),
+                1,
+                "Case B continuation (0 -> +1.1 -> +180 -> +181) must not double-emit: {:?}",
+                m_cont.phase_crossings
+            );
+        }
+    }
+
+    // Case C: Tiny phase-step accumulation (|delta| = 1e-16 <= 2.22e-16) must not be zeroed out
+    // by wrap_pi. Accumulate 2000 steps of +1e-16 rad and -1e-16 rad to an exact 0 dB gain crossing.
+    for sign in [1.0_f64, -1.0_f64] {
+        let steps = 2000usize;
+        let step_rad = sign * 1.0e-16;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let mag = if s == steps { 1.0 } else { 2.0 };
+            let ang = (s as f64) * step_rad;
+            pts.push(LoopGainPoint::from_complex(
+                hz(10.0 + s as f64),
+                Complex64::from_polar(mag, ang),
+            ));
+        }
+        let m = compute_stability_margins(&pts);
+        let expected_pm = (PI + (steps as f64) * step_rad).to_degrees();
+        let got_pm = m.phase_margin_deg.expect("must detect exact 0 dB endpoint");
+        assert!(
+            (got_pm - expected_pm).abs() < 1e-13,
+            "Case C sign={sign}: tiny 1e-16 rad steps were zeroed or drifted: got={got_pm:.16} want={expected_pm:.16}"
+        );
+        // Confirm it actually moved away from 180.0 deg (old wrap_pi produced exactly 180.0 deg).
+        assert!(
+            (got_pm - 180.0).abs() > 5.0e-12,
+            "Case C sign={sign}: phase did not accumulate: got={got_pm:.16}"
+        );
+    }
+
+    // Multi-step -540 deg endpoint, turnaround, and continuation deduplication across step sizes
+    // that incur both +1 ULP and -1 ULP unwrapping drift (e.g. 17, 23, 37, 71 deg).
+    for step_deg in [13.0_f64, 17.0, 23.0, 37.0, 71.0] {
+        let mut base = Vec::new();
+        let mut d = 0.0_f64;
+        let mut f_hz = 10.0_f64;
+        while d > -540.0 + 1e-9 {
+            base.push(LoopGainPoint::from_complex(
+                hz(f_hz),
+                Complex64::from_polar(2.0, d.to_radians()),
+            ));
+            d -= step_deg;
+            f_hz *= 1.1;
+        }
+        let f_540 = hz(f_hz);
+        base.push(LoopGainPoint::from_complex(
+            f_540,
+            Complex64::new(-4.0, 0.0),
+        ));
+
+        // Endpoint at -540 deg: crosses -180 deg and lands on exact -540 deg => 2 crossings.
+        let m_end = compute_stability_margins(&base);
+        assert_eq!(
+            m_end.phase_crossings.len(),
+            2,
+            "multi-step -540 endpoint (step={step_deg}): {:?}",
+            m_end.phase_crossings
+        );
+        assert_eq!(m_end.phase_crossings[1].0, f_540);
+        assert!((to_db(m_end.phase_crossings[1].1) - (-20.0 * 4.0_f64.log10())).abs() < 1e-12);
+
+        // Turnaround at -540 deg (-540 -> -530): must stay exactly 2 crossings.
+        let mut turn = base.clone();
+        turn.push(LoopGainPoint::from_complex(
+            hz(f_hz * 1.1),
+            Complex64::from_polar(2.0, (-530.0_f64).to_radians()),
+        ));
+        let m_turn = compute_stability_margins(&turn);
+        assert_eq!(
+            m_turn.phase_crossings.len(),
+            2,
+            "multi-step -540 turnaround (step={step_deg}): {:?}",
+            m_turn.phase_crossings
+        );
+
+        // Continuation past -540 deg (-540 -> -550): must stay exactly 2 crossings.
+        let mut cont = base;
+        cont.push(LoopGainPoint::from_complex(
+            hz(f_hz * 1.1),
+            Complex64::from_polar(2.0, (-550.0_f64).to_radians()),
+        ));
+        let m_cont = compute_stability_margins(&cont);
+        assert_eq!(
+            m_cont.phase_crossings.len(),
+            2,
+            "multi-step -540 continuation (step={step_deg}): {:?}",
+            m_cont.phase_crossings
+        );
+    }
+
+    // Deduplication after skipped segments (f0 == 0 DC start and m0 == +inf pole start).
+    for first in [
+        LoopGainPoint::from_complex(hz(0.0), Complex64::new(10.0, 0.0)),
+        LoopGainPoint::from_complex(hz(10.0), Complex64::new(f64::INFINITY, 0.0)),
+    ] {
+        let exact_p1 = LoopGainPoint::from_complex(hz(100.0), Complex64::new(-2.0, 0.0));
+        for next_deg in [-190.0_f64, -170.0_f64] {
+            let p2 = LoopGainPoint::from_complex(
+                hz(1000.0),
+                Complex64::from_polar(2.0, next_deg.to_radians()),
+            );
+            let m = compute_stability_margins(&[first, exact_p1, p2]);
+            assert_eq!(
+                m.phase_crossings.len(),
+                1,
+                "exact -180 deg after skipped segment must not double-emit (next_deg={next_deg}): {:?}",
+                m.phase_crossings
+            );
+            assert_eq!(m.phase_crossings[0].0, hz(100.0));
+        }
+    }
+
+    // Item 2: LoopMarginLimits::satisfied_by rejects negative, infinite, and NaN limits on all 5
+    // fields (matching electra-review/src/switching.rs), including min_gain_margin = +inf with
+    // gain_margin = None.
+    let first_order_pts = [
+        LoopGainPoint::from_complex(
+            hz(10.0),
+            Complex64::from_polar(10.0, (-70.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(0.1, (-80.0_f64).to_radians()),
+        ),
+    ];
+    let m_no_gm = compute_stability_margins(&first_order_pts);
+    assert!(m_no_gm.gain_margin.is_none());
+    assert!(LoopMarginLimits::default().satisfied_by(&m_no_gm));
+
+    // Zero limits are finite and non-negative, so healthy margins satisfy them.
+    let zero_limits =
+        LoopMarginLimits::new(0.0, amp_db(0.0), 10.0, 10.0).with_min_delay_margin(sec(0.0));
+    assert!(zero_limits.satisfied_by(&m_no_gm));
+
+    let invalid_limits = [
+        LoopMarginLimits::new(-1.0, amp_db(10.0), 2.0, 1.5),
+        LoopMarginLimits::new(f64::NEG_INFINITY, amp_db(10.0), 2.0, 1.5),
+        LoopMarginLimits::new(f64::INFINITY, amp_db(10.0), 2.0, 1.5),
+        LoopMarginLimits::new(f64::NAN, amp_db(10.0), 2.0, 1.5),
+        LoopMarginLimits::new(45.0, amp_db(-1.0), 2.0, 1.5),
+        LoopMarginLimits::new(
+            45.0,
+            AmplitudeLevel::from_unit::<Neper>(f64::NEG_INFINITY),
+            2.0,
+            1.5,
+        ),
+        LoopMarginLimits::new(
+            45.0,
+            AmplitudeLevel::from_unit::<Neper>(f64::INFINITY),
+            2.0,
+            1.5,
+        ),
+        LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(f64::NAN), 2.0, 1.5),
+        LoopMarginLimits::new(45.0, amp_db(10.0), -1.0, 1.5),
+        LoopMarginLimits::new(45.0, amp_db(10.0), f64::NEG_INFINITY, 1.5),
+        LoopMarginLimits::new(45.0, amp_db(10.0), f64::INFINITY, 1.5),
+        LoopMarginLimits::new(45.0, amp_db(10.0), f64::NAN, 1.5),
+        LoopMarginLimits::new(45.0, amp_db(10.0), 2.0, -1.0),
+        LoopMarginLimits::new(45.0, amp_db(10.0), 2.0, f64::NEG_INFINITY),
+        LoopMarginLimits::new(45.0, amp_db(10.0), 2.0, f64::INFINITY),
+        LoopMarginLimits::new(45.0, amp_db(10.0), 2.0, f64::NAN),
+        LoopMarginLimits::default().with_min_delay_margin(sec(-1e-6)),
+        LoopMarginLimits::default().with_min_delay_margin(sec(f64::NEG_INFINITY)),
+        LoopMarginLimits::default().with_min_delay_margin(sec(f64::INFINITY)),
+        LoopMarginLimits::default().with_min_delay_margin(sec(f64::NAN)),
+    ];
+    for (idx, lim) in invalid_limits.iter().enumerate() {
+        assert!(
+            !lim.satisfied_by(&m_no_gm),
+            "invalid limit #{idx} ({lim:?}) must fail satisfied_by on gain_margin=None"
+        );
+    }
+    // Also verify with a finite positive gain_margin and +inf gain_margin.
+    let mut m_pos_gm = m_no_gm.clone();
+    m_pos_gm.gain_margin = Some(amp_db(20.0));
+    for (idx, lim) in invalid_limits.iter().enumerate() {
+        assert!(
+            !lim.satisfied_by(&m_pos_gm),
+            "invalid limit #{idx} ({lim:?}) must fail satisfied_by on finite gain_margin"
+        );
+    }
+    let mut m_inf_gm = m_no_gm;
+    m_inf_gm.gain_margin = Some(AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+    assert!(LoopMarginLimits::default().satisfied_by(&m_inf_gm));
+    for (idx, lim) in invalid_limits.iter().enumerate() {
+        assert!(
+            !lim.satisfied_by(&m_inf_gm),
+            "invalid limit #{idx} ({lim:?}) must fail satisfied_by on +inf gain_margin"
+        );
+    }
+}
