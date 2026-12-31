@@ -9,7 +9,9 @@ use super::{
     device::{PortAttr, Source, strip_port_tokens},
     expr::{self, Params},
     flat,
-    model::{Arguments, Card, Fields, Kind, MosfetModel, MosfetParts, Setting, VdmosParts},
+    model::{
+        Arguments, BipolarModel, Card, Fields, Kind, MosfetModel, MosfetParts, Setting, VdmosParts,
+    },
     title,
     value::{Unit, Value},
 };
@@ -79,7 +81,6 @@ enum DeviceSpec {
         nodes: [String; 3],
         model: usize,
     },
-    #[allow(dead_code)]
     Plugin {
         name: String,
         nodes: Vec<String>,
@@ -1959,20 +1960,43 @@ impl NonlinearDeck {
                 None
             }
             Kind::Bipolar(polarity) => {
-                let (model, uncharged) = card.bipolar(polarity, &arguments, setting)?;
-                if nodes.len() > 4 {
-                    return Err("LEVEL=1 BJT accepts 3 or 4 terminals (c b e [s]), not 5".into());
-                }
                 if nodes.len() < 3 {
                     return Err("a node is missing".into());
                 }
-                let bjt_nodes = [nodes[0].clone(), nodes[1].clone(), nodes[2].clone()];
-                self.bipolars.push(model);
-                self.devices.push(DeviceSpec::Bipolar {
-                    name: name.clone(),
-                    nodes: bjt_nodes,
-                    model: self.bipolars.len() - 1,
-                });
+                let (model, uncharged) =
+                    card.bipolar(polarity, nodes.len(), &arguments, setting)?;
+                match model {
+                    BipolarModel::Level1(m) => {
+                        if nodes.len() > 4 {
+                            return Err(
+                                "LEVEL=1 BJT accepts 3 or 4 terminals (c b e [s]), not 5".into()
+                            );
+                        }
+                        let bjt_nodes = [nodes[0].clone(), nodes[1].clone(), nodes[2].clone()];
+                        self.bipolars.push(*m);
+                        self.devices.push(DeviceSpec::Bipolar {
+                            name: name.clone(),
+                            nodes: bjt_nodes,
+                            model: self.bipolars.len() - 1,
+                        });
+                    }
+                    BipolarModel::Vbic(m) => {
+                        self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
+                        self.devices.push(DeviceSpec::Plugin {
+                            name: name.clone(),
+                            nodes,
+                            model: self.plugins.len() - 1,
+                        });
+                    }
+                    BipolarModel::HicumL2(m) => {
+                        self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
+                        self.devices.push(DeviceSpec::Plugin {
+                            name: name.clone(),
+                            nodes,
+                            model: self.plugins.len() - 1,
+                        });
+                    }
+                }
                 uncharged
             }
             Kind::Mosfet(polarity) => {
@@ -2015,6 +2039,14 @@ impl NonlinearDeck {
                             name: name.clone(),
                             nodes,
                             model: self.psp103_mosfets.len() - 1,
+                        });
+                    }
+                    MosfetModel::Bsim3(m) => {
+                        self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
+                        self.devices.push(DeviceSpec::Plugin {
+                            name: name.clone(),
+                            nodes: nodes.into(),
+                            model: self.plugins.len() - 1,
                         });
                     }
                 }
