@@ -909,10 +909,11 @@ impl Card {
         let rsh = get(&["rsh"], 0.0)?;
         let rd = find(&["rd"])?.unwrap_or(rsh * nrd);
         let rs = find(&["rs"])?.unwrap_or(rsh * nrs);
-        let capmod = get(&["capmod"], 3.0)?.round() as u8;
-        if capmod > 3 {
-            return Err(format!("BSIM3 CAPMOD={capmod} is not supported"));
+        let capmod_i = get(&["capmod"], 3.0)?.round() as i64;
+        if !(0..=3).contains(&capmod_i) {
+            return Err(format!("BSIM3 CAPMOD={capmod_i} is not supported"));
         }
+        let capmod = capmod_i as u8;
 
         // Consume standard auxiliary/selector BSIM3 card parameters so real PDK decks parse cleanly.
         for aux in [
@@ -1092,8 +1093,14 @@ impl Card {
         args.fields.finish()?;
         let d = VbicSpec::default_for(polarity, external_terminals);
 
-        for aux in ["selft_unused", "tnf", "td", "tref"] {
+        for aux in ["tnf", "td"] {
             let _ = find(&[aux])?;
+        }
+        let qbm_i = get(&["qbm"], f64::from(d.qbm))?.round() as i64;
+        if !(0..=1).contains(&qbm_i) {
+            return Err(format!(
+                "VBIC QBM={qbm_i} is not supported (expected 0 or 1)"
+            ));
         }
 
         let spec = VbicSpec {
@@ -1109,7 +1116,7 @@ impl Card {
             ikf: get(&["ikf"], d.ikf)?,
             ikr: get(&["ikr"], d.ikr)?,
             nkf: get(&["nkf"], d.nkf)?,
-            qbm: get(&["qbm"], f64::from(d.qbm))?.round() as u8,
+            qbm: qbm_i as u8,
             ibei: get(&["ibei"], d.ibei)?,
             nei: get(&["nei"], d.nei)?,
             iben: get(&["iben"], d.iben)?,
@@ -1199,9 +1206,17 @@ impl Card {
         args.fields.finish()?;
         let d = HicumL2Spec::default_for(polarity, external_terminals);
 
-        for aux in ["flsh", "flnqs", "fgeo", "fbcpar", "fbepar", "tunode"] {
+        let flsh = get(&["flsh"], 1.0)?.round() as i64;
+        if !(0..=2).contains(&flsh) {
+            return Err(format!(
+                "HICUM/L2 FLSH={flsh} is not supported (expected 0, 1, or 2)"
+            ));
+        }
+        for aux in ["flnqs", "fgeo", "fbcpar", "fbepar", "tunode"] {
             let _ = find(&[aux])?;
         }
+        let rth_raw = get(&["rth"], d.rth)?;
+        let rth = if flsh == 0 { 0.0 } else { rth_raw };
 
         let spec = HicumL2Spec {
             polarity,
@@ -1269,7 +1284,7 @@ impl Card {
             vpts: get(&["vpts"], d.vpts)?,
             cbepar: get(&["cbepar"], d.cbepar)?,
             cbcpar: get(&["cbcpar"], d.cbcpar)?,
-            rth: get(&["rth"], d.rth)?,
+            rth,
             cth: get(&["cth"], d.cth)?,
             vgb: get(&["vgb"], d.vgb)?,
             zetact: get(&["zetact"], d.zetact)?,

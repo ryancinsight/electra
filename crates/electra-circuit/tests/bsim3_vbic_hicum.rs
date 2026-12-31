@@ -4,13 +4,13 @@
 //! (`#273`).
 
 use aequitas::systems::si::quantities::{
-    Angle, ElectricPotential, ElectricalImpedance, Frequency, ThermodynamicTemperature,
+    Angle, ElectricPotential, ElectricalImpedance, Frequency, ThermodynamicTemperature, Time,
 };
 use electra_ac::Complex64;
 use electra_circuit::nonlinear::{
     AcExcitation, DistoSpec, HarmonicBalanceSpec, HbExcitation, NewtonOptions, NoiseSpec,
-    PoleZeroSpec, RfPort, SensitivityResult, SmallSignalOutput, TransferFunctionSpec,
-    TransientAccuracy,
+    PoleZeroSpec, RfPort, SensitivityResult, ShootingSpec, SmallSignalOutput, TransferFunctionSpec,
+    TransientAccuracy, TwoToneHbSpec,
 };
 use electra_circuit::semiconductor::{
     Bsim3, Bsim3MobMod, Bsim3Spec, CompactModelPlugin, HicumL2, HicumL2Spec, Polarity, Vbic,
@@ -557,10 +557,10 @@ Q1 c b 0 0 dt QVB
             NewtonOptions::default(),
         )
         .unwrap();
-    let h1_hicum = hb.harmonic("c", 1).unwrap().into_base().norm();
+    let h1_vbic = hb.harmonic("c", 1).unwrap().into_base().norm();
     assert!(
-        h1_hicum > 0.01,
-        "HICUM/L2 HB fundamental amplitude expected > 0.01 V, got {h1_hicum:.4e}"
+        h1_vbic > 0.01,
+        "VBIC HB fundamental amplitude expected > 0.01 V, got {h1_vbic:.4e}"
     );
 
     let tr_deck = "\
@@ -868,4 +868,401 @@ fn bsim3_vbic_hicum_parameter_validation_and_temperature_edges() {
         ia > ib && ib > 0.0,
         "larger HJEI increases Q_pT and reduces GICCR I_T: ia={ia:.4e} ib={ib:.4e}"
     );
+}
+
+// ============================================================================
+// 4. Physics & Edge-Case Regressions (BSIM3 Charges/k1, VBIC QCO/limit, HICUM
+//    Coupled Saturation/Punch-Through/HFC/Area/FLSH, Two-Tone HB & PSS)
+// ============================================================================
+
+#[test]
+fn bsim3_ward_dutton_40_60_flatband_cgb_and_k1_k2_derivation_regressions() {
+    let room = ThermodynamicTemperature::from_base(300.15);
+
+    // 1. Ward-Dutton 40/60 channel charge partition in saturation (XPART = 0.0):
+    //    For NMOS in strong inversion saturation (CGSO=CGDO=CGBO=0, AS=AD=0):
+    //    Q_d < 0, Q_s < 0, and Q_d / (Q_d + Q_s) == 0.40 (previously had wrong sign +0.075!).
+    let mut spec = Bsim3Spec::default_for(Polarity::N);
+    spec.width = 10.0e-6;
+    spec.length = 10.0e-6;
+    spec.xpart = 0.0;
+    let m40 = Bsim3::new(&spec, room).unwrap();
+    let ch = m40.stored(&[2.5, 2.0, 0.0, 0.0]).unwrap();
+    let qd = ch.charges[0];
+    let qg = ch.charges[1];
+    let qs = ch.charges[2];
+    let q_inv = qd + qs;
+    assert!(
+        qd < 0.0 && qs < 0.0 && qg > 0.0,
+        "NMOS saturation must have negative Q_d and Q_s and positive Q_g: Qd={qd:.4e} Qs={qs:.4e} Qg={qg:.4e}"
+    );
+    let ratio_40 = qd / q_inv;
+    assert!(
+        (ratio_40 - 0.40).abs() < 0.02,
+        "Ward-Dutton XPART=0 must yield Q_d/Q_inv ~ 0.40 in saturation, got {ratio_40:.4}"
+    );
+
+    // XPART = 0.6 (> 0.5) follows BSIM3 b3ld.c 0/100 partition (Q_d ~ 0 in saturation).
+    spec.xpart = 0.6;
+    let m00 = Bsim3::new(&spec, room).unwrap();
+    let ch00 = m00.stored(&[2.5, 2.0, 0.0, 0.0]).unwrap();
+    let ratio_00 = ch00.charges[0] / (ch00.charges[0] + ch00.charges[2]);
+    assert!(
+        ratio_00.abs() < 0.03,
+        "XPART=0.6 must follow 0/100 partition (Q_d/Q_inv ~ 0), got {ratio_00:.4}"
+    );
+
+    // 2. Substrate depletion charge Q_sub0 flatband slope: C_gb = dQ_g/dV_g must stay <= Cox*W*L
+    //    (previously divided by k1, giving 1.89x or 10x Cox*W*L!).
+    let cox_wl = (3.453_133e-11 / spec.tox) * spec.width * spec.length;
+    for k1_val in [0.53, 0.1] {
+        let mut s_fb = Bsim3Spec::default_for(Polarity::N);
+        s_fb.width = 10.0e-6;
+        s_fb.length = 10.0e-6;
+        s_fb.k1 = Some(k1_val);
+        s_fb.vth0 = Some(0.7);
+        let m_fb = Bsim3::new(&s_fb, room).unwrap();
+        // Sweep Vgs from accumulation (-2.0 V) through flatband/depletion to subthreshold (0.4 V).
+        for i in 0..=24 {
+            let vg = -2.0 + 0.1 * (i as f64);
+            let st = m_fb.stored(&[0.0, vg, 0.0, 0.0]).unwrap();
+            let cgg = st.capacitance[4 + 1]; // dQ_g / dV_g
+            assert!(
+                cgg > 0.0 && cgg <= 1.05 * cox_wl,
+                "k1={k1_val} Vg={vg:.2}: unphysical C_gg={cgg:.4e} exceeds Cox*W*L={cox_wl:.4e}"
+            );
+        }
+    }
+
+    // 3. Explicit VFB without VTH0/NCH/K1 must affect threshold voltage (not be silently ignored).
+    let mut s_vfb_a = Bsim3Spec::default_for(Polarity::N);
+    s_vfb_a.vfb = -0.6;
+    let mut s_vfb_b = Bsim3Spec::default_for(Polarity::N);
+    s_vfb_b.vfb = -1.2;
+    let id_a = Bsim3::new(&s_vfb_a, room)
+        .unwrap()
+        .load(&[1.5, 1.5, 0.0, 0.0])
+        .unwrap()
+        .currents[0];
+    let id_b = Bsim3::new(&s_vfb_b, room)
+        .unwrap()
+        .load(&[1.5, 1.5, 0.0, 0.0])
+        .unwrap()
+        .currents[0];
+    assert!(
+        id_b > id_a * 1.5,
+        "more negative VFB must lower Vth and raise I_D: id(VFB=-0.6)={id_a:.4e}, id(VFB=-1.2)={id_b:.4e}"
+    );
+
+    // 4. Exact b3temp.c k1/k2 derivation from NCH/NSUB/VBX/VBM matches two-region dVth(Vbm).
+    let mut s_k = Bsim3Spec::default_for(Polarity::N);
+    s_k.nch = 2.0e17;
+    s_k.nch_given = true;
+    s_k.nsub = 5.0e16;
+    s_k.nsub_given = true;
+    s_k.vbx = Some(-0.5);
+    s_k.vbm = -3.0;
+    s_k.vth0 = Some(0.7);
+    let m_k = Bsim3::new(&s_k, room).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "BSIM3(derived k1/k2)",
+        &m_k,
+        &[1.5, 1.8, 0.0, -1.5],
+        1e-6,
+        5e-5,
+    );
+}
+
+#[test]
+fn vbic_qco_node_placement_and_non_gnd_limit_regressions() {
+    let room = ThermodynamicTemperature::from_base(300.15);
+
+    // 1. QCO epilayer charge q_co_bx(v_bi - v_cx) must stamp on (bi, cx), NOT (bx, cx)!
+    let mut spec = VbicSpec::default_for(Polarity::N, 4);
+    spec.rci = 50.0;
+    spec.rbi = 40.0;
+    spec.gamm = 1e-9;
+    spec.qco = 5e-14;
+    // Disable all other capacitances to isolate QCO cleanly.
+    spec.cje = 0.0;
+    spec.cjc = 0.0;
+    spec.cjep = 0.0;
+    spec.cjcp = 0.0;
+    spec.tf = 0.0;
+    spec.tr = 0.0;
+    let m = Vbic::new(&spec, room).unwrap();
+    // 4 external [0=C(cx), 1=B(bx), 2=E(ei), 3=S(si)] + internal [4=ci, 5=bi] -> total=6.
+    assert_eq!(m.total_nodes(), 6);
+    assert!(!m.uses_ground_reference());
+    // Nodes: [0=c/cx, 1=b/bx, 2=e/ei, 3=s/si, 4=ci, 5=bi] (relative to node 5 = bi).
+    let volts = [-0.5, 0.1, -0.7, -0.5, -0.4, 0.0];
+    let st = m.stored(&volts).unwrap();
+    // Node 1 is bx: with no C_bex/C_ov/C_j, Q[bx] and its entire row in capacitance must be 0!
+    assert!(
+        st.charges[1].abs() < 1e-24,
+        "Q_co_bx must NOT place charge on bx (node 1), got Q[bx]={:.4e}",
+        st.charges[1]
+    );
+    for c in 0..6 {
+        assert!(
+            st.capacitance[6 + c].abs() < 1e-24,
+            "dQ[bx]/dV[{c}] must be 0, got {:.4e}",
+            st.capacitance[6 + c]
+        );
+    }
+    // And full FD check confirms analytical capacitance matches nodal charges.
+    verify_plugin_jacobians_and_conservation("VBIC(QCO isolated)", &m, &volts, 1e-6, 1e-4);
+
+    // 2. Vbic::limit must preserve `out[total - 1] == 0.0` even when idx_bi == total - 1
+    //    or idx_ci == total - 1 on a 4-terminal isothermal device!
+    let old = [0.0; 6];
+    let new = [2.0, 2.0, 0.0, 0.0, 1.5, 0.0];
+    let mut out = [0.0; 6];
+    m.limit(&new, &old, &mut out);
+    assert_eq!(
+        out[5], 0.0,
+        "non-ground-referenced Vbic::limit must preserve out[total - 1] == 0.0, got {out:?}"
+    );
+    // Also test idx_ci == total - 1 (rci > 0, rbi = 0, rbp = 0).
+    let mut spec_ci = VbicSpec::default_for(Polarity::N, 4);
+    spec_ci.rci = 50.0;
+    let m_ci = Vbic::new(&spec_ci, room).unwrap();
+    assert_eq!(m_ci.total_nodes(), 5);
+    let mut out_ci = [0.0; 5];
+    m_ci.limit(&[2.0, 3.0, 0.0, 0.0, 0.0], &[0.0; 5], &mut out_ci);
+    assert_eq!(
+        out_ci[4], 0.0,
+        "non-ground-referenced Vbic::limit (idx_ci=last) must preserve out[4] == 0.0, got {out_ci:?}"
+    );
+}
+
+#[test]
+fn hicum_l2_coupled_saturation_punchthrough_hfc_area_and_flsh_regressions() {
+    let room = ThermodynamicTemperature::from_base(300.15);
+
+    // 1. Heavy saturation (V_be = 0.85 V, V_bc = 0.80 V, TR = 1e-9) coupled GICCR self-consistency
+    //    and exact analytical-vs-FD Jacobian!
+    let mut spec = HicumL2Spec::default_for(Polarity::N, 4);
+    spec.c10 = 2.0e-30;
+    spec.qp0 = 2.0e-14;
+    spec.t0 = 5.0e-12;
+    spec.thcs = 15.0e-12;
+    spec.tr = 1.0e-9;
+    spec.rci0 = 120.0;
+    spec.hfc = 1.4;
+    let m_sat = HicumL2::new(&spec, room).unwrap();
+    // V_c = 0.05, V_b = 0.85, V_e = 0.0, V_s = 0.0 -> V_be = 0.85, V_bc = 0.80 (heavy saturation!)
+    verify_plugin_jacobians_and_conservation(
+        "HicumL2(heavy saturation TR=1n)",
+        &m_sat,
+        &[0.05, 0.85, 0.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+
+    // 2. Punch-through depletion with small zci=0.1, vptci=1.0 at forward bias V_bc=+2.0 V
+    //    (previously produced NaN!) and zci=0.0 (previously divided by zero!).
+    let mut spec_pt = HicumL2Spec::default_for(Polarity::N, 4);
+    spec_pt.zci = 0.1;
+    spec_pt.vdci = 0.7;
+    spec_pt.vptci = 1.0;
+    spec_pt.cjci0 = 20.0e-15;
+    let m_pt = HicumL2::new(&spec_pt, room).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "HicumL2(zci=0.1, vptci=1.0, Vbc=+2V)",
+        &m_pt,
+        &[-1.0, 1.0, 0.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+    let mut spec_z0 = HicumL2Spec::default_for(Polarity::N, 4);
+    spec_z0.zci = 0.0;
+    spec_z0.cjci0 = 20.0e-15;
+    let m_z0 = HicumL2::new(&spec_z0, room).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "HicumL2(zci=0.0 flat cap)",
+        &m_z0,
+        &[1.0, 0.75, 0.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+
+    // 3. HFC weights high-current collector storage charge qf_hc (changing HFC changes Kirk I_T).
+    let mut s_hfc1 = spec;
+    s_hfc1.hfc = 0.2;
+    let mut s_hfc2 = spec;
+    s_hfc2.hfc = 2.5;
+    let i_hfc1 = HicumL2::new(&s_hfc1, room)
+        .unwrap()
+        .load(&[0.8, 0.92, 0.0, 0.0])
+        .unwrap()
+        .currents[0];
+    let i_hfc2 = HicumL2::new(&s_hfc2, room)
+        .unwrap()
+        .load(&[0.8, 0.92, 0.0, 0.0])
+        .unwrap()
+        .currents[0];
+    assert!(
+        i_hfc1 > i_hfc2 * 1.05,
+        "larger HFC must increase Q_pT in Kirk regime and reduce I_T: hfc=0.2 -> {i_hfc1:.4e}, hfc=2.5 -> {i_hfc2:.4e}"
+    );
+
+    // 4. Exact area scaling including weak avalanche (I(scale=2) == 2 * I(scale=1)).
+    let mut s_a1 = HicumL2Spec::default_for(Polarity::N, 4);
+    s_a1.scale = 1.0;
+    s_a1.favl = 8.0;
+    s_a1.qavl = 5.0e-14;
+    s_a1.cjci0 = 10.0e-15;
+    let mut s_a2 = s_a1;
+    s_a2.scale = 2.0;
+    let l1 = HicumL2::new(&s_a1, room)
+        .unwrap()
+        .load(&[3.0, 0.78, 0.0, 0.0])
+        .unwrap();
+    let l2 = HicumL2::new(&s_a2, room)
+        .unwrap()
+        .load(&[3.0, 0.78, 0.0, 0.0])
+        .unwrap();
+    for k in 0..4 {
+        assert!(
+            (l2.currents[k] - 2.0 * l1.currents[k]).abs()
+                <= 1e-12 * l2.currents[k].abs().max(1e-15),
+            "HICUM/L2 avalanche area scaling broken on terminal {k}: I(2)={:.6e} vs 2*I(1)={:.6e}",
+            l2.currents[k],
+            2.0 * l1.currents[k]
+        );
+    }
+
+    // 5. HicumL2::limit preserves `out[total - 1] == 0.0` when idx_bi == total - 1.
+    let mut s_rbi = HicumL2Spec::default_for(Polarity::N, 4);
+    s_rbi.rbi0 = 40.0;
+    let m_rbi = HicumL2::new(&s_rbi, room).unwrap();
+    assert_eq!(m_rbi.total_nodes(), 5);
+    assert!(!m_rbi.uses_ground_reference());
+    let mut out_hi = [0.0; 5];
+    m_rbi.limit(&[2.0, 3.0, 0.0, 0.0, 0.0], &[0.0; 5], &mut out_hi);
+    assert_eq!(
+        out_hi[4], 0.0,
+        "non-ground-referenced HicumL2::limit must preserve out[4] == 0.0, got {out_hi:?}"
+    );
+
+    // 6. Netlist FLSH=0 disables HICUM/L2 self-heating even with RTH=400, and invalid
+    //    CAPMOD/QBM/FLSH values are cleanly rejected.
+    let flsh0_deck = "\
+VCC vcc 0 2.5
+VIN in 0 0.80
+RB in b 100
+RC vcc c 200
+Q1 c b 0 0 dt QH
+.model QH NPN(LEVEL=8 FLSH=0 RTH=400 CTH=1n C10=2e-30 QP0=2e-14 IBEIS=1e-18 IBCIS=1e-16)
+.end
+";
+    let op_flsh0 = parse_nonlinear(flsh0_deck)
+        .unwrap()
+        .operating_point(NewtonOptions::default())
+        .unwrap();
+    assert!(
+        owned_v(&op_flsh0, "dt").abs() < 1e-12,
+        "FLSH=0 must disable self-heating so floating dt settles at 0 K, got {}",
+        owned_v(&op_flsh0, "dt")
+    );
+    for bad_card in [
+        "M1 d g 0 0 M\n.model M NMOS(LEVEL=8 CAPMOD=-1)\n.end\n",
+        "Q1 c b 0 Q\n.model Q NPN(LEVEL=4 QBM=-1)\n.end\n",
+        "Q1 c b 0 Q\n.model Q NPN(LEVEL=4 QBM=2)\n.end\n",
+        "Q1 c b 0 Q\n.model Q NPN(LEVEL=8 FLSH=3)\n.end\n",
+    ] {
+        assert!(
+            parse_nonlinear(bad_card).is_err(),
+            "invalid card must be rejected: {bad_card}"
+        );
+    }
+}
+
+#[test]
+fn bsim3_vbic_hicum_two_tone_hb_and_shooting_pss() {
+    // 1. Two-tone HB intermodulation (IM3) on BSIM3v3.3 common-source amplifier.
+    let bsim3_deck = "\
+.model NCH NMOS(LEVEL=8 VERSION=3.3.0 TOX=9e-9 VTH0=0.45 U0=500 RDSW=150 CGSO=2e-10 CGDO=2e-10)
+Vdd vdd 0 1.8
+Vin in 0 0.9
+Rg in g 1k
+Rd vdd out 2k
+M1 out g 0 0 NCH W=10u L=0.5u
+.end
+";
+    let tt_b3 = parse_nonlinear(bsim3_deck)
+        .unwrap()
+        .two_tone_harmonic_balance(
+            &TwoToneHbSpec {
+                f1: Frequency::from_base(10e6),
+                f2: Frequency::from_base(11e6),
+                max_order: 3,
+                source: "Vin".into(),
+                dc: ElectricPotential::from_base(0.9),
+                amp1: ElectricPotential::from_base(0.02),
+                amp2: ElectricPotential::from_base(0.02),
+                max_iterations: 60,
+                tolerance: Dimensionless::from_base(1e-6),
+            },
+            NewtonOptions::default(),
+        )
+        .expect("two-tone HB on BSIM3v3.3 must converge");
+    assert!(tt_b3.tone("out", 2, -1).unwrap().into_base().norm() > 0.0);
+
+    // 2. Shooting-Newton PSS on VBIC common-emitter periodic amplifier.
+    let vbic_pss_deck = "\
+VCC vcc 0 5
+VIN in 0 SIN(0.71 0.015 10e6)
+RB in b 1k
+RC vcc c 500
+C1 c 0 5p
+Q1 c b 0 QVB
+.model QVB NPN(LEVEL=4 IS=1e-15 IBEI=1e-17 IBCI=1e-16 VEF=40 CJE=50f CJC=30f TF=15p)
+.end
+";
+    let pss_vbic = parse_nonlinear(vbic_pss_deck)
+        .unwrap()
+        .shooting_pss(
+            &ShootingSpec {
+                period: Time::from_base(1.0 / 10e6),
+                samples_per_period: 32,
+                pre_cycles: 1,
+                max_iterations: 20,
+                tolerance: Dimensionless::from_base(1e-5),
+            },
+            NewtonOptions::default(),
+            TransientAccuracy::default(),
+        )
+        .expect("Shooting-Newton PSS on VBIC must converge");
+    assert!(pss_vbic.is_stable && pss_vbic.periodicity_error_volts.into_base() < 1e-3);
+
+    // 3. Two-tone HB intermodulation on HICUM/L2 SiGe HBT stage.
+    let hicum_deck = "\
+VCC vcc 0 2.5
+VIN in 0 0.80
+RB in b 100
+RC vcc c 200
+Q1 c b 0 QH
+.model QH NPN(LEVEL=8 C10=2e-30 QP0=2e-14 T0=4e-12 THCS=10e-12 RCI0=100 VLIM=0.5 IBEIS=1e-18 IBCIS=1e-16 CJEI0=20f CJCI0=10f)
+.end
+";
+    let tt_hi = parse_nonlinear(hicum_deck)
+        .unwrap()
+        .two_tone_harmonic_balance(
+            &TwoToneHbSpec {
+                f1: Frequency::from_base(100e6),
+                f2: Frequency::from_base(105e6),
+                max_order: 3,
+                source: "VIN".into(),
+                dc: ElectricPotential::from_base(0.80),
+                amp1: ElectricPotential::from_base(0.005),
+                amp2: ElectricPotential::from_base(0.005),
+                max_iterations: 60,
+                tolerance: Dimensionless::from_base(1e-6),
+            },
+            NewtonOptions::default(),
+        )
+        .expect("two-tone HB on HICUM/L2 must converge");
+    assert!(tt_hi.tone("c", 2, -1).unwrap().into_base().norm() > 0.0);
 }

@@ -209,12 +209,14 @@ impl<const K: usize> Dual<K> {
     #[inline]
     pub fn smooth_pos(self, eps: f64) -> Self {
         let r = self.v.hypot(eps);
-        let v = if self.v >= 0.0 {
-            0.5 * (self.v + r)
+        let (v, slope) = if r == 0.0 {
+            (0.0, 0.0)
+        } else if self.v >= 0.0 {
+            (0.5 * (self.v + r), 0.5 * (1.0 + self.v / r))
         } else {
-            0.5 * (eps * eps) / (r - self.v)
+            let v = 0.5 * (eps * eps) / (r - self.v);
+            (v, v / r)
         };
-        let slope = 0.5 * (1.0 + self.v / r);
         Self {
             v,
             d: self.d.map(|x| x * slope),
