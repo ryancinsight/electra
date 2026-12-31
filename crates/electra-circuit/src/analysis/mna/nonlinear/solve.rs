@@ -1502,7 +1502,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         let mut backed_off = false;
         let mut cooldown: u8 = 0;
         let mut backoff_streak: u8 = 0;
-        let reserve = if folds { self.limits.max_iterations / 4 } else { 0 };
+        let reserve = if folds {
+            self.limits.max_iterations / 4
+        } else {
+            0
+        };
         while hold > least {
             if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
                 return Err(Stop::Lost(None));
