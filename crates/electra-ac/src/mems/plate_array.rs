@@ -96,7 +96,7 @@ impl Shape {
             let x2 = second(x1);
             x1 * bessel_j1(x1) * bessel_i0_scaled(x2) + x2 * bessel_j0(x1) * bessel_i1_scaled(x2)
         };
-        if tau.is_nan() || tau <= -BUCKLING {
+        if !tau.is_finite() || tau <= -BUCKLING {
             return Err(PmutError::Buckled);
         }
         // Between sqrt(-tau) and the zero of J1 lies the first root, however close they are.
@@ -267,8 +267,9 @@ impl PlateArray {
     ///
     /// # Errors
     ///
-    /// Overlapping plates, channels that do not count from zero without gaps, a place without its mirror image or its rotated image on the same
-    /// channel, a square plate, or a fluid without density.
+    /// Overlapping plates, channels that do not count from zero without gaps, a place without its
+    /// mirror image or its rotated image on the same channel, a square plate, or a fluid without
+    /// density.
     pub fn new(
         plate: &PmutMembrane,
         places: &[PlatePlace],
@@ -530,7 +531,7 @@ impl PlateArray {
     ///
     /// # Errors
     ///
-    /// A point closer than that, a channel that does not exist, or a response of another array.
+    /// A point closer than that, a channel that does not exist, or a response whose size does not fit.
     pub fn pressure_pa_per_v(
         &self,
         response: &PlateResponse,
@@ -618,4 +619,25 @@ fn eliminate(m: &mut [Complex64], size: usize, width: usize) -> Result<(), Array
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_shape_stays_the_first_up_to_the_buckling_load() {
+        for left in [1e-1, 1e-3, 1e-5, 1e-8] {
+            let [shape] = Shape::first::<1>(-BUCKLING + left).unwrap();
+            // Close to the load the eigenvalue falls to zero in proportion to the rest.
+            let ratio = shape.eigenvalue() / left;
+            assert!(
+                (BUCKLING - 0.2..BUCKLING + 0.2).contains(&ratio),
+                "{left} {ratio}"
+            );
+        }
+        for tau in [-BUCKLING, -20.0, f64::INFINITY, f64::NAN] {
+            assert!(Shape::first::<1>(tau).is_err());
+        }
+    }
 }

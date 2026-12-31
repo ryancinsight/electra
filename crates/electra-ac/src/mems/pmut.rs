@@ -513,7 +513,7 @@ impl PmutMembrane {
         };
         let pressed = (self.stress_resultant * length * length
             / (self.flexural_rigidity * buckling))
-            .min(0.0);
+            .clamp(-1.0, 0.0);
         let per_area =
             self.clamped_capacitance / (self.electrode_share() * self.membrane_area().into_base());
         Dimensionless::from_base(

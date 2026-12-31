@@ -231,11 +231,12 @@ fn power_into_the_plates_leaves_as_sound() {
         for f in [1.5e6, 2.5e6, 5e6] {
             let r = array.respond(Frequency::from_base(f)).unwrap();
             let (far, mut power) = (0.5, 0.0);
-            let (polar, turn) = if rings < 8 { (60, 24) } else { (240, 72) };
+            let (polar, turn) = if rings < 8 { (60, 4) } else { (240, 12) };
             for i in 0..polar {
                 let t = 0.5 * PI * (f64::from(i) + 0.5) / f64::from(polar);
                 for j in 0..turn {
-                    let u = 2.0 * PI * f64::from(j) / f64::from(turn);
+                    // The field repeats every 60 degrees.
+                    let u = PI / 3.0 * f64::from(j) / f64::from(turn);
                     let l = Length::from_base;
                     let v = array
                         .pressure_pa_per_v(
