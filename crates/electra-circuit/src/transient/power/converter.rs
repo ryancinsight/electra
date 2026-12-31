@@ -145,6 +145,166 @@ impl ConverterPoint {
     }
 }
 
+/// Asymmetric switching edge durations and optional reverse-recovery / capacitive loss terms
+/// for [`Converter::steady_asymmetric`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SwitchingEdges {
+    /// Control-switch hard turn-on overlap time `t_r` (`>= 0`).
+    pub control_turn_on: Time,
+    /// Control-switch hard turn-off overlap time `t_f` (`>= 0`).
+    pub control_turn_off: Time,
+    /// Synchronous-rectifier hard turn-on overlap time (`>= 0`).
+    pub rectifier_turn_on: Time,
+    /// Synchronous-rectifier hard turn-off overlap time (`>= 0`).
+    pub rectifier_turn_off: Time,
+    /// Rectifier diode / low-side body-diode reverse-recovery charge `Q_rr` dissipated on
+    /// hard control-switch turn-on (`>= 0`).
+    pub rectifier_q_rr: ElectricCharge,
+    /// Control-switch body-diode reverse-recovery charge `Q_rr` dissipated on hard
+    /// synchronous-rectifier turn-on under negative inductor current (`>= 0`).
+    pub control_q_rr: ElectricCharge,
+    /// Output-capacitance hard-switching energy `E_oss` per hard turn-on (`>= 0`).
+    pub c_oss_energy: Energy,
+}
+
+impl SwitchingEdges {
+    /// Construct symmetric switching edges matching [`Converter::steady`] with zero extra
+    /// reverse-recovery or capacitive energy.
+    pub fn symmetric(edge: Time) -> Result<Self, ConverterError> {
+        Self::new(edge, edge, edge, edge)
+    }
+
+    /// Construct asymmetric switching edge overlap times (all finite and non-negative).
+    pub fn new(
+        control_turn_on: Time,
+        control_turn_off: Time,
+        rectifier_turn_on: Time,
+        rectifier_turn_off: Time,
+    ) -> Result<Self, ConverterError> {
+        let edges = Self {
+            control_turn_on,
+            control_turn_off,
+            rectifier_turn_on,
+            rectifier_turn_off,
+            rectifier_q_rr: ElectricCharge::default(),
+            control_q_rr: ElectricCharge::default(),
+            c_oss_energy: Energy::default(),
+        };
+        edges.validate()?;
+        Ok(edges)
+    }
+
+    /// Attach rectifier and control-switch body-diode reverse-recovery charges (`>= 0`).
+    pub fn with_reverse_recovery(
+        mut self,
+        rectifier_q_rr: ElectricCharge,
+        control_q_rr: ElectricCharge,
+    ) -> Result<Self, ConverterError> {
+        self.rectifier_q_rr = rectifier_q_rr;
+        self.control_q_rr = control_q_rr;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Attach output-capacitance hard turn-on energy `E_oss` (`>= 0`).
+    pub fn with_c_oss_energy(mut self, c_oss_energy: Energy) -> Result<Self, ConverterError> {
+        self.c_oss_energy = c_oss_energy;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate that all durations, charges, and energies are finite and non-negative.
+    pub fn validate(&self) -> Result<(), ConverterError> {
+        let nonneg = |v: f64| v.is_finite() && v >= 0.;
+        let vals = [
+            self.control_turn_on.into_base(),
+            self.control_turn_off.into_base(),
+            self.rectifier_turn_on.into_base(),
+            self.rectifier_turn_off.into_base(),
+            self.rectifier_q_rr.into_base(),
+            self.control_q_rr.into_base(),
+            self.c_oss_energy.into_base(),
+        ];
+        if vals.into_iter().all(nonneg) {
+            Ok(())
+        } else {
+            Err(ConverterError::Input)
+        }
+    }
+
+    fn is_symmetric_lossless(&self) -> bool {
+        let t = self.control_turn_on;
+        self.control_turn_off == t
+            && self.rectifier_turn_on == t
+            && self.rectifier_turn_off == t
+            && self.rectifier_q_rr.into_base() == 0.
+            && self.control_q_rr.into_base() == 0.
+            && self.c_oss_energy.into_base() == 0.
+    }
+}
+
+/// Per-edge switching loss breakdown produced by [`Converter::steady_asymmetric`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SwitchingLossBreakdown {
+    /// Control-switch hard turn-on overlap loss (`close > 0`, not ZVS).
+    pub control_turn_on: Power,
+    /// Control-switch hard turn-off overlap loss (`open > 0`).
+    pub control_turn_off: Power,
+    /// Synchronous-rectifier hard turn-on overlap loss (`open <= 0 && second_closes < 0`).
+    pub rectifier_turn_on: Power,
+    /// Synchronous-rectifier hard turn-off overlap loss (`second_opens < 0`).
+    pub rectifier_turn_off: Power,
+    /// Reverse-recovery loss (`V_sw * Q_rr * f_sw`) for hard-commutated diode transitions.
+    pub reverse_recovery: Power,
+    /// Capacitive hard turn-on loss (`E_oss * f_sw`), zero when control turn-on achieves ZVS.
+    pub c_oss: Power,
+    /// True when forced-CCM negative inductor current (`second_opens < 0`) gives control ZVS.
+    pub control_zvs: bool,
+    /// True when positive peak inductor current (`open > 0`) gives synchronous-rectifier ZVS.
+    pub rectifier_zvs: bool,
+}
+
+impl SwitchingLossBreakdown {
+    /// Sum of all switching loss components.
+    #[must_use]
+    pub fn total(&self) -> Power {
+        self.control_turn_on
+            + self.control_turn_off
+            + self.rectifier_turn_on
+            + self.rectifier_turn_off
+            + self.reverse_recovery
+            + self.c_oss
+    }
+}
+
+/// Steady state of a [`Converter`] with asymmetric turn-on/turn-off switching loss attribution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct AsymmetricConverterPoint {
+    /// Steady-state operating point (`point.switching` equals total asymmetric switching loss).
+    pub point: ConverterPoint,
+    /// Detailed per-edge switching loss attribution and ZVS flags.
+    pub breakdown: SwitchingLossBreakdown,
+    /// Inductor currents at `[control_close, control_open, rectifier_close, rectifier_open]`.
+    pub edge_currents: [ElectricCurrent; 4],
+}
+
+impl AsymmetricConverterPoint {
+    /// Sum of all converter losses.
+    #[must_use]
+    pub fn loss(&self) -> Power {
+        self.point.loss()
+    }
+
+    /// Delivered power over input power.
+    #[must_use]
+    pub fn efficiency(&self) -> Dimensionless {
+        self.point.efficiency()
+    }
+}
+
 /// Resistance of a body diode.
 const BODY: f64 = 10e-3;
 /// Accepted error of the load current, relative to itself or, with a synchronous transistor, to
@@ -213,25 +373,52 @@ impl Converter {
     /// ```
     pub fn steady(&self) -> Result<ConverterPoint, ConverterError> {
         self.check()?;
+        let edges = SwitchingEdges::symmetric(self.edge)?;
+        self.solve_steady(&edges).map(|p| p.point)
+    }
+
+    /// Find the steady state with separate turn-on/turn-off switching edges, reverse recovery,
+    /// and capacitive switching loss attribution.
+    ///
+    /// Unlike [`Self::steady`], this method ignores `self.edge` and validates `edges` directly.
+    /// When `edges` equals `SwitchingEdges::symmetric(self.edge)`, the returned `point` is
+    /// bit-for-bit identical to [`Self::steady`].
+    pub fn steady_asymmetric(
+        &self,
+        edges: &SwitchingEdges,
+    ) -> Result<AsymmetricConverterPoint, ConverterError> {
+        self.check_common()?;
+        edges.validate()?;
+        self.solve_steady(edges)
+    }
+
+    fn solve_steady(
+        &self,
+        edges: &SwitchingEdges,
+    ) -> Result<AsymmetricConverterPoint, ConverterError> {
         let first = self.guess().ok_or(ConverterError::Duty)?;
         let moved = self.load.max(self.circulating(first));
         let constant = self.output * self.capacitance / moved * self.frequency;
         // The states are the inductor current and, if it moves, the output voltage.
         if constant.into_base() > SLOW {
-            return self.search::<1>(first);
+            return self.search::<1>(first, edges);
         }
-        match self.search::<2>(first) {
+        match self.search::<2>(first, edges) {
             // Long dead times move the duty cycle far from the first one. With a constant output
             // the search is safe, and its duty cycle is close.
             Err(ConverterError::Circuit(_)) => {
-                let held = self.search::<1>(first)?;
-                self.search::<2>(held.duty.into_base())
+                let held = self.search::<1>(first, edges)?;
+                self.search::<2>(held.point.duty.into_base(), edges)
             }
             found => found,
         }
     }
 
-    fn search<const STATES: usize>(&self, first: f64) -> Result<ConverterPoint, ConverterError> {
+    fn search<const STATES: usize>(
+        &self,
+        first: f64,
+        edges: &SwitchingEdges,
+    ) -> Result<AsymmetricConverterPoint, ConverterError> {
         let held = STATES == 1;
         let (net, parts) = self.netlist(held)?;
         let circuit = net.prepare::<STATES>()?;
@@ -254,7 +441,7 @@ impl Converter {
         for _ in 0..TRIALS {
             let (excess, orbit) = trial(duty)?;
             if excess.abs() <= close {
-                return self.point(duty, &orbit, &parts);
+                return self.point(duty, &orbit, &parts, edges);
             }
             let side = usize::from(excess > 0.);
             // Of an end that stays twice only half of its excess counts, so that the straight
@@ -282,6 +469,14 @@ impl Converter {
     }
 
     fn check(&self) -> Result<(), ConverterError> {
+        let edge = self.edge.into_base();
+        if !(edge.is_finite() && edge >= 0.) {
+            return Err(ConverterError::Input);
+        }
+        self.check_common()
+    }
+
+    fn check_common(&self) -> Result<(), ConverterError> {
         let positive = |v: f64| v.is_finite() && v > 0.;
         let not_negative = |v: f64| v.is_finite() && v >= 0.;
         let [input, output] = [self.input, self.output].map(ElectricPotential::into_base);
@@ -301,7 +496,6 @@ impl Converter {
         ];
         let other = [
             self.control.gate.into_base(),
-            self.edge.into_base(),
             self.drive.into_base(),
             self.quiescent.into_base(),
         ];
@@ -540,7 +734,8 @@ impl Converter {
         duty: f64,
         orbit: &Orbit<'_, STATES>,
         parts: &Parts,
-    ) -> Result<ConverterPoint, ConverterError> {
+        edges: &SwitchingEdges,
+    ) -> Result<AsymmetricConverterPoint, ConverterError> {
         let mut ends = [f64::INFINITY, f64::NEG_INFINITY];
         // Currents where the control switch closes and opens, and where the second one does.
         let period = self.frequency.into_base().recip();
@@ -563,26 +758,104 @@ impl Converter {
                 }
             }
         }
-        // A positive current costs an edge of the control switch. One that flows back turns the
-        // node over when the second transistor opens, and falls to it when that closes.
         let [close, open, second_closes, second_opens] = currents;
-        let closing = if second_opens < 0. {
-            -second_opens
-        } else {
-            close.max(0.)
-        };
-        let opening = if open > 0. {
-            open
-        } else {
-            (-second_closes).max(0.)
-        };
-        let [closing, opening] = [closing, opening].map(ElectricCurrent::from_base);
         let swing = match self.topology {
             Topology::Buck => self.input,
             Topology::Boost => self.output,
         };
-        let energy: Energy =
-            swing * (closing + opening) * self.edge * Dimensionless::from_base(0.5);
+        let half = Dimensionless::from_base(0.5);
+
+        // 1. Control-on / rectifier-off commutation edge.
+        let (e_ctrl_on, e_rect_off, e_rr_rect, e_coss, control_zvs) = if second_opens < 0. {
+            // Forced-CCM negative valley current: synchronous rectifier turns off hard and the
+            // reverse current commutates the node for zero-voltage control turn-on (no Q_rr).
+            let i_rev = ElectricCurrent::from_base(-second_opens);
+            (
+                Energy::default(),
+                swing * i_rev * edges.rectifier_turn_off * half,
+                Energy::default(),
+                Energy::default(),
+                true,
+            )
+        } else if close > 0. {
+            // Hard CCM turn-on of the control switch against conducting rectifier diode.
+            let i_pos = ElectricCurrent::from_base(close);
+            (
+                swing * i_pos * edges.control_turn_on * half,
+                Energy::default(),
+                swing * edges.rectifier_q_rr,
+                edges.c_oss_energy,
+                false,
+            )
+        } else {
+            // DCM / ZCS control turn-on: zero overlap current and no diode reverse recovery.
+            (
+                Energy::default(),
+                Energy::default(),
+                Energy::default(),
+                edges.c_oss_energy,
+                false,
+            )
+        };
+
+        // 2. Control-off / rectifier-on commutation edge.
+        let (e_ctrl_off, e_rect_on, e_rr_ctrl, rectifier_zvs) = if open > 0. {
+            // Positive peak current: hard control turn-off, ZVS for synchronous rectifier.
+            let i_pos = ElectricCurrent::from_base(open);
+            (
+                swing * i_pos * edges.control_turn_off * half,
+                Energy::default(),
+                Energy::default(),
+                true,
+            )
+        } else if second_closes < 0. {
+            // Negative current at rectifier closing: hard rectifier turn-on + control body Q_rr.
+            let i_rev = ElectricCurrent::from_base(-second_closes);
+            (
+                Energy::default(),
+                swing * i_rev * edges.rectifier_turn_on * half,
+                swing * edges.control_q_rr,
+                false,
+            )
+        } else {
+            (
+                Energy::default(),
+                Energy::default(),
+                Energy::default(),
+                false,
+            )
+        };
+
+        let breakdown = SwitchingLossBreakdown {
+            control_turn_on: e_ctrl_on * self.frequency,
+            control_turn_off: e_ctrl_off * self.frequency,
+            rectifier_turn_on: e_rect_on * self.frequency,
+            rectifier_turn_off: e_rect_off * self.frequency,
+            reverse_recovery: (e_rr_rect + e_rr_ctrl) * self.frequency,
+            c_oss: e_coss * self.frequency,
+            control_zvs,
+            rectifier_zvs,
+        };
+
+        // Preserve bit-for-bit equality with `Converter::steady` in the symmetric lossless limit.
+        let switching = if edges.is_symmetric_lossless() {
+            let closing = if second_opens < 0. {
+                -second_opens
+            } else {
+                close.max(0.)
+            };
+            let opening = if open > 0. {
+                open
+            } else {
+                (-second_closes).max(0.)
+            };
+            let [closing, opening] = [closing, opening].map(ElectricCurrent::from_base);
+            let energy: Energy = swing * (closing + opening) * edges.control_turn_on * half;
+            energy * self.frequency
+        } else {
+            breakdown.total()
+        };
+
         let mut gate = self.control.gate;
         if let Rectifier::Synchronous { switch, .. } = self.rectifier {
             gate += switch.gate;
@@ -591,16 +864,21 @@ impl Converter {
         for part in parts.rectifier.into_iter().flatten() {
             rectifier += orbit.power(part)?;
         }
-        Ok(ConverterPoint {
+        let point = ConverterPoint {
             duty: Dimensionless::from_base(duty),
             inductor: ends.map(ElectricCurrent::from_base),
             delivered: orbit.power(parts.load)?,
             control: orbit.power(parts.control)?,
             rectifier,
             winding: orbit.power(parts.winding)?,
-            switching: energy * self.frequency,
+            switching,
             gates: gate * self.drive * self.frequency,
             quiescent: self.input * self.quiescent,
+        };
+        Ok(AsymmetricConverterPoint {
+            point,
+            breakdown,
+            edge_currents: currents.map(ElectricCurrent::from_base),
         })
     }
 }

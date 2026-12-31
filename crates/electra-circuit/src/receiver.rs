@@ -16,7 +16,7 @@
 //!    `B`-bit signed grid `[-2^(B-1), 2^(B-1) - 1]` with step `Δ = R / 2^(B-1)` (or passes through
 //!    unquantized when [`AdcResolution::Unquantized`] is selected).
 
-use crate::{Dimensionless, ElectricPotential, Frequency, Instant};
+use crate::{Dimensionless, ElectricPotential, Frequency, Instant, Time};
 use aequitas::systems::si::constants::BOLTZMANN_CONSTANT;
 use aequitas::systems::si::quantities::{
     AcousticImpedance, Area, Pressure, PressureNoisePsd, ThermodynamicTemperature,
@@ -298,6 +298,71 @@ impl BlankingWindow {
     #[must_use]
     pub fn contains(self, t: Instant) -> bool {
         t >= self.start && t < self.end
+    }
+
+    /// Length `end - start` of this blanking interval (non-negative).
+    #[must_use]
+    pub fn duration(self) -> Time {
+        self.end.into_time() - self.start.into_time()
+    }
+
+    /// True when the half-open intervals `[self.start, self.end)` and
+    /// `[other.start, other.end)` share a non-empty subinterval.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start < self.end
+            && other.start < other.end
+            && self.start < other.end
+            && other.start < self.end
+    }
+
+    /// True when the half-open interval `[start, end)` is completely contained in
+    /// `[self.start, self.end)` (`start <= end` and both endpoints finite).
+    #[must_use]
+    pub fn contains_interval(self, start: Instant, end: Instant) -> bool {
+        let s = start.into_time().into_base();
+        let e = end.into_time().into_base();
+        s.is_finite() && e.is_finite() && s <= e && start >= self.start && end <= self.end
+    }
+
+    /// Total duration within `[start, end)` that is **not** covered by the union of
+    /// `windows`.
+    ///
+    /// Returns zero when `end <= start` or either endpoint is non-finite. Overlapping,
+    /// unsorted, and adjacent blanking windows are merged before computing the uncovered
+    /// remainder.
+    #[must_use]
+    pub fn uncovered_duration(windows: &[Self], start: Instant, end: Instant) -> Time {
+        let s = start.into_time().into_base();
+        let e = end.into_time().into_base();
+        if !s.is_finite() || !e.is_finite() || e <= s {
+            return Time::default();
+        }
+        let mut clipped: Vec<(f64, f64)> = windows
+            .iter()
+            .filter_map(|w| {
+                let lo = w.start.into_time().into_base().max(s);
+                let hi = w.end.into_time().into_base().min(e);
+                (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
+            })
+            .collect();
+        if clipped.is_empty() {
+            return Time::from_base(e - s);
+        }
+        clipped.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut covered = 0.0;
+        let (mut cur_lo, mut cur_hi) = clipped[0];
+        for &(lo, hi) in &clipped[1..] {
+            if lo <= cur_hi {
+                cur_hi = cur_hi.max(hi);
+            } else {
+                covered += cur_hi - cur_lo;
+                cur_lo = lo;
+                cur_hi = hi;
+            }
+        }
+        covered += cur_hi - cur_lo;
+        Time::from_base(((e - s) - covered).max(0.0))
     }
 }
 

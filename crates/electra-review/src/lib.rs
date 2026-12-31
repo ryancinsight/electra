@@ -37,7 +37,11 @@ mod switching;
 pub use assumption::{Input, review_inputs};
 pub use board::{BoardReviewSubject, review_board};
 pub use mask::review_mask;
-pub use switching::{OperatingPoint, SwitchingSubject, review_supply_range, review_switching};
+pub use switching::{
+    BlankingCheck, CommandLinkCheck, DeadTimeLossCheck, OperatingPoint, SenseDelayCheck,
+    SwitchingSubject, SwitchingTimingSubject, review_supply_range, review_switching,
+    review_switching_timing,
+};
 
 pub use conditions::{
     Acceptance, Conditions, ConditionsError, NetConditions, PartConditions, Profile,

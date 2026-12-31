@@ -5,11 +5,16 @@
 //! [`qualify`](electra_circuit::transient::circuit::qualify) and states what does not hold. A
 //! check that nobody has run is a finding as well, with the verdict [`Verdict::Open`].
 use crate::{Basis, Evidence, Finding, Level, Measure, Report, Verdict};
-use electra_circuit::ElectricCurrent;
+use aequitas::systems::si::quantities::Power;
+use electra_circuit::receiver::BlankingWindow;
 use electra_circuit::transient::circuit::{
     Element, Inductor, Node, Switch, SwitchedNetlist,
-    qualify::{Closing, Device, Fault, GateDriver, Report as Campaign, Timeline, Wiring},
+    qualify::{
+        Closing, CommandLink, CurrentSense, DeadTimeBudget, Device, DriverTiming, Fault,
+        GateDriver, LeadTimeBudget, Reference, Refused, Report as Campaign, Timeline, Wiring,
+    },
 };
+use electra_circuit::{ElectricCurrent, ElectricPotential, Frequency, Inductance, Instant, Time};
 
 /// A switched circuit with what is known about it.
 #[derive(Clone, Copy)]
@@ -119,6 +124,14 @@ fn shorts(subject: &SwitchingSubject<'_>, out: &mut Vec<Finding>) {
         ));
         return;
     };
+    if !driver.is_valid() {
+        out.push(say(
+            finding("edge-margin", Level::Error, Verdict::Found, Vec::new()),
+            "Gate driver timing parameters are invalid (negative or non-finite mismatch/pulse).",
+            "Provide finite, non-negative driver mismatch and minimum pulse width from the data \
+             sheet so shoot-through cannot be masked.",
+        ));
+    }
     for gap in subject.gates.tight(&shorts, &driver) {
         let closed = &gap.short.closed;
         let parts = names(closed);
@@ -605,3 +618,1223 @@ pub fn review_supply_range(
         ..Report::default()
     }
 }
+
+/// Command-interface timing, CMTI, and lead-time check input for one control node.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct CommandLinkCheck<'a> {
+    /// Name of the interface or switch.
+    pub name: &'a str,
+    /// Control interface specification.
+    pub link: CommandLink,
+    /// Reference node trace from [`SwitchedCircuit::references`], if simulated.
+    pub reference: Option<&'a Reference>,
+    /// Optional propagation lead-time budget required ahead of switching.
+    pub lead_budget: Option<LeadTimeBudget>,
+}
+
+impl<'a> CommandLinkCheck<'a> {
+    /// Construct a command-link check for `name` with specification `link`.
+    #[must_use]
+    pub const fn new(name: &'a str, link: CommandLink) -> Self {
+        Self {
+            name,
+            link,
+            reference: None,
+            lead_budget: None,
+        }
+    }
+
+    /// Attach a simulated [`Reference`] path.
+    #[must_use]
+    pub const fn with_reference(mut self, reference: &'a Reference) -> Self {
+        self.reference = Some(reference);
+        self
+    }
+
+    /// Attach a [`LeadTimeBudget`] to verify quiet-window command lead headroom.
+    #[must_use]
+    pub const fn with_lead_budget(mut self, lead_budget: LeadTimeBudget) -> Self {
+        self.lead_budget = Some(lead_budget);
+        self
+    }
+}
+
+/// Transmit pulse and receiver blanking coordination check.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct BlankingCheck<'a> {
+    /// Name of the transmit channel or switch.
+    pub name: &'a str,
+    /// Active transmit intervals `[start, end]`.
+    pub tx_windows: &'a [(Instant, Instant)],
+    /// Post-transmit ringdown guard appended to every TX window (`>= 0`).
+    pub ringdown_guard: Time,
+    /// Receiver blanking windows covering transmit and ringdown.
+    pub blanking_windows: &'a [BlankingWindow],
+}
+
+impl<'a> BlankingCheck<'a> {
+    /// Construct a transmit/blanking coordination check.
+    #[must_use]
+    pub const fn new(
+        name: &'a str,
+        tx_windows: &'a [(Instant, Instant)],
+        ringdown_guard: Time,
+        blanking_windows: &'a [BlankingWindow],
+    ) -> Self {
+        Self {
+            name,
+            tx_windows,
+            ringdown_guard,
+            blanking_windows,
+        }
+    }
+}
+
+/// Current-sense overcurrent trip, false-trip, blanking, and phase-lag check.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct SenseDelayCheck<'a> {
+    /// Name of the sensed switch or channel.
+    pub name: &'a str,
+    /// Current-sense path specification.
+    pub sense: CurrentSense,
+    /// Overcurrent comparator trip threshold.
+    pub trip_threshold: ElectricCurrent,
+    /// Peak current rating of the protected switch or inductor.
+    pub peak_rating: ElectricCurrent,
+    /// Maximum nominal operating peak current (for false-trip check).
+    pub nominal_peak: ElectricCurrent,
+    /// Voltage across the inductor during on-time (sets `di/dt = across / coil`).
+    pub across: ElectricPotential,
+    /// Sensed inductance.
+    pub coil: Inductance,
+    /// Optional leading-edge blanking (LEB) time.
+    pub leb: Option<Time>,
+    /// Optional minimum switch on-time paired with `leb`.
+    pub min_on_time: Option<Time>,
+    /// Optional control-loop crossover frequency `f_c` for sense phase-lag check.
+    pub crossover_frequency: Option<Frequency>,
+    /// Maximum acceptable sense phase lag at `f_c` in degrees (defaults to `10.0°`).
+    pub max_phase_lag_deg: Option<f64>,
+}
+
+impl<'a> SenseDelayCheck<'a> {
+    /// Construct a current-sense protection check.
+    #[must_use]
+    pub const fn new(
+        name: &'a str,
+        sense: CurrentSense,
+        trip_threshold: ElectricCurrent,
+        peak_rating: ElectricCurrent,
+        nominal_peak: ElectricCurrent,
+        across: ElectricPotential,
+        coil: Inductance,
+    ) -> Self {
+        Self {
+            name,
+            sense,
+            trip_threshold,
+            peak_rating,
+            nominal_peak,
+            across,
+            coil,
+            leb: None,
+            min_on_time: None,
+            crossover_frequency: None,
+            max_phase_lag_deg: None,
+        }
+    }
+
+    /// Attach leading-edge blanking time and minimum switch on-time for LEB collision checking.
+    #[must_use]
+    pub const fn with_leb(mut self, leb: Time, min_on_time: Time) -> Self {
+        self.leb = Some(leb);
+        self.min_on_time = Some(min_on_time);
+        self
+    }
+
+    /// Attach control-loop crossover frequency and optional phase-lag limit in degrees.
+    #[must_use]
+    pub const fn with_crossover(
+        mut self,
+        crossover_frequency: Frequency,
+        max_phase_lag_deg: Option<f64>,
+    ) -> Self {
+        self.crossover_frequency = Some(crossover_frequency);
+        self.max_phase_lag_deg = max_phase_lag_deg;
+        self
+    }
+}
+
+/// ZVS completion and body-diode conduction loss check for one dead-time transition.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct DeadTimeLossCheck<'a> {
+    /// Name of the switching leg or transition.
+    pub name: &'a str,
+    /// Commanded dead time.
+    pub commanded_dead_time: Time,
+    /// Dead-time and ZVS transition budget.
+    pub budget: DeadTimeBudget,
+    /// Switching frequency.
+    pub switching_frequency: Frequency,
+    /// Body-diode forward voltage drop.
+    pub body_diode_drop: ElectricPotential,
+    /// Commutating inductor current during dead time.
+    pub commutating_current: ElectricCurrent,
+    /// Optional body-diode conduction loss limit for this transition.
+    pub max_body_diode_loss: Option<Power>,
+}
+
+impl<'a> DeadTimeLossCheck<'a> {
+    /// Construct a dead-time ZVS / body-diode loss check.
+    #[must_use]
+    pub const fn new(
+        name: &'a str,
+        commanded_dead_time: Time,
+        budget: DeadTimeBudget,
+        switching_frequency: Frequency,
+        body_diode_drop: ElectricPotential,
+        commutating_current: ElectricCurrent,
+    ) -> Self {
+        Self {
+            name,
+            commanded_dead_time,
+            budget,
+            switching_frequency,
+            body_diode_drop,
+            commutating_current,
+            max_body_diode_loss: None,
+        }
+    }
+
+    /// Set the maximum acceptable body-diode conduction loss for this transition.
+    #[must_use]
+    pub const fn with_max_loss(mut self, max_loss: Power) -> Self {
+        self.max_body_diode_loss = Some(max_loss);
+        self
+    }
+}
+
+/// Extended switching-timing subject for [`review_switching_timing`].
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct SwitchingTimingSubject<'a> {
+    /// Base switching subject (netlist, timeline, switch naming, wiring, interlock, closings).
+    pub base: SwitchingSubject<'a>,
+    /// Optional per-switch asymmetric [`DriverTiming`] lookup.
+    pub driver_timing: Option<&'a dyn Fn(Switch) -> DriverTiming>,
+    /// Optional per-switch end-to-end [`LeadTimeBudget`] lookup (overrides `driver_timing` for
+    /// dead-time bounds when present).
+    pub lead_budgets: Option<&'a dyn Fn(Switch) -> LeadTimeBudget>,
+    /// Whether `base.gates` has already been pre-compensated by midpoint lead times.
+    pub precompensated: bool,
+    /// Minimum required asymmetric dead-time margin (`>= 0`).
+    pub min_dead_margin: Time,
+    /// Optional digital PWM / timer quantization step for `quantization-closing-drift`.
+    pub timer_step: Option<Time>,
+    /// ZVS and body-diode conduction loss checks.
+    pub dead_time_losses: &'a [DeadTimeLossCheck<'a>],
+    /// Command-interface voltage, window, CMTI, and lead-time checks.
+    pub command_links: &'a [CommandLinkCheck<'a>],
+    /// Transmit/receive blanking coordination checks.
+    pub blanking: &'a [BlankingCheck<'a>],
+    /// Current-sense trip overshoot, false trip, LEB, and phase-lag checks.
+    pub sense_delays: &'a [SenseDelayCheck<'a>],
+}
+
+impl<'a> SwitchingTimingSubject<'a> {
+    /// Wrap a [`SwitchingSubject`] with empty optional timing checks.
+    #[must_use]
+    pub fn new(base: SwitchingSubject<'a>) -> Self {
+        Self {
+            base,
+            driver_timing: None,
+            lead_budgets: None,
+            precompensated: false,
+            min_dead_margin: Time::default(),
+            timer_step: None,
+            dead_time_losses: &[],
+            command_links: &[],
+            blanking: &[],
+            sense_delays: &[],
+        }
+    }
+
+    /// Supply per-switch asymmetric [`DriverTiming`].
+    #[must_use]
+    pub fn with_driver_timing(mut self, driver_timing: &'a dyn Fn(Switch) -> DriverTiming) -> Self {
+        self.driver_timing = Some(driver_timing);
+        self
+    }
+
+    /// Supply per-switch end-to-end [`LeadTimeBudget`].
+    #[must_use]
+    pub fn with_lead_budgets(mut self, lead_budgets: &'a dyn Fn(Switch) -> LeadTimeBudget) -> Self {
+        self.lead_budgets = Some(lead_budgets);
+        self
+    }
+
+    /// Mark whether `base.gates` is already lead-time pre-compensated.
+    #[must_use]
+    pub const fn with_precompensated(mut self, precompensated: bool) -> Self {
+        self.precompensated = precompensated;
+        self
+    }
+
+    /// Set the minimum required asymmetric dead-time margin.
+    #[must_use]
+    pub const fn with_min_dead_margin(mut self, min_dead_margin: Time) -> Self {
+        self.min_dead_margin = min_dead_margin;
+        self
+    }
+
+    /// Set the digital timer quantization step.
+    #[must_use]
+    pub const fn with_timer_step(mut self, step: Time) -> Self {
+        self.timer_step = Some(step);
+        self
+    }
+
+    /// Attach ZVS / body-diode loss checks.
+    #[must_use]
+    pub const fn with_dead_time_losses(mut self, checks: &'a [DeadTimeLossCheck<'a>]) -> Self {
+        self.dead_time_losses = checks;
+        self
+    }
+
+    /// Attach command-link / CMTI / lead-time checks.
+    #[must_use]
+    pub const fn with_command_links(mut self, checks: &'a [CommandLinkCheck<'a>]) -> Self {
+        self.command_links = checks;
+        self
+    }
+
+    /// Attach transmit/blanking coordination checks.
+    #[must_use]
+    pub const fn with_blanking(mut self, checks: &'a [BlankingCheck<'a>]) -> Self {
+        self.blanking = checks;
+        self
+    }
+
+    /// Attach current-sense delay / trip / LEB / phase-lag checks.
+    #[must_use]
+    pub const fn with_sense_delays(mut self, checks: &'a [SenseDelayCheck<'a>]) -> Self {
+        self.sense_delays = checks;
+        self
+    }
+}
+
+/// Relative switching-frequency drift threshold (`0.01%`) above which timer quantization is
+/// flagged by `quantization-closing-drift`.
+const MAX_FREQ_DRIFT: f64 = 1e-4;
+
+/// Review switching timing issues beyond nominal symmetric dead time:
+///
+/// 1. `asymmetric-dead-time` — directional turn-on/turn-off shoot-through margins
+/// 2. `dead-time-loss` — ZVS misses and excessive dead-time body-diode conduction loss
+/// 3. `command-link` — voltage withstand, quiet window, CMTI slew-rate violations (even when
+///    a quiet window exists), and command lead-time deficits
+/// 4. `pulse-blanking-collision` — directional brief pulses/pauses and uncovered TX/ringdown
+///    intervals outside receiver blanking windows
+/// 5. `quantization-closing-drift` — timer quantization pulse collapse, quantized gap
+///    violations, periodic frequency drift (`> 1e-4`), and closing-span resolution loss
+/// 6. `sense-delay-trip` — overcurrent trip rating overshoot (`worst_case_trip`), false trip
+///    at nominal peak (`worst_case_readout`), LEB collision, and sense phase lag at `f_c`
+#[must_use]
+pub fn review_switching_timing(subject: &SwitchingTimingSubject<'_>) -> Report {
+    let mut findings = Vec::new();
+    asymmetric_dead_time(subject, &mut findings);
+    dead_time_loss(subject, &mut findings);
+    command_link_checks(subject, &mut findings);
+    pulse_blanking_checks(subject, &mut findings);
+    quantization_closing_drift(subject, &mut findings);
+    sense_delay_checks(subject, &mut findings);
+    debug_assert!(findings.iter().all(Finding::honest));
+    Report {
+        findings,
+        parts: subject.base.devices.len(),
+        ..Report::default()
+    }
+}
+
+fn shift_for_switch(
+    subject: &SwitchingTimingSubject<'_>,
+    sw: Switch,
+) -> Option<electra_circuit::transient::circuit::qualify::EdgeWindowShift> {
+    if let Some(budgets) = subject.lead_budgets {
+        let b = budgets(sw);
+        if b.validate().is_err() {
+            return None;
+        }
+        return Some(if subject.precompensated {
+            b.precompensated_uncertainty()
+        } else {
+            b.command_conduction_bounds()
+        });
+    }
+    if let Some(drivers) = subject.driver_timing {
+        let d = drivers(sw);
+        let b = LeadTimeBudget::from_driver(&d).ok()?;
+        return Some(if subject.precompensated {
+            b.precompensated_uncertainty()
+        } else {
+            b.command_conduction_bounds()
+        });
+    }
+    None
+}
+
+fn asymmetric_dead_time(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
+    let shorts = subject.base.net.shorts(&subject.base.wiring);
+    if subject.lead_budgets.is_none() && subject.driver_timing.is_none() {
+        if let Some(drv) = subject.base.driver
+            && !drv.is_valid()
+        {
+            out.push(say(
+                finding(
+                    "asymmetric-dead-time",
+                    Level::Error,
+                    Verdict::Found,
+                    Vec::new(),
+                ),
+                "Gate driver parameters are invalid (negative or non-finite mismatch/pulse).",
+                "Provide valid non-negative driver timing or asymmetric DriverTiming corners.",
+            ));
+            return;
+        }
+        out.push(say(
+            finding(
+                "asymmetric-dead-time",
+                Level::Warning,
+                Verdict::Open,
+                Vec::new(),
+            ),
+            "Asymmetric turn-on/turn-off driver or switch timing is not provided.",
+            "Supply `DriverTiming` or `LeadTimeBudget` per switch to verify directional \
+             shoot-through margins.",
+        ));
+        return;
+    }
+
+    let gaps = subject.base.gates.tight_asymmetric_within(
+        &shorts,
+        |sw| {
+            shift_for_switch(subject, sw).unwrap_or(
+                electra_circuit::transient::circuit::qualify::EdgeWindowShift {
+                    on_shift: Time::from_base(f64::NAN),
+                    off_shift: Time::from_base(f64::NAN),
+                },
+            )
+        },
+        subject.min_dead_margin,
+    );
+    let Ok(gaps) = gaps else {
+        out.push(say(
+            finding(
+                "asymmetric-dead-time",
+                Level::Error,
+                Verdict::Found,
+                Vec::new(),
+            ),
+            "Asymmetric timing inputs or dead-time margin are invalid (negative or non-finite).",
+            "Check `LeadTimeBudget`, `DriverTiming`, and `min_dead_margin` for finite valid bounds.",
+        ));
+        return;
+    };
+    let locked = |set: &[Switch]| {
+        let inside = |lock: &Vec<Switch>| lock.len() > 1 && lock.iter().all(|s| set.contains(s));
+        subject.base.interlock.iter().any(inside)
+    };
+    for gap in gaps {
+        let parts: Vec<String> = gap
+            .short
+            .closed
+            .iter()
+            .map(|s| (subject.base.name)(*s))
+            .collect();
+        let level = if locked(&gap.short.closed) && gap.effective_gap.into_base() > 0. {
+            Level::Warning
+        } else {
+            Level::Error
+        };
+        let msg = if gap.effective_gap.into_base() <= 0. {
+            format!(
+                "Asymmetric turn-on/turn-off delays can overlap {} (shoot-through).",
+                parts.join(", ")
+            )
+        } else {
+            format!(
+                "Asymmetric dead-time margin for {} is below the required minimum.",
+                parts.join(", ")
+            )
+        };
+        out.push(
+            say(
+                finding("asymmetric-dead-time", level, Verdict::Found, parts),
+                msg,
+                "Increase dead time, pre-compensate asymmetric turn-off lead time, or reduce \
+                 turn-off gate resistance.",
+            )
+            .because("nominal gap", gap.nominal_gap, Basis::Calculated)
+            .because(
+                "effective worst-case gap",
+                gap.effective_gap,
+                Basis::Calculated,
+            )
+            .because(
+                "voltage between the levels",
+                gap.short.voltage,
+                Basis::Calculated,
+            ),
+        );
+    }
+}
+
+fn dead_time_loss(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
+    for check in subject.dead_time_losses {
+        let t_eff = check.budget.effective_dead_time(check.commanded_dead_time);
+        if let Some(zvs) = check.budget.zvs {
+            if !zvs.achieved {
+                out.push(
+                    say(
+                        finding(
+                            "dead-time-loss",
+                            Level::Warning,
+                            Verdict::Found,
+                            vec![check.name.to_owned()],
+                        ),
+                        format!(
+                            "{} does not have enough commutating energy to achieve ZVS.",
+                            check.name
+                        ),
+                        "Increase commutating current/inductance or reduce switched-node C_oss.",
+                    )
+                    .because("peak reached voltage", zvs.v_peak, Basis::Calculated)
+                    .because(
+                        "residual hard-switched voltage",
+                        zvs.residual_voltage,
+                        Basis::Calculated,
+                    ),
+                );
+            } else if let Some(t_zvs) = zvs.t_zvs {
+                if t_eff < t_zvs {
+                    out.push(
+                        say(
+                            finding(
+                                "dead-time-loss",
+                                Level::Warning,
+                                Verdict::Found,
+                                vec![check.name.to_owned()],
+                            ),
+                            format!(
+                                "Dead time on {} is shorter than the ZVS transition time.",
+                                check.name
+                            ),
+                            "Extend commanded dead time to at least `t_dead_opt` so the node \
+                             finishes swinging before turn-on.",
+                        )
+                        .because("effective dead time", t_eff, Basis::Calculated)
+                        .because("required ZVS time", t_zvs, Basis::Calculated)
+                        .because(
+                            "recommended optimal dead time",
+                            check.budget.t_dead_opt,
+                            Basis::Calculated,
+                        ),
+                    );
+                } else if let Some(t_max) = zvs.t_zvs_max
+                    && t_eff > t_max
+                {
+                    out.push(
+                        say(
+                            finding(
+                                "dead-time-loss",
+                                Level::Warning,
+                                Verdict::Found,
+                                vec![check.name.to_owned()],
+                            ),
+                            format!(
+                                "Dead time on {} exceeds `t_zvs_max`; resonant current reverses \
+                                 and loses ZVS.",
+                                check.name
+                            ),
+                            "Shorten dead time toward `t_dead_opt` before inductor current \
+                             reverses.",
+                        )
+                        .because("effective dead time", t_eff, Basis::Calculated)
+                        .because("maximum ZVS dead time", t_max, Basis::Calculated)
+                        .because(
+                            "recommended optimal dead time",
+                            check.budget.t_dead_opt,
+                            Basis::Calculated,
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(limit) = check.max_body_diode_loss {
+            match check.budget.body_diode_loss(
+                check.commanded_dead_time,
+                check.body_diode_drop,
+                check.commutating_current,
+                check.switching_frequency,
+            ) {
+                Ok(loss) if loss > limit => {
+                    out.push(
+                        say(
+                            finding(
+                                "dead-time-loss",
+                                Level::Warning,
+                                Verdict::Found,
+                                vec![check.name.to_owned()],
+                            ),
+                            format!(
+                                "Excess dead time on {} causes body-diode conduction loss above \
+                                 budget.",
+                                check.name
+                            ),
+                            "Tighten dead time toward `t_dead_opt` or use a lower-Vf anti-parallel \
+                             Schottky diode.",
+                        )
+                        .because("body-diode conduction loss", loss, Basis::Calculated)
+                        .because("loss limit", limit, Basis::Conditions)
+                        .because(
+                            "commanded dead time",
+                            check.commanded_dead_time,
+                            Basis::Conditions,
+                        )
+                        .because(
+                            "recommended optimal dead time",
+                            check.budget.t_dead_opt,
+                            Basis::Calculated,
+                        ),
+                    );
+                }
+                Err(_) => {
+                    out.push(say(
+                        finding(
+                            "dead-time-loss",
+                            Level::Error,
+                            Verdict::Found,
+                            vec![check.name.to_owned()],
+                        ),
+                        format!(
+                            "Invalid dead-time loss parameters for {} (negative or non-finite).",
+                            check.name
+                        ),
+                        "Provide finite non-negative dead time, forward drop, current, and \
+                         switching frequency.",
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+}
+
+fn command_link_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
+    for check in subject.command_links {
+        let parts = vec![check.name.to_owned()];
+        let Some(reference) = check.reference else {
+            out.push(say(
+                finding("command-link", Level::Warning, Verdict::Open, parts),
+                format!(
+                    "Reference path of command link {} has not been simulated.",
+                    check.name
+                ),
+                "Run `SwitchedCircuit::references` for this node to verify withstand voltage, \
+                 quiet window, and CMTI slew immunity.",
+            ));
+            continue;
+        };
+
+        if let Some(reason) = reference.refused {
+            let (msg, advice) = match reason {
+                Refused::Voltage => (
+                    format!(
+                        "Reference voltage of {} exceeds the command link withstand rating.",
+                        check.name
+                    ),
+                    "Use an isolator or level shifter rated above the peak reference swing.",
+                ),
+                Refused::Window => (
+                    format!(
+                        "No quiet window on {} is long enough for a command frame.",
+                        check.name
+                    ),
+                    "Shorten the command frame, speed up the link, or use an isolator that passes \
+                     at any reference level.",
+                ),
+            };
+            out.push(
+                say(
+                    finding("command-link", Level::Error, Verdict::Found, parts.clone()),
+                    msg,
+                    advice,
+                )
+                .because("longest quiet window", reference.window, Basis::Simulated)
+                .because("command frame", check.link.frame, Basis::Conditions)
+                .because(
+                    "withstand voltage",
+                    check.link.withstand,
+                    Basis::Conditions,
+                ),
+            );
+        }
+
+        // B3: Flag CMTI slew-rate violations even when a quiet window exists (`refused == None`).
+        if reference.exceeds_cmti(&check.link) {
+            let mut f = say(
+                finding("command-link", Level::Error, Verdict::Found, parts.clone()),
+                format!(
+                    "Common-mode slew rate on {} exceeds the interface CMTI rating.",
+                    check.name
+                ),
+                "Slow the switch-node dV/dt with gate resistance/snubber, or choose an isolator \
+                 with higher CMTI rating.",
+            );
+            if reference.slew_v_per_s.is_finite()
+                && check.link.slew_v_per_s.is_finite()
+                && check.link.slew_v_per_s > 0.
+            {
+                f = f.because(
+                    "peak slew relative to CMTI rating",
+                    Measure::share(reference.slew_v_per_s / check.link.slew_v_per_s),
+                    Basis::Simulated,
+                );
+            } else {
+                f.evidence.push(Evidence {
+                    what: "reference node exhibits an instantaneous voltage jump".to_owned(),
+                    value: None,
+                    basis: Basis::Simulated,
+                });
+            }
+            out.push(f);
+        }
+
+        if let Some(budget) = check.lead_budget {
+            match budget.required_command_lead(&check.link) {
+                Ok(required) if reference.window < required && reference.refused.is_none() => {
+                    out.push(
+                        say(
+                            finding("command-link", Level::Warning, Verdict::Found, parts),
+                            format!(
+                                "Quiet command window on {} does not cover frame plus worst-case \
+                                 propagation lead time.",
+                                check.name
+                            ),
+                            "Issue the command earlier in the cycle, shorten the command frame, \
+                             or reduce upstream propagation delay.",
+                        )
+                        .because("longest quiet window", reference.window, Basis::Simulated)
+                        .because("required command lead", required, Basis::Calculated)
+                        .because(
+                            "command frame",
+                            check.link.frame,
+                            Basis::Conditions,
+                        ),
+                    );
+                }
+                Err(_) => {
+                    out.push(say(
+                        finding("command-link", Level::Error, Verdict::Found, parts),
+                        format!(
+                            "Invalid lead-time budget or command frame for {}.",
+                            check.name
+                        ),
+                        "Provide finite non-negative delay corners and command frame duration.",
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+}
+
+fn pulse_blanking_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
+    if let Some(drivers) = subject.driver_timing {
+        match subject.base.gates.brief_asymmetric(drivers) {
+            Ok(briefs) => {
+                for (window, is_pulse) in briefs {
+                    let name = (subject.base.name)(window.switch);
+                    let kind = if is_pulse { "pulse" } else { "pause" };
+                    let drv = drivers(window.switch);
+                    let shrinkage = if is_pulse {
+                        drv.on_pulse_shrinkage()
+                    } else {
+                        drv.off_pause_shrinkage()
+                    };
+                    out.push(
+                        say(
+                            finding(
+                                "pulse-blanking-collision",
+                                Level::Error,
+                                Verdict::Found,
+                                vec![name.clone()],
+                            ),
+                            format!("Asymmetric driver distortion can swallow a {kind} of {name}."),
+                            "Lengthen the pulse/pause beyond `min_pulse` plus directional \
+                             shrinkage, or choose a driver with tighter PWD.",
+                        )
+                        .because(
+                            format!("length of the {kind}"),
+                            window.off - window.on,
+                            Basis::Calculated,
+                        )
+                        .because("minimum driver pulse", drv.min_pulse, Basis::Conditions)
+                        .because(
+                            "directional shrinkage",
+                            shrinkage,
+                            Basis::Calculated,
+                        ),
+                    );
+                }
+            }
+            Err(_) => {
+                out.push(say(
+                    finding(
+                        "pulse-blanking-collision",
+                        Level::Error,
+                        Verdict::Found,
+                        Vec::new(),
+                    ),
+                    "Invalid `DriverTiming` parameters prevented asymmetric pulse check.",
+                    "Ensure all driver timing fields are finite and within physical bounds.",
+                ));
+            }
+        }
+    }
+
+    for check in subject.blanking {
+        let guard = check.ringdown_guard.into_base();
+        if !(guard.is_finite() && guard >= 0.) {
+            out.push(say(
+                finding(
+                    "pulse-blanking-collision",
+                    Level::Error,
+                    Verdict::Found,
+                    vec![check.name.to_owned()],
+                ),
+                format!("Invalid ringdown guard duration for {}.", check.name),
+                "Provide a finite non-negative ringdown guard duration.",
+            ));
+            continue;
+        }
+        for &(tx_start, tx_end) in check.tx_windows {
+            let Ok(guarded_end) = Instant::new(tx_end.into_time() + check.ringdown_guard) else {
+                continue;
+            };
+            let uncovered =
+                BlankingWindow::uncovered_duration(check.blanking_windows, tx_start, guarded_end);
+            if uncovered.into_base() > 0. {
+                out.push(
+                    say(
+                        finding(
+                            "pulse-blanking-collision",
+                            Level::Error,
+                            Verdict::Found,
+                            vec![check.name.to_owned()],
+                        ),
+                        format!(
+                            "Receiver blanking does not cover transmit pulse and ringdown guard \
+                             of {}.",
+                            check.name
+                        ),
+                        "Extend or realign the receiver blanking window to cover the full TX \
+                         window plus ringdown guard.",
+                    )
+                    .because(
+                        "uncovered TX/ringdown duration",
+                        uncovered,
+                        Basis::Calculated,
+                    )
+                    .because("ringdown guard", check.ringdown_guard, Basis::Conditions)
+                    .because(
+                        "transmit duration",
+                        tx_end.into_time() - tx_start.into_time(),
+                        Basis::Conditions,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn quantization_closing_drift(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
+    let Some(step) = subject.timer_step else {
+        return;
+    };
+    let step_s = step.into_base();
+    if !(step_s.is_finite() && step_s > 0.) {
+        out.push(say(
+            finding(
+                "quantization-closing-drift",
+                Level::Error,
+                Verdict::Found,
+                Vec::new(),
+            ),
+            "Digital timer quantization step must be finite and positive.",
+            "Specify a positive timer resolution step.",
+        ));
+        return;
+    }
+
+    let shorts = subject.base.net.shorts(&subject.base.wiring);
+    match subject.base.gates.rounded(step) {
+        Err(_) => {
+            out.push(
+                say(
+                    finding(
+                        "quantization-closing-drift",
+                        Level::Error,
+                        Verdict::Found,
+                        Vec::new(),
+                    ),
+                    "Timer quantization collapses a pulse or merges adjacent switching windows.",
+                    "Use a finer timer step or widen short pulses and pauses.",
+                )
+                .because("timer step", step, Basis::Conditions),
+            );
+        }
+        Ok(quantized) => {
+            // Check quantized gaps.
+            if subject.lead_budgets.is_some() || subject.driver_timing.is_some() {
+                if let Ok(gaps) = quantized.tight_asymmetric_within(
+                    &shorts,
+                    |sw| shift_for_switch(subject, sw).unwrap_or_default(),
+                    subject.min_dead_margin,
+                ) {
+                    for gap in gaps {
+                        let parts: Vec<String> = gap
+                            .short
+                            .closed
+                            .iter()
+                            .map(|s| (subject.base.name)(*s))
+                            .collect();
+                        let level = if gap.effective_gap.into_base() <= 0. {
+                            Level::Error
+                        } else {
+                            Level::Warning
+                        };
+                        out.push(
+                            say(
+                                finding(
+                                    "quantization-closing-drift",
+                                    level,
+                                    Verdict::Found,
+                                    parts.clone(),
+                                ),
+                                format!(
+                                    "Timer quantization erodes dead-time margin for {}.",
+                                    parts.join(", ")
+                                ),
+                                "Increase commanded dead time by at least one timer tick or use a \
+                                 higher-resolution PWM timer.",
+                            )
+                            .because("timer step", step, Basis::Conditions)
+                            .because(
+                                "quantized effective gap",
+                                gap.effective_gap,
+                                Basis::Calculated,
+                            ),
+                        );
+                    }
+                }
+            } else if let Some(driver) = subject.base.driver {
+                for gap in quantized.tight(&shorts, &driver) {
+                    let parts: Vec<String> = gap
+                        .short
+                        .closed
+                        .iter()
+                        .map(|s| (subject.base.name)(*s))
+                        .collect();
+                    let level = if gap.gap.into_base() <= 0. {
+                        Level::Error
+                    } else {
+                        Level::Warning
+                    };
+                    out.push(
+                        say(
+                            finding(
+                                "quantization-closing-drift",
+                                level,
+                                Verdict::Found,
+                                parts.clone(),
+                            ),
+                            format!(
+                                "Timer quantization violates gap margin for {}.",
+                                parts.join(", ")
+                            ),
+                            "Increase commanded dead time by at least one timer tick or use a \
+                             finer timer step.",
+                        )
+                        .because("timer step", step, Basis::Conditions)
+                        .because(
+                            "quantized gap",
+                            gap.gap,
+                            Basis::Calculated,
+                        ),
+                    );
+                }
+            }
+
+            // B9: Periodic frequency quantization drift > 1e-4.
+            if let Ok(Some(drift)) = subject.base.gates.rounded_period_drift(step)
+                && drift > MAX_FREQ_DRIFT
+            {
+                let mut f = say(
+                    finding(
+                        "quantization-closing-drift",
+                        Level::Warning,
+                        Verdict::Found,
+                        Vec::new(),
+                    ),
+                    "Timer quantization shifts the periodic switching frequency by more than \
+                     0.01%.",
+                    "Choose a period that is an integer multiple of the timer step, use a finer \
+                     timer clock, or enable dithering.",
+                )
+                .because("timer step", step, Basis::Conditions)
+                .because(
+                    "relative frequency drift",
+                    Measure::share(drift),
+                    Basis::Calculated,
+                );
+                if let Some(period) = subject.base.gates.period() {
+                    f = f.because("nominal period", period, Basis::Conditions);
+                }
+                out.push(f);
+            }
+        }
+    }
+
+    // Closing-span resolution check: step > 0.5 * closing.span.
+    if let Some(closings) = subject.base.closings {
+        for closing in closings {
+            let span = closing.span.into_base();
+            if span.is_finite() && step_s > 0.5 * span {
+                let name = (subject.base.name)(closing.switch);
+                out.push(
+                    say(
+                        finding(
+                            "quantization-closing-drift",
+                            Level::Warning,
+                            Verdict::Found,
+                            vec![name.clone()],
+                        ),
+                        format!(
+                            "Timer step exceeds half the closing-voltage drift span of {name}."
+                        ),
+                        "Use a finer timer step or closed-loop valley detection so switching edges \
+                         can hit the soft-switching minimum.",
+                    )
+                    .because("timer step", step, Basis::Conditions)
+                    .because(
+                        "closing drift span",
+                        closing.span,
+                        Basis::Calculated,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn sense_delay_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
+    for check in subject.sense_delays {
+        let parts = vec![check.name.to_owned()];
+        let err_trip = check
+            .sense
+            .checked_error(check.trip_threshold, check.across, check.coil);
+        let err_nom = check
+            .sense
+            .checked_error(check.nominal_peak, check.across, check.coil);
+        let (Ok(err_trip), Ok(err_nom)) = (err_trip, err_nom) else {
+            out.push(say(
+                finding("sense-delay-trip", Level::Error, Verdict::Found, parts),
+                format!(
+                    "Current-sense parameters for {} are invalid (non-positive resistance/coil \
+                     or negative/non-finite error terms).",
+                    check.name
+                ),
+                "Provide finite positive sense resistance and coil inductance with non-negative \
+                 spread, offset, inductance, delay, and jitter.",
+            ));
+            continue;
+        };
+
+        // 1. Overcurrent trip rating overshoot via worst_case_trip.
+        match err_trip.worst_case_trip(check.sense.spread) {
+            Ok(overshoot) => {
+                let worst_peak = check.trip_threshold + overshoot;
+                if worst_peak > check.peak_rating {
+                    out.push(
+                        say(
+                            finding(
+                                "sense-delay-trip",
+                                Level::Error,
+                                Verdict::Found,
+                                parts.clone(),
+                            ),
+                            format!(
+                                "Worst-case current at overcurrent trip on {} exceeds the peak \
+                                 current rating.",
+                                check.name
+                            ),
+                            "Lower the overcurrent trip threshold, tighten shunt tolerance, \
+                             reduce comparator/driver delay, or select a higher-rated part.",
+                        )
+                        .because("trip threshold", check.trip_threshold, Basis::Conditions)
+                        .because("worst-case trip overshoot", overshoot, Basis::Calculated)
+                        .because("worst-case peak current", worst_peak, Basis::Calculated)
+                        .because(
+                            "peak current rating",
+                            check.peak_rating,
+                            Basis::Conditions,
+                        ),
+                    );
+                }
+            }
+            Err(_) => {
+                out.push(say(
+                    finding(
+                        "sense-delay-trip",
+                        Level::Error,
+                        Verdict::Found,
+                        parts.clone(),
+                    ),
+                    format!(
+                        "Shunt spread on {} must be strictly less than 100% to bound trip \
+                         overshoot.",
+                        check.name
+                    ),
+                    "Use a current-sense element with tolerance < 100%.",
+                ));
+            }
+        }
+
+        // 2. False overcurrent trip at nominal peak via worst_case_readout.
+        if let Ok(readout_err) = err_nom.worst_case_readout(check.sense.spread) {
+            let apparent_peak = check.nominal_peak + readout_err;
+            if apparent_peak >= check.trip_threshold {
+                let level = if check.nominal_peak >= check.trip_threshold {
+                    Level::Error
+                } else {
+                    Level::Warning
+                };
+                out.push(
+                    say(
+                        finding("sense-delay-trip", level, Verdict::Found, parts.clone()),
+                        format!(
+                            "Worst-case current-sense readout error on {} can falsely trip \
+                             overcurrent protection at nominal peak load.",
+                            check.name
+                        ),
+                        "Raise the trip threshold (if peak rating allows), reduce sense-loop \
+                         inductance/offset, or tighten shunt tolerance.",
+                    )
+                    .because(
+                        "nominal peak current",
+                        check.nominal_peak,
+                        Basis::Conditions,
+                    )
+                    .because("worst-case readout error", readout_err, Basis::Calculated)
+                    .because(
+                        "trip threshold",
+                        check.trip_threshold,
+                        Basis::Conditions,
+                    ),
+                );
+            }
+        }
+
+        // 3. Leading-edge blanking (LEB) collision.
+        if let (Some(leb), Some(min_on)) = (check.leb, check.min_on_time) {
+            let (l, m) = (leb.into_base(), min_on.into_base());
+            if !(l.is_finite() && l >= 0. && m.is_finite() && m > 0.) {
+                out.push(say(
+                    finding(
+                        "sense-delay-trip",
+                        Level::Error,
+                        Verdict::Found,
+                        parts.clone(),
+                    ),
+                    format!(
+                        "Invalid LEB or minimum on-time parameters for {}.",
+                        check.name
+                    ),
+                    "Provide finite non-negative LEB and positive minimum on-time.",
+                ));
+            } else if leb >= min_on {
+                out.push(
+                    say(
+                        finding(
+                            "sense-delay-trip",
+                            Level::Error,
+                            Verdict::Found,
+                            parts.clone(),
+                        ),
+                        format!(
+                            "Leading-edge blanking on {} masks the entire minimum switch on-time, \
+                             blinding cycle-by-cycle overcurrent protection.",
+                            check.name
+                        ),
+                        "Shorten the leading-edge blanking window or damp turn-on ringing so \
+                         overcurrent sensing is active before minimum on-time ends.",
+                    )
+                    .because("leading-edge blanking", leb, Basis::Conditions)
+                    .because(
+                        "minimum switch on-time",
+                        min_on,
+                        Basis::Conditions,
+                    ),
+                );
+            }
+        }
+
+        // 4. Current-sense phase lag at control-loop crossover frequency f_c.
+        if let Some(fc) = check.crossover_frequency {
+            let f_hz = fc.into_base();
+            let max_lag = check.max_phase_lag_deg.unwrap_or(10.0);
+            if f_hz.is_finite() && f_hz > 0. && max_lag.is_finite() && max_lag > 0. {
+                let lag_deg = 360.0 * f_hz * check.sense.delay.into_base();
+                if lag_deg > max_lag {
+                    let limit_basis = if check.max_phase_lag_deg.is_some() {
+                        Basis::Conditions
+                    } else {
+                        Basis::Limit("default 10 deg sense phase-lag budget")
+                    };
+                    out.push(
+                        say(
+                            finding("sense-delay-trip", Level::Warning, Verdict::Found, parts),
+                            format!(
+                                "Current-sense delay on {} introduces {lag_deg:.1} deg of phase \
+                                 lag at crossover (limit {max_lag:.1} deg).",
+                                check.name
+                            ),
+                            "Use a faster current-sense amplifier/comparator or lower the loop \
+                             crossover frequency.",
+                        )
+                        .because("sense delay", check.sense.delay, Basis::Conditions)
+                        .because("crossover frequency", fc, Basis::Conditions)
+                        .because(
+                            "phase lag fraction of 360 deg",
+                            Measure::share(lag_deg / 360.0),
+                            Basis::Calculated,
+                        )
+                        .because(
+                            "allowed phase lag fraction of 360 deg",
+                            Measure::share(max_lag / 360.0),
+                            limit_basis,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(doc)]
+use electra_circuit::transient::circuit::SwitchedCircuit;

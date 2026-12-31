@@ -4,7 +4,7 @@
 //! [`MeasuredValue`]) are reused by tolerance studies (`Study::measure_time`,
 //! `Study::measure_voltage`, `Study::measure_current`).
 use super::solve::{TranSample, Transient};
-use crate::{ElectricCurrent, ElectricPotential, Instant, Time};
+use crate::{Dimensionless, ElectricCurrent, ElectricPotential, Frequency, Instant, Time};
 use std::error::Error;
 use std::fmt;
 
@@ -312,6 +312,132 @@ impl TranMeasure {
         }
     }
 
+    /// Create a rising-edge transition time (`t_high - t_low`) measurement using `TrigTarg`.
+    ///
+    /// Note: `TrigTarg` evaluates `trig` (`low`) and `targ` (`high`) independently using the
+    /// same `td` start delay. If the signal starts between `low` and `high`, prefer
+    /// [`Transient::measure_rise_time`] which guarantees `t_high >= t_low`.
+    #[must_use]
+    pub fn rise_time(
+        name: impl Into<String>,
+        signal: TranSignal,
+        low: f64,
+        high: f64,
+        occurrence: usize,
+        td: Option<Time>,
+    ) -> Self {
+        Self::trig_targ(
+            name,
+            CrossingSpec {
+                signal: signal.clone(),
+                target: low,
+                edge: CrossingEdge::Rise(occurrence),
+                td,
+            },
+            CrossingSpec {
+                signal,
+                target: high,
+                edge: CrossingEdge::Rise(occurrence),
+                td,
+            },
+        )
+    }
+
+    /// Create a falling-edge transition time (`t_low - t_high`) measurement using `TrigTarg`.
+    ///
+    /// Note: `TrigTarg` evaluates `trig` (`high`) and `targ` (`low`) independently using the
+    /// same `td` start delay. If the signal starts between `low` and `high`, prefer
+    /// [`Transient::measure_fall_time`] which guarantees `t_low >= t_high`.
+    #[must_use]
+    pub fn fall_time(
+        name: impl Into<String>,
+        signal: TranSignal,
+        high: f64,
+        low: f64,
+        occurrence: usize,
+        td: Option<Time>,
+    ) -> Self {
+        Self::trig_targ(
+            name,
+            CrossingSpec {
+                signal: signal.clone(),
+                target: high,
+                edge: CrossingEdge::Fall(occurrence),
+                td,
+            },
+            CrossingSpec {
+                signal,
+                target: low,
+                edge: CrossingEdge::Fall(occurrence),
+                td,
+            },
+        )
+    }
+
+    /// Create an input-to-output propagation delay (`t_out - t_in`) measurement using `TrigTarg`.
+    ///
+    /// Note: `TrigTarg` evaluates `trig` (`input`) and `targ` (`output`) independently with the
+    /// same `td` start delay. For automatic causal edge pairing across both rising and falling
+    /// edges, use [`Transient::measure_propagation_delay`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn propagation_delay(
+        name: impl Into<String>,
+        input: TranSignal,
+        output: TranSignal,
+        threshold_in: f64,
+        threshold_out: f64,
+        input_edge: CrossingEdge,
+        output_edge: CrossingEdge,
+        td: Option<Time>,
+    ) -> Self {
+        Self::trig_targ(
+            name,
+            CrossingSpec {
+                signal: input,
+                target: threshold_in,
+                edge: input_edge,
+                td,
+            },
+            CrossingSpec {
+                signal: output,
+                target: threshold_out,
+                edge: output_edge,
+                td,
+            },
+        )
+    }
+
+    /// Create a channel-to-channel skew (`t_b - t_a`) measurement using `TrigTarg`.
+    ///
+    /// Positive when `signal_b` lags `signal_a`, negative when `signal_b` leads `signal_a`.
+    /// Note: `TrigTarg` evaluates both crossings independently with the same `td` start delay.
+    #[must_use]
+    pub fn skew(
+        name: impl Into<String>,
+        signal_a: TranSignal,
+        signal_b: TranSignal,
+        threshold: f64,
+        edge: CrossingEdge,
+        td: Option<Time>,
+    ) -> Self {
+        Self::trig_targ(
+            name,
+            CrossingSpec {
+                signal: signal_a,
+                target: threshold,
+                edge,
+                td,
+            },
+            CrossingSpec {
+                signal: signal_b,
+                target: threshold,
+                edge,
+                td,
+            },
+        )
+    }
+
     /// Physical dimension of the quantity produced by this measurement.
     #[must_use]
     pub fn output_kind(&self) -> MeasureDim {
@@ -416,6 +542,79 @@ impl fmt::Display for MeasureError {
 
 impl Error for MeasureError {}
 
+/// Turn-on (`t_PLH`) and turn-off (`t_PHL`) propagation delays between an input and output signal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PropagationDelay {
+    /// Propagation delay for an output rising transition (`t_out_rise - t_in_edge`).
+    pub t_plh: Option<Time>,
+    /// Propagation delay for an output falling transition (`t_out_fall - t_in_edge`).
+    pub t_phl: Option<Time>,
+    /// Pulse-width distortion `|t_PLH - t_PHL|`, when both transitions are observed.
+    pub pulse_width_distortion: Option<Time>,
+}
+
+/// Measured period, pulse widths, duty ratio, and frequency of a periodic waveform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DutyCycle {
+    /// Full switching period `t_rise_{n+1} - t_rise_n`.
+    pub period: Time,
+    /// Active-high pulse duration `t_fall - t_rise_n`.
+    pub t_on: Time,
+    /// Inactive-low duration `t_rise_{n+1} - t_fall`.
+    pub t_off: Time,
+    /// Duty ratio `t_on / period`.
+    pub duty: Dimensionless,
+    /// Switching frequency `1 / period`.
+    pub frequency: Frequency,
+}
+
+/// Dead-time and shoot-through measurement between complementary gate waveforms.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DeadTimeMeasurement {
+    /// Dead times from high-side turn-off to low-side turn-on (negative indicates shoot-through).
+    pub high_to_low: Vec<Time>,
+    /// Dead times from low-side turn-off to high-side turn-on (negative indicates shoot-through).
+    pub low_to_high: Vec<Time>,
+    /// Minimum observed dead time across all transitions (negative if any shoot-through occurred).
+    pub min_dead_time: Time,
+    /// Maximum simultaneous overlap duration (`0` when no shoot-through occurred).
+    pub max_overlap: Time,
+    /// True when both gates were simultaneously above threshold.
+    pub has_shoot_through: bool,
+}
+
+/// Setup and hold timing margins of a data signal relative to a clock edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SetupHoldMeasurement {
+    /// Clock crossing instant.
+    pub clock_time: Time,
+    /// Time from the last data transition at or before `clock_time` to `clock_time`.
+    pub setup_time: Option<Time>,
+    /// Time from `clock_time` to the first data transition at or after `clock_time`.
+    pub hold_time: Option<Time>,
+}
+
+/// Settling-time measurement into a symmetric tolerance band `|y(t) - final_value| <= tolerance_band`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SettlingMeasurement {
+    /// Elapsed time from `start_time` until the signal enters and stays inside the band.
+    /// `None` if the signal is still outside the band at the end of the trace.
+    pub settling_time: Option<Time>,
+    /// Instant at which the signal permanently enters the tolerance band.
+    pub settled_at: Option<Time>,
+    /// Peak absolute deviation `max |y(t) - final_value|` over `[start_time, t_end]`.
+    pub peak_deviation: f64,
+    /// Final absolute deviation `|y(t_end) - final_value|`.
+    pub final_deviation: f64,
+    /// True when the signal is inside the tolerance band at the end of the trace.
+    pub settled: bool,
+}
+
 impl Transient {
     /// Evaluate a single [`TranMeasure`] against this transient trace.
     pub fn measure(&self, spec: &TranMeasure) -> Result<MeasureValue, MeasureError> {
@@ -470,6 +669,454 @@ impl Transient {
             })
             .collect()
     }
+
+    /// Measure the rising-edge transition time from `v_low` to `v_high` (`v_low < v_high`),
+    /// pairing the `occurrence`-th rising crossing of `v_low` with the first subsequent rising
+    /// crossing of `v_high`.
+    pub fn measure_rise_time(
+        &self,
+        signal: &TranSignal,
+        v_low: f64,
+        v_high: f64,
+        occurrence: usize,
+        td: Option<Time>,
+    ) -> Result<Time, MeasureError> {
+        const NAME: &str = "rise_time";
+        if !(v_low.is_finite() && v_high.is_finite() && v_low < v_high) {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "rise_time requires finite v_low < v_high".into(),
+            });
+        }
+        CrossingEdge::Rise(occurrence).validate(NAME)?;
+        let series = extract_series(&self.samples, signal, NAME)?;
+        let t_min = resolve_td(td, series[0].0, NAME)?;
+        let lo_crossings: Vec<f64> = find_all_crossings(&series, v_low, t_min)
+            .into_iter()
+            .filter_map(|(t, rising)| rising.then_some(t))
+            .collect();
+        let Some(&t_lo) = lo_crossings.get(occurrence - 1) else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: signal.display_name(),
+            });
+        };
+        let hi = find_all_crossings(&series, v_high, t_lo)
+            .into_iter()
+            .find_map(|(t, rising)| (rising && t >= t_lo).then_some(t));
+        let Some(t_hi) = hi else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: signal.display_name(),
+            });
+        };
+        Ok(Time::from_base((t_hi - t_lo).max(0.)))
+    }
+
+    /// Measure the falling-edge transition time from `v_high` to `v_low` (`v_low < v_high`),
+    /// pairing the `occurrence`-th falling crossing of `v_high` with the first subsequent
+    /// falling crossing of `v_low`.
+    pub fn measure_fall_time(
+        &self,
+        signal: &TranSignal,
+        v_high: f64,
+        v_low: f64,
+        occurrence: usize,
+        td: Option<Time>,
+    ) -> Result<Time, MeasureError> {
+        const NAME: &str = "fall_time";
+        if !(v_low.is_finite() && v_high.is_finite() && v_low < v_high) {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "fall_time requires finite v_low < v_high".into(),
+            });
+        }
+        CrossingEdge::Fall(occurrence).validate(NAME)?;
+        let series = extract_series(&self.samples, signal, NAME)?;
+        let t_min = resolve_td(td, series[0].0, NAME)?;
+        let hi_crossings: Vec<f64> = find_all_crossings(&series, v_high, t_min)
+            .into_iter()
+            .filter_map(|(t, rising)| (!rising).then_some(t))
+            .collect();
+        let Some(&t_hi) = hi_crossings.get(occurrence - 1) else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: signal.display_name(),
+            });
+        };
+        let lo = find_all_crossings(&series, v_low, t_hi)
+            .into_iter()
+            .find_map(|(t, rising)| (!rising && t >= t_hi).then_some(t));
+        let Some(t_lo) = lo else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: signal.display_name(),
+            });
+        };
+        Ok(Time::from_base((t_lo - t_hi).max(0.)))
+    }
+
+    /// Measure causal rising (`t_PLH`) and falling (`t_PHL`) propagation delays from `input` to
+    /// `output`, pairing each input edge with the first subsequent matching output edge.
+    pub fn measure_propagation_delay(
+        &self,
+        input: &TranSignal,
+        output: &TranSignal,
+        threshold_in: f64,
+        threshold_out: f64,
+        inverting: bool,
+        td: Option<Time>,
+    ) -> Result<PropagationDelay, MeasureError> {
+        const NAME: &str = "propagation_delay";
+        if !(threshold_in.is_finite() && threshold_out.is_finite()) {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "thresholds must be finite".into(),
+            });
+        }
+        let in_series = extract_series(&self.samples, input, NAME)?;
+        let out_series = extract_series(&self.samples, output, NAME)?;
+        let t_min = resolve_td(td, in_series[0].0, NAME)?;
+        let in_edges = find_all_crossings(&in_series, threshold_in, t_min);
+        let out_edges = find_all_crossings(&out_series, threshold_out, t_min);
+
+        let pair = |in_rising: bool, out_rising: bool| -> Option<Time> {
+            let t_in = in_edges
+                .iter()
+                .find_map(|&(t, r)| (r == in_rising).then_some(t))?;
+            let t_out = out_edges
+                .iter()
+                .find_map(|&(t, r)| (r == out_rising && t >= t_in).then_some(t))?;
+            Some(Time::from_base(t_out - t_in))
+        };
+
+        let t_plh = pair(!inverting, true);
+        let t_phl = pair(inverting, false);
+        if t_plh.is_none() && t_phl.is_none() {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: output.display_name(),
+            });
+        }
+        let pulse_width_distortion = match (t_plh, t_phl) {
+            (Some(a), Some(b)) => Some(Time::from_base((a.into_base() - b.into_base()).abs())),
+            _ => None,
+        };
+        Ok(PropagationDelay {
+            t_plh,
+            t_phl,
+            pulse_width_distortion,
+        })
+    }
+
+    /// Measure channel-to-channel skew `t_b - t_a` at `threshold` on `edge`.
+    pub fn measure_skew(
+        &self,
+        signal_a: &TranSignal,
+        signal_b: &TranSignal,
+        threshold: f64,
+        edge: CrossingEdge,
+        td: Option<Time>,
+    ) -> Result<Time, MeasureError> {
+        let spec = TranMeasure::skew(
+            "skew",
+            signal_a.clone(),
+            signal_b.clone(),
+            threshold,
+            edge,
+            td,
+        );
+        match self.measure(&spec)? {
+            MeasureValue::Time(dt) => Ok(dt),
+            _ => unreachable!("skew always produces Time"),
+        }
+    }
+
+    /// Measure switching period, active-high width `t_on`, low width `t_off`, duty ratio, and
+    /// frequency for the `occurrence`-th full cycle starting on a rising crossing of `threshold`.
+    pub fn measure_duty_cycle(
+        &self,
+        signal: &TranSignal,
+        threshold: f64,
+        occurrence: usize,
+        td: Option<Time>,
+    ) -> Result<DutyCycle, MeasureError> {
+        const NAME: &str = "duty_cycle";
+        if !threshold.is_finite() {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "threshold must be finite".into(),
+            });
+        }
+        CrossingEdge::Rise(occurrence).validate(NAME)?;
+        let series = extract_series(&self.samples, signal, NAME)?;
+        let t_min = resolve_td(td, series[0].0, NAME)?;
+        let all = find_all_crossings(&series, threshold, t_min);
+        let rises: Vec<f64> = all.iter().filter_map(|&(t, r)| r.then_some(t)).collect();
+        let (Some(&t_r1), Some(&t_r2)) = (rises.get(occurrence - 1), rises.get(occurrence)) else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: signal.display_name(),
+            });
+        };
+        let t_fall = all
+            .iter()
+            .find_map(|&(t, r)| (!r && t > t_r1 && t < t_r2).then_some(t));
+        let Some(t_f) = t_fall else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: signal.display_name(),
+            });
+        };
+        let period = t_r2 - t_r1;
+        let t_on = t_f - t_r1;
+        let t_off = t_r2 - t_f;
+        Ok(DutyCycle {
+            period: Time::from_base(period),
+            t_on: Time::from_base(t_on),
+            t_off: Time::from_base(t_off),
+            duty: Dimensionless::from_base(t_on / period),
+            frequency: Frequency::from_base(period.recip()),
+        })
+    }
+
+    /// Measure dead time and shoot-through overlap between complementary high-side and low-side
+    /// gate waveforms using active-high interval extraction.
+    ///
+    /// Unlike naive crossing subtraction, extracting active-high intervals ensures that
+    /// shoot-through overlap reports negative dead time (`-overlap`) rather than jumping to the
+    /// next switching cycle (`+T`).
+    pub fn measure_dead_time(
+        &self,
+        high_gate: &TranSignal,
+        low_gate: &TranSignal,
+        threshold: f64,
+        td: Option<Time>,
+    ) -> Result<DeadTimeMeasurement, MeasureError> {
+        const NAME: &str = "dead_time";
+        if !threshold.is_finite() {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "threshold must be finite".into(),
+            });
+        }
+        let h_series = extract_series(&self.samples, high_gate, NAME)?;
+        let l_series = extract_series(&self.samples, low_gate, NAME)?;
+        let t_min = resolve_td(td, h_series[0].0, NAME)?;
+
+        let h_ints = extract_active_intervals(&h_series, threshold, t_min);
+        let l_ints = extract_active_intervals(&l_series, threshold, t_min);
+        if h_ints.is_empty() && l_ints.is_empty() {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: high_gate.display_name(),
+            });
+        }
+
+        // Direct overlap scan catches any simultaneous conduction, including full containment.
+        let mut max_overlap = 0.0_f64;
+        for &(h_on, h_off, _, _) in &h_ints {
+            for &(l_on, l_off, _, _) in &l_ints {
+                let ov = h_off.min(l_off) - h_on.max(l_on);
+                if ov > max_overlap {
+                    max_overlap = ov;
+                }
+            }
+        }
+
+        // High-to-low transitions: pair each interior H turn-off with the first L pulse that
+        // ends after H turn-off (and begins before the next H pulse).
+        let mut high_to_low = Vec::new();
+        for (i, &(_, h_off, _, end_int)) in h_ints.iter().enumerate() {
+            if !end_int {
+                continue;
+            }
+            let next_h_on = h_ints.get(i + 1).map_or(f64::INFINITY, |x| x.0);
+            if let Some(&(l_on, _, _, _)) = l_ints
+                .iter()
+                .find(|&&(l_on, l_off, _, _)| l_off > h_off && l_on < next_h_on)
+            {
+                high_to_low.push(Time::from_base(l_on - h_off));
+            }
+        }
+
+        // Low-to-high transitions: pair each interior L turn-off with the first H pulse that
+        // ends after L turn-off (and begins before the next L pulse).
+        let mut low_to_high = Vec::new();
+        for (j, &(_, l_off, _, end_int)) in l_ints.iter().enumerate() {
+            if !end_int {
+                continue;
+            }
+            let next_l_on = l_ints.get(j + 1).map_or(f64::INFINITY, |x| x.0);
+            if let Some(&(h_on, _, _, _)) = h_ints
+                .iter()
+                .find(|&&(h_on, h_off, _, _)| h_off > l_off && h_on < next_l_on)
+            {
+                low_to_high.push(Time::from_base(h_on - l_off));
+            }
+        }
+
+        if high_to_low.is_empty() && low_to_high.is_empty() && max_overlap == 0. {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: low_gate.display_name(),
+            });
+        }
+
+        let mut min_dt = high_to_low
+            .iter()
+            .chain(&low_to_high)
+            .map(|t| t.into_base())
+            .fold(f64::INFINITY, f64::min);
+        if max_overlap > 0. {
+            min_dt = min_dt.min(-max_overlap);
+        }
+
+        Ok(DeadTimeMeasurement {
+            high_to_low,
+            low_to_high,
+            min_dead_time: Time::from_base(min_dt),
+            max_overlap: Time::from_base(max_overlap),
+            has_shoot_through: max_overlap > 0.,
+        })
+    }
+
+    /// Measure data setup and hold margins around the specified `clock_edge`.
+    pub fn measure_setup_hold(
+        &self,
+        data: &TranSignal,
+        clock: &TranSignal,
+        data_threshold: f64,
+        clock_threshold: f64,
+        clock_edge: CrossingEdge,
+        td: Option<Time>,
+    ) -> Result<SetupHoldMeasurement, MeasureError> {
+        const NAME: &str = "setup_hold";
+        if !(data_threshold.is_finite() && clock_threshold.is_finite()) {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "thresholds must be finite".into(),
+            });
+        }
+        let clk_spec = CrossingSpec {
+            signal: clock.clone(),
+            target: clock_threshold,
+            edge: clock_edge,
+            td,
+        };
+        let t_clk = find_crossing(&self.samples, &clk_spec, NAME)?;
+        let data_series = extract_series(&self.samples, data, NAME)?;
+        let data_edges = find_all_crossings(&data_series, data_threshold, data_series[0].0);
+
+        let setup_time = data_edges
+            .iter()
+            .filter_map(|&(t, _)| (t <= t_clk).then_some(t_clk - t))
+            .next_back()
+            .map(Time::from_base);
+        let hold_time = data_edges
+            .iter()
+            .find_map(|&(t, _)| (t >= t_clk).then_some(t - t_clk))
+            .map(Time::from_base);
+
+        Ok(SetupHoldMeasurement {
+            clock_time: Time::from_base(t_clk),
+            setup_time,
+            hold_time,
+        })
+    }
+
+    /// Measure settling time into `|y(t) - final_value| <= tolerance_band` from `start_time`
+    /// (defaulting to the first sample time) through the end of the trace.
+    pub fn measure_settling_time(
+        &self,
+        signal: &TranSignal,
+        final_value: f64,
+        tolerance_band: f64,
+        start_time: Option<Time>,
+    ) -> Result<SettlingMeasurement, MeasureError> {
+        const NAME: &str = "settling_time";
+        if !(final_value.is_finite() && tolerance_band.is_finite() && tolerance_band > 0.) {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "settling_time requires finite final_value and tolerance_band > 0".into(),
+            });
+        }
+        let series = extract_series(&self.samples, signal, NAME)?;
+        let t_first = series[0].0;
+        let t_last = series[series.len() - 1].0;
+        let t_start = match start_time {
+            Some(st) => {
+                let s = st.into_base();
+                if !s.is_finite() {
+                    return Err(MeasureError::InvalidSpec {
+                        measure: NAME.into(),
+                        reason: "start_time must be finite".into(),
+                    });
+                }
+                if s > t_last {
+                    return Err(MeasureError::EmptyWindow {
+                        measure: NAME.into(),
+                    });
+                }
+                s.max(t_first)
+            }
+            None => t_first,
+        };
+
+        let clipped = clip_series_from(&series, t_start);
+        let mut peak_dev = 0.0_f64;
+        for &(_, y) in &clipped {
+            peak_dev = peak_dev.max((y - final_value).abs());
+        }
+        let final_dev = (clipped[clipped.len() - 1].1 - final_value).abs();
+        if final_dev > tolerance_band {
+            return Ok(SettlingMeasurement {
+                settling_time: None,
+                settled_at: None,
+                peak_deviation: peak_dev,
+                final_deviation: final_dev,
+                settled: false,
+            });
+        }
+
+        // Walk backward to find the last instant outside the band.
+        let mut settled_at = t_start;
+        for pair in clipped.windows(2).rev() {
+            let (t0, y0) = pair[0];
+            let (t1, y1) = pair[1];
+            let e0 = (y0 - final_value).abs();
+            let e1 = (y1 - final_value).abs();
+            if e0 > tolerance_band {
+                // Segment enters the band between t0 (outside) and t1 (inside).
+                // Solve linearly on the signed side of final_value where y0 lies.
+                let bound = if y0 > final_value {
+                    final_value + tolerance_band
+                } else {
+                    final_value - tolerance_band
+                };
+                let t_enter = if (y1 - y0).abs() > 0. {
+                    let frac = ((bound - y0) / (y1 - y0)).clamp(0., 1.);
+                    t0 + (t1 - t0) * frac
+                } else {
+                    t1
+                };
+                settled_at = t_enter;
+                break;
+            }
+            if e1 > tolerance_band {
+                settled_at = t1;
+                break;
+            }
+        }
+
+        Ok(SettlingMeasurement {
+            settling_time: Some(Time::from_base((settled_at - t_start).max(0.))),
+            settled_at: Some(Time::from_base(settled_at)),
+            peak_deviation: peak_dev,
+            final_deviation: final_dev,
+            settled: true,
+        })
+    }
 }
 
 fn wrap_signal(signal: &TranSignal, value: f64) -> MeasureValue {
@@ -478,6 +1125,236 @@ fn wrap_signal(signal: &TranSignal, value: f64) -> MeasureValue {
     } else {
         MeasureValue::Voltage(ElectricPotential::from_base(value))
     }
+}
+
+fn resolve_td(td: Option<Time>, t_first: f64, measure: &str) -> Result<f64, MeasureError> {
+    match td {
+        Some(td) => {
+            let v = td.into_base();
+            if !v.is_finite() {
+                return Err(MeasureError::InvalidSpec {
+                    measure: measure.to_owned(),
+                    reason: "TD delay must be finite".into(),
+                });
+            }
+            Ok(v.max(t_first))
+        }
+        None => Ok(t_first),
+    }
+}
+
+fn extract_series(
+    samples: &[TranSample],
+    signal: &TranSignal,
+    measure: &str,
+) -> Result<Vec<(f64, f64)>, MeasureError> {
+    if samples.is_empty() {
+        return Err(MeasureError::EmptyWindow {
+            measure: measure.to_owned(),
+        });
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let t = sample.time.into_base();
+        let y = signal.eval(sample, measure)?;
+        if !(t.is_finite() && y.is_finite()) {
+            return Err(MeasureError::InvalidSpec {
+                measure: measure.to_owned(),
+                reason: "non-finite transient sample".into(),
+            });
+        }
+        out.push((t, y));
+    }
+    Ok(out)
+}
+
+fn clip_series_from(series: &[(f64, f64)], t_min: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let (mut prev_t, mut prev_y) = series[0];
+    if t_min <= prev_t {
+        return series.to_vec();
+    }
+    let mut started = false;
+    for &(curr_t, curr_y) in &series[1..] {
+        if !started && curr_t >= t_min {
+            let y_start = if curr_t > prev_t {
+                prev_y + (curr_y - prev_y) * ((t_min - prev_t) / (curr_t - prev_t))
+            } else {
+                curr_y
+            };
+            out.push((t_min, y_start));
+            started = true;
+            if curr_t > t_min {
+                out.push((curr_t, curr_y));
+            }
+        } else if started {
+            out.push((curr_t, curr_y));
+        }
+        prev_t = curr_t;
+        prev_y = curr_y;
+    }
+    if out.is_empty() {
+        out.push(*series.last().unwrap());
+    }
+    out
+}
+
+/// Find all genuine threshold crossings `(t_cross, is_rising)` at or after `t_min`.
+///
+/// Rejects tangent touches (`d0 < 0, d1 == 0, d2 < 0` or `d0 > 0, d1 == 0, d2 > 0`) and
+/// detects crossings leaving `series[0]` when the trace starts exactly on `target`.
+fn find_all_crossings(series: &[(f64, f64)], target: f64, t_min: f64) -> Vec<(f64, bool)> {
+    let mut out = Vec::new();
+    let (mut prev_t, mut prev_y) = series[0];
+    let d_init = prev_y - target;
+    let mut prev_nonzero_sign: i8 = if d_init > 0. {
+        1
+    } else if d_init < 0. {
+        -1
+    } else {
+        0
+    };
+    let mut zero_start_t: Option<f64> = (d_init == 0.).then_some(prev_t);
+
+    for &(curr_t, curr_y) in &series[1..] {
+        if curr_t <= prev_t {
+            prev_t = curr_t;
+            prev_y = curr_y;
+            continue;
+        }
+        let d0 = prev_y - target;
+        let d1 = curr_y - target;
+        let eps = if t_min.is_finite() {
+            1e-12 * t_min.abs().max(curr_t.abs()).max(1e-30)
+        } else {
+            0.
+        };
+
+        if d1 == 0. {
+            zero_start_t.get_or_insert(curr_t);
+        } else if d1 > 0. {
+            let hit = if prev_nonzero_sign < 0 {
+                if let Some(tz) = zero_start_t {
+                    Some(tz)
+                } else {
+                    Some(prev_t + (curr_t - prev_t) * (-d0 / (d1 - d0)))
+                }
+            } else if prev_nonzero_sign == 0 {
+                // Leaving samples[0] (or initial flat plateau on target) upward.
+                Some(prev_t)
+            } else {
+                // Tangent touch from above (d > 0 -> 0 -> > 0): not a crossing.
+                None
+            };
+            if let Some(t_cross) = hit
+                && t_cross + eps >= t_min
+            {
+                out.push((t_cross.max(t_min), true));
+            }
+            prev_nonzero_sign = 1;
+            zero_start_t = None;
+        } else {
+            // d1 < 0.
+            let hit = if prev_nonzero_sign > 0 {
+                if let Some(tz) = zero_start_t {
+                    Some(tz)
+                } else {
+                    Some(prev_t + (curr_t - prev_t) * (d0 / (d0 - d1)))
+                }
+            } else if prev_nonzero_sign == 0 {
+                // Leaving samples[0] (or initial flat plateau on target) downward.
+                Some(prev_t)
+            } else {
+                // Tangent touch from below (d < 0 -> 0 -> < 0): not a crossing.
+                None
+            };
+            if let Some(t_cross) = hit
+                && t_cross + eps >= t_min
+            {
+                out.push((t_cross.max(t_min), false));
+            }
+            prev_nonzero_sign = -1;
+            zero_start_t = None;
+        }
+
+        prev_t = curr_t;
+        prev_y = curr_y;
+    }
+
+    out
+}
+
+/// Extract active-high intervals `(start, end, start_is_interior, end_is_interior)` where
+/// `signal > threshold` over `[t_min, t_last]`.
+fn extract_active_intervals(
+    series: &[(f64, f64)],
+    threshold: f64,
+    t_min: f64,
+) -> Vec<(f64, f64, bool, bool)> {
+    let clipped = clip_series_from(series, t_min);
+    let mut intervals = Vec::new();
+    let d_init = clipped[0].1 - threshold;
+    let init_active = if d_init > 0. {
+        true
+    } else if d_init < 0. {
+        false
+    } else {
+        clipped
+            .iter()
+            .skip(1)
+            .find_map(|&(_, y)| {
+                let d = y - threshold;
+                (d != 0.).then_some(d > 0.)
+            })
+            .unwrap_or(false)
+    };
+    let mut cur_start: Option<(f64, bool)> = init_active.then_some((clipped[0].0, false));
+    let (mut prev_t, mut prev_y) = clipped[0];
+
+    for &(curr_t, curr_y) in &clipped[1..] {
+        if curr_t <= prev_t {
+            prev_t = curr_t;
+            prev_y = curr_y;
+            continue;
+        }
+        let d0 = prev_y - threshold;
+        let d1 = curr_y - threshold;
+        match cur_start {
+            None => {
+                if d1 > 0. {
+                    let t_on = if d0 >= 0. {
+                        prev_t
+                    } else {
+                        prev_t + (curr_t - prev_t) * (-d0 / (d1 - d0))
+                    };
+                    cur_start = Some((t_on, true));
+                }
+            }
+            Some((t_on, start_int)) => {
+                if d1 < 0. {
+                    let t_off = if d0 <= 0. {
+                        prev_t
+                    } else {
+                        prev_t + (curr_t - prev_t) * (d0 / (d0 - d1))
+                    };
+                    if t_off > t_on {
+                        intervals.push((t_on, t_off, start_int, true));
+                    }
+                    cur_start = None;
+                }
+            }
+        }
+        prev_t = curr_t;
+        prev_y = curr_y;
+    }
+
+    if let Some((t_on, start_int)) = cur_start {
+        let t_last = clipped[clipped.len() - 1].0;
+        if t_last > t_on {
+            intervals.push((t_on, t_last, start_int, false));
+        }
+    }
+    intervals
 }
 
 fn find_crossing(
@@ -492,20 +1369,8 @@ fn find_crossing(
             reason: "crossing target must be finite".into(),
         });
     }
-    let t_first = samples[0].time.into_base();
-    let t_min = match spec.td {
-        Some(td) => {
-            let v = td.into_base();
-            if !v.is_finite() {
-                return Err(MeasureError::InvalidSpec {
-                    measure: measure.to_owned(),
-                    reason: "TD delay must be finite".into(),
-                });
-            }
-            v.max(t_first)
-        }
-        None => t_first,
-    };
+    let series = extract_series(samples, &spec.signal, measure)?;
+    let t_min = resolve_td(spec.td, series[0].0, measure)?;
 
     let want_rise = matches!(
         spec.edge,
@@ -528,48 +1393,14 @@ fn find_crossing(
 
     let mut count = 0usize;
     let mut last_hit = None;
-    let mut prev_t = samples[0].time.into_base();
-    let mut prev_y = spec.signal.eval(&samples[0], measure)?;
-
-    for sample in &samples[1..] {
-        let curr_t = sample.time.into_base();
-        let curr_y = spec.signal.eval(sample, measure)?;
-        let eps = if t_min.is_finite() {
-            1e-12 * t_min.abs().max(curr_t.abs()).max(1e-30)
-        } else {
-            0.
-        };
-        if curr_t > prev_t && curr_t + eps >= t_min {
-            let d0 = prev_y - spec.target;
-            let d1 = curr_y - spec.target;
-            let hit = if want_rise && d0 < 0. && d1 >= 0. {
-                Some(if d1 == 0. {
-                    curr_t
-                } else {
-                    prev_t + (curr_t - prev_t) * (-d0 / (d1 - d0))
-                })
-            } else if want_fall && d0 > 0. && d1 <= 0. {
-                Some(if d1 == 0. {
-                    curr_t
-                } else {
-                    prev_t + (curr_t - prev_t) * (d0 / (d0 - d1))
-                })
-            } else {
-                None
-            };
-            if let Some(t_cross) = hit
-                && t_cross + eps >= t_min
-            {
-                let t_cross = t_cross.max(t_min);
-                count += 1;
-                last_hit = Some(t_cross);
-                if nth == Some(count) {
-                    return Ok(t_cross);
-                }
+    for (t_cross, is_rising) in find_all_crossings(&series, spec.target, t_min) {
+        if (is_rising && want_rise) || (!is_rising && want_fall) {
+            count += 1;
+            last_hit = Some(t_cross);
+            if nth == Some(count) {
+                return Ok(t_cross);
             }
         }
-        prev_t = curr_t;
-        prev_y = curr_y;
     }
 
     if nth.is_none()
@@ -601,8 +1432,9 @@ fn windowed(
     measure: &str,
     op: StatOp,
 ) -> Result<f64, MeasureError> {
-    let t_first = samples[0].time.into_base();
-    let t_last = samples[samples.len() - 1].time.into_base();
+    let series = extract_series(samples, signal, measure)?;
+    let t_first = series[0].0;
+    let t_last = series[series.len() - 1].0;
     let lo_req = from.map_or(t_first, |t| t.into_time().into_base());
     let hi_req = to.map_or(t_last, |t| t.into_time().into_base());
     if !(lo_req.is_finite() && hi_req.is_finite() && lo_req <= hi_req) {
@@ -624,17 +1456,14 @@ fn windowed(
     let mut sq_area = 0.;
     let mut any_point = false;
 
-    let mut prev_t = t_first;
-    let mut prev_y = signal.eval(&samples[0], measure)?;
+    let (mut prev_t, mut prev_y) = series[0];
     if lo == hi {
         // Evaluate single-point value by linear interpolation.
         let val = if lo == t_first {
             prev_y
         } else {
             let mut found = prev_y;
-            for sample in &samples[1..] {
-                let curr_t = sample.time.into_base();
-                let curr_y = signal.eval(sample, measure)?;
+            for &(curr_t, curr_y) in &series[1..] {
                 if curr_t >= lo {
                     let frac = if curr_t > prev_t {
                         (lo - prev_t) / (curr_t - prev_t)
@@ -656,9 +1485,7 @@ fn windowed(
         });
     }
 
-    for sample in &samples[1..] {
-        let curr_t = sample.time.into_base();
-        let curr_y = signal.eval(sample, measure)?;
+    for &(curr_t, curr_y) in &series[1..] {
         if curr_t > prev_t && curr_t >= lo && prev_t <= hi {
             let seg_lo = prev_t.max(lo);
             let seg_hi = curr_t.min(hi);

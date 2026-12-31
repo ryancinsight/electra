@@ -53,6 +53,32 @@ pub struct Reference {
     pub refused: Option<Refused>,
 }
 
+impl Reference {
+    /// True when the peak common-mode slew rate seen by this reference exceeds the interface's
+    /// common-mode transient immunity limit (`slew_v_per_s`), even if a quiet command window
+    /// exists (`refused == None`).
+    #[must_use]
+    pub fn exceeds_cmti(&self, link: &CommandLink) -> bool {
+        self.slew_v_per_s.is_nan()
+            || link.slew_v_per_s.is_nan()
+            || self.slew_v_per_s > link.slew_v_per_s
+    }
+
+    /// Remaining CMTI slew-rate headroom (`link.slew_v_per_s - self.slew_v_per_s`, in `V/s`).
+    /// Negative when the reference slew rate violates the interface CMTI rating.
+    #[must_use]
+    pub fn cmti_margin_v_per_s(&self, link: &CommandLink) -> f64 {
+        link.slew_v_per_s - self.slew_v_per_s
+    }
+
+    /// Remaining quiet-window margin after subtracting `required_lead` (typically
+    /// `link.frame + max_propagation_delay`). Negative indicates a lead-time deficit.
+    #[must_use]
+    pub fn lead_margin(&self, required_lead: Time) -> Time {
+        self.window - required_lead
+    }
+}
+
 impl<const STATES: usize> SwitchedCircuit<STATES> {
     /// Path of the references of control interfaces, and whether `link` brings a command there
     /// at some instant of the pattern.
@@ -131,6 +157,49 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
         if limits.iter().any(|x| x.is_nan() || *x < 0.) {
             return Err(ModeError::Interval.into());
         }
+        let step_s = step.into_base();
+        if !(step_s.is_finite() && step_s > 0.) {
+            return Err(ModeError::Interval.into());
+        }
+        if gates
+            .windows()
+            .iter()
+            .any(|w| w.switch.0 >= self.parts.switches.len())
+        {
+            return Err(CircuitError::Connection);
+        }
+        if nodes.iter().any(|n| n.0 > self.parts.nodes) {
+            return Err(CircuitError::Connection);
+        }
+        let steps = gates.steps();
+        let passes = link.passes.into_base();
+        let mut run = self.run(start)?;
+        if steps.is_empty() {
+            let mut pattern = self.gates(&gates.closed(Time::default()));
+            self.place(&mut pattern, &start);
+            let phase = self.phase(&pattern)?;
+            let mut list = Vec::with_capacity(nodes.len());
+            for &node in nodes {
+                let v = phase.voltage(node, GROUND)?.at(&start);
+                let v_abs = v.into_base().abs();
+                let (window, refused) = if v_abs > link.withstand.into_base() {
+                    (Time::default(), Some(Refused::Voltage))
+                } else if v_abs > passes {
+                    (Time::default(), Some(Refused::Window))
+                } else {
+                    (Time::from_base(f64::INFINITY), None)
+                };
+                list.push(Reference {
+                    node,
+                    range: [v, v],
+                    slew_v_per_s: 0.,
+                    window,
+                    at: Time::default(),
+                    refused,
+                });
+            }
+            return Ok(list);
+        }
         let ends: Vec<[Node; 2]> = nodes.iter().map(|&n| [n, GROUND]).collect();
         let mut paths = vec![
             Path {
@@ -143,9 +212,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             };
             nodes.len()
         ];
-        let passes = link.passes.into_base();
-        let mut run = self.run(start)?;
-        for (closed, duration) in gates.steps() {
+        for (closed, duration) in steps {
             let pattern = self.gates(&closed);
             watch(&mut run, &pattern, duration, &ends, step, |k, piece| {
                 let path = &mut paths[k];

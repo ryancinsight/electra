@@ -410,8 +410,13 @@ impl Campaign<'_> {
                 if *edge >= edges.len() || !by.into_base().is_finite() {
                     return Err(CircuitError::Mode(ModeError::Interval));
                 }
+                let zero = Time::default();
+                let orig = edges[*edge].at;
                 let other = partner(&edges, *edge);
-                let (at, on) = (edges[*edge].at + *by, edges[*edge].on);
+                let (at, on) = (orig + *by, edges[*edge].on);
+                if !at.into_base().is_finite() {
+                    return Err(CircuitError::Mode(ModeError::Interval));
+                }
                 // The edge on the far side of the pause beside it.
                 let same = |k: &usize| edges[*k].switch == edges[*edge].switch;
                 let pause = if on {
@@ -432,6 +437,10 @@ impl Campaign<'_> {
                     drop(&mut edges, [Some(*edge), other]);
                 } else if past(pause, on) {
                     drop(&mut edges, [Some(*edge), pause]);
+                } else if orig > zero && at <= zero {
+                    // Preserve the t = 0 state of the pattern without the fault: an edge that
+                    // originally lay after t = 0 and was shifted across t = 0 must not alter t = 0.
+                    drop(&mut edges, [Some(*edge), None]);
                 } else {
                     edges[*edge].at = at;
                 }
@@ -445,7 +454,11 @@ impl Campaign<'_> {
             }
             _ => {}
         }
-        edges.sort_by(|a, b| a.at.into_base().total_cmp(&b.at.into_base()));
+        edges.sort_by(|a, b| {
+            a.at.into_base()
+                .total_cmp(&b.at.into_base())
+                .then(a.on.cmp(&b.on))
+        });
         Ok(edges)
     }
 

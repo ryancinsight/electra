@@ -1,7 +1,8 @@
 //! What a current read across a closed transistor is worth when it changes fast.
+use super::super::CircuitError;
 use crate::{
-    ElectricCurrent, ElectricPotential, ElectricalImpedance,
-    transient::{Inductance, Time},
+    Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    transient::{Inductance, ModeError, Time},
 };
 
 /// A reading of the voltage across a resistance in series with a coil: the transistor itself or
@@ -45,9 +46,137 @@ impl SenseError {
     pub fn constant(&self) -> ElectricCurrent {
         self.offset + self.scale + self.wires + self.delay
     }
+
+    fn check_finite(&self) -> Result<(), CircuitError> {
+        let vals = [
+            self.offset.into_base(),
+            self.scale.into_base(),
+            self.wires.into_base(),
+            self.delay.into_base(),
+            self.jitter.into_base(),
+        ];
+        if vals.into_iter().all(|v| v.is_finite() && v >= 0.) {
+            Ok(())
+        } else {
+            Err(CircuitError::Mode(ModeError::Interval))
+        }
+    }
+
+    /// Exact worst-case readout current error `|I_hat - I_true|` under shunt resistance
+    /// relative tolerance `spread >= 0`.
+    ///
+    /// Because the controller divides the measured sense voltage by nominal resistance `R_nom`,
+    /// `offset` and `wires` (voltage errors divided by `R_nom`) remain unscaled, `scale` already
+    /// accounts for `spread * |I|`, and the delayed-sampling current increments (`delay + jitter`)
+    /// are scaled by `(1 + spread)` when `R_true = R_nom * (1 + spread)`.
+    pub fn worst_case_readout(&self, spread: f64) -> Result<ElectricCurrent, CircuitError> {
+        self.check_finite()?;
+        if !(spread.is_finite() && spread >= 0.) {
+            return Err(CircuitError::Mode(ModeError::Interval));
+        }
+        let total = self.scale
+            + self.offset
+            + self.wires
+            + (self.delay + self.jitter) * Dimensionless::from_base(1. + spread);
+        if total.into_base().is_finite() {
+            Ok(total)
+        } else {
+            Err(CircuitError::Mode(ModeError::Interval))
+        }
+    }
+
+    /// Exact worst-case overcurrent trip overshoot `I_actual_max - I_thresh` under shunt
+    /// resistance relative tolerance `0 <= spread < 1`.
+    ///
+    /// When `R_true = R_nom * (1 - spread)` is at its lower bound, the comparator threshold is
+    /// not reached until actual current exceeds `I_thresh` by `(scale + offset + wires) /
+    /// (1 - spread)`. After comparator detection, inductor current continues ramping during
+    /// `delay + jitter` independently of `R_shunt`.
+    pub fn worst_case_trip(&self, spread: f64) -> Result<ElectricCurrent, CircuitError> {
+        self.check_finite()?;
+        if !(spread.is_finite() && (0. ..1.).contains(&spread)) {
+            return Err(CircuitError::Mode(ModeError::Interval));
+        }
+        let inv = Dimensionless::from_base((1. - spread).recip());
+        let total = (self.scale + self.offset + self.wires) * inv + self.delay + self.jitter;
+        if total.into_base().is_finite() {
+            Ok(total)
+        } else {
+            Err(CircuitError::Mode(ModeError::Interval))
+        }
+    }
 }
 
 impl CurrentSense {
+    /// Construct and validate a [`CurrentSense`] path.
+    ///
+    /// Requires finite `resistance > 0`, `spread >= 0`, `inductance >= 0`, `offset >= 0`,
+    /// `delay >= 0`, and `jitter >= 0`.
+    pub fn new(
+        resistance: ElectricalImpedance,
+        spread: f64,
+        inductance: Inductance,
+        offset: ElectricPotential,
+        delay: Time,
+        jitter: Time,
+    ) -> Result<Self, CircuitError> {
+        let sense = Self {
+            resistance,
+            spread,
+            inductance,
+            offset,
+            delay,
+            jitter,
+        };
+        sense.validate()?;
+        Ok(sense)
+    }
+
+    /// Validate all fields of this current-sense specification for finiteness and physical bounds.
+    pub fn validate(&self) -> Result<(), CircuitError> {
+        let r = self.resistance.into_base();
+        let l = self.inductance.into_base();
+        let off = self.offset.into_base();
+        let d = self.delay.into_base();
+        let j = self.jitter.into_base();
+        let ok = r.is_finite()
+            && r > 0.
+            && self.spread.is_finite()
+            && self.spread >= 0.
+            && l.is_finite()
+            && l >= 0.
+            && off.is_finite()
+            && off >= 0.
+            && d.is_finite()
+            && d >= 0.
+            && j.is_finite()
+            && j >= 0.;
+        if ok {
+            Ok(())
+        } else {
+            Err(CircuitError::Mode(ModeError::Interval))
+        }
+    }
+
+    /// Checked version of [`Self::error`] validating `resistance > 0`, `coil > 0`,
+    /// `spread >= 0`, non-negative sense parameters, and finiteness of all inputs and outputs.
+    pub fn checked_error(
+        &self,
+        current: ElectricCurrent,
+        across: ElectricPotential,
+        coil: Inductance,
+    ) -> Result<SenseError, CircuitError> {
+        self.validate()?;
+        let i = current.into_base();
+        let v = across.into_base();
+        let c = coil.into_base();
+        if !(i.is_finite() && v.is_finite() && c.is_finite() && c > 0.) {
+            return Err(CircuitError::Mode(ModeError::Interval));
+        }
+        let err = self.error(current, across, coil);
+        err.check_finite()?;
+        Ok(err)
+    }
     /// Errors at an instant with the current `current`, while `across` drives `coil`.
     ///
     /// ```

@@ -58,6 +58,7 @@ mod feedback;
 mod hazard;
 mod sense;
 mod stress;
+mod switching_time;
 mod timeline;
 
 pub use campaign::{Campaign, Case, Check, Fault, Permit, Protection, Report, Stop, Trip, Worst};
@@ -67,7 +68,13 @@ pub use feedback::Correction;
 pub use hazard::{Short, Stranded, Wiring};
 pub use sense::{CurrentSense, SenseError};
 pub use stress::{Device, Rating, Stress, Transistor, TransistorSpec, Watch};
-pub use timeline::{Edge, Gap, GateDriver, Timeline, Window};
+pub use switching_time::{
+    DeadTimeBudget, DelayCorners, DriverTiming, LeadTimeBudget, SlewRate, SwitchChargeSpec,
+    SwitchingTimes, ZvsTransitionResult, ZvsTransitionSpec,
+};
+pub use timeline::{
+    AsymmetricGap, Edge, EdgeCompensation, EdgeWindowShift, Gap, GateDriver, Timeline, Window,
+};
 
 #[cfg(doc)]
 use super::{SwitchedCircuit, SwitchedNetlist};
