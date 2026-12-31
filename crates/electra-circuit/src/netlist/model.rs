@@ -124,6 +124,9 @@ impl Arguments {
 /// An unread `.model` card.
 pub(super) struct Card {
     pub kind: Kind,
+    /// Optional model version string (e.g., `VERSION=3.3.0`, `VERSION=2.40`).
+    #[allow(dead_code)]
+    pub version: Option<String>,
     /// Line of the deck or of an included file.
     place: String,
     fields: Fields,
@@ -213,6 +216,8 @@ impl Card {
             "ltra" => Kind::Ltra,
             _ => return Err(format!("model type '{kind_str}' is not supported")),
         };
+        let mut version: Option<String> = None;
+        let mut seen_mfg = false;
         let mut param_words = Vec::new();
         for w in words {
             if matches!(kind, Kind::Vdmos(_)) {
@@ -222,6 +227,27 @@ impl Card {
                 }
                 if w.eq_ignore_ascii_case("nchan") {
                     kind = Kind::Vdmos(Polarity::N);
+                    continue;
+                }
+            }
+            if let Some((key, val)) = w.split_once('=') {
+                if key.eq_ignore_ascii_case("version") {
+                    if val.is_empty() {
+                        return Err(format!("expected name=value, got '{w}'"));
+                    }
+                    if version.replace(val.to_owned()).is_some() {
+                        return Err("duplicate parameter 'version'".into());
+                    }
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("mfg") {
+                    if val.is_empty() {
+                        return Err(format!("expected name=value, got '{w}'"));
+                    }
+                    if seen_mfg {
+                        return Err("duplicate parameter 'mfg'".into());
+                    }
+                    seen_mfg = true;
                     continue;
                 }
             }
@@ -254,6 +280,7 @@ impl Card {
         }
         let card = Self {
             kind,
+            version,
             place,
             fields,
         };

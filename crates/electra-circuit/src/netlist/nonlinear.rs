@@ -24,7 +24,8 @@ use crate::analysis::mna::nonlinear::{
     TwoToneHbPoint, TwoToneHbSpec,
 };
 use crate::semiconductor::{
-    Bipolar, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103, ThermodynamicTemperature,
+    Bipolar, CompactModelPlugin, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103,
+    ThermodynamicTemperature,
 };
 use crate::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
@@ -34,8 +35,10 @@ use electra_ac::Complex64;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 const ROOM_K: f64 = 300.15;
 const CELSIUS_OFFSET: f64 = 273.15;
@@ -74,6 +77,12 @@ enum DeviceSpec {
     PowerMosfet {
         name: String,
         nodes: [String; 3],
+        model: usize,
+    },
+    #[allow(dead_code)]
+    Plugin {
+        name: String,
+        nodes: Vec<String>,
         model: usize,
     },
     Behavioral {
@@ -121,6 +130,7 @@ pub struct NonlinearDeck {
     ekv_mosfets: Vec<EkvMosfet>,
     psp103_mosfets: Vec<Psp103>,
     power_mosfets: Vec<PowerMosfet>,
+    plugins: Vec<AssertUnwindSafe<Arc<dyn CompactModelPlugin>>>,
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
@@ -1126,14 +1136,40 @@ impl Parts {
             }
             b'D' | b'Q' | b'M' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
-                // A substrate node stands before the model of a bipolar transistor. It carries
-                // no direct current.
-                let substrate = kind == b'Q' && known(0).is_none() && known(1).is_some();
-                let at = usize::from(substrate);
+                // Bipolar cards take 3, 4, or 5 terminals: `Q c b e [substrate [thermal]] model [area]`.
+                // Disambiguate rightmost known bipolar model whose trailing tokens parse as valid
+                // BJT Arguments, falling back to rightmost known bipolar model (for accurate
+                // argument errors) or `at = 0` (to preserve unknown/wrong-kind diagnostics).
+                let at = if kind == b'Q' {
+                    let known_bipolar = |idx: usize| {
+                        known(idx).filter(|m| matches!(self.models[*m].kind, Kind::Bipolar(_)))
+                    };
+                    (0..=2)
+                        .rev()
+                        .find(|&idx| {
+                            known_bipolar(idx).is_some_and(|m| {
+                                Arguments::read(
+                                    &rest[idx + 1..],
+                                    self.models[m].kind,
+                                    &scope.params,
+                                )
+                                .is_ok()
+                            })
+                        })
+                        .or_else(|| (0..=2).rev().find(|&idx| known_bipolar(idx).is_some()))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if kind == b'Q' && at > 0 {
+                    for &extra in &rest[..at] {
+                        nodes.push(self.node(scope, origin, extra));
+                    }
+                }
                 let Some(word) = rest.get(at) else {
                     return Err(match kind {
                         b'D' => "expected Dname anode cathode model [area]",
-                        b'Q' => "expected Qname c b e [substrate] model [area]",
+                        b'Q' => "expected Qname c b e [substrate [thermal]] model [area]",
                         b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
                         _ => "expected Mname d g s b model [W=...] [L=...]",
                     }
@@ -1849,6 +1885,7 @@ impl NonlinearDeck {
             ekv_mosfets: Vec::new(),
             psp103_mosfets: Vec::new(),
             power_mosfets: Vec::new(),
+            plugins: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
             parameters: HashMap::new(),
@@ -1923,10 +1960,17 @@ impl NonlinearDeck {
             }
             Kind::Bipolar(polarity) => {
                 let (model, uncharged) = card.bipolar(polarity, &arguments, setting)?;
+                if nodes.len() > 4 {
+                    return Err("LEVEL=1 BJT accepts 3 or 4 terminals (c b e [s]), not 5".into());
+                }
+                if nodes.len() < 3 {
+                    return Err("a node is missing".into());
+                }
+                let bjt_nodes = [nodes[0].clone(), nodes[1].clone(), nodes[2].clone()];
                 self.bipolars.push(model);
                 self.devices.push(DeviceSpec::Bipolar {
                     name: name.clone(),
-                    nodes: nodes.try_into().map_err(missing)?,
+                    nodes: bjt_nodes,
                     model: self.bipolars.len() - 1,
                 });
                 uncharged
@@ -2156,6 +2200,10 @@ impl NonlinearDeck {
                         [&nodes[0], &nodes[1], &nodes[2]],
                         &self.power_mosfets[*model],
                     )?;
+                }
+                DeviceSpec::Plugin { name, nodes, model } => {
+                    let refs: Vec<&str> = nodes.iter().map(String::as_str).collect();
+                    net.compact_model(name, &refs, Arc::clone(&self.plugins[*model].0))?;
                 }
                 DeviceSpec::Behavioral {
                     name,

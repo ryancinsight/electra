@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 use electra_ac::{Complex64, Frequency};
 
 use super::ac::{AcExcitation, SmallSignal};
-use super::circuit::{NonlinearCircuit, Open, Placed, PlacedBehavioral};
+use super::circuit::{NonlinearCircuit, Open, Placed, PlacedBehavioral, PlacedPlugin};
 use super::device::Model;
 use super::error::NonlinearError;
 use super::{MnaError, NewtonOptions};
@@ -1167,6 +1167,56 @@ fn eval_jacobian_action(
         Some(())
     }
 
+    fn acc_plugins(
+        plugins: &[PlacedPlugin],
+        v: &[f64],
+        w: &[f64],
+        leakage: f64,
+        out_i: &mut [f64],
+        out_q: &mut [f64],
+    ) -> Option<()> {
+        for dev in plugins {
+            let m = dev.nodes.len();
+            let last = dev.nodes[m - 1];
+            let ref_v = v[last];
+            let ref_w = w[last];
+            let v_loc: Vec<f64> = dev.nodes.iter().map(|&n| v[n] - ref_v).collect();
+            let w_loc: Vec<f64> = dev.nodes.iter().map(|&n| w[n] - ref_w).collect();
+            let mut load = dev.model.load(&v_loc)?;
+            if !load.is_valid(m) {
+                return None;
+            }
+            if leakage != 0.0 {
+                for &[a, b] in dev.model.junctions() {
+                    load.jacobian[a * m + a] += leakage;
+                    load.jacobian[a * m + b] -= leakage;
+                    load.jacobian[b * m + a] -= leakage;
+                    load.jacobian[b * m + b] += leakage;
+                }
+            }
+            let stored = dev.model.stored(&v_loc)?;
+            if !stored.is_valid(m, dev.model.stores().len()) {
+                return None;
+            }
+            for (r, &row) in dev.nodes.iter().enumerate() {
+                if row == 0 {
+                    continue;
+                }
+                let mut di = 0.0;
+                let mut dq = 0.0;
+                let g_row = &load.jacobian[r * m..(r + 1) * m];
+                let c_row = &stored.capacitance[r * m..(r + 1) * m];
+                for ((&g, &c), &wc) in g_row.iter().zip(c_row).zip(&w_loc) {
+                    di += g * wc;
+                    dq += c * wc;
+                }
+                out_i[row] += di;
+                out_q[row] += dq;
+            }
+        }
+        Some(())
+    }
+
     fn acc_behaviorals(
         devices: &[PlacedBehavioral],
         v: &[f64],
@@ -1198,6 +1248,7 @@ fn eval_jacobian_action(
     acc_model(&open.ekv_mosfets, v, w, leakage, out_i, out_q)?;
     acc_model(&open.psp103_mosfets, v, w, leakage, out_i, out_q)?;
     acc_model(&open.power_mosfets, v, w, leakage, out_i, out_q)?;
+    acc_plugins(&open.plugins, v, w, leakage, out_i, out_q)?;
     acc_behaviorals(&open.behaviorals, v, w, out_i)?;
     Some(())
 }

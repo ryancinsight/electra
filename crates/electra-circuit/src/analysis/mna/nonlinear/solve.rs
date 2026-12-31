@@ -1,5 +1,5 @@
 //! Newton's method on the normalized equations.
-use super::circuit::{Network, Placed, PlacedBehavioral};
+use super::circuit::{Network, Placed, PlacedBehavioral, PlacedPlugin};
 use super::device::{Load, Model};
 use super::{NewtonOptions, NonlinearError, NonlinearPoint};
 use crate::analysis::excitation::{CurrentSum, Excitation};
@@ -7,6 +7,7 @@ use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::mna::system::{Refined, rank};
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
 use crate::netlist::behavioral::Tape;
+use crate::semiconductor::{DynCompactCharge, DynCompactLoad};
 use crate::{Circuit, ElectricConductance, ElectricCurrent};
 use athena_core::LinearOperator;
 
@@ -110,6 +111,36 @@ impl BehavioralState {
     }
 }
 
+/// Reusable scratch buffers for evaluating [`crate::semiconductor::CompactModelPlugin`]
+/// instances inside the Newton hot loop without per-iteration heap allocation.
+#[derive(Default)]
+struct PluginScratch {
+    present: Vec<f64>,
+    target: Vec<f64>,
+    load: DynCompactLoad,
+    charge: DynCompactCharge,
+}
+
+/// Last linearization of a dynamically-sized [`crate::semiconductor::CompactModelPlugin`].
+#[derive(Clone)]
+struct PluginState {
+    volts: Vec<f64>,
+    currents: Vec<f64>,
+    jacobian: Vec<f64>,
+    stored: Vec<[f64; 2]>,
+}
+
+impl PluginState {
+    fn rest(nodes: usize, stores: usize) -> Self {
+        Self {
+            volts: vec![0.; nodes],
+            currents: vec![0.; nodes],
+            jacobian: vec![0.; nodes * nodes],
+            stored: vec![[0.; 2]; stores],
+        }
+    }
+}
+
 /// Everything that a step of Newton's method changes.
 pub(super) struct Iterate {
     pub x: Refined,
@@ -121,20 +152,22 @@ pub(super) struct Iterate {
     ekv_mosfets: Vec<State<4>>,
     psp103_mosfets: Vec<State<4>>,
     power_mosfets: Vec<State<3>>,
+    plugins: Vec<PluginState>,
     behaviorals: Vec<BehavioralState>,
 }
 
 impl Iterate {
-    fn stored<D: Model<2>, P: Model<3>>(
-        &self,
-        net: &Network<'_, D, P>,
-    ) -> impl Iterator<Item = [f64; 2]> {
+    fn stored<'a, D: Model<2>, P: Model<3>>(
+        &'a self,
+        net: &'a Network<'_, D, P>,
+    ) -> impl Iterator<Item = [f64; 2]> + 'a {
         charges(&net.diodes, &self.diodes)
             .chain(charges(&net.bipolars, &self.bipolars))
             .chain(charges(&net.mosfets, &self.mosfets))
             .chain(charges(&net.ekv_mosfets, &self.ekv_mosfets))
             .chain(charges(&net.psp103_mosfets, &self.psp103_mosfets))
             .chain(charges(&net.power_mosfets, &self.power_mosfets))
+            .chain(charges_plugins(&net.plugins, &self.plugins))
     }
 
     /// Every voltage and current at zero, with the devices at their first linearization.
@@ -156,6 +189,7 @@ impl Clone for Iterate {
             ekv_mosfets: self.ekv_mosfets.clone(),
             psp103_mosfets: self.psp103_mosfets.clone(),
             power_mosfets: self.power_mosfets.clone(),
+            plugins: self.plugins.clone(),
             behaviorals: self.behaviorals.clone(),
         }
     }
@@ -169,6 +203,12 @@ impl Clone for Iterate {
         self.ekv_mosfets.copy_from_slice(&source.ekv_mosfets);
         self.psp103_mosfets.copy_from_slice(&source.psp103_mosfets);
         self.power_mosfets.copy_from_slice(&source.power_mosfets);
+        for (dst, src) in self.plugins.iter_mut().zip(&source.plugins) {
+            dst.volts.copy_from_slice(&src.volts);
+            dst.currents.copy_from_slice(&src.currents);
+            dst.jacobian.copy_from_slice(&src.jacobian);
+            dst.stored.copy_from_slice(&src.stored);
+        }
         for (dst, src) in self.behaviorals.iter_mut().zip(&source.behaviorals) {
             dst.volts.copy_from_slice(&src.volts);
             dst.current = src.current;
@@ -283,6 +323,175 @@ fn charges<M: Model<N>, const N: usize>(
 ) -> impl Iterator<Item = [f64; 2]> {
     let used = |state: &State<N>| state.stored.into_iter().take(M::STORES.len());
     states.iter().flat_map(used)
+}
+
+fn charges_plugins<'a>(
+    plugins: &'a [PlacedPlugin],
+    states: &'a [PluginState],
+) -> impl Iterator<Item = [f64; 2]> + 'a {
+    plugins
+        .iter()
+        .zip(states)
+        .flat_map(|(p, s)| s.stored.iter().take(p.model.stores().len()).copied())
+}
+
+fn places_plugins(plugins: &[PlacedPlugin], add: &mut dyn FnMut(usize, usize)) {
+    for plugin in plugins {
+        for &row in &plugin.nodes {
+            for &column in &plugin.nodes {
+                if row != 0 && column != 0 {
+                    add(row - 1, column - 1);
+                }
+            }
+        }
+    }
+}
+
+fn linearize_plugins(
+    plugins: &[PlacedPlugin],
+    states: &mut [PluginState],
+    x: &Refined,
+    warm: bool,
+    leakage: f64,
+    rate: Option<f64>,
+    scratch: &mut PluginScratch,
+) -> Option<bool> {
+    let mut exact = true;
+    let PluginScratch {
+        present,
+        target,
+        load,
+        charge,
+    } = scratch;
+    for (device, state) in plugins.iter().zip(states) {
+        let m = device.nodes.len();
+        let last = device.nodes[m - 1];
+        present.clear();
+        present.extend(device.nodes.iter().map(|&n| x.difference(n, last)));
+        target.clear();
+        target.resize(m, 0.0);
+        if warm {
+            device.model.limit(present, &state.volts, target);
+        } else {
+            let start = device.model.start();
+            if start.len() != m {
+                return None;
+            }
+            target.copy_from_slice(&start);
+        }
+        let stores = device.model.stores().len();
+        let mut halvings = 0;
+        loop {
+            let ok = (|| -> Option<()> {
+                device.model.load_into(target, load)?;
+                if !load.is_valid(m) {
+                    return None;
+                }
+                if leakage != 0.0 {
+                    for &[a, b] in device.model.junctions() {
+                        let i = leakage * (target[a] - target[b]);
+                        load.currents[a] += i;
+                        load.currents[b] -= i;
+                        load.jacobian[a * m + a] += leakage;
+                        load.jacobian[a * m + b] -= leakage;
+                        load.jacobian[b * m + a] -= leakage;
+                        load.jacobian[b * m + b] += leakage;
+                    }
+                }
+                if let Some(rate) = rate {
+                    device.model.stored_into(target, charge)?;
+                    if !charge.is_valid(m, stores) {
+                        return None;
+                    }
+                    for (g, &c) in load.jacobian.iter_mut().zip(&charge.capacitance) {
+                        *g += rate * c;
+                    }
+                }
+                load.is_finite().then_some(())
+            })();
+            if ok.is_some() {
+                break;
+            }
+            halvings += 1;
+            if halvings > 60 || !target.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            for (to, &from) in target.iter_mut().zip(&state.volts) {
+                *to = 0.5 * *to + 0.5 * from;
+            }
+        }
+        exact &= target == present;
+        state.volts.copy_from_slice(target);
+        state.currents.copy_from_slice(&load.currents);
+        state.jacobian.copy_from_slice(&load.jacobian);
+        if rate.is_some() {
+            for ((to, &q), &g) in state
+                .stored
+                .iter_mut()
+                .zip(&charge.charges)
+                .zip(&charge.grain)
+            {
+                *to = [q, g];
+            }
+        } else {
+            state.stored.fill([0.0; 2]);
+        }
+    }
+    Some(exact)
+}
+
+fn currents_plugins(
+    plugins: &[PlacedPlugin],
+    states: &[PluginState],
+    x: &Refined,
+    add: &mut dyn FnMut(usize, f64),
+) {
+    let mut stack_buf = [0.0_f64; 16];
+    let mut heap_buf = Vec::new();
+    for (device, state) in plugins.iter().zip(states) {
+        let m = device.nodes.len();
+        let last = device.nodes[m - 1];
+        let present: &mut [f64] = if m <= stack_buf.len() {
+            &mut stack_buf[..m]
+        } else {
+            heap_buf.resize(m, 0.0);
+            &mut heap_buf[..m]
+        };
+        for (p, &n) in present.iter_mut().zip(&device.nodes) {
+            *p = x.difference(n, last);
+        }
+        for (r, &node) in device.nodes.iter().enumerate() {
+            let row = &state.jacobian[r * m..(r + 1) * m];
+            let mut change = 0.0;
+            for ((&g, &v), &w) in row.iter().zip(present.iter()).zip(&state.volts) {
+                change += g * (v - w);
+            }
+            add(node, state.currents[r] + change);
+        }
+    }
+}
+
+fn stamp_plugins(
+    plugins: &[PlacedPlugin],
+    states: &[PluginState],
+    system: &System,
+    matrix: &mut Pattern,
+) {
+    for (device, state) in plugins.iter().zip(states) {
+        let m = device.nodes.len();
+        for (r, &row) in device.nodes.iter().enumerate() {
+            if row == 0 {
+                continue;
+            }
+            let unit = system.unit(row);
+            let slopes = &state.jacobian[r * m..(r + 1) * m];
+            for (&column, &slope) in device.nodes.iter().zip(slopes) {
+                if column != 0 {
+                    matrix.add(slope / unit);
+                }
+            }
+        }
+    }
 }
 
 /// Currents of the charges at the last linearization, by node. Each goes to both ends as one
@@ -647,6 +856,13 @@ fn linearize_behaviorals(
                         };
                     }
                 }
+                if last_valid && alpha_lo == 0.0 && *target == state.volts {
+                    for ((t, &old), &new) in target.iter_mut().zip(&state.volts).zip(present.iter())
+                    {
+                        *t = old + valid_hi * (new - old);
+                    }
+                    last_over_cap = false;
+                }
                 if !last_valid || (alpha_lo > 0.0 && last_over_cap) {
                     if alpha_lo == 0.0 {
                         // Every trial in `(0, alpha_hi]` hit a domain hole; refuse to teleport
@@ -833,6 +1049,8 @@ pub(super) struct Session<'c, 'm, D, P> {
     pub point: NonlinearPoint<'c>,
     /// Memory of the evaluation of behavioral sources.
     scratch: BehavioralScratch,
+    /// Reusable scratch buffers for compact model plugins.
+    plugin_scratch: PluginScratch,
 }
 
 impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
@@ -873,6 +1091,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             places(&net.ekv_mosfets, &mut add);
             places(&net.psp103_mosfets, &mut add);
             places(&net.power_mosfets, &mut add);
+            places_plugins(&net.plugins, &mut add);
             places_behaviorals(&net.behaviorals, &mut add);
         })?;
         system.coefficients(|_, _, value| matrix.add(value));
@@ -887,6 +1106,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             ekv_mosfets: vec![State::REST; net.ekv_mosfets.len()],
             psp103_mosfets: vec![State::REST; net.psp103_mosfets.len()],
             power_mosfets: vec![State::REST; net.power_mosfets.len()],
+            plugins: net
+                .plugins
+                .iter()
+                .map(|p| PluginState::rest(p.nodes.len(), p.model.stores().len()))
+                .collect(),
             behaviorals: net
                 .behaviorals
                 .iter()
@@ -916,6 +1140,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             motion: None,
             time: 0.0,
             scratch: BehavioralScratch::default(),
+            plugin_scratch: PluginScratch::default(),
             point: NonlinearPoint {
                 linear: MnaPoint::new(circuit),
                 names: &net.names,
@@ -966,6 +1191,12 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         at(&net.ekv_mosfets, &mut now.ekv_mosfets, &now.x);
         at(&net.psp103_mosfets, &mut now.psp103_mosfets, &now.x);
         at(&net.power_mosfets, &mut now.power_mosfets, &now.x);
+        for (dev, state) in net.plugins.iter().zip(&mut now.plugins) {
+            let last = dev.nodes[dev.nodes.len() - 1];
+            for (v, &n) in state.volts.iter_mut().zip(&dev.nodes) {
+                *v = now.x.difference(n, last);
+            }
+        }
         for (dev, state) in net.behaviorals.iter().zip(&mut now.behaviorals) {
             for (v, &n) in state.volts.iter_mut().zip(&dev.controls) {
                 *v = now.x.difference(n, 0);
@@ -1037,7 +1268,25 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         of(&net.mosfets, &now.mosfets, out)?;
         of(&net.ekv_mosfets, &now.ekv_mosfets, out)?;
         of(&net.psp103_mosfets, &now.psp103_mosfets, out)?;
-        of(&net.power_mosfets, &now.power_mosfets, out)
+        of(&net.power_mosfets, &now.power_mosfets, out)?;
+        for (device, state) in net.plugins.iter().zip(&now.plugins) {
+            let stores = device.model.stores().len();
+            if stores == 0 {
+                continue;
+            }
+            let m = device.nodes.len();
+            let stored = device.model.stored(&state.volts)?;
+            if !stored.is_valid(m, stores) {
+                return None;
+            }
+            for s in 0..stores {
+                let grad = &stored.gradient[s * m..(s + 1) * m];
+                let slopes = device.nodes.iter().copied().zip(grad.iter().copied());
+                out.terms.extend(slopes.filter(|(_, slope)| *slope != 0.));
+                out.ends.push(out.terms.len());
+            }
+        }
+        Some(())
     }
 
     /// Change of the unknowns for small currents that leave the nodes, by the last matrix.
@@ -1092,6 +1341,19 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 && !names.contains(name)
             {
                 names.push(name.clone());
+            }
+        }
+        for (placed, state) in self.net.plugins.iter().zip(&self.now.plugins) {
+            let last = placed.nodes[placed.nodes.len() - 1];
+            let raw: Vec<f64> = placed
+                .nodes
+                .iter()
+                .map(|&n| self.now.x.difference(n, last))
+                .collect();
+            if (placed.model.runaway_junction(&state.volts) || placed.model.runaway_junction(&raw))
+                && !names.contains(&placed.name)
+            {
+                names.push(placed.name.clone());
             }
         }
         names
@@ -1445,10 +1707,12 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             ekv_mosfets,
             psp103_mosfets,
             power_mosfets,
+            plugins,
             behaviorals,
         } = &mut self.now;
         let (net, started, leak, time) = (self.net, *warm, self.leakage, self.time);
         let scratch = &mut self.scratch;
+        let plugin_scratch = &mut self.plugin_scratch;
         let rate = self.motion.as_ref().map(|motion| motion.rate);
         let exact = linearize(&net.diodes, diodes, x, started, leak, rate)?
             & linearize(&net.bipolars, bipolars, x, started, leak, rate)?
@@ -1456,6 +1720,15 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             & linearize(&net.ekv_mosfets, ekv_mosfets, x, started, leak, rate)?
             & linearize(&net.psp103_mosfets, psp103_mosfets, x, started, leak, rate)?
             & linearize(&net.power_mosfets, power_mosfets, x, started, leak, rate)?
+            & linearize_plugins(
+                &net.plugins,
+                plugins,
+                x,
+                started,
+                leak,
+                rate,
+                plugin_scratch,
+            )?
             & linearize_behaviorals(
                 &net.behaviorals,
                 behaviorals,
@@ -1491,6 +1764,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             currents(&net.ekv_mosfets, &now.ekv_mosfets, x, &mut add);
             currents(&net.psp103_mosfets, &now.psp103_mosfets, x, &mut add);
             currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
+            currents_plugins(&net.plugins, &now.plugins, x, &mut add);
             currents_behaviorals(
                 &net.behaviorals,
                 &now.behaviorals,
@@ -1527,6 +1801,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         stamp(&net.ekv_mosfets, &now.ekv_mosfets, system, matrix);
         stamp(&net.psp103_mosfets, &now.psp103_mosfets, system, matrix);
         stamp(&net.power_mosfets, &now.power_mosfets, system, matrix);
+        stamp_plugins(&net.plugins, &now.plugins, system, matrix);
         stamp_behaviorals(
             &net.behaviorals,
             &now.behaviorals,
@@ -1578,6 +1853,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 currents(&net.ekv_mosfets, &now.ekv_mosfets, x, &mut add);
                 currents(&net.psp103_mosfets, &now.psp103_mosfets, x, &mut add);
                 currents(&net.power_mosfets, &now.power_mosfets, x, &mut add);
+                currents_plugins(&net.plugins, &now.plugins, x, &mut add);
                 currents_behaviorals(&net.behaviorals, &now.behaviorals, x, 1.0, &mut add);
                 flows(net, now, &self.motion, &mut add);
                 if let Some(motion) = &self.motion {
@@ -1639,6 +1915,9 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         }
         for (d, s) in net.power_mosfets.iter().zip(&now.power_mosfets) {
             set(d.at, &s.load.current);
+        }
+        for (d, s) in net.plugins.iter().zip(&now.plugins) {
+            set(d.at, &s.currents[..d.external_terminals]);
         }
         for (d, s) in net.behaviorals.iter().zip(&now.behaviorals) {
             let current = match d.buffer_part {
@@ -2157,5 +2436,71 @@ mod tests {
             after, before,
             "rejected linearization must leave periodic counters unchanged"
         );
+    }
+
+    #[test]
+    fn r14_1_periodic_bisection_iter_47_ulp_collapse_keeps_volts_and_eval_synchronized() {
+        // Regression for PR #420: when iteration 47 hits `*target == state.volts` with
+        // `alpha_lo == 0.0 && trial < 0.5 * alpha_hi`, the loop used to exit on `continue`
+        // leaving `target == old` while `value`, `grad`, and `new_periodic` held the evaluation
+        // from `valid_hi` (`state.volts = 1.0`, `state.current = +0.598472`, desync = 0.5985).
+        let mut ckt = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        ckt.behavioral_current(
+            "Bdesync",
+            ["out", "0"],
+            BehavioralExpr::parse("sin(2.5 * tanh(1e17 * (V(out) - 1.0)))").unwrap(),
+        )
+        .unwrap();
+        let mut sess = Session::new(&ckt.net, NewtonOptions::default(), None).unwrap();
+        let node = ckt.net.behaviorals[0].controls[0];
+        let mut x = Refined::new(sess.now.x.head.len());
+        x.head[node] = 1.0;
+        assert!(sess.place(&x.head).is_some());
+        x.head[node] = 1.0 + 1e4;
+        let mut scratch = BehavioralScratch::default();
+        let exact = linearize_behaviorals(
+            &ckt.net.behaviorals,
+            &mut sess.now.behaviorals,
+            &x,
+            true,
+            0.0,
+            false,
+            &mut scratch,
+        )
+        .expect("steep step discontinuity must linearize without failing");
+        assert!(!exact);
+
+        let st = &sess.now.behaviorals[0];
+        let mut check_tape = Tape::default();
+        let mut check_grad = vec![0.0; st.volts.len()];
+        let mut check_periodic = Vec::new();
+        let expected_i = ckt.net.behaviorals[0]
+            .expr
+            .eval_with_grad_on_periodic(
+                &st.volts,
+                0.0,
+                &mut check_tape,
+                &mut check_grad,
+                &mut check_periodic,
+            )
+            .expect("committed volts must be evaluable");
+        assert!(
+            st.volts[0] > 1.0,
+            "committed volts must restore valid_hi > 1.0 rather than collapsing to old=1.0, got {}",
+            st.volts[0]
+        );
+        assert!(
+            (st.current - expected_i).abs() < 1e-12,
+            "state.current ({}) desynchronized from eval(state.volts={}) ({expected_i})",
+            st.current,
+            st.volts[0]
+        );
+        assert!(
+            (st.grad[0] - check_grad[0]).abs() <= 1e-12 * (1.0 + check_grad[0].abs()),
+            "state.grad ({}) desynchronized from grad(state.volts) ({})",
+            st.grad[0],
+            check_grad[0]
+        );
+        assert_eq!(st.periodic_args, check_periodic);
     }
 }
