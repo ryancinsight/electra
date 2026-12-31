@@ -226,8 +226,17 @@ impl Element {
 type Pivot = [f64; 3];
 
 fn inverse([a, d, b]: Pivot) -> Pivot {
-    let determinant = a * d - b * b;
-    [d / determinant, a / determinant, -b / determinant]
+    let scale = a.abs().max(d.abs()).max(b.abs());
+    if scale == 0. || !scale.is_finite() {
+        return [f64::NAN; 3];
+    }
+    let (sa, sd, sb) = (a / scale, d / scale, b / scale);
+    let determinant = sa * sd - sb * sb;
+    [
+        (sd / determinant) / scale,
+        (sa / determinant) / scale,
+        (-sb / determinant) / scale,
+    ]
 }
 
 fn times([a, d, b]: Pivot, x: [f64; 2]) -> [f64; 2] {
@@ -716,7 +725,7 @@ const ENTRIES: [[f64; 10]; 7] = {
 
 #[cfg(test)]
 mod tests {
-    use super::negative_values;
+    use super::{inverse, negative_values};
 
     #[test]
     fn negative_values_handles_singular_and_extreme_pivots() {
@@ -733,5 +742,14 @@ mod tests {
         assert_eq!(negative_values([0., 0., 1.]), 1);
         assert_eq!(negative_values([1e200, 1e200, 1e200]), 0);
         assert_eq!(negative_values([-1e-200, -1e-200, 0.]), 2);
+    }
+
+    #[test]
+    fn inverse_scales_extreme_pivots_without_overflow() {
+        let inv = inverse([2e200, 3e200, 1e200]);
+        // det = 5e400; inverse = [3/5, 2/5, -1/5] * 1e-200.
+        assert!((inv[0] / 0.6e-200 - 1.0).abs() < 1e-14);
+        assert!((inv[1] / 0.4e-200 - 1.0).abs() < 1e-14);
+        assert!((inv[2] / -0.2e-200 - 1.0).abs() < 1e-14);
     }
 }

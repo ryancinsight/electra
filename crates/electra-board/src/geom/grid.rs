@@ -56,11 +56,20 @@ impl GridSpec {
         }
         let steps = |extent: i64| -> Option<usize> {
             let q = (i128::from(extent) + i128::from(pitch.0) - 1) / i128::from(pitch.0);
-            usize::try_from(q).ok()?.checked_add(1)
+            let count = usize::try_from(q).ok()?.checked_add(1)?;
+            i64::try_from(count).ok()?;
+            Some(count)
         };
         let (Some(nx), Some(ny)) = (steps(width.0), steps(height.0)) else {
             return Err(GridError::EmptyGrid);
         };
+        if nx
+            .checked_mul(ny)
+            .and_then(|n| n.checked_mul(nlayers))
+            .is_none()
+        {
+            return Err(GridError::EmptyGrid);
+        }
         Ok(GridSpec {
             nx,
             ny,

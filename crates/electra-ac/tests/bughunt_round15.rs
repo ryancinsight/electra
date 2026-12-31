@@ -104,6 +104,30 @@ fn r15_2_and_r15_12_eye_merged_bin_variance_and_non_negative_width() {
             "sigma={sigma}: width={w}"
         );
     }
+
+    // Scaled pulse overflow must return Err(NonFinitePulse), never panic in clamp().
+    let mut big_swing_spec = eye_spec(0.01, 1e-12, spu, 0, 2);
+    big_swing_spec.swing = ElectricPotential::from_base(10.0);
+    let huge_pulse = vec![1e308; 3 * spu];
+    assert_eq!(
+        analyze_pulse_response(&huge_pulse, dt, &big_swing_spec).unwrap_err(),
+        EyeError::NonFinitePulse
+    );
+
+    // Merged-bin std-dev accumulation must not overflow gap*gap at 1e160 amplitudes.
+    let mut high_amp_spec = eye_spec(0.01, 1e-12, spu, 0, 20);
+    high_amp_spec.swing = ElectricPotential::from_base(2.0);
+    let mut high_amp_pulse = vec![0.0; 25 * spu];
+    for ui in 0..25 {
+        high_amp_pulse[ui * spu] = if ui == 0 {
+            1e161
+        } else {
+            1e160 * (1.0 + 0.01 * ui as f64)
+        };
+    }
+    let high_eye = analyze_pulse_response(&high_amp_pulse, dt, &high_amp_spec).unwrap();
+    assert!(high_eye.statistical_height.into_base().is_finite());
+    assert!(high_eye.eye_width.into_base().is_finite());
 }
 
 #[test]
@@ -207,6 +231,29 @@ fn r15_13_rational_stability_validation_and_underflow_beyond() {
     assert!(
         omitted.is_finite() && (omitted - 1.0).abs() < 1e-12,
         "omitted_interference={omitted}"
+    );
+
+    // Complex conjugate pole pair whose real decay underflows -(p.re * ui).exp_m1() == 0
+    // while oscillating (fall != 0) must return UnsettledChannel immediately, not spin -> TooLong.
+    let non_decaying_osc = RationalModel {
+        poles: vec![Complex64::new(-1e-320, 1e9), Complex64::new(-1e-320, -1e9)],
+        residues: vec![Complex64::new(1e9, 0.0), Complex64::new(1e9, 0.0)],
+        constant: 0.0,
+        proportional: 0.0,
+        rms_error: 0.0,
+        max_error: 0.0,
+    };
+    assert_eq!(
+        analyze_rational_channel(&non_decaying_osc, &spec).unwrap_err(),
+        EyeError::UnsettledChannel
+    );
+
+    // Subnormal bit_rate whose UI overflows to inf must be rejected as InvalidSpec.
+    let mut subnormal_spec = spec;
+    subnormal_spec.bit_rate = Frequency::from_base(1e-315);
+    assert_eq!(
+        analyze_rational_channel(&valid, &subnormal_spec).unwrap_err(),
+        EyeError::InvalidSpec
     );
 }
 

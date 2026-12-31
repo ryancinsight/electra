@@ -87,6 +87,8 @@ fn validate_spec(spec: &EyeSpec) -> Result<(), EyeError> {
     let ber = spec.target_ber.into_base();
     if !(br.is_finite()
         && br > 0.
+        && br.recip().is_finite()
+        && (br.recip() / spec.samples_per_ui as f64) > 0.
         && sw.is_finite()
         && sw > 0.
         && sigma.is_finite()
@@ -102,15 +104,15 @@ fn validate_spec(spec: &EyeSpec) -> Result<(), EyeError> {
 }
 
 /// Distribution of the intersymbol interference: positions with their probability and the
-/// variance of what was joined there, in ascending order.
+/// standard deviation of what was joined there, in ascending order.
 struct Interference {
     levels: Vec<[f64; 3]>,
     /// Probability of all levels before each one, and of all.
     below: Vec<f64>,
     /// Exact worst-case interference magnitude (`sum(|taps|)`).
     bound: f64,
-    /// Largest merged-bin variance across all levels.
-    max_variance: f64,
+    /// Largest merged-bin standard deviation across all levels.
+    max_std: f64,
 }
 
 impl Interference {
@@ -127,7 +129,7 @@ impl Interference {
         for tap in taps {
             let mut next: Vec<[f64; 3]> = Vec::with_capacity(2 * levels.len());
             let shifted = |shift: f64| {
-                let half = move |&[x, p, v]: &[f64; 3]| [x + shift, 0.5 * p, v];
+                let half = move |&[x, p, s]: &[f64; 3]| [x + shift, 0.5 * p, s];
                 levels.iter().map(half).peekable()
             };
             let (mut low, mut high) = (shifted(-tap), shifted(tap));
@@ -138,7 +140,7 @@ impl Interference {
                     (Some(_), None) => low.next(),
                     _ => high.next(),
                 };
-                let Some([x, p, v]) = first else { break };
+                let Some([x, p, std_dev]) = first else { break };
                 match next.last_mut() {
                     // Few levels need no joining, unless they are the same.
                     Some(last) if x - start <= if levels.len() > 512 { cell } else { 0. } => {
@@ -146,13 +148,16 @@ impl Interference {
                         let gap = x - last[0];
                         // The outermost levels of a thousand bits have no probability left.
                         let share = if total > 0. { p / total } else { 0.5 };
-                        last[2] += share * (v - last[2]) + share * (1. - share) * gap * gap;
+                        let keep = (1. - share).max(0.);
+                        last[2] = (keep.sqrt() * last[2])
+                            .hypot(share.sqrt() * std_dev)
+                            .hypot((share * keep).sqrt() * gap);
                         last[0] += share * gap;
                         last[1] = total;
                     }
                     _ => {
                         start = x;
-                        next.push([x, p, v]);
+                        next.push([x, p, std_dev]);
                     }
                 }
             }
@@ -160,18 +165,18 @@ impl Interference {
         }
         let mut below = Vec::with_capacity(levels.len() + 1);
         let mut sum = 0.;
-        let mut max_variance = 0_f64;
+        let mut max_std = 0_f64;
         below.push(sum);
         for level in &levels {
             sum += level[1];
-            max_variance = max_variance.max(level[2]);
+            max_std = max_std.max(level[2]);
             below.push(sum);
         }
         Self {
             levels,
             below,
             bound,
-            max_variance,
+            max_std,
         }
     }
 
@@ -187,15 +192,15 @@ impl Interference {
         let lower = edge_rate(main + self.bound);
         let upper = edge_rate(main - self.bound);
         let before = |x: f64| self.levels.partition_point(|level| main + level[0] <= x);
-        let max_sigma = sigma.hypot(self.max_variance.max(0.).sqrt());
+        let max_sigma = sigma.hypot(self.max_std);
         let raw = if max_sigma == 0. {
             self.below[before(threshold)]
         } else {
             // Beyond this the tail of the noise and merged-bin variance is no number.
             let reach = 40. * max_sigma;
             let [from, to] = [threshold - reach, threshold + reach].map(before);
-            let tail = |&[x, p, variance]: &[f64; 3]| {
-                let deviation = sigma.hypot(variance.max(0.).sqrt());
+            let tail = |&[x, p, std_dev]: &[f64; 3]| {
+                let deviation = sigma.hypot(std_dev);
                 if deviation == 0. {
                     return if main + x <= threshold { p } else { 0. };
                 }
@@ -205,17 +210,24 @@ impl Interference {
             let near: f64 = self.levels[from..to].iter().map(tail).sum();
             self.below[from] + near
         };
-        raw.clamp(lower, upper)
+        if lower <= upper {
+            raw.clamp(lower, upper)
+        } else {
+            raw.clamp(0., 1.)
+        }
     }
 
     /// Threshold at which the error rate reaches `target`.
     fn contour(&self, main: f64, sigma: f64, target: f64) -> f64 {
-        let max_sigma = sigma.hypot(self.max_variance.max(0.).sqrt());
+        let max_sigma = sigma.hypot(self.max_std);
         let reach = 40. * max_sigma + self.bound;
         let (mut low, mut high) = (main - reach, main + reach);
+        if !(low.is_finite() && high.is_finite()) {
+            return f64::NAN;
+        }
         for _ in 0..80 {
-            let middle = 0.5 * (low + high);
-            if middle <= low || middle >= high {
+            let middle = 0.5 * low + 0.5 * high;
+            if !middle.is_finite() || middle <= low || middle >= high {
                 break;
             }
             if self.error_rate(main, sigma, middle) <= target {
@@ -315,11 +327,18 @@ fn analyze(
     // The last place of this phase is among the zeros after the end.
     let after = peak + (pulse.len() - 1 - peak) / spu * spu;
     omitted += half.abs() * beyond(after - spu);
-    if !omitted.is_finite() {
+    if !(2. * omitted).is_finite() {
         return Err(EyeError::UnsettledChannel);
+    }
+    let tap_sum: f64 = taps.iter().sum();
+    if !(2. * main).is_finite() || !(2. * tap_sum).is_finite() {
+        return Err(EyeError::NonFinitePulse);
     }
     let interference = Interference::new(&taps, sigma);
     let opening = interference.contour(main, sigma, target);
+    if !opening.is_finite() || !(2. * opening).is_finite() {
+        return Err(EyeError::NonFinitePulse);
+    }
     let error_rate = |threshold: f64| interference.error_rate(main, sigma, threshold);
     let vertical_bathtub = (0..=32).map(|step| {
         let threshold = main * (f64::from(step) / 16. - 1.);
@@ -442,6 +461,12 @@ pub fn analyze_rational_channel(
     if !gains
         .iter()
         .all(|&(_, _, rise, fall)| rise.is_finite() && fall.is_finite())
+        || gains.iter().any(|&(p, r, _, fall)| {
+            r != Complex64::default()
+                && p.im != 0.
+                && -(p.re * ui).exp_m1() == 0.
+                && (fall.norm() > 0. || !(r.norm() / -p.re).is_finite())
+        })
     {
         return Err(EyeError::UnsettledChannel);
     }
