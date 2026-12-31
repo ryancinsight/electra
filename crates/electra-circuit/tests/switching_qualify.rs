@@ -1,7 +1,7 @@
 //! Checks beyond the nominal run: shorts, stranded coils, driver margins, ratings and faults.
 use electra_circuit::transient::circuit::qualify::{
-    Campaign, Check, Closing, Device, Drift, Fault, GateDriver, Permit, Protection, Rating,
-    Timeline, Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
+    Campaign, Check, Closing, CommandLink, Correction, Device, Drift, Fault, GateDriver, Permit,
+    Protection, Rating, Refused, Timeline, Transistor, TransistorSpec, Trip, Watch, Window, Wiring,
 };
 use electra_circuit::transient::circuit::{
     CapacitanceCurve, CircuitError, CircuitState, GROUND, Inductor, Level, Node, Switch,
@@ -1574,5 +1574,196 @@ fn a_broken_connection_of_a_coil_ends_the_run_and_charge_counts_both_directions(
             report.cases[1].error,
             Some(CircuitError::InterruptedCurrent)
         );
+    }
+}
+
+#[test]
+fn a_loop_settles_exactly_up_to_its_largest_part() {
+    // Three times that act on the readings after them, corrected by their own slopes only.
+    let effect = [[1.2, 0.3, -0.4], [0.9, 1.1, 0.2], [0.6, 0.8, 0.7]];
+    let gain = std::array::from_fn(|i| {
+        std::array::from_fn(|j| if i == j { 1. / effect[i][i] } else { 0. })
+    });
+    let loop_ = Correction { effect, gain };
+    let part = loop_.largest_part().unwrap();
+    // The iteration itself, from an error of one in each reading.
+    let left = |part: f64| {
+        let mut t = [1f64, -1., 0.5];
+        for _ in 0..4000 {
+            let e: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| effect[i][j] * t[j]).sum());
+            t = std::array::from_fn(|i| {
+                t[i] - part * (0..3).map(|j| gain[i][j] * e[j]).sum::<f64>()
+            });
+        }
+        t.iter().fold(0f64, |a, x| a.max(x.abs()))
+    };
+    assert!(
+        left(0.98 * part) < 1e-6 && left(1.02 * part) > 1e3,
+        "{part}"
+    );
+    // Closed forms: one time, a rotation, readings in very different units, a time that no
+    // reading follows, an entry that is no number.
+    let one = Correction {
+        effect: [[2.]],
+        gain: [[0.5]],
+    };
+    assert!((one.rest(0.4) - 0.6).abs() < 1e-12);
+    assert!((one.largest_part().unwrap() - 2.).abs() < 1e-9);
+    assert_eq!(
+        Correction {
+            effect: [[-1.]],
+            gain: [[1.]]
+        }
+        .largest_part(),
+        None
+    );
+    assert_eq!(
+        Correction {
+            effect: [[0.]],
+            gain: [[1.]]
+        }
+        .largest_part(),
+        None
+    );
+    let two = |effect, gain| Correction::<2> { effect, gain }.largest_part();
+    let one = [[1., 0.], [0., 1.]];
+    let turn = two([[1e-5, 1.], [-1., 1e-5]], one).unwrap();
+    assert!((turn / 2e-5 - 1.).abs() < 1e-6, "{turn}");
+    let units = two([[1e12, 0.], [0., 1.]], [[1e-12, 0.], [0., 1.]]).unwrap();
+    assert!((units - 2.).abs() < 1e-9);
+    assert!((two([[1., 0.], [0., 1e-8]], one).unwrap() - 2.).abs() < 1e-9);
+    assert_eq!(two([[1., 1.], [1., 1.]], one), None);
+    // Rank two with entries that are not exact: the third combination is never corrected.
+    let effect: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        let [a, b] = [[0.1, 0.7, -0.3], [0.9, -0.2, 0.37]].map(|r| r[i]);
+        [a + 0.3 * b, 0.7 * a - 0.11 * b, 0.13 * a + 1.7 * b]
+    });
+    let gain = std::array::from_fn(|i| std::array::from_fn(|j| f64::from(u8::from(i == j))));
+    assert_eq!(Correction { effect, gain }.largest_part(), None);
+    let broken = Correction {
+        effect: [[f64::NAN]],
+        gain: [[1.]],
+    };
+    assert_eq!(broken.largest_part(), None);
+    assert!(broken.rest(0.5).is_infinite());
+}
+
+#[test]
+fn an_interface_on_the_output_sees_the_swing_and_its_windows() {
+    // An output between +40 V and -40 V with edges of 50 ns through a coil at half swing.
+    let mut net = SwitchedNetlist::new();
+    let [up, down, out] = std::array::from_fn(|_| net.node());
+    net.voltage(up, GROUND, volt(40.)).unwrap();
+    net.voltage(down, GROUND, volt(-40.)).unwrap();
+    let high = net.switch(up, out, ohm(0.5)).unwrap();
+    let low = net.switch(out, down, ohm(0.5)).unwrap();
+    let rest = net.switch(out, GROUND, ohm(0.5)).unwrap();
+    net.capacitor(out, GROUND, farad(400e-12)).unwrap();
+    let windows = [
+        window(high, 0., 150.),
+        window(rest, 160., 240.),
+        window(low, 250., 490.),
+    ];
+    let gates = Timeline::periodic(&windows, ns(500.), 1).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let mut start = circuit.rest();
+    for _ in 0..3 {
+        for (closed, duration) in gates.steps() {
+            start = circuit
+                .advance(&circuit.gates(&closed), start, duration)
+                .unwrap();
+        }
+    }
+    let link = |withstand, frame, passes| CommandLink {
+        withstand: volt(withstand),
+        slew_v_per_s: 5e7,
+        frame: ns(frame),
+        passes: volt(passes),
+    };
+    let see = |l| {
+        circuit
+            .references(&gates, start, &[out], &l, ns(0.5))
+            .unwrap()
+            .remove(0)
+    };
+    let logic = see(link(60., 60., 0.5));
+    assert!((logic.range[1] - logic.range[0]).into_base() > 79.9);
+    // The rest at ground: 80 ns and the 10 ns in which nothing moves the node, less the edge.
+    let window = logic.window.into_base() * 1e9;
+    assert!((85. ..90.).contains(&window), "{window}");
+    assert!((160. ..165.).contains(&(logic.at.into_base() * 1e9)));
+    assert_eq!(logic.refused, None);
+    assert_eq!(see(link(60., 120., 0.5)).refused, Some(Refused::Window));
+    assert_eq!(see(link(30., 60., 0.5)).refused, Some(Refused::Voltage));
+    // An isolator passes at any level, but not through the edges. The hold at the lower level
+    // and the pause after it are its longest window.
+    let isolator = see(link(60., 200., f64::INFINITY));
+    assert!((240. ..251.).contains(&(isolator.window.into_base() * 1e9)));
+    assert_eq!(isolator.refused, None);
+}
+
+#[test]
+fn an_interface_is_refused_over_a_jump_and_free_on_a_node_that_rests() {
+    // A resistive output jumps between 40 V and ground, and nothing slows it.
+    let mut net = SwitchedNetlist::new();
+    let [bus, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(40.)).unwrap();
+    let high = net.switch(bus, out, ohm(1.)).unwrap();
+    net.resistor(out, GROUND, ohm(100.)).unwrap();
+    let other = net.node();
+    net.resistor(bus, other, ohm(1.)).unwrap();
+    net.capacitor(other, GROUND, farad(1e-9)).unwrap();
+    let gates = Timeline::periodic(&[window(high, 0., 250.)], ns(500.), 1).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let link = |frame, slew| CommandLink {
+        withstand: volt(60.),
+        slew_v_per_s: slew,
+        frame: ns(frame),
+        passes: volt(f64::INFINITY),
+    };
+    let see = |l: &CommandLink| {
+        circuit
+            .references(&gates, circuit.rest(), &[out, bus, GROUND], l, ns(1.))
+            .unwrap()
+    };
+    let seen = see(&link(400., 1e8));
+    assert!(seen[0].slew_v_per_s.is_infinite());
+    assert!((seen[0].window.into_base() * 1e9 - 250.).abs() < 1e-6);
+    assert_eq!(seen[0].refused, Some(Refused::Window));
+    // The supply and ground never move: no frame is too long for them.
+    for rests in &seen[1..] {
+        assert!(rests.window.into_base().is_infinite() && rests.refused.is_none());
+    }
+    let nan = link(f64::NAN, 1e8);
+    assert!(
+        circuit
+            .references(&gates, circuit.rest(), &[out], &nan, ns(1.))
+            .is_err()
+    );
+}
+
+#[test]
+fn the_slew_is_that_of_the_steepest_instant() {
+    // 40 V over 1 ohm on 1 nF: 40 V/ns at the edge, whatever the step.
+    let mut net = SwitchedNetlist::new();
+    let [bus, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(40.)).unwrap();
+    let high = net.switch(bus, out, ohm(1.)).unwrap();
+    net.capacitor(out, GROUND, farad(1e-9)).unwrap();
+    let gates = Timeline::new(&[window(high, 10., 100.)]).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let link = CommandLink {
+        withstand: volt(60.),
+        slew_v_per_s: 1e8,
+        frame: ns(5.),
+        passes: volt(1.),
+    };
+    for step in [0.05, 1., 50.] {
+        let seen = circuit
+            .references(&gates, circuit.rest(), &[out], &link, ns(step))
+            .unwrap();
+        let slew = seen[0].slew_v_per_s;
+        assert!((slew / 4e10 - 1.).abs() < 0.01, "{step} {slew}");
+        assert!((seen[0].window.into_base() * 1e9 - 10.).abs() < 0.1);
     }
 }
