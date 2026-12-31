@@ -560,3 +560,44 @@ fn elastic_edge_stiffness_matches_leissa_and_published_plate_resonances() {
         "Micromachines (2023): rigid={f_air_rigid:.2} MHz, elastic(kappa=5)={f_air_elastic:.2} MHz (measured 5.94 MHz)"
     );
 }
+
+#[test]
+fn elastic_edge_stack_limit_upper_bounds_all_kappas_and_compressive_stress() {
+    let dim = Dimensionless::from_base;
+    let stack = [layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))];
+    for kappa in [0.0, 0.25, 0.5, 0.75, 1.0, 5.0, f64::INFINITY] {
+        for g in [0.4, 0.7, 0.9, 0.999] {
+            let p = plate(50e-6, &stack, g)
+                .with_edge_stiffness(dim(kappa))
+                .unwrap();
+            let s = p.modal_summary(PmutFluidLoad::vacuum()).unwrap();
+            let limit = p.stack_limit().into_base();
+            let ratio = s.transformer_ratio_n_per_v.powi(2)
+                / (p.clamped_capacitance().into_base() * s.effective_stiffness.into_base());
+            assert!(
+                ratio <= limit * (1.0 + 1e-12),
+                "kappa={kappa} g={g}: eta^2/(C K)={ratio:.6} exceeded stack_limit={limit:.6}"
+            );
+            // At simply supported (kappa=0) and full coverage (g=0.999), the fundamental mode
+            // reaches ~80 % of the exact spherical-cap upper bound (vs <= 50 % when rigidly clamped).
+            if kappa == 0.0 && g > 0.99 {
+                assert!(ratio / limit > 0.75, "bound too loose: {}", ratio / limit);
+            }
+        }
+    }
+    // Compressive stress below rigid buckling (tau = -8) is valid when rigidly clamped,
+    // but must return Err(Buckled) when edge stiffness drops to simply supported (buckle ~ 4.2).
+    let mut compressed = stack;
+    compressed[0].residual_stress = Stress::from_base(-450e6);
+    let rigid = plate(50e-6, &compressed, 0.7);
+    assert!(rigid.clone().with_edge_stiffness(dim(0.0)).is_err());
+    // Mild compression (below simply-supported buckling) still obeys stack_limit().
+    compressed[0].residual_stress = Stress::from_base(-100e6);
+    let soft = plate(50e-6, &compressed, 0.9)
+        .with_edge_stiffness(dim(0.0))
+        .unwrap();
+    let s = soft.modal_summary(PmutFluidLoad::vacuum()).unwrap();
+    let ratio = s.transformer_ratio_n_per_v.powi(2)
+        / (soft.clamped_capacitance().into_base() * s.effective_stiffness.into_base());
+    assert!(ratio <= soft.stack_limit().into_base());
+}
