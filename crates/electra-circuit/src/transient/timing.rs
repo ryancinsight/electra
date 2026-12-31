@@ -172,6 +172,28 @@ pub struct Timed<const N: usize, const U: usize> {
     pub slopes: Vec<[f64; U]>,
 }
 
+impl<const N: usize, const U: usize> Timed<N, U> {
+    /// Square sensitivity matrix `S` (`U x U`, in `1/s`) mapping timing-unknown perturbations
+    /// to condition-residual changes, ready for [`Correction`](super::circuit::qualify::Correction).
+    ///
+    /// Returns `None` if `U == 0`, the number of conditions differs from `U`, or any slope is
+    /// non-finite.
+    #[must_use]
+    pub fn effect_matrix(&self) -> Option<[[f64; U]; U]> {
+        if U == 0 || self.slopes.len() != U {
+            return None;
+        }
+        if !self
+            .slopes
+            .iter()
+            .all(|row| row.iter().all(|v| v.is_finite()))
+        {
+            return None;
+        }
+        Some(std::array::from_fn(|i| self.slopes[i]))
+    }
+}
+
 /// A chain of intervals with unknown durations.
 #[derive(Clone, Copy, Debug)]
 pub struct Pattern<'a, const N: usize, const U: usize> {

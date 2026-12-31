@@ -26,6 +26,7 @@ mod circuit;
 mod device;
 mod error;
 mod hb;
+mod loop_gain;
 mod noise;
 mod nport;
 pub mod pnoise;
@@ -45,6 +46,10 @@ pub use circuit::NonlinearCircuit;
 pub use error::NonlinearError;
 pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,
+};
+pub use loop_gain::{
+    LoopGainPoint, LoopInjectionMethod, LoopMarginLimits, LoopProbeSpec, StabilityMargins,
+    compute_stability_margins,
 };
 pub use noise::{
     AddedNoise, FlickerNoise, InputNoise, NoiseGenerator, NoisePoint, NoiseSpec, NoiseSummary,

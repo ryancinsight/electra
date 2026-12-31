@@ -64,7 +64,7 @@ mod timeline;
 pub use campaign::{Campaign, Case, Check, Fault, Permit, Protection, Report, Stop, Trip, Worst};
 pub use closing::{Closing, Drift};
 pub use command::{CommandLink, Reference, Refused};
-pub use feedback::Correction;
+pub use feedback::{Correction, DiscreteLoopAudit, NoisePropagation, OptimalDamping, RobustMargin};
 pub use hazard::{Short, Stranded, Wiring};
 pub use sense::{CurrentSense, SenseError};
 pub use stress::{Device, Rating, Stress, Transistor, TransistorSpec, Watch};

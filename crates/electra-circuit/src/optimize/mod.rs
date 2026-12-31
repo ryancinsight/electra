@@ -17,7 +17,9 @@
 //!   E-series snapping, catalog technology ranking, constrained mixed-variable NSGA-II
 //!   Pareto co-optimization (Deb's dominance), and canonical optimizers for power stages,
 //!   analog front-ends, RF matching stages, and mixed-technology PDN capacitor banks.
+pub mod compensator;
 pub mod component_group;
+pub use compensator::*;
 pub use component_group::*;
 
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
