@@ -1739,6 +1739,7 @@ fn solve_clamped_open_state(
         ekv_mosfets: open.ekv_mosfets.clone(),
         psp103_mosfets: open.psp103_mosfets.clone(),
         power_mosfets: open.power_mosfets.clone(),
+        plugins: open.plugins.clone(),
         behaviorals: open.behaviorals.clone(),
         tlines: open.tlines.clone(),
         nports: open.nports.clone(),

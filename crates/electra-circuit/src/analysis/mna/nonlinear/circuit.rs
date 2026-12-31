@@ -10,12 +10,16 @@ use super::{
 };
 use crate::names::Names;
 use crate::netlist::behavioral::BehavioralExpr;
-use crate::semiconductor::{Bipolar, Channel, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103};
+use crate::semiconductor::{
+    Bipolar, Channel, CompactModelPlugin, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103,
+};
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     Element, Inductance, Part, Resistor, TranError, TranSpec, Transient, device::Controlled,
 };
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 
 /// A device with the node of each terminal.
 #[derive(Clone, Copy)]
@@ -47,6 +51,34 @@ pub(super) struct PlacedBehavioral {
     pub buffer_part: Option<usize>,
 }
 
+/// A placed dynamically-sized [`CompactModelPlugin`] instance with its circuit node mapping.
+pub(super) struct PlacedPlugin {
+    /// Device instance name (preserved across [`Closed::open`], which clears `open.names`).
+    pub name: String,
+    /// Circuit node index for each model node `0..model.total_nodes()` (outer/lead-opened
+    /// terminals first, then internal collapsible nodes, then ground `0` if
+    /// [`CompactModelPlugin::uses_ground_reference`] is `true`).
+    pub nodes: Vec<usize>,
+    /// Number of caller-visible external terminals (`model.num_terminals()`).
+    pub external_terminals: usize,
+    /// Shared compact model plugin implementation.
+    pub model: AssertUnwindSafe<Arc<dyn CompactModelPlugin>>,
+    /// First of its external terminals in the list of all device currents.
+    pub at: usize,
+}
+
+impl Clone for PlacedPlugin {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            nodes: self.nodes.clone(),
+            external_terminals: self.external_terminals,
+            model: AssertUnwindSafe(Arc::clone(&self.model.0)),
+            at: self.at,
+        }
+    }
+}
+
 /// Linear parts and devices, with `D` as the model of a diode and `P` as that of a power
 /// MOSFET.
 pub(super) struct Network<'m, D, P> {
@@ -62,6 +94,7 @@ pub(super) struct Network<'m, D, P> {
     pub ekv_mosfets: Vec<Placed<&'m EkvMosfet, 4>>,
     pub psp103_mosfets: Vec<Placed<&'m Psp103, 4>>,
     pub power_mosfets: Vec<Placed<P, 3>>,
+    pub plugins: Vec<PlacedPlugin>,
     pub behaviorals: Vec<PlacedBehavioral>,
     pub(crate) tlines: Vec<PlacedLine>,
     pub(crate) nports: Vec<PlacedNPort>,
@@ -83,6 +116,7 @@ impl<D, P> Network<'_, D, P> {
             && self.ekv_mosfets.is_empty()
             && self.psp103_mosfets.is_empty()
             && self.power_mosfets.is_empty()
+            && self.plugins.is_empty()
             && self.behaviorals.is_empty()
             && self.tlines.is_empty()
             && self.nports.is_empty()
@@ -125,6 +159,12 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(of(&self.ekv_mosfets))
             .chain(of(&self.psp103_mosfets))
             .chain(of(&self.power_mosfets))
+            .chain(self.plugins.iter().flat_map(|p| {
+                p.model
+                    .paths()
+                    .iter()
+                    .map(move |&[a, b]| [p.nodes[a], p.nodes[b]])
+            }))
             .chain(self.behaviorals.iter().map(|b| [b.plus, b.minus]))
             .chain(self.tlines.iter().flat_map(|t| {
                 let [a, b, c, d] = t.nodes;
@@ -153,6 +193,12 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
             .chain(of(&self.ekv_mosfets))
             .chain(of(&self.psp103_mosfets))
             .chain(of(&self.power_mosfets))
+            .chain(self.plugins.iter().flat_map(|p| {
+                p.model
+                    .stores()
+                    .iter()
+                    .map(move |&[a, b]| [p.nodes[a], p.nodes[b]])
+            }))
     }
 }
 
@@ -176,6 +222,7 @@ impl<'m> Closed<'m> {
             ekv_mosfets: self.ekv_mosfets.clone(),
             psp103_mosfets: self.psp103_mosfets.clone(),
             power_mosfets: Vec::with_capacity(self.power_mosfets.len()),
+            plugins: self.plugins.clone(),
             behaviorals: self.behaviorals.clone(),
             tlines: self.tlines.clone(),
             nports: self.nports.clone(),
@@ -393,6 +440,7 @@ impl<'m> NonlinearCircuit<'m> {
                 ekv_mosfets: Vec::new(),
                 psp103_mosfets: Vec::new(),
                 power_mosfets: Vec::new(),
+                plugins: Vec::new(),
                 behaviorals: Vec::new(),
                 tlines: Vec::new(),
                 nports: Vec::new(),
@@ -462,6 +510,7 @@ impl<'m> NonlinearCircuit<'m> {
                 ekv_mosfets: self.net.ekv_mosfets.clone(),
                 psp103_mosfets: self.net.psp103_mosfets.clone(),
                 power_mosfets: self.net.power_mosfets.clone(),
+                plugins: self.net.plugins.clone(),
                 behaviorals: self.net.behaviorals.clone(),
                 tlines: self.net.tlines.clone(),
                 nports: self.net.nports.clone(),
@@ -608,6 +657,104 @@ impl<'m> NonlinearCircuit<'m> {
         let at = self.name(name, 3)?;
         let nodes = [self.node(drain), self.node(gate), self.node(source)];
         self.net.power_mosfets.push(Placed { nodes, model, at });
+        Ok(())
+    }
+
+    /// Connect a pluggable pure-Rust compact device model ([`CompactModelPlugin`]) to `terminals`
+    /// in SPICE/OSDI caller pin order (e.g., `[D, G, S, B]` for 4-terminal MOSFETs or
+    /// `[C, B, E, S, T]` for 5-terminal electro-thermal BJTs).
+    ///
+    /// Constant isothermal resistances returned by [`CompactModelPlugin::lead_resistances`] are
+    /// opened as linear series resistors between the outer terminal and an internal lead node;
+    /// internal collapsible nodes from [`CompactModelPlugin::internal_nodes`] are allocated on the
+    /// circuit automatically, and ground (`0`) is appended as the final reference node when
+    /// [`CompactModelPlugin::uses_ground_reference`] is `true`.
+    pub fn compact_model(
+        &mut self,
+        name: &str,
+        terminals: &[&str],
+        model: Arc<dyn CompactModelPlugin>,
+    ) -> Result<(), NonlinearError> {
+        let num_ext = model.num_terminals();
+        let total = model.total_nodes();
+        if terminals.len() != num_ext {
+            return Err(NonlinearError::Source(format!(
+                "{name}: compact model '{}' expects {num_ext} terminals, got {}",
+                model.model_name(),
+                terminals.len()
+            )));
+        }
+        if total < 2 {
+            return Err(NonlinearError::Source(format!(
+                "{name}: compact model '{}' must declare at least 2 total nodes",
+                model.model_name()
+            )));
+        }
+        let leads = model.lead_resistances();
+        for &(term, _, r) in &leads {
+            let ohms = r.into_base();
+            if term >= num_ext || !ohms.is_finite() || ohms < 0.0 {
+                return Err(NonlinearError::Source(format!(
+                    "{name}: compact model '{}' returned invalid lead resistance on terminal {term}",
+                    model.model_name()
+                )));
+            }
+        }
+        for (kind, pairs) in [
+            ("paths", model.paths()),
+            ("junctions", model.junctions()),
+            ("stores", model.stores()),
+        ] {
+            if pairs.iter().any(|&[a, b]| a >= total || b >= total) {
+                return Err(NonlinearError::Source(format!(
+                    "{name}: compact model '{}' has out-of-bounds node index in {kind} (total_nodes={total})",
+                    model.model_name()
+                )));
+            }
+        }
+        if model.start().len() != total {
+            return Err(NonlinearError::Source(format!(
+                "{name}: compact model '{}' start() length {} != total_nodes {total}",
+                model.model_name(),
+                model.start().len()
+            )));
+        }
+
+        let at = self.name(name, num_ext)?;
+        let mut nodes: Vec<usize> = Vec::with_capacity(total);
+        for &term in terminals {
+            nodes.push(self.node(term));
+        }
+        for (term, suffix, r) in leads {
+            if r.into_base() > 0.0 {
+                let tag = if suffix.starts_with('#') {
+                    suffix.to_owned()
+                } else {
+                    format!("#{suffix}")
+                };
+                nodes[term] = self.net.lead(name, &tag, nodes[term], r);
+            }
+        }
+        for &suffix in model.internal_nodes() {
+            let tag = if suffix.starts_with('#') {
+                suffix.to_owned()
+            } else {
+                format!("#{suffix}")
+            };
+            let inner = self.net.circuit.names.push(name, &tag);
+            nodes.push(inner);
+        }
+        if model.uses_ground_reference() {
+            nodes.push(0);
+        }
+        debug_assert_eq!(nodes.len(), total);
+        self.net.plugins.push(PlacedPlugin {
+            name: name.to_owned(),
+            nodes,
+            external_terminals: num_ext,
+            model: AssertUnwindSafe(model),
+            at,
+        });
         Ok(())
     }
 
