@@ -68,6 +68,8 @@ pub struct HicumL2Spec {
     pub ahc: f64,
     /// Reverse transit time `TR` (`s`, default `0.0`).
     pub tr: f64,
+    /// Quasi-static excess-phase partition factor `ALIT` (default `0.333`).
+    pub alit: f64,
     /// Internal collector resistance at low field `RCI0` (`Ω`, default `150.0`).
     pub rci0: f64,
     /// Collector velocity saturation voltage `VLIM` (`V`, default `0.5`).
@@ -166,6 +168,9 @@ pub struct HicumL2Spec {
     pub cbepar: f64,
     /// Parasitic B-C capacitance `CBCPAR` (`F`, default `0.0`).
     pub cbcpar: f64,
+    /// Self-heating mode `FLSH` (`0` = disabled, `1` = core transfer+avalanche power,
+    /// `2` = full branch and series-resistor power; default `1`).
+    pub flsh: u8,
     /// Thermal resistance `RTH` (`K/W`, `0.0` = isothermal).
     pub rth: f64,
     /// Thermal capacitance `CTH` (`J/K`, default `0.0`).
@@ -213,6 +218,7 @@ impl HicumL2Spec {
             thcs: 0.0,
             ahc: 0.1,
             tr: 0.0,
+            alit: 0.333,
             rci0: 150.0,
             vlim: 0.5,
             vces: 0.1,
@@ -250,11 +256,11 @@ impl HicumL2Spec {
             ajep: 2.5,
             cjci0: 1.0e-15,
             vdci: 0.7,
-            zci: 0.333,
+            zci: 0.4,
             vptci: 100.0,
             cjcx0: 0.0,
             vdcx: 0.7,
-            zcx: 0.333,
+            zcx: 0.4,
             vptcx: 100.0,
             cjs0: 0.0,
             vds: 0.6,
@@ -262,6 +268,7 @@ impl HicumL2Spec {
             vpts: 100.0,
             cbepar: 0.0,
             cbcpar: 0.0,
+            flsh: 1,
             rth: 0.0,
             cth: 0.0,
             vgb: 1.17,
@@ -320,6 +327,7 @@ impl HicumL2 {
         let t_amb = temperature.into_base();
         let t_nom = spec.tnom.into_base();
         if !((3..=5).contains(&spec.external_terminals)
+            && spec.flsh <= 2
             && positive(t_amb)
             && positive(t_nom)
             && positive(spec.scale)
@@ -362,6 +370,7 @@ impl HicumL2 {
             && not_negative(spec.t0)
             && not_negative(spec.thcs)
             && not_negative(spec.tr)
+            && not_negative(spec.alit)
             && not_negative(spec.vpt)
             && not_negative(spec.vptci)
             && not_negative(spec.vptcx)
@@ -405,7 +414,7 @@ impl HicumL2 {
             return None;
         }
 
-        let self_heating = spec.rth > 0.0;
+        let self_heating = spec.flsh > 0 && spec.rth > 0.0;
         let has_ext_s = spec.external_terminals >= 4;
         let has_ext_t = spec.external_terminals == 5;
         let use_gnd = !has_ext_s || has_ext_t || self_heating;
@@ -650,12 +659,12 @@ impl HicumL2 {
         let vcei = v_ci - v_ei;
         let vsici = v_si - v_ci;
 
-        // Smooth C^∞ HICUM depletion charges.
-        let qjei = hicum_depletion(vbiei, sp.cjei0 * area, sp.vdei, sp.zei, sp.ajei, 0.0);
-        let qjep = hicum_depletion(vbpei, sp.cjep0 * area, sp.vdep, sp.zep, sp.ajep, 0.0);
-        let qjci = hicum_depletion(vbici, sp.cjci0 * area, sp.vdci, sp.zci, 2.5, sp.vptci);
-        let qjcx = hicum_depletion(vbpci, sp.cjcx0 * area, sp.vdcx, sp.zcx, 2.5, sp.vptcx);
-        let qjs = hicum_depletion(vsici, sp.cjs0 * area, sp.vds, sp.zs, 2.5, sp.vpts);
+        // Smooth C^∞ HICUM depletion charges (HICUM/L2 v2.40 QJMODF/QJMOD smoothing).
+        let qjei = hicum_depletion(vbiei, sp.cjei0 * area, sp.vdei, sp.zei, sp.ajei, 0.0, vt);
+        let qjep = hicum_depletion(vbpei, sp.cjep0 * area, sp.vdep, sp.zep, sp.ajep, 0.0, vt);
+        let qjci = hicum_depletion(vbici, sp.cjci0 * area, sp.vdci, sp.zci, 2.4, sp.vptci, vt);
+        let qjcx = hicum_depletion(vbpci, sp.cjcx0 * area, sp.vdcx, sp.zcx, 2.4, sp.vptcx, vt);
+        let qjs = hicum_depletion(vsici, sp.cjs0 * area, sp.vds, sp.zs, 2.4, sp.vpts, vt);
 
         // Kirk critical current I_ck(Vcei).
         let x_vce = (vcei - sp.vces) / vt - 1.0;
@@ -668,11 +677,13 @@ impl HicumL2 {
             ick = ick * pt_fac;
         }
 
-        // Low-current unweighted Q_p and GICCR-weighted Q_pT (smooth positive floor 0.05 * Q_p0).
+        // Low-current unweighted Q_p and GICCR-weighted Q_pT (HICUM/L2 v2.40 smooth floor:
+        // qp_floor = 0.05 * Q_p0, smoothing radius sqrt(1.921812) * qp_floor).
         let qp_floor = sp.qp0 * area * 0.05;
-        let qp_low = (qp0_t + qjei + qjci - qp_floor).smooth_pos(qp_floor) + qp_floor;
+        let qp_eps = 1.921_812_f64.sqrt() * qp_floor;
+        let qp_low = (qp0_t + qjei + qjci - qp_floor).smooth_pos(qp_eps) + qp_floor;
         let qpt_low =
-            (qp0_t + qjei * sp.hjei + qjci * sp.hjci - qp_floor).smooth_pos(qp_floor) + qp_floor;
+            (qp0_t + qjei * sp.hjei + qjci * sp.hjci - qp_floor).smooth_pos(qp_eps) + qp_floor;
 
         // Forward/reverse exponential drives for coupled GICCR:
         //   i_Tf = rhs_f / Q_pT, i_Tr = rhs_r / Q_pT, Q_r = TR * i_Tr,
@@ -860,34 +871,41 @@ impl HicumL2 {
                     }
                 }
 
-                let p_core = i_t * vcei
-                    + i_bei * vbiei
-                    + i_bep * vbpei
-                    + i_bci * vbici
-                    + i_avl * (v_ci - v_bi)
-                    + i_bcx * vbpci
-                    + i_ts * (v_bp - v_si)
-                    + i_sc * vsici
-                    + i_rbi * (v_bp - v_bi);
+                let p_core = if sp.flsh == 1 {
+                    i_t * vcei + i_avl * (v_ci - v_bi)
+                } else {
+                    i_t * vcei
+                        + i_bei * vbiei
+                        + i_bep * vbpei
+                        + i_bci * vbici
+                        + i_avl * (v_ci - v_bi)
+                        + i_bcx * vbpci
+                        + i_ts * (v_bp - v_si)
+                        + i_sc * vsici
+                        + i_rbi * (v_bp - v_bi)
+                };
+                let p_ext_total = if sp.flsh == 1 { 0.0 } else { p_ext_val };
                 let gth = area / sp.rth;
                 let dt_node = self.idx_dt.unwrap();
                 let gnd = self.idx_gnd.unwrap();
-                let i_th = gth * volts[dt_node] - (p_core.v + p_ext_val);
+                let i_th = gth * volts[dt_node] - (p_core.v + p_ext_total);
                 out.currents[dt_node] += i_th;
                 out.currents[gnd] -= i_th;
                 out.jacobian[dt_node * m + dt_node] += gth;
                 out.jacobian[gnd * m + dt_node] -= gth;
                 for (k, &col) in core_nodes.iter().enumerate() {
-                    let dp = p_core.d[k] + p_ext_d[k];
+                    let dp = p_core.d[k] + if sp.flsh == 1 { 0.0 } else { p_ext_d[k] };
                     if dp != 0.0 {
                         let dpdv = if k == 5 { dp } else { s * dp };
                         out.jacobian[dt_node * m + col] -= dpdv;
                         out.jacobian[gnd * m + col] += dpdv;
                     }
                 }
-                for &(outer, dp_dout) in &p_ext_outer[..p_ext_len] {
-                    out.jacobian[dt_node * m + outer] -= dp_dout;
-                    out.jacobian[gnd * m + outer] += dp_dout;
+                if sp.flsh != 1 {
+                    for &(outer, dp_dout) in &p_ext_outer[..p_ext_len] {
+                        out.jacobian[dt_node * m + outer] -= dp_dout;
+                        out.jacobian[gnd * m + outer] += dp_dout;
+                    }
                 }
             }
             if !out.is_finite() {
@@ -929,6 +947,9 @@ impl HicumL2 {
             };
 
             stamp_q(self.idx_bi, self.idx_ei, qjei + qf);
+            if sp.alit > 0.0 {
+                stamp_q(self.idx_ci, self.idx_ei, qf * (-sp.alit));
+            }
             stamp_q(self.idx_bp, self.idx_ei, qjep);
             stamp_q(self.idx_bi, self.idx_ci, qjci + qr);
             stamp_q(self.idx_bp, self.idx_ci, qjcx);
@@ -1133,7 +1154,7 @@ impl CompactModelPlugin for HicumL2 {
 ///
 /// Applies the lower punch-through clamp BEFORE the forward upper clamp (with `v_f <= 0.95 * v_d`)
 /// so `1 - v_j / v_d > 0.05` holds for all real `v`, guaranteeing finiteness across all biases.
-fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Dual6 {
+fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64, vt: Dual6) -> Dual6 {
     if cj0 <= 0.0 {
         return Dual6::constant(0.0);
     }
@@ -1141,7 +1162,6 @@ fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Du
         return v * cj0;
     }
     let vf = (vd * (1.0 - aj.powf(-1.0 / z))).min(0.95 * vd);
-    let smooth_dv = 0.05 * vd;
 
     // 1. Optional punch-through lower clamp FIRST: v_lo >= -vpt.
     let (v_lo, q_pt) = if vpt > 0.0 && vpt < 1.0e5 {
@@ -1154,8 +1174,9 @@ fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Du
         (v, Dual6::constant(0.0))
     };
 
-    // 2. Smooth forward upper clamp SECOND: v_j < vf <= 0.95 * vd ALWAYS.
-    let vj = Dual6::constant(vf) - (Dual6::constant(vf) - v_lo).smooth_pos(smooth_dv);
+    // 2. Smooth forward upper clamp SECOND (HICUM/L2 QJMODF): v_j < vf <= 0.95 * vd ALWAYS.
+    let dx = (Dual6::constant(vf) - v_lo) / vt;
+    let vj = Dual6::constant(vf) - vt * ((dx + (dx * dx + 1.921_812).sqrt()) * 0.5);
     let one_z = 1.0 - z;
     let s = Dual6::constant(1.0) - vj / vd;
     let q_dep = if one_z.abs() > 1e-9 {
@@ -1165,28 +1186,7 @@ fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Du
     };
     let q_fwd = (v_lo - vj) * (aj * cj0);
 
-    // Zero-bias offset so Q_j(0) == 0 exactly.
-    let (v_lo0, q0_pt) = if vpt > 0.0 && vpt < 1.0e5 {
-        let vp = -vpt;
-        let eps_pt = 0.05 * vpt.min(5.0);
-        let d0 = -vp;
-        let vc0 = vp + 0.5 * (d0 + d0.hypot(eps_pt));
-        let c_pt = cj0 * (1.0 + vpt / vd).powf(-z);
-        (vc0, -vc0 * c_pt)
-    } else {
-        (0.0, 0.0)
-    };
-    let df0 = vf - v_lo0;
-    let vj0 = vf - 0.5 * (df0 + df0.hypot(smooth_dv));
-    let s0 = 1.0 - vj0 / vd;
-    let q0_dep = if one_z.abs() > 1e-9 {
-        cj0 * vd * (1.0 - s0.powf(one_z)) / one_z
-    } else {
-        -cj0 * vd * s0.ln()
-    };
-    let q0 = q0_dep + (v_lo0 - vj0) * (aj * cj0) + q0_pt;
-
-    q_dep + q_fwd + q_pt - q0
+    q_dep + q_fwd + q_pt
 }
 
 /// SPICE `DEVpnjlim` p-n junction Newton step limiter.

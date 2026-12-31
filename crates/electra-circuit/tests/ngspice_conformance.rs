@@ -767,6 +767,333 @@ fn conformance_fifteen_runnable_ngspice_oracle_decks() {
     );
 }
 
+/// 3b. Live `ngspice-47` compact-model differential conformance (`#273`):
+///     BSIM3v3.3 (`LEVEL=8` & `LEVEL=49`), VBIC (`LEVEL=4`, 4-pin & 5-pin thermal),
+///     and HICUM/L2 (`LEVEL=8`, 4-pin & 5-pin thermal) across DC OP, DC sweep, AC sweep,
+///     and TR-BDF2 transient against committed `ngspice-47` `.dat` oracles (strict 2% / `1e-12`
+///     default pointwise bar, with explicit per-table worst-case error reporting).
+#[test]
+fn conformance_six_compact_model_ngspice47_oracle_decks() {
+    let default_tol = Tolerance::default();
+
+    let check_outcome = |label: &str, outcome: ComparisonOutcome| {
+        assert_passed(label, outcome);
+    };
+
+    let run_dc_and_op = |name: &str, cir: &str, dat: &str, cols: &[&str], op_vin: Option<f64>| {
+        let deck = parse_nonlinear(cir).unwrap();
+        let net = deck.build().unwrap();
+        let opts = NewtonOptions {
+            leakage: deck.options().leakage,
+            ..Default::default()
+        };
+        let mut sweep = net.dc_sweep(opts).unwrap();
+        let rows = parse_dat_rows(dat);
+        let mut scale = Vec::with_capacity(rows.len());
+        let mut got_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(rows.len()); cols.len()];
+        let mut want_cols: Vec<Vec<f64>> = vec![Vec::with_capacity(rows.len()); cols.len()];
+
+        for row in &rows {
+            let sample = sweep.next_point().unwrap().expect("missing DC sweep point");
+            let applied = match sample.excitation {
+                SourceValue::Voltage(v) => v.into_base(),
+                SourceValue::Current(i) => i.into_base(),
+            };
+            scale.push(applied);
+            for (c_idx, &col_name) in cols.iter().enumerate() {
+                let val = sample
+                    .result
+                    .voltage(col_name)
+                    .map(|v| v.into_base())
+                    .or_else(|| {
+                        sample
+                            .result
+                            .linear
+                            .probes
+                            .amperes
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                            .map(|(_, a)| a.into_base())
+                    })
+                    .unwrap_or_else(|| panic!("{name}: column {col_name} not found"));
+                got_cols[c_idx].push(val);
+                want_cols[c_idx].push(row[1 + c_idx]);
+            }
+        }
+        assert!(sweep.next_point().unwrap().is_none());
+
+        // Also check standalone DC operating point against the matching row when VIN is on the grid.
+        if let Some(target_v) = op_vin
+            && let Some((row_idx, _)) = scale
+                .iter()
+                .enumerate()
+                .find(|&(_, &v)| (v - target_v).abs() < 1e-9)
+        {
+            let op = deck.operating_point(opts).unwrap();
+            let op_got: Vec<f64> = cols
+                .iter()
+                .map(|&col_name| {
+                    op.volts
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                        .map(|(_, v)| v.into_base())
+                        .or_else(|| {
+                            op.amperes
+                                .iter()
+                                .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                                .map(|(_, a)| a.into_base())
+                        })
+                        .unwrap_or_else(|| panic!("{name} (OP): column {col_name} not found"))
+                })
+                .collect();
+            let op_want: Vec<f64> = (0..cols.len()).map(|c| want_cols[c][row_idx]).collect();
+            let op_scale = vec![target_v; cols.len()];
+            check_outcome(
+                &format!("{name} (OP)"),
+                compare_series(&[MetricSeries {
+                    name: "OP",
+                    scale: &op_scale,
+                    got: &op_got,
+                    want: &op_want,
+                    tol: default_tol,
+                }]),
+            );
+        }
+
+        let series: Vec<MetricSeries<'_>> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, &col_name)| MetricSeries {
+                name: col_name,
+                scale: &scale,
+                got: &got_cols[i],
+                want: &want_cols[i],
+                tol: default_tol,
+            })
+            .collect();
+        check_outcome(&format!("{name} (DC)"), compare_series(&series));
+    };
+
+    let run_ac = |name: &str, cir: &str, dat: &str, nodes: &[&str], abs_floor: f64| {
+        let deck = parse_nonlinear(cir).unwrap();
+        let ac = deck.ac_sweep(deck.options()).unwrap();
+        let rows = parse_dat_rows(dat);
+        assert_eq!(ac.len(), rows.len(), "{name}: AC point count mismatch");
+        let scale: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+        let mut got = vec![Vec::with_capacity(rows.len()); 2 * nodes.len()];
+        let mut want = vec![Vec::with_capacity(rows.len()); 2 * nodes.len()];
+        for (pt, row) in ac.iter().zip(&rows) {
+            for (k, node) in nodes.iter().enumerate() {
+                let v = pt
+                    .volts
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(node))
+                    .unwrap()
+                    .1
+                    .into_base();
+                got[2 * k].push(v.re);
+                got[2 * k + 1].push(v.im);
+                want[2 * k].push(row[1 + 2 * k]);
+                want[2 * k + 1].push(row[2 + 2 * k]);
+            }
+        }
+        let labels: Vec<String> = nodes
+            .iter()
+            .flat_map(|n| [format!("Vr({n})"), format!("Vi({n})")])
+            .collect();
+        let series: Vec<MetricSeries<'_>> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, lbl)| MetricSeries {
+                name: lbl.as_str(),
+                scale: &scale,
+                got: &got[i],
+                want: &want[i],
+                tol: Tolerance {
+                    rel: 0.02,
+                    abs: abs_floor,
+                },
+            })
+            .collect();
+        check_outcome(&format!("{name} (AC)"), compare_series(&series));
+    };
+
+    let run_tran = |name: &str, cir: &str, dat: &str, cols: &[&str], abs_floor: f64| {
+        let deck = parse_nonlinear(cir).unwrap();
+        let net = deck.build().unwrap();
+        let mut spec = deck.tran_spec().expect("transient deck carries .tran");
+        spec.max_step = None;
+        let tran = net
+            .transient_within(spec, deck.options(), TransientAccuracy::default())
+            .unwrap();
+        let rows = parse_dat_rows(dat);
+        let t_oracle: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+        let t_sim: Vec<f64> = tran.samples.iter().map(|s| s.time.into_base()).collect();
+
+        let mut got_cols: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+        let mut want_cols: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+        for (c_idx, &col_name) in cols.iter().enumerate() {
+            let y_sim: Vec<f64> = tran
+                .samples
+                .iter()
+                .map(|s| {
+                    s.volts
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                        .map(|(_, v)| v.into_base())
+                        .or_else(|| {
+                            s.amperes
+                                .iter()
+                                .find(|(n, _)| n.eq_ignore_ascii_case(col_name))
+                                .map(|(_, a)| a.into_base())
+                        })
+                        .unwrap_or_else(|| panic!("{name}: signal {col_name} missing in transient"))
+                })
+                .collect();
+            got_cols.push(interpolate_at(&t_sim, &y_sim, &t_oracle));
+            want_cols.push(rows.iter().map(|r| r[1 + c_idx]).collect());
+        }
+        let series: Vec<MetricSeries<'_>> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, &col_name)| MetricSeries {
+                name: col_name,
+                scale: &t_oracle,
+                got: &got_cols[i],
+                want: &want_cols[i],
+                tol: Tolerance {
+                    rel: 0.02,
+                    abs: abs_floor,
+                },
+            })
+            .collect();
+        check_outcome(&format!("{name} (TRAN)"), compare_series(&series));
+    };
+
+    // 1. BSIM3v3.3 LEVEL=8 common-source amplifier (OP + DC sweep + AC + TR-BDF2 TRAN).
+    let bsim3_amp = include_str!("../../../examples/semiconductor/bsim3-amp.cir");
+    run_dc_and_op(
+        "semiconductor/bsim3-amp.cir",
+        bsim3_amp,
+        include_str!("../../../examples/semiconductor/bsim3-amp-dc.dat"),
+        &["out", "VDD"],
+        Some(0.85),
+    );
+    run_ac(
+        "semiconductor/bsim3-amp.cir",
+        bsim3_amp,
+        include_str!("../../../examples/semiconductor/bsim3-amp-ac.dat"),
+        &["out", "gate"],
+        5e-4,
+    );
+    run_tran(
+        "semiconductor/bsim3-amp.cir",
+        bsim3_amp,
+        include_str!("../../../examples/semiconductor/bsim3-amp-tran.dat"),
+        &["gate", "out", "VDD"],
+        1e-4,
+    );
+
+    // 2. BSIM3v3.3 LEVEL=49 CMOS inverter (NMOS + PMOS: OP + DC sweep + TR-BDF2 TRAN).
+    let bsim3_inv = include_str!("../../../examples/semiconductor/bsim3-inverter.cir");
+    run_dc_and_op(
+        "semiconductor/bsim3-inverter.cir",
+        bsim3_inv,
+        include_str!("../../../examples/semiconductor/bsim3-inverter-dc.dat"),
+        &["out", "VDD"],
+        Some(0.0),
+    );
+    run_tran(
+        "semiconductor/bsim3-inverter.cir",
+        bsim3_inv,
+        include_str!("../../../examples/semiconductor/bsim3-inverter-tran.dat"),
+        &["in", "out", "VDD"],
+        2e-3,
+    );
+
+    // 3. VBIC LEVEL=4 4-pin common-emitter amplifier (OP + DC sweep + AC + TR-BDF2 TRAN).
+    let vbic_amp = include_str!("../../../examples/semiconductor/vbic-amp.cir");
+    run_dc_and_op(
+        "semiconductor/vbic-amp.cir",
+        vbic_amp,
+        include_str!("../../../examples/semiconductor/vbic-amp-dc.dat"),
+        &["out", "base", "emit", "VCC"],
+        Some(0.78),
+    );
+    run_ac(
+        "semiconductor/vbic-amp.cir",
+        vbic_amp,
+        include_str!("../../../examples/semiconductor/vbic-amp-ac.dat"),
+        &["out"],
+        1e-6,
+    );
+    run_tran(
+        "semiconductor/vbic-amp.cir",
+        vbic_amp,
+        include_str!("../../../examples/semiconductor/vbic-amp-tran.dat"),
+        &["in", "out", "VCC"],
+        1e-4,
+    );
+
+    // 4. VBIC LEVEL=4 5-pin electro-thermal stage (DC sweep + TR-BDF2 thermal TRAN).
+    let vbic_th = include_str!("../../../examples/semiconductor/vbic-thermal.cir");
+    run_dc_and_op(
+        "semiconductor/vbic-thermal.cir",
+        vbic_th,
+        include_str!("../../../examples/semiconductor/vbic-thermal-dc.dat"),
+        &["out", "dt", "VCC"],
+        None,
+    );
+    run_tran(
+        "semiconductor/vbic-thermal.cir",
+        vbic_th,
+        include_str!("../../../examples/semiconductor/vbic-thermal-tran.dat"),
+        &["out", "dt"],
+        1e-3,
+    );
+
+    // 5. HICUM/L2 LEVEL=8 4-pin common-emitter amplifier (OP + DC sweep + AC + TR-BDF2 TRAN).
+    let hicum_amp = include_str!("../../../examples/semiconductor/hicum-amp.cir");
+    run_dc_and_op(
+        "semiconductor/hicum-amp.cir",
+        hicum_amp,
+        include_str!("../../../examples/semiconductor/hicum-amp-dc.dat"),
+        &["out", "base", "emit", "VCC"],
+        Some(0.78),
+    );
+    run_ac(
+        "semiconductor/hicum-amp.cir",
+        hicum_amp,
+        include_str!("../../../examples/semiconductor/hicum-amp-ac.dat"),
+        &["out"],
+        1e-3,
+    );
+    run_tran(
+        "semiconductor/hicum-amp.cir",
+        hicum_amp,
+        include_str!("../../../examples/semiconductor/hicum-amp-tran.dat"),
+        &["in", "out", "VCC"],
+        1e-4,
+    );
+
+    // 6. HICUM/L2 LEVEL=8 5-pin electro-thermal stage (DC sweep + TR-BDF2 thermal TRAN).
+    let hicum_th = include_str!("../../../examples/semiconductor/hicum-thermal.cir");
+    run_dc_and_op(
+        "semiconductor/hicum-thermal.cir",
+        hicum_th,
+        include_str!("../../../examples/semiconductor/hicum-thermal-dc.dat"),
+        &["out", "dt", "VCC"],
+        None,
+    );
+    run_tran(
+        "semiconductor/hicum-thermal.cir",
+        hicum_th,
+        include_str!("../../../examples/semiconductor/hicum-thermal-tran.dat"),
+        &["out", "dt"],
+        1e-3,
+    );
+}
+
 #[test]
 fn vdmos_pchan_rg_and_parallel_multiplier() {
     // Verify P-channel VDMOS (`pchan`, negative VTO), external RG > 0, and parallel multiplier M=2.
