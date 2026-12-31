@@ -5,6 +5,22 @@ use super::{
     waveform::{Defaults, Waveform, opens},
 };
 
+/// Whether a card couples inductors.
+pub(super) fn is_coupling(name: &str) -> bool {
+    matches!(name.as_bytes().first(), Some(b'K' | b'k'))
+}
+
+/// Read the inductors and the factor of a card `Kname L1 L2 [L3 ...] factor`.
+pub(super) fn coupling<'w, 'a>(
+    name: &str,
+    words: &'w [&'a str],
+) -> Result<(&'w [&'a str], &'a str), String> {
+    match words.split_last() {
+        Some((factor, inductors)) if inductors.len() >= 2 => Ok((inductors, factor)),
+        _ => Err(format!("{name}: expected Kname L1 L2 [L3 ...] factor")),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Input<N, B> {
     Independent,

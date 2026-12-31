@@ -1,11 +1,12 @@
 use super::{device::Input, value::Value, waveform::Waveform};
+use crate::coupling::{Coupling, active};
 use crate::device::Controlled;
 use crate::names::{Folded, Names};
 use crate::{
     Capacitance, Circuit, ElectricConductance, ElectricalImpedance, Element, Inductance, Part,
     Resistor, constraints::Constraints,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Builder {
     nodes: Names,
@@ -17,6 +18,8 @@ pub(super) struct Builder {
     // Resolve forward branch references once after elaboration.
     references: Vec<(usize, usize)>,
     senses: Names,
+    /// Names of coupled inductors, the name of their card, and the factor of each pair.
+    couplings: Vec<([String; 3], f64)>,
 }
 
 impl Builder {
@@ -32,6 +35,7 @@ impl Builder {
             waveforms: Vec::new(),
             references: Vec::new(),
             senses: Names::default(),
+            couplings: Vec::new(),
         }
     }
     pub fn reserve(
@@ -146,6 +150,33 @@ impl Builder {
         });
         Ok(())
     }
+    /// Couple every two of the named inductors. The path qualifies all names.
+    pub fn couple(
+        &mut self,
+        [path, label]: [&str; 2],
+        inductors: &[&str],
+        value: Value,
+    ) -> Result<(), String> {
+        let Value::Gain(factor) = value else {
+            return Err(format!("{path}{label}: a coupling factor has no unit"));
+        };
+        let factor = factor.into_base();
+        if factor.is_nan() || factor.abs() > 1. {
+            return Err(format!(
+                "{path}{label}: a coupling factor must lie from -1 to 1"
+            ));
+        }
+        for (at, first) in inductors.iter().enumerate() {
+            for second in &inductors[at + 1..] {
+                if first.eq_ignore_ascii_case(second) {
+                    return Err(format!("{path}{label}: {first} cannot couple to itself"));
+                }
+                let names = [first, second, &label].map(|name| format!("{path}{name}"));
+                self.couplings.push((names, factor));
+            }
+        }
+        Ok(())
+    }
     /// Check the whole circuit. `transient` tells that the deck asks for a transient
     /// analysis, which can start and follow the currents of a loop of inductors.
     pub fn finish<E>(
@@ -185,8 +216,49 @@ impl Builder {
             measures: Vec::new(),
             control: Vec::new(),
             controlled: self.controlled,
+            couplings: Vec::new(),
             waveforms: self.waveforms,
         };
+        if !self.couplings.is_empty() {
+            let inductors: HashMap<_, _> = circuit
+                .part_names
+                .iter()
+                .zip(&circuit.parts)
+                .enumerate()
+                .filter(|(_, (_, part))| matches!(part.element, Element::Inductor { .. }))
+                .map(|(at, (name, _))| (Folded(name), at))
+                .collect();
+            let mut couplings: Vec<Coupling> = Vec::with_capacity(self.couplings.len());
+            let mut known = HashSet::with_capacity(self.couplings.len());
+            for ([first, second, card], factor) in &self.couplings {
+                let find = |name: &str| {
+                    let known = inductors.get(&Folded(name)).copied();
+                    known.ok_or_else(|| locate(card, format!("no inductor {name} to couple")))
+                };
+                let mut parts = [find(first)?, find(second)?];
+                parts.sort_unstable();
+                if !known.insert(parts) {
+                    return Err(locate(
+                        card,
+                        format!("{first} and {second} are already coupled"),
+                    ));
+                }
+                couplings.push(Coupling {
+                    parts,
+                    factor: *factor,
+                });
+            }
+            if let Some(first) = active(&couplings) {
+                let at = couplings.iter().rposition(|c| c.parts.contains(&first));
+                let (names, _) = &self.couplings[at.expect("a coupling of its group")];
+                return Err(locate(
+                    &names[2],
+                    "the coupling factors of these inductors would let them give energy without end"
+                        .into(),
+                ));
+            }
+            circuit.couplings = couplings;
+        }
         if !self.references.is_empty() {
             let branches: HashMap<_, _> = circuit
                 .part_names

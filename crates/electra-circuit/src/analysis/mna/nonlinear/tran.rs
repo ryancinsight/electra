@@ -116,6 +116,21 @@ struct Store {
     size: Size,
     branch: usize,
     source: usize,
+    /// Coupled inductors, this one among them. Empty without couplings.
+    links: Vec<Link>,
+}
+
+/// Share of one inductor in the flux and the current of a coupled one.
+#[derive(Clone, Copy)]
+struct Link {
+    /// Place among the stores.
+    store: usize,
+    /// Inductance in henry between the two.
+    henries: f64,
+    /// Entry of the inverse of the inductances.
+    inverse: f64,
+    /// Law that adds the current from the voltage of the other inductor.
+    law: Option<usize>,
 }
 
 impl Store {
@@ -123,20 +138,58 @@ impl Store {
     fn conductance(&self, rate: f64) -> ElectricConductance {
         ElectricConductance::from_base(match self.size {
             Size::Capacitor(c) => rate * c.into_base(),
-            Size::Inductor(l) => (rate * l.into_base()).recip(),
+            Size::Inductor(l) => match self.links.iter().find(|link| link.law.is_none()) {
+                Some(own) => own.inverse / rate,
+                None => (rate * l.into_base()).recip(),
+            },
         })
     }
-    /// Current that the past adds to the one through the conductance.
-    fn current(&self, rate: f64, past: f64) -> ElectricCurrent {
+    /// Current that the past adds to the one through the conductance, from that of each store.
+    fn current(&self, k: usize, rate: f64, past: impl Fn(usize) -> f64) -> ElectricCurrent {
         ElectricCurrent::from_base(match self.size {
-            Size::Capacitor(_) => -past,
-            Size::Inductor(l) => past / (rate * l.into_base()),
+            Size::Capacitor(_) => -past(k),
+            Size::Inductor(l) if self.links.is_empty() => past(k) / (rate * l.into_base()),
+            Size::Inductor(_) => self.linked(past) / rate,
         })
+    }
+    /// Sum over the coupled inductors by the inverse of the inductances.
+    fn linked(&self, flux: impl Fn(usize) -> f64) -> f64 {
+        let shares = self
+            .links
+            .iter()
+            .map(|link| link.inverse * flux(link.store));
+        shares.sum()
+    }
+    /// Current of inductor `k` with inductance `l` for the flux of each store.
+    fn through(&self, k: usize, l: Inductance, flux: impl Fn(usize) -> f64) -> f64 {
+        if self.links.is_empty() {
+            flux(k) / l.into_base()
+        } else {
+            self.linked(flux)
+        }
+    }
+    /// Flux of inductor `k` with inductance `l` for the current of each store.
+    fn flux(&self, k: usize, l: Inductance, amperes: impl Fn(usize) -> f64) -> f64 {
+        if self.links.is_empty() {
+            return l.into_base() * amperes(k);
+        }
+        let shares = self
+            .links
+            .iter()
+            .map(|link| link.henries * amperes(link.store));
+        shares.sum()
     }
 }
 
 /// Replace every capacitor and inductor by its conductance and source.
 fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError> {
+    let groups = circuit.coupled().map_err(|part| {
+        NonlinearError::Source(format!(
+            "{}: perfectly coupled inductors need some leakage here; lower the coupling factor",
+            circuit.part_names.get(part)
+        ))
+    })?;
+    circuit.couplings.clear();
     // An inductor is no longer a voltage-defined branch, which moves the ones after it.
     let mut moved: Vec<Option<usize>> = Vec::new();
     let mut kept = 0;
@@ -182,6 +235,7 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
             size,
             branch,
             source: circuit.parts.len(),
+            links: Vec::new(),
         };
         circuit.branches.push(Resistor {
             from: nodes[0],
@@ -191,6 +245,42 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
         circuit.parts.push(source);
         circuit.part_names.push("", "");
         stores.push(store);
+    }
+    for group in groups {
+        let places: Vec<usize> = group
+            .parts
+            .iter()
+            .map(|part| stores.partition_point(|store| store.part < *part))
+            .collect();
+        for (row, &own) in places.iter().enumerate() {
+            let [positive, negative] = stores[own].nodes;
+            for (column, &other) in places.iter().enumerate() {
+                let inverse = group.inverse[row][column];
+                let law = (own != other).then(|| {
+                    circuit.controlled.push(Controlled::Transconductance(
+                        stores[other].nodes,
+                        ElectricConductance::from_base(inverse / rate),
+                    ));
+                    circuit.parts.push(Part {
+                        positive,
+                        negative,
+                        element: Element::Controlled(circuit.controlled.len() - 1),
+                        waveform: None,
+                    });
+                    circuit.part_names.push("", "");
+                    circuit.controlled.len() - 1
+                });
+                stores[own].links.push(Link {
+                    store: other,
+                    henries: group.henries[row][column],
+                    inverse,
+                    law,
+                });
+            }
+            let own = &stores[own];
+            circuit.branches[own.branch].conductance = own.conductance(rate);
+        }
+        circuit.constraints = crate::constraints::Constraints::General;
     }
     Ok(stores)
 }
@@ -404,11 +494,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         });
         session.place(volts).ok_or(MnaError::Arithmetic)?;
         let head = session.now.x.head.clone();
-        let linear = stores.iter().map(|store| {
+        let linear = stores.iter().enumerate().map(|(k, store)| {
             let [a, b] = store.nodes;
             match store.size {
                 Size::Capacitor(c) => c.into_base() * (volts[a] - volts[b]),
-                Size::Inductor(l) => l.into_base() * amperes[store.part],
+                Size::Inductor(l) => store.flux(k, l, |k| amperes[stores[k].part]),
             }
         });
         let start: Vec<f64> = linear.chain(session.stored().map(|[q, _]| q)).collect();
@@ -481,8 +571,16 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             for (k, store) in self.stores.iter().enumerate() {
                 if changed {
                     circuit.branches[store.branch].conductance = store.conductance(rate);
+                    for link in &store.links {
+                        if let Some(law) = link.law {
+                            circuit.controlled[law] = Controlled::Transconductance(
+                                self.stores[link.store].nodes,
+                                ElectricConductance::from_base(link.inverse / rate),
+                            );
+                        }
+                    }
                 }
-                let amperes = store.current(rate, past(k));
+                let amperes = store.current(k, rate, past);
                 size += amperes.into_base().abs();
                 circuit.parts[store.source].element = Element::Current { amperes };
             }
@@ -616,9 +714,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             if left < 0. { 0. } else { left.copysign(error) }
         };
         let rate = self.rate;
-        let through = |k: usize| match self.stores.get(k).map(|store| store.size) {
-            Some(Size::Inductor(l)) => -error(k) / (rate * l.into_base()),
-            _ => error(k),
+        let through = |k: usize| match self.stores.get(k) {
+            Some(store) => match store.size {
+                Size::Inductor(l) => -store.through(k, l, error) / rate,
+                Size::Capacitor(_) => error(k),
+            },
+            None => error(k),
         };
         let lines = &self.lines;
         let nports = &self.nports;
@@ -655,9 +756,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
         for (k, (store, peak)) in self.stores.iter().zip(&self.peaks[1]).enumerate() {
             if let Size::Inductor(l) = store.size {
-                let [a, b] = store.nodes;
-                let by_drop = (change[a] - change[b]) / (rate * l.into_base());
-                let present = (self.charge[2][k] / l.into_base()).abs();
+                let drop = |k: usize| {
+                    let [a, b] = self.stores[k].nodes;
+                    change[a] - change[b]
+                };
+                let by_drop = store.through(k, l, drop) / rate;
+                let present = store.through(k, l, |k| self.charge[2][k]).abs();
                 meet(by_drop + through(k), ampere, peak.max(present));
             }
         }
@@ -693,7 +797,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         for (k, store) in self.stores.iter().enumerate() {
             if let Size::Inductor(l) = store.size {
                 let peak = &mut self.peaks[1][k];
-                *peak = peak.max((self.charge[0][k] / l.into_base()).abs());
+                *peak = peak.max(store.through(k, l, |k| self.charge[0][k]).abs());
             }
         }
         let point = &self.session.point.linear;
@@ -833,7 +937,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
     fn ampere(&self, part: usize) -> f64 {
         let store = self.stores.binary_search_by_key(&part, |store| store.part);
         match store.map(|k| (k, self.stores[k].size)) {
-            Ok((k, Size::Inductor(l))) => self.charge[0][k] / l.into_base(),
+            Ok((k, Size::Inductor(l))) => self.stores[k].through(k, l, |k| self.charge[0][k]),
             _ => self.session.point.linear.probes.amperes[part].1.into_base(),
         }
     }

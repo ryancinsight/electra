@@ -1,6 +1,6 @@
 # Coupled windings and the ideal transformer limit
 
-Electra computes secondary voltage gain and primary input impedance under an ideal sinusoidal primary voltage drive. The two-winding model has finite positive self-inductances, signed coupling in [−1, 1] and lossless linear windings. A separate ideal transformer accepts a finite, nonzero signed secondary-to-primary turns ratio. Both models support a resistive load or open circuit. Winding resistance, core loss and capacitance belong to `magnetics::Transformer`, see [windings, core loss and wound components](winding-loss.md). Saturation and general AC netlist stamps are outside this model.
+Electra computes secondary voltage gain and primary input impedance under an ideal sinusoidal primary voltage drive. The two-winding model has finite positive self-inductances, signed coupling in [−1, 1] and lossless linear windings. A separate ideal transformer accepts a finite, nonzero signed secondary-to-primary turns ratio. Both models support a resistive load or open circuit. Winding resistance, core loss and capacitance belong to `magnetics::Transformer`, see [windings, core loss and wound components](winding-loss.md). Saturation is outside this model. A deck couples its own inductors with `K` cards, see [coupled inductors in a deck](#coupled-inductors-in-a-deck).
 
 ## Run a sweep
 
@@ -12,6 +12,14 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- ideal 1 
 ```
 
 The CSV reports frequency in Hz, real and imaginary voltage gain, input port state, and real and imaginary input impedance in ohms. The ideal example has gain 2 and input impedance 11.75 Ω at every frequency. Use `open` for a disconnected secondary and `0` for a short. A perfectly coupled or ideal transformer with its secondary shorted rejects nonzero primary voltage drive. An open ideal input has blank impedance columns. The input of an open-secondary coupled pair draws magnetizing current. Both point APIs require a positive frequency. A DC bias requires a separate operating-point model.
+
+## Coupled inductors in a deck
+
+`Kname L1 L2 [L3 ...] factor` couples every two of the named inductors, with `M = factor * sqrt(L1 L2)`. The first node of each inductor has its dot. The factor lies from −1 to 1 and can be a parameter expression in braces. Inductors and `K` card belong to the same subcircuit and can come in any order. All analyses of `parse` and `parse_nonlinear` take the mutual inductances: AC, noise, pole-zero, sensitivity, transient, periodic steady state and harmonic balance. An operating point does not depend on them.
+
+The factors of all windings on a core have to store energy of one sign. Three windings that couple by −0.6 each do not, and the deck is refused. Perfect coupling (a factor of ±1) works in small-signal analyses and in the transient of a linear deck. The transient and the periodic steady state of a deck with devices need some leakage, because the fluxes alone do not fix the currents; a deck without leakage gives an error there. Give a factor such as 0.9999, or use `E` and `F` sources for an ideal transformer.
+
+`tests/coupled_inductors.rs` compares a step, phasors and poles with the closed forms of the common and the differential mode, the periodic state of a rectifier with a long transient and with harmonic balance, and the sensitivities with differences.
 
 ## Winding equations and load convention
 

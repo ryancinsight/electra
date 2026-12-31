@@ -1201,7 +1201,7 @@ impl Parts {
         // The branches that F, H and K name are parts of the same scope.
         let branches = match kind {
             b'F' | b'H' => 1,
-            b'K' => 2,
+            b'K' => rest.len().saturating_sub(1),
             _ => 0,
         };
         nodes.extend(rest.iter().enumerate().map(|(at, word)| {
