@@ -969,11 +969,13 @@ impl<const D: usize> Problem<D> {
         });
         let mut branch = nodes;
         let mut driven = None;
+        let mut branches = Vec::with_capacity(circuit.parts.len());
         for (k, part) in circuit.parts.iter().enumerate() {
             let own = circuit.voltage_output(part).then(|| {
                 branch += 1;
                 branch - 1
             });
+            branches.push(own);
             if k == at {
                 driven = own;
             }
@@ -1001,6 +1003,19 @@ impl<const D: usize> Problem<D> {
                     add(own, own, -henries.into_base() * unit);
                 }
                 _ => (),
+            }
+        }
+
+        for (parts, henries) in circuit.mutuals() {
+            let [a, b] = parts.map(|part| branches[part].expect("branch of an inductor"));
+            for (own, other) in [(a, b), (b, a)] {
+                let unit = system.sources[other - nodes].current_unit.into_base();
+                linear.push(Linear {
+                    row: own - 1,
+                    column: other - 1,
+                    steady: 0.,
+                    moving: -henries * unit / units[own],
+                });
             }
         }
 

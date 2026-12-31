@@ -13,6 +13,7 @@ use crate::{
     },
     constraints::Groups,
 };
+use std::collections::HashMap;
 
 /// Largest number of factors that are kept. A run mostly returns to a few step sizes.
 const KEPT: usize = 8;
@@ -97,6 +98,18 @@ fn store(circuit: &Circuit, system: &System, mut emit: impl FnMut(usize, usize, 
             }
             _ => (),
         }
+    }
+    if circuit.couplings.is_empty() {
+        return;
+    }
+    let places: HashMap<usize, (usize, f64)> = (nodes..)
+        .zip(&system.sources)
+        .map(|(row, source)| (source.part, (row, source.current_unit.into_base())))
+        .collect();
+    for (parts, henries) in circuit.mutuals() {
+        let [a, b] = parts.map(|part| places[&part]);
+        emit(a.0, b.0, -henries * b.1);
+        emit(b.0, a.0, -henries * a.1);
     }
 }
 
@@ -331,7 +344,8 @@ pub(super) fn across([a, b]: [usize; 2], x: &[f64]) -> f64 {
 /// See [`Equations::implied`]. True for every circuit that has such a loop or cut, and for
 /// some others.
 fn implied(circuit: &Circuit) -> bool {
-    if !circuit.controlled.is_empty() {
+    // Perfectly coupled windings pass on the rates of sources, too.
+    if !circuit.controlled.is_empty() || !circuit.couplings.is_empty() {
         return true;
     }
     let mut loops = Groups::new(circuit, |e| matches!(e, Element::Voltage { .. }));

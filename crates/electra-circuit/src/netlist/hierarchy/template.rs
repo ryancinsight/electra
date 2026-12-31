@@ -7,7 +7,7 @@ use super::{
 use crate::names::Folded;
 use crate::netlist::{
     FileError,
-    device::{Device, Input, Magnitude},
+    device::{Device, Input, Magnitude, coupling, is_coupling},
     split_brace_fields_into,
     value::{Dim, DimValue, Unit},
     waveform::Waveform,
@@ -24,6 +24,10 @@ pub(super) enum Operation<'a> {
         value: Operand,
         input: Input<usize, &'a str>,
         waveform: Option<Waveform>,
+    },
+    Coupling {
+        inductors: Vec<&'a str>,
+        factor: Operand,
     },
     Instance {
         target: usize,
@@ -145,7 +149,16 @@ impl<'a> Template<'a> {
             if !names.insert(Folded(name)) {
                 return Err(err("duplicate element or instance name".into()));
             }
-            let op = {
+            let op = if is_coupling(name) {
+                let (inductors, factor) = coupling(name, words).map_err(err)?;
+                for inductor in inductors {
+                    identifier(inductor).map_err(err)?;
+                }
+                Operation::Coupling {
+                    inductors: inductors.to_vec(),
+                    factor: Operand::bind_unit(factor, Unit::Gain, &block.params).map_err(err)?,
+                }
+            } else {
                 let card = Device::read(name, words).map_err(err)?;
                 let [a, b] = card.ports;
                 let ports = [nodes.intern(a).map_err(err)?, nodes.intern(b).map_err(err)?];
@@ -192,6 +205,20 @@ impl<'a> Template<'a> {
         }
         // Validate every model, including definitions without an instance.
         for card in &template.cards {
+            if let Operation::Coupling { inductors, .. } = &card.op {
+                let local = |name: &&&str| {
+                    matches!(name.as_bytes()[0], b'L' | b'l') && names.contains(&Folded(name))
+                };
+                if let Some(other) = inductors.iter().find(|name| !local(name)) {
+                    return Err(deck.error(
+                        card.at,
+                        format!(
+                            "{} / {}: {other} must name a local inductor to couple",
+                            block.name, card.name
+                        ),
+                    ));
+                }
+            }
             if let Operation::Device {
                 input: Input::Branch(sense),
                 ..
