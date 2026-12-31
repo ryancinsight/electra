@@ -445,7 +445,6 @@ pub struct Bsim3 {
     factor1: f64,
     vbc: f64,
     vth0_int: f64,
-    vfb_eff_nom: f64,
     k1: f64,
     k2: f64,
     k3: f64,
@@ -498,7 +497,11 @@ pub struct Bsim3 {
     delta: f64,
     xj: f64,
     // Charge / overlap / junction
+    capmod: u8,
     xpart: f64,
+    vfb_zb: f64,
+    ldeb: f64,
+    acde: f64,
     cgso_eff: f64,
     cgdo_eff: f64,
     cgbo_eff: f64,
@@ -641,47 +644,33 @@ impl Bsim3 {
             .unwrap_or_else(|| 5.753e-12 * spec.nsub.sqrt() / cox);
         let vbx = spec
             .vbx
-            .unwrap_or_else(|| phi - Q_E * nch * 1.0e6 * spec.xt * spec.xt / (2.0 * EPS_SI));
+            .unwrap_or(phi - 7.734_8e-4 * nch * spec.xt * spec.xt);
         let vbm = spec.vbm.min(-0.1);
 
+        // Exact Berkeley `b3temp.c` k1/k2 derivation: whenever both `K1` and `K2` are omitted,
+        // derive them unconditionally from `gamma1`, `gamma2`, `vbx`, and `vbm`.
         let (k1, k2) = match (spec.k1, spec.k2) {
             (Some(k1_val), Some(k2_val)) => (k1_val, k2_val),
             (Some(k1_val), None) => (k1_val, 0.0),
             (None, Some(k2_val)) => (0.53, k2_val),
             (None, None) => {
-                if spec.nch_given
-                    || spec.gamma1.is_some()
-                    || spec.gamma2.is_some()
-                    || spec.nsub_given
-                {
-                    let t1 = (phi - vbx).max(0.01).sqrt() - sqrt_phi;
-                    let t0 = (phi * (phi - vbm).max(0.01)).sqrt() - phi;
-                    let denom = 2.0 * t0 + vbm;
-                    if denom.abs() > 1e-12 {
-                        let k2_d = (gamma1 - gamma2) * t1 / denom;
-                        let k1_d = gamma2 - 2.0 * k2_d * (phi - vbm).max(0.01).sqrt();
-                        (k1_d.max(0.0), k2_d)
-                    } else {
-                        (gamma1.max(0.0), 0.0)
-                    }
+                let t1 = (phi - vbx).max(0.01).sqrt() - sqrt_phi;
+                let t0 = (phi * (phi - vbm).max(0.01)).sqrt() - phi;
+                let denom = 2.0 * t0 + vbm;
+                if denom.abs() > 1e-12 {
+                    let k2_d = (gamma1 - gamma2) * t1 / denom;
+                    let k1_d = gamma2 - 2.0 * k2_d * (phi - vbm).max(0.01).sqrt();
+                    (k1_d.max(0.0), k2_d)
                 } else {
-                    (0.53, -0.0186)
+                    (gamma1.max(0.0), 0.0)
                 }
             }
         };
 
         let vth0_int = match spec.vth0 {
             Some(v) => sign * v,
-            None => {
-                if !spec.nch_given && spec.k1.is_none() && (spec.vfb - (-1.0)).abs() < 1e-15 {
-                    // Berkeley b3set.c default VTH0 = +0.7 (NMOS) / -0.7 (PMOS) -> +0.7 internal.
-                    0.7
-                } else {
-                    spec.vfb + phi + k1 * sqrt_phi
-                }
-            }
+            None => spec.vfb + phi + k1 * sqrt_phi,
         };
-        let vfb_eff_nom = vth0_int - phi - k1 * sqrt_phi;
 
         let vbc = if k2 < 0.0 {
             let ratio = k1 / (2.0 * k2);
@@ -717,12 +706,22 @@ impl Bsim3 {
             0.0
         };
 
-        // Precompute geometry-only DIBL exponential factors.
+        // Precompute geometry-only DIBL exponential factors and zero-bias flatband voltage Vfbzb.
         let lt0 = factor1 * xdep0.sqrt();
         let dsub = spec.dsub.unwrap_or(spec.drout);
         let theta0_dsub = exp_theta(-0.5 * dsub * leff / lt0);
         let theta_drout = exp_theta(-0.5 * spec.drout * leff / lt0);
         let theta_rout = spec.pdiblc1 * theta_drout + spec.pdiblc2;
+        let theta0_zb = exp_theta(-0.5 * spec.dvt1 * leff / lt0);
+        let theta_w_zb = exp_theta(-0.5 * spec.dvt1w * weff_prime * leff / lt0);
+        let nlx_zb = k1 * ((1.0 + spec.nlx / leff).sqrt() - 1.0) * sqrt_phi;
+        let k3_zb = spec.k3 * spec.tox * phi / (weff_prime + spec.w0);
+        let vth_zb = vth0_int + nlx_zb + k3_zb
+            - theta0_zb * (spec.dvt0 * (vbi - phi))
+            - theta_w_zb * (spec.dvt0w * (vbi - phi));
+        let vfb_zb = vth_zb - phi - k1 * sqrt_phi;
+        let ldeb = (EPS_SI * vtm0 / (Q_E * nch * 1.0e6)).sqrt() / 3.0;
+        let acde = (nch / 2.0e16).powf(-0.25).clamp(0.4, 1.6);
 
         // Overlap capacitances per device (multiplied by M during evaluation).
         let cgso_eff = (spec.cgso + spec.cf).max(0.0) * weff_cv;
@@ -757,7 +756,6 @@ impl Bsim3 {
             factor1,
             vbc,
             vth0_int,
-            vfb_eff_nom,
             k1,
             k2,
             k3: spec.k3,
@@ -807,7 +805,11 @@ impl Bsim3 {
             pvag: spec.pvag,
             delta: spec.delta,
             xj: spec.xj,
+            capmod: spec.capmod,
             xpart: spec.xpart.clamp(0.0, 1.0),
+            vfb_zb,
+            ldeb,
+            acde,
             cgso_eff,
             cgdo_eff,
             cgbo_eff,
@@ -1038,8 +1040,7 @@ impl Bsim3 {
 
         let pvag_fac = Dual3::constant(1.0) + vgsteff * self.pvag / esat_l;
         let va_clm = if self.pclm > 0.0 {
-            let cclm = (abulk * esat_l + vgsteff) / (abulk * esat * (self.pclm * self.litl))
-                * (Dual3::constant(1.0) + wvcox_rds * abulk);
+            let cclm = (abulk * esat_l + vgsteff) / (abulk * esat * (self.pclm * self.litl));
             Some(cclm * diff_vds)
         } else {
             None
@@ -1074,37 +1075,71 @@ impl Bsim3 {
 
         // 9. Intrinsic channel charges (CAPMOD=2/3 single-piece smooth Yang-Chatterjee / Ward-Dutton).
         let cox_wl = self.cox * self.weff_cv * self.leff_cv;
-        let vfb_zb = self.vfb_eff_nom;
+        let vfb_zb = self.vfb_zb;
         let vgb = vgs - vbs;
-        let t0_fb = vgb - vfb_zb - 0.02;
-        let vfbeff = Dual3::constant(vfb_zb)
-            + (t0_fb - (t0_fb * t0_fb + 0.08 * vfb_zb.abs().max(0.2)).sqrt()) * 0.5;
-        let q_acc = (vfbeff - vfb_zb) * (-cox_wl);
-
-        // Smooth substrate depletion charge under gate:
-        // Q_sub0 = -0.5 * CoxWL * k1^2 * (sqrt(1 + 4 * v_dep / k1^2) - 1),
-        // whose flatband slope is dQ_g/dV_gb = -dQ_sub0/dV_gb = +CoxWL identically.
-        let v_dep_arg = (vgb - vfbeff - vgsteff).smooth_pos(0.02);
-        let q_sub0 = {
-            let k1_sq = (self.k1 * self.k1).max(1e-4);
-            let s = (Dual3::constant(1.0) + v_dep_arg * (4.0 / k1_sq)).sqrt() - 1.0;
-            s * (-0.5 * cox_wl * k1_sq)
+        let nvt_cv = n * self.vtm;
+        let vgst_cv_arg = vgst / nvt_cv;
+        let vgsteff_cv = if vgst_cv_arg.v > EXP_THRESHOLD {
+            vgst
+        } else if vgst_cv_arg.v < -EXP_THRESHOLD {
+            nvt_cv * MIN_EXP
+        } else {
+            nvt_cv * vgst_cv_arg.exp().ln_1p()
         };
 
-        let abulk_cv = abulk0;
-        let vdsat_cv = (vgsteff + 1.0e-4) / abulk_cv;
+        let t3_fb = Dual3::constant(vfb_zb) - vgb - 0.02;
+        let vfbeff = Dual3::constant(vfb_zb)
+            - (t3_fb + (t3_fb * t3_fb + 0.08 * vfb_zb.abs().max(0.2)).sqrt()) * 0.5;
+        let v_dep_arg = (vgb - vfbeff - vgsteff_cv).smooth_pos(1.0e-6);
+
+        let abulk_cv = abulk0 * (1.0 + (1.0e-7 / self.leff_cv).powf(0.6));
+        let (q_acc, q_sub0, cox_wl_inv, vgst_eff_inv) = if self.capmod == 3 {
+            // BSIM3v3.3 CAPMOD=3 charge-thickness model (`b3ld.c`):
+            // accumulation Debye centroid, inversion quantum-mechanical centroid, and `moin=15` DeltaPhi.
+            let t0_acc = ((Dual3::constant(vfb_zb) - vgb) * (self.acde / (1.0e8 * self.tox)))
+                .exp_clamped(EXP_THRESHOLD);
+            let xdc_acc = t0_acc * self.ldeb;
+            let cox_acc = Dual3::constant(self.cox * EPS_SI) / (xdc_acc * self.cox + EPS_SI);
+            let q_acc = (vfbeff - vfb_zb) * cox_acc * (-self.weff_cv * self.leff_cv);
+
+            let t0_inv_raw = (vgsteff_cv + (vth - vfb_zb - self.phi) * 4.0) / (2.0e8 * self.tox);
+            let t0_inv = t0_inv_raw.smooth_pos(1.0e-3);
+            let xdc_inv = Dual3::constant(1.9e-9) / (Dual3::constant(1.0) + t0_inv.powf(0.7));
+            let cox_eff = Dual3::constant(self.cox * EPS_SI) / (xdc_inv * self.cox + EPS_SI);
+            let cox_wl_eff = cox_eff * (self.weff_cv * self.leff_cv);
+
+            let k1_sq = (self.k1 * self.k1).max(1e-4);
+            let s_dep = (Dual3::constant(1.0) + v_dep_arg * (4.0 / k1_sq)).sqrt() - 1.0;
+            let q_sub0 = s_dep * cox_wl_eff * (-0.5 * k1_sq);
+
+            let moin = 15.0;
+            let dp_arg = vgsteff_cv * (vgsteff_cv + 2.0 * self.k1 * self.sqrt_phi)
+                / (moin * k1_sq * self.vtm);
+            let delta_phi = dp_arg.ln_1p() * self.vtm;
+            let v_inv = (vgsteff_cv - delta_phi).smooth_pos(1.0e-6);
+            (q_acc, q_sub0, cox_wl_eff, v_inv)
+        } else {
+            // CAPMOD=2 single-piece model (`b3ld.c`).
+            let q_acc = (vfbeff - vfb_zb) * (-cox_wl);
+            let k1_sq = (self.k1 * self.k1).max(1e-4);
+            let s_dep = (Dual3::constant(1.0) + v_dep_arg * (4.0 / k1_sq)).sqrt() - 1.0;
+            let q_sub0 = s_dep * (-0.5 * cox_wl * k1_sq);
+            (q_acc, q_sub0, Dual3::constant(cox_wl), vgsteff_cv)
+        };
+
+        let vdsat_cv = (vgst_eff_inv + 1.0e-6) / abulk_cv;
         let delta_cv = 0.02;
         let t1_cv = vdsat_cv - vds - delta_cv;
         let vdseff_cv =
             vdsat_cv - (t1_cv + (t1_cv * t1_cv + vdsat_cv * (4.0 * delta_cv)).sqrt()) * 0.5;
 
         let ab_vds = abulk_cv * vdseff_cv;
-        let vgst_cv = vgsteff;
-        let denom_cv = vgst_cv - ab_vds * 0.5 + 1.0e-6;
-        let q_inv = (vgst_cv - ab_vds * 0.5 + ab_vds * ab_vds / (denom_cv * 12.0)) * (-cox_wl);
+        let denom_cv = vgst_eff_inv - ab_vds * 0.5 + 1.0e-6;
+        let q_inv =
+            (vgst_eff_inv - ab_vds * 0.5 + ab_vds * ab_vds / (denom_cv * 12.0)) * (-cox_wl_inv);
         let delta_q_sub = (Dual3::constant(1.0) - abulk_cv)
             * (vdseff_cv * 0.5 - ab_vds * vdseff_cv / (denom_cv * 12.0))
-            * cox_wl;
+            * cox_wl_inv;
 
         let (q_d_int, q_s_int) = if (self.xpart - 0.5).abs() < 1e-6 {
             // 50/50 symmetric partition (`XPART = 0.5`).
@@ -1112,17 +1147,17 @@ impl Bsim3 {
             (half, half)
         } else if self.xpart > 0.5 {
             // 0/100 partition (`XPART > 0.5`: all inversion charge on source in saturation).
-            let qd =
-                (vgst_cv * 0.5 - ab_vds * 0.75 + ab_vds * ab_vds / (denom_cv * 8.0)) * (-cox_wl);
+            let qd = (vgst_eff_inv * 0.5 - ab_vds * 0.75 + ab_vds * ab_vds / (denom_cv * 8.0))
+                * (-cox_wl_inv);
             (qd, q_inv - qd)
         } else {
             // Exact Ward-Dutton 40/60 partition (`XPART < 0.5`, BSIM3v3.3 `b3ld.c`):
             // At A = V (saturation, D = V/2): 1/2 - 1/3 + 1/12 + 1/60 = 4/15 = 0.40 * (2/3).
             let d2 = denom_cv * denom_cv;
-            let qd = (vgst_cv * 0.5 - ab_vds / 3.0
+            let qd = (vgst_eff_inv * 0.5 - ab_vds / 3.0
                 + ab_vds * ab_vds / (denom_cv * 24.0)
                 + ab_vds * ab_vds * ab_vds / (d2 * 240.0))
-                * (-cox_wl);
+                * (-cox_wl_inv);
             (qd, q_inv - qd)
         };
         let q_b_int = q_acc + q_sub0 + delta_q_sub;

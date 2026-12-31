@@ -948,17 +948,34 @@ impl Card {
             let _ = find(&[aux])?;
         }
 
+        let tox = get(&["tox"], defaults.tox)?;
+        let xj = get(&["xj"], defaults.xj)?;
+        let dlc = find(&["dlc"])?;
+        let cox_est = if tox > 0.0 { 3.453_133e-11 / tox } else { 0.0 };
+        let default_cf = if tox > 0.0 {
+            2.0 * 3.453_133e-11 / std::f64::consts::PI * (1.0 + 4.0e-7 / tox).ln()
+        } else {
+            0.0
+        };
+        let default_cgo = if let Some(d) = dlc
+            && d > 0.0
+        {
+            d * cox_est
+        } else {
+            0.6 * xj * cox_est
+        };
+
         let spec = Bsim3Spec {
             polarity,
             width,
             length,
             multiplier: instance.scale,
-            tox: get(&["tox"], defaults.tox)?,
+            tox,
             nch: nch_opt.unwrap_or(defaults.nch),
             nch_given: nch_opt.is_some(),
             nsub: nsub_opt.unwrap_or(defaults.nsub),
             nsub_given: nsub_opt.is_some(),
-            xj: get(&["xj"], defaults.xj)?,
+            xj,
             xt: get(&["xt"], defaults.xt)?,
             vth0: find(&["vth0", "vtho", "vto", "vt0"])?,
             vfb: get(&["vfb"], defaults.vfb)?,
@@ -1041,12 +1058,12 @@ impl Card {
             prt: get(&["prt"], defaults.prt)?,
             capmod,
             xpart: get(&["xpart"], defaults.xpart)?,
-            dlc: find(&["dlc"])?,
+            dlc,
             dwc: find(&["dwc"])?,
-            cgso: get(&["cgso"], defaults.cgso)?,
-            cgdo: get(&["cgdo"], defaults.cgdo)?,
+            cgso: get(&["cgso"], default_cgo)?,
+            cgdo: get(&["cgdo"], default_cgo)?,
             cgbo: get(&["cgbo"], defaults.cgbo)?,
-            cf: get(&["cf"], defaults.cf)?,
+            cf: get(&["cf"], default_cf)?,
             js: get(&["js"], defaults.js)?,
             jssw: get(&["jssw"], defaults.jssw)?,
             nj: get(&["nj"], defaults.nj)?,
@@ -1212,7 +1229,7 @@ impl Card {
                 "HICUM/L2 FLSH={flsh} is not supported (expected 0, 1, or 2)"
             ));
         }
-        for aux in ["flnqs", "fgeo", "fbcpar", "fbepar", "tunode"] {
+        for aux in ["flnqs", "fgeo", "fbcpar", "fbepar", "tunode", "alqf"] {
             let _ = find(&[aux])?;
         }
         let rth_raw = get(&["rth"], d.rth)?;
@@ -1235,6 +1252,7 @@ impl Card {
             thcs: get(&["thcs"], d.thcs)?,
             ahc: get(&["ahc"], d.ahc)?,
             tr: get(&["tr"], d.tr)?,
+            alit: get(&["alit"], d.alit)?,
             rci0: get(&["rci0"], d.rci0)?,
             vlim: get(&["vlim"], d.vlim)?,
             vces: get(&["vces"], d.vces)?,
@@ -1284,6 +1302,7 @@ impl Card {
             vpts: get(&["vpts"], d.vpts)?,
             cbepar: get(&["cbepar"], d.cbepar)?,
             cbcpar: get(&["cbcpar"], d.cbcpar)?,
+            flsh: flsh as u8,
             rth,
             cth: get(&["cth"], d.cth)?,
             vgb: get(&["vgb"], d.vgb)?,

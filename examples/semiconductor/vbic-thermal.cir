@@ -1,0 +1,24 @@
+* VBIC LEVEL=4 5-terminal electro-thermal stage, DC sweep and thermal transient
+* Oracle generated with live ngspice-47 (TEMP=27, TNOM=27).
+* Rows of vbic-thermal-dc.dat: VIN, v(out), v(dt), i(VCC).
+* Rows of vbic-thermal-tran.dat: time, v(out), v(dt).
+VCC supply 0 5.0
+VIN in 0 DC 0.78 PULSE(0.75 0.85 1u 0.1u 0.1u 20u 50u)
+RB in base 1k
+RC supply out 500
+Q1 out base 0 0 dt QTH
+.model QTH NPN(LEVEL=4 IS=1e-16 NF=1.0 IBEI=1e-18 NEI=1.0 IBCI=1e-16 NCI=1.0
++ VEF=50 IKF=20m RCX=5 RBX=10 RE=2 CJE=200f CJC=100f TF=15p
++ RTH=500 CTH=10n XIS=3 EA=1.12 EAIE=1.12 EAIC=1.12)
+.options gmin=1e-15 reltol=1e-9 abstol=1e-15 vntol=1e-12
+.control
+set numdgt=12
+set wr_singlescale
+dc VIN 0.6 0.95 0.025
+wrdata vbic-thermal-dc.dat v(out) v(dt) i(VCC)
+tran 0.5u 25u 0 50n
+linearize v(out) v(dt)
+wrdata vbic-thermal-tran.dat v(out) v(dt)
+quit
+.endc
+.end
