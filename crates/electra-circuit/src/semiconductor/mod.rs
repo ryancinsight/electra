@@ -19,6 +19,7 @@ mod channel;
 mod charge;
 mod compact;
 mod diode;
+mod dual;
 mod ekv;
 mod fet_families;
 mod model;
@@ -37,7 +38,10 @@ pub use bipolar_hybrid::{
     Ujt, build_hbt, hbt_spec,
 };
 pub use charge::{ChargePoint, Depletion, DepletionSpec};
-pub use compact::{CompactCharge, CompactLoad, CompactModel, CompactNoiseSource};
+pub use compact::{
+    CompactAdapter, CompactCharge, CompactLoad, CompactModel, CompactModelPlugin,
+    CompactNoiseSource, DynCompactCharge, DynCompactLoad, PluginNoiseSource,
+};
 pub use diode::{DiodePoint, JunctionDiode};
 pub use ekv::{CryoCmosParams, EkvMosfet, EkvPoint, EkvSpec};
 pub use fet_families::{

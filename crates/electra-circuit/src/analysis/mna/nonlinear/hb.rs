@@ -4,7 +4,7 @@
 //! `θ` of each tone `k₁ω₁t + k₂ω₂t`. Devices are evaluated on a grid over one turn of each
 //! fundamental phase. A nonlinearity makes tones beyond the retained ones, and a coarse grid
 //! folds these back, so the grid is refined until the equations hold on a denser one.
-use super::circuit::{Open, Placed};
+use super::circuit::{Open, Placed, PlacedPlugin};
 use super::device::Model;
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError};
 use crate::analysis::mna::System;
@@ -573,6 +573,16 @@ fn couplings<M, const N: usize>(devices: &[Placed<M, N>]) -> impl Iterator<Item 
     })
 }
 
+/// Node pairs of the slopes of plugins, in the order of [`Collector::plugins`].
+fn couplings_plugins(plugins: &[PlacedPlugin]) -> impl Iterator<Item = [usize; 2]> + '_ {
+    plugins.iter().flat_map(|plugin| {
+        plugin
+            .nodes
+            .iter()
+            .flat_map(move |&row| plugin.nodes.iter().map(move |&column| [row, column]))
+    })
+}
+
 /// Collects the devices of one sample.
 struct Collector<'s> {
     at: usize,
@@ -613,6 +623,47 @@ impl Collector<'_> {
                 for (g, c) in conductances.iter().zip(capacitances) {
                     self.slope([*g, *c]);
                 }
+            }
+        }
+        Some(())
+    }
+
+    fn plugins(&mut self, plugins: &[PlacedPlugin]) -> Option<()> {
+        for device in plugins {
+            let m = device.nodes.len();
+            let last = self.volts[device.nodes[m - 1]];
+            let across: Vec<f64> = device.nodes.iter().map(|&n| self.volts[n] - last).collect();
+            let mut load = device.model.load(&across)?;
+            if !load.is_valid(m) {
+                return None;
+            }
+            if self.leakage != 0.0 {
+                for &[a, b] in device.model.junctions() {
+                    let i = self.leakage * (across[a] - across[b]);
+                    load.currents[a] += i;
+                    load.currents[b] -= i;
+                    load.jacobian[a * m + a] += self.leakage;
+                    load.jacobian[a * m + b] -= self.leakage;
+                    load.jacobian[b * m + a] -= self.leakage;
+                    load.jacobian[b * m + b] += self.leakage;
+                }
+            }
+            let stores = device.model.stores();
+            let stored = device.model.stored(&across)?;
+            if !stored.is_valid(m, stores.len()) {
+                return None;
+            }
+            for (&node, &current) in device.nodes.iter().zip(&load.currents) {
+                self.into.current[node * self.samples + self.at] += current;
+            }
+            for (&[from_i, to_i], &charge) in stores.iter().zip(&stored.charges) {
+                let from = device.nodes[from_i] * self.samples + self.at;
+                let to = device.nodes[to_i] * self.samples + self.at;
+                self.into.charge[from] += charge;
+                self.into.charge[to] -= charge;
+            }
+            for (&g, &c) in load.jacobian.iter().zip(&stored.capacitance) {
+                self.slope([g, c]);
             }
         }
         Some(())
@@ -668,6 +719,7 @@ impl Equations<'_, '_> {
             collector.devices(&self.open.ekv_mosfets)?;
             collector.devices(&self.open.psp103_mosfets)?;
             collector.devices(&self.open.power_mosfets)?;
+            collector.plugins(&self.open.plugins)?;
             let sample_time = self.period.map_or(0.0, |p| p * (at as f64 / n as f64));
             for source in &self.open.behaviorals {
                 let controls: Vec<f64> = source.controls.iter().map(|node| volts[*node]).collect();
@@ -1001,6 +1053,7 @@ impl<const D: usize> Problem<D> {
             .chain(couplings(&open.ekv_mosfets))
             .chain(couplings(&open.psp103_mosfets))
             .chain(couplings(&open.power_mosfets))
+            .chain(couplings_plugins(&open.plugins))
             .collect();
         for source in &open.behaviorals {
             for row in [source.plus, source.minus] {
