@@ -179,6 +179,12 @@ def glob_to_regex(pattern: str) -> re.Pattern[str]:
     Unlike fnmatch, `*` and `?` do not cross `/` boundaries; only `**` does.
     """
     normalized = normalize_path(pattern)
+    while "/**/**/" in normalized:
+        normalized = normalized.replace("/**/**/", "/**/")
+    while normalized.startswith("**/**/"):
+        normalized = normalized[3:]
+    while normalized.endswith("/**/**"):
+        normalized = normalized[:-3]
     parts: list[str] = [r"\A"]
     index = 0
     length = len(normalized)
@@ -291,6 +297,7 @@ def resolve_git_scope(
     base: str | None = None,
     pr_base: str | None = None,
     pr_head: str | None = None,
+    merge_group_head: str | None = None,
 ) -> ScopePlan:
     """Resolve exact merge-candidate HEAD vs exact base SHA and changed file scope."""
     if event_name not in VALID_EVENTS:
@@ -300,6 +307,9 @@ def resolve_git_scope(
     base_clean = validate_sha(base, "base") if base else None
     pr_base_clean = validate_sha(pr_base, "pr_base") if pr_base else None
     pr_head_clean = validate_sha(pr_head, "pr_head") if pr_head else None
+    merge_group_head_clean = (
+        validate_sha(merge_group_head, "merge_group_head") if merge_group_head else None
+    )
 
     head_sha = _git_text(repo, "rev-parse", "--verify", "HEAD^{commit}")
     if candidate_clean is not None and head_sha != candidate_clean:
@@ -313,17 +323,23 @@ def resolve_git_scope(
     parents = tuple(parent_line[1:])
 
     if event_name == "pull_request":
+        if candidate_clean is None:
+            raise ScopeError("pull_request scope requires an explicit --candidate commit SHA")
+        if pr_base_clean is None:
+            raise ScopeError("pull_request scope requires an explicit --pr-base commit SHA")
+        if pr_head_clean is None:
+            raise ScopeError("pull_request scope requires an explicit --pr-head commit SHA")
         if len(parents) != 2:
             raise ScopeError(
                 f"pull_request candidate {head_sha} must be a 2-parent synthetic merge commit, "
                 f"found {len(parents)} parent(s) {list(parents)}"
             )
         first_parent, second_parent = parents
-        if pr_head_clean is not None and second_parent != pr_head_clean:
+        if second_parent != pr_head_clean:
             raise ScopeError(
                 f"merge candidate second parent {second_parent} does not match PR head {pr_head_clean}"
             )
-        if pr_base_clean is not None and first_parent != pr_base_clean:
+        if first_parent != pr_base_clean:
             raise ScopeError(
                 f"merge candidate first parent {first_parent} does not match PR base {pr_base_clean}"
             )
@@ -333,6 +349,12 @@ def resolve_git_scope(
             )
         base_sha = _verify_commit(repo, first_parent, "first parent")
     elif event_name == "merge_group":
+        if candidate_clean is None:
+            raise ScopeError("merge_group scope requires an explicit --candidate commit SHA")
+        if merge_group_head_clean is not None and head_sha != merge_group_head_clean:
+            raise ScopeError(
+                f"checkout HEAD {head_sha} does not match merge_group head {merge_group_head_clean}"
+            )
         if base_clean is None:
             raise ScopeError("merge_group scope requires an explicit --base commit SHA")
         base_sha = _verify_commit(repo, base_clean, "merge_group base")
@@ -368,15 +390,15 @@ def resolve_git_scope(
             base_sha = _verify_commit(repo, first_parent, "first parent")
 
     raw_diff = _git_bytes(repo, "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha)
-    changed_files = tuple(
-        sorted(
-            {
-                normalize_path(entry.decode("utf-8", "strict"))
-                for entry in raw_diff.split(b"\0")
-                if entry
-            }
-        )
-    )
+    decoded_paths: set[str] = set()
+    for entry in raw_diff.split(b"\0"):
+        if not entry:
+            continue
+        try:
+            decoded_paths.add(normalize_path(entry.decode("utf-8", "strict")))
+        except UnicodeDecodeError as error:
+            raise ScopeError(f"git diff emitted non-UTF-8 path {entry!r}") from error
+    changed_files = tuple(sorted(decoded_paths))
     applicable, matched_files = plan_applicability(changed_files)
     return ScopePlan(
         event_name=event_name,
@@ -425,6 +447,8 @@ def evaluate_verdict(
     scope_result: str,
     plan: Mapping[str, Any] | None,
     needs_map: Mapping[str, Any],
+    *,
+    expected_candidate: str | None = None,
 ) -> Verdict:
     """Evaluate aggregate PR gate pass/fail verdict against the planned check scope."""
     failures: list[str] = []
@@ -433,7 +457,9 @@ def evaluate_verdict(
 
     if scope_result != "success":
         failures.append(f"scope job did not succeed (result={scope_result!r})")
-    if "scope" in job_results and job_results["scope"] != scope_result:
+    if "scope" not in job_results:
+        failures.append("missing job result for 'scope'")
+    elif job_results["scope"] != scope_result:
         failures.append(
             f"scope result mismatch: --scope-result={scope_result!r} vs needs.scope={job_results['scope']!r}"
         )
@@ -448,6 +474,24 @@ def evaluate_verdict(
             failures=tuple(failures),
             job_results=job_results,
         )
+
+    plan_event = plan.get("event_name")
+    if not isinstance(plan_event, str) or plan_event not in VALID_EVENTS:
+        failures.append(f"scope plan event_name is invalid: {plan_event!r}")
+    plan_candidate = plan.get("candidate_sha")
+    if not isinstance(plan_candidate, str) or not SHA_RE.fullmatch(plan_candidate):
+        failures.append(f"scope plan candidate_sha is invalid: {plan_candidate!r}")
+    plan_base = plan.get("base_sha")
+    if not isinstance(plan_base, str) or not SHA_RE.fullmatch(plan_base):
+        failures.append(f"scope plan base_sha is invalid: {plan_base!r}")
+    if expected_candidate:
+        expected_clean = expected_candidate.strip()
+        if not SHA_RE.fullmatch(expected_clean):
+            failures.append(f"expected candidate SHA is invalid: {expected_candidate!r}")
+        elif plan_candidate != expected_clean:
+            failures.append(
+                f"scope plan candidate_sha {plan_candidate!r} does not match expected candidate {expected_clean!r}"
+            )
 
     applicable_raw = plan["applicable"]
     expected_keys = set(ALL_CHECKS)
@@ -574,6 +618,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             base=args.base or None,
             pr_base=args.pr_base or None,
             pr_head=args.pr_head or None,
+            merge_group_head=args.merge_group_head or None,
         )
     except ScopeError as error:
         print(f"ci_gate plan error: {error}", file=sys.stderr)
@@ -612,7 +657,12 @@ def _cmd_verdict(args: argparse.Namespace) -> int:
     except json.JSONDecodeError as error:
         parse_failures.append(f"invalid needs JSON: {error}")
 
-    verdict = evaluate_verdict(args.scope_result, plan, needs_map)
+    verdict = evaluate_verdict(
+        args.scope_result,
+        plan,
+        needs_map,
+        expected_candidate=args.expected_candidate or None,
+    )
     if parse_failures:
         verdict = Verdict(
             passed=False,
@@ -645,6 +695,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--base", default="", help="Explicit base commit SHA")
     plan_parser.add_argument("--pr-base", default="", help="Expected PR base commit SHA (HEAD^1)")
     plan_parser.add_argument("--pr-head", default="", help="Expected PR head commit SHA (HEAD^2)")
+    plan_parser.add_argument(
+        "--merge-group-head",
+        default="",
+        help="Optional merge_group.head_sha cross-checked against HEAD",
+    )
     plan_parser.add_argument("--github-output", default="", help="Path to $GITHUB_OUTPUT file")
     plan_parser.add_argument("--json-out", default="", help="Optional path to write full JSON plan")
     plan_parser.set_defaults(func=_cmd_plan)
@@ -653,6 +708,11 @@ def build_parser() -> argparse.ArgumentParser:
     verdict_parser.add_argument("--scope-result", required=True, help="Result of the scope job")
     verdict_parser.add_argument("--plan-json", default="", help="Compact JSON emitted by scope job")
     verdict_parser.add_argument("--needs-json", required=True, help="JSON mapping of job results (e.g. toJSON(needs))")
+    verdict_parser.add_argument(
+        "--expected-candidate",
+        default="",
+        help="Optional expected merge-candidate SHA (e.g. github.sha) cross-checked against plan_json",
+    )
     verdict_parser.add_argument("--json-out", default="", help="Optional path to write JSON verdict")
     verdict_parser.add_argument("--summary-file", default="", help="Optional path to append Markdown summary")
     verdict_parser.set_defaults(func=_cmd_verdict)
