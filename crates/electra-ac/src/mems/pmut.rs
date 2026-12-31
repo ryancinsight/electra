@@ -24,7 +24,7 @@
 //! - H. Lamb, *Proc. R. Soc. Lond. A* 98:205–216 (1921).
 //! - P. Muralt et al., *IEEE Trans. UFFC* 52(12):2276–2288 (2005).
 //! - K. Smyth & S.-G. Kim, *IEEE Trans. UFFC* 62(4):744–765 (2015).
-use super::plate_array::{BUCKLING, PlateMode, Shape};
+use super::plate_array::{PlateMode, Shape, buckling_load};
 use super::special::{piston_r1, piston_x1};
 use crate::{
     Capacitance, Complex64, Dimensionless, ElasticModulus, ElectricalImpedance, Frequency,
@@ -184,6 +184,10 @@ pub struct PmutMembrane {
     wiring: BimorphWiring,
     neutral_plane_z0: f64,
     flexural_rigidity: f64,
+    /// Bending-rigidity-weighted effective Poisson ratio `D_12 / D_11`.
+    poisson_ratio: f64,
+    /// Dimensionless rotational edge stiffness `kappa = K_theta a / D` (`+inf` = rigid clamping).
+    edge_stiffness: f64,
     areal_mass: f64,
     stress_resultant: f64,
     clamped_capacitance: f64,
@@ -337,13 +341,18 @@ impl PmutMembrane {
         }
         let z0 = sum_etz / sum_et;
 
-        // 2. Flexural rigidity D = sum E'_i (t_i^3 / 12 + t_i (z_i - z_0)^2).
+        // 2. Flexural rigidity D = sum E'_i (t_i^3 / 12 + t_i (z_i - z_0)^2) and effective Poisson
+        //    ratio nu_eff = (sum nu_i E'_i I_i) / D.
         let mut d_rigidity = 0.0;
+        let mut d_poisson = 0.0;
         for ((layer, &z_mid), &e_prime) in layers.iter().zip(&layer_midpoints).zip(&plate_moduli) {
             let t = layer.thickness.into_base();
             let dz = z_mid - z0;
-            d_rigidity += e_prime * (t.powi(3) / 12.0 + t * dz * dz);
+            let contrib = e_prime * (t.powi(3) / 12.0 + t * dz * dz);
+            d_rigidity += contrib;
+            d_poisson += layer.poisson_ratio.into_base() * contrib;
         }
+        let poisson_ratio = d_poisson / d_rigidity;
 
         // 3. Electrode area, clamped capacitance, and piezoelectric bending moment per volt.
         let area_elec = match geometry {
@@ -396,6 +405,8 @@ impl PmutMembrane {
             wiring,
             neutral_plane_z0: z0,
             flexural_rigidity: d_rigidity,
+            poisson_ratio,
+            edge_stiffness: f64::INFINITY,
             areal_mass,
             stress_resultant,
             clamped_capacitance,
@@ -463,6 +474,47 @@ impl PmutMembrane {
         Frequency::from_base(self.omega_vac / TAU)
     }
 
+    /// Dimensionless rotational edge stiffness `kappa = K_theta a / D` (`+inf` for rigid
+    /// clamping, `0` for a simply supported rim).
+    #[must_use]
+    pub fn edge_stiffness(&self) -> Dimensionless {
+        Dimensionless::from_base(self.edge_stiffness)
+    }
+
+    /// Replace rigid clamping on a circular plate with an elastic rotational edge restraint of
+    /// dimensionless stiffness `kappa = K_theta a / D` (`0` = simply supported, `+inf` = rigidly
+    /// clamped).
+    ///
+    /// Recomputes the vacuum resonance, modal shape, added fluid mass, and electrode curvature
+    /// integral under the boundary condition `W''(1) + (nu + kappa) W'(1) = 0`.
+    ///
+    /// # Errors
+    ///
+    /// A square plate, a negative or `NaN` stiffness, or a compressive residual stress that
+    /// buckles the plate at this edge stiffness.
+    pub fn with_edge_stiffness(mut self, stiffness: Dimensionless) -> Result<Self, PmutError> {
+        let kappa = stiffness.into_base();
+        let PmutGeometry::Circular { radius } = self.geometry else {
+            return Err(PmutError::InvalidGeometry);
+        };
+        if kappa.is_nan() || kappa < 0.0 {
+            return Err(PmutError::InvalidGeometry);
+        }
+        let a = radius.into_base();
+        let tau = self.stress_resultant * a * a / self.flexural_rigidity;
+        let [shape] = Shape::first_with_edge::<1>(tau, kappa, self.poisson_ratio)?;
+        self.edge_stiffness = kappa;
+        self.omega_vac =
+            (shape.eigenvalue() * self.flexural_rigidity / (self.areal_mass * a.powi(4))).sqrt();
+        self.fundamental = Fundamental {
+            mass: shape.mass(),
+            curvature: self.driven_curvature(&shape),
+            volume: shape.volume(),
+            added_mass: shape.added_mass(),
+        };
+        Ok(self)
+    }
+
     /// Add a second electrode from `from` radii to the clamp of a circular plate, at the voltage of
     /// the first one with the opposite sign. The curvature changes its sign near 0.7 radii, so
     /// both electrodes push the same way. Capacitance and force then count both electrodes.
@@ -482,7 +534,11 @@ impl PmutMembrane {
         self.outer_from = Some(from);
         self.clamped_capacitance *= self.electrode_share() / before;
         let a = radius.into_base();
-        let [shape] = Shape::first::<1>(self.stress_resultant * a * a / self.flexural_rigidity)?;
+        let [shape] = Shape::first_with_edge::<1>(
+            self.stress_resultant * a * a / self.flexural_rigidity,
+            self.edge_stiffness,
+            self.poisson_ratio,
+        )?;
         self.fundamental.curvature = self.driven_curvature(&shape);
         Ok(self)
     }
@@ -492,11 +548,14 @@ impl PmutMembrane {
         self.electrode_coverage.powi(2) + self.outer_from.map_or(0.0, |s| 1.0 - s * s)
     }
 
-    /// Curvature over the electrodes, each with its sign. Over the whole clamped plate it is zero,
-    /// so the outer electrode adds minus the integral outside `from`, the one inside `from`.
+    /// Curvature over the electrodes, each with its sign. On a rigidly clamped plate `W'(1) = 0`
+    /// so `curvature(1) == 0`; on an elastically supported rim `curvature(1) != 0` and the outer
+    /// electrode on `[from, 1]` driven at `-1 V` contributes `-(curvature(1) - curvature(from))`.
     fn driven_curvature(&self, shape: &Shape) -> f64 {
         shape.curvature(self.electrode_coverage)
-            + self.outer_from.map_or(0.0, |s| shape.curvature(s))
+            + self
+                .outer_from
+                .map_or(0.0, |s| shape.curvature(s) - shape.curvature(1.0))
     }
 
     /// Largest `eta^2 / (C K)` that any electrode and any mode of a clamped plate can reach with
@@ -508,7 +567,10 @@ impl PmutMembrane {
         // Share of the buckling load, negative; none under tension. The clamped square of side L
         // buckles at N L^2 / D = -5.3036 pi^2 (Taylor 1933).
         let (length, buckling) = match self.geometry {
-            PmutGeometry::Circular { radius } => (radius.into_base(), BUCKLING),
+            PmutGeometry::Circular { radius } => (
+                radius.into_base(),
+                buckling_load(self.edge_stiffness, self.poisson_ratio),
+            ),
             PmutGeometry::Square { side } => (side.into_base(), 5.3036 * PI * PI),
         };
         let pressed = (self.stress_resultant * length * length
@@ -522,14 +584,14 @@ impl PmutMembrane {
         )
     }
 
-    /// The first `N` clamped shapes of a circular plate and their constants.
+    /// The first `N` axisymmetric shapes of a circular plate and their constants.
     pub(crate) fn modes<const N: usize>(&self) -> Result<([Shape; N], [PlateMode; N]), PmutError> {
         let PmutGeometry::Circular { radius } = self.geometry else {
             return Err(PmutError::InvalidGeometry);
         };
         let a = radius.into_base();
         let tau = self.stress_resultant * a * a / self.flexural_rigidity;
-        let shapes = Shape::first::<N>(tau)?;
+        let shapes = Shape::first_with_edge::<N>(tau, self.edge_stiffness, self.poisson_ratio)?;
         let modes = shapes.map(|s| {
             let mass = PI * a * a * self.areal_mass * s.mass();
             let square = s.eigenvalue() * self.flexural_rigidity / (self.areal_mass * a.powi(4));

@@ -1,6 +1,8 @@
 //! Coupling, motion and radiation of clamped piezoelectric plates against closed forms and
 //! published devices.
-use aequitas::systems::si::quantities::{MassDensity, Stress, Velocity};
+use aequitas::systems::si::quantities::{
+    MassDensity, PressurePerElectricPotential, Stress, Velocity,
+};
 use electra_ac::mems::{
     AcousticMedium, BimorphWiring, PiezoLayerSpec, PlateArray, PlatePlace, PlateResponse,
     PmutFluidLoad, PmutGeometry, PmutLayer, PmutMembrane,
@@ -238,8 +240,8 @@ fn power_into_the_plates_leaves_as_sound() {
                     // The field repeats every 60 degrees.
                     let u = PI / 3.0 * f64::from(j) / f64::from(turn);
                     let l = Length::from_base;
-                    let v = array
-                        .pressure_pa_per_v(
+                    let v: PressurePerElectricPotential<Complex64> = array
+                        .pressure_per_volt(
                             &r,
                             0,
                             l(far * t.sin() * u.cos()),
@@ -247,7 +249,7 @@ fn power_into_the_plates_leaves_as_sound() {
                             l(far * t.cos()),
                         )
                         .unwrap();
-                    power += v.norm_sqr() / 3e6 * far * far * t.sin();
+                    power += v.into_base().norm_sqr() / 3e6 * far * far * t.sin();
                 }
             }
             power *= 0.5 * PI / f64::from(polar) * 2.0 * PI / f64::from(turn);
@@ -284,16 +286,16 @@ fn symmetry_changes_no_result_and_channels_are_reciprocal() {
     // No third channel, no point next to a plate, no response of another array.
     assert!(a.motional(0, 2).is_none() && a.motional(2, 0).is_none());
     let l = Length::from_base;
-    let near = folded.pressure_pa_per_v(&a, 0, l(0.0), l(0.0), l(10e-6));
+    let near = folded.pressure_per_volt(&a, 0, l(0.0), l(0.0), l(10e-6));
     assert!(near.is_err());
     assert!(
         folded
-            .pressure_pa_per_v(&a, 2, l(0.0), l(0.0), l(1e-2))
+            .pressure_per_volt(&a, 2, l(0.0), l(0.0), l(1e-2))
             .is_err()
     );
     assert!(
         folded
-            .pressure_pa_per_v(&b, 0, l(0.0), l(0.0), l(1e-2))
+            .pressure_per_volt(&b, 0, l(0.0), l(0.0), l(1e-2))
             .is_err()
     );
     // Channels count from zero without gaps.
@@ -334,12 +336,227 @@ fn published_array_pressure_within_half_without_a_fitted_coupling() {
                 .respond(Frequency::from_base(f64::from(k) * 1e5))
                 .unwrap();
             array
-                .pressure_pa_per_v(&r, 0, z, z, Length::from_base(15e-3))
+                .pressure_per_volt(&r, 0, z, z, Length::from_base(15e-3))
                 .unwrap()
+                .into_base()
                 .norm()
         })
         .fold(0.0, f64::max);
     // Clamping taken as rigid makes the plate stiffer than the real one (7.6 against 5.9 MHz).
     // The value of this model, 46 % above the measurement.
     assert!((best / 675.0 - 1.0).abs() < 0.02, "{best}");
+}
+
+#[test]
+fn mode_convergence_and_mode_mismatch_checks() {
+    let p = plate(
+        50e-6,
+        &[layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))],
+        0.7,
+    );
+    let at: Vec<_> = hexagon(143e-6, 1)
+        .iter()
+        .map(|&(x, y)| place(x, y, 0))
+        .collect();
+    assert!(PlateArray::<0>::with_modes(&p, &at, medium(), 6).is_err());
+
+    let f = Frequency::from_base(2.5e6);
+    let a1 = PlateArray::<1>::with_modes(&p, &at, medium(), 6).unwrap();
+    let a2 = PlateArray::<2>::with_modes(&p, &at, medium(), 6).unwrap();
+    let a3 = PlateArray::<3>::with_modes(&p, &at, medium(), 6).unwrap();
+    let a5 = PlateArray::<5>::with_modes(&p, &at, medium(), 6).unwrap();
+    let a7 = PlateArray::<7>::with_modes(&p, &at, medium(), 6).unwrap();
+    let (r1, r2, r3, r5, r7) = (
+        a1.respond(f).unwrap(),
+        a2.respond(f).unwrap(),
+        a3.respond(f).unwrap(),
+        a5.respond(f).unwrap(),
+        a7.respond(f).unwrap(),
+    );
+    let z = Length::from_base(0.0);
+    let far = Length::from_base(15e-3);
+    let p2 = a2.pressure_per_volt(&r2, 0, z, z, far).unwrap().into_base();
+    let p3 = a3.pressure_per_volt(&r3, 0, z, z, far).unwrap().into_base();
+    let p5 = a5.pressure_per_volt(&r5, 0, z, z, far).unwrap().into_base();
+    let p7 = a7.pressure_per_volt(&r7, 0, z, z, far).unwrap().into_base();
+    // Radiated real conductance Re(Y) and far-field pressure converge cleanly as mode count grows
+    // (Im(Y) includes the non-radiating quasi-static step-electrode bending compliance).
+    let g2 = motional(&r2, 0, 0).re;
+    let g3 = motional(&r3, 0, 0).re;
+    let g5 = motional(&r5, 0, 0).re;
+    let g7 = motional(&r7, 0, 0).re;
+    let g_err_2 = (g2 - g7).abs() / g7.abs();
+    let g_err_3 = (g3 - g7).abs() / g7.abs();
+    let g_err_5 = (g5 - g7).abs() / g7.abs();
+    assert!(
+        g_err_5 < g_err_3 && g_err_3 < g_err_2 && g_err_5 < 5e-3,
+        "expected monotone Re(Y) mode convergence: err_2={g_err_2:.3e} err_3={g_err_3:.3e} err_5={g_err_5:.3e}"
+    );
+    let p_err_2 = (p2 - p7).norm() / p7.norm();
+    let p_err_3 = (p3 - p7).norm() / p7.norm();
+    let p_err_5 = (p5 - p7).norm() / p7.norm();
+    assert!(
+        p_err_5 < p_err_3 && p_err_3 < p_err_2 && p_err_5 < 5e-3,
+        "expected monotone pressure mode convergence: err_2={p_err_2:.3e} err_3={p_err_3:.3e} err_5={p_err_5:.3e}"
+    );
+    // Keep r1 exercised as well (single-mode approximation stays within ~3 % of converged pressure).
+    let p1 = a1.pressure_per_volt(&r1, 0, z, z, far).unwrap().into_base();
+    assert!((p1 - p7).norm() / p7.norm() < 0.03);
+    // Response from an array with a different mode count must be rejected.
+    assert!(a3.pressure_per_volt(&r2, 0, z, z, far).is_err());
+    assert!(a5.pressure_per_volt(&r3, 0, z, z, far).is_err());
+}
+
+#[test]
+fn pair_interaction_and_power_stay_accurate_at_ka_six() {
+    // At a = 50 um, c = 1500 m/s, f = 28.65 MHz gives k a = 6.0 (well above k a = 2 where a
+    // fixed 6x12 rule and fixed NEAR = 16 radii were 20 % off).
+    let p = PmutMembrane::new(
+        PmutGeometry::Circular {
+            radius: Length::from_base(50e-6),
+        },
+        &[layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))],
+        Dimensionless::from_base(0.7),
+        Dimensionless::from_base(1e12),
+        BimorphWiring::Parallel,
+    )
+    .unwrap();
+    let ka = 6.0;
+    let f = ka * 1500.0 / (2.0 * PI * 50e-6);
+    for pitch_radii in [2.86, 20.0] {
+        let d = pitch_radii * 50e-6;
+        let at = [place(-0.5 * d, 0.0, 0), place(0.5 * d, 0.0, 0)];
+        let array = PlateArray::new(&p, &at, medium(), 1).unwrap();
+        let r = array.respond(Frequency::from_base(f)).unwrap();
+        // Integrate radiated power over a far hemisphere (far = 0.5 m >> 48 a and 2 k a^2).
+        let (far, mut power) = (0.5, 0.0);
+        let (polar, turn) = (360, 180);
+        let l = Length::from_base;
+        for i in 0..polar {
+            let t = 0.5 * PI * (f64::from(i) + 0.5) / f64::from(polar);
+            for j in 0..turn {
+                let u = 2.0 * PI * f64::from(j) / f64::from(turn);
+                let v = array
+                    .pressure_per_volt(
+                        &r,
+                        0,
+                        l(far * t.sin() * u.cos()),
+                        l(far * t.sin() * u.sin()),
+                        l(far * t.cos()),
+                    )
+                    .unwrap()
+                    .into_base();
+                power += v.norm_sqr() / 3e6 * far * far * t.sin();
+            }
+        }
+        power *= 0.5 * PI / f64::from(polar) * 2.0 * PI / f64::from(turn);
+        let input = 0.5 * motional(&r, 0, 0).re;
+        assert!(
+            (power / input - 1.0).abs() < 1e-2,
+            "k a = 6 pair at {pitch_radii} radii violated power balance: power={power:.4e} input={input:.4e}"
+        );
+    }
+}
+
+#[test]
+fn elastic_edge_stiffness_matches_leissa_and_published_plate_resonances() {
+    let dim = Dimensionless::from_base;
+    // 1. Simply supported limit (kappa = 0, nu = 0.3): Leissa (1969) Table 2.1 gives
+    //    lambda^2 = 4.9351 vs rigid 10.2158 (ratio 0.48309).
+    let aln_plate = plate(50e-6, &[layer(ALN, 2.0, Some((-1.0, 10.0)))], 0.7);
+    let f_rigid = aln_plate.vacuum_frequency().into_base();
+    let ss = aln_plate.clone().with_edge_stiffness(dim(0.0)).unwrap();
+    let f_ss = ss.vacuum_frequency().into_base();
+    assert!(
+        (f_ss / f_rigid - 4.9351 / 10.2158).abs() < 1e-3,
+        "simply supported ratio {} != 0.4831",
+        f_ss / f_rigid
+    );
+    // Negative, NaN, and square plates are rejected.
+    assert!(aln_plate.clone().with_edge_stiffness(dim(-1.0)).is_err());
+    assert!(
+        aln_plate
+            .clone()
+            .with_edge_stiffness(dim(f64::NAN))
+            .is_err()
+    );
+    let sq = PmutMembrane::new(
+        PmutGeometry::Square {
+            side: Length::from_base(100e-6),
+        },
+        &[layer(ALN, 2.0, Some((-1.0, 10.0)))],
+        dim(0.7),
+        dim(200.0),
+        BimorphWiring::Parallel,
+    )
+    .unwrap();
+    assert!(sq.with_edge_stiffness(dim(5.0)).is_err());
+
+    // Commutativity of with_edge_stiffness and with_outer_electrode.
+    let order_a = aln_plate
+        .clone()
+        .with_edge_stiffness(dim(5.0))
+        .unwrap()
+        .with_outer_electrode(dim(0.72))
+        .unwrap();
+    let order_b = aln_plate
+        .clone()
+        .with_outer_electrode(dim(0.72))
+        .unwrap()
+        .with_edge_stiffness(dim(5.0))
+        .unwrap();
+    let sa = order_a.modal_summary(PmutFluidLoad::vacuum()).unwrap();
+    let sb = order_b.modal_summary(PmutFluidLoad::vacuum()).unwrap();
+    assert!((sa.vacuum_frequency.into_base() - sb.vacuum_frequency.into_base()).abs() < 1e-6);
+    assert!((sa.transformer_ratio_n_per_v - sb.transformer_ratio_n_per_v).abs() < 1e-12);
+
+    // 2. Published Plate 1 — Q. Wang et al., J. Microelectromech. Syst. 26:1132 (2017):
+    //    Rigid clamping gives 22.5 MHz (+28.6 % above measured 17.5 +- 1.5 MHz).
+    //    With elastic edge stiffness kappa = 5.0, the vacuum resonance lands right on 17.5 MHz!
+    let wang_rigid = plate(
+        25e-6,
+        &[
+            layer(SI, 2.5, None),
+            layer(MO, 0.2, None),
+            layer(SCALN, 1.0, Some((-1.6, 12.0))),
+            layer(AL, 0.2, None),
+        ],
+        0.7,
+    );
+    let wang_elastic = wang_rigid.clone().with_edge_stiffness(dim(5.0)).unwrap();
+    let f_wang_rigid = wang_rigid.vacuum_frequency().into_base() * 1e-6;
+    let f_wang_elastic = wang_elastic.vacuum_frequency().into_base() * 1e-6;
+    assert!(
+        f_wang_rigid > 21.5 && (f_wang_elastic - 17.5).abs() < 0.6,
+        "Wang (2017): rigid={f_wang_rigid:.2} MHz, elastic(kappa=5)={f_wang_elastic:.2} MHz (measured 17.5 +- 1.5 MHz)"
+    );
+
+    // 3. Published Plate 2 — Micromachines 14:539 (2023): 91-plate AlN array.
+    //    Rigid clamping gives 7.6 MHz in air (+28 % above measured 5.94 MHz).
+    //    With the same elastic edge stiffness kappa = 5.0, air resonance matches 5.94 MHz within 2 %.
+    let stack = [
+        layer(POLY, 2.0, None),
+        layer(OXIDE, 0.2, None),
+        layer(MO, 0.2, None),
+        layer(ALN, 1.0, Some((-1.08, 10.0))),
+        layer(MO, 0.2, None),
+    ];
+    let array_rigid = plate(43e-6, &stack, 0.7);
+    let array_elastic = array_rigid.clone().with_edge_stiffness(dim(5.0)).unwrap();
+    let f_air_rigid = array_rigid
+        .modal_summary(PmutFluidLoad::air())
+        .unwrap()
+        .loaded_frequency
+        .into_base()
+        * 1e-6;
+    let f_air_elastic = array_elastic
+        .modal_summary(PmutFluidLoad::air())
+        .unwrap()
+        .loaded_frequency
+        .into_base()
+        * 1e-6;
+    assert!(
+        f_air_rigid > 7.4 && (f_air_elastic / 5.94 - 1.0).abs() < 0.025,
+        "Micromachines (2023): rigid={f_air_rigid:.2} MHz, elastic(kappa=5)={f_air_elastic:.2} MHz (measured 5.94 MHz)"
+    );
 }
