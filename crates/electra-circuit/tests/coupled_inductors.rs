@@ -347,3 +347,38 @@ fn wrong_cards_are_named() {
     let error = parse(hidden).unwrap_err().to_string();
     assert!(error.contains("L2 must name a local inductor"), "{error}");
 }
+
+/// Inductors that close loops start from rest, as in a linear deck.
+#[test]
+fn a_source_can_drive_a_winding_directly() {
+    for parts in [
+        "V1 a 0 SIN(0 1 1meg)\nL1 a 0 10u\nL2 c 0 40u\nK1 L1 L2 0.9\nR2 c 0 200",
+        "V1 a 0 PULSE(0 1 10n 1n 1n 1 2)\nR1 a c 50\nL1 c 0 10u\nL2 c 0 30u",
+        "V1 a 0 SIN(0 1 1meg)\nL1 a 0 10u\nF1 0 c L1 1\nVs a b 0\nR1 b 0 50\nH1 d 0 Vs 1\nR3 d 0 1\n\
+         R2 c 0 1k",
+    ] {
+        let deck = format!("* loop\n{parts}\n.tran 10n 2u\n.end");
+        let linear = parse(&deck).unwrap().transient().unwrap();
+        let general = parse_nonlinear(&deck)
+            .unwrap()
+            .transient(NewtonOptions::default(), TransientAccuracy::LINEAR)
+            .unwrap();
+        assert!(column(&linear, "c").iter().any(|(_, v)| v.abs() > 0.1));
+        for ((t, want), (_, found)) in column(&linear, "c").iter().zip(column(&general, "c")) {
+            assert!((found - want).abs() < 5e-6, "{parts}: {t:e} {found} {want}");
+        }
+    }
+    let held = parse_nonlinear("* dc\nV1 a 0 1\nL1 a 0 10u\nR1 a 0 1\n.tran 10n 1u\n.end").unwrap();
+    let error = held
+        .transient(NewtonOptions::default(), fine())
+        .unwrap_err();
+    assert!(error.to_string().contains(".ic I(L1)"), "{error}");
+    let clamped = "* ic\nV1 a 0 1\nL1 a 0 10u\nD1 c 0 dm\n.model dm D\nR1 a c 1k\n\
+                   .ic I(L1)=5m\n.tran 10n 100n\n.end";
+    let run = parse_nonlinear(clamped)
+        .unwrap()
+        .transient(NewtonOptions::default(), fine())
+        .unwrap();
+    let last = *current(&run, "L1").last().unwrap();
+    assert!((last - 15e-3).abs() < 1e-8, "{last}");
+}

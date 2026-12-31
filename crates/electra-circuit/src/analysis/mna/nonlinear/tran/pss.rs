@@ -13,7 +13,7 @@ use super::{
     AHEAD, Circuit, Defaults, Dimensionless, ElectricCurrent, ElectricPotential, Formula,
     Integrator, Iterate, MIDDLE, MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, RATE,
     ROUNDING, Seconds, Session, Size, Slopes, Time, TranSample, Transient, TransientAccuracy, Wave,
-    longest, store,
+    longest, store, unlooped,
 };
 use crate::analysis::excitation::CurrentSum;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
@@ -719,8 +719,10 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let (circuit, jump) = repeating(&net.net.circuit, period, defaults)?;
 
     // The operating point with the sources at their first values.
-    let mut start = Session::new(&net.net, options, None)?;
-    let mut values = circuit.values();
+    let opened = unlooped(&circuit).map(|(circuit, _)| net.net.with_circuit(circuit));
+    let first = opened.as_ref().unwrap_or(&net.net);
+    let mut start = Session::new(first, options, None)?;
+    let mut values = first.circuit.values();
     for wave in &mut Wave::of(&circuit) {
         wave.apply(&mut values, 0., defaults);
     }

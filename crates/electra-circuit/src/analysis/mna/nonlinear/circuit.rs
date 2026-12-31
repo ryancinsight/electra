@@ -107,6 +107,28 @@ pub(super) type Closed<'m> = Network<'m, &'m DiodeModel, &'m PowerMosfet>;
 /// Network with a node behind each series resistance that lies before a charge.
 pub(super) type Open<'m> = Network<'m, DiodeModel, Channel>;
 
+impl<D: Clone, P: Clone> Network<'_, D, P> {
+    /// The same devices with other linear parts at the same nodes.
+    pub fn with_circuit(&self, circuit: Circuit) -> Self {
+        Self {
+            circuit,
+            names: self.names.clone(),
+            ends: self.ends.clone(),
+            diodes: self.diodes.clone(),
+            ideal_diode_names: self.ideal_diode_names.clone(),
+            bipolars: self.bipolars.clone(),
+            mosfets: self.mosfets.clone(),
+            ekv_mosfets: self.ekv_mosfets.clone(),
+            psp103_mosfets: self.psp103_mosfets.clone(),
+            power_mosfets: self.power_mosfets.clone(),
+            plugins: self.plugins.clone(),
+            behaviorals: self.behaviorals.clone(),
+            tlines: self.tlines.clone(),
+            nports: self.nports.clone(),
+        }
+    }
+}
+
 impl<D, P> Network<'_, D, P> {
     /// Whether there are no devices.
     pub fn is_linear(&self) -> bool {

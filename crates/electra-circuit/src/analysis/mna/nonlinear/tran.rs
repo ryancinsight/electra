@@ -1403,8 +1403,11 @@ fn start(
     };
     let mut waves = Wave::of(circuit);
 
-    let mut start = Session::new(&net.net, options, None)?;
-    let mut values = circuit.values();
+    let (opened, closing) = unlooped(circuit).unzip();
+    let opened = opened.map(|circuit| net.net.with_circuit(circuit));
+    let first = opened.as_ref().unwrap_or(&net.net);
+    let mut start = Session::new(first, options, None)?;
+    let mut values = first.circuit.values();
     for wave in &mut waves {
         wave.apply(&mut values, 0., defaults);
     }
@@ -1415,6 +1418,7 @@ fn start(
     let probes = &start.point.linear.probes;
     let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
     let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
+    unforced(circuit, closing.as_deref().unwrap_or_default(), &volts)?;
 
     let (open, open_volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     run_from_open_state(
@@ -1427,6 +1431,87 @@ fn start(
         options,
         accuracy_arr,
     )
+}
+
+/// The circuit for the state at the start, if inductors close loops with voltage sources or with
+/// each other. No equation fixes the current of such an inductor there, so it starts from zero,
+/// as in the transient of a linear deck, and the inductor is a source of no current.
+pub(super) fn unlooped(circuit: &Circuit) -> Option<(Circuit, Vec<usize>)> {
+    let defined = |part: &Part| {
+        circuit.voltage_output(part) && !matches!(part.element, Element::Inductor { .. })
+    };
+    let mut groups: Vec<usize> = (0..circuit.names.len()).collect();
+    let mut join = |a: usize, b: usize| {
+        let [mut a, mut b] = [a, b];
+        while groups[a] != a {
+            groups[a] = groups[groups[a]];
+            a = groups[a];
+        }
+        while groups[b] != b {
+            groups[b] = groups[groups[b]];
+            b = groups[b];
+        }
+        groups[a.max(b)] = a.min(b);
+        a != b
+    };
+    for part in circuit.parts.iter().filter(|part| defined(part)) {
+        join(part.positive, part.negative);
+    }
+    let mut closing = Vec::new();
+    for (at, part) in circuit.parts.iter().enumerate() {
+        if matches!(part.element, Element::Inductor { .. }) && !join(part.positive, part.negative) {
+            closing.push(at);
+        }
+    }
+    if closing.is_empty() {
+        return None;
+    }
+    let mut opened = Circuit {
+        names: circuit.names.clone(),
+        part_names: circuit.part_names.clone(),
+        waveforms: circuit.waveforms.clone(),
+        ..circuit.values()
+    };
+    // Sources sense the branches that stay, which move up.
+    let mut moved = Vec::new();
+    let mut kept = 0;
+    for (at, part) in circuit.parts.iter().enumerate() {
+        if circuit.voltage_output(part) {
+            moved.push(kept);
+            kept += usize::from(closing.binary_search(&at).is_err());
+        }
+    }
+    for law in &mut opened.controlled {
+        if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
+            *sense = moved[*sense];
+        }
+    }
+    // What stands still here has no use for mutual inductances.
+    opened.couplings.clear();
+    for &at in &closing {
+        opened.parts[at].element = Element::Current {
+            amperes: ElectricCurrent::default(),
+        };
+    }
+    Some((opened, closing))
+}
+
+/// Refuse a start at which a source holds a voltage across an inductor, whose current then has
+/// no steady value.
+fn unforced(circuit: &Circuit, closing: &[usize], volts: &[f64]) -> Result<(), NonlinearError> {
+    for &at in closing {
+        let part = &circuit.parts[at];
+        let [a, b] = [part.positive, part.negative].map(|node| volts[node]);
+        if (a - b).abs() > 1e-9 * (1. + a.abs().max(b.abs())) {
+            let name = circuit.part_names.get(at);
+            return Err(NonlinearError::Source(format!(
+                "{name}: a source holds {:e} V across this inductor at the start, so its current \
+                 has no steady value; give one with .ic I({name})=...",
+                a - b
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
@@ -1449,8 +1534,11 @@ pub(super) fn run_with_ic(
     };
 
     // First compute a baseline DC operating point to obtain the opened network topology.
-    let mut base_start = Session::new(&net.net, options, None)?;
-    let mut base_values = circuit.values();
+    let (opened, closing) = unlooped(circuit).unzip();
+    let opened = opened.map(|circuit| net.net.with_circuit(circuit));
+    let first = opened.as_ref().unwrap_or(&net.net);
+    let mut base_start = Session::new(first, options, None)?;
+    let mut base_values = first.circuit.values();
     for wave in &mut Wave::of(circuit) {
         wave.apply(&mut base_values, 0., defaults);
     }
@@ -1501,6 +1589,9 @@ pub(super) fn run_with_ic(
         base_amps[part_idx] = val;
         inductor_overrides.push((part_idx, val));
     }
+    let mut free = closing.unwrap_or_default();
+    free.retain(|at| !inductor_overrides.iter().any(|(given, _)| given == at));
+    unforced(circuit, &free, &base_volts)?;
 
     // Resolve `.ic` node voltage clamps, avoiding conflicts with ideal voltage sources.
     let n_nodes = open.circuit.names.len();
@@ -1832,22 +1923,7 @@ fn solve_clamped_open_state(
             });
         }
     }
-    let clamped_open = super::circuit::Network {
-        circuit: clamped_circuit,
-        names: open.names.clone(),
-        ends: open.ends.clone(),
-        diodes: open.diodes.clone(),
-        ideal_diode_names: open.ideal_diode_names.clone(),
-        bipolars: open.bipolars.clone(),
-        mosfets: open.mosfets.clone(),
-        ekv_mosfets: open.ekv_mosfets.clone(),
-        psp103_mosfets: open.psp103_mosfets.clone(),
-        power_mosfets: open.power_mosfets.clone(),
-        plugins: open.plugins.clone(),
-        behaviorals: open.behaviorals.clone(),
-        tlines: open.tlines.clone(),
-        nports: open.nports.clone(),
-    };
+    let clamped_open = open.with_circuit(clamped_circuit);
     let mut session = Session::new(&clamped_open, options, None)?;
     session.run(None)?;
     let probes = &session.point.linear.probes;
