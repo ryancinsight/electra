@@ -558,20 +558,24 @@ impl PmutMembrane {
                 .map_or(0.0, |s| shape.curvature(s) - shape.curvature(1.0))
     }
 
-    /// Largest `eta^2 / (C K)` that any electrode and any mode of a clamped plate can reach with
-    /// these layers: `M^2 / (c D)`, `M` the piezoelectric moment per volt and `c` the capacitance
-    /// per area. Without compression it holds neither radius nor frequency. Compression raises it
-    /// by `1 / (1 - N / N_buckling)`. The proof stands in [`super::plate_array`].
+    /// Largest `eta^2 / (C K)` that any electrode and any mode of the plate can reach with these
+    /// layers: `M^2 / (c D)`, `M` the piezoelectric moment per volt and `c` the capacitance per
+    /// area. Without compression it holds neither radius nor frequency. Compression raises it by
+    /// `1 / (1 - N / N_buckling)`. On a circular plate with soft rotational edge restraint
+    /// `kappa < 1 - nu`, the negative Gaussian-curvature boundary energy lowers the uniform-curvature
+    /// bending stiffness by `(1 + nu + kappa) / 2`, raising the sharp bound by the inverse factor.
+    /// The proof stands in [`super::plate_array`].
     #[must_use]
     pub fn stack_limit(&self) -> Dimensionless {
         // Share of the buckling load, negative; none under tension. The clamped square of side L
         // buckles at N L^2 / D = -5.3036 pi^2 (Taylor 1933).
-        let (length, buckling) = match self.geometry {
+        let (length, buckling, edge_factor) = match self.geometry {
             PmutGeometry::Circular { radius } => (
                 radius.into_base(),
                 buckling_load(self.edge_stiffness, self.poisson_ratio),
+                (0.5 * (1.0 + self.poisson_ratio + self.edge_stiffness)).min(1.0),
             ),
-            PmutGeometry::Square { side } => (side.into_base(), 5.3036 * PI * PI),
+            PmutGeometry::Square { side } => (side.into_base(), 5.3036 * PI * PI, 1.0),
         };
         let pressed = (self.stress_resultant * length * length
             / (self.flexural_rigidity * buckling))
@@ -580,7 +584,7 @@ impl PmutMembrane {
             self.clamped_capacitance / (self.electrode_share() * self.membrane_area().into_base());
         Dimensionless::from_base(
             self.piezo_moment_per_volt.powi(2)
-                / (per_area * self.flexural_rigidity * (1.0 + pressed)),
+                / (per_area * self.flexural_rigidity * edge_factor * (1.0 + pressed)),
         )
     }
 

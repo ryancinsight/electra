@@ -24,9 +24,11 @@
 //! ```
 //!
 //! The right side holds only the layers. Tension adds to `K` and keeps the limit valid. With
-//! compression `tau = N_r a^2 / D < 0`, `int |grad W|^2 <= (a^2 / 14.682) int (lap W)^2` for a
-//! clamped plate raises the limit to `M^2 / (c D) / (1 + tau / 14.682)`; `stack_limit` holds this
-//! factor.
+//! compression `tau = N_r a^2 / D < 0`, `int |grad W|^2 <= (a^2 / buckling) int (lap W)^2` raises
+//! the limit by `1 / (1 + tau / buckling)`; for a circular plate with soft elastic edge
+//! `kappa < 1 - nu`, the negative Gaussian-curvature boundary energy lowers uniform-curvature
+//! bending stiffness by `min(1, (1 + nu + kappa) / 2)`, dividing the denominator by that factor.
+//! `stack_limit` holds both factors.
 //!
 //! In the first mode without stress one central electrode reaches 0.37 of the limit at 0.70 radii
 //! and at most 0.50, at 0.53 radii. Two electrodes of opposite sign without a gap reach 0.73 at
@@ -36,8 +38,9 @@
 //! # Range
 //!
 //! For `k a <= 2` both faces are integrated on a 6 × 12 rule up to [`NEAR`] radii between centres.
-//! Above `k a = 2`, both the near-field cutoff (`NEAR * k a / 2`) and the radial/azimuthal face
-//! quadrature grow with `k a` so single-pair mutual impedances stay accurate well past `k a = 6`.
+//! Above `k a = 2`, the pair near-field cutoff grows as `NEAR * (k a / 2)^2` and the radial and
+//! azimuthal face quadrature grow with `k a` so single-pair mutual impedances stay within ~2 %
+//! across the near/far boundary well past `k a = 6`.
 //!
 //! References: H. Lamb, *Proc. R. Soc. A* 98:205 (1921); M. K. Kwak, *J. Appl. Mech.* 58:480
 //! (1991); M. Greenspan, *J. Acoust. Soc. Am.* 65:608 (1979); P. Muralt et al., *IEEE Trans.
@@ -55,8 +58,15 @@ pub const MODES: usize = 3;
 /// Base distance between centres, in radii, up to which both faces are integrated (`k a <= 2`).
 pub const NEAR: f64 = 16.0;
 
-/// Effective near-field cutoff in radii; grows linearly with `k a` above `k a = 2`.
+/// Effective plate-pair near-field cutoff in radii; grows quadratically with `k a / 2` above
+/// `k a = 2` so grazing-angle Fresnel handoff stays within ~2 % at `k a = 6`.
 fn near_radii(ka: f64) -> f64 {
+    let scale = (ka / 2.0).max(1.0);
+    NEAR * scale * scale
+}
+
+/// Minimum single-plate far-field distance in radii for [`PlateArray::pressure_per_volt`].
+fn field_near_radii(ka: f64) -> f64 {
     NEAR * (ka / 2.0).max(1.0)
 }
 
@@ -127,7 +137,9 @@ pub(crate) fn buckling_load(kappa: f64, nu: f64) -> f64 {
         return BUCKLING;
     }
     let edge = BUCKLING.sqrt();
-    let fb = |x: f64| (kappa + nu - 1.0) * bessel_j1(x) + x * bessel_j0(x);
+    let inv = 1.0 / (1.0 + kappa);
+    let c_j1 = (kappa + nu - 1.0) * inv;
+    let fb = |x: f64| c_j1 * bessel_j1(x) + inv * x * bessel_j0(x);
     let (mut lo, mut hi) = (1e-9, edge);
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
@@ -175,6 +187,8 @@ impl Shape {
         }
         let second = |x: f64| (x * x + tau).max(0.0).sqrt();
         let rigid = kappa.is_infinite();
+        let inv = if rigid { 0.0 } else { 1.0 / (1.0 + kappa) };
+        let c_clamped = if rigid { 1.0 } else { (kappa + nu - 1.0) * inv };
         let f = |x1: f64| {
             let x2 = second(x1);
             let clamped = x1 * bessel_j1(x1) * bessel_i0_scaled(x2)
@@ -182,8 +196,8 @@ impl Shape {
             if rigid {
                 clamped
             } else {
-                (kappa + nu - 1.0) * clamped
-                    + (x1 * x1 + x2 * x2) * bessel_j0(x1) * bessel_i0_scaled(x2)
+                c_clamped * clamped
+                    + inv * (x1 * x1 + x2 * x2) * bessel_j0(x1) * bessel_i0_scaled(x2)
             }
         };
         // Between sqrt((-tau).max(0)) and the first zero of J1 lies the unique first root for
@@ -221,7 +235,8 @@ impl Shape {
                 ratio,
                 centre: 1.0 - ratio * (-x2).exp(),
             });
-            x = hi;
+            // Step cleanly past the converged root so `f(x)` cannot land on +/-0.0 rounding noise.
+            x = hi + 1e-4;
         }
         let mut shapes = [Self {
             x1: 0.0,
@@ -674,8 +689,8 @@ impl<const N: usize> PlateArray<N> {
         let rho = self.medium.density.into_base();
         let (x, y, z) = (x.into_base(), y.into_base(), z.into_base());
         let nodes = gauss_face();
-        let least =
-            (near_radii(k * self.radius) * self.radius).max(2.0 * k * self.radius * self.radius);
+        let least = (field_near_radii(k * self.radius) * self.radius)
+            .max(2.0 * k * self.radius * self.radius);
         let mut sum = Complex64::new(0.0, 0.0);
         for (row, &(start, count, _)) in self.classes.iter().enumerate() {
             for p in &self.xy[start..start + count] {
@@ -750,8 +765,8 @@ mod tests {
             z
         };
         let (nr, nt) = face_rule_sizes(ka, 1);
-        assert!(near_radii(ka) >= 48.0);
-        for d_radii in [2.86, 20.0] {
+        assert!(near_radii(ka) >= 144.0);
+        for d_radii in [2.86, 20.0, near_radii(ka)] {
             let d = d_radii * a;
             let got = eval_pair(d, nr, nt);
             let want = eval_pair(d, 24, 72);
@@ -761,5 +776,53 @@ mod tests {
                 "k a = 6 pair at {d_radii} radii: got={got:?} want={want:?} rel={rel:.3e}"
             );
         }
+        // Check far-field handoff discontinuity at d = near_radii(ka) * a stays below 2 %.
+        let d_hand = near_radii(ka) * a;
+        let near_z = eval_pair(d_hand, 24, 72);
+        let open = TAU
+            * gauss_face()
+                .iter()
+                .map(|&(r, w)| shape.at(r) * r * w * bessel_j0(ka * r))
+                .sum::<f64>()
+            * a
+            * a;
+        let far_z = green(d_hand) * (open * open);
+        let handoff_rel = (far_z - near_z).norm() / near_z.norm();
+        assert!(
+            handoff_rel < 0.02,
+            "k a = 6 near/far handoff at {} radii exceeded 2 %: {handoff_rel:.3e}",
+            near_radii(ka)
+        );
+    }
+
+    #[test]
+    fn solve_complex_is_scale_invariant_and_rejects_singular() {
+        // Well-conditioned 2x2 scaled down to 1e-40 (norm_sqr = 1e-80 < old 1e-60 floor!).
+        let s = 1e-40;
+        let mut aug = [
+            Complex64::new(2.0 * s, s),
+            Complex64::new(s, -s),
+            Complex64::new(3.0 * s, 0.0),
+            Complex64::new(-s, s),
+            Complex64::new(3.0 * s, 2.0 * s),
+            Complex64::new(2.0 * s, 3.0 * s),
+        ];
+        solve_complex(&mut aug, 2, 3).expect("well-conditioned tiny-scale matrix must solve");
+        assert!((aug[2] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+        assert!((aug[5] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+
+        // Rank-deficient 2x2 must still be rejected as Singular.
+        let mut sing = [
+            Complex64::new(1.0, 1.0),
+            Complex64::new(2.0, 2.0),
+            Complex64::new(1.0, 0.0),
+            Complex64::new(2.0, 2.0),
+            Complex64::new(4.0, 4.0),
+            Complex64::new(2.0, 0.0),
+        ];
+        assert!(matches!(
+            solve_complex(&mut sing, 2, 3),
+            Err(ArrayError::Singular)
+        ));
     }
 }
