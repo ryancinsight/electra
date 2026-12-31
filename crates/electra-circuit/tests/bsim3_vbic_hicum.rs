@@ -1404,7 +1404,43 @@ fn hicum_l2_forward_depletion_ajei_ajep_temp_scaling_and_self_heating_jacobian()
         1e-4,
     );
 
-    // 5. Extreme edge case: small zei=0.01 and low ajei=1.2 at 250 C (ajei_t < 1.0) stays finite
+    // 5. High-AJEI forward transition (1 - AJEI^(-1/z) > 0.95) matches live ngspice-47 without
+    //    distortion from an overly aggressive 0.95 vf_fac clamp:
+    //      ZEI=0.5, AJEI=6.0, 27 C, Vb=0.86 V -> 472.70 fF (was +7.34% off with 0.95 clamp)
+    //      ZEI=0.5, AJEI=10.0, 27 C, Vb=0.88 V -> 689.77 fF (was +26.56% off with 0.95 clamp)
+    for (ajei, vb, ngspice_ff) in [(6.0, 0.86, 472.6960), (10.0, 0.88, 689.7683)] {
+        let mut s_hi = base_cap_spec();
+        s_hi.cjei0 = 100.0e-15;
+        s_hi.vdei = 0.9;
+        s_hi.zei = 0.5;
+        s_hi.ajei = ajei;
+        let c_hi = HicumL2::new(&s_hi, t_27)
+            .unwrap()
+            .stored(&[vb, vb, 0.0, 0.0])
+            .unwrap()
+            .capacitance[5]
+            * 1e15;
+        let rel = (c_hi - ngspice_ff).abs() / ngspice_ff;
+        assert!(
+            rel < 0.005,
+            "HICUM C_jei(AJEI={ajei}, Vb={vb})={c_hi:.3} fF vs ngspice-47 {ngspice_ff:.3} fF (rel={:.2}%)",
+            rel * 100.0
+        );
+    }
+
+    // 6. Smooth C^∞ self-heating dQ/dT across ajei_t = 20^z (formerly a hard 0.95 clamp corner).
+    let mut s_sh5 = s_sh;
+    s_sh5.ajei = 5.0;
+    let m_sh5 = HicumL2::new(&s_sh5, t_27).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "HicumL2(self-heating ajei=5.0 across 20^z)",
+        &m_sh5,
+        &[0.86, 0.86, 0.0, 0.0, 58.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+
+    // 7. Extreme edge case: small zei=0.01 and low ajei=1.2 at 250 C (ajei_t < 1.0) stays finite
     //    with exact analytical Jacobian.
     let mut s_edge = base_cap_spec();
     s_edge.cjei0 = 100.0e-15;
@@ -1628,6 +1664,76 @@ fn bsim3_capmod3_flatband_cv_at_150c_includes_kt1_term() {
         "Bsim3(CAPMOD=3, 150C, KT1=-0.50, accumulation)",
         &m150,
         &[0.05, -1.2, 0.0, 0.0],
+        1e-6,
+        1e-4,
+    );
+
+    // PMOS CAPMOD=3 and CAPMOD=2 at 150 C (live ngspice-47 references, Vg=+1.2 V accumulation,
+    // VTH0=-0.45): confirms internal-polarity sign of kt1_term in vth_zb for PMOS as well as NMOS.
+    let make_pmos = |capmod: u8, kt1: f64, kt1l: f64| {
+        let mut s = make_spec(kt1, kt1l);
+        s.polarity = Polarity::P;
+        s.capmod = capmod;
+        s.vth0 = Some(-0.45);
+        s
+    };
+    for (label, spec, temp, vg, ng_ff) in [
+        (
+            "PMOS CAPMOD=3 27C KT1=-0.11",
+            make_pmos(3, -0.11, 0.0),
+            t_27,
+            1.2,
+            28.9645,
+        ),
+        (
+            "PMOS CAPMOD=3 150C KT1=-0.11",
+            make_pmos(3, -0.11, 0.0),
+            t_150,
+            1.2,
+            27.9832,
+        ),
+        (
+            "PMOS CAPMOD=3 150C KT1=-0.50",
+            make_pmos(3, -0.50, 0.0),
+            t_150,
+            1.2,
+            24.8498,
+        ),
+        (
+            "PMOS CAPMOD=3 150C KT1L=-0.39u",
+            make_pmos(3, -0.11, -0.39e-6),
+            t_150,
+            1.2,
+            24.8498,
+        ),
+        (
+            "PMOS CAPMOD=3 150C KT1=+0.50",
+            make_pmos(3, 0.50, 0.0),
+            t_150,
+            1.2,
+            33.1502,
+        ),
+        (
+            "PMOS CAPMOD=2 150C KT1=-0.50",
+            make_pmos(2, -0.50, 0.0),
+            t_150,
+            1.2,
+            27.8941,
+        ),
+    ] {
+        let got_ff = cgg(&spec, temp, vg) * 1e15;
+        let rel = (got_ff - ng_ff).abs() / ng_ff;
+        assert!(
+            rel < 0.01,
+            "{label}: got {got_ff:.4} fF vs ngspice-47 {ng_ff:.4} fF (rel={:.2}%)",
+            rel * 100.0
+        );
+    }
+    let mp150 = Bsim3::new(&make_pmos(3, -0.50, 0.0), t_150).unwrap();
+    verify_plugin_jacobians_and_conservation(
+        "Bsim3(PMOS CAPMOD=3, 150C, KT1=-0.50, accumulation)",
+        &mp150,
+        &[-0.05, 1.2, 0.0, 0.0],
         1e-6,
         1e-4,
     );

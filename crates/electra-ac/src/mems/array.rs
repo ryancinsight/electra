@@ -386,40 +386,49 @@ pub(crate) fn solve_complex(
     }
     let mut row_scale = vec![0.0_f64; size];
     for (row, scale) in row_scale.iter_mut().enumerate() {
-        let mut max_sqr = 0.0_f64;
+        let mut max_norm = 0.0_f64;
         for col in 0..size {
-            let ns = m[row * width + col].norm_sqr();
-            if !ns.is_finite() {
+            let n = m[row * width + col].norm();
+            if !n.is_finite() {
                 return Err(ArrayError::Singular);
             }
-            if ns > max_sqr {
-                max_sqr = ns;
+            if n > max_norm {
+                max_norm = n;
             }
         }
-        if max_sqr == 0.0 {
+        if max_norm == 0.0 {
             return Err(ArrayError::Singular);
         }
-        *scale = max_sqr;
+        *scale = max_norm;
     }
     let mut pivot_row = vec![Complex64::new(0.0, 0.0); width];
     for column in 0..size {
         let mut pivot = column;
         let mut best_scaled = -1.0_f64;
+        let mut best_log_ratio = f64::NEG_INFINITY;
         for row in column..size {
-            let ns = m[row * width + column].norm_sqr();
+            let n = m[row * width + column].norm();
             let scale = row_scale[row];
-            if !(ns.is_finite() && scale.is_finite() && scale > 0.0) {
+            if !(n.is_finite() && scale.is_finite() && scale > 0.0) {
                 return Err(ArrayError::Singular);
             }
-            let scaled = ns / scale;
-            if scaled > best_scaled {
+            let scaled = n / scale;
+            let better = if scaled.is_infinite() && best_scaled.is_infinite() {
+                (n.ln() - scale.ln()) > best_log_ratio
+            } else {
+                scaled > best_scaled
+            };
+            if better {
                 best_scaled = scaled;
+                if scaled.is_infinite() {
+                    best_log_ratio = n.ln() - scale.ln();
+                }
                 pivot = row;
             }
         }
         let value = m[pivot * width + column];
-        let norm = value.norm_sqr();
-        if !(norm.is_finite() && norm > 0.0 && best_scaled > 1e-28) {
+        let pivot_norm = value.norm();
+        if !(pivot_norm.is_finite() && pivot_norm > 0.0 && best_scaled > 1e-14) {
             return Err(ArrayError::Singular);
         }
         if pivot != column {
@@ -428,14 +437,14 @@ pub(crate) fn solve_complex(
                 m.swap(pivot * width + j, column * width + j);
             }
         }
-        let inverse = Complex64::new(1.0, 0.0) / value;
-        for j in column..width {
-            m[column * width + j] *= inverse;
+        m[column * width + column] = Complex64::new(1.0, 0.0);
+        for j in (column + 1)..width {
+            m[column * width + j] /= value;
         }
         pivot_row[column..width].copy_from_slice(&m[column * width + column..(column + 1) * width]);
         for row in (column + 1)..size {
             let factor = m[row * width + column];
-            if factor.norm_sqr() == 0.0 {
+            if factor.re == 0.0 && factor.im == 0.0 {
                 continue;
             }
             for (cell, &l) in m[row * width + column..(row + 1) * width]
@@ -450,7 +459,7 @@ pub(crate) fn solve_complex(
         pivot_row[size..width].copy_from_slice(&m[column * width + size..(column + 1) * width]);
         for row in 0..column {
             let factor = m[row * width + column];
-            if factor.norm_sqr() == 0.0 {
+            if factor.re == 0.0 && factor.im == 0.0 {
                 continue;
             }
             for (cell, &l) in m[row * width + size..(row + 1) * width]
