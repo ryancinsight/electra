@@ -149,6 +149,7 @@ struct NoiseSource {
     /// White density, V²/Hz in series with a source and A²/Hz between nodes.
     white: f64,
     flicker_num: f64,
+    flicker_exp: f64,
 }
 
 impl SmallSignal<'_, '_> {
@@ -270,6 +271,7 @@ impl SmallSignal<'_, '_> {
                         b: part.negative,
                         white: four_kt * g,
                         flicker_num: 0.,
+                        flicker_exp: 1.,
                     });
                 }
             }
@@ -282,6 +284,7 @@ impl SmallSignal<'_, '_> {
                     b,
                     white,
                     flicker_num,
+                    flicker_exp: 1.,
                 });
             }
         };
@@ -398,6 +401,63 @@ impl SmallSignal<'_, '_> {
                 add(at, "flicker", ends, 0., kf * id.powf(af));
             }
         }
+        // 4b. Pluggable compact models (`CompactModelPlugin`).
+        for p in &open.plugins {
+            let m = p.nodes.len();
+            let last = open_volts[p.nodes[m - 1]];
+            let across: Vec<f64> = p.nodes.iter().map(|&n| open_volts[n] - last).collect();
+            for ns in p.model.noise_sources(&across, spec.temperature) {
+                if ns.terminals[0] >= m || ns.terminals[1] >= m {
+                    return Err(MnaError::Arithmetic.into());
+                }
+                if !(ns.white_psd_a2_per_hz.is_finite()
+                    && ns.white_psd_a2_per_hz >= 0.0
+                    && ns.flicker_current_a.is_finite()
+                    && ns.flicker_current_a >= 0.0
+                    && ns.flicker_psd_1hz.is_finite()
+                    && ns.flicker_psd_1hz >= 0.0
+                    && ns.flicker_exp.is_finite()
+                    && (ns.flicker_psd_1hz == 0.0 || ns.flicker_exp > 0.0))
+                {
+                    return Err(MnaError::Arithmetic.into());
+                }
+                let [a, b] = [p.nodes[ns.terminals[0]], p.nodes[ns.terminals[1]]];
+                if a == b {
+                    continue;
+                }
+                if ns.white_psd_a2_per_hz > 0.0 {
+                    sources.push(NoiseSource {
+                        label: format!("{}:{}", p.name, ns.label),
+                        a,
+                        b,
+                        white: ns.white_psd_a2_per_hz,
+                        flicker_num: 0.0,
+                        flicker_exp: 1.0,
+                    });
+                }
+                if ns.flicker_psd_1hz > 0.0 {
+                    sources.push(NoiseSource {
+                        label: format!("{}:flicker", p.name),
+                        a,
+                        b,
+                        white: 0.0,
+                        flicker_num: ns.flicker_psd_1hz,
+                        flicker_exp: ns.flicker_exp,
+                    });
+                } else if ns.flicker_current_a > 0.0
+                    && let Some((kf, af)) = lookup_flicker(&p.name)
+                {
+                    sources.push(NoiseSource {
+                        label: format!("{}:flicker", p.name),
+                        a,
+                        b,
+                        white: 0.0,
+                        flicker_num: kf * ns.flicker_current_a.powf(af),
+                        flicker_exp: 1.0,
+                    });
+                }
+            }
+        }
 
         // 5. Generators from data sheets. One in series with a source acts on the equation of its
         // branch.
@@ -442,6 +502,7 @@ impl SmallSignal<'_, '_> {
                 b,
                 white: density,
                 flicker_num: 0.,
+                flicker_exp: 1.,
             });
         }
 
@@ -513,8 +574,13 @@ impl SmallSignal<'_, '_> {
             let mut contributions = Vec::with_capacity(sources.len());
             for ns in &sources {
                 let dz = z[ns.a] - z[ns.b];
-                let psd = if f_hz > 0. {
-                    ns.white + ns.flicker_num / f_hz
+                let psd = if f_hz > 0. && ns.flicker_num > 0. {
+                    let denom = if ns.flicker_exp == 1.0 {
+                        f_hz
+                    } else {
+                        f_hz.powf(ns.flicker_exp)
+                    };
+                    ns.white + ns.flicker_num / denom
                 } else {
                     ns.white
                 };

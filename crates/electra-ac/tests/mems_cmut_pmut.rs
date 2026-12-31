@@ -291,13 +291,15 @@ fn pmut_circular_and_square_match_leissa_bessel_muralt_and_lamb_references() {
     assert!(eta_opt > eta_half);
     assert!(eta_full.abs() < 1e-15);
 
-    // 6. Lamb (1921) water loading: f_water = f_vac / sqrt(1 + 0.6689 * rho_w * a / mu).
+    // 6. Water loading f_water = f_vac / sqrt(1 + G * rho_w * a / mu) with Kwak's (1991) value
+    //    G = 0.6538 for the exact clamped shape. Lamb's trial shape (1 - r^2)^2 gives 0.6689. The
+    //    50 MPa of residual stress move the shape, and with it G, by less than 1 %.
     let dev = unimorph(0.707);
     let water = PmutFluidLoad::water();
     let m_water = dev.modal_summary(water).unwrap();
-    let beta_lamb = 0.6689 * 998.0 * 50e-6 / dev.areal_mass().into_base();
+    let beta_lamb = 0.6538 * 998.0 * 50e-6 / dev.areal_mass().into_base();
     let f_lamb_ref = m_water.vacuum_frequency.into_base() / (1.0 + beta_lamb).sqrt();
-    assert!((m_water.loaded_frequency.into_base() - f_lamb_ref).abs() / f_lamb_ref < 1e-12);
+    assert!((m_water.loaded_frequency.into_base() - f_lamb_ref).abs() / f_lamb_ref < 3e-3);
     assert!(dev.to_bvd(water).is_ok());
 
     // Issue #304 regression: positive density with zero sound speed must be rejected consistently.
@@ -441,7 +443,7 @@ fn pmut_radiation_impedance_is_continuous_across_ka_and_matches_monopole_power()
     );
 
     // Check low-ka monopole radiation resistance via to_bvd:
-    // For clamped circular plate W(r) = (1 - (r/a)^2)^2, A_eff = A/3,
+    // For the exact clamped shape A_eff = 0.31160 A (the trial shape (1 - (r/a)^2)^2 gives A/3),
     // low-ka monopole radiation resistance is R_rad = (rho_f * omega^2 / (2 pi c_f)) * A_eff^2.
     let bvd_vac = pmut.to_bvd(PmutFluidLoad::vacuum()).unwrap();
     let bvd_wat = pmut.to_bvd(water).unwrap();
@@ -454,7 +456,7 @@ fn pmut_radiation_impedance_is_continuous_across_ka_and_matches_monopole_power()
     let omega_r = TAU * summary.loaded_frequency.into_base();
     let ka = (omega_r / 1482.0) * a;
     let area = PI * a * a;
-    let a_eff = area / 3.0;
+    let a_eff = 0.311_605 * area;
     let r_rad_monopole = 998.0 * 1482.0 * (a_eff * a_eff / area) * (0.5 * ka * ka);
     assert!(
         (r_rad_extracted - r_rad_monopole).abs() / r_rad_monopole < 0.15,

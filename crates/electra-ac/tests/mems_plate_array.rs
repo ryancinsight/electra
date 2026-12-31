@@ -1,0 +1,345 @@
+//! Coupling, motion and radiation of clamped piezoelectric plates against closed forms and
+//! published devices.
+use aequitas::systems::si::quantities::{MassDensity, Stress, Velocity};
+use electra_ac::mems::{
+    AcousticMedium, BimorphWiring, PiezoLayerSpec, PlateArray, PlatePlace, PlateResponse,
+    PmutFluidLoad, PmutGeometry, PmutLayer, PmutMembrane,
+};
+use electra_ac::{Complex64, Dimensionless, ElasticModulus, Frequency, Length, Permittivity};
+use std::f64::consts::PI;
+
+const E0: f64 = 8.854_187_812_8e-12;
+/// Young's modulus, Poisson ratio, density.
+type Solid = (f64, f64, f64);
+const SI: Solid = (170e9, 0.064, 2329.0);
+const MO: Solid = (312e9, 0.30, 10_200.0);
+const ALN: Solid = (330e9, 0.30, 3300.0);
+const SCALN: Solid = (200e9, 0.30, 3300.0);
+const AL: Solid = (70e9, 0.35, 2700.0);
+const POLY: Solid = (160e9, 0.22, 2320.0);
+const OXIDE: Solid = (70e9, 0.17, 2200.0);
+
+fn layer(s: Solid, um: f64, piezo: Option<(f64, f64)>) -> PmutLayer {
+    PmutLayer {
+        thickness: Length::from_base(um * 1e-6),
+        youngs_modulus: ElasticModulus::from_base(s.0),
+        poisson_ratio: Dimensionless::from_base(s.1),
+        density: MassDensity::from_base(s.2),
+        residual_stress: Stress::from_base(0.0),
+        piezo: piezo.map(|(e, r)| PiezoLayerSpec {
+            e31_f_c_per_m2: e,
+            permittivity: Permittivity::from_base(r * E0),
+        }),
+    }
+}
+
+fn plate(a: f64, layers: &[PmutLayer], cover: f64) -> PmutMembrane {
+    PmutMembrane::new(
+        PmutGeometry::Circular {
+            radius: Length::from_base(a),
+        },
+        layers,
+        Dimensionless::from_base(cover),
+        Dimensionless::from_base(200.0),
+        BimorphWiring::Parallel,
+    )
+    .unwrap()
+}
+
+fn medium() -> AcousticMedium {
+    AcousticMedium {
+        density: MassDensity::from_base(1000.0),
+        sound_speed: Velocity::from_base(1500.0),
+    }
+}
+
+fn motional(r: &PlateResponse, row: usize, column: usize) -> Complex64 {
+    r.motional(row, column).unwrap().into_base()
+}
+
+fn place(x: f64, y: f64, channel: usize) -> PlatePlace {
+    PlatePlace {
+        x: Length::from_base(x),
+        y: Length::from_base(y),
+        channel,
+    }
+}
+
+fn hexagon(pitch: f64, rings: i32) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for i in -rings..=rings {
+        for j in -rings..=rings {
+            if (i + j).abs() <= rings {
+                let (i, j) = (f64::from(i), f64::from(j));
+                out.push((pitch * (i + 0.5 * j), pitch * j * 0.75_f64.sqrt()));
+            }
+        }
+    }
+    out
+}
+
+/// `eta^2 / (C K)`, from `k^2 = eta^2 / (C K + eta^2)`.
+fn ratio(p: &PmutMembrane) -> f64 {
+    let k2 = p
+        .modal_summary(PmutFluidLoad::vacuum())
+        .unwrap()
+        .coupling_squared
+        .into_base();
+    k2 / (1.0 - k2)
+}
+
+#[test]
+fn layers_alone_limit_the_coupling() {
+    let stack = |si: f64| [layer(SI, si, None), layer(ALN, 1.0, Some((-1.05, 10.5)))];
+    let share = |a: f64, si: f64, g: f64| {
+        let p = plate(a, &stack(si), g);
+        ratio(&p) / p.stack_limit().into_base()
+    };
+    // Neither the radius nor the layers move the share; only the electrode does.
+    for (a, si) in [(25e-6, 1.0), (50e-6, 3.0), (400e-6, 8.0)] {
+        assert!((share(a, si, 0.7) - share(100e-6, 2.0, 0.7)).abs() < 1e-9);
+    }
+    // Independent evaluation with SciPy (200-point rule): 0.3720 at 0.70, 0.4986 at 0.50.
+    assert!((share(50e-6, 2.0, 0.7) - 0.3720).abs() < 2e-4);
+    assert!((share(50e-6, 2.0, 0.5) - 0.4986).abs() < 2e-4);
+    for step in 1..100 {
+        assert!(share(50e-6, 2.0, f64::from(step) / 100.0) < 1.0);
+    }
+    // AlN on silicon stays below 1.3 % for every silicon thickness.
+    for step in 1..60 {
+        let p = plate(50e-6, &stack(0.2 * f64::from(step)), 0.7);
+        assert!(p.stack_limit().into_base() < 0.0131);
+    }
+}
+
+#[test]
+fn an_outer_electrode_of_opposite_sign_doubles_the_coupling() {
+    let one = plate(
+        50e-6,
+        &[layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))],
+        0.7,
+    );
+    let l = Dimensionless::from_base;
+    // No gap: twice the force at 1 / 0.49 of the capacitance.
+    let two = one.clone().with_outer_electrode(l(0.7 + 1e-9)).unwrap();
+    assert!((ratio(&two) / ratio(&one) - 4.0 * 0.49).abs() < 1e-6);
+    let limit = |p: &PmutMembrane| p.stack_limit().into_base();
+    assert!((limit(&two) / limit(&one) - 1.0).abs() < 1e-9);
+    let gap = one.clone().with_outer_electrode(l(0.74)).unwrap();
+    assert!(ratio(&gap) > 1.8 * ratio(&one) && ratio(&gap) < limit(&gap));
+    assert!(gap.with_outer_electrode(l(0.8)).is_err());
+    assert!(one.clone().with_outer_electrode(l(0.6)).is_err());
+    assert!(one.with_outer_electrode(l(1.0)).is_err());
+}
+
+#[test]
+fn published_scandium_plate_coupling_agrees_with_the_measurement() {
+    // Q. Wang et al., J. Microelectromech. Syst. 26:1132 (2017): Si 2.5, Mo 0.2, ScAlN 1.0 and
+    // Al 0.2 um, 50 um wide, electrode 70 %, e31,f 1.6 C/m^2, permittivity 12, 200 GPa. Measured
+    // kt^2 = (pi^2/4) (fr/fa) (1 - fr/fa) = 1.8 %, that is 1 - (fr/fa)^2 = 1.47 %. Rigid clamping
+    // puts the frequency at 22.5 MHz against 17.5 +- 1.5 measured. For the AlN plate of the same
+    // paper the model gives 0.41 % against 1.2 % from kt^2; the motion reported there, half that
+    // of ScAlN, agrees with the model and not with that value of kt^2.
+    let p = plate(
+        25e-6,
+        &[
+            layer(SI, 2.5, None),
+            layer(MO, 0.2, None),
+            layer(SCALN, 1.0, Some((-1.6, 12.0))),
+            layer(AL, 0.2, None),
+        ],
+        0.7,
+    );
+    let k2 = p
+        .modal_summary(PmutFluidLoad::vacuum())
+        .unwrap()
+        .coupling_squared
+        .into_base();
+    let q = 0.018 * 4.0 / PI.powi(2);
+    let r = 0.5 + (0.25 - q).sqrt();
+    let measured = 1.0 - r * r;
+    assert!((measured - 0.0147).abs() < 1e-4);
+    assert!((k2 / measured - 1.0).abs() < 0.06, "{k2} {measured}");
+}
+
+#[test]
+fn residual_stress_moves_shape_and_limit() {
+    let at = |tau: f64, g: f64| {
+        // N a^2 / D = tau for one layer: sigma = tau E' h^2 / (12 a^2).
+        let (a, h) = (50e-6, 2e-6);
+        let mut l = layer(ALN, h * 1e6, Some((-1.0, 10.0)));
+        l.residual_stress = Stress::from_base(tau * ALN.0 / (1.0 - 0.09) * h * h / (12.0 * a * a));
+        // The film lies off the neutral plane of its own only with a second layer; a thin one does.
+        let top = layer(AL, 0.01, None);
+        PmutMembrane::new(
+            PmutGeometry::Circular {
+                radius: Length::from_base(a),
+            },
+            &[l, top],
+            Dimensionless::from_base(g),
+            Dimensionless::from_base(200.0),
+            BimorphWiring::Parallel,
+        )
+    };
+    let share = |tau, g| {
+        let p = at(tau, g).unwrap();
+        ratio(&p) / p.stack_limit().into_base()
+    };
+    for tau in [-14.0, -7.9, -2.0, 0.0, 5.0, 200.0] {
+        for g in [0.3, 0.5, 0.7, 0.9] {
+            assert!(share(tau, g) < 1.0, "{tau} {g} {}", share(tau, g));
+        }
+    }
+    // Just below the buckling load the plate keeps its first mode: the frequency falls smoothly.
+    let f = |tau| at(tau, 0.7).unwrap().vacuum_frequency().into_base();
+    assert!(f(-14.0) > f(-14.4) && f(-14.4) > f(-14.55) && f(-14.55) < 0.2 * f(0.0));
+    assert!(at(-16.0, 0.7).is_err());
+}
+
+#[test]
+fn fluid_mass_of_the_exact_shape_matches_kwak() {
+    // Kwak (1991), first axisymmetric mode of a clamped plate, water on one face: 0.6538.
+    let p = plate(50e-6, &[layer(ALN, 2.0, Some((-1.0, 10.0)))], 0.7);
+    let of = |f| p.modal_summary(f).unwrap().effective_mass.into_base();
+    let water = PmutFluidLoad::water();
+    let beta = of(water) / of(PmutFluidLoad::vacuum()) - 1.0;
+    let gamma = beta * 3300.0 * 2e-6 / (998.0 * 50e-6);
+    assert!((gamma - 0.6538).abs() < 1.5e-3, "{gamma}");
+}
+
+#[test]
+fn power_into_the_plates_leaves_as_sound() {
+    // Lossless plates: the real part of the motional admittance is the power through a far
+    // hemisphere, for one plate and for seven that act on each other.
+    let p = PmutMembrane::new(
+        PmutGeometry::Circular {
+            radius: Length::from_base(50e-6),
+        },
+        &[layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))],
+        Dimensionless::from_base(0.7),
+        Dimensionless::from_base(1e12),
+        BimorphWiring::Parallel,
+    )
+    .unwrap();
+    // Eight rings hold pairs beyond the range in which both faces are integrated.
+    for rings in [0, 1, 8] {
+        let at: Vec<_> = hexagon(143e-6, rings)
+            .iter()
+            .map(|&(x, y)| place(x, y, 0))
+            .collect();
+        let array = PlateArray::new(&p, &at, medium(), 6).unwrap();
+        for f in [1.5e6, 2.5e6, 5e6] {
+            let r = array.respond(Frequency::from_base(f)).unwrap();
+            let (far, mut power) = (0.5, 0.0);
+            let (polar, turn) = if rings < 8 { (60, 4) } else { (240, 12) };
+            for i in 0..polar {
+                let t = 0.5 * PI * (f64::from(i) + 0.5) / f64::from(polar);
+                for j in 0..turn {
+                    // The field repeats every 60 degrees.
+                    let u = PI / 3.0 * f64::from(j) / f64::from(turn);
+                    let l = Length::from_base;
+                    let v = array
+                        .pressure_pa_per_v(
+                            &r,
+                            0,
+                            l(far * t.sin() * u.cos()),
+                            l(far * t.sin() * u.sin()),
+                            l(far * t.cos()),
+                        )
+                        .unwrap();
+                    power += v.norm_sqr() / 3e6 * far * far * t.sin();
+                }
+            }
+            power *= 0.5 * PI / f64::from(polar) * 2.0 * PI / f64::from(turn);
+            let input = 0.5 * motional(&r, 0, 0).re;
+            assert!(
+                (power / input - 1.0).abs() < 2e-3,
+                "{rings} {f} {power} {input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn symmetry_changes_no_result_and_channels_are_reciprocal() {
+    let p = plate(
+        50e-6,
+        &[layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))],
+        0.7,
+    );
+    let at: Vec<_> = hexagon(143e-6, 3)
+        .iter()
+        .map(|&(x, y)| place(x, y, usize::from(x.hypot(y) > 200e-6)))
+        .collect();
+    let f = Frequency::from_base(2.4e6);
+    let folded = PlateArray::new(&p, &at, medium(), 6).unwrap();
+    let whole = PlateArray::new(&p, &at, medium(), 1).unwrap();
+    let (a, b) = (folded.respond(f).unwrap(), whole.respond(f).unwrap());
+    assert_eq!((folded.plates(0), folded.plates(1)), (7, 30));
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let (x, y) = (motional(&a, i, j), motional(&b, i, j));
+        assert!((x - y).norm() < 1e-9 * y.norm(), "{x} {y}");
+        assert!((motional(&b, i, j) - motional(&b, j, i)).norm() < 1e-6 * y.norm());
+    }
+    // No third channel, no point next to a plate, no response of another array.
+    assert!(a.motional(0, 2).is_none() && a.motional(2, 0).is_none());
+    let l = Length::from_base;
+    let near = folded.pressure_pa_per_v(&a, 0, l(0.0), l(0.0), l(10e-6));
+    assert!(near.is_err());
+    assert!(
+        folded
+            .pressure_pa_per_v(&a, 2, l(0.0), l(0.0), l(1e-2))
+            .is_err()
+    );
+    assert!(
+        folded
+            .pressure_pa_per_v(&b, 0, l(0.0), l(0.0), l(1e-2))
+            .is_err()
+    );
+    // Channels count from zero without gaps.
+    assert!(PlateArray::new(&p, &[place(0.0, 0.0, 1)], medium(), 1).is_err());
+    assert!(PlateArray::new(&p, &[place(0.0, 0.0, usize::MAX)], medium(), 1).is_err());
+    // A place without its image is refused, and one that lies 1 um aside.
+    let mut moved = at.clone();
+    moved[0].x = l(moved[0].x.into_base() + 1e-6);
+    assert!(PlateArray::new(&p, &moved, medium(), 6).is_err());
+    assert!(PlateArray::new(&p, &at[1..], medium(), 6).is_err());
+    let near = [place(0.0, 0.0, 0), place(90e-6, 0.0, 0)];
+    assert!(PlateArray::new(&p, &near, medium(), 1).is_err());
+}
+
+#[test]
+fn published_array_pressure_within_half_without_a_fitted_coupling() {
+    // Micromachines 14:539 (2023): 91 plates of radius 43 um at a pitch of 119 um; polysilicon
+    // 2.0, oxide 0.2, Mo 0.2, AlN 1.0, Mo 0.2 um; e31,f 1.08 C/m^2. Measured: 5.94 MHz in air
+    // and 463 Pa/V at 15 mm in water. The authors' finite elements gave 825 Pa/V.
+    let stack = [
+        layer(POLY, 2.0, None),
+        layer(OXIDE, 0.2, None),
+        layer(MO, 0.2, None),
+        layer(ALN, 1.0, Some((-1.08, 10.0))),
+        layer(MO, 0.2, None),
+    ];
+    let p = plate(43e-6, &stack, 0.7);
+    let at: Vec<_> = hexagon(119e-6, 5)
+        .iter()
+        .map(|&(x, y)| place(x, y, 0))
+        .collect();
+    let array = PlateArray::new(&p, &at, medium(), 6).unwrap();
+    assert_eq!(array.plates(0), 91);
+    let z = Length::from_base(0.0);
+    let best = (30..65)
+        .map(|k| {
+            let r = array
+                .respond(Frequency::from_base(f64::from(k) * 1e5))
+                .unwrap();
+            array
+                .pressure_pa_per_v(&r, 0, z, z, Length::from_base(15e-3))
+                .unwrap()
+                .norm()
+        })
+        .fold(0.0, f64::max);
+    // Clamping taken as rigid makes the plate stiffer than the real one (7.6 against 5.9 MHz).
+    // The value of this model, 46 % above the measurement.
+    assert!((best / 675.0 - 1.0).abs() < 0.02, "{best}");
+}

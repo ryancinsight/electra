@@ -5,7 +5,8 @@
 //! imaginary part of each unknown are two unknowns of a real system, so the sparse factor of
 //! the other analyses solves it, and every frequency of a sweep keeps the first pivot order.
 use super::circuit::{
-    Placed, PlacedBehavioral, strip_nport_dc_placeholders, strip_tline_dc_placeholders,
+    Placed, PlacedBehavioral, PlacedPlugin, strip_nport_dc_placeholders,
+    strip_tline_dc_placeholders,
 };
 use super::device::Model;
 use super::nport::TouchstoneNPortSpec;
@@ -126,6 +127,43 @@ fn stamp_devices<M: Model<N>, const N: usize>(
         let stored = device.model.stored(&across)?;
         for ((&row, slopes), charges) in device.nodes.iter().zip(&load.slope).zip(&stored.slope) {
             for ((&column, &g), &c) in device.nodes.iter().zip(slopes).zip(charges) {
+                add(row, column, [g, c]);
+            }
+        }
+    }
+    Some(())
+}
+
+fn stamp_plugins(
+    plugins: &[PlacedPlugin],
+    volts: &[f64],
+    leakage: f64,
+    add: &mut dyn FnMut(usize, usize, [f64; 2]),
+) -> Option<()> {
+    for device in plugins {
+        let m = device.nodes.len();
+        let last = volts[device.nodes[m - 1]];
+        let across: Vec<f64> = device.nodes.iter().map(|&n| volts[n] - last).collect();
+        let mut load = device.model.load(&across)?;
+        if !load.is_valid(m) {
+            return None;
+        }
+        if leakage != 0.0 {
+            for &[a, b] in device.model.junctions() {
+                load.jacobian[a * m + a] += leakage;
+                load.jacobian[a * m + b] -= leakage;
+                load.jacobian[b * m + a] -= leakage;
+                load.jacobian[b * m + b] += leakage;
+            }
+        }
+        let stored = device.model.stored(&across)?;
+        if !stored.is_valid(m, device.model.stores().len()) {
+            return None;
+        }
+        for (r, &row) in device.nodes.iter().enumerate() {
+            let g_row = &load.jacobian[r * m..(r + 1) * m];
+            let c_row = &stored.capacitance[r * m..(r + 1) * m];
+            for ((&column, &g), &c) in device.nodes.iter().zip(g_row).zip(c_row) {
                 add(row, column, [g, c]);
             }
         }
@@ -285,6 +323,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             .and_then(|()| stamp_devices(&open.ekv_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.psp103_mosfets, &volts, leakage, &mut add))
             .and_then(|()| stamp_devices(&open.power_mosfets, &volts, leakage, &mut add))
+            .and_then(|()| stamp_plugins(&open.plugins, &volts, leakage, &mut add))
             .and_then(|()| stamp_behaviorals(&open.behaviorals, &volts, &mut add))
             .ok_or(MnaError::Arithmetic)?;
         let closed = &net.net;
@@ -354,6 +393,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             closed.mosfets.len()
                 + closed.ekv_mosfets.len()
                 + closed.psp103_mosfets.len()
+                + closed.plugins.len()
                 + self.power_mosfet_beta_terms.len(),
         );
         for m in &closed.mosfets {
@@ -387,6 +427,19 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     .model
                     .evaluate_raw([v_dc(g) - vs, v_dc(d) - vs, v_dc(b) - vs]);
                 terms.push((dev_name(m.at), d, s, raw.id, beta));
+            }
+        }
+        for p in &closed.plugins {
+            let m = p.nodes.len();
+            let v_ref = v_dc(p.nodes[m - 1]);
+            let volts: Vec<f64> = p.nodes.iter().map(|&n| v_dc(n) - v_ref).collect();
+            if let Some((d_idx, s_idx, id, beta)) = p.model.dc_beta_term(&volts)
+                && d_idx < m
+                && s_idx < m
+                && beta.is_finite()
+                && beta > 0.0
+            {
+                terms.push((p.name.clone(), p.nodes[d_idx], p.nodes[s_idx], id, beta));
             }
         }
         terms.extend(self.power_mosfet_beta_terms.iter().cloned());

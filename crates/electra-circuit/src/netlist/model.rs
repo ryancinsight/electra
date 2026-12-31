@@ -8,9 +8,10 @@ use crate::analysis::mna::nonlinear::{
     ResistancePerLength,
 };
 use crate::semiconductor::{
-    Bipolar, BipolarSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
-    EkvMosfet, EkvSpec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
-    PowerMosfetSpec, Psp103, Psp103Spec, SaturationLaw, ThermodynamicTemperature, VoltPerKelvin,
+    Bipolar, BipolarSpec, Bsim3, Bsim3MobMod, Bsim3Spec, ChannelGain, CryoCmosParams, Depletion,
+    DepletionSpec, DiodeModel, EkvMosfet, EkvSpec, HicumL2, HicumL2Spec, JunctionDiode, Mosfet,
+    MosfetSpec, PerVolt, Polarity, PowerMosfet, PowerMosfetSpec, Psp103, Psp103Spec, SaturationLaw,
+    ThermodynamicTemperature, Vbic, VbicSpec, VoltPerKelvin,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
@@ -124,6 +125,9 @@ impl Arguments {
 /// An unread `.model` card.
 pub(super) struct Card {
     pub kind: Kind,
+    /// Optional model version string (e.g., `VERSION=3.3.0`, `VERSION=2.40`).
+    #[allow(dead_code)]
+    pub version: Option<String>,
     /// Line of the deck or of an included file.
     place: String,
     fields: Fields,
@@ -170,11 +174,20 @@ impl Setting {
     }
 }
 
-/// Built compact model for a MOSFET `.model` card (Level 1, Level 55 EKV, or Level 103 PSP 103).
+/// Built compact model for a MOSFET `.model` card (Level 1, Level 8/49 BSIM3v3.3,
+/// Level 55 EKV, or Level 103 PSP 103).
 pub(super) enum MosfetModel {
     Level1(Mosfet),
     Ekv(EkvMosfet),
     Psp103(Psp103),
+    Bsim3(Box<Bsim3>),
+}
+
+/// Built compact model for a BJT `.model` card (Level 1 SGP, Level 4 VBIC, or Level 8 HICUM/L2).
+pub(super) enum BipolarModel {
+    Level1(Box<Bipolar>),
+    Vbic(Box<Vbic>),
+    HicumL2(Box<HicumL2>),
 }
 
 /// Transistor of a MOSFET card with the resistances that lie outside its model.
@@ -213,6 +226,8 @@ impl Card {
             "ltra" => Kind::Ltra,
             _ => return Err(format!("model type '{kind_str}' is not supported")),
         };
+        let mut version: Option<String> = None;
+        let mut seen_mfg = false;
         let mut param_words = Vec::new();
         for w in words {
             if matches!(kind, Kind::Vdmos(_)) {
@@ -222,6 +237,27 @@ impl Card {
                 }
                 if w.eq_ignore_ascii_case("nchan") {
                     kind = Kind::Vdmos(Polarity::N);
+                    continue;
+                }
+            }
+            if let Some((key, val)) = w.split_once('=') {
+                if key.eq_ignore_ascii_case("version") {
+                    if val.is_empty() {
+                        return Err(format!("expected name=value, got '{w}'"));
+                    }
+                    if version.replace(val.to_owned()).is_some() {
+                        return Err("duplicate parameter 'version'".into());
+                    }
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("mfg") {
+                    if val.is_empty() {
+                        return Err(format!("expected name=value, got '{w}'"));
+                    }
+                    if seen_mfg {
+                        return Err("duplicate parameter 'mfg'".into());
+                    }
+                    seen_mfg = true;
                     continue;
                 }
             }
@@ -254,6 +290,7 @@ impl Card {
         }
         let card = Self {
             kind,
+            version,
             place,
             fields,
         };
@@ -395,10 +432,31 @@ impl Card {
     pub fn bipolar(
         &self,
         polarity: Polarity,
+        external_terminals: usize,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<(BipolarModel, Uncharged), String> {
+        self.mark_inert();
+        match self.fields.find(&["level"])? {
+            None | Some(1.) => self
+                .bipolar_level1(polarity, args, setting)
+                .map(|(m, u)| (BipolarModel::Level1(Box::new(m)), u)),
+            Some(4.) => self
+                .bipolar_vbic(polarity, external_terminals, args, setting)
+                .map(|m| (BipolarModel::Vbic(Box::new(m)), None)),
+            Some(8.) => self
+                .bipolar_hicum(polarity, external_terminals, args, setting)
+                .map(|m| (BipolarModel::HicumL2(Box::new(m)), None)),
+            Some(level) => Err(format!("LEVEL={level} is not supported")),
+        }
+    }
+
+    fn bipolar_level1(
+        &self,
+        polarity: Polarity,
         args: &Arguments,
         setting: &Setting,
     ) -> Result<(Bipolar, Uncharged), String> {
-        self.level()?;
         let instance = setting.instance(args)?;
         args.fields.finish()?;
         let scale = instance.scale;
@@ -480,6 +538,7 @@ impl Card {
         self.mark_inert();
         match self.fields.find(&["level"])? {
             None | Some(1.) => self.mosfet_level1(polarity, args, setting),
+            Some(8.) | Some(49.) => self.mosfet_bsim3(polarity, args, setting),
             Some(55.) => self.mosfet_ekv(polarity, args, setting),
             Some(103.) => self.mosfet_psp103(polarity, args, setting),
             Some(level) => Err(format!("LEVEL={level} is not supported")),
@@ -804,6 +863,428 @@ impl Card {
             },
             None,
         ))
+    }
+
+    fn mosfet_bsim3(
+        &self,
+        polarity: Polarity,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<(MosfetParts, Uncharged), String> {
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        let defaults = Bsim3Spec::default_for(polarity);
+
+        let length = args
+            .fields
+            .find(&["l"])?
+            .or(find(&["l"])?)
+            .unwrap_or(defaults.length);
+        let width = args
+            .fields
+            .find(&["w"])?
+            .or(find(&["w"])?)
+            .unwrap_or(defaults.width);
+        let as_area = args.fields.find(&["as"])?.unwrap_or(defaults.as_area);
+        let ad_area = args.fields.find(&["ad"])?.unwrap_or(defaults.ad_area);
+        let ps = args.fields.find(&["ps"])?.unwrap_or(defaults.ps);
+        let pd = args.fields.find(&["pd"])?.unwrap_or(defaults.pd);
+        let nrd = args.fields.find(&["nrd"])?.unwrap_or(0.0);
+        let nrs = args.fields.find(&["nrs"])?.unwrap_or(0.0);
+        args.fields.finish()?;
+
+        let mobmod = match get(&["mobmod"], 1.0)?.round() as i64 {
+            1 => Bsim3MobMod::Mod1,
+            2 => Bsim3MobMod::Mod2,
+            3 => Bsim3MobMod::Mod3,
+            other => {
+                return Err(format!(
+                    "BSIM3 MOBMOD={other} is not supported (use 1, 2, or 3)"
+                ));
+            }
+        };
+        let nch_opt = find(&["nch", "npeak"])?;
+        let nsub_opt = find(&["nsub"])?;
+        let rsh = get(&["rsh"], 0.0)?;
+        let rd = find(&["rd"])?.unwrap_or(rsh * nrd);
+        let rs = find(&["rs"])?.unwrap_or(rsh * nrs);
+        let capmod = get(&["capmod"], 3.0)?.round() as u8;
+        if capmod > 3 {
+            return Err(format!("BSIM3 CAPMOD={capmod} is not supported"));
+        }
+
+        // Consume standard auxiliary/selector BSIM3 card parameters so real PDK decks parse cleanly.
+        for aux in [
+            "paramchk",
+            "binunit",
+            "noimod",
+            "nqsmod",
+            "elm",
+            "clc",
+            "cle",
+            "noff",
+            "voffcv",
+            "acde",
+            "moin",
+            "cjswg",
+            "mjswg",
+            "pbswg",
+            "hdif",
+            "ldif",
+            "tpg",
+            "tox_m",
+            "xti",
+            "ijth",
+            "jsw",
+            "vbm_given",
+            "em",
+            "noia",
+            "noib",
+            "noic",
+            "lintnoi",
+        ] {
+            let _ = find(&[aux])?;
+        }
+
+        let spec = Bsim3Spec {
+            polarity,
+            width,
+            length,
+            multiplier: instance.scale,
+            tox: get(&["tox"], defaults.tox)?,
+            nch: nch_opt.unwrap_or(defaults.nch),
+            nch_given: nch_opt.is_some(),
+            nsub: nsub_opt.unwrap_or(defaults.nsub),
+            nsub_given: nsub_opt.is_some(),
+            xj: get(&["xj"], defaults.xj)?,
+            xt: get(&["xt"], defaults.xt)?,
+            vth0: find(&["vth0", "vtho", "vto", "vt0"])?,
+            vfb: get(&["vfb"], defaults.vfb)?,
+            k1: find(&["k1"])?,
+            k2: find(&["k2"])?,
+            gamma1: find(&["gamma1"])?,
+            gamma2: find(&["gamma2"])?,
+            vbx: find(&["vbx"])?,
+            vbm: get(&["vbm"], defaults.vbm)?,
+            k3: get(&["k3"], defaults.k3)?,
+            k3b: get(&["k3b"], defaults.k3b)?,
+            w0: get(&["w0", "wo"], defaults.w0)?,
+            nlx: get(&["nlx"], defaults.nlx)?,
+            dvt0: get(&["dvt0"], defaults.dvt0)?,
+            dvt1: get(&["dvt1"], defaults.dvt1)?,
+            dvt2: get(&["dvt2"], defaults.dvt2)?,
+            dvt0w: get(&["dvt0w"], defaults.dvt0w)?,
+            dvt1w: get(&["dvt1w"], defaults.dvt1w)?,
+            dvt2w: get(&["dvt2w"], defaults.dvt2w)?,
+            u0: get(&["u0", "uo"], defaults.u0)?,
+            ua: get(&["ua"], defaults.ua)?,
+            ub: get(&["ub"], defaults.ub)?,
+            uc: find(&["uc"])?,
+            mobmod,
+            vsat: get(&["vsat"], defaults.vsat)?,
+            a0: get(&["a0"], defaults.a0)?,
+            ags: get(&["ags"], defaults.ags)?,
+            b0: get(&["b0"], defaults.b0)?,
+            b1: get(&["b1"], defaults.b1)?,
+            keta: get(&["keta"], defaults.keta)?,
+            a1: get(&["a1"], defaults.a1)?,
+            a2: get(&["a2"], defaults.a2)?,
+            rdsw: get(&["rdsw"], defaults.rdsw)?,
+            prwg: get(&["prwg"], defaults.prwg)?,
+            prwb: get(&["prwb"], defaults.prwb)?,
+            wr: get(&["wr"], defaults.wr)?,
+            wint: get(&["wint"], defaults.wint)?,
+            lint: get(&["lint"], defaults.lint)?,
+            xl: get(&["xl"], defaults.xl)?,
+            xw: get(&["xw"], defaults.xw)?,
+            ll: get(&["ll"], defaults.ll)?,
+            lln: get(&["lln"], defaults.lln)?,
+            lw: get(&["lw"], defaults.lw)?,
+            lwn: get(&["lwn"], defaults.lwn)?,
+            lwl: get(&["lwl"], defaults.lwl)?,
+            wl: get(&["wl"], defaults.wl)?,
+            wln: get(&["wln"], defaults.wln)?,
+            ww: get(&["ww"], defaults.ww)?,
+            wwn: get(&["wwn"], defaults.wwn)?,
+            wwl: get(&["wwl"], defaults.wwl)?,
+            dwg: get(&["dwg"], defaults.dwg)?,
+            dwb: get(&["dwb"], defaults.dwb)?,
+            voff: get(&["voff"], defaults.voff)?,
+            nfactor: get(&["nfactor"], defaults.nfactor)?,
+            cit: get(&["cit"], defaults.cit)?,
+            cdsc: get(&["cdsc"], defaults.cdsc)?,
+            cdscb: get(&["cdscb"], defaults.cdscb)?,
+            cdscd: get(&["cdscd"], defaults.cdscd)?,
+            eta0: get(&["eta0"], defaults.eta0)?,
+            etab: get(&["etab"], defaults.etab)?,
+            dsub: find(&["dsub"])?,
+            pclm: get(&["pclm"], defaults.pclm)?,
+            pdiblc1: get(&["pdiblc1"], defaults.pdiblc1)?,
+            pdiblc2: get(&["pdiblc2"], defaults.pdiblc2)?,
+            pdiblcb: get(&["pdiblcb"], defaults.pdiblcb)?,
+            drout: get(&["drout"], defaults.drout)?,
+            pscbe1: get(&["pscbe1"], defaults.pscbe1)?,
+            pscbe2: get(&["pscbe2"], defaults.pscbe2)?,
+            pvag: get(&["pvag"], defaults.pvag)?,
+            delta: get(&["delta"], defaults.delta)?,
+            tnom: self.reference(setting)?,
+            ute: get(&["ute"], defaults.ute)?,
+            kt1: get(&["kt1"], defaults.kt1)?,
+            kt1l: get(&["kt1l"], defaults.kt1l)?,
+            kt2: get(&["kt2"], defaults.kt2)?,
+            ua1: get(&["ua1"], defaults.ua1)?,
+            ub1: get(&["ub1"], defaults.ub1)?,
+            uc1: find(&["uc1"])?,
+            at: get(&["at"], defaults.at)?,
+            prt: get(&["prt"], defaults.prt)?,
+            capmod,
+            xpart: get(&["xpart"], defaults.xpart)?,
+            dlc: find(&["dlc"])?,
+            dwc: find(&["dwc"])?,
+            cgso: get(&["cgso"], defaults.cgso)?,
+            cgdo: get(&["cgdo"], defaults.cgdo)?,
+            cgbo: get(&["cgbo"], defaults.cgbo)?,
+            cf: get(&["cf"], defaults.cf)?,
+            js: get(&["js"], defaults.js)?,
+            jssw: get(&["jssw"], defaults.jssw)?,
+            nj: get(&["nj"], defaults.nj)?,
+            cj: get(&["cj"], defaults.cj)?,
+            mj: get(&["mj"], defaults.mj)?,
+            pb: get(&["pb"], defaults.pb)?,
+            cjsw: get(&["cjsw"], defaults.cjsw)?,
+            mjsw: get(&["mjsw"], defaults.mjsw)?,
+            pbsw: get(&["pbsw"], defaults.pbsw)?,
+            as_area,
+            ad_area,
+            ps,
+            pd,
+            rd,
+            rs,
+            rg: get(&["rg"], defaults.rg)?,
+            rb: get(&["rb"], defaults.rb)?,
+            kf: get(&["kf"], defaults.kf)?,
+            af: get(&["af"], defaults.af)?,
+            ef: get(&["ef"], defaults.ef)?,
+        };
+        self.finish()?;
+        let model = Bsim3::new(&spec, instance.temperature)
+            .ok_or("a LEVEL=8/49 BSIM3 parameter is out of range")?;
+        Ok((
+            MosfetParts {
+                model: MosfetModel::Bsim3(Box::new(model)),
+                series: [0.0, 0.0],
+            },
+            None,
+        ))
+    }
+
+    fn bipolar_vbic(
+        &self,
+        polarity: Polarity,
+        external_terminals: usize,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<Vbic, String> {
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        args.fields.finish()?;
+        let d = VbicSpec::default_for(polarity, external_terminals);
+
+        for aux in ["selft_unused", "tnf", "td", "tref"] {
+            let _ = find(&[aux])?;
+        }
+
+        let spec = VbicSpec {
+            polarity,
+            external_terminals,
+            scale: instance.scale,
+            tnom: self.reference(setting)?,
+            is: get(&["is"], d.is)?,
+            nf: get(&["nf"], d.nf)?,
+            nr: get(&["nr"], d.nr)?,
+            vef: get(&["vef"], d.vef)?,
+            ver: get(&["ver"], d.ver)?,
+            ikf: get(&["ikf"], d.ikf)?,
+            ikr: get(&["ikr"], d.ikr)?,
+            nkf: get(&["nkf"], d.nkf)?,
+            qbm: get(&["qbm"], f64::from(d.qbm))?.round() as u8,
+            ibei: get(&["ibei"], d.ibei)?,
+            nei: get(&["nei"], d.nei)?,
+            iben: get(&["iben"], d.iben)?,
+            nen: get(&["nen"], d.nen)?,
+            wbe: get(&["wbe"], d.wbe)?,
+            ibci: get(&["ibci"], d.ibci)?,
+            nci: get(&["nci"], d.nci)?,
+            ibcn: get(&["ibcn"], d.ibcn)?,
+            ncn: get(&["ncn"], d.ncn)?,
+            avc1: get(&["avc1"], d.avc1)?,
+            avc2: get(&["avc2"], d.avc2)?,
+            isp: get(&["isp"], d.isp)?,
+            wsp: get(&["wsp"], d.wsp)?,
+            nfp: get(&["nfp"], d.nfp)?,
+            ikp: get(&["ikp"], d.ikp)?,
+            ibcip: get(&["ibcip"], d.ibcip)?,
+            ncip: get(&["ncip"], d.ncip)?,
+            ibcnp: get(&["ibcnp"], d.ibcnp)?,
+            ncnp: get(&["ncnp"], d.ncnp)?,
+            rcx: get(&["rcx"], d.rcx)?,
+            rci: get(&["rci"], d.rci)?,
+            gamm: get(&["gamm"], d.gamm)?,
+            vo: get(&["vo"], d.vo)?,
+            hrcf: get(&["hrcf"], d.hrcf)?,
+            qco: get(&["qco"], d.qco)?,
+            rbx: get(&["rbx"], d.rbx)?,
+            rbi: get(&["rbi"], d.rbi)?,
+            re: get(&["re"], d.re)?,
+            rs: get(&["rs"], d.rs)?,
+            rbp: get(&["rbp"], d.rbp)?,
+            cje: get(&["cje"], d.cje)?,
+            pe: get(&["pe"], d.pe)?,
+            me: get(&["me"], d.me)?,
+            aje: get(&["aje"], d.aje)?,
+            cjc: get(&["cjc"], d.cjc)?,
+            cjep: get(&["cjep"], d.cjep)?,
+            pc: get(&["pc"], d.pc)?,
+            mc: get(&["mc"], d.mc)?,
+            ajc: get(&["ajc"], d.ajc)?,
+            cjcp: get(&["cjcp"], d.cjcp)?,
+            ps: get(&["ps"], d.ps)?,
+            ms: get(&["ms"], d.ms)?,
+            ajs: get(&["ajs"], d.ajs)?,
+            fc: get(&["fc"], d.fc)?,
+            cbeo: get(&["cbeo"], d.cbeo)?,
+            cbco: get(&["cbco"], d.cbco)?,
+            tf: get(&["tf"], d.tf)?,
+            qtf: get(&["qtf"], d.qtf)?,
+            xtf: get(&["xtf"], d.xtf)?,
+            vtf: get(&["vtf"], d.vtf)?,
+            itf: get(&["itf"], d.itf)?,
+            tr: get(&["tr"], d.tr)?,
+            rth: get(&["rth"], d.rth)?,
+            cth: get(&["cth"], d.cth)?,
+            selft: get(&["selft"], 1.0)? != 0.0,
+            xis: get(&["xis"], d.xis)?,
+            xrc: get(&["xrc"], d.xrc)?,
+            xrb: get(&["xrb"], d.xrb)?,
+            xre: get(&["xre"], d.xre)?,
+            xrs: get(&["xrs"], d.xrs)?,
+            xvo: get(&["xvo"], d.xvo)?,
+            ea: get(&["ea"], d.ea)?,
+            eaie: get(&["eaie"], d.eaie)?,
+            eaic: get(&["eaic"], d.eaic)?,
+            eais: get(&["eais"], d.eais)?,
+            eane: get(&["eane"], d.eane)?,
+            eanc: get(&["eanc"], d.eanc)?,
+            eans: get(&["eans"], d.eans)?,
+            kf: get(&["kf"], d.kf)?,
+            af: get(&["af"], d.af)?,
+        };
+        self.finish()?;
+        Vbic::new(&spec, instance.temperature)
+            .ok_or_else(|| "a LEVEL=4 VBIC parameter is out of range".into())
+    }
+
+    fn bipolar_hicum(
+        &self,
+        polarity: Polarity,
+        external_terminals: usize,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<HicumL2, String> {
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        args.fields.finish()?;
+        let d = HicumL2Spec::default_for(polarity, external_terminals);
+
+        for aux in ["flsh", "flnqs", "fgeo", "fbcpar", "fbepar", "tunode"] {
+            let _ = find(&[aux])?;
+        }
+
+        let spec = HicumL2Spec {
+            polarity,
+            external_terminals,
+            scale: instance.scale,
+            tnom: self.reference(setting)?,
+            c10: get(&["c10"], d.c10)?,
+            qp0: get(&["qp0"], d.qp0)?,
+            mcf: get(&["mcf"], d.mcf)?,
+            hjei: get(&["hjei"], d.hjei)?,
+            hjci: get(&["hjci"], d.hjci)?,
+            hf0: get(&["hf0"], d.hf0)?,
+            hfe: get(&["hfe"], d.hfe)?,
+            hfc: get(&["hfc"], d.hfc)?,
+            t0: get(&["t0"], d.t0)?,
+            thcs: get(&["thcs"], d.thcs)?,
+            ahc: get(&["ahc"], d.ahc)?,
+            tr: get(&["tr"], d.tr)?,
+            rci0: get(&["rci0"], d.rci0)?,
+            vlim: get(&["vlim"], d.vlim)?,
+            vces: get(&["vces"], d.vces)?,
+            vpt: get(&["vpt"], d.vpt)?,
+            ibeis: get(&["ibeis"], d.ibeis)?,
+            mbei: get(&["mbei"], d.mbei)?,
+            ireis: get(&["ireis"], d.ireis)?,
+            mrei: get(&["mrei"], d.mrei)?,
+            ibeps: get(&["ibeps"], d.ibeps)?,
+            mbep: get(&["mbep"], d.mbep)?,
+            ireps: get(&["ireps"], d.ireps)?,
+            mrep: get(&["mrep"], d.mrep)?,
+            ibcis: get(&["ibcis"], d.ibcis)?,
+            mbci: get(&["mbci"], d.mbci)?,
+            ibcxs: get(&["ibcxs"], d.ibcxs)?,
+            mbcx: get(&["mbcx"], d.mbcx)?,
+            favl: get(&["favl"], d.favl)?,
+            qavl: get(&["qavl"], d.qavl)?,
+            itsf: get(&["itsf"], d.itsf)?,
+            msf: get(&["msf"], d.msf)?,
+            iscs: get(&["iscs"], d.iscs)?,
+            msc: get(&["msc"], d.msc)?,
+            rbi0: get(&["rbi0"], d.rbi0)?,
+            rbx: get(&["rbx"], d.rbx)?,
+            rcx: get(&["rcx"], d.rcx)?,
+            re: get(&["re"], d.re)?,
+            rsu: get(&["rsu"], d.rsu)?,
+            cjei0: get(&["cjei0"], d.cjei0)?,
+            vdei: get(&["vdei"], d.vdei)?,
+            zei: get(&["zei"], d.zei)?,
+            ajei: get(&["ajei"], d.ajei)?,
+            cjep0: get(&["cjep0"], d.cjep0)?,
+            vdep: get(&["vdep"], d.vdep)?,
+            zep: get(&["zep"], d.zep)?,
+            ajep: get(&["ajep"], d.ajep)?,
+            cjci0: get(&["cjci0"], d.cjci0)?,
+            vdci: get(&["vdci"], d.vdci)?,
+            zci: get(&["zci"], d.zci)?,
+            vptci: get(&["vptci"], d.vptci)?,
+            cjcx0: get(&["cjcx0"], d.cjcx0)?,
+            vdcx: get(&["vdcx"], d.vdcx)?,
+            zcx: get(&["zcx"], d.zcx)?,
+            vptcx: get(&["vptcx"], d.vptcx)?,
+            cjs0: get(&["cjs0"], d.cjs0)?,
+            vds: get(&["vds"], d.vds)?,
+            zs: get(&["zs"], d.zs)?,
+            vpts: get(&["vpts"], d.vpts)?,
+            cbepar: get(&["cbepar"], d.cbepar)?,
+            cbcpar: get(&["cbcpar"], d.cbcpar)?,
+            rth: get(&["rth"], d.rth)?,
+            cth: get(&["cth"], d.cth)?,
+            vgb: get(&["vgb"], d.vgb)?,
+            zetact: get(&["zetact"], d.zetact)?,
+            zetabet: get(&["zetabet"], d.zetabet)?,
+            zetaci: get(&["zetaci"], d.zetaci)?,
+            zetarbi: get(&["zetarbi"], d.zetarbi)?,
+            zetarbx: get(&["zetarbx"], d.zetarbx)?,
+            zetarcx: get(&["zetarcx"], d.zetarcx)?,
+            zetare: get(&["zetare"], d.zetare)?,
+            kf: get(&["kf"], d.kf)?,
+            af: get(&["af"], d.af)?,
+        };
+        self.finish()?;
+        HicumL2::new(&spec, instance.temperature)
+            .ok_or_else(|| "a LEVEL=8 HICUM/L2 parameter is out of range".into())
     }
 
     /// Build a vertical power MOSFET (`VDMOS`) model and optional external gate resistance `RG`.

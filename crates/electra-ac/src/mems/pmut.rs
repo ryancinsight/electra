@@ -11,11 +11,12 @@
 //!     (`j_{0,1} = 2.4048256`).
 //!   - Square clamped plate matches Leissa's pure-plate eigenvalue (`lambda_sq^2 = 35.9852`)
 //!     and the pure square-membrane eigenvalue (`2 pi^2`).
-//! - Partial top-electrode coverage `gamma = r_e / a` (`0 < gamma <= 1`), reproducing the
-//!   clamped-plate curvature integral `gamma^2 (1 - gamma^2)` whose optimum is `gamma = 1/sqrt(2)`
-//!   and which exhibits full charge cancellation at `gamma = 1`.
-//! - Fluid loading via Lamb's (1921) / Kwak's (1991) added virtual mass incremental factor
-//!   (`Gamma_Lamb = 0.6689` for one-sided circular clamped plate) and baffled radiation impedance.
+//! - Partial top-electrode coverage `gamma = r_e / a` (`0 < gamma <= 1`) through the curvature
+//!   of the exact circular shape under the residual stress; the force is largest where the slope
+//!   is, and the charge cancels at `gamma = 1`.
+//! - Fluid loading through the added mass of that same shape (Lamb 1921, Kwak 1991) and baffled
+//!   radiation impedance.
+//! - The coupling that the layers allow at most, [`PmutMembrane::stack_limit`].
 //! - Direct conversion to a Butterworth–Van Dyke [`BvdLoad<1>`] electrical port.
 //!
 //! References:
@@ -23,9 +24,8 @@
 //! - H. Lamb, *Proc. R. Soc. Lond. A* 98:205–216 (1921).
 //! - P. Muralt et al., *IEEE Trans. UFFC* 52(12):2276–2288 (2005).
 //! - K. Smyth & S.-G. Kim, *IEEE Trans. UFFC* 62(4):744–765 (2015).
-use super::special::{
-    bessel_i0_scaled, bessel_i1_scaled, bessel_j0, bessel_j1, piston_r1, piston_x1,
-};
+use super::plate_array::{BUCKLING, PlateMode, Shape};
+use super::special::{piston_r1, piston_x1};
 use crate::{
     Capacitance, Complex64, Dimensionless, ElasticModulus, ElectricalImpedance, Frequency,
     Inductance, Length, Permittivity, PortImpedance,
@@ -178,6 +178,8 @@ pub enum BimorphWiring {
 pub struct PmutMembrane {
     geometry: PmutGeometry,
     electrode_coverage: f64,
+    /// Inner edge of a second electrode that reaches to the clamp, driven with the opposite sign.
+    outer_from: Option<f64>,
     mechanical_q: f64,
     wiring: BimorphWiring,
     neutral_plane_z0: f64,
@@ -189,6 +191,51 @@ pub struct PmutMembrane {
     piezo_moment_per_volt: f64,
     /// Exact fundamental vacuum angular frequency `omega_vac` (rad/s).
     omega_vac: f64,
+    fundamental: Fundamental,
+}
+
+/// Integrals of the fundamental shape with `W(0) = 1`.
+#[derive(Clone, Copy, Debug)]
+struct Fundamental {
+    /// `int W^2 dS / A`.
+    mass: f64,
+    /// `int lap W dS` over the electrode.
+    curvature: f64,
+    /// `int W dS / A`.
+    volume: f64,
+    /// Added fluid mass on one face over `rho a_eq A mass`.
+    added_mass: f64,
+}
+
+impl Fundamental {
+    fn of(geometry: PmutGeometry, gamma: f64, d: f64, stress: f64) -> Result<Self, PmutError> {
+        match geometry {
+            // The exact shape under the residual stress, so that mass, stiffness, force, volume
+            // and fluid mass all belong to one motion.
+            PmutGeometry::Circular { radius } => {
+                let a = radius.into_base();
+                let [shape] = Shape::first::<1>(stress * a * a / d)?;
+                Ok(Self {
+                    mass: shape.mass(),
+                    curvature: shape.curvature(gamma),
+                    volume: shape.volume(),
+                    added_mass: shape.added_mass(),
+                })
+            }
+            // W(x,y) = cos^2(pi x / L) cos^2(pi y / L): int cos^4(pi u / L) du = (3/8) L,
+            // int cos^2 = L / 2, and the curvature integral over the electrode of side g L is
+            // -2 pi sin(pi g) (g + sin(pi g) / pi). Kwak (1996) for the fluid mass.
+            PmutGeometry::Square { .. } => {
+                let s = (PI * gamma).sin();
+                Ok(Self {
+                    mass: 9.0 / 64.0,
+                    curvature: -2.0 * PI * s * (gamma + s / PI),
+                    volume: 0.25,
+                    added_mass: 0.675,
+                })
+            }
+        }
+    }
 }
 
 /// Lumped modal parameters of the fundamental PMUT flexural mode in a specified fluid.
@@ -344,6 +391,7 @@ impl PmutMembrane {
         Ok(Self {
             geometry,
             electrode_coverage: gamma,
+            outer_from: None,
             mechanical_q: qm,
             wiring,
             neutral_plane_z0: z0,
@@ -353,6 +401,7 @@ impl PmutMembrane {
             clamped_capacitance,
             piezo_moment_per_volt,
             omega_vac,
+            fundamental: Fundamental::of(geometry, gamma, d_rigidity, stress_resultant)?,
         })
     }
 
@@ -414,6 +463,90 @@ impl PmutMembrane {
         Frequency::from_base(self.omega_vac / TAU)
     }
 
+    /// Add a second electrode from `from` radii to the clamp of a circular plate, at the voltage of
+    /// the first one with the opposite sign. The curvature changes its sign near 0.7 radii, so
+    /// both electrodes push the same way. Capacitance and force then count both electrodes.
+    ///
+    /// # Errors
+    ///
+    /// A square plate, a second call, or an edge inside the first electrode or beyond the clamp.
+    pub fn with_outer_electrode(mut self, from: Dimensionless) -> Result<Self, PmutError> {
+        let from = from.into_base();
+        let PmutGeometry::Circular { radius } = self.geometry else {
+            return Err(PmutError::InvalidGeometry);
+        };
+        if self.outer_from.is_some() || !(from > self.electrode_coverage && from < 1.0) {
+            return Err(PmutError::InvalidGeometry);
+        }
+        let before = self.electrode_share();
+        self.outer_from = Some(from);
+        self.clamped_capacitance *= self.electrode_share() / before;
+        let a = radius.into_base();
+        let [shape] = Shape::first::<1>(self.stress_resultant * a * a / self.flexural_rigidity)?;
+        self.fundamental.curvature = self.driven_curvature(&shape);
+        Ok(self)
+    }
+
+    /// Electrode area over plate area.
+    fn electrode_share(&self) -> f64 {
+        self.electrode_coverage.powi(2) + self.outer_from.map_or(0.0, |s| 1.0 - s * s)
+    }
+
+    /// Curvature over the electrodes, each with its sign. Over the whole clamped plate it is zero,
+    /// so the outer electrode adds minus the integral outside `from`, the one inside `from`.
+    fn driven_curvature(&self, shape: &Shape) -> f64 {
+        shape.curvature(self.electrode_coverage)
+            + self.outer_from.map_or(0.0, |s| shape.curvature(s))
+    }
+
+    /// Largest `eta^2 / (C K)` that any electrode and any mode of a clamped plate can reach with
+    /// these layers: `M^2 / (c D)`, `M` the piezoelectric moment per volt and `c` the capacitance
+    /// per area. Without compression it holds neither radius nor frequency. Compression raises it
+    /// by `1 / (1 - N / N_buckling)`. The proof stands in [`super::plate_array`].
+    #[must_use]
+    pub fn stack_limit(&self) -> Dimensionless {
+        // Share of the buckling load, negative; none under tension. The clamped square of side L
+        // buckles at N L^2 / D = -5.3036 pi^2 (Taylor 1933).
+        let (length, buckling) = match self.geometry {
+            PmutGeometry::Circular { radius } => (radius.into_base(), BUCKLING),
+            PmutGeometry::Square { side } => (side.into_base(), 5.3036 * PI * PI),
+        };
+        let pressed = (self.stress_resultant * length * length
+            / (self.flexural_rigidity * buckling))
+            .clamp(-1.0, 0.0);
+        let per_area =
+            self.clamped_capacitance / (self.electrode_share() * self.membrane_area().into_base());
+        Dimensionless::from_base(
+            self.piezo_moment_per_volt.powi(2)
+                / (per_area * self.flexural_rigidity * (1.0 + pressed)),
+        )
+    }
+
+    /// The first `N` clamped shapes of a circular plate and their constants.
+    pub(crate) fn modes<const N: usize>(&self) -> Result<([Shape; N], [PlateMode; N]), PmutError> {
+        let PmutGeometry::Circular { radius } = self.geometry else {
+            return Err(PmutError::InvalidGeometry);
+        };
+        let a = radius.into_base();
+        let tau = self.stress_resultant * a * a / self.flexural_rigidity;
+        let shapes = Shape::first::<N>(tau)?;
+        let modes = shapes.map(|s| {
+            let mass = PI * a * a * self.areal_mass * s.mass();
+            let square = s.eigenvalue() * self.flexural_rigidity / (self.areal_mass * a.powi(4));
+            PlateMode {
+                mass: Mass::from_base(mass),
+                stiffness: SpringStiffness::from_base(mass * square),
+                force_n_per_v: self.piezo_moment_per_volt * self.driven_curvature(&s),
+            }
+        });
+        Ok((shapes, modes))
+    }
+
+    /// Loss factor of the plate itself, `1 / Q`.
+    pub(crate) fn loss_factor(&self) -> f64 {
+        self.mechanical_q.recip()
+    }
+
     /// Equivalent radius `a_eq` having the same area as the membrane.
     fn equivalent_radius(&self) -> f64 {
         match self.geometry {
@@ -422,38 +555,13 @@ impl PmutMembrane {
         }
     }
 
-    /// Modal mass `m_eff` (in vacuum) and dimensionless curvature coupling integral `I_curv(gamma)`
-    /// referenced to the center deflection `w_0` (mode shape normalized to `W(0) = 1`).
+    /// Modal mass without fluid and curvature integral over the electrode, referred to the centre.
     fn modal_integrals(&self) -> (f64, f64) {
-        let g = self.electrode_coverage;
-        match self.geometry {
-            PmutGeometry::Circular { radius } => {
-                // Clamped circular plate mode shape W(r) = (1 - (r/a)^2)^2:
-                // int_0^a W(r)^2 2 pi r dr = (1/5) pi a^2.
-                let a = radius.into_base();
-                let m_vac = 0.2 * self.areal_mass * PI * a * a;
-                // int_0^{gamma a} (nabla^2 W) 2 pi r dr = 2 pi (gamma a) W'(gamma a)
-                // = -8 pi gamma^2 (1 - gamma^2).
-                // Optimal at gamma = 1/sqrt(2) (~0.7071), zero at gamma = 1 (charge cancellation).
-                let i_curv = -8.0 * PI * g * g * (1.0 - g * g);
-                (m_vac, i_curv)
-            }
-            PmutGeometry::Square { side } => {
-                // Clamped square plate mode shape W(x,y) = cos^2(pi x / L) cos^2(pi y / L) on [-L/2, L/2]^2:
-                // int_{-L/2}^{L/2} cos^4(pi u / L) du = (3/8) L => m_vac = (9/64) mu L^2.
-                let l = side.into_base();
-                let m_vac = (9.0 / 64.0) * self.areal_mass * l * l;
-                // int_{-gL/2}^{gL/2} int_{-gL/2}^{gL/2} (W_xx + W_yy) dx dy
-                // = 2 * [2 W_x(gL/2)] * [int_{-gL/2}^{gL/2} cos^2(pi y / L) dy]
-                // W_x(gL/2) = -(pi / L) sin(pi g)
-                // int_{-gL/2}^{gL/2} cos^2(pi y / L) dy = (L / 2) * (g + sin(pi g) / pi)
-                // => I_curv = -2 pi sin(pi g) * (g + sin(pi g) / pi).
-                // Vanishes at g = 0 and g = 1 (full charge cancellation), peaks near g ~ 0.62!
-                let s = (PI * g).sin();
-                let i_curv = -2.0 * PI * s * (g + s / PI);
-                (m_vac, i_curv)
-            }
-        }
+        let area = self.membrane_area().into_base();
+        (
+            self.fundamental.mass * self.areal_mass * area,
+            self.fundamental.curvature,
+        )
     }
 
     /// Compute fluid-loaded modal summary (Lamb 1921 / Kwak 1991 virtual added mass).
@@ -468,15 +576,11 @@ impl PmutMembrane {
         let (m_vac, i_curv) = self.modal_integrals();
         let k_eff = m_vac * self.omega_vac * self.omega_vac;
 
-        // Lamb (1921) / Kwak (1991) NAVMI factor for clamped circular plate: Gamma = 0.6689.
-        // beta = Gamma * (rho_f * a_eq / mu) * (2 if double_sided else 1).
+        // Added mass of the fluid for this shape: Lamb (1921), Kwak (1991).
         let sides = if fluid.double_sided { 2.0 } else { 1.0 };
-        let gamma_lamb = match self.geometry {
-            PmutGeometry::Circular { .. } => 0.6689,
-            // Kwak (1996) clamped square plate NAVMI factor (referenced to half-side a_eq).
-            PmutGeometry::Square { .. } => 0.675,
-        };
-        let beta = sides * gamma_lamb * (rho_f * self.equivalent_radius() / self.areal_mass);
+        let beta = sides
+            * self.fundamental.added_mass
+            * (rho_f * self.equivalent_radius() / self.areal_mass);
         let m_tot = m_vac * (1.0 + beta);
         let omega_fluid = self.omega_vac / (1.0 + beta).sqrt();
 
@@ -520,15 +624,9 @@ impl PmutMembrane {
         let k_eff = summary.effective_stiffness.into_base();
         let b_mech = (m_vac * self.omega_vac) / self.mechanical_q;
 
-        // Effective volume-velocity area ratio for clamped mode shape:
-        // Circular W(r)=(1-(r/a)^2)^2 has mean deflection alpha = 1/3 => A_eff = A / 3.
-        // Square W(x,y)=cos^2*cos^2 has mean deflection alpha = 1/4 => A_eff = A / 4.
-        // By electro-acoustic reciprocity (Q = A_eff * v_0), modal radiation impedance
-        // referenced to center velocity v_0 scales with A_eff^2 / A = alpha^2 * A!
-        let area_factor = match self.geometry {
-            PmutGeometry::Circular { .. } => 1.0 / 3.0,
-            PmutGeometry::Square { .. } => 0.25,
-        };
+        // The volume of the motion is A times the mean of the shape, and the radiation impedance
+        // referred to the velocity of the centre goes with the square of that mean.
+        let area_factor = self.fundamental.volume;
         let a_rad = self.membrane_area().into_base() * (area_factor * area_factor);
         let rho_f = fluid.density.into_base();
         let c_f = fluid.sound_speed.into_base();
@@ -583,10 +681,7 @@ impl PmutMembrane {
         let b_mech = (m_vac * self.omega_vac) / self.mechanical_q;
         let omega_r = TAU * summary.loaded_frequency.into_base();
 
-        let area_factor = match self.geometry {
-            PmutGeometry::Circular { .. } => 1.0 / 3.0,
-            PmutGeometry::Square { .. } => 0.25,
-        };
+        let area_factor = self.fundamental.volume;
         let a_rad = self.membrane_area().into_base() * (area_factor * area_factor);
         let rho_f = fluid.density.into_base();
         let c_f = fluid.sound_speed.into_base();
@@ -619,96 +714,8 @@ fn solve_vacuum_omega(geometry: PmutGeometry, d: f64, mu: f64, n_r: f64) -> Resu
     match geometry {
         PmutGeometry::Circular { radius } => {
             let a = radius.into_base();
-            // Dimensionless tension parameter tau = N_r a^2 / D.
-            // Critical buckling load for a clamped circular plate is tau_crit = -j_{1,1}^2 = -14.68197.
-            let tau = n_r * a * a / d;
-            const BUCKLE_CIRC: f64 = -14.681_970_642;
-            if tau <= BUCKLE_CIRC + 1e-6 {
-                return Err(PmutError::Buckled);
-            }
-            // Exact characteristic equation:
-            //   x1 = k1 * a, x2 = k2 * a, with x2^2 - x1^2 = tau, and x1^2 * x2^2 = mu omega^2 a^4 / D.
-            //   f(x1) = x1 J_1(x1) (e^{-x2} I_0(x2)) + x2 J_0(x1) (e^{-x2} I_1(x2)) = 0
-            // Note: for tau >= 0, x1 in (2.4048255577, 3.1962206165].
-            // For BUCKLE_CIRC < tau < 0, x1^2 > -tau so x2 = sqrt(x1^2 + tau) > 0, and
-            // x1 lies in (sqrt(-tau), 3.8317059702).
-            let eval_char = |x1: f64| -> f64 {
-                let x2_sq = x1 * x1 + tau;
-                if x2_sq <= 0.0 {
-                    // Below buckling cutoff: imaginary x2 => I_n(j y) = j^n J_n(y).
-                    let y = (-x2_sq).sqrt();
-                    x1 * bessel_j1(x1) * bessel_j0(y) - y * bessel_j0(x1) * bessel_j1(y)
-                } else {
-                    let x2 = x2_sq.sqrt();
-                    x1 * bessel_j1(x1) * bessel_i0_scaled(x2)
-                        + x2 * bessel_j0(x1) * bessel_i1_scaled(x2)
-                }
-            };
-
-            // For tau >= 0: at x1 = j_{0,1} = 2.4048255577, J_0 = 0 and J_1 > 0 => f > 0.
-            // At x1 = 3.1962206166 (pure plate root for tau = 0), J_0 < 0 and f <= 0.
-            // For BUCKLE_CIRC < tau < 0: physical omega^2 > 0 requires x1 > sqrt(-tau),
-            // where f(sqrt(-tau)) > 0 and f(j_{1,1}) < 0 strictly!
-            let mut lo = if tau < 0.0 {
-                (-tau).sqrt().max(3.196_220_616_5)
-            } else {
-                2.404_825_557_695_773
-            };
-            let mut hi = if tau >= 0.0 {
-                3.196_220_616_6
-            } else {
-                3.831_705_970_207_512
-            };
-            // Ensure bracket contains sign change (handles tau == 0 cleanly).
-            let f_lo = eval_char(lo);
-            let f_hi = eval_char(hi);
-            let x1 = if f_lo.abs() < 1e-13 {
-                lo
-            } else if f_hi.abs() < 1e-13 {
-                hi
-            } else {
-                if f_lo * f_hi > 0.0 {
-                    // Fallback scan strictly within the physical omega^2 > 0 interval (scan_lo, j_{1,1}).
-                    let scan_lo = if tau < 0.0 {
-                        (-tau).sqrt() + 1e-12
-                    } else {
-                        0.05
-                    };
-                    let mut found = None;
-                    let steps = 200;
-                    let mut prev_x = scan_lo;
-                    let mut prev_f = eval_char(prev_x);
-                    for i in 1..=steps {
-                        let x = scan_lo + (3.8317 - scan_lo) * (i as f64 / steps as f64);
-                        let fx = eval_char(x);
-                        if prev_f * fx <= 0.0 {
-                            found = Some((prev_x, x));
-                            break;
-                        }
-                        prev_x = x;
-                        prev_f = fx;
-                    }
-                    let (a_b, b_b) = found.ok_or(PmutError::Buckled)?;
-                    lo = a_b;
-                    hi = b_b;
-                }
-                let sign_lo = eval_char(lo).signum();
-                for _ in 0..80 {
-                    let mid = 0.5 * (lo + hi);
-                    if eval_char(mid) * sign_lo > 0.0 {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                0.5 * (lo + hi)
-            };
-            let x2_sq = x1 * x1 + tau;
-            let lambda4 = x1 * x1 * x2_sq;
-            if !(lambda4.is_finite() && lambda4 > 0.0) {
-                return Err(PmutError::Buckled);
-            }
-            Ok((lambda4 * d / (mu * a.powi(4))).sqrt())
+            let [shape] = Shape::first::<1>(n_r * a * a / d)?;
+            Ok((shape.eigenvalue() * d / (mu * a.powi(4))).sqrt())
         }
         PmutGeometry::Square { side } => {
             let l = side.into_base();

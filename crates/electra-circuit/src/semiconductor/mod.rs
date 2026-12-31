@@ -15,12 +15,15 @@ use aequitas::systems::si::quantities::TemperatureDifference;
 use std::ops::Div;
 mod bipolar;
 mod bipolar_hybrid;
+mod bsim3;
 mod channel;
 mod charge;
 mod compact;
 mod diode;
+mod dual;
 mod ekv;
 mod fet_families;
+mod hicum;
 mod model;
 mod mosfet;
 mod nmos;
@@ -30,14 +33,19 @@ mod psp103;
 mod recovery;
 mod root;
 mod temperature;
+mod vbic;
 pub use aequitas::systems::si::quantities::{ElectricCharge, ThermodynamicTemperature};
 pub use bipolar::{Bipolar, BipolarCharge, BipolarPoint, BipolarSpec};
 pub use bipolar_hybrid::{
     AvalancheBipolar, DarlingtonPair, HbtTechnology, Phototransistor, SchottkyBipolar, SziklaiPair,
     Ujt, build_hbt, hbt_spec,
 };
+pub use bsim3::{Bsim3, Bsim3MobMod, Bsim3Spec};
 pub use charge::{ChargePoint, Depletion, DepletionSpec};
-pub use compact::{CompactCharge, CompactLoad, CompactModel, CompactNoiseSource};
+pub use compact::{
+    CompactAdapter, CompactCharge, CompactLoad, CompactModel, CompactModelPlugin,
+    CompactNoiseSource, DynCompactCharge, DynCompactLoad, PluginNoiseSource,
+};
 pub use diode::{DiodePoint, JunctionDiode};
 pub use ekv::{CryoCmosParams, EkvMosfet, EkvPoint, EkvSpec};
 pub use fet_families::{
@@ -45,6 +53,7 @@ pub use fet_families::{
     HemtTechnology, Igbt, IgbtArchitecture, IgbtSpec, IsfetBioFet, Jfet, JfetKind, JfetSpec,
     MosfetArchitecture, SingleElectronTransistor, Tfet, ThinFilmFet,
 };
+pub use hicum::{HicumL2, HicumL2Spec};
 pub use model::DiodeModel;
 pub use mosfet::{Mosfet, MosfetPoint, MosfetSpec};
 pub use nmos::{LongChannelNmos, NmosPoint};
@@ -54,6 +63,7 @@ pub use power::{PowerMosfet, PowerMosfetCharge, PowerMosfetPoint, PowerMosfetSpe
 pub use psp103::{Psp103, Psp103Point, Psp103Spec};
 pub use recovery::{CurrentSlope, Recovery, TurnOff};
 pub use temperature::SaturationLaw;
+pub use vbic::{Vbic, VbicSpec};
 
 use crate::{Dimensionless, ElectricConductance, ElectricPotential};
 

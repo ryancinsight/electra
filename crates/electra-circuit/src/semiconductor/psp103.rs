@@ -20,6 +20,7 @@
 //! Circuit Simulation," *IEEE Trans. Electron Devices* 53(9):1979–1993 (2006).
 
 use super::compact::{CompactCharge, CompactLoad, CompactModel, CompactNoiseSource};
+use super::dual::Dual;
 use super::{
     ChannelGain, PerVolt, Polarity, ThermodynamicTemperature, VoltPerKelvin, not_negative,
     positive, thermal_voltage,
@@ -43,119 +44,7 @@ const EPS_OX: f64 = 3.9 * EPS_0;
 
 /// Minimal stack-allocated 3-variable forward-mode dual number `(val, [d/dVgs, d/dVds, d/dVbs])`
 /// giving exact machine-precision analytical Jacobians across every PSP 103 bias region.
-#[derive(Clone, Copy, Debug)]
-struct Dual3 {
-    v: f64,
-    d: [f64; 3],
-}
-
-impl Dual3 {
-    #[inline]
-    const fn constant(v: f64) -> Self {
-        Self { v, d: [0.0; 3] }
-    }
-
-    #[inline]
-    const fn var(v: f64, idx: usize) -> Self {
-        let mut d = [0.0; 3];
-        d[idx] = 1.0;
-        Self { v, d }
-    }
-
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self {
-            v: self.v + rhs.v,
-            d: [
-                self.d[0] + rhs.d[0],
-                self.d[1] + rhs.d[1],
-                self.d[2] + rhs.d[2],
-            ],
-        }
-    }
-
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        Self {
-            v: self.v - rhs.v,
-            d: [
-                self.d[0] - rhs.d[0],
-                self.d[1] - rhs.d[1],
-                self.d[2] - rhs.d[2],
-            ],
-        }
-    }
-
-    #[inline]
-    fn scale(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            d: [self.d[0] * c, self.d[1] * c, self.d[2] * c],
-        }
-    }
-
-    #[inline]
-    fn add_const(self, c: f64) -> Self {
-        Self {
-            v: self.v + c,
-            d: self.d,
-        }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            v: self.v * rhs.v,
-            d: [
-                self.d[0] * rhs.v + self.v * rhs.d[0],
-                self.d[1] * rhs.v + self.v * rhs.d[1],
-                self.d[2] * rhs.v + self.v * rhs.d[2],
-            ],
-        }
-    }
-
-    #[inline]
-    fn div(self, rhs: Self) -> Self {
-        let inv = rhs.v.recip();
-        let inv2 = inv * inv;
-        Self {
-            v: self.v * inv,
-            d: [
-                (self.d[0] * rhs.v - self.v * rhs.d[0]) * inv2,
-                (self.d[1] * rhs.v - self.v * rhs.d[1]) * inv2,
-                (self.d[2] * rhs.v - self.v * rhs.d[2]) * inv2,
-            ],
-        }
-    }
-
-    #[inline]
-    fn sqrt(self) -> Self {
-        let s = self.v.sqrt();
-        let factor = 0.5 / s;
-        Self {
-            v: s,
-            d: [self.d[0] * factor, self.d[1] * factor, self.d[2] * factor],
-        }
-    }
-
-    #[inline]
-    fn ln(self) -> Self {
-        let inv = self.v.recip();
-        Self {
-            v: self.v.ln(),
-            d: [self.d[0] * inv, self.d[1] * inv, self.d[2] * inv],
-        }
-    }
-
-    #[inline]
-    fn exp(self) -> Self {
-        let e = self.v.exp();
-        Self {
-            v: e,
-            d: [self.d[0] * e, self.d[1] * e, self.d[2] * e],
-        }
-    }
-}
+type Dual3 = Dual<3>;
 
 /// Parameters of a CMC PSP 103 surface-potential MOSFET at reference temperature `TNOM`.
 #[derive(Clone, Copy, Debug, PartialEq)]
