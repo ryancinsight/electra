@@ -47,10 +47,10 @@ jobs:
                 exit 1
               fi
             fi
-          elif [ "${#parent_list[@]}" -eq 3 ]; then
+          elif [ "$EVENT_NAME" != "merge_group" ] && [ "${#parent_list[@]}" -eq 3 ]; then
             base_sha="${parent_list[1]}"
           else
-            echo "Cannot derive base revision: HEAD is not a 2-parent merge commit and base_revision input is empty" >&2
+            echo "Cannot derive base revision: base_revision input is required for merge_group and non-merge commits" >&2
             exit 1
           fi
           git worktree add --detach "$RUNNER_TEMP/electra-base" "$base_sha"

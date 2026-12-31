@@ -45,6 +45,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
           args=(
@@ -56,7 +57,7 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ]; then
             args+=(--pr-base "$PR_BASE_SHA" --pr-head "$PR_HEAD_SHA")
           elif [ "$EVENT_NAME" = "merge_group" ]; then
-            args+=(--base "$MERGE_GROUP_BASE_SHA")
+            args+=(--base "$MERGE_GROUP_BASE_SHA" --merge-group-head "$MERGE_GROUP_HEAD_SHA")
           fi
           python3 -B scripts/ci_gate.py plan "${args[@]}"
 
@@ -182,6 +183,7 @@ jobs:
           persist-credentials: false
       - name: Evaluate aggregate PR gate verdict
         env:
+          CANDIDATE_SHA: ${{ github.sha }}
           SCOPE_RESULT: ${{ needs.scope.result }}
           PLAN_JSON: ${{ needs.scope.outputs.plan_json }}
           NEEDS_JSON: ${{ toJSON(needs) }}
@@ -191,4 +193,5 @@ jobs:
             --scope-result "$SCOPE_RESULT" \
             --plan-json "$PLAN_JSON" \
             --needs-json "$NEEDS_JSON" \
+            --expected-candidate "$CANDIDATE_SHA" \
             --summary-file "$GITHUB_STEP_SUMMARY"

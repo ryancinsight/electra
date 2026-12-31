@@ -745,6 +745,13 @@ class WorkflowWiringTests(unittest.TestCase):
         tyche_replay = (workflows / "tyche-replay.yml").read_text(encoding="utf-8")
         self.assertIn("\n  tyche-replay:\n", tyche_replay)
         self.assertNotIn("\n  replay:\n", tyche_replay)
+        self.assertIn('"$EVENT_NAME" != "merge_group"', tyche_replay)
+
+        ac_tree = (workflows / "ac-tree-qualification.yml").read_text(encoding="utf-8")
+        self.assertIn('"$EVENT_NAME" != "merge_group"', ac_tree)
+
+        self.assertIn("--merge-group-head", pr_gate)
+        self.assertIn("--expected-candidate", pr_gate)
 
 
 if __name__ == "__main__":
