@@ -898,6 +898,77 @@ Vprobe fb out 0
         rep_gm.findings
     );
 
+    // 2b. R14-5: NaN / invalid limits on DiscreteLoopCheck and ContinuousLoopCheck must emit Error
+    //     rather than failing open.
+    let good_disc_audit = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    }
+    .audit(0.5, 0, &[], Some([1e-9]));
+    let bad_disc_limits = [
+        DiscreteLoopCheck::new("disc_nan_rho", &good_disc_audit).with_limits(f64::NAN, 2.5, 2.0),
+        DiscreteLoopCheck::new("disc_nan_ms", &good_disc_audit).with_limits(0.95, f64::NAN, 2.0),
+        DiscreteLoopCheck::new("disc_nan_noise", &good_disc_audit).with_limits(0.95, 2.5, f64::NAN),
+    ];
+    let rep_bad_disc = review_switching_timing(
+        &SwitchingTimingSubject::new(base).with_discrete_loops(&bad_disc_limits),
+    );
+    for name in ["disc_nan_rho", "disc_nan_ms", "disc_nan_noise"] {
+        assert!(
+            rep_bad_disc.findings.iter().any(|f| {
+                f.rule == "feedback-loop-margin" && f.parts == [name] && f.level == Level::Error
+            }),
+            "R14-5: NaN limit on {name} must emit Level::Error: {:?}",
+            rep_bad_disc.findings
+        );
+    }
+
+    let bad_cont_limits = [
+        ContinuousLoopCheck::new(
+            "cont_nan_pm",
+            &m_pos_inf,
+            LoopMarginLimits::new(f64::NAN, AmplitudeLevel::from_unit::<Neper>(1.0), 2.0, 1.5),
+        ),
+        ContinuousLoopCheck::new(
+            "cont_nan_gm",
+            &m_pos_inf,
+            LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(f64::NAN), 2.0, 1.5),
+        ),
+        ContinuousLoopCheck::new(
+            "cont_nan_ms",
+            &m_pos_inf,
+            LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(1.0), f64::NAN, 1.5),
+        ),
+        ContinuousLoopCheck::new(
+            "cont_nan_mt",
+            &m_pos_inf,
+            LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(1.0), 2.0, f64::NAN),
+        ),
+        ContinuousLoopCheck::new(
+            "cont_nan_dm",
+            &m_pos_inf,
+            LoopMarginLimits::default().with_min_delay_margin(Time::from_base(f64::NAN)),
+        ),
+    ];
+    let rep_bad_cont = review_switching_timing(
+        &SwitchingTimingSubject::new(base).with_continuous_loops(&bad_cont_limits),
+    );
+    for name in [
+        "cont_nan_pm",
+        "cont_nan_gm",
+        "cont_nan_ms",
+        "cont_nan_mt",
+        "cont_nan_dm",
+    ] {
+        assert!(
+            rep_bad_cont.findings.iter().any(|f| {
+                f.rule == "feedback-loop-margin" && f.parts == [name] && f.level == Level::Error
+            }),
+            "R14-5: NaN limit on {name} must emit Level::Error: {:?}",
+            rep_bad_cont.findings
+        );
+    }
+
     // 3. Regression #9c: NaN/non-finite inputs in DeadTimeLossCheck and SenseDelayCheck emit Error.
     let bud_sw = LeadTimeBudget::new(
         DelayCorners::new(ns(10.), ns(15.), ns(20.)).unwrap(),

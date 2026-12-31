@@ -7,6 +7,7 @@ use crate::transient::{Capacitance, Time};
 use crate::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
 };
+use std::f64::consts::FRAC_PI_2;
 
 /// Parameters of a Gummel–Poon transistor at the reference temperature of its `law`.
 ///
@@ -385,12 +386,26 @@ impl Bipolar {
             let share = part / charge;
             return [high + share, -share / charge, 0.];
         }
-        // Current crowding under the emitter: `3 (tan z − z) / (z tan² z)` with a fit of z
-        // to the solution of z tan z = 12 I / (π² IRB).
+        // Current crowding under the emitter: `3 (tan z − z) / (z tan² z)` with SPICE3f5/ngspice's
+        // fit constants (`14.59025 ≈ 144/π²`, `2.4317 ≈ 24/π²`) for z tan z = 12 I / (π² IRB).
+        // Because `sqrt(14.59025) / 2.4317` slightly exceeds `π/2`, clamp at `z >= π/2 - 1e-14`
+        // (or overflowed `root`) to the physical high-current asymptote `R_B = RBM` (`share = 0`),
+        // preventing negative `R_B` above `|I_B|/IRB > 5.7845e9` and `NaN` above `~1.2e307`.
+        if base.is_nan() {
+            return [f64::NAN, 0., f64::NAN];
+        }
+        const A: f64 = 14.59025;
+        const B: f64 = 2.4317;
         let ratio = base.abs() / self.crowding;
-        let root = (14.59025_f64.mul_add(ratio, 1.)).sqrt();
-        // (√(1 + a r) − 1) / √r without cancellation.
-        let z = 14.59025 * ratio.sqrt() / (2.4317 * (root + 1.));
+        let root = A.mul_add(ratio, 1.).sqrt();
+        if !root.is_finite() {
+            return [high, 0., 0.];
+        }
+        // (√(1 + A r) − 1) / (B √r) = A √r / (B (root + 1)) without cancellation.
+        let z = A * ratio.sqrt() / (B * (root + 1.));
+        if !z.is_finite() || z >= FRAC_PI_2 - 1e-14 {
+            return [high, 0., 0.];
+        }
         let (share, slope) = if z < 0.05 {
             let square = z * z;
             (
@@ -408,7 +423,7 @@ impl Bipolar {
         // d(ln z)/d(ln r) = 1/2 − (root − 1) / (2 root), which is 1 / (2 root).
         let by_base = if base == 0. {
             // Without base current the fall sets in with the current itself.
-            -part * 12. / 45. * (0.5 * 14.59025_f64 / 2.4317).powi(2) / self.crowding
+            -part * 12. / 45. * (0.5 * A / B).powi(2) / self.crowding
         } else {
             part * slope * z / (2. * root * base)
         };
@@ -495,7 +510,7 @@ impl Bipolar {
                 self.base_charge(v, [forward, forward_slope], [reverse, reverse_slope]);
             // Longer transit where the collector current pushes the base out.
             let (mut longer, mut slope) = (0., 0.);
-            if self.growth != 0. && v[0] > 0. {
+            if self.growth != 0. && v[0] > 0. && forward > 0. {
                 let share = forward / (forward + self.growth_current);
                 longer = self.growth * (v[1] * self.inverse_growth_voltage).exp() * share * share;
                 slope = longer * 2. * (1. - share);

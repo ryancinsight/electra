@@ -161,3 +161,83 @@ fn ac_corners_and_monte_carlo_match_rc_transfer_magnitude() {
     let mean = mc.mean(v_out).into_base();
     assert!((mean - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.05);
 }
+
+#[test]
+fn round14_zero_probe_studies_execute_samples_and_validate_ac_source() {
+    // R14-6a: Zero-probe DC corner study on a failing diode corner must actually run samples
+    // and report failures instead of falsely reporting 100% pass rate.
+    let junction = JunctionDiode::new(
+        ElectricCurrent::from_base(1e-14),
+        Dimensionless::from_base(1.),
+        ThermodynamicTemperature::from_base(300.15),
+    )
+    .unwrap();
+    let model = DiodeModel::new(junction);
+    let mut shorted = NonlinearCircuit::new(parse("V1 a 0 0.6").unwrap());
+    shorted.diode("D1", ["a", "0"], &model).unwrap();
+    let mut dc_study = Study::new(&shorted, NewtonOptions::default());
+    dc_study
+        .vary_voltage("V1", ElectricPotential::from_base(30.), Spread::Uniform)
+        .unwrap();
+    // No probes registered (`width == 0`)!
+    assert!(
+        dc_study.corners().is_err(),
+        "R14-6a: zero-probe DC corners must fail on non-converging corner"
+    );
+    let dc_tol = dc_study.corners_tolerant().unwrap();
+    assert_eq!(dc_tol.total(), 2);
+    assert_eq!(dc_tol.failures().len(), 1);
+    assert_eq!(dc_tol.succeeded(), 1);
+
+    // R14-6b: Zero-probe AC corner study with nonexistent source name must record failures
+    // instead of silently succeeding with 100% pass rate.
+    let deck = "V1 in 0 0\nR1 in out 1k\nC1 out 0 1u\n";
+    let net = NonlinearCircuit::new(parse(deck).unwrap());
+    let mut ac_study = Study::new(&net, NewtonOptions::default());
+    ac_study.vary(&["R1"], pct(10.), Spread::Uniform).unwrap();
+    let exc = AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1., 0.)));
+    let ac_res = ac_study
+        .ac_corners("NONEXISTENT_SRC", exc, Frequency::from_base(1e3))
+        .unwrap();
+    assert_eq!(ac_res.total(), 2);
+    assert_eq!(
+        ac_res.failures().len(),
+        2,
+        "R14-6b: zero-probe AC study must run samples and record bad source failures"
+    );
+    assert_eq!(ac_res.succeeded(), 0);
+
+    // R14-6c: Zero-probe transient study on a circuit with failing corner must record failures.
+    let tran_circuit = parse("V1 a 0 0.6\n.tran 1n 10n\n").unwrap();
+    let spec = tran_circuit.tran_spec().unwrap();
+    let mut tran_shorted = NonlinearCircuit::new(tran_circuit);
+    tran_shorted.diode("D1", ["a", "0"], &model).unwrap();
+    let mut tran_study = Study::new(&tran_shorted, NewtonOptions::default());
+    tran_study
+        .vary_voltage("V1", ElectricPotential::from_base(30.), Spread::Uniform)
+        .unwrap();
+    let tran_res = tran_study
+        .transient_corners(spec, TransientAccuracy::default())
+        .unwrap();
+    assert_eq!(tran_res.total(), 2);
+    assert_eq!(
+        tran_res.failures().len(),
+        1,
+        "R14-6c: zero-probe transient study must run samples and record failing corner"
+    );
+    assert_eq!(tran_res.succeeded(), 1);
+
+    // Multi-batch + multi-thread zero-probe Monte Carlo (`draws > BATCH`) and `draws == 0`.
+    let mc_zero_probe = Study::new(&shorted, NewtonOptions::default()).with_threads(4);
+    let mut mc_study = mc_zero_probe;
+    mc_study
+        .vary_voltage("V1", ElectricPotential::from_base(30.), Spread::Uniform)
+        .unwrap();
+    let mc_res = mc_study.monte_carlo_tolerant(11, 70).unwrap();
+    assert_eq!(mc_res.total(), 70);
+    assert!(!mc_res.failures().is_empty());
+    assert_eq!(mc_res.succeeded() + mc_res.failures().len(), 70);
+    let mc_empty = mc_study.monte_carlo_tolerant(11, 0).unwrap();
+    assert_eq!(mc_empty.total(), 0);
+    assert_eq!(mc_empty.succeeded(), 0);
+}

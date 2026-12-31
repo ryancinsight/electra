@@ -1516,3 +1516,232 @@ Famp n_out 0 Vsense 50
     assert!((mb[0].loop_gain - Complex64::new(50.0, 0.0)).norm() < 1e-10);
     assert!((mb[0].loop_gain - tian[0].loop_gain).norm() < 1e-10);
 }
+
+#[test]
+fn round14_loop_gain_compensator_and_feedback_regressions() {
+    // R14-1: Unwrapped-phase polar/log-mag crossing for 0 < |dphi| < PI must not flip negative GM
+    // to falsely stable positive GM via Cartesian chord interpolation.
+    let pts_r14_1 = [
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(2.0, (-100.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(5.0, (-260.0_f64).to_radians()),
+        ),
+    ];
+    let m_r14_1 = compute_stability_margins(&pts_r14_1);
+    let gm_db = to_db(m_r14_1.gain_margin.expect("must detect -180 deg crossing"));
+    let expected_gm_db = -20.0 * (2.0_f64 * 5.0).sqrt().log10(); // -10.0 dB
+    assert!(
+        gm_db < 0.0 && (gm_db - expected_gm_db).abs() < 1e-9,
+        "R14-1: expected negative GM ~{expected_gm_db:.3} dB, got {gm_db:.3} dB"
+    );
+
+    // Asymmetric phase step (|T| in [2, 5], -150 deg to -270 deg => |dphi| = 120 deg < 180 deg):
+    let pts_r14_1b = [
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(2.0, (-150.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(5.0, (-270.0_f64).to_radians()),
+        ),
+    ];
+    let m_r14_1b = compute_stability_margins(&pts_r14_1b);
+    let gm_db_b = to_db(m_r14_1b.gain_margin.expect("must detect -180 deg crossing"));
+    let expected_mag_b = 2.0_f64.powf(0.75) * 5.0_f64.powf(0.25);
+    let expected_gm_db_b = -20.0 * expected_mag_b.log10();
+    assert!(
+        (gm_db_b - expected_gm_db_b).abs() < 1e-9,
+        "R14-1b: expected GM {expected_gm_db_b:.3} dB, got {gm_db_b:.3} dB"
+    );
+
+    // Positive dphi crossing (-260 deg -> -100 deg) and no double-counting at exact -180 deg points[0]:
+    let pts_r14_1c = [
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(5.0, (-260.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(2.0, (-100.0_f64).to_radians()),
+        ),
+    ];
+    let m_r14_1c = compute_stability_margins(&pts_r14_1c);
+    let gm_db_c = to_db(
+        m_r14_1c
+            .gain_margin
+            .expect("must detect +dphi -180 crossing"),
+    );
+    assert!((gm_db_c - expected_gm_db).abs() < 1e-9, "got {gm_db_c}");
+
+    let pts_exact_start = [
+        LoopGainPoint::from_complex(hz(100.0), Complex64::new(-2.0, 0.0)),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(0.5, (-200.0_f64).to_radians()),
+        ),
+    ];
+    let m_exact_start = compute_stability_margins(&pts_exact_start);
+    assert_eq!(
+        m_exact_start.phase_crossings.len(),
+        1,
+        "exact -180 deg at points[0] must not be double-counted: {:?}",
+        m_exact_start.phase_crossings
+    );
+
+    // R14-2a: All-NaN sweep must propagate NaN into peak_sensitivity / peak_complementary_sensitivity
+    // and fail LoopMarginLimits::satisfied_by.
+    let nan_pts = [
+        LoopGainPoint::from_complex(hz(10.0), Complex64::new(f64::NAN, f64::NAN)),
+        LoopGainPoint::from_complex(hz(100.0), Complex64::new(f64::NAN, f64::NAN)),
+    ];
+    let m_nan_all = compute_stability_margins(&nan_pts);
+    assert!(
+        m_nan_all.peak_sensitivity.is_nan(),
+        "R14-2a: peak_sensitivity must be NaN on NaN sweep, got {}",
+        m_nan_all.peak_sensitivity
+    );
+    assert!(
+        m_nan_all.peak_complementary_sensitivity.is_nan(),
+        "R14-2a: peak_complementary_sensitivity must be NaN on NaN sweep, got {}",
+        m_nan_all.peak_complementary_sensitivity
+    );
+    assert!(!LoopMarginLimits::default().satisfied_by(&m_nan_all));
+
+    // R14-2b: Mixed valid + NaN sweep must propagate NaN into peaks AND treat NaN crossing as worst.
+    let mixed_nan_pts = [
+        LoopGainPoint::from_complex(
+            hz(10.0),
+            Complex64::from_polar(10.0, (-120.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(0.5, (-120.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(hz(200.0), Complex64::new(f64::NAN, 0.0)),
+        LoopGainPoint::from_complex(
+            hz(500.0),
+            Complex64::from_polar(2.0, (-120.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(0.5, (-120.0_f64).to_radians()),
+        ),
+    ];
+    let m_mixed = compute_stability_margins(&mixed_nan_pts);
+    assert!(m_mixed.peak_sensitivity.is_nan());
+    assert!(m_mixed.peak_complementary_sensitivity.is_nan());
+    assert!(
+        m_mixed.phase_margin_deg.is_some_and(f64::is_nan),
+        "R14-2b: NaN gain crossing must not be hidden behind earlier finite crossing: {:?}",
+        m_mixed.phase_margin_deg
+    );
+    assert!(
+        m_mixed.delay_margin.is_some_and(|d| d.into_base().is_nan()),
+        "R14-2b: NaN delay margin must not be hidden behind earlier finite crossing: {:?}",
+        m_mixed.delay_margin
+    );
+    assert!(!LoopMarginLimits::default().satisfied_by(&m_mixed));
+
+    // R14-2c: Infinite-gain transport_delay rotation preserves exact phase instead of snapping to ±45°.
+    let deck_inf = "\
+Eamp out 0 0 fb 1e20
+Vprobe fb out 0
+";
+    let nl_inf = NonlinearCircuit::new(parse(deck_inf).unwrap());
+    let ss_inf = nl_inf.small_signal(NewtonOptions::default()).unwrap();
+    // At f = 1 kHz, td = 1e-4 s => phase = -360 * 0.1 = -36 deg (NOT -45 deg!).
+    let pts_inf = ss_inf
+        .loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_transport_delay(sec(1e-4)),
+            [khz(1.0)],
+        )
+        .unwrap();
+    assert!(
+        (pts_inf[0].phase_deg - (-36.0)).abs() < 1e-9,
+        "R14-2c: infinite-gain transport_delay snapped phase to {} deg instead of -36 deg",
+        pts_inf[0].phase_deg
+    );
+
+    // R14-5: LoopMarginLimits::satisfied_by rejects NaN min_gain_margin even when gain_margin == None.
+    let first_order_pts = [
+        LoopGainPoint::from_complex(
+            hz(10.0),
+            Complex64::from_polar(10.0, (-80.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1000.0),
+            Complex64::from_polar(0.1, (-89.0_f64).to_radians()),
+        ),
+    ];
+    let m_no_gm = compute_stability_margins(&first_order_pts);
+    assert!(m_no_gm.gain_margin.is_none());
+    let nan_gm_limits =
+        LoopMarginLimits::new(45.0, AmplitudeLevel::from_unit::<Neper>(f64::NAN), 2.0, 1.5);
+    assert!(
+        !nan_gm_limits.satisfied_by(&m_no_gm),
+        "R14-5: NaN min_gain_margin must fail satisfied_by even when gain_margin is None"
+    );
+
+    // R14-8: synthesize_compensator treats None (no 0 dB crossover) in corner margins as absorbing
+    // worst-case so worst_corner_margins agrees with all_corners_pass == false.
+    let nom_plant = PlantModel::CurrentMode {
+        k_cs: 5.0,
+        load_resistance: ohm(3.3),
+        capacitance: farad(100e-6),
+        esr: ohm(0.02),
+        switching_frequency: khz(400.0),
+        q_p: 1.2,
+        rhp_zero: None,
+        delay: sec(100e-9),
+    };
+    // Extreme attenuated corner: 1e-9 DC gain so |T| < 1 everywhere across the sweep -> no 0 dB crossover.
+    let dead_corner = PlantModel::CurrentMode {
+        k_cs: 1e-9,
+        load_resistance: ohm(3.3),
+        capacitance: farad(100e-6),
+        esr: ohm(0.02),
+        switching_frequency: khz(400.0),
+        q_p: 1.2,
+        rhp_zero: None,
+        delay: sec(100e-9),
+    };
+    let target = CompensatorTarget::new(CompensatorKind::TypeII, khz(35.0), 60.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05);
+    let design = synthesize_compensator(&nom_plant, &target, &[dead_corner]).unwrap();
+    assert!(!design.all_corners_pass);
+    assert!(
+        design.worst_corner_margins.phase_margin_deg.is_none(),
+        "R14-8: missing crossover at corner must absorb into worst_corner_margins.phase_margin_deg, got {:?}",
+        design.worst_corner_margins.phase_margin_deg
+    );
+    assert!(
+        design.worst_corner_margins.crossover_frequency.is_none(),
+        "R14-8: missing crossover must clear worst_corner_margins.crossover_frequency"
+    );
+    assert!(
+        design.worst_corner_margins.delay_margin.is_none(),
+        "R14-8: missing crossover must clear worst_corner_margins.delay_margin"
+    );
+    assert!(
+        !target
+            .margin_limits
+            .satisfied_by(&design.worst_corner_margins),
+        "R14-8: worst_corner_margins must NOT pass satisfied_by when all_corners_pass is false"
+    );
+
+    // Secondary feedback.rs delay overflow guard: huge delay must not panic or wrap.
+    let c = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+    let lp = c
+        .largest_part_delayed(usize::MAX)
+        .expect("largest_part_delayed(usize::MAX) must be finite");
+    assert!(lp.is_finite() && (0.0..1e-15).contains(&lp), "got {lp}");
+    assert!(c.robust_margin(0.5, usize::MAX, &[]).is_none());
+}

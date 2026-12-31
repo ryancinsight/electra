@@ -1288,8 +1288,10 @@ pub fn synthesize_compensator(
     for cand in candidates {
         let m = evaluate_loop_margins(plant, &cand, opamp_ref, &freqs);
         let sc = score(&m);
-        let better =
-            first || (sc.0 && !best_score.0) || (sc.0 == best_score.0 && sc.1 < best_score.1);
+        let better = first
+            || (sc.0 && !best_score.0)
+            || (sc.0 == best_score.0
+                && (sc.1 < best_score.1 || (!sc.1.is_nan() && best_score.1.is_nan())));
         if better {
             best_comp = cand;
             best_margins = m;
@@ -1312,31 +1314,54 @@ pub fn synthesize_compensator(
             if !target.margin_limits.satisfied_by(&m) {
                 all_corners_pass = false;
             }
-            if let Some(pm) = m.phase_margin_deg
-                && worst.phase_margin_deg.is_none_or(|w| pm < w)
-            {
-                worst.phase_margin_deg = Some(pm);
-                worst.crossover_frequency = m.crossover_frequency;
+            match (worst.phase_margin_deg, m.phase_margin_deg) {
+                (None, _) | (_, None) => {
+                    worst.phase_margin_deg = None;
+                    worst.crossover_frequency = None;
+                }
+                (Some(w), Some(pm)) => {
+                    if pm.is_nan() || (!w.is_nan() && pm < w) {
+                        worst.phase_margin_deg = Some(pm);
+                        worst.crossover_frequency = m.crossover_frequency;
+                    }
+                }
             }
-            if let Some(gm) = m.gain_margin
-                && worst.gain_margin.is_none_or(|w| {
-                    gm.square_law_power().in_unit::<Decibel>()
-                        < w.square_law_power().in_unit::<Decibel>()
-                })
-            {
-                worst.gain_margin = Some(gm);
-                worst.phase_crossover_frequency = m.phase_crossover_frequency;
+            if let Some(gm) = m.gain_margin {
+                let gm_db = gm.square_law_power().in_unit::<Decibel>();
+                let take = match worst.gain_margin {
+                    None => true,
+                    Some(w) => {
+                        let w_db = w.square_law_power().in_unit::<Decibel>();
+                        gm_db.is_nan() || (!w_db.is_nan() && gm_db < w_db)
+                    }
+                };
+                if take {
+                    worst.gain_margin = Some(gm);
+                    worst.phase_crossover_frequency = m.phase_crossover_frequency;
+                }
             }
-            if let Some(dm) = m.delay_margin
-                && worst.delay_margin.is_none_or(|w| dm < w)
-            {
-                worst.delay_margin = Some(dm);
+            match (worst.delay_margin, m.delay_margin) {
+                (None, _) | (_, None) => {
+                    worst.delay_margin = None;
+                }
+                (Some(w), Some(dm)) => {
+                    let dm_s = dm.into_base();
+                    let w_s = w.into_base();
+                    if dm_s.is_nan() || (!w_s.is_nan() && dm_s < w_s) {
+                        worst.delay_margin = Some(dm);
+                    }
+                }
             }
-            if m.peak_sensitivity > worst.peak_sensitivity {
+            if m.peak_sensitivity.is_nan()
+                || (!worst.peak_sensitivity.is_nan() && m.peak_sensitivity > worst.peak_sensitivity)
+            {
                 worst.peak_sensitivity = m.peak_sensitivity;
                 worst.peak_sensitivity_frequency = m.peak_sensitivity_frequency;
             }
-            if m.peak_complementary_sensitivity > worst.peak_complementary_sensitivity {
+            if m.peak_complementary_sensitivity.is_nan()
+                || (!worst.peak_complementary_sensitivity.is_nan()
+                    && m.peak_complementary_sensitivity > worst.peak_complementary_sensitivity)
+            {
                 worst.peak_complementary_sensitivity = m.peak_complementary_sensitivity;
                 worst.peak_complementary_sensitivity_frequency =
                     m.peak_complementary_sensitivity_frequency;

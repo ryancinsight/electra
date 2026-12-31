@@ -125,14 +125,48 @@ impl WindingSense {
         // Within a piece the lost part is largest where it meets the current.
         let inside = points.windows(2).zip(lost.windows(2)).map(|(p, m)| {
             let (from, to) = (p[0][1] - m[0], p[1][1] - m[1]);
-            if from * to >= 0. {
+            let crosses = (from > 0. && to < 0.) || (from < 0. && to > 0.);
+            if !crosses {
                 return 0.;
             }
-            let slope = (p[1][1] - p[0][1]) / (p[1][0] - p[0][0]);
-            let after = leak * (-from / (slope * leak)).ln_1p();
-            slope.mul_add(after, p[0][1]).abs()
+            let di = p[1][1] - p[0][1];
+            let dt = p[1][0] - p[0][0];
+            if !(di.is_finite() && dt.is_finite()) {
+                return f64::NAN;
+            }
+            if di == 0. {
+                return p[0][1].abs();
+            }
+            let x = dt / leak;
+            let u = (-from / di) * x;
+            if u.is_nan() {
+                return f64::NAN;
+            }
+            if u <= 0. {
+                return 0.;
+            }
+            // m(t*) = m0 + rate * (ln(1 + u) - u) = m0 + from * (1 - ln(1 + u) / u),
+            // where rate = di / x and u = -from / rate.
+            let delta = if u < 0.1 {
+                // 1 - ln(1 + u) / u = u * (1/2 - u/3 + u^2/4 - ...)
+                let series = (2..=18)
+                    .rev()
+                    .fold(0.0_f64, |acc, k| 1.0 / f64::from(k) - u * acc);
+                u * series
+            } else if u.is_infinite() {
+                1.0
+            } else {
+                1.0 - u.ln_1p() / u
+            };
+            from.mul_add(delta, m[0]).abs()
         });
-        let most = inside.fold(ends, f64::max);
+        let most = inside.fold(ends, |a, b| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else {
+                a.max(b)
+            }
+        });
         let seen = points.iter().zip(&lost);
         let largest = seen.fold(0_f64, |a, (p, m)| a.max((p[1] - m).abs()));
         let offset = self.offset.into_base() / self.gain.into_base();
@@ -271,5 +305,59 @@ mod tests {
         ] {
             assert!(bad.largest_error(&fine).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn round14_largest_error_overflow_underflow_and_slow_leak_cancellation() {
+        // R14-7a: Slope overflow (`di / dt` overflows f64 when `dt = 1e-310`, `di = 2.0`),
+        // with `leak = 1e-305` so `x = dt / leak = 1e-5` is completely normal.
+        let s_tiny_t = WindingSense {
+            spread: 0.,
+            offset: ElectricPotential::from_base(0.),
+            ..sense(1e-305)
+        };
+        let w_tiny_t = wave(&[(0., -1.), (1e-310, 1.), (2e-310, -1.)]);
+        let err_tiny_t = s_tiny_t.largest_error(&w_tiny_t).unwrap().into_base();
+        // Exact analytical peak at t = T/4 for small x = 1e-5 is ~x/4 = 2.5e-6 A.
+        assert!(
+            (err_tiny_t - 2.5e-6).abs() < 1e-8,
+            "R14-7a: slope overflow corrupted largest_error: got {err_tiny_t:.6e}, expected ~2.5e-6"
+        );
+
+        // R14-7b: `from * to >= 0.` underflow to `-0.0 >= 0.0` at `|i| = 1e-165 A`.
+        let s_small_i = WindingSense {
+            spread: 0.,
+            offset: ElectricPotential::from_base(0.),
+            ..sense(1e-6)
+        };
+        let scale = 1e-165;
+        let w_unit = wave(&[(0., -1.), (1e-6, 1.), (2e-6, -1.)]);
+        let w_small = wave(&[(0., -scale), (1e-6, scale), (2e-6, -scale)]);
+        let err_unit = s_small_i.largest_error(&w_unit).unwrap().into_base();
+        let err_small = s_small_i.largest_error(&w_small).unwrap().into_base();
+        assert!(
+            (err_small / (err_unit * scale) - 1.0).abs() < 1e-12,
+            "R14-7b: underflow broke scaling: err_small={err_small:.6e}, expected={:.6e}",
+            err_unit * scale
+        );
+
+        // R14-7c: Slow-leak cancellation at `leak = 1e10` (x = 1e-16).
+        let s_slow = WindingSense {
+            spread: 0.,
+            offset: ElectricPotential::from_base(0.),
+            ..sense(1e10)
+        };
+        let w_slow = wave(&[(0., -1.), (1e-6, 1.), (2e-6, -1.)]);
+        let err_slow = s_slow.largest_error(&w_slow).unwrap().into_base();
+        let exact_slow = 2e-6 / (8.0 * 1e10);
+        assert!(
+            (err_slow - exact_slow).abs() / exact_slow < 1e-6,
+            "R14-7c: slow-leak cancellation corrupted largest_error: got {err_slow:.6e}, exact {exact_slow:.6e}"
+        );
+
+        // R14-7d: Overflowing `di` (`p[1][1] - p[0][1] = +inf`) must fail closed (`Err`) rather
+        // than silently dropping `NaN` via `f64::max`.
+        let w_ovf = wave(&[(0., -1e308), (1e-6, 1e308), (2e-6, -1e308)]);
+        assert!(s_small_i.largest_error(&w_ovf).is_err());
     }
 }

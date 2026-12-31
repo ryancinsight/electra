@@ -689,6 +689,25 @@ impl<'c, 'm> Study<'c, 'm> {
         }
     }
 
+    fn sample_batches(
+        values: &mut [f64],
+        count: usize,
+        width: usize,
+        batch_size: usize,
+    ) -> Mutex<std::vec::IntoIter<(usize, usize, &mut [f64])>> {
+        let mut rest = values;
+        let mut batches = Vec::with_capacity(count.div_ceil(batch_size));
+        let mut start = 0;
+        while start < count {
+            let len = (count - start).min(batch_size);
+            let (chunk, tail) = rest.split_at_mut(len * width);
+            rest = tail;
+            batches.push((start, len, chunk));
+            start += len;
+        }
+        Mutex::new(batches.into_iter())
+    }
+
     fn run_dc(
         &self,
         count: usize,
@@ -698,7 +717,7 @@ impl<'c, 'm> Study<'c, 'm> {
         let outputs = self.dc_outputs()?;
         let width = outputs.len();
         let mut values = vec![f64::NAN; count * width];
-        let batches = Mutex::new(values.chunks_mut((BATCH * width).max(1)).enumerate());
+        let batches = Self::sample_batches(&mut values, count, width, BATCH);
         let failure: Mutex<Option<(usize, StudyError)>> = Mutex::new(None);
         let collected: Mutex<Vec<SampleFailure>> = Mutex::new(Vec::new());
         // Keep the failure of the first sample, whatever thread reports first.
@@ -719,9 +738,12 @@ impl<'c, 'm> Study<'c, 'm> {
             loop {
                 // The guard is released before the work starts.
                 let next = batches.lock().map_or(None, |mut batches| batches.next());
-                let Some((batch, values)) = next else { break };
-                for (row, values) in values.chunks_exact_mut(width).enumerate() {
-                    let sample = batch * BATCH + row;
+                let Some((start, len, chunk)) = next else {
+                    break;
+                };
+                for row in 0..len {
+                    let sample = start + row;
+                    let values = &mut chunk[row * width..(row + 1) * width];
                     settings(sample, &mut set);
                     self.apply(&set, &mut changes);
                     if let Err(error) = solver.solve(changes.iter().copied()) {
@@ -777,16 +799,19 @@ impl<'c, 'm> Study<'c, 'm> {
         let width = measures.len();
         let mut values = vec![f64::NAN; count * width];
         let batch_size = BATCH.clamp(1, 16);
-        let batches = Mutex::new(values.chunks_mut((batch_size * width).max(1)).enumerate());
+        let batches = Self::sample_batches(&mut values, count, width, batch_size);
         let collected: Mutex<Vec<SampleFailure>> = Mutex::new(Vec::new());
         let work = || {
             let mut set = vec![0.; self.factors.len()];
             let mut changes = self.changes();
             loop {
                 let next = batches.lock().map_or(None, |mut batches| batches.next());
-                let Some((batch, values)) = next else { break };
-                for (row, values) in values.chunks_exact_mut(width).enumerate() {
-                    let sample = batch * batch_size + row;
+                let Some((start, len, chunk)) = next else {
+                    break;
+                };
+                for row in 0..len {
+                    let sample = start + row;
+                    let values = &mut chunk[row * width..(row + 1) * width];
                     settings(sample, &mut set);
                     self.apply(&set, &mut changes);
                     let varied = self.net.with_scaled_parts(&changes);
@@ -856,7 +881,7 @@ impl<'c, 'm> Study<'c, 'm> {
         let nodes = self.ac_outputs()?;
         let width = nodes.len();
         let mut values = vec![f64::NAN; count * width];
-        let batches = Mutex::new(values.chunks_mut((BATCH * width).max(1)).enumerate());
+        let batches = Self::sample_batches(&mut values, count, width, BATCH);
         let collected: Mutex<Vec<SampleFailure>> = Mutex::new(Vec::new());
         let node_names: Vec<String> = nodes
             .iter()
@@ -867,9 +892,12 @@ impl<'c, 'm> Study<'c, 'm> {
             let mut changes = self.changes();
             loop {
                 let next = batches.lock().map_or(None, |mut batches| batches.next());
-                let Some((batch, values)) = next else { break };
-                for (row, values) in values.chunks_exact_mut(width).enumerate() {
-                    let sample = batch * BATCH + row;
+                let Some((start, len, chunk)) = next else {
+                    break;
+                };
+                for row in 0..len {
+                    let sample = start + row;
+                    let values = &mut chunk[row * width..(row + 1) * width];
                     settings(sample, &mut set);
                     self.apply(&set, &mut changes);
                     let varied = self.net.with_scaled_parts(&changes);

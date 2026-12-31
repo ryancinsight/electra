@@ -234,3 +234,64 @@ fn unphysical_parameters_are_refused() {
     }));
     assert!(Bipolar::new(&good, ThermodynamicTemperature::from_base(-3.)).is_none());
 }
+
+#[test]
+fn round14_spreading_high_current_and_charge_tiny_vbe() {
+    // R14-4a: At high |I_B|/IRB (> 5.7845e9), truncated constants previously flipped R_B negative
+    // (when RBM = 0) or below RBM, and overflowed to NaN above ~1.2e307.
+    let spec_rb = BipolarSpec {
+        base_resistance: [ohm(100.), ohm(0.)],
+        crowding: ampere(1e-12),
+        saturation: ampere(1e-12),
+        gain: [number(100.), number(1.)],
+        ..real()
+    };
+    let model = Bipolar::new(&spec_rb, kelvin(27.)).unwrap();
+    // Sweep forward Vbe into extreme base current regimes where |I_B|/IRB >> 5.7845e9.
+    for vbe in [0.7, 0.9, 1.1, 1.5, 2.0, 3.0] {
+        let pt = model
+            .at(volt(vbe), volt(0.))
+            .expect("finite operating point");
+        let rb = pt.base_resistance.into_base();
+        assert!(
+            (0.0..=100.0 + 1e-12).contains(&rb),
+            "R14-4a: R_B must stay within [RBM=0, RB=100] at vbe={vbe}, I_B={:?}, got {rb}",
+            pt.base.into_base()
+        );
+    }
+
+    // Extreme crowding ratio > 1.2e307 (`|I_B| / IRB` overflows `root`): must return finite RBM, not NaN.
+    let spec_overflow = BipolarSpec {
+        base_resistance: [ohm(100.), ohm(5.)],
+        crowding: ampere(1e-305),
+        saturation: ampere(1e-12),
+        gain: [number(100.), number(1.)],
+        ..real()
+    };
+    let model_ovf = Bipolar::new(&spec_overflow, kelvin(27.)).unwrap();
+    let pt_ovf = model_ovf
+        .at(volt(0.9), volt(0.))
+        .expect("extreme |I_B|/IRB > 1e307 must remain finite");
+    assert!(
+        (pt_ovf.base_resistance.into_base() - 5.0).abs() < 1e-12,
+        "expected RBM=5.0 at overflow crowding ratio, got {}",
+        pt_ovf.base_resistance.into_base()
+    );
+    assert!(model_ovf.at(volt(f64::NAN), volt(0.)).is_none());
+
+    // R14-4b: Bipolar::charge with XTF > 0, ITF = 0 and tiny positive vbe = 1e-315 V must not
+    // evaluate 0.0 / (0.0 + 0.0) = NaN.
+    let spec_q = BipolarSpec {
+        transit: [second(1e-9), second(0.)],
+        transit_growth: number(10.0),
+        transit_current: ampere(0.0),
+        transit_voltage: volt(10.0),
+        ..BipolarSpec::default()
+    };
+    let model_q = Bipolar::new(&spec_q, kelvin(27.)).unwrap();
+    let ch = model_q.charge(volt(1e-315), volt(0.));
+    assert!(
+        ch.is_some(),
+        "R14-4b: Bipolar::charge must succeed at vbe=1e-315 V when XTF > 0 and ITF = 0"
+    );
+}
