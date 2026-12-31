@@ -1,0 +1,194 @@
+name: Electra PR Gate
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      candidate_sha: ${{ steps.plan.outputs.candidate_sha }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      plan_json: ${{ steps.plan.outputs.plan_json }}
+      packages: ${{ steps.plan.outputs.packages }}
+      native_schematic: ${{ steps.plan.outputs.native_schematic }}
+      ac_tree_qualification: ${{ steps.plan.outputs.ac_tree_qualification }}
+      board_replay: ${{ steps.plan.outputs.board_replay }}
+      mechanical_preview: ${{ steps.plan.outputs.mechanical_preview }}
+      eunomia_provider_replay: ${{ steps.plan.outputs.eunomia_provider_replay }}
+      resource_allocations: ${{ steps.plan.outputs.resource_allocations }}
+      tyche_replay: ${{ steps.plan.outputs.tyche_replay }}
+      windows_resources: ${{ steps.plan.outputs.windows_resources }}
+      released_consumers: ${{ steps.plan.outputs.released_consumers }}
+      workflow_lint: ${{ steps.plan.outputs.workflow_lint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Self-test CI gate planner and verdict logic
+        run: python3 -B -m unittest -v scripts/tests/test_ci_gate.py
+      - name: Plan merge-candidate scope
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CANDIDATE_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          args=(
+            --repo .
+            --event-name "$EVENT_NAME"
+            --candidate "$CANDIDATE_SHA"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--pr-base "$PR_BASE_SHA" --pr-head "$PR_HEAD_SHA")
+          elif [ "$EVENT_NAME" = "merge_group" ]; then
+            args+=(--base "$MERGE_GROUP_BASE_SHA")
+          fi
+          python3 -B scripts/ci_gate.py plan "${args[@]}"
+
+  identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: "1.97.0"
+      - name: Ensure system YAML support
+        run: /usr/bin/python3 -I -c 'import yaml' || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+      - uses: ryancinsight/atlas/.github/actions/crates-identity@8988f551488baa58640364731a9f7d11fcd334b4
+        with:
+          automatic: "true"
+          require-explicit: "true"
+
+  packages:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.packages == 'true' }}
+    uses: ./.github/workflows/workspace-packages.yml
+    permissions:
+      contents: read
+
+  native-schematic:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.native_schematic == 'true' }}
+    uses: ./.github/workflows/native-schematic.yml
+    permissions:
+      contents: read
+
+  ac-tree-qualification:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.ac_tree_qualification == 'true' }}
+    uses: ./.github/workflows/ac-tree-qualification.yml
+    with:
+      base_revision: ${{ needs.scope.outputs.base_sha }}
+    permissions:
+      contents: read
+
+  board-replay:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.board_replay == 'true' }}
+    uses: ./.github/workflows/board-replay.yml
+    permissions:
+      contents: read
+
+  mechanical-preview:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.mechanical_preview == 'true' }}
+    uses: ./.github/workflows/mechanical-preview.yml
+    permissions:
+      contents: read
+
+  eunomia-provider-replay:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.eunomia_provider_replay == 'true' }}
+    uses: ./.github/workflows/eunomia-provider-replay.yml
+    permissions:
+      contents: read
+
+  resource-allocations:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.resource_allocations == 'true' }}
+    uses: ./.github/workflows/resource-allocations.yml
+    permissions:
+      contents: read
+
+  tyche-replay:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.tyche_replay == 'true' }}
+    uses: ./.github/workflows/tyche-replay.yml
+    with:
+      base_revision: ${{ needs.scope.outputs.base_sha }}
+    permissions:
+      contents: read
+
+  windows-resources:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.windows_resources == 'true' }}
+    uses: ./.github/workflows/windows-resources.yml
+    permissions:
+      contents: read
+
+  released-consumers:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.released_consumers == 'true' }}
+    uses: ./.github/workflows/released-consumers.yml
+    permissions:
+      contents: read
+
+  workflow-lint:
+    needs: [scope]
+    if: ${{ needs.scope.outputs.workflow_lint == 'true' }}
+    uses: ryancinsight/atlas/.github/workflows/workflow-lint.yml@2a511fe8742604898423ed2e1c823eef88a36542
+    permissions:
+      contents: read
+
+  pr-gate:
+    if: always()
+    needs:
+      - scope
+      - identity
+      - packages
+      - native-schematic
+      - ac-tree-qualification
+      - board-replay
+      - mechanical-preview
+      - eunomia-provider-replay
+      - resource-allocations
+      - tyche-replay
+      - windows-resources
+      - released-consumers
+      - workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Evaluate aggregate PR gate verdict
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          PLAN_JSON: ${{ needs.scope.outputs.plan_json }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci_gate.py verdict \
+            --scope-result "$SCOPE_RESULT" \
+            --plan-json "$PLAN_JSON" \
+            --needs-json "$NEEDS_JSON" \
+            --summary-file "$GITHUB_STEP_SUMMARY"

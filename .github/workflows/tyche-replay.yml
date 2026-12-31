@@ -1,17 +1,25 @@
 name: Seeded Tyche replay
 on:
-  pull_request:
-    paths:
-      - Cargo.lock
-      - .github/workflows/tyche-replay.yml
-      - .github/tyche/**
-      - crates/electra-circuit/src/analysis/stats.rs
+  workflow_call:
+    inputs:
+      base_revision:
+        description: Exact base commit SHA to compare against (defaults to HEAD^1 on a 2-parent merge commit)
+        required: false
+        default: ''
+        type: string
+  workflow_dispatch:
+    inputs:
+      base_revision:
+        description: Exact base commit SHA to compare against (defaults to HEAD^1 on a 2-parent merge commit)
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  replay:
+  tyche-replay:
     strategy:
       fail-fast: false
       matrix:
@@ -22,12 +30,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: baseline
-          persist-credentials: false
+      - name: Verify merge candidate and create baseline checkout
+        shell: bash
+        env:
+          CANDIDATE_REVISION: ${{ github.sha }}
+          REQUESTED_BASE_REVISION: ${{ inputs.base_revision }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          candidate_sha=$(git -C candidate rev-parse --verify HEAD)
+          test "$candidate_sha" = "$CANDIDATE_REVISION"
+          read -r -a parent_list <<< "$(git -C candidate rev-list --parents -n 1 HEAD)"
+          if [ -n "$REQUESTED_BASE_REVISION" ]; then
+            base_sha=$(git -C candidate rev-parse --verify --end-of-options "${REQUESTED_BASE_REVISION}^{commit}")
+            git -C candidate merge-base --is-ancestor "$base_sha" HEAD
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              if [ "${#parent_list[@]}" -ne 3 ] || [ "${parent_list[1]}" != "$base_sha" ]; then
+                echo "pull_request candidate must be a 2-parent merge commit whose first parent is $base_sha" >&2
+                exit 1
+              fi
+            fi
+          elif [ "${#parent_list[@]}" -eq 3 ]; then
+            base_sha="${parent_list[1]}"
+          else
+            echo "Cannot derive baseline revision: HEAD is not a 2-parent merge commit and base_revision input is empty" >&2
+            exit 1
+          fi
+          git -C candidate worktree add --detach ../baseline "$base_sha"
+          test "$(git -C baseline rev-parse --verify HEAD)" = "$base_sha"
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: '1.97.0'

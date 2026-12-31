@@ -1,15 +1,20 @@
 name: AC tree stability and resource qualification
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/ac-tree-qualification.yml'
-      - 'integrations/leto-direct/**'
-      - 'crates/electra-ac/**'
-      - 'crates/electra-circuit/**'
-      - 'scripts/allocation_resource.py'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+  workflow_call:
+    inputs:
+      base_revision:
+        description: Exact base commit SHA to compare against (defaults to HEAD^1 on a 2-parent merge commit)
+        required: false
+        default: ''
+        type: string
+  workflow_dispatch:
+    inputs:
+      base_revision:
+        description: Exact base commit SHA to compare against (defaults to HEAD^1 on a 2-parent merge commit)
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -19,26 +24,43 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      BASE_REVISION: ${{ github.event.pull_request.base.sha }}
-      CANDIDATE_REVISION: ${{ github.event.pull_request.head.sha }}
+      REQUESTED_BASE_REVISION: ${{ inputs.base_revision }}
+      CANDIDATE_REVISION: ${{ github.sha }}
+      EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Prepare identical measurement environment
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_REVISION"
-          git worktree add --detach "$RUNNER_TEMP/electra-base" "$BASE_REVISION"
-          test "$(git -C "$RUNNER_TEMP/electra-base" rev-parse HEAD)" = "$BASE_REVISION"
+          candidate_sha=$(git rev-parse --verify HEAD)
+          test "$candidate_sha" = "$CANDIDATE_REVISION"
+          read -r -a parent_list <<< "$(git rev-list --parents -n 1 HEAD)"
+          if [ -n "$REQUESTED_BASE_REVISION" ]; then
+            base_sha=$(git rev-parse --verify --end-of-options "${REQUESTED_BASE_REVISION}^{commit}")
+            git merge-base --is-ancestor "$base_sha" HEAD
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              if [ "${#parent_list[@]}" -ne 3 ] || [ "${parent_list[1]}" != "$base_sha" ]; then
+                echo "pull_request candidate must be a 2-parent merge commit whose first parent is $base_sha" >&2
+                exit 1
+              fi
+            fi
+          elif [ "${#parent_list[@]}" -eq 3 ]; then
+            base_sha="${parent_list[1]}"
+          else
+            echo "Cannot derive base revision: HEAD is not a 2-parent merge commit and base_revision input is empty" >&2
+            exit 1
+          fi
+          git worktree add --detach "$RUNNER_TEMP/electra-base" "$base_sha"
+          test "$(git -C "$RUNNER_TEMP/electra-base" rev-parse HEAD)" = "$base_sha"
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends valgrind python3-numpy python3-scipy
           mkdir -p "$RUNNER_TEMP/ac-tree-evidence"
           {
-            printf 'base=%s\ncandidate=%s\n' "$BASE_REVISION" "$CANDIDATE_REVISION"
+            printf 'base=%s\ncandidate=%s\n' "$base_sha" "$candidate_sha"
             uname -a
             lscpu
             rustc +1.97.0 -Vv

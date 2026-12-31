@@ -2,15 +2,7 @@ name: Resource allocation evidence
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/resource-allocations.yml'
-      - 'scripts/measure-resource-budgets.py'
-      - 'scripts/allocation_resource.py'
-      - 'scripts/process_resource.py'
-      - 'scripts/tests/test_process_resource.py'
-      - 'scripts/tests/test_resource_allocations.py'
-      - 'scripts/tests/test_resource_workloads.py'
+  workflow_call:
 
 permissions:
   contents: read
@@ -33,6 +25,7 @@ jobs:
             build-essential ca-certificates curl git kicad python3 valgrind
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain 1.97.0
+          # shellcheck source=/dev/null
           . "$HOME/.cargo/env"
           curl -fsSL --retry 2 https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.143/cargo-nextest-0.9.143-x86_64-unknown-linux-musl.tar.gz -o /tmp/nextest.tar.gz
           echo "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389  /tmp/nextest.tar.gz" | sha256sum --check
@@ -43,6 +36,7 @@ jobs:
 
       - name: Record the allocation host
         run: |
+          # shellcheck source=/dev/null
           . "$HOME/.cargo/env"
           {
             uname -a
@@ -64,6 +58,7 @@ jobs:
 
       - name: Build the release workloads
         run: |
+          # shellcheck source=/dev/null
           . "$HOME/.cargo/env"
           python3 scripts/measure-resource-budgets.py prepare \
             --target-dir "$GITHUB_WORKSPACE/target" \
@@ -73,6 +68,7 @@ jobs:
 
       - name: Measure warmed native capacities
         run: |
+          # shellcheck source=/dev/null
           . "$HOME/.cargo/env"
           python3 scripts/measure-resource-budgets.py sample \
             --manifest "$RUNNER_TEMP/electra-resource-manifest.json" \
@@ -89,6 +85,7 @@ jobs:
 
       - name: Count allocation traffic
         run: |
+          # shellcheck source=/dev/null
           . "$HOME/.cargo/env"
           python3 scripts/measure-resource-budgets.py allocations \
             --manifest "$RUNNER_TEMP/electra-resource-manifest.json" \

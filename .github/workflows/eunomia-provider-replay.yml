@@ -8,9 +8,13 @@ on:
         required: true
         default: 5187ff037fb990405fd8b5cedfda6cd5f01f1986
         type: string
-  pull_request:
-    paths:
-      - '.github/workflows/eunomia-provider-replay.yml'
+  workflow_call:
+    inputs:
+      candidate:
+        description: Full Eunomia candidate commit with the Electra-compatible version
+        required: false
+        default: 5187ff037fb990405fd8b5cedfda6cd5f01f1986
+        type: string
 
 permissions:
   contents: read

@@ -1,15 +1,7 @@
 name: Mechanical assembly readback
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'crates/electra-board/src/bin/electra-step.rs'
-      - 'integrations/kicad-board/mechanical/**'
-      - 'integrations/metis-probe/src/mechanical*'
-      - 'integrations/metis-probe/src/mechanical/**'
-      - 'integrations/metis-probe/src/bin/electra-mechanical.rs'
-      - 'integrations/metis-probe/Cargo.*'
-      - '.github/workflows/mechanical-preview.yml'
+  workflow_call:
 permissions:
   contents: read
 jobs:
