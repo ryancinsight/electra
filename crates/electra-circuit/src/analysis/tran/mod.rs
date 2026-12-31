@@ -17,8 +17,9 @@ mod ties;
 pub(crate) use drive::Intervals;
 pub(crate) use measure::parse_meas_tran;
 pub use measure::{
-    CrossingEdge, CrossingSpec, MeasureDim, MeasureError, MeasureKind, MeasureValue, MeasuredValue,
-    TranMeasure, TranSignal,
+    CrossingEdge, CrossingSpec, DeadTimeMeasurement, DutyCycle, MeasureDim, MeasureError,
+    MeasureKind, MeasureValue, MeasuredValue, PropagationDelay, SettlingMeasurement,
+    SetupHoldMeasurement, TranMeasure, TranSignal,
 };
 pub(crate) use solve::Probes;
 pub use solve::{TranError, TranSample, TranStats, Transient};

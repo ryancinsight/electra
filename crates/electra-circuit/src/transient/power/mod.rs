@@ -8,7 +8,10 @@ mod buck;
 mod converter;
 mod rectifier;
 pub use buck::SynchronousBuck;
-pub use converter::{Converter, ConverterError, ConverterPoint, PowerSwitch, Rectifier, Topology};
+pub use converter::{
+    AsymmetricConverterPoint, Converter, ConverterError, ConverterPoint, PowerSwitch, Rectifier,
+    SwitchingEdges, SwitchingLossBreakdown, Topology,
+};
 pub use rectifier::HalfWaveRectifier;
 
 /// Distinct failure classes for a trial step. Callers retain the previous state.

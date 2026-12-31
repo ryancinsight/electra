@@ -357,18 +357,32 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             left -= duration;
         }
         // A switch that closes at the start of the run has no past.
-        let unknown = [f64::INFINITY, 0.];
         let voltage = match (&edge.seen, &later) {
             (Some(before), _) => before.last,
             (None, Some(later)) => later.first,
-            (None, None) => f64::INFINITY,
+            (None, None) => {
+                if interrupted {
+                    f64::INFINITY
+                } else {
+                    0.
+                }
+            }
         };
-        let range = later.map_or(unknown, |s| s.range);
-        let mut range = edge.seen.map_or(range, |s| s.joined(range));
+        let mut range = match (&edge.seen, &later) {
+            (Some(before), Some(later)) => before.joined(later.range),
+            (Some(before), None) => before.range,
+            (None, Some(later)) => later.range,
+            (None, None) => [0., 0.],
+        };
         if interrupted {
             range[1] = f64::INFINITY;
         }
-        let [low, high] = [range[0].min(voltage), range[1].max(voltage)];
+        let low = if voltage.is_finite() {
+            range[0].min(voltage)
+        } else {
+            range[0]
+        };
+        let high = range[1].max(voltage);
         Ok(Closing {
             switch: edge.switch,
             at: edge.at,

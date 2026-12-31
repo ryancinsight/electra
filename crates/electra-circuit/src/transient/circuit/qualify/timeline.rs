@@ -2,6 +2,7 @@
 use super::{
     super::{CircuitError, Switch},
     Short,
+    switching_time::DriverTiming,
 };
 use crate::transient::{ModeError, Time};
 
@@ -30,6 +31,58 @@ pub struct GateDriver {
     pub mismatch: Time,
     /// Shortest pulse that passes. A shorter one can be lost.
     pub pulse: Time,
+}
+
+impl GateDriver {
+    /// Construct and validate a [`GateDriver`] requiring finite non-negative `mismatch` and `pulse`.
+    pub fn new(mismatch: Time, pulse: Time) -> Result<Self, CircuitError> {
+        let driver = Self { mismatch, pulse };
+        if driver.is_valid() {
+            Ok(driver)
+        } else {
+            Err(INTERVAL)
+        }
+    }
+
+    /// True when both `mismatch` and `pulse` are finite and non-negative.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let (m, p) = (self.mismatch.into_base(), self.pulse.into_base());
+        m.is_finite() && m >= 0. && p.is_finite() && p >= 0.
+    }
+}
+
+/// Per-switch lead-time pre-compensation advancing turn-on and turn-off commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeCompensation {
+    /// Amount by which to advance the turn-on command (`on' = on - advance_on`).
+    pub advance_on: Time,
+    /// Amount by which to advance the turn-off command (`off' = off - advance_off`).
+    pub advance_off: Time,
+}
+
+/// Signed shift mapping commanded switch windows `[on, off]` to worst-case effective
+/// conduction intervals `[on + on_shift, off + off_shift]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeWindowShift {
+    /// Shift applied to the turn-on edge (negative expands earlier, positive delays later).
+    pub on_shift: Time,
+    /// Shift applied to the turn-off edge (positive expands later, negative ends earlier).
+    pub off_shift: Time,
+}
+
+/// Asymmetric worst-case shoot-through margin for one short-circuit switch set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsymmetricGap {
+    /// The set, from [`SwitchedNetlist::shorts`].
+    pub short: Short,
+    /// Instant at which the shifted conduction envelopes come closest (or overlap most).
+    pub at: Time,
+    /// Nominal gap between commanded windows before applying edge shifts.
+    pub nominal_gap: Time,
+    /// Effective gap after applying per-switch [`EdgeWindowShift`] bounds.
+    /// Zero or negative indicates shoot-through overlap.
+    pub effective_gap: Time,
 }
 
 /// Change of one gate.
@@ -198,6 +251,81 @@ impl Timeline {
         self.cycle.is_some()
     }
 
+    /// Period of a periodic pattern, or `None` for a single-shot pattern.
+    #[must_use]
+    pub fn period(&self) -> Option<Time> {
+        self.cycle.map(|(period, _)| period)
+    }
+
+    /// Repetition count of a periodic pattern, or `None` for a single-shot pattern.
+    #[must_use]
+    pub fn repetitions(&self) -> Option<u32> {
+        self.cycle.map(|(_, count)| count)
+    }
+
+    /// Relative switching-frequency drift `|f_quantized - f_nominal| / f_nominal` introduced
+    /// when [`Self::rounded`] rounds a periodic pattern's period onto multiples of `step`.
+    ///
+    /// Returns `Ok(None)` for a single-shot pattern, or `Err` if `step` is invalid or rounds the
+    /// period to zero.
+    pub fn rounded_period_drift(&self, step: Time) -> Result<Option<f64>, CircuitError> {
+        let step_s = step.into_base();
+        if !(step_s.is_finite() && step_s > 0.) {
+            return Err(INTERVAL);
+        }
+        let Some((period, _)) = self.cycle else {
+            return Ok(None);
+        };
+        let p = period.into_base();
+        let p_q = (p / step_s).round() * step_s;
+        if !(p_q.is_finite() && p_q > 0.) {
+            return Err(INTERVAL);
+        }
+        Ok(Some(((p - p_q) / p_q).abs()))
+    }
+
+    /// Pre-compensate every non-always-on switch window by advancing its turn-on and turn-off
+    /// edges according to `compensation(switch)`: `[on - advance_on, off - advance_off]`.
+    pub fn precompensated(
+        &self,
+        compensation: impl Fn(Switch) -> EdgeCompensation,
+    ) -> Result<Self, CircuitError> {
+        self.precompensated_shifted(compensation, Time::default())
+    }
+
+    /// Pre-compensate every non-always-on switch window and apply an additional `global_shift`
+    /// (for example to keep all commanded edges of a single-shot pattern non-negative).
+    pub fn precompensated_shifted(
+        &self,
+        compensation: impl Fn(Switch) -> EdgeCompensation,
+        global_shift: Time,
+    ) -> Result<Self, CircuitError> {
+        let shift = global_shift.into_base();
+        if !shift.is_finite() {
+            return Err(INTERVAL);
+        }
+        let mut windows = Vec::with_capacity(self.windows.len());
+        for w in &self.windows {
+            if self.whole(w) {
+                windows.push(*w);
+                continue;
+            }
+            let comp = compensation(w.switch);
+            let adv_on = comp.advance_on.into_base();
+            let adv_off = comp.advance_off.into_base();
+            if !(adv_on.is_finite() && adv_off.is_finite()) {
+                return Err(INTERVAL);
+            }
+            let on = Time::from_base(w.on.into_base() - adv_on + shift);
+            let off = Time::from_base(w.off.into_base() - adv_off + shift);
+            windows.push(Window { on, off, ..*w });
+        }
+        match self.cycle {
+            Some((period, count)) => Self::periodic(&windows, period, count),
+            None => Self::new(&windows),
+        }
+    }
+
     /// Last edge of a pattern that runs once, or the end of the last period.
     #[must_use]
     pub fn end(&self) -> Time {
@@ -264,8 +392,18 @@ impl Timeline {
     /// Every edge can move by half of the mismatch either way. The gap of a set is the
     /// least mismatch with which all of its windows meet at some instant. Two switches
     /// that change over with a dead time have that dead time as their gap.
+    ///
+    /// Non-finite (`NaN`) mismatch is treated conservatively as `+∞` and negative mismatch
+    /// is clamped to `0` so shoot-through (`gap <= 0`) can never be hidden. Use
+    /// [`Self::tight_checked`] to reject invalid [`GateDriver`] values explicitly.
     #[must_use]
     pub fn tight(&self, shorts: &[Short], driver: &GateDriver) -> Vec<Gap> {
+        let m = driver.mismatch.into_base();
+        let threshold = if m.is_nan() {
+            Time::from_base(f64::INFINITY)
+        } else {
+            Time::from_base(m.max(0.))
+        };
         let mut list: Vec<Gap> = shorts
             .iter()
             .filter_map(|short| {
@@ -278,11 +416,145 @@ impl Timeline {
                 }
                 let (gap, at) = self.gap(&short.closed)?;
                 let short = short.clone();
-                (gap <= driver.mismatch).then_some(Gap { short, at, gap })
+                (gap <= threshold).then_some(Gap { short, at, gap })
             })
             .collect();
         list.sort_by(|a, b| a.gap.into_base().total_cmp(&b.gap.into_base()));
         list
+    }
+
+    /// Checked version of [`Self::tight`] that rejects invalid (negative or non-finite)
+    /// [`GateDriver`] parameters.
+    pub fn tight_checked(
+        &self,
+        shorts: &[Short],
+        driver: &GateDriver,
+    ) -> Result<Vec<Gap>, CircuitError> {
+        if !driver.is_valid() {
+            return Err(INTERVAL);
+        }
+        Ok(self.tight(shorts, driver))
+    }
+
+    /// Sets of switches whose worst-case asymmetric conduction envelopes (`[on + on_shift,
+    /// off + off_shift]`) overlap (`effective_gap <= 0`), tightest first.
+    pub fn tight_asymmetric(
+        &self,
+        shorts: &[Short],
+        shift: impl Fn(Switch) -> EdgeWindowShift,
+    ) -> Result<Vec<AsymmetricGap>, CircuitError> {
+        self.tight_asymmetric_within(shorts, shift, Time::default())
+    }
+
+    /// Sets of switches whose worst-case asymmetric conduction envelopes come within
+    /// `min_margin` (`effective_gap <= min_margin`), tightest first.
+    pub fn tight_asymmetric_within(
+        &self,
+        shorts: &[Short],
+        shift: impl Fn(Switch) -> EdgeWindowShift,
+        min_margin: Time,
+    ) -> Result<Vec<AsymmetricGap>, CircuitError> {
+        let margin = min_margin.into_base();
+        if !(margin.is_finite() && margin >= 0.) {
+            return Err(INTERVAL);
+        }
+        let mut list = Vec::new();
+        for short in shorts {
+            if short.closed.is_empty() {
+                list.push(AsymmetricGap {
+                    short: short.clone(),
+                    at: Time::default(),
+                    nominal_gap: Time::from_base(f64::NEG_INFINITY),
+                    effective_gap: Time::from_base(f64::NEG_INFINITY),
+                });
+                continue;
+            }
+            let Some((effective_gap, at)) = self.shifted_gap(&short.closed, &shift)? else {
+                continue;
+            };
+            if effective_gap <= min_margin {
+                let nominal_gap = self.gap(&short.closed).map_or(effective_gap, |(g, _)| g);
+                list.push(AsymmetricGap {
+                    short: short.clone(),
+                    at,
+                    nominal_gap,
+                    effective_gap,
+                });
+            }
+        }
+        list.sort_by(|a, b| {
+            a.effective_gap
+                .into_base()
+                .total_cmp(&b.effective_gap.into_base())
+        });
+        Ok(list)
+    }
+
+    /// Effective gap between switches after applying per-switch [`EdgeWindowShift`] bounds.
+    fn shifted_gap(
+        &self,
+        switches: &[Switch],
+        shift: &impl Fn(Switch) -> EdgeWindowShift,
+    ) -> Result<Option<(Time, Time)>, CircuitError> {
+        if switches.is_empty() {
+            return Ok(None);
+        }
+        let turns = if self.cycle.is_some() { -1..=1 } else { 0..=0 };
+        let period = self.cycle.map(|(p, _)| p.into_base());
+        let mut sets: Vec<Vec<[f64; 2]>> = Vec::with_capacity(switches.len());
+        for s in switches {
+            let sh = shift(*s);
+            let (on_sh, off_sh) = (sh.on_shift.into_base(), sh.off_shift.into_base());
+            if !(on_sh.is_finite() && off_sh.is_finite()) {
+                return Err(INTERVAL);
+            }
+            let mut has_window = false;
+            let mut always_on = false;
+            let mut intervals = Vec::new();
+            for w in self.windows.iter().filter(|w| w.switch == *s) {
+                has_window = true;
+                if self.whole(w) {
+                    always_on = true;
+                    break;
+                }
+                let shifted_dur = (w.off.into_base() + off_sh) - (w.on.into_base() + on_sh);
+                if period.is_some_and(|p| shifted_dur >= p) {
+                    always_on = true;
+                    break;
+                }
+                for k in turns.clone() {
+                    let img = self.image(w, k);
+                    intervals.push([img.on.into_base() + on_sh, img.off.into_base() + off_sh]);
+                }
+            }
+            if !has_window {
+                return Ok(None);
+            }
+            if !always_on {
+                sets.push(intervals);
+            }
+        }
+        if sets.is_empty() {
+            return Ok(Some((Time::from_base(f64::NEG_INFINITY), Time::default())));
+        }
+        let away = |set: &Vec<[f64; 2]>, t: f64| {
+            let distance = |[on, off]: &[f64; 2]| (on - t).max(t - off);
+            set.iter().map(distance).fold(f64::INFINITY, f64::min)
+        };
+        let worst = |t: f64| sets.iter().map(|s| away(s, t)).fold(f64::MIN, f64::max);
+        let ons = || sets.iter().flatten().map(|w| w[0]);
+        let offs = || sets.iter().flatten().map(|w| w[1]);
+        let middles = ons().flat_map(|a| offs().map(move |b| 0.5 * (a + b)));
+        let (first, last) = match self.cycle {
+            Some((period, _)) => (0., period.into_base()),
+            None => (f64::MIN, f64::MAX),
+        };
+        Ok(middles
+            .filter(|t| (first..=last).contains(t))
+            .map(|t| (worst(t), t))
+            .filter(|(gap, _)| gap.is_finite())
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(gap, t)| (Time::from_base(2. * gap), Time::from_base(t))))
     }
 
     /// Whether a periodic window keeps its switch on continuously for the whole period,
@@ -353,9 +625,17 @@ impl Timeline {
 
     /// Pulses and pauses of one gate that the driver can lose: shorter than its shortest
     /// pulse once the mismatch has taken its part. The flag tells a pulse from a pause.
+    ///
+    /// Non-finite (`NaN`) parameters are treated conservatively as `+∞` and negative parameters
+    /// are clamped to `0`. Use [`Self::brief_checked`] to reject invalid [`GateDriver`] values.
     #[must_use]
     pub fn brief(&self, driver: &GateDriver) -> Vec<(Window, bool)> {
-        let limit = driver.pulse + driver.mismatch;
+        let (p, m) = (driver.pulse.into_base(), driver.mismatch.into_base());
+        let limit = if p.is_nan() || m.is_nan() {
+            Time::from_base(f64::INFINITY)
+        } else {
+            Time::from_base(p.max(0.) + m.max(0.))
+        };
         let period = self.cycle.map(|c| c.0);
         let mut list = Vec::new();
         for own in self.windows.chunk_by(|a, b| a.switch == b.switch) {
@@ -383,6 +663,53 @@ impl Timeline {
             }
         }
         list
+    }
+
+    /// Checked version of [`Self::brief`] that rejects invalid (negative or non-finite)
+    /// [`GateDriver`] parameters.
+    pub fn brief_checked(&self, driver: &GateDriver) -> Result<Vec<(Window, bool)>, CircuitError> {
+        if !driver.is_valid() {
+            return Err(INTERVAL);
+        }
+        Ok(self.brief(driver))
+    }
+
+    /// Asymmetric pulse and pause check using directional [`DriverTiming::on_pulse_shrinkage`]
+    /// for high pulses and [`DriverTiming::off_pause_shrinkage`] for low pauses.
+    pub fn brief_asymmetric(
+        &self,
+        timing: impl Fn(Switch) -> DriverTiming,
+    ) -> Result<Vec<(Window, bool)>, CircuitError> {
+        let period = self.cycle.map(|c| c.0);
+        let mut list = Vec::new();
+        for own in self.windows.chunk_by(|a, b| a.switch == b.switch) {
+            let drv = timing(own[0].switch);
+            drv.validate()?;
+            let on_limit = drv.min_pulse + drv.on_pulse_shrinkage();
+            let off_limit = drv.min_pulse + drv.off_pause_shrinkage();
+            for (k, w) in own.iter().enumerate() {
+                if self.whole(w) {
+                    continue;
+                }
+                if w.off - w.on < on_limit {
+                    list.push((*w, true));
+                }
+                let next = match (own.get(k + 1), period) {
+                    (Some(next), _) => next.on,
+                    (None, Some(period)) => own[0].on + period,
+                    (None, None) => continue,
+                };
+                let pause = Window {
+                    on: w.off,
+                    off: next,
+                    ..*w
+                };
+                if pause.off > pause.on && pause.off - pause.on < off_limit {
+                    list.push((pause, false));
+                }
+            }
+        }
+        Ok(list)
     }
 }
 
