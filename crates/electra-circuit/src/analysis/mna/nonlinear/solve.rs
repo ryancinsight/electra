@@ -1494,11 +1494,22 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         let [mut hold, most, least] = HOLDS;
         self.saved.clone_from(&self.before);
         self.now.clone_from(&self.saved);
+        // The slow return after a lost step and the reserve of iterations serve the many wells of
+        // periodic sources. Other circuits, such as chains of saturating switches, need their
+        // iterations to get back to a small conductance. A source of time alone has no wells.
+        let sources = &self.net.behaviorals;
+        let folds = sources
+            .iter()
+            .any(|b| b.expr.has_periodic() && !b.controls.is_empty());
         let mut ever_succeeded = false;
         let mut backed_off = false;
         let mut cooldown: u8 = 0;
         let mut backoff_streak: u8 = 0;
-        let reserve = self.limits.max_iterations / 4;
+        let reserve = if folds {
+            self.limits.max_iterations / 4
+        } else {
+            0
+        };
         while hold > least {
             if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
                 return Err(Stop::Lost(None));
@@ -1547,7 +1558,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 }
                 Err(Stop::Lost(error)) => {
                     self.now.clone_from(&self.saved);
-                    if ever_succeeded {
+                    if folds && ever_succeeded {
                         backed_off = true;
                         backoff_streak = backoff_streak.saturating_add(1);
                         cooldown = 8u8.saturating_mul(1u8 << backoff_streak.min(4));
