@@ -383,6 +383,23 @@ pub(crate) fn solve_complex(
     if size == 0 {
         return Ok(());
     }
+    let mut row_scale = vec![0.0_f64; size];
+    for (row, scale) in row_scale.iter_mut().enumerate() {
+        let mut max_sqr = 0.0_f64;
+        for col in 0..size {
+            let ns = m[row * width + col].norm_sqr();
+            if !ns.is_finite() {
+                return Err(ArrayError::Singular);
+            }
+            if ns > max_sqr {
+                max_sqr = ns;
+            }
+        }
+        if max_sqr == 0.0 {
+            return Err(ArrayError::Singular);
+        }
+        *scale = max_sqr;
+    }
     let mut pivot_row = vec![Complex64::new(0.0, 0.0); width];
     for column in 0..size {
         let pivot = (column..size)
@@ -393,10 +410,11 @@ pub(crate) fn solve_complex(
             .ok_or(ArrayError::Singular)?;
         let value = m[pivot * width + column];
         let norm = value.norm_sqr();
-        if !(norm.is_finite() && norm > 1e-60) {
+        if !(norm.is_finite() && norm > 0.0 && norm > row_scale[pivot] * 1e-28) {
             return Err(ArrayError::Singular);
         }
         if pivot != column {
+            row_scale.swap(pivot, column);
             for j in column..width {
                 m.swap(pivot * width + j, column * width + j);
             }
