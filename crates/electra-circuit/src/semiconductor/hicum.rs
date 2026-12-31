@@ -1233,8 +1233,9 @@ impl CompactModelPlugin for HicumL2 {
 /// Smooth `C^∞` HICUM/L2 depletion charge with high-forward ratio cap `a_j` and optional
 /// collector/substrate punch-through clamp `v_pt`.
 ///
-/// Applies the lower punch-through clamp BEFORE the forward upper clamp (with `v_f <= 0.95 * v_d`)
-/// so `1 - v_j / v_d > 0.05` holds for all real `v`, guaranteeing finiteness across all biases.
+/// Applies the lower punch-through clamp BEFORE the forward upper clamp (with `v_f <= (1 - 1e-6) * v_d`
+/// smoothly enforced) so `1 - v_j / v_d > 1e-6` holds for all real `v`, guaranteeing finiteness and
+/// `C^∞` derivatives across all biases and temperatures.
 fn hicum_depletion(
     v: Dual6,
     cj0: Dual6,
@@ -1250,13 +1251,9 @@ fn hicum_depletion(
     if z == 0.0 {
         return v * cj0;
     }
-    let vf_fac_raw = Dual6::constant(1.0) - (aj.ln() * (-1.0 / z)).exp_clamped(20.0);
-    let vf_fac = if vf_fac_raw.v < 0.95 {
-        vf_fac_raw
-    } else {
-        Dual6::constant(0.95)
-    };
-    let vf = vd * vf_fac;
+    let inv_aj_pow = (aj.ln() * (-1.0 / z)).exp_clamped(20.0);
+    let vf_margin = Dual6::constant(1.0e-6) + (inv_aj_pow - 1.0e-6).smooth_pos(1.0e-7);
+    let vf = vd * (Dual6::constant(1.0) - vf_margin);
 
     // 1. Optional punch-through lower clamp FIRST: v_lo >= -vpt.
     let (v_lo, q_pt) = if vpt > 0.0 && vpt < 1.0e5 {
@@ -1269,9 +1266,9 @@ fn hicum_depletion(
         (v, Dual6::constant(0.0))
     };
 
-    // 2. Smooth forward upper clamp SECOND (HICUM/L2 QJMODF): v_j < vf <= 0.95 * vd ALWAYS.
+    // 2. Smooth forward upper clamp SECOND (HICUM/L2 QJMODF): v_j < vf <= (1 - 1e-6) * vd ALWAYS.
     let dx = (vf - v_lo) / vt;
-    let vj = vf - vt * ((dx + (dx * dx + 1.921_812).sqrt()) * 0.5);
+    let vj = vf - vt * dx.smooth_pos(1.921_812_f64.sqrt());
     let one_z = 1.0 - z;
     let s = Dual6::constant(1.0) - vj / vd;
     let q_dep = if one_z.abs() > 1e-9 {

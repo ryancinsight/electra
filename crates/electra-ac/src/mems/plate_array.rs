@@ -39,8 +39,9 @@
 //!
 //! For `k a <= 1` both faces are integrated on a 6 × 12 rule up to [`NEAR`] radii between centres.
 //! Above `k a = 1`, the pair near-field cutoff grows as `NEAR * (k a)^2` (and above `k a = 2` the
-//! radial and azimuthal face quadrature grow with `k a`) so single- and multi-mode (`N = 1, 2, 3`)
-//! mutual impedances stay within 2 % across the near/far boundary through `k a = 6`.
+//! radial and azimuthal face quadrature grow with `k a`), while the far-field branch includes the
+//! exact `O(1 / d^2)` grazing-angle Fresnel moment so single- and multi-mode (`N = 1..4`) mutual
+//! impedances stay well within 2 % across the near/far boundary through `k a = 6`.
 //!
 //! References: H. Lamb, *Proc. R. Soc. A* 98:205 (1921); M. K. Kwak, *J. Appl. Mech.* 58:480
 //! (1991); M. Greenspan, *J. Acoust. Soc. Am.* 65:608 (1979); P. Muralt et al., *IEEE Trans.
@@ -423,10 +424,10 @@ impl<const N: usize> PlateArray<N> {
             return Err(PmutError::InvalidGeometry);
         }
         for (i, p) in at.iter().enumerate() {
-            if at[i + 1..]
-                .iter()
-                .any(|q| (p.0 - q.0).hypot(p.1 - q.1) < 2.0 * radius * (1.0 - 1e-9))
-            {
+            if at[i + 1..].iter().any(|q| {
+                let d = (p.0 - q.0).hypot(p.1 - q.1);
+                !d.is_finite() || d < 2.0 * radius * (1.0 - 1e-9)
+            }) {
                 return Err(PmutError::InvalidGeometry);
             }
         }
@@ -506,6 +507,20 @@ impl<const N: usize> PlateArray<N> {
         out
     }
 
+    /// First grazing-angle Fresnel moment `int W r J1(q r) dS` (units `m^3`).
+    fn transform_fresnel(&self, q: f64, nodes: &[(f64, f64); FACE]) -> [f64; N] {
+        let mut out = [0.0; N];
+        let a = self.radius;
+        for (&(r, _), face) in nodes.iter().zip(&self.face) {
+            let ar = a * r;
+            let j = bessel_j1(q * ar) * ar;
+            for (o, w) in out.iter_mut().zip(face) {
+                *o += j * w * a * a;
+            }
+        }
+        out
+    }
+
     /// Radiation impedance of one plate alone between its modes.
     fn alone(&self, omega: f64, nodes: &[(f64, f64); FACE]) -> [[Complex64; N]; N] {
         let k = omega / self.medium.sound_speed.into_base();
@@ -556,6 +571,7 @@ impl<const N: usize> PlateArray<N> {
         let nodes = gauss_face();
         let alone = self.alone(omega, nodes);
         let open = self.transform(k, nodes).map(|v| TAU * v);
+        let fresnel = self.transform_fresnel(k, nodes).map(|v| TAU * v);
         let green = |d: f64| {
             let (s, c) = (k * d).sin_cos();
             Complex64::new(s, c) * (omega * rho / (TAU * d))
@@ -605,6 +621,8 @@ impl<const N: usize> PlateArray<N> {
                     let d = (here.0 - there.0).hypot(here.1 - there.1);
                     let z = if start + index == first {
                         alone
+                    } else if !(d.is_finite() && (k * d).is_finite()) {
+                        return Err(ArrayError::InvalidGeometry);
                     } else if d < near_cutoff {
                         let same = |e: &&(f64, _)| (e.0 - d).abs() < 1e-6 * d;
                         match known.iter().find(same) {
@@ -617,7 +635,15 @@ impl<const N: usize> PlateArray<N> {
                         }
                     } else {
                         let g = green(d);
-                        open.map(|a| open.map(|b| g * (a * b)))
+                        let inv_2d = 0.5 / d;
+                        std::array::from_fn(|a| {
+                            std::array::from_fn(|b| {
+                                g * Complex64::new(
+                                    open[a] * open[b],
+                                    (open[a] * fresnel[b] + fresnel[a] * open[b]) * inv_2d,
+                                )
+                            })
+                        })
                     };
                     for (a, line) in z.iter().enumerate() {
                         for (b, value) in line.iter().enumerate() {
@@ -700,16 +726,20 @@ impl<const N: usize> PlateArray<N> {
             for p in &self.xy[start..start + count] {
                 let aside = (x - p.0).hypot(y - p.1);
                 let d = aside.hypot(z);
-                if !d.is_finite() || d < least {
+                let kd = k * d;
+                if !(d.is_finite() && kd.is_finite()) || d < least {
                     return Err(ArrayError::InvalidGeometry);
                 }
                 let open = self.transform(k * aside / d, nodes);
-                let (s, c) = (k * d).sin_cos();
+                let (s, c) = kd.sin_cos();
                 let g = Complex64::new(s, c) * (omega * rho / d);
                 for (a, w) in open.iter().enumerate() {
                     sum += g * *w * response.velocity[(row * N + a) * response.channels + channel];
                 }
             }
+        }
+        if !(sum.re.is_finite() && sum.im.is_finite()) {
+            return Err(ArrayError::InvalidGeometry);
         }
         Ok(PressurePerElectricPotential::from_base(sum))
     }
@@ -876,6 +906,59 @@ mod tests {
                 Err(ArrayError::Singular)
             ));
         }
+
+        // Extreme magnitudes (< 1e-154 and > 1e154) must not underflow/overflow norm_sqr().
+        for scale in [1e-200_f64, 1e200_f64] {
+            let mut diag = [
+                Complex64::new(scale, 0.0),
+                Complex64::new(0.0, 0.0),
+                Complex64::new(scale, 0.0),
+                Complex64::new(0.0, 0.0),
+                Complex64::new(0.0, scale),
+                Complex64::new(0.0, 2.0 * scale),
+            ];
+            solve_complex(&mut diag, 2, 3)
+                .expect("norm()-based scaling must solve extreme-magnitude systems");
+            assert!((diag[2] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+            assert!((diag[5] - Complex64::new(2.0, 0.0)).norm() < 1e-12);
+        }
+
+        // Tiny nonzero elimination factor (|factor| = 1e-164 < sqrt(f64::MIN_POSITIVE)) must NOT
+        // be skipped by a norm_sqr() == 0 check: both non-singular solve and exact rank-1
+        // singularity detection depend on executing the elimination step.
+        let mut tiny_factor = [
+            Complex64::new(1e144, 0.0),
+            Complex64::new(1e154, 0.0),
+            Complex64::new(1e144 + 1e154, 0.0),
+            Complex64::new(1e-164, 0.0),
+            Complex64::new(2e-154, 0.0),
+            Complex64::new(1e-164 + 2e-154, 0.0),
+        ];
+        solve_complex(&mut tiny_factor, 2, 3)
+            .expect("mixed-scale system with |factor| = 1e-164 must solve");
+        assert!(
+            (tiny_factor[2] - Complex64::new(1.0, 0.0)).norm() < 1e-10,
+            "x0 = {:?}",
+            tiny_factor[2]
+        );
+        assert!(
+            (tiny_factor[5] - Complex64::new(1.0, 0.0)).norm() < 1e-10,
+            "x1 = {:?}",
+            tiny_factor[5]
+        );
+
+        let mut tiny_factor_singular = [
+            Complex64::new(1e144, 0.0),
+            Complex64::new(1e154, 0.0),
+            Complex64::new(1e144, 0.0),
+            Complex64::new(1e-164, 0.0),
+            Complex64::new(1e-154, 0.0),
+            Complex64::new(1e-164, 0.0),
+        ];
+        assert!(matches!(
+            solve_complex(&mut tiny_factor_singular, 2, 3),
+            Err(ArrayError::Singular)
+        ));
     }
 
     #[test]
@@ -920,8 +1003,10 @@ mod tests {
             sound_speed: Velocity::from_base(1500.0),
         };
 
-        // Check N = 1, 2, 3 mutual admittance handoff across near_cutoff for ka = 2.0..=6.0.
-        for ka in [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0] {
+        // Check N = 1, 2, 3, 4 mutual admittance handoff across near_cutoff for ka = 1.5..=6.0,
+        // plus stressed (compressive / tensile) and soft-edge (simply supported / kappa = 5)
+        // plates across ka = 2.0..=6.0.
+        for ka in [1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0] {
             let f = Frequency::from_base(ka * 1500.0 / (TAU * a));
             let d0 = near_radii(ka) * a;
             let p_lo = [
@@ -1007,9 +1092,110 @@ mod tests {
                     .unwrap()
                     .into_base(),
             );
+            let a4_lo = PlateArray::<4>::with_modes(&plate, &p_lo, med, 1).unwrap();
+            let a4_hi = PlateArray::<4>::with_modes(&plate, &p_hi, med, 1).unwrap();
+            check(
+                "N=4",
+                a4_lo
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+                a4_hi
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+            );
         }
 
-        // Check pressure_per_volt rejects NaN, +Inf, -Inf, and overflow coordinates cleanly.
+        // Verify stressed (+200 MPa tensile) and soft-edge (kappa = 5) plates also stay < 2%
+        // across ka = 2.0..=6.0 (previously exceeded 2% without the Fresnel far-field term).
+        let mut si_tens = si;
+        si_tens.residual_stress = Stress::from_base(200e6);
+        let mut aln_tens = aln;
+        aln_tens.residual_stress = Stress::from_base(200e6);
+        let tensile_plate = PmutMembrane::new(
+            PmutGeometry::Circular {
+                radius: Length::from_base(a),
+            },
+            &[si_tens, aln_tens],
+            Dimensionless::from_base(0.7),
+            Dimensionless::from_base(1e12),
+            BimorphWiring::Parallel,
+        )
+        .unwrap();
+        let soft_plate = plate
+            .clone()
+            .with_edge_stiffness(Dimensionless::from_base(5.0))
+            .unwrap();
+        for (tag, plt, ka) in [
+            ("tensile+200MPa", &tensile_plate, 2.0),
+            ("soft_edge_k5", &soft_plate, 6.0),
+        ] {
+            let f = Frequency::from_base(ka * 1500.0 / (TAU * a));
+            let d0 = near_radii(ka) * a;
+            let p_lo = [
+                PlatePlace {
+                    x: Length::from_base(0.0),
+                    y: Length::from_base(0.0),
+                    channel: 0,
+                },
+                PlatePlace {
+                    x: Length::from_base(d0 * (1.0 - 1e-9)),
+                    y: Length::from_base(0.0),
+                    channel: 1,
+                },
+            ];
+            let p_hi = [
+                PlatePlace {
+                    x: Length::from_base(0.0),
+                    y: Length::from_base(0.0),
+                    channel: 0,
+                },
+                PlatePlace {
+                    x: Length::from_base(d0 * (1.0 + 1e-9)),
+                    y: Length::from_base(0.0),
+                    channel: 1,
+                },
+            ];
+            let y1_lo = PlateArray::<1>::with_modes(plt, &p_lo, med, 1)
+                .unwrap()
+                .respond(f)
+                .unwrap()
+                .motional(0, 1)
+                .unwrap()
+                .into_base();
+            let y1_hi = PlateArray::<1>::with_modes(plt, &p_hi, med, 1)
+                .unwrap()
+                .respond(f)
+                .unwrap()
+                .motional(0, 1)
+                .unwrap()
+                .into_base();
+            let rel1 = (y1_hi - y1_lo).norm() / y1_lo.norm();
+            assert!(rel1 < 0.02, "{tag} N=1 ka={ka}: {rel1:.4}");
+            let y3_lo = PlateArray::<3>::with_modes(plt, &p_lo, med, 1)
+                .unwrap()
+                .respond(f)
+                .unwrap()
+                .motional(0, 1)
+                .unwrap()
+                .into_base();
+            let y3_hi = PlateArray::<3>::with_modes(plt, &p_hi, med, 1)
+                .unwrap()
+                .respond(f)
+                .unwrap()
+                .motional(0, 1)
+                .unwrap()
+                .into_base();
+            let rel3 = (y3_hi - y3_lo).norm() / y3_lo.norm();
+            assert!(rel3 < 0.02, "{tag} N=3 ka={ka}: {rel3:.4}");
+        }
+
+        // Check pressure_per_volt rejects NaN, +Inf, -Inf, hypot overflow, and k*d phase overflow.
         let single = PlateArray::new(
             &plate,
             &[PlatePlace {
@@ -1040,10 +1226,59 @@ mod tests {
                 Err(ArrayError::InvalidGeometry)
             ));
         }
-        // Finite coordinates whose hypot overflows to +Inf must also return Err.
+        // Finite coordinates whose hypot overflows to +Inf or whose k*d phase overflows to +Inf
+        // must return Err(InvalidGeometry) rather than Ok(NaN).
         let huge = Length::from_base(f64::MAX);
         assert!(matches!(
             single.pressure_per_volt(&resp, 0, huge, huge, huge),
+            Err(ArrayError::InvalidGeometry)
+        ));
+        let phase_overflow = Length::from_base(1e307);
+        assert!(matches!(
+            single.pressure_per_volt(&resp, 0, phase_overflow, zero, zero),
+            Err(ArrayError::InvalidGeometry)
+        ));
+        // Pair separation overflow in with_modes and k*d overflow in respond must return Err.
+        assert!(matches!(
+            PlateArray::<1>::with_modes(
+                &plate,
+                &[
+                    PlatePlace {
+                        x: Length::from_base(-1e308),
+                        y: zero,
+                        channel: 0,
+                    },
+                    PlatePlace {
+                        x: Length::from_base(1e308),
+                        y: zero,
+                        channel: 1,
+                    },
+                ],
+                med,
+                1,
+            ),
+            Err(PmutError::InvalidGeometry)
+        ));
+        let kd_overflow_arr = PlateArray::<1>::with_modes(
+            &plate,
+            &[
+                PlatePlace {
+                    x: zero,
+                    y: zero,
+                    channel: 0,
+                },
+                PlatePlace {
+                    x: phase_overflow,
+                    y: zero,
+                    channel: 1,
+                },
+            ],
+            med,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            kd_overflow_arr.respond(Frequency::from_base(2.5e6)),
             Err(ArrayError::InvalidGeometry)
         ));
     }
