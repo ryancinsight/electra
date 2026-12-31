@@ -6,7 +6,7 @@ use super::component_group::PreferredSeries;
 use crate::components::OpAmpMacro;
 use crate::nonlinear::{
     LoopGainPoint, LoopMarginLimits, NonlinearCircuit, NonlinearError, StabilityMargins,
-    compute_stability_margins,
+    compute_stability_margins_with_unwrapped_phase,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricPotential, ElectricalImpedance, Frequency, Inductance, Time,
@@ -1011,20 +1011,70 @@ fn build_sweep(
         .map_err(|e| OptimizeError::InvalidSpec(format!("invalid Bode sweep sample: {e}")))
 }
 
+fn wrap_pi(mut d: f64) -> f64 {
+    while d <= -PI {
+        d += TAU;
+    }
+    while d > PI {
+        d -= TAU;
+    }
+    d
+}
+
 fn evaluate_loop_margins(
     plant: &PlantModel,
     comp: &CompensatorComponents,
     opamp: Option<&OpAmpMacro>,
     freqs: &[Frequency],
 ) -> StabilityMargins {
-    let points: Vec<LoopGainPoint> = freqs
-        .iter()
-        .map(|&f| {
-            let t = plant.eval(f) * comp.eval_loop_factor(f, opamp);
-            LoopGainPoint::from_complex(f, t)
-        })
-        .collect();
-    compute_stability_margins(&points)
+    let mut points = Vec::with_capacity(freqs.len());
+    let mut unwrapped_rad = Vec::with_capacity(freqs.len());
+
+    // Track exact unwrapped compensator phase so Q2-initial tabulated plants combined with an
+    // integrator and extreme high-Q / large-delay analytic plants never alias by ±360 deg.
+    let mut prev_gc_arg = 0.0_f64;
+    let mut acc_gc_arg = 0.0_f64;
+    if let (Some(oa), Some(&first_f)) = (opamp, freqs.first()) {
+        let f0 = first_f.into_base();
+        let f_anchor = f0.min(oa.dominant_pole().into_base() * 0.05).max(1e-6);
+        prev_gc_arg = comp
+            .eval_loop_factor(Frequency::from_base(f_anchor), opamp)
+            .arg();
+        acc_gc_arg = if prev_gc_arg > FRAC_PI_2 {
+            prev_gc_arg - TAU
+        } else {
+            prev_gc_arg
+        };
+        if f0 > f_anchor * 1.01 {
+            let steps = 16u32;
+            let ratio = f0 / f_anchor;
+            for k in 1..steps {
+                let fk =
+                    Frequency::from_base(f_anchor * ratio.powf(f64::from(k) / f64::from(steps)));
+                let a = comp.eval_loop_factor(fk, opamp).arg();
+                acc_gc_arg += wrap_pi(a - prev_gc_arg);
+                prev_gc_arg = a;
+            }
+        }
+    }
+
+    for &f in freqs {
+        let gp = plant.eval(f);
+        let gc = comp.eval_loop_factor(f, opamp);
+        let phi_p = plant.unwrapped_phase_deg(f).to_radians();
+        let phi_c = if opamp.is_some() {
+            let a = gc.arg();
+            acc_gc_arg += wrap_pi(a - prev_gc_arg);
+            prev_gc_arg = a;
+            acc_gc_arg
+        } else {
+            // Ideal Type-I/II/III compensator loop factor phase always lies in [-pi/2, +pi/2).
+            gc.arg()
+        };
+        points.push(LoopGainPoint::from_complex(f, gp * gc));
+        unwrapped_rad.push(phi_p + phi_c);
+    }
+    compute_stability_margins_with_unwrapped_phase(&points, &unwrapped_rad)
 }
 
 /// Synthesize a Type-I, Type-II, or Type-III compensator for `plant` meeting `target`, with

@@ -501,17 +501,19 @@ impl Timeline {
         }
         let turns = if self.cycle.is_some() { -1..=1 } else { 0..=0 };
         let period = self.cycle.map(|(p, _)| p.into_base());
-        let merge_sorted = |mut raw: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+        let merge_sorted = |mut raw: Vec<[f64; 2]>, fixed_tol: Option<f64>| -> Vec<[f64; 2]> {
             raw.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
             let mut merged: Vec<[f64; 2]> = Vec::with_capacity(raw.len());
             for [on, off] in raw {
-                if let Some(last) = merged.last_mut()
-                    && on <= last[1]
-                {
-                    last[1] = last[1].max(off);
-                } else {
-                    merged.push([on, off]);
+                if let Some(last) = merged.last_mut() {
+                    let tol = fixed_tol
+                        .unwrap_or_else(|| 8.0 * f64::EPSILON * on.abs().max(last[1].abs()));
+                    if on <= last[1] + tol {
+                        last[1] = last[1].max(off);
+                        continue;
+                    }
                 }
+                merged.push([on, off]);
             }
             merged
         };
@@ -525,6 +527,7 @@ impl Timeline {
             let mut has_active_window = false;
             let mut always_on = false;
             let mut raw = Vec::new();
+            let mut max_abs = period.unwrap_or(0.0);
             for w in self.windows.iter().filter(|w| w.switch == *s) {
                 if self.whole(w) {
                     has_active_window = true;
@@ -542,8 +545,9 @@ impl Timeline {
                     continue;
                 }
                 has_active_window = true;
+                max_abs = max_abs.max(s_on.abs()).max(s_off.abs());
                 if let Some(p) = period {
-                    if shifted_dur >= p {
+                    if shifted_dur >= p - 8.0 * f64::EPSILON * p {
                         always_on = true;
                         break;
                     }
@@ -569,18 +573,21 @@ impl Timeline {
                 return Ok(None);
             }
             if !always_on {
-                let mut merged = merge_sorted(raw);
                 if let Some(p) = period {
-                    if merged.len() == 1 && merged[0][0] <= 0.0 && merged[0][1] >= p {
+                    // Bridge IEEE 754 ULP roundoff from modulo-period wrapping (matching
+                    // `Timeline::new`'s `8 * EPSILON` tolerance) without merging genuine gaps.
+                    let tol = 8.0 * f64::EPSILON * max_abs.min(1e3 * p);
+                    let mut merged = merge_sorted(raw, Some(tol));
+                    if merged.len() == 1 && merged[0][0] <= tol && merged[0][1] >= p - tol {
                         always_on = true;
                     } else if merged.len() >= 2
-                        && merged[0][0] <= 0.0
-                        && merged.last().is_some_and(|w| w[1] >= p)
+                        && merged[0][0] <= tol
+                        && merged.last().is_some_and(|w| w[1] >= p - tol)
                     {
                         let first = merged.remove(0);
                         let last = merged.pop().unwrap();
                         let wrapped = [last[0], p + first[1]];
-                        if wrapped[1] - wrapped[0] >= p {
+                        if wrapped[1] - wrapped[0] >= p - tol {
                             always_on = true;
                         } else {
                             merged.push(wrapped);
@@ -597,7 +604,7 @@ impl Timeline {
                         sets.push(tiled);
                     }
                 } else {
-                    sets.push(merged);
+                    sets.push(merge_sorted(raw, None));
                 }
             }
         }

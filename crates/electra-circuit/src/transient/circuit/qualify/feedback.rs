@@ -517,9 +517,9 @@ impl<const N: usize> Correction<N> {
     /// Steady-state white reading-noise covariance and RMS jitter under
     /// `e_{k+1} = (I - part * K * S) e_k - part * K * w_k`.
     ///
-    /// Uses [`tyche_core::propagate_covariance`] and up to 32 steps of Smith's quadratic
+    /// Uses [`tyche_core::propagate_covariance`] and up to 64 steps of Smith's quadratic
     /// Lyapunov doubling (`P = A P A^T + Q`). Returns `None` if the loop is unstable (`rest >= 1`),
-    /// `N == 0`, or any input is invalid.
+    /// doubling fails to converge, `N == 0`, or any input is invalid.
     #[must_use]
     pub fn noise_rms(&self, part: f64, reading_sigma: [f64; N]) -> Option<NoisePropagation<N>> {
         if N == 0
@@ -547,7 +547,8 @@ impl<const N: usize> Correction<N> {
 
         let mut p = propagate_covariance::<f64, N, N>(&b, &sigma_y).ok()?;
         let mut a_pow = a;
-        for _ in 0..32 {
+        let mut converged = false;
+        for _ in 0..64 {
             let term = propagate_covariance::<f64, N, N>(&a_pow, &p).ok()?;
             let mut max_diff = 0.0_f64;
             let mut max_val = 0.0_f64;
@@ -581,8 +582,12 @@ impl<const N: usize> Correction<N> {
                 return None;
             }
             if max_diff <= 1e-13 * max_val.max(1.0) && a_norm <= 1e-14 {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return None;
         }
 
         let p_y = propagate_covariance::<f64, N, N>(&self.effect, &p).ok()?;
@@ -674,7 +679,8 @@ impl<const N: usize> Correction<N> {
         let mut tmp = vec![0.0_f64; entries];
         let mut term = vec![0.0_f64; entries];
         let mut a_next = vec![0.0_f64; entries];
-        for _ in 0..32 {
+        let mut converged = false;
+        for _ in 0..64 {
             // tmp = A_pow * P
             for i in 0..dim {
                 for j in 0..dim {
@@ -730,8 +736,12 @@ impl<const N: usize> Correction<N> {
             }
             std::mem::swap(&mut a_pow, &mut a_next);
             if max_diff <= 1e-13 * max_val.max(1.0) && a_norm <= 1e-14 {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return None;
         }
 
         let p_top: [[f64; N]; N] = std::array::from_fn(|i| {

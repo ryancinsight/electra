@@ -1466,4 +1466,50 @@ fn timeline_shifted_gap_merges_overlapping_adjacent_and_full_period_intervals() 
         "both switches merged to full period must yield -inf gap, got {:?}",
         bgaps[0].effective_gap
     );
+
+    // 3. Periodic partial wrap-around touching at exact ULP boundary:
+    //    period = 100 ns, high has [1 ns, 30 ns] and [51 ns, 100 ns] with off_shift = +1 ns ->
+    //    shifted [1, 31] and [51, 101] merge across 100 ns (= 0 ns) into one continuous 80 ns pulse
+    //    [-49 ns, 31 ns]. Without ULP-tolerant merging, (51 + 50) - 100 = 1 ns - 4.3e-24 s leaves a
+    //    phantom slit at 1 ns that cuts overlap with low [0 ns, 2 ns] in half (-1 ns vs -2 ns).
+    let wrap_slit = Timeline::periodic(
+        &[
+            Window {
+                switch: high,
+                on: ns(1.),
+                off: ns(30.),
+            },
+            Window {
+                switch: high,
+                on: ns(51.),
+                off: ns(100.),
+            },
+            Window {
+                switch: low,
+                on: ns(0.),
+                off: ns(2.),
+            },
+        ],
+        ns(100.),
+        1,
+    )
+    .unwrap();
+    let wgaps = wrap_slit
+        .tight_asymmetric(&shorts, |s| {
+            if s == high {
+                EdgeWindowShift {
+                    on_shift: ns(0.),
+                    off_shift: ns(1.),
+                }
+            } else {
+                EdgeWindowShift::default()
+            }
+        })
+        .unwrap();
+    assert_eq!(wgaps.len(), 1);
+    assert!(
+        (wgaps[0].effective_gap.into_base() - (-2e-9)).abs() < 1e-18,
+        "partial wrap-around merged pulse must yield exact -2 ns overlap (not -1 ns slit), got {:?}",
+        wgaps[0].effective_gap
+    );
 }

@@ -400,23 +400,8 @@ fn wrap_pi(mut angle: f64) -> f64 {
 #[must_use]
 pub fn compute_stability_margins(points: &[LoopGainPoint]) -> StabilityMargins {
     if points.is_empty() {
-        return StabilityMargins {
-            dc_loop_gain: None,
-            crossover_frequency: None,
-            phase_margin_deg: None,
-            phase_crossover_frequency: None,
-            gain_margin: None,
-            delay_margin: None,
-            peak_sensitivity: 0.0,
-            peak_sensitivity_frequency: None,
-            peak_complementary_sensitivity: 0.0,
-            peak_complementary_sensitivity_frequency: None,
-            gain_crossings: Vec::new(),
-            phase_crossings: Vec::new(),
-        };
+        return compute_stability_margins_with_unwrapped_phase(points, &[]);
     }
-
-    let dc_loop_gain = Some(points[0].magnitude);
 
     // Unwrap phase along the sweep starting from the lowest frequency.
     // For negative-feedback loops, an initial principal angle in (pi/2, pi] (second quadrant,
@@ -437,6 +422,37 @@ pub fn compute_stability_margins(points: &[LoopGainPoint]) -> StabilityMargins {
         unwrapped_rad.push(acc_arg);
         prev_arg = arg;
     }
+
+    compute_stability_margins_with_unwrapped_phase(points, &unwrapped_rad)
+}
+
+/// Compute stability margins using caller-supplied exact unwrapped phase `unwrapped_rad`
+/// (in radians, same length as `points`) so Q2-initial tabulated plants combined with an
+/// integrator and extreme high-Q / large-delay analytic plants never alias by `±360 deg`.
+#[must_use]
+pub(crate) fn compute_stability_margins_with_unwrapped_phase(
+    points: &[LoopGainPoint],
+    unwrapped_rad: &[f64],
+) -> StabilityMargins {
+    debug_assert_eq!(points.len(), unwrapped_rad.len());
+    if points.is_empty() || points.len() != unwrapped_rad.len() {
+        return StabilityMargins {
+            dc_loop_gain: None,
+            crossover_frequency: None,
+            phase_margin_deg: None,
+            phase_crossover_frequency: None,
+            gain_margin: None,
+            delay_margin: None,
+            peak_sensitivity: 0.0,
+            peak_sensitivity_frequency: None,
+            peak_complementary_sensitivity: 0.0,
+            peak_complementary_sensitivity_frequency: None,
+            gain_crossings: Vec::new(),
+            phase_crossings: Vec::new(),
+        };
+    }
+
+    let dc_loop_gain = Some(points[0].magnitude);
 
     // Track M_s and M_t peaks across the sweep.
     let mut peak_sensitivity = 0.0_f64;
@@ -507,12 +523,69 @@ pub fn compute_stability_margins(points: &[LoopGainPoint]) -> StabilityMargins {
             }
         }
 
-        // 2. Phase crossing: signed Im(T) crosses 0 with Re(T) < 0.
+        // 2. Phase crossing: signed Im(T) crosses 0 with Re(T) < 0 (or odd-multiple-of-pi
+        //    crossing when exact unwrapped phase steps by >= pi in one interval).
+        let phi0 = unwrapped_rad[i];
+        let phi1 = unwrapped_rad[i + 1];
         let im0 = p0.loop_gain.im;
         let im1 = p1.loop_gain.im;
         let re0 = p0.loop_gain.re;
         let re1 = p1.loop_gain.re;
-        if im0.is_finite() && im1.is_finite() && re0.is_finite() && re1.is_finite() {
+        if phi0.is_finite()
+            && phi1.is_finite()
+            && (phi1 - phi0).abs() >= PI
+            && m0.is_finite()
+            && m1.is_finite()
+        {
+            let dphi = phi1 - phi0;
+            let (k_lo, k_hi) = if dphi < 0.0 {
+                // Crossings in [phi1, phi0): odd multiples (2k + 1) * pi.
+                (
+                    ((phi1 / PI - 1.0) * 0.5).ceil() as i64,
+                    ((phi0 / PI - 1.0) * 0.5).ceil() as i64 - 1,
+                )
+            } else {
+                // Crossings in (phi0, phi1]: odd multiples (2k + 1) * pi.
+                (
+                    ((phi0 / PI - 1.0) * 0.5).floor() as i64 + 1,
+                    ((phi1 / PI - 1.0) * 0.5).floor() as i64,
+                )
+            };
+            let push_crossing = |k: i64, out: &mut Vec<(Frequency, AmplitudeLevel)>| {
+                let target = (2 * k + 1) as f64 * PI;
+                let frac = ((target - phi0) / dphi).clamp(0.0, 1.0);
+                let mag = if m0 > 0.0 && m1 > 0.0 {
+                    (m0.ln() + frac * (m1.ln() - m0.ln())).exp()
+                } else {
+                    m0 + frac * (m1 - m0)
+                };
+                let gm = AmplitudeLevel::from_ratio(
+                    Dimensionless::from_base(1.0),
+                    Dimensionless::from_base(mag),
+                )
+                .unwrap_or_else(|| AmplitudeLevel::from_unit::<Neper>(f64::INFINITY));
+                out.push((interp_freq(frac), gm));
+            };
+            if k_lo <= k_hi {
+                if k_hi - k_lo <= 64 {
+                    if dphi < 0.0 {
+                        for k in (k_lo..=k_hi).rev() {
+                            push_crossing(k, &mut phase_crossings);
+                        }
+                    } else {
+                        for k in k_lo..=k_hi {
+                            push_crossing(k, &mut phase_crossings);
+                        }
+                    }
+                } else if dphi < 0.0 {
+                    push_crossing(k_hi, &mut phase_crossings);
+                    push_crossing(k_lo, &mut phase_crossings);
+                } else {
+                    push_crossing(k_lo, &mut phase_crossings);
+                    push_crossing(k_hi, &mut phase_crossings);
+                }
+            }
+        } else if im0.is_finite() && im1.is_finite() && re0.is_finite() && re1.is_finite() {
             let crosses_im = (im0 > 0.0 && im1 <= 0.0) || (im0 < 0.0 && im1 >= 0.0);
             if crosses_im && (im0 - im1).abs() > 0.0 {
                 let frac = (im0 / (im0 - im1)).clamp(0.0, 1.0);
