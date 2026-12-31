@@ -153,21 +153,25 @@ impl ArrayPortMatrix {
             return Err(ArrayError::InvalidFluid);
         }
         let n = self.ports;
-        let mut a = vec![Complex64::new(0.0, 0.0); n * n];
-        let mut b = vec![Complex64::new(0.0, 0.0); n * n];
+        let mut aug = vec![Complex64::new(0.0, 0.0); n * (2 * n)];
         for i in 0..n {
             for j in 0..n {
                 let zy = self.y_elec[i * n + j] * r0;
                 let eye = if i == j { 1.0 } else { 0.0 };
-                // A = I + Z0 Y, B = I - Z0 Y; solve A^T S^T = B^T => S = B A^{-1}.
-                // Equivalently, since Y is symmetric for reciprocal arrays, (I + Z0 Y) S = (I - Z0 Y)
-                // also holds; solving S (I + Z0 Y) = (I - Z0 Y) via right-solve works in general.
-                a[i * n + j] = Complex64::new(eye, 0.0) + zy;
-                b[i * n + j] = Complex64::new(eye, 0.0) - zy;
+                // Solve (I + Z0 Y)^T S^T = (I - Z0 Y)^T directly without matrix inversion,
+                // giving S = (I - Z0 Y) (I + Z0 Y)^{-1} for general (including non-symmetric) Y.
+                aug[j * (2 * n) + i] = Complex64::new(eye, 0.0) + zy;
+                aug[j * (2 * n) + n + i] = Complex64::new(eye, 0.0) - zy;
             }
         }
-        let a_inv = invert_complex_matrix(n, &a)?;
-        Ok(mul_complex(n, &b, &a_inv))
+        solve_complex(&mut aug, n, 2 * n)?;
+        let mut s = vec![Complex64::new(0.0, 0.0); n * n];
+        for i in 0..n {
+            for j in 0..n {
+                s[i * n + j] = aug[j * (2 * n) + n + i];
+            }
+        }
+        Ok(s)
     }
 }
 
@@ -302,14 +306,22 @@ impl TransducerArray {
             }
         }
 
-        let y_mech = invert_complex_matrix(n, &z_tot)?;
+        // Solve Z_tot * X = diag(eta_0, ..., eta_{n-1}) directly without inverting Z_tot.
+        let mut aug = vec![Complex64::new(0.0, 0.0); n * (2 * n)];
+        for i in 0..n {
+            for j in 0..n {
+                aug[i * (2 * n) + j] = z_tot[i * n + j];
+            }
+            aug[i * (2 * n) + n + i] =
+                Complex64::new(self.elements[i].transformer_ratio_n_per_v, 0.0);
+        }
+        solve_complex(&mut aug, n, 2 * n)?;
         let mut y_elec = vec![Complex64::new(0.0, 0.0); n * n];
         for i in 0..n {
             let eta_i = self.elements[i].transformer_ratio_n_per_v;
             let c0_i = self.elements[i].clamped_capacitance.into_base();
             for j in 0..n {
-                let eta_j = self.elements[j].transformer_ratio_n_per_v;
-                let mut val = y_mech[i * n + j] * (eta_i * eta_j);
+                let mut val = aug[i * (2 * n) + n + j] * eta_i;
                 if i == j {
                     val += Complex64::new(0.0, omega * c0_i);
                 }
@@ -358,66 +370,77 @@ impl TransducerArray {
     }
 }
 
-/// Complex Gauss–Jordan matrix inversion with partial pivoting (`n x n` row-major).
-fn invert_complex_matrix(n: usize, a: &[Complex64]) -> Result<Vec<Complex64>, ArrayError> {
-    let mut m = a.to_vec();
-    let mut inv = vec![Complex64::new(0.0, 0.0); n * n];
-    for i in 0..n {
-        inv[i * n + i] = Complex64::new(1.0, 0.0);
+/// Dense complex Gaussian elimination with partial pivoting (`size` equations, row stride `width`).
+///
+/// The left `size x size` block holds `A` and columns `size..width` hold the right-hand sides `B`.
+/// On return, columns `size..width` contain the solution `X` satisfying `A X = B` without forming
+/// `A^{-1}`.
+pub(crate) fn solve_complex(
+    m: &mut [Complex64],
+    size: usize,
+    width: usize,
+) -> Result<(), ArrayError> {
+    if size == 0 {
+        return Ok(());
     }
-    for col in 0..n {
-        let mut piv = col;
-        let mut max_norm = m[col * n + col].norm_sqr();
-        for row in (col + 1)..n {
-            let norm = m[row * n + col].norm_sqr();
-            if norm > max_norm {
-                max_norm = norm;
-                piv = row;
-            }
-        }
-        if !(max_norm.is_finite() && max_norm > 1e-60) {
+    let mut pivot_row = vec![Complex64::new(0.0, 0.0); width];
+    for column in 0..size {
+        let pivot = (column..size)
+            .max_by(|&a, &b| {
+                let norm = |r: usize| m[r * width + column].norm_sqr();
+                norm(a).total_cmp(&norm(b))
+            })
+            .ok_or(ArrayError::Singular)?;
+        let value = m[pivot * width + column];
+        let norm = value.norm_sqr();
+        if !(norm.is_finite() && norm > 1e-60) {
             return Err(ArrayError::Singular);
         }
-        if piv != col {
-            for k in 0..n {
-                m.swap(col * n + k, piv * n + k);
-                inv.swap(col * n + k, piv * n + k);
+        if pivot != column {
+            for j in column..width {
+                m.swap(pivot * width + j, column * width + j);
             }
         }
-        let diag = m[col * n + col];
-        let inv_diag = Complex64::new(1.0, 0.0) / diag;
-        for k in 0..n {
-            m[col * n + k] *= inv_diag;
-            inv[col * n + k] *= inv_diag;
+        let inverse = Complex64::new(1.0, 0.0) / value;
+        for j in column..width {
+            m[column * width + j] *= inverse;
         }
-        for row in 0..n {
-            if row == col {
-                continue;
-            }
-            let factor = m[row * n + col];
+        pivot_row[column..width].copy_from_slice(&m[column * width + column..(column + 1) * width]);
+        for row in (column + 1)..size {
+            let factor = m[row * width + column];
             if factor.norm_sqr() == 0.0 {
                 continue;
             }
-            for k in 0..n {
-                let mk = m[col * n + k];
-                let ik = inv[col * n + k];
-                m[row * n + k] -= factor * mk;
-                inv[row * n + k] -= factor * ik;
+            for (cell, &l) in m[row * width + column..(row + 1) * width]
+                .iter_mut()
+                .zip(&pivot_row[column..width])
+            {
+                *cell -= factor * l;
             }
         }
     }
-    Ok(inv)
-}
-
-fn mul_complex(n: usize, a: &[Complex64], b: &[Complex64]) -> Vec<Complex64> {
-    let mut c = vec![Complex64::new(0.0, 0.0); n * n];
-    for i in 0..n {
-        for k in 0..n {
-            let aik = a[i * n + k];
-            for j in 0..n {
-                c[i * n + j] += aik * b[k * n + j];
+    for column in (0..size).rev() {
+        pivot_row[size..width].copy_from_slice(&m[column * width + size..(column + 1) * width]);
+        for row in 0..column {
+            let factor = m[row * width + column];
+            if factor.norm_sqr() == 0.0 {
+                continue;
+            }
+            for (cell, &l) in m[row * width + size..(row + 1) * width]
+                .iter_mut()
+                .zip(&pivot_row[size..width])
+            {
+                *cell -= factor * l;
             }
         }
     }
-    c
+    for row in 0..size {
+        for col in size..width {
+            let val = m[row * width + col];
+            if !(val.re.is_finite() && val.im.is_finite()) {
+                return Err(ArrayError::Singular);
+            }
+        }
+    }
+    Ok(())
 }
