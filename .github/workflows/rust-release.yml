@@ -12,13 +12,9 @@ permissions:
 
 jobs:
   publish-cohort:
-    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@482fe5d87842c8655114492a08067a2e9c02d69d
+    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@e8830407d7086bcb142a0cfa309041555a1faced
     permissions:
       contents: write
       id-token: write
     with:
       rust-toolchain: '1.97.0'
-      cohort-json: >-
-        {"electra-ac":"0.13.0","electra-board":"0.12.0","electra-board-field":"0.15.0",
-        "electra-circuit":"0.17.0","electra-network":"0.12.2","electra-review":"0.2.0",
-        "electra-schematic":"0.9.23"}
