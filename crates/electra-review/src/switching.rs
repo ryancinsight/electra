@@ -2425,30 +2425,49 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
             out.push(f);
         }
 
-        if let Some(min_dm) = lim.min_delay_margin
-            && let Some(dm) = m.delay_margin
-            && (!dm.into_base().is_finite() || dm < min_dm)
-        {
-            let level = if !dm.into_base().is_finite() || dm.into_base() <= 0.0 {
-                Level::Error
-            } else {
-                Level::Warning
-            };
-            let mut f = say(
-                finding("feedback-loop-margin", level, Verdict::Found, parts),
-                format!(
-                    "Feedback loop {} delay margin is below the required transport-delay \
-                     budget.",
-                    check.name
-                ),
-                "Lower crossover frequency or increase phase margin to tolerate modulator / \
-                 sense delay.",
-            );
-            if dm.into_base().is_finite() {
-                f = f.because("delay margin", dm, Basis::Simulated);
+        if let Some(min_dm) = lim.min_delay_margin {
+            if let Some(dm) = m.delay_margin {
+                if !dm.into_base().is_finite() || dm < min_dm {
+                    let level = if !dm.into_base().is_finite() || dm.into_base() <= 0.0 {
+                        Level::Error
+                    } else {
+                        Level::Warning
+                    };
+                    let mut f = say(
+                        finding("feedback-loop-margin", level, Verdict::Found, parts),
+                        format!(
+                            "Feedback loop {} delay margin is below the required transport-delay \
+                             budget.",
+                            check.name
+                        ),
+                        "Lower crossover frequency or increase phase margin to tolerate modulator / \
+                         sense delay.",
+                    );
+                    if dm.into_base().is_finite() {
+                        f = f.because("delay margin", dm, Basis::Simulated);
+                    }
+                    f = f.because("required delay margin", min_dm, Basis::Conditions);
+                    out.push(f);
+                }
+            } else if m.phase_margin_deg.is_some() {
+                out.push(
+                    say(
+                        finding("feedback-loop-margin", Level::Warning, Verdict::Open, parts),
+                        format!(
+                            "Feedback loop {} delay margin is missing while a transport-delay \
+                             budget is required.",
+                            check.name
+                        ),
+                        "Compute delay margin from the loop gain-crossing sweep or pass margins \
+                         produced by `compute_stability_margins`.",
+                    )
+                    .because(
+                        "required delay margin",
+                        min_dm,
+                        Basis::Conditions,
+                    ),
+                );
             }
-            f = f.because("required delay margin", min_dm, Basis::Conditions);
-            out.push(f);
         }
     }
 }

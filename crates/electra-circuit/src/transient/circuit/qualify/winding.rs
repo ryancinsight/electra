@@ -359,5 +359,25 @@ mod tests {
         // than silently dropping `NaN` via `f64::max`.
         let w_ovf = wave(&[(0., -1e308), (1e-6, 1e308), (2e-6, -1e308)]);
         assert!(s_small_i.largest_error(&w_ovf).is_err());
+
+        // Extreme asymmetric fast/slow leak and tiny subnormal spike must remain finite & non-negative.
+        let s_fast = WindingSense {
+            spread: 0.,
+            offset: ElectricPotential::from_base(0.),
+            ..sense(1e-306)
+        };
+        let w_asym = wave(&[(0., -1e-320), (1e-6, 1.0), (2e-6, -1e-320)]);
+        let err_fast = s_fast.largest_error(&w_asym).unwrap().into_base();
+        assert!(err_fast.is_finite() && err_fast >= 0.0, "{err_fast}");
+        let s_ultra_slow = WindingSense {
+            spread: 0.,
+            offset: ElectricPotential::from_base(0.),
+            ..sense(1e294)
+        };
+        let err_ultra_slow = s_ultra_slow.largest_error(&w_asym).unwrap().into_base();
+        assert!(
+            err_ultra_slow.is_finite() && (err_ultra_slow - 0.5).abs() < 1e-12,
+            "{err_ultra_slow}"
+        );
     }
 }
