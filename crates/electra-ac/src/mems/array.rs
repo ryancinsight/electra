@@ -53,7 +53,11 @@ impl fmt::Display for ArrayError {
 
 impl Error for ArrayError {}
 
-/// One transducer element in a 2D planar array.
+/// One transducer element in a 2D planar array: a rigid piston of the given radius.
+///
+/// Mass, stiffness and transformer ratio refer to the velocity of the whole face. The values of a
+/// clamped plate refer to its centre, which moves about three times as far as its mean; for
+/// clamped plates use [`super::PlateArray`].
 #[derive(Clone, Copy, Debug)]
 pub struct ArrayElement {
     /// Center x-coordinate on the baffle plane.

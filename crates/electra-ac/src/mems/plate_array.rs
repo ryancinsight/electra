@@ -1,0 +1,643 @@
+//! Arrays of clamped circular piezoelectric plates in a fluid, from the layers alone.
+//!
+//! No coupling factor, quality factor or added-mass constant is put in. Each plate keeps its
+//! first [`MODES`] axisymmetric clamped shapes with residual stress,
+//! `W(r) = J0(x1 r/a) - J0(x1)/I0(x2) I0(x2 r/a)`, `W(0) = 1`, and the fluid acts through the
+//! radiation integral of these shapes on a rigid baffle:
+//!
+//! ```text
+//! Z_mn = 2 pi rho w int_0^inf W^_m(q) W^_n(q) q / sqrt(k^2 - q^2) dq,   W^(q) = int_0^a W J0(q r) r dr
+//! ```
+//!
+//! Two plates act on each other through `j w rho exp(-jkR) / (2 pi R)`, integrated over both
+//! faces up to [`NEAR`] radii between centres and with the far-field directivity beyond.
+//!
+//! # What limits the coupling
+//!
+//! With force per volt `eta = M int_S lap W dS` (`M` the piezoelectric moment per volt, `S` the
+//! electrode, whose parts may carry either sign) and `C = c S` its capacitance, Cauchy–Schwarz
+//! gives `eta^2 / C <= (M^2 / c) int (lap W)^2 dS`, and a clamped plate without stress stores
+//! `K = D int (lap W)^2 dS`. So for every mode, radius and electrode
+//!
+//! ```text
+//! eta^2 / (C K) <= M^2 / (c D)            (PmutMembrane::stack_limit)
+//! ```
+//!
+//! The right side holds only the layers. Tension adds to `K` and keeps the limit valid. With
+//! compression `tau = N_r a^2 / D < 0`, `int |grad W|^2 <= (a^2 / 14.682) int (lap W)^2` for a
+//! clamped plate raises the limit to `M^2 / (c D) / (1 + tau / 14.682)`; `stack_limit` holds this
+//! factor.
+//!
+//! In the first mode without stress one central electrode reaches 0.37 of the limit at 0.70 radii
+//! and at most 0.50, at 0.53 radii. Two electrodes of opposite sign without a gap reach 0.73 at
+//! 0.70 radii and at most 0.74, at 0.67. Capacitance that moves nothing divides the ratio again by
+//! `C_total / C`.
+//!
+//! # Range
+//!
+//! The face rule and [`NEAR`] keep the interaction of two plates within 2 % in the first mode up
+//! to `k a = 2` (10 MHz in water for a radius of 50 um); at `k a = 6` single pairs are 20 % off.
+//!
+//! References: H. Lamb, *Proc. R. Soc. A* 98:205 (1921); M. K. Kwak, *J. Appl. Mech.* 58:480
+//! (1991); M. Greenspan, *J. Acoust. Soc. Am.* 65:608 (1979); P. Muralt et al., *IEEE Trans.
+//! UFFC* 52:2276 (2005).
+use super::array::{AcousticMedium, ArrayError};
+use super::pmut::{PmutError, PmutGeometry, PmutMembrane};
+use super::special::{bessel_i0_scaled, bessel_i1_scaled, bessel_j0, bessel_j1};
+use crate::{Capacitance, Complex64, ElectricConductance, Frequency, Length};
+use aequitas::systems::si::quantities::{Mass, SpringStiffness};
+use std::f64::consts::{PI, TAU};
+
+/// Shapes kept for each plate.
+pub const MODES: usize = 3;
+/// Distance between centres, in radii, up to which both faces are integrated.
+pub const NEAR: f64 = 16.0;
+
+/// Nodes and weights of the Gauss–Legendre rule on `[0, 1]`.
+fn gauss<const N: usize>() -> [(f64, f64); N] {
+    std::array::from_fn(|i| {
+        let n = N as f64;
+        let mut x = (PI * (i as f64 + 0.75) / (n + 0.5)).cos();
+        let mut slope = 1.0;
+        for _ in 0..100 {
+            let (mut p, mut q) = (1.0, 0.0);
+            for j in 0..N {
+                let j = j as f64;
+                (p, q) = (((2.0 * j + 1.0) * x * p - j * q) / (j + 1.0), p);
+            }
+            slope = n * (x * p - q) / (x * x - 1.0);
+            let step = p / slope;
+            x -= step;
+            if step.abs() < 1e-15 {
+                break;
+            }
+        }
+        (0.5 * (1.0 - x), 1.0 / ((1.0 - x * x) * slope * slope))
+    })
+}
+
+/// `-N_r a^2 / D` at which a clamped circular plate buckles, the square of the first zero of `J1`.
+pub(crate) const BUCKLING: f64 = 14.681_970_642_123_893;
+
+/// One clamped axisymmetric shape, `W(0) = 1`, radius 1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    x1: f64,
+    x2: f64,
+    ratio: f64,
+    centre: f64,
+}
+
+impl Shape {
+    /// The first `N` shapes under `tau = N_r a^2 / D`.
+    pub(crate) fn first<const N: usize>(tau: f64) -> Result<[Self; N], PmutError> {
+        let second = |x: f64| (x * x + tau).max(0.0).sqrt();
+        let f = |x1: f64| {
+            let x2 = second(x1);
+            x1 * bessel_j1(x1) * bessel_i0_scaled(x2) + x2 * bessel_j0(x1) * bessel_i1_scaled(x2)
+        };
+        if !tau.is_finite() || tau <= -BUCKLING {
+            return Err(PmutError::Buckled);
+        }
+        // Between sqrt(-tau) and the zero of J1 lies the first root, however close they are.
+        let edge = BUCKLING.sqrt();
+        let mut x = (-tau).max(0.0).sqrt();
+        let mut out = [None; N];
+        for (index, slot) in out.iter_mut().enumerate() {
+            // Roots lie about pi apart, one between each pair of zeros of J1.
+            let step = 0.02;
+            let (mut lo, mut hi) = if index == 0 {
+                (x, edge)
+            } else {
+                while f(x).signum() == f(x + step).signum() {
+                    x += step;
+                }
+                (x, x + step)
+            };
+            // At x1 = sqrt(-tau) itself x2 is zero and f has the sign that it keeps to the root.
+            let sign = if index == 0 { 1.0 } else { f(lo).signum() };
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if f(mid).signum() == sign {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let x1 = 0.5 * (lo + hi);
+            let x2 = second(x1);
+            let ratio = bessel_j0(x1) / bessel_i0_scaled(x2);
+            *slot = Some(Self {
+                x1,
+                x2,
+                ratio,
+                centre: 1.0 - ratio * (-x2).exp(),
+            });
+            x = hi;
+        }
+        let mut shapes = [Self {
+            x1: 0.0,
+            x2: 0.0,
+            ratio: 0.0,
+            centre: 1.0,
+        }; N];
+        for (shape, found) in shapes.iter_mut().zip(out) {
+            *shape = found.ok_or(PmutError::Buckled)?;
+        }
+        Ok(shapes)
+    }
+
+    fn at(&self, r: f64) -> f64 {
+        let grow = bessel_i0_scaled(self.x2 * r) * (self.x2 * (r - 1.0)).exp();
+        (bessel_j0(self.x1 * r) - self.ratio * grow) / self.centre
+    }
+
+    /// `int lap W dS` over the disc of radius `g`.
+    pub(crate) fn curvature(&self, g: f64) -> f64 {
+        let grow = bessel_i1_scaled(self.x2 * g) * (self.x2 * (g - 1.0)).exp();
+        let slope = -self.x1 * bessel_j1(self.x1 * g) - self.ratio * self.x2 * grow;
+        TAU * g * slope / self.centre
+    }
+
+    /// `int W^2 dS / pi`.
+    pub(crate) fn mass(&self) -> f64 {
+        gauss::<48>()
+            .iter()
+            .map(|&(r, w)| 2.0 * w * r * self.at(r).powi(2))
+            .sum()
+    }
+
+    /// `int W dS / pi`.
+    pub(crate) fn volume(&self) -> f64 {
+        gauss::<48>()
+            .iter()
+            .map(|&(r, w)| 2.0 * w * r * self.at(r))
+            .sum()
+    }
+
+    /// Mass of an incompressible fluid on one face over `rho pi a^3 mass()`: the added-mass
+    /// factor of Lamb and Kwak, `2 int_0^inf W^(q)^2 dq / mass()` for this shape.
+    pub(crate) fn added_mass(&self) -> f64 {
+        let nodes = gauss::<48>();
+        let face = nodes.map(|(r, w)| (r, w * r * self.at(r)));
+        // The transform of a clamped shape falls as q^-3.5, so the tail beyond 60 is below 1e-9.
+        let sum: f64 = (0..15)
+            .flat_map(|panel| nodes.map(|(t, w)| (4.0 * (f64::from(panel) + t), 4.0 * w)))
+            .map(|(q, w)| {
+                let hat: f64 = face.iter().map(|&(r, f)| f * bessel_j0(q * r)).sum();
+                w * hat * hat
+            })
+            .sum();
+        2.0 * sum / self.mass()
+    }
+
+    /// `w^2 mu a^4 / D`.
+    pub(crate) fn eigenvalue(&self) -> f64 {
+        (self.x1 * self.x2).powi(2)
+    }
+}
+
+/// One mode of a plate, referred to the deflection of its centre.
+#[derive(Clone, Copy, Debug)]
+pub struct PlateMode {
+    /// Mass without fluid.
+    pub mass: Mass,
+    /// Stiffness at constant voltage.
+    pub stiffness: SpringStiffness,
+    /// Force for each volt (`N/V`).
+    pub force_n_per_v: f64,
+}
+
+/// Place of one plate and the channel that drives it.
+#[derive(Clone, Copy, Debug)]
+pub struct PlatePlace {
+    /// Centre along x.
+    pub x: Length,
+    /// Centre along y.
+    pub y: Length,
+    /// Index of the channel.
+    pub channel: usize,
+}
+
+/// Equal plates side by side in a rigid baffle, wired to channels.
+#[derive(Clone, Debug)]
+pub struct PlateArray {
+    radius: f64,
+    loss: f64,
+    shapes: [Shape; MODES],
+    modes: [PlateMode; MODES],
+    capacitance: f64,
+    medium: AcousticMedium,
+    channels: usize,
+    /// Places of all plates, ordered by class.
+    xy: Vec<(f64, f64)>,
+    /// First plate and number of plates of each class of the symmetry, and its channel.
+    classes: Vec<(usize, usize, usize)>,
+    face: [[f64; MODES]; FACE],
+}
+
+const FACE: usize = 24;
+const RING: usize = 12;
+const RADIAL: usize = 6;
+
+/// Motion and terminal admittance of a [`PlateArray`] at one frequency.
+#[derive(Clone, Debug)]
+pub struct PlateResponse {
+    frequency: f64,
+    channels: usize,
+    /// Velocity for each volt, `[class][mode][channel]` flattened.
+    velocity: Vec<Complex64>,
+    admittance: Vec<Complex64>,
+}
+
+impl PlateResponse {
+    /// Admittance from channel `column` to channel `row` through the motion of the plates only,
+    /// or `None` if the array has no such channel.
+    #[must_use]
+    pub fn motional(&self, row: usize, column: usize) -> Option<ElectricConductance<Complex64>> {
+        (row < self.channels && column < self.channels)
+            .then(|| ElectricConductance::from_base(self.admittance[row * self.channels + column]))
+    }
+}
+
+impl PlateArray {
+    /// Build the array. `fold` is the order of its symmetry (rotations by `360/fold` degrees and
+    /// the mirror about the x axis): 1 for none, 6 for a hexagonal lattice in rings. Plates that
+    /// the symmetry maps onto each other move alike, so the solve shrinks up to `2 fold` times.
+    ///
+    /// # Errors
+    ///
+    /// Overlapping plates, channels that do not count from zero without gaps, a place without its
+    /// mirror image or its rotated image on the same channel, a square plate, or a fluid without
+    /// density.
+    pub fn new(
+        plate: &PmutMembrane,
+        places: &[PlatePlace],
+        medium: AcousticMedium,
+        fold: usize,
+    ) -> Result<Self, PmutError> {
+        let PmutGeometry::Circular { radius } = plate.geometry() else {
+            return Err(PmutError::InvalidGeometry);
+        };
+        let radius = radius.into_base();
+        let (rho, c) = (medium.density.into_base(), medium.sound_speed.into_base());
+        if !(rho > 0.0 && rho.is_finite() && c > 0.0 && c.is_finite()) {
+            return Err(PmutError::InvalidFluid);
+        }
+        let (shapes, modes) = plate.modes::<MODES>()?;
+        let at: Vec<(f64, f64, usize)> = places
+            .iter()
+            .map(|p| (p.x.into_base(), p.y.into_base(), p.channel))
+            .collect();
+        if at.is_empty() || fold == 0 || at.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+            return Err(PmutError::InvalidGeometry);
+        }
+        for (i, p) in at.iter().enumerate() {
+            if at[i + 1..]
+                .iter()
+                .any(|q| (p.0 - q.0).hypot(p.1 - q.1) < 2.0 * radius * (1.0 - 1e-9))
+            {
+                return Err(PmutError::InvalidGeometry);
+            }
+        }
+        let channels = at.iter().map(|p| p.2).max().unwrap_or(0).saturating_add(1);
+        if channels > at.len() || (0..channels).any(|c| at.iter().all(|p| p.2 != c)) {
+            return Err(PmutError::InvalidGeometry);
+        }
+        // The rotated image of a place given in double precision.
+        let near = 1e-6 * radius;
+        let mut used = vec![false; at.len()];
+        let mut xy = Vec::with_capacity(at.len());
+        let mut classes = Vec::new();
+        for i in 0..at.len() {
+            if used[i] {
+                continue;
+            }
+            let start = xy.len();
+            for turn in 0..fold {
+                let (s, c) = (TAU * turn as f64 / fold as f64).sin_cos();
+                let sides: &[f64] = if fold == 1 { &[1.0] } else { &[1.0, -1.0] };
+                for side in sides {
+                    let y = side * at[i].1;
+                    let image = (c * at[i].0 - s * y, s * at[i].0 + c * y);
+                    let j = at
+                        .iter()
+                        .position(|q| (q.0 - image.0).hypot(q.1 - image.1) < near)
+                        .filter(|&j| at[j].2 == at[i].2)
+                        .ok_or(PmutError::InvalidGeometry)?;
+                    if !used[j] {
+                        used[j] = true;
+                        xy.push((at[j].0, at[j].1));
+                    }
+                }
+            }
+            classes.push((start, xy.len() - start, at[i].2));
+        }
+        Ok(Self {
+            radius,
+            loss: plate.loss_factor(),
+            shapes,
+            modes,
+            capacitance: plate.clamped_capacitance().into_base(),
+            medium,
+            channels,
+            xy,
+            classes,
+            face: gauss::<FACE>().map(|(r, w)| shapes.map(|s| s.at(r) * r * w)),
+        })
+    }
+
+    /// Plates on a channel.
+    #[must_use]
+    pub fn plates(&self, channel: usize) -> usize {
+        self.classes
+            .iter()
+            .filter(|c| c.2 == channel)
+            .map(|c| c.1)
+            .sum()
+    }
+
+    /// Capacitance of the electrodes that move plates on a channel, without wiring.
+    #[must_use]
+    pub fn active_capacitance(&self, channel: usize) -> Capacitance {
+        Capacitance::from_base(self.capacitance * self.plates(channel) as f64)
+    }
+
+    /// `int W dS` weighted with `J0(q r)`.
+    fn transform(&self, q: f64, nodes: &[(f64, f64); FACE]) -> [f64; MODES] {
+        let mut out = [0.0; MODES];
+        for (&(r, _), face) in nodes.iter().zip(&self.face) {
+            let j = bessel_j0(q * self.radius * r);
+            for (o, w) in out.iter_mut().zip(face) {
+                *o += j * w * self.radius * self.radius;
+            }
+        }
+        out
+    }
+
+    /// Radiation impedance of one plate alone between its modes.
+    fn alone(&self, omega: f64, nodes: &[(f64, f64); FACE]) -> [[Complex64; MODES]; MODES] {
+        let k = omega / self.medium.sound_speed.into_base();
+        let scale = TAU * self.medium.density.into_base() * omega;
+        let rule = gauss::<48>();
+        let mut z = [[Complex64::new(0.0, 0.0); MODES]; MODES];
+        let mut add = |q: f64, weight: Complex64| {
+            let u = self.transform(q, nodes);
+            for (row, a) in z.iter_mut().zip(u) {
+                for (cell, b) in row.iter_mut().zip(u) {
+                    *cell += weight * (scale * a * b);
+                }
+            }
+        };
+        for &(t, w) in &rule {
+            let (s, _) = (0.5 * PI * t).sin_cos();
+            add(k * s, Complex64::new(0.5 * PI * w * k * s, 0.0));
+        }
+        // Beyond k the wave does not leave: q = k cosh(s), in steps that grow with q.
+        let far = 60.0 / (k * self.radius);
+        let mut a = 0.0_f64;
+        for step in 0..=24 {
+            let b = (1.0 + 0.05 * (far / 0.05).powf(f64::from(step) / 24.0)).acosh();
+            for &(t, w) in &rule {
+                let q = k * (a + (b - a) * t).cosh();
+                add(q, Complex64::new(0.0, (b - a) * w * q));
+            }
+            a = b;
+        }
+        z
+    }
+
+    /// Solve the motion of all plates for one volt on each channel in turn.
+    ///
+    /// # Errors
+    ///
+    /// A frequency that is not positive, or a singular system.
+    pub fn respond(&self, frequency: Frequency) -> Result<PlateResponse, ArrayError> {
+        let f = frequency.into_base();
+        if !(f.is_finite() && f > 0.0) {
+            return Err(ArrayError::InvalidFluid);
+        }
+        let omega = TAU * f;
+        let k = omega / self.medium.sound_speed.into_base();
+        let rho = self.medium.density.into_base();
+        let nodes = gauss::<FACE>();
+        let alone = self.alone(omega, &nodes);
+        let open = self.transform(k, &nodes).map(|v| TAU * v);
+        let green = |d: f64| {
+            let (s, c) = (k * d).sin_cos();
+            Complex64::new(s, c) * (omega * rho / (TAU * d))
+        };
+        let radial = gauss::<RADIAL>();
+        let mut points = Vec::with_capacity(RADIAL * RING);
+        for &(r, w) in &radial {
+            let shape = self.shapes.map(|s| s.at(r));
+            for n in 0..RING {
+                let (s, c) = (TAU * (n as f64 + 0.5) / RING as f64).sin_cos();
+                let area = w * r * TAU / RING as f64 * self.radius * self.radius;
+                points.push((
+                    self.radius * r * c,
+                    self.radius * r * s,
+                    shape.map(|v| v * area),
+                ));
+            }
+        }
+        let pair = |d: f64| {
+            let mut z = [[Complex64::new(0.0, 0.0); MODES]; MODES];
+            for p in &points {
+                let mut sum = [Complex64::new(0.0, 0.0); MODES];
+                for q in &points {
+                    let g = green((d + p.0 - q.0).hypot(p.1 - q.1));
+                    for (s, w) in sum.iter_mut().zip(q.2) {
+                        *s += g * w;
+                    }
+                }
+                for (row, w) in z.iter_mut().zip(p.2) {
+                    for (cell, s) in row.iter_mut().zip(sum) {
+                        *cell += s * w;
+                    }
+                }
+            }
+            z
+        };
+        let mut known: Vec<(f64, [[Complex64; MODES]; MODES])> = Vec::new();
+        let size = MODES * self.classes.len();
+        let width = size + self.channels;
+        let mut m = vec![Complex64::new(0.0, 0.0); size * width];
+        for (row, &(first, _, channel)) in self.classes.iter().enumerate() {
+            let here = self.xy[first];
+            for (column, &(start, count, _)) in self.classes.iter().enumerate() {
+                for (index, there) in self.xy[start..start + count].iter().enumerate() {
+                    let d = (here.0 - there.0).hypot(here.1 - there.1);
+                    let z = if start + index == first {
+                        alone
+                    } else if d < NEAR * self.radius {
+                        let same = |e: &&(f64, _)| (e.0 - d).abs() < 1e-6 * d;
+                        match known.iter().find(same) {
+                            Some(e) => e.1,
+                            None => {
+                                let z = pair(d);
+                                known.push((d, z));
+                                z
+                            }
+                        }
+                    } else {
+                        let g = green(d);
+                        open.map(|a| open.map(|b| g * (a * b)))
+                    };
+                    for (a, line) in z.iter().enumerate() {
+                        for (b, value) in line.iter().enumerate() {
+                            m[(row * MODES + a) * width + column * MODES + b] += *value;
+                        }
+                    }
+                }
+            }
+            for (a, mode) in self.modes.iter().enumerate() {
+                let line = row * MODES + a;
+                let (mass, stiff) = (mode.mass.into_base(), mode.stiffness.into_base());
+                m[line * width + line] += Complex64::new(
+                    self.loss * (mass * stiff).sqrt(),
+                    omega * mass - stiff / omega,
+                );
+                m[line * width + size + channel] = Complex64::new(mode.force_n_per_v, 0.0);
+            }
+        }
+        eliminate(&mut m, size, width)?;
+        let mut velocity = Vec::with_capacity(size * self.channels);
+        for line in 0..size {
+            velocity.extend_from_slice(&m[line * width + size..(line + 1) * width]);
+        }
+        let mut admittance = vec![Complex64::new(0.0, 0.0); self.channels * self.channels];
+        for (row, &(_, count, channel)) in self.classes.iter().enumerate() {
+            for (a, mode) in self.modes.iter().enumerate() {
+                for other in 0..self.channels {
+                    admittance[channel * self.channels + other] += velocity
+                        [(row * MODES + a) * self.channels + other]
+                        * (mode.force_n_per_v * count as f64);
+                }
+            }
+        }
+        Ok(PlateResponse {
+            frequency: f,
+            channels: self.channels,
+            velocity,
+            admittance,
+        })
+    }
+
+    /// Pressure amplitude in the fluid for each volt on `channel`, at `z` in front of the face.
+    ///
+    /// Each plate acts with its far-field directivity, so the point must lie at least
+    /// [`NEAR`] radii and `2 k a^2` from every plate (the array itself may be near).
+    ///
+    /// # Errors
+    ///
+    /// A point closer than that, a channel that does not exist, or a response whose size does not fit.
+    pub fn pressure_pa_per_v(
+        &self,
+        response: &PlateResponse,
+        channel: usize,
+        x: Length,
+        y: Length,
+        z: Length,
+    ) -> Result<Complex64, ArrayError> {
+        if channel >= self.channels
+            || response.channels != self.channels
+            || response.velocity.len() != self.classes.len() * MODES * self.channels
+        {
+            return Err(ArrayError::InvalidGeometry);
+        }
+        let omega = TAU * response.frequency;
+        let k = omega / self.medium.sound_speed.into_base();
+        let rho = self.medium.density.into_base();
+        let (x, y, z) = (x.into_base(), y.into_base(), z.into_base());
+        let nodes = gauss::<FACE>();
+        let least = (NEAR * self.radius).max(2.0 * k * self.radius * self.radius);
+        let mut sum = Complex64::new(0.0, 0.0);
+        for (row, &(start, count, _)) in self.classes.iter().enumerate() {
+            for p in &self.xy[start..start + count] {
+                let aside = (x - p.0).hypot(y - p.1);
+                let d = aside.hypot(z);
+                if d.is_nan() || d < least {
+                    return Err(ArrayError::InvalidGeometry);
+                }
+                let open = self.transform(k * aside / d, &nodes);
+                let (s, c) = (k * d).sin_cos();
+                let g = Complex64::new(s, c) * (omega * rho / d);
+                for (a, w) in open.iter().enumerate() {
+                    sum +=
+                        g * *w * response.velocity[(row * MODES + a) * response.channels + channel];
+                }
+            }
+        }
+        Ok(sum)
+    }
+}
+
+/// Gaussian elimination with row exchange; the right sides stand behind column `size`.
+fn eliminate(m: &mut [Complex64], size: usize, width: usize) -> Result<(), ArrayError> {
+    for column in 0..size {
+        let pivot = (column..size)
+            .max_by(|&a, &b| {
+                let norm = |r: usize| m[r * width + column].norm_sqr();
+                norm(a).total_cmp(&norm(b))
+            })
+            .ok_or(ArrayError::Singular)?;
+        let value = m[pivot * width + column];
+        if !(value.norm_sqr() > 0.0 && value.norm_sqr().is_finite()) {
+            return Err(ArrayError::Singular);
+        }
+        if pivot != column {
+            for j in column..width {
+                m.swap(pivot * width + j, column * width + j);
+            }
+        }
+        let inverse = Complex64::new(1.0, 0.0) / value;
+        for j in column..width {
+            m[column * width + j] *= inverse;
+        }
+        let line = m[column * width + column..(column + 1) * width].to_vec();
+        for row in column + 1..size {
+            let factor = m[row * width + column];
+            for (cell, l) in m[row * width + column..(row + 1) * width]
+                .iter_mut()
+                .zip(&line)
+            {
+                *cell -= factor * *l;
+            }
+        }
+    }
+    for column in (0..size).rev() {
+        let line = m[column * width + size..(column + 1) * width].to_vec();
+        for row in 0..column {
+            let factor = m[row * width + column];
+            for (cell, l) in m[row * width + size..(row + 1) * width]
+                .iter_mut()
+                .zip(&line)
+            {
+                *cell -= factor * *l;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_shape_stays_the_first_up_to_the_buckling_load() {
+        for left in [1e-1, 1e-3, 1e-5, 1e-8] {
+            let [shape] = Shape::first::<1>(-BUCKLING + left).unwrap();
+            // There W = J0(b r) - J0(b) with J1(b) = 0, and Rayleigh's quotient gives b^2 / 2.
+            let ratio = shape.eigenvalue() / left;
+            assert!(
+                (ratio / (0.5 * BUCKLING) - 1.0).abs() < 1e-3,
+                "{left} {ratio}"
+            );
+        }
+        for tau in [-BUCKLING, -20.0, f64::INFINITY, f64::NAN] {
+            assert!(Shape::first::<1>(tau).is_err());
+        }
+    }
+}
