@@ -1,7 +1,6 @@
 name: Release identity
 on:
-  pull_request:
-  merge_group:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

@@ -11,12 +11,18 @@ on:
         description: Full Electra commit recorded in the published crate archives
         required: true
         type: string
-  pull_request:
-    paths:
-      - '.github/workflows/released-consumers.yml'
-      - 'scripts/tests/released-consumers/**'
-      - 'scripts/verify-consumer-packages.py'
-      - 'scripts/release_identity.py'
+  workflow_call:
+    inputs:
+      electra_version:
+        description: Published Electra version to install
+        required: false
+        default: ''
+        type: string
+      electra_revision:
+        description: Full Electra commit recorded in the published crate archives
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read

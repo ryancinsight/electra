@@ -1,16 +1,11 @@
 name: Four-layer board replay
 on:
-  pull_request:
-    paths:
-      - 'crates/electra-board/**'
-      - 'crates/electra-schematic/**'
-      - 'integrations/kicad-board/**'
-      - '.github/workflows/board-replay.yml'
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  replay:
+  board-replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
