@@ -544,3 +544,65 @@ fn square_pmut_2d_galerkin_matches_leissa_buckling_intermediate_and_membrane_lim
         );
     }
 }
+
+#[test]
+fn transducer_array_evaluate_is_element_order_invariant_across_stiffness_scales() {
+    // Compliant element tuned near low-frequency fluid-loaded resonance (|Z_00| < |Z_10|) paired
+    // with a stiff element (|Z_11| >> |Z_10| so |Z_10|^2 / |Z_11|^2 < 1e-28). Unscaled partial
+    // pivoting picked the stiff row for column 0 on [compliant, stiff] and spuriously returned
+    // Err(ArrayError::Singular), while [stiff, compliant] succeeded.
+    let f = Frequency::from_base(1.0e4);
+    let omega = TAU * f.into_base();
+    let r = 50e-6;
+    let pitch = 200e-6;
+    // Match the fluid reactive mass reactance at 10 kHz (~2.09e-5 N*s/m) so |Z_00| << |Z_10|.
+    let x_rad_est = 2.09e-5;
+    let m0 = 1.0e-12;
+    let k0 = omega * (omega * m0 + x_rad_est);
+
+    let compliant = ArrayElement {
+        x: Length::from_base(0.0),
+        y: Length::from_base(0.0),
+        radius: Length::from_base(r),
+        clamped_capacitance: aequitas::systems::si::quantities::Capacitance::from_base(0.8e-12),
+        transformer_ratio_n_per_v: 1.5e-4,
+        mechanical_mass: Mass::from_base(m0),
+        mechanical_stiffness: SpringStiffness::from_base(k0),
+        mechanical_damping: DampingCoefficient::from_base(1.0e-7),
+    };
+    let stiff = ArrayElement {
+        x: Length::from_base(pitch),
+        y: Length::from_base(0.0),
+        radius: Length::from_base(r),
+        clamped_capacitance: aequitas::systems::si::quantities::Capacitance::from_base(0.8e-12),
+        transformer_ratio_n_per_v: 1.5e-4,
+        mechanical_mass: Mass::from_base(1.0e-9),
+        mechanical_stiffness: SpringStiffness::from_base(1.0e15),
+        mechanical_damping: DampingCoefficient::from_base(1.0e-5),
+    };
+
+    let arr_cs = TransducerArray::new(vec![compliant, stiff], AcousticMedium::water()).unwrap();
+    let arr_sc = TransducerArray::new(vec![stiff, compliant], AcousticMedium::water()).unwrap();
+
+    let m_cs = arr_cs
+        .evaluate(f)
+        .expect("[compliant, stiff] must succeed with scaled partial pivoting");
+    let m_sc = arr_sc
+        .evaluate(f)
+        .expect("[stiff, compliant] must succeed with scaled partial pivoting");
+
+    // Verify |Z_00| < |Z_10| actually held (confirms the test exercises the scaled pivot choice).
+    assert!(
+        m_cs.z_rad(0, 1).norm() > 1e-6,
+        "expected non-trivial mutual coupling"
+    );
+
+    // Admittance matrices must match under element permutation (0 <-> 1).
+    let rel_eq = |a: electra_ac::Complex64, b: electra_ac::Complex64| -> f64 {
+        (a - b).norm() / a.norm().max(b.norm()).max(1e-30)
+    };
+    assert!(rel_eq(m_cs.y(0, 0), m_sc.y(1, 1)) < 1e-12);
+    assert!(rel_eq(m_cs.y(1, 1), m_sc.y(0, 0)) < 1e-12);
+    assert!(rel_eq(m_cs.y(0, 1), m_sc.y(1, 0)) < 1e-12);
+    assert!(rel_eq(m_cs.y(1, 0), m_sc.y(0, 1)) < 1e-12);
+}

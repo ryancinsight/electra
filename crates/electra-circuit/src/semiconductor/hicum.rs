@@ -180,6 +180,12 @@ pub struct HicumL2Spec {
     /// Transfer current temperature exponent `ZETACT` (default `3.0`).
     pub zetact: f64,
     /// Base diode temperature exponent `ZETABET` (default `3.5`).
+    ///
+    /// Matches `ngspice-47` HICUM/L2 v2.4.0 `FLCOMP` semantics: under the default `FLCOMP = 0`
+    /// (`FLCOMP < 2.3`, used by [`HicumL2::new`]), all base, collector, and substrate diodes use
+    /// `mg = 3.0` and ignore `zetabet`. Under `FLCOMP >= 2.3` (enabled via [`HicumL2::with_flcomp`]
+    /// or SPICE `.model ... FLCOMP=2.4`), `zetabet` scales only `IBEIS` and `IBEPS` while
+    /// `IREIS`, `IREPS`, `IBCIS`, `IBCXS`, and `ISCS` remain on `mg = 3.0`.
     pub zetabet: f64,
     /// Epilayer resistance temperature exponent `ZETACI` (default `0.0`).
     pub zetaci: f64,
@@ -298,6 +304,7 @@ pub struct HicumL2 {
     t_amb: f64,
     t_nom: f64,
     sign: f64,
+    use_zetabet: bool,
     self_heating: bool,
     use_gnd: bool,
     total: usize,
@@ -561,6 +568,7 @@ impl HicumL2 {
             t_amb,
             t_nom,
             sign: spec.polarity.sign(),
+            use_zetabet: false,
             self_heating,
             use_gnd,
             total,
@@ -581,6 +589,21 @@ impl HicumL2 {
             junctions,
             stores,
         })
+    }
+
+    /// Select the HICUM/L2 compatibility flag `FLCOMP` (default `0.0`).
+    ///
+    /// Under `ngspice-47` (`FLCOMP < 2.3`), all diodes use `mg = 3.0` and ignore `ZETABET`.
+    /// Under HICUM/L2 v2.3+/v2.4 (`FLCOMP >= 2.3`), `ZETABET` scales only `IBEIS` and `IBEPS`
+    /// while `IREIS`, `IREPS`, `IBCIS`, `IBCXS`, and `ISCS` remain on `mg = 3.0`.
+    /// Returns `None` if `flcomp` is negative or non-finite.
+    #[must_use]
+    pub fn with_flcomp(mut self, flcomp: f64) -> Option<Self> {
+        if !not_negative(flcomp) {
+            return None;
+        }
+        self.use_zetabet = flcomp >= 2.3;
+        Some(self)
     }
 
     /// Evaluate HICUM/L2 core in `Dual<6>` over `[0=ci, 1=bp, 2=bi, 3=ei, 4=si, 5=dt]`.
@@ -642,12 +665,19 @@ impl HicumL2 {
         let rci0_t = rt.powf(sp.zetaci) * (sp.rci0 / area);
         let rbi0_t = rt.powf(sp.zetarbi) * (sp.rbi0 / area);
 
-        // HICUM/L2 v2.4.0 (`ngspice-47`) scales diode saturation currents with `mg = 3.0`
-        // and `VGB` (`(T/Tnom)^3 * exp(VGB / Vt_nom * (1 - Tnom/T))`).
+        // Under ngspice-47 default `FLCOMP = 0` (`FLCOMP < 2.3`), all diodes use `mg = 3.0`
+        // (`(T/Tnom)^3 * exp(VGB / Vt_nom * (1 - Tnom/T))`) and ignore `ZETABET`.
+        // Under HICUM/L2 v2.3+/v2.4 (`FLCOMP >= 2.3`), `ZETABET` scales ONLY `IBEIS` and `IBEPS`,
+        // while `IREIS`, `IREPS`, `IBCIS`, `IBCXS`, and `ISCS` continue to use `mg = 3.0`.
         const MG_DIODE: f64 = 3.0;
-        let ibeis_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibeis * area);
+        let zeta_be = if self.use_zetabet {
+            sp.zetabet
+        } else {
+            MG_DIODE
+        };
+        let ibeis_t = temp_exp(sp.vgb, zeta_be) * (sp.ibeis * area);
         let ireis_t = temp_exp(0.5 * sp.vgb, 0.5 * MG_DIODE) * (sp.ireis * area);
-        let ibeps_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibeps * area);
+        let ibeps_t = temp_exp(sp.vgb, zeta_be) * (sp.ibeps * area);
         let ireps_t = temp_exp(0.5 * sp.vgb, 0.5 * MG_DIODE) * (sp.ireps * area);
         let ibcis_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibcis * area);
         let ibcxs_t = temp_exp(sp.vgb, MG_DIODE) * (sp.ibcxs * area);
@@ -681,12 +711,41 @@ impl HicumL2 {
         let (vdcx_t, cjcx0_t) = vd_cj_temp(sp.vdcx, sp.cjcx0, sp.zcx);
         let (vds_t, cjs0_t) = vd_cj_temp(sp.vds, sp.cjs0, sp.zs);
 
+        // HICUM/L2 v2.4.0 scales the B-E forward depletion cap ratios `AJEI`/`AJEP` proportionally
+        // to `V_d(T) / V_d(Tnom)` (keeping `ajc = 2.4` fixed for B-C and C-S junctions).
+        let ajei_t = vdei_t * (sp.ajei / sp.vdei);
+        let ajep_t = vdep_t * (sp.ajep / sp.vdep);
+
         // Smooth C^∞ HICUM depletion charges (HICUM/L2 v2.40 QJMODF/QJMOD smoothing).
-        let qjei = hicum_depletion(vbiei, cjei0_t, vdei_t, sp.zei, sp.ajei, 0.0, vt);
-        let qjep = hicum_depletion(vbpei, cjep0_t, vdep_t, sp.zep, sp.ajep, 0.0, vt);
-        let qjci = hicum_depletion(vbici, cjci0_t, vdci_t, sp.zci, 2.4, sp.vptci, vt);
-        let qjcx = hicum_depletion(vbpci, cjcx0_t, vdcx_t, sp.zcx, 2.4, sp.vptcx, vt);
-        let qjs = hicum_depletion(vsici, cjs0_t, vds_t, sp.zs, 2.4, sp.vpts, vt);
+        let qjei = hicum_depletion(vbiei, cjei0_t, vdei_t, sp.zei, ajei_t, 0.0, vt);
+        let qjep = hicum_depletion(vbpei, cjep0_t, vdep_t, sp.zep, ajep_t, 0.0, vt);
+        let qjci = hicum_depletion(
+            vbici,
+            cjci0_t,
+            vdci_t,
+            sp.zci,
+            Dual6::constant(2.4),
+            sp.vptci,
+            vt,
+        );
+        let qjcx = hicum_depletion(
+            vbpci,
+            cjcx0_t,
+            vdcx_t,
+            sp.zcx,
+            Dual6::constant(2.4),
+            sp.vptcx,
+            vt,
+        );
+        let qjs = hicum_depletion(
+            vsici,
+            cjs0_t,
+            vds_t,
+            sp.zs,
+            Dual6::constant(2.4),
+            sp.vpts,
+            vt,
+        );
 
         // Kirk critical current I_ck(Vcei).
         let x_vce = (vcei - sp.vces) / vt - 1.0;
@@ -1176,14 +1235,27 @@ impl CompactModelPlugin for HicumL2 {
 ///
 /// Applies the lower punch-through clamp BEFORE the forward upper clamp (with `v_f <= 0.95 * v_d`)
 /// so `1 - v_j / v_d > 0.05` holds for all real `v`, guaranteeing finiteness across all biases.
-fn hicum_depletion(v: Dual6, cj0: Dual6, vd: Dual6, z: f64, aj: f64, vpt: f64, vt: Dual6) -> Dual6 {
+fn hicum_depletion(
+    v: Dual6,
+    cj0: Dual6,
+    vd: Dual6,
+    z: f64,
+    aj: Dual6,
+    vpt: f64,
+    vt: Dual6,
+) -> Dual6 {
     if cj0.v <= 0.0 {
         return Dual6::constant(0.0);
     }
     if z == 0.0 {
         return v * cj0;
     }
-    let vf_fac = (1.0 - aj.powf(-1.0 / z)).min(0.95);
+    let vf_fac_raw = Dual6::constant(1.0) - (aj.ln() * (-1.0 / z)).exp_clamped(20.0);
+    let vf_fac = if vf_fac_raw.v < 0.95 {
+        vf_fac_raw
+    } else {
+        Dual6::constant(0.95)
+    };
     let vf = vd * vf_fac;
 
     // 1. Optional punch-through lower clamp FIRST: v_lo >= -vpt.

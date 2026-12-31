@@ -37,10 +37,10 @@
 //!
 //! # Range
 //!
-//! For `k a <= 2` both faces are integrated on a 6 × 12 rule up to [`NEAR`] radii between centres.
-//! Above `k a = 2`, the pair near-field cutoff grows as `NEAR * (k a / 2)^2` and the radial and
-//! azimuthal face quadrature grow with `k a` so single-pair mutual impedances stay within ~2 %
-//! across the near/far boundary well past `k a = 6`.
+//! For `k a <= 1` both faces are integrated on a 6 × 12 rule up to [`NEAR`] radii between centres.
+//! Above `k a = 1`, the pair near-field cutoff grows as `NEAR * (k a)^2` (and above `k a = 2` the
+//! radial and azimuthal face quadrature grow with `k a`) so single- and multi-mode (`N = 1, 2, 3`)
+//! mutual impedances stay within 2 % across the near/far boundary through `k a = 6`.
 //!
 //! References: H. Lamb, *Proc. R. Soc. A* 98:205 (1921); M. K. Kwak, *J. Appl. Mech.* 58:480
 //! (1991); M. Greenspan, *J. Acoust. Soc. Am.* 65:608 (1979); P. Muralt et al., *IEEE Trans.
@@ -55,13 +55,14 @@ use std::sync::OnceLock;
 
 /// Default number of axisymmetric shapes kept for each plate.
 pub const MODES: usize = 3;
-/// Base distance between centres, in radii, up to which both faces are integrated (`k a <= 2`).
+/// Base distance between centres, in radii, up to which both faces are integrated (`k a <= 1`).
 pub const NEAR: f64 = 16.0;
 
-/// Effective plate-pair near-field cutoff in radii; grows quadratically with `k a / 2` above
-/// `k a = 2` so grazing-angle Fresnel handoff stays within ~2 % at `k a = 6`.
+/// Effective plate-pair near-field cutoff in radii; grows quadratically as `NEAR * (k a)^2` above
+/// `k a = 1` so single- and multi-mode (`N = 1, 2, 3`) grazing-angle Fresnel handoffs stay
+/// within 2 % across `k a = 2..6`.
 fn near_radii(ka: f64) -> f64 {
-    let scale = (ka / 2.0).max(1.0);
+    let scale = ka.max(1.0);
     NEAR * scale * scale
 }
 
@@ -688,6 +689,9 @@ impl<const N: usize> PlateArray<N> {
         let k = omega / self.medium.sound_speed.into_base();
         let rho = self.medium.density.into_base();
         let (x, y, z) = (x.into_base(), y.into_base(), z.into_base());
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            return Err(ArrayError::InvalidGeometry);
+        }
         let nodes = gauss_face();
         let least = (field_near_radii(k * self.radius) * self.radius)
             .max(2.0 * k * self.radius * self.radius);
@@ -696,7 +700,7 @@ impl<const N: usize> PlateArray<N> {
             for p in &self.xy[start..start + count] {
                 let aside = (x - p.0).hypot(y - p.1);
                 let d = aside.hypot(z);
-                if d.is_nan() || d < least {
+                if !d.is_finite() || d < least {
                     return Err(ArrayError::InvalidGeometry);
                 }
                 let open = self.transform(k * aside / d, nodes);
@@ -823,6 +827,224 @@ mod tests {
         assert!(matches!(
             solve_complex(&mut sing, 2, 3),
             Err(ArrayError::Singular)
+        ));
+    }
+
+    #[test]
+    fn solve_complex_scaled_pivoting_is_row_order_invariant_and_rejects_non_finite() {
+        // Row 0 has small scale (~1e-10); row 1 has huge scale (~1e8) with a larger unscaled
+        // entry in col 0 (1e-8 > 1e-10) whose scaled ratio (1e-32 < 1e-28) fails singularity
+        // under unscaled partial pivoting. Scaled partial pivoting must pick row 0 and solve
+        // identically in either row order.
+        let mut small_first = [
+            Complex64::new(1e-10, 0.0),
+            Complex64::new(1e-12, 0.0),
+            Complex64::new(1.01e-10, 0.0),
+            Complex64::new(1e-8, 0.0),
+            Complex64::new(1e8, 0.0),
+            Complex64::new(1e8 + 1e-8, 0.0),
+        ];
+        let mut large_first = [
+            Complex64::new(1e-8, 0.0),
+            Complex64::new(1e8, 0.0),
+            Complex64::new(1e8 + 1e-8, 0.0),
+            Complex64::new(1e-10, 0.0),
+            Complex64::new(1e-12, 0.0),
+            Complex64::new(1.01e-10, 0.0),
+        ];
+        solve_complex(&mut small_first, 2, 3)
+            .expect("scaled partial pivoting must solve [small_row, large_row]");
+        solve_complex(&mut large_first, 2, 3)
+            .expect("scaled partial pivoting must solve [large_row, small_row]");
+        assert!((small_first[2] - Complex64::new(1.0, 0.0)).norm() < 1e-10);
+        assert!((small_first[5] - Complex64::new(1.0, 0.0)).norm() < 1e-10);
+        assert!((small_first[2] - large_first[2]).norm() < 1e-12);
+        assert!((small_first[5] - large_first[5]).norm() < 1e-12);
+
+        // Non-finite entries in matrix or RHS must be rejected as Singular.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut m_bad = [
+                Complex64::new(bad, 0.0),
+                Complex64::new(0.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(0.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.0, 0.0),
+            ];
+            assert!(matches!(
+                solve_complex(&mut m_bad, 2, 3),
+                Err(ArrayError::Singular)
+            ));
+        }
+    }
+
+    #[test]
+    fn multi_mode_near_far_handoff_stays_below_two_percent_and_rejects_non_finite_coords() {
+        use super::super::pmut::{BimorphWiring, PiezoLayerSpec, PmutGeometry, PmutLayer};
+        use crate::{Dimensionless, ElasticModulus, Permittivity};
+        use aequitas::systems::si::quantities::{MassDensity, Stress, Velocity};
+
+        let a = 50e-6;
+        let e0 = 8.854_187_812_8e-12;
+        let si = PmutLayer {
+            thickness: Length::from_base(1.7e-6),
+            youngs_modulus: ElasticModulus::from_base(170e9),
+            poisson_ratio: Dimensionless::from_base(0.064),
+            density: MassDensity::from_base(2329.0),
+            residual_stress: Stress::from_base(0.0),
+            piezo: None,
+        };
+        let aln = PmutLayer {
+            thickness: Length::from_base(0.5e-6),
+            youngs_modulus: ElasticModulus::from_base(330e9),
+            poisson_ratio: Dimensionless::from_base(0.30),
+            density: MassDensity::from_base(3300.0),
+            residual_stress: Stress::from_base(0.0),
+            piezo: Some(PiezoLayerSpec {
+                e31_f_c_per_m2: -1.05,
+                permittivity: Permittivity::from_base(10.5 * e0),
+            }),
+        };
+        let plate = PmutMembrane::new(
+            PmutGeometry::Circular {
+                radius: Length::from_base(a),
+            },
+            &[si, aln],
+            Dimensionless::from_base(0.7),
+            Dimensionless::from_base(1e12),
+            BimorphWiring::Parallel,
+        )
+        .unwrap();
+        let med = AcousticMedium {
+            density: MassDensity::from_base(1000.0),
+            sound_speed: Velocity::from_base(1500.0),
+        };
+
+        // Check N = 1, 2, 3 mutual admittance handoff across near_cutoff for ka = 2.0..=6.0.
+        for ka in [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0] {
+            let f = Frequency::from_base(ka * 1500.0 / (TAU * a));
+            let d0 = near_radii(ka) * a;
+            let p_lo = [
+                PlatePlace {
+                    x: Length::from_base(0.0),
+                    y: Length::from_base(0.0),
+                    channel: 0,
+                },
+                PlatePlace {
+                    x: Length::from_base(d0 * (1.0 - 1e-9)),
+                    y: Length::from_base(0.0),
+                    channel: 1,
+                },
+            ];
+            let p_hi = [
+                PlatePlace {
+                    x: Length::from_base(0.0),
+                    y: Length::from_base(0.0),
+                    channel: 0,
+                },
+                PlatePlace {
+                    x: Length::from_base(d0 * (1.0 + 1e-9)),
+                    y: Length::from_base(0.0),
+                    channel: 1,
+                },
+            ];
+            let check = |label: &str, y_lo: Complex64, y_hi: Complex64| {
+                let rel = (y_hi - y_lo).norm() / y_lo.norm();
+                assert!(
+                    rel < 0.02,
+                    "{label} near/far handoff at ka={ka} ({}a) exceeded 2%: {rel:.4}",
+                    near_radii(ka)
+                );
+            };
+            let a1_lo = PlateArray::<1>::with_modes(&plate, &p_lo, med, 1).unwrap();
+            let a1_hi = PlateArray::<1>::with_modes(&plate, &p_hi, med, 1).unwrap();
+            check(
+                "N=1",
+                a1_lo
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+                a1_hi
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+            );
+            let a2_lo = PlateArray::<2>::with_modes(&plate, &p_lo, med, 1).unwrap();
+            let a2_hi = PlateArray::<2>::with_modes(&plate, &p_hi, med, 1).unwrap();
+            check(
+                "N=2",
+                a2_lo
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+                a2_hi
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+            );
+            let a3_lo = PlateArray::<3>::with_modes(&plate, &p_lo, med, 1).unwrap();
+            let a3_hi = PlateArray::<3>::with_modes(&plate, &p_hi, med, 1).unwrap();
+            check(
+                "N=3",
+                a3_lo
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+                a3_hi
+                    .respond(f)
+                    .unwrap()
+                    .motional(0, 1)
+                    .unwrap()
+                    .into_base(),
+            );
+        }
+
+        // Check pressure_per_volt rejects NaN, +Inf, -Inf, and overflow coordinates cleanly.
+        let single = PlateArray::new(
+            &plate,
+            &[PlatePlace {
+                x: Length::from_base(0.0),
+                y: Length::from_base(0.0),
+                channel: 0,
+            }],
+            med,
+            1,
+        )
+        .unwrap();
+        let resp = single.respond(Frequency::from_base(2.5e6)).unwrap();
+        let ok_z = Length::from_base(15e-3);
+        let zero = Length::from_base(0.0);
+        assert!(single.pressure_per_volt(&resp, 0, zero, zero, ok_z).is_ok());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bl = Length::from_base(bad);
+            assert!(matches!(
+                single.pressure_per_volt(&resp, 0, bl, zero, ok_z),
+                Err(ArrayError::InvalidGeometry)
+            ));
+            assert!(matches!(
+                single.pressure_per_volt(&resp, 0, zero, bl, ok_z),
+                Err(ArrayError::InvalidGeometry)
+            ));
+            assert!(matches!(
+                single.pressure_per_volt(&resp, 0, zero, zero, bl),
+                Err(ArrayError::InvalidGeometry)
+            ));
+        }
+        // Finite coordinates whose hypot overflows to +Inf must also return Err.
+        let huge = Length::from_base(f64::MAX);
+        assert!(matches!(
+            single.pressure_per_volt(&resp, 0, huge, huge, huge),
+            Err(ArrayError::InvalidGeometry)
         ));
     }
 }
