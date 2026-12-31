@@ -1497,8 +1497,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         // The slow return after a lost step and the reserve of iterations serve the many wells of
         // periodic sources. Other circuits, such as chains of saturating switches, need their
         // iterations to get back to a small conductance. A source of time alone has no wells.
-        let folds = |b: &BehavioralDevice| b.expr.has_periodic() && !b.controls.is_empty();
-        let folds = self.net.behaviorals.iter().any(folds);
+        let sources = &self.net.behaviorals;
+        let folds = sources
+            .iter()
+            .any(|b| b.expr.has_periodic() && !b.controls.is_empty());
         let mut ever_succeeded = false;
         let mut backed_off = false;
         let mut cooldown: u8 = 0;
