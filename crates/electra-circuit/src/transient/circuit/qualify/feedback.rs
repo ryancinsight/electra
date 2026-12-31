@@ -1,4 +1,5 @@
 //! Whether a controller that corrects several times from several readings comes to rest.
+use electra_ac::{Complex64, vector_fit::real_eigenvalues};
 
 /// Change of each reading (row) for a change of each time (column) in the real circuit, and the
 /// change of each time (row) that the controller makes for an error of each reading (column).
@@ -16,90 +17,59 @@ pub struct Correction<const N: usize> {
     pub gain: [[f64; N]; N],
 }
 
-/// Doublings of the power in Gelfand's formula. The rounding of the root is below `N^(2^-40)`.
-const DOUBLINGS: u32 = 40;
-
 impl<const N: usize> Correction<N> {
-    /// Factor by which the error falls from round to round in the end, at the part `part`. One or
-    /// more does not come to rest. It is the spectral radius of `1 - part K S`.
-    #[must_use]
-    pub fn rest(&self, part: f64) -> f64 {
-        let mut m: [[f64; N]; N] = std::array::from_fn(|i| {
-            std::array::from_fn(|j| {
-                let product: f64 = (0..N).map(|k| self.gain[i][k] * self.effect[k][j]).sum();
-                f64::from(u8::from(i == j)) - part * product
-            })
-        });
-        // m^(2^n), kept near one with its size in `log`.
-        let mut log = 0.;
-        let mut power = 1.;
-        for _ in 0..=DOUBLINGS {
-            let size = m.iter().flatten().fold(0f64, |a, x| a.max(x.abs()));
-            if size == 0. {
-                return 0.;
-            }
-            if !size.is_finite() {
-                return f64::INFINITY;
-            }
-            log += size.ln() / power;
-            for x in m.iter_mut().flatten() {
-                *x /= size;
-            }
-            m = std::array::from_fn(|i| {
-                std::array::from_fn(|j| (0..N).map(|k| m[i][k] * m[k][j]).sum())
-            });
-            power *= 2.;
-        }
-        log.exp()
+    /// Eigenvalues of `K S`. `None` if an entry is not finite.
+    fn roots(&self) -> Option<Vec<Complex64>> {
+        let product =
+            |i: usize, j: usize| (0..N).map(|k| self.gain[i][k] * self.effect[k][j]).sum();
+        let mut m: Vec<f64> = (0..N * N).map(|n| product(n / N, n % N)).collect();
+        real_eigenvalues(N, &mut m)
     }
 
-    /// Largest part of the correction with which the loop comes to rest. `None` if no part does:
-    /// then a correction points the wrong way.
+    /// Factor by which the error falls from round to round in the end, at the part `part`. One or
+    /// more does not come to rest. It is the spectral radius of `1 - part K S`, and infinite if an
+    /// entry is not finite.
+    #[must_use]
+    pub fn rest(&self, part: f64) -> f64 {
+        let one = Complex64::new(1., 0.);
+        match self.roots().filter(|_| part.is_finite()) {
+            Some(roots) => roots
+                .iter()
+                .map(|x| (one - *x * part).norm())
+                .fold(0., f64::max),
+            None => f64::INFINITY,
+        }
+    }
+
+    /// Bound of the parts of the correction with which the loop comes to rest: every part above
+    /// zero and below it does. `None` if no part does. Then the correction makes some error
+    /// larger, or it leaves some combination of the times as it is.
     ///
     /// ```
     /// use electra_circuit::transient::circuit::qualify::Correction;
-    /// // The second reading also follows the first time, and the second time pulls the first back.
+    /// // The second reading also follows the first time, and the first reading the second time.
     /// let effect = [[1., 1.5], [1.5, 1.]];
     /// let own = [[1., 0.], [0., 1.]];
     /// assert_eq!(Correction { effect, gain: own }.largest_part(), None);
     /// let gain = [[-0.8, 1.2], [1.2, -0.8]]; // the inverse
     /// let part = Correction { effect, gain }.largest_part().unwrap();
-    /// assert!((part - 2.).abs() < 1e-6);
+    /// assert!((part - 2.).abs() < 1e-9);
     /// ```
     #[must_use]
     pub fn largest_part(&self) -> Option<f64> {
-        // Each eigenvalue x of K S allows 0 < p < 2 Re x / |x|^2, so the parts that settle are one
-        // interval from zero. The norm of K S gives a scale at which a small part shows its sign.
-        let norm = |m: &[[f64; N]; N]| {
-            m.iter()
-                .map(|r| r.iter().map(|x| x.abs()).sum::<f64>())
-                .fold(0., f64::max)
-        };
-        let scale = norm(&self.gain) * norm(&self.effect);
-        if !(scale > 0. && scale.is_finite()) {
+        let roots = self.roots()?;
+        // |1 - p x| < 1 for 0 < p < 2 Re x / |x|^2. A root that is rounding against the largest
+        // one counts as zero.
+        let most = roots.iter().map(|x| x.norm()).fold(0., f64::max);
+        let least = 16. * N as f64 * f64::EPSILON * most;
+        if roots.iter().any(|x| x.re <= least) {
             return None;
         }
-        let settles = |part: f64| self.rest(part) < 1. - 1e-12;
-        let mut low = 1e-4 / scale;
-        if !settles(low) {
-            return None;
-        }
-        let mut high = low;
-        while settles(high) {
-            low = high;
-            high *= 2.;
-            if high * scale > 1e12 {
-                return None;
-            }
-        }
-        for _ in 0..60 {
-            let middle = 0.5 * (low + high);
-            if settles(middle) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        Some(low)
+        Some(
+            roots
+                .iter()
+                .map(|x| 2. * x.re / x.norm_sqr())
+                .fold(f64::INFINITY, f64::min),
+        )
     }
 }

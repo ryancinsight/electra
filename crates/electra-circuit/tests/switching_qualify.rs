@@ -1601,7 +1601,8 @@ fn a_loop_settles_exactly_up_to_its_largest_part() {
         left(0.98 * part) < 1e-6 && left(1.02 * part) > 1e3,
         "{part}"
     );
-    // The factor of one round, against the ratio of late rounds of a loop with one real root.
+    // Closed forms: one time, a rotation, readings in very different units, a time that no
+    // reading follows, an entry that is no number.
     let one = Correction {
         effect: [[2.]],
         gain: [[0.5]],
@@ -1624,6 +1625,20 @@ fn a_loop_settles_exactly_up_to_its_largest_part() {
         .largest_part(),
         None
     );
+    let two = |effect, gain| Correction::<2> { effect, gain }.largest_part();
+    let one = [[1., 0.], [0., 1.]];
+    let turn = two([[1e-5, 1.], [-1., 1e-5]], one).unwrap();
+    assert!((turn / 2e-5 - 1.).abs() < 1e-6, "{turn}");
+    let units = two([[1e12, 0.], [0., 1.]], [[1e-12, 0.], [0., 1.]]).unwrap();
+    assert!((units - 2.).abs() < 1e-9);
+    assert!((two([[1., 0.], [0., 1e-8]], one).unwrap() - 2.).abs() < 1e-9);
+    assert_eq!(two([[1., 1.], [1., 1.]], one), None);
+    let broken = Correction {
+        effect: [[f64::NAN]],
+        gain: [[1.]],
+    };
+    assert_eq!(broken.largest_part(), None);
+    assert!(broken.rest(0.5).is_infinite());
 }
 
 #[test]
@@ -1678,4 +1693,70 @@ fn an_interface_on_the_output_sees_the_swing_and_its_windows() {
     let isolator = see(link(60., 200., f64::INFINITY));
     assert!((240. ..251.).contains(&(isolator.window.into_base() * 1e9)));
     assert_eq!(isolator.refused, None);
+}
+
+#[test]
+fn an_interface_is_refused_over_a_jump_and_free_on_a_node_that_rests() {
+    // A resistive output jumps between 40 V and ground, and nothing slows it.
+    let mut net = SwitchedNetlist::new();
+    let [bus, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(40.)).unwrap();
+    let high = net.switch(bus, out, ohm(1.)).unwrap();
+    net.resistor(out, GROUND, ohm(100.)).unwrap();
+    let other = net.node();
+    net.resistor(bus, other, ohm(1.)).unwrap();
+    net.capacitor(other, GROUND, farad(1e-9)).unwrap();
+    let gates = Timeline::periodic(&[window(high, 0., 250.)], ns(500.), 1).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let link = |frame, slew| CommandLink {
+        withstand: volt(60.),
+        slew_v_per_s: slew,
+        frame: ns(frame),
+        passes: volt(f64::INFINITY),
+    };
+    let see = |l: &CommandLink| {
+        circuit
+            .references(&gates, circuit.rest(), &[out, bus, GROUND], l, ns(1.))
+            .unwrap()
+    };
+    let seen = see(&link(400., 1e8));
+    assert!(seen[0].slew_v_per_s.is_infinite());
+    assert!((seen[0].window.into_base() * 1e9 - 250.).abs() < 1e-6);
+    assert_eq!(seen[0].refused, Some(Refused::Window));
+    // The supply and ground never move: no frame is too long for them.
+    for rests in &seen[1..] {
+        assert!(rests.window.into_base().is_infinite() && rests.refused.is_none());
+    }
+    let nan = link(f64::NAN, 1e8);
+    assert!(
+        circuit
+            .references(&gates, circuit.rest(), &[out], &nan, ns(1.))
+            .is_err()
+    );
+}
+
+#[test]
+fn the_slew_is_that_of_the_steepest_instant() {
+    // 40 V over 1 ohm on 1 nF: 40 V/ns at the edge, whatever the step.
+    let mut net = SwitchedNetlist::new();
+    let [bus, out] = std::array::from_fn(|_| net.node());
+    net.voltage(bus, GROUND, volt(40.)).unwrap();
+    let high = net.switch(bus, out, ohm(1.)).unwrap();
+    net.capacitor(out, GROUND, farad(1e-9)).unwrap();
+    let gates = Timeline::new(&[window(high, 10., 100.)]).unwrap();
+    let circuit = net.prepare::<1>().unwrap();
+    let link = CommandLink {
+        withstand: volt(60.),
+        slew_v_per_s: 1e8,
+        frame: ns(5.),
+        passes: volt(1.),
+    };
+    for step in [0.05, 1., 50.] {
+        let seen = circuit
+            .references(&gates, circuit.rest(), &[out], &link, ns(step))
+            .unwrap();
+        let slew = seen[0].slew_v_per_s;
+        assert!((slew / 4e10 - 1.).abs() < 0.01, "{step} {slew}");
+        assert!((seen[0].window.into_base() * 1e9 - 10.).abs() < 0.1);
+    }
 }

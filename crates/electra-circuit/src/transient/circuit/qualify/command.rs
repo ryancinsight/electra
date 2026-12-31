@@ -4,7 +4,10 @@ use super::{
     Timeline,
     closing::watch,
 };
-use crate::{ElectricPotential, transient::Time};
+use crate::{
+    ElectricPotential,
+    transient::{ModeError, Time},
+};
 
 /// What a control interface needs and bears.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,9 +38,11 @@ pub struct Reference {
     pub node: Node,
     /// Least and largest voltage.
     pub range: [ElectricPotential; 2],
-    /// Fastest change in V/s, over one step of the run.
+    /// Fastest change in V/s. Infinite if the voltage jumps, as that of a node without a
+    /// capacitor does at an edge.
     pub slew_v_per_s: f64,
-    /// Longest time without interruption in which a command passes.
+    /// Longest time without interruption in which a command passes. Infinite if a periodic
+    /// pattern never interrupts it.
     pub window: Time,
     /// Start of that time.
     pub at: Time,
@@ -51,8 +56,9 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
     ///
     /// The simulation of a circuit takes its gates as given and so never asks how a gate or a
     /// relay gets its command. An interface that follows an output node sees its whole swing.
-    /// `start` is the state at time zero, the steady one for a periodic pattern. A window that
-    /// reaches over the end of a period counts in one piece.
+    /// `start` is the state at time zero, the steady one for a periodic pattern: a voltage that
+    /// does not return to its start counts as a jump. A window that reaches over the end of a
+    /// period counts in one piece.
     ///
     /// ```
     /// # use electra_circuit::{ElectricPotential, ElectricalImpedance};
@@ -98,6 +104,29 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
             open: Option<f64>,
             /// Closed windows.
             windows: Vec<[f64; 2]>,
+            /// First and last voltage so far.
+            ends: Option<[f64; 2]>,
+        }
+        impl Path {
+            /// Whether two voltages at one instant differ by more than rounding.
+            fn jumps(&self, from: f64, to: f64) -> bool {
+                let [low, high] = self.range;
+                (from - to).abs() > 1e-6 * low.abs().max(high.abs()).max(to.abs())
+            }
+            fn close(&mut self) {
+                if let Some(open) = self.open.take().filter(|open| *open < self.now) {
+                    self.windows.push([open, self.now]);
+                }
+            }
+        }
+        let limits = [
+            link.withstand.into_base(),
+            link.slew_v_per_s,
+            link.frame.into_base(),
+            link.passes.into_base(),
+        ];
+        if limits.iter().any(|x| x.is_nan() || *x < 0.) {
+            return Err(ModeError::Interval.into());
         }
         let ends: Vec<[Node; 2]> = nodes.iter().map(|&n| [n, GROUND]).collect();
         let mut paths = vec![
@@ -107,6 +136,7 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 slew: 0.,
                 open: None,
                 windows: Vec::new(),
+                ends: None,
             };
             nodes.len()
         ];
@@ -118,22 +148,37 @@ impl<const STATES: usize> SwitchedCircuit<STATES> {
                 let path = &mut paths[k];
                 let [low, high] = piece.extremes();
                 path.range = [path.range[0].min(low), path.range[1].max(high)];
-                let slew = (high - low) / piece.length;
+                if path.ends.is_some_and(|e| path.jumps(e[1], piece.ends[0])) {
+                    path.slew = f64::INFINITY;
+                    path.close();
+                }
+                let slew = piece.steepest();
                 path.slew = path.slew.max(slew);
                 if slew <= link.slew_v_per_s && low.abs().max(high.abs()) <= passes {
                     path.open.get_or_insert(path.now);
-                } else if let Some(open) = path.open.take() {
-                    path.windows.push([open, path.now]);
+                } else {
+                    path.close();
                 }
+                let first = path.ends.map_or(piece.ends[0], |e| e[0]);
+                path.ends = Some([first, piece.ends[1]]);
                 path.now += piece.length;
             })?;
         }
         let list = nodes.iter().zip(paths).map(|(&node, mut path)| {
+            let wraps = gates.is_periodic();
+            let jump = wraps && path.ends.is_some_and(|e| path.jumps(e[1], e[0]));
+            if jump {
+                path.slew = f64::INFINITY;
+            }
             if let Some(open) = path.open {
-                let wraps = gates.is_periodic() && open > 0.;
-                match path.windows.first_mut().filter(|w| wraps && w[0] == 0.) {
-                    Some(first) => first[0] = open - path.now,
-                    None => path.windows.push([open, path.now]),
+                let joins = wraps && !jump;
+                if joins && open == 0. {
+                    path.windows.push([0., f64::INFINITY]);
+                } else if let Some(first) = path.windows.first_mut().filter(|w| joins && w[0] == 0.)
+                {
+                    first[0] = open - path.now;
+                } else {
+                    path.close();
                 }
             }
             let longest = path

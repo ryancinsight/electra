@@ -39,7 +39,8 @@ pub struct SenseError {
 }
 
 impl SenseError {
-    /// Sum of the errors that stay, all taken in one direction.
+    /// Sum of the errors that stay, all taken in one direction, to first order: the spread of the
+    /// resistance also scales the other terms.
     #[must_use]
     pub fn constant(&self) -> ElectricCurrent {
         self.offset + self.scale + self.wires + self.delay

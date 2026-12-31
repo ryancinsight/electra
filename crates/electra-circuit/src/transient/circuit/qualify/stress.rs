@@ -256,6 +256,19 @@ impl Piece {
         ]
     }
 
+    /// Largest magnitude of the slope of the cubic, per second.
+    pub(super) fn steepest(&self) -> f64 {
+        let [a, b, c] = self.slope();
+        let middle = -0.5 * b / a;
+        let middle = if middle > 0. && middle < 1. {
+            middle
+        } else {
+            0.
+        };
+        let slope = |t: f64| (c + t * (b + t * a)).abs();
+        slope(0.).max(slope(1.)).max(slope(middle)) / self.length
+    }
+
     /// Shares of the length at which the cubic turns, in order, with both ends.
     fn turns(&self) -> [f64; 4] {
         let [a, b, c] = self.slope();
