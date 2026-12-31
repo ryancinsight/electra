@@ -31,6 +31,40 @@ pub(super) enum Kind {
     Mosfet(Polarity),
     Vdmos(Polarity),
     Ltra,
+    Switch(Control),
+}
+
+/// What closes a switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Control {
+    Voltage,
+    Current,
+}
+
+/// Conductance of a switch, on a smooth course of its logarithm between two controls.
+pub(super) struct SwitchLaw {
+    /// Controls in volt or ampere at which the switch is open and closed.
+    pub controls: [f64; 2],
+    /// Resistances in ohm when it is open and closed.
+    pub ohms: [f64; 2],
+}
+
+impl SwitchLaw {
+    /// Expression of the current from `a` to `b` for the expression of the control.
+    ///
+    /// With `x` from -1 to 1 between the controls, the logarithm of the conductance follows
+    /// `(3 x - x^3) / 2`, which starts and ends without a corner, as in PSpice.
+    pub fn current(&self, control: &str) -> String {
+        let [open, closed] = self.controls;
+        let [high, low] = self.ohms.map(f64::ln);
+        let (middle, half) = (0.5 * (open + closed), 0.5 * (closed - open));
+        let x = format!(
+            "max(min(({control}-({middle:e}))*({:e}),1),-1)",
+            half.recip()
+        );
+        let (mean, swing) = (-0.5 * (high + low), 0.25 * (high - low));
+        format!("V(a,b)*exp(({mean:e})+({swing:e})*{x}*(3-{x}**2))")
+    }
 }
 
 /// Parameters of the noise model and the ratings and names that vendors add.
@@ -113,7 +147,10 @@ impl Arguments {
             .by_ref()
             .filter(|w| !w.eq_ignore_ascii_case("off"))
             .peekable();
-        let bare = !matches!(kind, Kind::Mosfet(_) | Kind::Vdmos(_) | Kind::Ltra);
+        let bare = !matches!(
+            kind,
+            Kind::Mosfet(_) | Kind::Vdmos(_) | Kind::Ltra | Kind::Switch(_)
+        );
         let area = words.next_if(|word| bare && !word.contains('='));
         Ok(Self {
             area: area.map(|token| params.eval_token(token)).transpose()?,
@@ -130,6 +167,8 @@ pub(super) struct Card {
     pub version: Option<String>,
     /// Line of the deck or of an included file.
     place: String,
+    /// Whether the type of a switch is one of PSpice, with its defaults.
+    pspice: bool,
     fields: Fields,
 }
 
@@ -224,6 +263,8 @@ impl Card {
             "psp103" => Kind::Mosfet(Polarity::N),
             "vdmos" => Kind::Vdmos(Polarity::N),
             "ltra" => Kind::Ltra,
+            "sw" | "vswitch" => Kind::Switch(Control::Voltage),
+            "csw" | "iswitch" => Kind::Switch(Control::Current),
             _ => return Err(format!("model type '{kind_str}' is not supported")),
         };
         let mut version: Option<String> = None;
@@ -292,6 +333,10 @@ impl Card {
             kind,
             version,
             place,
+            pspice: matches!(
+                kind_str.to_ascii_lowercase().as_str(),
+                "vswitch" | "iswitch"
+            ),
             fields,
         };
         Ok((name.to_ascii_lowercase(), card))
@@ -1437,6 +1482,44 @@ impl Card {
     }
 
     /// Build a lossy uniform RLGC transmission-line specification from an `LTRA` `.model` card.
+    /// Law of a switch, from the cards of LTspice (`SW` and `CSW` with a negative hysteresis)
+    /// or of PSpice (`VSWITCH` and `ISWITCH`, or their parameters on the other names).
+    pub fn switch(&self, control: Control, args: &Arguments) -> Result<SwitchLaw, String> {
+        args.fields.finish()?;
+        let get = |name: &str| self.fields.find(&[name]);
+        let [at, width, on, off] = match control {
+            Control::Voltage => ["vt", "vh", "von", "voff"],
+            Control::Current => ["it", "ih", "ion", "ioff"],
+        };
+        let ends = [get(off)?, get(on)?];
+        let (controls, open) = if ends.iter().any(Option::is_some) || self.pspice {
+            let closed = match control {
+                Control::Voltage => 1.,
+                Control::Current => 1e-3,
+            };
+            ([ends[0].unwrap_or(0.), ends[1].unwrap_or(closed)], 1e6)
+        } else {
+            let (at, half) = (get(at)?.unwrap_or(0.), get(width)?.unwrap_or(0.));
+            if half >= 0. {
+                let name = width.to_uppercase();
+                return Err(format!(
+                    "a switch needs a smooth transition: give {name} below zero for one from \
+                     {name} below to {name} above the threshold"
+                ));
+            }
+            ([at + half, at - half], 1e12)
+        };
+        let ohms = [get("roff")?.unwrap_or(open), get("ron")?.unwrap_or(1.)];
+        self.finish()?;
+        if !(ohms.iter().all(|r| r.is_finite() && *r > 0.)
+            && controls.iter().all(|c| c.is_finite())
+            && controls[0] != controls[1])
+        {
+            return Err("a switch needs positive resistances and two different controls".into());
+        }
+        Ok(SwitchLaw { controls, ohms })
+    }
+
     pub fn ltra(&self, args: &Arguments) -> Result<LossyLineSpec, String> {
         let inst_len = args.fields.find(&["len"])?;
         args.fields.finish()?;

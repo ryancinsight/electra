@@ -768,6 +768,19 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<Vec<usize>, NonlinearError> {
         let mut controls: Vec<usize> = expr.node_names().iter().map(|n| self.node(n)).collect();
         for (k, src_name) in expr.current_names().iter().enumerate() {
+            let circuit = &mut self.net.circuit;
+            let inductor = circuit.parts.iter().enumerate().position(|(at, part)| {
+                matches!(part.element, Element::Inductor { .. })
+                    && circuit.part_names.get(at).eq_ignore_ascii_case(src_name)
+            });
+            let sense = format!("{src_name}#sense");
+            let present = |name: &str| name.eq_ignore_ascii_case(&sense);
+            if let Some(at) = inductor
+                && !circuit.part_names.iter().any(present)
+            {
+                let (names, parts) = (&mut circuit.names, &mut circuit.parts);
+                crate::netlist::sense(names, &mut circuit.part_names, parts, at);
+            }
             let buf_alias = format!("{src_name}#buf");
             let mut slot = 0usize;
             let mut found_slot = None;
@@ -782,6 +795,7 @@ impl<'m> NonlinearCircuit<'m> {
                     let is_voltage_source = !matches!(part.element, Element::Inductor { .. });
                     if is_voltage_source
                         && (part_name.eq_ignore_ascii_case(src_name)
+                            || part_name.eq_ignore_ascii_case(&sense)
                             || part_name.eq_ignore_ascii_case(&buf_alias))
                     {
                         found_slot = Some(slot);
@@ -792,7 +806,7 @@ impl<'m> NonlinearCircuit<'m> {
             }
             let sense_slot = found_slot.ok_or_else(|| {
                 NonlinearError::Source(format!(
-                    "{name}: I({src_name}) must name a voltage source (V, E, H, or behavioral voltage source)"
+                    "{name}: I({src_name}) must name a voltage source (V, E, H, or behavioral voltage source) or an inductor"
                 ))
             })?;
             let sense_node = self.net.circuit.names.push(name, &format!("#isense{k}"));

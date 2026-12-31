@@ -1,0 +1,157 @@
+//! Switches (`S` and `W` cards) and sources that sense the current of an inductor.
+use electra_circuit::nonlinear::{NewtonOptions, TransientAccuracy};
+use electra_circuit::{Transient, parse, parse_nonlinear};
+
+fn op(deck: &str, node: &str) -> f64 {
+    let deck = parse_nonlinear(deck).unwrap();
+    let point = deck.operating_point(NewtonOptions::default()).unwrap();
+    let volts = point.volts.iter().find(|(name, _)| &**name == node);
+    volts.unwrap().1.into_base()
+}
+
+fn column(run: &Transient, node: &str) -> Vec<(f64, f64)> {
+    let find = |sample: &electra_circuit::TranSample| {
+        let volts = sample.volts.iter().find(|(name, _)| &**name == node);
+        (sample.time.into_base(), volts.unwrap().1.into_base())
+    };
+    run.samples.iter().map(find).collect()
+}
+
+/// Resistance on the smooth course between an open and a closed switch.
+fn course(control: f64, [open, closed]: [f64; 2], [high, low]: [f64; 2]) -> f64 {
+    let x = ((control - 0.5 * (open + closed)) / (0.5 * (closed - open))).clamp(-1., 1.);
+    let half = 0.5 * (high.ln() - low.ln());
+    (0.5 * (high.ln() + low.ln()) - half * (1.5 * x - 0.5 * x * x * x)).exp()
+}
+
+#[test]
+fn resistance_follows_the_control() {
+    for control in [-1., 0.4, 0.5, 0.7, 1., 1.2, 1.5, 3.] {
+        for (card, ends, ohms) in [
+            ("SW(VT=1 VH=-0.5 RON=2 ROFF=1meg)", [0.5, 1.5], [1e6, 2.]),
+            (
+                "VSWITCH(VON=0.5 VOFF=1.5 RON=2 ROFF=1meg)",
+                [1.5, 0.5],
+                [1e6, 2.],
+            ),
+            ("VSWITCH", [0., 1.], [1e6, 1.]),
+        ] {
+            let deck = format!(
+                "* s\nV1 a 0 10\nR1 a b 1k\nVc c 0 {control}\nS1 b 0 c 0 m\n.model m {card}\n.end"
+            );
+            let r = course(control, ends, ohms);
+            let (want, found) = (10. * r / (1e3 + r), op(&deck, "b"));
+            assert!(
+                (found / want - 1.).abs() < 1e-6,
+                "{card} {control}: {found} {want}"
+            );
+        }
+        let deck = format!(
+            "* w\nV1 a 0 10\nR1 a b 1k\nIc 0 c {control}\nVs c 0 0\nW1 b 0 Vs m\n\
+             .model m ISWITCH(ION=1.5 IOFF=0.5 RON=2 ROFF=1meg)\n.end"
+        );
+        let r = course(control, [0.5, 1.5], [1e6, 2.]);
+        let (want, found) = (10. * r / (1e3 + r), op(&deck, "b"));
+        assert!(
+            (found / want - 1.).abs() < 1e-6,
+            "W {control}: {found} {want}"
+        );
+    }
+}
+
+/// A switch in a subcircuit charges a capacitor and lets it go.
+#[test]
+fn a_switch_charges_a_capacitor() {
+    let deck = "* charge\n.subckt gate p n c params: r=10\nS1 p n c 0 m\n\
+                .model m SW(VT=2.5 VH=-0.5 RON={r} ROFF=1t)\n.ends\nV1 a 0 5\n\
+                Vc c 0 PULSE(0 5 10n 1n 1n 100n 1u)\nX1 a b c gate r=100\nC1 b 0 100p\nR2 b 0 1g\n\
+                .tran 1n 200n\n.end";
+    let run = parse_nonlinear(deck)
+        .unwrap()
+        .transient(NewtonOptions::default(), TransientAccuracy::default())
+        .unwrap();
+    let wave = column(&run, "b");
+    let at = |t: f64| wave.iter().find(|(at, _)| *at >= t).unwrap();
+    assert!(at(9e-9).1.abs() < 1e-2);
+    // From 30 ns to 50 ns the switch is closed with 100 ohm.
+    let ((t0, v0), (t1, v1)) = (at(30e-9), at(50e-9));
+    let want = 5. - (5. - v0) * (-(t1 - t0) / 1e-8).exp();
+    assert!((v1 - want).abs() < 1e-3, "{v1} {want}");
+    assert!((at(195e-9).1 - at(125e-9).1).abs() < 1e-3);
+}
+
+#[test]
+fn sources_sense_the_current_of_an_inductor() {
+    let deck = |sensed: &str| {
+        format!(
+            "* sense\nV1 a 0 PULSE(0 1 0 1n 1n 1 2)\nR1 a b 50\nL1 b 0 1u\n{sensed}\nR2 c 0 10\n\
+             .tran 1n 100n\n.end"
+        )
+    };
+    let compare = |run: &Transient, gain: f64| {
+        for ((t, sensed), (_, b)) in column(run, "c").into_iter().zip(column(run, "b")) {
+            let source = (t / 1e-9).min(1.);
+            let current = (source - b) / 50.;
+            assert!((sensed - gain * current).abs() < 1e-6, "{t:e} {sensed}");
+        }
+        assert!(column(run, "c").iter().any(|(_, v)| *v > 0.009 * gain));
+    };
+    for (card, gain) in [("F1 0 c L1 2", 20.), ("H1 c 0 l1 30", 30.)] {
+        let run = parse(&deck(card)).unwrap().transient().unwrap();
+        compare(&run, gain);
+    }
+    for (card, gain) in [
+        ("F1 0 c L1 2", 20.),
+        ("B1 0 c I=2*I(L1)", 20.),
+        ("B1 0 c I=I(L1)\nB2 0 c I=I(L1)", 20.),
+        ("F1 0 c L1 1\nB2 0 c I=I(L1)", 20.),
+    ] {
+        let run = parse_nonlinear(&deck(card))
+            .unwrap()
+            .transient(NewtonOptions::default(), TransientAccuracy::LINEAR)
+            .unwrap();
+        compare(&run, gain);
+    }
+    let nested = ".subckt s a c\nL1 a 0 1u\nF1 0 c L1 2\n.ends\nV1 a 0 PULSE(0 1 0 1n 1n 1 2)\n\
+                  R1 a b 50\nX1 b c s\nR2 c 0 10\n.tran 1n 100n\n";
+    compare(&parse(nested).unwrap().transient().unwrap(), 20.);
+}
+
+#[test]
+fn wrong_switches_are_named() {
+    for (cards, reason) in [
+        ("S1 b 0 c 0 m\n.model m SW(VT=1 VH=0.1)", "VH below zero"),
+        ("S1 b 0 c 0 m\n.model m SW(VT=1)", "VH below zero"),
+        ("W1 b 0 V1 m\n.model m CSW(IT=1m)", "IH below zero"),
+        (
+            "S1 b 0 c 0 m\n.model m VSWITCH(RON=0)",
+            "positive resistances",
+        ),
+        (
+            "S1 b 0 c 0 m\n.model m VSWITCH(VON=1 VOFF=1)",
+            "different controls",
+        ),
+        ("S1 b 0 c 0 m\n.model m VSWITCH(LSER=1n)", "lser"),
+        ("W1 b 0 V1 m\n.model m VSWITCH", "another kind"),
+        ("S1 b 0 c 0 m\n.model m ISWITCH", "another kind"),
+        ("W1 b 0 V1", "expected"),
+        ("W1 b 0", "expected"),
+        ("W1 b", "expected"),
+        ("W1 b 0 R1 m\n.model m ISWITCH", "R1"),
+        ("D1 b 0 m\n.model m VSWITCH", "another kind"),
+    ] {
+        let deck = format!("* x\nV1 a 0 1\nVc c 0 1\nR1 a b 1k\n{cards}\n.end");
+        let found = match parse_nonlinear(&deck) {
+            Err(error) => error.to_string(),
+            Ok(deck) => {
+                let point = deck.operating_point(NewtonOptions::default());
+                point.err().expect(cards).to_string()
+            }
+        };
+        let found = found.to_ascii_lowercase();
+        assert!(
+            found.contains(&reason.to_ascii_lowercase()),
+            "{cards}: {found}"
+        );
+    }
+}
