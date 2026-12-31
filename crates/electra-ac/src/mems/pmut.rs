@@ -180,6 +180,8 @@ pub enum BimorphWiring {
 pub struct PmutMembrane {
     geometry: PmutGeometry,
     electrode_coverage: f64,
+    /// Inner edge of a second electrode that reaches to the clamp, driven with the opposite sign.
+    outer_from: Option<f64>,
     mechanical_q: f64,
     wiring: BimorphWiring,
     neutral_plane_z0: f64,
@@ -391,6 +393,7 @@ impl PmutMembrane {
         Ok(Self {
             geometry,
             electrode_coverage: gamma,
+            outer_from: None,
             mechanical_q: qm,
             wiring,
             neutral_plane_z0: z0,
@@ -462,19 +465,50 @@ impl PmutMembrane {
         Frequency::from_base(self.omega_vac / TAU)
     }
 
+    /// Add a second electrode from `from` radii to the clamp of a circular plate, at the voltage of
+    /// the first one with the opposite sign. The curvature changes its sign near 0.7 radii, so
+    /// both electrodes push the same way. Capacitance and force then count both electrodes.
+    ///
+    /// # Errors
+    ///
+    /// A square plate, a second call, or an edge inside the first electrode or beyond the clamp.
+    pub fn with_outer_electrode(mut self, from: Dimensionless) -> Result<Self, PmutError> {
+        let from = from.into_base();
+        let PmutGeometry::Circular { radius } = self.geometry else {
+            return Err(PmutError::InvalidGeometry);
+        };
+        if self.outer_from.is_some() || !(from > self.electrode_coverage && from < 1.0) {
+            return Err(PmutError::InvalidGeometry);
+        }
+        let before = self.electrode_share();
+        self.outer_from = Some(from);
+        self.clamped_capacitance *= self.electrode_share() / before;
+        let a = radius.into_base();
+        let [shape] = Shape::first::<1>(self.stress_resultant * a * a / self.flexural_rigidity)?;
+        self.fundamental.curvature = self.driven_curvature(&shape);
+        Ok(self)
+    }
+
+    /// Electrode area over plate area.
+    fn electrode_share(&self) -> f64 {
+        self.electrode_coverage.powi(2) + self.outer_from.map_or(0.0, |s| 1.0 - s * s)
+    }
+
+    /// Curvature over the electrodes, each with its sign. Over the whole clamped plate it is zero,
+    /// so the outer electrode adds minus the integral outside `from`, the one inside `from`.
+    fn driven_curvature(&self, shape: &Shape) -> f64 {
+        shape.curvature(self.electrode_coverage)
+            + self.outer_from.map_or(0.0, |s| shape.curvature(s))
+    }
+
     /// Largest `eta^2 / (C K)` that any electrode and any mode of a clamped plate without
     /// residual stress can reach with these layers: `M^2 / (c D)`, `M` the piezoelectric moment
     /// per volt and `c` the capacitance per area. It holds neither radius nor frequency. The
     /// proof stands in [`super::plate_array`].
     #[must_use]
     pub fn stack_limit(&self) -> Dimensionless {
-        let electrode = match self.geometry {
-            PmutGeometry::Circular { radius } => {
-                PI * (self.electrode_coverage * radius.into_base()).powi(2)
-            }
-            PmutGeometry::Square { side } => (self.electrode_coverage * side.into_base()).powi(2),
-        };
-        let per_area = self.clamped_capacitance / electrode;
+        let per_area =
+            self.clamped_capacitance / (self.electrode_share() * self.membrane_area().into_base());
         Dimensionless::from_base(
             self.piezo_moment_per_volt.powi(2) / (per_area * self.flexural_rigidity),
         )
@@ -494,7 +528,7 @@ impl PmutMembrane {
             PlateMode {
                 mass: Mass::from_base(mass),
                 stiffness: SpringStiffness::from_base(mass * square),
-                force_n_per_v: self.piezo_moment_per_volt * s.curvature(self.electrode_coverage),
+                force_n_per_v: self.piezo_moment_per_volt * self.driven_curvature(&s),
             }
         });
         Ok((shapes, modes))

@@ -24,7 +24,7 @@
 //! ```
 //!
 //! The right side holds only the layers. One central electrode reaches 0.37 to 0.50 of it in the
-//! first mode. Capacitance that moves nothing divides the ratio again by `C_total / C`.
+//! first mode, two electrodes of opposite sign 0.74 at most with 0.7 and 0.7. Capacitance that moves nothing divides the ratio again by `C_total / C`.
 //!
 //! References: H. Lamb, *Proc. R. Soc. A* 98:205 (1921); M. K. Kwak, *J. Appl. Mech.* 58:480
 //! (1991); M. Greenspan, *J. Acoust. Soc. Am.* 65:608 (1979); P. Muralt et al., *IEEE Trans.

@@ -109,6 +109,26 @@ fn layers_alone_limit_the_coupling() {
 }
 
 #[test]
+fn an_outer_electrode_of_opposite_sign_doubles_the_coupling() {
+    let one = plate(
+        50e-6,
+        &[layer(SI, 1.7, None), layer(ALN, 0.5, Some((-1.05, 10.5)))],
+        0.7,
+    );
+    let l = Dimensionless::from_base;
+    // No gap: twice the force at 1 / 0.49 of the capacitance.
+    let two = one.clone().with_outer_electrode(l(0.7 + 1e-9)).unwrap();
+    assert!((ratio(&two) / ratio(&one) - 4.0 * 0.49).abs() < 1e-6);
+    let limit = |p: &PmutMembrane| p.stack_limit().into_base();
+    assert!((limit(&two) / limit(&one) - 1.0).abs() < 1e-9);
+    let gap = one.clone().with_outer_electrode(l(0.74)).unwrap();
+    assert!(ratio(&gap) > 1.8 * ratio(&one) && ratio(&gap) < limit(&gap));
+    assert!(gap.with_outer_electrode(l(0.8)).is_err());
+    assert!(one.clone().with_outer_electrode(l(0.6)).is_err());
+    assert!(one.with_outer_electrode(l(1.0)).is_err());
+}
+
+#[test]
 fn published_scandium_plate_reaches_its_measured_coupling() {
     // Q. Wang et al., J. Microelectromech. Syst. 26:1132 (2017): Si 2.5, Mo 0.2, ScAlN 1.0 and
     // Al 0.2 um, 50 um wide, electrode 70 %, e31,f 1.6 C/m^2, permittivity 12, 200 GPa. Measured
