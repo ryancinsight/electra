@@ -342,17 +342,30 @@ impl HicumL2 {
             && positive(spec.vdci)
             && positive(spec.vdcx)
             && positive(spec.vds)
+            && not_negative(spec.zei)
             && spec.zei < 0.99
+            && not_negative(spec.zep)
             && spec.zep < 0.99
+            && not_negative(spec.zci)
             && spec.zci < 0.99
+            && not_negative(spec.zcx)
             && spec.zcx < 0.99
+            && not_negative(spec.zs)
             && spec.zs < 0.99
             && spec.ajei > 1.0
             && spec.ajep > 1.0
+            && not_negative(spec.hjei)
+            && not_negative(spec.hjci)
+            && not_negative(spec.hf0)
+            && not_negative(spec.hfe)
+            && not_negative(spec.hfc)
             && not_negative(spec.t0)
             && not_negative(spec.thcs)
             && not_negative(spec.tr)
             && not_negative(spec.vpt)
+            && not_negative(spec.vptci)
+            && not_negative(spec.vptcx)
+            && not_negative(spec.vpts)
             && not_negative(spec.ibeis)
             && not_negative(spec.ireis)
             && not_negative(spec.ibeps)
@@ -378,7 +391,16 @@ impl HicumL2 {
             && not_negative(spec.rth)
             && not_negative(spec.cth)
             && not_negative(spec.kf)
-            && spec.af.is_finite())
+            && not_negative(spec.af)
+            && spec.vces.is_finite()
+            && spec.vgb.is_finite()
+            && spec.zetact.is_finite()
+            && spec.zetabet.is_finite()
+            && spec.zetaci.is_finite()
+            && spec.zetarbi.is_finite()
+            && spec.zetarbx.is_finite()
+            && spec.zetarcx.is_finite()
+            && spec.zetare.is_finite())
         {
             return None;
         }
@@ -652,13 +674,14 @@ impl HicumL2 {
         let qpt_low =
             (qp0_t + qjei * sp.hjei + qjci * sp.hjci - qp_floor).smooth_pos(qp_floor) + qp_floor;
 
-        // Forward/reverse exponential drives for GICCR.
+        // Forward/reverse exponential drives for coupled GICCR:
+        //   i_Tf = rhs_f / Q_pT, i_Tr = rhs_r / Q_pT, Q_r = TR * i_Tr,
+        //   Q_pT = Q_pT_low + Q_fT(i_Tf, I_ck) + Q_r.
         let rhs_f = c10_t * (vbiei / (vt * sp.mcf)).exp_clamped(EXP_MAX);
         let rhs_r = c10_t * (vbici / (vt * sp.mcf)).exp_clamped(EXP_MAX);
-        let itr_est = rhs_r / qpt_low;
-        let qr_est = itr_est * sp.tr;
 
         // Helper for Kirk normalized injection width w(i_tf, ick) and weighted/unweighted minority charges.
+        // Collector high-current storage charge qf_hc = THCS * i_Tf * w^2 is weighted by HFC.
         let ahc = sp.ahc;
         let denom_w = 1.0 + (1.0 + ahc).sqrt();
         let eval_qf_scalar = |itf: f64, ick_v: f64| -> (f64, f64, f64, f64) {
@@ -674,56 +697,58 @@ impl HicumL2 {
                 (
                     qf_low + qf_hc,
                     dqf_low + dqf_hc,
-                    sp.hf0 * qf_low + sp.hfe * qf_hc,
-                    sp.hf0 * dqf_low + sp.hfe * dqf_hc,
+                    sp.hf0 * qf_low + sp.hfc * qf_hc,
+                    sp.hf0 * dqf_low + sp.hfc * dqf_hc,
                 )
             } else {
                 (qf_low, dqf_low, sp.hf0 * qf_low, sp.hf0 * dqf_low)
             }
         };
 
-        // Self-consistent scalar Newton solve for i_Tf > 0 satisfying:
-        //   F(i_Tf) = i_Tf * (Q_pT_low + Q_fT(i_Tf, I_ck) + Q_r_est) - rhs_f = 0.
-        let qpt0_v = qpt_low.v + qr_est.v;
-        let tau_lin = sp.hf0 * sp.t0;
-        let mut itf_v = if tau_lin > 0.0 {
-            2.0 * rhs_f.v / (qpt0_v + (qpt0_v * qpt0_v + 4.0 * tau_lin * rhs_f.v).sqrt())
-        } else {
-            rhs_f.v / qpt0_v
-        };
-        for _ in 0..16 {
-            let (_, _, qft_v, dqft_di) = eval_qf_scalar(itf_v, ick.v);
-            let qpt_v = qpt0_v + qft_v;
-            let f_val = itf_v * qpt_v - rhs_f.v;
-            let df_di_iter = qpt_v + itf_v * dqft_di;
-            let step = f_val / df_di_iter;
-            itf_v = (itf_v - step).max(0.0);
-            if step.abs() <= 1.0e-14 * itf_v.max(1.0e-30) {
-                break;
+        // Strictly monotone 1D Newton solve for Q_pT >= Q_pT_low satisfying:
+        //   G(Q_pT) = Q_pT - Q_pT_low - Q_fT(rhs_f / Q_pT, I_ck) - TR * rhs_r / Q_pT = 0.
+        // Since dG/dQ_pT >= 1 everywhere on (0, +inf), Newton converges globally in all regimes
+        // (active, Kirk high-current, heavy saturation with TR > 0, and reverse active).
+        let b_lin = sp.hf0 * sp.t0 * rhs_f.v + sp.tr * rhs_r.v;
+        let mut qpt_v = 0.5 * (qpt_low.v + (qpt_low.v * qpt_low.v + 4.0 * b_lin).sqrt());
+        if sp.thcs > 0.0 && sp.hfc > 0.0 {
+            for _ in 0..20 {
+                let itf_cur = rhs_f.v / qpt_v;
+                let (_, _, qft_v, dqft_di) = eval_qf_scalar(itf_cur, ick.v);
+                let g_val = qpt_v - qpt_low.v - qft_v - sp.tr * rhs_r.v / qpt_v;
+                let dg_dq = 1.0 + (itf_cur * dqft_di + sp.tr * rhs_r.v / qpt_v) / qpt_v;
+                let step = g_val / dg_dq;
+                qpt_v = (qpt_v - step).max(qpt_low.v);
+                if step.abs() <= 1.0e-14 * qpt_v {
+                    break;
+                }
             }
         }
-        // Final df_di at converged root and exact Implicit Function Theorem lift to Dual<6>.
+        // Exact Implicit Function Theorem lift of Q_pT to Dual<6>.
+        let itf_v = rhs_f.v / qpt_v;
         let (_, _, _, dqft_di_final) = eval_qf_scalar(itf_v, ick.v);
-        let qft_at_fixed_itf = {
-            let qf_low = Dual6::constant(sp.t0 * itf_v);
+        let itf_fixed = rhs_f / qpt_v;
+        let qft_fixed = {
+            let qf_low = itf_fixed * sp.t0;
             if sp.thcs > 0.0 {
-                let x = (Dual6::constant(itf_v) - ick) / ick;
+                let x = (itf_fixed - ick) / ick;
                 let w = (x + (x * x + ahc).sqrt()) / denom_w;
-                let qf_hc = w * w * (sp.thcs * itf_v);
-                qf_low * sp.hf0 + qf_hc * sp.hfe
+                let qf_hc = itf_fixed * w * w * sp.thcs;
+                qf_low * sp.hf0 + qf_hc * sp.hfc
             } else {
                 qf_low * sp.hf0
             }
         };
-        let qpt_fixed = qpt_low + qr_est + qft_at_fixed_itf;
-        let f_dual = qpt_fixed * itf_v - rhs_f;
-        let df_di = qpt_fixed.v + itf_v * dqft_di_final;
-        let itf = Dual6 {
-            v: itf_v,
-            d: f_dual.d.map(|x| -x / df_di),
+        let g_dual = Dual6::constant(qpt_v) - qpt_low - qft_fixed - rhs_r * (sp.tr / qpt_v);
+        let dg_dq = 1.0 + (itf_v * dqft_di_final + sp.tr * rhs_r.v / qpt_v) / qpt_v;
+        let qpt = Dual6 {
+            v: qpt_v,
+            d: g_dual.d.map(|x| -x / dg_dq),
         };
 
-        // Compute final dual Q_f, Q_fT, Q_pT, Q_p, i_Tr, Q_r, I_T.
+        // Self-consistent dual i_Tf, i_Tr, Q_f, Q_r, Q_p, I_T.
+        let itf = rhs_f / qpt;
+        let itr = rhs_r / qpt;
         let qf_low_d = itf * sp.t0;
         let qf_hc_d = if sp.thcs > 0.0 {
             let x = (itf - ick) / ick;
@@ -733,9 +758,6 @@ impl HicumL2 {
             Dual6::constant(0.0)
         };
         let qf = qf_low_d + qf_hc_d;
-        let qft = qf_low_d * sp.hf0 + qf_hc_d * sp.hfe;
-        let qpt = qpt_low + qft + qr_est;
-        let itr = rhs_r / qpt;
         let qr = itr * sp.tr;
         let qp = qp_low + qf + qr;
         let i_t = itf - itr;
@@ -749,10 +771,11 @@ impl HicumL2 {
         let i_bcx = ibcxs_t * (vbpci / (vt * sp.mbcx)).exp_m1_clamped(EXP_MAX);
 
         // Weak avalanche I_avl (flows ci -> bi when FAVL > 0, QAVL > 0, Vbici < VDCI).
+        // Both QAVL (C) and CJCI0 (F) scale with area, so QAVL / CJCI0 (V) is area-invariant.
         let i_avl =
             if sp.favl > 0.0 && sp.qavl > 0.0 && sp.cjci0 > 0.0 && vbici.v < sp.vdci - 1.0e-6 {
                 let v_avl = Dual6::constant(sp.vdci) - vbici;
-                let q_avl_arg = Dual6::constant(-sp.qavl / (sp.cjci0 * area)) / v_avl;
+                let q_avl_arg = Dual6::constant(-sp.qavl / sp.cjci0) / v_avl;
                 let k_avl = v_avl * q_avl_arg.exp_clamped(EXP_MAX) * sp.favl;
                 itf * k_avl
             } else {
@@ -804,7 +827,8 @@ impl HicumL2 {
             // Extrinsic temperature-modulated resistors + self-heating power when RTH > 0.
             let mut p_ext_val = 0.0;
             let mut p_ext_d = [0.0_f64; 6];
-            let mut p_ext_outer: Vec<(usize, f64)> = Vec::new();
+            let mut p_ext_outer = [(0usize, 0.0_f64); 4];
+            let mut p_ext_len = 0usize;
             if self.self_heating {
                 for (outer, inner, inner_k, r0, exp) in [
                     (self.idx_c, self.idx_ci, 0usize, sp.rcx, sp.zetarcx),
@@ -829,7 +853,8 @@ impl HicumL2 {
 
                         p_ext_val += g_d.v * dv * dv;
                         let dp_dout = 2.0 * g_d.v * dv;
-                        p_ext_outer.push((outer, dp_dout));
+                        p_ext_outer[p_ext_len] = (outer, dp_dout);
+                        p_ext_len += 1;
                         p_ext_d[inner_k] -= s * dp_dout;
                         p_ext_d[5] += g_d.d[5] * dv * dv;
                     }
@@ -860,7 +885,7 @@ impl HicumL2 {
                         out.jacobian[gnd * m + col] += dpdv;
                     }
                 }
-                for (outer, dp_dout) in p_ext_outer {
+                for &(outer, dp_dout) in &p_ext_outer[..p_ext_len] {
                     out.jacobian[dt_node * m + outer] -= dp_dout;
                     out.jacobian[gnd * m + outer] += dp_dout;
                 }
@@ -871,9 +896,13 @@ impl HicumL2 {
         }
 
         if let Some(out) = charge_out {
+            const MAX_NODES: usize = 16;
+            debug_assert!(m <= MAX_NODES);
             let stores = m - 1;
-            let mut q = vec![0.0_f64; stores];
-            let mut dq = vec![0.0_f64; stores * m];
+            let mut q_buf = [0.0_f64; MAX_NODES];
+            let mut dq_buf = [0.0_f64; MAX_NODES * MAX_NODES];
+            let q = &mut q_buf[..stores];
+            let dq = &mut dq_buf[..stores * m];
             let mut stamp_q = |na: usize, nb: usize, qd: Dual6| {
                 if na == nb {
                     return;
@@ -937,7 +966,7 @@ impl HicumL2 {
                 }
             }
 
-            out.fill_from_terminal_charges(m, volts, &q, &dq);
+            out.fill_from_terminal_charges(m, volts, q, dq);
             if !out.is_finite() {
                 return None;
             }
@@ -1028,6 +1057,16 @@ impl CompactModelPlugin for HicumL2 {
                 out[dt] = old[dt] + d.signum() * 25.0;
             }
         }
+        // Preserve the non-ground-referenced invariant `out[total - 1] == 0.0` even when
+        // `idx_bi` or `idx_ci` is the final internal node.
+        if !self.use_gnd {
+            let v_ref = out[self.total - 1];
+            if v_ref != 0.0 {
+                for v in out.iter_mut() {
+                    *v -= v_ref;
+                }
+            }
+        }
     }
 
     fn noise_sources(
@@ -1091,24 +1130,32 @@ impl CompactModelPlugin for HicumL2 {
 
 /// Smooth `C^∞` HICUM/L2 depletion charge with high-forward ratio cap `a_j` and optional
 /// collector/substrate punch-through clamp `v_pt`.
+///
+/// Applies the lower punch-through clamp BEFORE the forward upper clamp (with `v_f <= 0.95 * v_d`)
+/// so `1 - v_j / v_d > 0.05` holds for all real `v`, guaranteeing finiteness across all biases.
 fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Dual6 {
     if cj0 <= 0.0 {
         return Dual6::constant(0.0);
     }
-    let vf = vd * (1.0 - aj.powf(-1.0 / z));
+    if z == 0.0 {
+        return v * cj0;
+    }
+    let vf = (vd * (1.0 - aj.powf(-1.0 / z))).min(0.95 * vd);
     let smooth_dv = 0.05 * vd;
-    // Smooth upper clamp v_j <= vf: v_j = vf - smooth_pos(vf - v, smooth_dv).
-    let vj_upper = Dual6::constant(vf) - (Dual6::constant(vf) - v).smooth_pos(smooth_dv);
-    // Optional punch-through lower clamp v_j >= -vpt:
-    let (vj, q_pt) = if vpt > 0.0 && vpt < 1.0e5 {
+
+    // 1. Optional punch-through lower clamp FIRST: v_lo >= -vpt.
+    let (v_lo, q_pt) = if vpt > 0.0 && vpt < 1.0e5 {
         let vp = -vpt;
-        let v_clamped = Dual6::constant(vp) + (vj_upper - vp).smooth_pos(0.05 * vpt.min(5.0));
+        let eps_pt = 0.05 * vpt.min(5.0);
+        let v_clamped = Dual6::constant(vp) + (v - vp).smooth_pos(eps_pt);
         let c_pt = cj0 * (1.0 + vpt / vd).powf(-z);
-        (v_clamped, (vj_upper - v_clamped) * c_pt)
+        (v_clamped, (v - v_clamped) * c_pt)
     } else {
-        (vj_upper, Dual6::constant(0.0))
+        (v, Dual6::constant(0.0))
     };
 
+    // 2. Smooth forward upper clamp SECOND: v_j < vf <= 0.95 * vd ALWAYS.
+    let vj = Dual6::constant(vf) - (Dual6::constant(vf) - v_lo).smooth_pos(smooth_dv);
     let one_z = 1.0 - z;
     let s = Dual6::constant(1.0) - vj / vd;
     let q_dep = if one_z.abs() > 1e-9 {
@@ -1116,27 +1163,28 @@ fn hicum_depletion(v: Dual6, cj0: f64, vd: f64, z: f64, aj: f64, vpt: f64) -> Du
     } else {
         -s.ln() * (cj0 * vd)
     };
-    let q_fwd = (v - vj_upper) * (aj * cj0);
+    let q_fwd = (v_lo - vj) * (aj * cj0);
 
     // Zero-bias offset so Q_j(0) == 0 exactly.
-    let vj0_u = vf - 0.5 * (vf + vf.hypot(smooth_dv));
-    let (vj0, q0_pt) = if vpt > 0.0 && vpt < 1.0e5 {
+    let (v_lo0, q0_pt) = if vpt > 0.0 && vpt < 1.0e5 {
         let vp = -vpt;
-        let eps = 0.05 * vpt.min(5.0);
-        let d0 = vj0_u - vp;
-        let vc0 = vp + 0.5 * (d0 + d0.hypot(eps));
+        let eps_pt = 0.05 * vpt.min(5.0);
+        let d0 = -vp;
+        let vc0 = vp + 0.5 * (d0 + d0.hypot(eps_pt));
         let c_pt = cj0 * (1.0 + vpt / vd).powf(-z);
-        (vc0, (vj0_u - vc0) * c_pt)
+        (vc0, -vc0 * c_pt)
     } else {
-        (vj0_u, 0.0)
+        (0.0, 0.0)
     };
+    let df0 = vf - v_lo0;
+    let vj0 = vf - 0.5 * (df0 + df0.hypot(smooth_dv));
     let s0 = 1.0 - vj0 / vd;
     let q0_dep = if one_z.abs() > 1e-9 {
         cj0 * vd * (1.0 - s0.powf(one_z)) / one_z
     } else {
         -cj0 * vd * s0.ln()
     };
-    let q0 = q0_dep + (-vj0_u) * (aj * cj0) + q0_pt;
+    let q0 = q0_dep + (v_lo0 - vj0) * (aj * cj0) + q0_pt;
 
     q_dep + q_fwd + q_pt - q0
 }

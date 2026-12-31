@@ -557,9 +557,25 @@ impl Bsim3 {
             && not_negative(spec.rb)
             && not_negative(spec.rdsw)
             && not_negative(spec.kf)
+            && not_negative(spec.af)
             && positive(spec.ef)
+            && not_negative(spec.js)
+            && not_negative(spec.jssw)
+            && not_negative(spec.cj)
+            && not_negative(spec.cjsw)
+            && not_negative(spec.as_area)
+            && not_negative(spec.ad_area)
+            && not_negative(spec.ps)
+            && not_negative(spec.pd)
+            && not_negative(spec.mj)
             && spec.mj < 0.99
-            && spec.mjsw < 0.99)
+            && not_negative(spec.mjsw)
+            && spec.mjsw < 0.99
+            && spec.vfb.is_finite()
+            && spec.vbm.is_finite()
+            && spec.vth0.is_none_or(f64::is_finite)
+            && spec.k1.is_none_or(f64::is_finite)
+            && spec.k2.is_none_or(f64::is_finite))
         {
             return None;
         }
@@ -639,9 +655,10 @@ impl Bsim3 {
                     || spec.nsub_given
                 {
                     let t1 = (phi - vbx).max(0.01).sqrt() - sqrt_phi;
-                    let denom = 2.0 * (phi - vbm).max(0.01).sqrt() * t1 + vbx;
+                    let t0 = (phi * (phi - vbm).max(0.01)).sqrt() - phi;
+                    let denom = 2.0 * t0 + vbm;
                     if denom.abs() > 1e-12 {
-                        let k2_d = (gamma2 - gamma1) * t1 / denom;
+                        let k2_d = (gamma1 - gamma2) * t1 / denom;
                         let k1_d = gamma2 - 2.0 * k2_d * (phi - vbm).max(0.01).sqrt();
                         (k1_d.max(0.0), k2_d)
                     } else {
@@ -656,7 +673,7 @@ impl Bsim3 {
         let vth0_int = match spec.vth0 {
             Some(v) => sign * v,
             None => {
-                if spec.vth0.is_none() && !spec.nch_given && spec.k1.is_none() {
+                if !spec.nch_given && spec.k1.is_none() && (spec.vfb - (-1.0)).abs() < 1e-15 {
                     // Berkeley b3set.c default VTH0 = +0.7 (NMOS) / -0.7 (PMOS) -> +0.7 internal.
                     0.7
                 } else {
@@ -1064,12 +1081,14 @@ impl Bsim3 {
             + (t0_fb - (t0_fb * t0_fb + 0.08 * vfb_zb.abs().max(0.2)).sqrt()) * 0.5;
         let q_acc = (vfbeff - vfb_zb) * (-cox_wl);
 
-        // Smooth substrate depletion charge under gate.
+        // Smooth substrate depletion charge under gate:
+        // Q_sub0 = -0.5 * CoxWL * k1^2 * (sqrt(1 + 4 * v_dep / k1^2) - 1),
+        // whose flatband slope is dQ_g/dV_gb = -dQ_sub0/dV_gb = +CoxWL identically.
         let v_dep_arg = (vgb - vfbeff - vgsteff).smooth_pos(0.02);
         let q_sub0 = {
-            let k1_sq = self.k1 * self.k1;
-            let s = (Dual3::constant(1.0) + v_dep_arg * (4.0 / k1_sq.max(1e-4))).sqrt() - 1.0;
-            s * (-0.5 * cox_wl * self.k1 * self.k1 / self.k1.max(1e-2))
+            let k1_sq = (self.k1 * self.k1).max(1e-4);
+            let s = (Dual3::constant(1.0) + v_dep_arg * (4.0 / k1_sq)).sqrt() - 1.0;
+            s * (-0.5 * cox_wl * k1_sq)
         };
 
         let abulk_cv = abulk0;
@@ -1088,19 +1107,21 @@ impl Bsim3 {
             * cox_wl;
 
         let (q_d_int, q_s_int) = if (self.xpart - 0.5).abs() < 1e-6 {
-            // 50/50 symmetric partition.
+            // 50/50 symmetric partition (`XPART = 0.5`).
             let half = q_inv * 0.5;
             (half, half)
-        } else if self.xpart >= 0.99 {
-            // 0/100 partition (all inversion charge on source in saturation).
+        } else if self.xpart > 0.5 {
+            // 0/100 partition (`XPART > 0.5`: all inversion charge on source in saturation).
             let qd =
                 (vgst_cv * 0.5 - ab_vds * 0.75 + ab_vds * ab_vds / (denom_cv * 8.0)) * (-cox_wl);
             (qd, q_inv - qd)
         } else {
-            // Ward-Dutton 40/60 partition (exact BSIM3v3.3 XPART = 0).
+            // Exact Ward-Dutton 40/60 partition (`XPART < 0.5`, BSIM3v3.3 `b3ld.c`):
+            // At A = V (saturation, D = V/2): 1/2 - 1/3 + 1/12 + 1/60 = 4/15 = 0.40 * (2/3).
             let d2 = denom_cv * denom_cv;
-            let qd = (vgst_cv * 0.5 - ab_vds * (5.0 / 12.0) - ab_vds * ab_vds / (denom_cv * 12.0)
-                + ab_vds * ab_vds * ab_vds / (d2 * 120.0))
+            let qd = (vgst_cv * 0.5 - ab_vds / 3.0
+                + ab_vds * ab_vds / (denom_cv * 24.0)
+                + ab_vds * ab_vds * ab_vds / (d2 * 240.0))
                 * (-cox_wl);
             (qd, q_inv - qd)
         };
@@ -1421,7 +1442,8 @@ impl CompactModelPlugin for Bsim3 {
         let white = (8.0 / 3.0) * K_B * t * g_noise;
         let id_abs = load.currents[0].abs();
         let flicker_psd_1hz = if self.kf > 0.0 && id_abs > 0.0 {
-            self.kf * id_abs.powf(self.af) / (self.cox * self.leff * self.leff)
+            self.mult * self.kf * (id_abs / self.mult).powf(self.af)
+                / (self.cox * self.leff * self.leff)
         } else {
             0.0
         };
@@ -1436,9 +1458,25 @@ impl CompactModelPlugin for Bsim3 {
     }
 
     fn dc_beta_term(&self, volts: &[f64]) -> Option<(usize, usize, f64, f64)> {
-        let mut load = DynCompactLoad::zeros(4);
-        self.eval_load(volts, &mut load)?;
-        Some((0, 2, load.currents[0], self.effective_gain()))
+        if volts.len() != 4 {
+            return None;
+        }
+        let s = self.sign;
+        let (vd, vg, vs, vb) = (volts[0], volts[1], volts[2], volts[3]);
+        let vds_raw = s * (vd - vs);
+        let rev = vds_raw < 0.0;
+        let (vgs_in, vds_in, vbs_in) = if rev {
+            (s * (vg - vd), -vds_raw, s * (vb - vd))
+        } else {
+            (s * (vg - vs), vds_raw, s * (vb - vs))
+        };
+        let (ids_d, _, _, _) = self.eval_intrinsic(vgs_in, vds_in, vbs_in);
+        let i_ch = if rev {
+            -self.mult * s * ids_d.v
+        } else {
+            self.mult * s * ids_d.v
+        };
+        Some((0, 2, i_ch, self.effective_gain()))
     }
 }
 

@@ -351,11 +351,15 @@ impl Vbic {
             && positive(spec.nfp)
             && positive(spec.ncip)
             && positive(spec.ncnp)
+            && spec.qbm <= 1
             && positive(spec.pe)
             && positive(spec.pc)
             && positive(spec.ps)
+            && not_negative(spec.me)
             && spec.me < 0.99
+            && not_negative(spec.mc)
             && spec.mc < 0.99
+            && not_negative(spec.ms)
             && spec.ms < 0.99
             && spec.fc > 0.0
             && spec.fc < 0.99
@@ -374,6 +378,7 @@ impl Vbic {
             && not_negative(spec.ibcip)
             && not_negative(spec.ibcnp)
             && not_negative(spec.avc1)
+            && spec.avc2.is_finite()
             && not_negative(spec.rcx)
             && not_negative(spec.rci)
             && not_negative(spec.gamm)
@@ -396,7 +401,27 @@ impl Vbic {
             && not_negative(spec.rth)
             && not_negative(spec.cth)
             && not_negative(spec.kf)
-            && spec.af.is_finite())
+            && not_negative(spec.af)
+            && spec.aje.is_finite()
+            && spec.ajc.is_finite()
+            && spec.ajs.is_finite()
+            && spec.qtf.is_finite()
+            && spec.xtf.is_finite()
+            && spec.vtf.is_finite()
+            && spec.itf.is_finite()
+            && spec.xis.is_finite()
+            && spec.xrc.is_finite()
+            && spec.xrb.is_finite()
+            && spec.xre.is_finite()
+            && spec.xrs.is_finite()
+            && spec.xvo.is_finite()
+            && spec.ea.is_finite()
+            && spec.eaie.is_finite()
+            && spec.eaic.is_finite()
+            && spec.eais.is_finite()
+            && spec.eane.is_finite()
+            && spec.eanc.is_finite()
+            && spec.eans.is_finite())
         {
             return None;
         }
@@ -848,7 +873,8 @@ impl Vbic {
             // Extrinsic temperature-modulated resistors when self-heating is active.
             let mut p_ext_val = 0.0;
             let mut p_ext_d = [0.0_f64; 8]; // derivatives wrt core_nodes[0..8]
-            let mut p_ext_outer: Vec<(usize, f64)> = Vec::new();
+            let mut p_ext_outer = [(0usize, 0.0_f64); 4];
+            let mut p_ext_len = 0usize;
             if self.self_heating {
                 for (outer, inner, inner_k, r0, exp) in [
                     (self.idx_c, self.idx_cx, 0usize, sp.rcx, sp.xrc),
@@ -874,7 +900,8 @@ impl Vbic {
                         // Thermal power P_r = g(T) * dv^2
                         p_ext_val += g_d.v * dv * dv;
                         let dp_dout = 2.0 * g_d.v * dv;
-                        p_ext_outer.push((outer, dp_dout));
+                        p_ext_outer[p_ext_len] = (outer, dp_dout);
+                        p_ext_len += 1;
                         p_ext_d[inner_k] -= s * dp_dout; // scaled by s so multiplication below undoes s
                         p_ext_d[7] += g_d.d[7] * dv * dv;
                     }
@@ -907,7 +934,7 @@ impl Vbic {
                         out.jacobian[gnd * m + col] += dpdv;
                     }
                 }
-                for (outer, dp_dout) in p_ext_outer {
+                for &(outer, dp_dout) in &p_ext_outer[..p_ext_len] {
                     out.jacobian[dt_node * m + outer] -= dp_dout;
                     out.jacobian[gnd * m + outer] += dp_dout;
                 }
@@ -918,9 +945,13 @@ impl Vbic {
         }
 
         if let Some(out) = charge_out {
+            const MAX_NODES: usize = 16;
+            debug_assert!(m <= MAX_NODES);
             let stores = m - 1;
-            let mut q = vec![0.0_f64; stores];
-            let mut dq = vec![0.0_f64; stores * m];
+            let mut q_buf = [0.0_f64; MAX_NODES];
+            let mut dq_buf = [0.0_f64; MAX_NODES * MAX_NODES];
+            let q = &mut q_buf[..stores];
+            let dq = &mut dq_buf[..stores * m];
             let mut stamp_q = |na: usize, nb: usize, qd: Dual8| {
                 if na == nb {
                     return;
@@ -984,7 +1015,7 @@ impl Vbic {
             stamp_q(self.idx_si, self.idx_cx, q_bcp);
             if sp.qco > 0.0 {
                 stamp_q(self.idx_bi, self.idx_ci, q_co_bi);
-                stamp_q(self.idx_bx, self.idx_cx, q_co_bx);
+                stamp_q(self.idx_bi, self.idx_cx, q_co_bx);
             }
 
             // Linear overlap capacitances CBEO (b-e) and CBCO (b-c).
@@ -1020,7 +1051,7 @@ impl Vbic {
                 }
             }
 
-            out.fill_from_terminal_charges(m, volts, &q, &dq);
+            out.fill_from_terminal_charges(m, volts, q, dq);
             if !out.is_finite() {
                 return None;
             }
@@ -1111,6 +1142,16 @@ impl CompactModelPlugin for Vbic {
                 out[dt] = old[dt] + d.signum() * 25.0;
             }
         }
+        // Preserve the non-ground-referenced invariant `out[total - 1] == 0.0` even when
+        // `idx_bi` or `idx_ci` is the final internal node.
+        if !self.use_gnd {
+            let v_ref = out[self.total - 1];
+            if v_ref != 0.0 {
+                for v in out.iter_mut() {
+                    *v -= v_ref;
+                }
+            }
+        }
     }
 
     fn noise_sources(
@@ -1122,7 +1163,14 @@ impl CompactModelPlugin for Vbic {
         if self.eval_core(volts, Some(&mut load), None).is_none() {
             return Vec::new();
         }
-        let t = temperature.into_base().max(0.0);
+        let dt_k = if self.self_heating {
+            let raw = volts[self.idx_dt.unwrap()];
+            raw.clamp(50.0 - self.t_amb, 1000.0 - self.t_amb)
+        } else {
+            0.0
+        };
+        let t = (temperature.into_base() + dt_k).max(1.0);
+        let rt = t / self.t_nom;
         let four_kt = 4.0 * K_B * t;
         let two_q = 2.0 * Q_E;
         let ic = load.currents[self.idx_c].abs();
@@ -1147,7 +1195,15 @@ impl CompactModelPlugin for Vbic {
             out.push(PluginNoiseSource::white(
                 "rbi_th",
                 [self.idx_bx, self.idx_bi],
-                four_kt * area / self.spec.rbi,
+                four_kt * area / (self.spec.rbi * rt.powf(self.spec.xrb)),
+                0.0,
+            ));
+        }
+        if self.spec.rbp > 0.0 && self.idx_bx != self.idx_bp {
+            out.push(PluginNoiseSource::white(
+                "rbp_th",
+                [self.idx_bx, self.idx_bp],
+                four_kt * area / (self.spec.rbp * rt.powf(self.spec.xrb)),
                 0.0,
             ));
         }
@@ -1155,22 +1211,46 @@ impl CompactModelPlugin for Vbic {
             out.push(PluginNoiseSource::white(
                 "rci_th",
                 [self.idx_cx, self.idx_ci],
-                four_kt * area / self.spec.rci,
+                four_kt * area / (self.spec.rci * rt.powf(self.spec.xrc)),
                 0.0,
             ));
         }
         if self.self_heating {
-            for (label, a, b, r0) in [
-                ("rcx_th", self.idx_c, self.idx_cx, self.spec.rcx),
-                ("rbx_th", self.idx_b, self.idx_bx, self.spec.rbx),
-                ("re_th", self.idx_e, self.idx_ei, self.spec.re),
-                ("rs_th", self.idx_s, self.idx_si, self.spec.rs),
+            for (label, a, b, r0, exp) in [
+                (
+                    "rcx_th",
+                    self.idx_c,
+                    self.idx_cx,
+                    self.spec.rcx,
+                    self.spec.xrc,
+                ),
+                (
+                    "rbx_th",
+                    self.idx_b,
+                    self.idx_bx,
+                    self.spec.rbx,
+                    self.spec.xrb,
+                ),
+                (
+                    "re_th",
+                    self.idx_e,
+                    self.idx_ei,
+                    self.spec.re,
+                    self.spec.xre,
+                ),
+                (
+                    "rs_th",
+                    self.idx_s,
+                    self.idx_si,
+                    self.spec.rs,
+                    self.spec.xrs,
+                ),
             ] {
                 if r0 > 0.0 && a != b {
                     out.push(PluginNoiseSource::white(
                         label,
                         [a, b],
-                        four_kt * area / r0,
+                        four_kt * area / (r0 * rt.powf(exp)),
                         0.0,
                     ));
                 }
