@@ -167,7 +167,7 @@ def output_key(check_name: str) -> str:
 
 
 def normalize_path(path: str) -> str:
-    cleaned = path.replace("\\", "/")
+    cleaned = path
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned
@@ -211,7 +211,7 @@ def glob_to_regex(pattern: str) -> re.Pattern[str]:
             parts.append(re.escape(normalized[index]))
             index += 1
     parts.append(r"\Z")
-    return re.compile("".join(parts))
+    return re.compile("".join(parts), re.DOTALL)
 
 
 _COMPILED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
@@ -317,7 +317,7 @@ def resolve_git_scope(
             f"checkout HEAD {head_sha} does not match expected merge candidate {candidate_clean}"
         )
 
-    parent_line = _git_text(repo, "rev-list", "--parents", "-n", "1", head_sha).split()
+    parent_line = _git_text(repo, "rev-list", "--parents", "-n", "1", head_sha, "--").split()
     if not parent_line or parent_line[0] != head_sha:
         raise ScopeError(f"unexpected rev-list output for HEAD {head_sha}: {parent_line!r}")
     parents = tuple(parent_line[1:])
@@ -339,24 +339,27 @@ def resolve_git_scope(
             raise ScopeError(
                 f"merge candidate second parent {second_parent} does not match PR head {pr_head_clean}"
             )
-        if first_parent != pr_base_clean:
-            raise ScopeError(
-                f"merge candidate first parent {first_parent} does not match PR base {pr_base_clean}"
-            )
-        if base_clean is not None and first_parent != base_clean:
-            raise ScopeError(
-                f"merge candidate first parent {first_parent} does not match explicit base {base_clean}"
-            )
         base_sha = _verify_commit(repo, first_parent, "first parent")
+        pr_base_verified = _verify_commit(repo, pr_base_clean, "PR base")
+        if not _is_ancestor(repo, pr_base_verified, base_sha):
+            raise ScopeError(
+                f"merge candidate first parent {base_sha} does not descend from PR base {pr_base_verified}"
+            )
+        if base_clean is not None and base_sha != base_clean:
+            raise ScopeError(
+                f"merge candidate first parent {base_sha} does not match explicit base {base_clean}"
+            )
     elif event_name == "merge_group":
         if candidate_clean is None:
             raise ScopeError("merge_group scope requires an explicit --candidate commit SHA")
-        if merge_group_head_clean is not None and head_sha != merge_group_head_clean:
+        if base_clean is None:
+            raise ScopeError("merge_group scope requires an explicit --base commit SHA")
+        if merge_group_head_clean is None:
+            raise ScopeError("merge_group scope requires an explicit --merge-group-head commit SHA")
+        if head_sha != merge_group_head_clean:
             raise ScopeError(
                 f"checkout HEAD {head_sha} does not match merge_group head {merge_group_head_clean}"
             )
-        if base_clean is None:
-            raise ScopeError("merge_group scope requires an explicit --base commit SHA")
         base_sha = _verify_commit(repo, base_clean, "merge_group base")
         if not _is_ancestor(repo, base_sha, head_sha):
             raise ScopeError(
@@ -389,7 +392,7 @@ def resolve_git_scope(
                 )
             base_sha = _verify_commit(repo, first_parent, "first parent")
 
-    raw_diff = _git_bytes(repo, "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha)
+    raw_diff = _git_bytes(repo, "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--")
     decoded_paths: set[str] = set()
     for entry in raw_diff.split(b"\0"):
         if not entry:
@@ -484,7 +487,7 @@ def evaluate_verdict(
     plan_base = plan.get("base_sha")
     if not isinstance(plan_base, str) or not SHA_RE.fullmatch(plan_base):
         failures.append(f"scope plan base_sha is invalid: {plan_base!r}")
-    if expected_candidate:
+    if expected_candidate is not None:
         expected_clean = expected_candidate.strip()
         if not SHA_RE.fullmatch(expected_clean):
             failures.append(f"expected candidate SHA is invalid: {expected_candidate!r}")
@@ -560,8 +563,8 @@ def evaluate_verdict(
 
     known_jobs = {"scope", *ALL_CHECKS}
     for job_name, result in sorted(job_results.items()):
-        if job_name not in known_jobs and result not in ("success", "skipped"):
-            failures.append(f"unexpected job {job_name!r} ended with blocking status {result!r}")
+        if job_name not in known_jobs:
+            failures.append(f"unexpected job {job_name!r} in needs map (result={result!r})")
 
     if failures:
         mode = "failed"
@@ -661,7 +664,7 @@ def _cmd_verdict(args: argparse.Namespace) -> int:
         args.scope_result,
         plan,
         needs_map,
-        expected_candidate=args.expected_candidate or None,
+        expected_candidate=args.expected_candidate,
     )
     if parse_failures:
         verdict = Verdict(
@@ -698,7 +701,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--merge-group-head",
         default="",
-        help="Optional merge_group.head_sha cross-checked against HEAD",
+        help="Expected merge_group.head_sha cross-checked against HEAD (required on merge_group)",
     )
     plan_parser.add_argument("--github-output", default="", help="Path to $GITHUB_OUTPUT file")
     plan_parser.add_argument("--json-out", default="", help="Optional path to write full JSON plan")
@@ -710,7 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     verdict_parser.add_argument("--needs-json", required=True, help="JSON mapping of job results (e.g. toJSON(needs))")
     verdict_parser.add_argument(
         "--expected-candidate",
-        default="",
+        default=None,
         help="Optional expected merge-candidate SHA (e.g. github.sha) cross-checked against plan_json",
     )
     verdict_parser.add_argument("--json-out", default="", help="Optional path to write JSON verdict")
