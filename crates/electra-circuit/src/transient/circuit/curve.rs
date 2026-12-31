@@ -349,6 +349,48 @@ impl<X, S, Q> StorageCurve<X, S, Q> {
 }
 
 impl CapacitanceCurve {
+    /// Piecewise-constant capacitance segments `(v_lo, v_hi, capacitance)` covering `[from, to]`.
+    pub(super) fn segments(&self, from: f64, to: f64) -> Vec<(f64, f64, f64)> {
+        if !(from.is_finite() && to.is_finite() && to > from) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut k = self.law.piece(from);
+        let mut cur = from;
+        while cur < to && k < self.law.len() {
+            let [_, hi] = self.law.ends(k);
+            let next = hi.min(to);
+            if next > cur {
+                out.push((cur, next, self.law.slope(k)));
+            }
+            cur = next;
+            k += 1;
+        }
+        out
+    }
+
+    /// Piecewise-constant capacitance segments `(v_lo, v_hi, capacitance)` starting at `from`
+    /// and extending upward (last segment has `v_hi == f64::INFINITY`).
+    pub(super) fn segments_above(&self, from: f64) -> Vec<(f64, f64, f64)> {
+        if !from.is_finite() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut k = self.law.piece(from);
+        let mut cur = from;
+        while k < self.law.len() {
+            let [_, hi] = self.law.ends(k);
+            if hi > cur {
+                out.push((cur, hi, self.law.slope(k)));
+            }
+            cur = hi;
+            k += 1;
+        }
+        out
+    }
+}
+
+impl CapacitanceCurve {
     /// Depletion capacitance of a junction, over the forward voltage: `zero_bias /
     /// (1 - v / built_in)^grading` below `forward * built_in`, and its tangent above,
     /// as SPICE does with CJO, VJ, M and FC. Diffusion charge is not included.

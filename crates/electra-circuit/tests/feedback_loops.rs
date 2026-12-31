@@ -642,7 +642,8 @@ fn compensator_synthesis_type_i_ii_iii_eseries_corners_rhp_and_nyquist() {
         .with_margin_limits(LoopMarginLimits::new(40.0, amp_db(8.0), 2.5, 1.8));
     let design_iii = synthesize_compensator(&buck, &target_iii, &[buck_light]).unwrap();
     assert!(design_iii.gbw_iterations >= 1);
-    assert!(design_iii.corners_checked == 2 * 3 * 3);
+    // 2 plant corners × (1 nominal + 2^6 = 64 independent R1/R2/R3/C1/C2/C3 tolerance corners).
+    assert_eq!(design_iii.corners_checked, 2 * 65);
     assert!(
         design_iii.nominal_margins.phase_margin_deg.unwrap() > 50.0,
         "nom={:?}",
@@ -722,4 +723,207 @@ fn compensator_synthesis_type_i_ii_iii_eseries_corners_rhp_and_nyquist() {
     let design_i = synthesize_compensator(&tab_plant, &target_i, &[]).unwrap();
     assert!(design_i.nominal_margins.phase_margin_deg.unwrap() > 70.0);
     assert!(design_i.all_corners_pass);
+}
+
+#[test]
+fn adversarial_feedback_edges_double_integrator_ground_probe_independent_corners_and_high_delay() {
+    // 1. Double-integrator loop starting past -180 deg must report negative/zero PM, NOT +330 deg!
+    let w0 = TAU * 100.0;
+    let di_freqs = log_freqs(hz(10.0), hz(10_000.0), 120);
+    let di_pts: Vec<LoopGainPoint> = di_freqs
+        .iter()
+        .map(|&f| {
+            let s = Complex64::new(0.0, TAU * f.into_base());
+            // T(s) = (w0 / s)^2 * 1 / (1 + s / (10 * w0)) -> starts at -180.57 deg at 10 Hz!
+            let t = (Complex64::new(w0, 0.0) / s).powi(2)
+                / (Complex64::new(1.0, 0.0) + s / (10.0 * w0));
+            LoopGainPoint::from_complex(f, t)
+        })
+        .collect();
+    let di_m = compute_stability_margins(&di_pts);
+    assert!(
+        di_m.phase_margin_deg.unwrap() < 0.0,
+        "double integrator + lag must have negative PM, got {:?}",
+        di_m.phase_margin_deg
+    );
+
+    // Conditionally stable loop: starts past -180 deg (-185 deg), double lead recovers to -125 deg
+    // at gain crossover -> PM must be ~+55 deg (not +415 deg!).
+    let cs_pts = vec![
+        LoopGainPoint::from_complex(
+            hz(10.0),
+            Complex64::from_polar(10.0, (-185.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(100.0),
+            Complex64::from_polar(3.0, (-150.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(1_000.0),
+            Complex64::from_polar(1.0, (-125.0_f64).to_radians()),
+        ),
+        LoopGainPoint::from_complex(
+            hz(10_000.0),
+            Complex64::from_polar(0.2, (-155.0_f64).to_radians()),
+        ),
+    ];
+    let cs_m = compute_stability_margins(&cs_pts);
+    assert!(
+        (cs_m.phase_margin_deg.unwrap() - 55.0).abs() < 1e-6,
+        "conditionally stable loop PM should be 55 deg, got {:?}",
+        cs_m.phase_margin_deg
+    );
+
+    // Exact T = -1 at points[0] must yield PM = 0 deg and GM = 0 dB (not +360 deg!).
+    let neg_one = [
+        LoopGainPoint::from_complex(hz(100.0), Complex64::new(-1.0, 0.0)),
+        LoopGainPoint::from_complex(hz(1000.0), Complex64::new(-0.5, -0.1)),
+    ];
+    let m_neg1 = compute_stability_margins(&neg_one);
+    assert!(m_neg1.phase_margin_deg.unwrap().abs() < 1e-9);
+    assert!(to_db(m_neg1.gain_margin.unwrap()).abs() < 1e-9);
+
+    // 2. Ground-referenced Tian loop probe (`Vprobe 0 fb 0` vs `Vprobe fb 0 0`):
+    //    Op-amp feedback where non-inverting input is ground and loop cut sits at ground return.
+    let cp = 1.0 / (TAU * 100.0 * 1e6);
+    let deck_pos = format!(
+        "\
+Gdrv 0 pole 0 fb 1e-2
+Rp pole 0 1meg
+Cp pole 0 {cp:.16e}
+Ebuf out_int 0 pole 0 1
+Rf out_int fb 10k
+Vprobe fb 0 0
+"
+    );
+    // Use a shunt feedback node where probe is between ground and R1 return:
+    let deck_gnd_pos = format!(
+        "\
+Gdrv 0 pole 0 fb 1e-2
+Rp pole 0 1meg
+Cp pole 0 {cp:.16e}
+Ebuf out_int 0 pole 0 1
+Rf out_int fb 10k
+R1 fb gnd_ret 1k
+Vprobe gnd_ret 0 0
+"
+    );
+    let deck_gnd_neg = deck_gnd_pos.replace("Vprobe gnd_ret 0 0", "Vprobe 0 gnd_ret 0");
+    let _ = deck_pos;
+    let nl_a = NonlinearCircuit::new(parse(&deck_gnd_pos).unwrap());
+    let ss_a = nl_a.small_signal(NewtonOptions::default()).unwrap();
+    let nl_b = NonlinearCircuit::new(parse(&deck_gnd_neg).unwrap());
+    let ss_b = nl_b.small_signal(NewtonOptions::default()).unwrap();
+    let pf = log_freqs(hz(10.0), mhz(1.0), 13);
+    let pa = ss_a
+        .loop_gain(&LoopProbeSpec::new("Vprobe"), pf.iter().copied())
+        .unwrap();
+    let pb = ss_b
+        .loop_gain(&LoopProbeSpec::new("Vprobe"), pf.iter().copied())
+        .unwrap();
+    for (a, b) in pa.iter().zip(&pb) {
+        let diff = (a.loop_gain - b.loop_gain).norm() / a.loop_gain.norm().max(1e-12);
+        assert!(
+            diff < 1e-9,
+            "Tian with positive==0 must match positive!=0: diff={diff}"
+        );
+    }
+    // Middlebrook with positive==0 still returns Err cleanly.
+    assert!(
+        ss_b.loop_gain(
+            &LoopProbeSpec::new("Vprobe").with_method(LoopInjectionMethod::Middlebrook),
+            pf.iter().copied(),
+        )
+        .is_err()
+    );
+
+    // 3. Independent Type-III passive tolerance corners catch opposing drifts (+R2/-R1, +C2/-C1)
+    //    that uniform R/C scaling completely misses!
+    let buck = PlantModel::BuckVoltageMode {
+        v_in: volt(12.0),
+        v_ramp: volt(1.0),
+        inductance: henry(10e-6),
+        capacitance: farad(47e-6),
+        esr: ohm(0.015),
+        dcr: ohm(0.02),
+        load_resistance: ohm(2.0),
+        switching_frequency: khz(500.0),
+        delay: sec(200e-9),
+    };
+    let target_wide = CompensatorTarget::new(CompensatorKind::TypeIII, khz(40.0), 55.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.05, 0.15)
+        .with_margin_limits(LoopMarginLimits::new(35.0, amp_db(6.0), 3.0, 2.0));
+    let des_wide = synthesize_compensator(&buck, &target_wide, &[]).unwrap();
+    assert_eq!(des_wide.corners_checked, 65);
+    assert!(
+        des_wide.worst_corner_margins.phase_margin_deg.unwrap()
+            < des_wide.nominal_margins.phase_margin_deg.unwrap() - 3.0,
+        "independent +/-5% R, +/-15% C corners must erode PM significantly: nom={:?} worst={:?}",
+        des_wide.nominal_margins.phase_margin_deg,
+        des_wide.worst_corner_margins.phase_margin_deg
+    );
+
+    // 4. Low-bandwidth loop (f_c = 0.5 Hz < 1 Hz) must still sweep across f_c!
+    let slow_pts: Vec<(Frequency, Complex64)> = log_freqs(hz(1e-3), hz(1e3), 60)
+        .into_iter()
+        .map(|f| {
+            let s = Complex64::new(0.0, TAU * f.into_base());
+            (
+                f,
+                Complex64::new(10.0, 0.0) / (Complex64::new(1.0, 0.0) + s / (TAU * 5.0)),
+            )
+        })
+        .collect();
+    let slow_plant = PlantModel::Tabulated {
+        points: slow_pts,
+        switching_frequency: None,
+        rhp_zero: None,
+    };
+    let slow_target = CompensatorTarget::new(CompensatorKind::TypeI, hz(0.5), 75.0, ohm(10e3))
+        .with_series_and_tolerance(PreferredSeries::E96, 0.01, 0.05);
+    let slow_design = synthesize_compensator(&slow_plant, &slow_target, &[]).unwrap();
+    let slow_fc = slow_design
+        .nominal_margins
+        .crossover_frequency
+        .unwrap()
+        .into_base();
+    assert!(
+        (slow_fc - 0.5).abs() < 0.05,
+        "expected crossover near 0.5 Hz, got {slow_fc}"
+    );
+    assert!(slow_design.all_corners_pass);
+
+    // 5. Correction::max_delay must not overflow on tiny positive `part`,
+    //    robust_margin must report exact worst_corner_index when corners < nominal,
+    //    and high-delay (d = 16, N = 4) companion eigenvalues must match analytic bound.
+    let c1 = Correction {
+        effect: [[1.0]],
+        gain: [[1.0]],
+    };
+    let huge_d = c1.max_delay(1e-20).unwrap();
+    assert!(huge_d > 1_000_000);
+
+    // Nominal rest at p=0.1, d=0 is 0.9; corners have rest 0.5 (idx 0) and 0.8 (idx 1).
+    let rm_better = c1.robust_margin(0.1, 0, &[[[5.0]], [[2.0]]]).unwrap();
+    assert_eq!(
+        rm_better.worst_corner_index,
+        Some(1),
+        "corner 1 (rest=0.8) is worse than corner 0 (rest=0.5)"
+    );
+    assert!((rm_better.worst_corner_rest - 0.9).abs() < 1e-12);
+
+    // High-delay d = 16, N = 4 coupled system (68x68 companion matrix).
+    let s4 = [
+        [1.0, 0.2, 0.0, 0.0],
+        [-0.1, 1.2, 0.15, 0.0],
+        [0.0, -0.1, 0.9, 0.1],
+        [0.0, 0.0, -0.05, 1.1],
+    ];
+    let c4 = Correction::regularized(s4, 0.05).unwrap();
+    let p_ceil = c4.largest_part_delayed(16).unwrap();
+    assert!(c4.rest_delayed(0.8 * p_ceil, 16) < 1.0);
+    assert!(c4.rest_delayed(1.05 * p_ceil, 16) > 1.0);
+    let rm16 = c4.robust_margin(0.5 * p_ceil, 16, &[]).unwrap();
+    assert!(rm16.nominal_rest < 1.0);
+    assert!(rm16.h_inf_gain.is_finite() && rm16.h_inf_gain > 0.0);
 }

@@ -1521,6 +1521,21 @@ fn pulse_blanking_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Fin
             continue;
         }
         for &(tx_start, tx_end) in check.tx_windows {
+            let s = tx_start.into_time().into_base();
+            let e = tx_end.into_time().into_base();
+            if !(s.is_finite() && e.is_finite() && s <= e) {
+                out.push(say(
+                    finding(
+                        "pulse-blanking-collision",
+                        Level::Error,
+                        Verdict::Found,
+                        vec![check.name.to_owned()],
+                    ),
+                    format!("Invalid or inverted transmit window for {}.", check.name),
+                    "Ensure every transmit window has finite `start <= end`.",
+                ));
+                continue;
+            }
             let Ok(guarded_end) = Instant::new(tx_end.into_time() + check.ringdown_guard) else {
                 continue;
             };
@@ -1599,45 +1614,66 @@ fn quantization_closing_drift(subject: &SwitchingTimingSubject<'_>, out: &mut Ve
         Ok(quantized) => {
             // Check quantized gaps.
             if subject.lead_budgets.is_some() || subject.driver_timing.is_some() {
-                if let Ok(gaps) = quantized.tight_asymmetric_within(
+                match quantized.tight_asymmetric_within(
                     &shorts,
-                    |sw| shift_for_switch(subject, sw).unwrap_or_default(),
+                    |sw| {
+                        shift_for_switch(subject, sw).unwrap_or(
+                            electra_circuit::transient::circuit::qualify::EdgeWindowShift {
+                                on_shift: Time::from_base(f64::NAN),
+                                off_shift: Time::from_base(f64::NAN),
+                            },
+                        )
+                    },
                     subject.min_dead_margin,
                 ) {
-                    for gap in gaps {
-                        let parts: Vec<String> = gap
-                            .short
-                            .closed
-                            .iter()
-                            .map(|s| (subject.base.name)(*s))
-                            .collect();
-                        let level = if gap.effective_gap.into_base() <= 0. {
-                            Level::Error
-                        } else {
-                            Level::Warning
-                        };
-                        out.push(
-                            say(
-                                finding(
-                                    "quantization-closing-drift",
-                                    level,
-                                    Verdict::Found,
-                                    parts.clone(),
+                    Ok(gaps) => {
+                        for gap in gaps {
+                            let parts: Vec<String> = gap
+                                .short
+                                .closed
+                                .iter()
+                                .map(|s| (subject.base.name)(*s))
+                                .collect();
+                            let level = if gap.effective_gap.into_base() <= 0. {
+                                Level::Error
+                            } else {
+                                Level::Warning
+                            };
+                            out.push(
+                                say(
+                                    finding(
+                                        "quantization-closing-drift",
+                                        level,
+                                        Verdict::Found,
+                                        parts.clone(),
+                                    ),
+                                    format!(
+                                        "Timer quantization erodes dead-time margin for {}.",
+                                        parts.join(", ")
+                                    ),
+                                    "Increase commanded dead time by at least one timer tick or use a \
+                                     higher-resolution PWM timer.",
+                                )
+                                .because("timer step", step, Basis::Conditions)
+                                .because(
+                                    "quantized effective gap",
+                                    gap.effective_gap,
+                                    Basis::Calculated,
                                 ),
-                                format!(
-                                    "Timer quantization erodes dead-time margin for {}.",
-                                    parts.join(", ")
-                                ),
-                                "Increase commanded dead time by at least one timer tick or use a \
-                                 higher-resolution PWM timer.",
-                            )
-                            .because("timer step", step, Basis::Conditions)
-                            .because(
-                                "quantized effective gap",
-                                gap.effective_gap,
-                                Basis::Calculated,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        out.push(say(
+                            finding(
+                                "quantization-closing-drift",
+                                Level::Error,
+                                Verdict::Found,
+                                Vec::new(),
                             ),
-                        );
+                            "Invalid asymmetric timing or dead-time margin prevented quantized gap check.",
+                            "Ensure `LeadTimeBudget`, `DriverTiming`, and `min_dead_margin` are finite and valid.",
+                        ));
                     }
                 }
             } else if let Some(driver) = subject.base.driver {
@@ -1743,6 +1779,27 @@ fn quantization_closing_drift(subject: &SwitchingTimingSubject<'_>, out: &mut Ve
 fn sense_delay_checks(subject: &SwitchingTimingSubject<'_>, out: &mut Vec<Finding>) {
     for check in subject.sense_delays {
         let parts = vec![check.name.to_owned()];
+        let trip_a = check.trip_threshold.into_base();
+        let peak_a = check.peak_rating.into_base();
+        let nom_a = check.nominal_peak.into_base();
+        if !(trip_a.is_finite()
+            && trip_a >= 0.
+            && peak_a.is_finite()
+            && peak_a > 0.
+            && nom_a.is_finite()
+            && nom_a >= 0.)
+        {
+            out.push(say(
+                finding("sense-delay-trip", Level::Error, Verdict::Found, parts),
+                format!(
+                    "Current-sense threshold or rating parameters for {} are invalid (negative or \
+                     non-finite).",
+                    check.name
+                ),
+                "Provide finite non-negative trip threshold/nominal peak and positive peak rating.",
+            ));
+            continue;
+        }
         let err_trip = check
             .sense
             .checked_error(check.trip_threshold, check.across, check.coil);
@@ -1974,61 +2031,65 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
 
         if let Some(robust) = audit.robust {
             if !robust.all_corners_stable {
-                out.push(
-                    say(
-                        finding(
-                            "feedback-loop-margin",
-                            Level::Error,
-                            Verdict::Found,
-                            parts.clone(),
-                        ),
-                        format!(
-                            "Discrete timing feedback loop {} becomes unstable at a plant \
-                             tolerance corner (worst spectral radius {:.3}).",
-                            check.name, robust.worst_corner_rest
-                        ),
-                        "Lower `part` for higher gain margin or synthesize a regularized / \
-                         noise-weighted controller.",
-                    )
-                    .because(
-                        "nominal spectral radius",
-                        Measure::share(robust.nominal_rest),
-                        Basis::Calculated,
-                    )
-                    .because(
+                let mut f = say(
+                    finding(
+                        "feedback-loop-margin",
+                        Level::Error,
+                        Verdict::Found,
+                        parts.clone(),
+                    ),
+                    format!(
+                        "Discrete timing feedback loop {} becomes unstable at a plant \
+                         tolerance corner (worst spectral radius {:.3}).",
+                        check.name, robust.worst_corner_rest
+                    ),
+                    "Lower `part` for higher gain margin or synthesize a regularized / \
+                     noise-weighted controller.",
+                )
+                .because(
+                    "nominal spectral radius",
+                    Measure::share(robust.nominal_rest),
+                    Basis::Calculated,
+                );
+                if robust.worst_corner_rest.is_finite() {
+                    f = f.because(
                         "worst-corner spectral radius",
                         Measure::share(robust.worst_corner_rest),
                         Basis::Calculated,
+                    );
+                }
+                out.push(f);
+            } else if !robust.peak_sensitivity.is_finite()
+                || robust.peak_sensitivity > check.max_sensitivity_peak
+            {
+                let mut f = say(
+                    finding(
+                        "feedback-loop-margin",
+                        Level::Warning,
+                        Verdict::Found,
+                        parts.clone(),
                     ),
+                    format!(
+                        "Discrete timing feedback loop {} has excessive sensitivity peaking \
+                         (M_s = {:.2} > {:.2}).",
+                        check.name, robust.peak_sensitivity, check.max_sensitivity_peak
+                    ),
+                    "Reduce damping factor `part` away from the stability boundary to lower \
+                     waterbed sensitivity peaking.",
                 );
-            } else if robust.peak_sensitivity > check.max_sensitivity_peak {
-                out.push(
-                    say(
-                        finding(
-                            "feedback-loop-margin",
-                            Level::Warning,
-                            Verdict::Found,
-                            parts.clone(),
-                        ),
-                        format!(
-                            "Discrete timing feedback loop {} has excessive sensitivity peaking \
-                             (M_s = {:.2} > {:.2}).",
-                            check.name, robust.peak_sensitivity, check.max_sensitivity_peak
-                        ),
-                        "Reduce damping factor `part` away from the stability boundary to lower \
-                         waterbed sensitivity peaking.",
-                    )
-                    .because(
+                if robust.peak_sensitivity.is_finite() {
+                    f = f.because(
                         "peak sensitivity M_s",
                         Measure::share(robust.peak_sensitivity),
                         Basis::Calculated,
-                    )
-                    .because(
-                        "allowed peak sensitivity",
-                        Measure::share(check.max_sensitivity_peak),
-                        Basis::Conditions,
-                    ),
+                    );
+                }
+                f = f.because(
+                    "allowed peak sensitivity",
+                    Measure::share(check.max_sensitivity_peak),
+                    Basis::Conditions,
                 );
+                out.push(f);
             }
         }
 
@@ -2062,35 +2123,36 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
         }
 
         if let Some(amp) = audit.noise_amplification
-            && amp > check.max_noise_amplification
+            && (!amp.is_finite() || amp > check.max_noise_amplification)
         {
-            out.push(
-                say(
-                    finding(
-                        "feedback-loop-margin",
-                        Level::Warning,
-                        Verdict::Found,
-                        parts,
-                    ),
-                    format!(
-                        "Discrete timing feedback loop {} amplifies measurement noise by {amp:.2}x \
-                         (limit {:.2}x).",
-                        check.name, check.max_noise_amplification
-                    ),
-                    "Lower `part` or synthesize `Correction::noise_weighted` with Tikhonov \
-                     regularization.",
-                )
-                .because(
+            let mut f = say(
+                finding(
+                    "feedback-loop-margin",
+                    Level::Warning,
+                    Verdict::Found,
+                    parts,
+                ),
+                format!(
+                    "Discrete timing feedback loop {} amplifies measurement noise by {amp:.2}x \
+                     (limit {:.2}x).",
+                    check.name, check.max_noise_amplification
+                ),
+                "Lower `part` or synthesize `Correction::noise_weighted` with Tikhonov \
+                 regularization.",
+            );
+            if amp.is_finite() {
+                f = f.because(
                     "noise amplification",
                     Measure::share(amp),
                     Basis::Calculated,
-                )
-                .because(
-                    "allowed noise amplification",
-                    Measure::share(check.max_noise_amplification),
-                    Basis::Conditions,
-                ),
+                );
+            }
+            f = f.because(
+                "allowed noise amplification",
+                Measure::share(check.max_noise_amplification),
+                Basis::Conditions,
             );
+            out.push(f);
         }
     }
 
@@ -2150,6 +2212,22 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
                 }
                 out.push(f);
             }
+        } else {
+            out.push(say(
+                finding(
+                    "feedback-loop-margin",
+                    Level::Warning,
+                    Verdict::Open,
+                    parts.clone(),
+                ),
+                format!(
+                    "Feedback loop {} has no unity-gain (0 dB) crossover in the swept frequency \
+                     range.",
+                    check.name
+                ),
+                "Extend the Bode frequency sweep across the loop crossover frequency or verify \
+                 DC loop gain exceeds 0 dB.",
+            ));
         }
 
         if let Some(gm) = m.gain_margin {
@@ -2197,27 +2275,29 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
             }
         }
 
-        if m.peak_sensitivity > lim.max_sensitivity_peak {
+        if !m.peak_sensitivity.is_finite() || m.peak_sensitivity > lim.max_sensitivity_peak {
+            let level = if m.peak_sensitivity.is_finite() {
+                Level::Warning
+            } else {
+                Level::Error
+            };
             let mut f = say(
-                finding(
-                    "feedback-loop-margin",
-                    Level::Warning,
-                    Verdict::Found,
-                    parts.clone(),
-                ),
+                finding("feedback-loop-margin", level, Verdict::Found, parts.clone()),
                 format!(
                     "Feedback loop {} sensitivity peak M_s = {:.2} exceeds {:.2}.",
                     check.name, m.peak_sensitivity, lim.max_sensitivity_peak
                 ),
                 "Increase phase and gain margins near crossover to move the Nyquist locus away \
                  from -1.",
-            )
-            .because(
-                "peak sensitivity M_s",
-                Measure::share(m.peak_sensitivity),
-                Basis::Simulated,
-            )
-            .because(
+            );
+            if m.peak_sensitivity.is_finite() {
+                f = f.because(
+                    "peak sensitivity M_s",
+                    Measure::share(m.peak_sensitivity),
+                    Basis::Simulated,
+                );
+            }
+            f = f.because(
                 "allowed M_s limit",
                 Measure::share(lim.max_sensitivity_peak),
                 Basis::Conditions,
@@ -2228,26 +2308,30 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
             out.push(f);
         }
 
-        if m.peak_complementary_sensitivity > lim.max_complementary_peak {
+        if !m.peak_complementary_sensitivity.is_finite()
+            || m.peak_complementary_sensitivity > lim.max_complementary_peak
+        {
+            let level = if m.peak_complementary_sensitivity.is_finite() {
+                Level::Warning
+            } else {
+                Level::Error
+            };
             let mut f = say(
-                finding(
-                    "feedback-loop-margin",
-                    Level::Warning,
-                    Verdict::Found,
-                    parts.clone(),
-                ),
+                finding("feedback-loop-margin", level, Verdict::Found, parts.clone()),
                 format!(
                     "Feedback loop {} closed-loop peaking M_t = {:.2} exceeds {:.2}.",
                     check.name, m.peak_complementary_sensitivity, lim.max_complementary_peak
                 ),
                 "Increase phase margin near crossover to damp closed-loop step overshoot.",
-            )
-            .because(
-                "peak complementary sensitivity M_t",
-                Measure::share(m.peak_complementary_sensitivity),
-                Basis::Simulated,
-            )
-            .because(
+            );
+            if m.peak_complementary_sensitivity.is_finite() {
+                f = f.because(
+                    "peak complementary sensitivity M_t",
+                    Measure::share(m.peak_complementary_sensitivity),
+                    Basis::Simulated,
+                );
+            }
+            f = f.because(
                 "allowed M_t limit",
                 Measure::share(lim.max_complementary_peak),
                 Basis::Conditions,
@@ -2260,27 +2344,28 @@ fn feedback_loop_margin_checks(subject: &SwitchingTimingSubject<'_>, out: &mut V
 
         if let Some(min_dm) = lim.min_delay_margin
             && let Some(dm) = m.delay_margin
-            && dm < min_dm
+            && (!dm.into_base().is_finite() || dm < min_dm)
         {
-            let level = if dm.into_base() <= 0.0 {
+            let level = if !dm.into_base().is_finite() || dm.into_base() <= 0.0 {
                 Level::Error
             } else {
                 Level::Warning
             };
-            out.push(
-                say(
-                    finding("feedback-loop-margin", level, Verdict::Found, parts),
-                    format!(
-                        "Feedback loop {} delay margin is below the required transport-delay \
-                         budget.",
-                        check.name
-                    ),
-                    "Lower crossover frequency or increase phase margin to tolerate modulator / \
-                     sense delay.",
-                )
-                .because("delay margin", dm, Basis::Simulated)
-                .because("required delay margin", min_dm, Basis::Conditions),
+            let mut f = say(
+                finding("feedback-loop-margin", level, Verdict::Found, parts),
+                format!(
+                    "Feedback loop {} delay margin is below the required transport-delay \
+                     budget.",
+                    check.name
+                ),
+                "Lower crossover frequency or increase phase margin to tolerate modulator / \
+                 sense delay.",
             );
+            if dm.into_base().is_finite() {
+                f = f.because("delay margin", dm, Basis::Simulated);
+            }
+            f = f.because("required delay margin", min_dm, Basis::Conditions);
+            out.push(f);
         }
     }
 }

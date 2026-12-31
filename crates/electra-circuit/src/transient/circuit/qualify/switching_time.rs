@@ -858,8 +858,8 @@ impl ZvsTransitionSpec {
         })
     }
 
-    /// Resonant LC ZVS transition using a nonlinear [`CapacitanceCurve`] (charge-equivalent
-    /// capacitance `C_eq = Q(v_bus) / v_bus`).
+    /// Resonant LC ZVS transition using a nonlinear [`CapacitanceCurve`] with exact piecewise
+    /// energy-conservation integration over the curve's stored charge `Q(V)` and energy `E(V)`.
     pub fn resonant_lc_curve(
         v_bus: ElectricPotential,
         i_initial: ElectricCurrent,
@@ -894,8 +894,7 @@ impl ZvsTransitionSpec {
     pub fn evaluate(&self) -> Result<ZvsTransitionResult, CircuitError> {
         let v_bus = self.v_bus.into_base();
         let i0 = self.i_initial.into_base();
-        let (q_node, _e_node) = self.capacitance.charge_and_energy(self.v_bus)?;
-        let c_eq = q_node / v_bus;
+        let (q_node, e_node) = self.capacitance.charge_and_energy(self.v_bus)?;
 
         let Some(l_res) = self.inductance else {
             // Constant-current ZVS.
@@ -913,44 +912,143 @@ impl ZvsTransitionSpec {
 
         let l = l_res.into_base();
         let v_eq = self.v_drive.into_base();
-        let omega0 = (l * c_eq).sqrt().recip();
-        let z0 = (l / c_eq).sqrt();
-        let amp = v_eq.hypot(i0 * z0);
-        let v_peak = v_eq + amp;
         let dv_need = v_bus - v_eq;
 
-        if dv_need > amp {
-            let residual = v_bus - v_peak;
-            let hard_e = 0.5 * c_eq * residual * residual;
-            return Ok(ZvsTransitionResult {
-                achieved: false,
-                t_zvs: None,
-                i_at_zvs: None,
-                t_zvs_max: None,
-                v_peak: ElectricPotential::from_base(v_peak),
-                residual_voltage: ElectricPotential::from_base(residual),
-                hard_switch_energy: Energy::from_base(hard_e),
-            });
+        match &self.capacitance {
+            NodeCapacitance::Linear(c_lin) => {
+                let c_eq = c_lin.into_base();
+                let omega0 = (l * c_eq).sqrt().recip();
+                let z0 = (l / c_eq).sqrt();
+                let amp = v_eq.hypot(i0 * z0);
+                let v_peak = v_eq + amp;
+
+                if dv_need > amp {
+                    let residual = v_bus - v_peak;
+                    let hard_e = 0.5 * c_eq * residual * residual;
+                    return Ok(ZvsTransitionResult {
+                        achieved: false,
+                        t_zvs: None,
+                        i_at_zvs: None,
+                        t_zvs_max: None,
+                        v_peak: ElectricPotential::from_base(v_peak),
+                        residual_voltage: ElectricPotential::from_base(residual),
+                        hard_switch_energy: Energy::from_base(hard_e),
+                    });
+                }
+
+                let phi = v_eq.atan2(i0 * z0);
+                let ratio = (dv_need / amp).clamp(-1., 1.);
+                let theta = phi + ratio.asin();
+                let t_zvs = theta / omega0;
+                let i_at_zvs = ((amp * amp - dv_need * dv_need).max(0.)).sqrt() / z0;
+                // After body-diode clamping at v_bus, L di/dt = v_eq - v_bus < 0 until i reaches 0.
+                let t_clamp = l * i_at_zvs / dv_need;
+                let t_zvs_max = t_zvs + t_clamp;
+
+                Ok(ZvsTransitionResult {
+                    achieved: true,
+                    t_zvs: Some(Time::from_base(t_zvs)),
+                    i_at_zvs: Some(ElectricCurrent::from_base(i_at_zvs)),
+                    t_zvs_max: Some(Time::from_base(t_zvs_max)),
+                    v_peak: ElectricPotential::from_base(v_peak),
+                    residual_voltage: ElectricPotential::default(),
+                    hard_switch_energy: Energy::default(),
+                })
+            }
+            NodeCapacitance::Curve(curve) => {
+                // Exact energy conservation along lossless nonlinear LC trajectory:
+                //   W(v) = 1/2 L i(v)^2 = 1/2 L i0^2 + v_eq * Q(v) - E(v).
+                // Since W'(v) = C(v) * (v_eq - v), W increases on [0, v_eq] and decreases on
+                // [v_eq, v_bus], so ZVS is achieved iff W(v_bus) >= 0.
+                let w_init = 0.5 * l * i0 * i0;
+                let energy_at = |v: f64| -> f64 {
+                    let vp = ElectricPotential::from_base(v);
+                    w_init + v_eq * curve.stored(vp).into_base() - curve.energy(vp).into_base()
+                };
+                let w_bus = w_init + v_eq * q_node - e_node;
+                let segs = curve.segments(0.0, v_bus);
+
+                if w_bus < 0.0 {
+                    // Find the exact piece where W(v) crosses 0 (must lie in [v_eq, v_bus]).
+                    let mut v_peak = v_eq;
+                    for &(va, vb, c_k) in &segs {
+                        if vb <= v_eq {
+                            continue;
+                        }
+                        let lo = va.max(v_eq);
+                        let w_lo = energy_at(lo);
+                        let w_hi = energy_at(vb);
+                        if w_lo >= 0.0 && w_hi <= 0.0 {
+                            let i_lo = (2.0 * w_lo / l).sqrt();
+                            let z_k = (l / c_k).sqrt();
+                            let amp_k = (lo - v_eq).hypot(i_lo * z_k);
+                            v_peak = (v_eq + amp_k).clamp(lo, vb);
+                            break;
+                        }
+                    }
+                    let residual = (v_bus - v_peak).max(0.0);
+                    let vp = ElectricPotential::from_base(v_peak);
+                    let q_peak = curve.stored(vp).into_base();
+                    let e_peak = curve.energy(vp).into_base();
+                    // Exact energy dissipated charging C_oss from v_peak to v_bus from rail v_bus.
+                    let hard_e = (v_bus * (q_node - q_peak) - (e_node - e_peak)).max(0.0);
+                    return Ok(ZvsTransitionResult {
+                        achieved: false,
+                        t_zvs: None,
+                        i_at_zvs: None,
+                        t_zvs_max: None,
+                        v_peak: ElectricPotential::from_base(v_peak),
+                        residual_voltage: ElectricPotential::from_base(residual),
+                        hard_switch_energy: Energy::from_base(hard_e),
+                    });
+                }
+
+                // Exact piecewise closed-form LC transition time across [0, v_bus].
+                let mut t_zvs = 0.0_f64;
+                for &(va, vb, c_k) in &segs {
+                    let w_a = energy_at(va).max(0.0);
+                    let i_a = (2.0 * w_a / l).sqrt();
+                    let z_k = (l / c_k).sqrt();
+                    let omega_k = (l * c_k).sqrt().recip();
+                    let u_a = va - v_eq;
+                    let y_a = i_a * z_k;
+                    let amp_k = u_a.hypot(y_a);
+                    if amp_k > 0.0 {
+                        let alpha_a = u_a.atan2(y_a);
+                        let alpha_b = ((vb - v_eq) / amp_k).clamp(-1.0, 1.0).asin();
+                        t_zvs += (alpha_b - alpha_a).max(0.0) / omega_k;
+                    }
+                }
+                let i_at_zvs = (2.0 * w_bus / l).sqrt();
+                let t_clamp = l * i_at_zvs / dv_need;
+                let t_zvs_max = t_zvs + t_clamp;
+
+                // Exact unclamped peak voltage >= v_bus along pieces above v_bus.
+                let mut v_peak = v_bus;
+                for (va, vb, c_k) in curve.segments_above(v_bus) {
+                    let w_a = energy_at(va).max(0.0);
+                    let i_a = (2.0 * w_a / l).sqrt();
+                    let z_k = (l / c_k).sqrt();
+                    let amp_k = (va - v_eq).hypot(i_a * z_k);
+                    let candidate = v_eq + amp_k;
+                    if !vb.is_finite() || candidate <= vb {
+                        v_peak = candidate.max(v_bus);
+                        break;
+                    }
+                    v_peak = vb;
+                }
+
+                Ok(ZvsTransitionResult {
+                    achieved: true,
+                    t_zvs: Some(Time::from_base(t_zvs)),
+                    i_at_zvs: Some(ElectricCurrent::from_base(i_at_zvs)),
+                    t_zvs_max: Some(Time::from_base(t_zvs_max)),
+                    v_peak: ElectricPotential::from_base(v_peak),
+                    residual_voltage: ElectricPotential::default(),
+                    hard_switch_energy: Energy::default(),
+                })
+            }
         }
-
-        let phi = v_eq.atan2(i0 * z0);
-        let ratio = (dv_need / amp).clamp(-1., 1.);
-        let theta = phi + ratio.asin();
-        let t_zvs = theta / omega0;
-        let i_at_zvs = ((amp * amp - dv_need * dv_need).max(0.)).sqrt() / z0;
-        // After body-diode clamping at v_bus, L di/dt = v_eq - v_bus < 0 until i reaches 0.
-        let t_clamp = l * i_at_zvs / dv_need;
-        let t_zvs_max = t_zvs + t_clamp;
-
-        Ok(ZvsTransitionResult {
-            achieved: true,
-            t_zvs: Some(Time::from_base(t_zvs)),
-            i_at_zvs: Some(ElectricCurrent::from_base(i_at_zvs)),
-            t_zvs_max: Some(Time::from_base(t_zvs_max)),
-            v_peak: ElectricPotential::from_base(v_peak),
-            residual_voltage: ElectricPotential::default(),
-            hard_switch_energy: Energy::default(),
-        })
     }
 }
 
@@ -987,6 +1085,11 @@ impl DeadTimeBudget {
         let margin = safety_margin.into_base();
         let rr = t_rr.into_base();
         if !(finite_nonneg(margin) && finite_nonneg(rr)) {
+            return Err(INTERVAL);
+        }
+        if let Some(z) = zvs
+            && z.t_zvs.is_some_and(|t| !finite_nonneg(t.into_base()))
+        {
             return Err(INTERVAL);
         }
 
