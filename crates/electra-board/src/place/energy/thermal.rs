@@ -32,7 +32,10 @@ pub(super) fn accumulate_thermal(
     {
         let mut fp_positions: BTreeMap<usize, Vec<Point>> = BTreeMap::new();
         for c in comps {
-            if matches!(lib[c.fp].role, Role::ActiveIc) {
+            if lib
+                .get(c.fp)
+                .is_some_and(|fp| matches!(fp.role, Role::ActiveIc))
+            {
                 fp_positions.entry(c.fp).or_default().push(c.placement.pos);
             }
         }
@@ -52,12 +55,19 @@ pub(super) fn accumulate_thermal(
     }
 
     for (hot_idx, hot) in comps.iter().enumerate() {
-        if !matches!(lib[hot.fp].role, Role::ActiveIc | Role::Power) {
+        if !lib
+            .get(hot.fp)
+            .is_some_and(|fp| matches!(fp.role, Role::ActiveIc | Role::Power))
+        {
             continue;
         }
         let inlet = nearest_board_edge_point(hot.placement.pos, w, h);
         for (block_idx, blocker) in comps.iter().enumerate() {
-            if hot_idx == block_idx || !matches!(lib[blocker.fp].role, Role::Connector) {
+            if hot_idx == block_idx
+                || !lib
+                    .get(blocker.fp)
+                    .is_some_and(|fp| matches!(fp.role, Role::Connector))
+            {
                 continue;
             }
             if segment_intersects_rect(

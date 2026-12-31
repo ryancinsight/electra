@@ -107,6 +107,10 @@ struct Interference {
     levels: Vec<[f64; 3]>,
     /// Probability of all levels before each one, and of all.
     below: Vec<f64>,
+    /// Exact worst-case interference magnitude (`sum(|taps|)`).
+    bound: f64,
+    /// Largest merged-bin variance across all levels.
+    max_variance: f64,
 }
 
 impl Interference {
@@ -115,7 +119,8 @@ impl Interference {
         // Small ones first, while there are few levels.
         let mut taps = taps.to_vec();
         taps.sort_by(f64::total_cmp);
-        let range: f64 = 2. * taps.iter().sum::<f64>();
+        let bound: f64 = taps.iter().sum();
+        let range: f64 = 2. * bound;
         // Levels this close to each other are joined, which keeps their mean and variance.
         let cell = (sigma / 16.).max(range / 65_536.);
         let mut levels = vec![[0., 1., 0.]];
@@ -155,36 +160,58 @@ impl Interference {
         }
         let mut below = Vec::with_capacity(levels.len() + 1);
         let mut sum = 0.;
+        let mut max_variance = 0_f64;
         below.push(sum);
         for level in &levels {
             sum += level[1];
+            max_variance = max_variance.max(level[2]);
             below.push(sum);
         }
-        Self { levels, below }
+        Self {
+            levels,
+            below,
+            bound,
+            max_variance,
+        }
     }
 
     /// Probability that `main` with interference and noise lies below `threshold`.
     fn error_rate(&self, main: f64, sigma: f64, threshold: f64) -> f64 {
-        let before = |x: f64| self.levels.partition_point(|level| main + level[0] <= x);
-        if sigma == 0. {
-            return self.below[before(threshold)].min(1.);
-        }
-        // Beyond this the tail of the noise is no number.
-        let reach = 40. * sigma;
-        let [from, to] = [threshold - reach, threshold + reach].map(before);
-        let tail = |&[x, p, variance]: &[f64; 3]| {
-            let deviation = (sigma * sigma + variance).sqrt();
-            let distance = (main + x - threshold) / deviation;
-            p * 0.5 * FloatElement::erfc(distance * FRAC_1_SQRT_2)
+        let edge_rate = |level: f64| {
+            if sigma == 0. {
+                if level <= threshold { 1. } else { 0. }
+            } else {
+                0.5 * FloatElement::erfc(((level - threshold) / sigma) * FRAC_1_SQRT_2)
+            }
         };
-        let near: f64 = self.levels[from..to].iter().map(tail).sum();
-        (self.below[from] + near).min(1.)
+        let lower = edge_rate(main + self.bound);
+        let upper = edge_rate(main - self.bound);
+        let before = |x: f64| self.levels.partition_point(|level| main + level[0] <= x);
+        let max_sigma = sigma.hypot(self.max_variance.max(0.).sqrt());
+        let raw = if max_sigma == 0. {
+            self.below[before(threshold)]
+        } else {
+            // Beyond this the tail of the noise and merged-bin variance is no number.
+            let reach = 40. * max_sigma;
+            let [from, to] = [threshold - reach, threshold + reach].map(before);
+            let tail = |&[x, p, variance]: &[f64; 3]| {
+                let deviation = sigma.hypot(variance.max(0.).sqrt());
+                if deviation == 0. {
+                    return if main + x <= threshold { p } else { 0. };
+                }
+                let distance = (main + x - threshold) / deviation;
+                p * 0.5 * FloatElement::erfc(distance * FRAC_1_SQRT_2)
+            };
+            let near: f64 = self.levels[from..to].iter().map(tail).sum();
+            self.below[from] + near
+        };
+        raw.clamp(lower, upper)
     }
 
     /// Threshold at which the error rate reaches `target`.
     fn contour(&self, main: f64, sigma: f64, target: f64) -> f64 {
-        let first = self.levels.first().map_or(0., |level| level[0]);
-        let reach = 40. * sigma - first;
+        let max_sigma = sigma.hypot(self.max_variance.max(0.).sqrt());
+        let reach = 40. * max_sigma + self.bound;
         let (mut low, mut high) = (main - reach, main + reach);
         for _ in 0..80 {
             let middle = 0.5 * (low + high);
@@ -288,6 +315,9 @@ fn analyze(
     // The last place of this phase is among the zeros after the end.
     let after = peak + (pulse.len() - 1 - peak) / spu * spu;
     omitted += half.abs() * beyond(after - spu);
+    if !omitted.is_finite() {
+        return Err(EyeError::UnsettledChannel);
+    }
     let interference = Interference::new(&taps, sigma);
     let opening = interference.contour(main, sigma, target);
     let error_rate = |threshold: f64| interference.error_rate(main, sigma, threshold);
@@ -308,21 +338,25 @@ fn analyze(
             let Some(center) = center.filter(|&center| center < pulse.len()) else {
                 return (distance - 1) as f64;
             };
-            // The eye is surely open if the noise does not close it for the worst bits.
+            // The eye is surely open if no bin merging occurred and the noise alone
+            // does not close it for the worst bits.
             let (main, taps, _) = cursors(center);
-            if main - taps.iter().sum::<f64>() + quantile > 0. {
+            if taps.len() <= 10 && main - taps.iter().sum::<f64>() + quantile > 0. {
                 continue;
             }
             let next = margin(center);
             if next <= 0. {
                 let last = margin((center as isize - step) as usize);
-                return (distance - 1) as f64 + last / (last - next);
+                if last <= 0. {
+                    return (distance - 1) as f64;
+                }
+                return (distance - 1) as f64 + (last / (last - next)).clamp(0., 1.);
             }
         }
         spu as f64
     };
     let width = if opening > 0. {
-        (side(-1) + side(1)).min(spu as f64)
+        (side(-1) + side(1)).clamp(0., spu as f64)
     } else {
         0.
     };
@@ -341,40 +375,94 @@ fn analyze(
 /// Longest pulse response that the channels below compute.
 const LONGEST: usize = 1 << 22;
 
+/// True if the poles and residues define a real-valued impulse response: every real pole has a
+/// real residue, and every complex pole is paired with its exact conjugate and conjugate residue.
+fn is_real_conjugate_paired(poles: &[Complex64], residues: &[Complex64]) -> bool {
+    if poles.len() != residues.len() {
+        return false;
+    }
+    let mut used = vec![false; poles.len()];
+    for i in 0..poles.len() {
+        if used[i] {
+            continue;
+        }
+        let (p, r) = (poles[i], residues[i]);
+        if p.im == 0. {
+            if r.im != 0. {
+                return false;
+            }
+            used[i] = true;
+            continue;
+        }
+        let Some(j) = ((i + 1)..poles.len())
+            .find(|&j| !used[j] && poles[j] == p.conj() && residues[j] == r.conj())
+        else {
+            return false;
+        };
+        used[i] = true;
+        used[j] = true;
+    }
+    true
+}
+
 /// Evaluate eye opening directly from a stable [`RationalModel`] using the closed form of its
 /// response to a rectangular bit.
 ///
 /// # Errors
-/// [`EyeError::UnsettledChannel`] if a pole does not decay or if the model has a proportional
-/// term, whose response to a bit is not finite.
+/// [`EyeError::UnsettledChannel`] if a pole does not decay or if the model is not real-valued,
+/// finite, or has a proportional term whose response to a bit is not finite.
 pub fn analyze_rational_channel(
     model: &RationalModel,
     spec: &EyeSpec,
 ) -> Result<EyeMetrics, EyeError> {
     validate_spec(spec)?;
-    if !model.is_stable() || model.proportional != 0. {
+    if !model.is_stable()
+        || model.proportional != 0.
+        || !model.constant.is_finite()
+        || model.poles.len() != model.residues.len()
+        || !model.residues.iter().all(|r| r.is_finite())
+        || !is_real_conjugate_paired(&model.poles, &model.residues)
+    {
         return Err(EyeError::UnsettledChannel);
     }
     let ui = spec.bit_rate.into_base().recip();
     let spu = spec.samples_per_ui;
     let dt = ui / spu as f64;
     // During the bit a term is r/p (exp(p t) - 1), and later r/p (1 - exp(-p ui)) exp(p t).
-    let gains = model.poles.iter().zip(&model.residues);
-    let gains = gains.map(|(&p, &r)| (p, r / p, r / p * -(p * ui).exp_m1()));
-    let gains: Vec<_> = gains.collect();
+    let gains: Vec<_> = model
+        .poles
+        .iter()
+        .zip(&model.residues)
+        .map(|(&p, &r)| {
+            let rise = r / p;
+            let fall = rise * -(p * ui).exp_m1();
+            (p, r, rise, fall)
+        })
+        .collect();
+    if !gains
+        .iter()
+        .all(|&(_, _, rise, fall)| rise.is_finite() && fall.is_finite())
+    {
+        return Err(EyeError::UnsettledChannel);
+    }
     let response = |t: f64| -> f64 {
         if t < ui {
-            let term = |&(p, rise, _): &(Complex64, Complex64, _)| (rise * (p * t).exp_m1()).re;
+            let term = |&(p, _, rise, _): &(Complex64, Complex64, Complex64, Complex64)| {
+                (rise * (p * t).exp_m1()).re
+            };
             model.constant + gains.iter().map(term).sum::<f64>()
         } else {
-            let term = |&(p, _, fall): &(Complex64, _, Complex64)| fall * (p * (t - ui)).exp();
+            let term = |&(p, _, _, fall): &(Complex64, Complex64, Complex64, Complex64)| {
+                fall * (p * (t - ui)).exp()
+            };
             -gains.iter().map(|gain| term(gain).re).sum::<f64>()
         }
     };
     // Once no later sample can exceed the peak, its neighbours complete the response.
     let bound = |t: f64| -> f64 {
-        let term =
-            |&(p, _, fall): &(Complex64, _, Complex64)| fall.norm() * (p.re * (t - ui)).exp();
+        let term = |&(p, _, _, fall): &(Complex64, Complex64, Complex64, Complex64)| {
+            fall.norm() * (p.re * (t - ui)).exp()
+        };
         gains.iter().map(term).sum()
     };
     let mut pulse = Vec::new();
@@ -384,11 +472,18 @@ pub fn analyze_rational_channel(
         for i in found..found + spu {
             // The phase within a bit is exact, so that edges fall on samples.
             let value = response(bits as f64 * ui + (i - found) as f64 * dt);
+            if !value.is_finite() {
+                return Err(EyeError::UnsettledChannel);
+            }
             peak = peak.max(value.abs());
             pulse.push(value);
         }
         bits += 1;
-        if bound(bits as f64 * ui) <= peak {
+        let tail_bound = bound(bits as f64 * ui);
+        if !tail_bound.is_finite() {
+            return Err(EyeError::UnsettledChannel);
+        }
+        if tail_bound <= peak {
             break;
         }
         if pulse.len() > LONGEST {
@@ -408,8 +503,22 @@ pub fn analyze_rational_channel(
     let beyond = |first: usize| {
         let time = |bit: usize| (first / spu + bit) as f64 * ui + (first % spu) as f64 * dt;
         let own: f64 = (0..4096).map(|bit| response(time(bit)).abs()).sum();
-        let term = |&(p, _, fall): &(Complex64, _, Complex64)| {
-            fall.norm() * (p.re * (time(4096) - ui)).exp() / -(p.re * ui).exp_m1()
+        let term = |&(p, r, rise, fall): &(Complex64, Complex64, Complex64, Complex64)| {
+            if r == Complex64::default() {
+                return 0.;
+            }
+            let decay = (p.re * (time(4096) - ui)).exp();
+            if p.im == 0. {
+                return rise.norm() * decay;
+            }
+            let denom = -(p.re * ui).exp_m1();
+            if denom > 0. {
+                fall.norm() * decay / denom
+            } else if fall.norm() > 0. {
+                f64::INFINITY
+            } else {
+                (r.norm() / -p.re) * decay
+            }
         };
         own + gains.iter().map(term).sum::<f64>()
     };

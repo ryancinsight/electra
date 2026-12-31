@@ -227,21 +227,17 @@ impl Plate {
             slope.im / (2. * (size + slope.re)).sqrt(),
         );
         let theta = real(
-            crate::angular::angular(frequency).into_base() * self.0.thickness.into_base()
-                / self.0.velocity.into_base(),
+            crate::angular::angular(frequency).into_base()
+                * (self.0.thickness.into_base() / self.0.velocity.into_base()),
         ) / root;
-        // Half angles keep 1 - cos(theta) at low frequency.
+        // Half angles keep 1 - cos(theta) at low frequency. Dividing both sin(half) and
+        // cos(half) by cosh(half.im) cancels identically from the homogeneous degree-2
+        // ratio `sin * up / down`, avoiding cosh/sinh overflow at high lossy overtones.
         let half = theta * 0.5;
-        let (sin, cos) = (
-            Complex64::new(
-                half.re.sin() * half.im.cosh(),
-                half.re.cos() * half.im.sinh(),
-            ),
-            Complex64::new(
-                half.re.cos() * half.im.cosh(),
-                -half.re.sin() * half.im.sinh(),
-            ),
-        );
+        let th = half.im.tanh();
+        let (sin_re, cos_re) = half.re.sin_cos();
+        let sin = Complex64::new(sin_re, cos_re * th);
+        let cos = Complex64::new(cos_re, -sin_re * th);
         let own = real(self.acoustic_impedance().into_base()) * root;
         let [z1, z2] = loads.map(|z| real(z) / own);
         let k2 = real(self.0.coupling.into_base().powi(2)) / slope;

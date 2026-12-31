@@ -83,7 +83,10 @@ impl Default for AnnealParams {
 }
 
 fn clamp_inside(c: &mut Component, lib: &[FootprintDef], cfg: &PlaceConfig) {
-    let (w, h) = c.placement.rot.apply_size(lib[c.fp].courtyard);
+    let Some(fp) = lib.get(c.fp) else {
+        return;
+    };
+    let (w, h) = c.placement.rot.apply_size(fp.courtyard);
     let hw = Nm(w.0 / 2);
     let hh = Nm(h.0 / 2);
     let lo_x = cfg.margin.0 + hw.0;
@@ -103,14 +106,19 @@ fn compute_force(
 ) -> (f64, f64) {
     let mut fx = 0.0;
     let mut fy = 0.0;
-    let c = &comps[idx];
+    let Some(c) = comps.get(idx) else {
+        return (0.0, 0.0);
+    };
+    let Some(c_fp) = lib.get(c.fp) else {
+        return (0.0, 0.0);
+    };
     // Normalize lengths once at the boundary of the millimetre-based score.
     let pos = c.placement.pos;
     let rect_clear = c.courtyard(lib).inflate(Nm(cfg.courtyard_clearance.0 / 2));
 
     let w_overlap = cfg.weights.overlap;
     for (j, other) in comps.iter().enumerate() {
-        if j == idx {
+        if j == idx || other.fp >= lib.len() {
             continue;
         }
         let other_rect = other
@@ -161,12 +169,13 @@ fn compute_force(
     }
 
     let w_dec = cfg.weights.decoupling;
-    if matches!(lib[c.fp].role, Role::Decoupling) {
-        if let Some(ic) = c.assoc_ic {
-            let ic_c = &comps[ic];
+    if matches!(c_fp.role, Role::Decoupling) {
+        if let Some(ic_c) = c.assoc_ic.and_then(|ic| comps.get(ic))
+            && let Some(ic_fp) = lib.get(ic_c.fp)
+        {
             let mut nearest_pin = None;
             let mut nearest_dist = f64::INFINITY;
-            for (k, pad) in lib[ic_c.fp].pads.iter().enumerate() {
+            for (k, pad) in ic_fp.pads.iter().enumerate() {
                 if pad.power_pin {
                     let pin_pos = ic_c.pad_pos(lib, k);
                     let d = c.placement.pos.distance(pin_pos).to_mm();
@@ -183,11 +192,15 @@ fn compute_force(
         }
     } else {
         for other in comps {
-            if matches!(lib[other.fp].role, Role::Decoupling) && other.assoc_ic == Some(idx) {
+            if lib
+                .get(other.fp)
+                .is_some_and(|fp| matches!(fp.role, Role::Decoupling))
+                && other.assoc_ic == Some(idx)
+            {
                 let cap_pos = other.placement.pos;
                 let mut nearest_pin = None;
                 let mut nearest_dist = f64::INFINITY;
-                for (k, pad) in lib[c.fp].pads.iter().enumerate() {
+                for (k, pad) in c_fp.pads.iter().enumerate() {
                     if pad.power_pin {
                         let pin_pos = c.pad_pos(lib, k);
                         let d = cap_pos.distance(pin_pos).to_mm();
@@ -251,7 +264,16 @@ pub fn anneal(
     params: &AnnealParams,
     congestion: Option<&crate::place::energy::CongestionField>,
 ) -> EnergyTerms {
-    if movable.is_empty() {
+    let active_movable: Vec<usize> = movable
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            comps
+                .get(idx)
+                .is_some_and(|c| !c.locked && c.fp < lib.len())
+        })
+        .collect();
+    if active_movable.is_empty() {
         return energy(comps, lib, cfg, congestion);
     }
     let mut rng = Rng::new(params.seed);
@@ -260,7 +282,7 @@ pub fn anneal(
     let initial_rot: Vec<_> = comps.iter().map(|c| c.placement.rot).collect();
 
     for _ in 0..params.steps {
-        let idx = movable[rng.below(movable.len())];
+        let idx = active_movable[rng.below(active_movable.len())];
         let prev = comps[idx].placement;
 
         let mut translated = true;

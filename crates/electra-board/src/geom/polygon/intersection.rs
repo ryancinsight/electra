@@ -4,20 +4,20 @@ use std::cmp::Ordering;
 
 use super::super::{Nm, Point};
 
-pub(super) struct Bounds {
+pub(crate) struct Bounds {
     min: Point,
     max: Point,
 }
 
 impl Bounds {
-    pub(super) fn new([a, b]: [Point; 2]) -> Self {
+    pub(crate) fn new([a, b]: [Point; 2]) -> Self {
         Self {
             min: Point::new(a.x.min(b.x), a.y.min(b.y)),
             max: Point::new(a.x.max(b.x), a.y.max(b.y)),
         }
     }
 
-    pub(super) fn overlaps(&self, [a, b]: [Point; 2]) -> bool {
+    pub(crate) fn overlaps(&self, [a, b]: [Point; 2]) -> bool {
         fn overlaps_axis(min: Nm, max: Nm, a: Nm, b: Nm) -> bool {
             a.min(b) <= max && a.max(b) >= min
         }
@@ -27,7 +27,7 @@ impl Bounds {
 }
 
 /// Closed intersection after the caller checks that the bounding boxes overlap.
-pub(super) fn meets(a: [Point; 2], b: [Point; 2]) -> bool {
+pub(crate) fn meets(a: [Point; 2], b: [Point; 2]) -> bool {
     fn straddles(segment: [Point; 2], [c, d]: [Point; 2]) -> bool {
         let first = side(segment, c);
         let second = side(segment, d);

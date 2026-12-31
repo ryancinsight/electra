@@ -87,6 +87,9 @@ impl<const ORDERS: usize> WireWinding<ORDERS> {
         }
         let a = wire.radius().into_base();
         let (s, h) = (s / a, h / a);
+        if !s.is_finite() || !h.is_finite() {
+            return Err(ConductorError::DynamicRange.into());
+        }
         // Neighbours in the row, in the next layer and in the one after it.
         let next = if layout.staggered {
             h.hypot(0.5 * s)
@@ -97,11 +100,20 @@ impl<const ORDERS: usize> WireWinding<ORDERS> {
             return Err(WindingError::Overlap);
         }
         let turns = f64::from(layout.turns_per_layer);
+        let wire_length = length * turns * f64::from(layout.layers);
+        let layer_length = length * turns;
+        if !wire_length.is_finite() || !layer_length.is_finite() {
+            return Err(ConductorError::DynamicRange.into());
+        }
+        let lattice = Lattice::new(layout.layers as usize, s, h, layout.staggered);
+        if !lattice.is_finite() {
+            return Err(ConductorError::DynamicRange.into());
+        }
         Ok(Self {
             wire,
-            lattice: Lattice::new(layout.layers as usize, s, h, layout.staggered),
-            wire_length: length * turns * f64::from(layout.layers),
-            layer_length: length * turns,
+            lattice,
+            wire_length,
+            layer_length,
         })
     }
 }

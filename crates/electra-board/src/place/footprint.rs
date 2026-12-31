@@ -265,17 +265,21 @@ impl FootprintDef {
         pitch: Nm,
         power_pins: &[usize],
     ) -> Self {
+        if per_row == 0 {
+            return FootprintDef::new(name, (Nm(0), Nm(0)), Role::Connector, Vec::new());
+        }
         let rows = 2;
-        let w = pitch.0 * (per_row as i64 - 1) + Nm::from_mm(2.0).0;
-        let h = pitch.0 * (rows as i64 - 1) + Nm::from_mm(2.0).0;
+        let pitch_nm = pitch.0.max(0);
+        let w = pitch_nm * (per_row as i64 - 1) + Nm::from_mm(2.0).0;
+        let h = pitch_nm * (rows as i64 - 1) + Nm::from_mm(2.0).0;
         let (x0, y0) = (-(w / 2) + Nm::from_mm(1.0).0, -(h / 2) + Nm::from_mm(1.0).0);
         let mut pads = Vec::with_capacity(rows * per_row);
         for col in 0..per_row {
             for row in 0..rows {
                 pads.push(PadDef {
                     offset: Point::new(
-                        Nm(x0 + pitch.0 * col as i64),
-                        Nm(y0 + pitch.0 * row as i64),
+                        Nm(x0 + pitch_nm * col as i64),
+                        Nm(y0 + pitch_nm * row as i64),
                     ),
                     size: (Nm::from_mm(1.0), Nm::from_mm(1.0)),
                     layers: vec![LayerId(0), LayerId(1)],

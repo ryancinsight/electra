@@ -77,6 +77,13 @@ impl DielectricLoss {
         {
             return Err(DielectricError::Frequency);
         }
+        if tangent == 0. {
+            return Ok(Self {
+                strength: 0.,
+                offset: 0.,
+                band,
+            });
+        }
         let reference = logarithm(at, band);
         let loss = Self {
             strength: tangent / -reference.im,
@@ -84,7 +91,8 @@ impl DielectricLoss {
             band,
         };
         // The logarithm vanishes far above the band.
-        if loss.strength * loss.offset < 1. {
+        if loss.strength.is_finite() && loss.offset.is_finite() && loss.strength * loss.offset < 1.
+        {
             Ok(loss)
         } else {
             Err(DielectricError::Passivity)
@@ -107,11 +115,27 @@ impl DielectricLoss {
     }
 }
 
-/// `ln((f2 + j f) / (f1 + j f))` without cancellation in either component.
+/// `ln(hypot(x, y))` without intermediate overflow for finite nonnegative `x, y` with `max > 0`.
+fn ln_hypot(x: f64, y: f64) -> f64 {
+    let m = x.max(y);
+    let r = x.min(y) / m;
+    m.ln() + 0.5 * (r * r).ln_1p()
+}
+
+/// `ln((f2 + j f) / (f1 + j f))` without overflow or cancellation in either component.
 fn logarithm(f: f64, [f1, f2]: [f64; 2]) -> Complex64 {
-    // |f2 + j f|^2 / |f1 + j f|^2 - 1 = (f2 - f1)(f2 + f1) / (f1^2 + f^2).
-    let size = f1.hypot(f);
-    let excess = ((f2 - f1) / size) * ((f2 + f1) / size);
-    let angle = ((f2 - f1) * (f / size)).atan2(f1 * (f2 / size) + f * (f / size));
-    Complex64::new(0.5 * excess.ln_1p(), -angle)
+    let scale = f2.max(f);
+    let [a1, a2, af] = [f1 / scale, f2 / scale, f / scale];
+    let s1 = a1.hypot(af);
+    let re = if s1 >= 0.5 {
+        // |f2 + j f|^2 / |f1 + j f|^2 - 1 = (a2 - a1)(a2 + a1) / (a1^2 + af^2).
+        let excess = ((a2 - a1) / s1) * ((a2 + a1) / s1);
+        0.5 * excess.ln_1p()
+    } else {
+        ln_hypot(f2, f) - ln_hypot(f1, f)
+    };
+    let (m1, m2) = (f1.max(f), f2.max(f));
+    let y = ((f2 - f1) / m2) * (f / m1);
+    let x = (f1 / m1) * (f2 / m2) + (f / m1) * (f / m2);
+    Complex64::new(re, -y.atan2(x))
 }

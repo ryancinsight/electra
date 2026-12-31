@@ -97,7 +97,9 @@ pub(super) fn accumulate_floorplan(
         }
         let mut seen = BTreeSet::new();
         let mut rail_domain = BTreeSet::new();
-        let fp = &lib[c.fp];
+        let Some(fp) = lib.get(c.fp) else {
+            continue;
+        };
         for (pad_idx, net) in c.nets.iter().enumerate() {
             let Some(n) = *net else { continue };
             if fp.pads.get(pad_idx).is_some_and(|p| p.power_pin) {
@@ -148,7 +150,11 @@ pub(super) fn accumulate_floorplan(
                     };
                     t.regional += 1.0 + center_depth + overlap_x.min(overlap_y);
                 }
-                if matches!(key, RegionKey::SignalNet(_)) && matches!(lib[c.fp].role, Role::Power) {
+                if matches!(key, RegionKey::SignalNet(_))
+                    && lib
+                        .get(c.fp)
+                        .is_some_and(|fp| matches!(fp.role, Role::Power))
+                {
                     let isolation = (cfg.courtyard_clearance.to_mm() * 2.0).max(1.0);
                     let halo_min_x = region.block_min_x - isolation;
                     let halo_min_y = region.block_min_y - isolation;
@@ -167,7 +173,12 @@ pub(super) fn accumulate_floorplan(
     if !comps.is_empty() {
         let utilization_comps: Vec<&Component> = comps
             .iter()
-            .filter(|c| !c.locked && !matches!(lib[c.fp].role, Role::Connector))
+            .filter(|c| {
+                !c.locked
+                    && !lib
+                        .get(c.fp)
+                        .is_some_and(|fp| matches!(fp.role, Role::Connector))
+            })
             .collect();
         let utilization_comps: Vec<&Component> = if utilization_comps.is_empty() {
             comps.iter().collect()
@@ -193,9 +204,13 @@ pub(super) fn accumulate_floorplan(
     }
 
     for (i, a) in comps.iter().enumerate() {
-        let afp = &lib[a.fp];
+        let Some(afp) = lib.get(a.fp) else {
+            continue;
+        };
         for b in comps.iter().skip(i + 1) {
-            let bfp = &lib[b.fp];
+            let Some(bfp) = lib.get(b.fp) else {
+                continue;
+            };
             if a.fp == b.fp
                 && afp.role == bfp.role
                 && rotation_axis(a.placement.rot) != rotation_axis(b.placement.rot)

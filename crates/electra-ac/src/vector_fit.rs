@@ -103,10 +103,10 @@ impl RationalModel {
         ))
     }
 
-    /// True if every pole lies strictly in the open left half-plane (`Re(p) < 0`).
+    /// True if every pole is finite and lies strictly in the open left half-plane (`Re(p) < 0`).
     #[must_use]
     pub fn is_stable(&self) -> bool {
-        self.poles.iter().all(|p| p.re < 0.)
+        self.poles.iter().all(|p| p.is_finite() && p.re < 0.)
     }
 
     /// Write a SPICE `.subckt name in out ref` with this transfer function from the voltage at
@@ -1000,10 +1000,13 @@ impl RationalMatrixModel {
         )))
     }
 
-    /// True if every shared pole lies strictly in the open left half-plane (`Re(p) < 0`).
+    /// True if every shared pole is finite and lies strictly in the open left half-plane (`Re(p) < 0`).
     #[must_use]
     pub fn is_stable(&self) -> bool {
-        self.poles.iter().all(|p| p.into_base().re < 0.)
+        self.poles.iter().all(|p| {
+            let p = p.into_base();
+            p.is_finite() && p.re < 0.
+        })
     }
 
     /// Assess scattering passivity (`σ_max(S(jω)) <= 1 + tol`) for a square `N × N` model

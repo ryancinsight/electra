@@ -472,8 +472,16 @@ impl BurstDrive {
     /// carrier amplitude (the wrapped drive's voltage or field). With a
     /// continuous envelope this is the bare carrier.
     pub fn waveform_at(&self, time: Time, carrier: Frequency) -> Dimensionless {
+        let env = self.envelope.value(time.into_base());
+        if env == 0.0 {
+            return Dimensionless::from_base(0.0);
+        }
+        let product = carrier.into_base() * time.into_base();
+        if !product.is_finite() {
+            return Dimensionless::from_base(0.0);
+        }
         // Whole cycles drop out first, so late times keep their phase.
-        let cycles = (carrier.into_base() * time.into_base()).fract();
-        self.envelope.at(time) * (core::f64::consts::TAU * cycles).cos()
+        let cycles = product.fract();
+        Dimensionless::from_base(env * (core::f64::consts::TAU * cycles).cos())
     }
 }

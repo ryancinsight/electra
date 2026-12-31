@@ -59,7 +59,14 @@ impl<W: Winding> Inductor<W> {
         let w = angular(frequency)?;
         let one = Complex64::from(1.);
         let coil = self.winding.impedance(frequency)?.into_base() + one / self.core.admittance(w);
-        let port = coil / (one + coil * Complex64::new(0., w * self.capacitance));
+        let denom = one + coil * Complex64::new(0., w * self.capacitance);
+        if !coil.is_finite() || !denom.is_finite() {
+            return Err(ComponentError::DynamicRange);
+        }
+        if denom == Complex64::default() {
+            return Ok(PortImpedance::Open);
+        }
+        let port = coil / denom;
         if port.is_finite() {
             Ok(PortImpedance::Finite(ElectricalImpedance::from_base(port)))
         } else {

@@ -55,11 +55,13 @@ impl<S> Board<S> {
         self.pads.push(pad);
     }
 
-    /// Electrical class of a net.
+    /// Electrical class of a net (defaults to [`NetClassKind::Signal`] if out of range).
     #[inline]
     #[must_use]
     pub fn class_of(&self, net: NetId) -> NetClassKind {
-        self.nets[net.0 as usize].class
+        self.nets
+            .get(net.0 as usize)
+            .map_or(NetClassKind::Signal, |n| n.class)
     }
 
     /// Pads belonging to a net.

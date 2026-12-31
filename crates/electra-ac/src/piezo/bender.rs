@@ -246,10 +246,20 @@ fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 fn negative_values([a, d, b]: Pivot) -> usize {
-    match (a * d - b * b, a) {
-        (determinant, _) if determinant < 0. => 1,
-        (_, a) if a < 0. => 2,
-        _ => 0,
+    let scale = a.abs().max(d.abs()).max(b.abs());
+    if scale == 0. || !scale.is_finite() {
+        return 0;
+    }
+    let (a, d, b) = (a / scale, d / scale, b / scale);
+    let determinant = a * d - b * b;
+    if determinant < 0. {
+        1
+    } else if determinant > 0. {
+        if a + d < 0. { 2 } else { 0 }
+    } else if a + d < 0. {
+        1
+    } else {
+        0
     }
 }
 
@@ -314,8 +324,17 @@ impl Bender {
             bender.compliant,
             bender.per_force,
             bender.per_moment,
+            bender.tip[0],
+            bender.tip[1],
         ];
-        if statics.iter().all(|v| v.is_finite()) {
+        let elements_finite = bender.elements.iter().all(|e| {
+            e.rigidity
+                .iter()
+                .chain(&e.coupling)
+                .chain(&e.line)
+                .all(|v| v.is_finite())
+        });
+        if statics.iter().all(|v| v.is_finite()) && elements_finite {
             Ok(bender)
         } else {
             Err(BeamError::DynamicRange.into())
@@ -414,17 +433,22 @@ impl Bender {
         let mut modes = [BenderMode::default(); MODES];
         for (i, mode) in modes.iter_mut().enumerate() {
             search.shape(i)?;
-            let [stiffness, mass, charge] = search.energies();
-            // Refer all three to the motion of the tip.
-            let tip = search.shape[ELEMENTS][0];
-            let (stiffness, mass, factor) = (stiffness / tip / tip, mass / tip / tip, charge / tip);
+            let [raw_stiffness, raw_mass, raw_charge] = search.energies();
             let frequency = aequitas::systems::si::quantities::AngularFrequency::from_base(
-                (stiffness / mass).sqrt(),
+                (raw_stiffness / raw_mass).sqrt(),
             )
             .frequency();
-            let compliance = Capacitance::from_base(factor * factor / stiffness);
+            let compliance = Capacitance::from_base(raw_charge * (raw_charge / raw_stiffness));
+            let branch = MotionalBranch::resonant(compliance, frequency, quality.into_base())?;
+            // Refer mechanical port quantities to the motion of the tip.
+            let tip = search.shape[ELEMENTS][0];
+            let (stiffness, mass, factor) = (
+                raw_stiffness / tip / tip,
+                raw_mass / tip / tip,
+                raw_charge / tip,
+            );
             *mode = BenderMode {
-                branch: MotionalBranch::resonant(compliance, frequency, quality.into_base())?,
+                branch,
                 frequency,
                 mass: Mass::from_base(mass),
                 stiffness: SpringStiffness::from_base(stiffness),
@@ -689,3 +713,25 @@ const ENTRIES: [[f64; 10]; 7] = {
     }
     entries
 };
+
+#[cfg(test)]
+mod tests {
+    use super::negative_values;
+
+    #[test]
+    fn negative_values_handles_singular_and_extreme_pivots() {
+        assert_eq!(negative_values([0., -1., 0.]), 1);
+        assert_eq!(negative_values([-1., 0., 0.]), 1);
+        assert_eq!(negative_values([-1., -1., 1.]), 1);
+        assert_eq!(negative_values([0., 0., 0.]), 0);
+        assert_eq!(negative_values([1., 0., 0.]), 0);
+        assert_eq!(negative_values([0., 1., 0.]), 0);
+        assert_eq!(negative_values([1., 1., 1.]), 0);
+        assert_eq!(negative_values([-2., -3., 1.]), 2);
+        assert_eq!(negative_values([2., 3., 1.]), 0);
+        assert_eq!(negative_values([1., -1., 0.]), 1);
+        assert_eq!(negative_values([0., 0., 1.]), 1);
+        assert_eq!(negative_values([1e200, 1e200, 1e200]), 0);
+        assert_eq!(negative_values([-1e-200, -1e-200, 0.]), 2);
+    }
+}

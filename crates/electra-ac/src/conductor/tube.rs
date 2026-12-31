@@ -62,9 +62,14 @@ impl Tube {
             let sigma = self.metal.conductivity.into_base();
             Complex64::from((PI * sigma * w * (2. * b + w)).recip())
         } else {
-            let (u, g) = diffusion::march(b / depth, w / depth, outside);
-            // sigma delta^2 = 1 / (pi f mu).
-            u / g * (0.5 * self.metal.permeability.into_base() * frequency.into_base())
+            let (bore, wall) = (b / depth, w / depth);
+            if !bore.is_finite() || !wall.is_finite() {
+                return Err(ConductorError::DynamicRange);
+            }
+            let (u, g_over_r, r_ref) = diffusion::march(bore, wall, outside);
+            // sigma delta^2 = 1 / (pi f mu), and g = g_over_r * r_ref.
+            (u / g_over_r)
+                * (0.5 * self.metal.permeability.into_base() * (frequency.into_base() / r_ref))
         };
         finite(z).map(ImpedancePerLength::from_base)
     }

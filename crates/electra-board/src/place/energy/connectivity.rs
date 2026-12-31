@@ -78,8 +78,9 @@ pub(super) fn accumulate_connectivity(
         if centers.len() == 2 {
             let a = centers[0].0;
             let b = centers[1].0;
-            let a_fp = &lib[comps[a].fp];
-            let b_fp = &lib[comps[b].fp];
+            let (Some(a_fp), Some(b_fp)) = (lib.get(comps[a].fp), lib.get(comps[b].fp)) else {
+                continue;
+            };
             if matches!(a_fp.role, Role::ActiveIc)
                 && matches!(b_fp.role, Role::ActiveIc)
                 && non_power_signal_net_count(&comps[a], a_fp) == 1
@@ -100,8 +101,8 @@ pub(super) fn accumulate_connectivity(
                 a: centers[0].1,
                 b: centers[1].1,
             });
-            let a_connector = matches!(lib[comps[a].fp].role, Role::Connector);
-            let b_connector = matches!(lib[comps[b].fp].role, Role::Connector);
+            let a_connector = matches!(a_fp.role, Role::Connector);
+            let b_connector = matches!(b_fp.role, Role::Connector);
             if a_connector != b_connector {
                 let (connector, other) = if a_connector { (a, b) } else { (b, a) };
                 let cx = comps[connector].placement.pos.x.to_mm();
@@ -145,7 +146,7 @@ pub(super) fn accumulate_connectivity(
         }
         let line = &flight_lines[i];
         for (idx, c) in comps.iter().enumerate() {
-            if line.members.contains(&idx) {
+            if line.members.contains(&idx) || c.fp >= lib.len() {
                 continue;
             }
             let channel_keepout = c.courtyard(lib).inflate(half_clear);

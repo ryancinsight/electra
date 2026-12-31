@@ -38,20 +38,40 @@ pub struct AssemblyReport {
     pub pass: bool,
 }
 
-/// Parse a `…<w>x<h>mm…` body size out of a KiCad 3D-model filename (e.g.
-/// `LQFP-100_14x14mm_P0.5mm` → `(14.0, 14.0)`, `…_5.0x3.2mm` → `(5.0, 3.2)`). Returns the first
-/// `AxBmm` token found, or `None` if the name carries no size.
+/// Parse a `…<w>x<h>mm…` or `…<w>x<h>x<z>mm…` body size out of a KiCad 3D-model filename (e.g.
+/// `LQFP-100_14x14mm_P0.5mm` → `(14.0, 14.0)`, `…_5.0x3.2x1.5mm.STEP` → `(5.0, 3.2)`). Returns the
+/// first valid positive finite `AxBmm` / `AxBxCmm` token found, or `None` if the name carries no
+/// valid size.
 #[must_use]
 pub fn model_dims_mm(path: &str) -> Option<(f64, f64)> {
-    let stem = path
-        .strip_suffix(".step")
-        .or_else(|| path.strip_suffix(".stp"))
-        .or_else(|| path.strip_suffix(".wrl"))
+    fn strip_ext<'a>(s: &'a str, ext: &str) -> Option<&'a str> {
+        let i = s.len().checked_sub(ext.len())?;
+        (s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(ext)).then(|| &s[..i])
+    }
+    let stem = strip_ext(path, ".step")
+        .or_else(|| strip_ext(path, ".stp"))
+        .or_else(|| strip_ext(path, ".wrl"))
         .unwrap_or(path);
     for token in stem.split(['_', '/', '-', '\\']) {
-        if let Some(dims) = token.strip_suffix("mm")
-            && let Some((a, b)) = dims.split_once('x')
+        let Some(dims) = strip_ext(token, "mm") else {
+            continue;
+        };
+        let mut parts = dims.split(['x', 'X']);
+        let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let third_ok = match parts.next() {
+            None => true,
+            Some(c) => {
+                parts.next().is_none() && c.parse::<f64>().is_ok_and(|z| z.is_finite() && z > 0.0)
+            }
+        };
+        if third_ok
             && let (Ok(w), Ok(h)) = (a.parse::<f64>(), b.parse::<f64>())
+            && w.is_finite()
+            && w > 0.0
+            && h.is_finite()
+            && h > 0.0
         {
             return Some((w, h));
         }
@@ -109,14 +129,12 @@ pub fn assembly(
         if fp.pads.is_empty() {
             continue;
         }
-        let is_smd = fp.pads.iter().all(|pad| pad.layers.len() == 1);
+        let has_bottom_smd = fp
+            .pads
+            .iter()
+            .any(|pad| pad.layers.len() == 1 && pad.layers[0] != LayerId(0));
         let is_through_hole = fp.pads.iter().any(|pad| pad.layers.len() > 1);
-        if is_smd
-            && fp
-                .pads
-                .iter()
-                .any(|pad| pad.layers.first() != Some(&LayerId(0)))
-        {
+        if has_bottom_smd {
             side_violations.push(AssemblySideViolation {
                 refdes: c.refdes.clone(),
                 footprint: fp.name.clone(),

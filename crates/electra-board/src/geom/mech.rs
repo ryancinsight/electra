@@ -42,8 +42,12 @@ impl MechFeature {
 pub fn mechanical_features(width: Nm, height: Nm) -> Vec<MechFeature> {
     let w_mm = width.to_mm();
     let h_mm = height.to_mm();
-    let mi = (w_mm.min(h_mm) * 0.09).clamp(3.0, 8.0);
-    let fi = mi + 3.0;
+    let min_dim = w_mm.min(h_mm);
+    if min_dim <= 0.0 {
+        return Vec::new();
+    }
+    let mi = (min_dim * 0.09).clamp(3.0, 8.0).min(min_dim * 0.2);
+    let fi = (mi + 3.0).min(min_dim * 0.35);
     let f = |x_mm: f64, y_mm: f64, kind| MechFeature {
         pos: Point::new(Nm::from_mm(x_mm), Nm::from_mm(y_mm)),
         kind,

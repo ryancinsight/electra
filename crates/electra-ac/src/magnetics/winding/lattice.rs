@@ -179,19 +179,38 @@ impl<const N: usize> Lattice<N> {
             }
         }
         let mut quiet = false;
+        let mut below_done = false;
         for distance in 1..layers {
             let w = distance as f64 * h;
             let shifted = staggered && distance % 2 == 1;
-            let sums: Vec<f64> = (1..=2 * N).map(|m| row_sum(m, w, s, shifted)).collect();
-            let table: Table<N> = std::array::from_fn(|k| {
-                std::array::from_fn(|n| binomial(n + 1, k + 1) * sums[n + k + 1])
-            });
-            // The next layer but one of a staggered winding is closer than the next.
-            let small = table.iter().flatten().all(|v| v.abs() < 1e-16);
-            if small && (quiet || !staggered) {
+            let orders = if below_done { N } else { 2 * N };
+            let sums: Vec<f64> = (1..=orders).map(|m| row_sum(m, w, s, shifted)).collect();
+            if !below_done {
+                let table: Table<N> = std::array::from_fn(|k| {
+                    std::array::from_fn(|n| binomial(n + 1, k + 1) * sums[n + k + 1])
+                });
+                // The next layer but one of a staggered winding is closer than the next.
+                let table_small = table.iter().flatten().all(|v| v.abs() < 1e-16);
+                if table_small && (quiet || !staggered) {
+                    below_done = true;
+                } else {
+                    quiet = table_small;
+                    lattice.below.push(table);
+                }
+            }
+            let pairs = (layers - distance) as f64;
+            let decay = -TAU * w / s;
+            let logarithm = if shifted {
+                decay.exp().ln_1p()
+            } else {
+                (-decay.exp_m1()).ln()
+            };
+            let space_term = pairs / PI * logarithm;
+            let source_small = sums[..N].iter().all(|v| v.abs() < 1e-16);
+            let space_small = space_term.abs() < 1e-16;
+            if below_done && source_small && space_small {
                 break;
             }
-            quiet = small;
             // Current of a row below: -ln(u) / (2 pi) over its wires.
             for m in 0..layers {
                 for n in 1..=N {
@@ -205,17 +224,21 @@ impl<const N: usize> Lattice<N> {
                     }
                 }
             }
-            let pairs = (layers - distance) as f64;
-            let decay = -TAU * w / s;
-            let logarithm = if shifted {
-                decay.exp().ln_1p()
-            } else {
-                (-decay.exp_m1()).ln()
-            };
-            lattice.space -= pairs / PI * logarithm;
-            lattice.below.push(table);
+            lattice.space -= space_term;
         }
         lattice
+    }
+
+    /// Whether all precomputed lattice coefficients and free-space inductance are finite.
+    pub(super) fn is_finite(&self) -> bool {
+        self.space.is_finite()
+            && self.own.iter().flatten().all(|v| v.is_finite())
+            && self.source.iter().flatten().all(|v| v.is_finite())
+            && self
+                .below
+                .iter()
+                .flat_map(|t| t.iter().flatten())
+                .all(|v| v.is_finite())
     }
 
     /// Complex inductance of the winding space over `mu0` and unit length of one

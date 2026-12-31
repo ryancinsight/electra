@@ -17,13 +17,18 @@ pub(super) fn accumulate_proximity(
 ) {
     let connector_emi_clearance = (cfg.courtyard_clearance.to_mm() * 2.0).max(1.0);
     for active_ic in comps {
-        let fp = &lib[active_ic.fp];
+        let Some(fp) = lib.get(active_ic.fp) else {
+            continue;
+        };
         if !matches!(fp.role, Role::ActiveIc) || !carries_connected_signal(active_ic, fp) {
             continue;
         }
         let active_rect = active_ic.courtyard(lib);
         for connector in comps {
-            if !matches!(lib[connector.fp].role, Role::Connector) {
+            if !lib
+                .get(connector.fp)
+                .is_some_and(|fp| matches!(fp.role, Role::Connector))
+            {
                 continue;
             }
             let gap = rect_gap_mm(active_rect, connector.courtyard(lib));
@@ -32,14 +37,20 @@ pub(super) fn accumulate_proximity(
     }
 
     for c in comps {
-        if !matches!(lib[c.fp].role, Role::Decoupling) {
+        if !lib
+            .get(c.fp)
+            .is_some_and(|fp| matches!(fp.role, Role::Decoupling))
+        {
             continue;
         }
         let Some(ic) = c.assoc_ic else { continue };
+        let Some(ic_c) = comps.get(ic) else { continue };
+        let Some(ic_fp) = lib.get(ic_c.fp) else {
+            continue;
+        };
         let cap = c.placement.pos;
-        let ic_c = &comps[ic];
         let mut nearest = f64::INFINITY;
-        for (k, pad) in lib[ic_c.fp].pads.iter().enumerate() {
+        for (k, pad) in ic_fp.pads.iter().enumerate() {
             if pad.power_pin {
                 let d = cap.distance(ic_c.pad_pos(lib, k)).to_mm();
                 nearest = nearest.min(d);
