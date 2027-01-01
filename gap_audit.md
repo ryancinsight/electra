@@ -2,7 +2,7 @@
 
 ## Radiation response
 
-After #581 at 889c81a, four of seven public [radiation cases](crates/electra-circuit/tests/radiation_response.rs) failed. At ζ = 10⁸ and h = 1 ns the unit ramp returned zero damper force instead of 4.6826882695 × 10⁻¹⁰ N. The [impulse moments](crates/electra-circuit/src/piezo/modal/propagation.rs) avoid cancellation and preserve the actual damping ratio near critical damping. Standalone loads now commit on strictly increasing times, including adjacent representable instants. The 32-step power check compares endpoint energy rates against drive power less mechanical and radiation losses at eight steps per period. It does not assume continuously viscous loading between endpoints.
+After #581 at 889c81a, four of seven public [radiation cases](crates/electra-circuit/tests/radiation_response.rs) failed. At ζ = 10⁸ and h = 1 ns the unit ramp returned zero damper force instead of 4.6826882695 × 10⁻¹⁰ N. The [impulse moments](crates/electra-circuit/src/piezo/modal/propagation.rs) avoid cancellation and preserve the actual damping ratio near critical damping. Differentiating the convolution also preserves acceleration signs for a triangular drive at ζ = 10¹⁶, where the original force residual lost the drive to rounding. Standalone loads now commit on strictly increasing times, including adjacent representable instants. The 32-step power check compares endpoint energy rates against drive power less mechanical and radiation losses at eight steps per period. It does not assume continuously viscous loading between endpoints.
 
 ## Level 72 release review
 

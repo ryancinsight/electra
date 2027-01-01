@@ -248,3 +248,40 @@ fn next_representable_time_commits_the_latest_trial() {
     assert_eq!(ch.committed_time(), Some(d));
     assert_eq!(out[0].modal_forces[0].into_base(), 2.);
 }
+
+#[test]
+fn separated_poles_preserve_triangular_drive_signs() {
+    let mut element = ModalElement::new(
+        ModalTable::new(Capacitance::from_base(1.), vec![mode(1., 1e16)])
+            .unwrap()
+            .into_shared(),
+    );
+    let h = Time::from_base(1.5);
+    let force = [Force::from_base(0.)];
+    let up = element
+        .step_forces(h, ElectricPotential::from_base(1.), &force, None)
+        .unwrap();
+    let down = element
+        .step_forces(h, ElectricPotential::from_base(0.), &force, None)
+        .unwrap();
+    // For positive decay rates a,b and g=(exp(-at)-exp(-bt))/(b-a),
+    // acceleration at h is g(h)/h. At 2h subtract twice the first ramp
+    // response from the continued ramp. Integrate g for velocity.
+    // 100-digit references. The final velocity subtracts contributions
+    // with sum of magnitudes below 4 times its magnitude. Allow gamma_64
+    // per contribution, including pole, moment and state propagation.
+    for (actual, expected) in [
+        (up.surface_velocity.into_base(), 5e-17),
+        (up.surface_acceleration.into_base(), 3.333333333333333e-17),
+        (down.surface_velocity.into_base(), -2.083333333333333e-33),
+        (
+            down.surface_acceleration.into_base(),
+            -3.3333333333333335e-17,
+        ),
+    ] {
+        assert!(
+            (actual - expected).abs() <= 128. * f64::EPSILON * expected.abs(),
+            "{actual} vs {expected}"
+        );
+    }
+}

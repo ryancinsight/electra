@@ -59,7 +59,7 @@ impl ModalTransducerState {
     }
 }
 
-/// Exact discrete-time Norton companion of a [`ModalElement`] at `t + dt`:
+/// Exact discrete-time Norton companion of a [`super::ModalElement`] at `t + dt`:
 /// `I(t + dt) = g_eq * V(t + dt) + i_hist`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModalNortonCompanion {
@@ -89,7 +89,7 @@ impl ModalNortonCompanion {
     }
 }
 
-/// Result of advancing one [`ModalElement`] by `dt`.
+/// Result of advancing one [`super::ModalElement`] by `dt`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModalStepOutput {
     /// New simulation time `t + dt`.
