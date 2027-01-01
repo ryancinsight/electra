@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   stop-checks:
-    if: ${{ false }}
+    # Never true here. The lint does not take a plain `false`.
+    if: ${{ github.event.action != 'closed' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     steps:

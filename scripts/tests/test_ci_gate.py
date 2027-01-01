@@ -982,7 +982,7 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("\npermissions: {}\n", closed)
         self.assertIn("  group: pr-gate-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", closed)
         self.assertEqual(self._parse_pr_gate_jobs_and_needs(closed)[0], {"stop-checks"})
-        self.assertIn("  stop-checks:\n    if: ${{ false }}\n", closed)
+        self.assertIn("\n    if: ${{ github.event.action != 'closed' }}\n", closed)
 
         # Every workflow in .github/workflows/ (*.yml and *.yaml) other than these two must not
         # subscribe to pull_request or merge_group or reference stale github.event.pull_request.head.sha.
