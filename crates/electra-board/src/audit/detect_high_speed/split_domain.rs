@@ -1,7 +1,7 @@
 //! Split-domain reference crossing, mixed-domain shared reference, and
 //! virtual split-line crossing violation detectors.
 
-use crate::audit::net_util::track_midpoint;
+use crate::audit::net_util::{net_name, track_midpoint};
 use crate::audit::reference::{adjacent_ground_reference_zone_indices, reference_zones};
 use crate::board::{Board, NetClassKind, SplitDomain, split_domain_from_name};
 use crate::geom::{Nm, Point, dist_seg_seg_nm, point_in_polygon};
@@ -19,13 +19,20 @@ pub(crate) fn detect_split_domain_reference_violations<S>(board: &Board<S>) -> (
         ) {
             continue;
         }
-        let signal_name = &board.nets[track.net.0 as usize].name;
+        let Some(signal_name) = net_name(board, track.net) else {
+            continue;
+        };
         let Some(signal_domain) = split_domain_from_name(signal_name) else {
             continue;
         };
         let mid = track_midpoint(track);
-        for zone in zones.iter().filter(|zone| zone.layer == track.layer) {
-            let reference_name = &board.nets[zone.net.0 as usize].name;
+        for zone in zones
+            .iter()
+            .filter(|zone| zone.layer.0.abs_diff(track.layer.0) <= 1)
+        {
+            let Some(reference_name) = net_name(board, zone.net) else {
+                continue;
+            };
             let Some(reference_domain) = split_domain_from_name(reference_name) else {
                 continue;
             };
@@ -50,7 +57,9 @@ pub(crate) fn detect_mixed_domain_shared_reference_violations<S>(
         if board.class_of(track.net) != NetClassKind::Signal {
             continue;
         }
-        let signal_name = &board.nets[track.net.0 as usize].name;
+        let Some(signal_name) = net_name(board, track.net) else {
+            continue;
+        };
         let Some(domain) = split_domain_from_name(signal_name) else {
             continue;
         };
@@ -91,7 +100,10 @@ pub(crate) fn detect_virtual_split_crossing_violations<S>(board: &Board<S>) -> (
     let mut digital_sum = (0_i128, 0_i128, 0_i128);
     for pad in &board.pads {
         let Some(net) = pad.net else { continue };
-        match split_domain_from_name(&board.nets[net.0 as usize].name) {
+        let Some(name) = net_name(board, net) else {
+            continue;
+        };
+        match split_domain_from_name(name) {
             Some(SplitDomain::Analog) => {
                 analog_sum.0 += i128::from(pad.pos.x.0);
                 analog_sum.1 += i128::from(pad.pos.y.0);
@@ -135,7 +147,7 @@ pub(crate) fn detect_virtual_split_crossing_violations<S>(board: &Board<S>) -> (
         if board.class_of(track.net) != NetClassKind::Signal {
             continue;
         }
-        let Some(domain) = split_domain_from_name(&board.nets[track.net.0 as usize].name) else {
+        let Some(domain) = net_name(board, track.net).and_then(split_domain_from_name) else {
             continue;
         };
         let expected_less = match domain {

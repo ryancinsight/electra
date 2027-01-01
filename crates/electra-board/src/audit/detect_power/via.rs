@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::audit::net_util::is_high_speed_net;
 use crate::audit::policy::AuditPolicy;
 use crate::board::{Board, NetClassKind, ViaKind};
+use crate::dfm::via_touches_layer;
 use crate::geom::{Point, dist_point_seg_nm};
 use crate::place::component::is_surge_suppressor_refdes;
 use crate::place::{Component, FootprintDef, Role};
@@ -18,22 +19,21 @@ pub(crate) fn detect_microvia_aspect_violations<S>(
     rules: &DesignRules,
     build_up_mm: f64,
 ) -> (usize, Vec<Point>) {
-    let drill_mm = rules.microvia_drill.to_mm();
-    if drill_mm <= 0.0 {
-        return (0, Vec::new());
-    }
-    let mut ar = build_up_mm / drill_mm;
     let limit = rules.max_microvia_ar;
-    if ar > limit && ar <= limit + 1e-9 {
-        ar = limit;
-    }
-    if ar <= limit {
-        return (0, Vec::new());
-    }
     let mut count = 0;
     let mut pts = Vec::new();
     for via in &board.vias {
-        if matches!(via.kind, ViaKind::Micro) {
+        if !matches!(via.kind, ViaKind::Micro) {
+            continue;
+        }
+        let d = via.drill.to_mm();
+        if !d.is_finite() || d <= 0.0 {
+            count += 1;
+            pts.push(via.pos);
+            continue;
+        }
+        let ar = build_up_mm / d;
+        if !ar.is_finite() || ar > limit + 1e-9 {
             count += 1;
             pts.push(via.pos);
         }
@@ -180,6 +180,7 @@ pub(crate) fn detect_unfilled_via_in_pad_violations<S>(board: &Board<S>) -> (usi
         let in_smd_pad = board.pads.iter().any(|pad| {
             pad.net == Some(via.net)
                 && pad.layers.len() == 1
+                && via_touches_layer(via, pad.layers[0])
                 && pad.pos.x == via.pos.x
                 && pad.pos.y == via.pos.y
         });

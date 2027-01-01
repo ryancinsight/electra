@@ -32,6 +32,9 @@ pub fn seed_symmetric_groups(
 
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &ci in movable {
+        if ci >= comps.len() {
+            continue;
+        }
         if comps[ci].fp < lib.len() && matches!(lib[comps[ci].fp].role, Role::ActiveIc) {
             groups.entry(comps[ci].fp).or_default().push(ci);
         }
@@ -114,6 +117,9 @@ pub fn apply_emi_pair_repulsion(
         }
     }
     for &idx in movable {
+        if idx >= comps.len() {
+            continue;
+        }
         let (dx, dy) = delta[idx];
         if dx == 0.0 && dy == 0.0 {
             continue;
@@ -159,6 +165,9 @@ pub fn block_component_bodies(
     spec: GridSpec,
     rules: &DesignRules,
 ) {
+    if spec.nx == 0 || spec.ny == 0 || spec.nlayers == 0 || spec.pitch.0 <= 0 {
+        return;
+    }
     for c in comps {
         if c.fp >= lib.len() {
             continue;
@@ -331,6 +340,9 @@ pub fn place_to_board(
             });
 
             let Some(n) = net else { continue };
+            if spec.nx == 0 || spec.ny == 0 || spec.nlayers == 0 || spec.pitch.0 <= 0 {
+                continue;
+            }
             let (ix, iy) = spec.cell_of(pos);
             let terminal_group = if through {
                 (0..spec.nlayers)
