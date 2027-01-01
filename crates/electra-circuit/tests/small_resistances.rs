@@ -42,3 +42,28 @@ fn they_need_no_shorter_steps() {
         }
     }
 }
+
+/// Without a capacitor at its ends, such a resistance covers the conductances beside it in the
+/// factors of the equations.
+#[test]
+fn they_do_not_cover_the_conductances_beside_them() {
+    let run = |ohms: f64| {
+        let deck = format!(
+            "* series\nV1 a 0 SIN(0 1 1meg)\nR1 a b 50\nRS b c {ohms:e}\nL1 c d 1u\nR3 d 0 10\n\
+             C1 d 0 1n\n.tran 10n 1u\n.end"
+        );
+        parse(&deck).unwrap().transient().unwrap()
+    };
+    let plain = run(1e-6);
+    for ohms in [1e-9, 1e-11, 1e-12] {
+        let small = run(ohms);
+        let [found, want] = [&small, &plain].map(|run| run.stats.accepted);
+        assert!(found < want + want / 4, "{ohms:e}: {found} {want}");
+        for (a, b) in plain.samples.iter().zip(&small.samples) {
+            for ((name, a), (_, b)) in a.volts.iter().zip(&b.volts) {
+                let (a, b) = (a.into_base(), b.into_base());
+                assert!((a - b).abs() < 1e-6, "{ohms:e} {name}: {a} {b}");
+            }
+        }
+    }
+}

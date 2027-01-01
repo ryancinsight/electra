@@ -331,7 +331,7 @@ impl<'c> Run<'c> {
             self.drive
                 .values(&mut self.rhs, |slot| pieces[slot].at(time));
             equations.conduction.subtract(&self.next, &mut self.rhs);
-            equations.solve(lu, &self.rhs, &mut self.change);
+            equations.solve_stage(lu, &self.rhs, &mut self.change);
             add(&mut self.next, 1., &self.change);
             equations.take_stored(&mut fresh[0], rate, &self.change);
         }
