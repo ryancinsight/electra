@@ -7,6 +7,7 @@
 
 mod drive;
 mod measure;
+mod readings;
 mod scheme;
 mod solve;
 mod start;
@@ -21,6 +22,7 @@ pub use measure::{
     MeasureKind, MeasureValue, MeasuredValue, PropagationDelay, SettlingMeasurement,
     SetupHoldMeasurement, TranMeasure, TranSignal,
 };
+pub use readings::Readings;
 pub(crate) use solve::Probes;
 pub use solve::{TranError, TranSample, TranStats, Transient};
 pub use stl::{

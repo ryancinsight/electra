@@ -41,7 +41,7 @@ fn volts_at(run: &Transient, t: f64, node: &str) -> f64 {
     assert!((s.time.into_base() - t).abs() < 1e-12);
     s.volts
         .iter()
-        .find(|(n, _)| n.as_ref().eq_ignore_ascii_case(node))
+        .find(|(n, _)| n.eq_ignore_ascii_case(node))
         .unwrap()
         .1
         .into_base()
@@ -60,7 +60,7 @@ fn amps_at(run: &Transient, t: f64, part: &str) -> f64 {
     assert!((s.time.into_base() - t).abs() < 1e-12);
     s.amperes
         .iter()
-        .find(|(n, _)| n.as_ref().eq_ignore_ascii_case(part))
+        .find(|(n, _)| n.eq_ignore_ascii_case(part))
         .unwrap()
         .1
         .into_base()
@@ -236,14 +236,14 @@ C1 out 0 1n
         let vc = sc
             .volts
             .iter()
-            .find(|(n, _)| n.as_ref() == "out")
+            .find(|(n, _)| *n == "out")
             .unwrap()
             .1
             .into_base();
         let ve = se
             .volts
             .iter()
-            .find(|(n, _)| n.as_ref() == "out")
+            .find(|(n, _)| *n == "out")
             .unwrap()
             .1
             .into_base();

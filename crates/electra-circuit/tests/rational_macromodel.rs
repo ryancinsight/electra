@@ -97,7 +97,7 @@ fn the_subcircuit_has_the_step_response_of_the_model() {
         let time = sample.time.into_base() - 0.5e-12;
         let exact = 0.1 + 2. * (r * ((p * time).exp() - 1.) / p).re;
         let mut volts = sample.volts.iter();
-        let (_, found) = volts.find(|(node, _)| node.as_ref() == "out").unwrap();
+        let (_, found) = volts.find(|(node, _)| *node == "out").unwrap();
         let error = (found.into_base() - exact).abs();
         assert!(error < 1e-5, "{time} {found:?} {exact}");
     }

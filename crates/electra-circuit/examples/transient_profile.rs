@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let run = net.transient(Default::default())?;
     let elapsed = start.elapsed().as_secs_f64() * 1e3;
     let last = run.samples.last().ok_or("no sample")?;
-    let (_, end) = last.volts.last().ok_or("no node")?;
+    let (_, end) = last.volts.iter().next_back().ok_or("no node")?;
     println!(
         "{sections} sections, {} outputs, {elapsed:.1} ms, {:.9} V, {:.1e} A left over",
         run.samples.len(),

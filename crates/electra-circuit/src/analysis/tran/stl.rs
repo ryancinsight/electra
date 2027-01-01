@@ -1040,10 +1040,11 @@ impl StlTrace {
             for s in &transient.samples {
                 let val = s
                     .volts
-                    .get(idx)
-                    .filter(|(n, _)| n.as_ref() == node.as_ref())
-                    .or_else(|| s.volts.iter().find(|(n, _)| n.as_ref() == node.as_ref()))
-                    .map(|(_, v)| v.into_base())
+                    .iter()
+                    .nth(idx)
+                    .filter(|(name, _)| *name == node)
+                    .or_else(|| s.volts.iter().find(|(name, _)| *name == node))
+                    .map(|(_, value)| value.into_base())
                     .ok_or_else(|| StlError::MissingSignal {
                         signal: channel.clone(),
                     })?;
@@ -1057,10 +1058,11 @@ impl StlTrace {
             for s in &transient.samples {
                 let val = s
                     .amperes
-                    .get(idx)
-                    .filter(|(p, _)| p.as_ref() == part.as_ref())
-                    .or_else(|| s.amperes.iter().find(|(p, _)| p.as_ref() == part.as_ref()))
-                    .map(|(_, a)| a.into_base())
+                    .iter()
+                    .nth(idx)
+                    .filter(|(name, _)| *name == part)
+                    .or_else(|| s.amperes.iter().find(|(name, _)| *name == part))
+                    .map(|(_, value)| value.into_base())
                     .ok_or_else(|| StlError::MissingSignal {
                         signal: channel.clone(),
                     })?;

@@ -532,10 +532,10 @@ impl Shooting<'_, '_, '_, '_> {
             found[2] = found[2].max(most / relative.mul_add(peak, absolute));
         };
         for node in 0..nodes {
-            meet(0, volt, &|sample| sample.volts[node].1.into_base());
+            meet(0, volt, &|sample| sample.volts[node].into_base());
         }
         for branch in 0..branches {
-            meet(1, ampere, &|sample| sample.amperes[branch].1.into_base());
+            meet(1, ampere, &|sample| sample.amperes[branch].into_base());
         }
         found
     }
@@ -579,10 +579,20 @@ fn extrapolated(coarse: &[TranSample], fine: &[TranSample], gain: f64) -> Vec<Tr
     let beyond = |coarse: f64, fine: f64| fine + (fine - coarse) / gain;
     let sample = |(coarse, fine): (&TranSample, &TranSample)| {
         let mut sample = fine.clone();
-        for ((_, to), (_, from)) in sample.volts.iter_mut().zip(&coarse.volts) {
+        for (to, from) in sample
+            .volts
+            .values_mut()
+            .iter_mut()
+            .zip(coarse.volts.values())
+        {
             *to = ElectricPotential::from_base(beyond(from.into_base(), to.into_base()));
         }
-        for ((_, to), (_, from)) in sample.amperes.iter_mut().zip(&coarse.amperes) {
+        for (to, from) in sample
+            .amperes
+            .values_mut()
+            .iter_mut()
+            .zip(coarse.amperes.values())
+        {
             *to = ElectricCurrent::from_base(beyond(from.into_base(), to.into_base()));
         }
         sample

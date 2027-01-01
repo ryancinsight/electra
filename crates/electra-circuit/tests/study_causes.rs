@@ -229,7 +229,13 @@ fn a_run_keeps_the_watched_signals_and_their_values() {
     assert_eq!(all.samples.len(), some.samples.len());
     for (all, some) in all.samples.iter().zip(&some.samples) {
         assert_eq!((some.volts.len(), some.amperes.len()), (1, 1));
-        assert!(all.time == some.time && all.volts.contains(&some.volts[0]));
+        assert!(
+            all.time == some.time
+                && all
+                    .volts
+                    .iter()
+                    .any(|v| Some(v) == some.volts.iter().next())
+        );
         assert_eq!(all.amperes, some.amperes);
     }
     let delay = |run: &electra_circuit::Transient| run.measure(&rise("t", signals[1].clone()));

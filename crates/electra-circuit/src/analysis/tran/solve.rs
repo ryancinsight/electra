@@ -5,7 +5,7 @@
 //! power of two. An embedded solution of lower order measures the error of each step, and
 //! a step whose error exceeds the [`TransientAccuracy`] is repeated with a smaller one.
 use super::{
-    Seconds,
+    Readings, Seconds,
     drive::{Drive, Intervals, SAME},
     scheme::{ERROR, GAMMA, NODES, STAGES, WEIGHTS},
     start,
@@ -24,20 +24,18 @@ pub struct TranSample {
     /// The instant, measured from t = 0.
     pub time: Time,
     /// Every named node voltage, reference first.
-    pub volts: Vec<(Arc<str>, ElectricPotential)>,
+    pub volts: Readings<ElectricPotential>,
     /// Every voltage-defined branch current (V, L, E and H parts), in
     /// deck order: the current from the part's first terminal to its
     /// second through the part.
-    pub amperes: Vec<(Arc<str>, ElectricCurrent)>,
+    pub amperes: Readings<ElectricCurrent>,
 }
 
 /// Names of what a run reports, which its samples share.
 pub(crate) struct Probes {
-    /// A name for each node that is reported.
-    nodes: Vec<Option<Arc<str>>>,
-    branches: Vec<Option<Arc<str>>>,
-    /// Numbers of nodes and branches that are reported.
-    counts: [usize; 2],
+    /// Whether each node and each branch is reported, and the names of those that are.
+    nodes: (Box<[bool]>, Arc<[Arc<str>]>),
+    branches: (Box<[bool]>, Arc<[Arc<str>]>),
     /// Part of each branch.
     pub parts: Vec<usize>,
 }
@@ -53,23 +51,26 @@ impl Probes {
         let parts = circuit.parts.iter().enumerate();
         let parts = parts.filter(|(_, part)| circuit.voltage_output(part));
         let parts: Vec<usize> = parts.map(|(at, _)| at).collect();
-        let keep = |name: &str, current: bool| {
+        let keeps = |name: &str, current: bool| {
             let same = |other: &str| other.eq_ignore_ascii_case(name);
             let needs = |signal: &&TranSignal| match signal {
                 TranSignal::Voltage(node) => !current && same(node),
                 TranSignal::VoltageDiff(a, b) => !current && (same(a) || same(b)),
                 TranSignal::Current(part) => current && same(part),
             };
-            let kept = signals.is_none_or(|signals| signals.iter().any(needs));
-            kept.then(|| Arc::from(name))
+            signals.is_none_or(|signals| signals.iter().any(needs))
         };
-        let nodes: Vec<_> = circuit.names.iter().map(|name| keep(name, false)).collect();
-        let name = |&part: &usize| keep(circuit.part_names.get(part), true);
-        let branches: Vec<_> = parts.iter().map(name).collect();
+        let select = |names: &mut dyn Iterator<Item = &str>, current: bool| {
+            let names: Vec<&str> = names.collect();
+            let kept: Box<[bool]> = names.iter().map(|name| keeps(name, current)).collect();
+            let chosen = names.iter().zip(&kept).filter(|(_, kept)| **kept);
+            let chosen = chosen.map(|(name, _)| Arc::from(*name)).collect();
+            (kept, chosen)
+        };
+        let mut branches = parts.iter().map(|&part| circuit.part_names.get(part));
         Self {
-            counts: [&nodes, &branches].map(|names| names.iter().flatten().count()),
-            nodes,
-            branches,
+            nodes: select(&mut circuit.names.iter(), false),
+            branches: select(&mut branches, true),
             parts,
         }
     }
@@ -81,23 +82,21 @@ impl Probes {
         volts: impl Iterator<Item = f64>,
         amperes: impl Iterator<Item = f64>,
     ) -> TranSample {
-        fn named<Q>(
-            names: &[Option<Arc<str>>],
-            count: usize,
+        fn named<Q: Copy>(
+            (kept, names): &(Box<[bool]>, Arc<[Arc<str>]>),
             values: impl Iterator<Item = Q>,
-        ) -> Vec<(Arc<str>, Q)> {
-            let mut list = Vec::with_capacity(count);
-            let pairs = names.iter().zip(values);
-            list.extend(pairs.filter_map(|(name, value)| Some((name.clone()?, value))));
-            list
+        ) -> Readings<Q> {
+            let mut list = Vec::with_capacity(names.len());
+            let pairs = kept.iter().zip(values);
+            list.extend(pairs.filter_map(|(kept, value)| kept.then_some(value)));
+            Readings::new(names.clone(), list.into())
         }
-        let [nodes, branches] = self.counts;
         let volts = volts.map(ElectricPotential::from_base);
         let amperes = amperes.map(ElectricCurrent::from_base);
         TranSample {
             time: Time::from_base(t),
-            volts: named(&self.nodes, nodes, volts),
-            amperes: named(&self.branches, branches, amperes),
+            volts: named(&self.nodes, volts),
+            amperes: named(&self.branches, amperes),
         }
     }
 }

@@ -55,9 +55,8 @@ impl TranSignal {
             }
             sample
                 .volts
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(node))
-                .map(|(_, v)| v.into_base())
+                .get(node)
+                .map(|value| value.into_base())
                 .ok_or_else(|| MeasureError::MissingSignal {
                     measure: measure.to_owned(),
                     signal: node.to_owned(),
@@ -68,9 +67,8 @@ impl TranSignal {
             Self::VoltageDiff(pos, neg) => Ok(lookup_node(pos)? - lookup_node(neg)?),
             Self::Current(part) => sample
                 .amperes
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(part))
-                .map(|(_, i)| i.into_base())
+                .get(part)
+                .map(|value| value.into_base())
                 .ok_or_else(|| MeasureError::MissingSignal {
                     measure: measure.to_owned(),
                     signal: part.to_owned(),
