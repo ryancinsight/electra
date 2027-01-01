@@ -31,7 +31,7 @@ The comparisons below concern specific tasks. **Implemented** means the reposito
 | `.control`/`.endc` scripted runs | ngspice | Qualified Subset | Executes `dc`, `tran`, `ac` and `option`, one analysis of a kind per deck. Commands that only show or store results are skipped. `alter`, `altermod`, loops and all others are errors. |
 | `.options` (`gmin`, `reltol`, `abstol`, `vntol`, `itl1`/`itl2`, `temp`, `tnom`) | ngspice, SPICE3 | Qualified Subset | Parsed into `NewtonOptions`; residual checks remain enforced at Electra's normalized balance tolerances (stricter than ngspice defaults). Options of the numerical methods of SPICE are skipped. Any other option is an error. |
 | Hierarchical subcircuits (`.subckt`, `.ends`, `X`, `.include`) | ngspice, LTspice, PSpice | Qualified Subset | Linear hierarchy in `netlist/hierarchy`; nonlinear `.include`, nested `.subckt`/`.ends`, `X` instantiation with local model/node/parameter scoping and `B`-expression node rewriting in `netlist/nonlinear.rs` (`tests/roadmap_parity.rs`). Encrypted vendor libraries remain deferred. |
-| Behavioral sources (`B` — `I=expr`, `V=expr`) | ngspice, LTspice, QSPICE | Qualified Subset | `netlist/behavioral.rs`: expressions of `V(n)` and `V(a,b)` with exact derivatives, in DC, sweeps, AC, transients and harmonic balance. Branch currents `I(name)` and `time` count as well. No `?:`, `ddt`, delays or tables. A power whose base can be negative needs an even exponent, `pwr` or `abs`, because simulators disagree on the others. |
+| Behavioral sources (`B` — `I=expr`, `V=expr`) | ngspice, LTspice, QSPICE | Qualified Subset | `netlist/behavioral.rs`: expressions of `V(n)` and `V(a,b)` with exact derivatives, in DC, sweeps, AC, transients and harmonic balance. Branch currents `I(name)` and `time` count as well. `?:` and `table` work, `ddt` and delays do not. A power whose base can be negative needs an even exponent, `pwr` or `abs`, because simulators disagree on the others. |
 | `SFFM(...)` and `AM(...)` transient waveforms | ngspice, SPICE3, LTspice | Qualified Subset | `netlist/waveform.rs`, compared with ngspice 42. `AM` takes no phases, because ngspice applies them otherwise than its manual states. |
 | BSIM3, VBIC, HICUM/L2, PSP103 | ngspice compact models | Qualified Subset | Circuit tests in `bsim3_vbic_hicum.rs`, `compact_model_plugin.rs` and `psp103_compact_model.rs` cover the Rust implementations. `ngspice_conformance.rs` replays stored samples. The external 103.6.0 replay qualifies a reduced subset. |
 | Arbitrary Verilog-A compilation and encrypted vendor libraries | QSPICE, PSpice | Deferred | No general vendor library loader is claimed. See section 9. |
@@ -53,10 +53,10 @@ A probe of 62 features in every deck analysis found no card that is ignored with
 
 | Group | Not read |
 | --- | --- |
-| Parts | `TC=` and `M=` on resistors, `IC=` on capacitors and inductors, switches with hysteresis or without a transition width, `U` and `P` lines |
+| Parts | `TEMP=` of one part, `IC=` on capacitors and inductors, switches with hysteresis or without a transition width, `U` and `P` lines |
 | Transistors | `NJF`, `PJF`, `NMF` and `PMF` models (the Rust models exist) |
-| Sources | `E` and `G` with `POLY`, `VALUE`, `TABLE` or `LAPLACE`, `PWL` with `FILE=` or `R=`, `TRNOISE`, `TRRANDOM`, and `?:`, `ddt`, `delay`, `table` in `B` expressions |
-| Directives | `.func`, `.global`, `.step`, `.lib`, `.nodeset`, `.four`, `.if`, `.csparam`, `.meas ac`, and `uic` on `.tran` |
+| Sources | `E` and `G` with `LAPLACE` or `FREQ`, `PWL` with `FILE=` or `R=`, `TRNOISE`, `TRRANDOM`, and `ddt`, `delay` in `B` expressions |
+| Directives | `.step`, `.lib`, `.nodeset`, `.four`, `.if`, `.csparam`, `.meas ac`, and `uic` on `.tran` |
 | Analyses | `T` and `O` lines and measured n-ports in shooting and pole-zero analyses |
 
 ## 2. Schematic Capture & PCB Layout (KiCad 9/10, OrCAD X, EasyEDA Pro, DipTrace)

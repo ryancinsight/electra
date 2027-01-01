@@ -137,6 +137,8 @@ pub struct NonlinearDeck {
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
+    /// Value over the written one of parts with `M`, `SCALE` or `TC`, by lower-case name.
+    factors: Vec<(String, f64)>,
     /// Values of the parameters outside subcircuits.
     parameters: Params<'static>,
 }
@@ -236,7 +238,8 @@ fn computes(card: &str) -> bool {
 }
 
 /// Whether only [`parse_nonlinear`] reads a deck: one with `.model`, `D`, `Q`, `M`, `B`,
-/// `.options`, `.temp`, `.ac`, arithmetic or parameters without a unit.
+/// `.options`, `.temp`, `.ac`, `.func`, `.global`, arithmetic, parameters without a unit, fields
+/// such as `M` and `TC` of R, C and L, or `VALUE`, `TABLE` and `POLY`.
 pub fn looks_nonlinear(text: &str) -> bool {
     let titled = nonlinear_title(text).is_some();
     cards_look_nonlinear(text.lines().skip(usize::from(titled)).map(super::code))
@@ -282,10 +285,13 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
                 });
             found |= is(&[
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
-                ".sens", ".disto", ".ic",
-            ]) || head.starts_with([
-                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
-            ]) || has_portnum
+                ".sens", ".disto", ".ic", ".func", ".global",
+            ]) || super::controlled::form(card).is_some()
+                || super::passive::has_fields(card)
+                || head.starts_with([
+                    'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
+                ])
+                || has_portnum
                 || computes(card);
         }
     }
@@ -795,7 +801,10 @@ fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_end];
         let after = rest[tok_end..].trim_start();
-        if tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("params:") {
+        if tok
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("params:"))
+        {
             let params_tail = if tok.len() == 7 { after } else { &rest[7..] };
             return (positional, params_tail);
         }
@@ -949,10 +958,15 @@ struct Device {
     arguments: Arguments,
 }
 
+/// Definitions of subcircuits within each other. Each level takes a part of the stack.
+const NESTED: usize = 256;
+
 /// Parts of the flat deck.
 #[derive(Default)]
 struct Parts {
     base_dir: Option<PathBuf>,
+    /// Nodes of `.global`, by lower-case name.
+    global: HashSet<String>,
     models: HashMap<String, Card>,
     devices: Vec<Device>,
     behavioral: Vec<DeviceSpec>,
@@ -1036,8 +1050,12 @@ impl Parts {
         if ground(name) {
             return "0".into();
         }
-        if let Some(outer) = scope.ports.get(&name.to_ascii_lowercase()) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(outer) = scope.ports.get(&lower) {
             return outer.clone();
+        }
+        if self.global.contains(&lower) {
+            return lower;
         }
         let full = format!("{}/{name}", scope.path);
         self.inner.insert(full.to_ascii_lowercase());
@@ -1117,12 +1135,25 @@ impl Parts {
                 .map_err(|e| err(format!("{name}: {e}")));
         }
         // The braces of a B source belong to its expression.
+        let form = super::controlled::form(trimmed);
         let card = if super::device::is_coupling(first) {
             // Scope the winding names in part() exactly as for a literal K card.
             // The scalar SPICE expander would silently discard labelled units.
             scope
                 .params
                 .coupling_card(trimmed)
+                .map_err(|e| format!("{first}: {e}"))
+        } else if let Some((form, text)) = form {
+            let kind = first.as_bytes()[0].to_ascii_uppercase();
+            let source = if matches!(kind, b'E' | b'H') {
+                'V'
+            } else {
+                'I'
+            };
+            let mut words = trimmed.split_whitespace();
+            let place: Vec<&str> = words.by_ref().take(3).collect();
+            super::controlled::expression(kind, form, text, |text| expand(text, &scope.params))
+                .map(|text| format!("{} {source}={text}", place.join(" ")))
                 .map_err(|e| format!("{first}: {e}"))
         } else if trimmed.starts_with(['B', 'b']) {
             Ok(tighten(trimmed))
@@ -1140,7 +1171,7 @@ impl Parts {
         if !self.names.insert(name.to_ascii_lowercase()) {
             return Err(err(format!("duplicate element name '{name}'")));
         }
-        self.part(scope, origin, &name, &words[1..])
+        self.part(scope, origin, &name, &words[1..], form.is_some())
             .map_err(|e| err(format!("{name}: {e}")))
     }
 
@@ -1150,8 +1181,13 @@ impl Parts {
         origin: &Origin,
         name: &str,
         words: &[&str],
+        expressed: bool,
     ) -> Result<(), String> {
-        let kind = name.as_bytes()[0].to_ascii_uppercase();
+        // A controlled source with an expression is a B source of another name.
+        let kind = match expressed {
+            true => b'B',
+            false => name.as_bytes()[0].to_ascii_uppercase(),
+        };
         let count = match kind {
             b'K' => 0,
             b'Q' => 3,
@@ -1708,6 +1744,13 @@ impl NonlinearDeck {
         self.parameters.quantity(text)
     }
 
+    /// What the fields of a part make of its written value.
+    pub(super) fn factor(&self, name: &str) -> f64 {
+        let mut found = self.factors.iter();
+        let found = found.find(|(known, _)| known.eq_ignore_ascii_case(name));
+        found.map_or(1., |(_, factor)| *factor)
+    }
+
     pub(super) fn linear_deck_mut(&mut self) -> &mut String {
         &mut self.linear_deck
     }
@@ -1807,6 +1850,19 @@ impl NonlinearDeck {
         overrides: Overrides<'_>,
         control_dimensions: Option<&expr::Dimensions>,
     ) -> Result<Self, ParseError> {
+        let mut depth = 0_usize;
+        for line in &lines {
+            if strip_directive(&line.text, ".subckt").is_some() {
+                depth += 1;
+            } else if strip_directive(&line.text, ".ends").is_some() {
+                depth = depth.saturating_sub(1);
+            }
+            if depth > NESTED {
+                let message = format!("more than {NESTED} subcircuits within each other");
+                return Err(line.origin.error(message));
+            }
+        }
+        let lines = super::functions::put(lines)?;
         // Inspect the gathered cards before definitions leave the top-level list.
         let dimensions = control_dimensions.cloned().or_else(|| {
             lines
@@ -1821,6 +1877,12 @@ impl NonlinearDeck {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
             ..Parts::default()
         };
+        for line in &lines {
+            if let Some(names) = strip_directive(&line.text, ".global") {
+                let names = names.split_whitespace().map(str::to_ascii_lowercase);
+                parts.global.extend(names);
+            }
+        }
         let given = overrides.given()?;
         let mut own = HashSet::new();
         for Line { origin, text } in &lines {
@@ -1872,7 +1934,7 @@ impl NonlinearDeck {
             if ended {
                 return Err(err("unexpected content after .end".into()));
             }
-            if [".param", ".model"]
+            if [".param", ".model", ".global"]
                 .iter()
                 .any(|name| strip_directive(card, name).is_some())
             {
@@ -2121,6 +2183,7 @@ impl NonlinearDeck {
             plugins: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
+            factors: Vec::new(),
             parameters: Params::default(),
         };
         let setting = Setting { kelvin };
@@ -2136,6 +2199,13 @@ impl NonlinearDeck {
         }
         parts.separate()?;
         let mut linear = std::mem::take(&mut parts.linear);
+        for Line { origin, text } in &mut linear {
+            let scaled = super::passive::scaled(text, kelvin[0] - kelvin[1]);
+            if let Some(scaled) = scaled.map_err(|error| origin.error(error))? {
+                *text = scaled.card;
+                deck.factors.push((scaled.name, scaled.factor));
+            }
+        }
         linear.append(&mut series);
         for (directive, request) in [(".dc", dc), (".tran", tran)] {
             linear.extend(request.take().map(|Line { origin, text }| Line {
@@ -3150,7 +3220,7 @@ fn parse_disto_directive(text: &str) -> Result<DistoSpec, String> {
     }
 }
 
-fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
+pub(super) fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
     let (head, rest) = card.split_at_checked(directive.len())?;
     if !head.eq_ignore_ascii_case(directive) {
         return None;
