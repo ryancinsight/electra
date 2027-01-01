@@ -32,12 +32,13 @@ pub use analysis::mna::{direct, nonlinear};
 pub use analysis::{
     AcSpec, AcSweepKind, CompareOp, CornerResult, CornerSpec, CrossingEdge, CrossingSpec, DcResult,
     DcSample, DcSweep, DeadTimeMeasurement, DutyCycle, LinearSweep, MeasureDim, MeasureError,
-    MeasureKind, MeasureValue, MeasuredValue, MonteCarloResult, MonteCarloSpec, NodeStats, Pairs,
-    ParamDistribution, PropagationDelay, Readings, ReadingsView, RobustnessReport, SampleRows,
-    SensitivityEntry, SettlingMeasurement, SetupHoldMeasurement, SignalDim, SourceValue, StlError,
-    StlExpr, StlFormula, StlPredicate, StlTrace, StlValue, SweepError, SweepRange, TimeInterval,
-    TranError, TranMeasure, TranSample, TranSampleView, TranSignal, TranSpec, TranStats, Transient,
-    TransientRun, corner_analysis, dc_sensitivity, monte_carlo, stl,
+    MeasureKind, MeasureValue, MeasuredValue, MonteCarloResult, MonteCarloSpec, NodeStats,
+    PackedSamples, PackedTransient, Pairs, ParamDistribution, PropagationDelay, Readings,
+    ReadingsView, RobustnessReport, SampleRows, SensitivityEntry, SettlingMeasurement,
+    SetupHoldMeasurement, SignalDim, SourceValue, StlError, StlExpr, StlFormula, StlPredicate,
+    StlTrace, StlValue, SweepError, SweepRange, TimeInterval, TranError, TranMeasure, TranSample,
+    TranSampleView, TranSignal, TranSpec, TranStats, Transient, TransientRun, corner_analysis,
+    dc_sensitivity, monte_carlo, stl,
 };
 pub use electra_ac::Frequency;
 use electra_network::Branch;

@@ -7,7 +7,9 @@
 
 mod drive;
 mod measure;
+mod packed;
 mod readings;
+pub use packed::{PackedSamples, PackedTransient};
 mod scheme;
 mod solve;
 mod start;
