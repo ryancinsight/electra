@@ -1339,7 +1339,9 @@ impl Parts {
             raw_nodes.push(tok.as_str());
         }
         // Without an assignment this is the card of a switch whose model is not known.
-        if let ([.., model], 5) = (raw_nodes.as_slice(), tokens.len()) {
+        if let [_, _, _, _, model] = raw_nodes[..]
+            && tokens.len() == 5
+        {
             return Err(format!("unknown model {model}"));
         }
         if raw_nodes.len() < 2 || raw_nodes.len() % 2 != 0 {
