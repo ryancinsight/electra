@@ -1,11 +1,12 @@
 # Electra release checklist
 
-**Active targets** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24, Network 0.12.2 and the separately released VA 0.1.0 stay on their existing lines.
+**Verified releases at 865e928** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24 and Network 0.12.2 remain unchanged.
 
 - [x] [patch] Audit the locked dependency edges, remove unused permissions and check the strict diagnostic against the actual graph.
 - [x] [minor] Compare 52 PSP103 device cases and four circuits against ngspice-47 using the [trusted reference](osdi-evaluation.md#4-psp103-qualification).
 - [x] [minor] Recover both reciprocal fixtures and a held-out DUT over 401 independent ABCD samples. Reject ambiguity and replay all standards.
-- [ ] [minor] Verify independent reviews, integrated CI, package rebuilds, release order and registry consumers. The live [#518 record](https://github.com/ryancinsight/electra/issues/518) owns post-merge receipts.
+- [x] [minor] Verify independent reviews, integrated CI, package rebuilds, release order and fresh consumers. All five archives match local rebuilds byte for byte. See the [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645).
+- [ ] [patch] Resolve the [parser](https://github.com/ryancinsight/electra/issues/524), [expression](https://github.com/ryancinsight/electra/issues/525) and [derivative](https://github.com/ryancinsight/electra/issues/526) findings before the first standalone VA publication.
 
 The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
 

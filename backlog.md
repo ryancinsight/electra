@@ -5,9 +5,10 @@
 
 **Workspace version 0.12.2** · [Release cohort](docs/release-cohort.md) · [Audit evidence](gap_audit.md)
 
-- [minor] Qualify native PSP103 against PSP103_VA 103.6.0 and asymmetric reciprocal fixture extraction. Track #514 and #515 through the [five-package release](https://github.com/ryancinsight/electra/issues/518). Validate independent consumers before closing.
-- [patch] Close the inherited inventory audit with exact ownership and checksum tests. Retain [#519](https://github.com/ryancinsight/electra/issues/519) for removal of both provider dependencies before stable promotion.
-- [minor] Extend the validated PSP domain beyond the uniform long-channel card and keep the standalone safe Verilog-A frontend separate under [#433](https://github.com/ryancinsight/electra/issues/433). Preserve the four live circuit replays and the phase ambiguity controls.
+- [minor] Verified native PSP103 against PSP103_VA 103.6.0 and asymmetric reciprocal fixture extraction in published Circuit 0.19.0 and AC 0.15.0. Preserve the [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645) and regression cases from #514 and #515.
+- [patch] The inherited inventory audit now checks ownership and checksums. Retain [#519](https://github.com/ryancinsight/electra/issues/519) for removal of both provider dependencies before stable promotion.
+- [minor] Extend the validated PSP domain beyond the uniform long-channel card under [#433](https://github.com/ryancinsight/electra/issues/433). Preserve the four live circuit replays.
+- [patch] Qualify the standalone Verilog-A frontend separately. Replay the [first-release blockers](docs/checklist.md) against the packaged public API.
 - [patch] Preserve the [prior release and Kwavers Driver 0.9.0 adoption evidence](https://github.com/ryancinsight/electra/issues/443).
 
 ### Historical milestones
