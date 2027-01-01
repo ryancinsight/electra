@@ -9,6 +9,7 @@ mod drive;
 mod measure;
 mod packed;
 mod readings;
+pub(crate) use packed::Record;
 pub use packed::{PackedSamples, PackedTransient};
 mod scheme;
 mod solve;

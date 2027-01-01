@@ -15,8 +15,8 @@ use crate::semiconductor::{
 };
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
-    Element, Inductance, Part, Resistor, TranError, TranSignal, TranSpec, Transient,
-    device::Controlled,
+    Element, Inductance, PackedTransient, Part, Resistor, TranError, TranSignal, TranSpec,
+    Transient, device::Controlled,
 };
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -1508,6 +1508,54 @@ impl<'m> NonlinearCircuit<'m> {
         tran::run_watching(self, spec, options, accuracy, &signals)
     }
 
+    /// As [`Self::transient`], with contiguous output buffers.
+    pub fn transient_packed(
+        &self,
+        options: NewtonOptions,
+    ) -> Result<PackedTransient, NonlinearError> {
+        let missing = NonlinearError::Transient(TranError::MissingDirective);
+        self.transient_packed_within(
+            self.net.circuit.tran.ok_or(missing)?,
+            options,
+            TransientAccuracy::default(),
+        )
+    }
+
+    /// As [`Self::transient_within`], with borrowed output rows.
+    pub fn transient_packed_within(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<PackedTransient, NonlinearError> {
+        tran::run(self, spec, options, accuracy)
+    }
+
+    /// As [`Self::transient_watching`], including its signal validation and order.
+    /// An empty selection records only report times.
+    pub fn transient_packed_watching(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+        signals: &[TranSignal],
+    ) -> Result<PackedTransient, NonlinearError> {
+        self.known(signals)?;
+        let signals: Vec<_> = signals.iter().collect();
+        self.transient_for(spec, options, accuracy, &signals)
+    }
+
+    /// As [`Self::transient_with_ic`], with borrowed output rows.
+    pub fn transient_packed_with_ic(
+        &self,
+        spec: TranSpec,
+        ic: &InitialConditions,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<PackedTransient, NonlinearError> {
+        tran::run_with_ic(self, spec, ic, options, accuracy, None, None)
+    }
+
     /// Refuse signals that the circuit does not have.
     fn known(&self, signals: &[TranSignal]) -> Result<(), NonlinearError> {
         let circuit = &self.net.circuit;
@@ -1541,7 +1589,7 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
         signals: &[&TranSignal],
-    ) -> Result<Transient, NonlinearError> {
+    ) -> Result<PackedTransient, NonlinearError> {
         tran::run_watching(self, spec, options, accuracy, signals)
     }
 
