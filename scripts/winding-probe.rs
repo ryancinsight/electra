@@ -19,6 +19,18 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let case = args.next().unwrap();
     let repeats = args.next().unwrap().parse().unwrap();
+    if case == "bank128" {
+        let mut text = String::from("* independent transformers\n");
+        for i in 0..128 {
+            text.push_str(&format!(
+                "Lp{i} a{i} 0 150u\nLs{i} b{i} 0 600u\nK{i} Lp{i} Ls{i} 0.975\n"
+            ));
+        }
+        measure(repeats, || {
+            black_box(parse_nonlinear(black_box(&text)).unwrap());
+        });
+        return;
+    }
     if case == "group32" {
         let mut text = String::from("* 32 windings\nK1");
         for i in 0..32 {
@@ -34,6 +46,8 @@ fn main() {
         return;
     }
     let text = match case.as_str() {
+        "match180" => include_str!("../examples/nonlinear/match180.cir"),
+        "match220" => include_str!("../examples/nonlinear/match220.cir"),
         "match1meg" => include_str!("../examples/nonlinear/match1meg.cir"),
         "kpulse" | "pair" => include_str!("../examples/nonlinear/kpulse.cir"),
         _ => panic!("unknown case"),
@@ -45,6 +59,12 @@ fn main() {
         return;
     }
     let deck = parse_nonlinear(text).unwrap();
+    if case == "match180" {
+        measure(repeats, || {
+            black_box(deck.ac_sweep(NewtonOptions::default()).unwrap());
+        });
+        return;
+    }
     let solve = || {
         deck.transient(NewtonOptions::default(), TransientAccuracy::default())
             .unwrap()

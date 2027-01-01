@@ -255,3 +255,17 @@ fn scripted_coupling_keeps_dimensions_across_alterparam() {
     simulate("{gain}", "alterparam gain={bias/2V}\n").unwrap();
     simulate("{gain}", "alterparam gain={(bias+0.25V)/1V}\n").unwrap();
 }
+
+#[test]
+fn second_match_checks_its_own_gain_even_when_the_first_is_valid() {
+    let source = include_str!("../../../examples/nonlinear/match220.cir");
+    let deck = |gain: &str| source.replace("gain=0.95", &format!("gain={gain}"));
+    parse_nonlinear(&deck("{95mV/100mV}")).unwrap();
+    for gain in ["{95mV/100mA}", "0.95H", "{0.95V}"] {
+        let err = parse_nonlinear(&deck(gain)).err().unwrap().to_string();
+        assert!(
+            err.contains("K1") && err.contains("expected x"),
+            "{gain} {err}"
+        );
+    }
+}

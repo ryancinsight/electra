@@ -69,7 +69,7 @@ fn transient<const N: usize>(
     deck: &str,
     reference: &str,
     count: usize,
-    node: &str,
+    nodes: &[&str],
     currents: &[&str],
     limits: [f64; N],
 ) {
@@ -85,21 +85,22 @@ fn transient<const N: usize>(
         .unwrap();
     let data = rows::<N>(reference);
     assert_eq!((run.samples.len(), data.len()), (count, count));
-    assert_eq!(currents.len() + 2, N);
+    assert_eq!(nodes.len() + currents.len() + 1, N);
     let mut peak = [0f64; N];
     let mut last = -1.;
     for (sample, row) in run.samples.iter().zip(data) {
         assert!(row[0] > last);
         last = row[0];
-        let volts = sample
-            .volts
-            .iter()
-            .find(|(n, _)| &**n == node)
-            .unwrap()
-            .1
-            .into_base();
-        let values = [sample.time.into_base(), volts]
-            .into_iter()
+        let values = std::iter::once(sample.time.into_base())
+            .chain(nodes.iter().map(|node| {
+                sample
+                    .volts
+                    .iter()
+                    .find(|(n, _)| &**n == *node)
+                    .unwrap()
+                    .1
+                    .into_base()
+            }))
             .chain(currents.iter().map(|name| {
                 sample
                     .amperes
@@ -111,13 +112,13 @@ fn transient<const N: usize>(
             }));
         for (j, (got, want)) in values.zip(row).enumerate() {
             let error = (got - want).abs();
-            assert!(error.is_finite(), "{node} {last} {j}");
+            assert!(error.is_finite(), "{nodes:?} {last} {j}");
             peak[j] = peak[j].max(error);
         }
     }
-    eprintln!("{node} {count} samples, max absolute errors [s,V,A...] {peak:?}");
+    eprintln!("{nodes:?} {count} samples, max absolute errors [s,V...,A...] {peak:?}");
     for (observed, bound) in peak.into_iter().zip(limits) {
-        assert!(observed <= bound, "{node} {observed:e} > {bound:e}");
+        assert!(observed <= bound, "{nodes:?} {observed:e} > {bound:e}");
     }
 }
 
@@ -127,7 +128,7 @@ fn reported_pulse_and_both_winding_currents() {
         include_str!("../../../examples/nonlinear/kpulse.cir"),
         include_str!("../../../examples/nonlinear/kpulse.dat"),
         201,
-        "c",
+        &["c"],
         &["L1", "L2"],
         [1e-18, 5e-6, 1e-7, 1e-7],
     );
@@ -139,8 +140,20 @@ fn clamped_piezo_and_source_current() {
         include_str!("../../../examples/nonlinear/match1meg.cir"),
         include_str!("../../../examples/nonlinear/match1meg.dat"),
         251,
-        "out",
+        &["out"],
         &["V1"],
         [1e-17, 2e-4, 1e-5],
+    );
+}
+
+#[test]
+fn scoped_two_channel_match_and_source_currents() {
+    transient(
+        include_str!("../../../examples/nonlinear/match220.cir"),
+        include_str!("../../../examples/nonlinear/match220.dat"),
+        101,
+        &["left", "right"],
+        &["V1", "V2"],
+        [1e-17, 2e-5, 2e-5, 5e-7, 5e-7],
     );
 }

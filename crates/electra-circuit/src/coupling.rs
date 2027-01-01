@@ -213,7 +213,10 @@ pub(crate) fn active(couplings: &[Coupling]) -> Option<usize> {
     if couplings.len() <= 1 {
         return None;
     }
-    let passive = |group: &[usize]| passivity::passive(&factors(group, couplings));
+    // Each isolated pair already has a checked Factor, even in a bank of
+    // transformers. Never use this shortcut for overlapping K cards.
+    let passive =
+        |group: &[usize]| group.len() == 2 || passivity::passive(&factors(group, couplings));
     let groups = groups(couplings);
     groups.iter().find(|group| !passive(group)).map(|g| g[0])
 }
@@ -289,28 +292,35 @@ impl Circuit {
         })
     }
 
+    /// The leakage mode of an isolated pair must not depend on other transformers.
+    fn coupled_pair(&self, parts: Vec<usize>, factor: Factor) -> Result<Group, usize> {
+        let [a, b] = [parts[0], parts[1]].map(|part| self.inductance(part));
+        let k = factor.value();
+        // det of the normalized matrix, without cancellation near |k| = 1.
+        // Retain the general Cholesky conditioning cutoff for current recovery.
+        let det = (-k).mul_add(k, 1.);
+        if det <= PERFECT {
+            return Err(parts[0]);
+        }
+        let m = factor.mutual(a, b).into_base();
+        let (a, b) = (a.into_base(), b.into_base());
+        let cross = -k / det;
+        let scale = det.recip();
+        Ok(Group {
+            parts,
+            henries: vec![vec![a, m], vec![m, b]],
+            inverse_factors: vec![vec![scale, cross], vec![cross, scale]],
+            roots: vec![a.sqrt(), b.sqrt()],
+        })
+    }
+
     /// The groups of coupled inductors, or the first inductor of a group in which some windings
     /// are perfectly coupled, so that fluxes do not fix the currents.
     pub(crate) fn coupled(&self) -> Result<Vec<Group>, usize> {
         if let [pair] = self.couplings.as_slice() {
-            let [a, b] = pair.parts.map(|part| self.inductance(part));
-            let k = pair.factor.value();
-            // det of the normalized matrix, without cancellation near |k| = 1.
-            // Retain the general Cholesky conditioning cutoff for current recovery.
-            let det = (-k).mul_add(k, 1.);
-            if det <= PERFECT {
-                return Err(pair.parts[0]);
-            }
-            let m = pair.factor.mutual(a, b).into_base();
-            let (a, b) = (a.into_base(), b.into_base());
-            let cross = -k / det;
-            let scale = det.recip();
-            return Ok(vec![Group {
-                parts: pair.parts.to_vec(),
-                henries: vec![vec![a, m], vec![m, b]],
-                inverse_factors: vec![vec![scale, cross], vec![cross, scale]],
-                roots: vec![a.sqrt(), b.sqrt()],
-            }]);
+            return self
+                .coupled_pair(pair.parts.to_vec(), pair.factor)
+                .map(|group| vec![group]);
         }
         let invert = |parts: Vec<usize>| {
             let factors = factors(&parts, &self.couplings);
@@ -353,7 +363,28 @@ impl Circuit {
                 roots,
             })
         };
-        groups(&self.couplings).into_iter().map(invert).collect()
+        let groups = groups(&self.couplings);
+        if !groups.iter().any(|g| g.len() == 2) {
+            return groups.into_iter().map(invert).collect();
+        }
+        // Groups are sorted by first part. Each pair is stored once with
+        // ascending endpoints, independently of the order of the K cards.
+        let mut pairs = vec![None; groups.len()];
+        for coupling in &self.couplings {
+            if let Ok(at) = groups.binary_search_by_key(&coupling.parts[0], |g| g[0])
+                && groups[at].len() == 2
+            {
+                pairs[at] = Some(coupling.factor);
+            }
+        }
+        groups
+            .into_iter()
+            .zip(pairs)
+            .map(|(parts, factor)| match factor {
+                Some(k) => self.coupled_pair(parts, k),
+                None => invert(parts),
+            })
+            .collect()
     }
 }
 
@@ -405,4 +436,41 @@ fn inverse_preserves_the_small_leakage_mode_with_unequal_windings() {
             assert!((lambda * value - 1.).abs() <= 4. * f64::EPSILON);
         }
     }
+}
+
+#[test]
+fn independent_pairs_keep_their_small_leakage_mode() {
+    for sign in [-1., 1.] {
+        let k = sign * (1. - 2f64.powi(-28));
+        // Interleave the two windings, reverse the K operands, and list K2 first.
+        let deck =
+            format!("L1 a 0 1\nL3 c 0 9\nL2 b 0 4\nL4 d 0 16\nK2 L4 L3 0.25\nK1 L2 L1 {k}\n");
+        let groups = crate::parse(&deck).unwrap().coupled().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].roots, [1., 2.]);
+        assert_eq!(groups[1].roots, [3., 4.]);
+        assert_eq!(groups[1].henries[0][1], 3.);
+        for row in &groups[0].inverse_factors {
+            let error = ((1. - k.abs()) * (row[0].abs() + row[1].abs()) - 1.).abs();
+            assert!(error <= 4. * f64::EPSILON, "k={k} relative error {error:e}");
+        }
+    }
+}
+
+#[test]
+fn mixed_groups_preserve_passivity_and_local_leakage_diagnostics() {
+    let deck = |pair, triple| {
+        format!(
+            "L1 a 0 1\nL3 c 0 9\nL2 b 0 4\nL4 d 0 16\nL5 e 0 25\nK3 L4 L3 L5 {triple}\nK1 L2 L1 {pair}\n"
+        )
+    };
+    assert!(crate::parse(&deck(0.5, -0.6)).is_err());
+    for (pair, triple, part) in [(1., 0.2, 0), (-1., 0.2, 0), (0.5, -0.5, 1)] {
+        let parsed = crate::parse(&deck(pair, triple)).unwrap();
+        assert_eq!(parsed.coupled().err(), Some(part));
+    }
+    let groups = crate::parse(&deck(-0.75, 0.25)).unwrap().coupled().unwrap();
+    assert_eq!(groups[0].henries[0][1], -1.5);
+    assert_eq!(groups[1].roots, [3., 4., 5.]);
+    assert_eq!(groups[1].henries[1][2], 5.);
 }
