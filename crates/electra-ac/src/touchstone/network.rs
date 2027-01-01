@@ -1,7 +1,6 @@
 use super::{
     Complex64, DataFormat, ElectricalImpedance, FreqUnit, Frequency, Touchstone1P, Touchstone2P,
-    TouchstoneError, TouchstoneNP, check_freq, check_reference, check_table, finite,
-    matrix_max_singular_value,
+    TouchstoneError, TouchstoneNP, check_freq, check_reference, finite, matrix_max_singular_value,
 };
 
 use super::codec::parse_v1;
@@ -29,7 +28,7 @@ impl Touchstone1P {
         if samples.is_empty() {
             return Err(TouchstoneError::Empty);
         }
-        let z0c = Complex64::from(z0);
+
         let mut points = Vec::with_capacity(samples.len());
         let mut prev = None;
         for &(freq, z_qty) in samples {
@@ -40,6 +39,15 @@ impl Touchstone1P {
             if !z.re.is_finite() || !z.im.is_finite() {
                 return Err(TouchstoneError::MalformedData);
             }
+            // Scale both operands by an exact power of two before forming
+            // the homogeneous ratio. Keep room for complex division too.
+            let scale = if z.re.abs().max(z.im.abs()).max(z0) > f64::MAX / 2. {
+                0.25
+            } else {
+                1.
+            };
+            let z = z * scale;
+            let z0c = Complex64::from(z0 * scale);
             let s11 = (z - z0c) / (z + z0c);
             if !s11.re.is_finite() || !s11.im.is_finite() {
                 return Err(TouchstoneError::MalformedData);
@@ -49,32 +57,33 @@ impl Touchstone1P {
         Ok(Self { reference, points })
     }
 
+    /// Returns false for an invalid table or a negative or non-finite tolerance.
     /// True if `|S11| <= 1 + tol` at every frequency point.
     #[must_use]
     pub fn is_passive(&self, tol: f64) -> bool {
-        let limit = 1. + tol.max(0.);
-        self.points
-            .iter()
-            .all(|&(_, s11)| s11.re.hypot(s11.im) <= limit)
+        if !tol.is_finite() || tol < 0. {
+            return false;
+        }
+        let limit = 1. + tol;
+        self.validate(DataFormat::Ri).is_ok()
+            && self
+                .points
+                .iter()
+                .all(|&(_, s11)| s11.re.hypot(s11.im) <= limit)
     }
 
     /// Renormalize `S11` to a new real positive port reference impedance `new_reference`.
     #[must_use]
     pub fn renormalize(&self, new_reference: ElectricalImpedance) -> Option<Self> {
-        let z0 = self.reference.into_base();
-        let z1 = new_reference.into_base();
-        if !(z0.is_finite() && z0 > 0. && z1.is_finite() && z1 > 0.) {
-            return None;
-        }
-        let gamma = (z1 - z0) / (z1 + z0);
-        let one = Complex64::new(1., 0.);
+        self.validate(DataFormat::Ri).ok()?;
+        let change = super::parameters::ReferenceChange::new(self.reference, new_reference)?;
         let mut points = Vec::with_capacity(self.points.len());
         for &(f, s) in &self.points {
-            let denom = one - s * gamma;
-            if denom.re.hypot(denom.im) <= 1e-15 {
+            let (denom, numerator) = change.diagonal(s);
+            if denom == Complex64::from(0.) {
                 return None;
             }
-            let s_new = (s - Complex64::new(gamma, 0.)) / denom;
+            let s_new = numerator / denom;
             if !(s_new.re.is_finite() && s_new.im.is_finite()) {
                 return None;
             }
@@ -93,9 +102,8 @@ impl Touchstone1P {
         format: DataFormat,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        let points = self.points.iter();
-        let points = points.map(|(f, z)| (*f, std::slice::from_ref(z)));
-        check_table([self.reference], 1, points, format)?;
+        self.validate(format)
+            .map_err(super::validation::invalid_input)?;
         write_options(out, freq_unit, format, self.reference)?;
         for (freq, s11) in &self.points {
             write_record(out, *freq, freq_unit, format, [s11])?;
@@ -146,25 +154,33 @@ impl Touchstone2P {
         Ok(Self { reference, points })
     }
 
+    /// Returns false for an invalid table or a negative or non-finite tolerance.
     /// True if the largest singular value of `S(f)` is at most `1 + tol` at every point.
     #[must_use]
     pub fn is_passive(&self, tol: f64) -> bool {
-        let limit = 1. + tol.max(0.);
-        self.points.iter().all(|(_, [[s11, s12], [s21, s22]])| {
-            // Larger eigenvalue of the Hermitian matrix of S. Its form loses no digits where
-            // both are equal, as for a network without losses.
-            let square = |z: &Complex64| z.re * z.re + z.im * z.im;
-            let (a, d) = (square(s11) + square(s21), square(s12) + square(s22));
-            let c = s11.conj() * *s12 + s21.conj() * *s22;
-            let spread = (0.5 * (a - d)).hypot(c.re.hypot(c.im));
-            (0.5 * (a + d) + spread).sqrt() <= limit
-        })
+        if !tol.is_finite() || tol < 0. {
+            return false;
+        }
+        let limit = 1. + tol;
+        self.validate(DataFormat::Ri).is_ok()
+            && self.points.iter().all(|(_, [[s11, s12], [s21, s22]])| {
+                // Larger eigenvalue of the Hermitian matrix of S. Its form loses no digits where
+                // both are equal, as for a network without losses.
+                let square = |z: &Complex64| z.re * z.re + z.im * z.im;
+                let (a, d) = (square(s11) + square(s21), square(s12) + square(s22));
+                let c = s11.conj() * *s12 + s21.conj() * *s22;
+                let spread = (0.5 * (a - d)).hypot(c.re.hypot(c.im));
+                (0.5 * (a + d) + spread).sqrt() <= limit
+            })
     }
 
     /// Maximum reciprocity mismatch `|S12 - S21|` across all frequency points. Not a number
-    /// if a parameter is none.
+    /// for an invalid table.
     #[must_use]
     pub fn max_reciprocity_error(&self) -> f64 {
+        if self.validate(DataFormat::Ri).is_err() {
+            return f64::NAN;
+        }
         largest(self.points.iter().map(|(_, s)| s[0][1] - s[1][0]))
     }
 
@@ -175,13 +191,8 @@ impl Touchstone2P {
         format: DataFormat,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        let points = self.points.iter();
-        check_table(
-            [self.reference; 2],
-            2,
-            points.map(|(f, z)| (*f, z.as_flattened())),
-            format,
-        )?;
+        self.validate(format)
+            .map_err(super::validation::invalid_input)?;
         write_options(out, freq_unit, format, self.reference)?;
         for (freq, [[s11, s12], [s21, s22]]) in &self.points {
             write_record(out, *freq, freq_unit, format, [s11, s21, s12, s22])?;
@@ -196,14 +207,18 @@ impl Touchstone2P {
         let mut points = Vec::with_capacity(self.points.len());
         for (&(f, a), &(_, b)) in self.points.iter().zip(&rhs.points) {
             let d = one - a[1][1] * b[0][0];
-            if d.re.hypot(d.im) <= 1e-15 {
+            if d == Complex64::from(0.) || !finite(&[d]) {
                 return Err(TouchstoneError::MalformedData);
             }
             let s11 = a[0][0] + a[0][1] * b[0][0] * a[1][0] / d;
             let s21 = b[1][0] * a[1][0] / d;
             let s12 = a[0][1] * b[0][1] / d;
             let s22 = b[1][1] + b[1][0] * a[1][1] * b[0][1] / d;
-            points.push((f, [[s11, s12], [s21, s22]]));
+            let result = [[s11, s12], [s21, s22]];
+            if !finite(result.as_flattened()) {
+                return Err(TouchstoneError::MalformedData);
+            }
+            points.push((f, result));
         }
         Ok(Self {
             reference: self.reference,
@@ -211,37 +226,55 @@ impl Touchstone2P {
         })
     }
 
-    /// Remove `fixture` from the left (port 1) side of `self` via transfer-matrix inversion
-    /// `T_dut = T_fixture^{-1} T_meas`.
+    /// Recover the device after a port-1 fixture. Both fixture transmissions
+    /// must be nonzero. The device itself may have a transmission zero.
     pub fn deembed_left(&self, fixture: &Self) -> Result<Self, TouchstoneError> {
-        check_pair_compat(self, fixture)?;
-        let mut points = Vec::with_capacity(self.points.len());
-        for (&(f, meas), &(_, fix)) in self.points.iter().zip(&fixture.points) {
-            let t_meas = s_to_t(meas).ok_or(TouchstoneError::MalformedData)?;
-            let t_fix = s_to_t(fix).ok_or(TouchstoneError::MalformedData)?;
-            let t_inv = inv_2x2(t_fix).ok_or(TouchstoneError::MalformedData)?;
-            let t_dut = mul_2x2(t_inv, t_meas);
-            let s_dut = t_to_s(t_dut).ok_or(TouchstoneError::MalformedData)?;
-            points.push((f, s_dut));
-        }
-        Ok(Self {
-            reference: self.reference,
-            points,
-        })
+        self.remove_fixture::<false>(fixture)
     }
 
-    /// Remove `fixture` from the right (port 2) side of `self` via transfer-matrix inversion
-    /// `T_dut = T_meas T_fixture^{-1}`.
+    /// Recover the device before a port-2 fixture by reversing the port order.
     pub fn deembed_right(&self, fixture: &Self) -> Result<Self, TouchstoneError> {
+        self.remove_fixture::<true>(fixture)
+    }
+
+    /// Let M = F star D. Divide the excess reflection by the two fixture
+    /// transmissions to obtain r = D11 / (1 - F22 D11). Then
+    /// k = 1 + F22 r = 1 / (1 - F22 D11). Solving the remaining three
+    /// star-product equations requires no division by a measured S-parameter.
+    /// Divide successively to avoid underflow of the transmission product.
+    fn remove_fixture<const REVERSE: bool>(&self, fixture: &Self) -> Result<Self, TouchstoneError> {
         check_pair_compat(self, fixture)?;
+        let orient = |s: [[Complex64; 2]; 2]| {
+            if REVERSE {
+                [[s[1][1], s[1][0]], [s[0][1], s[0][0]]]
+            } else {
+                s
+            }
+        };
         let mut points = Vec::with_capacity(self.points.len());
-        for (&(f, meas), &(_, fix)) in self.points.iter().zip(&fixture.points) {
-            let t_meas = s_to_t(meas).ok_or(TouchstoneError::MalformedData)?;
-            let t_fix = s_to_t(fix).ok_or(TouchstoneError::MalformedData)?;
-            let t_inv = inv_2x2(t_fix).ok_or(TouchstoneError::MalformedData)?;
-            let t_dut = mul_2x2(t_meas, t_inv);
-            let s_dut = t_to_s(t_dut).ok_or(TouchstoneError::MalformedData)?;
-            points.push((f, s_dut));
+        for (&(frequency, measured), &(_, fixture)) in self.points.iter().zip(&fixture.points) {
+            let [[m11, m12], [m21, m22]] = orient(measured);
+            let [[f11, f12], [f21, f22]] = orient(fixture);
+            let zero = Complex64::from(0.);
+            if f12 == zero || f21 == zero {
+                return Err(TouchstoneError::MalformedData);
+            }
+            let r = (m11 - f11) / f12 / f21;
+            let k = Complex64::from(1.) + f22 * r;
+            // Near k=0 the product has unit magnitude. Budget one
+            // subtraction, two complex divisions (up to 12 roundings
+            // each), one complex product and the final sum, rounded
+            // outwards to 32 unit roundoffs. This is independent of DUT gain.
+            if k.re.hypot(k.im) <= 16. * f64::EPSILON || !finite(&[k]) {
+                return Err(TouchstoneError::MalformedData);
+            }
+            let d12 = (m12 / f12) / k;
+            let forward = m21 / f21;
+            let device = [[r / k, d12], [forward / k, m22 - forward * f22 * d12]];
+            if !finite(device.as_flattened()) {
+                return Err(TouchstoneError::MalformedData);
+            }
+            points.push((frequency, orient(device)));
         }
         Ok(Self {
             reference: self.reference,
@@ -266,8 +299,8 @@ impl Touchstone2P {
 }
 
 fn check_pair_compat(a: &Touchstone2P, b: &Touchstone2P) -> Result<(), TouchstoneError> {
-    check_reference(a.reference)?;
-    check_reference(b.reference)?;
+    a.validate(DataFormat::Ri)?;
+    b.validate(DataFormat::Ri)?;
     let za = a.reference.into_base();
     let zb = b.reference.into_base();
     if (za - zb).abs() > 1e-12 * za.max(zb) {
@@ -286,65 +319,15 @@ fn check_pair_compat(a: &Touchstone2P, b: &Touchstone2P) -> Result<(), Touchston
     Ok(())
 }
 
-fn s_to_t(s: [[Complex64; 2]; 2]) -> Option<[[Complex64; 2]; 2]> {
-    let s21 = s[1][0];
-    if s21.re.hypot(s21.im) <= 1e-15 {
-        return None;
-    }
-    let det = s[0][0] * s[1][1] - s[0][1] * s21;
-    Some([
-        [-det / s21, s[0][0] / s21],
-        [-s[1][1] / s21, Complex64::new(1., 0.) / s21],
-    ])
-}
-
-fn t_to_s(t: [[Complex64; 2]; 2]) -> Option<[[Complex64; 2]; 2]> {
-    let t22 = t[1][1];
-    if t22.re.hypot(t22.im) <= 1e-15 {
-        return None;
-    }
-    let det = t[0][0] * t22 - t[0][1] * t[1][0];
-    Some([
-        [t[0][1] / t22, det / t22],
-        [Complex64::new(1., 0.) / t22, -t[1][0] / t22],
-    ])
-}
-
-fn mul_2x2(a: [[Complex64; 2]; 2], b: [[Complex64; 2]; 2]) -> [[Complex64; 2]; 2] {
-    [
-        [
-            a[0][0] * b[0][0] + a[0][1] * b[1][0],
-            a[0][0] * b[0][1] + a[0][1] * b[1][1],
-        ],
-        [
-            a[1][0] * b[0][0] + a[1][1] * b[1][0],
-            a[1][0] * b[0][1] + a[1][1] * b[1][1],
-        ],
-    ]
-}
-
-fn inv_2x2(a: [[Complex64; 2]; 2]) -> Option<[[Complex64; 2]; 2]> {
-    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-    if det.re.hypot(det.im) <= 1e-15 {
-        return None;
-    }
-    Some([
-        [a[1][1] / det, -a[0][1] / det],
-        [-a[1][0] / det, a[0][0] / det],
-    ])
-}
-
 impl TouchstoneNP {
     /// Largest singular value of `S(f)` across all tabulated frequencies and the frequency
     /// where it occurs (`None` if empty or non-finite).
     #[must_use]
     pub fn max_singular_value(&self) -> Option<(f64, Frequency)> {
         let n = self.ports;
+        self.validate(DataFormat::Ri).ok()?;
         let mut worst: Option<(f64, Frequency)> = None;
         for &(freq, ref s) in &self.points {
-            if !finite(s) {
-                return None;
-            }
             let sv = matrix_max_singular_value(n, s);
             if !sv.is_finite() {
                 return None;
@@ -356,16 +339,24 @@ impl TouchstoneNP {
         worst
     }
 
+    /// Returns false for an invalid table or a negative or non-finite tolerance.
     /// True if the largest singular value of `S(f)` is at most `1 + tol` at every frequency.
     #[must_use]
     pub fn is_passive(&self, tol: f64) -> bool {
-        let limit = 1. + tol.max(0.);
-        self.points.is_empty() || self.max_singular_value().is_some_and(|(sv, _)| sv <= limit)
+        if !tol.is_finite() || tol < 0. {
+            return false;
+        }
+        let limit = 1. + tol;
+        self.max_singular_value().is_some_and(|(sv, _)| sv <= limit)
     }
 
     /// Maximum reciprocity mismatch `|S_ij - S_ji|` across all `i < j` and all frequencies.
+    /// Returns NaN for an invalid table.
     #[must_use]
     pub fn max_reciprocity_error(&self) -> f64 {
+        if self.validate(DataFormat::Ri).is_err() {
+            return f64::NAN;
+        }
         let n = self.ports;
         let pairs = move |i: usize| (i + 1..n).map(move |j| (i * n + j, j * n + i));
         largest(self.points.iter().flat_map(|(_, s)| {

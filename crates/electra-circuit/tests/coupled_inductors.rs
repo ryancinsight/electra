@@ -347,3 +347,136 @@ fn wrong_cards_are_named() {
     let error = parse(hidden).unwrap_err().to_string();
     assert!(error.contains("L2 must name a local inductor"), "{error}");
 }
+
+/// k12 = ±1 implies row 2 = k12 row 1 in any positive semidefinite
+/// correlation matrix. The determinant is exactly -(k23 - k12*k13)^2.
+#[test]
+fn perfect_windings_have_identical_signed_correlations_in_every_order() {
+    for order in [["b", "c", "d"], ["b", "d", "c"], ["d", "b", "c"]] {
+        let mut parts = String::from("V1 a 0 1 AC 1\nR1 a b 1\nR2 c 0 1\nR3 d 0 1\n");
+        for node in order {
+            parts.push_str(&format!("L{node} {node} 0 1\n"));
+        }
+        for sign in [-1., 1.] {
+            for (k, other) in [
+                (0., 5e-7),
+                (0.25, 0.25_f64.next_up()),
+                (-0.5, -0.5_f64.next_down()),
+            ] {
+                let deck = |third: f64| {
+                    format!(
+                        "{parts}K12 Lb Lc {sign}\nK13 Lb Ld {k}\nK23 Lc Ld {}\n.pz a 0 c 0 vol pz\n.end",
+                        sign * third
+                    )
+                };
+                let invalid = deck(other);
+                assert!(
+                    parse(invalid.split_once(".pz").unwrap().0)
+                        .err()
+                        .is_some_and(|e| e.to_string().contains("energy")),
+                    "{invalid}"
+                );
+                assert!(
+                    parse_nonlinear(&invalid)
+                        .err()
+                        .is_some_and(|e| e.to_string().contains("energy")),
+                    "{invalid}"
+                );
+                let valid = deck(k);
+                assert!(parse_nonlinear(&valid).is_ok(), "{valid}");
+            }
+        }
+    }
+}
+
+#[test]
+fn common_winding_mode_resolves_adjacent_couplings() {
+    // Correlation eigenvalues are 1-k (twice) and 1+2k.
+    let deck = |k: f64| {
+        format!(
+            "V1 a 0 1 AC 1\nR1 a b 1\nL1 b 0 1\nL2 c 0 1\nL3 d 0 1\nR2 c 0 1\nR3 d 0 1\nK123 L1 L2 L3 {k}\n.pz a 0 c 0 vol pz\n.end"
+        )
+    };
+    let edge = -0.5_f64;
+    assert!(parse_nonlinear(&deck(edge.next_down())).is_err());
+    for (k, count) in [(edge, 2), (edge.next_up(), 3)] {
+        let modes = parse_nonlinear(&deck(k))
+            .unwrap()
+            .run_pole_zero(NewtonOptions::default())
+            .unwrap();
+        assert_eq!(modes.poles.len(), count);
+        assert!(modes.is_stable());
+    }
+}
+
+#[test]
+fn adjoint_slope_remains_finite_across_inductance_scales() {
+    // H=sM/((1+sL1)(1+sL2)-s²M²), s=j/ L2. Terms in L1/L2
+    // perturb H and 2 L1 dH/dL1 by < 4 L1/L2, below one ulp here.
+    for first in [1e-25, 1e-290, 1e-299, 1e-300] {
+        for k in [-0.5, 0.5] {
+            let deck = format!(
+                "V1 a 0 0\nR1 a b 1\nL1 b 0 {first:e}\nL2 c 0 1e10\nK1 L1 L2 {k}\nR2 c 0 1\n.end"
+            );
+            let net = NonlinearCircuit::new(parse(&deck).unwrap());
+            let small = net.small_signal(NewtonOptions::default()).unwrap();
+            let one = AcExcitation::Voltage(ElectricPotential::from_base(Complex64::from(1.)));
+            let slopes = adjoint_ac_sensitivities(
+                &small,
+                "V1",
+                one,
+                Frequency::from_base(1e-10 / TAU),
+                "c",
+                None,
+            )
+            .unwrap();
+            let slope = slopes.iter().find(|s| s.part_name == "L1").unwrap();
+            let part = k * 0.25 * (first * 1e10_f64).sqrt() * 1e-10 / first;
+            // Two triangular solves on a five-variable unit-scaled system,
+            // allowing a complex multiply-add per entry in each direction.
+            for (v, expected) in [
+                (slope.dv_dvalue.re, part),
+                (slope.dv_dvalue.im, part),
+                (slope.dmag_dvalue, part.hypot(part)),
+            ] {
+                assert!(
+                    (v / expected - 1.).abs() <= 2. * 5. * 5. * 8. * f64::EPSILON,
+                    "{first} {k} {v} {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deck_and_optimizer_agree_on_binary_winding_slope() {
+    // At ω=1/L2, each component of H rounds to k sqrt(L1/L2)/2,
+    // and of its derivative to H/(2L1). The relative correction is O(2^-1040).
+    use electra_circuit::nonlinear::SensitivityResult;
+
+    let first = 2_f64.powi(-1000);
+    let second = 2_f64.powi(40);
+    let f = 1. / (TAU * second);
+    let source = format!(
+        "V1 a 0 0 AC 1\nR1 a b 1\nL1 b 0 {first:e}\nL2 c 0 {second:e}\nK1 L1 L2 0.5\nR2 c 0 1\n"
+    );
+    let deck = format!("{source}.sens V(c) AC lin 1 {f:e} {f:e}\n.end");
+    let parsed = parse_nonlinear(&deck).unwrap();
+    let SensitivityResult::Ac(pts) = parsed.run_sens(parsed.options()).unwrap() else {
+        panic!("expected AC")
+    };
+    let row = pts[0].entries.iter().find(|s| s.part_name == "L1").unwrap();
+    let net = NonlinearCircuit::new(parse(&source).unwrap());
+    let small = net.small_signal(NewtonOptions::default()).unwrap();
+    let one = AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1., 0.)));
+    let slopes =
+        adjoint_ac_sensitivities(&small, "V1", one, Frequency::from_base(f), "c", None).unwrap();
+    let other = slopes.iter().find(|s| s.part_name == "L1").unwrap();
+    let v = 2_f64.powi(-522);
+    let d = 2_f64.powi(477);
+    assert_eq!(pts[0].output_phasor, Complex64::new(v, v));
+    assert_eq!(
+        (row.sensitivity, other.dv_dvalue),
+        (Complex64::new(d, d), Complex64::new(d, d))
+    );
+}

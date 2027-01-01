@@ -19,7 +19,7 @@ mod validation;
 mod writer;
 
 pub(crate) use spectrum::matrix_max_singular_value;
-use validation::{check_freq, check_reference, check_table, finite};
+use validation::{check_freq, check_reference, finite};
 
 /// Frequency scaling unit in a Touchstone `#` option line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

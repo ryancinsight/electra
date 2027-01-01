@@ -1,6 +1,60 @@
-use super::{Complex64, ElectricalImpedance, Frequency, TouchstoneNP};
+use super::{Complex64, DataFormat, ElectricalImpedance, Frequency, TouchstoneNP, finite};
 
 use crate::ElectricConductance;
+
+/// Coefficients of a real power-wave reference change. Store the distance
+/// to the nearer endpoint independently so that even when Γ rounds to ±1
+/// an open or short still maps to itself.
+pub(super) struct ReferenceChange {
+    gamma: f64,
+    complement: f64,
+    scale: f64,
+}
+
+impl ReferenceChange {
+    pub(super) fn new(old: ElectricalImpedance, new: ElectricalImpedance) -> Option<Self> {
+        let old = super::check_reference(old).ok()?;
+        let new = super::check_reference(new).ok()?;
+        // Preserve adjacent references. Halve before adding only on overflow.
+        let sum = new + old;
+        let gamma = if sum.is_finite() {
+            (new - old) / sum
+        } else {
+            ((new - old) * 0.5) / (new * 0.5 + old * 0.5)
+        };
+        let t = old.min(new) / old.max(new);
+        // 1-|Γ| = 2t/(1+t), sqrt(1-Γ²) = 2sqrt(t)/(1+t).
+        (t > 0.).then(|| Self {
+            gamma,
+            complement: 2. * t / (1. + t),
+            scale: 2. * t.sqrt() / (1. + t),
+        })
+    }
+
+    /// Diagonal of (I-ΓS, S-Γ). In the endpoint half of the interval,
+    /// subtract the exact endpoint first (Sterbenz for nearby samples).
+    /// If an active termination cancels the denominator within the four
+    /// rounded operations forming ΓS, the pole cannot be resolved.
+    pub(super) fn diagonal(&self, s: Complex64) -> (Complex64, Complex64) {
+        let one = Complex64::from(1.);
+        let (left, right) = if self.gamma.abs() >= 0.5 {
+            let h = self.gamma.signum();
+            let delta = h * self.complement;
+            (
+                one - s * h + s * delta,
+                s - Complex64::from(h) + Complex64::from(delta),
+            )
+        } else {
+            (one - s * self.gamma, s - Complex64::from(self.gamma))
+        };
+        let left = if s.re.abs() > 1. && left.re.hypot(left.im) <= 4. * f64::EPSILON {
+            Complex64::from(0.)
+        } else {
+            left
+        };
+        (left, right)
+    }
+}
 
 impl TouchstoneNP {
     /// Convert scattering parameters to impedance parameters `Z = R^{1/2} (I+S)(I-S)^{-1} R^{1/2}`.
@@ -19,35 +73,30 @@ impl TouchstoneNP {
     /// `S' = A^{-1} (S - Γ)(I - Γ S)^{-1} A`.
     #[must_use]
     pub fn renormalize(&self, new_refs: &[ElectricalImpedance]) -> Option<Self> {
+        self.validate(DataFormat::Ri).ok()?;
         let n = self.ports;
-        if new_refs.len() != n || self.references.len() != n {
+        if new_refs.len() != n {
             return None;
         }
-        let mut gamma = Vec::with_capacity(n);
-        let mut a_scale = Vec::with_capacity(n);
-        for (old, new) in self.references.iter().zip(new_refs) {
-            let z0 = old.into_base();
-            let z1 = new.into_base();
-            if !(z0.is_finite() && z0 > 0. && z1.is_finite() && z1 > 0.) {
-                return None;
-            }
-            let g = (z1 - z0) / (z1 + z0);
-            let a = (1. - g * g).sqrt();
-            if !(a.is_finite() && a > 0.) {
-                return None;
-            }
-            gamma.push(g);
-            a_scale.push(a);
-        }
+        let changes = self
+            .references
+            .iter()
+            .zip(new_refs)
+            .map(|(&old, &new)| ReferenceChange::new(old, new))
+            .collect::<Option<Vec<_>>>()?;
         let mut points = Vec::with_capacity(self.points.len());
         for (freq, s) in &self.points {
             let mut left = vec![Complex64::new(0., 0.); n * n];
             let mut right = vec![Complex64::new(0., 0.); n * n];
-            for i in 0..n {
+            for (i, change) in changes.iter().enumerate() {
                 for j in 0..n {
-                    let delta = if i == j { 1. } else { 0. };
-                    left[i * n + j] = Complex64::new(delta, 0.) - s[i * n + j] * gamma[i];
-                    right[i * n + j] = s[i * n + j] - Complex64::new(delta * gamma[i], 0.);
+                    let index = i * n + j;
+                    let value = s[index];
+                    (left[index], right[index]) = if i == j {
+                        change.diagonal(value)
+                    } else {
+                        (-value * change.gamma, value)
+                    };
                 }
             }
             let mut lt = transpose_c(n, &left);
@@ -56,8 +105,11 @@ impl TouchstoneNP {
             let mut s_new = transpose_c(n, &rt);
             for i in 0..n {
                 for j in 0..n {
-                    s_new[i * n + j] *= a_scale[j] / a_scale[i];
+                    s_new[i * n + j] *= changes[j].scale / changes[i].scale;
                 }
+            }
+            if !finite(&s_new) {
+                return None;
             }
             points.push((*freq, s_new));
         }
@@ -75,6 +127,7 @@ impl TouchstoneNP {
         scale: fn(f64) -> f64,
         wrap: fn(Complex64) -> Q,
     ) -> Option<Vec<(Frequency, Vec<Q>)>> {
+        self.validate(DataFormat::Ri).ok()?;
         let n = self.ports;
         let scales = self.references.iter().map(|r| scale(r.into_base()));
         let scales: Vec<f64> = scales.collect();
@@ -95,7 +148,7 @@ impl TouchstoneNP {
                     *value *= scales[row] * column;
                 }
             }
-            Some((*frequency, result.into_iter().map(wrap).collect()))
+            finite(&result).then(|| (*frequency, result.into_iter().map(wrap).collect()))
         };
         self.points.iter().map(convert).collect()
     }
@@ -112,6 +165,15 @@ fn transpose_c(n: usize, m: &[Complex64]) -> Vec<Complex64> {
 }
 
 fn solve_complex_multi(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Option<()> {
+    // An elimination step performs a complex division, multiplication and
+    // subtraction. Allow 16 unit roundoffs per step on the column scale
+    // including element growth. A small isolated diagonal scales itself.
+    let mut scales = vec![0_f64; n];
+    for row in a.chunks_exact(n) {
+        for (scale, z) in scales.iter_mut().zip(row) {
+            *scale = scale.max(z.re.hypot(z.im));
+        }
+    }
     for k in 0..n {
         let mut pivot = k;
         let mut best = a[k * n + k].re.hypot(a[k * n + k].im);
@@ -122,7 +184,7 @@ fn solve_complex_multi(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Op
                 pivot = i;
             }
         }
-        if !best.is_finite() || best <= 1e-15 {
+        if !best.is_finite() || best <= (8. * f64::EPSILON * k as f64) * scales[k] {
             return None;
         }
         if pivot != k {
@@ -138,6 +200,8 @@ fn solve_complex_multi(n: usize, a: &mut [Complex64], b: &mut [Complex64]) -> Op
             for j in (k + 1)..n {
                 let v = a[k * n + j];
                 a[i * n + j] -= factor * v;
+                let z = a[i * n + j];
+                scales[j] = scales[j].max(z.re.hypot(z.im));
             }
             for j in 0..n {
                 let v = b[k * n + j];

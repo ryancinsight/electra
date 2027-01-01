@@ -1,7 +1,7 @@
 use super::codec::places;
 use super::{
     Complex64, DataFormat, ElectricalImpedance, FreqUnit, Frequency, MatrixFormat, TouchstoneNP,
-    TwoPortOrder, check_table,
+    TwoPortOrder,
 };
 use std::io::{self, Write};
 /// Write a frequency so that the frequency reader gives the same number.
@@ -52,13 +52,8 @@ impl TouchstoneNP {
         out: &mut impl Write,
     ) -> io::Result<()> {
         let n = self.ports;
-        let points = self.points.iter();
-        check_table(
-            self.references.iter().copied(),
-            n,
-            points.map(|(f, z)| (*f, z.as_slice())),
-            format,
-        )?;
+        self.validate(format)
+            .map_err(super::validation::invalid_input)?;
         let mirrored = |matrix: &[Complex64]| {
             (0..n).all(|row| (0..row).all(|col| matrix[row * n + col] == matrix[col * n + row]))
         };

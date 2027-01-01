@@ -1,6 +1,6 @@
 use super::{Complex64, finite};
 
-/// Largest singular value `σ_max(S)` of an `n × n` complex matrix via cyclic Jacobi
+/// Largest singular value `σ_max(S)` of an `n × n` complex matrix via maximum-pivot Jacobi
 /// eigendecomposition of the real symmetric `2n × 2n` representation of `(S / scale)^H (S / scale)`.
 pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
     if n == 0 || s.len() != n * n || !finite(s) {
@@ -38,7 +38,7 @@ pub(crate) fn matrix_max_singular_value(n: usize, s: &[Complex64]) -> f64 {
     max_ev.max(0.0).sqrt() * scale
 }
 
-/// Cyclic Jacobi eigensolver returning the largest eigenvalue of a real symmetric `n × n` matrix.
+/// Maximum-pivot Jacobi eigensolver returning the largest eigenvalue of a real symmetric `n × n` matrix.
 fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
     let mut diag_scale = 0.0_f64;
     for i in 0..n {
@@ -48,7 +48,10 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
         }
         diag_scale = diag_scale.max(d.abs());
     }
-    let off_tol = 1e-14 * diag_scale.max(f64::MIN_POSITIVE);
+    // Gershgorin bounds each residual row sum by (n-1) max |a_ij|.
+    // Stop only below one unit roundoff at the initial diagonal scale.
+    let off_tol = (0.5 * f64::EPSILON / ((n - 1) as f64)) * diag_scale;
+    let mut converged = false;
     for _ in 0..(12 * n * n).max(32) {
         let mut p = 0;
         let mut q = 1;
@@ -67,6 +70,7 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
             }
         }
         if max_off <= off_tol {
+            converged = true;
             break;
         }
         let app = a[p * n + p];
@@ -88,6 +92,9 @@ fn jacobi_max_eigenvalue(n: usize, a: &mut [f64]) -> f64 {
         a[q * n + q] = s * s * app + 2. * s * c * apq + c * c * aqq;
         a[p * n + q] = 0.;
         a[q * n + p] = 0.;
+    }
+    if !converged {
+        return f64::NAN;
     }
     let mut max_ev = f64::NEG_INFINITY;
     for i in 0..n {

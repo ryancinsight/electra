@@ -189,8 +189,14 @@ fn parse_frequency(tok: &str, unit: FreqUnit) -> Result<f64, TouchstoneError> {
 impl TouchstoneNP {
     /// Parse a Touchstone v1 `.sNp` file (using `v1_ports`) or a Touchstone v2.0 file
     /// (whose `[Number of Ports]` header overrides `v1_ports`).
+    /// V2 requires a version, option line, port and frequency counts, network
+    /// data and a final end marker. For compatibility, explicitly delimited
+    /// two-port noise is accepted without a count. A supplied count must match.
     pub fn parse(source: &str, v1_ports: usize) -> Result<Self, TouchstoneError> {
-        let is_v2 = cards(source).any(|card| card.to_ascii_lowercase().starts_with("[version]"));
+        // A version declaration must precede every other non-comment line.
+        let is_v2 = cards(source)
+            .next()
+            .is_some_and(|card| card.starts_with('['));
         if is_v2 {
             Self::parse_v2(source)
         } else {
@@ -219,11 +225,25 @@ impl TouchstoneNP {
             Information,
             Network,
             Noise,
+            End,
         }
-        let mut opts = None;
-        let mut ports: Option<usize> = None;
-        let mut expected_freqs: Option<usize> = None;
-        let mut matrix_format = MatrixFormat::Full;
+        let invalid = TouchstoneError::InvalidOption;
+        let mut input = cards(source);
+        let version = input.next().ok_or(invalid)?;
+        let (key, value) = version.split_once(']').ok_or(invalid)?;
+        if !key.eq_ignore_ascii_case("[version") || !matches!(value.trim(), "2.0" | "2.1") {
+            return Err(invalid);
+        }
+        let option_line = input
+            .next()
+            .filter(|line| line.starts_with('#'))
+            .ok_or(invalid)?;
+        let opts = parse_option_line(option_line)?;
+        let mut ports = None;
+        let mut expected_freqs = None;
+        let mut expected_noise = None;
+        let mut matrix_format = None;
+        let mut explicit_reference = false;
         let mut order = None;
         let mut references: Vec<ElectricalImpedance> = Vec::new();
         let mut section = Section::Head;
@@ -242,7 +262,10 @@ impl TouchstoneNP {
             Ok::<_, TouchstoneError>(())
         };
 
-        for stripped in cards(source) {
+        for stripped in input {
+            if section == Section::End {
+                return Err(TouchstoneError::MalformedData);
+            }
             let keyword = stripped.strip_prefix('[').map(|rest| {
                 let (key, value) = rest.split_once(']').ok_or(TouchstoneError::InvalidOption)?;
                 Ok::<_, TouchstoneError>((key.trim().to_ascii_lowercase(), value.trim()))
@@ -255,45 +278,73 @@ impl TouchstoneNP {
             }
             if let Some(keyword) = keyword {
                 let (key, val) = keyword?;
-                let before = std::mem::replace(&mut section, Section::Head);
+                // Once network records begin, no keyword may change their
+                // shape, port order, frequency count or reference impedances.
+                if matches!(section, Section::Network | Section::Noise) {
+                    section = match key.as_str() {
+                        "noise data"
+                            if section == Section::Network
+                                && ports == Some(2)
+                                && val.is_empty() =>
+                        {
+                            Section::Noise
+                        }
+                        "end"
+                            if val.is_empty()
+                                && (section != Section::Noise || !noise.is_empty()) =>
+                        {
+                            Section::End
+                        }
+                        _ => return Err(invalid),
+                    };
+                    continue;
+                }
+                if ports.is_none() {
+                    if key != "number of ports" {
+                        return Err(invalid);
+                    }
+                    ports = Some(count(val)?);
+                    continue;
+                }
+                section = Section::Head;
                 match key.as_str() {
-                    "version" if val.starts_with("2.") => {}
-                    "number of ports" => ports = Some(count(val)?),
-                    "number of frequencies" => expected_freqs = Some(count(val)?),
-                    "two-port data order" => {
+                    "number of frequencies" if expected_freqs.is_none() => {
+                        expected_freqs = Some(count(val)?)
+                    }
+                    "two-port data order" if ports == Some(2) && order.is_none() => {
                         order = Some(match val {
                             "21_12" => TwoPortOrder::S21S12,
                             "12_21" => TwoPortOrder::S12S21,
-                            _ => return Err(TouchstoneError::InvalidOption),
+                            _ => return Err(invalid),
                         });
                     }
-                    "matrix format" => {
-                        matrix_format =
-                            MatrixFormat::parse(val).ok_or(TouchstoneError::InvalidOption)?;
+                    "matrix format" if matrix_format.is_none() => {
+                        matrix_format = Some(MatrixFormat::parse(val).ok_or(invalid)?);
                     }
-                    "reference" => {
+                    "reference" if !explicit_reference => {
+                        explicit_reference = true;
                         refer(val)?;
                         section = Section::Reference;
                     }
-                    "network data" if val.is_empty() => section = Section::Network,
-                    "end" => break,
-                    "number of noise frequencies" => {}
-                    "noise data" if val.is_empty() => section = Section::Noise,
-                    "begin information" if before != Section::Network => {
-                        section = Section::Information;
+                    "network data" if val.is_empty() && expected_freqs.is_some() => {
+                        section = Section::Network
                     }
-                    // Another keyword, such as the order of mixed modes, changes the data.
-                    _ => return Err(TouchstoneError::InvalidOption),
+                    "number of noise frequencies"
+                        if ports == Some(2) && expected_noise.is_none() =>
+                    {
+                        let n = count(val)?;
+                        if n == 0 {
+                            return Err(invalid);
+                        }
+                        expected_noise = Some(n);
+                    }
+                    "begin information" if val.is_empty() => section = Section::Information,
+                    _ => return Err(invalid),
                 }
                 continue;
             }
             if stripped.starts_with('#') {
-                if opts.is_none() {
-                    if !lines.is_empty() {
-                        return Err(TouchstoneError::InvalidOption);
-                    }
-                    opts = Some(parse_option_line(stripped)?);
-                }
+                // Touchstone ignores additional option lines.
                 continue;
             }
             let fields = || stripped.split_ascii_whitespace().collect();
@@ -301,13 +352,15 @@ impl TouchstoneNP {
                 Section::Network => lines.push(fields()),
                 Section::Noise => noise.push(fields()),
                 Section::Reference => refer(stripped)?,
-                Section::Head | Section::Information => {
+                Section::Head | Section::Information | Section::End => {
                     return Err(TouchstoneError::MalformedData);
                 }
             }
         }
 
-        let opts = opts.unwrap_or_default();
+        if section != Section::End || expected_noise.is_some_and(|n| n != noise.len()) {
+            return Err(TouchstoneError::MalformedData);
+        }
         let ports = ports
             .filter(|ports| *ports > 0)
             .ok_or(TouchstoneError::InvalidOption)?;
@@ -326,15 +379,14 @@ impl TouchstoneNP {
             ports,
             opts.freq_unit,
             opts.format,
-            matrix_format,
+            matrix_format.unwrap_or_default(),
             order,
+            false,
         )?;
-        if let Some(expect) = expected_freqs
-            && points.len() != expect
-        {
+        if Some(points.len()) != expected_freqs {
             return Err(TouchstoneError::MalformedData);
         }
-        if references.is_empty() {
+        if !explicit_reference {
             // The data have shown that so many ports exist.
             references = vec![ElectricalImpedance::from_base(opts.reference); ports];
         } else if references.len() != ports {
@@ -366,6 +418,7 @@ pub(super) fn parse_v1(
         opts.format,
         MatrixFormat::Full,
         TwoPortOrder::S21S12,
+        ports == 2,
     )?;
     Ok((ElectricalImpedance::from_base(opts.reference), points))
 }
@@ -395,6 +448,7 @@ fn decode_points(
     format: DataFormat,
     matrix_format: MatrixFormat,
     order: TwoPortOrder,
+    implicit_noise: bool,
 ) -> Result<Points, TouchstoneError> {
     // A number of ports beyond the data must not reserve memory.
     let fields: usize = lines.iter().map(Vec::len).sum();
@@ -402,7 +456,7 @@ fn decode_points(
         return Err(TouchstoneError::MalformedData);
     }
     let places = places(ports, matrix_format, order);
-    let records = records(lines, 1 + 2 * places.len(), ports == 2)?;
+    let records = records(lines, 1 + 2 * places.len(), implicit_noise)?;
     let mut points = Vec::with_capacity(records.len());
     let mut before = None;
     for record in records {

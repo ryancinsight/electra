@@ -195,7 +195,8 @@ pub fn block_mechanical(grid: &mut Grid, spec: GridSpec) {
     let h = Nm((spec.ny.saturating_sub(1) as i64) * spec.pitch.0);
     for f in mechanical_features(w, h) {
         let r = Nm::from_length(f.keepout()).unwrap_or(Nm(0));
-        for (ix, iy) in spec.cells_in_rect(f.pos, r, r) {
+        let center = Point::new(spec.origin.x + f.pos.x, spec.origin.y + f.pos.y);
+        for (ix, iy) in spec.cells_in_rect(center, r, r) {
             for layer in 0..spec.nlayers {
                 grid.block(NodeId(spec.node_index(ix, iy, layer)));
             }

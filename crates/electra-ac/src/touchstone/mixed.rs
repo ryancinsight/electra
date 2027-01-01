@@ -1,8 +1,8 @@
-use super::Frequency;
 use super::{
     Complex64, ElectricalImpedance, MixedMode4P, MixedModePoint, Touchstone2P, TouchstoneError,
     TouchstoneNP, check_reference,
 };
+use super::{DataFormat, Frequency, check_freq, finite};
 
 use crate::{AmplitudeLevel, Dimensionless, Neper};
 
@@ -15,9 +15,22 @@ impl MixedMode4P {
     ) -> Result<TouchstoneNP, TouchstoneError> {
         let perm = validate_port_pairs(pair1, pair2)?;
         let z0 = ElectricalImpedance::from_base(0.5 * self.differential_reference.into_base());
-        check_reference(z0)?;
+        // For the orthogonal transform, Zd = 2 Z0 and Zc = Z0/2.
+        // Multiplication by powers of two is exact for representable values.
+        if check_reference(self.differential_reference)?
+            != 4. * check_reference(self.common_reference)?
+        {
+            return Err(TouchstoneError::InvalidReference);
+        }
+        if self.points.is_empty() {
+            return Err(TouchstoneError::Empty);
+        }
+        let mut previous = None;
         let mut points = Vec::with_capacity(self.points.len());
         for pt in &self.points {
+            let hz = pt.frequency.into_base();
+            check_freq(hz, previous)?;
+            previous = Some(hz);
             let mut smm = [Complex64::new(0., 0.); 16];
             for r in 0..2 {
                 for c in 0..2 {
@@ -31,6 +44,9 @@ impl MixedMode4P {
             let m = mixed_mode_matrix();
             let mt = transpose_4x4(m);
             let s_perm = mul_4x4(mt, mul_4x4_right(smm, m));
+            if !finite(&s_perm) {
+                return Err(TouchstoneError::MalformedData);
+            }
             let mut s = vec![Complex64::new(0., 0.); 16];
             for i in 0..4 {
                 for j in 0..4 {
@@ -199,15 +215,15 @@ impl TouchstoneNP {
             return Err(TouchstoneError::InvalidOption);
         }
         let perm = validate_port_pairs(pair1, pair2)?;
+        self.validate(DataFormat::Ri)?;
         let z0 = self.references[0].into_base();
-        if !(z0.is_finite() && z0 > 0.) {
+        let differential_reference = ElectricalImpedance::from_base(2. * z0);
+        let common_reference = ElectricalImpedance::from_base(0.5 * z0);
+        check_reference(differential_reference)?;
+        if 2. * check_reference(common_reference)? != z0
+            || self.references.iter().any(|r| r.into_base() != z0)
+        {
             return Err(TouchstoneError::InvalidReference);
-        }
-        for r in &self.references[1..] {
-            let rv = r.into_base();
-            if !(rv.is_finite() && rv > 0.) || (rv - z0).abs() > 1e-12 * z0.max(rv) {
-                return Err(TouchstoneError::InvalidReference);
-            }
         }
         let m = mixed_mode_matrix();
         let mt = transpose_4x4(m);
@@ -220,6 +236,9 @@ impl TouchstoneNP {
                 }
             }
             let smm = mul_4x4(m, mul_4x4_right(s_perm, mt));
+            if !finite(&smm) {
+                return Err(TouchstoneError::MalformedData);
+            }
             let block = |r0: usize, c0: usize| {
                 [
                     [smm[r0 * 4 + c0], smm[r0 * 4 + c0 + 1]],
@@ -235,8 +254,8 @@ impl TouchstoneNP {
             });
         }
         Ok(MixedMode4P {
-            differential_reference: ElectricalImpedance::from_base(2. * z0),
-            common_reference: ElectricalImpedance::from_base(0.5 * z0),
+            differential_reference,
+            common_reference,
             points,
         })
     }

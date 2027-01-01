@@ -3,9 +3,17 @@
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 
-**Workspace version: 0.12.1.** The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+**Workspace version 0.12.2** · [Release cohort](docs/release-cohort.md) · [Audit evidence](gap_audit.md)
 
-Electra Review 0.1.0 is a new crate and command that reviews a KiCad schematic. Fourteen rules cover ratings, bus pull-ups, missing capacitors and clamps, the consolidation of parts, and power circuits that lose more than a modern one. Each finding states its facts, where they come from, and when the design is right as it is. For the power circuits it solves the present and the other circuit with `transient::power::Converter`, which is new in Electra Circuit and gives the losses of a step-down or step-up converter in its steady state. It is not on crates.io yet. [Design review](docs/design-review.md)
+- [patch] Verify corrected RF transforms, winding energy and sensitivity, DRC integrity, board geometry and process cleanup through release gates. Source regressions pass. Retain the real KiCad replay.
+- [minor] Publish the six coordinated versions under [#443](https://github.com/ryancinsight/electra/issues/443). Confirm registry-only resolution and the Kwavers Driver migration. Network stays at 0.12.2.
+- [patch] Qualify the live PSP103 oracle when an OSDI model is available ([#433](https://github.com/ryancinsight/electra/issues/433)). Preserve the strict provider gate for 1.0.
+
+### Historical milestones
+
+The December 3 candidate review records the disposition of the earlier research windows. Both released consumers passed the clean registry replay against 0.9.9. The published 0.9.9 candidate passed its numerical, registry, consumer and platform capacity replays. The strict provider dependency audit remains open. [Release checklist](docs/checklist.md)
+
+Electra Review 0.1.0 is a new crate and command that reviews a KiCad schematic. Fourteen rules cover ratings, bus pull-ups, missing capacitors and clamps, the consolidation of parts, and power circuits that lose more than a modern one. Each finding states its facts, where they come from, and when the design is right as it is. For the power circuits it solves the present and the other circuit with `transient::power::Converter`, which is new in Electra Circuit and gives the losses of a step-down or step-up converter in its steady state. The published Review baseline is now 0.2.0. [Design review](docs/design-review.md)
 
 Electra Circuit gains `transient::Pattern`, which finds the durations of a switching pattern for conditions on the state, such as arrival at zero voltage with zero current, from a given or a periodic start. It returns the exact slopes for a controller. Released in 0.15.0. [Switching times](docs/switched-linear.md#switching-times)
 
@@ -140,7 +148,7 @@ The release sequence below defines the v1 product scope. Each item has a depende
 - needs: 0.3, 0.4
 - Deliverable: Add documented diode, BJT and MOSFET model levels, temperature dependence, bounded behavioral sources, event-driven digital primitives and analog/digital thresholds. Implement Newton damping/continuation, linearization at the operating point, sensitivity, corners and seeded Monte Carlo. Specify supported SPICE model cards and unsupported-card diagnostics.
 - Exit: Rectifier, transistor bias stage, switched converter, logic threshold crossing and seeded tolerance sweep meet independent DC/AC/transient reference envelopes.
-- Implemented typed resistance intervals, corner, extreme-value, seeded Monte Carlo, and transposed-Jacobian adjoint sensitivity analysis across linear and semiconductor netlists (`electra_circuit::tolerance::Study`, `tests/circuit_tolerance.rs`, `tests/tolerance_nonlinear.rs`), `NonlinearCircuit::small_signal` operating-point AC linearization (`tests/small_signal_ac.rs`), and `NonlinearCircuit::transient` charge-conserving companion transient integration (`tests/nonlinear_transient.rs`). SPICE `.model` / `D` / `Q` / `M` deck card parsing remains open.
+- Implemented typed resistance intervals, corner, extreme-value, seeded Monte Carlo, and transposed-Jacobian adjoint sensitivity analysis across linear and semiconductor netlists (`electra_circuit::tolerance::Study`, `tests/circuit_tolerance.rs`, `tests/tolerance_nonlinear.rs`), `NonlinearCircuit::small_signal` operating-point AC linearization (`tests/small_signal_ac.rs`), and `NonlinearCircuit::transient` charge-conserving companion transient integration (`tests/nonlinear_transient.rs`). The supported semiconductor deck subset is covered by `spice_nonlinear_decks.rs`.
 - Use OrCAD X/PSpice worst-case and Monte Carlo workflows and eSim mixed-signal models as comparison targets. Evaluate ADSPICE-style sensitivity against closed-form and finite-difference oracles before proposing an optimized implementation.
 - [Acceptance checklist](docs/checklist.md#v05)
 
