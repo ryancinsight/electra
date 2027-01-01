@@ -1513,3 +1513,6 @@ fn r7_7_compare_series_flags_one_sided_empty_series() {
         "non-empty `got` against empty `want` must fail, got {want_empty:?}"
     );
 }
+
+#[path = "ngspice_conformance/psp103.rs"]
+mod psp103;
