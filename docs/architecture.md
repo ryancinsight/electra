@@ -24,6 +24,8 @@ Keep one circuit connectivity model for CLI, editors, KiCad interchange and simu
 | Geometry, material coefficients, multiphysics exchange, optional device compute | Gaia, Proteus, Harmonia and Hephaestus. Electra owns electrical laws and boundary conditions. Add a GPU route only with host parity and a measured benefit. |
 | Model/results storage and native editor | Consus for structured storage where required, Metis for native interaction, and Iris for plots, geometry and field visualization. Keep the headless design and simulation APIs callable without a display. |
 
+`electra-graph` depends on Aequitas alone. It orders dependencies and holds delay graphs and causal graphs. `electra-quantum` uses its order for gate circuits. No circuit solver depends on either. [Graphs](graphs.md), [quantum gates](quantum-gates.md).
+
 `electra-review` sits above the schematic and circuit crates. It reads an extracted schematic, holds rules with their evidence, and solves a power circuit and its alternative with the circuit crate to state the gain. No other crate depends on it. [Design review](design-review.md)
 
 ## Prepared DC analysis

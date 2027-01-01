@@ -8,6 +8,8 @@
 - Circuit ranks tolerances by their share in the spread of a result, with errors (`Study::trial`, `Trial::causes`), for operating points, transients and small signals. `Samples::bounds` gives a range only if no sample failed. See [Circuit tolerance](docs/circuit-tolerance.md).
 - Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take 2 % to 16 % less time.
 - **Breaking.** `StudyError` has the new variant `TooManySamples`. Add it to matches without a wildcard.
+- Graph 0.1.0 (new, not published) orders dependencies, finds loops and blocks, and gives the exact range of the time between two events of a delay graph. It also projects graphs of causes with hidden variables, selection and feedback to ancestral graphs, and finds from independences what such graphs share. See [Graphs](docs/graphs.md).
+- Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
 
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
