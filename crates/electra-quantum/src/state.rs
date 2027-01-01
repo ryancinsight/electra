@@ -263,7 +263,8 @@ impl Mixed {
         Ok((0..states).map(|k| turned[k * states + k].re).sum())
     }
 
-    /// Probability to find this state instead of the one without noise.
+    /// Probability to find `pure` in a measurement that has it as one of its results. It is one if
+    /// both states are the same.
     ///
     /// # Errors
     ///

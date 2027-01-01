@@ -118,7 +118,7 @@ fn requirements_name_their_worst_case() {
 fn loops_and_wrong_bounds_are_refused() {
     let mut graph = DelayGraph::new();
     let [a, b, c] = ["a", "b", "c"].map(|name| graph.point(name));
-    for bounds in [[2., 1.], [f64::NAN, 1.], [0., f64::INFINITY]] {
+    for bounds in [[2., 1.], [f64::NAN, 1.], [0., f64::INFINITY], [0., 1e201]] {
         let error = graph.delay("x", a, b, bounds.map(s)).unwrap_err();
         assert_eq!(error, DelayError::Bounds("x".into()));
     }
@@ -134,28 +134,72 @@ fn loops_and_wrong_bounds_are_refused() {
     );
 }
 
-/// A mesh has more paths than can be compared. The bound has to hold all the same.
-#[test]
-fn very_many_paths_give_a_safe_bound() {
+/// Mesh of stages of `width` events, each fed by all of the stage before.
+fn mesh(stages: usize, width: usize) -> (DelayGraph, Vec<Point>) {
     let mut graph = DelayGraph::new();
-    let mut ends = [graph.point("start"); 2];
+    let mut ends = vec![graph.point("start")];
     let mut coin = Coin(7);
-    for stage in 0..40 {
-        let next = [0, 1].map(|k| graph.point(&format!("{stage}.{k}")));
-        for from in ends {
-            for to in next {
+    for stage in 0..stages {
+        let next: Vec<Point> = (0..width)
+            .map(|k| graph.point(&format!("{stage}.{k}")))
+            .collect();
+        for from in &ends {
+            for to in &next {
                 let least = 1. + coin.below(3) as f64;
                 graph
-                    .delay("d", from, to, [s(least), s(least + 1.)])
+                    .delay("d", *from, *to, [s(least), s(least + 1.)])
                     .unwrap();
             }
         }
         ends = next;
     }
-    let arrivals = graph.arrivals().unwrap();
-    let gap = arrivals.gap(ends[0], ends[1]);
-    let [a, b] = ends.map(|end| arrivals.window(end).map(Time::into_base));
-    let bounds = gap.bounds.map(Time::into_base);
-    assert!(bounds[0] >= a[0].min(b[0]) - a[1] && bounds[1] <= b[1] - a[0]);
-    assert!(bounds[0] <= 0. && bounds[1] >= 0.);
+    (graph, ends)
+}
+
+/// A mesh has more paths than can be compared. The bound has to hold all the same.
+#[test]
+fn very_many_paths_give_a_safe_bound() {
+    for (stages, width) in [(40, 2), (30, 30), (400, 5)] {
+        let (graph, ends) = mesh(stages, width);
+        let arrivals = graph.arrivals().unwrap();
+        let gap = arrivals.gap(ends[0], ends[1]);
+        let [a, b] = [0, 1].map(|k| arrivals.window(ends[k]).map(Time::into_base));
+        let bounds = gap.bounds.map(Time::into_base);
+        assert!(bounds[0] >= b[0] - a[1] && bounds[1] <= b[1] - a[0]);
+        assert!(bounds[0] <= b[0] - a[0] && bounds[1] >= b[1] - a[1]);
+    }
+}
+
+#[test]
+fn paths_that_meet_share_everything_before() {
+    let mut graph = DelayGraph::new();
+    let mut last = graph.point("start");
+    for stage in 0..200 {
+        let next = graph.point(&stage.to_string());
+        for name in ["a", "b"] {
+            graph.delay(name, last, next, [s(1.), s(2.)]).unwrap();
+        }
+        last = next;
+    }
+    let [a, b] = ["a", "b"].map(|name| graph.point(name));
+    graph.delay("to a", last, a, [s(1.), s(1.5)]).unwrap();
+    graph.delay("to b", last, b, [s(1.), s(1.)]).unwrap();
+    let gap = graph.arrivals().unwrap().gap(a, b);
+    assert_eq!(gap.bounds.map(Time::into_base), [-0.5, 0.]);
+    assert!(gap.exact);
+}
+
+#[test]
+fn a_long_chain_is_exact() {
+    let mut graph = DelayGraph::new();
+    let first = graph.point("first");
+    let mut last = first;
+    for k in 0..25_000 {
+        let next = graph.point(&k.to_string());
+        graph.delay("d", last, next, [s(1.), s(2.)]).unwrap();
+        last = next;
+    }
+    let gap = graph.arrivals().unwrap().gap(first, last);
+    assert_eq!(gap.bounds.map(Time::into_base), [25_000., 50_000.]);
+    assert!(gap.exact);
 }

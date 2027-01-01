@@ -284,10 +284,13 @@ impl Pag {
                 continue;
             }
             let plain = |g: &MixedGraph, x, y| [g.mark(x, y), g.mark(y, x)] == [Some(Circle); 2];
-            let path = self.uncovered(a, None, &plain, &|graph, path| {
-                let [.., d, last] = *path else { return false };
-                last == b && path.len() > 3 && !graph.adjacent(a, d) && !graph.adjacent(b, path[1])
-            });
+            let graph = &self.graph;
+            let path = graph
+                .neighbors(a)
+                .filter(|first| *first != b && !graph.adjacent(b, *first))
+                .find_map(|first| {
+                    self.uncovered([a, first], b, &plain, &|d| !graph.adjacent(a, d))
+                });
             if let Some(mut path) = path {
                 path.push(a);
                 for edge in path.windows(2) {
@@ -333,10 +336,10 @@ impl Pag {
             });
             // 9: a path that can only lead from a to c starts beside the edge.
             let ninth = || {
-                let ends = |graph: &MixedGraph, path: &[usize]| {
-                    path.len() > 3 && path.last() == Some(&c) && !graph.adjacent(path[1], c)
-                };
-                self.uncovered(a, None, &forward, &ends).is_some()
+                graph
+                    .neighbors(a)
+                    .filter(|first| *first != c && !graph.adjacent(*first, c))
+                    .any(|first| self.uncovered([a, first], c, &forward, &|_| true).is_some())
             };
             // 10: one of two ways out of a must be a way to a parent of c.
             let tenth = || {
@@ -345,11 +348,11 @@ impl Pag {
                 // For each first step the parents that it can lead to.
                 let ways: Vec<(usize, Vec<usize>)> = graph
                     .neighbors(a)
-                    .filter(|first| *first != c && forward(graph, a, *first))
+                    .filter(|first| *first != c)
                     .map(|first| {
                         let to = parents.iter().copied().filter(|parent| {
-                            let ends = |_: &MixedGraph, path: &[usize]| path.last() == Some(parent);
-                            self.uncovered(a, Some(first), &forward, &ends).is_some()
+                            let path = self.uncovered([a, first], *parent, &forward, &|_| true);
+                            path.is_some()
                         });
                         (first, to.collect())
                     })
@@ -368,31 +371,89 @@ impl Pag {
         changed
     }
 
-    /// A path from `start` on edges that `passes` allows and that `ends` accepts. No variable of
-    /// it has an edge between the two beside it.
+    /// A path that starts with two variables and leads to `end` on edges that `passes` allows, from
+    /// a variable that `last` allows. No variable of it has an edge between the two beside it.
     fn uncovered(
         &self,
-        start: usize,
-        first: Option<usize>,
+        [start, first]: [usize; 2],
+        end: usize,
         passes: &impl Fn(&MixedGraph, usize, usize) -> bool,
-        ends: &impl Fn(&MixedGraph, &[usize]) -> bool,
+        last: &impl Fn(usize) -> bool,
     ) -> Option<Vec<usize>> {
-        let graph = &self.graph;
-        let mut waiting: Vec<Vec<usize>> = vec![vec![start]];
+        let (graph, len) = (&self.graph, self.graph.len());
+        if !passes(graph, start, first) {
+            return None;
+        }
+        if first == end {
+            return last(start).then(|| vec![start, first]);
+        }
+        let follow = |[from, at]: [usize; 2]| {
+            graph.neighbors(at).filter(move |next| {
+                *next != start
+                    && *next != from
+                    && !graph.adjacent(from, *next)
+                    && passes(graph, at, *next)
+                    && (*next != end || last(at))
+            })
+        };
+        // Shortest way over pairs of neighbors. It can only pass a variable twice where no path
+        // is as short, which is rare.
+        let mut before: Vec<Option<usize>> = vec![None; len * len];
+        let mut waiting = std::collections::VecDeque::from([[start, first]]);
+        before[start * len + first] = Some(start);
+        let mut pairs = Vec::new();
+        let mut found = None;
+        while let Some(pair) = waiting.pop_front() {
+            pairs.push(pair);
+            if pair[1] == end {
+                found = found.or(Some(pair));
+                continue;
+            }
+            for next in follow(pair) {
+                let known = &mut before[pair[1] * len + next];
+                if known.is_none() {
+                    *known = Some(pair[0]);
+                    waiting.push_back([pair[1], next]);
+                }
+            }
+        }
+        let [mut from, at] = found?;
+        let mut path = vec![at];
+        let mut node = at;
+        while node != first || from != start {
+            path.push(from);
+            let earlier = before[from * len + node]?;
+            (from, node) = (earlier, from);
+        }
+        path.push(start);
+        path.reverse();
+        if (1..path.len()).all(|k| !path[..k].contains(&path[k])) {
+            return Some(path);
+        }
+        // Go through all paths, over pairs from which the end can be reached.
+        let mut useful = vec![false; len * len];
+        let mut grows = true;
+        while grows {
+            grows = false;
+            for pair in pairs.iter().rev() {
+                let place = pair[0] * len + pair[1];
+                if !useful[place]
+                    && (pair[1] == end || follow(*pair).any(|next| useful[pair[1] * len + next]))
+                {
+                    useful[place] = true;
+                    grows = true;
+                }
+            }
+        }
+        let mut waiting = vec![vec![start, first]];
         while let Some(path) = waiting.pop() {
-            if path.len() > 1 && ends(graph, &path) {
+            let pair = [path[path.len() - 2], path[path.len() - 1]];
+            if pair[1] == end {
                 return Some(path);
             }
-            let last = path[path.len() - 1];
-            for next in graph.neighbors(last) {
-                let fits = match path.len() {
-                    1 => first.is_none_or(|first| first == next),
-                    n => !graph.adjacent(path[n - 2], next),
-                };
-                if fits && !path.contains(&next) && passes(graph, last, next) {
-                    let mut longer = path.clone();
-                    longer.push(next);
-                    waiting.push(longer);
+            for next in follow(pair) {
+                if useful[pair[1] * len + next] && !path.contains(&next) {
+                    waiting.push(path.iter().copied().chain([next]).collect());
                 }
             }
         }

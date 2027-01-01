@@ -7,6 +7,9 @@ use std::fmt;
 ///
 /// The test of Fisher holds for variables with a joint normal distribution. Dependence that is
 /// not linear can go unseen, for example that of a loss on a dead time near its best value.
+///
+/// Two variables count as independent where the samples cannot tell: if the condition fixes one of
+/// them, or if it has as many variables as there are samples, less three.
 #[derive(Clone, Debug)]
 pub struct Observations {
     len: usize,
@@ -64,16 +67,18 @@ impl Observations {
             return Err(ObservationsError::Threshold);
         }
         let scaled = |(at, values): (usize, &Vec<f64>)| {
-            let mean = values.iter().sum::<f64>() / samples as f64;
-            let norm = values.iter().fold(0_f64, |sum, x| sum.hypot(x - mean));
-            // A spread of a few roundings is no change.
+            // In units of the largest value, so that no sum overflows.
             let size = values.iter().fold(0_f64, |most, x| most.max(x.abs()));
-            let changes =
-                norm.is_finite() && norm > 8. * f64::EPSILON * size * (samples as f64).sqrt();
+            let mean = values.iter().map(|x| x / size).sum::<f64>() / samples as f64;
+            let norm = values
+                .iter()
+                .fold(0_f64, |sum, x| sum.hypot(x / size - mean));
+            // A spread of a few roundings is no change.
+            let changes = norm.is_finite() && norm > 8. * f64::EPSILON * (samples as f64).sqrt();
             let unit = || {
                 values
                     .iter()
-                    .map(|x| (x - mean) / norm)
+                    .map(|x| (x / size - mean) / norm)
                     .collect::<Vec<f64>>()
             };
             changes.then(unit).ok_or(ObservationsError::Constant(at))
@@ -112,7 +117,7 @@ impl Observations {
     #[must_use]
     pub fn partial(&self, a: usize, b: usize, given: &[usize]) -> Option<f64> {
         /// Share of the variance below which a variable counts as fixed by others.
-        const FIXED: f64 = 1e-10;
+        const FIXED: f64 = 1e-13;
         // Eliminate the given variables from the matrix of all correlations.
         let places: Vec<usize> = given.iter().copied().chain([a, b]).collect();
         let n = places.len();

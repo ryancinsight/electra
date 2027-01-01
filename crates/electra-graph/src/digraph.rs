@@ -33,16 +33,14 @@ impl Digraph {
         self.len() - 1
     }
 
-    /// Add an edge. An edge that is there already is kept once.
+    /// Add an edge. Adding it twice changes nothing but [`successors`](Self::successors).
     ///
     /// # Panics
     ///
     /// If one of the nodes is not in the graph.
     pub fn link(&mut self, from: usize, to: usize) {
         assert!(to < self.len(), "node {to} is not in the graph");
-        if !self.successors[from].contains(&to) {
-            self.successors[from].push(to);
-        }
+        self.successors[from].push(to);
     }
 
     /// Nodes that the edges from `node` lead to.
@@ -124,17 +122,24 @@ impl Digraph {
 
     /// A loop inside a block.
     fn cycle(&self, block: &[usize]) -> Vec<usize> {
-        let mut walk = vec![block[0]];
+        // Places in the walk, for the nodes of the block alone.
+        let mut place = vec![None; self.len()];
+        block
+            .iter()
+            .for_each(|node| place[*node] = Some(usize::MAX));
+        let mut walk = Vec::new();
+        let mut node = block[0];
         loop {
-            let last = walk[walk.len() - 1];
-            // Every node of a block leads to another one of it.
-            let Some(&next) = self.successors[last].iter().find(|n| block.contains(n)) else {
-                return walk;
-            };
-            if let Some(start) = walk.iter().position(|n| *n == next) {
-                return walk.split_off(start);
+            match place[node] {
+                Some(usize::MAX) => place[node] = Some(walk.len()),
+                start => return walk.split_off(start.unwrap_or(0)),
             }
-            walk.push(next);
+            walk.push(node);
+            // Every node of a block leads to another one of it.
+            match self.successors[node].iter().find(|n| place[**n].is_some()) {
+                Some(next) => node = *next,
+                None => return walk,
+            }
         }
     }
 

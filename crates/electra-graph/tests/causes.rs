@@ -265,6 +265,39 @@ fn larger_graphs_agree_with_their_causes() {
     }
 }
 
+/// The cause is not lost where the marks cannot show it.
+#[test]
+fn causes_through_a_loop_are_known() {
+    let mut graph = CausalGraph::new();
+    let a = graph.variable("a", Role::Hidden);
+    let [b, c] = ["b", "c"].map(|name| graph.variable(name, Role::Seen));
+    for (from, to) in [(b, a), (a, b), (a, c)] {
+        graph.cause(from, to).unwrap();
+    }
+    assert!(graph.acts_on(b, c) && !graph.acts_on(c, b) && !graph.acts_on(b, b));
+    assert!(graph.project().adjacent(0, 1));
+    assert_eq!(
+        discover(2, &graph, None).graph.mark(1, 0),
+        Some(Mark::Circle)
+    );
+}
+
+/// Chain in which each variable depends on the three before it, which has very many paths.
+#[test]
+fn many_paths_do_not_stop_the_discovery() {
+    struct Chain;
+    impl Independence for Chain {
+        fn independent(&self, a: usize, b: usize, given: &[usize]) -> bool {
+            let (low, high) = (a.min(b), a.max(b));
+            high - low > 3 && (1..=3).all(|k| given.contains(&(high - k)))
+        }
+    }
+    let found = discover(60, &Chain, Some(3)).graph;
+    assert!(
+        (0..60).all(|a| (0..60).all(|b| found.adjacent(a, b) == (a != b && a.abs_diff(b) < 4)))
+    );
+}
+
 /// Normal numbers, from the sum of two squares.
 fn normal(coin: &mut Coin) -> f64 {
     let [u, v] = [0; 2].map(|_| (coin.below(1 << 30) as f64 + 0.5) / f64::from(1 << 30));

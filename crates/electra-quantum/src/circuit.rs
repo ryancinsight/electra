@@ -55,9 +55,9 @@ impl GateCircuit {
     ///
     /// # Errors
     ///
-    /// [`QuantumError::Size`] for no qubits.
+    /// [`QuantumError::Size`] for no qubits or more than a million.
     pub fn new(qubits: usize) -> Result<Self, QuantumError> {
-        if qubits == 0 {
+        if qubits == 0 || qubits > 1_000_000 {
             return Err(QuantumError::Size(qubits));
         }
         Ok(Self {

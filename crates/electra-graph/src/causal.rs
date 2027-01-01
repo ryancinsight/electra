@@ -94,6 +94,12 @@ impl CausalGraph {
         Ok(())
     }
 
+    /// Whether a variable is a cause of another one, directly or through others.
+    #[must_use]
+    pub fn acts_on(&self, from: Variable, to: Variable) -> bool {
+        from != to && self.causes.ancestors([to.0])[from.0]
+    }
+
     /// Names of the seen variables, in the order of the graphs made from this one.
     pub fn seen(&self) -> impl Iterator<Item = &str> {
         self.with(Role::Seen).map(|at| &*self.names[at])
@@ -140,9 +146,12 @@ impl CausalGraph {
 
     /// The maximal ancestral graph of the seen variables.
     ///
-    /// Two variables have an edge if nothing seen makes them independent. The marks tell which of
-    /// them is a cause of the other. The variables of a loop have edges with two arrows, like
-    /// variables with a hidden cause.
+    /// Two variables have an edge if nothing seen makes them independent. Without loops the marks
+    /// tell which of them is a cause of the other.
+    ///
+    /// With loops the graph still has the independences of the causes, but an arrow no longer rules
+    /// out a cause: the variables of a loop have edges with two arrows, and so can a variable of a
+    /// loop and one that the loop acts on. Use [`acts_on`](Self::acts_on) for the causes.
     #[must_use]
     pub fn project(&self) -> MixedGraph {
         let graph = self.opened();

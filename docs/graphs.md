@@ -12,7 +12,7 @@ A `DelayGraph` holds events and the shortest and longest delay between them. An 
 
 `Arrivals::window` gives the earliest and latest time of an event and `Arrivals::critical` the chain of delays behind the latest one. `Arrivals::gap` gives the time between two events, for a dead time, an overlap or the skew of two channels. Taking the latest time of one event and the earliest of the other is too strict if both follow the same buffer: this buffer cannot be slow and fast at once. The gap is therefore computed with one value for each delay.
 
-For a path to the later event, the worst case has the delays on it at their largest values and all others at their smallest. A longer delay on the path moves the earlier event by no more than the later one. The solver takes the paths from the longest on and stops when the rest cannot give more. If 20,000 parts of paths are not enough, the result is a bound that is safe, and `exact` is false.
+For a path to the later event, the worst case has the delays on it at their largest values and all others at their smallest. A longer delay on the path moves the earlier event by no more than the later one. The solver takes the paths from the longest on and stops when the rest cannot give more, or when it reaches a bound that it computes first. This bound replaces the later of the two events by those before it, pair by pair, so that paths that meet share everything before. If the work limit is reached, the result is the bound, which is safe but can be wider than needed, and `exact` is false. This happens in meshes, where each event waits for many others. Above 400,000 pairs of events the bound is the latest time of one event less the earliest of the other.
 
 Limits: the delays are bounds from data sheets, measurements or simulation, which the caller gives. An event cannot happen on the first of several inputs. Delays have no distribution. Crosstalk, ringing and supply droop are in the circuit and not in this graph; simulate them and put the range of the result into the delays.
 
@@ -22,17 +22,17 @@ Evidence: for 400 random graphs the windows and the gaps of all pairs equal the 
 
 | Graph | Here | Meaning |
 | --- | --- | --- |
-| Directed acyclic graph (DAG) | `CausalGraph` | what acts on what, also hidden variables (`Role::Hidden`) and choices of the data (`Role::Selected`) |
+| Directed acyclic graph (DAG) | `CausalGraph` | what acts on what (`acts_on`), also hidden variables (`Role::Hidden`) and choices of the data (`Role::Selected`) |
 | Maximal ancestral graph (MAG) | `CausalGraph::project` | the same for the seen variables alone: `a -> b` for a cause, `a <-> b` for a hidden common cause |
 | Partial ancestral graph (PAG) | `discover` | what all such graphs with the same independences share, with a circle where they differ |
 
-`CausalGraph` may have loops, as circuits with feedback do. Each variable of a loop then gets the causes of the whole loop and a hidden cause in common (σ-separation). The variables of a loop therefore have edges with two arrows: independences cannot tell the direction within it.
+`CausalGraph` may have loops, as circuits with feedback do. Each variable of a loop then gets the causes of the whole loop and a hidden cause in common (σ-separation). The separations stay right, but an arrow of the ancestral graph then no longer rules out a cause, neither within the loop nor from it to what it acts on. `acts_on` gives the causes themselves.
 
 `discover` takes its independences from an `Independence`. `Observations` tests samples of measurements or of a Monte Carlo study by partial correlation. A `CausalGraph` is an `Independence` too, which shows what perfect data could tell.
 
 Use it for data whose causes are not known, such as delays of many channels that drift together. In a simulation the connections are known: change one part and solve again, or use the sensitivities and studies of `electra-circuit`.
 
-Limits: partial correlation sees linear dependence between normal variables. Quantities that fix each other exactly, such as two voltages of a divider, break the method, and one of them has to be left out. The number of tests can grow exponentially with the number of variables. Use `most` to limit the conditions.
+Limits: partial correlation sees linear dependence between normal variables. Quantities that fix each other exactly, such as two voltages of a divider, break the method, and one of them has to be left out. The number of tests can grow exponentially with the number of variables. Use `most` to limit the conditions. Samples that cannot tell, because the condition fixes a variable or has too many variables, count as independent.
 
 Evidence:
 

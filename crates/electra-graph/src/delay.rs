@@ -1,7 +1,7 @@
 //! Earliest and latest times of events that wait for each other.
 use crate::Digraph;
 use aequitas::systems::si::quantities::Time;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 
 /// Event in a [`DelayGraph`], such as the edge of a clock, of a gate or of an output node.
@@ -51,7 +51,7 @@ struct Delay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DelayError {
-    /// The bounds of this delay are not finite or not in order.
+    /// The bounds of this delay are not in order, or larger than 1e200 s.
     Bounds(String),
     /// These events wait for each other.
     Loop(Vec<String>),
@@ -63,7 +63,7 @@ impl fmt::Display for DelayError {
             Self::Bounds(name) => {
                 write!(
                     f,
-                    "the bounds of delay '{name}' must be finite and in order"
+                    "the bounds of delay '{name}' must be in order and below 1e200 s"
                 )
             }
             Self::Loop(points) => write!(f, "events wait for each other: {}", points.join(" -> ")),
@@ -97,7 +97,7 @@ impl DelayGraph {
     ///
     /// # Errors
     ///
-    /// [`DelayError::Bounds`] if the bounds are not finite or not in order.
+    /// [`DelayError::Bounds`] if the bounds are not in order or larger than 1e200 s.
     pub fn delay(
         &mut self,
         name: &str,
@@ -106,7 +106,7 @@ impl DelayGraph {
         bounds: [Time; 2],
     ) -> Result<(), DelayError> {
         let bounds = bounds.map(Time::into_base);
-        if !(bounds[0] <= bounds[1] && bounds.iter().all(|b| b.is_finite())) {
+        if !(bounds[0] <= bounds[1] && bounds.iter().all(|b| b.abs() <= 1e200)) {
             return Err(DelayError::Bounds(name.into()));
         }
         self.into[to.0].push(self.delays.len());
@@ -165,7 +165,7 @@ pub struct Gap {
     /// Shortest and longest time. It is negative where the order of the events can be reversed.
     pub bounds: [Time; 2],
     /// Whether delays within their bounds reach both ends. Otherwise the bounds are safe but
-    /// wider than needed, because very many paths had to be compared.
+    /// possibly wider than needed, because too many paths had to be compared.
     pub exact: bool,
 }
 
@@ -211,8 +211,15 @@ struct Tail {
     bound: f64,
     length: f64,
     node: usize,
-    /// Delays from the end backwards.
-    delays: Vec<usize>,
+    /// Last step of this part among all steps.
+    step: Option<usize>,
+}
+
+/// Delay of a path and the step after it, toward its end.
+#[derive(Clone, Copy)]
+struct Step {
+    delay: usize,
+    next: Option<usize>,
 }
 
 impl PartialEq for Tail {
@@ -325,47 +332,162 @@ impl Arrivals<'_> {
     /// `late`, and one beside it moves only `early`. Paths are taken from the longest on, until
     /// the rest cannot give more.
     fn largest(&self, late: usize, early: usize) -> (f64, bool) {
-        /// Parts of paths to look at before the bound of the rest is taken instead.
-        const PARTS: usize = 20_000;
+        /// Delays to look at before the bound of the rest is taken instead.
+        const WORK: usize = 20_000_000;
+        /// Memory of a part of a path in that measure.
+        const PART: usize = 16;
         if late == early {
             return (0., true);
         }
         let [earliest, latest] = &self.windows;
+        let bound = self.bound(late, early);
+        // Sums in another order differ by roundings.
+        let size = latest[late]
+            .abs()
+            .max(earliest[early].abs())
+            .max(bound.abs());
+        let reached = bound - 64. * f64::EPSILON * size;
+        // Only what comes before `early` counts for its time.
+        let before = self.before(early);
+        let cost: usize = before
+            .iter()
+            .map(|node| 1 + self.graph.into[*node].len())
+            .sum();
+        let mut times = vec![0.; self.order.len()];
+        let mut on_path = vec![false; self.graph.delays.len()];
+        let mut steps: Vec<Step> = Vec::new();
         let mut best = f64::NEG_INFINITY;
         let mut parts = BinaryHeap::from([Tail {
             bound: latest[late],
             length: 0.,
             node: late,
-            delays: Vec::new(),
+            step: None,
         }]);
-        for _ in 0..PARTS {
-            let Some(tail) = parts.pop() else {
-                return (best, true);
-            };
+        let mut work = 0;
+        while let Some(tail) = parts.pop() {
             if tail.bound - earliest[early] <= best {
                 return (best, true);
             }
             let into = &self.graph.into[tail.node];
+            work += 1 + PART * into.len();
             if into.is_empty() {
-                let mut on_path = vec![false; self.graph.delays.len()];
-                tail.delays.iter().for_each(|d| on_path[*d] = true);
-                let times = self.longest(|d| self.graph.delays[d].bounds[usize::from(on_path[d])]);
+                let path = || {
+                    std::iter::successors(tail.step, |at| steps[*at].next).map(|at| steps[at].delay)
+                };
+                path().for_each(|d| on_path[d] = true);
+                for &node in &before {
+                    let sums = self.graph.into[node].iter().map(|d| {
+                        let delay = &self.graph.delays[*d];
+                        times[delay.from] + delay.bounds[usize::from(on_path[*d])]
+                    });
+                    times[node] = sums.reduce(f64::max).unwrap_or(0.);
+                }
+                path().for_each(|d| {
+                    on_path[d] = false;
+                    work += 1;
+                });
+                work += cost;
                 best = best.max(tail.length - times[early]);
+                if best >= reached {
+                    return (best.max(bound), true);
+                }
+            }
+            if work > WORK {
+                return (bound.min(tail.bound - earliest[early]).max(best), false);
             }
             for &d in into {
                 let delay = &self.graph.delays[d];
                 let length = tail.length + delay.bounds[1];
-                let mut delays = tail.delays.clone();
-                delays.push(d);
+                steps.push(Step {
+                    delay: d,
+                    next: tail.step,
+                });
                 parts.push(Tail {
                     bound: length + latest[delay.from],
                     length,
                     node: delay.from,
-                    delays,
+                    step: Some(steps.len() - 1),
                 });
             }
         }
-        let rest = parts.peek().map_or(f64::NEG_INFINITY, |tail| tail.bound);
-        (best.max(rest - earliest[early]), false)
+        (best, true)
+    }
+
+    /// The event and all events before it, in order.
+    fn before(&self, point: usize) -> Vec<usize> {
+        let mut found = vec![false; self.order.len()];
+        found[point] = true;
+        for &node in self.order.iter().rev() {
+            if found[node] {
+                let into = self.graph.into[node].iter();
+                into.for_each(|d| found[self.graph.delays[*d].from] = true);
+            }
+        }
+        self.order
+            .iter()
+            .copied()
+            .filter(|node| found[*node])
+            .collect()
+    }
+
+    /// Safe bound of the largest time by which `late` can follow `early`.
+    ///
+    /// The later one of two events in the order is replaced by the events before it. Its own
+    /// delays move nothing else, so that the largest time for `late` is exact, and for `early` the
+    /// smallest of the results is a bound. Paths that meet at an event share everything before it.
+    fn bound(&self, late: usize, early: usize) -> f64 {
+        /// Pairs of events to look at.
+        const PAIRS: usize = 400_000;
+        let [earliest, latest] = &self.windows;
+        let apart = |[a, b]: [usize; 2]| latest[a] - earliest[b];
+        let mut place = vec![0; self.order.len()];
+        for (at, node) in self.order.iter().enumerate() {
+            place[*node] = at;
+        }
+        // The pairs that take the place of a pair, with the delay between.
+        let next = |[a, b]: [usize; 2]| {
+            let first = place[a] > place[b];
+            let into = &self.graph.into[if first { a } else { b }];
+            into.iter().map(move |d| {
+                let delay = &self.graph.delays[*d];
+                if first {
+                    ([delay.from, b], delay.bounds[1])
+                } else {
+                    ([a, delay.from], -delay.bounds[0])
+                }
+            })
+        };
+        let ends = |[a, b]: [usize; 2]| {
+            a == b || self.graph.into[a].is_empty() || self.graph.into[b].is_empty()
+        };
+        let mut values: HashMap<[usize; 2], f64> = HashMap::new();
+        let (mut pairs, mut waiting) = (Vec::new(), vec![[late, early]]);
+        let mut looked = 0;
+        while let Some(pair) = waiting.pop() {
+            if values.insert(pair, apart(pair)).is_some() {
+                continue;
+            }
+            if !ends(pair) {
+                pairs.push(pair);
+                waiting.extend(next(pair).map(|n| n.0));
+            } else if pair[0] == pair[1] {
+                values.insert(pair, 0.);
+            }
+            looked += 1;
+            if looked + waiting.len() > PAIRS {
+                return apart([late, early]);
+            }
+        }
+        pairs.sort_unstable_by_key(|[a, b]| place[*a].max(place[*b]));
+        for pair in pairs {
+            let results = next(pair).map(|(n, delay)| values[&n] + delay);
+            let value = if place[pair[0]] > place[pair[1]] {
+                results.fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                results.fold(f64::INFINITY, f64::min)
+            };
+            values.insert(pair, value.min(apart(pair)));
+        }
+        values[&[late, early]]
     }
 }

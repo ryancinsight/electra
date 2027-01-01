@@ -15,7 +15,8 @@ pub enum Mark {
 /// Graph of variables with at most one edge between two of them and a [`Mark`] at each end.
 ///
 /// `a -> b` (tail at `a`, arrow at `b`) says that `a` causes `b`, and `a <-> b` that neither
-/// causes the other, so that a hidden variable acts on both.
+/// causes the other, so that a hidden variable acts on both. For graphs of causes with loops see
+/// [`CausalGraph::project`](crate::CausalGraph::project).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MixedGraph {
     len: usize,
