@@ -213,6 +213,7 @@ fn loops_of_inductors_start_as_in_linear_decks() {
 
 #[test]
 fn a_switch_without_its_model_says_so() {
-    let error = parse_nonlinear("* s\nV1 b 0 1\nV2 c 0 1\nS1 b 0 c 0 mm\n.end").unwrap_err();
+    let deck = parse_nonlinear("* s\nV1 b 0 1\nV2 c 0 1\nS1 b 0 c 0 mm\n.end");
+    let error = deck.err().unwrap();
     assert!(error.to_string().contains("unknown model mm"), "{error}");
 }
