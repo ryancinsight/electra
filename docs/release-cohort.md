@@ -4,7 +4,7 @@
 
 | Package | Indexed → candidate | Compatibility |
 | --- | --- | --- |
-| Circuit | 0.19.0 → 0.20.0 | The Transient struct becomes an alias of TransientRun with owned samples. Readings replaces tuple vectors and exhaustive StudyError matches need another arm. Packed output, controller support, the additive BSIM-CMG model and nonlinear analyses share the same version. |
+| Circuit | 0.19.0 → 0.20.0 | The Transient struct becomes an alias of TransientRun with owned samples. Readings replaces tuple vectors and exhaustive StudyError matches need another arm. Modal output and element acceleration literals require the per-mode and summed velocity fields. Packed output, controller support, the additive BSIM-CMG model and nonlinear analyses share the same version. |
 | Board | 0.13.1 → 0.13.2 | Antenna audit and KiCad net numbering corrections preserve signatures. |
 | Review | 0.4.0 → 0.5.0 | Public arguments include NonlinearCircuit and switching types. The new dependency must agree with callers on their Rust type identity. |
 

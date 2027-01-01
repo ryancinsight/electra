@@ -1,5 +1,9 @@
 # Electra qualification · 2027-01-01
 
+## Radiation response
+
+After #581 at 889c81a, four of seven public [radiation cases](crates/electra-circuit/tests/radiation_response.rs) failed. At ζ = 10⁸ and h = 1 ns the unit ramp returned zero damper force instead of 4.6826882695 × 10⁻¹⁰ N. The [impulse moments](crates/electra-circuit/src/piezo/modal/propagation.rs) avoid cancellation and preserve the actual damping ratio near critical damping. Standalone loads now commit on strictly increasing times, including adjacent representable instants. The 32-step power check compares endpoint energy rates against drive power less mechanical and radiation losses at eight steps per period. It does not assume continuously viscous loading between endpoints.
+
 ## Level 72 release review
 
 Main advanced to 158a720 during #538 qualification. At 30bf2d8 the original seven BSIM-CMG tests pass and six new [contract tests](crates/electra-circuit/tests/bsimcmg_contract.rs) fail. With leakage disabled, M=4 produces 16 times the unit current. A model named OFF changes a four-pin drain voltage from 1.19222 V to 0.20364 V. A conflicting named LEVEL silently changes the model. The clamped lead stamps a derivative despite constant current. Invalid checked noise becomes silence.
@@ -10,7 +14,7 @@ With constant mobility, zero DIBL and negligible velocity saturation, DC current
 
 The local merge of 98396fb and cb848ad (tree 0a7b2f6) passes 1,533 release tests and 41 standalone consumer cases with the three staged packages. All 12 locked archives rebuild byte for byte. The 52-point PSP103 replay reaches a maximum relative output conductance error of 9.70 × 10⁻⁶ rounded up. Independent checks of the solver changes compare all nine transient fixtures with the previous owned and packed implementations. Trace bits, residuals and iteration counts agree.
 
-Forced patch checks with cargo-semver-checks 0.51.0 against 865e928 pass 229 checks each for Board and Review. Circuit passes 227 with two major findings (`Transient` and `StudyError`). Each package skips 31 checks. In automatic mode both 0.x compatibility transitions skip all 260 checks. Review exposes Circuit types and must follow Circuit across that transition. See [release decisions](docs/release-cohort.md) and [#538](https://github.com/ryancinsight/electra/issues/538) for publication status.
+Forced patch checks with cargo-semver-checks 0.51.0 against 865e928 pass 229 checks each for Board and Review. After #581 Circuit passes 226 with three major findings (`Transient`, `StudyError` and added fields on two public piezo readouts). Each package skips 31 checks. In automatic mode both 0.x compatibility transitions skip all 260 checks. Review exposes Circuit types and must follow Circuit across that transition. See [release decisions](docs/release-cohort.md) and [#538](https://github.com/ryancinsight/electra/issues/538) for publication status.
 
 ## Parameter evaluation and #559 review
 

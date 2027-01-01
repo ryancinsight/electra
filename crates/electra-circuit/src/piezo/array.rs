@@ -410,7 +410,7 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
         let n = self.elements.min(accelerations.len()).min(out_loads.len());
         // Support standalone callers that invoke `evaluate_loads` directly without `commit_step`:
         // auto-commit the previous step's trial state only when time strictly advances past it.
-        if self.has_uncommitted_trial && t > self.trial_time + 1e-18 {
+        if self.has_uncommitted_trial && t > self.trial_time {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
             self.committed_time = self.trial_time;
