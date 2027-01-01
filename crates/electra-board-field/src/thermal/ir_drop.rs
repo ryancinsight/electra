@@ -330,3 +330,62 @@ fn ir_drop_impl(
         max_drop: ElectricPotential::from_base(max_drop_v),
     })
 }
+
+#[cfg(test)]
+mod stackup_tests {
+    use super::*;
+    use electra_board::board::{LayerId, NetClassKind, Track, Via, ViaKind};
+    use electra_board::geom::Nm;
+    use electra_board::stackup::Stackup;
+
+    #[test]
+    fn stackup_via_length_and_layer_copper_change_drop() {
+        let spec = GridSpec {
+            nx: 20,
+            ny: 4,
+            nlayers: 4,
+            pitch: Nm(1_000_000),
+            origin: Point::new(Nm(0), Nm(0)),
+        };
+        let mut b = Board::new(spec);
+        let n = b.add_net("VDD", NetClassKind::Power);
+        let p = |x: i64| Point::new(Nm(x * 1_000_000), Nm(1_000_000));
+        for (layer, x0) in [(0u16, 0i64), (3, 5)] {
+            for k in 0..5 {
+                b.tracks.push(Track {
+                    start: p(x0 + k),
+                    end: p(x0 + k + 1),
+                    width: Nm(250_000),
+                    layer: LayerId(layer),
+                    net: n,
+                });
+            }
+        }
+        b.vias.push(Via {
+            pos: p(5),
+            drill: Nm(300_000),
+            diameter: Nm(600_000),
+            net: n,
+            from: LayerId(0),
+            to: LayerId(3),
+            kind: ViaKind::Through,
+            filled: false,
+        });
+        let cu = CopperWeight::from_oz_per_ft2(1.0);
+        let rho = electra_ac::conductor::ANNEALED_COPPER_RESISTIVITY;
+        let i = ElectricCurrent::from_base(1.0);
+        let base = ir_drop(&b, n, p(0), i, cu, rho, 20_000)
+            .unwrap()
+            .max_drop
+            .into_base();
+        let st = Stackup::standard_four_layer();
+        let with = ir_drop_with_stackup(&b, n, p(0), i, cu, rho, 20_000, &st)
+            .unwrap()
+            .max_drop
+            .into_base();
+        assert!(base > 0.0 && with > 0.0);
+        // Outer copper is 1 oz in both; the through via spans ~1.57 mm in the stackup versus
+        // 3 × 0.2 mm nominal, so the stackup drop is larger.
+        assert!(with > base, "with={with} base={base}");
+    }
+}
