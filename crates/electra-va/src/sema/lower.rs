@@ -59,6 +59,8 @@ struct VarSlot {
     bias: BiasClass,
     const_init_val: Option<ValueId>,
     written_in_eval: bool,
+    read_in_eval: bool,
+    static_const_zero: bool,
 }
 
 pub(crate) struct Lowerer<'a> {
@@ -279,6 +281,36 @@ impl<'a> Lowerer<'a> {
         self.val_bias_dep[id.0 as usize]
     }
 
+    fn op_is_bias_dep(&self, op: &Op) -> bool {
+        match op {
+            Op::ConstReal(_)
+            | Op::ConstInt(_)
+            | Op::ConstBool(_)
+            | Op::ParamReal(_)
+            | Op::ParamInt(_)
+            | Op::ParamGiven(_)
+            | Op::Temperature
+            | Op::Vt
+            | Op::Mfactor => false,
+            Op::NodeDiff { .. } | Op::BranchFlow(_) | Op::Abstime | Op::IsNoiseEval => true,
+            Op::VtAt(a)
+            | Op::IntToReal(a)
+            | Op::RealToInt(a)
+            | Op::ToBool(a)
+            | Op::BoolToInt(a)
+            | Op::BoolToReal(a)
+            | Op::UnaryReal(_, a)
+            | Op::UnaryInt(_, a)
+            | Op::BoolNot(a) => self.val_is_bias_dep(*a),
+            Op::BinaryReal(_, a, b)
+            | Op::BinaryInt(_, a, b)
+            | Op::CmpReal(_, a, b)
+            | Op::CmpInt(_, a, b) => self.val_is_bias_dep(*a) || self.val_is_bias_dep(*b),
+            Op::LoadLocal(_) => true,
+            _ => false,
+        }
+    }
+
     fn emit_val(
         &mut self,
         ty: ValueType,
@@ -287,14 +319,8 @@ impl<'a> Lowerer<'a> {
         span: Span,
         branch_dep: Option<[usize; 2]>,
     ) -> ValueId {
-        self.emit_val_with_dep(
-            ty,
-            bias,
-            bias == BiasClass::Bias || self.cf_bias_depth > 0,
-            op,
-            span,
-            branch_dep,
-        )
+        let dep = self.op_is_bias_dep(&op);
+        self.emit_val_with_dep(ty, bias, dep, op, span, branch_dep)
     }
 
     fn emit_val_with_dep(
@@ -332,8 +358,7 @@ impl<'a> Lowerer<'a> {
             bank_index,
         });
         self.single_branch_dep.push(branch_dep);
-        self.val_bias_dep
-            .push(semantically_bias_dep || self.cf_bias_depth > 0);
+        self.val_bias_dep.push(semantically_bias_dep);
         let inst = Inst {
             dst: Some(id),
             op,
@@ -512,6 +537,8 @@ impl<'a> Lowerer<'a> {
                 bias: BiasClass::Init,
                 const_init_val: None,
                 written_in_eval: false,
+                read_in_eval: false,
+                static_const_zero: self.cf_depth == 0 && ty == ValueType::Real,
             };
             if let Some(init_expr) = &item.init {
                 let av = self.lower_expr(init_expr)?;
@@ -537,8 +564,10 @@ impl<'a> Lowerer<'a> {
                     ValueType::Bool => unreachable!(),
                 };
                 let v_bias = self.val_bias(val);
+                let v_is_bias_dep = self.val_is_bias_dep(val);
                 let to_init = self.cf_depth == 0 && v_bias == BiasClass::Init && av.ddt.is_none();
                 self.emit_effect(to_init, Op::StoreLocal { local, value: val }, item.span);
+                slot.static_const_zero = ty == ValueType::Real && self.is_const_zero(val);
                 if let Some(q) = av.ddt {
                     let ql = self.alloc_local(format!("{}$ddt", item.name), ValueType::Real);
                     self.emit_effect(
@@ -557,7 +586,11 @@ impl<'a> Lowerer<'a> {
                     slot.const_init_val = Some(val);
                     slot.bias = BiasClass::Init;
                 } else {
-                    slot.bias = BiasClass::Bias;
+                    slot.bias = if self.cf_bias_depth > 0 || v_is_bias_dep {
+                        BiasClass::Bias
+                    } else {
+                        BiasClass::Init
+                    };
                     slot.written_in_eval = true;
                 }
             }
@@ -676,7 +709,7 @@ impl<'a> Lowerer<'a> {
             | AssignOp::SubAssign
             | AssignOp::MulAssign
             | AssignOp::DivAssign => {
-                let lhs = self.read_var_affine(&var_before, span);
+                let lhs = self.read_var_affine(scope_idx, target, &var_before, span);
                 let bop = match op {
                     AssignOp::AddAssign => BinaryOp::Add,
                     AssignOp::SubAssign => BinaryOp::Sub,
@@ -706,6 +739,7 @@ impl<'a> Lowerer<'a> {
         let val_bias = self.val_bias(val);
         let to_init = self.cf_depth == 0
             && !var_before.written_in_eval
+            && !var_before.read_in_eval
             && val_bias == BiasClass::Init
             && combined.ddt.is_none()
             && var_before.q_slot.is_none();
@@ -754,11 +788,13 @@ impl<'a> Lowerer<'a> {
         };
 
         let val_is_bias = self.val_is_bias_dep(val);
+        let val_is_zero = var_before.ty == ValueType::Real && self.is_const_zero(val);
         let var_mut = self.scopes[scope_idx]
             .get_mut(target)
             .expect("variable exists in scope");
         var_mut.q_slot = new_q_slot;
         var_mut.has_ddt = has_ddt;
+        var_mut.static_const_zero = val_is_zero;
         if to_init {
             var_mut.bias = BiasClass::Init;
             var_mut.const_init_val = Some(val);
@@ -940,18 +976,40 @@ impl<'a> Lowerer<'a> {
             ));
         }
         let cond_bool = self.ensure_bool(cond_av.val, cond.span)?;
-        let cond_is_bias = self.val_bias(cond_bool) == BiasClass::Bias;
+        let cond_is_bias = self.val_is_bias_dep(cond_bool);
 
         // Pre-clear const_init_val and mark written_in_eval for variables assigned inside arms.
         let mut mutated = HashSet::new();
         collect_assigned_vars(then_branch, &mut mutated);
+        let mut ddt_stmts: Vec<&Stmt> = vec![then_branch];
         if let Some(eb) = else_branch {
             collect_assigned_vars(eb, &mut mutated);
+            ddt_stmts.push(eb);
         }
+        let ddt_vars = self.collect_ddt_vars(&ddt_stmts);
+        let mut need_q_slots = Vec::new();
         for name in &mutated {
             if let Some(slot) = self.lookup_var_mut(name) {
                 slot.const_init_val = None;
                 slot.written_in_eval = true;
+                if slot.ty == ValueType::Real && ddt_vars.contains(name) && slot.q_slot.is_none() {
+                    need_q_slots.push(name.clone());
+                }
+            }
+        }
+        for vname in need_q_slots {
+            let ql = self.alloc_local(format!("{vname}$ddt"), ValueType::Real);
+            let z = self.const_real(0.0, span);
+            self.emit_effect(
+                false,
+                Op::StoreLocal {
+                    local: ql,
+                    value: z,
+                },
+                span,
+            );
+            if let Some(slot) = self.lookup_var_mut(&vname) {
+                slot.q_slot = Some(ql);
             }
         }
 
@@ -1000,24 +1058,40 @@ impl<'a> Lowerer<'a> {
     fn lower_while(&mut self, cond: &Expr, body: &Stmt, span: Span) -> Result<()> {
         let mut mutated = HashSet::new();
         collect_assigned_vars(body, &mut mutated);
-        let ddt_mutated = stmt_contains_ddt(body);
+        let ddt_vars = self.collect_ddt_vars(&[body]);
+        let mut need_q_slots = Vec::new();
         for name in &mutated {
-            let mut need_q_slot = None;
             if let Some(slot) = self.lookup_var_mut(name) {
                 slot.const_init_val = None;
                 slot.written_in_eval = true;
                 slot.bias = BiasClass::Bias;
-                if ddt_mutated && slot.ty == ValueType::Real && slot.q_slot.is_none() {
-                    need_q_slot = Some(name.clone());
-                }
-            }
-            if let Some(vname) = need_q_slot {
-                let ql = self.alloc_local(format!("{vname}$ddt"), ValueType::Real);
-                if let Some(slot) = self.lookup_var_mut(&vname) {
-                    slot.q_slot = Some(ql);
+                slot.static_const_zero = false;
+                if slot.ty == ValueType::Real && ddt_vars.contains(name) {
+                    if slot.q_slot.is_none() {
+                        need_q_slots.push(name.clone());
+                    }
+                    slot.has_ddt = true;
                 }
             }
         }
+        for vname in need_q_slots {
+            let ql = self.alloc_local(format!("{vname}$ddt"), ValueType::Real);
+            let z = self.const_real(0.0, span);
+            self.emit_effect(
+                false,
+                Op::StoreLocal {
+                    local: ql,
+                    value: z,
+                },
+                span,
+            );
+            if let Some(slot) = self.lookup_var_mut(&vname) {
+                slot.q_slot = Some(ql);
+                slot.has_ddt = true;
+            }
+        }
+
+        let saved_entry = self.snapshot_var_states();
 
         let begin_idx = self.emit_effect(
             false,
@@ -1055,6 +1129,7 @@ impl<'a> Lowerer<'a> {
         );
 
         self.lower_stmt(body)?;
+        let post_body = self.snapshot_var_states();
         self.emit_effect(
             false,
             Op::LoopEnd {
@@ -1064,6 +1139,7 @@ impl<'a> Lowerer<'a> {
         );
         let exit_target = self.eval_insts.len() as u32;
         self.patch_jump(brk_idx, exit_target);
+        self.merge_var_states(&post_body, &saved_entry);
 
         self.cf_bias_depth -= 1;
         self.cf_depth -= 1;
@@ -1084,27 +1160,45 @@ impl<'a> Lowerer<'a> {
 
         let mut mutated = HashSet::new();
         collect_assigned_vars(body, &mut mutated);
+        let mut ddt_stmts: Vec<&Stmt> = vec![body];
         if let Some(s) = step {
             collect_assigned_vars(s, &mut mutated);
+            ddt_stmts.push(s);
         }
-        let ddt_mutated = stmt_contains_ddt(body) || step.is_some_and(stmt_contains_ddt);
+        let ddt_vars = self.collect_ddt_vars(&ddt_stmts);
+        let mut need_q_slots = Vec::new();
         for name in &mutated {
-            let mut need_q_slot = None;
             if let Some(slot) = self.lookup_var_mut(name) {
                 slot.const_init_val = None;
                 slot.written_in_eval = true;
                 slot.bias = BiasClass::Bias;
-                if ddt_mutated && slot.ty == ValueType::Real && slot.q_slot.is_none() {
-                    need_q_slot = Some(name.clone());
-                }
-            }
-            if let Some(vname) = need_q_slot {
-                let ql = self.alloc_local(format!("{vname}$ddt"), ValueType::Real);
-                if let Some(slot) = self.lookup_var_mut(&vname) {
-                    slot.q_slot = Some(ql);
+                slot.static_const_zero = false;
+                if slot.ty == ValueType::Real && ddt_vars.contains(name) {
+                    if slot.q_slot.is_none() {
+                        need_q_slots.push(name.clone());
+                    }
+                    slot.has_ddt = true;
                 }
             }
         }
+        for vname in need_q_slots {
+            let ql = self.alloc_local(format!("{vname}$ddt"), ValueType::Real);
+            let z = self.const_real(0.0, span);
+            self.emit_effect(
+                false,
+                Op::StoreLocal {
+                    local: ql,
+                    value: z,
+                },
+                span,
+            );
+            if let Some(slot) = self.lookup_var_mut(&vname) {
+                slot.q_slot = Some(ql);
+                slot.has_ddt = true;
+            }
+        }
+
+        let saved_entry = self.snapshot_var_states();
 
         let begin_idx = self.emit_effect(
             false,
@@ -1149,6 +1243,7 @@ impl<'a> Lowerer<'a> {
         if let Some(s) = step {
             self.lower_stmt(s)?;
         }
+        let post_body = self.snapshot_var_states();
         self.emit_effect(
             false,
             Op::LoopEnd {
@@ -1160,6 +1255,7 @@ impl<'a> Lowerer<'a> {
             let exit_target = self.eval_insts.len() as u32;
             self.patch_jump(bi, exit_target);
         }
+        self.merge_var_states(&post_body, &saved_entry);
 
         self.cf_bias_depth -= 1;
         self.cf_depth -= 1;
@@ -1182,19 +1278,43 @@ impl<'a> Lowerer<'a> {
             ));
         }
         let scrut_val = scrut_av.val;
-        let scrut_is_bias = self.val_bias(scrut_val) == BiasClass::Bias;
+        let scrut_is_bias = self.val_is_bias_dep(scrut_val);
 
         let mut mutated = HashSet::new();
+        let mut ddt_stmts: Vec<&Stmt> =
+            Vec::with_capacity(arms.len() + usize::from(default.is_some()));
         for (_, body) in arms {
             collect_assigned_vars(body, &mut mutated);
+            ddt_stmts.push(body);
         }
         if let Some(d) = default {
             collect_assigned_vars(d, &mut mutated);
+            ddt_stmts.push(d);
         }
+        let ddt_vars = self.collect_ddt_vars(&ddt_stmts);
+        let mut need_q_slots = Vec::new();
         for name in &mutated {
             if let Some(slot) = self.lookup_var_mut(name) {
                 slot.const_init_val = None;
                 slot.written_in_eval = true;
+                if slot.ty == ValueType::Real && ddt_vars.contains(name) && slot.q_slot.is_none() {
+                    need_q_slots.push(name.clone());
+                }
+            }
+        }
+        for vname in need_q_slots {
+            let ql = self.alloc_local(format!("{vname}$ddt"), ValueType::Real);
+            let z = self.const_real(0.0, span);
+            self.emit_effect(
+                false,
+                Op::StoreLocal {
+                    local: ql,
+                    value: z,
+                },
+                span,
+            );
+            if let Some(slot) = self.lookup_var_mut(&vname) {
+                slot.q_slot = Some(ql);
             }
         }
 
@@ -1255,9 +1375,11 @@ impl<'a> Lowerer<'a> {
                         );
                         let end_pc = self.eval_insts.len() as u32;
                         self.patch_jump(je, end_pc);
-                        self.emit_val(
+                        let or_bias_dep = self.val_is_bias_dep(prev) || self.val_is_bias_dep(eq);
+                        self.emit_val_with_dep(
                             ValueType::Bool,
                             BiasClass::Bias,
+                            or_bias_dep,
                             Op::LoadLocal(tmp),
                             pat.span,
                             None,
@@ -1298,6 +1420,8 @@ impl<'a> Lowerer<'a> {
                                     tv.bias = BiasClass::Bias;
                                 }
                                 tv.written_in_eval |= v.written_in_eval;
+                                tv.read_in_eval |= v.read_in_eval;
+                                tv.static_const_zero &= v.static_const_zero;
                                 tv.const_init_val = None;
                             }
                         }
@@ -1333,9 +1457,11 @@ impl<'a> Lowerer<'a> {
                 if let Some(cur) = scope.get_mut(k) {
                     let preserved_q = cur.q_slot.or(snap_v.q_slot);
                     let preserved_eval = cur.written_in_eval || snap_v.written_in_eval;
+                    let preserved_read = cur.read_in_eval || snap_v.read_in_eval;
                     *cur = snap_v.clone();
                     cur.q_slot = preserved_q;
                     cur.written_in_eval = preserved_eval;
+                    cur.read_in_eval = preserved_read;
                 }
             }
         }
@@ -1354,6 +1480,8 @@ impl<'a> Lowerer<'a> {
                     };
                     cur.written_in_eval =
                         cur.written_in_eval || va.written_in_eval || vb.written_in_eval;
+                    cur.read_in_eval = cur.read_in_eval || va.read_in_eval || vb.read_in_eval;
+                    cur.static_const_zero = va.static_const_zero && vb.static_const_zero;
                     if va.const_init_val != vb.const_init_val {
                         cur.const_init_val = None;
                     }
@@ -1362,8 +1490,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn read_var_affine(&mut self, var: &VarSlot, span: Span) -> AffineVal {
-        let s_val = if let Some(cid) = var.const_init_val {
+    fn read_var_affine(
+        &mut self,
+        scope_idx: usize,
+        name: &str,
+        var: &VarSlot,
+        span: Span,
+    ) -> AffineVal {
+        let s_val = if var.static_const_zero && var.ty == ValueType::Real {
+            self.const_real(0.0, span)
+        } else if let Some(cid) = var.const_init_val {
             cid
         } else {
             let placement = if var.written_in_eval {
@@ -1371,14 +1507,20 @@ impl<'a> Lowerer<'a> {
             } else {
                 var.bias
             };
-            self.emit_val_with_dep(
+            let loaded = self.emit_val_with_dep(
                 var.ty,
                 placement,
                 var.bias == BiasClass::Bias,
                 Op::LoadLocal(var.slot),
                 span,
                 None,
-            )
+            );
+            if self.val_bias(loaded) == BiasClass::Bias
+                && let Some(slot_mut) = self.scopes[scope_idx].get_mut(name)
+            {
+                slot_mut.read_in_eval = true;
+            }
+            loaded
         };
         let ddt = if var.has_ddt {
             var.q_slot.map(|ql| {
@@ -1411,8 +1553,8 @@ impl<'a> Lowerer<'a> {
                 "string literal cannot be used in numeric expression",
             )),
             ExprKind::Ident(name) => {
-                if let Some((_, var)) = self.lookup_var(name) {
-                    return Ok(self.read_var_affine(&var, expr.span));
+                if let Some((scope_idx, var)) = self.lookup_var(name) {
+                    return Ok(self.read_var_affine(scope_idx, name, &var, expr.span));
                 }
                 if let Some(&pid) = self.param_map.get(name) {
                     let p = &self.params[pid.0 as usize];
@@ -1464,14 +1606,18 @@ impl<'a> Lowerer<'a> {
                             ),
                             _ => {
                                 let r = self.ensure_real(av.val, expr.span)?;
-                                let dep = self.single_branch_dep[r.0 as usize];
-                                self.emit_val(
-                                    ValueType::Real,
-                                    self.val_bias(r),
-                                    Op::UnaryReal(UnaryRealOp::Neg, r),
-                                    expr.span,
-                                    dep,
-                                )
+                                if self.is_const_zero(r) {
+                                    r
+                                } else {
+                                    let dep = self.single_branch_dep[r.0 as usize];
+                                    self.emit_val(
+                                        ValueType::Real,
+                                        self.val_bias(r),
+                                        Op::UnaryReal(UnaryRealOp::Neg, r),
+                                        expr.span,
+                                        dep,
+                                    )
+                                }
                             }
                         };
                         let neg_q = av.ddt.map(|q| {
@@ -1570,7 +1716,7 @@ impl<'a> Lowerer<'a> {
         }
         let lb = self.ensure_bool(la.val, lhs.span)?;
         let tmp = self.alloc_local("$sc", ValueType::Bool);
-        let cond_is_bias = self.val_bias(lb) == BiasClass::Bias;
+        let cond_is_bias = self.val_is_bias_dep(lb);
 
         self.cf_depth += 1;
         if cond_is_bias {
@@ -1584,6 +1730,7 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        let rhs_is_bias;
         if is_and {
             // lhs is true -> evaluate rhs.
             let ra = self.lower_expr(rhs)?;
@@ -1595,6 +1742,7 @@ impl<'a> Lowerer<'a> {
                 ));
             }
             let rb = self.ensure_bool(ra.val, rhs.span)?;
+            rhs_is_bias = self.val_is_bias_dep(rb);
             self.emit_effect(
                 false,
                 Op::StoreLocal {
@@ -1640,6 +1788,7 @@ impl<'a> Lowerer<'a> {
                 ));
             }
             let rb = self.ensure_bool(ra.val, rhs.span)?;
+            rhs_is_bias = self.val_is_bias_dep(rb);
             self.emit_effect(
                 false,
                 Op::StoreLocal {
@@ -1656,9 +1805,10 @@ impl<'a> Lowerer<'a> {
         }
         self.cf_depth -= 1;
 
-        let res = self.emit_val(
+        let res = self.emit_val_with_dep(
             ValueType::Bool,
             BiasClass::Bias,
+            cond_is_bias || rhs_is_bias,
             Op::LoadLocal(tmp),
             span,
             None,
@@ -1682,10 +1832,10 @@ impl<'a> Lowerer<'a> {
             ));
         }
         let cb = self.ensure_bool(ca.val, cond.span)?;
-        let cond_is_bias = self.val_bias(cb) == BiasClass::Bias;
+        let cond_is_bias = self.val_is_bias_dep(cb);
 
         let tmp = self.alloc_local("$tern", ValueType::Real);
-        let q_tmp_needed = expr_contains_ddt(then_expr) || expr_contains_ddt(else_expr);
+        let q_tmp_needed = self.expr_may_have_ddt(then_expr) || self.expr_may_have_ddt(else_expr);
         let q_tmp = q_tmp_needed.then(|| self.alloc_local("$tern$ddt", ValueType::Real));
 
         self.cf_depth += 1;
@@ -1772,13 +1922,19 @@ impl<'a> Lowerer<'a> {
         }
         self.cf_depth -= 1;
 
-        let res = self.emit_val(
-            ValueType::Real,
-            BiasClass::Bias,
-            Op::LoadLocal(tmp),
-            span,
-            None,
-        );
+        let res_bias_dep = cond_is_bias || self.val_is_bias_dep(tv) || self.val_is_bias_dep(ev);
+        let res = if self.is_const_zero(tv) && self.is_const_zero(ev) {
+            self.const_real(0.0, span)
+        } else {
+            self.emit_val_with_dep(
+                ValueType::Real,
+                BiasClass::Bias,
+                res_bias_dep,
+                Op::LoadLocal(tmp),
+                span,
+                None,
+            )
+        };
         let ddt = q_tmp.map(|qt| {
             self.emit_val(
                 ValueType::Real,
@@ -1827,20 +1983,39 @@ impl<'a> Lowerer<'a> {
                 } else {
                     let lr = self.ensure_real(la.val, span)?;
                     let rr = self.ensure_real(ra.val, span)?;
-                    let rop = if op == BinaryOp::Add {
-                        BinaryRealOp::Add
+                    let l_zero = self.is_const_zero(lr);
+                    let r_zero = self.is_const_zero(rr);
+                    if l_zero && r_zero {
+                        lr
+                    } else if op == BinaryOp::Add && l_zero {
+                        rr
+                    } else if r_zero {
+                        lr
+                    } else if op == BinaryOp::Sub && l_zero {
+                        let dep = self.single_branch_dep[rr.0 as usize];
+                        self.emit_val(
+                            ValueType::Real,
+                            self.val_bias(rr),
+                            Op::UnaryReal(UnaryRealOp::Neg, rr),
+                            span,
+                            dep,
+                        )
                     } else {
-                        BinaryRealOp::Sub
-                    };
-                    let bias = self.combine_bias(lr, rr);
-                    let dep = self.combine_branch_dep(lr, rr);
-                    self.emit_val(
-                        ValueType::Real,
-                        bias,
-                        Op::BinaryReal(rop, lr, rr),
-                        span,
-                        dep,
-                    )
+                        let rop = if op == BinaryOp::Add {
+                            BinaryRealOp::Add
+                        } else {
+                            BinaryRealOp::Sub
+                        };
+                        let bias = self.combine_bias(lr, rr);
+                        let dep = self.combine_branch_dep(lr, rr);
+                        self.emit_val(
+                            ValueType::Real,
+                            bias,
+                            Op::BinaryReal(rop, lr, rr),
+                            span,
+                            dep,
+                        )
+                    }
                 };
                 let ddt = match (la.ddt, ra.ddt) {
                     (None, None) => None,
@@ -1960,15 +2135,21 @@ impl<'a> Lowerer<'a> {
                     None
                 };
 
-                let bias = self.combine_bias(lr, rr);
-                let dep = self.combine_branch_dep(lr, rr);
-                let s = self.emit_val(
-                    ValueType::Real,
-                    bias,
-                    Op::BinaryReal(BinaryRealOp::Mul, lr, rr),
-                    span,
-                    dep,
-                );
+                let s = if (self.is_const_zero(lr) && (la.ddt.is_some() || !la.noise.is_empty()))
+                    || (self.is_const_zero(rr) && (ra.ddt.is_some() || !ra.noise.is_empty()))
+                {
+                    if self.is_const_zero(lr) { lr } else { rr }
+                } else {
+                    let bias = self.combine_bias(lr, rr);
+                    let dep = self.combine_branch_dep(lr, rr);
+                    self.emit_val(
+                        ValueType::Real,
+                        bias,
+                        Op::BinaryReal(BinaryRealOp::Mul, lr, rr),
+                        span,
+                        dep,
+                    )
+                };
 
                 // Scale noise PSD by factor^2 when multiplying noise by a scalar.
                 let mut noise = Vec::new();
@@ -2042,15 +2223,19 @@ impl<'a> Lowerer<'a> {
                 } else {
                     None
                 };
-                let bias = self.combine_bias(lr, rr);
-                let dep = self.combine_branch_dep(lr, rr);
-                let s = self.emit_val(
-                    ValueType::Real,
-                    bias,
-                    Op::BinaryReal(BinaryRealOp::Div, lr, rr),
-                    span,
-                    dep,
-                );
+                let s = if self.is_const_zero(lr) && (la.ddt.is_some() || !la.noise.is_empty()) {
+                    lr
+                } else {
+                    let bias = self.combine_bias(lr, rr);
+                    let dep = self.combine_branch_dep(lr, rr);
+                    self.emit_val(
+                        ValueType::Real,
+                        bias,
+                        Op::BinaryReal(BinaryRealOp::Div, lr, rr),
+                        span,
+                        dep,
+                    )
+                };
                 let mut noise = Vec::new();
                 if !la.noise.is_empty() {
                     let one = self.const_real(1.0, span);
@@ -2598,13 +2783,15 @@ impl<'a> Lowerer<'a> {
                 slot: ret_local,
                 q_slot: None,
                 has_ddt: false,
-                bias: if all_args_init {
-                    BiasClass::Init
-                } else {
+                bias: if self.cf_bias_depth > 0 {
                     BiasClass::Bias
+                } else {
+                    BiasClass::Init
                 },
                 const_init_val: None,
                 written_in_eval: !all_args_init,
+                read_in_eval: false,
+                static_const_zero: false,
             },
         );
 
@@ -2630,9 +2817,15 @@ impl<'a> Lowerer<'a> {
                     slot: plocal,
                     q_slot: None,
                     has_ddt: false,
-                    bias: self.val_bias(val),
+                    bias: if self.val_is_bias_dep(val) {
+                        BiasClass::Bias
+                    } else {
+                        BiasClass::Init
+                    },
                     const_init_val: p_init.then_some(val),
                     written_in_eval: !p_init,
+                    read_in_eval: false,
+                    static_const_zero: pty == ValueType::Real && self.is_const_zero(val),
                 },
             );
         }
@@ -2655,7 +2848,19 @@ impl<'a> Lowerer<'a> {
         let res = if let Some(cid) = ret_slot.const_init_val {
             cid
         } else {
-            self.emit_val(ret_ty, ret_slot.bias, Op::LoadLocal(ret_local), span, None)
+            let placement = if ret_slot.written_in_eval {
+                BiasClass::Bias
+            } else {
+                ret_slot.bias
+            };
+            self.emit_val_with_dep(
+                ret_ty,
+                placement,
+                ret_slot.bias == BiasClass::Bias,
+                Op::LoadLocal(ret_local),
+                span,
+                None,
+            )
         };
         Ok(AffineVal::pure(res))
     }
@@ -2942,6 +3147,37 @@ impl<'a> Lowerer<'a> {
             NetSymbol::Ground => self.ground_node.expect("ground node allocated"),
         }
     }
+
+    fn current_ddt_vars(&self) -> HashSet<String> {
+        let mut vars = HashSet::new();
+        for scope in &self.scopes[self.fn_scope_base..] {
+            for (name, slot) in scope {
+                if slot.has_ddt {
+                    vars.insert(name.clone());
+                }
+            }
+        }
+        vars
+    }
+
+    fn expr_may_have_ddt(&self, expr: &Expr) -> bool {
+        let ddt_vars = self.current_ddt_vars();
+        expr_references_ddt(expr, &ddt_vars)
+    }
+
+    fn collect_ddt_vars(&self, stmts: &[&Stmt]) -> HashSet<String> {
+        let mut ddt_vars = self.current_ddt_vars();
+        loop {
+            let before = ddt_vars.len();
+            for s in stmts {
+                propagate_ddt_vars_stmt(s, &mut ddt_vars);
+            }
+            if ddt_vars.len() == before {
+                break;
+            }
+        }
+        ddt_vars
+    }
 }
 
 fn canonical_pair([a, b]: [usize; 2]) -> [usize; 2] {
@@ -3032,70 +3268,81 @@ fn collect_assigned_vars(stmt: &Stmt, out: &mut HashSet<String>) {
     }
 }
 
-fn stmt_contains_ddt(stmt: &Stmt) -> bool {
+fn propagate_ddt_vars_stmt(stmt: &Stmt, ddt_vars: &mut HashSet<String>) {
     match stmt {
         Stmt::Block { vars, stmts, .. } => {
-            vars.iter().any(|vd| {
-                vd.decls
-                    .iter()
-                    .any(|d| d.init.as_ref().is_some_and(expr_contains_ddt))
-            }) || stmts.iter().any(stmt_contains_ddt)
+            for vd in vars {
+                for d in &vd.decls {
+                    if let Some(init) = &d.init
+                        && expr_references_ddt(init, ddt_vars)
+                    {
+                        ddt_vars.insert(d.name.clone());
+                    }
+                }
+            }
+            for s in stmts {
+                propagate_ddt_vars_stmt(s, ddt_vars);
+            }
         }
-        Stmt::Assign { value, .. }
-        | Stmt::Contribute { value, .. }
-        | Stmt::ExprStmt { expr: value, .. } => expr_contains_ddt(value),
+        Stmt::Assign { target, value, .. } => {
+            if expr_references_ddt(value, ddt_vars) {
+                ddt_vars.insert(target.clone());
+            }
+        }
         Stmt::If {
-            cond,
             then_branch,
             else_branch,
             ..
         } => {
-            expr_contains_ddt(cond)
-                || stmt_contains_ddt(then_branch)
-                || else_branch.as_deref().is_some_and(stmt_contains_ddt)
+            propagate_ddt_vars_stmt(then_branch, ddt_vars);
+            if let Some(eb) = else_branch {
+                propagate_ddt_vars_stmt(eb, ddt_vars);
+            }
         }
-        Stmt::While { cond, body, .. } => expr_contains_ddt(cond) || stmt_contains_ddt(body),
+        Stmt::While { body, .. } => propagate_ddt_vars_stmt(body, ddt_vars),
         Stmt::For {
-            init,
-            cond,
-            step,
-            body,
-            ..
+            init, step, body, ..
         } => {
-            init.as_deref().is_some_and(stmt_contains_ddt)
-                || cond.as_ref().is_some_and(expr_contains_ddt)
-                || step.as_deref().is_some_and(stmt_contains_ddt)
-                || stmt_contains_ddt(body)
+            if let Some(i) = init {
+                propagate_ddt_vars_stmt(i, ddt_vars);
+            }
+            if let Some(s) = step {
+                propagate_ddt_vars_stmt(s, ddt_vars);
+            }
+            propagate_ddt_vars_stmt(body, ddt_vars);
         }
-        Stmt::Case {
-            expr,
-            arms,
-            default,
-            ..
-        } => {
-            expr_contains_ddt(expr)
-                || arms
-                    .iter()
-                    .any(|(ps, b)| ps.iter().any(expr_contains_ddt) || stmt_contains_ddt(b))
-                || default.as_deref().is_some_and(stmt_contains_ddt)
+        Stmt::Case { arms, default, .. } => {
+            for (_, b) in arms {
+                propagate_ddt_vars_stmt(b, ddt_vars);
+            }
+            if let Some(d) = default {
+                propagate_ddt_vars_stmt(d, ddt_vars);
+            }
         }
-        Stmt::Empty { .. } => false,
+        Stmt::Contribute { .. } | Stmt::ExprStmt { .. } | Stmt::Empty { .. } => {}
     }
 }
 
-fn expr_contains_ddt(expr: &Expr) -> bool {
+fn expr_references_ddt(expr: &Expr, ddt_vars: &HashSet<String>) -> bool {
     match &expr.kind {
-        ExprKind::Unary { expr: inner, .. } => expr_contains_ddt(inner),
-        ExprKind::Binary { lhs, rhs, .. } => expr_contains_ddt(lhs) || expr_contains_ddt(rhs),
+        ExprKind::Ident(name) => ddt_vars.contains(name),
+        ExprKind::Unary { expr: inner, .. } => expr_references_ddt(inner, ddt_vars),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_references_ddt(lhs, ddt_vars) || expr_references_ddt(rhs, ddt_vars)
+        }
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_contains_ddt(cond) || expr_contains_ddt(then_expr) || expr_contains_ddt(else_expr)
+            expr_references_ddt(cond, ddt_vars)
+                || expr_references_ddt(then_expr, ddt_vars)
+                || expr_references_ddt(else_expr, ddt_vars)
         }
-        ExprKind::Call { callee, args } => callee == "ddt" || args.iter().any(expr_contains_ddt),
-        ExprKind::SysCall { args, .. } => args.iter().any(expr_contains_ddt),
+        ExprKind::Call { callee, args } => {
+            callee == "ddt" || args.iter().any(|a| expr_references_ddt(a, ddt_vars))
+        }
+        ExprKind::SysCall { args, .. } => args.iter().any(|a| expr_references_ddt(a, ddt_vars)),
         _ => false,
     }
 }

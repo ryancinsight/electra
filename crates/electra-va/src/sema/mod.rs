@@ -696,12 +696,18 @@ fn lower_module(module: &ModuleDecl, disciplines: &DisciplineTable) -> Result<Va
     //    - single-node accesses (needing ground reference),
     //    - voltage/potential contributions V(...) <+ ... (needing flow nodes + linear R extraction),
     //    - flow reads I(...) (needing flow nodes).
+    let numeric_params: HashSet<String> = param_map
+        .iter()
+        .filter(|&(_, pid)| params[pid.0 as usize].ty != ParamType::String)
+        .map(|(name, _)| name.clone())
+        .collect();
     for stmt in &module.analog_blocks {
         prescan_stmt(
             stmt,
             disciplines,
             &net_map,
             &named_branch_map,
+            &numeric_params,
             &mut unnamed_flow_map,
             &mut pending_branches,
             &mut uses_ground_reference,
@@ -856,11 +862,13 @@ pub(crate) fn branch_discipline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prescan_stmt(
     stmt: &Stmt,
     disciplines: &DisciplineTable,
     net_map: &HashMap<String, NetSymbol>,
     named_branch_map: &HashMap<String, usize>,
+    numeric_params: &HashSet<String>,
     unnamed_flow_map: &mut HashMap<(NetSymbol, NetSymbol), usize>,
     pending_branches: &mut Vec<PendingBranch>,
     uses_ground_reference: &mut bool,
@@ -888,6 +896,7 @@ fn prescan_stmt(
                     disciplines,
                     net_map,
                     named_branch_map,
+                    numeric_params,
                     unnamed_flow_map,
                     pending_branches,
                     uses_ground_reference,
@@ -942,6 +951,7 @@ fn prescan_stmt(
                         disciplines,
                         net_map,
                         named_branch_map,
+                        numeric_params,
                     ) {
                         pending_branches[br_idx].r_ref_expr = Some(r_expr);
                     }
@@ -977,6 +987,7 @@ fn prescan_stmt(
                 disciplines,
                 net_map,
                 named_branch_map,
+                numeric_params,
                 unnamed_flow_map,
                 pending_branches,
                 uses_ground_reference,
@@ -987,6 +998,7 @@ fn prescan_stmt(
                     disciplines,
                     net_map,
                     named_branch_map,
+                    numeric_params,
                     unnamed_flow_map,
                     pending_branches,
                     uses_ground_reference,
@@ -1008,6 +1020,7 @@ fn prescan_stmt(
                 disciplines,
                 net_map,
                 named_branch_map,
+                numeric_params,
                 unnamed_flow_map,
                 pending_branches,
                 uses_ground_reference,
@@ -1026,6 +1039,7 @@ fn prescan_stmt(
                     disciplines,
                     net_map,
                     named_branch_map,
+                    numeric_params,
                     unnamed_flow_map,
                     pending_branches,
                     uses_ground_reference,
@@ -1048,6 +1062,7 @@ fn prescan_stmt(
                     disciplines,
                     net_map,
                     named_branch_map,
+                    numeric_params,
                     unnamed_flow_map,
                     pending_branches,
                     uses_ground_reference,
@@ -1058,6 +1073,7 @@ fn prescan_stmt(
                 disciplines,
                 net_map,
                 named_branch_map,
+                numeric_params,
                 unnamed_flow_map,
                 pending_branches,
                 uses_ground_reference,
@@ -1095,6 +1111,7 @@ fn prescan_stmt(
                     disciplines,
                     net_map,
                     named_branch_map,
+                    numeric_params,
                     unnamed_flow_map,
                     pending_branches,
                     uses_ground_reference,
@@ -1106,6 +1123,7 @@ fn prescan_stmt(
                     disciplines,
                     net_map,
                     named_branch_map,
+                    numeric_params,
                     unnamed_flow_map,
                     pending_branches,
                     uses_ground_reference,
@@ -1380,24 +1398,53 @@ fn is_flow_call_for_branch(
     }
 }
 
-fn is_static_param_expr(expr: &Expr, disciplines: &DisciplineTable) -> bool {
+fn is_static_param_expr(expr: &Expr, numeric_params: &HashSet<String>) -> bool {
     match &expr.kind {
-        ExprKind::Real(_) | ExprKind::Int(_) | ExprKind::Ident(_) => true,
-        ExprKind::Unary { expr: inner, .. } => is_static_param_expr(inner, disciplines),
-        ExprKind::Binary { lhs, rhs, .. } => {
-            is_static_param_expr(lhs, disciplines) && is_static_param_expr(rhs, disciplines)
+        ExprKind::Real(_) | ExprKind::Int(_) => true,
+        ExprKind::Ident(name) => numeric_params.contains(name),
+        ExprKind::Unary { expr: inner, .. } => is_static_param_expr(inner, numeric_params),
+        ExprKind::Binary { op, lhs, rhs } => {
+            !matches!(op, BinaryOp::And | BinaryOp::Or)
+                && is_static_param_expr(lhs, numeric_params)
+                && is_static_param_expr(rhs, numeric_params)
         }
         ExprKind::Call { callee, args } => {
-            disciplines.potential_kind(callee).is_none()
-                && disciplines.flow_kind(callee).is_none()
-                && callee != "ddt"
-                && callee != "white_noise"
-                && callee != "flicker_noise"
-                && args.iter().all(|a| is_static_param_expr(a, disciplines))
+            matches!(
+                callee.as_str(),
+                "abs"
+                    | "sqrt"
+                    | "exp"
+                    | "expm1"
+                    | "limexp"
+                    | "ln"
+                    | "ln1p"
+                    | "log"
+                    | "log10"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+                    | "sinh"
+                    | "cosh"
+                    | "tanh"
+                    | "asinh"
+                    | "acosh"
+                    | "atanh"
+                    | "floor"
+                    | "ceil"
+                    | "pow"
+                    | "min"
+                    | "max"
+                    | "hypot"
+                    | "atan2"
+                    | "smooth_pos"
+            ) && args.iter().all(|a| is_static_param_expr(a, numeric_params))
         }
         ExprKind::SysCall { name, args } => {
             matches!(name.as_str(), "temperature" | "vt" | "mfactor")
-                && args.iter().all(|a| is_static_param_expr(a, disciplines))
+                && args.iter().all(|a| is_static_param_expr(a, numeric_params))
         }
         _ => false,
     }
@@ -1411,30 +1458,53 @@ fn extract_linear_r_coeff(
     disciplines: &DisciplineTable,
     net_map: &HashMap<String, NetSymbol>,
     named_branch_map: &HashMap<String, usize>,
+    numeric_params: &HashSet<String>,
 ) -> Option<Expr> {
     match &expr.kind {
         ExprKind::Binary {
             op: BinaryOp::Add | BinaryOp::Sub,
             lhs,
             rhs,
-        } => extract_linear_r_coeff(lhs, target, disciplines, net_map, named_branch_map).or_else(
-            || extract_linear_r_coeff(rhs, target, disciplines, net_map, named_branch_map),
-        ),
+        } => extract_linear_r_coeff(
+            lhs,
+            target,
+            disciplines,
+            net_map,
+            named_branch_map,
+            numeric_params,
+        )
+        .or_else(|| {
+            extract_linear_r_coeff(
+                rhs,
+                target,
+                disciplines,
+                net_map,
+                named_branch_map,
+                numeric_params,
+            )
+        }),
         ExprKind::Unary {
             op: UnaryOp::Pos,
             expr: inner,
-        } => extract_linear_r_coeff(inner, target, disciplines, net_map, named_branch_map),
+        } => extract_linear_r_coeff(
+            inner,
+            target,
+            disciplines,
+            net_map,
+            named_branch_map,
+            numeric_params,
+        ),
         ExprKind::Binary {
             op: BinaryOp::Mul,
             lhs,
             rhs,
         } => {
             if is_flow_call_for_branch(rhs, target, disciplines, net_map, named_branch_map)
-                && is_static_param_expr(lhs, disciplines)
+                && is_static_param_expr(lhs, numeric_params)
             {
                 Some((**lhs).clone())
             } else if is_flow_call_for_branch(lhs, target, disciplines, net_map, named_branch_map)
-                && is_static_param_expr(rhs, disciplines)
+                && is_static_param_expr(rhs, numeric_params)
             {
                 Some((**rhs).clone())
             } else {
@@ -1447,7 +1517,7 @@ fn extract_linear_r_coeff(
             rhs,
         } => {
             if is_flow_call_for_branch(lhs, target, disciplines, net_map, named_branch_map)
-                && is_static_param_expr(rhs, disciplines)
+                && is_static_param_expr(rhs, numeric_params)
             {
                 Some(Expr::new(
                     ExprKind::Binary {
