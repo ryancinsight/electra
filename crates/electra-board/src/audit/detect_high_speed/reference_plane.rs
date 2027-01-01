@@ -32,12 +32,13 @@ pub(crate) fn detect_reference_plane_margin_violations<S>(
         }
         let mid = track_midpoint(t);
         let required = rules.high_speed_reference_plane_margin_widths * t.width.0 as f64;
-        let mut margin = None;
-        for zone in zones.iter().filter(|z| z.layer == t.layer) {
-            if point_in_polygon(mid, &zone.polygon) {
-                margin = distance_to_polygon_boundary(mid, &zone.polygon)
-                    .map(|len| len.in_unit::<Nanometer>());
-                break;
+        let mut margin: Option<f64> = None;
+        for zone in zones.iter().filter(|z| z.layer.0.abs_diff(t.layer.0) <= 1) {
+            if point_in_polygon(mid, &zone.polygon)
+                && let Some(dist) = distance_to_polygon_boundary(mid, &zone.polygon)
+                    .map(|len| len.in_unit::<Nanometer>())
+            {
+                margin = Some(margin.map_or(dist, |cur| cur.min(dist)));
             }
         }
         if margin.is_some_and(|m| m < required) {

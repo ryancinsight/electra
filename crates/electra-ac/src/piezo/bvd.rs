@@ -300,10 +300,15 @@ impl MechanicalMode {
             return Err(BankError::Frequency);
         }
         let omega = TAU * f;
-        Ok(Complex64::new(
-            self.damping.into_base(),
-            omega * self.mass.into_base() - self.stiffness.into_base() / omega,
-        ))
+        if !omega.is_finite() {
+            return Err(BankError::DynamicRange);
+        }
+        let re = self.damping.into_base();
+        let im = omega * self.mass.into_base() - self.stiffness.into_base() / omega;
+        if !(re.is_finite() && im.is_finite()) {
+            return Err(BankError::DynamicRange);
+        }
+        Ok(Complex64::new(re, im))
     }
 }
 
@@ -404,12 +409,18 @@ impl<const MODES: usize> ElectromechanicalBvd<MODES> {
             return Err(BankError::Frequency);
         }
         let omega = TAU * f;
+        if !omega.is_finite() {
+            return Err(BankError::DynamicRange);
+        }
         let v = voltage.into_base();
         if !(v.re.is_finite() && v.im.is_finite()) {
             return Err(BankError::DynamicRange);
         }
         let jw = Complex64::new(0.0, omega);
         let mut i_total = jw * self.clamped().into_base() * v;
+        if !(i_total.re.is_finite() && i_total.im.is_finite()) {
+            return Err(BankError::DynamicRange);
+        }
         let mut modal_velocities = [Velocity::from_base(Complex64::new(0.0, 0.0)); MODES];
         let mut modal_displacements = [Complex64::new(0.0, 0.0); MODES];
         for i in 0..MODES {
@@ -419,14 +430,25 @@ impl<const MODES: usize> ElectromechanicalBvd<MODES> {
                 return Err(BankError::DynamicRange);
             }
             let z_m = mode.mechanical_impedance(frequency)?;
-            if z_m.norm_sqr() == 0.0 {
+            if z_m.re == 0.0 && z_m.im == 0.0 {
                 return Err(BankError::DynamicRange);
             }
             let eta = mode.force_factor.into_base();
-            let vel = (v * eta - f_load) / z_m;
+            let drive = v * eta - f_load;
+            if !(drive.re.is_finite() && drive.im.is_finite()) {
+                return Err(BankError::DynamicRange);
+            }
+            let vel = scaled_div(drive, z_m)?;
+            let disp = Complex64::new(vel.im / omega, -vel.re / omega);
+            if !(disp.re.is_finite() && disp.im.is_finite()) {
+                return Err(BankError::DynamicRange);
+            }
             modal_velocities[i] = Velocity::from_base(vel);
-            modal_displacements[i] = vel / jw;
+            modal_displacements[i] = disp;
             i_total += vel * eta;
+            if !(i_total.re.is_finite() && i_total.im.is_finite()) {
+                return Err(BankError::DynamicRange);
+            }
         }
         Ok(ElectromechanicalFrequencyPoint {
             terminal_current: ElectricCurrent::from_base(i_total),
@@ -434,4 +456,22 @@ impl<const MODES: usize> ElectromechanicalBvd<MODES> {
             modal_displacements,
         })
     }
+}
+
+/// Scale the denominator before squaring so finite complex numbers around `1e±200` divide cleanly.
+fn scaled_div(num: Complex64, den: Complex64) -> Result<Complex64, BankError> {
+    let scale = den.re.abs().max(den.im.abs());
+    if !scale.is_finite() || scale == 0.0 {
+        return Err(BankError::DynamicRange);
+    }
+    let u = den.re / scale;
+    let v = den.im / scale;
+    let norm = u.mul_add(u, v * v);
+    let nr = (num.re / scale) / norm;
+    let ni = (num.im / scale) / norm;
+    let q = Complex64::new(nr.mul_add(u, ni * v), ni.mul_add(u, -(nr * v)));
+    if !(q.re.is_finite() && q.im.is_finite()) {
+        return Err(BankError::DynamicRange);
+    }
+    Ok(q)
 }

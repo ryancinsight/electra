@@ -3,10 +3,11 @@ use std::collections::BTreeSet;
 
 use crate::audit::net_util::{
     diff_pair_layer_segment_lengths, diff_pair_member_to_pair, diff_pair_members,
-    diff_pair_pad_entry_distances, diff_pair_prefix, is_clock_like_name, length_to_nm,
+    diff_pair_pad_entry_distances, diff_pair_prefix, is_clock_like_name, length_to_nm, net_name,
 };
 use crate::audit::policy::AuditPolicy;
 use crate::board::{Board, LayerId, NetId, Track};
+use crate::dfm::{pad_touches_layer, via_touches_layer};
 use crate::geom::{Nm, Point, dist_seg_seg_nm};
 use crate::place::{Component, FootprintDef, Rect};
 use crate::rules::DesignRules;
@@ -274,6 +275,7 @@ pub(crate) fn detect_diff_pair_violations<S>(
                             for pad in &board.pads {
                                 if pad.net != Some(p_net)
                                     && pad.net != Some(n_net)
+                                    && pad_touches_layer(pad, tp.layer)
                                     && pad.pos.x.0 >= overlap_min
                                     && pad.pos.x.0 <= overlap_max
                                     && pad.pos.y.0 > y_min
@@ -286,6 +288,7 @@ pub(crate) fn detect_diff_pair_violations<S>(
                             for via in &board.vias {
                                 if via.net != p_net
                                     && via.net != n_net
+                                    && via_touches_layer(via, tp.layer)
                                     && via.pos.x.0 >= overlap_min
                                     && via.pos.x.0 <= overlap_max
                                     && via.pos.y.0 > y_min
@@ -333,6 +336,7 @@ pub(crate) fn detect_diff_pair_violations<S>(
                             for pad in &board.pads {
                                 if pad.net != Some(p_net)
                                     && pad.net != Some(n_net)
+                                    && pad_touches_layer(pad, tp.layer)
                                     && pad.pos.y.0 >= overlap_min
                                     && pad.pos.y.0 <= overlap_max
                                     && pad.pos.x.0 > x_min
@@ -345,6 +349,7 @@ pub(crate) fn detect_diff_pair_violations<S>(
                             for via in &board.vias {
                                 if via.net != p_net
                                     && via.net != n_net
+                                    && via_touches_layer(via, tp.layer)
                                     && via.pos.y.0 >= overlap_min
                                     && via.pos.y.0 <= overlap_max
                                     && via.pos.x.0 > x_min
@@ -444,8 +449,10 @@ pub(crate) fn detect_diff_pair_keepout_violations<S>(
         let Some(&pair_idx) = member_pair.get(&a.net) else {
             continue;
         };
-        let pair_name = diff_pair_prefix(&board.nets[a.net.0 as usize].name)
-            .unwrap_or(&board.nets[a.net.0 as usize].name);
+        let Some(net_str) = net_name(board, a.net) else {
+            continue;
+        };
+        let pair_name = diff_pair_prefix(net_str).unwrap_or(net_str);
         let is_clock_pair = is_clock_like_name(pair_name, policy);
 
         for (j, b) in board.tracks.iter().enumerate() {

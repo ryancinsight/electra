@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::audit::net_util::{
-    diff_pair_interface_group, diff_pair_members, diff_pair_prefix, track_midpoint,
+    diff_pair_interface_group, diff_pair_members, diff_pair_prefix, net_name, track_midpoint,
 };
 use crate::board::{Board, LayerId, NetClassKind};
 use crate::geom::Point;
@@ -15,7 +15,9 @@ pub(crate) fn detect_diff_pair_interface_mismatch_violations<S>(
     let mut groups: BTreeMap<String, Vec<(BTreeSet<LayerId>, usize)>> = BTreeMap::new();
     let mut group_points: BTreeMap<String, Vec<Point>> = BTreeMap::new();
     for (p_net, n_net) in diff_pair_members(board) {
-        let name = &board.nets[p_net.0 as usize].name;
+        let Some(name) = net_name(board, p_net) else {
+            continue;
+        };
         let Some(prefix) = diff_pair_prefix(name) else {
             continue;
         };
