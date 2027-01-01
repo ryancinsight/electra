@@ -35,9 +35,15 @@ impl<const N: usize> Load<N> {
 
     #[inline]
     pub fn is_finite(&self) -> bool {
-        let slopes = self.slope.iter().flatten();
-        self.current.iter().chain(slopes).all(|x| x.is_finite())
+        finite(&self.current, &self.slope)
     }
+}
+
+// The arrays have fixed sizes. Keep the two scans contiguous so small
+// devices can check every value without a nested iterator state machine.
+#[inline]
+fn finite<const N: usize>(values: &[f64; N], slopes: &[[f64; N]; N]) -> bool {
+    values.iter().all(|x| x.is_finite()) && slopes.as_flattened().iter().all(|x| x.is_finite())
 }
 
 /// Add the slopes of a current or charge that one terminal takes and another one gives.
@@ -105,9 +111,7 @@ impl<const N: usize> Stored<N> {
 
     #[inline]
     fn checked(self) -> Option<Self> {
-        let slopes = self.slope.iter().flatten();
-        let mut all = self.charge.iter().chain(slopes);
-        all.all(|x| x.is_finite()).then_some(self)
+        finite(&self.charge, &self.slope).then_some(self)
     }
 }
 
@@ -871,4 +875,28 @@ mod tests {
         assert_eq!(gate(0., 9., 3.), 2.5);
         assert_eq!((drain(400., 0.), drain(-7., 5.)), (4., -0.5));
     }
+}
+
+#[test]
+fn check_every_terminal_and_derivative_for_nonfinite_values() {
+    fn check<const N: usize>() {
+        let values = [f64::MAX; N];
+        let slopes = [[-f64::MAX; N]; N];
+        assert!(finite(&values, &slopes));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for i in 0..N {
+                let mut v = values;
+                v[i] = bad;
+                assert!(!finite(&v, &slopes));
+                for j in 0..N {
+                    let mut s = slopes;
+                    s[i][j] = bad;
+                    assert!(!finite(&values, &s));
+                }
+            }
+        }
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
 }
