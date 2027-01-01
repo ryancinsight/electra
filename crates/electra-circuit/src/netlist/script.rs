@@ -438,10 +438,16 @@ impl ControlScript {
                 ControlCommand::AlterParam { name, value } => {
                     let track = state.dimensions.is_some();
                     let deck = state.ensure_deck()?;
-                    let val = eval_alter_value(value, deck, None)?;
-                    let key = name.to_ascii_lowercase();
-                    // Bind in the old scope before re-elaborating the new one.
+                    // Evaluate in the old scope. Reusing the checked value also
+                    // allows addition of labelled literals to named quantities.
                     let checked = track.then(|| deck.control_quantity(value));
+                    let val = match &checked {
+                        Some(Ok(quantity)) => quantity.value,
+                        // Keep scalar SPICE semantics for unrelated parameters.
+                        // If K uses this binding, propagate its dimensional error.
+                        _ => eval_alter_value(value, deck, None)?,
+                    };
+                    let key = name.to_ascii_lowercase();
                     if let (Some(bindings), Some(checked)) = (&mut state.dimensions, checked) {
                         bindings.insert(key.clone(), checked);
                     }

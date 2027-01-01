@@ -253,4 +253,5 @@ fn scripted_coupling_keeps_dimensions_across_alterparam() {
     }
     simulate("0.5", "alter K1 factor={bias/1V}\n").unwrap();
     simulate("{gain}", "alterparam gain={bias/2V}\n").unwrap();
+    simulate("{gain}", "alterparam gain={(bias+0.25V)/1V}\n").unwrap();
 }
