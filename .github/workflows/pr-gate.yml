@@ -7,8 +7,9 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its run before. pr-closed.yml is in the same group.
 concurrency:
-  group: pr-gate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: pr-gate-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -160,7 +161,11 @@ jobs:
       contents: read
 
   pr-gate:
-    if: always()
+    # Also after a failed or skipped check, but not in a cancelled run: with always() such a run
+    # waits for a runner, and the next run of the pull request waits for it. GitHub then reports
+    # this job as cancelled, which does not satisfy the ruleset. It must never be skipped, because
+    # a skipped check counts as passed.
+    if: ${{ !cancelled() }}
     needs:
       - scope
       - identity
