@@ -889,7 +889,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         middle.copy_from_slice(&now.x.head);
         line(now, start, middle, (1. - MIDDLE) / MIDDLE);
         self.stage(Formula::Backward, end, rate, false)?;
-        Ok(self.error(ERROR))
+        let unseen = self
+            .lines
+            .iter()
+            .map(|line| line.unseen(t, end - t, self.accuracy));
+        let unseen = unseen.fold(0., f64::max);
+        Ok(self.error(ERROR).max(unseen))
     }
 
     /// Largest error of a potential or branch current over its allowance.
@@ -1241,7 +1246,17 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
 
     /// Restart at a corner. If a comparator changes within the short steps and goes past its level by
     /// more than the accuracy, take shorter ones.
+    ///
+    /// Lines take note of the corner, which arrives at their other ends.
     fn restart_seen(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
+        let end = self.restart_compared(t, rest, output)?;
+        for line in &mut self.lines {
+            line.corner(t, (end - t) / 3., self.longest, self.accuracy);
+        }
+        Ok(end)
+    }
+
+    fn restart_compared(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
         let mut end = self.restart(t, rest, output)?;
         while self.pilot.is_some() {
             let h = (end - t) / 3.;
@@ -1397,10 +1412,9 @@ impl Integrator<'_, '_, '_> {
         // The flows at the start are not known either.
         let mut corner = true;
         let mut owed = None;
-        let delays: Vec<f64> = self.lines.iter().map(|l| l.delay).collect();
         self.compare();
         self.act(0.)?;
-        for target in Targets::with_delays(circuit, spec, defaults, self.least, &delays)? {
+        for mut target in Targets::new(circuit, spec, defaults, self.least)? {
             let mut go = || {
                 loop {
                     while let Some(pilot) = &self.pilot
@@ -1408,13 +1422,23 @@ impl Integrator<'_, '_, '_> {
                     {
                         corner |= self.act(t)?;
                     }
-                    // A ramp can end, or the controller have an event, before the target.
-                    let due = self
-                        .pilot
-                        .as_ref()
-                        .map_or(f64::INFINITY, |p| p.due(t + self.least));
+                    // A ramp can end, the controller have an event, or a corner arrive at the end
+                    // of a line before the target.
+                    let now = t + self.least;
+                    let due = self.pilot.as_ref().map_or(f64::INFINITY, |p| p.due(now));
+                    let arrivals = self.lines.iter_mut().filter_map(|line| line.arrival(now));
+                    let arrivals: Vec<(f64, bool)> = arrivals.collect();
+                    let times = arrivals.iter().map(|arrival| arrival.0);
+                    let due = times.fold(due, f64::min);
                     let early = due < target.at - self.least;
                     let to = if early { due } else { target.at };
+                    let here = arrivals.iter().filter(|(at, _)| *at <= to + self.least);
+                    let arrives = here.clone().count() > 0;
+                    let jumps = here.clone().any(|arrival| arrival.1);
+                    if !early {
+                        target.corner |= arrives;
+                        target.jump |= jumps;
+                    }
                     let mut event = false;
                     if std::mem::take(&mut corner) {
                         // A period can begin with a jump, and then its first output is one after it.
@@ -1426,7 +1450,7 @@ impl Integrator<'_, '_, '_> {
                     if let Some(at) = owed.take() {
                         take(at, true, self);
                     }
-                    event = event || self.advance(&mut t, to, target.jump && !early)?;
+                    event = event || self.advance(&mut t, to, jumps || target.jump && !early)?;
                     if let Some(pilot) = self.pilot.as_mut().filter(|_| event) {
                         pilot.count(t, self.longest)?;
                         corner |= self.act(t)?;
@@ -1434,6 +1458,7 @@ impl Integrator<'_, '_, '_> {
                     // The flows have a corner where a ramp ends.
                     let ends = |pilot: &Pilot| pilot.ends_near(t, self.least);
                     corner |= self.pilot.as_ref().is_some_and(ends);
+                    corner |= arrives && t >= to;
                     if t >= target.at {
                         corner |= target.corner;
                         return Ok(());
@@ -1506,8 +1531,6 @@ struct Target {
 /// corners as one.
 struct Targets<'c> {
     corners: Intervals<'c>,
-    extra: Vec<f64>,
-    extra_idx: usize,
     step: f64,
     stop: f64,
     /// Number of the next output and of the last one, which is at `stop`.
@@ -1516,93 +1539,16 @@ struct Targets<'c> {
 }
 
 impl<'c> Targets<'c> {
-    #[cfg(test)]
     fn new(
         circuit: &'c Circuit,
         spec: Seconds,
         defaults: Defaults,
         close: f64,
     ) -> Result<Self, TranError> {
-        Self::with_delays(circuit, spec, defaults, close, &[])
-    }
-
-    fn with_delays(
-        circuit: &'c Circuit,
-        spec: Seconds,
-        defaults: Defaults,
-        close: f64,
-        delays: &[f64],
-    ) -> Result<Self, TranError> {
-        let mut extra = Vec::new();
-        if !delays.is_empty() {
-            // Collect base source corners and propagate them forward chronologically across
-            // arbitrary multi-line delay combinations (`tc + k1*td1 + k2*td2 + ...`).
-            let mut unique_delays: Vec<f64> = delays
-                .iter()
-                .copied()
-                .filter(|&td| td.is_finite() && td > close)
-                .collect();
-            unique_delays.sort_by(f64::total_cmp);
-            unique_delays.dedup_by(|a, b| (*a - *b).abs() <= close);
-
-            if !unique_delays.is_empty() {
-                let mut probe = Intervals::new(circuit, defaults, close)?;
-                probe.enter();
-                let mut base_corners = vec![0.0];
-                while probe.end.is_finite() && probe.end < spec.stop && base_corners.len() < 256 {
-                    base_corners.push(probe.end);
-                    probe.enter();
-                }
-
-                #[derive(Copy, Clone, PartialEq)]
-                struct OrdTime(f64);
-                impl Eq for OrdTime {}
-                impl PartialOrd for OrdTime {
-                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                        Some(self.cmp(other))
-                    }
-                }
-                impl Ord for OrdTime {
-                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                        // Reverse order so BinaryHeap acts as a min-heap.
-                        other.0.total_cmp(&self.0)
-                    }
-                }
-
-                const MAX_DELAY_CORNERS: usize = 4096;
-                let mut heap = std::collections::BinaryHeap::new();
-                for &tc in &base_corners {
-                    heap.push(OrdTime(tc));
-                }
-                let mut last_popped: Option<f64> = None;
-                while let Some(OrdTime(t_cur)) = heap.pop() {
-                    if last_popped.is_some_and(|prev| t_cur - prev <= close) {
-                        continue;
-                    }
-                    last_popped = Some(t_cur);
-                    // Only emit propagated arrival times (skip raw base_corners which `corners` already yields).
-                    if t_cur > close && !base_corners.iter().any(|&tc| (t_cur - tc).abs() <= close)
-                    {
-                        extra.push(t_cur);
-                        if extra.len() >= MAX_DELAY_CORNERS {
-                            break;
-                        }
-                    }
-                    for &td in &unique_delays {
-                        let t_next = t_cur + td;
-                        if t_next < spec.stop - close {
-                            heap.push(OrdTime(t_next));
-                        }
-                    }
-                }
-            }
-        }
         let mut corners = Intervals::new(circuit, defaults, close)?;
         corners.enter();
         Ok(Self {
             corners,
-            extra,
-            extra_idx: 0,
             step: spec.step,
             stop: spec.stop,
             next: 1,
@@ -1624,30 +1570,15 @@ impl Iterator for Targets<'_> {
             self.next as f64 * self.step
         };
         let (end, close) = (self.corners.end, self.corners.tolerance);
-        let extra = self
-            .extra
-            .get(self.extra_idx)
-            .copied()
-            .unwrap_or(f64::INFINITY);
-        let earliest = output.min(end).min(extra);
+        let earliest = output.min(end);
         let reached = output <= earliest + close;
-        let source_corner = end <= earliest + close;
-        let delay_corner = extra <= earliest + close;
-        if reached {
-            self.next += 1;
-        }
-        while self
-            .extra
-            .get(self.extra_idx)
-            .is_some_and(|&t| t <= earliest + close)
-        {
-            self.extra_idx += 1;
-        }
-        let jump = source_corner && self.corners.enter();
+        let corner = end <= earliest + close;
+        self.next += u64::from(reached);
+        let jump = corner && self.corners.enter();
         Some(Target {
             at: if reached { output } else { earliest },
             output: reached,
-            corner: source_corner || delay_corner,
+            corner,
             jump,
         })
     }

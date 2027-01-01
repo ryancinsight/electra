@@ -832,3 +832,85 @@ R2 c 0 1g
         }
     }
 }
+
+/// Voltage at the far end of a 50 Ω line between two resistors, as a sum of all its reflections.
+fn bounced(source: impl Fn(f64) -> f64, [rs, rl, delay]: [f64; 3], t: f64) -> f64 {
+    let [near, far] = [rs, rl].map(|r| (r - 50.) / (r + 50.));
+    let mut sum = 0.;
+    let mut size = 50. / (rs + 50.) * (1. + far);
+    let mut at = t - delay;
+    while at > 0. && size.abs() > 1e-15 {
+        sum += size * source(at);
+        size *= near * far;
+        at -= 2. * delay;
+    }
+    sum
+}
+
+/// Edges of 0.1 ns on lines with outputs every nanosecond, over thousands of corners and with
+/// reflections at both ends (#539).
+#[test]
+fn every_arrival_is_met() {
+    let clock = |t: f64| {
+        let at = (t - 1e-9).rem_euclid(10e-9);
+        let high = (at / 1e-10).min((5.1e-9 - at) / 1e-10).clamp(0., 1.);
+        if t < 1e-9 { 0. } else { high }
+    };
+    let edge = |t: f64| ((t - 4.45e-9) / 1e-10).clamp(0., 1.);
+    let jump = |t: f64| f64::from(u8::from(t > 4.45e-9));
+    let waves: [(&str, &dyn Fn(f64) -> f64, f64); 3] = [
+        ("PULSE(0 1 1n .1n .1n 4.9n 10n)", &clock, 3000.),
+        ("PWL(0 0 4.45n 0 4.55n 1 1 1)", &edge, 1000.),
+        ("PWL(0 0 4.45n 0 4.45n 1 1 1)", &jump, 1000.),
+    ];
+    for (shape, wave, stop) in waves {
+        for [rs, rl] in [
+            [10., 200.],
+            [50., 1e6],
+            [0.001, 1e9],
+            [20., 1e9],
+            [200., 1.],
+        ] {
+            let deck = format!(
+                "* line\nV1 s 0 {shape}\nR1 s a {rs}\nT1 a 0 c 0 Z0=50 TD=13.375n\nR2 c 0 {rl}\n\
+                 .tran 1n {stop}n\n.end\n"
+            );
+            let run = parse_nonlinear(&deck)
+                .unwrap()
+                .transient(NewtonOptions::default(), TransientAccuracy::default())
+                .unwrap();
+            let node = node_idx(&run, "c");
+            let mut worst = (0_f64, 0.);
+            for sample in &run.samples {
+                let t = sample.time.into_base();
+                let expected = bounced(wave, [rs, rl, 13.375e-9], t);
+                let error = (sample.volts[node].into_base() - expected).abs();
+                if error > worst.0 {
+                    worst = (error, t);
+                }
+            }
+            assert!(worst.0 < 1e-4, "{shape} {rs} {rl}: {worst:?}");
+        }
+    }
+}
+
+/// A capacitor at one end bends the wave, which the resistor at the other end has to follow.
+#[test]
+fn a_resistor_follows_the_wave_that_arrives() {
+    let run = |step: &str| {
+        let deck = format!(
+            "* line\nV1 s 0 PWL(0 0 1n 0 1.1n 1 1 1)\nR1 s a 10\nT1 a 0 c 0 Z0=50 TD=13.39n\n\
+             C2 c 0 5p\nR2 c 0 1k\n.tran 1n 200n 0 {step}\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        deck.transient(NewtonOptions::default(), TransientAccuracy::LINEAR)
+            .unwrap()
+    };
+    let (coarse, fine) = (run("1n"), run("0.02n"));
+    for (a, b) in coarse.samples.iter().zip(&fine.samples) {
+        for ((name, a), (_, b)) in a.volts.iter().zip(&b.volts) {
+            let error = (a - b).into_base().abs();
+            assert!(error < 1e-4, "{name} {error}");
+        }
+    }
+}

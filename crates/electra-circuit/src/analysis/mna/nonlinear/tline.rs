@@ -18,6 +18,7 @@ use aequitas::systems::si::quantities::Length;
 use electra_ac::interconnect::{Line, TwoPort};
 use electra_ac::vector_fit::{RationalModel, VectorFitOptions, fit_rational};
 use electra_ac::{Complex64, Frequency};
+use std::collections::VecDeque;
 use std::f64::consts::TAU;
 use std::ops::Div;
 
@@ -649,6 +650,66 @@ impl WaveHistory {
         }
     }
 
+    /// Take the three short steps of length `h` that came after a corner at `t` as what they
+    /// are. Returns whether the waves jump or only turn there, if they do so by more than `allowed`
+    /// within the time `reach`.
+    fn corner(&mut self, t: f64, h: f64, allowed: f64, reach: f64) -> Option<bool> {
+        let [.., before, _, second, last] = self.samples[..] else {
+            return None;
+        };
+        let back = [0, 1].map(|k| (second.waves[k] - last.waves[k]).mul_add(3., last.waves[k]));
+        let far = |k: usize| (back[k] - before.waves[k]).abs() > allowed;
+        let jump = far(0) || far(1);
+        // Slope at the end of the step that led here.
+        let count = self.samples.len();
+        let earlier = count.checked_sub(5).map(|at| self.samples[at]);
+        let arrived = |k: usize| {
+            let Some(from) = earlier.filter(|from| from.t < before.t) else {
+                return 0.;
+            };
+            let end = before.waves[k] - from.waves[k];
+            let square = before.middle.map_or(0., |middle| {
+                (end - (middle[k] - from.waves[k]) / MIDDLE) / (1. - MIDDLE)
+            });
+            (end + square) / (before.t - from.t)
+        };
+        let leaves = |k: usize| (last.waves[k] - second.waves[k]) / h;
+        let turns = |k: usize| (leaves(k) - arrived(k)).abs() * reach > allowed;
+        if !(jump || turns(0) || turns(1)) {
+            return None;
+        }
+        // The first step holds what settles at the corner. Without it a jump has no width.
+        self.samples.truncate(count - 3);
+        let middle = None;
+        if jump {
+            let waves = before.waves;
+            self.samples.push(Past { t, waves, middle });
+            let waves = back;
+            self.samples.push(Past { t, waves, middle });
+        }
+        self.samples.extend([second, last]);
+        Some(jump)
+    }
+
+    /// Largest distance of the waves within a step from the parabola that the step sees of them.
+    fn bend(&self, start: f64, h: f64) -> f64 {
+        let [a, middle, b] = [start, MIDDLE.mul_add(h, start), start + h].map(|t| self.eval(t));
+        let from = self.samples.partition_point(|s| s.t <= start);
+        let inner = self.samples[from..].iter();
+        let inner = inner.take_while(|s| s.t < start + h);
+        let distance = |t: f64, waves: [f64; 2]| {
+            let part = (t - start) / h;
+            let of = |k: usize| {
+                let end = b[k] - a[k];
+                let square = (end - (middle[k] - a[k]) / MIDDLE) / (1. - MIDDLE);
+                let seen = (end - square * (1. - part)).mul_add(part, a[k]);
+                (waves[k] - seen).abs()
+            };
+            of(0).max(of(1))
+        };
+        inner.fold(0., |most, s| most.max(distance(s.t, s.waves)))
+    }
+
     /// Waves at a time. Before the first one they are those of the start.
     fn eval(&self, t: f64) -> [f64; 2] {
         let after = self.samples.partition_point(|s| s.t <= t);
@@ -704,6 +765,10 @@ pub(crate) struct LineCompanion {
     last_waves: [[f64; 2]; 3],
     /// Whether the middle of `last_waves` belongs to the present step.
     middle: bool,
+    /// Times at which corners arrive at the other end, and whether the wave jumps there.
+    arrivals: VecDeque<(f64, bool)>,
+    /// Largest wave so far.
+    peak: f64,
     /// Last stage reflection companion gain `G_{11}` (for LTE current conversion).
     last_g11: f64,
 }
@@ -775,6 +840,8 @@ impl LineCompanion {
             s21: [s21_proto, s21_2],
             history: WaveHistory::new([a1_dc, a2_dc], delay),
             middle: false,
+            arrivals: VecDeque::new(),
+            peak: a1_dc.abs().max(a2_dc.abs()),
             last_waves: [[a1_dc, a2_dc]; 3],
             last_g11: 0.0,
         })
@@ -844,8 +911,38 @@ impl LineCompanion {
         self.s21[0].accept();
         self.s21[1].accept();
         self.last_waves[0] = self.last_waves[2];
+        let [a, b] = self.last_waves[0];
+        self.peak = self.peak.max(a.abs()).max(b.abs());
         let middle = self.middle.then_some(self.last_waves[1]);
         self.history.push(t_end, self.last_waves[0], middle);
+    }
+
+    /// Allowed error of a wave, from that of a voltage.
+    fn allowed(&self, relative: f64, volt: f64) -> f64 {
+        relative.mul_add(self.peak, 2. * self.y0 * volt)
+    }
+
+    /// Note the corner at `t` that the last restart with steps of length `h` has begun with, if the
+    /// waves have one too. `longest` is the longest step that may have to end where it arrives.
+    pub(crate) fn corner(&mut self, t: f64, h: f64, longest: f64, [relative, volt, _]: [f64; 3]) {
+        let allowed = self.allowed(relative, volt);
+        if let Some(jump) = self.history.corner(t, h, allowed, longest) {
+            self.arrivals.push_back((t + self.delay, jump));
+        }
+    }
+
+    /// The first corner that arrives after `t`, and whether it is a jump.
+    pub(crate) fn arrival(&mut self, t: f64) -> Option<(f64, bool)> {
+        while self.arrivals.front().is_some_and(|(at, _)| *at <= t) {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.front().copied()
+    }
+
+    /// What a step of length `h` from `start` does not see of the waves that arrive in it, over
+    /// the allowed error.
+    pub(crate) fn unseen(&self, start: f64, h: f64, [relative, volt, _]: [f64; 3]) -> f64 {
+        self.history.bend(start - self.delay, h) / self.allowed(relative, volt)
     }
 
     /// Save or restore state around `restart` trial steps.

@@ -281,3 +281,40 @@ fn edges_travel_along_a_line() {
     // 50 Ω beside 1 GΩ leave 0.1 µV.
     assert!(worst < 1e-6, "{worst}");
 }
+
+/// Edges of 0.1 ns from the logic run back and forth on a line that is matched at neither end.
+#[test]
+fn edges_bounce_on_a_line() {
+    let mut logic = Logic::new();
+    let clock = logic.net("clock");
+    logic
+        .clock("clock", clock, ns(61.3), ns(29.1), ns(4.45))
+        .unwrap();
+    let mut mixed = Mixed::new(logic);
+    mixed.drive(clock, "V1", Driver::supply(volt(1.), ns(0.1)));
+    let deck = "V1 a 0 DC 0\nR1 a b 10\nT1 b 0 c 0 Z0=50 TD=13.375n\nR2 c 0 1g";
+    let deck = parse_nonlinear(deck).unwrap();
+    let run = run_on(mixed, &deck.build().unwrap(), [1., 1000.]);
+    let edges: Vec<(f64, f64)> = run
+        .logic
+        .wave(clock)
+        .skip(1)
+        .map(|(t, level)| (t.into_base(), if level == Level::High { 1. } else { -1. }))
+        .collect();
+    let wave = |t: f64| -> f64 {
+        let edges = edges.iter();
+        edges
+            .map(|(at, v)| v * ((t - at) / 1e-10).clamp(0., 1.))
+            .sum()
+    };
+    for sample in &run.analog.samples {
+        let t = sample.time.into_base();
+        let (mut expected, mut size) = (0., 2. * 50. / 60.);
+        for at in 0..40 {
+            expected += size * wave(t - 13.375e-9 * f64::from(2 * at + 1));
+            size *= -40. / 60.;
+        }
+        let found = sample.volts.get("c").unwrap().into_base();
+        assert!((found - expected).abs() < 2e-5, "{t} {found} {expected}");
+    }
+}
