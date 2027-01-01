@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Verilog-A 0.1.0 candidate reuses bounded interpreter storage, corrects directional derivatives and clears failed outputs. Instantiation diagnoses clock-dependent `$abstime` until solver time is available. Exhaustive matches on the unpublished IR must handle `Op::ScaleNoise`.
+- Circuit adds `CompactModelPlugin::try_noise_sources`. Fallible plugins should return `None` for invalid states and `Some(Vec::new())` only for valid silence. Existing infallible plugins keep their implementations. The noise solver checks density and integral range. Load and stored charge share one [validated evaluation](docs/verilog-a-evaluation.md#6-voltage-only-execution).
+
+- Verilog-A now diagnoses empty or malformed token streams, ambiguous declarations, unsupported attributes and real literals outside the binary64 range (#524, #525). Scale suffixes round once. Unary operators bind before power and chained powers associate left to right. To preserve the previous grouping, write `-(a ** b)` or `a ** (b ** c)` explicitly. The compact-model parser accepts up to 64 nested statements and operators combined.
+
 - Circuit adds [packed transient output](docs/packed-transients.md) with borrowed rows, contiguous typed values and shared signal names. Studies use it internally. Existing owned transient methods remain available (#512).
 
 - Transients no longer stall where only inductors and current sources meet. Each flux now keeps the part that its rounding leaves out, so the currents cancel to about 32 digits instead of 16. A run with `TransientAccuracy::LINEAR` that took over five million iterations takes 352 (#488).

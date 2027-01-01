@@ -252,3 +252,97 @@ real z = `SUM(1, 2);
         "got: {out_cont}"
     );
 }
+
+#[test]
+fn r20_4_5_12_13_multiline_directive_comments_trailing_tokens_nextline_lparen_and_cont_space() {
+    // R20-4: multiline /* ... */ comments on directive lines keep the directive intact
+    // and preserve subsequent line numbers.
+    let ml_define = "\
+`define FOO /* line 1
+line 2 */ 42
+real x = `FOO;
+";
+    let out = preprocess_str(ml_define).expect("multiline comment on `define succeeds");
+    assert!(out.contains("real x = 42;"), "got: {out}");
+    let x_line = out
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("real x = 42;"))
+        .map(|(i, _)| i + 1)
+        .expect("real x line");
+    assert_eq!(x_line, 3);
+
+    let ml_cont_define = "\
+`define BAR a /* c1
+c2 */ \\
++ b
+real y = `BAR;
+";
+    let out_c = preprocess_str(ml_cont_define).expect("multiline comment before backslash");
+    assert!(out_c.contains("real y = a"), "got: {out_c}");
+    assert!(out_c.contains("+ b;"), "got: {out_c}");
+
+    let ml_ifdef = "\
+`define FLAG
+`ifdef /* c1
+c2 */ FLAG
+real ok = 1.0;
+`endif
+";
+    let out_if = preprocess_str(ml_ifdef).expect("multiline comment on `ifdef");
+    assert!(out_if.contains("real ok = 1.0;"), "got: {out_if}");
+
+    // R20-5: trailing tokens on `else / `endif / `include are rejected instead of silently dropped.
+    assert!(preprocess_str("`ifdef FOO\n`else real x;\n`endif\n").is_err());
+    assert!(preprocess_str("`ifdef FOO\n`endif real y;\n").is_err());
+    let mut mem = MemoryIncludeResolver::default();
+    mem.insert("inc.va", "real z = 1.0;\n");
+    assert!(
+        preprocess(
+            "`include \"inc.va\" real stray;\n",
+            &mem,
+            &PreprocOptions::default()
+        )
+        .is_err()
+    );
+    // Comments after `else / `endif / `include remain valid.
+    let ok_comments = preprocess(
+        "`ifdef FOO\n`else // ok\n`include \"inc.va\" /* ok */\n`endif /* done */\n",
+        &mem,
+        &PreprocOptions::default(),
+    )
+    .expect("comments after directives remain valid");
+    assert!(ok_comments.contains("real z = 1.0;"), "got: {ok_comments}");
+
+    // R20-12: function-like macro invocation where `(` starts on the next line.
+    let next_line_call = "\
+`define ADD(a, b) ((a) + (b))
+real s = `ADD
+    (10, 20);
+";
+    let out_nl = preprocess_str(next_line_call).expect("next-line lparen macro call");
+    assert!(out_nl.contains("real s = ((10) + (20));"), "got: {out_nl}");
+    // Missing `(` still errors cleanly.
+    assert!(preprocess_str("`define ADD(a, b) ((a) + (b))\nreal s = `ADD\nreal t = 1;\n").is_err());
+
+    // R20-13: backslash continuation inserts separating space outside strings when neither
+    // boundary has whitespace, while preserving string literal concatenation without space.
+    let cont_tokens = "\
+`define DECL real\\
+x
+`DECL = 1.0;
+";
+    let out_tok = preprocess_str(cont_tokens).expect("continued tokens separated by space");
+    assert!(out_tok.contains("real x = 1.0;"), "got: {out_tok}");
+
+    let cont_str = "\
+`define MSG \"hello\\
+world\"
+string m = `MSG;
+";
+    let out_str = preprocess_str(cont_str).expect("continued string has no injected space");
+    assert!(
+        out_str.contains("string m = \"helloworld\";"),
+        "got: {out_str}"
+    );
+}

@@ -6,7 +6,9 @@
 //! Harmonic Balance, `.TF`/`.SENS`/`.PZ`/`.DISTO`, and adjoint `.NOISE` via
 //! [`crate::nonlinear::NonlinearCircuit::compact_model`].
 
+mod evaluation;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 
 use electra_va::{ParamValue, VaCompiledModule, VaError, VaInstance};
@@ -40,12 +42,10 @@ fn intern_label(s: &str) -> &'static str {
 /// Newton / transient / HB hot loops remain lock-free and allocation-minimal.
 #[derive(Clone, Debug)]
 pub struct VaCompactPlugin {
-    instance: VaInstance,
+    instance: Arc<VaInstance>,
     model_name: &'static str,
     internal_node_names: Vec<&'static str>,
     noise_labels: Vec<&'static str>,
-    paths: Vec<[usize; 2]>,
-    junctions: Vec<[usize; 2]>,
     stores: Vec<[usize; 2]>,
 }
 
@@ -65,20 +65,16 @@ impl VaCompactPlugin {
             .iter()
             .map(|d| intern_label(&d.label))
             .collect();
-        let paths = ir.paths.clone();
-        let junctions = ir.junctions.clone();
         let stores = if ir.has_reactive {
             DynCompactCharge::star_stores(ir.total_nodes())
         } else {
             Vec::new()
         };
         Self {
-            instance,
+            instance: Arc::new(instance),
             model_name,
             internal_node_names,
             noise_labels,
-            paths,
-            junctions,
             stores,
         }
     }
@@ -130,11 +126,11 @@ impl CompactModelPlugin for VaCompactPlugin {
     }
 
     fn paths(&self) -> &[[usize; 2]] {
-        &self.paths
+        &self.instance.ir().paths
     }
 
     fn junctions(&self) -> &[[usize; 2]] {
-        &self.junctions
+        &self.instance.ir().junctions
     }
 
     fn stores(&self) -> &[[usize; 2]] {
@@ -149,11 +145,13 @@ impl CompactModelPlugin for VaCompactPlugin {
 
     fn load_into(&self, volts: &[f64], out: &mut DynCompactLoad) -> Option<()> {
         let m = self.total_nodes();
-        let res = self.instance.eval(volts)?;
-        out.reset(m);
-        out.currents.copy_from_slice(&res.currents);
-        out.jacobian.copy_from_slice(&res.conductance);
-        out.is_valid(m).then_some(())
+        out.currents.clear();
+        out.jacobian.clear();
+        evaluation::evaluate(&self.instance, volts, |res| {
+            out.currents.extend_from_slice(&res.currents);
+            out.jacobian.extend_from_slice(&res.conductance);
+            out.is_valid(m).then_some(())
+        })
     }
 
     fn stored(&self, volts: &[f64]) -> Option<DynCompactCharge> {
@@ -164,19 +162,28 @@ impl CompactModelPlugin for VaCompactPlugin {
 
     fn stored_into(&self, volts: &[f64], out: &mut DynCompactCharge) -> Option<()> {
         let m = self.total_nodes();
+        out.reset(0, 0);
         if self.stores.is_empty() {
+            if volts.len() != m || !volts.iter().all(|v| v.is_finite()) {
+                return None;
+            }
             out.reset(m, 0);
             return Some(());
         }
-        let res = self.instance.eval(volts)?;
-        let n_stores = m.saturating_sub(1);
-        out.fill_from_terminal_charges(
-            m,
-            volts,
-            &res.charges[..n_stores],
-            &res.capacitance[..n_stores * m],
-        );
-        out.is_valid(m, n_stores).then_some(())
+        evaluation::evaluate(&self.instance, volts, |res| {
+            let n_stores = self.stores.len();
+            out.fill_from_terminal_charges(
+                m,
+                volts,
+                &res.charges[..n_stores],
+                &res.capacitance[..n_stores * m],
+            );
+            if !out.is_valid(m, n_stores) {
+                out.reset(0, 0);
+                return None;
+            }
+            Some(())
+        })
     }
 
     fn limit(&self, new: &[f64], old: &[f64], out: &mut [f64]) {
@@ -188,22 +195,32 @@ impl CompactModelPlugin for VaCompactPlugin {
         volts: &[f64],
         temperature: ThermodynamicTemperature,
     ) -> Vec<PluginNoiseSource> {
-        let Some(samples) = self
+        // The published vector-only API cannot express failure. All solver
+        // paths call the checked method below.
+        self.try_noise_sources(volts, temperature)
+            .unwrap_or_default()
+    }
+
+    fn try_noise_sources(
+        &self,
+        volts: &[f64],
+        temperature: ThermodynamicTemperature,
+    ) -> Option<Vec<PluginNoiseSource>> {
+        let samples = self
             .instance
-            .eval_noise_at_temp(volts, temperature.into_base())
-        else {
-            return Vec::new();
-        };
-        samples
-            .into_iter()
-            .map(|s| PluginNoiseSource {
-                label: self.noise_labels[s.id.0 as usize],
-                terminals: s.terminals,
-                white_psd_a2_per_hz: s.white_psd,
-                flicker_current_a: 0.0,
-                flicker_psd_1hz: s.flicker_psd_1hz,
-                flicker_exp: s.flicker_exp,
-            })
-            .collect()
+            .eval_noise_at_temp(volts, temperature.into_base())?;
+        Some(
+            samples
+                .into_iter()
+                .map(|s| PluginNoiseSource {
+                    label: self.noise_labels[s.id.0 as usize],
+                    terminals: s.terminals,
+                    white_psd_a2_per_hz: s.white_psd,
+                    flicker_current_a: 0.0,
+                    flicker_psd_1hz: s.flicker_psd_1hz,
+                    flicker_exp: s.flicker_exp,
+                })
+                .collect(),
+        )
     }
 }
