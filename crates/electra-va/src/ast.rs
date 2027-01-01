@@ -871,19 +871,37 @@ fn fmt_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
 }
 
 fn fmt_stmt_inline(stmt: &Stmt, out: &mut String) {
-    if let Stmt::Assign {
-        target, op, value, ..
-    } = stmt
-    {
-        let op_s = match op {
-            AssignOp::Assign => "=",
-            AssignOp::AddAssign => "+=",
-            AssignOp::SubAssign => "-=",
-            AssignOp::MulAssign => "*=",
-            AssignOp::DivAssign => "/=",
-        };
-        let _ = write!(out, "{target} {op_s} ");
-        fmt_expr(value, out);
+    match stmt {
+        Stmt::Assign {
+            target, op, value, ..
+        } => {
+            let op_s = match op {
+                AssignOp::Assign => "=",
+                AssignOp::AddAssign => "+=",
+                AssignOp::SubAssign => "-=",
+                AssignOp::MulAssign => "*=",
+                AssignOp::DivAssign => "/=",
+            };
+            let _ = write!(out, "{target} {op_s} ");
+            fmt_expr(value, out);
+        }
+        Stmt::Contribute {
+            nature,
+            target,
+            value,
+            ..
+        } => {
+            if let Some(neg) = &target.neg {
+                let _ = write!(out, "{nature}({}, {neg}) <+ ", target.pos);
+            } else {
+                let _ = write!(out, "{nature}({}) <+ ", target.pos);
+            }
+            fmt_expr(value, out);
+        }
+        Stmt::ExprStmt { expr, .. } => {
+            fmt_expr(expr, out);
+        }
+        _ => {}
     }
 }
 

@@ -435,10 +435,42 @@ impl Engine<'_> {
             }
 
             if active {
+                let mut chunk_end = line_end;
+                let mut chunk_next_pos = next_pos;
+                let mut chunk_has_nl = has_newline;
+                let mut interior_newlines = 0usize;
+                while chunk_next_pos < len
+                    && self.has_unclosed_macro_call(&stripped[line_start..chunk_end])
+                {
+                    let mut nl_end = chunk_next_pos;
+                    while nl_end < len && bytes[nl_end] != b'\n' {
+                        nl_end += 1;
+                    }
+                    chunk_end = nl_end;
+                    chunk_has_nl = nl_end < len && bytes[nl_end] == b'\n';
+                    chunk_next_pos = if chunk_has_nl { nl_end + 1 } else { nl_end };
+                    interior_newlines += 1;
+                }
+                let raw_chunk = stripped[line_start..chunk_end].trim_end_matches('\r');
                 let mut active_set = BTreeSet::new();
-                let expanded =
-                    self.expand_text(line, line_start, 0, &mut active_set, &clean_map, &stripped)?;
+                let expanded = self.expand_text(
+                    raw_chunk,
+                    line_start,
+                    0,
+                    &mut active_set,
+                    &clean_map,
+                    &stripped,
+                )?;
                 output.push_str(&expanded);
+                let expanded_nls = expanded.bytes().filter(|&b| b == b'\n').count();
+                for _ in expanded_nls..interior_newlines {
+                    output.push('\n');
+                }
+                if chunk_has_nl {
+                    output.push('\n');
+                }
+                pos = chunk_next_pos;
+                continue;
             }
             if has_newline {
                 output.push('\n');
@@ -517,6 +549,78 @@ impl Engine<'_> {
         Ok(())
     }
 
+    fn has_unclosed_macro_call(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'`' => {
+                    i += 1;
+                    let (name, _) = split_ident(&text[i..]);
+                    i += name.len();
+                    if let Some(def) = self.macros.get(name)
+                        && def.params.is_some()
+                    {
+                        let mut j = i;
+                        while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b'(' {
+                            j += 1;
+                            let mut depth = 1usize;
+                            while j < len && depth > 0 {
+                                match bytes[j] {
+                                    b'"' => {
+                                        j += 1;
+                                        while j < len {
+                                            if bytes[j] == b'\\' && j + 1 < len {
+                                                j += 2;
+                                            } else if bytes[j] == b'"' {
+                                                j += 1;
+                                                break;
+                                            } else {
+                                                j += 1;
+                                            }
+                                        }
+                                    }
+                                    b'(' => {
+                                        depth += 1;
+                                        j += 1;
+                                    }
+                                    b')' => {
+                                        depth -= 1;
+                                        j += 1;
+                                    }
+                                    _ => j += 1,
+                                }
+                            }
+                            if depth > 0 {
+                                return true;
+                            }
+                            i = j;
+                        }
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        false
+    }
+
     fn expand_text(
         &self,
         text: &str,
@@ -591,9 +695,9 @@ impl Engine<'_> {
                     }
 
                     let substituted = if let Some(params) = &def.params {
-                        // Skip horizontal whitespace before `(` in macro invocation.
+                        // Skip whitespace before `(` in macro invocation (including multiline calls).
                         let mut j = i;
-                        while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
                             j += 1;
                         }
                         if j >= len || bytes[j] != b'(' {
@@ -606,9 +710,13 @@ impl Engine<'_> {
                             )
                             .with_source_map(map, source));
                         }
-                        let (raw_args, after_rparen) =
+                        let (mut raw_args, after_rparen) =
                             parse_macro_args(text, j, base_offset, call_span, map, source)?;
                         i = after_rparen;
+                        // A single-parameter macro invoked as `` `F() `` passes one empty argument.
+                        if params.len() == 1 && raw_args.is_empty() {
+                            raw_args.push(String::new());
+                        }
                         if raw_args.len() != params.len() {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::Preprocessor,
@@ -673,7 +781,8 @@ fn collect_continued_line(
     let len = bytes.len();
 
     loop {
-        if let Some(without_bs) = current.strip_suffix('\\') {
+        let trimmed_end = current.trim_end_matches([' ', '\t']);
+        if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
             buf.push_str(without_bs);
             if next_pos >= len {
                 break;
@@ -797,6 +906,54 @@ fn substitute_params(body: &str, params: &[String], args: &[String]) -> String {
                     break;
                 } else {
                     i += 1;
+                }
+            }
+            out.push_str(&body[start..i]);
+        } else if (bytes[i] == b'$' || bytes[i] == b'`')
+            && i + 1 < len
+            && is_ident_start(bytes[i + 1])
+        {
+            // Keep system identifiers (`$vt`, `$temperature`) and nested macro names (`` `FOO ``)
+            // intact so a parameter sharing their name never corrupts them.
+            let start = i;
+            i += 2;
+            while i < len && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            out.push_str(&body[start..i]);
+        } else if bytes[i].is_ascii_digit()
+            || (bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit())
+        {
+            // Keep numeric literals intact (including `0x...`, `1.0e-3`, and SPICE scale suffixes
+            // like `10u` or `1m`) so parameter names like `e`, `u`, `m`, `n` never corrupt numbers.
+            let start = i;
+            if bytes[i] == b'0' && i + 1 < len && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                i += 2;
+                while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'.' {
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    i += 1;
+                    if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                } else if i < len && bytes[i].is_ascii_alphabetic() {
+                    while i < len && is_ident_continue(bytes[i]) {
+                        i += 1;
+                    }
                 }
             }
             out.push_str(&body[start..i]);

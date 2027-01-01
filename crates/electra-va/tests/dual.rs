@@ -155,4 +155,69 @@ fn domain_guards_return_none_on_nan_inf_or_out_of_domain() {
     assert!(Dual::<1>::var(1000.0, 0).checked_cosh().is_none());
     assert!(Dual::<1>::constant(f64::NAN).checked().is_none());
     assert!(Dual::<1>::constant(f64::INFINITY).checked().is_none());
+    assert!(Dual::<1>::constant(f64::NAN).abs().checked().is_none());
+    assert!(
+        Dual::<1>::constant(f64::NAN)
+            .min(Dual::ONE)
+            .checked()
+            .is_none()
+    );
+    assert!(
+        Dual::<1>::ONE
+            .min(Dual::constant(f64::NAN))
+            .checked()
+            .is_none()
+    );
+    assert!(
+        Dual::<1>::constant(f64::NAN)
+            .max(Dual::ONE)
+            .checked()
+            .is_none()
+    );
+    assert!(
+        Dual::<1>::ONE
+            .max(Dual::constant(f64::NAN))
+            .checked()
+            .is_none()
+    );
+    assert!(Dual::<1>::var(f64::NAN, 0).checked_powf(0.0).is_none());
+    assert!(
+        Dual::<1>::constant(f64::INFINITY)
+            .checked_powf(0.0)
+            .is_none()
+    );
+    assert!(
+        Dual::<1>::var(f64::NAN, 0)
+            .checked_pow(Dual::<1>::ZERO)
+            .is_none()
+    );
+}
+
+#[test]
+fn extreme_scale_div_atan2_acosh_and_smooth_pos_stay_finite() {
+    let q = Dual::<2>::var(1e-200, 0)
+        .checked_div(Dual::<2>::var(1e-200, 1))
+        .expect("1e-200 / 1e-200 must avoid inv^2 overflow");
+    assert!((q.v - 1.0).abs() < 1e-12);
+    assert!((q.d[0] - 1e200).abs() < 1e188);
+    assert!((q.d[1] + 1e200).abs() < 1e188);
+
+    let a2_small = Dual::<2>::var(1e-200, 0)
+        .checked_atan2(Dual::<2>::var(1e-200, 1))
+        .expect("atan2(1e-200, 1e-200) must avoid r^2 underflow");
+    assert!((a2_small.d[0] - 0.5e200).abs() < 1e188);
+    assert!((a2_small.d[1] + 0.5e200).abs() < 1e188);
+
+    let a2_big = Dual::<2>::var(1e200, 0)
+        .checked_atan2(Dual::<2>::var(1e200, 1))
+        .expect("atan2(1e200, 1e200) must avoid r^2 overflow");
+    assert!((a2_big.d[0] - 0.5e-200).abs() < 1e-212);
+
+    let ac = Dual::<1>::var(1e200, 0)
+        .checked_acosh()
+        .expect("acosh(1e200) must avoid (v-1)*(v+1) overflow");
+    assert!((ac.d[0] - 1e-200).abs() < 1e-212);
+
+    let sp = Dual::<1>::var(-1e200, 0).smooth_pos(1e200);
+    assert!(sp.is_finite() && sp.v > 0.0 && sp.d[0] > 0.0);
 }
