@@ -247,3 +247,97 @@ fn what_cannot_be_controlled_is_refused() {
         assert!(error.contains(text), "{error} ({text})");
     }
 }
+
+/// Comparators see the operating point at time zero: currents of inductors and of all kinds of
+/// voltage sources, and a signal that is exactly at its level.
+#[test]
+fn comparators_begin_with_the_operating_point() {
+    let deck = "V1 in 0 DC 2\nR1 in 0 1k\nE1 e 0 in 0 2\nR2 e 0 1k\nH1 h 0 V1 1k\nR3 h 0 1k\n\
+                L1 in l 1u\nR4 l 0 1k";
+    // I(V1) is -4 mA, which H1 turns into -4 V.
+    for (part, ampere) in [("V1", -4e-3), ("E1", -4e-3), ("H1", 4e-3), ("L1", 2e-3)] {
+        for (shift, expected) in [(-1e-3, true), (1e-3, false)] {
+            let level = ElectricCurrent::from_base(ampere + shift);
+            let sense = [Comparator::current(part, level, level)];
+            let mut log = Log::new(|_, _: &[Option<bool>], _: &mut Outputs<'_>| None);
+            run(deck, [1e-6, 1e-5, 1e-6], &sense, &[], &mut log);
+            assert_eq!(log.calls, [(0., vec![Some(expected)])], "{part}");
+        }
+    }
+    for volts in [1., 3.3, 5.] {
+        let deck = format!("V1 in 0 PULSE(0 {volts} 0.5u 1n 1n 1 2)\nR1 in 0 1k");
+        let sense = [Comparator::voltage("in", "0", volt(volts), volt(volts))];
+        let mut log = Log::new(|_, _: &[Option<bool>], _: &mut Outputs<'_>| None);
+        run(&deck, [1e-7, 2e-6, 1e-4], &sense, &[], &mut log);
+        assert_eq!(log.calls.len(), 2, "{volts}");
+        assert!((log.calls[1].0 - 0.501e-6).abs() < 1e-12, "{volts}");
+    }
+}
+
+/// A source that jumps, and one that has a corner right at the level.
+#[test]
+fn changes_at_corners_are_met() {
+    for relative in [1e-4, 1e-6, 1e-9] {
+        for (deck, level, expected, allowed) in [
+            ("PWL(0 0 1.5m 0 1.5m 1 4m 1)", 0.5, 1.5e-3, 1e-11),
+            (
+                "PWL(0 1 1m 1 2m 2)",
+                1. + 1e-10,
+                1e-3,
+                2e-3 * relative + 1e-11,
+            ),
+            (
+                "PWL(0 0 1m 0 2m 10)",
+                1e-6,
+                1e-3 + 1e-10,
+                1e-4 * relative + 1e-11,
+            ),
+        ] {
+            let deck = format!("V1 in 0 {deck}\nR1 in 0 1k");
+            let sense = [Comparator::voltage("in", "0", volt(level), volt(level))];
+            let mut log = Log::new(|_, _: &[Option<bool>], _: &mut Outputs<'_>| None);
+            run(&deck, [1e-3, 4e-3, relative], &sense, &[], &mut log);
+            assert_eq!(log.calls.len(), 2, "{deck}");
+            let late = log.calls[1].0 - expected;
+            assert!(
+                (-1e-15..allowed).contains(&late),
+                "{deck} {relative} {late}"
+            );
+        }
+    }
+}
+
+/// The controller's event at the stop time comes, and a loop that switches without end is an
+/// error.
+#[test]
+fn the_end_of_a_run_is_reached_or_refused() {
+    let mut log =
+        Log::new(|now, _: &[Option<bool>], _: &mut Outputs<'_>| (now < 1e-6).then_some(1e-6));
+    run(
+        "V1 in 0 DC 1\nR1 in 0 1k",
+        [1e-7, 1e-6, 1e-4],
+        &[],
+        &["V1"],
+        &mut log,
+    );
+    assert_eq!(log.calls.len(), 2);
+
+    let mut log = Log::new(|_, above: &[Option<bool>], outputs: &mut Outputs<'_>| {
+        let to = if above[0] == Some(true) { 0. } else { 1. };
+        outputs.ramp(0, volt(to), [second(1e-9); 2]);
+        None
+    });
+    let circuit = NonlinearCircuit::new(parse("V1 in 0 DC 0\nR1 in 0 1k").unwrap());
+    let sense = [Comparator::voltage("in", "0", volt(0.5), volt(0.5))];
+    let control = Control {
+        comparators: &sense,
+        sources: &["V1"],
+        controller: &mut log,
+        signals: None,
+    };
+    let (ic, accuracy) = (InitialConditions::default(), TransientAccuracy::LINEAR);
+    let times = spec(1e-7, 1e-6);
+    let result = circuit.transient_controlled(times, &ic, Default::default(), accuracy, control);
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("two levels"), "{error}");
+}

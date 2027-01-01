@@ -1562,7 +1562,8 @@ impl<'m> NonlinearCircuit<'m> {
     /// The run starts from the operating point, or from `ic` if it is not empty. The controller is
     /// called at time zero, at its own events, and where a comparator changes. The run finds that
     /// instant by repeating the step with a shorter length, so that the signal is past the level
-    /// by no more than `accuracy` allows. A pulse is missed if it begins and ends within a step
+    /// by no more than `accuracy` allows. Where a source jumps, the change comes up to 1e-8 of the
+    /// longest step later. A pulse is missed if it begins and ends within a step
     /// that meets the accuracy without it.
     ///
     /// # Errors

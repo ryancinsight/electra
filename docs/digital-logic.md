@@ -34,9 +34,9 @@ Everything that happens at one instant acts together. First the gates without de
 
 `Mixed::sense` lets a net follow a comparator on a voltage or current of the circuit, with or without hysteresis. `Mixed::drive` lets a voltage source follow a net, with a voltage for each level and a time for each edge. `Mixed::run` gives the samples of the circuit and the waves of the logic.
 
-Each side takes its own steps. They meet where a comparator changes, where the logic has an event, and where an edge ends. The solver finds a comparator change before it accepts a step: if the step goes past the level by more than the allowed error, it is repeated with the length that ends there. The error of the time is therefore the allowed error of the signal over its slope, plus the error that the signal has gathered. Use `TransientAccuracy::LINEAR` or finer where times matter. A signal that passes a level and comes back within one step is found if the curve through the step shows it.
+Each side takes its own steps. They meet where a comparator changes, where the logic has an event, and where an edge ends. The solver finds a comparator change before it accepts a step: if the step goes past the level by more than the allowed error, it is repeated with the length that ends there. The error of the time is therefore the allowed error of the signal over its slope, plus the error that the signal has gathered. At a jump of a source it is up to 1e-8 of the longest step. Use `TransientAccuracy::LINEAR` or finer where times matter. A signal that passes a level and comes back within one step is found if the curve through the step shows it.
 
-Nothing is undone, and the logic never runs ahead of the circuit. A comparator without hysteresis whose own output pushes its signal back across the level can switch very often. Give it two levels, as a real one has.
+Nothing is undone, and the logic never runs ahead of the circuit. A comparator without hysteresis whose own output pushes its signal back across the level can switch without end, and after a million changes within one longest step the run stops with an error. Give it two levels, as a real one has.
 
 `NonlinearCircuit::transient_controlled` takes any `Controller`, so a controller written in Rust can also work without `electra-logic`.
 

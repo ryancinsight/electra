@@ -545,6 +545,8 @@ struct Integrator<'n, 'm, 'w> {
     pilot: Option<Pilot<'w>>,
     /// Length of the next step, if it is to end where a comparator changes.
     cut: Option<f64>,
+    /// Longest first step after a corner, for the same reason.
+    brief: f64,
     defaults: Defaults,
     /// Nodes at both ends of each charge.
     ends: Vec<[usize; 2]>,
@@ -648,6 +650,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             waves,
             pilot: None,
             cut: None,
+            brief: f64::INFINITY,
             defaults: Defaults {
                 edge: spec.step,
                 span: spec.stop,
@@ -1027,6 +1030,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
         let part = self.accuracy[0].clamp(RESTART[0], RESTART[1]);
         let mut h = (part * rest.min(self.longest))
+            .min(self.brief)
             .max(self.least)
             .min(0.25 * rest);
         // Last length whose steps had a solution, and whether that one has to do because
@@ -1229,6 +1233,48 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         first
     }
 
+    /// Restart at a corner. If a comparator changes within the short steps and goes past its level by
+    /// more than the accuracy, take shorter ones.
+    fn restart_seen(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
+        let mut end = self.restart(t, rest, output)?;
+        while self.pilot.is_some() {
+            let h = (end - t) / 3.;
+            let Some(part) = self.leap().filter(|_| h > 2. * self.least) else {
+                break;
+            };
+            let stats = self.stats;
+            self.keep_start(false);
+            self.brief = (part.clamp(1e-3, 0.3) * h).max(self.least);
+            let again = self.restart(t, rest, output);
+            self.brief = f64::INFINITY;
+            match again {
+                Ok(next) if next - t < end - t => end = next,
+                // Short steps have no solution here, as beside a tiny resistance.
+                _ => {
+                    self.stats = stats;
+                    self.keep_start(false);
+                    return self.restart(t, rest, output);
+                }
+            }
+        }
+        Ok(end)
+    }
+
+    /// Part of the steps of a restart after which the first comparator changes, if they go past
+    /// that by more than the accuracy. The start is in the places of the middle.
+    fn leap(&self) -> Option<f64> {
+        let pilot = self.pilot.as_ref()?;
+        let parts = pilot.watches.iter().zip(&pilot.above);
+        let parts = parts.flat_map(|(watch, above)| {
+            let [end, start, _] = self.signal(watch.place);
+            let allowed = self.allowance(watch.place, [start, end, end]);
+            let heights = watch.open(*above).map(move |over| [over(start), over(end)]);
+            let past = heights.filter(move |[_, end]| *end > allowed);
+            past.map(|[start, end]| ((-start).max(0.) / (end - start)).clamp(0., 1.))
+        });
+        parts.min_by(f64::total_cmp)
+    }
+
     /// Let the comparators see the last accepted solution. Returns whether one has changed.
     fn compare(&mut self) -> bool {
         let Some(mut pilot) = self.pilot.take() else {
@@ -1318,7 +1364,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             if self.size < self.least {
                 // The state jumps by itself, as that of a trigger does at its threshold.
                 self.size = self.longest;
-                *t = self.restart(*t, rest, false)?;
+                *t = self.restart_seen(*t, rest, false)?;
                 if self.compare() {
                     return Ok(true);
                 }
@@ -1365,7 +1411,7 @@ impl Integrator<'_, '_, '_> {
                     if std::mem::take(&mut corner) {
                         // A period can begin with a jump, and then its first output is one after it.
                         let output = owed.is_some() || t == 0. && self.log.is_some();
-                        t = self.restart(t, to - t, output)?;
+                        t = self.restart_seen(t, to - t, output)?;
                         event = self.compare();
                     }
                     // The value of a source that jumps is the one after the jump.
@@ -1373,21 +1419,15 @@ impl Integrator<'_, '_, '_> {
                         take(at, true, self);
                     }
                     event = event || self.advance(&mut t, to, target.jump && !early)?;
-                    if event {
+                    if let Some(pilot) = self.pilot.as_mut().filter(|_| event) {
+                        pilot.count(t, self.longest)?;
                         corner |= self.act(t)?;
-                    } else if early {
-                        // The flows have a corner where a ramp ends, and may have one at an event.
-                        corner |= self
-                            .pilot
-                            .as_ref()
-                            .is_some_and(|p| p.ends_near(to, self.least));
                     }
+                    // The flows have a corner where a ramp ends.
+                    let ends = |pilot: &Pilot| pilot.ends_near(t, self.least);
+                    corner |= self.pilot.as_ref().is_some_and(ends);
                     if t >= target.at {
-                        corner |= target.corner
-                            || self
-                                .pilot
-                                .as_ref()
-                                .is_some_and(|p| p.ends_near(t, self.least));
+                        corner |= target.corner;
                         return Ok(());
                     }
                 }
@@ -1398,6 +1438,12 @@ impl Integrator<'_, '_, '_> {
             } else if target.output {
                 take(target.at, false, self);
             }
+        }
+        // An event of the controller at the end is still part of the run.
+        let end = t * (1. + 4. * f64::EPSILON);
+        if self.pilot.as_ref().is_some_and(|pilot| pilot.is_due(end)) {
+            let wrong = |e| NonlinearError::Instant(Time::from_base(t), Box::new(e));
+            self.act(t).map_err(wrong)?;
         }
         Ok(owed)
     }
@@ -2824,6 +2870,14 @@ fn run_from_open_state(
         &open, stores, lines, nports, waves, state, spec, options, accuracy,
     )?;
     course.stats.newton_iterations += init_newton_iterations;
+    if pilot.is_some() {
+        // The comparators see the currents of sources at the start too.
+        let nodes = course.session.system.node_count();
+        for (at, source) in course.session.system.sources.iter().enumerate() {
+            let unit = source.current_unit.into_base();
+            course.volts[0][nodes + at] = init_amperes[source.part] / unit;
+        }
+    }
     course.pilot = pilot.map(Pilot::shorter);
 
     let mut take = |at: f64, jump: bool, course: &mut Integrator| {

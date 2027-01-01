@@ -2,6 +2,11 @@
 use super::NonlinearError;
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element, Time, TranSignal};
 
+/// Rounding of a signal over its level.
+const ROUNDING: f64 = 1e-12;
+/// Most changes of comparators within one longest step.
+const CHANGES: usize = 1_000_000;
+
 /// Logic that reads comparators and drives voltage sources during a transient.
 ///
 /// The run stops where a comparator changes and where the controller has an event of its own, and
@@ -25,7 +30,8 @@ pub trait Controller {
     ) -> Result<(), String>;
 }
 
-/// Signal with two levels. It counts as above from `high` on until it falls below `low`.
+/// Signal with two levels. It counts as above from `high` on until it falls below `low`. A signal
+/// that settles at a level counts as there, whatever its rounding.
 #[derive(Clone, Debug)]
 pub struct Comparator {
     signal: TranSignal,
@@ -107,7 +113,10 @@ impl Outputs<'_> {
     /// along a straight line. The times are those for a lower and for a higher voltage. This
     /// replaces a line that has not ended.
     ///
-    /// A ramp that the run cannot follow ends it: one without length, or shorter than some 1e-9
+    /// To ask again for the voltage to which the source is on its way changes nothing, also with
+    /// other times.
+    ///
+    /// A line that the run cannot follow ends it: one without length, or shorter than some 1e-9
     /// of the longest step.
     pub fn ramp(&mut self, source: usize, to: ElectricPotential, [fall, rise]: [Time; 2]) {
         let to = to.into_base();
@@ -156,8 +165,8 @@ impl Watch {
     pub fn state(&self, above: Option<bool>, value: f64) -> Option<bool> {
         match above {
             Some(true) => (value < self.low).then_some(false),
-            Some(false) => (value > self.high).then_some(true),
-            None if value > self.high => Some(true),
+            Some(false) => (value >= self.high).then_some(true),
+            None if value >= self.high => Some(true),
             None => (value < self.low).then_some(false),
         }
     }
@@ -180,6 +189,8 @@ pub(super) struct Pilot<'c> {
     /// Time of the last call, and of the next event.
     latest: f64,
     next: f64,
+    /// Changes of comparators since this time.
+    changes: (usize, f64),
 }
 
 impl<'c> Pilot<'c> {
@@ -197,6 +208,8 @@ impl<'c> Pilot<'c> {
                     "the comparator of {name} needs a low level that is not above the high one"
                 )));
             }
+            // A value that is meant to be at the level can be less by its rounding.
+            let [low, high] = [low, high].map(|level| level - ROUNDING * level.abs());
             watches.push(Watch { place, low, high });
         }
         let mut ramps: Vec<Ramp> = Vec::with_capacity(control.sources.len());
@@ -233,6 +246,7 @@ impl<'c> Pilot<'c> {
             ramps,
             latest: 0.,
             next: f64::INFINITY,
+            changes: (0, 0.),
         })
     }
 
@@ -248,6 +262,7 @@ impl<'c> Pilot<'c> {
             ramps: self.ramps,
             latest: self.latest,
             next: self.next,
+            changes: self.changes,
         }
     }
 
@@ -274,6 +289,21 @@ impl<'c> Pilot<'c> {
     /// Whether the controller has an event up to `t`.
     pub fn is_due(&self, t: f64) -> bool {
         self.next <= t
+    }
+
+    /// Count a change of a comparator at `t`. Too many of them within the time `longest` are an
+    /// error.
+    pub fn count(&mut self, t: f64, longest: f64) -> Result<(), NonlinearError> {
+        if t - self.changes.1 > longest {
+            self.changes = (0, t);
+        }
+        self.changes.0 += 1;
+        if self.changes.0 > CHANGES {
+            return Err(NonlinearError::Source(format!(
+                "comparators have changed {CHANGES} times within {longest} s, give them two levels that are further apart"
+            )));
+        }
+        Ok(())
     }
 
     /// Call the controller at `t`, or at its event that is due there. Returns whether a source
