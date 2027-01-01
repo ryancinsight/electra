@@ -1,4 +1,4 @@
-name: Repeat coupled pulse against prior packed and owned
+name: Test empty device linearization on macOS
 on:
   push:
     branches: [ci/electra-538-preflight]
@@ -11,17 +11,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 9383e5c0cc2090dd53e7deb6d8542e5aa5f2cbac
+          ref: b0ddccb54cef8b10aab83d1d5d7c8cc28d3a184b
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 58e7ffb2387e0c8488feeeef890659ca0cd30d5b
+          ref: b0ddccb54cef8b10aab83d1d5d7c8cc28d3a184b
           path: prior
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: "1.97.0"
-      - name: Interleave the two sampling methods on the same runner
+      - name: Compare identical fixtures with and without empty device passes
         run: |
           set -euo pipefail
           git rev-parse HEAD
@@ -30,29 +30,25 @@ jobs:
           from statistics import median
           import subprocess as sp, runpy, os
           from pathlib import Path
-          build = runpy.run_path("scripts/qualify-transients.py")["build"]
+          src = Path('crates/electra-circuit/src/analysis/mna/nonlinear/solve.rs')
+          old = src.read_text()
+          marker = '    fn linearize(&mut self, skip_periodic_clamp: bool) -> Option<bool> {'
+          assert old.count(marker)==1
+          src.write_text(old.replace(marker,marker+"\n        // The nonlinear transient driver also handles passive coupled circuits.\n        // With no device states the empty passes are exact and only set warm.\n        if self.net.is_linear() {\n            self.now.warm = true;\n            return Some(true);\n        }"))
+          qa = runpy.run_path("scripts/qualify-transients.py")
+          build = qa["build"]
           out = Path(os.environ["RUNNER_TEMP"])
-          exe = [build(Path("prior").resolve(),"prior",out)[0],build(Path.cwd(),"candidate",out)[0]]
-          exe.append(build(Path("prior").resolve(),"baseline",out)[0])
-          dump = [sp.check_output([x,"kpulse","dump"]) for x in exe]
-          assert dump[0] == dump[1] == dump[2] and len(dump[0].splitlines())==202
-          def batch(j,n):
-              return int(sp.check_output([exe[j],"kpulse",str(n)]).split()[0])
-          def summary(ratios):
-              med = median(ratios)
-              return dict(median=med,relative_mad=median(abs(r-med) for r in ratios)/med,
-                          lo=sorted(ratios)[len(ratios)//10],hi=sorted(ratios)[-1-len(ratios)//10])
-          for j in [0,1,1,2]: batch(j,64)
-          total = {0:[],2:[]}
-          for r in range(3):
-              for i in range(32):
-                  for n in ([0,2] if (i//2+r)%2==0 else [2,0]):
-                      order = [n,1,1,n]
-                      if i%2: order = order[2:]+order[:2]
-                      times = [batch(j,64) for j in order]
-                      sums = [sum(t for k,t in zip(order,times) if k==j) for j in (n,1)]
-                      total[n].append(sums[1]/sums[0])
-                      print('raw',r,i,n,order,times)
-              for n in total: print('round',r,n,sorted(total[n][-32:])[10],summary(total[n][-32:]))
-          for n in total: print('combined',n,sorted(total[n])[38],summary(total[n]))
+          builds = [build(Path("prior").resolve(),"prior",out),build(Path.cwd(),"candidate",out)]
+          for case in ["kpulse","match220","match1meg","200","w200"]:
+              dumps=[sp.check_output([exe,case,"dump"]) for exe,heap in builds]
+              assert dumps[0]==dumps[1]
+              heaps=[sp.check_output([heap,case,"1"]) for exe,heap in builds]
+              assert heaps[0]==heaps[1]
+              ratios=[]
+              for i in range(3 if case in ("kpulse","match220") else 1):
+                  _,pairs,batches=qa["timing"](builds,case,16 if case=="match1meg" else 1)
+                  block=sorted(y/x for x,y in pairs)
+                  ratios.extend(block)
+                  print("paired",case,i,block[10],median(block),block[21],pairs,flush=True)
+              print("combined",case,median(ratios),heaps[0],flush=True)
           PY
