@@ -1,5 +1,24 @@
 # Electra changelog
 
+## AC 0.15.0 · Board 0.13.1 · Board Field 0.17.0 · Circuit 0.19.0 · Review 0.4.0
+
+[Release decision](docs/release-cohort.md) · [Registry evidence](https://github.com/ryancinsight/electra/issues/518)
+
+### Added
+
+- AC exposes reciprocal fixture extraction from independent short, open, load and thru measurements. Wire bundles include twist, shielding and pitch selection.
+- Circuit includes ideal inputs, clock measurements, winding analysis and an external PSP103.6 reference replay. Review exposes the ideal-input checks.
+
+### Fixed
+
+- Circuit applies a common terminal bias correction, classical intrinsic density, long-channel pinch-off, polarity-specific mobility and velocity saturation, and terminal injection slopes for channel thermal noise. It also includes intervening coupling, transient initialization, dimensional expression and device evaluation fixes.
+- AC checks finite results and avoids cancellation in network calculations. Board tightens geometry, layer spans, grids and audit input bounds.
+
+### Breaking
+
+- Upgrade AC, Board Field, Circuit and Review together when exchanging Rust types between them. Board Field accepts AC 0.15 types. Review uses Circuit 0.19 and Board Field 0.17. Keep Schematic 0.9.24 and Network 0.12.2.
+- Requalify prior PSP103 results, including surface potentials at the effective transport endpoints. Use TYPE=1 or −1. Positive XCOR and active THESATB must preserve positive bias factors over the conditioned domain. Signed THESATG and THESATB have lower limit −0.5, THESATB has upper limit 1. With MUE the default THEMU is 1.5. Use explicit ETAMU to override the polarity default. Keep Electra BETN in A/V². See [reference conversion and scope](docs/osdi-evaluation.md#4-psp103-qualification).
+
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
 The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.

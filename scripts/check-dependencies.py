@@ -1,20 +1,37 @@
-"""Check Atlas ownership of direct dependencies and bound Aequitas' inherited closure."""
+"""Check Atlas ownership of direct dependencies and bound inherited dependencies."""
 import argparse
 import json
 from pathlib import Path
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 WORKSPACE = {"electra-network", "electra-circuit", "electra-ac", "electra-schematic", "electra-board", "electra-board-field", "electra-review"}
-PROVIDERS = {"athena-core": "athena", "aequitas": "aequitas", "eunomia": "eunomia", "eunomia-derive": "eunomia", "horae-time": "horae", "proteus-mat": "proteus", "tyche-core": "tyche"}
-# Reviewed package versions inherited via Aequitas/Eunomia, including build-time macros.
-# Removing one needs no exception. Adding or upgrading one requires a new closure review.
+PROVIDERS = {"athena-core": "athena", "aequitas": "aequitas", "eunomia": "eunomia", "horae-time": "horae", "proteus-mat": "proteus", "tyche-core": "tyche"}
+# The default policy records exact parent, registry artifact and upstream
+# repository. The strict policy permits no exceptions, including these.
 INHERITED = {
-    ("typenum", "1.20.1"), ("bytemuck", "1.25.2"), ("bytemuck_derive", "1.12.1"),
-    ("libm", "0.2.16"), ("proc-macro2", "1.0.107"), ("quote", "1.0.47"),
-    ("syn", "2.0.119"), ("syn", "3.0.10"), ("unicode-ident", "1.0.27"),
+    ("typenum", "1.20.1"): (
+        "aequitas", "https://github.com/paholg/typenum",
+        "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20",
+    ),
+    ("libm", "0.2.16"): (
+        "eunomia", "https://github.com/rust-lang/compiler-builtins",
+        "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",
+    ),
 }
+
+
+def inherited_edge(metadata, packages, package, lock):
+    key = package["name"], package["version"]
+    owner, repository, checksum = INHERITED[key]
+    parents = {packages[node["id"]]["name"] for node in metadata["resolve"]["nodes"]
+               if package["id"] in node["dependencies"]}
+    if parents != {owner}:
+        raise SystemExit(f"Unexpected parents for {key}: {sorted(parents)}")
+    if package["repository"] != repository or lock.get(key) != checksum:
+        raise SystemExit(f"Unreviewed registry identity for {key}")
 
 
 def check(metadata, strict):
@@ -22,6 +39,9 @@ def check(metadata, strict):
     members = set(metadata["workspace_members"])
     if {packages[mid]["name"] for mid in members} != WORKSPACE:
         raise SystemExit("Electra workspace membership changed")
+    with (ROOT / "Cargo.lock").open("rb") as source:
+        lock = {(p["name"], p["version"]): p.get("checksum")
+                for p in tomllib.load(source)["package"] if p.get("source") == REGISTRY}
     inherited = set()
     for pid, package in packages.items():
         name, version = package["name"], package["version"]
@@ -40,12 +60,15 @@ def check(metadata, strict):
             if package["repository"] != f"https://github.com/ryancinsight/{PROVIDERS[name]}":
                 raise SystemExit(f"Unrecognized Atlas repository: {pid}")
         elif (name, version) in INHERITED:
+            inherited_edge(metadata, packages, package, lock)
             inherited.add((name, version))
         else:
             raise SystemExit(f"Unreviewed transitive package: {pid}")
     if strict and inherited:
         raise SystemExit("Non-Atlas transitive packages: " + ", ".join(
             f"{name}@{version}" for name, version in sorted(inherited)))
+    if not strict and inherited != INHERITED.keys():
+        raise SystemExit(f"Retire stale dependency exemptions: {sorted(INHERITED.keys() - inherited)}")
     print(f"{len(members)} Electra packages, {len(packages)-len(members)-len(inherited)} Atlas provider packages, "
           f"{len(inherited)} inherited third-party package versions; 0 external direct dependencies")
 

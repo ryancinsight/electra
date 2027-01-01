@@ -1,13 +1,11 @@
 # Electra release checklist
 
-**Active targets** · AC 0.14.0, Board 0.13.0, Board Field 0.16.0, Circuit 0.18.0, Review 0.3.0, Schematic 0.9.24. Network remains at 0.12.2.
+**Active targets** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24 and Network 0.12.2 remain unchanged.
 
-| Minimum | Gate | Evidence |
-| --- | --- | --- |
-| [patch] | Reproduce against 884a914 and rerun the same public contracts | [Audit](../gap_audit.md) and regression suites |
-| [minor] | Compare all seven published APIs, classify breaks and expose migrations | [Decision](release-cohort.md) and [changelog](../CHANGELOG.md) |
-| [patch] | Verify integrated tests, independent review, package rebuilds and required GitHub checks | Record exact revisions in [#443](https://github.com/ryancinsight/electra/issues/443) |
-| [patch] | Confirm new archives, checksums, clean consumer and downstream adoption | Keep #443 open until verified |
+- [x] [patch] Audit the locked dependency edges, remove unused permissions and check the strict diagnostic against the actual graph.
+- [x] [minor] Compare 52 PSP103 device cases and four circuits against ngspice-47 using the [trusted reference](osdi-evaluation.md#4-psp103-qualification).
+- [x] [minor] Recover both reciprocal fixtures and a held-out DUT over 401 independent ABCD samples. Reject ambiguity and replay all standards.
+- [ ] [minor] Verify independent reviews, integrated CI, package rebuilds, release order and registry consumers. The live [#518 record](https://github.com/ryancinsight/electra/issues/518) owns post-merge receipts.
 
 The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
 
@@ -30,7 +28,7 @@ Workspace 0.9.13 prepares independent rows without CSR offsets and preserves the
 Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation parity across both internal index widths. The 2,048-network replay matches 0.9.6. [Memory and timing results](resource-budgets.md#compact-network-topology-in-097)
 
 - [x] Aequitas carries voltages, currents, resistive impedances, conductances, hydraulic pressures/flows, residuals and tolerances through assembly and solve. Run three compile-fail cases for a voltage/current probe, a wrongly dimensioned tolerance and a hydraulic/electrical mismatch, plus the typed power calculation.
-- [ ] [patch] Pass `python3 scripts/check-dependencies.py --strict-transitive`. The current graph inherits `libm 0.2.16` and `typenum 1.20.1`. The default audit permits these two inherited packages. Coordinate the remaining work with [Aequitas](https://github.com/ryancinsight/aequitas/blob/main/backlog.md) and [Eunomia](https://github.com/ryancinsight/eunomia/pull/250).
+- [ ] [patch] Pass `python3 scripts/check-dependencies.py --strict-transitive`. The current graph inherits `libm 0.2.16` and `typenum 1.20.1`. The default audit permits these two inherited packages. Coordinate the remaining work with [Aequitas](https://github.com/ryancinsight/aequitas/blob/main/backlog.md) and [Eunomia](https://github.com/ryancinsight/eunomia) under [#519](https://github.com/ryancinsight/electra/issues/519).
 
 - [x] Execute the divider, unbalanced bridge, parallel branches and reversed source tests. The 9 V divider gives 6 V at the tap, supplies 3 mA and balances power to 1e−15 W. The bridge gives 6/13 V and 5/13 V at the free nodes.
 - [x] Solve the two-load rail and recover 4.97 V and 4.95 V within 1e−10 V. Check every free node using absolute 1e−12 A plus relative 1e−10 times its sum of absolute incident currents and prescribed injection. Return an error on floating islands or nonconvergence.

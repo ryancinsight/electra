@@ -1,4 +1,22 @@
-# Electra engineering audit · 2026-12-31
+# Electra qualification · 2027-01-01
+
+Base `5ae2724ee754077c7b9de402e9e8e27528793a5d`. [Prior release](https://github.com/ryancinsight/electra/issues/443) and Driver 0.9.0 adoption verified. [Release decision](docs/release-cohort.md) and [post-merge evidence](https://github.com/ryancinsight/electra/issues/518) cover five new versions and the two unchanged members.
+
+## PSP103 qualification
+
+[#514](https://github.com/ryancinsight/electra/issues/514) covers source/drain reversal, signed coefficients, bulk potential and deck behavior. On the baseline, exchanging terminals gave +746.625 and −739.671 µA. The new public suite also rejects a forward-bias XCOR pole and a reverse trial that sourced power and led to a false 5.668 V output with a 1.8 V supply. See the [52 device cases and 1,644 circuit measurements](docs/osdi-evaluation.md#4-psp103-qualification). Preserve the original equilibrium, shot-noise, saturation noise, charge derivative and partition limits. #433 continues for other models and the safe compiler.
+
+## RF qualification
+
+[#515](https://github.com/ryancinsight/electra/issues/515). A matched thru of gain ¼ can arise from gains (½,½) or (1,¼). Those splits disagree on DUT reflections. Given separate short S, open O and load a on each side, define p=O−a, q=a−S. Then the inner reflection b=(p−q)/(p+q) and t²=2pq/(p+q). Select positive DC transmission and require less than 90° of phase change per interval. The measurements cannot resolve simultaneous half-turn aliases. Reject uncertain signs, mismatched references or grids, nonpassivity and any failure to replay the standards and thru. Include a transmission zero, t²=2⁻¹⁰⁷⁴ and near-pole cases where one ulp in b distorted the open by 3.44×10⁻⁶.
+
+Run `python3 -B scripts/verify-touchstone.py` with scikit-rf 2.3.0 and NumPy 2.6.0. Add `--registry-version 0.15.0` after publication. The external consumer checks 81,920 complex comparisons against scikit-rf and 4,812 independent ABCD coefficients across 401 samples from DC to 10 GHz. The 42 Ω / 175 ps and 67 Ω / 93 ps launches have distinct losses and parasitics. Peak absolute errors are 3.90×10⁻¹⁶ and 1.10×10⁻¹⁵ respectively (rounded up). For the measured transmissions above ¼, a complex error E implies phase error ≤asin(4E) and dB error ≤−20 log10(1−4E). This scope excludes [IEEE P370](https://scikit-rf-official.readthedocs.io/en/stable/examples/networktheory/IEEEP370%20Deembedding.html) time gating.
+
+## Dependency audit
+
+The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. CI exercises the actual graph and rejects altered ownership or missing receipts. Seven workspace packages, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
+
+## Electra engineering audit · 2026-12-31
 
 The review started at `35cfd22`. [PR #462](https://github.com/ryancinsight/electra/pull/462) added K cards during review. The acceptance baseline below includes it at `884a9146dac9756686ef8f3afbea6f29187229e4`. The [capability matrix](docs/parity-gap-analysis.md) distinguishes implementation, validation and competing workflows. The [release decision](docs/release-cohort.md) covers the seven-package graph.
 
@@ -32,7 +50,7 @@ python3 scripts/verify-touchstone.py
 - Independent exact principal minors classify 1,032 positive semidefinite and 846 indefinite decks. Repeat with a subnormal weak edge. The original implementation accepted 842 indefinite decks in the first set. Both revised readers agree with the reference. A binary-scale deck gives both components of the L1 derivative as 2⁴⁷⁷.
 - Independent decimal and alias checks classify 4,971 payloads. The [real DRC replay](crates/electra-board/examples/drc_replay.rs) runs with KiCad 9.0.7 on macOS. Removing VIN adds one open connection. Failure, aliasing and prior report checks pass. Unix checks hard-link identity. Other platforms rely on canonical paths and directory-entry replacement.
 - The direct dependency policy excludes tracing subscribers from workspace test dependencies. The external RF consumer records nested spans. Native suites use the existing nextest diagnostics.
-- Four standalone Cargo integration locks resolve. The KiCad integration runs separately. The strict inherited dependency gate remains open for libm and typenum. Live PSP103 OSDI, vendor full-wave comparisons and interactive editor parity remain unverified.
+- Four standalone Cargo integration locks resolve. The KiCad integration runs separately. The strict inherited dependency gate remains open for libm and typenum. At this baseline live PSP103 OSDI, vendor full-wave comparisons and interactive editor parity remained unverified.
 
 ## Release and consumer risks
 
