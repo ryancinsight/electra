@@ -12,7 +12,8 @@ shield, and the permittivity of the insulator. It gives
 - the impedance of one wire and of a pair with opposite signals, and the delay,
 - a netlist of a length, with resistances, for `parse` and `parse_nonlinear`. Pairs of wires can
   change places along the cable, each with its own pitch. Pairs with one pitch turn together and
-  keep their coupling to each other, so give neighbors different ones.
+  keep their coupling to each other, so give neighbors pitches that differ by a
+  factor of two.
 
 The charge around each wire follows from 40 line charges below its surface and their images in
 the shield. The impedances agree with the closed forms for a wire off the center and for two

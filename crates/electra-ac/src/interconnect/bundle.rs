@@ -32,7 +32,7 @@ pub struct Twist {
     /// The wires.
     pub wires: [usize; 2],
     /// Sections between two changes. Pairs with the same number turn together, and then keep
-    /// their coupling to each other. Give neighbors different numbers.
+    /// their coupling to each other. Give neighbors numbers that differ by a factor of two.
     pub sections: usize,
 }
 
@@ -256,7 +256,7 @@ impl WireBundle {
     /// travels during the quickest edge.
     pub fn sections(&self, length: Length, edge: Time) -> Result<usize, BundleError> {
         let count = (10. * self.delay(length).into_base() / edge.into_base()).ceil();
-        let fine = count.is_finite() && count <= f64::from(u32::MAX) && edge.into_base() > 0.;
+        let fine = (0. ..=f64::from(u32::MAX)).contains(&count) && edge.into_base() > 0.;
         // At least one.
         fine.then_some(count.max(1.) as usize)
             .ok_or(BundleError::Value)
