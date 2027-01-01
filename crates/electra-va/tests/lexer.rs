@@ -101,3 +101,18 @@ fn non_ascii_escape_in_string_literal_does_not_panic() {
     let toks = lex("string s = \"\\é\";").expect("non-ASCII escape should lex cleanly");
     assert!(matches!(&toks[3].kind, TokenKind::StringLit(s) if s == "é"));
 }
+
+#[test]
+fn r20_6_and_r20_7_hex_trailing_ident_and_overflowing_reals_rejected() {
+    // R20-6: stray trailing identifier characters on hex literals are rejected.
+    for bad_hex in ["0x1g", "0x10foo", "0Xff_z", "0xZ"] {
+        let err = lex(bad_hex).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Lexer, "bad_hex={bad_hex}");
+    }
+
+    // R20-7: overflowing non-finite real literals (plain scientific and scaled) are rejected.
+    for bad_real in ["1e400", "9.9e308", "1e305T", "1e308K"] {
+        let err = lex(bad_real).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Lexer, "bad_real={bad_real}");
+    }
+}

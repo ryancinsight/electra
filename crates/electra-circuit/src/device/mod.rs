@@ -17,6 +17,11 @@ impl Controlled {
         matches!(self, Self::VoltageGain(..) | Self::Transresistance(..))
     }
 
+    /// Whether the source follows a current.
+    pub fn senses(self) -> bool {
+        matches!(self, Self::CurrentGain(..) | Self::Transresistance(..))
+    }
+
     /// The same law with its coefficient multiplied by a factor.
     pub fn scaled(self, factor: f64) -> Self {
         match self {

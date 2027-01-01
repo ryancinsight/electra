@@ -28,7 +28,7 @@ pub use measure::{
     SetupHoldMeasurement, TranMeasure, TranSignal,
 };
 pub use readings::{Pairs, Readings};
-pub(crate) use solve::Probes;
+pub(crate) use solve::{Probes, steady};
 pub use solve::{TranError, TranSample, TranStats, Transient, TransientRun};
 pub use stl::{
     CompareOp, RobustnessReport, SignalDim, StlError, StlExpr, StlFormula, StlPredicate, StlTrace,

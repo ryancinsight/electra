@@ -221,3 +221,91 @@ fn extreme_scale_div_atan2_acosh_and_smooth_pos_stay_finite() {
     let sp = Dual::<1>::var(-1e200, 0).smooth_pos(1e200);
     assert!(sp.is_finite() && sp.v > 0.0 && sp.d[0] > 0.0);
 }
+
+#[test]
+fn r20_2_and_r20_3_recip_sub_1e154_and_nonfinite_derivative_propagation() {
+    // R20-2: recip avoids inv * inv overflow when |v| < 1e-154.
+    let tiny_const = Dual::<1>::constant(1e-200)
+        .checked_recip()
+        .expect("recip(constant(1e-200)) must remain finite");
+    assert!((tiny_const.v - 1e200).abs() < 1e188);
+    assert_eq!(tiny_const.d[0], 0.0);
+
+    let tiny_scaled = Dual {
+        v: 1e-200,
+        d: [1e-200],
+    }
+    .checked_recip()
+    .expect("recip(1e-200, d=1e-200) has finite derivative -1e200");
+    assert!((tiny_scaled.v - 1e200).abs() < 1e188);
+    assert!((tiny_scaled.d[0] + 1e200).abs() < 1e188);
+
+    // R20-3: abs propagates NaN/Inf derivatives at 0.
+    let abs_nan = Dual {
+        v: 0.0,
+        d: [f64::NAN],
+    }
+    .abs();
+    assert!(abs_nan.d[0].is_nan());
+    let abs_inf = Dual {
+        v: 0.0,
+        d: [f64::INFINITY],
+    }
+    .abs();
+    assert!(abs_inf.d[0].is_nan());
+
+    // R20-3: hypot propagates NaN/Inf derivatives at (0, 0), and checked_hypot checks is_finite.
+    let h_nan = Dual {
+        v: 0.0,
+        d: [f64::NAN],
+    }
+    .hypot(Dual::<1>::ZERO);
+    assert!(h_nan.d[0].is_nan());
+    let h_inf = Dual::<1>::ZERO.hypot(Dual {
+        v: 0.0,
+        d: [f64::INFINITY],
+    });
+    assert!(h_inf.d[0].is_nan());
+    assert!(
+        Dual {
+            v: 0.0,
+            d: [f64::INFINITY]
+        }
+        .checked_hypot(Dual::<1>::ZERO)
+        .is_none()
+    );
+    assert!(
+        Dual {
+            v: 1.0,
+            d: [f64::NAN]
+        }
+        .checked_hypot(Dual::<1>::ZERO)
+        .is_none()
+    );
+    assert!(
+        Dual { v: 1.0, d: [0.0] }
+            .checked_hypot(Dual {
+                v: 0.0,
+                d: [f64::INFINITY]
+            })
+            .is_none()
+    );
+
+    // R20-3: exp_clamped propagates NaN value/max_arg and non-finite derivatives.
+    let ec_nan = Dual {
+        v: f64::NAN,
+        d: [1.0],
+    }
+    .exp_clamped(80.0);
+    assert!(ec_nan.v.is_nan() && ec_nan.d[0].is_nan());
+    let ec_max_nan = Dual::<1>::var(1.0, 0).exp_clamped(f64::NAN);
+    assert!(ec_max_nan.v.is_nan() && ec_max_nan.d[0].is_nan());
+    let ec_inf_d = Dual {
+        v: 100.0,
+        d: [f64::NAN],
+    }
+    .exp_clamped(80.0);
+    assert!(ec_inf_d.d[0].is_nan());
+    let ec_neg_inf_max = Dual::<1>::var(0.0, 0).exp_clamped(f64::NEG_INFINITY);
+    assert!(ec_neg_inf_max.v.is_nan() && ec_neg_inf_max.d[0].is_nan());
+}
