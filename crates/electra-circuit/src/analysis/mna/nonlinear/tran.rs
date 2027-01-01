@@ -2071,26 +2071,11 @@ fn eliminate(mut rows: Vec<Vec<f64>>) -> Option<Vec<f64>> {
     Some(solved.map(|(at, row)| row[count] / row[at]).collect())
 }
 
-/// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
-pub(super) fn run_with_ic(
-    net: &NonlinearCircuit<'_>,
-    spec: TranSpec,
+/// Inductors with a current of their own in `ic`.
+fn inductor_currents(
+    circuit: &Circuit,
     ic: &InitialConditions,
-    options: NewtonOptions,
-    accuracy: TransientAccuracy,
-) -> Result<Transient, NonlinearError> {
-    if ic.is_empty() {
-        return run(net, spec, options, accuracy);
-    }
-    let spec = checked(spec)?;
-    let accuracy_arr = accuracy.validate()?;
-    let circuit = &net.net.circuit;
-    let defaults = Defaults {
-        edge: spec.step,
-        span: spec.stop,
-    };
-
-    // Resolve `.ic` inductor currents.
+) -> Result<Vec<(usize, f64)>, NonlinearError> {
     let mut inductor_overrides = Vec::new();
     for (name, current) in &ic.inductor_currents {
         let Some(part_idx) = circuit
@@ -2113,6 +2098,29 @@ pub(super) fn run_with_ic(
         }
         inductor_overrides.push((part_idx, val));
     }
+    Ok(inductor_overrides)
+}
+
+/// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
+pub(super) fn run_with_ic(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    ic: &InitialConditions,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+) -> Result<Transient, NonlinearError> {
+    if ic.is_empty() {
+        return run(net, spec, options, accuracy);
+    }
+    let spec = checked(spec)?;
+    let accuracy_arr = accuracy.validate()?;
+    let circuit = &net.net.circuit;
+    let defaults = Defaults {
+        edge: spec.step,
+        span: spec.stop,
+    };
+
+    let inductor_overrides = inductor_currents(circuit, ic)?;
     // First compute a baseline DC operating point to obtain the opened network topology.
     let base = rest(net, circuit, &inductor_overrides, defaults, options)?;
     let mut base_amps = base.amperes;

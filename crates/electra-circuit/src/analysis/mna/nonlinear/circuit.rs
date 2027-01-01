@@ -1526,7 +1526,20 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<ShootingResult, NonlinearError> {
-        tran::pss::run(self, spec, options, accuracy)
+        self.shooting_pss_with_ic(spec, &InitialConditions::default(), options, accuracy)
+    }
+
+    /// Like [`shooting_pss`](Self::shooting_pss), from a state where inductors have the currents of
+    /// `ic`. In loops of inductors and voltage sources they decide which periodic state is found,
+    /// because such a loop keeps its flux. Voltages in `ic` are not used.
+    pub fn shooting_pss_with_ic(
+        &self,
+        spec: &ShootingSpec,
+        ic: &InitialConditions,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<ShootingResult, NonlinearError> {
+        tran::pss::run(self, spec, ic, options, accuracy)
     }
 
     /// Solve single-tone multi-harmonic balance (periodic steady-state and THD).

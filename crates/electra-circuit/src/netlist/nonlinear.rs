@@ -2570,7 +2570,7 @@ impl NonlinearDeck {
     ) -> Result<ShootingResult, NonlinearError> {
         self.charged()?;
         let net = self.build()?;
-        net.shooting_pss(spec, options, accuracy)
+        net.shooting_pss_with_ic(spec, &self.ic, options, accuracy)
     }
 
     /// Compute finite poles, zeros, and DC gain using the deck's `.pz` directive.
