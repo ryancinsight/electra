@@ -1,5 +1,11 @@
 # Electra qualification · 2027-01-01
 
+## Level 72 release review
+
+Main advanced to 158a720 during #538 qualification. At 30bf2d8 the original seven BSIM-CMG tests pass and six new [contract tests](crates/electra-circuit/tests/bsimcmg_contract.rs) fail. With leakage disabled, M=4 produces 16 times the unit current. A model named OFF changes a four-pin drain voltage from 1.19222 V to 0.20364 V. A conflicting named LEVEL silently changes the model. The clamped lead stamps a derivative despite constant current. Invalid checked noise becomes silence.
+
+With constant mobility, zero DIBL and negligible velocity saturation, DC current fraction gives normalized channel position. At 0.6 V drain and 0.7 V gate the old gate charge of 9.47852 × 10⁻¹⁷ C exceeds the upper sum of 9.43181 × 10⁻¹⁷ C. The [shared primitive](crates/electra-circuit/src/semiconductor/bsimcmg/physics/channel.rs) now uses the DC weight for both Ward–Dutton partitions. Endpoint bounds enclose all three charges on three bias pairs. This establishes internal consistency. Independent external model equivalence remains under #433.
+
 ## Circuit, Board and Review preflight
 
 The local merge of 98396fb and cb848ad (tree 0a7b2f6) passes 1,533 release tests and 41 standalone consumer cases with the three staged packages. All 12 locked archives rebuild byte for byte. The 52-point PSP103 replay reaches a maximum relative output conductance error of 9.70 × 10⁻⁶ rounded up. Independent checks of the solver changes compare all nine transient fixtures with the previous owned and packed implementations. Trace bits, residuals and iteration counts agree.

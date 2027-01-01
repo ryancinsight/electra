@@ -144,6 +144,13 @@ fn ward_dutton_matches_the_dc_channel_coordinate() {
             (x, q) = (next, end);
         }
         let charge = m.stored(&[drain, gate, 0., 0.]).unwrap().charges;
+        // Swapping the two endpoint potentials exchanges the channel partitions.
+        let reverse = m.stored(&[0., gate, drain, 0.]).unwrap().charges;
+        assert_eq!(reverse, [charge[2], charge[1], charge[0]]);
+        let equal = m.stored(&[drain, gate, drain, 0.]).unwrap().charges;
+        assert_eq!(equal[0], equal[2]);
+        assert_eq!(equal[1], -2. * equal[0]);
+
         for (val, [lo, hi]) in [charge[1], -charge[0], -charge[2]].into_iter().zip(bounds) {
             assert!((lo..=hi).contains(&val), "{lo:e} <= {val:e} <= {hi:e}");
         }
