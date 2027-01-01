@@ -224,6 +224,20 @@ pub struct TranMeasure {
 }
 
 impl TranMeasure {
+    /// The signals that the measurement reads.
+    pub fn signals(&self) -> impl Iterator<Item = &TranSignal> {
+        let signals = match &self.kind {
+            MeasureKind::When(crossing) => [Some(&crossing.signal), None],
+            MeasureKind::TrigTarg { trig, targ } => [Some(&trig.signal), Some(&targ.signal)],
+            MeasureKind::Max { signal, .. }
+            | MeasureKind::Min { signal, .. }
+            | MeasureKind::Pp { signal, .. }
+            | MeasureKind::Avg { signal, .. }
+            | MeasureKind::Rms { signal, .. } => [Some(signal), None],
+        };
+        signals.into_iter().flatten()
+    }
+
     /// Create a `WHEN` crossing-time measurement.
     #[must_use]
     pub fn when(name: impl Into<String>, crossing: CrossingSpec) -> Self {

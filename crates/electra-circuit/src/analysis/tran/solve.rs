@@ -12,7 +12,7 @@ use super::{
     system::{Equations, across},
 };
 use crate::{
-    Circuit, ElectricCurrent, ElectricPotential, Element, MnaError, MnaOptions, Time,
+    Circuit, ElectricCurrent, ElectricPotential, Element, MnaError, MnaOptions, Time, TranSignal,
     analysis::mna::{System, nonlinear::TransientAccuracy},
     netlist::waveform::Defaults,
 };
@@ -33,21 +33,43 @@ pub struct TranSample {
 
 /// Names of what a run reports, which its samples share.
 pub(crate) struct Probes {
-    nodes: Vec<Arc<str>>,
-    branches: Vec<Arc<str>>,
+    /// A name for each node that is reported.
+    nodes: Vec<Option<Arc<str>>>,
+    branches: Vec<Option<Arc<str>>>,
+    /// Numbers of nodes and branches that are reported.
+    counts: [usize; 2],
     /// Part of each branch.
     pub parts: Vec<usize>,
 }
 
 impl Probes {
     pub fn new(circuit: &Circuit) -> Self {
+        Self::watching(circuit, None)
+    }
+
+    /// Report only what the signals need, or everything without a list of signals. Signals that
+    /// the circuit does not have are left out.
+    pub fn watching(circuit: &Circuit, signals: Option<&[&TranSignal]>) -> Self {
         let parts = circuit.parts.iter().enumerate();
         let parts = parts.filter(|(_, part)| circuit.voltage_output(part));
         let parts: Vec<usize> = parts.map(|(at, _)| at).collect();
-        let name = |&part: &usize| circuit.part_names.get(part).into();
+        let keep = |name: &str, current: bool| {
+            let same = |other: &str| other.eq_ignore_ascii_case(name);
+            let needs = |signal: &&TranSignal| match signal {
+                TranSignal::Voltage(node) => !current && same(node),
+                TranSignal::VoltageDiff(a, b) => !current && (same(a) || same(b)),
+                TranSignal::Current(part) => current && same(part),
+            };
+            let kept = signals.is_none_or(|signals| signals.iter().any(needs));
+            kept.then(|| Arc::from(name))
+        };
+        let nodes: Vec<_> = circuit.names.iter().map(|name| keep(name, false)).collect();
+        let name = |&part: &usize| keep(circuit.part_names.get(part), true);
+        let branches: Vec<_> = parts.iter().map(name).collect();
         Self {
-            nodes: circuit.names.iter().map(Arc::from).collect(),
-            branches: parts.iter().map(name).collect(),
+            counts: [&nodes, &branches].map(|names| names.iter().flatten().count()),
+            nodes,
+            branches,
             parts,
         }
     }
@@ -59,14 +81,23 @@ impl Probes {
         volts: impl Iterator<Item = f64>,
         amperes: impl Iterator<Item = f64>,
     ) -> TranSample {
-        let nodes = self.nodes.iter().cloned();
-        let branches = self.branches.iter().cloned();
+        fn named<Q>(
+            names: &[Option<Arc<str>>],
+            count: usize,
+            values: impl Iterator<Item = Q>,
+        ) -> Vec<(Arc<str>, Q)> {
+            let mut list = Vec::with_capacity(count);
+            let pairs = names.iter().zip(values);
+            list.extend(pairs.filter_map(|(name, value)| Some((name.clone()?, value))));
+            list
+        }
+        let [nodes, branches] = self.counts;
+        let volts = volts.map(ElectricPotential::from_base);
+        let amperes = amperes.map(ElectricCurrent::from_base);
         TranSample {
             time: Time::from_base(t),
-            volts: nodes.zip(volts.map(ElectricPotential::from_base)).collect(),
-            amperes: branches
-                .zip(amperes.map(ElectricCurrent::from_base))
-                .collect(),
+            volts: named(&self.nodes, nodes, volts),
+            amperes: named(&self.branches, branches, amperes),
         }
     }
 }

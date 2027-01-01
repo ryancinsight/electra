@@ -23,7 +23,7 @@ use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
-    Element, Inductance, Part, Resistor, Time,
+    Element, Inductance, Part, Resistor, Time, TranSignal,
 };
 use std::f64::consts::SQRT_2;
 
@@ -1529,7 +1529,7 @@ pub(super) fn run_on(
         ));
     }
     let (run, volts, amperes) = match state {
-        None => start(net, spec, options, accuracy)?,
+        None => start(net, spec, options, accuracy, None)?,
         Some(state) => {
             let spec = checked(spec)?;
             let accuracy = accuracy.validate()?;
@@ -1559,6 +1559,7 @@ pub(super) fn run_on(
                 spec,
                 options,
                 accuracy,
+                None,
             )?
         }
     };
@@ -1591,7 +1592,18 @@ pub(super) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<Transient, NonlinearError> {
-    start(net, spec, options, accuracy).map(|(run, ..)| run)
+    start(net, spec, options, accuracy, None).map(|(run, ..)| run)
+}
+
+/// A run that reports only the signals.
+pub(super) fn run_watching(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+    signals: &[&TranSignal],
+) -> Result<Transient, NonlinearError> {
+    start(net, spec, options, accuracy, Some(signals)).map(|(run, ..)| run)
 }
 
 fn start(
@@ -1599,6 +1611,7 @@ fn start(
     spec: TranSpec,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
+    signals: Option<&[&TranSignal]>,
 ) -> Result<Ended, NonlinearError> {
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
@@ -1622,6 +1635,7 @@ fn start(
         spec,
         options,
         accuracy_arr,
+        signals,
     )
 }
 
@@ -2230,6 +2244,7 @@ pub(super) fn run_with_ic(
         spec,
         options,
         accuracy_arr,
+        None,
     )
     .map(|(run, ..)| run)
 }
@@ -2571,13 +2586,14 @@ fn run_from_open_state(
     spec: Seconds,
     options: NewtonOptions,
     accuracy: [f64; 3],
+    signals: Option<&[&TranSignal]>,
 ) -> Result<Ended, NonlinearError> {
     let defaults = Defaults {
         edge: spec.step,
         span: spec.stop,
     };
     let waves = Wave::of(orig_circuit);
-    let probes = Probes::new(orig_circuit);
+    let probes = Probes::watching(orig_circuit, signals);
     let mut samples = Vec::new();
     if spec.start == 0. {
         let amperes = probes.parts.iter().map(|&part| init_amperes[part]);

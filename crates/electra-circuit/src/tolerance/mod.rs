@@ -10,8 +10,8 @@ mod sensitivity;
 pub use sensitivity::DividerSensitivity;
 mod study;
 pub use study::{
-    Extreme, Probe, SampleFailure, SampleFailureKind, Samples, Sensitivity, Spread, Study,
-    StudyError,
+    Analysis, Cause, Extreme, Probe, SampleFailure, SampleFailureKind, Samples, Sensitivity,
+    Spread, Study, StudyError, Trial,
 };
 
 const DIVIDER_DOMAIN: u64 = u64::from_le_bytes(*b"eldivtol");

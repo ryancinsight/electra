@@ -5,7 +5,7 @@ use crate::nonlinear::{
 };
 use crate::{
     Dimensionless, ElectricCurrent, ElectricPotential, Element, Frequency, MeasureDim,
-    MeasureError, TranMeasure, TranSpec,
+    MeasureError, TranMeasure, TranSignal, TranSpec,
 };
 use aequitas::{Quantity, systems::si::dimensions};
 use std::{fmt, marker::PhantomData, num::NonZero, sync::Mutex, thread};
@@ -50,6 +50,8 @@ pub enum StudyError {
     Tolerance(String),
     /// Corners were asked for more than 20 independent tolerances.
     TooManyCorners(usize),
+    /// The samples of a trial do not fit the memory.
+    TooManySamples,
     /// The circuit with nominal values has no solution.
     Nominal(NonlinearError),
     /// One sample has no solution.
@@ -69,6 +71,7 @@ impl fmt::Display for StudyError {
                     "{n} tolerances have too many corners; the limit is {MOST_CORNERS}"
                 )
             }
+            Self::TooManySamples => write!(f, "the samples of the trial do not fit the memory"),
             Self::Nominal(e) => write!(f, "nominal circuit: {e}"),
             Self::Sample(k, e) => write!(f, "sample {k}: {e}"),
             Self::IncompatibleProbe => write!(f, "probe does not match the requested analysis"),
@@ -480,17 +483,18 @@ impl<'c, 'm> Study<'c, 'm> {
     }
 
     fn draw_settings(&self, seed: Seed, draw: usize, settings: &mut [f64]) {
+        for (at, setting) in settings.iter_mut().enumerate().take(self.factors.len()) {
+            *setting = self.draw_setting(seed, draw, at);
+        }
+    }
+
+    /// Random setting of one tolerance.
+    fn draw_setting(&self, seed: Seed, draw: usize, factor: usize) -> f64 {
         let sample = u64::try_from(draw).unwrap_or(u64::MAX);
-        for (factor_idx, (setting, factor)) in settings.iter_mut().zip(&self.factors).enumerate() {
-            let factor_key = u64::try_from(factor_idx).unwrap_or(u64::MAX);
-            *setting = match factor.spread {
-                Spread::Uniform => {
-                    2. * StudyUniformStream::unit::<f64>(seed, sample, factor_key) - 1.
-                }
-                Spread::Normal { deviations } => {
-                    normal(seed, sample, factor_key, deviations.into_base())
-                }
-            };
+        let key = u64::try_from(factor).unwrap_or(u64::MAX);
+        match self.factors[factor].spread {
+            Spread::Uniform => 2. * StudyUniformStream::unit::<f64>(seed, sample, key) - 1.,
+            Spread::Normal { deviations } => normal(seed, sample, key, deviations.into_base()),
         }
     }
 
@@ -665,6 +669,65 @@ impl<'c, 'm> Study<'c, 'm> {
         Ok([search(-1.)?, search(1.)?])
     }
 
+    /// Take samples that show how much each tolerance adds to the spread of the probes.
+    ///
+    /// Each of the `rows` takes two independent sets of random values, and for each tolerance one
+    /// more that has the value of this tolerance from the second set and all others from the first.
+    /// That makes `rows` times the number of tolerances plus two solutions. Use some hundred rows or
+    /// more, and look at the errors of the result. A seed gives the same samples on every run.
+    pub fn trial(
+        &self,
+        analysis: Analysis<'_>,
+        seed: u64,
+        rows: usize,
+    ) -> Result<Trial<'c>, StudyError> {
+        let seed = Seed::new(seed);
+        let count = self.factors.len();
+        let width = count + 2;
+        // Ask for the memory first. What the run takes besides the values is less than they are.
+        let room = |len: Option<usize>| -> Result<Vec<f64>, StudyError> {
+            let mut values = Vec::new();
+            let len = len.ok_or(StudyError::TooManySamples)?;
+            let found = values.try_reserve_exact(len);
+            found.map_err(|_| StudyError::TooManySamples)?;
+            Ok(values)
+        };
+        let total = rows.checked_mul(width).ok_or(StudyError::TooManySamples)?;
+        let mut steps = room(rows.checked_mul(count))?;
+        drop(room(total.checked_mul(2 * self.outputs.len().max(1)))?);
+        let settings = |sample: usize, settings: &mut [f64]| {
+            let (row, kind) = (sample / width, sample % width);
+            self.draw_settings(seed, 2 * row + usize::from(kind == 1), settings);
+            if let Some(at) = kind.checked_sub(2) {
+                settings[at] = self.draw_setting(seed, 2 * row + 1, at);
+            }
+        };
+        let samples = match analysis {
+            Analysis::Dc => self.run_dc(total, settings, true),
+            Analysis::Transient(spec, accuracy) => {
+                self.run_transient(spec, accuracy, total, settings)
+            }
+            Analysis::Ac(source, excitation, frequency) => {
+                self.run_ac(source, excitation, frequency, total, settings)
+            }
+        }?;
+        let names = &self.net.linear().part_names;
+        steps.extend((0..rows).flat_map(|row| {
+            (0..count).map(move |at| {
+                self.draw_setting(seed, 2 * row + 1, at) - self.draw_setting(seed, 2 * row, at)
+            })
+        }));
+        Ok(Trial {
+            samples,
+            steps,
+            parts: self
+                .factors
+                .iter()
+                .map(|f| f.parts.iter().map(|part| names.get(*part)).collect())
+                .collect(),
+        })
+    }
+
     /// The parts that vary, once each, at their nominal values.
     fn changes(&self) -> Vec<(usize, [f64; 2])> {
         let mut parts: Vec<_> = self.factors.iter().flat_map(|f| &f.parts).collect();
@@ -796,6 +859,7 @@ impl<'c, 'm> Study<'c, 'm> {
         settings: impl Fn(usize, &mut [f64]) + Sync,
     ) -> Result<Samples, StudyError> {
         let measures = self.tran_outputs()?;
+        let signals: Vec<&TranSignal> = measures.iter().flat_map(|m| m.signals()).collect();
         let width = measures.len();
         let mut values = vec![f64::NAN; count * width];
         let batch_size = BATCH.clamp(1, 16);
@@ -815,7 +879,7 @@ impl<'c, 'm> Study<'c, 'm> {
                     settings(sample, &mut set);
                     self.apply(&set, &mut changes);
                     let varied = self.net.with_scaled_parts(&changes);
-                    let tran = match varied.transient_within(spec, self.options, accuracy) {
+                    let tran = match varied.transient_for(spec, self.options, accuracy, &signals) {
                         Ok(t) => t,
                         Err(err) => {
                             values.fill(f64::NAN);
@@ -972,6 +1036,135 @@ pub struct Sensitivity<'c, D> {
     pub change: Quantity<f64, D>,
 }
 
+/// What a [`Study::trial`] solves for each sample.
+#[derive(Clone, Copy, Debug)]
+pub enum Analysis<'a> {
+    /// Operating point.
+    Dc,
+    /// Transient run.
+    Transient(TranSpec, TransientAccuracy),
+    /// Small-signal solution for a source at a frequency.
+    Ac(&'a str, AcExcitation, Frequency),
+}
+
+/// Samples of a [`Study::trial`].
+#[derive(Clone, Debug)]
+pub struct Trial<'c> {
+    samples: Samples,
+    /// Step of each tolerance from the first set of each row to the second one.
+    steps: Vec<f64>,
+    parts: Vec<Vec<&'c str>>,
+}
+
+/// How much a tolerance adds to the spread of a probe.
+///
+/// The shares are parts of the variance (Sobol indices), estimated from random samples. Without
+/// effects that several tolerances have only together, both shares are equal and those of all
+/// tolerances add up to one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cause<'c, D> {
+    /// The parts that the tolerance moves.
+    pub parts: Vec<&'c str>,
+    /// Share by which the variance falls on average if this tolerance alone is removed first. An
+    /// estimate can lie a little below zero.
+    pub alone: Dimensionless,
+    /// Standard error of `alone`.
+    pub alone_error: Dimensionless,
+    /// Share that is left on average if all other tolerances are removed. It includes what this
+    /// tolerance does together with others. A tolerance with a share of zero does not matter.
+    pub total: Dimensionless,
+    /// Standard error of `total`.
+    pub total_error: Dimensionless,
+    /// Change of the probe from the middle of the tolerance to its upper end, by the mean slope
+    /// between samples that differ in this tolerance alone.
+    pub change: Quantity<f64, D>,
+    /// Standard error of `change`. It is zero if the probe follows the tolerance on a line that
+    /// the others do not tilt.
+    pub change_error: Quantity<f64, D>,
+}
+
+/// Mean of `top` over mean of `bottom`, with its standard error.
+fn ratio(pairs: &[[f64; 2]]) -> [f64; 2] {
+    let count = pairs.len() as f64;
+    let mean = |k: usize| pairs.iter().map(|pair| pair[k]).sum::<f64>() / count;
+    let [top, bottom] = [mean(0), mean(1)];
+    if bottom == 0. {
+        return [0.; 2];
+    }
+    let share = top / bottom;
+    let square: f64 = pairs.iter().map(|[t, b]| (t - share * b).powi(2)).sum();
+    [
+        share,
+        (square / (count * (count - 1.).max(1.))).sqrt() / bottom,
+    ]
+}
+
+impl<'c> Trial<'c> {
+    /// All samples, with those that failed.
+    #[must_use]
+    pub fn samples(&self) -> &Samples {
+        &self.samples
+    }
+
+    /// The tolerances by their share of the spread of a probe, the largest total first.
+    ///
+    /// Rows with a sample that failed are left out. Look at [`Samples::failures`]: if many samples
+    /// fail, the result holds only where the circuit works. `None` with fewer than two rows.
+    #[must_use]
+    pub fn causes<D>(&self, probe: Probe<D>) -> Option<Vec<Cause<'c, D>>> {
+        let count = self.parts.len();
+        let values: Vec<f64> = self.samples.raw(probe).collect();
+        let rows: Vec<(usize, &[f64])> = values
+            .chunks_exact(count + 2)
+            .enumerate()
+            .filter(|(_, row)| row.iter().all(|v| v.is_finite()))
+            .collect();
+        if rows.len() < 2 {
+            return None;
+        }
+        // Differences from one value first, so that a large mean does not hide a small spread.
+        let origin = rows[0].1[0];
+        let sum: f64 = rows
+            .iter()
+            .map(|(_, r)| (r[0] - origin) + (r[1] - origin))
+            .sum();
+        let mean = sum / (2 * rows.len()) as f64;
+        let off = |value: f64| (value - origin) - mean;
+        let spread = |row: &[f64]| 0.5 * (off(row[0]).powi(2) + off(row[1]).powi(2));
+        let mut causes: Vec<Cause<'c, D>> = (0..count)
+            .map(|k| {
+                let pairs = |top: &dyn Fn(&[f64]) -> f64| -> Vec<[f64; 2]> {
+                    rows.iter()
+                        .map(|(_, row)| [top(row), spread(row)])
+                        .collect()
+                };
+                // Saltelli et al. (2010) for the first share and Jansen (1999) for the second.
+                let alone = ratio(&pairs(&|row| off(row[1]) * (row[k + 2] - row[0])));
+                let total = ratio(&pairs(&|row| 0.5 * (row[0] - row[k + 2]).powi(2)));
+                let line: Vec<[f64; 2]> = rows
+                    .iter()
+                    .map(|(at, row)| {
+                        let step = self.steps[at * count + k];
+                        [(row[k + 2] - row[0]) * step, step * step]
+                    })
+                    .collect();
+                let [change, change_error] = ratio(&line).map(Quantity::from_base);
+                Cause {
+                    parts: self.parts[k].clone(),
+                    alone: Dimensionless::from_base(alone[0]),
+                    alone_error: Dimensionless::from_base(alone[1]),
+                    total: Dimensionless::from_base(total[0]),
+                    total_error: Dimensionless::from_base(total[1]),
+                    change,
+                    change_error,
+                }
+            })
+            .collect();
+        causes.sort_by(|a, b| b.total.as_base().total_cmp(a.total.as_base()));
+        Some(causes)
+    }
+}
+
 /// One end of the range of a probe.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Extreme<D> {
@@ -1055,6 +1248,14 @@ impl Samples {
             .standard_deviation::<SampleVariance>()
             .unwrap_or(0.);
         Quantity::from_base(std_dev)
+    }
+
+    /// Least and largest value if every sample succeeded, and `None` otherwise. Use these as bounds,
+    /// for example of a delay: a sample that failed may have been the worst one.
+    #[must_use]
+    pub fn bounds<D>(&self, probe: Probe<D>) -> Option<[Quantity<f64, D>; 2]> {
+        let complete = self.count > 0 && self.raw(probe).all(f64::is_finite);
+        complete.then(|| self.range(probe))
     }
 
     /// Least and largest converged value.
