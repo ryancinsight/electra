@@ -21,7 +21,7 @@ fn large_rc_and_rlc_ladders_meet_physical_kcl_and_steady_state() {
     assert!(tr.residual_amperes.into_base() < 1e-12);
     assert!(tr.residual_volts.into_base() < 1e-12);
     // At DC, every node sits at 5 V.
-    for (_, v) in &tr.samples.last().unwrap().volts[1..] {
+    for v in &tr.samples.last().unwrap().volts.values()[1..] {
         assert!((v.into_base() - 5.).abs() < 1e-12);
     }
 

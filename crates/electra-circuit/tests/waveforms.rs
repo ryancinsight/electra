@@ -97,7 +97,7 @@ fn arguments_take_units_and_loose_parentheses() {
     let last = |card: &str| {
         let circuit = parse(&format!("V1 a 0 {card}\nR1 a 0 1\n.tran 10us 0.25ms"));
         let run = circuit.unwrap().transient().unwrap();
-        run.samples.last().unwrap().volts[1].1.into_base()
+        run.samples.last().unwrap().volts[1].into_base()
     };
     for card in [
         "SIN(0 5 1k)",

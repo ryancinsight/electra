@@ -1376,7 +1376,7 @@ fn expand_all_tran(expressions: &[String], tran: &Transient) -> Vec<String> {
         let mut out: Vec<String> = first
             .volts
             .iter()
-            .filter(|(n, _)| n.as_ref() != "0" && !n.eq_ignore_ascii_case("gnd"))
+            .filter(|(n, _)| *n != "0" && !n.eq_ignore_ascii_case("gnd"))
             .map(|(n, _)| format!("v({n})"))
             .collect();
         out.extend(first.amperes.iter().map(|(n, _)| format!("i({n})")));

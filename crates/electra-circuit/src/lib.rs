@@ -33,10 +33,11 @@ pub use analysis::{
     AcSpec, AcSweepKind, CompareOp, CornerResult, CornerSpec, CrossingEdge, CrossingSpec, DcResult,
     DcSample, DcSweep, DeadTimeMeasurement, DutyCycle, LinearSweep, MeasureDim, MeasureError,
     MeasureKind, MeasureValue, MeasuredValue, MonteCarloResult, MonteCarloSpec, NodeStats,
-    ParamDistribution, PropagationDelay, RobustnessReport, SensitivityEntry, SettlingMeasurement,
-    SetupHoldMeasurement, SignalDim, SourceValue, StlError, StlExpr, StlFormula, StlPredicate,
-    StlTrace, StlValue, SweepError, SweepRange, TimeInterval, TranError, TranMeasure, TranSample,
-    TranSignal, TranSpec, TranStats, Transient, corner_analysis, dc_sensitivity, monte_carlo, stl,
+    ParamDistribution, PropagationDelay, Readings, RobustnessReport, SensitivityEntry,
+    SettlingMeasurement, SetupHoldMeasurement, SignalDim, SourceValue, StlError, StlExpr,
+    StlFormula, StlPredicate, StlTrace, StlValue, SweepError, SweepRange, TimeInterval, TranError,
+    TranMeasure, TranSample, TranSignal, TranSpec, TranStats, Transient, corner_analysis,
+    dc_sensitivity, monte_carlo, stl,
 };
 pub use electra_ac::Frequency;
 use electra_network::Branch;

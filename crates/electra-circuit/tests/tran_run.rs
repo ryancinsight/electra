@@ -25,7 +25,7 @@ fn volts(run: &Transient, t: f64, node: &str) -> f64 {
     at(run, t)
         .volts
         .iter()
-        .find(|(name, _)| name.as_ref() == node)
+        .find(|(name, _)| *name == node)
         .unwrap()
         .1
         .into_base()
@@ -35,7 +35,7 @@ fn amperes(run: &Transient, t: f64, part: &str) -> f64 {
     at(run, t)
         .amperes
         .iter()
-        .find(|(name, _)| name.as_ref() == part)
+        .find(|(name, _)| *name == part)
         .unwrap()
         .1
         .into_base()
@@ -153,7 +153,7 @@ fn pulse_and_pwl_breakpoints_are_not_skipped_and_discontinuities_do_not_ring() {
         let va = s
             .volts
             .iter()
-            .find(|(n, _)| n.as_ref() == "a")
+            .find(|(n, _)| *n == "a")
             .unwrap()
             .1
             .into_base();
@@ -188,7 +188,7 @@ fn the_accuracy_sets_the_error() {
             .unwrap();
         let speed = (10e-6_f64 * 1e-6).sqrt().recip();
         let want = |t: f64| (speed * t).sin() / (1e-6 * speed);
-        let error = |s: &TranSample| (s.volts[1].1.into_base() - want(s.time.into_base())).abs();
+        let error = |s: &TranSample| (s.volts[1].into_base() - want(s.time.into_base())).abs();
         run.samples.iter().map(error).fold(0., f64::max)
     };
     let errors = [1e-4, 1e-6, 1e-8].map(error);

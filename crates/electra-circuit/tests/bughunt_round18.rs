@@ -270,13 +270,13 @@ fn r18k_1_nonlinear_subcircuit_scope_isolation_and_collision_free_mangling() {
     let q1_peak = run
         .samples
         .iter()
-        .filter_map(|s| s.volts.iter().find(|(n, _)| n.as_ref() == "q1"))
+        .filter_map(|s| s.volts.iter().find(|(n, _)| *n == "q1"))
         .map(|(_, v)| v.into_base())
         .fold(0.0_f64, |acc, v| if v.abs() > acc.abs() { v } else { acc });
     let q2_peak = run
         .samples
         .iter()
-        .filter_map(|s| s.volts.iter().find(|(n, _)| n.as_ref() == "q2"))
+        .filter_map(|s| s.volts.iter().find(|(n, _)| *n == "q2"))
         .map(|(_, v)| v.into_base())
         .fold(0.0_f64, |acc, v| if v.abs() > acc.abs() { v } else { acc });
     assert!(q1_peak.abs() > 0.05 && q2_peak.abs() > 0.05);

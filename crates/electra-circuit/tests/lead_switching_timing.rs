@@ -360,8 +360,8 @@ fn b6_measure_rejects_nonfinite_tangent_touch_and_handles_t0_crossing() {
             .iter()
             .map(|&(t, v)| TranSample {
                 time: Time::from_base(t),
-                volts: vec![("v".into(), volt(v))],
-                amperes: Vec::new(),
+                volts: vec![("v", volt(v))].into(),
+                amperes: Default::default(),
             })
             .collect(),
         residual_amperes: amp(0.),
@@ -882,15 +882,16 @@ fn waveform_timing_measurements_rise_fall_prop_skew_duty_dead_setup_hold_settlin
         samples.push(TranSample {
             time: Time::from_base(t),
             volts: vec![
-                ("in".into(), volt(vin)),
-                ("out".into(), volt(vout)),
-                ("low_safe".into(), volt(vlow_safe)),
-                ("low_ov".into(), volt(vlow_overlap)),
-                ("clk".into(), volt(vclk)),
-                ("data".into(), volt(vdata)),
-                ("settle".into(), volt(vsettle)),
-            ],
-            amperes: Vec::new(),
+                ("in", volt(vin)),
+                ("out", volt(vout)),
+                ("low_safe", volt(vlow_safe)),
+                ("low_ov", volt(vlow_overlap)),
+                ("clk", volt(vclk)),
+                ("data", volt(vdata)),
+                ("settle", volt(vsettle)),
+            ]
+            .into(),
+            amperes: Default::default(),
         });
     }
     let trace = Transient {
@@ -1086,8 +1087,8 @@ fn step_discontinuity_crossings_and_contained_dead_time_overlap() {
             .iter()
             .map(|&(t, vh, vl)| TranSample {
                 time: Time::from_base(t),
-                volts: vec![("h".into(), volt(vh)), ("l".into(), volt(vl))],
-                amperes: Vec::new(),
+                volts: vec![("h", volt(vh)), ("l", volt(vl))].into(),
+                amperes: Default::default(),
             })
             .collect(),
         residual_amperes: amp(0.),

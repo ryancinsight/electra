@@ -241,7 +241,7 @@ R2 out 0 1k
         let got_out = s
             .volts
             .iter()
-            .find(|(n, _)| n.as_ref() == "out")
+            .find(|(n, _)| *n == "out")
             .unwrap()
             .1
             .into_base();

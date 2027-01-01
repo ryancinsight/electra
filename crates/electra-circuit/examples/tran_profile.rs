@@ -44,7 +44,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .last()
             .ok_or("missing sample")?
             .volts
-            .last()
+            .iter()
+            .next_back()
             .ok_or("missing node")?
             .1
             .into_base();
@@ -64,7 +65,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .last()
             .ok_or("missing sample")?
             .volts
-            .last()
+            .iter()
+            .next_back()
             .ok_or("missing node")?
             .1
             .into_base();
