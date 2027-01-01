@@ -16,7 +16,16 @@ pub(super) fn parse(source: &str) -> Result<FacetMesh, MeshError> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        // The longest record is a tag and three XYZ triples. Keep one extra
+        // token to reject trailing input before parsing any coordinate.
+        const COORDINATES: usize = 3 * 3;
+        let mut record = [""; 1 + COORDINATES + 1];
+        let mut count = 0;
+        for (slot, field) in record.iter_mut().zip(line.split_ascii_whitespace()) {
+            *slot = field;
+            count += 1;
+        }
+        let fields = &record[..count];
         if !header_seen {
             if fields != ["mesh", "mm", "1"] {
                 return Err(MeshError::new(line_number, "expected `mesh mm 1` header"));
@@ -25,7 +34,7 @@ pub(super) fn parse(source: &str) -> Result<FacetMesh, MeshError> {
             continue;
         }
 
-        match fields.as_slice() {
+        match fields {
             ["body", name] => {
                 if current.is_some() {
                     return Err(MeshError::new(
@@ -36,7 +45,7 @@ pub(super) fn parse(source: &str) -> Result<FacetMesh, MeshError> {
                 if !valid_name(name) {
                     return Err(MeshError::new(line_number, "invalid body name"));
                 }
-                if !names.insert((*name).to_owned()) {
+                if !names.insert(*name) {
                     return Err(MeshError::new(line_number, "duplicate body name"));
                 }
                 current = Some((
@@ -51,13 +60,13 @@ pub(super) fn parse(source: &str) -> Result<FacetMesh, MeshError> {
                 let Some((_, body)) = current.as_mut() else {
                     return Err(MeshError::new(line_number, "triangle outside a body"));
                 };
-                if coordinates.len() != 9 {
+                if coordinates.len() != COORDINATES {
                     return Err(MeshError::new(
                         line_number,
                         "triangle requires nine coordinates",
                     ));
                 }
-                let mut values = [0.0; 9];
+                let mut values = [0.0; COORDINATES];
                 for (slot, source) in values.iter_mut().zip(coordinates.iter()) {
                     *slot = source
                         .parse::<f64>()
@@ -76,7 +85,7 @@ pub(super) fn parse(source: &str) -> Result<FacetMesh, MeshError> {
                         point(&values[6..9]),
                     ],
                 };
-                if super::area::collinear(triangle) {
+                if super::area::collinear(&triangle) {
                     return Err(MeshError::new(line_number, "triangle is degenerate"));
                 }
                 body.triangles.push(triangle);

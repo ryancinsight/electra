@@ -1,6 +1,6 @@
 [package]
 name = "electra-metis-probe"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -10,6 +10,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
+gaia = { package = "gaia-mesh", version = "0.17.2", default-features = false }
 aequitas = { version = "0.14.4", default-features = false }
 electra-circuit = {path="../../crates/electra-circuit"}
 iris = { package = "iris-viz", version = "0.4.2", default-features = false }
@@ -35,3 +36,8 @@ path = "../../crates/electra-board"
 
 [dependencies.electra-board-field]
 path = "../../crates/electra-board-field"
+
+[dev-dependencies]
+stats_alloc = "0.1.10"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["fmt"] }

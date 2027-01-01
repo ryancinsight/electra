@@ -1,5 +1,11 @@
 # Electra changelog
 
+## electra-metis-probe 0.9.1 · Unreleased
+
+### Changed
+
+- Use Gaia Mesh 0.17.2 for exact triangle orientation. Keep millimetre coordinates and source-line errors. Bound facet token storage and borrow names during duplicate detection ([#503](https://github.com/ryancinsight/electra/issues/503)).
+
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
 The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.

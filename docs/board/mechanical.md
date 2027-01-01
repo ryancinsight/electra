@@ -1,5 +1,16 @@
 # Mechanical assembly readback
 
+Electra owns the facet grammar, named bodies, millimetre coordinates and display.
+Gaia owns the exact orientation test. A triangle is collinear if and only if
+all three coordinate-plane determinants vanish, since they are the three
+components of the cross product. Pass the original finite coordinates to
+Gaia so no preliminary subtraction can overflow or erase a small difference.
+Gaia uses integer arithmetic outside its expansion range, which can allocate.
+
+A valid record has at most ten fields. The parser retains at most eleven
+borrowed tokens to detect excess input before parsing numbers. It borrows
+names from the source during duplicate checks and owns each output name once.
+
 Build `cargo build --locked -p electra-board --bin electra-step`. With KiCad 9 on PATH,
 run `electra-step BOARD.kicad_pcb ASSEMBLY.step` to export the saved board, routed copper,
 pads, zones, holes and resolved component models at PCB origin (0, 0). Use a new output

@@ -141,7 +141,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.143
       - name: Run desktop unit oracles
-        run: cargo +1.97.0 nextest run --locked --manifest-path integrations/metis-probe/Cargo.toml --lib --test workflow --bin electra-editor
+        run: cargo +1.97.0 nextest run --locked --manifest-path integrations/metis-probe/Cargo.toml --lib --test workflow --test facet_contract --bin electra-editor
       - name: Replay native desktop workflow (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
