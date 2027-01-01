@@ -41,9 +41,9 @@ impl Card {
         if get(&["b"], 1.)? != 1. {
             return Err("B other than 1 (a tail of the doping) is not supported".into());
         }
-        // Both have the noise of this channel.
-        if !matches!(get(&["nlev"], 2.)?, 1. | 2.) {
-            return Err("NLEV other than 1 and 2 is not supported".into());
+        // All of these have the noise of this channel.
+        if !matches!(get(&["nlev"], 2.)?, 0. | 1. | 2.) {
+            return Err("NLEV above 2 is not supported".into());
         }
         // Zero stands for the absence of a recombination and an ionization current, whose other
         // parameters then have no effect.
@@ -79,14 +79,16 @@ impl Card {
         let channel = Mosfet::new(&spec, temperature);
         let channel = channel.ok_or("VTO, BETA, LAMBDA or the temperature is out of range")?;
 
+        let emission = get(&["n"], 1.)?;
         let law = SaturationLaw {
             reference,
             gap: ElectricPotential::from_base(get(&["eg"], 1.11)?),
-            exponent: Dimensionless::from_base(get(&["xti"], 0.)?),
+            // That of a diode is over N, and that of a JFET is not.
+            exponent: Dimensionless::from_base(get(&["xti"], 0.)? * emission),
         };
         let junction = JunctionDiode::at_temperature(
             ElectricCurrent::from_base(get(&["is"], 1e-14)? * instance.scale),
-            Dimensionless::from_base(get(&["n"], 1.)?),
+            Dimensionless::from_base(emission),
             temperature,
             &law,
         )

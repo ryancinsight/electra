@@ -68,6 +68,18 @@ fn the_gate_conducts_in_forward_direction() {
 }
 
 #[test]
+fn the_saturation_current_follows_the_temperature() {
+    let model = "NJF(IS=1e-10 N=1.3 XTI=3 EG=0.9 TNOM=50)";
+    let [_, gate] = currents("jm", model, ".temp 100", [0., 0.4]);
+    let (kelvin, nominal) = (373.15_f64, 323.15);
+    let thermal = 1.3 * 1.380649e-23 * kelvin / 1.602176634e-19;
+    let ratio = kelvin / nominal;
+    let saturation = 1e-10 * ratio.powi(3) * ((ratio - 1.) * 0.9 / thermal).exp();
+    let want = 2. * saturation * ((0.4 / thermal).exp() - 1.);
+    assert!((gate / want - 1.).abs() < 1e-6, "{gate} {want}");
+}
+
+#[test]
 fn size_leads_and_temperature_act() {
     let plain = channel(10., -1.);
     for (part, model, more, want) in [
