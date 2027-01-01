@@ -1,5 +1,5 @@
 use super::{device::Input, value::Value, waveform::Waveform};
-use crate::coupling::{Coupling, active};
+use crate::coupling::{Coupling, Factor, active};
 use crate::device::Controlled;
 use crate::names::{Folded, Names};
 use crate::{
@@ -18,8 +18,16 @@ pub(super) struct Builder {
     // Resolve forward branch references once after elaboration.
     references: Vec<(usize, usize)>,
     senses: Names,
-    /// Names of coupled inductors, the name of their card, and the factor of each pair.
-    couplings: Vec<([String; 3], f64)>,
+    winding_names: Names,
+    couplings: Vec<Card>,
+}
+
+// One copy of each scoped name, even for a card with many pairs.
+struct Card {
+    name: usize,
+    end: usize,
+    factor: Factor,
+    pairs_end: usize,
 }
 
 impl Builder {
@@ -35,6 +43,7 @@ impl Builder {
             waveforms: Vec::new(),
             references: Vec::new(),
             senses: Names::default(),
+            winding_names: Names::default(),
             couplings: Vec::new(),
         }
     }
@@ -160,21 +169,18 @@ impl Builder {
         let Value::Gain(factor) = value else {
             return Err(format!("{path}{label}: a coupling factor has no unit"));
         };
-        let factor = factor.into_base();
-        if factor.is_nan() || factor.abs() > 1. {
-            return Err(format!(
-                "{path}{label}: a coupling factor must lie from -1 to 1"
-            ));
+        let factor = Factor::new(factor)
+            .ok_or_else(|| format!("{path}{label}: a coupling factor must lie from -1 to 1"))?;
+        let name = self.winding_names.push(path, label);
+        for winding in inductors {
+            self.winding_names.push(path, winding);
         }
-        for (at, first) in inductors.iter().enumerate() {
-            for second in &inductors[at + 1..] {
-                if first.eq_ignore_ascii_case(second) {
-                    return Err(format!("{path}{label}: {first} cannot couple to itself"));
-                }
-                let names = [first, second, &label].map(|name| format!("{path}{name}"));
-                self.couplings.push((names, factor));
-            }
-        }
+        self.couplings.push(Card {
+            name,
+            end: self.winding_names.len(),
+            factor,
+            pairs_end: 0,
+        });
         Ok(())
     }
     /// Check the whole circuit. `transient` tells that the deck asks for a transient
@@ -228,31 +234,61 @@ impl Builder {
                 .filter(|(_, (_, part))| matches!(part.element, Element::Inductor { .. }))
                 .map(|(at, (name, _))| (Folded(name), at))
                 .collect();
-            let mut couplings: Vec<Coupling> = Vec::with_capacity(self.couplings.len());
-            let mut known = HashSet::with_capacity(self.couplings.len());
-            for ([first, second, card], factor) in &self.couplings {
-                let find = |name: &str| {
-                    let known = inductors.get(&Folded(name)).copied();
-                    known.ok_or_else(|| locate(card, format!("no inductor {name} to couple")))
-                };
-                let mut parts = [find(first)?, find(second)?];
-                parts.sort_unstable();
-                if !known.insert(parts) {
-                    return Err(locate(
-                        card,
-                        format!("{first} and {second} are already coupled"),
-                    ));
+            let names = self.winding_names;
+            let mut couplings = Vec::with_capacity(self.couplings.len());
+            // Distinct windings on a single card already imply distinct pairs.
+            let multiple = self.couplings.len() > 1;
+            let mut known = HashSet::new();
+            let mut indices = Vec::new();
+            for card in &mut self.couplings {
+                let label = names.get(card.name);
+                indices.clear();
+                for slot in card.name + 1..card.end {
+                    let name = names.get(slot);
+                    let index = inductors
+                        .get(&Folded(name))
+                        .copied()
+                        .ok_or_else(|| locate(label, format!("no inductor {name} to couple")))?;
+                    if indices.contains(&index) {
+                        return Err(locate(label, format!("{name} cannot couple to itself")));
+                    }
+                    indices.push(index);
                 }
-                couplings.push(Coupling {
-                    parts,
-                    factor: *factor,
-                });
+                let count = indices.len();
+                let pairs = count
+                    .checked_mul(count.saturating_sub(1))
+                    .ok_or_else(|| locate(label, "too many winding pairs".into()))?
+                    / 2;
+                let capacity = |e: std::collections::TryReserveError| locate(label, e.to_string());
+                couplings.try_reserve(pairs).map_err(capacity)?;
+                if multiple {
+                    known.try_reserve(pairs).map_err(capacity)?;
+                }
+                for (i, &first) in indices.iter().enumerate() {
+                    for &second in &indices[i + 1..] {
+                        let mut parts = [first, second];
+                        parts.sort_unstable();
+                        if multiple && !known.insert(parts) {
+                            let [a, b] = [first, second].map(|p| circuit.part_names.get(p));
+                            return Err(locate(label, format!("{a} and {b} are already coupled")));
+                        }
+                        couplings.push(Coupling {
+                            parts,
+                            factor: card.factor,
+                        });
+                    }
+                }
+                card.pairs_end = couplings.len();
             }
+            drop((known, indices, inductors));
             if let Some(first) = active(&couplings) {
-                let at = couplings.iter().rposition(|c| c.parts.contains(&first));
-                let (names, _) = &self.couplings[at.expect("a coupling of its group")];
+                let at = couplings
+                    .iter()
+                    .rposition(|c| c.parts.contains(&first))
+                    .expect("a coupling of its group");
+                let index = self.couplings.partition_point(|card| card.pairs_end <= at);
                 return Err(locate(
-                    &names[2],
+                    names.get(self.couplings[index].name),
                     "the coupling factors of these inductors would let them give energy without end"
                         .into(),
                 ));
