@@ -121,3 +121,55 @@ jobs:
           name: ac-tree-qualification
           path: ${{ runner.temp }}/ac-tree-evidence
           if-no-files-found: error
+
+  coupled-windings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      REQUESTED_BASE: ${{ inputs.base_revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the exact base and the merge candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$(git rev-parse --verify --end-of-options "${REQUESTED_BASE:-HEAD^1}^{commit}")
+          git merge-base --is-ancestor "$base" HEAD
+          git worktree add --detach "$RUNNER_TEMP/winding-base" "$base"
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ngspice valgrind libc6-dbg
+          mkdir "$RUNNER_TEMP/winding-results"
+          {
+            echo "$base $GITHUB_SHA"
+            rustc -Vv
+            ngspice --version
+            valgrind --version
+            lscpu
+          } | tee "$RUNNER_TEMP/winding-results/versions.txt"
+      - name: Check dimensions, analytical solutions and live ngspice references
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/winding-results"
+          cargo fmt -p electra-circuit -- --check
+          cargo clippy --release --locked -p electra-circuit --lib --test k_ngspice --test k_contract -- -D warnings
+          cargo test --locked --release -p electra-circuit --lib --test k_contract --test k_ngspice \
+            --test coupled_inductors --test bughunt_round18 --test nonlinear_storage --test switched_circuit \
+            --test spice_nonlinear_decks --test hierarchy --test switched_regressions \
+            --test ngspice_conformance -- --nocapture 2>&1 | tee "$out/tests.log"
+          python3 scripts/k-reference.py "$out" | tee "$out/ngspice.log"
+          cp "$out"/*.dat examples/nonlinear/
+          cargo test --release --locked -p electra-circuit --test k_ngspice -- --nocapture 2>&1 | tee "$out/live.log"
+      - name: Compare same-host winding runtime and heap traffic
+        run: |
+          set -euo pipefail
+          python3 scripts/qualify-windings.py "$RUNNER_TEMP/winding-base" "$RUNNER_TEMP/winding-results"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: winding-qualification
+          path: ${{ runner.temp }}/winding-results
+          if-no-files-found: warn

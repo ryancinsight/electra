@@ -136,7 +136,7 @@ pub struct NonlinearDeck {
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
     /// Values of the parameters outside subcircuits.
-    parameters: HashMap<String, f64>,
+    parameters: Params<'static>,
 }
 
 /// Values that replace those of a deck.
@@ -967,6 +967,7 @@ impl Parts {
     fn params<'o>(
         outer: Option<&'o Params<'o>>,
         given: HashMap<String, f64>,
+        dimensions: Option<expr::Dimensions>,
         header: Option<&Subcircuit>,
         lines: &[Line],
     ) -> Result<Params<'o>, ParseError> {
@@ -981,7 +982,7 @@ impl Parts {
                 origins.resize(entries.len(), origin);
             }
         }
-        Params::new(outer, given, &entries)
+        Params::bind(outer, given, &entries, dimensions)
             .map_err(|(at, e)| origins[at].error(format!("parameter '{}': {e}", entries[at].0)))
     }
 
@@ -1098,7 +1099,14 @@ impl Parts {
                 .map_err(|e| err(format!("{name}: {e}")));
         }
         // The braces of a B source belong to its expression.
-        let card = if trimmed.starts_with(['B', 'b']) {
+        let card = if super::device::is_coupling(first) {
+            // Scope the winding names in part() exactly as for a literal K card.
+            // The scalar SPICE expander would silently discard labelled units.
+            scope
+                .params
+                .coupling_card(trimmed)
+                .map_err(|e| format!("{first}: {e}"))
+        } else if trimmed.starts_with(['B', 'b']) {
             Ok(tighten(trimmed))
         } else {
             expand(trimmed, &scope.params)
@@ -1499,10 +1507,14 @@ impl Parts {
         }
         let (mut nodes, override_str) = split_positional_and_params(tail);
         let mut values = HashMap::new();
+        let mut dimensions = scope.params.child_dimensions();
         if !override_str.is_empty() {
             let pairs = expr::definitions(override_str).map_err(err)?;
             for (param_name, raw_value) in pairs {
                 let value = scope.params.eval_token(&raw_value).map_err(err)?;
+                if let Some(bindings) = &mut dimensions {
+                    bindings.insert(param_name.clone(), scope.params.quantity(&raw_value));
+                }
                 if values.insert(param_name.clone(), value).is_some() {
                     return Err(err(format!("'{param_name}' is given twice")));
                 }
@@ -1540,6 +1552,7 @@ impl Parts {
         let params = Self::params(
             Some(&scope.params),
             values,
+            dimensions,
             Some(definition),
             &definition.body,
         )?;
@@ -1585,8 +1598,13 @@ impl NonlinearDeck {
         lines: Vec<Line>,
         path: Option<&Path>,
         overrides: Overrides<'_>,
+        dimensions: Option<&expr::Dimensions>,
     ) -> Result<Self, ParseError> {
-        Self::read_gathered(deck_title, lines, path, overrides)
+        Self::read_gathered(deck_title, lines, path, overrides, dimensions)
+    }
+
+    pub(super) fn control_quantity(&self, text: &str) -> Result<super::value::DimValue, String> {
+        self.parameters.quantity(text)
     }
 
     pub(super) fn linear_deck_mut(&mut self) -> &mut String {
@@ -1598,13 +1616,7 @@ impl NonlinearDeck {
     }
 
     pub(super) fn parse_option_updates(&self, rest: &str) -> Result<OptionUpdates, String> {
-        let entries: Vec<(String, String)> = self
-            .parameters
-            .iter()
-            .map(|(k, v)| (k.clone(), format!("{v:.17e}")))
-            .collect();
-        let params = expr::Params::new(None, HashMap::new(), &entries).map_err(|(_, e)| e)?;
-        Settings::parse_updates(rest, &params)
+        Settings::parse_updates(rest, &self.parameters)
     }
 
     pub(super) fn run_dc_card(
@@ -1684,7 +1696,7 @@ impl NonlinearDeck {
 
     fn read(text: &str, path: Option<&Path>, overrides: Overrides<'_>) -> Result<Self, ParseError> {
         let (deck_title, lines) = gather_deck(text, path)?;
-        Self::read_gathered(deck_title.as_deref(), lines, path, overrides)
+        Self::read_gathered(deck_title.as_deref(), lines, path, overrides, None)
     }
 
     fn read_gathered(
@@ -1692,7 +1704,17 @@ impl NonlinearDeck {
         lines: Vec<Line>,
         path: Option<&Path>,
         overrides: Overrides<'_>,
+        control_dimensions: Option<&expr::Dimensions>,
     ) -> Result<Self, ParseError> {
+        // Inspect the gathered cards before definitions leave the top-level list.
+        let dimensions = control_dimensions.cloned().or_else(|| {
+            lines
+                .iter()
+                .any(|line| {
+                    line.text.trim_start().starts_with(['K', 'k']) && line.text.contains('{')
+                })
+                .then(expr::Dimensions::new)
+        });
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
@@ -1710,7 +1732,7 @@ impl NonlinearDeck {
             let message = format!("the deck has no parameter '{name}'");
             return Err(ParseError::new(1, message));
         }
-        let params = Parts::params(None, given, None, &lines)?;
+        let params = Parts::params(None, given, dimensions, None, &lines)?;
         let models = parts.declare("", &params, &lines)?;
         let scope = Scope {
             path: String::new(),
@@ -1997,7 +2019,7 @@ impl NonlinearDeck {
             plugins: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
-            parameters: HashMap::new(),
+            parameters: Params::default(),
         };
         let setting = Setting { kelvin };
         let mut series = Vec::new();
@@ -2036,7 +2058,7 @@ impl NonlinearDeck {
         deck.ac_sources = parts.sources;
         deck.distof1_sources = parts.distof1_sources;
         deck.distof2_sources = parts.distof2_sources;
-        deck.parameters = scope.params.into_values();
+        deck.parameters = scope.params.into_root(control_dimensions.is_some());
         Ok(deck)
     }
 
@@ -2219,7 +2241,7 @@ impl NonlinearDeck {
     /// Value of a `.param` definition outside subcircuits.
     #[must_use]
     pub fn parameter(&self, name: &str) -> Option<f64> {
-        self.parameters.get(&name.to_ascii_lowercase()).copied()
+        self.parameters.local(&name.to_ascii_lowercase())
     }
 
     /// Title line of the deck, if present.

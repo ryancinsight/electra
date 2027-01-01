@@ -1,0 +1,12 @@
+* 180 kHz transformer into a one-mode piezo load, 1 V small signal
+V1 src 0 AC 1
+Rsrc src p 50
+Lp p 0 180u
+Ls out 0 720u
+K1 Lp Ls 0.98
+C0 out 0 1.5n
+Rm out m 200
+Lm m n 6.514994e-3
+Cm n 0 120p
+.ac lin 41 160k 200k
+.end

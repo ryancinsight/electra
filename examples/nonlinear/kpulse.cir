@@ -1,0 +1,9 @@
+* two coupled inductors
+V1 a 0 PULSE(0 1 0 1n 1n 100n 200n)
+R1 a b 50
+L1 b 0 1u
+L2 c 0 1u
+K1 L1 L2 0.5
+R2 c 0 50
+.tran 1n 200n
+.end

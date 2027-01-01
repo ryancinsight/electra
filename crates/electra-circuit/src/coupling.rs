@@ -1,7 +1,43 @@
 //! Mutual inductance between the inductors of a circuit.
 mod passivity;
 
-use crate::{Circuit, Element};
+use crate::{Circuit, Dimensionless, Element, Inductance};
+
+/// Passive pair coefficient. A method that inverts the matrix also needs leakage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Factor(Dimensionless);
+
+impl Factor {
+    pub(crate) fn new(k: Dimensionless) -> Option<Self> {
+        (k.into_base().abs() <= 1.).then_some(Self(k))
+    }
+
+    pub(crate) fn has_leakage(self) -> bool {
+        self.value().abs() < 1.
+    }
+
+    /// A single card has matrix (1-k)I + k 11ᵀ. The difference modes have
+    /// eigenvalue 1-k ≥ 0. Only the common mode can be negative. The checked
+    /// pair count fits usize, so n-1 is exact in binary64 even on 64-bit hosts.
+    /// Fusing retains the sign when a rounded product alone would equal -1.
+    pub(crate) fn passive_card(self, n: usize) -> bool {
+        self.value().mul_add((n - 1) as f64, 1.) >= 0.
+    }
+
+    fn value(self) -> f64 {
+        self.0.into_base()
+    }
+
+    pub(crate) fn mutual(self, a: Inductance, b: Inductance) -> Inductance {
+        scaled(self.value(), a.into_base().sqrt(), b.into_base().sqrt())
+    }
+}
+
+// Multiply k by the larger root first so that swapping windings cannot
+// lose a representable M through intermediate underflow.
+fn scaled(k: f64, a: f64, b: f64) -> Inductance {
+    Inductance::from_base(k * a.max(b) * a.min(b))
+}
 
 /// Two inductors, by their places among the parts, and their coupling factor.
 ///
@@ -9,7 +45,7 @@ use crate::{Circuit, Element};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Coupling {
     pub parts: [usize; 2],
-    pub factor: f64,
+    pub factor: Factor,
 }
 
 /// The companion solver needs a numerically invertible matrix. Its
@@ -72,8 +108,8 @@ fn factors(group: &[usize], couplings: &[Coupling]) -> Vec<Vec<f64>> {
     for coupling in couplings {
         let [a, b] = coupling.parts.map(|part| group.binary_search(&part));
         if let (Ok(a), Ok(b)) = (a, b) {
-            matrix[a][b] = coupling.factor;
-            matrix[b][a] = coupling.factor;
+            matrix[a][b] = coupling.factor.value();
+            matrix[b][a] = coupling.factor.value();
         }
     }
     matrix
@@ -81,6 +117,10 @@ fn factors(group: &[usize], couplings: &[Coupling]) -> Vec<Vec<f64>> {
 
 /// First inductor of a group whose windings with these factors could give energy without end.
 pub(crate) fn active(couplings: &[Coupling]) -> Option<usize> {
+    // The eigenvalues of a single pair are 1 ± k, both nonnegative by construction.
+    if couplings.len() <= 1 {
+        return None;
+    }
     let passive = |group: &[usize]| passivity::passive(&factors(group, couplings));
     let groups = groups(couplings);
     groups.iter().find(|group| !passive(group)).map(|g| g[0])
@@ -99,8 +139,12 @@ pub(crate) struct Group {
 
 impl Circuit {
     fn henries(&self, part: usize) -> f64 {
+        self.inductance(part).into_base()
+    }
+
+    fn inductance(&self, part: usize) -> Inductance {
         match self.parts[part].element {
-            Element::Inductor { henries } => henries.into_base(),
+            Element::Inductor { henries } => henries,
             _ => unreachable!("couplings join inductors"),
         }
     }
@@ -108,8 +152,8 @@ impl Circuit {
     /// Places of two coupled inductors, and their mutual inductance in henry.
     pub(crate) fn mutuals(&self) -> impl Iterator<Item = ([usize; 2], f64)> + '_ {
         self.couplings.iter().map(|coupling| {
-            let [a, b] = coupling.parts.map(|part| self.henries(part).sqrt());
-            (coupling.parts, coupling.factor * a * b)
+            let [a, b] = coupling.parts.map(|part| self.inductance(part));
+            (coupling.parts, coupling.factor.mutual(a, b).into_base())
         })
     }
 
@@ -117,7 +161,7 @@ impl Circuit {
     pub(crate) fn windings(&self) -> impl Iterator<Item = ([usize; 2], ([f64; 2], f64))> + '_ {
         self.couplings.iter().map(|coupling| {
             let own = coupling.parts.map(|part| self.henries(part));
-            (coupling.parts, (own, coupling.factor))
+            (coupling.parts, (own, coupling.factor.value()))
         })
     }
 
@@ -132,7 +176,7 @@ impl Circuit {
                 [a, b] if b == part => a,
                 _ => return None,
             };
-            let numerator = coupling.factor * self.henries(other).sqrt();
+            let numerator = coupling.factor.value() * self.henries(other).sqrt();
             let denominator = 2. * self.henries(part).sqrt();
             Some((other, numerator, denominator))
         })
@@ -141,14 +185,35 @@ impl Circuit {
     /// The groups of coupled inductors, or the first inductor of a group in which some windings
     /// are perfectly coupled, so that fluxes do not fix the currents.
     pub(crate) fn coupled(&self) -> Result<Vec<Group>, usize> {
+        if let [pair] = self.couplings.as_slice() {
+            let [a, b] = pair.parts.map(|part| self.inductance(part));
+            let k = pair.factor.value();
+            // det of the normalized matrix, without cancellation near |k| = 1.
+            // Retain the general Cholesky conditioning cutoff for current recovery.
+            let det = (-k).mul_add(k, 1.);
+            if det <= PERFECT {
+                return Err(pair.parts[0]);
+            }
+            let m = pair.factor.mutual(a, b).into_base();
+            let (a, b) = (a.into_base(), b.into_base());
+            let cross = -k / det;
+            let scale = det.recip();
+            return Ok(vec![Group {
+                parts: pair.parts.to_vec(),
+                henries: vec![vec![a, m], vec![m, b]],
+                inverse_factors: vec![vec![scale, cross], vec![cross, scale]],
+                roots: vec![a.sqrt(), b.sqrt()],
+            }]);
+        }
         let invert = |parts: Vec<usize>| {
             let factors = factors(&parts, &self.couplings);
             let lower = cholesky(&factors).ok_or(parts[0])?;
             let count = parts.len();
             let roots: Vec<f64> = parts.iter().map(|&p| self.henries(p).sqrt()).collect();
             let mut inverse_factors = vec![vec![0.; count]; count];
+            let mut x = vec![0.; count];
             for column in 0..count {
-                let mut x = vec![0.; count];
+                x.fill(0.);
                 x[column] = 1.;
                 for row in 0..count {
                     let known: f64 = (0..row).map(|k| lower[row][k] * x[k]).sum();
@@ -170,7 +235,7 @@ impl Circuit {
                     *k = if row == column {
                         self.henries(parts[row])
                     } else {
-                        *k * roots[row] * roots[column]
+                        scaled(*k, roots[row], roots[column]).into_base()
                     };
                 }
             }
@@ -182,5 +247,55 @@ impl Circuit {
             })
         };
         groups(&self.couplings).into_iter().map(invert).collect()
+    }
+}
+
+#[test]
+fn mutual_is_independent_of_winding_order_at_extreme_scales() {
+    let [a, b] = [-1000, 1000].map(|e| Inductance::from_base(2f64.powi(e)));
+    for sign in [-1., 1.] {
+        let k = sign * 2f64.powi(-900);
+        let pair = Factor::new(Dimensionless::from_base(k)).unwrap();
+        assert_eq!(pair.mutual(a, b), Inductance::from_base(k));
+        assert_eq!(pair.mutual(b, a), pair.mutual(a, b));
+    }
+}
+
+#[test]
+fn single_card_spectrum_matches_general_passivity_on_both_sides_of_zero() {
+    for n in 2..=12 {
+        let edge = -1.0 / ((n - 1) as f64);
+        for k in [edge.next_down(), edge, edge.next_up(), 0., 0.9, 1.] {
+            let Some(factor) = Factor::new(Dimensionless::from_base(k)) else {
+                continue;
+            };
+            let mut matrix = vec![vec![k; n]; n];
+            for (i, row) in matrix.iter_mut().enumerate() {
+                row[i] = 1.;
+            }
+            assert_eq!(
+                factor.passive_card(n),
+                passivity::passive(&matrix),
+                "{n} {k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inverse_preserves_the_small_leakage_mode_with_unequal_windings() {
+    for sign in [-1., 1.] {
+        let k = sign * (1. - 2f64.powi(-28));
+        let deck = format!("L1 a 0 1\nL2 b 0 4\nR1 a 0 1\nR2 b 0 1\nK1 L1 L2 {k}\n");
+        let groups = crate::parse(&deck).unwrap().coupled().unwrap();
+        assert_eq!(groups[0].roots, [1., 2.]);
+        let inv = &groups[0].inverse_factors;
+        // Test the small eigenmode without subtraction.
+        let lambda = 1. - k.abs();
+        let row0 = inv[0][0] - sign * inv[0][1];
+        let row1 = inv[1][1] - sign * inv[1][0];
+        for value in [row0, row1] {
+            assert!((lambda * value - 1.).abs() <= 4. * f64::EPSILON);
+        }
     }
 }

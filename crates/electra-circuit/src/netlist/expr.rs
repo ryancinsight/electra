@@ -514,11 +514,16 @@ pub(crate) fn definitions(body: &str) -> Result<Definitions, String> {
     Ok(found)
 }
 
+mod dimensions;
+pub(super) use dimensions::Dimensions;
+
 /// Values of the parameters of a scope. A name that it lacks has the value of the scope that
 /// uses it, as in ngspice.
 #[derive(Debug, Default)]
 pub(crate) struct Params<'o> {
     values: HashMap<String, f64>,
+    // Only decks containing K expressions need dimensional parameter bindings.
+    dimensions: Option<Dimensions>,
     outer: Option<&'o Params<'o>>,
 }
 
@@ -528,10 +533,11 @@ impl<'o> Params<'o> {
     /// use this name for the value of the outer scope.
     ///
     /// An error comes with the place of its definition in `entries`.
-    pub fn new(
+    pub(super) fn bind(
         outer: Option<&'o Self>,
         given: HashMap<String, f64>,
         entries: &[(String, String)],
+        dimensions: Option<Dimensions>,
     ) -> Result<Self, (usize, String)> {
         let places = entries.iter().enumerate();
         let mut scope = Resolver {
@@ -540,6 +546,7 @@ impl<'o> Params<'o> {
             open: Vec::new(),
             params: Self {
                 values: given,
+                dimensions,
                 outer,
             },
         };
@@ -549,9 +556,23 @@ impl<'o> Params<'o> {
         Ok(scope.params)
     }
 
-    /// Values of the names that this scope defines.
-    pub fn into_values(self) -> HashMap<String, f64> {
-        self.values
+    /// Keep only top-level bindings. Ordinary analyses have no control
+    /// commands and can release dimensional scratch after elaboration.
+    pub(super) fn into_root(self, keep_dimensions: bool) -> Params<'static> {
+        debug_assert!(self.outer.is_none());
+        Params {
+            values: self.values,
+            outer: None,
+            dimensions: if keep_dimensions {
+                self.dimensions
+            } else {
+                None
+            },
+        }
+    }
+
+    pub(super) fn local(&self, name: &str) -> Option<f64> {
+        self.values.get(name).copied()
     }
 
     fn get(&self, name: &str) -> Result<f64, String> {
@@ -625,6 +646,14 @@ impl Resolver<'_, '_> {
         let (name, text) = &self.entries[at];
         let value = evaluate(unbraced(text), |name| self.resolve(name))?;
         self.open.pop();
+        // All dependencies are bound now. A self-reference still sees its outer value.
+        // Defer errors on unrelated SPICE parameters until a K expression uses them.
+        if self.params.dimensions.is_some() {
+            let checked = self.params.quantity(text);
+            if let Some(bindings) = &mut self.params.dimensions {
+                bindings.insert(name.clone(), checked);
+            }
+        }
         self.params.values.insert(name.clone(), value);
         Ok(value)
     }
@@ -769,7 +798,7 @@ mod tests {
     use super::{Params, definitions};
 
     fn scope(card: &str) -> Params<'static> {
-        Params::new(None, Default::default(), &definitions(card).unwrap()).unwrap()
+        Params::bind(None, Default::default(), &definitions(card).unwrap(), None).unwrap()
     }
 
     fn close(a: f64, b: f64) {
@@ -827,7 +856,7 @@ mod tests {
     #[test]
     fn rejects_cycles_and_bad_expressions() {
         let cyclic = |card: &str| {
-            let read = Params::new(None, Default::default(), &definitions(card).unwrap());
+            let read = Params::bind(None, Default::default(), &definitions(card).unwrap(), None);
             read.unwrap_err()
         };
         assert!(cyclic("a={b+1} b={a+1}").1.contains("cyclic"));
@@ -851,7 +880,7 @@ mod tests {
         close(outer.eval("p60").unwrap(), 2_f64.powi(60));
         let given = [("w".to_owned(), 4.)].into();
         let entries = definitions("w=1 p0={p0*3} d={2*w}").unwrap();
-        let inner = Params::new(Some(&outer), given, &entries).unwrap();
+        let inner = Params::bind(Some(&outer), given, &entries, None).unwrap();
         for (text, want) in [("w", 4.), ("p0", 3.), ("d", 8.), ("p1", 2.)] {
             close(inner.eval(text).unwrap(), want);
         }

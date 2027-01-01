@@ -4,7 +4,7 @@ use super::{
     parameters::{Operand, ParamInit, identifier, parse_param_assignments},
     source::{Deck, Loc},
 };
-use crate::coupling::{Coupling, active};
+use crate::coupling::{Coupling, Factor, active};
 use crate::names::Folded;
 use crate::netlist::{
     FileError,
@@ -233,7 +233,7 @@ impl<'a> Template<'a> {
                 }
                 let const_factor = match factor {
                     Operand::Constant(v) => {
-                        if !v.value.is_finite() || v.value.abs() > 1.0 {
+                        let Some(k) = Factor::new(crate::Dimensionless::from_base(v.value)) else {
                             return Err(deck.error(
                                 card.at,
                                 format!(
@@ -241,12 +241,11 @@ impl<'a> Template<'a> {
                                     block.name, card.name
                                 ),
                             ));
-                        }
-                        Some(v.value)
+                        };
+                        Some(k)
                     }
                     Operand::Expr(_) | Operand::Parameter(_) => None,
                 };
-                let mut card_const: Vec<Coupling> = Vec::new();
                 for (at, &first) in inductors.iter().enumerate() {
                     for &second in &inductors[at + 1..] {
                         if first.eq_ignore_ascii_case(second) {
@@ -275,7 +274,6 @@ impl<'a> Template<'a> {
                                 parts: pair,
                                 factor: k,
                             };
-                            card_const.push(c);
                             const_couplings.push((c, card.at, card.name));
                         } else {
                             param_edges.push(pair);
@@ -284,7 +282,7 @@ impl<'a> Template<'a> {
                 }
                 // A single constant K card over 3+ inductors defines a complete clique principal
                 // submatrix, so its passivity is determined regardless of other parameterized edges.
-                if card_const.len() >= 3 && active(&card_const).is_some() {
+                if const_factor.is_some_and(|k| !k.passive_card(inductors.len())) {
                     return Err(deck.error(
                         card.at,
                         format!(
