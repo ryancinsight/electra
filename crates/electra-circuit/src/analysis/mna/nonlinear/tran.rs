@@ -297,13 +297,13 @@ impl Store {
 /// Nodes of devices keep the sums: the conductance of a charge can exceed every other one there,
 /// and such an equation does not help against that.
 pub(super) fn give_currents(open: &mut Open<'_>) {
+    let inductor = |part: &Part| matches!(part.element, Element::Inductor { .. });
+    if !open.circuit.parts.iter().any(inductor) {
+        return;
+    }
     let devices = open.paths().into_iter().chain(open.stores());
     let devices: Vec<usize> = devices.flatten().collect();
     let circuit = &mut open.circuit;
-    let inductor = |part: &Part| matches!(part.element, Element::Inductor { .. });
-    if !circuit.parts.iter().any(inductor) {
-        return;
-    }
     let mut groups = Groups::new(circuit, |element| match *element {
         Element::Resistor { branch } => circuit.branches[branch].conductance.into_base() >= TIE,
         Element::Controlled(law) => circuit.controlled[law].voltage_output(),
