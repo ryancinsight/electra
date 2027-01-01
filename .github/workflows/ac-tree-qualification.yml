@@ -157,7 +157,7 @@ jobs:
           cargo fmt -p electra-circuit -- --check
           cargo clippy --release --locked -p electra-circuit --lib --test k_ngspice --test k_contract -- -D warnings
           cargo test --locked --release -p electra-circuit --lib --test k_contract --test k_ngspice \
-            --test coupled_inductors --test nonlinear_storage --test switched_circuit \
+            --test coupled_inductors --test bughunt_round18 --test nonlinear_storage --test switched_circuit \
             --test spice_nonlinear_decks --test hierarchy --test switched_regressions \
             --test ngspice_conformance -- --nocapture 2>&1 | tee "$out/tests.log"
           python3 scripts/k-reference.py "$out" | tee "$out/ngspice.log"

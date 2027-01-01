@@ -73,17 +73,17 @@ impl TranSpec {
         }
         let start = values.get(2).copied().unwrap_or(0.);
         let max_step = values.get(3).copied();
-        if step <= 0. {
-            return Err(".tran print step must be positive".into());
+        if !(step.is_finite() && step > 0.) {
+            return Err(".tran print step must be finite and positive".into());
         }
-        if stop <= 0. {
-            return Err(".tran stop time must be positive".into());
+        if !(stop.is_finite() && stop > 0.) {
+            return Err(".tran stop time must be finite and positive".into());
         }
-        if !(0. ..stop).contains(&start) {
-            return Err(".tran start time must lie in [0, TSTOP)".into());
+        if !(start.is_finite() && (0. ..stop).contains(&start)) {
+            return Err(".tran start time must be finite and lie in [0, TSTOP)".into());
         }
-        if max_step.is_some_and(|m| m <= 0.) {
-            return Err(".tran maximum step must be positive".into());
+        if max_step.is_some_and(|m| !(m.is_finite() && m > 0.)) {
+            return Err(".tran maximum step must be finite and positive".into());
         }
         Ok(Self {
             step: Time::from_base(step),
@@ -105,6 +105,29 @@ impl TranSpec {
             stop: self.stop.into_base(),
             start: self.start.into_base(),
             max_step: self.internal_step().into_base(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r17_13_from_values_rejects_non_finite_inputs() {
+        for bad in [
+            &[f64::NAN, 1.0][..],
+            &[f64::INFINITY, 1.0],
+            &[1e-3, f64::NAN],
+            &[1e-3, f64::INFINITY],
+            &[1e-3, 1.0, f64::NAN],
+            &[1e-3, 1.0, 0.0, f64::NAN],
+            &[1e-3, 1.0, 0.0, f64::INFINITY],
+        ] {
+            assert!(
+                TranSpec::from_values(bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
     }
 }

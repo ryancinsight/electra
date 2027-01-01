@@ -666,20 +666,35 @@ struct Level<'d> {
 struct Scope<'d, 'o> {
     /// Path of the instance, empty for the deck.
     path: String,
+    /// Unique identifier for this scope instance (`0` for the top-level deck).
+    scope_id: usize,
     ports: HashMap<String, String>,
     params: Params<'o>,
     /// From the outermost level to the innermost.
     levels: Vec<Level<'d>>,
+    /// Lowercase local part names declared directly in this scope.
+    local_parts: HashSet<String>,
 }
 
 impl Scope<'_, '_> {
     /// Full name of a part. Its first letter must stay the first, because it tells its kind.
+    ///
+    /// Preserves `/` path separators, appends a unique `/<scope_id>` disambiguator before any
+    /// `#...` tag (such as `#load`), and avoids introducing `#` into normal part names so `.NOISE`
+    /// and `.SENS` conventions remain intact while sibling/nested subcircuits (`X1/X2` vs `X1_X2`)
+    /// and top-level parts cannot collide across scopes.
     fn part(&self, name: &str) -> String {
         if self.path.is_empty() {
             return name.into();
         }
         match name.split_at_checked(1) {
-            Some((kind, rest)) => format!("{kind}_{}_{rest}", self.path.replace('/', "_")),
+            Some((kind, rest)) => {
+                let (base, tag) = match rest.find('#') {
+                    Some(i) => (&rest[..i], &rest[i..]),
+                    None => (rest, ""),
+                };
+                format!("{kind}_{}_{base}/{}{tag}", self.path, self.scope_id)
+            }
             None => name.into(),
         }
     }
@@ -691,6 +706,36 @@ impl Scope<'_, '_> {
             .rev()
             .find_map(|level| level.models.get(&name))
     }
+}
+
+/// Collect lowercase local part names declared directly in a scope's card list.
+fn collect_local_parts(lines: &[Line]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut in_control = false;
+    for Line { text, .. } in lines {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        if in_control {
+            if first.eq_ignore_ascii_case(".endc") {
+                in_control = false;
+            }
+            continue;
+        }
+        if first.eq_ignore_ascii_case(".control") {
+            in_control = true;
+            continue;
+        }
+        if first.eq_ignore_ascii_case(".end") {
+            break;
+        }
+        if !first.starts_with('.') && !first.starts_with(['X', 'x']) {
+            out.insert(first.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 /// Read `I=expression` or `V=expression`.
@@ -907,9 +952,13 @@ struct Parts {
     ports: Vec<(Origin, RfPort)>,
     names: HashSet<String>,
     instances: usize,
+    next_scope_id: usize,
     /// Nodes of the deck that could have the name of an inner node, and the inner nodes.
     written: HashMap<String, Origin>,
     inner: HashSet<String>,
+    /// Top-level parts that could collide with mangled subcircuit part names, and inner parts.
+    written_parts: HashMap<String, Origin>,
+    inner_parts: HashSet<String>,
 }
 
 impl Parts {
@@ -984,15 +1033,39 @@ impl Parts {
         full
     }
 
-    /// Refuse a node of the deck with the name of one inside a subcircuit or a transistor,
+    /// Refuse a node or part of the deck with the name of one inside a subcircuit or a transistor,
     /// because the two would be joined.
     fn separate(&self) -> Result<(), ParseError> {
-        let mut written = self.written.iter();
-        match written.find(|(node, _)| self.inner.contains(*node)) {
-            Some((node, origin)) => Err(origin.error(format!(
+        if let Some((node, origin)) = self
+            .written
+            .iter()
+            .find(|(node, _)| self.inner.contains(*node))
+        {
+            return Err(origin.error(format!(
                 "node '{node}' has the name of a node inside a part"
-            ))),
-            None => Ok(()),
+            )));
+        }
+        if let Some((part, origin)) = self
+            .written_parts
+            .iter()
+            .find(|(part, _)| self.inner_parts.contains(*part))
+        {
+            return Err(origin.error(format!(
+                "part '{part}' has the name of a part inside a subcircuit"
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_part_name(&mut self, scope: &Scope<'_, '_>, origin: &Origin, name: &str) {
+        if scope.path.is_empty() {
+            if name.contains(['/', '#']) {
+                self.written_parts
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with(|| origin.clone());
+            }
+        } else {
+            self.inner_parts.insert(name.to_ascii_lowercase());
         }
     }
 
@@ -1017,6 +1090,7 @@ impl Parts {
         }
         if first.starts_with(['S', 's']) {
             let name = scope.part(first);
+            self.record_part_name(scope, origin, &name);
             if !self.names.insert(name.to_ascii_lowercase()) {
                 return Err(err(format!("duplicate element name '{name}'")));
             }
@@ -1044,6 +1118,7 @@ impl Parts {
             return Err(err(format!("unsupported directive '{label}'")));
         }
         let name = scope.part(label);
+        self.record_part_name(scope, origin, &name);
         if !self.names.insert(name.to_ascii_lowercase()) {
             return Err(err(format!("duplicate element name '{name}'")));
         }
@@ -1212,6 +1287,34 @@ impl Parts {
             b'K' => rest.len().saturating_sub(1),
             _ => 0,
         };
+        if kind == b'K' {
+            if branches < 2 {
+                return Err("expected Kname L1 L2 [L3 ...] factor".into());
+            }
+            for &word in &rest[..branches] {
+                let local = word
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b'L' | b'l'))
+                    && scope.local_parts.contains(&word.to_ascii_lowercase());
+                if !local {
+                    return Err(format!("no inductor {word} to couple"));
+                }
+            }
+        } else if matches!(kind, b'F' | b'H')
+            && let Some(&word) = rest.first()
+        {
+            let local = word
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(b.to_ascii_uppercase(), b'V' | b'E' | b'H'))
+                && scope.local_parts.contains(&word.to_ascii_lowercase());
+            if !local {
+                return Err(format!(
+                    "controlling branch {word} must name a voltage source (V, E or H)"
+                ));
+            }
+        }
         nodes.extend(rest.iter().enumerate().map(|(at, word)| {
             if at < branches {
                 scope.part(word)
@@ -1463,11 +1566,14 @@ impl Parts {
             definitions: &definition.inner,
             models: self.declare(&path, &params, &definition.body)?,
         });
+        self.next_scope_id += 1;
         let inside = Scope {
             path,
+            scope_id: self.next_scope_id,
             ports,
             params,
             levels,
+            local_parts: collect_local_parts(&definition.body),
         };
         for Line { origin, text } in &definition.body {
             let declares = |name| strip_directive(text, name).is_some();
@@ -1630,12 +1736,14 @@ impl NonlinearDeck {
         let models = parts.declare("", &params, &lines)?;
         let scope = Scope {
             path: String::new(),
+            scope_id: 0,
             ports: HashMap::new(),
             params,
             levels: vec![Level {
                 definitions: &definitions,
                 models,
             }],
+            local_parts: collect_local_parts(&lines),
         };
         let params = &scope.params;
         let mut settings = Settings {

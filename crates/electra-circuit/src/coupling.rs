@@ -126,13 +126,15 @@ pub(crate) fn active(couplings: &[Coupling]) -> Option<usize> {
     groups.iter().find(|group| !passive(group)).map(|g| g[0])
 }
 
-/// Coupled inductors with the inverse of their inductance matrix.
+/// Coupled inductors with the dimensionless inverse of their coupling matrix and inductance roots.
 pub(crate) struct Group {
     pub parts: Vec<usize>,
     /// Inductances in henry, by row and column.
     pub henries: Vec<Vec<f64>>,
-    /// Inverse of the inductances.
-    pub inverse: Vec<Vec<f64>>,
+    /// Dimensionless inverse `K^{-1}` of the coupling-factor matrix.
+    pub inverse_factors: Vec<Vec<f64>>,
+    /// Square roots `sqrt(L_i)` of each winding's self-inductance.
+    pub roots: Vec<f64>,
 }
 
 impl Circuit {
@@ -163,26 +165,20 @@ impl Circuit {
         })
     }
 
-    /// Inductors that are coupled to one, and the derivative of each mutual inductance with
-    /// respect to the inductance of this one.
-    pub(crate) fn shared(&self, part: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+    /// Inductors that are coupled to one, together with the numerator `k * sqrt(L_other)` and
+    /// denominator `2 * sqrt(L_part)` of `dM / dL_part`. Returning numerator and denominator
+    /// separately lets callers multiply an adjoint inner product by the numerator before dividing
+    /// so extreme `L_other / L_part` ratios with finite `M` do not overflow prematurely.
+    pub(crate) fn shared(&self, part: usize) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
         self.couplings.iter().filter_map(move |coupling| {
             let other = match coupling.parts {
                 [a, b] if a == part => b,
                 [a, b] if b == part => a,
                 _ => return None,
             };
-            // dM/dL = k sqrt(L_other)/(2 sqrt(L)). Dividing before
-            // taking roots can overflow even with finite slopes. Multiply
-            // by k on the larger factor when the root ratio would overflow.
-            let numerator = self.henries(other).sqrt();
+            let numerator = coupling.factor.value() * self.henries(other).sqrt();
             let denominator = 2. * self.henries(part).sqrt();
-            let slope = if numerator >= 1. {
-                (coupling.factor.value() * numerator) / denominator
-            } else {
-                (numerator / denominator) * coupling.factor.value()
-            };
-            Some((other, slope))
+            Some((other, numerator, denominator))
         })
     }
 
@@ -200,12 +196,13 @@ impl Circuit {
             }
             let m = pair.factor.mutual(a, b).into_base();
             let (a, b) = (a.into_base(), b.into_base());
-            let cross = (-k / det) / (a.sqrt() * b.sqrt());
+            let cross = -k / det;
             let scale = det.recip();
             return Ok(vec![Group {
                 parts: pair.parts.to_vec(),
                 henries: vec![vec![a, m], vec![m, b]],
-                inverse: vec![vec![scale / a, cross], vec![cross, scale / b]],
+                inverse_factors: vec![vec![scale, cross], vec![cross, scale]],
+                roots: vec![a.sqrt(), b.sqrt()],
             }]);
         }
         let invert = |parts: Vec<usize>| {
@@ -213,7 +210,7 @@ impl Circuit {
             let lower = cholesky(&factors).ok_or(parts[0])?;
             let count = parts.len();
             let roots: Vec<f64> = parts.iter().map(|&p| self.henries(p).sqrt()).collect();
-            let mut inverse = vec![vec![0.; count]; count];
+            let mut inverse_factors = vec![vec![0.; count]; count];
             let mut x = vec![0.; count];
             for column in 0..count {
                 x.fill(0.);
@@ -227,10 +224,9 @@ impl Circuit {
                     x[row] = (x[row] - known) / lower[row][row];
                 }
                 // Both triangles take the same value, which keeps the energy a function of state.
-                for (row, x) in x.iter().enumerate().skip(column) {
-                    let share = x / (roots[row] * roots[column]);
-                    inverse[row][column] = share;
-                    inverse[column][row] = share;
+                for (row, &val) in x.iter().enumerate().skip(column) {
+                    inverse_factors[row][column] = val;
+                    inverse_factors[column][row] = val;
                 }
             }
             let mut henries = factors;
@@ -246,7 +242,8 @@ impl Circuit {
             Ok(Group {
                 parts,
                 henries,
-                inverse,
+                inverse_factors,
+                roots,
             })
         };
         groups(&self.couplings).into_iter().map(invert).collect()
@@ -291,11 +288,12 @@ fn inverse_preserves_the_small_leakage_mode_with_unequal_windings() {
         let k = sign * (1. - 2f64.powi(-28));
         let deck = format!("L1 a 0 1\nL2 b 0 4\nR1 a 0 1\nR2 b 0 1\nK1 L1 L2 {k}\n");
         let groups = crate::parse(&deck).unwrap().coupled().unwrap();
-        let inv = &groups[0].inverse;
-        // Undo the diagonal scaling. Test the small eigenmode without subtraction.
+        assert_eq!(groups[0].roots, [1., 2.]);
+        let inv = &groups[0].inverse_factors;
+        // Test the small eigenmode without subtraction.
         let lambda = 1. - k.abs();
-        let row0 = inv[0][0] - sign * 2. * inv[0][1];
-        let row1 = 4. * inv[1][1] - sign * 2. * inv[1][0];
+        let row0 = inv[0][0] - sign * inv[0][1];
+        let row1 = inv[1][1] - sign * inv[1][0];
         for value in [row0, row1] {
             assert!((lambda * value - 1.).abs() <= 4. * f64::EPSILON);
         }
