@@ -1,0 +1,22 @@
+name: fail test
+on:
+  push:
+    branches: ["scratch/cancel-test"]
+permissions:
+  contents: read
+jobs:
+  broken:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: exit 1
+  off:
+    if: ${{ false }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "true"
+  gate-after-failure:
+    needs: [broken, off]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: exit 1

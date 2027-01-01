@@ -8,23 +8,24 @@ concurrency:
   group: cancel-test
   cancel-in-progress: true
 jobs:
-  work:
+  first:
     runs-on: ubuntu-24.04
     steps:
-      - run: sleep 600
-  plain-gate:
-    needs: [work]
-    if: ${{ !cancelled() }}
+      - run: echo ok
+  off:
+    needs: [first]
+    if: ${{ github.event_name == 'never' }}
     runs-on: ubuntu-24.04
     steps:
-      - run: echo done
+      - run: echo ok
+  heavy:
+    needs: [first]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sleep 1500
   gate:
-    name: ${{ matrix.gate }}
-    needs: [work]
+    needs: [first, off, heavy]
     if: ${{ !cancelled() }}
-    strategy:
-      matrix:
-        gate: [named-gate]
     runs-on: ubuntu-24.04
     steps:
       - run: echo done

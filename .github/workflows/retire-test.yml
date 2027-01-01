@@ -1,0 +1,14 @@
+name: retire test
+on:
+  push:
+    branches: ["scratch/cancel-retire"]
+permissions: {}
+concurrency:
+  group: cancel-test
+  cancel-in-progress: true
+jobs:
+  retire:
+    if: ${{ false }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "true"
