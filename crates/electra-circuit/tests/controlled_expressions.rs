@@ -1,11 +1,11 @@
 //! `VALUE`, `TABLE` and `POLY` of controlled sources, and `table` in expressions.
 use electra_circuit::nonlinear::NewtonOptions;
-use electra_circuit::{parse_nonlinear, run_control};
+use electra_circuit::parse_nonlinear;
 
 /// Voltage of `out`, which has 1 Ω to the reference, with 2 V at `a` and 3 V at `b`.
 fn out(card: &str) -> Result<f64, String> {
     let deck = format!(
-        "* source\n.param k=2 half=0.5\nV1 a 0 2\nV2 b 0 3\nR1 a 0 1\nR2 b 0 1\n{card}\n\
+        "* source\n.param k=2 half=0.5\n.func pair(x) {{2*x}}\nV1 a 0 2\nV2 b 0 3\nR1 a 0 1\nR2 b 0 1\n{card}\n\
          R3 out 0 1\n.subckt twice p q c\nE1 p q VALUE={{2*V(c)+V(p,q)*0}}\n.ends\n.end"
     );
     let deck = parse_nonlinear(&deck).map_err(|error| error.to_string())?;
@@ -39,6 +39,11 @@ fn expressions_drive_controlled_sources() {
         ("F1 0 out POLY(2) V1 V2 0 1 1", -5.),
         ("X1 out 0 b twice", 6.),
         ("E1 out 0 a b 4", -4.),
+        ("E1 out 0 POLY(1) a 0 0 {k * 2}", 8.),
+        ("E1 out 0 POLY(1) (a 0) 0 {k*(1+1)}", 8.),
+        ("E1 out 0 TABLE {V(a)} = (0,0) ({k + 2}, 8)", 4.),
+        ("E1 out 0 TABLE {V(a)} = (0,0),({2*(k-1)},8)", 8.),
+        ("E1 out 0 TABLE {V(a)} = (0,0)({pair(1)},8)", 8.),
     ] {
         let found = out(card).unwrap_or_else(|error| panic!("{card}: {error}"));
         assert!((found - want).abs() < 1e-6, "{card}: {found} {want}");
@@ -71,7 +76,12 @@ fn a_table_has_corners_and_level_ends() {
 
 #[test]
 fn wrong_forms_are_refused() {
+    let long = format!("E1 out 0 POLY(1) a 0{}", " 0".repeat(20_000));
     for card in [
+        long.as_str(),
+        "E1 out 0 V=V(a)",
+        "G1 out 0 V=V(a)",
+        "E1 out 0 I=V(a)",
         "E1 out 0 LAPLACE {V(a)} {1/(1+s)}",
         "E1 out 0 FREQ {V(a)} = (1,0,0)",
         "E1 out 0 TABLE {V(a)}",
@@ -85,14 +95,26 @@ fn wrong_forms_are_refused() {
         "F1 out 0 VALUE={V(a)}",
     ] {
         let error = out(card).expect_err(card);
-        assert!(error.contains("line 7"), "{card}: {error}");
+        assert!(error.contains("line 8"), "{card}: {error}");
     }
 }
 
 #[test]
-fn a_node_may_have_the_name_of_a_form() {
-    let report = run_control(
-        "* names\nV1 value 0 2\nE1 out 0 value 0 3\nR1 out 0 1\n.control\nop\nprint v(out)\n.endc\n",
-    );
-    assert!(report.is_ok());
+fn nodes_and_sources_may_have_the_name_of_a_form() {
+    for (cards, want) in [
+        ("V1 value 0 2\nE1 out 0 value 0 3", 6.),
+        (
+            "value 1 0 5\nR9 1 0 1k\nF1 0 out value {2+1}\nR8 out 0 1k",
+            -15e-3 * 1e3 / 1001.,
+        ),
+        ("vol 1 0 5\nR9 1 0 1k\nH1 out 0 vol {100+100}", -1.),
+        ("V1 V=x 0 2\nE1 out 0 V=x 0 3", 6.),
+    ] {
+        let deck = format!("* names\n{cards}\nR1 out 0 1\n.end");
+        let deck = parse_nonlinear(&deck).unwrap_or_else(|error| panic!("{cards}: {error}"));
+        let point = deck.operating_point(NewtonOptions::default()).unwrap();
+        let found = point.volts.iter().find(|(name, _)| &**name == "out");
+        let found = found.unwrap().1.into_base();
+        assert!((found - want).abs() < 1e-9, "{cards}: {found} {want}");
+    }
 }

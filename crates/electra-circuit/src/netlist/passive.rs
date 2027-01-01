@@ -9,6 +9,19 @@ pub(super) struct Scaled {
     pub factor: f64,
 }
 
+/// Whether a card of an R, C or L has one of these fields, or one that is refused by name.
+pub(super) fn has_fields(card: &str) -> bool {
+    const KNOWN: [&str; 11] = [
+        "m", "scale", "tc", "tc1", "tc2", "r", "c", "l", "ic", "temp", "dtemp",
+    ];
+    let known = |before: &str| {
+        let key = before.trim_end().rsplit(char::is_whitespace).next();
+        key.is_some_and(|key| KNOWN.iter().any(|known| known.eq_ignore_ascii_case(key)))
+    };
+    card.starts_with(['R', 'r', 'C', 'c', 'L', 'l'])
+        && card.match_indices('=').any(|(at, _)| known(&card[..at]))
+}
+
 /// Apply the fields of the card `text` at `warmer` kelvin above the reference temperature.
 /// `None` if it has none.
 pub(super) fn scaled(text: &str, warmer: f64) -> Result<Option<Scaled>, String> {

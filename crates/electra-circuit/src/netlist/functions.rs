@@ -14,30 +14,67 @@ struct Function {
     body: String,
 }
 
-/// Take the definitions out of `lines` and put their expressions in place of the calls.
+type Functions = HashMap<String, Function>;
+
+/// Take the definitions out of `lines` and put their expressions in place of the calls. Those
+/// within a subcircuit hold there alone.
 pub(super) fn put(lines: Vec<Line>) -> Result<Vec<Line>, ParseError> {
-    let mut functions = HashMap::new();
-    let mut cards = Vec::with_capacity(lines.len());
+    let defines = |line: &Line| strip_directive(&line.text, ".func").is_some();
+    if !lines.iter().any(defines) {
+        return Ok(lines);
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    scope(lines, &mut Vec::new(), &mut out)?;
+    Ok(out)
+}
+
+/// Read the lines of one scope, with the functions of those around it in `known`.
+fn scope(
+    lines: Vec<Line>,
+    known: &mut Vec<Functions>,
+    out: &mut Vec<Line>,
+) -> Result<(), ParseError> {
+    let mut own = Functions::new();
+    // Cards, and bodies of subcircuits between their first and last line.
+    let (mut cards, mut bodies, mut depth) = (Vec::new(), Vec::new(), 0_usize);
     for line in lines {
-        let Some(text) = strip_directive(&line.text, ".func") else {
-            cards.push(line);
-            continue;
-        };
-        let (name, function) = define(text).map_err(|error| line.origin.error(error))?;
-        if functions.insert(name.clone(), function).is_some() {
-            return Err(line
-                .origin
-                .error(format!(".func: '{name}' is defined twice")));
+        if strip_directive(&line.text, ".ends").is_some() {
+            depth = depth.saturating_sub(1);
+        }
+        if depth > 0 {
+            if strip_directive(&line.text, ".subckt").is_some() {
+                depth += 1;
+            }
+            let body: &mut Vec<Line> = bodies.last_mut().expect("the body of this depth");
+            body.push(line);
+        } else if let Some(text) = strip_directive(&line.text, ".func") {
+            let (name, function) = define(text).map_err(|error| line.origin.error(error))?;
+            if own.contains_key(&name) {
+                let message = format!(".func: '{name}' is defined twice");
+                return Err(line.origin.error(message));
+            }
+            own.insert(name, function);
+        } else {
+            let opens = strip_directive(&line.text, ".subckt").is_some();
+            cards.push((line, opens));
+            if opens {
+                depth = 1;
+                bodies.push(Vec::new());
+            }
         }
     }
-    if functions.is_empty() {
-        return Ok(cards);
-    }
-    for line in &mut cards {
-        let placed = card(&line.text, &functions);
+    known.push(own);
+    let mut bodies = bodies.into_iter();
+    for (mut line, opens) in cards {
+        let placed = card(&line.text, known);
         line.text = placed.map_err(|error| line.origin.error(error))?;
+        out.push(line);
+        if opens && let Some(body) = bodies.next() {
+            scope(body, known, out)?;
+        }
     }
-    Ok(cards)
+    known.pop();
+    Ok(())
 }
 
 fn part_of_name(c: char) -> bool {
@@ -86,7 +123,7 @@ fn define(text: &str) -> Result<(String, Function), String> {
 }
 
 /// Put the calls in the expressions of a card in place.
-fn card(text: &str, functions: &HashMap<String, Function>) -> Result<String, String> {
+fn card(text: &str, functions: &[Functions]) -> Result<String, String> {
     let whole =
         text.trim_start().starts_with(['B', 'b']) || strip_directive(text, ".param").is_some();
     if whole {
@@ -121,11 +158,7 @@ fn card(text: &str, functions: &HashMap<String, Function>) -> Result<String, Str
 }
 
 /// Put all calls in an expression in place, and those that these bring.
-fn calls(
-    text: &str,
-    functions: &HashMap<String, Function>,
-    depth: usize,
-) -> Result<String, String> {
+fn calls(text: &str, functions: &[Functions], depth: usize) -> Result<String, String> {
     if depth > DEPTH {
         return Err(".func: a function calls itself, or calls are too deep".into());
     }
@@ -136,7 +169,9 @@ fn calls(
         rest = &rest[start..];
         let end = rest.find(|c| !part_of_name(c)).unwrap_or(rest.len());
         let (word, after) = rest.split_at(end);
-        let function = functions.get(&word.to_ascii_lowercase());
+        let name = word.to_ascii_lowercase();
+        // The innermost one counts.
+        let function = functions.iter().rev().find_map(|scope| scope.get(&name));
         let called = after.trim_start().strip_prefix('(');
         if let (Some(function), Some(inside)) = (function, called) {
             let (given, after) = arguments(inside)
@@ -148,7 +183,10 @@ fn calls(
                     given.len()
                 ));
             }
-            let placed = fill(function, &given);
+            if given.iter().any(|argument| argument.is_empty()) {
+                return Err(format!("{word}: an argument is empty"));
+            }
+            let placed = fill(function, &given)?;
             out.push_str(&calls(&placed, functions, depth + 1)?);
             rest = after;
         } else {
@@ -156,11 +194,15 @@ fn calls(
             rest = after;
         }
         if out.len() > LONGEST {
-            return Err(".func: the expression becomes too long".into());
+            return Err(too_long());
         }
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn too_long() -> String {
+    ".func: the expression becomes too long".into()
 }
 
 /// The arguments before the closing parenthesis, and the text behind it.
@@ -189,7 +231,7 @@ fn arguments(text: &str) -> Option<(Vec<&str>, &str)> {
 }
 
 /// The expression of a function with its arguments in place.
-fn fill(function: &Function, given: &[&str]) -> String {
+fn fill(function: &Function, given: &[&str]) -> Result<String, String> {
     let mut out = String::with_capacity(function.body.len());
     let mut rest = function.body.as_str();
     while let Some(start) = rest.find(part_of_name) {
@@ -208,8 +250,11 @@ fn fill(function: &Function, given: &[&str]) -> String {
             }
             None => out.push_str(word),
         }
+        if out.len() > LONGEST {
+            return Err(too_long());
+        }
         rest = after;
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }

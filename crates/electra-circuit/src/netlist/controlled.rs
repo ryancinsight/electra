@@ -13,6 +13,9 @@ const FORMS: [&str; 9] = [
     "delay",
 ];
 
+/// Length of the expression of a polynomial.
+const LONGEST: usize = 1 << 16;
+
 /// The form of the card and its text behind the nodes. `None` for a plain gain.
 pub(super) fn form(card: &str) -> Option<(&'static str, &str)> {
     if !card.starts_with(['E', 'e', 'G', 'g', 'F', 'f', 'H', 'h']) {
@@ -30,6 +33,10 @@ pub(super) fn form(card: &str) -> Option<(&'static str, &str)> {
         .unwrap_or(rest.len());
     let word = &rest[..end];
     let form = FORMS.iter().find(|form| form.eq_ignore_ascii_case(word))?;
+    // F and H have the name of a source or inductor here, which can be `value` or `laplace`.
+    if card.starts_with(['F', 'f', 'H', 'h']) && *form != "poly" {
+        return None;
+    }
     // A node may have such a name: a form goes on with one of these.
     let after = rest[end..].trim_start();
     after
@@ -37,21 +44,47 @@ pub(super) fn form(card: &str) -> Option<(&'static str, &str)> {
         .then_some((*form, after))
 }
 
-/// The expression of a source of the `kind` E, F, G or H.
-pub(super) fn expression(kind: u8, form: &str, text: &str) -> Result<String, String> {
+/// The expression of a source of the `kind` E, F, G or H. `expand` gives the constants in braces.
+pub(super) fn expression(
+    kind: u8,
+    form: &str,
+    text: &str,
+    expand: impl Fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
     let sensed = matches!(kind, b'F' | b'H');
     match form {
-        "value" | "vol" | "cur" if !sensed => {
+        "value" | "vol" | "cur" => {
             let text = text.strip_prefix('=').unwrap_or(text).trim();
             Ok(format!("({})", bare(text)?))
         }
-        "table" if !sensed => table(text),
-        "poly" => polynomial(sensed, text),
+        "table" => table(text, expand),
+        "poly" => polynomial(sensed, text, expand),
         _ => Err(format!(
             "{} is not supported here",
             form.to_ascii_uppercase()
         )),
     }
+}
+
+/// Words between spaces. Pairs in parentheses, as in `(a, b)`, are two words. A name can hold
+/// parentheses of its own, as in `Net-(Q1-C)`.
+fn fields(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for word in text.split_whitespace() {
+        for word in word.split(',') {
+            let word = word.trim_start_matches('(');
+            // A closing parenthesis without an opening one ends a pair.
+            let opened = word.matches('(').count();
+            let closed = word.matches(')').count();
+            let mut word = word;
+            for _ in opened..closed {
+                word = word.strip_suffix(')').unwrap_or(word);
+            }
+            // `(1,2)(3,4)`
+            found.extend(word.split(")(").filter(|word| !word.is_empty()));
+        }
+    }
+    found
 }
 
 /// An expression without its braces or quotes.
@@ -88,13 +121,13 @@ fn enclosed(text: &str) -> Result<(&str, &str), String> {
 }
 
 /// `{expression} = (x, y) (x, y) ...`
-fn table(text: &str) -> Result<String, String> {
+fn table(text: &str, expand: impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
     let text = text.strip_prefix('=').unwrap_or(text).trim_start();
     let (input, points) = enclosed(text)?;
     let points = points.trim_start();
     let points = points.strip_prefix('=').unwrap_or(points);
-    let points = points.replace(['(', ')', ','], " ");
-    let points: Vec<&str> = points.split_whitespace().collect();
+    let points = expand(points)?;
+    let points = fields(&points);
     if points.is_empty() {
         return Err("TABLE expects points (x, y)".into());
     }
@@ -102,16 +135,19 @@ fn table(text: &str) -> Result<String, String> {
 }
 
 /// `(n) controls coefficients`, with the products in the order of SPICE: `1, x, y, x², xy, y², x³…`
-fn polynomial(sensed: bool, text: &str) -> Result<String, String> {
+fn polynomial(
+    sensed: bool,
+    text: &str,
+    expand: impl Fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
     let wrong = || "expected POLY(n), its controls and its coefficients".to_owned();
     let (count, rest) = text
         .strip_prefix('(')
         .and_then(|text| text.split_once(')'))
         .ok_or_else(wrong)?;
     let count: usize = count.trim().parse().map_err(|_| wrong())?;
-    // Node pairs may stand in parentheses.
-    let rest = rest.replace(['(', ')', ','], " ");
-    let words: Vec<&str> = rest.split_whitespace().collect();
+    let rest = expand(rest)?;
+    let words = fields(&rest);
     let taken = if sensed {
         count
     } else {
@@ -133,15 +169,23 @@ fn polynomial(sensed: bool, text: &str) -> Result<String, String> {
     if let ([input], [gain]) = (&inputs[..], coefficients) {
         return Ok(format!("({gain})*{input}"));
     }
-    let mut terms = Vec::with_capacity(coefficients.len());
+    let mut sum = String::new();
     // Inputs of the present product, never falling.
     let mut product: Vec<usize> = Vec::new();
     for coefficient in coefficients {
-        let factors = product.iter().map(|&input| inputs[input].as_str());
-        let factors: Vec<&str> = factors.collect();
-        let coefficient = format!("({coefficient})");
-        let term = std::iter::once(coefficient.as_str()).chain(factors);
-        terms.push(term.collect::<Vec<_>>().join("*"));
+        if !sum.is_empty() {
+            sum.push('+');
+        }
+        sum.push('(');
+        sum.push_str(coefficient);
+        sum.push(')');
+        for &input in &product {
+            sum.push('*');
+            sum.push_str(&inputs[input]);
+        }
+        if sum.len() > LONGEST {
+            return Err("POLY has too many products".into());
+        }
         match product.iter().rposition(|&input| input + 1 < count) {
             Some(at) => {
                 let next = product[at] + 1;
@@ -154,5 +198,5 @@ fn polynomial(sensed: bool, text: &str) -> Result<String, String> {
             }
         }
     }
-    Ok(terms.join("+"))
+    Ok(sum)
 }

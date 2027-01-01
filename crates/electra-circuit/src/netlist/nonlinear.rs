@@ -238,7 +238,8 @@ fn computes(card: &str) -> bool {
 }
 
 /// Whether only [`parse_nonlinear`] reads a deck: one with `.model`, `D`, `Q`, `M`, `B`,
-/// `.options`, `.temp`, `.ac`, arithmetic or parameters without a unit.
+/// `.options`, `.temp`, `.ac`, `.func`, `.global`, arithmetic, parameters without a unit, fields
+/// such as `M` and `TC` of R, C and L, or `VALUE`, `TABLE` and `POLY`.
 pub fn looks_nonlinear(text: &str) -> bool {
     let titled = nonlinear_title(text).is_some();
     cards_look_nonlinear(text.lines().skip(usize::from(titled)).map(super::code))
@@ -286,7 +287,7 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
                 ".sens", ".disto", ".ic", ".func", ".global",
             ]) || super::controlled::form(card).is_some()
-                || head.starts_with(['R', 'r', 'C', 'c', 'L', 'l']) && card.contains('=')
+                || super::passive::has_fields(card)
                 || head.starts_with([
                     'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
                 ])
@@ -800,7 +801,10 @@ fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_end];
         let after = rest[tok_end..].trim_start();
-        if tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("params:") {
+        if tok
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("params:"))
+        {
             let params_tail = if tok.len() == 7 { after } else { &rest[7..] };
             return (positional, params_tail);
         }
@@ -1145,7 +1149,7 @@ impl Parts {
             };
             let mut words = trimmed.split_whitespace();
             let place: Vec<&str> = words.by_ref().take(3).collect();
-            super::controlled::expression(kind, form, text)
+            super::controlled::expression(kind, form, text, |text| expand(text, &scope.params))
                 .map(|text| format!("{} {source}={text}", place.join(" ")))
                 .map_err(|e| format!("{first}: {e}"))
         } else if trimmed.starts_with(['B', 'b']) {
@@ -1164,7 +1168,7 @@ impl Parts {
         if !self.names.insert(name.to_ascii_lowercase()) {
             return Err(err(format!("duplicate element name '{name}'")));
         }
-        self.part(scope, origin, &name, &words[1..])
+        self.part(scope, origin, &name, &words[1..], form.is_some())
             .map_err(|e| err(format!("{name}: {e}")))
     }
 
@@ -1174,12 +1178,12 @@ impl Parts {
         origin: &Origin,
         name: &str,
         words: &[&str],
+        expressed: bool,
     ) -> Result<(), String> {
         // A controlled source with an expression is a B source of another name.
-        let expressed = |word: &&&str| word.starts_with("V=") || word.starts_with("I=");
-        let kind = match name.as_bytes()[0].to_ascii_uppercase() {
-            b'E'..=b'H' if words.get(2).filter(expressed).is_some() => b'B',
-            kind => kind,
+        let kind = match expressed {
+            true => b'B',
+            false => name.as_bytes()[0].to_ascii_uppercase(),
         };
         let count = match kind {
             b'K' => 0,

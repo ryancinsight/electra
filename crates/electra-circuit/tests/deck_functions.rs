@@ -45,6 +45,7 @@ fn wrong_functions_are_refused() {
         ".func f(x)\nR1 a 0 1",
         ".func v(x) {2*x}\nR1 a 0 1",
         ".func f(1) {2}\nR1 a 0 1",
+        ".func f(x,y) {x-y}\nR1 a 0 {f(,1)}",
     ] {
         let error = parse_nonlinear(&format!("* wrong\nV1 a 0 1\n{cards}\n.end")).err();
         let error = error.unwrap_or_else(|| panic!("{cards}")).to_string();
@@ -78,4 +79,37 @@ fn these_cards_need_the_full_reader() {
         );
     }
     assert!(!looks_nonlinear("* kind\nV1 a 0 1V\nR1 a 0 1kOhm\n.end"));
+}
+
+#[test]
+fn a_function_of_a_subcircuit_stays_there() {
+    let deck = "* scopes\n.func g(x) {x}\nB1 p 0 V=max(1,2)+g(0)\nR1 p 0 1\nX1 q one\nX2 r two\n\
+                .subckt one a\n.func max(x,y) {x+y}\n.func g(x) {10*x}\nB1 a 0 V=max(1,2)+g(1)\n\
+                R1 a 0 1\n.ends\n.subckt two a\n.func g(x) {20*x}\nB1 a 0 V=max(1,2)+g(1)\n\
+                R1 a 0 1\n.ends\n.end";
+    for (node, want) in [("p", 2.), ("q", 13.), ("r", 22.)] {
+        let found = volts(deck, node);
+        assert!((found - want).abs() < 1e-9, "{node}: {found} {want}");
+    }
+}
+
+#[test]
+fn growing_functions_end_with_an_error() {
+    for body in ["f{k}(x+x)", "f{k}(x)+f{k}(x)"] {
+        let mut deck = "* growth\nV1 a 0 1\n.func f0(x) {x}\n".to_owned();
+        for k in 0..31 {
+            let body = body.replace("{k}", &k.to_string());
+            deck += &format!(".func f{}(x) {{{body}}}\n", k + 1);
+        }
+        deck += "R1 a 0 {f31(1)}\n.end";
+        let error = parse_nonlinear(&deck).err().expect(body).to_string();
+        assert!(error.contains("too long"), "{error}");
+    }
+}
+
+#[test]
+fn a_port_can_hold_any_letter() {
+    let deck =
+        "* port\nV1 a 0 1\nX1 a cell\n.subckt cell ptable\u{e9}\nR1 ptable\u{e9} 0 1\n.ends\n.end";
+    assert!((volts(deck, "a") - 1.).abs() < 1e-9);
 }
