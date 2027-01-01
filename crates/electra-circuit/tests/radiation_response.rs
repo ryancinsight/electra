@@ -310,3 +310,71 @@ fn short_undamped_falling_ramp_preserves_restoring_force() {
         "a={a} q={q}"
     );
 }
+
+#[test]
+fn contiguous_loads_commit_only_on_strict_time_advance() {
+    let mut ch = channel();
+    let t = 1e-8_f64;
+    let mut forces = [Force::default()];
+    for (at, v, committed) in [
+        (t, -1., None),
+        (t, 2., None),
+        (t.next_up(), 3., Some(Time::from_base(t))),
+    ] {
+        ch.evaluate_loads_contiguous(
+            Time::from_base(at),
+            Time::from_base(at - t.next_down()),
+            1,
+            1,
+            &[Velocity::from_base(v)],
+            &[Acceleration::default()],
+            &mut [Default::default()],
+            &mut forces,
+        );
+        assert_eq!(ch.committed_time(), committed);
+        assert_eq!(forces[0].into_base(), v);
+    }
+}
+
+#[test]
+fn fixed_and_contiguous_paths_retain_stiff_and_short_ramp_terms() {
+    use electra_circuit::piezo::{FixedModalElement, UnloadedChannel};
+    for (z, h) in [(1e16, 1.5), (0., 1e-9), (1., 0.125)] {
+        let table = ModalTable::new(Capacitance::from_base(1.), vec![mode(1., z)])
+            .unwrap()
+            .into_shared();
+        let mut fixed = FixedModalElement::<1>::from_table(&table).unwrap();
+        let mut single = ModalElement::new(table.clone());
+        let mut array = ModalPiezoArray::new(
+            table,
+            vec![ElementDrive::Constant(ElectricPotential::default())],
+        )
+        .unwrap()
+        .with_coupling(CouplingConfig {
+            max_subiterations: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ws = array.workspace();
+        let dt = Time::from_base(h);
+        for voltage in [1., 0., -1., 0.] {
+            let drive = ElectricPotential::from_base(voltage);
+            let forces = [Force::default()];
+            let reference = single.step_forces(dt, drive, &forces, None).unwrap();
+            let stepped = fixed.step_forces(dt, drive, &forces, None).unwrap();
+            array.drives_mut()[0] = ElementDrive::Constant(drive);
+            array.step_into(dt, &mut UnloadedChannel, &mut ws).unwrap();
+            assert_eq!(
+                stepped.modal_velocities.as_slice(),
+                reference.modal_velocities
+            );
+            assert_eq!(
+                stepped.modal_accelerations.as_slice(),
+                reference.modal_accelerations
+            );
+            assert_eq!(ws.velocities(), reference.modal_velocities);
+            assert_eq!(ws.accelerations(), reference.modal_accelerations);
+            assert_eq!(ws.displacements()[0], single.state().displacement(0));
+        }
+    }
+}

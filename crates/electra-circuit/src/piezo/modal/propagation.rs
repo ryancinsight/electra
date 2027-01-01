@@ -2,7 +2,8 @@
 //! Subtracting a particular ramp solution loses the entire response for
 //! separated poles. Evaluate the convolution itself, including its Norton slope.
 
-struct Response {
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::piezo) struct Response {
     qq: f64,
     vv: f64,
     impulse: f64,
@@ -28,23 +29,41 @@ pub(super) fn step_mode_duhamel(
     f1: f64,
     h: f64,
 ) -> (f64, f64, f64, f64) {
-    let w2 = k / mass;
-    let r = response(w2, b / mass, h);
-    let delta = (f1 - f0) / mass;
-    let q = r.qq * q0 + r.impulse * v0 + r.step * (f0 / mass) + r.ramp * delta;
-    // Expand about the smaller endpoint force. For a falling ramp the
-    // weight of delta is integral(g)/h - g(h), tiny for a stiff channel.
-    // Differentiate the convolution. A force residual can discard both
-    // magnitude and sign when b*v rounds to the entire applied force.
-    let (force, slope, acceleration_weight) = if f1.abs() < f0.abs() {
-        (f1, r.reverse_slope, r.reverse_acceleration)
-    } else {
-        (f0, r.step / h, r.impulse / h)
-    };
-    let drive = (force - k * q0) / mass;
-    let v = r.vv * v0 + (r.impulse * drive + slope * delta);
-    let acceleration = r.curvature * v0 + (r.vv * drive + acceleration_weight * delta);
-    (q, v, acceleration, (r.step / h) / mass)
+    response(k / mass, b / mass, h).advance(q0, v0, mass, k, f0, f1, h)
+}
+
+impl Response {
+    /// Reuse the same impulse moments for the Norton intercept and actual load.
+    /// Apply the solved endpoint force before rounding the mechanical response.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn advance(
+        &self,
+        q0: f64,
+        v0: f64,
+        mass: f64,
+        k: f64,
+        f0: f64,
+        f1: f64,
+        h: f64,
+    ) -> (f64, f64, f64, f64) {
+        let r = self;
+        let delta = (f1 - f0) / mass;
+        let q = r.qq * q0 + r.impulse * v0 + r.step * (f0 / mass) + r.ramp * delta;
+        // Expand about the smaller endpoint force. For a falling ramp the
+        // weight of delta is integral(g)/h - g(h), tiny for a stiff channel.
+        // Differentiate the convolution. A force residual can discard both
+        // magnitude and sign when b*v rounds to the entire applied force.
+        let (force, slope, acceleration_weight) = if f1.abs() < f0.abs() {
+            (f1, r.reverse_slope, r.reverse_acceleration)
+        } else {
+            (f0, r.step / h, r.impulse / h)
+        };
+        let drive = (force - k * q0) / mass;
+        let v = r.vv * v0 + (r.impulse * drive + slope * delta);
+        let acceleration = r.curvature * v0 + (r.vv * drive + acceleration_weight * delta);
+        (q, v, acceleration, (r.step / h) / mass)
+    }
 }
 
 /// In scaled time u=t/h let G=g(hu)/h. Then G(0)=0, G'(0)=1 and
@@ -106,7 +125,7 @@ fn reverse_weight(x: f64, first: f64, second: f64, decay: f64) -> f64 {
     }
 }
 
-fn response(w2: f64, damping: f64, h: f64) -> Response {
+pub(super) fn response(w2: f64, damping: f64, h: f64) -> Response {
     let w = w2.sqrt();
     let sigma = 0.5 * damping;
     let (x, y) = (w * h, damping * h);

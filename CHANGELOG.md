@@ -15,6 +15,8 @@
 
 ## Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0
 
+- Fixed and array piezo steps reuse the same impulse response for the electrical solve and final mechanical state. `FixedModalElement` keeps it on the stack. `ArrayStepWorkspace` reserves one reusable response per mode across all elements. Use `step_into` with `UnloadedChannel` or `RadiationImpedanceChannel` to avoid per-step allocations. Custom channels can override `evaluate_loads_contiguous` to bypass the compatibility copy (#565, #585).
+
 - **Breaking.** When constructing `ModalStepOutput` or `ElementAcceleration`, supply `modal_velocities` in mode order and their sum as `surface_velocity`, both in m/s. Use `..` in patterns that ignore the new fields. Prefer the velocities from `ModalElement::trial_step`. The radiation channel now uses those velocities directly and restores the committed time on rollback (#566, #581). Standalone channels commit on any strict advance. Impulse integrals preserve the response of strongly overdamped ramps and undamped near-period steps.
 - Circuit adds the native `BsimCmg` multi-gate model, `LEVEL=72` netlists and optional self-heating (#561). [Tests](crates/electra-circuit/tests/bsimcmg.rs) cover four geometries, terminal derivatives, noise and circuit analyses. The deck applies multiplicity once and rejects conflicting named levels. Current and Ward–Dutton partition share the transport law. Thermal Jacobians respect the temperature clamp and invalid noise bias returns an error (#572). External compact-model equivalence remains a separate qualification under #433.
 - Circuit preserves explicit plugin noise names when a generated flicker name would collide (#556, #559).

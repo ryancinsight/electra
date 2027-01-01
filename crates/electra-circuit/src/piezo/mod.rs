@@ -12,10 +12,11 @@ mod array;
 mod modal;
 
 pub use array::{
-    AcousticLoadChannel, ArrayStepSnapshot, CouplingConfig, ElementAcceleration, ElementDrive,
-    ElementModalForce, ModalPiezoArray, RadiationImpedanceChannel, UnloadedChannel,
+    AcousticLoadChannel, ArrayStepSnapshot, ArrayStepSummary, ArrayStepWorkspace, CouplingConfig,
+    CouplingStrategy, ElementAcceleration, ElementDrive, ElementModalForce, ExplicitStaggered,
+    ImplicitAitken, ModalPiezoArray, RadiationImpedanceChannel, UnloadedChannel,
 };
 pub use modal::{
-    ModalElement, ModalError, ModalModeEntry, ModalNortonCompanion, ModalStepOutput, ModalTable,
-    ModalTransducerState,
+    FixedModalElement, FixedModalState, FixedModalStepOutput, ModalElement, ModalError,
+    ModalModeEntry, ModalNortonCompanion, ModalStepOutput, ModalTable, ModalTransducerState,
 };
