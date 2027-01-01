@@ -1019,6 +1019,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let (mut solved, mut settled) = (None, false);
         // Where inductors and a small resistance meet, the conductance of a short step can be lost
         // beside that of the resistance. Then only longer steps are left, if one is good enough.
+        // They cannot tell the values just after a jump.
         let first = h;
         let mut refused = None;
         let least = self.least;
@@ -1028,7 +1029,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             let found = self.settle(t, h);
             if let Some(error) = refused.take() {
                 match found {
-                    Ok(ratio) if strict * ratio <= 1. => break ratio,
+                    Ok(ratio) if strict * ratio <= 1. && !output => break ratio,
                     Err(_) if h <= 0.025 * rest => h *= 10.,
                     _ => return Err(error),
                 }
