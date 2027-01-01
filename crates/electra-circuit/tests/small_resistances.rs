@@ -122,23 +122,37 @@ fn a_jump_beside_them_has_its_value() {
     }
 }
 
-/// A resistance with its own current as an unknown takes the steps of one without it, because
-/// that current is not judged beside the voltages it follows from.
+/// Sources before and after them in the deck keep their currents, and so does what senses these.
 #[test]
-fn their_currents_shorten_no_steps() {
-    let steps = |ohms: &str| {
-        let deck = format!(
-            "* tied\nV1 1 0 PULSE(0 5 10n 2n 2n 200n 500n)\nL1 1 2 50n\nRs 2 3 {ohms}\n\
-             C1 3 4 100p\nRc 4 0 {ohms}\nR1 3 0 50\n.tran 5n 1u\n.end"
-        );
-        let deck = electra_circuit::parse_nonlinear(&deck).unwrap();
-        let run = deck.transient(Default::default(), TransientAccuracy::default());
-        let run = run.unwrap();
-        let volts = run.samples.last().unwrap().volts.get("3").unwrap();
-        (run.stats.accepted, volts.into_base())
-    };
-    // Only the smaller one has its own current.
-    let [(without, before), (with, after)] = ["1.1u", "0.9u"].map(steps);
-    assert!(with.abs_diff(without) <= without / 50, "{with} {without}");
-    assert!((after - before).abs() < 1e-5, "{after} {before}");
+fn sources_around_them_keep_their_currents() {
+    for sensing in ["", "F1 0 7 V6 3\nR7 7 0 2\nH1 8 0 V9 4\nR8 8 0 1\n"] {
+        let run = |ohms: &str| {
+            let deck = format!(
+                "* order\nV9 9 0 2\nR9 9 0 5\nI0 0 1 1\nRg 2 0 10\nL1 1 2 3u\nRs 1 4 {ohms}\n\
+                 L2 4 3 3u\nV6 0 3 PULSE(0 1 20n 1n 1n 1)\n{sensing}.tran 1n 60n\n.end"
+            );
+            let deck = electra_circuit::parse_nonlinear(&deck).unwrap();
+            let run = deck.transient(Default::default(), TransientAccuracy::default());
+            let run = run.unwrap();
+            let last = run.samples.last().unwrap();
+            let volts = last.volts.iter().map(|(_, volts)| volts.into_base());
+            let amperes = last.amperes.iter().map(|(_, amperes)| amperes.into_base());
+            volts.chain(amperes).collect::<Vec<f64>>()
+        };
+        // Only the second one has its own current.
+        for (before, after) in run("10.1m").into_iter().zip(run("9.9m")) {
+            assert!((before - after).abs() < 1e-3, "{sensing}: {before} {after}");
+        }
+    }
+}
+
+/// The lead of a diode between inductors needs no more iterations than before (#517).
+#[test]
+fn a_diode_between_inductors_keeps_its_iterations() {
+    let deck = "* lead\n.model D1 D(IS=1e-9 RS=9m CJO=50p TT=5n)\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\n\
+                L1 1 3 50n\nD1 3 4 D1\nL2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end";
+    let deck = electra_circuit::parse_nonlinear(deck).unwrap();
+    let run = deck.transient(Default::default(), TransientAccuracy::LINEAR);
+    let count = run.unwrap().stats.newton_iterations;
+    assert!(count < 25_000, "{count}");
 }
