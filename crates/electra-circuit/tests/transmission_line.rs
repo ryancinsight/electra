@@ -858,7 +858,8 @@ fn every_arrival_is_met() {
     };
     let edge = |t: f64| ((t - 4.45e-9) / 1e-10).clamp(0., 1.);
     let jump = |t: f64| f64::from(u8::from(t > 4.45e-9));
-    let waves: [(&str, &dyn Fn(f64) -> f64, f64); 3] = [
+    type Wave<'a> = &'a dyn Fn(f64) -> f64;
+    let waves: [(&str, Wave<'_>, f64); 3] = [
         ("PULSE(0 1 1n .1n .1n 4.9n 10n)", &clock, 3000.),
         ("PWL(0 0 4.45n 0 4.55n 1 1 1)", &edge, 1000.),
         ("PWL(0 0 4.45n 0 4.45n 1 1 1)", &jump, 1000.),
