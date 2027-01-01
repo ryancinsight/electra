@@ -709,7 +709,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             fine: !lost.is_empty(),
         });
         session.place(volts).ok_or(MnaError::Arithmetic)?;
-        // The current that store() gives to a small resistance follows from its voltage, which
+        // The current that give_currents() adds for a small resistance follows from its voltage, which
         // would have to be far better than the accuracy asks if that current were judged too.
         let small = session.system.sources.iter().enumerate();
         let small = small.map(|(at, source)| {
