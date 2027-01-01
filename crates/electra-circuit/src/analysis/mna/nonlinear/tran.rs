@@ -1935,7 +1935,8 @@ pub(super) fn rest(
             }
         }
         // Without devices the linear solver can go to the same state in steps from zero.
-        if net.net.is_linear() && given.is_empty() {
+        let senses = circuit.controlled.iter().any(|law| law.senses());
+        if senses && net.net.is_linear() && given.is_empty() {
             let steady = crate::analysis::tran::steady(circuit, defaults);
             return steady.map_err(|_| reason).map(|[volts, amperes]| Rest {
                 volts,
