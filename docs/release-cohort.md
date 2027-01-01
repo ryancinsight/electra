@@ -2,7 +2,7 @@
 
 ## January 2027 · provider identity and qualification
 
-[Issue #518](https://github.com/ryancinsight/electra/issues/518) covers the delta from published 433a473 through 5ae2724 and this sprint. On the baseline, packaged Review cannot import Ideal or call ideals, and Circuit’s packaged wire_bundle test cannot import its AC types. Rebuilding only the leaves would still resolve incompatible providers. Use the existing pinned publisher and retain the seven identities.
+[Issue #518](https://github.com/ryancinsight/electra/issues/518) covers the delta from published 433a473 through 5ae2724 and this sprint. On the baseline, packaged Review cannot import Ideal or call ideals, and Circuit’s packaged wire_bundle test cannot import its AC types. Rebuilding only the leaves would still resolve incompatible providers. Use the existing pinned publisher and retain the eight identities after [#513](https://github.com/ryancinsight/electra/pull/513). Verify VA publication separately before merging.
 
 | Package | Published → candidate | Reason |
 | --- | --- | --- |
@@ -11,7 +11,7 @@
 | Circuit | 0.18.0 → 0.19.0 | Public additions, numerical corrections, AC 0.15 |
 | Board Field | 0.16.0 → 0.17.0 | Public SeriesLoop constructor takes AC Metal |
 | Review | 0.3.0 → 0.4.0 | Ideal checks and exposed Circuit and Board Field types |
-| Network, Schematic | 0.12.2, 0.9.24 | Unchanged |
+| Network, Schematic, VA | 0.12.2, 0.9.24, 0.1.0 | Unchanged relative to b62352c |
 
 Publish AC and Board before their dependents and Review last. Check cargo-semver-checks with patch enforcement even on pre-1.0 feature lines. Verify the package graph and actual archive contents independently. Nominal dependency identity and numerical behavior require additional consumer tests. [Migration](../CHANGELOG.md) · [Model decision](osdi-evaluation.md) · [Audit](../gap_audit.md)
 

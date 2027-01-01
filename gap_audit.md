@@ -1,6 +1,6 @@
 # Electra qualification · 2027-01-01
 
-Base `5ae2724ee754077c7b9de402e9e8e27528793a5d`. [Prior release](https://github.com/ryancinsight/electra/issues/443) and Driver 0.9.0 adoption verified. [Release decision](docs/release-cohort.md) and [post-merge evidence](https://github.com/ryancinsight/electra/issues/518) cover five new versions and the two unchanged members.
+Base `5ae2724ee754077c7b9de402e9e8e27528793a5d`. [Prior release](https://github.com/ryancinsight/electra/issues/443) and Driver 0.9.0 adoption verified. [Release decision](docs/release-cohort.md) and [post-merge evidence](https://github.com/ryancinsight/electra/issues/518) cover five new versions and three retained members after integrating [#513](https://github.com/ryancinsight/electra/pull/513) at b62352c.
 
 ## PSP103 qualification
 
@@ -8,7 +8,7 @@ Base `5ae2724ee754077c7b9de402e9e8e27528793a5d`. [Prior release](https://github.
 
 The more complete transport law costs time. A macOS arm64 release microbenchmark of public Psp103::evaluate at 300.15 K used the default NMOS on 4,059 triples (gate −8…32 and drain −8…24 in sixteenths of a volt, bulk −0.4, 0 and 0.1 V). Each of four alternating runs timed nine batches after warmup, 24 sweeps per batch. Median cost per point was 364 ns at 5ae2724, 566 ns after the physics corrections, and 503 ns after reusing the terminal Newton field and specializing the output paths. This is a 38% increase over the old model on this grid. Recheck throughput before extrapolating to circuit workloads.
 
-The optimization preserves the operation order and final partials, including at the iteration limit. Comparison with 0abf35e produced identical binary64 bits for 776,160 outputs (six DC quantities, two noise terms, four charges, sixteen capacitance entries). The extended grid uses both polarities, 250, 300.15 and 400 K, adds flatband and its adjacent floats, and includes both neighbors of 0 V drain bias.
+The optimization preserves the operation order and final partials, including at the iteration limit. Comparison with 0abf35e produced identical binary64 bits for 776,160 outputs (six DC quantities, two noise outputs with default flicker disabled, four charge slots with three active, sixteen capacitance entries). The extended grid uses both polarities, 250, 300.15 and 400 K, adds nominal −0.95 V and its adjacent floats, and includes both neighbors of 0 V drain bias.
 
 ## RF qualification
 
@@ -18,7 +18,7 @@ Run `python3 -B scripts/verify-touchstone.py` with scikit-rf 2.3.0 and NumPy 2.6
 
 ## Dependency audit
 
-The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. CI exercises the actual graph and rejects altered ownership or missing receipts. Seven workspace packages, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
+The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. CI exercises the actual graph and rejects altered ownership or missing receipts. Eight workspace packages including zero-dependency electra-va, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
 
 ## Electra engineering audit · 2026-12-31
 

@@ -42,7 +42,7 @@ File loading records source spans. Declaration collection establishes the model 
 
 ## Atlas-only dependency rule
 
-The core lockfile resolves seven Electra packages and six Atlas providers (Aequitas, Athena Core, Eunomia, Horae Time, Proteus Mat and Tyche Core). Run `python3 scripts/check-dependencies.py` after `cargo fetch --locked`. The all-features audit includes target-specific, build and development declarations. It rejects external direct dependencies and checks the owner, version, repository and registry checksum of each inherited exception. An unused exception also fails the default audit.
+The core lockfile resolves eight Electra packages and six Atlas providers (Aequitas, Athena Core, Eunomia, Horae Time, Proteus Mat and Tyche Core). Run `python3 scripts/check-dependencies.py` after `cargo fetch --locked`. The all-features audit includes target-specific, build and development declarations. It rejects external direct dependencies and checks the owner, version, repository and registry checksum of each inherited exception. An unused exception also fails the default audit.
 
 | Required edge | Contract that a replacement must preserve |
 | --- | --- |

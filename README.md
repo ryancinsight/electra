@@ -100,6 +100,7 @@ Windings of round wire, foil and litz wire have their resistance and leakage ove
 | Package | Responsibility |
 | --- | --- |
 | `electra-network` | Generic two-terminal stamps with fixed-end elimination, ordered relaxation sweeps, anchored linear-network solving and conservation diagnostics. The stamp and sweep monomorphize for the caller’s scalar and storage iterator. |
+| `electra-va` | Standalone safe Rust Verilog-A frontend and dual-number arithmetic. |
 | `electra-circuit` | Electrical netlist parsing, SI conventions, independent source constraints, branch currents, DC, AC, transient and periodic analysis and the `electra` binary. |
 | `electra-ac` | RC ladder, thermal-noise, capacitor-bank, transformer, lossy conductor and line models with streaming AC sweeps, Touchstone transforms and MEMS ports. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
 | `electra-board` | Placement, routing, design rules, KiCad import, export and DRC. |

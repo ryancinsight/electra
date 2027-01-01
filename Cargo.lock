@@ -87,6 +87,10 @@ name = "electra-schematic"
 version = "0.9.24"
 
 [[package]]
+name = "electra-va"
+version = "0.1.0"
+
+[[package]]
 name = "eunomia"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

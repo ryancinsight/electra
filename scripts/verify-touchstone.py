@@ -1,7 +1,7 @@
 """Generate independent two-port measurements with scikit-rf and exercise Electra.
 
 Run with scikit-rf 2.3.0 and NumPy 2.6.0. The comparison consumer is external
-to the seven-package workspace so test telemetry stays out of its dependency graph.
+to the production workspace so test telemetry stays out of its dependency graph.
 """
 
 import argparse
