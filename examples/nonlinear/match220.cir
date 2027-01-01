@@ -1,0 +1,20 @@
+* Two independent 220 kHz transformer-matched piezo channels
+.subckt match src out params: gain=0.975
+Rsrc src p 50
+K1 Lp Ls {gain}
+Lp p 0 150u
+Ls out 0 600u
+C0 out 0 1.2n
+Rm out m 200
+Lm m n 4.361276844m
+Cm n 0 120p
+.ends
+V1 a 0 SIN(0 1 220k)
+V2 b 0 SIN(0 0.3 220k)
+X1 a left match
+X2 b right match gain=0.95
+Dpos left 0 limit
+Dneg 0 left limit
+.model limit D(IS=1n N=1.5 RS=0.5)
+.tran 100n 10u
+.end

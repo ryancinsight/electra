@@ -17,7 +17,9 @@ device classes is unchanged.
 The normalized inductance matrix has ones on its diagonal and k on each
 paired entry. For a single card coupling n windings equally, its eigenvalues
 are 1 − k (multiplicity n − 1) and 1 + (n − 1)k. This check avoids constructing
-a dense matrix. Overlapping cards still require a full passivity test.
+a dense matrix. Independent pairs retain the same two-winding calculation in a larger deck.
+Their inverse uses a fused evaluation of 1 − k² to resolve small leakage.
+Overlapping cards still require a full passivity test.
 A negative eigenvalue makes the deck nonpassive. A zero
 eigenvalue can describe an ideal transformer for AC, linear transient and
 pole-zero calculations. Nonlinear time stepping needs a well-conditioned,
@@ -46,6 +48,7 @@ transducer models or hardware drive recommendations.
 | --- | --- | --- |
 | kpulse.cir | t, V(c), I(L1), I(L2) | Original 200 ns pulse reproduction |
 | match180.cir | f, Re V(out), Im V(out), Re I(V1), Im I(V1) | 180 kHz nominal, 50 Ω source into a 1:2 transformer and a one-mode Butterworth–Van Dyke load |
+| match220.cir | t, V(left), V(right), I(V1), I(V2) | Two instances of a 220 kHz transformer and motional branch, with different coupling and a clamp on the left output |
 | match1meg.cir | t, V(out), I(V1) | 1 MHz sinusoid, 12.5 Ω source, 1:2 transformer, one-mode load and antiparallel diode clamps |
 
 The nominal impedance transformation reflects the motional resistance
@@ -56,6 +59,14 @@ each time and value without fitting an offset, phase, amplitude or polarity.
 The switched comparison starts at specified currents and uses the switched
 phase propagator at each nonlinear output time.
 
+The two 220 kHz channels share only ground. Each has a 50 Ω source, a
+150 µH to 600 µH transformer and a 1.2 nF shunt across a series motional
+branch of 200 Ω, 4.361276844 mH and 120 pF. The left channel uses the
+default k of 0.975 and a 1 V peak input. The right overrides k to 0.95
+and uses 0.3 V peak. The transient comparison includes both signed source
+currents and both load voltages over 10 µs. This checks startup and
+instance isolation, without assuming steady state.
+
 Run from the workspace root. The tests use the checked-in tables and do not
 require a simulator. Regeneration needs Python 3 and ngspice 44.2. Review
 roundoff and simulator changes before replacing any reference.
@@ -63,7 +74,7 @@ roundoff and simulator changes before replacing any reference.
 ```sh
 cargo test --release --locked -p electra-circuit --test k_contract --test k_ngspice --test coupled_inductors
 python3 scripts/k-reference.py /tmp/electra-k
-for name in kpulse match180 match1meg; do
+for name in kpulse match180 match220 match1meg; do
   diff -u "examples/nonlinear/$name.dat" "/tmp/electra-k/$name.dat"
 done
 ```
