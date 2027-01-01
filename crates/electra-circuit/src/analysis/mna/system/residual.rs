@@ -20,6 +20,13 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, (a - (s - t)) + (b - t))
 }
 
+/// Rounded product and its exact error.
+#[inline]
+pub(in crate::analysis::mna) fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, a.mul_add(b, -product))
+}
+
 impl Refined {
     pub fn new(order: usize) -> Self {
         Self {
@@ -88,12 +95,18 @@ impl Remainder<'_> {
         }
     }
 
+    /// Product of a signal and a weight, in two words.
     #[inline]
-    fn subtract(&mut self, row: usize, weight: f64, [value, rest]: [f64; 2]) {
-        let product = -weight * value;
-        let (sum, error) = two_sum(self.out[row], product);
+    fn scale(weight: f64, [value, rest]: [f64; 2]) -> [f64; 2] {
+        let (product, error) = two_product(weight, value);
+        [product, error + weight * rest]
+    }
+
+    #[inline]
+    fn add(&mut self, row: usize, [term, rest]: [f64; 2]) {
+        let (sum, error) = two_sum(self.out[row], term);
         self.out[row] = sum;
-        self.carry[row] += error + ((-weight).mul_add(value, -product) - weight * rest);
+        self.carry[row] += error + rest;
     }
 }
 
@@ -101,13 +114,23 @@ impl Equations for Remainder<'_> {
     #[inline]
     fn inject(&mut self, stamp: &Stamp, signal: Signal) {
         let value = self.read(signal);
-        self.subtract(stamp.a, stamp.at_a, value);
-        self.subtract(stamp.b, -stamp.at_b, value);
+        let term = Self::scale(stamp.at_a, value);
+        self.add(stamp.a, term.map(|x| -x));
+        // Rows with the same unit get the same number.
+        let same = stamp.at_a == stamp.at_b;
+        self.add(
+            stamp.b,
+            if same {
+                term
+            } else {
+                Self::scale(stamp.at_b, value)
+            },
+        );
     }
     #[inline]
     fn voltage(&mut self, row: usize, signal: Signal, gain: f64) {
         let value = self.read(signal);
-        self.subtract(row, gain, value);
+        self.add(row, Self::scale(-gain, value));
     }
 }
 

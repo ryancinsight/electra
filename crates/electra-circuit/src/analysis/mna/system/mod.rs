@@ -8,7 +8,7 @@ mod rhs;
 use super::{MnaError, linear::Host};
 use crate::{Circuit, ElectricCurrent, ElectricPotential, constraints};
 use control::{Couplings, Signal};
-pub(super) use residual::Refined;
+pub(super) use residual::{Refined, two_product};
 pub(super) use rhs::Drive;
 pub(super) const VOLT: ElectricPotential = ElectricPotential::from_base(1.);
 

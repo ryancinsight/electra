@@ -54,6 +54,8 @@ impl<const N: usize> State<N> {
 
 /// Currents of the charges of the devices in one step of a time integration.
 pub(super) struct Motion {
+    /// Nodes at both ends of each charge of a device.
+    pub ends: Vec<[usize; 2]>,
     /// Current for each unit of charge, in 1/s.
     pub rate: f64,
     /// What the charges at earlier times take off that current, by charge of a device.
@@ -511,13 +513,16 @@ fn flows<D: Model<2>, P: Model<3>>(
     add: &mut dyn FnMut(usize, f64),
 ) {
     if let Some(motion) = motion {
-        for (([from, to], [charge, _]), past) in net.stores().zip(now.stored(net)).zip(&motion.past)
-        {
-            for current in [motion.rate * charge, -past] {
-                add(from, current);
-                add(to, -current);
+        let mut places = motion.ends.iter().zip(&motion.past);
+        // One closure for all kinds of devices is much faster than a loop over their chain.
+        now.stored(net).for_each(|[charge, _]| {
+            if let Some((&[from, to], past)) = places.next() {
+                for current in [motion.rate * charge, -past] {
+                    add(from, current);
+                    add(to, -current);
+                }
             }
-        }
+        });
     }
 }
 

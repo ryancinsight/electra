@@ -14,6 +14,7 @@ use super::solve::{Iterate, Motion, Session, Slopes};
 use super::tline::{LineCompanion, PlacedLine};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
+use crate::analysis::mna::system::two_product;
 use crate::analysis::tran::{
     Intervals, Probes, Seconds, TranError, TranSample, TranSpec, TranStats, Transient,
 };
@@ -209,10 +210,10 @@ impl Store {
         let (mut sum, mut rest) = (0., 0.);
         let mut share = |k: usize, by: f64| {
             let [large, small] = past(k);
-            let product = by * large;
+            let (product, missing) = two_product(by, large);
             let (next, error) = two_sum(sum, product);
             sum = next;
-            rest += error + (by.mul_add(large, -product) + by * small);
+            rest += error + (missing + by * small);
         };
         match self.size {
             Size::Capacitor(_) => {
@@ -609,6 +610,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let inductors = stores.iter().any(Store::is_inductor);
         let lost = vec![[0.; 3]; if inductors { stores.len() } else { 0 }];
         session.motion = Some(Motion {
+            ends: ends[stores.len()..].to_vec(),
             rate,
             past: vec![0.; ends.len() - stores.len()],
             size: 0.,
@@ -833,12 +835,13 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 }
             };
         }
-        for (k, [q, grain]) in session.stored().enumerate() {
-            let k = linear + k;
+        let mut k = linear;
+        session.stored().for_each(|[q, grain]| {
             charge[k] = q;
             change[k] = rate * ((q - first[k]) - self.known[k]);
             self.grain[k] = self.grain[k].max(ROUNDING * grain);
-        }
+            k += 1;
+        });
         // Each charge in the formula brings its rounding, and the first flow its own.
         let [start, middle, end] = &mut self.rough;
         match formula {
