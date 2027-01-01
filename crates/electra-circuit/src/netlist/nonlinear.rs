@@ -918,6 +918,7 @@ impl Parts {
     fn params<'o>(
         outer: Option<&'o Params<'o>>,
         given: HashMap<String, f64>,
+        dimensions: Option<expr::Dimensions>,
         header: Option<&Subcircuit>,
         lines: &[Line],
     ) -> Result<Params<'o>, ParseError> {
@@ -932,7 +933,7 @@ impl Parts {
                 origins.resize(entries.len(), origin);
             }
         }
-        Params::new(outer, given, &entries)
+        Params::bind(outer, given, &entries, dimensions)
             .map_err(|(at, e)| origins[at].error(format!("parameter '{}': {e}", entries[at].0)))
     }
 
@@ -1024,7 +1025,14 @@ impl Parts {
                 .map_err(|e| err(format!("{name}: {e}")));
         }
         // The braces of a B source belong to its expression.
-        let card = if trimmed.starts_with(['B', 'b']) {
+        let card = if super::device::is_coupling(first) {
+            // Scope the winding names in part() exactly as for a literal K card.
+            // The scalar SPICE expander would silently discard labelled units.
+            scope
+                .params
+                .coupling_card(trimmed)
+                .map_err(|e| format!("{first}: {e}"))
+        } else if trimmed.starts_with(['B', 'b']) {
             Ok(tighten(trimmed))
         } else {
             expand(trimmed, &scope.params)
@@ -1396,10 +1404,14 @@ impl Parts {
         }
         let (mut nodes, override_str) = split_positional_and_params(tail);
         let mut values = HashMap::new();
+        let mut dimensions = scope.params.child_dimensions();
         if !override_str.is_empty() {
             let pairs = expr::definitions(override_str).map_err(err)?;
             for (param_name, raw_value) in pairs {
                 let value = scope.params.eval_token(&raw_value).map_err(err)?;
+                if let Some(bindings) = &mut dimensions {
+                    bindings.insert(param_name.clone(), scope.params.quantity(&raw_value));
+                }
                 if values.insert(param_name.clone(), value).is_some() {
                     return Err(err(format!("'{param_name}' is given twice")));
                 }
@@ -1437,6 +1449,7 @@ impl Parts {
         let params = Self::params(
             Some(&scope.params),
             values,
+            dimensions,
             Some(definition),
             &definition.body,
         )?;
@@ -1587,6 +1600,11 @@ impl NonlinearDeck {
         path: Option<&Path>,
         overrides: Overrides<'_>,
     ) -> Result<Self, ParseError> {
+        // Inspect the gathered cards before definitions leave the top-level list.
+        let dimensions = lines
+            .iter()
+            .any(|line| line.text.trim_start().starts_with(['K', 'k']) && line.text.contains('{'))
+            .then(expr::Dimensions::new);
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
@@ -1604,7 +1622,7 @@ impl NonlinearDeck {
             let message = format!("the deck has no parameter '{name}'");
             return Err(ParseError::new(1, message));
         }
-        let params = Parts::params(None, given, None, &lines)?;
+        let params = Parts::params(None, given, dimensions, None, &lines)?;
         let models = parts.declare("", &params, &lines)?;
         let scope = Scope {
             path: String::new(),

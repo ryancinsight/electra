@@ -514,11 +514,16 @@ pub(crate) fn definitions(body: &str) -> Result<Definitions, String> {
     Ok(found)
 }
 
+mod dimensions;
+pub(super) use dimensions::Dimensions;
+
 /// Values of the parameters of a scope. A name that it lacks has the value of the scope that
 /// uses it, as in ngspice.
 #[derive(Debug, Default)]
 pub(crate) struct Params<'o> {
     values: HashMap<String, f64>,
+    // Only decks containing K expressions need dimensional parameter bindings.
+    dimensions: Option<Dimensions>,
     outer: Option<&'o Params<'o>>,
 }
 
@@ -533,6 +538,15 @@ impl<'o> Params<'o> {
         given: HashMap<String, f64>,
         entries: &[(String, String)],
     ) -> Result<Self, (usize, String)> {
+        Self::bind(outer, given, entries, None)
+    }
+
+    pub(super) fn bind(
+        outer: Option<&'o Self>,
+        given: HashMap<String, f64>,
+        entries: &[(String, String)],
+        dimensions: Option<Dimensions>,
+    ) -> Result<Self, (usize, String)> {
         let places = entries.iter().enumerate();
         let mut scope = Resolver {
             entries,
@@ -540,6 +554,7 @@ impl<'o> Params<'o> {
             open: Vec::new(),
             params: Self {
                 values: given,
+                dimensions,
                 outer,
             },
         };
@@ -625,6 +640,14 @@ impl Resolver<'_, '_> {
         let (name, text) = &self.entries[at];
         let value = evaluate(unbraced(text), |name| self.resolve(name))?;
         self.open.pop();
+        // All dependencies are bound now. A self-reference still sees its outer value.
+        // Defer errors on unrelated SPICE parameters until a K expression uses them.
+        if self.params.dimensions.is_some() {
+            let checked = self.params.quantity(text);
+            if let Some(bindings) = &mut self.params.dimensions {
+                bindings.insert(name.clone(), checked);
+            }
+        }
         self.params.values.insert(name.clone(), value);
         Ok(value)
     }
