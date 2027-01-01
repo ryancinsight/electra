@@ -8,7 +8,9 @@
 - [minor] Verified native PSP103 against PSP103_VA 103.6.0 and asymmetric reciprocal fixture extraction in published Circuit 0.19.0 and AC 0.15.0. Preserve the [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645) and regression cases from #514 and #515.
 - [patch] The inherited inventory audit now checks ownership and checksums. Retain [#519](https://github.com/ryancinsight/electra/issues/519) for removal of both provider dependencies before stable promotion.
 - [minor] Extend the validated PSP domain beyond the uniform long-channel card under [#433](https://github.com/ryancinsight/electra/issues/433). Preserve the four live circuit replays.
-- [patch] Qualify the standalone Verilog-A frontend separately. Replay the [first-release blockers](docs/checklist.md) against the packaged public API.
+- [patch] Preserve the Verilog-A frontend progress and expression checks (#524, #525). Preserve the [VM and solver regressions](docs/verilog-a-evaluation.md#6-voltage-only-execution) across the 16-node boundary (#526, #549–551).
+- [patch] Give parameter defaults and runtime expressions the same integer-division semantics (#557) and audit remaining #556 findings.
+- [major] Resolve plugin label ownership (#553) and coordinate first VA publication with [#538](https://github.com/ryancinsight/electra/issues/538).
 - [patch] Preserve the [prior release and Kwavers Driver 0.9.0 adoption evidence](https://github.com/ryancinsight/electra/issues/443).
 
 ### Historical milestones

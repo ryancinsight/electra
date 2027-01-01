@@ -1,25 +1,57 @@
-name: Electra 538 release preflight
+name: Compare 220 kHz timing methods
 on:
   push:
     branches: [ci/electra-538-preflight]
-
 permissions:
   contents: read
-
 jobs:
-  transients:
-    uses: ./.github/workflows/ac-tree-qualification.yml
-    with:
-      base_revision: '1876cb251432ad6bf6a88c1ce85fd24c5b248bb3'
-  packages:
-    uses: ./.github/workflows/workspace-packages.yml
-  release-tests:
-    runs-on: ubuntu-24.04
+  repeatability:
+    runs-on: macos-15
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 9383e5c0cc2090dd53e7deb6d8542e5aa5f2cbac
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 58e7ffb2387e0c8488feeeef890659ca0cd30d5b
+          path: prior
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          toolchain: '1.97.0'
-      - run: cargo test --release --locked -p electra-review -p electra-board -p electra-logic
+          toolchain: "1.97.0"
+      - name: Interleave the two sampling methods on the same runner
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git -C prior rev-parse HEAD
+          python3 - <<'PY'
+          from statistics import median
+          import subprocess as sp, runpy, os
+          from pathlib import Path
+          build = runpy.run_path("scripts/qualify-transients.py")["build"]
+          out = Path(os.environ["RUNNER_TEMP"])
+          exe = [build(Path("prior").resolve(),"prior",out)[0],build(Path.cwd(),"candidate",out)[0]]
+          dump = [sp.check_output([x,"match220","dump"]) for x in exe]
+          assert dump[0] == dump[1] and len(dump[0].splitlines())==102
+          def batch(j,n):
+              return int(sp.check_output([exe[j],"match220",str(n)]).split()[0])
+          def summary(ratios):
+              med = median(ratios)
+              return dict(median=med,relative_mad=median(abs(r-med) for r in ratios)/med,
+                          lo=sorted(ratios)[len(ratios)//10],hi=sorted(ratios)[-1-len(ratios)//10])
+          for j in [0,1,1,0]: batch(j,64)
+          total = {12:[],64:[]}
+          for r in range(3):
+              for i in range(32):
+                  for n in ([12,64] if (i//2+r)%2==0 else [64,12]):
+                      order = [0,1] if n==12 else [0,1,1,0]
+                      if i%2: order = [1-j for j in order]
+                      times = [batch(j,n) for j in order]
+                      sums = [sum(t for k,t in zip(order,times) if k==j) for j in (0,1)]
+                      total[n].append(sums[1]/sums[0])
+                      print('raw',r,i,n,order,times)
+              for n in total: print('round',r,n,summary(total[n][-32:]))
+          for n in total: print('combined',n,summary(total[n]))
+          PY

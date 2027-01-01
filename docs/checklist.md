@@ -1,12 +1,21 @@
 # Electra release checklist
 
+**Next target · electra-va 0.1.0** (first publication pending)
+
 **Verified releases at 865e928** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24 and Network 0.12.2 remain unchanged.
 
 - [x] [patch] Audit the locked dependency edges, remove unused permissions and check the strict diagnostic against the actual graph.
 - [x] [minor] Compare 52 PSP103 device cases and four circuits against ngspice-47 using the [trusted reference](osdi-evaluation.md#4-psp103-qualification).
 - [x] [minor] Recover both reciprocal fixtures and a held-out DUT over 401 independent ABCD samples. Reject ambiguity and replay all standards.
 - [x] [minor] Verify independent reviews, integrated CI, package rebuilds, release order and fresh consumers. All five archives match local rebuilds byte for byte. See the [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645).
-- [ ] [patch] Resolve the [parser](https://github.com/ryancinsight/electra/issues/524), [expression](https://github.com/ryancinsight/electra/issues/525) and [derivative](https://github.com/ryancinsight/electra/issues/526) findings before the first standalone VA publication.
+
+### Verilog-A qualification
+
+- [x] [patch] Diagnose malformed token streams and preserve expression semantics through the [public frontend](../crates/electra-va/tests/frontend_contract.rs) (#524, #525).
+- [x] [patch] Verify derivatives (#526) and bounded VM reuse (#549) with the [external probes](verilog-a-evaluation.md#6-voltage-only-execution) and both dispatch paths.
+- [x] [minor] Propagate checked noise failures (#550) and reject unsupported clock dependence (#551) before simulation.
+- [ ] [patch] Reconcile constant and runtime integer division (#557) and resolve the remaining frontend review (#556).
+- [ ] [major] Decide plugin label lifetimes (#553) and qualify the VA provider before the breaking Circuit cohort (#538).
 
 The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
 

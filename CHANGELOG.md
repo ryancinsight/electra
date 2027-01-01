@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Verilog-A 0.1.0 candidate reuses bounded interpreter storage, corrects directional derivatives and clears failed outputs. Instantiation diagnoses clock-dependent `$abstime` until solver time is available. Exhaustive matches on the unpublished IR must handle `Op::ScaleNoise`.
+
+- Verilog-A now diagnoses empty or malformed token streams, ambiguous declarations, unsupported attributes and real literals outside the binary64 range (#524, #525). Scale suffixes round once. Unary operators bind before power and chained powers associate left to right. To preserve the previous grouping, write `-(a ** b)` or `a ** (b ** c)` explicitly. The compact-model parser accepts up to 64 nested statements and operators combined.
+
 - Graph 0.1.0 (new, not published) orders dependencies, finds loops and blocks, and gives the exact range of the time between two events of a delay graph. It also projects graphs of causes with hidden variables, selection and feedback to ancestral graphs, and finds from independences what such graphs share. See [Graphs](docs/graphs.md).
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
 - Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. `Mixed` runs it together with a circuit. See [Digital logic](docs/digital-logic.md).
@@ -12,6 +16,7 @@
 - Review exposes Circuit types. Upgrade both together for `review_ideals` and the switching checks.
 - Workspace Verilog-A users import `electra_va_circuit::VaCompactPlugin`. The adapter and its native parity tests stay in the workspace pending separate compiler qualification.
 
+- Circuit adds `CompactModelPlugin::try_noise_sources`. Fallible plugins should return `None` for invalid states and `Some(Vec::new())` only for valid silence. Existing infallible plugins keep their implementations. The noise solver checks density and integral range. Load and stored charge share one [validated evaluation](docs/verilog-a-evaluation.md#6-voltage-only-execution).
 - Circuit adds [packed transient output](docs/packed-transients.md) with borrowed rows, contiguous typed values and shared signal names. Studies use it internally. Existing owned transient methods remain available (#512).
 
 - Transients no longer stall where only inductors and current sources meet. Each flux now keeps the part that its rounding leaves out, so the currents cancel to about 32 digits instead of 16. A run with `TransientAccuracy::LINEAR` that took over five million iterations takes 352 (#488).
@@ -20,6 +25,8 @@
 - Circuit ranks tolerances by their share in the spread of a result, with errors (`Study::trial`, `Trial::causes`), for operating points, transients and small signals. `Samples::bounds` gives a range only if no sample failed. See [Circuit tolerance](docs/circuit-tolerance.md).
 - Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take about 5 % to 16 % less time.
 - Edges of sources that are shorter than a step of the solver keep their shape on transmission lines. They arrived bent, with up to 14 % of their height off in the middle (#536). Long runs with lines no longer keep waves that are older than the delay.
+- Each corner of a wave ends a step where it arrives at the end of a line, with all its reflections. Before, only the first 256 corners of the sources counted, and none of a controller. A port with resistors alone follows what arrives within the accuracy (#539). An output at the very instant at which a jump arrives shows the value after it, as at a jump of a source.
+- Transients of circuits with devices also start where a source senses the current of an inductor in a loop (#492).
 - Circuit reads decks in 6 % to 8 % less time.
 - Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.
 - **Breaking.** `TranSample::volts` and `amperes` are `Readings`, which keep the names once for a run. The most memory of a run with many signals falls to half or less. Iterating over a reference gives `(&str, value)`, `readings[i]` the value alone, and `readings.get("out")` a value by its name.
