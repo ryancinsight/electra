@@ -328,39 +328,63 @@ impl<'a> Template<'a> {
                     ),
                 )
             };
-            let n = inductor_ids.len();
-            let mut parent: Vec<usize> = (0..n).collect();
-            let find = |parent: &mut [usize], mut x: usize| {
-                while parent[x] != x {
-                    parent[x] = parent[parent[x]];
-                    x = parent[x];
-                }
-                x
-            };
-            for &[a, b] in &seen_pairs {
-                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                parent[ra.max(rb)] = ra.min(rb);
+            let mut const_verts: BTreeSet<usize> = BTreeSet::new();
+            for (c, _, _) in &const_couplings {
+                const_verts.insert(c.parts[0]);
+                const_verts.insert(c.parts[1]);
             }
-            let mut param_roots: HashSet<usize> = HashSet::new();
-            for &[a, _] in &param_edges {
-                param_roots.insert(find(&mut parent, a));
-            }
-            let fully_const: Vec<Coupling> = const_couplings
+            // Only parameterized edges with BOTH endpoints in `const_verts` appear in the
+            // principal submatrix induced by `const_verts`.
+            let internal_param_edges: Vec<[usize; 2]> = param_edges
                 .iter()
-                .filter(|(c, _, _)| !param_roots.contains(&find(&mut parent, c.parts[0])))
-                .map(|(c, _, _)| *c)
+                .copied()
+                .filter(|&[a, b]| const_verts.contains(&a) && const_verts.contains(&b))
                 .collect();
-            if let Some(first) = active(&fully_const) {
-                return Err(active_error(first));
-            }
-            if !param_edges.is_empty() {
+            if internal_param_edges.is_empty() {
+                let all_const: Vec<Coupling> = const_couplings.iter().map(|(c, _, _)| *c).collect();
+                if let Some(first) = active(&all_const) {
+                    return Err(active_error(first));
+                }
+            } else {
+                let n = inductor_ids.len();
+                let mut parent: Vec<usize> = (0..n).collect();
+                let find = |parent: &mut [usize], mut x: usize| {
+                    while parent[x] != x {
+                        parent[x] = parent[parent[x]];
+                        x = parent[x];
+                    }
+                    x
+                };
+                for (c, _, _) in &const_couplings {
+                    let (ra, rb) = (find(&mut parent, c.parts[0]), find(&mut parent, c.parts[1]));
+                    parent[ra.max(rb)] = ra.min(rb);
+                }
+                for &[a, b] in &internal_param_edges {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    parent[ra.max(rb)] = ra.min(rb);
+                }
+                let mut param_roots: HashSet<usize> = HashSet::new();
+                for &[a, _] in &internal_param_edges {
+                    param_roots.insert(find(&mut parent, a));
+                }
+                let fully_const: Vec<Coupling> = const_couplings
+                    .iter()
+                    .filter(|(c, _, _)| !param_roots.contains(&find(&mut parent, c.parts[0])))
+                    .map(|(c, _, _)| *c)
+                    .collect();
+                if let Some(first) = active(&fully_const) {
+                    return Err(active_error(first));
+                }
+
                 let mut param_verts: BTreeSet<usize> = BTreeSet::new();
-                for &[a, b] in &param_edges {
+                let mut internal_param_set: HashSet<[usize; 2]> = HashSet::new();
+                for &[a, b] in &internal_param_edges {
                     param_verts.insert(a);
                     param_verts.insert(b);
+                    internal_param_set.insert([a.min(b), a.max(b)]);
                 }
-                // Any subset with at most one vertex from `param_verts` contains no parameterized
-                // edges, so its principal submatrix is fully determined regardless of parameters.
+                // Any subset with at most one vertex from `param_verts` contains no internal
+                // parameterized edges, so its principal submatrix is fully determined.
                 for &v in &param_verts {
                     let sub: Vec<Coupling> = const_couplings
                         .iter()
@@ -376,24 +400,48 @@ impl<'a> Template<'a> {
                         return Err(active_error(first));
                     }
                 }
-                // Also check complete constant 3-cliques whose vertices all touch parameterized edges.
+                // Also check every 3-vertex induced principal submatrix (both 2-paths and
+                // 3-cliques) with at least two constant edges and no internal parameterized edge.
                 let edge_map: HashMap<[usize; 2], Coupling> = const_couplings
                     .iter()
                     .map(|(c, _, _)| (c.parts, *c))
                     .collect();
-                let mut const_verts: BTreeSet<usize> = BTreeSet::new();
-                for (c, _, _) in &const_couplings {
-                    const_verts.insert(c.parts[0]);
-                    const_verts.insert(c.parts[1]);
-                }
-                for (c_ab, _, _) in &const_couplings {
-                    let [a, b] = c_ab.parts;
-                    for &c in const_verts.range((b + 1)..) {
-                        if let (Some(&c_ac), Some(&c_bc)) =
-                            (edge_map.get(&[a, c]), edge_map.get(&[b, c]))
-                            && let Some(first) = active(&[*c_ab, c_ac, c_bc])
-                        {
-                            return Err(active_error(first));
+                let verts: Vec<usize> = const_verts.iter().copied().collect();
+                for i in 0..verts.len() {
+                    let a = verts[i];
+                    for j in (i + 1)..verts.len() {
+                        let b = verts[j];
+                        if internal_param_set.contains(&[a, b]) {
+                            continue;
+                        }
+                        let e_ab = edge_map.get(&[a, b]).copied();
+                        for &c in &verts[(j + 1)..] {
+                            if internal_param_set.contains(&[a, c])
+                                || internal_param_set.contains(&[b, c])
+                            {
+                                continue;
+                            }
+                            let mut triple = [None; 3];
+                            let mut count = 0usize;
+                            if let Some(e) = e_ab {
+                                triple[count] = Some(e);
+                                count += 1;
+                            }
+                            if let Some(&e) = edge_map.get(&[a, c]) {
+                                triple[count] = Some(e);
+                                count += 1;
+                            }
+                            if let Some(&e) = edge_map.get(&[b, c]) {
+                                triple[count] = Some(e);
+                                count += 1;
+                            }
+                            if count >= 2 {
+                                let slice: Vec<Coupling> =
+                                    triple[..count].iter().flatten().copied().collect();
+                                if let Some(first) = active(&slice) {
+                                    return Err(active_error(first));
+                                }
+                            }
                         }
                     }
                 }

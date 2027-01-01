@@ -116,10 +116,10 @@ pub fn adjoint_dc_sensitivities(
     }
     let mut rhs = vec![0.0; dim];
     if out_p != 0 {
-        rhs[out_p - 1] += 1.0 / small_signal.units[0][out_p];
+        rhs[out_p - 1] += small_signal.units[0][out_p];
     }
     if out_n != 0 {
-        rhs[out_n - 1] -= 1.0 / small_signal.units[0][out_n];
+        rhs[out_n - 1] -= small_signal.units[0][out_n];
     }
     let mut factor = Replay::new(&pattern).map_err(|e| OptimizeError::Circuit(format!("{e:?}")))?;
     let mut w = vec![0.0; dim];
