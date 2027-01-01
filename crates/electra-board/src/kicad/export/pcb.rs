@@ -120,8 +120,8 @@ pub fn write_kicad_pcb_with_options(
 ) -> String {
     let spec = &board.spec;
     let nlayers = spec.nlayers;
-    let w_nm = Nm((spec.nx as i64 - 1) * spec.pitch.0);
-    let h_nm = Nm((spec.ny as i64 - 1) * spec.pitch.0);
+    let w_nm = Nm((spec.nx.saturating_sub(1) as i64) * spec.pitch.0);
+    let h_nm = Nm((spec.ny.saturating_sub(1) as i64) * spec.pitch.0);
     let w = w_nm.to_mm();
     let h = h_nm.to_mm();
     let mut uuid = UuidSeq(0);
@@ -177,7 +177,9 @@ pub fn write_kicad_pcb_with_options(
 
     let lib_prefix = &options.generator;
     for c in comps {
-        let fp = &lib[c.fp];
+        let Some(fp) = lib.get(c.fp) else {
+            continue;
+        };
         let cx = mm(c.placement.pos.x.0);
         let cy = mm(c.placement.pos.y.0);
         let ang = (360.0 - c.placement.rot.degrees()) % 360.0;
@@ -193,11 +195,10 @@ pub fn write_kicad_pcb_with_options(
             .copied()
             .flatten()
         {
-            Some(n) => format!(
-                " (net {} {})",
-                n.0 + 1,
-                quote(&board.nets[n.0 as usize].name)
-            ),
+            Some(n) => match board.net_name(n) {
+                Some(name) => format!(" (net {} {})", n.0 + 1, quote(name)),
+                None => String::new(),
+            },
             None => String::new(),
         });
         s.push_str("  )\n");
@@ -297,7 +298,10 @@ fn emit_zones(
 ) {
     let mut teardrop_priority = 1u32;
     for z in zones {
-        let net_name = &board.nets[z.net.0 as usize].name;
+        let (net_num, net_name) = match board.net_name(z.net) {
+            Some(name) => (z.net.0 + 1, name),
+            None => (0, ""),
+        };
         let (connect, hatch, priority, island) = match z.fill {
             ZoneFill::ThermalRelief => (
                 format!("(connect_pads (clearance {zone_clearance:.3}))"),
@@ -318,8 +322,7 @@ fn emit_zones(
         };
         let _ = writeln!(
             s,
-            "  (zone (net {}) (net_name {}) (layer \"{}\") (uuid \"{}\") (priority {priority}) {hatch}",
-            z.net.0 + 1,
+            "  (zone (net {net_num}) (net_name {}) (layer \"{}\") (uuid \"{}\") (priority {priority}) {hatch}",
             quote(net_name),
             layer_name(z.layer.0, nlayers),
             uuid.next()

@@ -1,4 +1,6 @@
 //! Mutual inductance between the inductors of a circuit.
+mod passivity;
+
 use crate::{Circuit, Element};
 
 /// Two inductors, by their places among the parts, and their coupling factor.
@@ -10,35 +12,23 @@ pub(crate) struct Coupling {
     pub factor: f64,
 }
 
-/// Pivot of a normalized coupling matrix below which windings count as perfectly coupled.
+/// The companion solver needs a numerically invertible matrix. Its
+/// existing conditioning limit is distinct from the energy test at parse time.
 const PERFECT: f64 = 1e-13;
 
-/// Lower triangle of a symmetric positive definite matrix `L` with `L L^T`, or `None`.
-/// Pivots down to `-least` count as zero if `least` is given, with the rest of their column.
-fn cholesky(matrix: &[Vec<f64>], least: Option<f64>) -> Option<Vec<Vec<f64>>> {
+fn cholesky(matrix: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     let count = matrix.len();
     let mut lower = vec![vec![0.; count]; count];
     for column in 0..count {
         let known: f64 = lower[column][..column].iter().map(|x| x * x).sum();
         let pivot = matrix[column][column] - known;
-        let zero = match least {
-            Some(least) if pivot.abs() <= least => true,
-            _ if pivot > PERFECT => false,
-            _ => return None,
-        };
-        lower[column][column] = if zero { 0. } else { pivot.sqrt() };
+        if !pivot.is_finite() || pivot <= PERFECT {
+            return None;
+        }
+        lower[column][column] = pivot.sqrt();
         for row in column + 1..count {
             let known: f64 = (0..column).map(|k| lower[row][k] * lower[column][k]).sum();
-            let rest = matrix[row][column] - known;
-            lower[row][column] = if zero {
-                // A winding without flux of its own leaves nothing for the others to share.
-                if rest.abs() > least?.sqrt() {
-                    return None;
-                }
-                0.
-            } else {
-                rest / lower[column][column]
-            };
+            lower[row][column] = (matrix[row][column] - known) / lower[column][column];
         }
     }
     Some(lower)
@@ -91,10 +81,7 @@ fn factors(group: &[usize], couplings: &[Coupling]) -> Vec<Vec<f64>> {
 
 /// First inductor of a group whose windings with these factors could give energy without end.
 pub(crate) fn active(couplings: &[Coupling]) -> Option<usize> {
-    let passive = |group: &Vec<usize>| {
-        let least = PERFECT * group.len() as f64;
-        cholesky(&factors(group, couplings), Some(least)).is_some()
-    };
+    let passive = |group: &[usize]| passivity::passive(&factors(group, couplings));
     let groups = groups(couplings);
     groups.iter().find(|group| !passive(group)).map(|g| g[0])
 }
@@ -141,8 +128,17 @@ impl Circuit {
                 [a, b] if b == part => a,
                 _ => return None,
             };
-            let ratio = self.henries(other) / self.henries(part);
-            Some((other, 0.5 * coupling.factor * ratio.sqrt()))
+            // dM/dL = k sqrt(L_other)/(2 sqrt(L)). Dividing before
+            // taking roots can overflow even with finite slopes. Multiply
+            // by k on the larger factor when the root ratio would overflow.
+            let numerator = self.henries(other).sqrt();
+            let denominator = 2. * self.henries(part).sqrt();
+            let slope = if numerator >= 1. {
+                (coupling.factor * numerator) / denominator
+            } else {
+                (numerator / denominator) * coupling.factor
+            };
+            Some((other, slope))
         })
     }
 
@@ -151,7 +147,7 @@ impl Circuit {
     pub(crate) fn coupled(&self) -> Result<Vec<Group>, usize> {
         let invert = |parts: Vec<usize>| {
             let factors = factors(&parts, &self.couplings);
-            let lower = cholesky(&factors, None).ok_or(parts[0])?;
+            let lower = cholesky(&factors).ok_or(parts[0])?;
             let count = parts.len();
             let roots: Vec<f64> = parts.iter().map(|&p| self.henries(p).sqrt()).collect();
             let mut inverse = vec![vec![0.; count]; count];

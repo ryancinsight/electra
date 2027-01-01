@@ -18,7 +18,11 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
         if gap < m {
             *count += 1;
             let w = if hv { 2.0 } else { 1.0 };
-            *score += ((m - gap.max(MeasuredNm::ZERO)) * w).ratio(m);
+            if m > MeasuredNm::ZERO {
+                *score += ((m - gap.max(MeasuredNm::ZERO)) * w).ratio(m);
+            } else {
+                *score += w;
+            }
             pts.push(at);
         }
     };

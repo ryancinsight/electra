@@ -83,17 +83,21 @@ pub(crate) fn high_speed_net_set<S>(board: &Board<S>, policy: &AuditPolicy) -> H
     set
 }
 
+/// Safely resolves a net's name by `id` (checking index `id.0` first, then scanning by `net.id`).
+pub(crate) fn net_name<S>(board: &Board<S>, id: NetId) -> Option<&str> {
+    board.net_name(id)
+}
+
 /// Whether `net` is classified as high-speed under `policy`.
 pub(crate) fn is_high_speed_net<S>(board: &Board<S>, net: NetId, policy: &AuditPolicy) -> bool {
-    let idx = net.0 as usize;
-    let Some(entry) = board.nets.get(idx) else {
+    let Some(name) = net_name(board, net) else {
         return false;
     };
     if board.class_of(net) == NetClassKind::Hv
         || policy
             .high_speed_prefixes
             .iter()
-            .any(|prefix| entry.name.starts_with(prefix))
+            .any(|prefix| name.starts_with(prefix))
     {
         return true;
     }
@@ -117,10 +121,7 @@ pub(crate) fn is_clock_like_name(name: &str, policy: &AuditPolicy) -> bool {
 
 /// Whether `net` has a clock-like name under `policy`.
 pub(crate) fn is_clock_like_net<S>(board: &Board<S>, net: NetId, policy: &AuditPolicy) -> bool {
-    board
-        .nets
-        .get(net.0 as usize)
-        .is_some_and(|entry| is_clock_like_name(&entry.name, policy))
+    net_name(board, net).is_some_and(|name| is_clock_like_name(name, policy))
 }
 
 /// Strips the polarity suffix from a diff-pair net name, returning the common prefix.
@@ -135,8 +136,12 @@ pub(crate) fn diff_pair_prefix(name: &str) -> Option<&str> {
 
 /// Returns `true` if `a` and `b` are the P and N members of the same diff pair.
 pub(crate) fn are_diff_pair_mates<S>(board: &Board<S>, a: NetId, b: NetId) -> bool {
-    let an = &board.nets[a.0 as usize].name;
-    let bn = &board.nets[b.0 as usize].name;
+    let Some(an) = net_name(board, a) else {
+        return false;
+    };
+    let Some(bn) = net_name(board, b) else {
+        return false;
+    };
     let Some(ap) = diff_pair_prefix(an) else {
         return false;
     };

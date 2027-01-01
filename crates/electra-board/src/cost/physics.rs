@@ -83,8 +83,8 @@ impl PhysicsCost {
             rules.high_speed_reference_plane_margin_widths * rules.signal_track.0 as f64;
         let hv_reference_margin_budget =
             rules.high_speed_reference_plane_margin_widths * rules.hv_track.0 as f64;
-        let max_x = spec.origin.x.0 + (spec.nx as i64 - 1) * spec.pitch.0;
-        let max_y = spec.origin.y.0 + (spec.ny as i64 - 1) * spec.pitch.0;
+        let max_x = spec.origin.x.0 + (spec.nx.saturating_sub(1) as i64) * spec.pitch.0;
+        let max_y = spec.origin.y.0 + (spec.ny.saturating_sub(1) as i64) * spec.pitch.0;
 
         let mut lv_pads: Vec<Point> = Vec::new();
         let mut hv_pads: Vec<Point> = Vec::new();

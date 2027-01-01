@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::drc::{DrcReport, parse_drc_json};
+use super::drc::{DrcReport, try_parse};
 use super::fab::FabBundle;
 
 const DEFAULT_PROBE_PATHS: &[&str] = &[
@@ -93,16 +93,7 @@ impl KiCadCli {
     /// Returns `Err(String)` if spawning fails, `kicad-cli` exits non-zero, or the report cannot
     /// be read.
     pub fn drc(&self, pcb: &Path) -> Result<DrcReport, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static DRC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = DRC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!(
-            "electra-kicad-drc-{}-{seq}.json",
-            std::process::id()
-        ));
-        let result = self.drc_to(pcb, &tmp);
-        let _ = std::fs::remove_file(&tmp);
-        result
+        self.checked_drc(pcb, None, DrcOptions::default())
     }
 
     /// Run design-rule check and persist the KiCad JSON report at `out_json`.
@@ -116,6 +107,9 @@ impl KiCadCli {
     }
 
     /// Run design-rule check with explicit zone-refill options.
+    /// Replace the prior report only after KiCad returns a valid report,
+    /// including reports that describe real design violations. The input
+    /// board and report must be distinct. Only KiCad may save a refill.
     ///
     /// # Errors
     ///
@@ -127,19 +121,48 @@ impl KiCadCli {
         out_json: &Path,
         options: DrcOptions,
     ) -> Result<DrcReport, String> {
-        let _ = std::fs::remove_file(out_json);
+        self.checked_drc(pcb, Some(out_json), options)
+    }
+
+    fn checked_drc(
+        &self,
+        pcb: &Path,
+        destination: Option<&Path>,
+        options: DrcOptions,
+    ) -> Result<DrcReport, String> {
         let pcb_str = pcb
             .to_str()
             .ok_or_else(|| format!("non-utf8 pcb path: {}", pcb.display()))?;
-        let out_str = out_json
-            .to_str()
-            .ok_or_else(|| format!("non-utf8 DRC output path: {}", out_json.display()))?;
-        let args = drc_args(pcb_str, out_str, options)?;
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run(&argv)?;
-        let text = std::fs::read_to_string(out_json)
-            .map_err(|e| format!("failed to read DRC report {}: {e}", out_json.display()))?;
-        Ok(parse_drc_json(&text))
+        let parent = if let Some(out) = destination {
+            if out.to_str().is_none() {
+                return Err(format!("non-utf8 DRC output path: {}", out.display()));
+            }
+            if super::staging::aliases(pcb, out)
+                .map_err(|e| format!("cannot resolve DRC paths: {e}"))?
+            {
+                return Err("DRC report and input board must be distinct".into());
+            }
+            out.parent().ok_or("missing report directory")?.to_owned()
+        } else {
+            std::env::temp_dir()
+        };
+        let stage = super::staging::Report::new(&parent)
+            .map_err(|e| format!("cannot stage DRC report: {e}"))?;
+        let path = stage.path();
+        let args = drc_args(
+            pcb_str,
+            path.to_str().ok_or("non-utf8 staging path")?,
+            options,
+        )?;
+        self.run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read DRC report {}: {e}", path.display()))?;
+        let report = try_parse(&text).ok_or("invalid KiCad DRC report")?;
+        if let Some(out) = destination {
+            std::fs::rename(path, out)
+                .map_err(|e| format!("cannot save {}: {e}", out.display()))?;
+        }
+        Ok(report)
     }
 
     /// Render the board as a PNG via `kicad-cli pcb render`.

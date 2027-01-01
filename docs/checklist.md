@@ -1,5 +1,16 @@
 # Electra release checklist
 
+**Active targets** · AC 0.14.0, Board 0.13.0, Board Field 0.16.0, Circuit 0.18.0, Review 0.3.0, Schematic 0.9.24. Network remains at 0.12.2.
+
+| Minimum | Gate | Evidence |
+| --- | --- | --- |
+| [patch] | Reproduce against 884a914 and rerun the same public contracts | [Audit](../gap_audit.md) and regression suites |
+| [minor] | Compare all seven published APIs, classify breaks and expose migrations | [Decision](release-cohort.md) and [changelog](../CHANGELOG.md) |
+| [patch] | Verify integrated tests, independent review, package rebuilds and required GitHub checks | Record exact revisions in [#443](https://github.com/ryancinsight/electra/issues/443) |
+| [patch] | Confirm new archives, checksums, clean consumer and downstream adoption | Keep #443 open until verified |
+
+The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
+
 [Atlas v1 dependency backlog and release checklist](atlas-v1-handoffs.md)
 
 
@@ -19,7 +30,7 @@ Workspace 0.9.13 prepares independent rows without CSR offsets and preserves the
 Workspace 0.9.7 verifies branch order, stored conductance bits and relaxation parity across both internal index widths. The 2,048-network replay matches 0.9.6. [Memory and timing results](resource-budgets.md#compact-network-topology-in-097)
 
 - [x] Aequitas carries voltages, currents, resistive impedances, conductances, hydraulic pressures/flows, residuals and tolerances through assembly and solve. Run three compile-fail cases for a voltage/current probe, a wrongly dimensioned tolerance and a hydraulic/electrical mismatch, plus the typed power calculation.
-- [ ] Reduce the Aequitas/Eunomia transitive dependency closure in the providers and pass the strict transitive audit. At workspace 0.10.0, Aequitas 0.11.0 and Eunomia 0.13.0 resolve without the byte-layout macro closure, but Athena Core 0.4.0 still requires Eunomia 0.12.1, whose locked graph enables bytemuck's derive macros, so the locked provider graph still brings nine reviewed inherited package versions. The standalone Iris AC integration, which does not link Athena, already resolves without the seven macro packages. The default audit passes. Close this gate when released provider versions can be selected in the lock and `python3 scripts/check-dependencies.py --strict-transitive` passes. The provider routes are the [Aequitas native exponent roadmap](https://github.com/ryancinsight/aequitas/blob/main/backlog.md) and [Eunomia core feature split](https://github.com/ryancinsight/eunomia/pull/250). The [Eunomia candidate replay](https://github.com/ryancinsight/electra/actions/runs/47244620532) passed 223 Electra tests and doctests with a local provider overlay. It removed seven inherited versions, leaving `libm 0.2.16` in Eunomia and `typenum 1.20.1` in Aequitas. The released dependency graph still inherits all nine.
+- [ ] [patch] Pass `python3 scripts/check-dependencies.py --strict-transitive`. The current graph inherits `libm 0.2.16` and `typenum 1.20.1`. The default audit permits these two inherited packages. Coordinate the remaining work with [Aequitas](https://github.com/ryancinsight/aequitas/blob/main/backlog.md) and [Eunomia](https://github.com/ryancinsight/eunomia/pull/250).
 
 - [x] Execute the divider, unbalanced bridge, parallel branches and reversed source tests. The 9 V divider gives 6 V at the tap, supplies 3 mA and balances power to 1e−15 W. The bridge gives 6/13 V and 5/13 V at the free nodes.
 - [x] Solve the two-load rail and recover 4.97 V and 4.95 V within 1e−10 V. Check every free node using absolute 1e−12 A plus relative 1e−10 times its sum of absolute incident currents and prescribed injection. Return an error on floating islands or nonconvergence.

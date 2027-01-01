@@ -1,0 +1,30 @@
+# Electra changelog
+
+## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
+
+The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.
+
+### Fixed
+
+- AC recovers a device at a transmission zero from either side of a transmitting fixture. It validates public Touchstone tables and mixed-mode reference pairs before transforming them, rescales overflowing reference sums, and rejects late v2 headers, incomplete data and mismatched declared counts. See [#464](https://github.com/ryancinsight/electra/issues/464), [#466](https://github.com/ryancinsight/electra/issues/466), [#467](https://github.com/ryancinsight/electra/issues/467) and [#468](https://github.com/ryancinsight/electra/issues/468).
+- AC resolves small singular-value splits around unity and rejects unresolved cancellation in fixture and immittance inversions ([#475](https://github.com/ryancinsight/electra/issues/475)).
+- Board rejects duplicate or ambiguous DRC data, stages valid reports before replacement and prevents output from replacing the board. Canonical path checks apply everywhere. Unix also checks device and inode for hard links. Other systems replace a distinct hard-link directory entry without writing through it ([#471](https://github.com/ryancinsight/electra/issues/471), [#473](https://github.com/ryancinsight/electra/issues/473)).
+- Board omits the entire automatic seven-feature template when the physical discs cannot fit at export precision. Check `mechanical_features` before relying on automatic mounting. Routing masks now translate with the board ([#474](https://github.com/ryancinsight/electra/issues/474)).
+- Circuit rejects indefinite winding energy even at a singular pivot and evaluates mutual-inductance derivatives across disparate scales ([#472](https://github.com/ryancinsight/electra/issues/472), [#476](https://github.com/ryancinsight/electra/issues/476)).
+- Schematic corrects KiCad bus matching, including single-net taps, without changing public signatures. Recheck connectivity and generated `NC_#` labels when opening projects with colliding names.
+- Circuit corrects loop-gain crossing detection and switching interval overlap. Recompute previously derived stability and timing margins.
+- Resource measurement waits for group exit after a denied macOS existence probe. Persistent denial still fails at the deadline ([#470](https://github.com/ryancinsight/electra/issues/470)).
+
+### Added
+
+- Circuit includes measured n-ports, RF port sweeps, loop-gain analysis, compensator design, compact models and mutual inductance cards. See the [capability matrix](docs/parity-gap-analysis.md) for the qualified domains.
+- Board and Board Field extend routing, verification and physical analysis. Review consumes the updated circuit and board reports.
+
+### Breaking
+
+These pre-1.0 compatibility changes already exist in the source compared with the previous published packages. Update direct dependencies together when passing types between crates. See the [decision and migration basis](docs/release-cohort.md).
+
+- **AC 0.13 → 0.14**. Supply the physical quantity type to `IbisTriple<Q>` and use dimensioned values for table entries. Initialize `BeamLoad.axial_force` with the signed axial load. Replace the three `MixedMode4P` methods ending in `_db` with `differential_insertion_loss`, `differential_return_loss` and `mode_conversion`. Read the returned levels in the intended unit. Invalid tables or tolerances cannot certify passivity. Supply ordered, finite data and consistent references. Read Z and Y results as `ElectricalImpedance<Complex64>` and `ElectricConductance<Complex64>`, and vertical bathtub samples as `Dimensionless`. V2 files need a complete header and final `[End]`.
+- **Board 0.12 → 0.13**. Account for `DrcReport.schematic_parity` in constructed reports and acceptance decisions. Prefer the KiCad JSON parser and `passes()`. Use `Nm` for `grid_nm` on placement, drill, Gerber and package summaries. Thermal relief omits the solid-connection `yes` token. A 10 mm square uses a 2 mm mounting inset. Spacing uses edges, so two 0.6 mm vias separated by 3 mm leave 2.4 mm. Empty JSON reports a parse error. Recheck DRC after importing a design.
+- **Circuit 0.17 → 0.18**. Use `NoisePoint.output` and `input` in place of the two raw PSD fields. Match `InputNoise` to distinguish voltage and current. Replace `noise_sweep_with_flicker` with `noise_sweep_with` and `AddedNoise`. Consume the solver's `Transient.stats`, handle `NonlinearError::UnboundedJunction` and `StudyError::IncompatibleProbe` in exhaustive matches, and pass `Instant` for campaign timestamps. Durations remain intervals. Use `CircuitState<STATES>` for rest, run and restart, and `[Instant; 2]` for stops. Contributions use `VoltageNoisePsd`. Pole and zero values use `AngularFrequency<Complex64>`, their Hz accessors return `Vec<Frequency<Complex64>>`, and DC gain uses `Option<DcGain>`.
+- **Board Field 0.15 → 0.16 and Review 0.2 → 0.3**. Rebuild callers with the matching AC, Board and Circuit dependencies. In particular, pass Board 0.13 objects into field and review APIs, and Circuit 0.18 objects into switching reviews. Inspect typed quantities and updated result fields before reusing serialized or exported data.

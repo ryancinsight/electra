@@ -37,7 +37,9 @@ impl MechFeature {
 
 /// The board's mechanical features (3 fiducials in an L for unambiguous orientation + 4 corner
 /// mounting holes), positioned relative to the board size `(width, height)` so they scale with
-/// the board.
+/// the board. Returns no automatic layout if any physical disc would
+/// touch another disc or the edge at KiCad export precision. In that case
+/// the caller must specify any required mechanical features separately.
 #[must_use]
 pub fn mechanical_features(width: Nm, height: Nm) -> Vec<MechFeature> {
     let w_mm = width.to_mm();
@@ -52,7 +54,7 @@ pub fn mechanical_features(width: Nm, height: Nm) -> Vec<MechFeature> {
         pos: Point::new(Nm::from_mm(x_mm), Nm::from_mm(y_mm)),
         kind,
     };
-    vec![
+    let layout = vec![
         f(mi, mi, MechKind::MountingHole),
         f(w_mm - mi, mi, MechKind::MountingHole),
         f(mi, h_mm - mi, MechKind::MountingHole),
@@ -60,5 +62,37 @@ pub fn mechanical_features(width: Nm, height: Nm) -> Vec<MechFeature> {
         f(fi, fi, MechKind::Fiducial),
         f(w_mm - fi, fi, MechKind::Fiducial),
         f(fi, h_mm - fi, MechKind::Fiducial),
-    ]
+    ];
+    if fits(&layout, width, height) {
+        layout
+    } else {
+        Vec::new()
+    }
+}
+
+/// Physical discs differ from the larger copper routing keepouts. Bound
+/// each centre's displacement by half a micrometre per axis (.3 mm output)
+/// and each edge's by 50 nm (.4 mm). Subtract both rounding errors before
+/// comparing squared distances in integer nanometres. This is independent
+/// of the translation of the grid within KiCad's coordinate domain.
+fn fits(layout: &[MechFeature], width: Nm, height: Nm) -> bool {
+    const CENTER: i64 = 500;
+    const EDGE: i64 = 50;
+    let radius = |f: &MechFeature| match f.kind {
+        MechKind::MountingHole => 1_600_000_i64,
+        MechKind::Fiducial => 500_000,
+    };
+    let square = |v: i64| i128::from(v).pow(2);
+    let gap = |x: Nm, y: Nm| square(((x - y).abs().0 - 2 * CENTER).max(0));
+    layout.iter().enumerate().all(|(i, f)| {
+        let Point { x, y } = f.pos;
+        let margin = radius(f) + CENTER + EDGE;
+        x.0 > margin
+            && y.0 > margin
+            && width.0 - x.0 > margin
+            && height.0 - y.0 > margin
+            && layout[..i]
+                .iter()
+                .all(|g| gap(x, g.pos.x) + gap(y, g.pos.y) > square(radius(f) + radius(g)))
+    })
 }
