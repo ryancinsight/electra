@@ -154,74 +154,8 @@ pub struct VaBranch {
     pub r_ref_init: Option<ValueId>,
 }
 
-/// Runtime value of a module parameter.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ParamValue {
-    /// Real (`f64`) parameter value.
-    Real(f64),
-    /// Integer (`i64`) parameter value.
-    Int(i64),
-    /// String parameter value.
-    Str(String),
-}
-
-/// Evaluated endpoint of a parameter `from`/`exclude` bound.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ParamBoundVal {
-    /// Negative infinity `-inf`.
-    NegInf,
-    /// Positive infinity `+inf`.
-    PosInf,
-    /// Finite numeric bound.
-    Finite(f64),
-}
-
-/// Lowered parameter range constraint (`from` or `exclude`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParamBoundIr {
-    /// `From` (allowed range) or `Exclude` (forbidden value/range).
-    pub kind: BoundKind,
-    /// Lower endpoint (or exact excluded value when `is_single` is true).
-    pub lower: ParamBoundVal,
-    /// Inclusive lower bound (`[`).
-    pub lower_inclusive: bool,
-    /// Upper endpoint.
-    pub upper: ParamBoundVal,
-    /// Inclusive upper bound (`]`).
-    pub upper_inclusive: bool,
-    /// True for single-value `exclude x`.
-    pub is_single: bool,
-    /// Source span of the bound clause.
-    pub span: Span,
-}
-
-/// Compiled parameter or localparam declaration.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VaParamDecl {
-    /// Parameter identifier.
-    pub id: ParamId,
-    /// Parameter name.
-    pub name: String,
-    /// Parameter scalar type.
-    pub ty: ParamType,
-    /// True when declared via `localparam` (cannot be overridden by callers).
-    pub is_local: bool,
-    /// Evaluated default value.
-    pub default: ParamValue,
-    /// Range constraints (`from` / `exclude`) checked on defaults and overrides.
-    pub bounds: Vec<ParamBoundIr>,
-    /// Source span.
-    pub span: Span,
-}
-
-/// Parameter alias mapping (`aliasparam alias = target;`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VaParamAlias {
-    /// Alias identifier.
-    pub alias: String,
-    /// Target parameter identifier.
-    pub target: ParamId,
-}
+mod parameters;
+pub use parameters::*;
 
 /// Noise source spectrum kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,138 +215,8 @@ pub struct VaLimitHook {
     pub span: Span,
 }
 
-/// Unary operations on differentiable real values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UnaryRealOp {
-    /// `-x`
-    Neg,
-    /// `abs(x)`
-    Abs,
-    /// `sqrt(x)`
-    Sqrt,
-    /// `exp(x)`
-    Exp,
-    /// `expm1(x)`
-    Expm1,
-    /// `limexp(x)`
-    Limexp,
-    /// `ln(x)`
-    Ln,
-    /// `ln1p(x)`
-    Ln1p,
-    /// `log10(x)`
-    Log10,
-    /// `sin(x)`
-    Sin,
-    /// `cos(x)`
-    Cos,
-    /// `tan(x)`
-    Tan,
-    /// `asin(x)`
-    Asin,
-    /// `acos(x)`
-    Acos,
-    /// `atan(x)`
-    Atan,
-    /// `sinh(x)`
-    Sinh,
-    /// `cosh(x)`
-    Cosh,
-    /// `tanh(x)`
-    Tanh,
-    /// `asinh(x)`
-    Asinh,
-    /// `acosh(x)`
-    Acosh,
-    /// `atanh(x)`
-    Atanh,
-    /// `floor(x)`
-    Floor,
-    /// `ceil(x)`
-    Ceil,
-}
-
-/// Binary operations on differentiable real values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BinaryRealOp {
-    /// `a + b`
-    Add,
-    /// `a - b`
-    Sub,
-    /// `a * b`
-    Mul,
-    /// `a / b`
-    Div,
-    /// `pow(a, b)` / `a ** b`
-    Pow,
-    /// `min(a, b)`
-    Min,
-    /// `max(a, b)`
-    Max,
-    /// `hypot(a, b)`
-    Hypot,
-    /// `atan2(a, b)`
-    Atan2,
-    /// Smooth positive part `0.5 * (a + sqrt(a^2 + b^2))`
-    SmoothPos,
-}
-
-/// Unary operations on 64-bit integer values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UnaryIntOp {
-    /// `-x`
-    Neg,
-    /// `~x`
-    BitNot,
-    /// `abs(x)`
-    Abs,
-}
-
-/// Binary operations on 64-bit integer values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BinaryIntOp {
-    /// `a + b`
-    Add,
-    /// `a - b`
-    Sub,
-    /// `a * b`
-    Mul,
-    /// `a / b`
-    Div,
-    /// `a % b`
-    Rem,
-    /// `a & b`
-    BitAnd,
-    /// `a | b`
-    BitOr,
-    /// `a ^ b`
-    BitXor,
-    /// `a << b`
-    Shl,
-    /// `a >> b`
-    Shr,
-    /// `min(a, b)`
-    Min,
-    /// `max(a, b)`
-    Max,
-}
-
-/// Ordering/equality comparison operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CmpOp {
-    /// `==`
-    Eq,
-    /// `!=`
-    Ne,
-    /// `<`
-    Lt,
-    /// `<=`
-    Le,
-    /// `>`
-    Gt,
-    /// `>=`
-    Ge,
-}
+mod operators;
+pub use operators::*;
 
 /// Single IR operation.
 #[derive(Clone, Debug, PartialEq)]
@@ -437,7 +241,7 @@ pub enum Op {
     VtAt(ValueId),
     /// `$mfactor` instance multiplicity factor (default `1.0`).
     Mfactor,
-    /// `$abstime` simulation time (default `0.0`).
+    /// `$abstime` simulation time. Instantiation rejects clock-dependent code.
     Abstime,
     /// True only during scalar `noise_sources` evaluation; false during `load`/`stored`.
     IsNoiseEval,
@@ -543,6 +347,15 @@ pub enum Op {
         branch: BranchId,
         /// Contributed flux (`Wb`).
         value: ValueId,
+    },
+    /// Apply a linear gain to a noise source in the noise pass only.
+    ScaleNoise {
+        /// Unscaled power spectral density.
+        psd: ValueId,
+        /// Linear gain, applied twice to the density.
+        gain: ValueId,
+        /// True for division by the gain.
+        divide: bool,
     },
     /// Emit a white noise spectral density sample during noise evaluation.
     EmitWhiteNoise {
