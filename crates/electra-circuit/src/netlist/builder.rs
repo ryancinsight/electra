@@ -259,6 +259,14 @@ impl Builder {
                     .checked_mul(count.saturating_sub(1))
                     .ok_or_else(|| locate(label, "too many winding pairs".into()))?
                     / 2;
+                // Other cards may change the spectrum. Only use the closed
+                // form when this card describes the complete coupling matrix.
+                if !multiple && !card.factor.passive_card(count) {
+                    return Err(locate(
+                        label,
+                        "the coupling factors permit negative stored energy".into(),
+                    ));
+                }
                 let capacity = |e: std::collections::TryReserveError| locate(label, e.to_string());
                 couplings.try_reserve(pairs).map_err(capacity)?;
                 if multiple {
@@ -281,7 +289,7 @@ impl Builder {
                 card.pairs_end = couplings.len();
             }
             drop((known, indices, inductors));
-            if let Some(first) = active(&couplings) {
+            if multiple && let Some(first) = active(&couplings) {
                 let at = couplings
                     .iter()
                     .rposition(|c| c.parts.contains(&first))
