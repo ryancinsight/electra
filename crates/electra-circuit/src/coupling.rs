@@ -2,6 +2,7 @@
 mod passivity;
 
 use crate::{Circuit, Dimensionless, Element, Inductance};
+use electra_ac::Complex64;
 
 /// Passive pair coefficient. A method that inverts the matrix also needs leakage.
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +38,97 @@ impl Factor {
 // lose a representable M through intermediate underflow.
 fn scaled(k: f64, a: f64, b: f64) -> Inductance {
     Inductance::from_base(k * a.max(b) * a.min(b))
+}
+
+/// Express a non-zero finite `x` as `m * 2^exp` with `|m|` in `[1, 2)` exactly.
+fn frexp_pow2(x: f64) -> (f64, i32) {
+    let (normal, bias) = if x.abs() < f64::MIN_POSITIVE {
+        (x * f64::from_bits((1023 + 64) << 52), -64)
+    } else {
+        (x, 0)
+    };
+    let bits = normal.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let norm_bits = (bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52);
+    (f64::from_bits(norm_bits), raw_exp + bias)
+}
+
+/// Scale `x` by `2^exp` in safe steps so intermediate powers of two never overflow or underflow.
+fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    while exp > 1022 {
+        x *= f64::from_bits((1023 + 1022) << 52);
+        exp -= 1022;
+        if !x.is_finite() {
+            return x;
+        }
+    }
+    while exp < -1022 {
+        x *= f64::from_bits((1023 - 1022) << 52);
+        exp += 1022;
+        if x == 0.0 {
+            return x;
+        }
+    }
+    if exp != 0 {
+        x *= f64::from_bits(((1023 + exp) as u64) << 52);
+    }
+    x
+}
+
+/// Evaluate `(∏ num) / (∏ den)` without intermediate overflow or catastrophic underflow
+/// by combining exact base-2 exponents before final scaling.
+#[cold]
+pub(crate) fn scale_product_over(num: &[f64], den: &[f64]) -> f64 {
+    if num.iter().chain(den.iter()).any(|v| !v.is_finite()) {
+        return f64::NAN;
+    }
+    let has_zero_num = num.contains(&0.0);
+    let has_zero_den = den.contains(&0.0);
+    if has_zero_den {
+        return if has_zero_num {
+            f64::NAN
+        } else {
+            let neg = num
+                .iter()
+                .chain(den.iter())
+                .filter(|v| v.is_sign_negative())
+                .count()
+                % 2
+                == 1;
+            if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        };
+    }
+    if has_zero_num {
+        return 0.0;
+    }
+    let mut mantissa = 1.0_f64;
+    let mut exp: i32 = 0;
+    for &n in num {
+        let (m, e) = frexp_pow2(n);
+        mantissa *= m;
+        exp += e;
+    }
+    for &d in den {
+        let (m, e) = frexp_pow2(d);
+        mantissa /= m;
+        exp -= e;
+    }
+    scale_pow2(mantissa, exp)
+}
+
+/// Evaluate `pair * numerator / denominator` without intermediate overflow or silent underflow.
+pub(crate) fn scale_complex_ratio(pair: Complex64, numerator: f64, denominator: f64) -> Complex64 {
+    Complex64::new(
+        scale_product_over(&[pair.re, numerator], &[denominator]),
+        scale_product_over(&[pair.im, numerator], &[denominator]),
+    )
 }
 
 /// Two inductors, by their places among the parts, and their coupling factor.
