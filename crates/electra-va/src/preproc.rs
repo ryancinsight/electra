@@ -101,139 +101,11 @@ struct CondFrame {
     open_span: Span,
 }
 
-/// Strip `//` line comments and `/* ... */` block comments from `source` while preserving line
-/// numbers (every `\n` inside a block comment is retained) and leaving string literals intact.
-pub fn strip_comments(source: &str) -> Result<String> {
-    let map = SourceMap::new("<input>", source);
-    strip_comments_with_map(source, &map)
-}
-
-fn is_directive_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "ifdef"
-            | "ifndef"
-            | "elsif"
-            | "else"
-            | "endif"
-            | "define"
-            | "undef"
-            | "include"
-            | "resetall"
-            | "timescale"
-            | "default_discipline"
-            | "default_transition"
-            | "pragma"
-    )
-}
-
-fn strip_comments_with_map(source: &str, map: &SourceMap) -> Result<String> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-    let mut line_has_non_ws = false;
-    let mut in_directive_line = false;
-    let mut deferred_newlines = 0usize;
-    let mut cur_line_start = 0usize;
-
-    while i < len {
-        match bytes[i] {
-            b'"' => {
-                line_has_non_ws = true;
-                let start = i;
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&source[start..i]);
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                let start = i;
-                i += 2;
-                let mut closed = false;
-                // Emit a single space so adjacent tokens separated by `/*...*/` do not merge.
-                out.push(' ');
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        if in_directive_line {
-                            deferred_newlines += 1;
-                        } else {
-                            out.push('\n');
-                            line_has_non_ws = false;
-                            cur_line_start = out.len();
-                        }
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err(Diagnostic::new(
-                        DiagnosticKind::Preprocessor,
-                        Span::new(start, len),
-                        "unterminated block comment `/*`",
-                    )
-                    .with_source_map(map, source));
-                }
-            }
-            b'\n' => {
-                let continued = in_directive_line
-                    && out[cur_line_start..]
-                        .trim_end_matches([' ', '\t', '\r'])
-                        .ends_with('\\');
-                out.push('\n');
-                if in_directive_line && !continued {
-                    for _ in 0..deferred_newlines {
-                        out.push('\n');
-                    }
-                    deferred_newlines = 0;
-                    in_directive_line = false;
-                }
-                line_has_non_ws = false;
-                cur_line_start = out.len();
-                i += 1;
-            }
-            b' ' | b'\t' | b'\r' => {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            b'`' if !line_has_non_ws => {
-                let (dir, _) = split_ident(&source[i + 1..]);
-                if is_directive_keyword(dir) {
-                    in_directive_line = true;
-                }
-                line_has_non_ws = true;
-                out.push('`');
-                i += 1;
-            }
-            _ => {
-                line_has_non_ws = true;
-                let ch = source[i..].chars().next().expect("valid UTF-8 char");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Ok(out)
-}
-
+mod calls;
+mod comments;
+mod quotes;
+pub use comments::strip_comments;
+use comments::strip_comments_with_map;
 /// Preprocess `source` with default [`PreprocOptions`] and [`NoIncludes`].
 pub fn preprocess_str(source: &str) -> Result<String> {
     preprocess(source, &NoIncludes, &PreprocOptions::default())
@@ -516,9 +388,12 @@ impl Engine<'_> {
                 let mut chunk_next_pos = next_pos;
                 let mut chunk_has_nl = has_newline;
                 let mut interior_newlines = 0usize;
+                let mut calls = calls::Calls::default();
+                let mut cursor = line_start;
                 while chunk_next_pos < len
-                    && self.has_unclosed_macro_call(&stripped[line_start..chunk_end])
+                    && calls.incomplete(self, &stripped[cursor..chunk_next_pos])
                 {
+                    cursor = chunk_next_pos;
                     let mut nl_end = chunk_next_pos;
                     while nl_end < len && bytes[nl_end] != b'\n' {
                         nl_end += 1;

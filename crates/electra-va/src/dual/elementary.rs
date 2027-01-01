@@ -73,7 +73,9 @@ impl<const K: usize> Dual<K> {
             self.exp()
         } else {
             let e = max_arg.exp();
-            let v = e * (1.0 + (self.v - max_arg));
+            // Apply exp(max_arg) only after scaling both directions.
+            let slope = slopes::exp(max_arg, e);
+            let v = slope(1.0 + (self.v - max_arg));
             if v.is_nan() {
                 Self {
                     v: f64::NAN,
@@ -82,7 +84,7 @@ impl<const K: usize> Dual<K> {
             } else {
                 Self {
                     v,
-                    d: self.d.map(|x| x * e),
+                    d: self.d.map(slope),
                 }
             }
         }
