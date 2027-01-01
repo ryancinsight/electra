@@ -27,7 +27,7 @@ impl Coin {
     }
 }
 
-const GATES: [Gate; 9] = [
+const GATES: [Gate; 10] = [
     Gate::Buffer,
     Gate::Not,
     Gate::And,
@@ -37,12 +37,14 @@ const GATES: [Gate; 9] = [
     Gate::Xor,
     Gate::Xnor,
     Gate::Select,
+    Gate::Tristate,
 ];
 
 fn arity(gate: Gate, coin: &mut Coin) -> usize {
     match gate {
         Gate::Buffer | Gate::Not => 1,
         Gate::Select => 3,
+        Gate::Tristate => 2,
         _ => 1 + coin.below(4),
     }
 }
@@ -52,7 +54,7 @@ fn reference(gate: Gate, inputs: &[Level]) -> Level {
     let open: Vec<usize> = (0..inputs.len())
         .filter(|at| inputs[*at].known().is_none())
         .collect();
-    let mut seen = [false; 2];
+    let mut seen: Option<Level> = None;
     for choice in 0..1_usize << open.len() {
         let bit = |at: usize| match open.iter().position(|o| *o == at) {
             Some(k) => choice >> k & 1 == 1,
@@ -71,15 +73,19 @@ fn reference(gate: Gate, inputs: &[Level]) -> Level {
             Gate::Nor => !any,
             Gate::Xor => odd,
             Gate::Xnor => !odd,
+            Gate::Tristate => bits[1],
             _ => bits[if bits[0] { 2 } else { 1 }],
         };
-        seen[usize::from(out)] = true;
+        let out = if gate == Gate::Tristate && !bits[0] {
+            Level::Floating
+        } else {
+            Level::from(out)
+        };
+        if seen.replace(out).is_some_and(|before| before != out) {
+            return Level::Unknown;
+        }
     }
-    match seen {
-        [true, false] => Level::Low,
-        [false, true] => Level::High,
-        _ => Level::Unknown,
-    }
+    seen.unwrap()
 }
 
 #[test]
@@ -89,6 +95,7 @@ fn gates_know_their_output_whenever_it_does_not_depend_on_what_is_unknown() {
         let widths: &[usize] = match gate {
             Gate::Buffer | Gate::Not => &[1],
             Gate::Select => &[3],
+            Gate::Tristate => &[2],
             _ => &[1, 2, 3, 4],
         };
         for &width in widths {
@@ -199,6 +206,7 @@ fn random_circuits_match_a_simulation_of_every_time_step() {
                         (Level::High, *rise),
                         (Level::Low, *fall),
                         (Level::Unknown, *rise.min(fall)),
+                        (Level::Floating, *rise.min(fall)),
                     ];
                     let next = options.iter().find(|(level, wait)| steady(*level, *wait));
                     next.map_or(before, |(level, _)| *level)
@@ -384,11 +392,11 @@ fn loops_hold_ring_or_are_refused() {
     let mut run = Simulation::new(logic);
     run.advance(ns(2.)).unwrap();
     let error = run.advance(ns(4.)).unwrap_err();
-    let LogicError::Loop { time, nets } = &error else {
+    let LogicError::Loop { time, names } = &error else {
         panic!("{error}");
     };
     assert_eq!(*time, ns(3.));
-    assert!(nets.iter().all(|net| net == "a" || net == "b") && !nets.is_empty());
+    assert!(names.iter().all(|net| net == "a" || net == "b") && !names.is_empty());
 }
 
 #[test]
@@ -398,7 +406,7 @@ fn data_that_change_too_close_to_an_edge_are_reported() {
         (97.5, None),
         (98., None),
         (98.5, Some((Check::Setup, 0.5, 100.))),
-        (100., Some((Check::Setup, 2., 100.))),
+        (100., Some((Check::Hold, 1., 100.))),
         (100.25, Some((Check::Hold, 0.75, 100.25))),
         (101., None),
     ] {
@@ -431,7 +439,7 @@ fn data_that_change_too_close_to_an_edge_are_reported() {
             assert_eq!(found.len(), 1, "{change}");
             assert_eq!((found[0].check, found[0].part.as_str()), (check, "ff"));
             assert!((found[0].missing - ns(missing)).abs() < fs(1), "{change}");
-            assert_eq!(found[0].time, ns(time));
+            assert_eq!(found[0].first, ns(time));
             assert_eq!(run.level_at(out, ns(150.)), Level::Unknown);
         } else {
             assert!(found.is_empty(), "{change} {found:?}");
@@ -658,4 +666,249 @@ fn a_run_keeps_the_waves_that_are_asked_for() {
         assert!(few.wave(net).eq(all.wave(net).last()));
     }
     assert_eq!(few.vcd().matches("$var").count(), 1);
+}
+
+/// Circuit with a flip-flop without delay, whose clock and data come from stimuli that may pass
+/// zero-delay buffers.
+fn sampled(buffers: usize, [setup, hold]: [f64; 2], change: f64) -> (Logic, Net) {
+    let mut logic = Logic::new();
+    let (source, data, out) = (logic.net("source"), logic.net("data"), logic.net("out"));
+    logic
+        .clock("clock", source, ns(100.), ns(50.), ns(100.))
+        .unwrap();
+    let steps = [(ns(0.), Level::Low), (ns(change), Level::High)];
+    logic.stimulus("data", data, &steps).unwrap();
+    let mut clock = source;
+    for at in 0..buffers {
+        let next = logic.net(&format!("b{at}"));
+        logic
+            .gate("b", Gate::Buffer, &[clock], next, Delay::NONE)
+            .unwrap();
+        clock = next;
+    }
+    let part = FlipFlop {
+        clock,
+        data,
+        reset: None,
+        output: out,
+        delay: Delay::NONE,
+        setup: ns(setup),
+        hold: ns(hold),
+    };
+    logic.flip_flop("ff", part).unwrap();
+    (logic, out)
+}
+
+#[test]
+fn zero_delays_before_a_flip_flop_do_not_matter() {
+    for buffers in 0..4 {
+        let (logic, out) = sampled(buffers, [0., 0.], 100.);
+        let mut run = Simulation::new(logic);
+        run.advance(ns(150.)).unwrap();
+        assert_eq!(run.level(out), Level::Low, "{buffers}");
+        assert!(run.violations().is_empty());
+        let (logic, out) = sampled(buffers, [0., 1.], 100.);
+        let mut run = Simulation::new(logic);
+        run.advance(ns(150.)).unwrap();
+        assert_eq!(run.level(out), Level::Unknown, "{buffers}");
+        let [found] = run.violations() else { panic!() };
+        assert_eq!((found.check, found.missing), (Check::Hold, ns(1.)));
+    }
+    // The second of two flip-flops takes the level of the first one from before the edge, however
+    // late its own clock is within the instant.
+    let (mut logic, first) = sampled(0, [0., 0.], 50.);
+    let (b, out) = (logic.net("b"), logic.net("second"));
+    let source = logic.net("source");
+    let c = logic.net("c");
+    logic
+        .gate("b", Gate::Buffer, &[source], b, Delay::NONE)
+        .unwrap();
+    logic.gate("c", Gate::Buffer, &[b], c, Delay::NONE).unwrap();
+    let part = FlipFlop {
+        clock: c,
+        data: first,
+        reset: None,
+        output: out,
+        delay: Delay::NONE,
+        setup: ns(0.),
+        hold: ns(0.),
+    };
+    logic.flip_flop("second", part).unwrap();
+    let mut run = Simulation::new(logic);
+    run.advance(ns(150.)).unwrap();
+    assert_eq!(
+        [first, out].map(|net| run.level(net)),
+        [Level::High, Level::Unknown]
+    );
+    run.advance(ns(250.)).unwrap();
+    assert_eq!(run.level(out), Level::High);
+}
+
+/// A gate that is for no time at another level neither clocks a flip-flop nor counts as a change.
+#[test]
+fn pulses_without_length_do_not_act() {
+    let mut logic = Logic::new();
+    let [a, not, clock, data, good, out, still] =
+        ["a", "not", "clock", "data", "good", "out", "still"].map(|name| logic.net(name));
+    logic.clock("a", a, ns(10.), ns(5.), ns(9.5)).unwrap();
+    logic
+        .clock("good", good, ns(100.), ns(50.), ns(20.))
+        .unwrap();
+    logic
+        .gate("not", Gate::Not, &[a], not, Delay::NONE)
+        .unwrap();
+    logic
+        .gate("and", Gate::And, &[a, not], clock, Delay::NONE)
+        .unwrap();
+    logic
+        .gate("xor", Gate::Xor, &[a, not], data, Delay::NONE)
+        .unwrap();
+    for (name, clock, output) in [("never", clock, still), ("once", good, out)] {
+        let part = FlipFlop {
+            clock,
+            data,
+            reset: None,
+            output,
+            delay: Delay::NONE,
+            setup: ns(1.),
+            hold: ns(1.),
+        };
+        logic.flip_flop(name, part).unwrap();
+    }
+    let mut run = Simulation::new(logic);
+    run.advance(ns(60.)).unwrap();
+    assert_eq!(
+        [out, still].map(|net| run.level(net)),
+        [Level::High, Level::Unknown]
+    );
+    assert!(run.violations().is_empty());
+}
+
+#[test]
+fn the_last_level_of_an_instant_counts() {
+    for watched in [true, false] {
+        let mut logic = Logic::new();
+        let nets = logic.bus("in", 40);
+        for net in &nets {
+            logic.input(*net);
+        }
+        let mut run = Simulation::watching(logic, if watched { &nets } else { &[] });
+        let all = |run: &mut Simulation, level, at| {
+            run.advance(ns(at)).unwrap();
+            for net in &nets {
+                run.set(*net, level).unwrap();
+            }
+            run.advance(ns(at)).unwrap();
+        };
+        run.advance(ns(0.)).unwrap();
+        all(&mut run, Level::High, 0.);
+        assert_eq!(run.edges(nets[0], Edge::Rise).count(), 0);
+        for level in [Level::Low, Level::High, Level::Low, Level::High] {
+            all(&mut run, level, 1.);
+        }
+        assert!(run.wave(nets[3]).eq([(ns(0.), Level::High)]), "{watched}");
+        all(&mut run, Level::Low, 2.);
+        assert_eq!(run.wave(nets[3]).last(), Some((ns(2.), Level::Low)));
+        all(&mut run, Level::High, 2.);
+        all(&mut run, Level::Low, 2.);
+        assert_eq!(run.wave(nets[3]).last(), Some((ns(2.), Level::Low)));
+        if watched {
+            let last = run.vcd().lines().last().unwrap().to_string();
+            assert!(last.starts_with('0'), "{last}");
+        }
+    }
+}
+
+/// After some seconds the times of two ticks are one number, and a run from event to event still
+/// goes on.
+#[test]
+fn late_events_are_reached() {
+    for start in [0., 8., 9.5, 3000.] {
+        let mut logic = Logic::new();
+        let clock = logic.net("clock");
+        let period = Time::from_base(333_333_333e-15);
+        logic
+            .clock("clock", clock, period, period * 0.5, Time::from_base(start))
+            .unwrap();
+        let mut run = Simulation::new(logic);
+        for _ in 0..1000 {
+            let next = run.next_event().unwrap();
+            run.advance(next).unwrap();
+        }
+        assert!(run.wave(clock).len() > 900, "{start}");
+        for (time, level) in run.wave(clock) {
+            assert_eq!(run.level_at(clock, time), level, "{start}");
+        }
+    }
+}
+
+/// Block that sets an output after a time, or calls itself again at once.
+struct Odd(usize, Option<f64>);
+
+impl Block for Odd {
+    fn react(&mut self, now: Time, _: &[Level], drive: &mut Drive<'_>) {
+        if now >= ns(1.) {
+            if let Some(after) = self.1 {
+                drive.wake(ns(after));
+            }
+            drive.set(self.0, Level::High, ns(0.));
+        }
+    }
+}
+
+#[test]
+fn a_failed_run_stays_failed() {
+    for (block, text) in [(Odd(1, None), "output"), (Odd(0, Some(0.)), "odd")] {
+        let mut logic = Logic::new();
+        let (a, b, out) = (logic.net("a"), logic.net("b"), logic.net("out"));
+        logic.clock("a", a, ns(2.), ns(1.), ns(1.)).unwrap();
+        logic.block("odd", Box::new(block), &[a], &[out]);
+        logic.gate("b", Gate::Buffer, &[a], b, Delay::NONE).unwrap();
+        let mut run = Simulation::new(logic);
+        let error = run.advance(ns(5.)).unwrap_err();
+        assert!(error.to_string().contains(text), "{error}");
+        assert_eq!(run.advance(ns(9.)), Err(error));
+    }
+    let mut run = Simulation::new(Logic::new());
+    for bad in [5000., f64::NAN, f64::INFINITY, -1.] {
+        let time = Time::from_base(bad);
+        assert!(
+            matches!(run.advance(time), Err(LogicError::Until(_))),
+            "{bad}"
+        );
+    }
+    run.advance(Time::from_base(1e-16)).unwrap();
+}
+
+/// A long chain without a loop settles, and many drivers of a net that switch together do so in
+/// one round.
+#[test]
+fn large_circuits_without_delay_settle() {
+    let mut logic = Logic::new();
+    let nets = logic.bus("n", 30_000);
+    logic
+        .stimulus("first", nets[0], &[(ns(0.), Level::High)])
+        .unwrap();
+    for pair in nets.windows(2) {
+        logic
+            .gate("b", Gate::Buffer, &[pair[0]], pair[1], Delay::NONE)
+            .unwrap();
+    }
+    let (enable, bus, seen) = (logic.net("enable"), logic.net("bus"), logic.net("seen"));
+    logic
+        .clock("enable", enable, ns(2.), ns(1.), ns(1.))
+        .unwrap();
+    for _ in 0..30_000 {
+        let inputs = [enable, nets[0]];
+        logic
+            .gate("t", Gate::Tristate, &inputs, bus, Delay::NONE)
+            .unwrap();
+    }
+    logic
+        .gate("seen", Gate::Buffer, &[bus], seen, Delay::NONE)
+        .unwrap();
+    let mut run = Simulation::new(logic);
+    run.advance(ns(21.)).unwrap();
+    assert_eq!(run.level(nets[29_999]), Level::High);
+    assert_eq!(run.level(seen), Level::High);
 }

@@ -17,8 +17,16 @@ impl Simulation {
     /// Levels that last for no time are left out. Of a net that is not [watched](Self::watching)
     /// only the last change is there.
     pub fn wave(&self, net: Net) -> impl ExactSizeIterator<Item = (Time, Level)> + '_ {
-        let wave = self.waves[net.0].iter();
-        wave.map(|&(at, level)| (ticks::time(at), level))
+        let wave = &self.waves[net.0];
+        // Of other nets the change before the last one is there too, in case the last is undone.
+        let first = if self.watched[net.0] {
+            0
+        } else {
+            wave.len().saturating_sub(1)
+        };
+        wave[first..]
+            .iter()
+            .map(|&(at, level)| (ticks::time(at), level))
     }
 
     /// Level of a net at a time up to the present one. At the instant of a change it is the new one.

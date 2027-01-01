@@ -3,13 +3,16 @@ use crate::{
     Drive, Level, Logic, LogicError, Net,
     block::Order,
     netlist::{Kind, Part},
-    ticks::{Ticks, ticks, time},
+    ticks::{Ticks, nearest, ticks, time},
 };
 use aequitas::systems::si::quantities::Time;
 use std::collections::{BTreeMap, VecDeque};
 
-/// Rounds without time after which a circuit counts as one that never settles.
+/// Rounds without time after which a circuit counts as one that never settles, beside one for each
+/// part, which a chain can need.
 const ROUNDS: usize = 10_000;
+/// Most empty lists of events that are kept for new ones.
+const SPARE: usize = 1024;
 
 /// Time of a flip-flop that the data have violated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,16 +23,18 @@ pub enum Check {
     Hold,
 }
 
-/// Edge of a clock at which the data of a flip-flop were not steady for long enough.
+/// Edges of a clock at which the data of a flip-flop were not steady for long enough.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Violation {
     /// Name of the flip-flop.
     pub part: String,
     /// Which time is too short.
     pub check: Check,
-    /// When it showed: the edge of the clock, or the change of the data after it.
-    pub time: Time,
-    /// What is missing.
+    /// When it first showed: the edge of the clock, or the change of the data at or after it.
+    pub first: Time,
+    /// Number of edges where it did.
+    pub count: u64,
+    /// The most that is missing at any of them.
     pub missing: Time,
 }
 
@@ -70,15 +75,27 @@ pub struct Simulation {
     /// Memory of past events for new ones.
     spare: Vec<Vec<Target>>,
     count: u64,
+    /// Events in the map, and those of them that have been dropped.
+    queued: usize,
+    dropped: usize,
+    /// Why the run has ended.
+    failed: Option<LogicError>,
     pub(crate) waves: Vec<Vec<(Ticks, Level)>>,
     /// Nets whose whole wave is kept. Of the others the last change is.
     pub(crate) watched: Vec<bool>,
     violations: Vec<Violation>,
-    /// Nets that changed at this instant, and parts to look at in this round, each once.
+    /// Nets that changed at this instant, each once, with their levels before it.
     touched: Vec<usize>,
-    dirty: Vec<usize>,
     is_touched: Vec<bool>,
+    before: Vec<Level>,
+    /// Nets of several drivers that have to be looked at in this round.
+    stirred: Vec<usize>,
+    is_stirred: Vec<bool>,
+    /// Parts to look at in this round, and those that wait until the gates have settled.
+    dirty: Vec<usize>,
+    late: Vec<usize>,
     is_dirty: Vec<bool>,
+    is_late: Vec<bool>,
     orders: Vec<Order>,
     inputs: Vec<Level>,
 }
@@ -144,13 +161,25 @@ impl Simulation {
             events: BTreeMap::new(),
             spare: Vec::new(),
             count: 0,
+            queued: 0,
+            dropped: 0,
+            failed: None,
             waves: vec![Vec::new(); nets],
             watched: vec![true; nets],
             violations: Vec::new(),
             touched: Vec::with_capacity(nets),
-            dirty: Vec::with_capacity(parts),
             is_touched: vec![false; nets],
+            before: vec![Level::Unknown; nets],
+            stirred: Vec::new(),
+            is_stirred: vec![false; nets],
+            dirty: Vec::new(),
+            late: Vec::new(),
             is_dirty: vec![false; parts],
+            is_late: logic
+                .parts
+                .iter()
+                .map(|part| !matches!(part.kind, Kind::Gate(_) | Kind::Source { .. }))
+                .collect(),
             orders: Vec::new(),
             inputs: Vec::new(),
             logic,
@@ -194,7 +223,7 @@ impl Simulation {
         })
     }
 
-    /// Violated times of flip-flops so far.
+    /// Violated times of flip-flops so far, one entry for each flip-flop and check.
     #[must_use]
     pub fn violations(&self) -> &[Violation] {
         &self.violations
@@ -237,6 +266,8 @@ impl Simulation {
             if targets.iter().any(here) {
                 return Some(at);
             }
+            self.queued -= targets.len();
+            self.dropped -= targets.len();
             self.events.pop_first();
         }
         None
@@ -246,6 +277,29 @@ impl Simulation {
         let spare = &mut self.spare;
         let new = || spare.pop().unwrap_or_default();
         self.events.entry(at).or_insert_with(new).push(target);
+        self.queued += 1;
+    }
+
+    /// Count dropped events, and take them out once they are most of all.
+    fn forget(&mut self, count: usize) {
+        self.dropped += count;
+        if self.dropped > 1024 && self.dropped > self.queued / 2 {
+            let pending = &self.pending;
+            self.events.retain(|_, targets| {
+                targets.retain(|target| match *target {
+                    Target::Driver(driver, event) => {
+                        // Events of a driver have rising numbers.
+                        pending[driver]
+                            .binary_search_by_key(&event, |next| next.event)
+                            .is_ok()
+                    }
+                    Target::Part(_) => true,
+                });
+                !targets.is_empty()
+            });
+            self.queued = self.events.values().map(Vec::len).sum();
+            self.dropped = 0;
+        }
     }
 
     fn is_next(&self, driver: usize, event: u64) -> bool {
@@ -258,24 +312,46 @@ impl Simulation {
     ///
     /// # Errors
     ///
-    /// [`LogicError::Past`], [`LogicError::Time`], [`LogicError::Loop`], and [`LogicError::Output`]
-    /// for a block that set an output which it does not have.
+    /// [`LogicError::Past`], [`LogicError::Until`], [`LogicError::Time`], [`LogicError::Loop`], and
+    /// [`LogicError::Output`] for a block that set an output which it does not have. After one of the
+    /// last three every later call gives it again.
     pub fn advance(&mut self, to: Time) -> Result<(), LogicError> {
-        let to = ticks(to).ok_or(LogicError::Past(to))?;
-        if to < self.now {
-            return Err(LogicError::Past(time(to)));
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
         }
+        let end = ticks(to)
+            .or_else(|| nearest(to).filter(|at| *at == 0))
+            .ok_or(LogicError::Until(to))?;
+        if end < self.now {
+            return Err(LogicError::Past(to));
+        }
+        let done = self.run(end);
+        self.failed = done.clone().err();
+        done
+    }
+
+    fn run(&mut self, to: Ticks) -> Result<(), LogicError> {
         if !self.started {
             self.started = true;
             self.start();
             self.instant()?;
         }
         while let Some(at) = self.upcoming().filter(|at| *at <= to) {
-            self.now = at;
+            self.go(at);
             self.instant()?;
         }
-        self.now = to;
+        self.go(to);
         Ok(())
+    }
+
+    /// Let time go on. What changed before belongs to an earlier instant then.
+    fn go(&mut self, to: Ticks) {
+        if to > self.now {
+            self.now = to;
+            for net in self.touched.drain(..) {
+                self.is_touched[net] = false;
+            }
+        }
     }
 
     fn start(&mut self) {
@@ -293,19 +369,27 @@ impl Simulation {
             }
         }
         for net in 0..self.levels.len() {
-            self.levels[net] = self.resolve(net);
             self.touch(net);
+            self.levels[net] = self.resolve(net);
         }
     }
 
     fn mark(&mut self, part: usize) {
         if !std::mem::replace(&mut self.is_dirty[part], true) {
-            self.dirty.push(part);
+            let late = self.is_late[part];
+            let list = if late {
+                &mut self.late
+            } else {
+                &mut self.dirty
+            };
+            list.push(part);
         }
     }
 
+    /// Keep the level of a net from before this instant, if it has not changed in it yet.
     fn touch(&mut self, net: usize) {
         if !std::mem::replace(&mut self.is_touched[net], true) {
+            self.before[net] = self.levels[net];
             self.touched.push(net);
         }
     }
@@ -323,6 +407,7 @@ impl Simulation {
     fn order(&mut self, driver: usize, level: Level, after: Ticks, transport: bool) {
         let at = self.now + after;
         let pending = &mut self.pending[driver];
+        let count = pending.len();
         if transport {
             while pending.back().is_some_and(|last| last.at >= at) {
                 pending.pop_back();
@@ -337,8 +422,12 @@ impl Simulation {
         let before = pending
             .back()
             .map_or(self.driven[driver], |last| last.level);
+        let gone = count - pending.len();
         if before != level {
             self.expect(driver, level, at);
+        }
+        if gone > 0 {
+            self.forget(gone);
         }
     }
 
@@ -352,8 +441,9 @@ impl Simulation {
 
     /// Everything that happens at the present time.
     fn instant(&mut self) -> Result<(), LogicError> {
-        for _ in 0..ROUNDS {
+        for _ in 0..ROUNDS + self.logic.parts.len() {
             if let Some(mut targets) = self.events.remove(&self.now) {
+                self.queued -= targets.len();
                 for target in targets.drain(..) {
                     match target {
                         Target::Part(part) => self.mark(part),
@@ -363,52 +453,62 @@ impl Simulation {
                                 self.drive(driver);
                             }
                         }
-                        Target::Driver(..) => {}
+                        Target::Driver(..) => self.dropped -= 1,
                     }
                 }
-                self.spare.push(targets);
+                if self.spare.len() < SPARE {
+                    self.spare.push(targets);
+                }
+                while let Some(net) = self.stirred.pop() {
+                    self.is_stirred[net] = false;
+                    self.refresh(net);
+                }
             }
-            if self.dirty.is_empty() {
+            let late = self.dirty.is_empty();
+            let list = if late {
+                &mut self.late
+            } else {
+                &mut self.dirty
+            };
+            if list.is_empty() {
                 self.settle();
                 return Ok(());
             }
-            let mut dirty = std::mem::take(&mut self.dirty);
-            for part in dirty.drain(..) {
+            let mut parts = std::mem::take(list);
+            for part in parts.drain(..) {
                 self.is_dirty[part] = false;
                 self.react(part)?;
             }
             // Parts only order events, so nothing was marked while this was in use.
-            self.dirty = dirty;
+            *(if late {
+                &mut self.late
+            } else {
+                &mut self.dirty
+            }) = parts;
         }
         let now = self.now;
         let restless = self.events.get(&now).into_iter().flatten();
-        let mut nets: Vec<String> = restless
-            .filter_map(|target| match target {
-                Target::Driver(driver, _) => {
-                    Some(self.logic.names[self.logic.drivers[*driver]].clone())
-                }
-                Target::Part(_) => None,
-            })
-            .collect();
-        nets.sort_unstable();
-        nets.dedup();
+        let name = |target: &Target| match *target {
+            Target::Driver(driver, _) => self.logic.names[self.logic.drivers[driver]].clone(),
+            Target::Part(part) => self.logic.parts[part].name.clone(),
+        };
+        let mut names: Vec<String> = restless.map(name).collect();
+        names.sort_unstable();
+        names.dedup();
         Err(LogicError::Loop {
             time: time(now),
-            nets,
+            names,
         })
     }
 
-    /// Take the new level of a driver to its net and to the parts that read it. A source goes on to
-    /// its next step.
+    /// Take the new level of a driver to its net. A source goes on to its next step.
     fn drive(&mut self, driver: usize) {
         let net = self.logic.drivers[driver];
-        let level = self.resolve(net);
-        if level != self.levels[net] {
-            self.levels[net] = level;
-            self.touch(net);
-            for at in self.reads[net]..self.reads[net + 1] {
-                self.mark(self.readers[at]);
-            }
+        if self.starts[net + 1] - self.starts[net] == 1 {
+            self.refresh(net);
+        } else if !std::mem::replace(&mut self.is_stirred[net], true) {
+            // The other drivers can change in this round too.
+            self.stirred.push(net);
         }
         if let Some(part) = self.sources[driver]
             && let Some((at, level)) = step(&mut self.logic.parts[part])
@@ -418,14 +518,29 @@ impl Simulation {
         }
     }
 
-    /// Keep the levels at the end of an instant.
+    /// Find the level of a net, and mark the parts that read it if it has changed.
+    fn refresh(&mut self, net: usize) {
+        let level = self.resolve(net);
+        if level != self.levels[net] {
+            self.touch(net);
+            self.levels[net] = level;
+            for at in self.reads[net]..self.reads[net + 1] {
+                self.mark(self.readers[at]);
+            }
+        }
+    }
+
+    /// Keep the levels at the end of an instant. A run can come back to the same one after
+    /// [`set`](Self::set), and then the last levels count.
     fn settle(&mut self) {
-        for net in self.touched.drain(..) {
-            self.is_touched[net] = false;
+        for &net in &self.touched {
             let (level, wave) = (self.levels[net], &mut self.waves[net]);
+            if wave.last().is_some_and(|(at, _)| *at == self.now) {
+                wave.pop();
+            }
             if wave.last().is_none_or(|(_, last)| *last != level) {
-                if !self.watched[net] {
-                    wave.clear();
+                if !self.watched[net] && wave.len() > 1 {
+                    wave.remove(0);
                 }
                 wave.push((self.now, level));
             }
@@ -439,17 +554,30 @@ impl Simulation {
         let levels = &self.levels;
         let (driver, wait) = (part.driver, part.wait);
         let read = |place: usize| part.inputs.get(place).map(|net| levels[*net].read());
+        // Level of the data, which are the second input, before this instant.
+        let earlier = || {
+            let net = part.inputs[1];
+            let changed = self.is_touched[net];
+            (if changed {
+                self.before[net]
+            } else {
+                levels[net]
+            })
+            .read()
+        };
         let output = match &mut part.kind {
             Kind::Source { .. } => return Ok(()),
             Kind::Gate(gate) => gate.of(part.inputs.iter().map(|net| levels[*net])),
-            Kind::Latch { stored } => {
-                let [enable, data] = [0, 1].map(|place| read(place).unwrap_or_default());
-                *stored = match enable.known() {
-                    Some(true) => data,
-                    Some(false) => *stored,
-                    None if data == *stored => data,
-                    None => Level::Unknown,
-                };
+            Kind::Latch { stored, enable } => {
+                let [next, data] = [0, 1].map(|place| read(place).unwrap_or_default());
+                match next.known() {
+                    Some(true) => *stored = data,
+                    Some(false) if *enable == Level::High => *stored = earlier(),
+                    Some(false) => {}
+                    None if data == *stored => {}
+                    None => *stored = Level::Unknown,
+                }
+                *enable = next;
                 *stored
             }
             Kind::FlipFlop {
@@ -460,48 +588,63 @@ impl Simulation {
                 stored,
                 changed,
                 edge,
+                seen,
             } => {
                 let [next_clock, next_data] = [0, 1].map(|place| read(place).unwrap_or_default());
                 let reset = read(2).unwrap_or(Level::Low);
-                let mut missing = None;
-                if next_data != *data {
-                    // At time zero the data begin. That is no change.
-                    *changed = (now > 0).then_some(now);
-                    let since = edge.map(|edge| now - edge);
-                    if let Some(since) = since.filter(|since| since < hold) {
-                        missing = Some((Check::Hold, *hold - since));
+                // At time zero the data begin. That is no change.
+                if next_data != *data && now > 0 && changed[1] != Some(now) {
+                    *changed = [changed[1], Some(now)];
+                }
+                let changes_now = changed[1] == Some(now);
+                let mut missing = [None; 2];
+                if (*clock, next_clock) == (Level::Low, Level::High) {
+                    *stored = earlier();
+                    *edge = Some(now);
+                    let last = if changes_now { changed[0] } else { changed[1] };
+                    let since = last.map(|last| now - last);
+                    missing[0] = since.and_then(|since| setup.checked_sub(since));
+                } else if next_clock == Level::Unknown || *clock == Level::Unknown {
+                    // There may be an edge now, or there may have been one since the last look.
+                    let edges = next_clock != Level::Low;
+                    if edges && (earlier() != *stored || next_data != *stored) {
+                        *stored = Level::Unknown;
                     }
                 }
-                let rises = *clock != Level::High && next_clock != Level::Low;
-                if rises && next_clock != *clock {
-                    // From low to high for sure, or perhaps, if one of the two is unknown.
-                    if (*clock, next_clock) == (Level::Low, Level::High) {
-                        *stored = *data;
-                        *edge = Some(now);
-                        let since = changed.map(|changed| now - changed);
-                        if let Some(since) = since.filter(|since| since < setup) {
-                            missing = Some((Check::Setup, *setup - since));
-                        }
-                    } else if *stored != *data {
-                        *stored = Level::Unknown;
+                if let Some(last) = edge.filter(|_| changes_now) {
+                    missing[1] = hold.checked_sub(now - last);
+                    if missing[1].is_some() {
+                        // Once for each edge.
+                        *edge = None;
                     }
                 }
                 (*clock, *data) = (next_clock, next_data);
                 if reset == Level::High {
                     *stored = Level::Low;
                     // What the data do during a reset does not matter.
-                    (missing, *edge) = (None, None);
+                    (missing, *edge) = ([None; 2], None);
                 } else if reset == Level::Unknown && *stored != Level::Low {
                     *stored = Level::Unknown;
                 }
-                if let Some((check, ticks)) = missing {
+                for (at, check) in [Check::Setup, Check::Hold].into_iter().enumerate() {
+                    let Some(short) = missing[at].filter(|short| *short > 0) else {
+                        continue;
+                    };
                     *stored = Level::Unknown;
-                    self.violations.push(Violation {
-                        part: part.name.clone(),
-                        check,
-                        time: time(now),
-                        missing: time(ticks),
-                    });
+                    let short = time(short);
+                    let place = *seen[at].get_or_insert(self.violations.len());
+                    if let Some(entry) = self.violations.get_mut(place) {
+                        entry.count += 1;
+                        entry.missing = entry.missing.max(short);
+                    } else {
+                        self.violations.push(Violation {
+                            part: part.name.clone(),
+                            check,
+                            first: time(now),
+                            count: 1,
+                            missing: short,
+                        });
+                    }
                 }
                 *stored
             }
@@ -572,5 +715,38 @@ mod tests {
         let (values, starts) = grouped(4, &[(2, 7), (0, 5), (2, 6), (3, 1)]);
         assert_eq!((values, starts), (vec![5, 7, 6, 1], vec![0, 1, 1, 3, 4]));
         assert_eq!(Wait::NONE.to(Level::High), 0);
+    }
+
+    /// A clock that never gets through a slow gate, and breaks the setup time of a flip-flop at
+    /// every edge, does not fill the memory.
+    #[test]
+    fn long_runs_need_no_more_memory() {
+        let ns = |x: f64| Time::from_base(x * 1e-9);
+        let mut logic = Logic::new();
+        let [clock, slow, data, out] = ["clock", "slow", "data", "out"].map(|n| logic.net(n));
+        logic.clock("c", clock, ns(10.), ns(5.), ns(5.)).unwrap();
+        logic.clock("d", data, ns(20.), ns(10.), ns(4.)).unwrap();
+        let delay = crate::Delay::both(ns(1e7));
+        logic
+            .gate("slow", crate::Gate::Buffer, &[clock], slow, delay)
+            .unwrap();
+        let part = crate::FlipFlop {
+            clock,
+            data,
+            reset: None,
+            output: out,
+            delay: crate::Delay::NONE,
+            setup: ns(2.),
+            hold: ns(0.),
+        };
+        logic.flip_flop("ff", part).unwrap();
+        let mut run = Simulation::watching(logic, &[out]);
+        run.advance(ns(1e6)).unwrap();
+        let held: usize = run.events.values().map(Vec::len).sum();
+        assert_eq!(held, run.queued);
+        assert!(held < 3000, "{held}");
+        assert!(run.waves.iter().all(|wave| wave.len() < 3));
+        let [found] = run.violations() else { panic!() };
+        assert_eq!((found.count, found.first), (100_000, ns(5.)));
     }
 }

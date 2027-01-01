@@ -17,15 +17,18 @@ pub enum LogicError {
     Time(String),
     /// A part drives a net that takes its levels from outside.
     Driven(String),
-    /// These nets go on changing without time going on. A loop of parts without delay does that.
+    /// These go on without time going on. A loop of parts without delay does that, and a block that
+    /// always wants to be called again at once.
     Loop {
         /// The instant.
         time: Time,
-        /// Nets that still change, in alphabetic order.
-        nets: Vec<String>,
+        /// Nets that still change and blocks that are still called, in alphabetic order.
+        names: Vec<String>,
     },
     /// This time lies before the present one of the simulation.
     Past(Time),
+    /// A run cannot go to this time. It is negative, not a number, or longer than an hour.
+    Until(Time),
     /// A block set an output that it does not have.
     Output(String),
 }
@@ -39,13 +42,14 @@ impl fmt::Display for LogicError {
                 "'{part}' has a time that is negative, out of order, too long, or below 1 fs"
             ),
             Self::Driven(net) => write!(f, "net '{net}' is not an input of the circuit"),
-            Self::Loop { time, nets } => write!(
+            Self::Loop { time, names } => write!(
                 f,
-                "these nets never settle at {:e} s, give a part of their loop a delay: {}",
+                "this never settles at {:e} s, give a part of the loop a delay: {}",
                 time.into_base(),
-                nets.join(", ")
+                names.join(", ")
             ),
             Self::Past(time) => write!(f, "{:e} s has passed", time.into_base()),
+            Self::Until(time) => write!(f, "cannot run to {:e} s", time.into_base()),
             Self::Output(part) => write!(f, "'{part}' set an output that it does not have"),
         }
     }

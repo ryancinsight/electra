@@ -7,6 +7,9 @@ use aequitas::systems::si::quantities::Time;
 use std::collections::HashMap;
 
 /// Net of a [`Logic`].
+///
+/// It belongs to the circuit that gave it. In another one it means another net, or ends the program
+/// with a panic if there are fewer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Net(pub(crate) usize);
 
@@ -20,7 +23,8 @@ pub struct Delay {
     /// To a low output.
     pub fall: Time,
     /// Whether the output also follows pulses that are shorter than the delay, as a cable does. A
-    /// gate swallows them.
+    /// gate swallows them. With unequal times for the two edges, a pulse that the delay would turn
+    /// around is lost here too.
     pub transport: bool,
 }
 
@@ -65,8 +69,10 @@ impl Delay {
 
 /// Flip-flop that takes its data at the rising edge of the clock.
 ///
-/// If the data change at the very instant of the edge, the level before counts. A change within the
-/// setup time before the edge or the hold time after it is a [`Violation`](crate::Violation) and
+/// It looks at its inputs when everything without delay has settled, so pulses of no length do not
+/// act. If the data change at the very instant of the edge, the level before that instant counts,
+/// however many parts without delay the clock or the data pass. A change within the setup time before
+/// the edge, at the edge, or within the hold time after it is a [`Violation`](crate::Violation) and
 /// makes the output unknown until the next good edge.
 #[derive(Clone, Copy, Debug)]
 pub struct FlipFlop {
@@ -87,6 +93,8 @@ pub struct FlipFlop {
 }
 
 /// Latch that follows its data while the enable input is high, and holds them while it is low.
+///
+/// It holds the level from before the instant at which the enable input falls.
 #[derive(Clone, Copy, Debug)]
 pub struct Latch {
     /// Enable input.
@@ -131,12 +139,15 @@ pub(crate) enum Kind {
         clock: Level,
         data: Level,
         stored: Level,
-        /// Last change of the data, and last edge of the clock.
-        changed: Option<Ticks>,
+        /// Instants of the last two changes of the data, and last edge of the clock.
+        changed: [Option<Ticks>; 2],
         edge: Option<Ticks>,
+        /// Places of its violations of each kind.
+        seen: [Option<usize>; 2],
     },
     Latch {
         stored: Level,
+        enable: Level,
     },
     /// Steps at their times, from the one at `next` on, again after each period.
     Source {
@@ -281,8 +292,9 @@ impl Logic {
             clock: Level::Unknown,
             data: Level::Unknown,
             stored: Level::Unknown,
-            changed: None,
+            changed: [None; 2],
             edge: None,
+            seen: [None; 2],
         };
         let inputs: Vec<Net> = [part.clock, part.data]
             .into_iter()
@@ -301,6 +313,7 @@ impl Logic {
         let wait = Self::wait(name, part.delay)?;
         let kind = Kind::Latch {
             stored: Level::Unknown,
+            enable: Level::Unknown,
         };
         self.part(name, kind, &[part.enable, part.data], &[part.output], wait);
         Ok(())

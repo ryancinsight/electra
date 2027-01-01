@@ -23,8 +23,14 @@ pub(crate) fn nearest(time: Time) -> Option<Ticks> {
     (whole >= 0.).then_some(whole as Ticks)
 }
 
+/// Time of a tick. It leads back to this tick, or after some seconds, where the numbers are
+/// further apart than the ticks, to one that is not earlier.
 pub(crate) fn time(ticks: Ticks) -> Time {
-    Time::from_base(ticks as f64 / RATE)
+    let mut seconds = ticks as f64 / RATE;
+    while nearest(Time::from_base(seconds)).is_some_and(|back| back < ticks) {
+        seconds = seconds.next_up();
+    }
+    Time::from_base(seconds)
 }
 
 #[cfg(test)]
@@ -46,5 +52,11 @@ mod tests {
             assert_eq!(ticks(Time::from_base(seconds)), expected, "{seconds}");
         }
         assert_eq!(time(101_000_000), Time::from_base(101e-9));
+        let mut at: Ticks = 1;
+        while at < 1 << 61 {
+            let back = ticks(time(at)).unwrap();
+            assert!(back >= at && back - at <= at >> 51, "{at} {back}");
+            at += at / 1000 + 333;
+        }
     }
 }
