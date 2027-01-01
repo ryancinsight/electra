@@ -4,6 +4,7 @@ use super::{
     parameters::{Operand, ParamInit, identifier, parse_param_assignments},
     source::{Deck, Loc},
 };
+use crate::coupling::{Coupling, active};
 use crate::names::Folded;
 use crate::netlist::{
     FileError,
@@ -204,16 +205,91 @@ impl<'a> Template<'a> {
             });
         }
         // Validate every model, including definitions without an instance.
+        let mut inductor_ids: HashMap<Folded<'a>, usize> = HashMap::new();
         for card in &template.cards {
-            if let Operation::Coupling { inductors, .. } = &card.op {
-                let local = |name: &&&str| {
-                    matches!(name.as_bytes()[0], b'L' | b'l') && names.contains(&Folded(name))
+            if matches!(card.op, Operation::Device { .. })
+                && matches!(card.name.as_bytes()[0], b'L' | b'l')
+            {
+                let next = inductor_ids.len();
+                inductor_ids.insert(Folded(card.name), next);
+            }
+        }
+        let mut seen_pairs: HashSet<[usize; 2]> = HashSet::new();
+        let mut const_couplings: Vec<(Coupling, Loc, &'a str)> = Vec::new();
+        let mut param_edges: Vec<[usize; 2]> = Vec::new();
+
+        for card in &template.cards {
+            if let Operation::Coupling { inductors, factor } = &card.op {
+                for &other in inductors {
+                    if !inductor_ids.contains_key(&Folded(other)) {
+                        return Err(deck.error(
+                            card.at,
+                            format!(
+                                "{} / {}: {other} must name a local inductor to couple",
+                                block.name, card.name
+                            ),
+                        ));
+                    }
+                }
+                let const_factor = match factor {
+                    Operand::Constant(v) => {
+                        if !v.value.is_finite() || v.value.abs() > 1.0 {
+                            return Err(deck.error(
+                                card.at,
+                                format!(
+                                    "{} / {}: a coupling factor must lie from -1 to 1",
+                                    block.name, card.name
+                                ),
+                            ));
+                        }
+                        Some(v.value)
+                    }
+                    Operand::Expr(_) | Operand::Parameter(_) => None,
                 };
-                if let Some(other) = inductors.iter().find(|name| !local(name)) {
+                let mut card_const: Vec<Coupling> = Vec::new();
+                for (at, &first) in inductors.iter().enumerate() {
+                    for &second in &inductors[at + 1..] {
+                        if first.eq_ignore_ascii_case(second) {
+                            return Err(deck.error(
+                                card.at,
+                                format!(
+                                    "{} / {}: {first} cannot couple to itself",
+                                    block.name, card.name
+                                ),
+                            ));
+                        }
+                        let mut pair =
+                            [inductor_ids[&Folded(first)], inductor_ids[&Folded(second)]];
+                        pair.sort_unstable();
+                        if !seen_pairs.insert(pair) {
+                            return Err(deck.error(
+                                card.at,
+                                format!(
+                                    "{} / {}: {first} and {second} are already coupled",
+                                    block.name, card.name
+                                ),
+                            ));
+                        }
+                        if let Some(k) = const_factor {
+                            let c = Coupling {
+                                card: card.name.into(),
+                                parts: pair,
+                                factor: k,
+                            };
+                            card_const.push(c.clone());
+                            const_couplings.push((c, card.at, card.name));
+                        } else {
+                            param_edges.push(pair);
+                        }
+                    }
+                }
+                // A single constant K card over 3+ inductors defines a complete clique principal
+                // submatrix, so its passivity is determined regardless of other parameterized edges.
+                if card_const.len() >= 3 && active(&card_const).is_some() {
                     return Err(deck.error(
                         card.at,
                         format!(
-                            "{} / {}: {other} must name a local inductor to couple",
+                            "{} / {}: the coupling factors of these inductors would let them give energy without end",
                             block.name, card.name
                         ),
                     ));
@@ -233,6 +309,45 @@ impl<'a> Template<'a> {
                     format!(
                         "{} / {}: controlling branch {sense} must name a local voltage source (V, E or H) or an inductor",
                         block.name, card.name
+                    ),
+                ));
+            }
+        }
+        // Check passivity on every connected component whose coupling edges are all constants.
+        if !const_couplings.is_empty() {
+            let n = inductor_ids.len();
+            let mut parent: Vec<usize> = (0..n).collect();
+            let find = |parent: &mut [usize], mut x: usize| {
+                while parent[x] != x {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                x
+            };
+            for &[a, b] in &seen_pairs {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
+            let mut param_roots: HashSet<usize> = HashSet::new();
+            for &[a, _] in &param_edges {
+                param_roots.insert(find(&mut parent, a));
+            }
+            let fully_const: Vec<Coupling> = const_couplings
+                .iter()
+                .filter(|(c, _, _)| !param_roots.contains(&find(&mut parent, c.parts[0])))
+                .map(|(c, _, _)| c.clone())
+                .collect();
+            if let Some(first) = active(&fully_const) {
+                let (_, at, cname) = const_couplings
+                    .iter()
+                    .rev()
+                    .find(|(c, _, _)| c.parts.contains(&first))
+                    .expect("an active constant coupling exists");
+                return Err(deck.error(
+                    *at,
+                    format!(
+                        "{} / {cname}: the coupling factors of these inductors would let them give energy without end",
+                        block.name
                     ),
                 ));
             }

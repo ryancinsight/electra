@@ -129,10 +129,35 @@ struct Link {
     store: usize,
     /// Inductance in henry between the two.
     henries: f64,
-    /// Entry of the inverse of the inductances.
-    inverse: f64,
+    /// Dimensionless entry `(K^{-1})_{i,j}` of the inverted coupling matrix.
+    factor: f64,
+    /// Square roots `[sqrt(L_i), sqrt(L_j)]` of this and the coupled winding.
+    roots: [f64; 2],
     /// Law that adds the current from the voltage of the other inductor.
     law: Option<usize>,
+}
+
+impl Link {
+    /// Companion conductance `(K^{-1})_{i,j} / (rate * sqrt(L_i) * sqrt(L_j))`, pairing `rate`
+    /// with the winding roots before dividing to avoid premature `f64::MAX` overflow on small `L`.
+    fn conductance(&self, rate: f64) -> f64 {
+        let [ri, rj] = self.roots;
+        let scaled = (self.factor / (rate * ri)) / rj;
+        if scaled.is_finite() {
+            return scaled;
+        }
+        ((self.factor / ri) / rate) / rj
+    }
+
+    /// Flux-to-current share `(K^{-1})_{i,j} * flux_j / (sqrt(L_i) * sqrt(L_j))`.
+    fn through_share(&self, flux: f64) -> f64 {
+        let [ri, rj] = self.roots;
+        let scaled = (flux / rj) * self.factor / ri;
+        if scaled.is_finite() {
+            return scaled;
+        }
+        (flux * self.factor / ri) / rj
+    }
 }
 
 impl Store {
@@ -141,7 +166,7 @@ impl Store {
         ElectricConductance::from_base(match self.size {
             Size::Capacitor(c) => rate * c.into_base(),
             Size::Inductor(l) => match self.links.iter().find(|link| link.law.is_none()) {
-                Some(own) => own.inverse / rate,
+                Some(own) => own.conductance(rate),
                 None => (rate * l.into_base()).recip(),
             },
         })
@@ -151,7 +176,11 @@ impl Store {
         ElectricCurrent::from_base(match self.size {
             Size::Capacitor(_) => -past(k),
             Size::Inductor(l) if self.links.is_empty() => past(k) / (rate * l.into_base()),
-            Size::Inductor(_) => self.linked(past) / rate,
+            Size::Inductor(_) => self
+                .links
+                .iter()
+                .map(|link| past(link.store) * link.conductance(rate))
+                .sum(),
         })
     }
     /// Sum over the coupled inductors by the inverse of the inductances.
@@ -159,7 +188,7 @@ impl Store {
         let shares = self
             .links
             .iter()
-            .map(|link| link.inverse * flux(link.store));
+            .map(|link| link.through_share(flux(link.store)));
         shares.sum()
     }
     /// Current of inductor `k` with inductance `l` for the flux of each store.
@@ -257,11 +286,24 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
         for (row, &own) in places.iter().enumerate() {
             let [positive, negative] = stores[own].nodes;
             for (column, &other) in places.iter().enumerate() {
-                let inverse = group.inverse[row][column];
+                let link = Link {
+                    store: other,
+                    henries: group.henries[row][column],
+                    factor: group.inverse_factors[row][column],
+                    roots: [group.roots[row], group.roots[column]],
+                    law: None,
+                };
+                let g = link.conductance(rate);
+                if !g.is_finite() {
+                    return Err(MnaError::Backend(
+                        "coupled inductor companion conductance is not finite",
+                    )
+                    .into());
+                }
                 let law = (own != other).then(|| {
                     circuit.controlled.push(Controlled::Transconductance(
                         stores[other].nodes,
-                        ElectricConductance::from_base(inverse / rate),
+                        ElectricConductance::from_base(g),
                     ));
                     circuit.parts.push(Part {
                         positive,
@@ -272,15 +314,17 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
                     circuit.part_names.push("", "");
                     circuit.controlled.len() - 1
                 });
-                stores[own].links.push(Link {
-                    store: other,
-                    henries: group.henries[row][column],
-                    inverse,
-                    law,
-                });
+                stores[own].links.push(Link { law, ..link });
             }
             let own = &stores[own];
-            circuit.branches[own.branch].conductance = own.conductance(rate);
+            let g_own = own.conductance(rate);
+            if !g_own.into_base().is_finite() {
+                return Err(MnaError::Backend(
+                    "coupled inductor companion conductance is not finite",
+                )
+                .into());
+            }
+            circuit.branches[own.branch].conductance = g_own;
         }
         circuit.constraints = crate::constraints::Constraints::General;
     }
@@ -572,17 +616,37 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         if let Some((circuit, _)) = &mut session.values {
             for (k, store) in self.stores.iter().enumerate() {
                 if changed {
-                    circuit.branches[store.branch].conductance = store.conductance(rate);
+                    let g_own = store.conductance(rate);
+                    if !g_own.into_base().is_finite() {
+                        return Err(MnaError::Backend(
+                            "coupled inductor companion conductance is not finite",
+                        )
+                        .into());
+                    }
+                    circuit.branches[store.branch].conductance = g_own;
                     for link in &store.links {
                         if let Some(law) = link.law {
+                            let g = link.conductance(rate);
+                            if !g.is_finite() {
+                                return Err(MnaError::Backend(
+                                    "coupled inductor companion conductance is not finite",
+                                )
+                                .into());
+                            }
                             circuit.controlled[law] = Controlled::Transconductance(
                                 self.stores[link.store].nodes,
-                                ElectricConductance::from_base(link.inverse / rate),
+                                ElectricConductance::from_base(g),
                             );
                         }
                     }
                 }
                 let amperes = store.current(k, rate, past);
+                if !amperes.into_base().is_finite() {
+                    return Err(MnaError::Backend(
+                        "coupled inductor history current is not finite",
+                    )
+                    .into());
+                }
                 size += amperes.into_base().abs();
                 circuit.parts[store.source].element = Element::Current { amperes };
             }

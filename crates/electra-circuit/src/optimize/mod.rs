@@ -291,10 +291,19 @@ pub fn adjoint_ac_sensitivities(
                     let i_l = sol[small_signal.nodes + br];
                     let lam_br = lambda[small_signal.nodes + br];
                     // Mutual inductances follow the square root of this inductance.
-                    let shared = circuit.shared(idx).filter_map(|(other, slope)| {
-                        let at = small_signal.nodes + small_signal.branches[other]?;
-                        Some((lam_br * sol[at] + lambda[at] * i_l) * slope)
-                    });
+                    let shared =
+                        circuit
+                            .shared(idx)
+                            .filter_map(|(other, numerator, denominator)| {
+                                let at = small_signal.nodes + small_signal.branches[other]?;
+                                let pair = lam_br * sol[at] + lambda[at] * i_l;
+                                let term = (pair * numerator) / denominator;
+                                if term.re.is_finite() && term.im.is_finite() {
+                                    Some(term)
+                                } else {
+                                    Some(pair * (numerator / denominator))
+                                }
+                            });
                     Complex64::new(0.0, omega) * shared.fold(lam_br * i_l, |sum, x| sum + x)
                 } else {
                     continue;
