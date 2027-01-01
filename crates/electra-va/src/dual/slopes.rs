@@ -34,14 +34,28 @@ fn scale(mut v: f64, mut e: i32) -> f64 {
 /// proportional inputs cancel even when x/y is not representable.
 #[inline]
 pub(crate) fn quotient(x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    determinant(x, y, dx, dy, 1.)
+}
+
+/// Divide the cross product by y² times a dimensionless norm in [1,2].
+/// For atan2 the larger coordinate is y. Swapping axes negates the result.
+fn determinant(x: f64, y: f64, dx: f64, dy: f64, norm: f64) -> f64 {
+    if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() || y == 0. {
+        return f64::NAN;
+    }
     if dy == 0. || x == 0. {
-        return dx / y;
+        let d = dx / y;
+        return if d.is_finite() {
+            d / norm
+        } else {
+            (dx / norm) / y
+        };
     }
     let (a, i) = split(x);
     let (b, j) = split(y);
     let (d, l) = split(dy);
     if dx == 0. {
-        return scale(-(a * d) / (b * b), i + l - 2 * j);
+        return scale((-(a * d) / b) / (b * norm), i + l - 2 * j);
     }
     let (c, k) = split(dx);
     let top = (j + k).max(i + l);
@@ -49,7 +63,7 @@ pub(crate) fn quotient(x: f64, y: f64, dx: f64, dy: f64) -> f64 {
     let d = scale(d, i + l - top);
     let prod = a * d;
     let det = b.mul_add(c, -prod) - a.mul_add(d, -prod);
-    scale(det / (b * b), top - 2 * j)
+    scale((det / b) / (b * norm), top - 2 * j)
 }
 
 /// Hold two factors of the slope until the directional seed is known.
@@ -106,25 +120,20 @@ pub(crate) fn log10(x: f64, dx: f64) -> f64 {
     }
 }
 
-/// atan2(y,x) is homogeneous of degree zero. Normalize both coordinates by
-/// their largest magnitude before computing the cross product. The squared
+/// atan2(y,x) is homogeneous of degree zero. Normalize only the denominator.
+/// Retain both original coordinates for the compensated cross product. The squared
 /// length then lies in [1,2], even if hypot itself would overflow.
 #[inline]
 pub(crate) fn angle(y: f64, x: f64) -> impl Fn(f64, f64) -> f64 {
-    let scale = y.abs().max(x.abs());
-    let (u, v) = (y / scale, x / scale);
-    let norm = u * u + v * v;
+    let swap = y.abs() > x.abs();
+    let (small, large) = if swap { (x, y) } else { (y, x) };
+    let ratio = small / large;
+    let norm = 1. + ratio * ratio;
     move |dy, dx| {
-        let cross = v * dy - u * dx;
-        if cross.is_finite() {
-            let reduced = cross / scale;
-            if reduced.is_finite() {
-                reduced / norm
-            } else {
-                (cross / norm) / scale
-            }
+        if swap {
+            -determinant(x, y, dx, dy, norm)
         } else {
-            ((v * dy) / norm - (u * dx) / norm) / scale
+            determinant(y, x, dy, dx, norm)
         }
     }
 }

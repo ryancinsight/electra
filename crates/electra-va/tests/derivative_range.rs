@@ -221,3 +221,33 @@ fn invalid_seed_is_not_a_constant() {
         assert!(x.checked_hypot(D::ZERO).is_none());
     }
 }
+
+#[test]
+fn angle_of_proportional_signals_is_constant() {
+    let x = 2f64.powi(-60);
+    check("atan2(V(a,b),49.0*V(a,b))", x, (1f64.atan2(49.), 0.));
+    for k in 2..=512 {
+        let u = D::var(x, 0);
+        assert_eq!(u.checked_atan2(u * f64::from(k)).unwrap().d, [0.]);
+        assert_eq!((u * f64::from(k)).checked_atan2(u).unwrap().d, [0.]);
+    }
+}
+#[test]
+fn smallest_angular_seed() {
+    let x = 2f64.powi(-1019);
+    let seed = f64::from_bits(1);
+    let a = D::constant(x)
+        .checked_atan2(D {
+            v: 2. * x,
+            d: [seed],
+        })
+        .unwrap();
+    assert_eq!(a.d, [-(seed / x) / 5.]);
+}
+#[test]
+fn invalid_ratio() {
+    for seed in [f64::NAN, f64::INFINITY] {
+        let x = D { v: 1., d: [seed] };
+        assert!((x / x).checked().is_none());
+    }
+}

@@ -241,7 +241,7 @@ pub enum Op {
     VtAt(ValueId),
     /// `$mfactor` instance multiplicity factor (default `1.0`).
     Mfactor,
-    /// `$abstime` simulation time (default `0.0`).
+    /// `$abstime` simulation time. Instantiation rejects clock-dependent code.
     Abstime,
     /// True only during scalar `noise_sources` evaluation; false during `load`/`stored`.
     IsNoiseEval,
