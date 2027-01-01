@@ -33,8 +33,11 @@ impl Lowerer<'_> {
                 } else {
                     let lr = self.ensure_real(la.val, span)?;
                     let rr = self.ensure_real(ra.val, span)?;
-                    let l_zero = self.is_const_zero(lr);
-                    let r_zero = self.is_const_zero(rr);
+                    // Preserve signed arithmetic zeros (observable through atan2).
+                    let l_zero =
+                        (la.ddt.is_some() || !la.noise.is_empty()) && self.is_const_zero(lr);
+                    let r_zero =
+                        (ra.ddt.is_some() || !ra.noise.is_empty()) && self.is_const_zero(rr);
                     if l_zero && r_zero {
                         lr
                     } else if op == BinaryOp::Add && l_zero {

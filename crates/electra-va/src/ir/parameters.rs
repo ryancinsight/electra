@@ -17,7 +17,9 @@ pub enum ParamBoundVal {
     NegInf,
     /// Positive infinity `+inf`.
     PosInf,
-    /// Finite numeric bound.
+    /// Exact integer endpoint.
+    Integer(i64),
+    /// Finite real bound.
     Finite(f64),
 }
 
@@ -51,6 +53,10 @@ pub struct VaParamDecl {
     pub ty: ParamType,
     /// True when declared via `localparam` (cannot be overridden by callers).
     pub is_local: bool,
+    /// Original default and bounds for replay when earlier parameters change.
+    pub default_expr: crate::ast::Expr,
+    /// Range expressions in declaration order, before constant evaluation.
+    pub bound_exprs: Vec<crate::ast::RangeBound>,
     /// Evaluated default value.
     pub default: ParamValue,
     /// Range constraints (`from` / `exclude`) checked on defaults and overrides.

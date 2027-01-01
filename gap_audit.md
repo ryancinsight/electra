@@ -1,5 +1,11 @@
 # Electra qualification · 2027-01-01
 
+## Parameter evaluation and #559 review
+
+Five [public tests](crates/electra-va/tests/parameter_expressions.rs) failed on 58e7ffb. At 2815236 the same cases and three additional tests cover signed wrapping arithmetic, adjacent floating-point bounds, aliases, signed zero, short circuits and dependent overrides. The independent probes use 2, 16 and 17 terminals. See the [contract](docs/verilog-a-evaluation.md#7-parameter-expressions).
+
+Review of #559 (027499e, identical merge tree at 83fdeb8) found that an escaped quote could end a continued string, a final comment could lose a newline and a generated flicker name could hide a white source. A clamped exponential also lost both the extension and directional derivative at a threshold of −800. All six new failing cases now pass. Independent release medians for 8k, 16k, 32k and 64k blank lines before a macro argument list fell from 11, 39, 152 and 625 ms to 0.061, 0.112, 0.215 and 0.435 ms at 1126d3d. The scanner consumes each physical byte once. The integrated VA and Circuit release suite at e7b373c passes 1,136 tests without skips. Registry verification remains separate under #538.
+
 ## Verilog-A evaluation
 
 Against `fc6b14e`, nine of eleven initial derivative cases and eight of nine safety tests failed. Independent review also exposed cancellation at proportional signals, nonfinite derivative seeds, gain masking and overflowing noise integrals. The [directional oracle](scripts/verify-va-directions.py) compares exact rational results from binary64 inputs. At `dc4a21f`, 12,737 representable quotient and 17,620 angle derivatives differ by at most two and three ulps respectively. These are observed maxima. Exact cancellation and finite representable results are checked separately.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Verilog-A 0.1.0 candidate evaluates integer subexpressions before real assignment and recomputes dependent defaults and ranges after overrides (#557). Duplicate aliases and out-of-range conversions are errors. When constructing unpublished IR directly, retain the default and range expressions and handle `ParamBoundVal::Integer`.
+
+- Circuit preserves explicit plugin noise names when a generated flicker name would collide. Verilog-A preserves directive line counts and continued escapes, scans multiline calls in linear time and retains representable slopes above a negative exponential clamp (#556, #559).
 - Verilog-A 0.1.0 candidate reuses bounded interpreter storage, corrects directional derivatives and clears failed outputs. Instantiation diagnoses clock-dependent `$abstime` until solver time is available. Exhaustive matches on the unpublished IR must handle `Op::ScaleNoise`.
 
 - Verilog-A now diagnoses empty or malformed token streams, ambiguous declarations, unsupported attributes and real literals outside the binary64 range (#524, #525). Scale suffixes round once. Unary operators bind before power and chained powers associate left to right. To preserve the previous grouping, write `-(a ** b)` or `a ** (b ** c)` explicitly. The compact-model parser accepts up to 64 nested statements and operators combined.
