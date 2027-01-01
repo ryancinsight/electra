@@ -44,7 +44,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const ROOM_K: f64 = 300.15;
-const CELSIUS_OFFSET: f64 = 273.15;
 /// Deepest nesting of files and of subcircuits.
 const MAX_DEPTH: usize = 32;
 /// Most parts and instances of a flat deck.
@@ -364,18 +363,17 @@ pub(super) struct OptionUpdates {
 /// Temperatures and tolerances that `.options` and `.temp` set.
 struct Settings {
     solver: NewtonOptions,
-    /// Temperature of the circuit and reference of the models in °C.
-    celsius: [Option<f64>; 2],
+    /// Temperature of the circuit and reference of the models in kelvin.
+    temperatures: [Option<ThermodynamicTemperature>; 2],
 }
 
 impl Settings {
     fn temperature(&mut self, at: usize, celsius: f64) -> Result<(), String> {
-        if !(celsius.is_finite() && celsius > -CELSIUS_OFFSET) {
-            return Err("a temperature must be above -273.15 C".into());
-        }
-        if self.celsius[at].replace(celsius).is_some() {
+        let temperature = super::temperature::absolute(celsius)?;
+        if self.temperatures[at].is_some() {
             return Err("the temperature is given twice".into());
         }
+        self.temperatures[at] = Some(temperature);
         Ok(())
     }
 
@@ -423,17 +421,11 @@ impl Settings {
             }
             match name.as_str() {
                 "temp" => {
-                    if !(value.is_finite() && value > -CELSIUS_OFFSET) {
-                        return Err("a temperature must be above -273.15 C".into());
-                    }
                     if out.temp_celsius.replace(value).is_some() {
                         return Err("the temperature is given twice".into());
                     }
                 }
                 "tnom" => {
-                    if !(value.is_finite() && value > -CELSIUS_OFFSET) {
-                        return Err("a temperature must be above -273.15 C".into());
-                    }
                     if out.tnom_celsius.replace(value).is_some() {
                         return Err("the temperature is given twice".into());
                     }
@@ -1680,7 +1672,16 @@ impl NonlinearDeck {
     }
 
     pub(super) fn parse_option_updates(&self, rest: &str) -> Result<OptionUpdates, String> {
-        Settings::parse_updates(rest, &self.parameters)
+        let updates = Settings::parse_updates(rest, &self.parameters)?;
+        // A control command can finish without rebuilding the deck. Validate
+        // both overrides before allowing it to invalidate the cached deck.
+        for reading in [updates.temp_celsius, updates.tnom_celsius]
+            .into_iter()
+            .flatten()
+        {
+            super::temperature::absolute(reading)?;
+        }
+        Ok(updates)
     }
 
     pub(super) fn run_dc_card(
@@ -1812,7 +1813,7 @@ impl NonlinearDeck {
         let params = &scope.params;
         let mut settings = Settings {
             solver: NewtonOptions::default(),
-            celsius: [None; 2],
+            temperatures: [None; 2],
         };
         let [
             mut dc,
@@ -1989,20 +1990,22 @@ impl NonlinearDeck {
             ports.push(port);
         }
 
-        if let Some(celsius) = overrides.celsius {
-            settings.celsius[0] = None;
-            let set = settings.temperature(0, celsius);
-            set.map_err(|message| ParseError::new(1, message))?;
+        for (slot, reading) in settings
+            .temperatures
+            .iter_mut()
+            .zip([overrides.celsius, overrides.tnom_celsius])
+        {
+            if let Some(celsius) = reading {
+                *slot = Some(
+                    super::temperature::absolute(celsius)
+                        .map_err(|message| ParseError::new(1, message))?,
+                );
+            }
         }
-        if let Some(tnom) = overrides.tnom_celsius {
-            settings.celsius[1] = None;
-            let set = settings.temperature(1, tnom);
-            set.map_err(|message| ParseError::new(1, message))?;
-        }
-        let [celsius, reference] = settings.celsius;
-        let kelvin = |celsius: Option<f64>| celsius.map_or(ROOM_K, |c| c + CELSIUS_OFFSET);
-        let kelvin = [kelvin(celsius), kelvin(reference)];
-        let temperature = ThermodynamicTemperature::from_base(kelvin[0]);
+        let temperatures = settings
+            .temperatures
+            .map(|t| t.unwrap_or(ThermodynamicTemperature::from_base(ROOM_K)));
+        let temperature = temperatures[0];
         let noise = noise_req
             .take()
             .map(|Line { origin, text }| {
@@ -2085,7 +2088,7 @@ impl NonlinearDeck {
             uncharged: None,
             parameters: Params::default(),
         };
-        let setting = Setting { kelvin };
+        let setting = Setting { temperatures };
         let mut series = Vec::new();
         for device in std::mem::take(&mut parts.devices) {
             let (origin, name) = (device.origin.clone(), device.name.clone());

@@ -1,9 +1,10 @@
 # Electra release checklist
 
-**Active targets** · AC 0.14.0, Board 0.13.0, Board Field 0.16.0, Circuit 0.18.0, Review 0.3.0, Schematic 0.9.24. Network remains at 0.12.2.
+**Active targets** · AC 0.14.0, Board 0.13.0, Board Field 0.16.0, Circuit 0.18.1, Review 0.3.0, Schematic 0.9.24. Network remains at 0.12.2.
 
 | Minimum | Gate | Evidence |
 | --- | --- | --- |
+| [patch] | Verify #508 through public parser and control scripts | Local tests pass. Hosted gates and released consumer pending. Track debug performance under #509. |
 | [patch] | Reproduce against 884a914 and rerun the same public contracts | [Audit](../gap_audit.md) and regression suites |
 | [minor] | Compare all seven published APIs, classify breaks and expose migrations | [Decision](release-cohort.md) and [changelog](../CHANGELOG.md) |
 | [patch] | Verify integrated tests, independent review, package rebuilds and required GitHub checks | Record exact revisions in [#443](https://github.com/ryancinsight/electra/issues/443) |

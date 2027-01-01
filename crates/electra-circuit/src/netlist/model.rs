@@ -20,7 +20,6 @@ use aequitas::systems::si::constants::VACUUM_PERMITTIVITY;
 use aequitas::systems::si::quantities::Length;
 use std::cell::RefCell;
 
-const CELSIUS_OFFSET: f64 = 273.15;
 /// Relative permittivity of the gate oxide.
 const OXIDE: f64 = 3.9;
 
@@ -175,7 +174,7 @@ pub(super) struct Card {
 /// Conditions that an instance card and the deck give to a model.
 pub(super) struct Setting {
     /// Temperature of the deck and the reference of models that state none, in kelvin.
-    pub kelvin: [f64; 2],
+    pub temperatures: [ThermodynamicTemperature; 2],
 }
 
 /// Temperature, area and number of parts in parallel of an instance.
@@ -200,13 +199,14 @@ impl Setting {
         if !(scale.is_finite() && scale > 0. && parallel > 0.) {
             return Err("area and M must be positive".into());
         }
-        let kelvin = match (get(&["temp"])?, get(&["dtemp"])?) {
+        let temperature = match (get(&["temp"])?, get(&["dtemp"])?) {
             (Some(_), Some(_)) => return Err("give TEMP or DTEMP".into()),
-            (Some(celsius), None) => celsius + CELSIUS_OFFSET,
-            (None, rise) => self.kelvin[0] + rise.unwrap_or(0.),
+            (Some(celsius), None) => super::temperature::absolute(celsius)?,
+            (None, Some(rise)) => super::temperature::shifted(self.temperatures[0], rise)?,
+            (None, None) => self.temperatures[0],
         };
         Ok(Instance {
-            temperature: ThermodynamicTemperature::from_base(kelvin),
+            temperature,
             scale,
             parallel,
         })
@@ -378,8 +378,7 @@ impl Card {
 
     fn reference(&self, setting: &Setting) -> Result<ThermodynamicTemperature, String> {
         let celsius = self.fields.find(&["tnom", "tref"])?;
-        let kelvin = celsius.map_or(setting.kelvin[1], |celsius| celsius + CELSIUS_OFFSET);
-        Ok(ThermodynamicTemperature::from_base(kelvin))
+        celsius.map_or(Ok(setting.temperatures[1]), super::temperature::absolute)
     }
 
     /// Optional flicker (`1/f`) noise parameters `(KF, AF)` when `KF > 0`.

@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "aequitas 0.14.4",
  "athena-core",
