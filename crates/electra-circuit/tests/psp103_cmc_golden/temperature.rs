@@ -106,3 +106,125 @@ fn suite8_temperature_sweep_250k_to_400k() {
         }
     }
 }
+
+/// Regression checks for extreme forward/reverse bulk biases, sub-linear `THEMU`, negative
+/// `THESATB` zero-crossing, `VFB` overflow rejection, `CompactModelPlugin::limit` mismatched
+/// buffer safety, and `M`-multiplier noise scaling.
+#[test]
+fn psp103_extreme_bias_overflow_guard_and_multiplier_scaling() {
+    use electra_circuit::semiconductor::VoltPerKelvin;
+
+    let t_k = 300.15;
+    let room = ThermodynamicTemperature::from_base(t_k);
+
+    // 1. Overflowing V_FB(T) must be rejected cleanly by Psp103::new.
+    let overflow_spec = Psp103Spec {
+        vfb_temp_coeff: VoltPerKelvin::from_base(1e308),
+        ..Psp103Spec::default()
+    };
+    assert!(
+        Psp103::new(&overflow_spec, ThermodynamicTemperature::from_base(400.0)).is_none(),
+        "overflowing vfb must return None"
+    );
+
+    // 2. Extreme bias + sub-linear THEMU + negative THESATB stay finite, preserve Nyquist, and
+    //    match central finite-difference Jacobians across the THESATB zero crossing.
+    let cmc = Psp103CmcParams::new()
+        .with_mue_override(0.5)
+        .with_themu(0.5)
+        .with_etamu(0.5)
+        .with_cs(0.2)
+        .with_xcor(0.2)
+        .with_thesatb(-0.5)
+        .with_thesatg(0.1)
+        .with_flicker_noise(1e24, 1e9, 1e-7, 1.3);
+    let model = Psp103::new_with_cmc(&Psp103Spec::default(), &cmc, room).unwrap();
+
+    for &vbs in &[-20.0, 0.0, 20.0] {
+        for &vgs in &[-50.0, -0.95, 1.2, 20.0] {
+            for &vds in &[-20.0, 0.0, 20.0] {
+                assert!(CompactModel::load(&model, &[vds, vgs, vbs, 0.0]).is_some());
+                assert!(CompactModel::stored(&model, &[vds, vgs, vbs, 0.0]).is_some());
+                let ns = CompactModelPlugin::noise_sources(&model, &[vds, vgs, 0.0, vbs], room);
+                assert!(
+                    ns[0].white_psd_a2_per_hz.is_finite()
+                        && ns[0].white_psd_a2_per_hz >= 0.0
+                        && ns[0].flicker_psd_1hz.is_finite()
+                        && ns[0].flicker_psd_1hz >= 0.0
+                );
+            }
+        }
+    }
+
+    // Nyquist at forward bulk bias V_bs = +2.0 V.
+    let gds0 = model
+        .evaluate([v(1.0), v(0.0), v(2.0)])
+        .output_conductance
+        .into_base();
+    let ns_fb = CompactModelPlugin::noise_sources(&model, &[0.0, 1.0, 0.0, 2.0], room);
+    let nyq = 4.0 * K_B * t_k * gds0;
+    assert!((ns_fb[0].white_psd_a2_per_hz - nyq).abs() <= 1e-12 * nyq.max(1e-300));
+
+    // FD Jacobian at thesatb * V_sb == -1.0 and deep accumulation.
+    for vb in [[0.8, 1.2, -2.0, 0.0], [0.5, -5.0, 0.0, 0.0]] {
+        let load = CompactModel::load(&model, &vb).unwrap();
+        let h = 1e-6;
+        for col in 0..4 {
+            let mut vp = vb;
+            let mut vm = vb;
+            vp[col] += h;
+            vm[col] -= h;
+            let lp = CompactModel::load(&model, &vp).unwrap();
+            let lm = CompactModel::load(&model, &vm).unwrap();
+            let fd = (lp.currents[0] - lm.currents[0]) / (2.0 * h);
+            let an = load.jacobian[0][col];
+            assert!((an - fd).abs() <= 1e-6 * an.abs().max(fd.abs()) + 1e-11);
+        }
+    }
+
+    // CompactModelPlugin::limit with mismatched slice lengths must not panic.
+    let mut short_out = [0.0; 2];
+    CompactModelPlugin::limit(&model, &[1.0, 1.0, 0.0, 0.0], &[0.0; 4], &mut short_out);
+
+    // 3. Parallel multiplier M=4 scales both thermal and McWhorter flicker PSD by ~4x.
+    let make_deck = |m: f64| {
+        format!(
+            "\
+* PSP103 M={m} noise scaling
+.model NPSP PSP103(W=1u L=100n TOX=2.2n VFB=-0.95 NEFF=5e23 BETN=2e-3 MUE=0.45 THEMU=1.5 ETAMU=0.5 CS=0.05 XCOR=0.02 THESAT=0.5 ALP=0.05 VP=0.05 CF=0.02 NFA=8e24 NFB=3e9 NFC=1e-7 EF=1.2)
+Vdd vdd 0 1.2
+Vin in 0 0.9 AC 1
+Rload vdd out 1
+M1 out in 0 0 NPSP M={m}
+.end
+"
+        )
+    };
+    let noise_spec = NoiseSpec {
+        output_positive: "out".into(),
+        output_negative: None,
+        input_source: Some("Vin".into()),
+        temperature: room,
+    };
+    let freqs = [Frequency::from_base(10.0)];
+    let n1 = parse_nonlinear(&make_deck(1.0))
+        .unwrap()
+        .noise_sweep(&noise_spec, &freqs, NewtonOptions::default())
+        .unwrap();
+    let n4 = parse_nonlinear(&make_deck(4.0))
+        .unwrap()
+        .noise_sweep(&noise_spec, &freqs, NewtonOptions::default())
+        .unwrap();
+    let get = |pt: &electra_circuit::nonlinear::NoisePoint, lbl: &str| {
+        pt.contributions
+            .iter()
+            .find(|(l, _)| l.eq_ignore_ascii_case(lbl))
+            .unwrap()
+            .1
+            .into_base()
+    };
+    let th_ratio = get(&n4.points[0], "M1:ch_th") / get(&n1.points[0], "M1:ch_th");
+    let fl_ratio = get(&n4.points[0], "M1:flicker") / get(&n1.points[0], "M1:flicker");
+    assert!((th_ratio - 4.0).abs() < 0.05, "th_ratio={th_ratio}");
+    assert!((fl_ratio - 4.0).abs() < 0.05, "fl_ratio={fl_ratio}");
+}

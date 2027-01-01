@@ -262,53 +262,53 @@ impl<'a> Parser<'a> {
         let mut analog_blocks = Vec::new();
 
         // Port list `(...)` (optional for zero-port testbench modules).
-        if self.eat(&TokenKind::LParen).is_some() && !self.check(&TokenKind::RParen) {
-            loop {
-                let maybe_dir = match self.peek().kind {
-                    TokenKind::Input => Some(PortDirection::Input),
-                    TokenKind::Output => Some(PortDirection::Output),
-                    TokenKind::Inout => Some(PortDirection::Inout),
-                    _ => None,
-                };
-                if let Some(direction) = maybe_dir {
-                    let dspan = self.advance().span;
-                    // ANSI port style: `inout electrical d` or `inout d`.
-                    let (first, fspan) = self.expect_ident("port or discipline")?;
-                    if let TokenKind::Ident(_) = &self.peek().kind {
-                        let (pname, pspan) = self.expect_ident("port name")?;
-                        ports.push(pname.clone());
-                        port_decls.push(PortDecl {
-                            direction,
-                            discipline: Some(first.clone()),
-                            names: vec![pname.clone()],
-                            span: dspan.merge(pspan),
-                        });
-                        nets.push(NetDecl {
-                            discipline: first,
-                            is_ground: false,
-                            names: vec![pname],
-                            span: dspan.merge(pspan),
-                        });
+        if self.eat(&TokenKind::LParen).is_some() {
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    let maybe_dir = match self.peek().kind {
+                        TokenKind::Input => Some(PortDirection::Input),
+                        TokenKind::Output => Some(PortDirection::Output),
+                        TokenKind::Inout => Some(PortDirection::Inout),
+                        _ => None,
+                    };
+                    if let Some(direction) = maybe_dir {
+                        let dspan = self.advance().span;
+                        // ANSI port style: `inout electrical d` or `inout d`.
+                        let (first, fspan) = self.expect_ident("port or discipline")?;
+                        if let TokenKind::Ident(_) = &self.peek().kind {
+                            let (pname, pspan) = self.expect_ident("port name")?;
+                            ports.push(pname.clone());
+                            port_decls.push(PortDecl {
+                                direction,
+                                discipline: Some(first.clone()),
+                                names: vec![pname.clone()],
+                                span: dspan.merge(pspan),
+                            });
+                            nets.push(NetDecl {
+                                discipline: first,
+                                is_ground: false,
+                                names: vec![pname],
+                                span: dspan.merge(pspan),
+                            });
+                        } else {
+                            ports.push(first.clone());
+                            port_decls.push(PortDecl {
+                                direction,
+                                discipline: None,
+                                names: vec![first],
+                                span: dspan.merge(fspan),
+                            });
+                        }
                     } else {
-                        ports.push(first.clone());
-                        port_decls.push(PortDecl {
-                            direction,
-                            discipline: None,
-                            names: vec![first],
-                            span: dspan.merge(fspan),
-                        });
+                        let (pname, _) = self.expect_ident("port name")?;
+                        ports.push(pname);
                     }
-                } else {
-                    let (pname, _) = self.expect_ident("port name")?;
-                    ports.push(pname);
-                }
-                if self.eat(&TokenKind::Comma).is_none() {
-                    break;
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
                 }
             }
             self.expect(&TokenKind::RParen, "`)`")?;
-        } else if self.eat(&TokenKind::RParen).is_some() {
-            // empty `()`
         }
         self.expect(&TokenKind::Semi, "`;`")?;
 
@@ -516,6 +516,62 @@ impl<'a> Parser<'a> {
 
     fn parse_range_bound(&mut self, kind: BoundKind) -> Result<RangeBound> {
         let start = self.peek().span;
+        // For `exclude`, a leading `(` may either open an excluded interval `(a:b)` or parenthesize
+        // a single excluded expression such as `exclude (-1.0)` (also emitted by canonical round-trip).
+        if kind == BoundKind::Exclude && self.check(&TokenKind::LParen) {
+            let saved_pos = self.pos;
+            self.advance();
+            if let Ok(lower) = self.parse_range_endpoint()
+                && self.eat(&TokenKind::Colon).is_some()
+            {
+                let upper = self.parse_range_endpoint()?;
+                let close_tok = self.peek();
+                let upper_inclusive = match close_tok.kind {
+                    TokenKind::RBracket => {
+                        self.advance();
+                        true
+                    }
+                    TokenKind::RParen => {
+                        self.advance();
+                        false
+                    }
+                    _ => {
+                        return Err(self.err(
+                            close_tok.span,
+                            format!(
+                                "expected `)` or `]` closing range bound, found {:?}",
+                                close_tok.kind
+                            ),
+                        ));
+                    }
+                };
+                return Ok(RangeBound {
+                    kind,
+                    lower,
+                    lower_inclusive: false,
+                    upper,
+                    upper_inclusive,
+                    is_single: false,
+                    span: start.merge(close_tok.span),
+                });
+            }
+            // Backtrack and parse as single-value expression `exclude (expr)`.
+            self.pos = saved_pos;
+            let ep = self.parse_range_endpoint()?;
+            let end = match &ep {
+                RangeEndpoint::Finite(e) => e.span,
+                _ => start,
+            };
+            return Ok(RangeBound {
+                kind,
+                lower: ep.clone(),
+                lower_inclusive: true,
+                upper: ep,
+                upper_inclusive: true,
+                is_single: true,
+                span: start.merge(end),
+            });
+        }
         if matches!(self.peek().kind, TokenKind::LParen | TokenKind::LBracket) {
             let lower_inclusive = self.advance().kind == TokenKind::LBracket;
             let lower = self.parse_range_endpoint()?;
@@ -655,69 +711,101 @@ impl<'a> Parser<'a> {
         let mut params: Vec<AnalogFnParam> = Vec::new();
 
         // Optional ANSI-style parameter list: `analog function real foo(input real x, input real y);`
-        if self.eat(&TokenKind::LParen).is_some() && !self.check(&TokenKind::RParen) {
-            loop {
-                let pstart = self.peek().span;
-                let direction = match self.peek().kind {
-                    TokenKind::Input => {
-                        self.advance();
-                        PortDirection::Input
+        if self.eat(&TokenKind::LParen).is_some() {
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    let pstart = self.peek().span;
+                    let direction = match self.peek().kind {
+                        TokenKind::Input => {
+                            self.advance();
+                            PortDirection::Input
+                        }
+                        TokenKind::Output => {
+                            self.advance();
+                            PortDirection::Output
+                        }
+                        TokenKind::Inout => {
+                            self.advance();
+                            PortDirection::Inout
+                        }
+                        _ => PortDirection::Input,
+                    };
+                    let pty = match self.peek().kind {
+                        TokenKind::Real => {
+                            self.advance();
+                            VarType::Real
+                        }
+                        TokenKind::Integer => {
+                            self.advance();
+                            VarType::Integer
+                        }
+                        _ => VarType::Real,
+                    };
+                    let (pname, pspan) = self.expect_ident("function parameter")?;
+                    params.push(AnalogFnParam {
+                        direction,
+                        ty: pty,
+                        name: pname,
+                        span: pstart.merge(pspan),
+                    });
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
                     }
-                    TokenKind::Output => {
-                        self.advance();
-                        PortDirection::Output
-                    }
-                    TokenKind::Inout => {
-                        self.advance();
-                        PortDirection::Inout
-                    }
-                    _ => PortDirection::Input,
-                };
-                let pty = match self.peek().kind {
-                    TokenKind::Real => {
-                        self.advance();
-                        VarType::Real
-                    }
-                    TokenKind::Integer => {
-                        self.advance();
-                        VarType::Integer
-                    }
-                    _ => VarType::Real,
-                };
-                let (pname, pspan) = self.expect_ident("function parameter")?;
-                params.push(AnalogFnParam {
-                    direction,
-                    ty: pty,
-                    name: pname,
-                    span: pstart.merge(pspan),
-                });
-                if self.eat(&TokenKind::Comma).is_none() {
-                    break;
                 }
             }
             self.expect(&TokenKind::RParen, "`)`")?;
-        } else if self.eat(&TokenKind::RParen).is_some() {
-            // empty `()`
         }
         self.expect(&TokenKind::Semi, "`;`")?;
 
-        // Classic Verilog-A header declarations: `input x, y; real x, y; real tmp;`
+        // Classic Verilog-A header declarations: `input real x, y;`, `input x, y; real x, y; real tmp;`
         let mut vars: Vec<VarDecl> = Vec::new();
         loop {
+            let decl_attrs = self.parse_attributes()?;
             match self.peek().kind {
                 TokenKind::Input | TokenKind::Output | TokenKind::Inout => {
-                    let pdecl = self.parse_port_decl()?;
-                    for pname in pdecl.names {
-                        params.push(AnalogFnParam {
-                            direction: pdecl.direction,
-                            ty: VarType::Real,
-                            name: pname,
-                            span: pdecl.span,
-                        });
+                    let dir_tok = self.advance();
+                    let direction = match dir_tok.kind {
+                        TokenKind::Input => PortDirection::Input,
+                        TokenKind::Output => PortDirection::Output,
+                        TokenKind::Inout => PortDirection::Inout,
+                        _ => unreachable!(),
+                    };
+                    let dstart = dir_tok.span;
+                    let explicit_ty = match self.peek().kind {
+                        TokenKind::Real => {
+                            self.advance();
+                            Some(VarType::Real)
+                        }
+                        TokenKind::Integer => {
+                            self.advance();
+                            Some(VarType::Integer)
+                        }
+                        _ => None,
+                    };
+                    let mut pnames = vec![self.expect_ident("function parameter")?.0];
+                    while self.eat(&TokenKind::Comma).is_some() {
+                        pnames.push(self.expect_ident("function parameter")?.0);
+                    }
+                    let dend = self.expect(&TokenKind::Semi, "`;`")?.span;
+                    let pspan = dstart.merge(dend);
+                    for pname in pnames {
+                        if let Some(existing) = params.iter_mut().find(|p| p.name == pname) {
+                            existing.direction = direction;
+                            if let Some(ty) = explicit_ty {
+                                existing.ty = ty;
+                            }
+                        } else {
+                            params.push(AnalogFnParam {
+                                direction,
+                                ty: explicit_ty.unwrap_or(VarType::Real),
+                                name: pname,
+                                span: pspan,
+                            });
+                        }
                     }
                 }
                 TokenKind::Real | TokenKind::Integer => {
-                    let vdecl = self.parse_var_decl(Vec::new())?;
+                    let vdecl = self.parse_var_decl(decl_attrs)?;
                     // If a variable matches an already-declared formal parameter, update its type;
                     // otherwise keep it as a local variable.
                     let mut remaining = Vec::new();

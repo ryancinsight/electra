@@ -587,3 +587,69 @@ fn parser_negative_diagnostics_have_accurate_line_and_column() {
         assert!(rendered.contains('^'), "rendered={rendered}");
     }
 }
+
+#[test]
+fn parser_regressions_exclude_roundtrip_classic_analog_fn_and_stray_rparen() {
+    // 1. Single-value `exclude -1.0` and parenthesized `exclude (-1.0)` round-trip identically,
+    //    while interval `exclude (-1.0:1.0)` still parses as a range interval.
+    let exc_src = "\
+module m;
+  parameter real a = 2.0 exclude -1.0;
+  parameter real b = 2.0 exclude (-1.0);
+  parameter real c = 2.0 exclude (-1.0:1.0);
+endmodule
+";
+    let ast1 = parse_str(exc_src).expect("parse exclude forms");
+    let formatted = format_source_file(&ast1);
+    let ast2 =
+        parse_str(&formatted).unwrap_or_else(|e| panic!("round-trip failed ({e}):\n{formatted}"));
+    let TopItem::Module(m) = &ast2.items[0] else {
+        panic!("expected module");
+    };
+    assert!(m.params[0].bounds[0].is_single);
+    assert!(m.params[1].bounds[0].is_single);
+    assert!(!m.params[2].bounds[0].is_single);
+
+    // 2. Classic + mixed `analog function` parameter declarations (`input real x, eps;` and
+    //    header `(x, eps); input x, eps; real x, eps;`) parse without error or duplication.
+    let fn_src = "\
+module m;
+  analog function real hyp1(x, eps);
+    input real x, eps;
+    hyp1 = 0.5 * (x + sqrt(x*x + eps*eps));
+  endfunction
+  analog function real hyp2(x, eps);
+    input x, eps;
+    real x, eps;
+    hyp2 = 0.5 * (x + sqrt(x*x + eps*eps));
+  endfunction
+endmodule
+";
+    let fn_ast = parse_str(fn_src).expect("parse classic/mixed analog functions");
+    let TopItem::Module(fm) = &fn_ast.items[0] else {
+        panic!("expected module");
+    };
+    assert_eq!(fm.functions[0].params.len(), 2);
+    assert_eq!(fm.functions[1].params.len(), 2);
+
+    // 3. `for` loop with non-assignment init/step preserves init/step through round-trip.
+    let for_src = "\
+module m;
+  integer i;
+  analog begin
+    for ($strobe(\"init\"); i < 2; i = i + 1)
+      ;
+  end
+endmodule
+";
+    let for_ast = parse_str(for_src).expect("parse for with ExprStmt init");
+    let for_fmt = format_source_file(&for_ast);
+    assert!(for_fmt.contains("$strobe(\"init\")"), "formatted={for_fmt}");
+    let _ = parse_str(&for_fmt).expect("round-trip for loop");
+
+    // 4. Stray `)` without matching `(` on module or analog function is rejected.
+    assert!(parse_str("module bad ); endmodule\n").is_err());
+    assert!(
+        parse_str("module m; analog function real f ); f = 1.0; endfunction endmodule\n").is_err()
+    );
+}

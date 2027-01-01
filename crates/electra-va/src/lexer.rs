@@ -259,14 +259,32 @@ pub fn lex_with_map(source: &str, map: &SourceMap) -> Result<Vec<Token>> {
                 if c == b'\\' && i + 1 < len {
                     i += 1;
                     match bytes[i] {
-                        b'"' => val.push('"'),
-                        b'\\' => val.push('\\'),
-                        b'n' => val.push('\n'),
-                        b't' => val.push('\t'),
-                        b'r' => val.push('\r'),
-                        other => val.push(other as char),
+                        b'"' => {
+                            val.push('"');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            val.push('\\');
+                            i += 1;
+                        }
+                        b'n' => {
+                            val.push('\n');
+                            i += 1;
+                        }
+                        b't' => {
+                            val.push('\t');
+                            i += 1;
+                        }
+                        b'r' => {
+                            val.push('\r');
+                            i += 1;
+                        }
+                        _ => {
+                            let ch = source[i..].chars().next().expect("valid UTF-8");
+                            val.push(ch);
+                            i += ch.len_utf8();
+                        }
                     }
-                    i += 1;
                 } else {
                     let ch = source[i..].chars().next().expect("valid UTF-8");
                     val.push(ch);

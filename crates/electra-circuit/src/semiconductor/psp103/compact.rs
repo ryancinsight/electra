@@ -237,10 +237,13 @@ impl CompactModelPlugin for Psp103 {
     }
 
     fn limit(&self, new: &[f64], old: &[f64], out: &mut [f64]) {
-        out.copy_from_slice(new);
         if new.len() != 4 || old.len() != 4 || out.len() != 4 {
+            if out.len() == new.len() {
+                out.copy_from_slice(new);
+            }
             return;
         }
+        out.copy_from_slice(new);
         let s = self.sign;
         let vgs_new = s * (new[1] - new[2]);
         let vgs_old = s * (old[1] - old[2]);

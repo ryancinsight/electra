@@ -140,16 +140,16 @@ impl<const K: usize> Dual<K> {
         }
     }
 
-    /// Quotient `self / rhs`.
+    /// Quotient `self / rhs` computed without squaring `1 / rhs.v` so extreme scales
+    /// (`|rhs.v| < 1e-154` or `> 1e154`) avoid spurious overflow/underflow.
     #[inline]
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn div(self, rhs: Self) -> Self {
-        let inv = rhs.v.recip();
-        let inv2 = inv * inv;
+        let v = self.v / rhs.v;
         Self {
-            v: self.v * inv,
-            d: std::array::from_fn(|i| (self.d[i] * rhs.v - self.v * rhs.d[i]) * inv2),
+            v,
+            d: std::array::from_fn(|i| (self.d[i] - v * rhs.d[i]) / rhs.v),
         }
     }
 
@@ -185,11 +185,16 @@ impl<const K: usize> Dual<K> {
         self.recip().checked()
     }
 
-    /// Absolute value `|self|` (subgradient `0` at `self.v == 0`).
+    /// Absolute value `|self|` (subgradient `0` at `self.v == 0`; propagates `NaN`).
     #[inline]
     #[must_use]
     pub fn abs(self) -> Self {
-        if self.v > 0.0 {
+        if self.v.is_nan() {
+            Self {
+                v: f64::NAN,
+                d: [f64::NAN; K],
+            }
+        } else if self.v > 0.0 {
             self
         } else if self.v < 0.0 {
             self.neg()
@@ -198,18 +203,38 @@ impl<const K: usize> Dual<K> {
         }
     }
 
-    /// Componentwise minimum `min(self, rhs)` (propagating the winning operand's derivatives).
+    /// Componentwise minimum `min(self, rhs)` (propagating the winning operand's derivatives,
+    /// and propagating `NaN` symmetrically if either operand is `NaN`).
     #[inline]
     #[must_use]
     pub fn min(self, rhs: Self) -> Self {
-        if self.v <= rhs.v { self } else { rhs }
+        if self.v.is_nan() || rhs.v.is_nan() {
+            Self {
+                v: f64::NAN,
+                d: [f64::NAN; K],
+            }
+        } else if self.v <= rhs.v {
+            self
+        } else {
+            rhs
+        }
     }
 
-    /// Componentwise maximum `max(self, rhs)` (propagating the winning operand's derivatives).
+    /// Componentwise maximum `max(self, rhs)` (propagating the winning operand's derivatives,
+    /// and propagating `NaN` symmetrically if either operand is `NaN`).
     #[inline]
     #[must_use]
     pub fn max(self, rhs: Self) -> Self {
-        if self.v >= rhs.v { self } else { rhs }
+        if self.v.is_nan() || rhs.v.is_nan() {
+            Self {
+                v: f64::NAN,
+                d: [f64::NAN; K],
+            }
+        } else if self.v >= rhs.v {
+            self
+        } else {
+            rhs
+        }
     }
 
     /// Square root `sqrt(self)`.
@@ -376,11 +401,11 @@ impl<const K: usize> Dual<K> {
     }
 
     /// Domain-guarded constant real power `self^p`, returning `None` on invalid base/exponent or
-    /// non-finite derivative.
+    /// non-finite input/derivative.
     #[inline]
     #[must_use]
     pub fn checked_powf(self, p: f64) -> Option<Self> {
-        if !p.is_finite() {
+        if !self.is_finite() || !p.is_finite() {
             return None;
         }
         if self.v == 0.0 && p < 1.0 && p != 0.0 && self.d.iter().any(|&x| x != 0.0) {
@@ -422,11 +447,14 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn checked_pow(self, rhs: Self) -> Option<Self> {
+        if !self.is_finite() || !rhs.is_finite() {
+            return None;
+        }
         let rhs_is_const = rhs.d.iter().all(|&x| x == 0.0);
         if rhs_is_const {
             return self.checked_powf(rhs.v);
         }
-        if self.v.is_nan() || self.v <= 0.0 {
+        if self.v <= 0.0 {
             return None;
         }
         self.pow(rhs).checked()
@@ -466,7 +494,7 @@ impl<const K: usize> Dual<K> {
         } else if self.v >= 0.0 {
             (0.5 * (self.v + r), 0.5 * (1.0 + self.v / r))
         } else {
-            let v = 0.5 * (eps * eps) / (r - self.v);
+            let v = 0.5 * (eps / (r - self.v)) * eps;
             (v, v / r)
         };
         Self {
@@ -577,14 +605,14 @@ impl<const K: usize> Dual<K> {
         }
     }
 
-    /// Four-quadrant inverse tangent `atan2(self, x)` (`y = self`, `x = rhs`).
+    /// Four-quadrant inverse tangent `atan2(self, x)` (`y = self`, `x = rhs`), computed without
+    /// squaring `r = hypot(y, x)` so extreme scales avoid overflow/underflow.
     #[inline]
     #[must_use]
     pub fn atan2(self, x: Self) -> Self {
         let r = self.v.hypot(x.v);
-        let inv_r2 = (r * r).recip();
-        let dy_coeff = x.v * inv_r2;
-        let dx_coeff = -self.v * inv_r2;
+        let dy_coeff = (x.v / r) / r;
+        let dx_coeff = -(self.v / r) / r;
         Self {
             v: self.v.atan2(x.v),
             d: std::array::from_fn(|i| dy_coeff * self.d[i] + dx_coeff * x.d[i]),
@@ -660,11 +688,12 @@ impl<const K: usize> Dual<K> {
         }
     }
 
-    /// Inverse hyperbolic cosine `acosh(self)`.
+    /// Inverse hyperbolic cosine `acosh(self)`, factoring `sqrt(v - 1) * sqrt(v + 1)` to avoid
+    /// `(v - 1) * (v + 1)` overflow for large `v > 1e154`.
     #[inline]
     #[must_use]
     pub fn acosh(self) -> Self {
-        let factor = ((self.v - 1.0) * (self.v + 1.0)).sqrt().recip();
+        let factor = ((self.v - 1.0).sqrt() * (self.v + 1.0).sqrt()).recip();
         Self {
             v: self.v.acosh(),
             d: self.d.map(|x| x * factor),
