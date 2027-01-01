@@ -43,3 +43,18 @@ assert_eq!(saved.volts.get("out").unwrap().into_base(), 0.5);
 
 Run `cargo run --locked --release -p electra-circuit --example transient_profile -- 200`
 and repeat with `200 packed`. The `200 deck` option still prints the ngspice input.
+
+## Measure solver changes
+
+The hosted comparison runs the same decks against the base and candidate. It checks
+complete traces within each platform, including solver work. The 200-section ladder
+runs with every output and again with just the far-end voltage and source current.
+Both variants and the 220 kHz matching circuit also compare against packed output
+on the base revision. The retained full waveform has the same precision and width.
+
+The 220 kHz measurement uses 32 blocks of four 64-solve batches. Each block runs
+the base at both ends and the candidate in the middle, then reverses these roles
+in the next block. Averaging each build's two batches balances linear timing drift.
+The uploaded JSON includes the batches in execution order, paired means and the
+11th, median and 22nd ratios. A lower ratio over 1.03 fails the comparison. Heap
+runs use separate binaries and measure requested bytes, excluding allocator overhead.
