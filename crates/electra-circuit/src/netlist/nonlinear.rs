@@ -289,7 +289,8 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             ]) || super::controlled::form(card).is_some()
                 || super::passive::has_fields(card)
                 || head.starts_with([
-                    'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
+                    'D', 'd', 'Q', 'q', 'J', 'j', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
+                    'W', 'w',
                 ])
                 || has_portnum
                 || computes(card);
@@ -1190,7 +1191,7 @@ impl Parts {
         };
         let count = match kind {
             b'K' => 0,
-            b'Q' => 3,
+            b'Q' | b'J' => 3,
             b'M' => {
                 if words
                     .get(3)
@@ -1321,7 +1322,7 @@ impl Parts {
                 });
                 return Ok(());
             }
-            b'D' | b'Q' | b'M' | b'O' => {
+            b'D' | b'Q' | b'M' | b'J' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
                 // Bipolar cards take 3, 4, or 5 terminals: `Q c b e [substrate [thermal]] model [area]`.
                 // MOSFET cards take 4 or 5 terminals (or 3 for VDMOS): `M d g s b [thermal] model [...]`.
@@ -1378,6 +1379,7 @@ impl Parts {
                     return Err(match kind {
                         b'D' => "expected Dname anode cathode model [area]",
                         b'Q' => "expected Qname c b e [substrate [thermal]] model [area]",
+                        b'J' => "expected Jname d g s model [area]",
                         b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
                         _ => "expected Mname d g s b [t] model [W=...] [L=...]",
                     }
@@ -1394,6 +1396,7 @@ impl Parts {
                     Kind::Diode => kind == b'D',
                     Kind::Bipolar(_) => kind == b'Q',
                     Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
+                    Kind::Jfet(_) => kind == b'J',
                     Kind::Ltra => kind == b'O',
                     Kind::Switch(_) => false,
                 };
@@ -2385,6 +2388,40 @@ impl NonlinearDeck {
                     name: name.clone(),
                     nodes,
                     model: self.power_mosfets.len() - 1,
+                });
+                None
+            }
+            Kind::Jfet(polarity) => {
+                let built = card.jfet(polarity, &arguments, setting)?;
+                let mut inner = |at: usize, end: &str, ohms: f64| {
+                    if ohms > 0. {
+                        let inner = format!("{name}#{end}");
+                        series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
+                        parts.inner.insert(inner.to_ascii_lowercase());
+                        nodes[at] = inner;
+                    }
+                };
+                inner(0, "drain", built.series[0]);
+                inner(2, "source", built.series[1]);
+                let [drain, gate, source]: [String; 3] = nodes.try_into().map_err(missing)?;
+                let ends = [(&source, "gs"), (&drain, "gd")];
+                for ((end, place), model) in ends.into_iter().zip(built.junctions) {
+                    self.diodes.push(model);
+                    let nodes = match polarity {
+                        crate::semiconductor::Polarity::N => [gate.clone(), end.clone()],
+                        crate::semiconductor::Polarity::P => [end.clone(), gate.clone()],
+                    };
+                    self.devices.push(DeviceSpec::Diode {
+                        name: format!("{name}#{place}"),
+                        nodes,
+                        model: self.diodes.len() - 1,
+                    });
+                }
+                self.mosfets.push(built.channel);
+                self.devices.push(DeviceSpec::Mosfet {
+                    name: name.clone(),
+                    nodes: [drain, gate, source.clone(), source],
+                    model: self.mosfets.len() - 1,
                 });
                 None
             }

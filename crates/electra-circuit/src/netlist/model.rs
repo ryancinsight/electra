@@ -31,6 +31,7 @@ pub(super) enum Kind {
     Bipolar(Polarity),
     Mosfet(Polarity),
     Vdmos(Polarity),
+    Jfet(Polarity),
     Ltra,
     Switch(Control),
 }
@@ -248,6 +249,7 @@ pub(super) struct VdmosParts {
 /// Name of a parameter whose charge the model leaves out, so that only DC results hold.
 pub(super) type Uncharged = Option<&'static str>;
 
+mod jfet;
 mod psp103;
 
 impl Card {
@@ -263,6 +265,8 @@ impl Card {
             "d" => Kind::Diode,
             "npn" => Kind::Bipolar(Polarity::N),
             "pnp" => Kind::Bipolar(Polarity::P),
+            "njf" => Kind::Jfet(Polarity::N),
+            "pjf" => Kind::Jfet(Polarity::P),
             "nmos" => Kind::Mosfet(Polarity::N),
             "pmos" => Kind::Mosfet(Polarity::P),
             "psp103" | "bsimcmg" => Kind::Mosfet(Polarity::N),
