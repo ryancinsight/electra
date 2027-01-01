@@ -239,6 +239,10 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
                 ["crates/electra-review/src/lib.rs"],
                 {"packages", "native-schematic"},
             ),
+            (
+                ["crates/electra-va/src/lib.rs"],
+                {"packages", "native-schematic", "ac-tree-qualification"},
+            ),
         ]
         for files, expected_optional in cases:
             with self.subTest(files=files):

@@ -6,7 +6,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-WORKSPACE = {"electra-network", "electra-graph", "electra-quantum", "electra-circuit", "electra-ac", "electra-schematic", "electra-board", "electra-board-field", "electra-review"}
+WORKSPACE = {"electra-network", "electra-graph", "electra-quantum", "electra-circuit", "electra-ac", "electra-schematic", "electra-board", "electra-board-field", "electra-review", "electra-va"}
 PROVIDERS = {"athena-core": "athena", "aequitas": "aequitas", "eunomia": "eunomia", "eunomia-derive": "eunomia", "horae-time": "horae", "proteus-mat": "proteus", "tyche-core": "tyche"}
 # Reviewed package versions inherited via Aequitas/Eunomia, including build-time macros.
 # Removing one needs no exception. Adding or upgrading one requires a new closure review.

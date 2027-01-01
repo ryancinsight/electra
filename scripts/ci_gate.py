@@ -49,6 +49,7 @@ OPTIONAL_CHECK_PATTERNS: dict[str, tuple[str, ...]] = {
         "integrations/leto-direct/**",
         "crates/electra-ac/**",
         "crates/electra-circuit/**",
+        "crates/electra-va/**",
         "scripts/allocation_resource.py",
         "Cargo.toml",
         "Cargo.lock",
