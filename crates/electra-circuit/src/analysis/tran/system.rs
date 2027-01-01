@@ -40,8 +40,82 @@ impl Factor {
     }
 }
 
+/// Products with `G`.
+///
+/// The current of a resistor follows from the difference of its potentials and leaves one node
+/// as it enters the other. Products of the conductance with each potential would differ by
+/// their rounding, and a small resistance would charge the capacitors beside it with that.
+pub(super) struct Conduction {
+    /// Nodes of each resistor, and its conductance in the units of their rows. The place of the
+    /// reference lies outside.
+    resistors: Vec<([usize; 2], [f64; 2])>,
+    others: Rows,
+}
+
+impl Conduction {
+    /// Subtract the product with `x` from `out`.
+    pub fn subtract(&self, x: &[f64], out: &mut [f64]) {
+        self.others.subtract(x, out);
+        for (ends, [a, b]) in &self.resistors {
+            let volts = across(*ends, x);
+            if let Some(out) = out.get_mut(ends[0]) {
+                *out -= a * volts;
+            }
+            if let Some(out) = out.get_mut(ends[1]) {
+                *out += b * volts;
+            }
+        }
+    }
+
+    /// See [`Equations::loose`]. `stored` tells the nodes with capacitors.
+    fn covers(&self, stored: &[f64], system: &System) -> bool {
+        /// Least ratio of the conductances of a resistor and of those beside it.
+        const COVERS: f64 = 1e7;
+        let siemens = |(ends, shares): &([usize; 2], [f64; 2])| {
+            let end = usize::from(ends[0] >= stored.len());
+            shares[end] * system.unit(ends[end] + 1)
+        };
+        let mut sums = vec![0.; stored.len()];
+        for resistor in &self.resistors {
+            for end in resistor.0 {
+                if let Some(sum) = sums.get_mut(end) {
+                    *sum += siemens(resistor);
+                }
+            }
+        }
+        self.resistors.iter().any(|resistor| {
+            let inner = resistor
+                .0
+                .iter()
+                .all(|end| stored.get(*end).is_some_and(|stored| *stored == 0.));
+            let own = siemens(resistor);
+            let beside = || resistor.0.iter().map(|end| sums[*end] - own).sum::<f64>();
+            inner && own > COVERS * beside() && beside() > 0.
+        })
+    }
+
+    /// Subtract the product with `x` from `out` and add the sizes of its terms to `sizes`.
+    fn subtract_sized(&self, x: &[f64], out: &mut [f64], sizes: &mut [f64]) {
+        self.others.subtract_sized(x, out, sizes);
+        for (ends, [a, b]) in &self.resistors {
+            let volts = across(*ends, x);
+            let size: f64 = ends
+                .iter()
+                .filter_map(|end| x.get(*end))
+                .map(|x| x.abs())
+                .sum();
+            for (end, share) in [(ends[0], -a), (ends[1], *b)] {
+                if let (Some(out), Some(sum)) = (out.get_mut(end), sizes.get_mut(end)) {
+                    *out += share * volts;
+                    *sum += share.abs() * size;
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Equations {
-    pub conduction: Rows,
+    pub conduction: Conduction,
     pub storage: Rows,
     /// One for a stored unknown and zero for any other.
     pub stored: Vec<f64>,
@@ -53,6 +127,9 @@ pub(super) struct Equations {
     rows: Vec<f64>,
     /// Number of unknowns that are potentials.
     pub nodes: usize,
+    /// Whether rounding of a small resistance covers the conductances beside it in the factors.
+    /// Storage at one of its ends would be larger than these in a short step.
+    loose: bool,
     /// Whether a capacitor or an inductor can take its rate from a source and not from the
     /// state: a loop of capacitors and voltage sources, or a cut of inductors and current
     /// sources.
@@ -114,16 +191,39 @@ fn store(circuit: &Circuit, system: &System, mut emit: impl FnMut(usize, usize, 
 }
 
 /// `G` and `C`.
-fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Rows, Rows), MnaError> {
+fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Conduction, Rows), MnaError> {
     let mut conduction = Pattern::new(order, |add| {
-        system.coefficients(|row, column, _| add(row - 1, column - 1));
+        system.other_coefficients(|row, column, _| add(row - 1, column - 1));
     })?;
-    system.coefficients(|_, _, value| conduction.add(value));
+    system.other_coefficients(|_, _, value| conduction.add(value));
     let mut storage = Pattern::new(order, |add| {
         store(circuit, system, |row, column, _| add(row, column));
     })?;
     store(circuit, system, |_, _, value| storage.add(value));
-    Ok((conduction.rows()?, storage.rows()?))
+    // The number of the reference wraps to the largest one. Parallel resistors count as one.
+    let mut resistors: Vec<([usize; 2], [f64; 2])> = system
+        .resistors()
+        .map(
+            |([a, b], [at_a, at_b])| match a.wrapping_sub(1) <= b.wrapping_sub(1) {
+                true => ([a, b], [at_a, at_b]),
+                false => ([b, a], [at_b, at_a]),
+            },
+        )
+        .map(|(ends, shares)| (ends.map(|node| node.wrapping_sub(1)), shares))
+        .collect();
+    resistors.sort_by_key(|(ends, _)| *ends);
+    resistors.dedup_by(|next, first| {
+        let same = next.0 == first.0;
+        if same {
+            (0..2).for_each(|end| first.1[end] += next.1[end]);
+        }
+        same
+    });
+    let conduction = Conduction {
+        resistors,
+        others: conduction.rows()?,
+    };
+    Ok((conduction, storage.rows()?))
 }
 
 impl Equations {
@@ -170,6 +270,7 @@ impl Equations {
                 _ => (),
             }
         }
+        let loose = conduction.covers(&stored[..nodes], system);
         let branch_units = system.sources.iter().map(|s| s.current_unit.into_base());
         let potential = std::iter::repeat_n(1., nodes);
         let currents = (1..=nodes).map(|node| system.unit(node));
@@ -182,6 +283,7 @@ impl Equations {
             units: potential.chain(branch_units).collect(),
             rows: currents.chain(drops).collect(),
             nodes,
+            loose,
             implied: implied(circuit),
             ties,
             matrix,
@@ -252,6 +354,15 @@ impl Equations {
         self.ties.gather(&mut self.scaled);
         self.factors[factor].solve(&mut self.scaled, x);
         self.ties.spread(x);
+    }
+
+    /// Solve for a stage of a step, with a correction where the factors need one.
+    pub fn solve_stage(&mut self, factor: usize, rhs: &[f64], x: &mut [f64]) {
+        if self.loose {
+            self.solve_closely(factor, rhs, x);
+        } else {
+            self.solve(factor, rhs, x);
+        }
     }
 
     /// Solve as [`Self::solve`] and correct the solution once. Returns whether the correction
