@@ -63,6 +63,10 @@ pub(super) struct Motion {
     /// Longest step over the present one. What is left over at a node lasts only for the
     /// step, so for the same charge it may be larger by this factor.
     pub brevity: f64,
+    /// Whether the sums of the sources hold what is missing in their right-hand side. Where only
+    /// inductors and sources meet, their currents have to cancel beyond its precision, because
+    /// the conductance of a short step turns a remainder into a large voltage.
+    pub fine: bool,
 }
 
 /// Memory of the evaluation of behavioral sources, kept from one iteration to the next.
@@ -446,6 +450,9 @@ fn currents_plugins(
     x: &Refined,
     add: &mut dyn FnMut(usize, f64),
 ) {
+    if plugins.is_empty() {
+        return;
+    }
     let mut stack_buf = [0.0_f64; 16];
     let mut heap_buf = Vec::new();
     for (device, state) in plugins.iter().zip(states) {
@@ -1180,6 +1187,16 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         Ok(())
     }
 
+    /// Leave in the sums only what their right-hand side has not got.
+    pub fn keep_rest(&mut self) {
+        if let Some((_, sums)) = &mut self.values {
+            for (node, (sum, taken)) in sums.iter_mut().zip(&self.rhs[0]).enumerate().skip(1) {
+                // Units are powers of two.
+                sum.add(ElectricCurrent::from_base(-taken * self.system.unit(node)));
+            }
+        }
+    }
+
     /// Take the potentials of a known solution, with every device linearized there. Returns
     /// `None` outside the range of a model.
     pub fn place(&mut self, potentials: &[f64]) -> Option<()> {
@@ -1782,6 +1799,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             ..
         } = self;
         let (x, held) = (&now.x, &self.held);
+        let sums = match (&*motion, &self.values) {
+            (Some(Motion { fine: true, .. }), Some((_, sums))) => sums.as_slice(),
+            _ => &[],
+        };
         system.residual(x, &self.rhs[1], &mut self.residual, &mut self.step, |out| {
             let mut add = |node: usize, current: f64| {
                 if node != 0 {
@@ -1803,6 +1824,12 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 &mut add,
             );
             flows(net, now, motion, &mut add);
+            for (node, rest) in sums.iter().enumerate().skip(1) {
+                let rest = rest.value().into_base();
+                if rest != 0. {
+                    add(node, -rest);
+                }
+            }
             if stage.hold != 0. {
                 let volts = x.head[..system.node_count()].iter().zip(held);
                 for (node, (v, held)) in volts.enumerate().skip(1) {

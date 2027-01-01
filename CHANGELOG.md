@@ -1,5 +1,10 @@
 # Electra changelog
 
+## Unreleased
+
+- Transients no longer stall where only inductors and current sources meet. Each flux now keeps the part that its rounding leaves out, so the currents cancel to about 32 digits instead of 16. A run with `TransientAccuracy::LINEAR` that took over five million iterations takes 352 (#488).
+- After a corner of a source, a run also tries longer first steps if short ones have no solution, as with a resistance of some micro-ohms between inductors.
+
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
 The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.

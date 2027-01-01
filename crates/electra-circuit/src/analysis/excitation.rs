@@ -16,14 +16,12 @@ impl<D> Sum<Quantity<f64, D>>
 where
     Quantity<f64, D>: Add<Output = Quantity<f64, D>> + AddAssign + Sub<Output = Quantity<f64, D>>,
 {
-    // Neumaier compensation preserves small currents between cancelling sources.
+    // The exact error of each addition preserves small currents between cancelling sources.
+    #[inline]
     pub fn add(&mut self, x: Quantity<f64, D>) {
         let next = self.sum + x;
-        self.correction += if self.sum.abs() >= x.abs() {
-            (self.sum - next) + x
-        } else {
-            (x - next) + self.sum
-        };
+        let part = next - self.sum;
+        self.correction += (self.sum - (next - part)) + (x - part);
         self.sum = next;
     }
     pub fn value(self) -> Quantity<f64, D> {

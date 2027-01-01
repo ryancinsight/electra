@@ -939,6 +939,7 @@ fn merged(mut stamps: Vec<(usize, usize, [f64; 2])>) -> Vec<Stamp> {
 }
 
 /// Sum of two numbers and its rounding, exactly (Knuth).
+#[inline]
 pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let sum = a + b;
     let part = sum - a;
