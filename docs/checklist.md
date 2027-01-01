@@ -3,7 +3,7 @@
 **Target · Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0** ([#538](https://github.com/ryancinsight/electra/issues/538))
 
 - [x] [patch] Compare Board with 0.13.1 and replay antenna and KiCad export regressions.
-- [x] [major] Confirm the two Circuit API breaks, migrate Review and verify consumer type identity. See [migration](../CHANGELOG.md) and [preflight](../gap_audit.md#circuit-board-and-review-preflight).
+- [x] [major] Confirm the two Circuit SemVer findings and the Readings migration, migrate Review and verify consumer type identity. See [migration](../CHANGELOG.md) and [preflight](../gap_audit.md#circuit-board-and-review-preflight).
 - [x] [major] Rebuild all 12 locked packages, including the private adapter. Keep VA 0.1.0 first publication separate.
 - [ ] [major] Verify landed CI, registry checksums, tags and fresh consumers for all three packages. Record receipts under [#538](https://github.com/ryancinsight/electra/issues/538).
 

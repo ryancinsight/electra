@@ -33,9 +33,9 @@ def build(root, label, out):
 
 
 def timing(builds, case, repeats):
-    # Longer, time-symmetric blocks on short matching solves. Split the two
+    # Longer, time-symmetric blocks on short matching and coupled solves. Split the two
     # builds evenly between the outer and inner positions over 32 blocks.
-    symmetric = case == "match220"
+    symmetric = case in ("match220", "kpulse")
     if symmetric:
         repeats = max(64, repeats)
     pairs, batches = [], []
@@ -53,7 +53,7 @@ def timing(builds, case, repeats):
 
 def compare(builds, label, out, failures):
     for case, rows, repeats in CASES:
-        if label == "prior" and case not in ("match220", "200", "w200"):
+        if label == "prior" and case not in ("match220", "kpulse", "200", "w200"):
             continue
         # Both binaries read the same candidate fixtures. Compare the complete
         # stream including names, float bits, solver statistics and residuals.

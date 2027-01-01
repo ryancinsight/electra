@@ -49,10 +49,11 @@ and repeat with `200 packed`. The `200 deck` option still prints the ngspice inp
 The hosted comparison runs the same decks against the base and candidate. It checks
 complete traces within each platform, including solver work. The 200-section ladder
 runs with every output and again with just the far-end voltage and source current.
-Both variants and the 220 kHz matching circuit also compare against packed output
-on the base revision. The retained full waveform has the same precision and width.
+Both variants, the 220 kHz matching circuit and the coupled-inductor pulse
+(`kpulse`) also compare against packed output on the base revision. The retained full waveform has the same precision and width.
 
-The 220 kHz measurement uses 32 blocks of four 64-solve batches. Each block runs
+The 220 kHz and coupled pulse measurements each use 32 blocks of four
+64-solve batches. Each block runs
 the base at both ends and the candidate in the middle, then reverses these roles
 in the next block. Averaging each build's two batches balances linear timing drift.
 The uploaded JSON includes the batches in execution order, paired means and the
