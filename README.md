@@ -1,8 +1,8 @@
 # Electra
 
-Electra is the Atlas project for electronic circuit simulation and PCB design. The headless solver supports linear DC resistor networks with independent sources and all four linear controlled-source families. The 0.2 roadmap increments add DC transfer sweeps, floating voltage sources, zero-volt current probes, typed hierarchical subcircuits and full modified nodal analysis for feedback circuits to the DC foundation. The 0.3 work includes loaded RC ladder response, resistor thermal noise, capacitor-bank input impedance with ESR and ESL, and coupled-winding and ideal-transformer response. The 0.4 work adds typed RC/RL/RLC transient steps, switched-linear event-driven circuits (`transient::circuit`), and `.tran` / `electra tran` integration with `C`, `L` and `SIN`/`PULSE`/`PWL` waveforms. The v1 target is a native schematic-to-simulation-to-fabrication workflow with KiCad file interchange.
+Electra combines typed circuit simulation, measured RF networks, schematic analysis, PCB routing, field analysis and design review. The [capability comparison](docs/parity-gap-analysis.md) identifies supported workflows and their limits. The [engineering audit](gap_audit.md) links the test evidence and open gaps. See the [changelog](CHANGELOG.md) for the coordinated pre-1.0 migrations.
 
-Workspace 0.6.0 adds a Windows schematic editor with hierarchical channels, electrical rule checks, shared DC simulation and typed voltage/current plots. [Native editor guide](docs/native-editor.md)
+Electra includes a Windows schematic editor with hierarchical channels, electrical rule checks, shared DC simulation and typed voltage/current plots. [Native editor guide](docs/native-editor.md)
 
 Electra can edit a four-layer KiCad board from its schematic pin identities and check its copper, drill and differential-pair margins. [Board editor guide](docs/board/editor.md)
 
@@ -85,7 +85,7 @@ cargo run --release --locked -p electra-ac --bin electra-transformer -- coupled 
 
 `electra_circuit::semiconductor` has typed diode, Gummel–Poon, level 1 MOSFET and power MOSFET models with their conductances and charges over temperature, and the reverse recovery and gate charge figures of a data sheet. They are compared with ngspice 42. [Models, limits and comparison](docs/semiconductor-models.md)
 
-`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves DC bias and transfer curves by Newton's method, the response to small signals over frequency (`small_signal`), and transients with the charges of the devices and a limited error per step (`transient`). Semiconductor device cards in decks are not read yet. [Method, comparison and speed](docs/nonlinear-dc.md)
+`electra_circuit::nonlinear` connects these models to the nodes of a parsed deck and solves DC bias and transfer curves by Newton's method, the response to small signals over frequency (`small_signal`), and transients with the charges of the devices and a limited error per step (`transient`). Use `parse_nonlinear` for the supported diode, BJT and MOSFET model and instance cards. Coupled inductors require a positive semidefinite coupling matrix. [Method, comparison and speed](docs/nonlinear-dc.md)
 
 `electra_circuit::tolerance::Study` runs seeded Monte Carlo, corner, extreme-value and sensitivity analyses of the DC values of these circuits. [Tolerance analysis](docs/circuit-tolerance.md)
 
@@ -100,12 +100,16 @@ Windings of round wire, foil and litz wire have their resistance and leakage ove
 | Package | Responsibility |
 | --- | --- |
 | `electra-network` | Generic two-terminal stamps with fixed-end elimination, ordered relaxation sweeps, anchored linear-network solving and conservation diagnostics. The stamp and sweep monomorphize for the caller’s scalar and storage iterator. |
-| `electra-circuit` | Electrical netlist parsing, SI conventions, independent source constraints, branch currents, DC analysis and the `electra` binary. |
-| `electra-ac` | RC ladder, thermal-noise, capacitor-bank, transformer, lossy conductor and line models with streaming AC sweeps. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
+| `electra-circuit` | Electrical netlist parsing, SI conventions, independent source constraints, branch currents, DC, AC, transient and periodic analysis and the `electra` binary. |
+| `electra-ac` | RC ladder, thermal-noise, capacitor-bank, transformer, lossy conductor and line models with streaming AC sweeps, Touchstone transforms and MEMS ports. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
+| `electra-board` | Placement, routing, design rules, KiCad import, export and DRC. |
+| `electra-board-field` | Trace, rail, thermal and electromagnetic models tied to board geometry. |
+| `electra-schematic` | Schematic connectivity, KiCad interchange and native editing. |
+| `electra-review` | Evidence and design findings for schematic, switching and board workflows. |
 
-The workspace crates use Aequitas for dimensional arithmetic. For example, a node voltage multiplied by a branch current produces a value of type `Power`, and a voltage-valued current tolerance fails compilation. The current toolchain floor is Rust 1.95. With dependencies cached, the workspace builds offline. The locked graph has no third-party direct dependencies and three inherited third-party package versions through Aequitas/Eunomia. See the [architecture and dependency policy](docs/architecture.md).
+The workspace crates use Aequitas for dimensional arithmetic. For example, a node voltage multiplied by a branch current produces a value of type `Power`, and a voltage-valued current tolerance fails compilation. The current toolchain floor is Rust 1.95. With dependencies cached, the workspace builds offline. The locked graph has no third-party direct dependencies and two inherited third-party package versions (`libm` and `typenum`) through Aequitas/Eunomia. See the [architecture and dependency policy](docs/architecture.md).
 
-The visual workbench is planned. Metis owns UI and interaction; Iris owns visualization. Electra supplies typed electrical data and selection identities to both. The [design evidence](docs/design-evidence.md) connects competitor features and current research to release fixtures.
+The native editors and the Métis and Iris integration probes have separate qualification paths. Electra supplies typed electrical data and selection identities to both. The [design evidence](docs/design-evidence.md) connects competitor features and current research to release fixtures.
 
 ## Development
 
