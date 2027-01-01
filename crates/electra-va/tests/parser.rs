@@ -449,3 +449,80 @@ endmodule
         parse_str("module m; analog function real f ); f = 1.0; endfunction endmodule\n").is_err()
     );
 }
+
+#[test]
+fn r20_8_9_11_empty_or_no_eof_tokens_block_var_attrs_and_analog_fn_param_migration() {
+    use electra_va::ast::{PortDirection, VarType};
+    use electra_va::lexer::{Token, TokenKind};
+    use electra_va::parser::parse_tokens;
+    use electra_va::span::{SourceMap, Span};
+
+    // R20-8: empty token slice must not panic; missing trailing Eof must not loop forever.
+    let map = SourceMap::new("empty.va", "");
+    assert!(parse_tokens(&[], &map, "").is_err());
+
+    let no_eof = vec![Token {
+        kind: TokenKind::Module,
+        span: Span::new(0, 6),
+    }];
+    let map2 = SourceMap::new("no_eof.va", "module");
+    assert!(parse_tokens(&no_eof, &map2, "module").is_err());
+
+    // R20-9: (* ... *) attributes on block-local variables in parse_block.
+    let blk_src = "\
+module m(a, b);
+  inout a, b;
+  electrical a, b;
+  analog begin : main
+    (* desc = \"temp real\" *) real t;
+    (* units = \"1\" *) integer n;
+    t = 1.0;
+    I(a, b) <+ t * n;
+  end
+endmodule
+";
+    let blk_ast = parse_str(blk_src).expect("block-local var attributes parse");
+    let TopItem::Module(bm) = &blk_ast.items[0] else {
+        panic!("expected module");
+    };
+    let Stmt::Block { vars, stmts, .. } = &bm.analog_blocks[0] else {
+        panic!("expected block");
+    };
+    assert_eq!(vars.len(), 2);
+    assert_eq!(vars[0].attributes.len(), 1);
+    assert_eq!(vars[0].attributes[0].name, "desc");
+    assert_eq!(vars[1].attributes.len(), 1);
+    assert_eq!(vars[1].attributes[0].name, "units");
+    assert_eq!(stmts.len(), 2);
+
+    // R20-11: type-before-direction in analog function migrates prior vars into params,
+    // preserving VarType without duplication.
+    let fn_src = "\
+module m;
+  analog function real f;
+    integer k;
+    real x, tmp;
+    input k, x;
+    begin
+      tmp = x * k;
+      f = tmp;
+    end
+  endfunction
+endmodule
+";
+    let fn_ast = parse_str(fn_src).expect("type-before-direction analog function parses");
+    let TopItem::Module(fm) = &fn_ast.items[0] else {
+        panic!("expected module");
+    };
+    let f = &fm.functions[0];
+    assert_eq!(f.params.len(), 2);
+    assert_eq!(f.params[0].name, "k");
+    assert_eq!(f.params[0].direction, PortDirection::Input);
+    assert_eq!(f.params[0].ty, VarType::Integer);
+    assert_eq!(f.params[1].name, "x");
+    assert_eq!(f.params[1].direction, PortDirection::Input);
+    assert_eq!(f.params[1].ty, VarType::Real);
+    assert_eq!(f.vars.len(), 1);
+    assert_eq!(f.vars[0].decls.len(), 1);
+    assert_eq!(f.vars[0].decls[0].name, "tmp");
+}

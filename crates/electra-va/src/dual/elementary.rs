@@ -63,14 +63,27 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn exp_clamped(self, max_arg: f64) -> Self {
+        if self.v.is_nan() || max_arg.is_nan() {
+            return Self {
+                v: f64::NAN,
+                d: [f64::NAN; K],
+            };
+        }
         if self.v <= max_arg {
             self.exp()
         } else {
             let e = max_arg.exp();
             let v = e * (1.0 + (self.v - max_arg));
-            Self {
-                v,
-                d: self.d.map(|x| x * e),
+            if v.is_nan() {
+                Self {
+                    v: f64::NAN,
+                    d: [f64::NAN; K],
+                }
+            } else {
+                Self {
+                    v,
+                    d: self.d.map(|x| x * e),
+                }
             }
         }
     }

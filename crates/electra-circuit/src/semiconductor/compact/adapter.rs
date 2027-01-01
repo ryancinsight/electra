@@ -188,7 +188,9 @@ impl<M: CompactModel<N> + Send + Sync, const N: usize> CompactModelPlugin for Co
 
     fn limit(&self, new: &[f64], old: &[f64], out: &mut [f64]) {
         if N == 0 || new.len() != N || old.len() != N || out.len() != N {
-            out.copy_from_slice(new);
+            if out.len() == new.len() {
+                out.copy_from_slice(new);
+            }
             return;
         }
         let Some(new_in) = self.to_inner_volts(new) else {

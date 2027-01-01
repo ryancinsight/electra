@@ -35,8 +35,15 @@ impl Parser<'_> {
             None
         };
         let mut vars = Vec::new();
-        while matches!(self.peek().kind, TokenKind::Real | TokenKind::Integer) {
-            vars.push(self.parse_var_decl(Vec::new())?);
+        loop {
+            let saved = self.pos;
+            let attrs = self.parse_attributes()?;
+            if matches!(self.peek().kind, TokenKind::Real | TokenKind::Integer) {
+                vars.push(self.parse_var_decl(attrs)?);
+            } else {
+                self.pos = saved;
+                break;
+            }
         }
         let mut stmts = Vec::new();
         while !self.check(&TokenKind::End) && !self.check(&TokenKind::Eof) {

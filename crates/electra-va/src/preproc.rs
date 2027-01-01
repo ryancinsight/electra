@@ -108,15 +108,39 @@ pub fn strip_comments(source: &str) -> Result<String> {
     strip_comments_with_map(source, &map)
 }
 
+fn is_directive_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "ifdef"
+            | "ifndef"
+            | "elsif"
+            | "else"
+            | "endif"
+            | "define"
+            | "undef"
+            | "include"
+            | "resetall"
+            | "timescale"
+            | "default_discipline"
+            | "default_transition"
+            | "pragma"
+    )
+}
+
 fn strip_comments_with_map(source: &str, map: &SourceMap) -> Result<String> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0;
+    let mut line_has_non_ws = false;
+    let mut in_directive_line = false;
+    let mut deferred_newlines = 0usize;
+    let mut cur_line_start = 0usize;
 
     while i < len {
         match bytes[i] {
             b'"' => {
+                line_has_non_ws = true;
                 let start = i;
                 i += 1;
                 while i < len {
@@ -150,7 +174,13 @@ fn strip_comments_with_map(source: &str, map: &SourceMap) -> Result<String> {
                         break;
                     }
                     if bytes[i] == b'\n' {
-                        out.push('\n');
+                        if in_directive_line {
+                            deferred_newlines += 1;
+                        } else {
+                            out.push('\n');
+                            line_has_non_ws = false;
+                            cur_line_start = out.len();
+                        }
                     }
                     i += 1;
                 }
@@ -163,7 +193,38 @@ fn strip_comments_with_map(source: &str, map: &SourceMap) -> Result<String> {
                     .with_source_map(map, source));
                 }
             }
+            b'\n' => {
+                let continued = in_directive_line
+                    && out[cur_line_start..]
+                        .trim_end_matches([' ', '\t', '\r'])
+                        .ends_with('\\');
+                out.push('\n');
+                if in_directive_line && !continued {
+                    for _ in 0..deferred_newlines {
+                        out.push('\n');
+                    }
+                    deferred_newlines = 0;
+                    in_directive_line = false;
+                }
+                line_has_non_ws = false;
+                cur_line_start = out.len();
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            b'`' if !line_has_non_ws => {
+                let (dir, _) = split_ident(&source[i + 1..]);
+                if is_directive_keyword(dir) {
+                    in_directive_line = true;
+                }
+                line_has_non_ws = true;
+                out.push('`');
+                i += 1;
+            }
             _ => {
+                line_has_non_ws = true;
                 let ch = source[i..].chars().next().expect("valid UTF-8 char");
                 out.push(ch);
                 i += ch.len_utf8();
@@ -308,6 +369,14 @@ impl Engine<'_> {
                         continue;
                     }
                     "else" => {
+                        if !after_dir.trim().is_empty() {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::Preprocessor,
+                                dir_span,
+                                "unexpected trailing tokens after `` `else ``",
+                            )
+                            .with_source_map(&clean_map, &stripped));
+                        }
                         let Some(frame) = cond_stack.last_mut() else {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::Preprocessor,
@@ -336,6 +405,14 @@ impl Engine<'_> {
                         continue;
                     }
                     "endif" => {
+                        if !after_dir.trim().is_empty() {
+                            return Err(Diagnostic::new(
+                                DiagnosticKind::Preprocessor,
+                                dir_span,
+                                "unexpected trailing tokens after `` `endif ``",
+                            )
+                            .with_source_map(&clean_map, &stripped));
+                        }
                         if cond_stack.pop().is_none() {
                             return Err(Diagnostic::new(
                                 DiagnosticKind::Preprocessor,
