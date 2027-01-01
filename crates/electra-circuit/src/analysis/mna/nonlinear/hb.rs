@@ -4,8 +4,11 @@
 //! `θ` of each tone `k₁ω₁t + k₂ω₂t`. Devices are evaluated on a grid over one turn of each
 //! fundamental phase. A nonlinearity makes tones beyond the retained ones, and a coarse grid
 //! folds these back, so the grid is refined until the equations hold on a denser one.
-use super::circuit::{Open, Placed, PlacedPlugin};
+use super::circuit::{
+    Open, Placed, PlacedPlugin, strip_nport_dc_placeholders, strip_tline_dc_placeholders,
+};
 use super::device::Model;
+use super::ports::Ports;
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError};
 use crate::analysis::mna::System;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
@@ -531,6 +534,16 @@ struct Linear {
     moving: f64,
 }
 
+/// Coefficient of a line or n-port, which has a value of its own for each tone.
+struct Spread {
+    row: usize,
+    column: usize,
+    /// Value for direct currents.
+    steady: f64,
+    /// Value for each tone.
+    values: Vec<Complex64>,
+}
+
 /// What the devices do on the grid, one node or pair of nodes after the other.
 struct Sampled {
     volts: Vec<f64>,
@@ -552,6 +565,7 @@ struct Equations<'a, 'm> {
     unknowns: usize,
     units: Vec<f64>,
     linear: Vec<Linear>,
+    spread: Vec<Spread>,
     /// Pairs of nodes that devices couple, and the pair of each slope in the order in which
     /// the devices give them.
     pairs: Vec<[usize; 2]>,
@@ -756,6 +770,17 @@ impl Equations<'_, '_> {
             }
             moved(to, from, part.moving);
         }
+        for part in &self.spread {
+            let from = &x[part.column * modes..][..modes];
+            let to = &mut out[part.row * modes..][..modes];
+            to[0] += part.steady * from[0];
+            let pairs = to[1..].chunks_exact_mut(2).zip(from[1..].chunks_exact(2));
+            // The phasor of `C cos + S sin` is `C - iS`.
+            for ((to, from), value) in pairs.zip(&part.values) {
+                to[0] += value.re * from[0] + value.im * from[1];
+                to[1] += value.re * from[1] - value.im * from[0];
+            }
+        }
         let n = grid.samples;
         let mut charge = vec![0.; modes];
         let mut sums = Sums(Vec::new());
@@ -798,6 +823,15 @@ impl Equations<'_, '_> {
                     add(row + sin, column + cos);
                 }
             }
+            for part in &self.spread {
+                let (row, column) = (part.row * modes, part.column * modes);
+                add(row, column);
+                for cos in (1..modes).step_by(2) {
+                    for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+                        add(row + cos + i, column + cos + j);
+                    }
+                }
+            }
             for [row, column] in &self.pairs {
                 for first in 0..modes {
                     for second in 0..modes {
@@ -816,6 +850,14 @@ impl Equations<'_, '_> {
             for speed in &self.speeds {
                 matrix.add(part.moving * speed);
                 matrix.add(-part.moving * speed);
+            }
+        }
+        for part in &self.spread {
+            matrix.add(part.steady);
+            for value in &part.values {
+                for value in [value.re, value.re, value.im, -value.im] {
+                    matrix.add(value);
+                }
             }
         }
         let n = grid.samples;
@@ -878,16 +920,6 @@ impl<const D: usize> Problem<D> {
         drive: &Drive<'_, D, T>,
         options: NewtonOptions,
     ) -> Result<Spectrum<D>, NonlinearError> {
-        if !net.net.tlines.is_empty() {
-            return Err(NonlinearError::Source(
-                "harmonic balance does not yet support distributed transmission lines".into(),
-            ));
-        }
-        if !net.net.nports.is_empty() {
-            return Err(NonlinearError::Source(
-                "harmonic balance does not yet support Touchstone n-port elements".into(),
-            ));
-        }
         let fundamentals = self.fundamentals.map(Frequency::into_base);
         let tolerance = self.tolerance.into_base();
         let positive = |v: &f64| v.is_finite() && *v > 0.;
@@ -944,19 +976,31 @@ impl<const D: usize> Problem<D> {
         let point = sweep.next_point()?.ok_or(MnaError::Arithmetic)?.result;
         let probes = &point.linear.probes;
         let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
-        let (open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+        let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+        strip_tline_dc_placeholders(&mut open.circuit, &open.tlines);
+        strip_nport_dc_placeholders(&mut open.circuit, &open.nports);
         let circuit = &open.circuit;
         let system = System::new(circuit, u32::MAX as usize, &open.paths())?;
         let nodes = system.node_count();
         let modes = 1 + 2 * self.tones.len();
-        let unknowns = system.dimension() - 1;
+        let own = system.dimension();
 
         // Rows of nodes count currents in the unit of the node, those of branches volts.
-        let mut units = vec![1.; unknowns + 1];
+        let mut units = vec![1.; own];
         for (node, unit) in units.iter_mut().enumerate().take(nodes).skip(1) {
             *unit = system.unit(node);
         }
         let mut linear = Vec::new();
+        let mut columns = vec![1.; own];
+        let ports = Ports::place(&open, [&mut units, &mut columns], |row, column, steady| {
+            linear.push(Linear {
+                row: row - 1,
+                column: column - 1,
+                steady,
+                moving: 0.,
+            });
+        });
+        let unknowns = units.len() - 1;
         system.coefficients(|row, column, steady| {
             if row != 0 && column != 0 {
                 linear.push(Linear {
@@ -1098,6 +1142,27 @@ impl<const D: usize> Problem<D> {
             ));
         }
         let period = (D == 1).then(|| 1.0 / fundamentals[0]);
+        let speeds: Vec<f64> = self.tones.iter().map(speed).collect();
+        let mut spread = Vec::new();
+        if !ports.is_empty() {
+            ports.waves(Some(&ports.steady()?), |row, column, value| {
+                spread.push(Spread {
+                    row: row - 1,
+                    column: column - 1,
+                    steady: value.re,
+                    values: Vec::with_capacity(speeds.len()),
+                });
+            });
+            for speed in &speeds {
+                let at = ports.scattering(Frequency::from_base(speed / TAU))?;
+                let mut parts = spread.iter_mut();
+                ports.waves(Some(&at), |_, _, value| {
+                    if let Some(part) = parts.next() {
+                        part.values.push(value);
+                    }
+                });
+            }
+        }
         let equations = Equations {
             open: &open,
             leakage: options.leakage.into_base(),
@@ -1105,9 +1170,10 @@ impl<const D: usize> Problem<D> {
             unknowns,
             units,
             linear,
+            spread,
             pairs,
             order,
-            speeds: self.tones.iter().map(speed).collect(),
+            speeds,
             period,
             modes,
         };

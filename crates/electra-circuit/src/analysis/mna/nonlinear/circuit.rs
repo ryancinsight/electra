@@ -1117,6 +1117,7 @@ impl<'m> NonlinearCircuit<'m> {
             };
 
         self.net.tlines.push(PlacedLine {
+            name: name.to_owned(),
             nodes,
             spec,
             dc_parts,

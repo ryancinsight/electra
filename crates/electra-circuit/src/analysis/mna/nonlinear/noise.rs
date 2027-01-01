@@ -1,10 +1,12 @@
 //! Small-signal adjoint thermal and shot noise analysis (`.noise`) around a DC bias point.
+use super::ac::position;
 use super::device::Model;
-use super::{MnaError, NonlinearError, SmallSignal, ac::position};
-use crate::analysis::mna::direct::sparse::{Pattern, Replay};
+use super::ports::{PlacedLine, Scattered};
+use super::tline::TransmissionLine;
+use super::{MnaError, NonlinearError, SmallSignal};
 use crate::semiconductor::ThermodynamicTemperature;
 use crate::{ElectricPotential, Element};
-use aequitas::systems::si::quantities::{AngularFrequency, CurrentNoisePsd, VoltageNoisePsd};
+use aequitas::systems::si::quantities::{CurrentNoisePsd, VoltageNoisePsd};
 use aequitas::systems::si::spectral::{
     CurrentAmplitudeSpectralDensity, VoltageAmplitudeSpectralDensity,
 };
@@ -28,6 +30,47 @@ struct NoiseSource {
 }
 
 impl SmallSignal<'_, '_> {
+    /// Names of the lines and n-ports with losses, and what the thermal noise of each makes of
+    /// the output, over `4 k T`. `gains` has the effect of each equation on the output.
+    ///
+    /// The waves that leave a passive part at the temperature `T` have the noise
+    /// `k T (1 - S Sᴴ)` beside what it scatters (Bosma, 1967). In the equation of a port,
+    /// `v - z i = S (v + z i)`, a wave counts `2 sqrt(z)` times.
+    fn scattered_noise<'s>(
+        &'s self,
+        at: &'s Scattered,
+        gains: &'s [Complex64],
+    ) -> impl Iterator<Item = (&'s str, f64)> {
+        let share = |rows: &[usize], value: &dyn Fn(usize, usize) -> Complex64| {
+            let mut left = 0.;
+            for (column, &row) in rows.iter().enumerate() {
+                let waves = rows.iter().enumerate();
+                let sent = waves.map(|(k, &row)| gains[row] * value(k, column));
+                left += gains[row].norm_sqr() - sent.sum::<Complex64>().norm_sqr();
+            }
+            // Rounding or a tolerated gain of measured values can leave less than nothing.
+            left.max(0.)
+        };
+        let lossy = |line: &&PlacedLine| matches!(line.spec, TransmissionLine::Lossy(_));
+        let lines = self.ports.lines.iter().zip(&at.lines);
+        let lines = lines
+            .filter(move |(line, _)| lossy(line))
+            .map(move |(line, port)| {
+                let value = |a: usize, b: usize| match a == b {
+                    true => port.reflection,
+                    false => port.transmission,
+                };
+                let z = line.spec.reference_impedance().into_base();
+                (line.name.as_str(), z * share(&line.branches, &value))
+            });
+        let ports = self.ports.ports.iter().zip(&at.ports);
+        lines.chain(ports.map(move |(ports, values)| {
+            let count = ports.branches.len();
+            let value = |a: usize, b: usize| values[a * count + b];
+            (ports.name.as_str(), share(&ports.branches, &value))
+        }))
+    }
+
     /// Compute output-referred, per-source, optional input-referred, and integrated RMS noise
     /// across `frequencies` via one transposed sparse adjoint solve per frequency.
     pub fn noise_sweep(
@@ -124,7 +167,18 @@ impl SmallSignal<'_, '_> {
                 }));
 
         // 1. Linear resistors (including lead resistances of opened devices).
+        // Lines and n-ports have their noise below, and not that of the parts that stand for them
+        // at the operating point.
+        let mut stand_in = vec![false; open.circuit.parts.len()];
+        let of_lines = self.net.net.tlines.iter().flat_map(|line| &line.dc_parts);
+        let of_ports = self.net.net.nports.iter().flat_map(|ports| &ports.dc_parts);
+        for &part in of_lines.chain(of_ports) {
+            stand_in[part] = true;
+        }
         for (idx, part) in open.circuit.parts.iter().enumerate() {
+            if stand_in[idx] {
+                continue;
+            }
             if let Element::Resistor { branch } = part.element {
                 let g = open.circuit.branches[branch].conductance.into_base();
                 let raw_name = open.circuit.part_names.get(idx);
@@ -360,69 +414,20 @@ impl SmallSignal<'_, '_> {
             });
         }
 
-        // Build transposed real-block sparse pattern: (G + jωC)^T -> swaps row & column.
-        if !self.tlines.is_empty() {
-            return Err(NonlinearError::Source(
-                "small-signal noise analysis does not yet support distributed transmission lines"
-                    .into(),
-            ));
-        }
-        if !self.nports.is_empty() {
-            return Err(NonlinearError::Source(
-                "small-signal noise analysis does not yet support Touchstone n-port elements"
-                    .into(),
-            ));
-        }
-        let order = self.units[0].len();
-        let dim = 2 * (order - 1);
-        let mut pattern = Pattern::new(dim, |add| {
-            for st in &self.stamps {
-                let r = 2 * (st.column as usize - 1);
-                let c = 2 * (st.row as usize - 1);
-                for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
-                    add(r + i, c + j);
-                }
+        // The gain of every source to the output takes one solution of the transposed equations.
+        let mut output = vec![Complex64::new(0., 0.); self.units[0].len()];
+        for (node, sign) in [(out_p, 1.), (out_n, -1.)] {
+            if node != 0 {
+                output[node] += Complex64::new(sign, 0.);
             }
-        })?;
-        let mut rhs = vec![0.; dim];
-        if out_p != 0 {
-            rhs[2 * out_p - 2] += 1.;
         }
-        if out_n != 0 {
-            rhs[2 * out_n - 2] -= 1.;
-        }
-
-        let mut factor: Option<Replay> = None;
-        let mut w = vec![0.; dim];
-        let mut z = vec![Complex64::new(0., 0.); order];
+        let mut work = self.work()?;
         let mut points = Vec::with_capacity(frequencies.len());
 
         for &freq in frequencies {
             let f_hz = freq.into_base();
-            if !(f_hz.is_finite() && f_hz >= 0.) {
-                return Err(MnaError::InvalidOptions.into());
-            }
-            let omega = AngularFrequency::from_frequency(freq).into_base();
-            pattern.clear();
-            for st in &self.stamps {
-                let moving = omega * st.moving;
-                for val in [st.steady, st.steady, -moving, moving] {
-                    pattern.add(val);
-                }
-            }
-            let reused = factor.as_mut().is_some_and(|f| f.refresh(&pattern));
-            if !reused {
-                factor = Some(Replay::new(&pattern)?);
-            }
-            if let Some(f) = &mut factor {
-                f.solve(&rhs, &mut w);
-            }
-            // Undo row normalization: z_phys[row] = w[row] / rows[row].
-            z[0] = Complex64::new(0., 0.);
-            for r in 1..order {
-                let inv = 1. / self.units[1][r];
-                z[r] = Complex64::new(w[2 * r - 2] * inv, w[2 * r - 1] * inv);
-            }
+            let at = self.factor_at(&mut work, freq)?;
+            let z = self.solve_transposed(&mut work, &output)?;
 
             let mut total = 0.;
             let mut contributions = Vec::with_capacity(sources.len());
@@ -435,6 +440,14 @@ impl SmallSignal<'_, '_> {
                     return Err(MnaError::Arithmetic.into());
                 }
                 contributions.push((ns.label.clone(), VoltageNoisePsd::from_base(out_c)));
+            }
+            for (name, share) in self.scattered_noise(&at, &z) {
+                let density = four_kt * share;
+                total += density;
+                if !total.is_finite() {
+                    return Err(MnaError::Arithmetic.into());
+                }
+                contributions.push((format!("{name}:th"), VoltageNoisePsd::from_base(density)));
             }
 
             let input = in_src.and_then(|at| {

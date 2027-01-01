@@ -57,7 +57,7 @@ A probe of 62 features in every deck analysis found no card that is ignored with
 | Transistors | `NJF`, `PJF`, `NMF` and `PMF` models (the Rust models exist) |
 | Sources | `E` and `G` with `POLY`, `VALUE`, `TABLE` or `LAPLACE`, `PWL` with `FILE=` or `R=`, `TRNOISE`, `TRRANDOM`, and `?:`, `ddt`, `delay`, `table` in `B` expressions |
 | Directives | `.func`, `.global`, `.step`, `.lib`, `.nodeset`, `.four`, `.if`, `.csparam`, `.meas ac`, and `uic` on `.tran` |
-| Analyses | `T` and `O` lines in shooting, harmonic balance, pole-zero and noise analyses |
+| Analyses | `T` and `O` lines and measured n-ports in shooting and pole-zero analyses |
 
 ## 2. Schematic Capture & PCB Layout (KiCad 9/10, OrCAD X, EasyEDA Pro, DipTrace)
 
