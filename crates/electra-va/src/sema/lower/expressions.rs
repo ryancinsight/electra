@@ -117,7 +117,10 @@ impl Lowerer<'_> {
                             ),
                             _ => {
                                 let r = self.ensure_real(av.val, expr.span)?;
-                                if self.is_const_zero(r) {
+                                // Only the structural zero of an affine term has no observable sign.
+                                if (av.ddt.is_some() || !av.noise.is_empty())
+                                    && self.is_const_zero(r)
+                                {
                                     r
                                 } else {
                                     let dep = self.single_branch_dep[r.0 as usize];

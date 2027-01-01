@@ -75,7 +75,7 @@ impl Number {
 pub(super) fn check(expr: &Expr, env: &HashMap<&str, Number>) -> Result<()> {
     let visit = |x| check(x, env);
     match &expr.kind {
-        ExprKind::Real(_) | ExprKind::Int(_) => return Ok(()),
+        ExprKind::Inf | ExprKind::Real(_) | ExprKind::Int(_) => return Ok(()),
         ExprKind::Ident(name) if env.contains_key(name.as_str()) => return Ok(()),
         ExprKind::Unary { expr, .. } => return visit(expr),
         ExprKind::Binary { lhs, rhs, .. } => {

@@ -11,7 +11,7 @@ pub(super) fn lower(module: &ModuleDecl) -> Result<Declarations<'_>> {
     let mut param_map: HashMap<String, ParamId> = HashMap::new();
     let mut const_env: HashMap<&str, Number> = HashMap::new();
 
-    for p in &module.params {
+    for (i, p) in module.params.iter().enumerate() {
         if param_map.contains_key(&p.name) {
             return Err(Diagnostic::new(
                 DiagnosticKind::Semantic,
@@ -19,42 +19,11 @@ pub(super) fn lower(module: &ModuleDecl) -> Result<Declarations<'_>> {
                 format!("duplicate parameter `{}`", p.name),
             ));
         }
-        let id = ParamId(params.len() as u32);
-
-        if p.ty != ParamType::String {
-            constants::check(&p.default, &const_env)?;
-        }
-        for b in &p.bounds {
-            for e in [&b.lower, &b.upper] {
-                if let RangeEndpoint::Finite(x) = e {
-                    constants::check(x, &const_env)?;
-                }
-            }
-        }
-        let default = resolve(p.ty, &p.name, &p.default, None, &const_env)?;
-        let bounds = p
-            .bounds
-            .iter()
-            .map(|b| bound(b, &const_env))
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(v) = Number::from_param(&default) {
-            validate(&p.name, v, &bounds, p.span)?;
-            const_env.insert(&p.name, v);
-        }
+        let id = ParamId(i as u32);
         param_map.insert(p.name.clone(), id);
-        params.push(VaParamDecl {
-            id,
-            name: p.name.clone(),
-            ty: p.ty,
-            is_local: p.is_local,
-            default_expr: p.default.clone(),
-            bound_exprs: p.bounds.clone(),
-            default,
-            bounds,
-            span: p.span,
-        });
     }
 
+    let mut synonyms: HashMap<ParamId, Vec<&str>> = HashMap::new();
     let mut aliases: Vec<VaParamAlias> = Vec::with_capacity(module.aliases.len());
     for a in &module.aliases {
         let Some(&target) = param_map.get(&a.target) else {
@@ -78,9 +47,49 @@ pub(super) fn lower(module: &ModuleDecl) -> Result<Declarations<'_>> {
             ));
         }
         param_map.insert(a.alias.clone(), target);
+        synonyms.entry(target).or_default().push(&a.alias);
         aliases.push(VaParamAlias {
             alias: a.alias.clone(),
             target,
+        });
+    }
+
+    for p in &module.params {
+        let id = ParamId(params.len() as u32);
+        if p.ty != ParamType::String {
+            constants::check(&p.default, &const_env)?;
+        }
+        for b in &p.bounds {
+            for e in [&b.lower, &b.upper] {
+                if let RangeEndpoint::Finite(x) = e {
+                    constants::check(x, &const_env)?;
+                }
+            }
+        }
+        let default = resolve(p.ty, &p.name, &p.default, None, &const_env)?;
+        let bounds = p
+            .bounds
+            .iter()
+            .map(|b| bound(b, &const_env))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(v) = Number::from_param(&default) {
+            validate(&p.name, v, &bounds, p.span)?;
+            const_env.insert(&p.name, v);
+            for &name in synonyms.get(&id).into_iter().flatten() {
+                const_env.insert(name, v);
+            }
+        }
+
+        params.push(VaParamDecl {
+            id,
+            name: p.name.clone(),
+            ty: p.ty,
+            is_local: p.is_local,
+            default_expr: p.default.clone(),
+            bound_exprs: p.bounds.clone(),
+            default,
+            bounds,
+            span: p.span,
         });
     }
 
@@ -147,6 +156,7 @@ pub(crate) fn resolve_parameters(
     overrides: &[(&str, ParamValue)],
 ) -> Result<(Vec<f64>, Vec<i64>, Vec<bool>)> {
     let n = ir.params.len();
+    let mut synonyms: HashMap<ParamId, Vec<&str>> = HashMap::new();
     let mut values = HashMap::with_capacity(overrides.len());
     if !overrides.is_empty() {
         let mut names = HashMap::with_capacity(n + ir.aliases.len());
@@ -154,6 +164,7 @@ pub(crate) fn resolve_parameters(
             names.insert(p.name.as_str(), i);
         }
         for a in &ir.aliases {
+            synonyms.entry(a.target).or_default().push(&a.alias);
             names.insert(&a.alias, a.target.0 as usize);
         }
         for &(name, ref value) in overrides {
@@ -203,6 +214,9 @@ pub(crate) fn resolve_parameters(
             validate(&p.name, x, ranges, p.span)?;
             if !overrides.is_empty() {
                 env.insert(p.name.as_str(), x);
+                for &name in synonyms.get(&p.id).into_iter().flatten() {
+                    env.insert(name, x);
+                }
             }
         }
         match value {

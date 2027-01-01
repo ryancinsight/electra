@@ -161,3 +161,39 @@ fn signed_boundaries_follow_vm_and_conversion_is_checked() {
         }
     }
 }
+#[test]
+fn signed_zero_and_untaken_operands() {
+    use std::f64::consts::PI;
+    for n in [2, 17] {
+        for (expr, want) in [
+            ("atan2(-0.0,-1.0)", -PI),
+            ("atan2(0.0-0.0,-1.0)", PI),
+            ("atan2(-0.0+0.0,-1.0)", PI),
+            ("1?3:inf", 3.),
+            ("0&&inf", 0.),
+        ] {
+            for (decl, value) in [
+                (format!("parameter real P={expr};"), "P"),
+                (String::new(), expr),
+            ] {
+                let m = Module::compile_str(&source(n, &decl, value)).unwrap();
+                assert_eq!(current(&m, &[]), want, "{expr}");
+            }
+        }
+    }
+}
+#[test]
+fn aliases_in_defaults_and_bounds() {
+    let m = Module::compile_str(&source(
+        17,
+        "parameter integer A=9; aliasparam X=A; aliasparam Y=X; parameter real P=X/2 from [0:Y];",
+        "P",
+    ))
+    .unwrap();
+    assert_eq!(current(&m, &[]), 4.);
+    assert_eq!(current(&m, &[("Y", Int(13))]), 6.);
+    assert!(
+        m.instantiate(300., &[("X", Int(3)), ("P", Real(4.))])
+            .is_err()
+    );
+}
