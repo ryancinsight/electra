@@ -2,11 +2,15 @@
 
 The [registry gap](https://github.com/ryancinsight/electra/issues/443) spans multiple releases of source changes under the same manifest numbers. This decision applies the existing [Atlas ADR 0068](https://github.com/ryancinsight/atlas/blob/main/docs/adr/0068-publish-on-version-change.md) and Electra's pre-1.0 version policy. It does not authorize a new publishing route. The [changelog](../CHANGELOG.md) gives migration steps.
 
-## Decision
+## Circuit 0.18.1 patch
+
+The December cohort is published. The current [#508](https://github.com/ryancinsight/electra/issues/508) candidate advances Circuit from 0.18.0 to 0.18.1 for netlist temperature validation. The other six versions stay fixed. A change to the workflow identity map triggers cohort publication on main. Verify the archive revision, registry checksum and a fresh consumer before closing the release gate.
+
+## December decision
 
 Use an explicit coordinated release. A patch of AC alone would retain incompatible public items under one Cargo compatibility line and leave the dependent packages bound to the older APIs. A workspace-wide bump would also republish the unchanged Network implementation. Keep the workflow triggers, provider order, permissions, trusted publisher and seven-member identity map intact.
 
-| Package | Published → candidate | Evidence for minimum transition |
+| Package | December transition | Evidence for minimum transition |
 | --- | --- | --- |
 | AC | 0.13.0 → 0.14.0 | Required generic parameter on `IbisTriple`, added `BeamLoad` field, replaced mixed-mode level methods |
 | Board | 0.12.0 → 0.13.0 | Added required field to constructible `DrcReport` |

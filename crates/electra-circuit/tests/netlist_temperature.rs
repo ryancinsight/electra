@@ -35,15 +35,16 @@ fn absolute_temperature_domain() {
 #[test]
 fn reject_invalid_device_temperatures_at_the_netlist_boundary() {
     let _trace = trace();
-    for (instance, model) in [
-        ("temp=-273.15", ""),
-        ("dtemp=-300.15", ""),
-        ("", "tnom=-273.15"),
-        ("", "tref=-274"),
+    for (instance, model, deck) in [
+        ("temp=-273.15", "", ""),
+        ("dtemp=-300.15", "", ""),
+        ("dtemp=1e308", "", ".temp 1e308"),
+        ("", "tnom=-273.15", ""),
+        ("", "tref=-274", ""),
     ] {
-        let input = info_span!("arrange", instance, model).in_scope(|| {
+        let input = info_span!("arrange", instance, model, deck).in_scope(|| {
             format!(
-                "* diode\nV1 a 0 0.1\nD1 a 0 dmod {instance}\n.model dmod d(is=1p {model})\n.end"
+                "* diode\nV1 a 0 0.1\nD1 a 0 dmod {instance}\n.model dmod d(is=1p {model})\n{deck}\n.end"
             )
         });
         let result = info_span!("act").in_scope(|| parse_nonlinear(&input));
