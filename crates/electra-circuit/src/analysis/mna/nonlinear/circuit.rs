@@ -1257,6 +1257,10 @@ impl<'m> NonlinearCircuit<'m> {
             return refuse(format!("no inductors {first} and {second} to couple"));
         };
         let parts = [a.min(b), a.max(b)];
+        let mut cards = circuit.couplings.iter().map(|known| &known.card);
+        if cards.any(|known| known.eq_ignore_ascii_case(name)) {
+            return refuse("another coupling has this name".into());
+        }
         if a == b || circuit.couplings.iter().any(|known| known.parts == parts) {
             return refuse(format!(
                 "{first} and {second} are the same or already coupled"

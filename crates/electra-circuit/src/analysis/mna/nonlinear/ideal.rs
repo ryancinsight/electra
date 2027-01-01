@@ -4,8 +4,9 @@
 //! circuits themselves, it has no late edge, no crosstalk and no sag, and gives no hint that
 //! these were left out.
 use super::circuit::{Closed, NonlinearCircuit, Placed};
-use crate::{Element, device::Controlled};
-use std::collections::BTreeMap;
+use super::device::Model;
+use crate::{Circuit, Element, device::Controlled};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Part of a circuit that stands for more than it models.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,15 +20,14 @@ pub enum Ideal {
         /// Devices and controlled sources that it controls.
         devices: Vec<String>,
     },
-    /// Signals that reach controls through wires, but no capacitance, mutual inductance or
-    /// shared impedance leads from any of them to another signal: they cannot disturb it, nor be
-    /// disturbed.
+    /// Signals that switch devices, but nothing in the circuit leads from any of them to the
+    /// control of another signal: they cannot disturb it, nor be disturbed.
     Alone {
         /// The sources of the signals.
         sources: Vec<String>,
     },
-    /// A constant source feeds these devices with no impedance in between, so that their
-    /// currents cannot move its voltage.
+    /// A source feeds these devices with no impedance in between, so that their currents cannot
+    /// move its voltage.
     Supply {
         /// The source.
         source: String,
@@ -36,29 +36,79 @@ pub enum Ideal {
     },
 }
 
-/// Voltages that a tree of ideal sources fixes.
-#[derive(Clone, Copy)]
-struct Fixed {
-    /// Part that changes with time on the way from the reference.
-    moving: Option<usize>,
-    /// Last source on the way.
-    last: usize,
+/// Nodes that ideal sources hold at voltages to each other, as a forest.
+struct Held {
+    /// For each node the next one towards its root, and the part in between.
+    next: Vec<Option<(usize, usize)>>,
+    root: Vec<usize>,
+    depth: Vec<usize>,
+    /// For each part that holds a voltage the part that gives it its course over time.
+    moves: BTreeMap<usize, Option<usize>>,
 }
 
-/// Sets of nodes that are joined.
-struct Joined(Vec<usize>);
-
-impl Joined {
-    fn of(&self, mut node: usize) -> usize {
-        while self.0[node] != node {
-            node = self.0[node];
+impl Held {
+    /// Parts between two nodes, from the second one on, if they are held to each other.
+    fn between(&self, a: usize, b: usize) -> Option<Vec<usize>> {
+        if self.root[a] != self.root[b] {
+            return None;
         }
-        node
+        let (mut a, mut b) = (a, b);
+        let (mut behind, mut before) = (Vec::new(), Vec::new());
+        while a != b {
+            let (node, parts) = if self.depth[a] > self.depth[b] {
+                (&mut a, &mut behind)
+            } else {
+                (&mut b, &mut before)
+            };
+            let (next, part) = self.next[*node].expect("a node above its root");
+            parts.push(part);
+            *node = next;
+        }
+        before.extend(behind.into_iter().rev());
+        Some(before)
     }
 
-    fn join(&mut self, [a, b]: [usize; 2]) {
-        let [a, b] = [self.of(a), self.of(b)];
-        self.0[a.max(b)] = a.min(b);
+    /// First source between two nodes that changes with time, seen from the second one.
+    fn moving(&self, a: usize, b: usize) -> Option<usize> {
+        let parts = self.between(a, b)?;
+        parts.iter().find_map(|part| self.moves[part])
+    }
+
+    /// Signal that holds a control to the node that it refers to, or to the reference where that
+    /// node moves by itself, as over a resistor in the source of a transistor.
+    fn drives(&self, node: usize, beside: usize) -> Option<usize> {
+        match self.between(node, beside) {
+            Some(_) => self.moving(node, beside),
+            None => self.signal(node),
+        }
+    }
+
+    /// Signal at a node that is held to the reference.
+    fn signal(&self, node: usize) -> Option<usize> {
+        self.moving(node, 0)
+    }
+}
+
+/// Ways on which a voltage or current at one node changes that at another one.
+#[derive(Default)]
+struct Ways {
+    from: Vec<usize>,
+    to: Vec<usize>,
+}
+
+impl Ways {
+    fn both(&mut self, nodes: &[usize]) {
+        for pair in nodes.windows(2) {
+            self.from.extend([pair[0], pair[1]]);
+            self.to.extend([pair[1], pair[0]]);
+        }
+    }
+
+    fn one(&mut self, inputs: &[usize], outputs: &[usize]) {
+        for input in inputs {
+            self.from.extend(outputs.iter().map(|_| *input));
+            self.to.extend(outputs);
+        }
     }
 }
 
@@ -73,15 +123,28 @@ impl NonlinearCircuit<'_> {
     }
 }
 
+/// Control of a device: the node, the one that it refers to, and the device.
+type Control = (usize, usize, String);
+
 impl Closed<'_> {
     fn ideals(&self) -> Vec<Ideal> {
-        let fixed = self.fixed();
-        let controls = self.controls();
         let circuit = &self.circuit;
-        let name = |part: usize| circuit.part_names.get(part).to_owned();
+        // What stands for a line or a measured network at rest is no part of the circuit.
+        let of_lines = self.tlines.iter().flat_map(|line| &line.dc_parts);
+        let of_ports = self.nports.iter().flat_map(|ports| &ports.dc_parts);
+        let apart: HashSet<usize> = of_lines.chain(of_ports).copied().collect();
+        let held = self.held(&apart);
+        let controls = self.controls(&held);
+        let name = |part: usize| {
+            circuit
+                .part_names
+                .get(part)
+                .trim_end_matches("#buf")
+                .to_owned()
+        };
         let mut timing = BTreeMap::<usize, Vec<String>>::new();
-        for (node, device) in &controls {
-            if let Some(source) = fixed[*node].and_then(|fixed| fixed.moving) {
+        for (node, reference, device) in &controls {
+            if let Some(source) = held.drives(*node, *reference) {
                 let devices = timing.entry(source).or_default();
                 if devices.last() != Some(device) {
                     devices.push(device.clone());
@@ -90,14 +153,23 @@ impl Closed<'_> {
         }
         let mut supplies = BTreeMap::<usize, Vec<String>>::new();
         for (node, device) in self.feeds() {
-            if let Some(Fixed { moving: None, last }) = fixed[node] {
-                let devices = supplies.entry(last).or_default();
+            let parts = held.between(node, 0).unwrap_or_default();
+            // A source of no voltage only measures a current.
+            let gives = |part: &&usize| match circuit.parts[**part].element {
+                Element::Voltage { volts } => {
+                    volts.into_base() != 0. || held.moves[*part].is_some()
+                }
+                Element::Controlled(_) => true,
+                _ => false,
+            };
+            if let Some(source) = parts.iter().rev().find(gives) {
+                let devices = supplies.entry(*source).or_default();
                 if devices.last() != Some(&device) {
                     devices.push(device);
                 }
             }
         }
-        let alone = self.alone(&fixed, &controls);
+        let alone = self.alone(&held, &controls, &apart);
         let mut ideals: Vec<Ideal> = Vec::new();
         ideals.extend(timing.into_iter().map(|(source, devices)| Ideal::Timing {
             source: name(source),
@@ -115,57 +187,64 @@ impl Closed<'_> {
         ideals
     }
 
-    /// For each node whether ideal sources alone fix its voltage. The reference has none.
-    fn fixed(&self) -> Vec<Option<Fixed>> {
+    fn held(&self, apart: &HashSet<usize>) -> Held {
         let circuit = &self.circuit;
-        let mut fixed: Vec<Option<Fixed>> = vec![None; circuit.names.len()];
-        let mut known = vec![false; circuit.names.len()];
-        known[0] = true;
-        // Nodes behind the current sources of expressions that depend on fixed voltages alone.
-        let moving = |nodes: &[usize], fixed: &[Option<Fixed>]| {
-            nodes.iter().find_map(|node| fixed[*node]?.moving)
+        let count = circuit.names.len();
+        let mut held = Held {
+            next: vec![None; count],
+            root: (0..count).collect(),
+            depth: vec![0; count],
+            moves: BTreeMap::new(),
         };
+        let mut waiting = Vec::new();
+        for (at, part) in circuit.parts.iter().enumerate() {
+            if apart.contains(&at) {
+                continue;
+            }
+            match part.element {
+                Element::Voltage { .. } => {
+                    held.moves.insert(at, part.waveform.map(|_| at));
+                }
+                // A resistance that a model puts between a terminal and the device.
+                Element::Resistor { .. } if inner(circuit, at) => {
+                    held.moves.insert(at, None);
+                }
+                Element::Controlled(law) => {
+                    if let Controlled::VoltageGain(inputs, _) = circuit.controlled[law] {
+                        waiting.push((at, inputs));
+                    }
+                }
+                _ => (),
+            }
+        }
+        let expressions: BTreeMap<usize, _> = self
+            .behaviorals
+            .iter()
+            .filter_map(|source| Some((source.buffer_part?, source)))
+            .collect();
         loop {
-            let of_part = circuit.parts.iter().enumerate().find_map(|(last, part)| {
-                let moves = match part.element {
-                    Element::Voltage { .. } => part.waveform.map(|_| last),
-                    Element::Controlled(law) => match circuit.controlled[law] {
-                        Controlled::VoltageGain(inputs, _) if inputs.iter().all(|n| known[*n]) => {
-                            moving(&inputs, &fixed)
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
+            held.grow(circuit);
+            // The voltage of a controlled source is ideal if its inputs are.
+            let before = waiting.len();
+            let mut found = Vec::new();
+            waiting.retain(|(at, inputs)| {
+                let moves = match expressions.get(at) {
+                    Some(source) => {
+                        let fixed = source.controls.iter().all(|node| held.root[*node] == 0);
+                        let moves = source.controls.iter().find_map(|node| held.signal(*node));
+                        fixed.then(|| source.expr.uses_time().then_some(*at).or(moves))
+                    }
+                    None => held
+                        .between(inputs[0], inputs[1])
+                        .map(|parts| parts.iter().find_map(|part| held.moves[part])),
                 };
-                let (from, node) = match [part.positive, part.negative] {
-                    [a, b] if known[a] && !known[b] => (a, b),
-                    [a, b] if known[b] && !known[a] => (b, a),
-                    _ => return None,
-                };
-                let moving = moves.or(fixed[from].and_then(|fixed| fixed.moving));
-                Some((node, Fixed { moving, last }))
+                found.extend(moves.map(|moves| (*at, moves)));
+                moves.is_none()
             });
-            // The voltage of an expression comes from a current into a resistor of its own.
-            let of_expression = || {
-                self.behaviorals.iter().find_map(|source| {
-                    let last = source.buffer_part?;
-                    let Element::Controlled(law) = circuit.parts[last].element else {
-                        return None;
-                    };
-                    let Controlled::VoltageGain([node, _], _) = circuit.controlled[law] else {
-                        return None;
-                    };
-                    let ready = !known[node] && source.controls.iter().all(|node| known[*node]);
-                    let moves = source.expr.uses_time().then_some(last);
-                    let moving = moves.or_else(|| moving(&source.controls, &fixed));
-                    ready.then_some((node, Fixed { moving, last }))
-                })
-            };
-            let Some((node, state)) = of_part.or_else(of_expression) else {
-                return fixed;
-            };
-            known[node] = true;
-            fixed[node] = Some(state);
+            if waiting.len() == before {
+                return held;
+            }
+            held.moves.extend(found);
         }
     }
 
@@ -174,39 +253,46 @@ impl Closed<'_> {
         self.names.get(place).to_owned()
     }
 
-    /// Nodes whose voltage switches or sets a device, with its name.
-    fn controls(&self) -> Vec<(usize, String)> {
-        let mut all = Vec::new();
-        let mut add = |node: usize, name: &dyn Fn() -> String| {
-            if node != 0 {
-                all.push((node, name()));
-            }
-        };
+    fn controls(&self, held: &Held) -> Vec<Control> {
         fn of<'a, M, const N: usize>(
             devices: &'a [Placed<M, N>],
-        ) -> impl Iterator<Item = (usize, usize)> + 'a {
-            devices.iter().map(|device| (device.nodes[1], device.at))
+        ) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+            let ends = |device: &Placed<M, N>| (device.nodes[1], device.nodes[N - 1], device.at);
+            devices.iter().map(ends)
         }
+        let plugins = self.plugins.iter();
+        let plugins = plugins.map(|model| (model.nodes[1], model.nodes[2], model.at));
         let transistors = of(&self.bipolars)
             .chain(of(&self.mosfets))
             .chain(of(&self.ekv_mosfets))
             .chain(of(&self.psp103_mosfets))
-            .chain(of(&self.power_mosfets));
-        for (node, at) in transistors {
-            add(node, &|| self.device(at));
-        }
+            .chain(of(&self.power_mosfets))
+            .chain(plugins);
+        let mut all: Vec<Control> = transistors
+            .map(|(node, reference, at)| (node, reference, self.device(at)))
+            .collect();
         for source in &self.behaviorals {
-            for &node in &source.controls {
-                add(node, &|| self.device(source.at));
+            // The voltage across a switch itself is no control of it.
+            let outputs = [source.plus, source.minus];
+            for &node in source
+                .controls
+                .iter()
+                .filter(|node| !outputs.contains(node))
+            {
+                // A control that floats refers to another node of the expression.
+                let others = source.controls.iter().filter(|other| **other != node);
+                let beside = others
+                    .copied()
+                    .find(|other| held.root[*other] == held.root[node]);
+                let reference = if held.root[node] == 0 { None } else { beside };
+                all.push((node, reference.unwrap_or(0), self.device(source.at)));
             }
         }
         for (at, part) in self.circuit.parts.iter().enumerate() {
             if let Element::Controlled(law) = part.element
-                && let Controlled::Transconductance(inputs, _) = self.circuit.controlled[law]
+                && let Controlled::Transconductance([a, b], _) = self.circuit.controlled[law]
             {
-                for node in inputs {
-                    add(node, &|| self.circuit.part_names.get(at).to_owned());
-                }
+                all.push((a, b, self.circuit.part_names.get(at).to_owned()));
             }
         }
         all
@@ -216,86 +302,212 @@ impl Closed<'_> {
     fn feeds(&self) -> Vec<(usize, String)> {
         fn of<'a, M, const N: usize>(
             devices: &'a [Placed<M, N>],
-            ends: [usize; 2],
         ) -> impl Iterator<Item = (usize, usize)> + 'a {
-            let node = move |device: &Placed<M, N>, end: usize| (device.nodes[end], device.at);
-            devices
-                .iter()
-                .flat_map(move |device| ends.map(|end| node(device, end)))
+            let ends =
+                |device: &'a Placed<M, N>| [0, N - 1].map(|end| (device.nodes[end], device.at));
+            devices.iter().flat_map(ends)
         }
         let switches = self.behaviorals.iter().filter(|b| b.buffer_part.is_none());
-        let all = of(&self.diodes, [0, 1])
-            .chain(of(&self.bipolars, [0, 2]))
-            .chain(of(&self.mosfets, [0, 2]))
-            .chain(of(&self.ekv_mosfets, [0, 2]))
-            .chain(of(&self.psp103_mosfets, [0, 2]))
-            .chain(of(&self.power_mosfets, [0, 2]))
-            .chain(switches.flat_map(|b| [(b.plus, b.at), (b.minus, b.at)]));
+        let plugins = self.plugins.iter();
+        let all = of(&self.diodes)
+            .chain(of(&self.bipolars))
+            .chain(of(&self.mosfets))
+            .chain(of(&self.ekv_mosfets))
+            .chain(of(&self.psp103_mosfets))
+            .chain(of(&self.power_mosfets))
+            .chain(switches.flat_map(|b| [(b.plus, b.at), (b.minus, b.at)]))
+            .chain(plugins.flat_map(|model| [0, 2].map(|end| (model.nodes[end], model.at))));
         all.filter(|(node, _)| *node != 0)
             .map(|(node, at)| (node, self.device(at)))
             .collect()
     }
 
-    /// Sources of signals that reach a control and that nothing couples to another signal.
-    fn alone(&self, fixed: &[Option<Fixed>], controls: &[(usize, String)]) -> Vec<usize> {
+    /// All ways on which one node changes another.
+    fn ways(&self, apart: &HashSet<usize>) -> Ways {
+        fn of<M: Model<N>, const N: usize>(devices: &[Placed<M, N>], ways: &mut Ways) {
+            for device in devices {
+                for [a, b] in M::PATHS.iter().chain(M::STORES) {
+                    ways.both(&[device.nodes[*a], device.nodes[*b]]);
+                }
+                ways.one(&[device.nodes[1]], &[device.nodes[0], device.nodes[N - 1]]);
+            }
+        }
         let circuit = &self.circuit;
-        let of = |node: usize| fixed[node].and_then(|fixed| fixed.moving);
-        // A wire ends at the reference and at nodes that a source holds.
-        let held = |node: &usize| *node == 0 || fixed[*node].is_some();
-        let across = circuit.parts.iter().filter_map(|part| match part.element {
-            Element::Resistor { .. } | Element::Inductor { .. } | Element::Capacitor { .. } => {
-                Some(vec![part.positive, part.negative])
-            }
-            _ => None,
-        });
-        let lines = self
-            .tlines
-            .iter()
-            .map(|line| vec![line.nodes[0], line.nodes[2]]);
-        let cores = circuit.mutuals().map(|(parts, _)| {
-            let ends = parts.map(|part| &circuit.parts[part]);
-            ends.iter()
-                .flat_map(|part| [part.positive, part.negative])
-                .collect()
-        });
-        let sets: Vec<Vec<usize>> = across.chain(lines).chain(cores).collect();
-        // Everything between held nodes shares the signals at its ends.
-        let mut wires = Joined((0..circuit.names.len()).collect());
-        for set in &sets {
-            let free: Vec<usize> = set.iter().copied().filter(|node| !held(node)).collect();
-            free.windows(2)
-                .for_each(|pair| wires.join([pair[0], pair[1]]));
-        }
-        let mut owners: Vec<Vec<usize>> = vec![Vec::new(); circuit.names.len()];
-        for set in &sets {
-            if let Some(free) = set.iter().find(|node| !held(node)) {
-                let wire = &mut owners[wires.of(*free)];
-                wire.extend(set.iter().filter_map(|node| of(*node)));
-                wire.sort_unstable();
-                wire.dedup();
-            }
-        }
-        let disturbed: Vec<usize> = owners
-            .iter()
-            .filter(|all| all.len() > 1)
-            .flatten()
-            .copied()
+        let mut ways = Ways::default();
+        let senses: Vec<usize> = (0..circuit.parts.len())
+            .filter(|at| circuit.voltage_output(&circuit.parts[*at]))
             .collect();
-        let signals = |node: usize| match of(node) {
-            Some(source) => vec![source],
-            None => owners[wires.of(node)].clone(),
+        for (at, part) in circuit.parts.iter().enumerate() {
+            let label = circuit.part_names.get(at);
+            if apart.contains(&at) || label.ends_with("#load") {
+                continue;
+            }
+            let ends = [part.positive, part.negative];
+            if !matches!(part.element, Element::Current { .. }) {
+                ways.both(&ends);
+            }
+            if let Element::Controlled(law) = part.element {
+                match circuit.controlled[law] {
+                    Controlled::VoltageGain(inputs, _)
+                    | Controlled::Transconductance(inputs, _) => {
+                        ways.one(&inputs, &ends);
+                    }
+                    Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) => {
+                        let sensed = &circuit.parts[senses[sense]];
+                        ways.one(&[sensed.positive, sensed.negative], &ends);
+                    }
+                }
+            }
+        }
+        for (parts, _) in circuit.mutuals() {
+            let wound = parts.map(|part| &circuit.parts[part]);
+            ways.both(&[wound[0].positive, wound[0].negative]);
+            ways.both(&[wound[0].negative, wound[1].positive, wound[1].negative]);
+            ways.both(&[wound[0].positive, wound[1].positive]);
+            ways.both(&[wound[0].positive, wound[1].negative]);
+            ways.both(&[wound[0].negative, wound[1].negative]);
+        }
+        of(&self.diodes, &mut ways);
+        of(&self.bipolars, &mut ways);
+        of(&self.mosfets, &mut ways);
+        of(&self.ekv_mosfets, &mut ways);
+        of(&self.psp103_mosfets, &mut ways);
+        of(&self.power_mosfets, &mut ways);
+        for model in &self.plugins {
+            for [a, b] in model.model.paths().iter().chain(model.model.stores()) {
+                ways.both(&[model.nodes[*a], model.nodes[*b]]);
+            }
+            ways.one(&[model.nodes[1]], &[model.nodes[0], model.nodes[2]]);
+        }
+        for source in &self.behaviorals {
+            let ends = match source.buffer_part {
+                Some(part) => [circuit.parts[part].positive, circuit.parts[part].negative],
+                None => [source.plus, source.minus],
+            };
+            ways.both(&ends);
+            ways.one(&source.controls, &ends);
+        }
+        for line in &self.tlines {
+            let [a, b, c, d] = line.nodes;
+            for ends in [[a, b], [a, c], [a, d], [b, c], [b, d], [c, d]] {
+                ways.both(&ends);
+            }
+        }
+        for ports in &self.nports {
+            let first = ports.ports.first().map_or(0, |port| port[0]);
+            for end in ports.ports.iter().flatten() {
+                ways.both(&[first, *end]);
+            }
+        }
+        ways
+    }
+
+    /// Sources of signals that reach a control and that no way joins to another signal.
+    fn alone(&self, held: &Held, controls: &[Control], apart: &HashSet<usize>) -> Vec<usize> {
+        let circuit = &self.circuit;
+        let count = circuit.names.len();
+        let ways = self.ways(apart);
+        // A way ends at nodes that are held to the reference. Each list holds the other ends.
+        let free = |node: usize| held.root[node] != 0;
+        let lists = |from: &[usize], to: &[usize]| {
+            let mut lists: Vec<Vec<usize>> = vec![Vec::new(); count];
+            for (from, to) in from.iter().zip(to) {
+                if free(*from) && free(*to) {
+                    lists[*from].push(*to);
+                }
+            }
+            lists
         };
-        let mut reached: Vec<usize> = controls
+        // Nodes from which a way leads to a control.
+        let back = lists(&ways.to, &ways.from);
+        let ends = controls
             .iter()
-            .flat_map(|(node, _)| signals(*node))
+            .filter(|(node, reference, _)| held.between(*node, *reference).is_none());
+        let mut open: Vec<usize> = ends
+            .flat_map(|(a, b, _)| [*a, *b])
+            .filter(|node| free(*node))
             .collect();
-        reached.sort_unstable();
-        reached.dedup();
+        let mut leads = vec![false; count];
+        while let Some(node) = open.pop() {
+            if !std::mem::replace(&mut leads[node], true) {
+                open.extend(&back[node]);
+            }
+        }
+        // Signals start at the nodes beside those that their sources hold, and spread from there.
+        // Two that meet on the way to a control share it.
+        let mut signals: BTreeSet<usize> = controls
+            .iter()
+            .filter_map(|(node, reference, _)| held.drives(*node, *reference))
+            .collect();
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in ways.from.iter().zip(&ways.to) {
+            if !free(*from) && free(*to) && leads[*to] && *from != 0 {
+                open.extend(held.signal(*from).map(|signal| (*to, signal)));
+            }
+        }
+        for (part, moves) in &held.moves {
+            let ends = [circuit.parts[*part].positive, circuit.parts[*part].negative];
+            for node in ends.into_iter().filter(|node| free(*node) && leads[*node]) {
+                open.extend(moves.map(|signal| (node, signal)));
+            }
+        }
+        let forward = lists(&ways.from, &ways.to);
+        let mut first: Vec<Option<usize>> = vec![None; count];
+        let mut shared = BTreeSet::new();
+        while let Some((node, signal)) = open.pop() {
+            signals.insert(signal);
+            match first[node] {
+                Some(other) if other == signal => (),
+                Some(other) => shared.extend([other, signal]),
+                None => {
+                    first[node] = Some(signal);
+                    let next = forward[node].iter().filter(|next| leads[**next]);
+                    open.extend(next.map(|next| (*next, signal)));
+                }
+            }
+        }
         // One signal has no other to disturb it.
-        if reached.len() < 2 {
+        if signals.len() < 2 {
             return Vec::new();
         }
-        reached.retain(|source| !disturbed.contains(source));
-        reached
+        signals.difference(&shared).copied().collect()
+    }
+}
+
+/// Whether a resistor belongs to a device and not to the circuit around it.
+fn inner(circuit: &Circuit, part: usize) -> bool {
+    let name = circuit.part_names.get(part);
+    name.contains('#') && !name.ends_with("#load")
+}
+
+impl Held {
+    /// Build the forest again from all parts that hold a voltage, with the reference first.
+    fn grow(&mut self, circuit: &Circuit) {
+        let count = circuit.names.len();
+        let mut beside: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
+        for part in self.moves.keys() {
+            let [a, b] = [circuit.parts[*part].positive, circuit.parts[*part].negative];
+            beside[a].push((b, *part));
+            beside[b].push((a, *part));
+        }
+        let mut known = vec![false; count];
+        for root in 0..count {
+            if known[root] {
+                continue;
+            }
+            known[root] = true;
+            (self.next[root], self.root[root], self.depth[root]) = (None, root, 0);
+            let mut open = vec![root];
+            while let Some(node) = open.pop() {
+                for (other, part) in &beside[node] {
+                    if !std::mem::replace(&mut known[*other], true) {
+                        self.next[*other] = Some((node, *part));
+                        self.root[*other] = root;
+                        self.depth[*other] = self.depth[node] + 1;
+                        open.push(*other);
+                    }
+                }
+            }
+        }
     }
 }

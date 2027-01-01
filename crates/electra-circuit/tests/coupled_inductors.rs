@@ -1107,6 +1107,7 @@ fn calls_couple_like_cards() {
         ("K4", "L1", "l1", 0.5),
         ("K4", "L1", "R1", 0.5),
         ("K4", "L1", "L2", f64::NAN),
+        ("k1", "L1", "L2", 0.5),
     ] {
         assert!(
             net.couple_inductors(name, first, second, factor(k))
