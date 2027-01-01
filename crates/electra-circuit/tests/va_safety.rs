@@ -211,3 +211,73 @@ fn integrated_noise_range() {
         );
     }
 }
+fn build(src: &str) -> Arc<Plugin> {
+    Arc::new(Plugin::from_source(src, T::from_base(300.), &[]).unwrap())
+}
+#[test]
+fn one_exposed_terminal() {
+    let m = build("module m(a); inout a; electrical a; analog I(a) <+ 0.001*V(a); endmodule");
+    let mut c = Circuit::new(parse("V1 in 0 1.0\nR1 in out 1k\n").unwrap());
+    c.compact_model("U1", &["out"], m).unwrap();
+    assert!(c.ideals().is_empty());
+    let got = c
+        .operating_point(NewtonOptions::default())
+        .unwrap()
+        .voltage("out")
+        .unwrap()
+        .into_base();
+    assert!((got - 0.5).abs() < 1e-12);
+}
+#[test]
+fn derived_flicker_name_does_not_hide_explicit_white_noise() {
+    let m = build(
+        r#"module m(a,b); inout a,b; electrical a,b; analog begin
+  I(a,b)<+0.001*V(a,b);
+  I(a,b)<+flicker_noise(2e-18,1.0,"ch_th");
+  I(a,b)<+flicker_noise(1e-18,1.0,"other");
+  I(a,b)<+white_noise(1e-22,"ch_th:flicker");
+  I(a,b)<+white_noise(2e-22,"ch_th:flicker:1");
+ end endmodule"#,
+    );
+    let mut c = Circuit::new(parse("V1 in 0 1.0\nR1 in out 1k\n").unwrap());
+    c.compact_model("U1", &["out", "0"], m).unwrap();
+    let ac = c.small_signal(NewtonOptions::default()).unwrap();
+    let s = NoiseSpec {
+        output_positive: "out".into(),
+        output_negative: None,
+        input_source: None,
+        temperature: T::from_base(300.),
+    };
+    let summary = ac
+        .noise_sweep(&s, &[electra_ac::Frequency::from_base(10.)])
+        .unwrap();
+    let parts = &summary.points[0].contributions;
+    let mut named = parts
+        .iter()
+        .filter(|(name, _)| name.starts_with("U1:"))
+        .collect::<Vec<_>>();
+    assert_eq!(named.len(), 4);
+    // A 1 mS shunt in parallel with 1 kohm gives 500 ohms. Allow
+    // rounding in the gain, square, density conversion and summation.
+    for (label, psd) in [
+        ("U1:ch_th:flicker", 1e-22),
+        ("U1:ch_th:flicker:1", 2e-22),
+        ("U1:ch_th:flicker:2", 2e-19),
+        ("U1:other", 1e-19),
+    ] {
+        let got = named.iter().find(|x| x.0 == label).unwrap().1.into_base();
+        let expected = psd * 500. * 500.;
+        assert!((got - expected).abs() < 8. * f64::EPSILON * expected);
+    }
+    let total = named.iter().map(|x| x.1.into_base()).sum::<f64>();
+    let want = (3e-22 + 3e-19) * 500. * 500.;
+    assert!(
+        (total - want).abs() < 8. * f64::EPSILON * want,
+        "{total} != {want}"
+    );
+    named.sort_by_key(|x| &x.0);
+    assert!(
+        named.windows(2).all(|pair| pair[0].0 != pair[1].0),
+        "{named:?}"
+    );
+}
