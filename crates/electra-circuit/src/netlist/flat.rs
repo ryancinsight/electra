@@ -41,8 +41,8 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
             let (inductors, factor) = coupling(name, &fields[1..]).map_err(err)?;
             let factor = Unit::Gain
                 .base_of(factor)
-                .and_then(|value| builder.couple(["", name], inductors, value));
-            factor.map_err(err)?;
+                .map_err(|e| err(format!("{name}: {e}")))?;
+            builder.couple(["", name], inductors, factor).map_err(err)?;
             continue;
         }
         let card = Device::read(name, &fields[1..]).map_err(err)?;

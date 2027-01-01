@@ -1,5 +1,6 @@
 //! Typed parts, connection checks and the choice of states.
 use super::{CapacitanceCurve, CircuitError, InductanceCurve, curve::Law, dense};
+use crate::coupling::Factor;
 use crate::{
     Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
     transient::{
@@ -92,7 +93,7 @@ pub struct SwitchedNetlist {
     pub(super) resistors: Vec<Link<ElectricConductance>>,
     pub(super) capacitors: Vec<Link<Capacitance>>,
     pub(super) inductors: Vec<Link<Inductance>>,
-    couplings: Vec<(usize, usize, f64)>,
+    couplings: Vec<(usize, usize, Factor)>,
     pub(super) voltages: Vec<Link<ElectricPotential>>,
     pub(super) currents: Vec<Link<ElectricCurrent>>,
     pub(super) switches: Vec<Link<SwitchModel>>,
@@ -228,12 +229,12 @@ impl SwitchedNetlist {
         if first == second || first.0 >= count || second.0 >= count {
             return Err(CircuitError::Connection);
         }
-        let k = k.into_base();
+        let k = Factor::new(k).ok_or(CircuitError::Coupling)?;
         let curved = |coil: Inductor| {
             let part = Storage::Inductor(coil.0);
             self.curved.iter().any(|c| c.part == part)
         };
-        if k.is_nan() || k.abs() >= 1. || curved(first) || curved(second) {
+        if !k.has_leakage() || curved(first) || curved(second) {
             return Err(CircuitError::Coupling);
         }
         self.couplings.push((first.0, second.0, k));
@@ -382,8 +383,9 @@ impl SwitchedNetlist {
             store[c + k][c + k] = coil.value.into_base();
         }
         for &(i, j, k) in &self.couplings {
-            let size = |n: usize| self.inductors[n].value.into_base().sqrt();
-            let mutual = k * size(i) * size(j);
+            let mutual = k
+                .mutual(self.inductors[i].value, self.inductors[j].value)
+                .into_base();
             store[c + i][c + j] += mutual;
             store[c + j][c + i] += mutual;
         }

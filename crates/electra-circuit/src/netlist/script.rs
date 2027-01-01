@@ -7,6 +7,7 @@ use super::{
     FileError, NonlinearDeck, Overrides, OwnedAcPoint, OwnedNonlinearPoint, ParseError,
     control::{ControlCommand, measure_unit, parse_control_line},
     device::replace_dc_level,
+    expr::Dimensions,
     nonlinear::{Line, OptionUpdates, Origin, gather_deck},
     number::magnitude,
     value::{Dim, Unit},
@@ -258,6 +259,7 @@ impl ControlScript {
             circuit_lines.clone(),
             base_path.as_deref(),
             Overrides::default(),
+            None,
         )?;
         Ok(Self {
             title,
@@ -281,6 +283,12 @@ impl ControlScript {
             circuit_lines: &self.circuit_lines,
             base_path: self.base_path.as_deref(),
             param_overrides: Vec::new(),
+            // Control commands can replace even a literal K by an expression.
+            dimensions: self
+                .circuit_lines
+                .iter()
+                .any(|line| line.text.trim_start().starts_with(['K', 'k']))
+                .then(Dimensions::new),
             device_overrides: Vec::new(),
             option_overrides: OptionUpdates::default(),
             celsius_override: None,
@@ -391,7 +399,17 @@ impl ControlScript {
                 } => {
                     let deck = state.ensure_deck()?;
                     let expected = expected_alter_dim(device, param.as_deref());
-                    let val = eval_alter_value(value, deck, expected)?;
+                    let val = if super::device::is_coupling(device) {
+                        let quantity = deck
+                            .control_quantity(value)
+                            .map_err(|e| ControlError::Runtime(format!("alter {device}: {e}")))?;
+                        quantity
+                            .into_unit(Unit::Gain)
+                            .map_err(|e| ControlError::Runtime(format!("alter {device}: {e}")))?;
+                        quantity.value
+                    } else {
+                        eval_alter_value(value, deck, expected)?
+                    };
                     let dev_key = device.to_ascii_lowercase();
                     let param_key = param.as_ref().map(|p| p.to_ascii_lowercase());
                     let slot = canonical_override_slot(device, param_key.as_deref());
@@ -418,9 +436,21 @@ impl ControlScript {
                     let _ = state.ensure_deck()?;
                 }
                 ControlCommand::AlterParam { name, value } => {
+                    let track = state.dimensions.is_some();
                     let deck = state.ensure_deck()?;
-                    let val = eval_alter_value(value, deck, None)?;
+                    // Evaluate in the old scope. Reusing the checked value also
+                    // allows addition of labelled literals to named quantities.
+                    let checked = track.then(|| deck.control_quantity(value));
+                    let val = match &checked {
+                        Some(Ok(quantity)) => quantity.value,
+                        // Keep scalar SPICE semantics for unrelated parameters.
+                        // If K uses this binding, propagate its dimensional error.
+                        _ => eval_alter_value(value, deck, None)?,
+                    };
                     let key = name.to_ascii_lowercase();
+                    if let (Some(bindings), Some(checked)) = (&mut state.dimensions, checked) {
+                        bindings.insert(key.clone(), checked);
+                    }
                     if let Some(existing) =
                         state.param_overrides.iter_mut().find(|(k, _)| *k == key)
                     {
@@ -546,6 +576,7 @@ struct RunState<'a> {
     circuit_lines: &'a [Line],
     base_path: Option<&'a Path>,
     param_overrides: Vec<(String, f64)>,
+    dimensions: Option<Dimensions>,
     device_overrides: Vec<DeviceOverride>,
     option_overrides: OptionUpdates,
     celsius_override: Option<f64>,
@@ -610,6 +641,7 @@ impl RunState<'_> {
                 self.circuit_lines.to_vec(),
                 self.base_path,
                 overrides,
+                self.dimensions.as_ref(),
             )?;
             for ov in &self.device_overrides {
                 apply_device_override(&mut deck, ov)?;
@@ -866,7 +898,7 @@ fn apply_device_override(
                         ov.param.as_deref().unwrap_or("")
                     )));
                 }
-                if val.abs() > 1.0 {
+                if crate::coupling::Factor::new(crate::Dimensionless::from_base(val)).is_none() {
                     return Err(ControlError::Runtime(format!(
                         "alter {}: coupling factor must lie from -1 to 1",
                         ov.device

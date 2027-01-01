@@ -1240,10 +1240,9 @@ impl<'m> NonlinearCircuit<'m> {
         k: Dimensionless,
     ) -> Result<(), NonlinearError> {
         let refuse = |reason: String| Err(NonlinearError::Source(format!("{name}: {reason}")));
-        let k = k.into_base();
-        if k.is_nan() || k.abs() > 1. {
+        let Some(factor) = crate::coupling::Factor::new(k) else {
             return refuse("a coupling factor must lie from -1 to 1".into());
-        }
+        };
         let circuit = &self.net.circuit;
         let find = |label: &str| {
             let names = circuit.part_names.iter().zip(&circuit.parts);
@@ -1270,7 +1269,7 @@ impl<'m> NonlinearCircuit<'m> {
         self.net.circuit.couplings.push(crate::coupling::Coupling {
             card: name.into(),
             parts,
-            factor: k,
+            factor,
         });
         Ok(())
     }

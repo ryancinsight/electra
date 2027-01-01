@@ -185,6 +185,9 @@ impl Store {
     }
     /// Sum over the coupled inductors by the inverse of the inductances.
     fn linked(&self, flux: impl Fn(usize) -> f64) -> f64 {
+        if let [a, b] = self.links.as_slice() {
+            return a.through_share(flux(a.store)) + b.through_share(flux(b.store));
+        }
         let shares = self
             .links
             .iter()
@@ -284,6 +287,7 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
             .map(|part| stores.partition_point(|store| store.part < *part))
             .collect();
         for (row, &own) in places.iter().enumerate() {
+            stores[own].links.reserve_exact(places.len());
             let [positive, negative] = stores[own].nodes;
             for (column, &other) in places.iter().enumerate() {
                 let link = Link {
@@ -787,11 +791,15 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             },
             None => error(k),
         };
+        // stage() overwrites every history entry before it can be read again.
+        // Reuse those slots for the current corrections needed after respond().
+        let corrections = &mut self.known;
         let lines = &self.lines;
         let nports = &self.nports;
         self.session.respond(|mut leave| {
             for (k, &[from, to]) in self.ends.iter().enumerate() {
                 let current = through(k);
+                corrections[k] = current;
                 leave(from, current);
                 leave(to, -current);
             }
@@ -828,7 +836,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 };
                 let by_drop = store.through(k, l, drop) / rate;
                 let present = store.through(k, l, |k| self.charge[2][k]).abs();
-                meet(by_drop + through(k), ampere, peak.max(present));
+                meet(by_drop + corrections[k], ampere, peak.max(present));
             }
         }
         worst
