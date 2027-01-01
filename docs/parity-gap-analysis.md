@@ -53,7 +53,7 @@ A probe of 62 features in every deck analysis found no card that is ignored with
 
 | Group | Not read |
 | --- | --- |
-| Parts | `TC=` and `M=` on resistors, `IC=` on capacitors and inductors, switches with hysteresis or without a transition width, `U` and `P` lines |
+| Parts | `TEMP=` of one part, `IC=` on capacitors and inductors, switches with hysteresis or without a transition width, `U` and `P` lines |
 | Transistors | `NJF`, `PJF`, `NMF` and `PMF` models (the Rust models exist) |
 | Sources | `E` and `G` with `LAPLACE` or `FREQ`, `PWL` with `FILE=` or `R=`, `TRNOISE`, `TRRANDOM`, and `ddt`, `delay` in `B` expressions |
 | Directives | `.step`, `.lib`, `.nodeset`, `.four`, `.if`, `.csparam`, `.meas ac`, and `uic` on `.tran` |

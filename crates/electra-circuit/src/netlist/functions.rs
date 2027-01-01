@@ -170,7 +170,7 @@ fn calls(text: &str, functions: &[Functions], depth: usize) -> Result<String, St
         let end = rest.find(|c| !part_of_name(c)).unwrap_or(rest.len());
         let (word, after) = rest.split_at(end);
         let name = word.to_ascii_lowercase();
-        // The innermost one counts.
+        // The innermost one counts, also for a call within a function from further out.
         let function = functions.iter().rev().find_map(|scope| scope.get(&name));
         let called = after.trim_start().strip_prefix('(');
         if let (Some(function), Some(inside)) = (function, called) {

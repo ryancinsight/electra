@@ -66,8 +66,7 @@ pub(super) fn expression(
     }
 }
 
-/// Words between spaces. Pairs in parentheses, as in `(a, b)`, are two words. A name can hold
-/// parentheses of its own, as in `Net-(Q1-C)`.
+/// Words between spaces. Pairs in parentheses, as in `(a, b)`, are two words.
 fn fields(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     for word in text.split_whitespace() {
@@ -85,6 +84,14 @@ fn fields(text: &str) -> Vec<&str> {
         }
     }
     found
+}
+
+/// Refuse constants with a parenthesis left, which an expression around them would complete.
+fn constants(words: &[&str]) -> Result<(), String> {
+    match words.iter().find(|word| word.contains(['(', ')'])) {
+        Some(word) => Err(format!("unexpected parenthesis in '{word}'")),
+        None => Ok(()),
+    }
 }
 
 /// An expression without its braces or quotes.
@@ -128,6 +135,7 @@ fn table(text: &str, expand: impl Fn(&str) -> Result<String, String>) -> Result<
     let points = points.strip_prefix('=').unwrap_or(points);
     let points = expand(points)?;
     let points = fields(&points);
+    constants(&points)?;
     if points.is_empty() {
         return Err("TABLE expects points (x, y)".into());
     }
@@ -156,6 +164,8 @@ fn polynomial(
     if count == 0 || words.len() <= taken {
         return Err(wrong());
     }
+    // No expression can read a control with parentheses in its name.
+    constants(&words)?;
     let (controls, coefficients) = words.split_at(taken);
     let inputs: Vec<String> = if sensed {
         controls.iter().map(|part| format!("I({part})")).collect()

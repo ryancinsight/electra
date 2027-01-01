@@ -958,6 +958,9 @@ struct Device {
     arguments: Arguments,
 }
 
+/// Definitions of subcircuits within each other. Each level takes a part of the stack.
+const NESTED: usize = 256;
+
 /// Parts of the flat deck.
 #[derive(Default)]
 struct Parts {
@@ -1821,6 +1824,18 @@ impl NonlinearDeck {
         overrides: Overrides<'_>,
         control_dimensions: Option<&expr::Dimensions>,
     ) -> Result<Self, ParseError> {
+        let mut depth = 0_usize;
+        for line in &lines {
+            if strip_directive(&line.text, ".subckt").is_some() {
+                depth += 1;
+            } else if strip_directive(&line.text, ".ends").is_some() {
+                depth = depth.saturating_sub(1);
+            }
+            if depth > NESTED {
+                let message = format!("more than {NESTED} subcircuits within each other");
+                return Err(line.origin.error(message));
+            }
+        }
         let lines = super::functions::put(lines)?;
         // Inspect the gathered cards before definitions leave the top-level list.
         let dimensions = control_dimensions.cloned().or_else(|| {

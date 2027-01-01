@@ -91,6 +91,9 @@ fn wrong_forms_are_refused() {
         "E1 out 0 POLY(2) a 0 b",
         "E1 out 0 POLY(0) 1",
         "E1 out 0 VALUE={V(a)",
+        "E1 out 0 TABLE {V(a)} = (0,0) (1,5)*(2)",
+        "E1 out 0 POLY(1) a 0 0 1)*(2",
+        "E1 out 0 POLY(1) 0)+V(a 0 0 1",
         "E1 out 0 VALUE={V(a)} 3",
         "F1 out 0 VALUE={V(a)}",
     ] {

@@ -113,3 +113,10 @@ fn a_port_can_hold_any_letter() {
         "* port\nV1 a 0 1\nX1 a cell\n.subckt cell ptable\u{e9}\nR1 ptable\u{e9} 0 1\n.ends\n.end";
     assert!((volts(deck, "a") - 1.).abs() < 1e-9);
 }
+
+#[test]
+fn endless_nesting_is_refused() {
+    let deck = format!("* deep\nV1 a 0 1\n{}", ".subckt s a\n".repeat(20_000));
+    let error = parse_nonlinear(&deck).err().unwrap().to_string();
+    assert!(error.contains("within each other"), "{error}");
+}
