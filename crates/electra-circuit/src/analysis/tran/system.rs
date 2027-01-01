@@ -67,6 +67,33 @@ impl Conduction {
         }
     }
 
+    /// See [`Equations::loose`]. `stored` tells the nodes with capacitors.
+    fn covers(&self, stored: &[f64], system: &System) -> bool {
+        /// Least ratio of the conductances of a resistor and of those beside it.
+        const COVERS: f64 = 1e7;
+        let siemens = |(ends, shares): &([usize; 2], [f64; 2])| {
+            let end = usize::from(ends[0] >= stored.len());
+            shares[end] * system.unit(ends[end] + 1)
+        };
+        let mut sums = vec![0.; stored.len()];
+        for resistor in &self.resistors {
+            for end in resistor.0 {
+                if let Some(sum) = sums.get_mut(end) {
+                    *sum += siemens(resistor);
+                }
+            }
+        }
+        self.resistors.iter().any(|resistor| {
+            let inner = resistor
+                .0
+                .iter()
+                .all(|end| stored.get(*end).is_some_and(|stored| *stored == 0.));
+            let own = siemens(resistor);
+            let beside = || resistor.0.iter().map(|end| sums[*end] - own).sum::<f64>();
+            inner && own > COVERS * beside() && beside() > 0.
+        })
+    }
+
     /// Subtract the product with `x` from `out` and add the sizes of its terms to `sizes`.
     fn subtract_sized(&self, x: &[f64], out: &mut [f64], sizes: &mut [f64]) {
         self.others.subtract_sized(x, out, sizes);
@@ -100,6 +127,9 @@ pub(super) struct Equations {
     rows: Vec<f64>,
     /// Number of unknowns that are potentials.
     pub nodes: usize,
+    /// Whether rounding of a small resistance covers the conductances beside it in the factors.
+    /// Storage at one of its ends would be larger than these in a short step.
+    loose: bool,
     /// Whether a capacitor or an inductor can take its rate from a source and not from the
     /// state: a loop of capacitors and voltage sources, or a cut of inductors and current
     /// sources.
@@ -170,12 +200,27 @@ fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Conduction
         store(circuit, system, |row, column, _| add(row, column));
     })?;
     store(circuit, system, |_, _, value| storage.add(value));
-    // The number of the reference wraps to the largest one.
-    let resistors = system.resistors();
+    // The number of the reference wraps to the largest one. Parallel resistors count as one.
+    let mut resistors: Vec<([usize; 2], [f64; 2])> = system
+        .resistors()
+        .map(
+            |([a, b], [at_a, at_b])| match a.wrapping_sub(1) <= b.wrapping_sub(1) {
+                true => ([a, b], [at_a, at_b]),
+                false => ([b, a], [at_b, at_a]),
+            },
+        )
+        .map(|(ends, shares)| (ends.map(|node| node.wrapping_sub(1)), shares))
+        .collect();
+    resistors.sort_by_key(|(ends, _)| *ends);
+    resistors.dedup_by(|next, first| {
+        let same = next.0 == first.0;
+        if same {
+            (0..2).for_each(|end| first.1[end] += next.1[end]);
+        }
+        same
+    });
     let conduction = Conduction {
-        resistors: resistors
-            .map(|(ends, shares)| (ends.map(|node| node.wrapping_sub(1)), shares))
-            .collect(),
+        resistors,
         others: conduction.rows()?,
     };
     Ok((conduction, storage.rows()?))
@@ -225,6 +270,7 @@ impl Equations {
                 _ => (),
             }
         }
+        let loose = conduction.covers(&stored[..nodes], system);
         let branch_units = system.sources.iter().map(|s| s.current_unit.into_base());
         let potential = std::iter::repeat_n(1., nodes);
         let currents = (1..=nodes).map(|node| system.unit(node));
@@ -237,6 +283,7 @@ impl Equations {
             units: potential.chain(branch_units).collect(),
             rows: currents.chain(drops).collect(),
             nodes,
+            loose,
             implied: implied(circuit),
             ties,
             matrix,
@@ -307,6 +354,15 @@ impl Equations {
         self.ties.gather(&mut self.scaled);
         self.factors[factor].solve(&mut self.scaled, x);
         self.ties.spread(x);
+    }
+
+    /// Solve for a stage of a step, with a correction where the factors need one.
+    pub fn solve_stage(&mut self, factor: usize, rhs: &[f64], x: &mut [f64]) {
+        if self.loose {
+            self.solve_closely(factor, rhs, x);
+        } else {
+            self.solve(factor, rhs, x);
+        }
     }
 
     /// Solve as [`Self::solve`] and correct the solution once. Returns whether the correction
