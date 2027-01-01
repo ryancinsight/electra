@@ -1288,9 +1288,7 @@ impl Parts {
             b'D' | b'Q' | b'M' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
                 // Bipolar cards take 3, 4, or 5 terminals: `Q c b e [substrate [thermal]] model [area]`.
-                // Disambiguate rightmost known bipolar model whose trailing tokens parse as valid
-                // BJT Arguments, falling back to rightmost known bipolar model (for accurate
-                // argument errors) or `at = 0` (to preserve unknown/wrong-kind diagnostics).
+                // MOSFET cards take 4 or 5 terminals (or 3 for VDMOS): `M d g s b [thermal] model [...]`.
                 let at = if kind == b'Q' {
                     let known_bipolar = |idx: usize| {
                         known(idx).filter(|m| matches!(self.models[*m].kind, Kind::Bipolar(_)))
@@ -1309,23 +1307,51 @@ impl Parts {
                         })
                         .or_else(|| (0..=2).rev().find(|&idx| known_bipolar(idx).is_some()))
                         .unwrap_or(0)
+                } else if kind == b'M' && count == 4 {
+                    let known_mos = |idx: usize| {
+                        known(idx).filter(|m| {
+                            matches!(self.models[*m].kind, Kind::Mosfet(_) | Kind::Vdmos(_))
+                        })
+                    };
+                    (0..=1)
+                        .rev()
+                        .find(|&idx| {
+                            known_mos(idx).is_some_and(|m| {
+                                Arguments::read(
+                                    &rest[idx + 1..],
+                                    self.models[m].kind,
+                                    &scope.params,
+                                )
+                                .is_ok()
+                            })
+                        })
+                        .or_else(|| (0..=1).rev().find(|&idx| known_mos(idx).is_some()))
+                        .unwrap_or_else(|| {
+                            if known(0).is_some() {
+                                0
+                            } else if rest.len() > 1 && known(1).is_some() {
+                                1
+                            } else {
+                                0
+                            }
+                        })
                 } else {
                     0
                 };
-                if kind == b'Q' && at > 0 {
-                    for &extra in &rest[..at] {
-                        nodes.push(self.node(scope, origin, extra));
-                    }
-                }
                 let Some(word) = rest.get(at) else {
                     return Err(match kind {
                         b'D' => "expected Dname anode cathode model [area]",
                         b'Q' => "expected Qname c b e [substrate [thermal]] model [area]",
                         b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
-                        _ => "expected Mname d g s b model [W=...] [L=...]",
+                        _ => "expected Mname d g s b [t] model [W=...] [L=...]",
                     }
                     .into());
                 };
+                if (kind == b'Q' || kind == b'M') && at > 0 {
+                    for &extra in &rest[..at] {
+                        nodes.push(self.node(scope, origin, extra));
+                    }
+                }
                 let model = known(at).ok_or_else(|| format!("unknown model '{word}'"))?;
                 let found = self.models[model].kind;
                 let fits = match found {
@@ -2212,7 +2238,7 @@ impl NonlinearDeck {
                         series: ohms,
                     },
                     uncharged,
-                ) = card.mosfet(polarity, &arguments, setting)?;
+                ) = card.mosfet(polarity, nodes.len(), &arguments, setting)?;
                 for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
                     if ohms > 0. {
                         let inner = format!("{name}#{end}");
@@ -2221,9 +2247,9 @@ impl NonlinearDeck {
                         nodes[at] = inner;
                     }
                 }
-                let nodes = nodes.try_into().map_err(missing)?;
                 match model {
                     MosfetModel::Level1(m) => {
+                        let nodes = nodes.try_into().map_err(missing)?;
                         self.mosfets.push(m);
                         self.devices.push(DeviceSpec::Mosfet {
                             name: name.clone(),
@@ -2232,6 +2258,7 @@ impl NonlinearDeck {
                         });
                     }
                     MosfetModel::Ekv(m) => {
+                        let nodes = nodes.try_into().map_err(missing)?;
                         self.ekv_mosfets.push(m);
                         self.devices.push(DeviceSpec::EkvMosfet {
                             name: name.clone(),
@@ -2240,6 +2267,7 @@ impl NonlinearDeck {
                         });
                     }
                     MosfetModel::Psp103(m) => {
+                        let nodes = nodes.try_into().map_err(missing)?;
                         self.psp103_mosfets.push(m);
                         self.devices.push(DeviceSpec::Psp103Mosfet {
                             name: name.clone(),
@@ -2248,10 +2276,19 @@ impl NonlinearDeck {
                         });
                     }
                     MosfetModel::Bsim3(m) => {
+                        let nodes: [String; 4] = nodes.try_into().map_err(missing)?;
                         self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
                         self.devices.push(DeviceSpec::Plugin {
                             name: name.clone(),
                             nodes: nodes.into(),
+                            model: self.plugins.len() - 1,
+                        });
+                    }
+                    MosfetModel::BsimCmg(m) => {
+                        self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
+                        self.devices.push(DeviceSpec::Plugin {
+                            name: name.clone(),
+                            nodes,
                             model: self.plugins.len() - 1,
                         });
                     }
