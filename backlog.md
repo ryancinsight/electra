@@ -5,6 +5,8 @@
 
 **Workspace version 0.12.2** · [Release cohort](docs/release-cohort.md) · [Audit evidence](gap_audit.md)
 
+- [patch] Verify the Gaia-backed assembly preview on native runners ([#503](https://github.com/ryancinsight/electra/issues/503)). Reconcile the Métis dependency graph ([#504](https://github.com/ryancinsight/electra/issues/504)) and qualify out-of-window pointer releases ([#505](https://github.com/ryancinsight/electra/issues/505)).
+
 - [patch] Verify corrected RF transforms, winding energy and sensitivity, DRC integrity, board geometry and process cleanup through release gates. Source regressions pass. Retain the real KiCad replay.
 - [minor] Publish the six coordinated versions under [#443](https://github.com/ryancinsight/electra/issues/443). Confirm registry-only resolution and the Kwavers Driver migration. Network stays at 0.12.2.
 - [patch] Qualify the live PSP103 oracle when an OSDI model is available ([#433](https://github.com/ryancinsight/electra/issues/433)). Preserve the strict provider gate for 1.0.

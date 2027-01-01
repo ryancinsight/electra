@@ -1,5 +1,13 @@
 # Electra engineering audit · 2026-12-31
 
+## Mechanical facet validation
+
+At 9b8da217, a malformed triangle with ten coordinate tokens allocates 502 bytes during parsing. Appending 65,536 excess tokens raises that to 2,097,398 bytes. Probe 0.9.1 allocates 81 bytes and performs no reallocations in both cases on macOS ARM. The input strings are prepared outside the measured region. The same error occurs on line three before numeric conversion.
+
+The eight-body, fifteen-facet fixture produces 238,588 mesh pixels and byte-identical PPM output. The SHA-256 digest is `330c510e9349ab3a19f345e6903e353e2d3b8d265740ad9186406d6717bd2523`. This comparison starts from facets. Native STEP readback remains a separate gate.
+
+Gaia reuses Aequitas 0.14.4 and Eunomia 0.14.1. It adds 28 locked packages beyond the test dependencies. Nine package names gain additional versions. Follow [Electra #504](https://github.com/ryancinsight/electra/issues/504) and [Gaia #504](https://github.com/ryancinsight/gaia/issues/504). Strict all-target Clippy also reports the existing portable editor release branch on both revisions ([#505](https://github.com/ryancinsight/electra/issues/505)).
+
 The review started at `35cfd22`. [PR #462](https://github.com/ryancinsight/electra/pull/462) added K cards during review. The acceptance baseline below includes it at `884a9146dac9756686ef8f3afbea6f29187229e4`. The [capability matrix](docs/parity-gap-analysis.md) distinguishes implementation, validation and competing workflows. The [release decision](docs/release-cohort.md) covers the seven-package graph.
 
 ## Defects and acceptance

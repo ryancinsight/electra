@@ -1,9 +1,10 @@
 # Electra release checklist
 
-**Active targets** · AC 0.14.0, Board 0.13.0, Board Field 0.16.0, Circuit 0.18.0, Review 0.3.0, Schematic 0.9.24. Network remains at 0.12.2.
+**Active targets** · Metis Probe 0.9.1 (unpublished integration), AC 0.14.0, Board 0.13.0, Board Field 0.16.0, Circuit 0.18.0, Review 0.3.0, Schematic 0.9.24. Network remains at 0.12.2.
 
 | Minimum | Gate | Evidence |
 | --- | --- | --- |
+| [patch] | Verify facet storage and projection on native platforms and reopen the STEP assembly | [Local comparison](../gap_audit.md#mechanical-facet-validation) passes. Hosted native and mechanical jobs remain open. |
 | [patch] | Reproduce against 884a914 and rerun the same public contracts | [Audit](../gap_audit.md) and regression suites |
 | [minor] | Compare all seven published APIs, classify breaks and expose migrations | [Decision](release-cohort.md) and [changelog](../CHANGELOG.md) |
 | [patch] | Verify integrated tests, independent review, package rebuilds and required GitHub checks | Record exact revisions in [#443](https://github.com/ryancinsight/electra/issues/443) |
