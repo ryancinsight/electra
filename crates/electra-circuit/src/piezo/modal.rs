@@ -316,6 +316,10 @@ pub struct ModalStepOutput {
     pub terminal_voltage: ElectricPotential,
     /// Total terminal current `I(t + dt) = C_0 (V_1 - V_0) / dt + Σ_m η_m q_m'(t + dt)`.
     pub terminal_current: ElectricCurrent,
+    /// Per-mode exact Duhamel velocities `q_m'(t + dt)`.
+    pub modal_velocities: Vec<Velocity>,
+    /// Net surface velocity `Σ_m q_m'(t + dt)`.
+    pub surface_velocity: Velocity,
     /// Per-mode accelerations `q_m''(t + dt)`.
     pub modal_accelerations: Vec<Acceleration>,
     /// Net surface acceleration `Σ_m q_m''(t + dt)`.
@@ -423,6 +427,8 @@ impl ModalElement {
         };
         let mut g_eq = c0 / dt_s;
         let mut i_motional = 0.0_f64;
+        let mut modal_vels = Vec::with_capacity(nm);
+        let mut surf_vel = 0.0_f64;
         let mut modal_accels = Vec::with_capacity(nm);
         let mut surf_accel = 0.0_f64;
 
@@ -451,6 +457,8 @@ impl ModalElement {
             next.q_ddot[m] = a1;
             i_motional += eta * v_m1;
             g_eq += eta * eta * dv1_df1;
+            modal_vels.push(Velocity::from_base(v_m1));
+            surf_vel += v_m1;
             modal_accels.push(Acceleration::from_base(a1));
             surf_accel += a1;
         }
@@ -461,6 +469,8 @@ impl ModalElement {
             time: Time::from_base(next.time),
             terminal_voltage: voltage_next,
             terminal_current: ElectricCurrent::from_base(i_total),
+            modal_velocities: modal_vels,
+            surface_velocity: Velocity::from_base(surf_vel),
             modal_accelerations: modal_accels,
             surface_acceleration: Acceleration::from_base(surf_accel),
             norton: ModalNortonCompanion {
