@@ -155,6 +155,10 @@ impl Mixed {
             signals: self.signals.as_deref(),
         };
         let analog = circuit.transient_controlled(spec, ic, options, accuracy, control)?;
+        if spec.stop > bridge.logic.now() {
+            let done = bridge.logic.advance(spec.stop);
+            done.map_err(|error| NonlinearError::Source(error.to_string()))?;
+        }
         Ok(MixedRun {
             analog,
             logic: bridge.logic,
