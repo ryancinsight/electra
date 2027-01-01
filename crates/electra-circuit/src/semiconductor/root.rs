@@ -2,6 +2,9 @@
 
 /// Newton steps, with bisection where they leave the bracket or shrink too slowly.
 /// `f` returns the value and the slope, and either may be infinite where it overflows. The value must not be positive at `low` nor negative at `high`.
+///
+/// Inlined, since it is the innermost loop of a transient with series resistances, and `f` is small there.
+#[inline(always)]
 pub(super) fn rising(
     [mut low, mut high]: [f64; 2],
     start: f64,

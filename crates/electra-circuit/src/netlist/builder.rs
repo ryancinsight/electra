@@ -8,6 +8,31 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// End of the name of the source that senses an inductor.
+const SENSE: &str = "#sense";
+
+/// Put a source of zero volts before an inductor, whose current it carries. Returns its part.
+pub(crate) fn sense(
+    nodes: &mut Names,
+    part_names: &mut Names,
+    parts: &mut Vec<Part>,
+    inductor: usize,
+) -> usize {
+    let name = part_names.get(inductor).to_owned();
+    let inner = nodes.push(&name, SENSE);
+    let positive = std::mem::replace(&mut parts[inductor].positive, inner);
+    part_names.push(&name, SENSE);
+    parts.push(Part {
+        positive,
+        negative: inner,
+        element: Element::Voltage {
+            volts: Default::default(),
+        },
+        waveform: None,
+    });
+    parts.len() - 1
+}
+
 pub(super) struct Builder {
     nodes: Names,
     part_names: Names,
@@ -199,6 +224,20 @@ impl Builder {
         self.parts.shrink_to_fit();
         self.branches.shrink_to_fit();
         self.waveforms.shrink_to_fit();
+        // A sensed inductor gets a source of zero volts in series, which every analysis can sense.
+        if !self.references.is_empty() {
+            let sensed: HashSet<_> = self.senses.iter().map(Folded).collect();
+            let inductors: Vec<usize> = (0..self.parts.len())
+                .filter(|&at| {
+                    matches!(self.parts[at].element, Element::Inductor { .. })
+                        && sensed.contains(&Folded(self.part_names.get(at)))
+                })
+                .collect();
+            drop(sensed);
+            for at in inductors {
+                sense(&mut self.nodes, &mut self.part_names, &mut self.parts, at);
+            }
+        }
         let requires_mna = !self.controlled.is_empty()
             || self
                 .parts
@@ -223,6 +262,7 @@ impl Builder {
             control: Vec::new(),
             controlled: self.controlled,
             couplings: Vec::new(),
+            coupling_cards: Default::default(),
             waveforms: self.waveforms,
         };
         if !self.couplings.is_empty() {
@@ -302,6 +342,10 @@ impl Builder {
                 ));
             }
             circuit.couplings = couplings;
+            let cards = self.couplings.iter();
+            circuit.coupling_cards = cards
+                .map(|card| (names.get(card.name).into(), card.pairs_end))
+                .collect();
         }
         if !self.references.is_empty() {
             let branches: HashMap<_, _> = circuit
@@ -311,13 +355,13 @@ impl Builder {
                 .filter(|(_, p)| circuit.voltage_output(p))
                 .enumerate()
                 .filter(|(_, (_, p))| !matches!(p.element, Element::Inductor { .. }))
-                .map(|(slot, (name, _))| (Folded(name), slot))
+                .map(|(slot, (name, _))| (Folded(name.strip_suffix(SENSE).unwrap_or(name)), slot))
                 .collect();
             for ((law, part), name) in self.references.into_iter().zip(self.senses.iter()) {
                 let slot = *branches.get(&Folded(name)).ok_or_else(|| {
                     locate(
                         circuit.part_names.get(part),
-                        format!("controlling branch {name} must name a voltage source (V, E or H)"),
+                        format!("controlling branch {name} must name a voltage source (V, E or H) or an inductor"),
                     )
                 })?;
                 match &mut circuit.controlled[law] {

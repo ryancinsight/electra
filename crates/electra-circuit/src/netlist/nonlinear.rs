@@ -10,7 +10,8 @@ use super::{
     expr::{self, Params},
     flat,
     model::{
-        Arguments, BipolarModel, Card, Fields, Kind, MosfetModel, MosfetParts, Setting, VdmosParts,
+        Arguments, BipolarModel, Card, Control, Fields, Kind, MosfetModel, MosfetParts, Setting,
+        VdmosParts,
     },
     title,
     value::{Unit, Value},
@@ -282,7 +283,7 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
                 ".sens", ".disto", ".ic",
             ]) || head.starts_with([
-                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
+                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
             ]) || has_portnum
                 || computes(card);
         }
@@ -1088,7 +1089,14 @@ impl Parts {
         if first.starts_with(['X', 'x']) {
             return self.instance(scope, origin, first, &trimmed[first_end..], depth);
         }
-        if first.starts_with(['S', 's']) {
+        let measured = first.starts_with(['S', 's']) && {
+            let model = trimmed.split_whitespace().nth(5);
+            !model.is_some_and(|word| {
+                let model = scope.model(word);
+                model.is_some_and(|m| matches!(self.models[m].kind, Kind::Switch(_)))
+            })
+        };
+        if measured {
             let name = scope.part(first);
             self.record_part_name(scope, origin, &name);
             if !self.names.insert(name.to_ascii_lowercase()) {
@@ -1148,11 +1156,10 @@ impl Parts {
                     4
                 }
             }
-            b'E' | b'G' | b'T' | b'O' => 4,
+            b'E' | b'G' | b'T' | b'O' | b'S' => 4,
             _ => 2,
         };
-        let count = count.min(words.len());
-        let (nodes, rest) = words.split_at(count);
+        let (nodes, rest) = words.split_at(count.min(words.len()));
         let mut nodes: Vec<String> = nodes
             .iter()
             .map(|node| self.node(scope, origin, node))
@@ -1173,6 +1180,56 @@ impl Parts {
                     } else {
                         BehavioralSource::Voltage(expression)
                     },
+                });
+                return Ok(());
+            }
+            b'S' | b'W' => {
+                if nodes.len() != count || rest.len() < if kind == b'S' { 1 } else { 2 } {
+                    return Err(
+                        "expected Sname n+ n- control+ control- model or Wname n+ n- Vname model"
+                            .into(),
+                    );
+                }
+                let (sensed, rest) = if kind == b'S' {
+                    (None, rest)
+                } else {
+                    let (source, rest) = rest
+                        .split_first()
+                        .ok_or("expected Wname n+ n- Vname model")?;
+                    (Some(*source), rest)
+                };
+                let (word, rest) = rest.split_first().ok_or("expected the model of a switch")?;
+                let model = scope
+                    .model(word)
+                    .ok_or_else(|| format!("unknown model '{word}'"))?;
+                let found = self.models[model].kind;
+                let wanted = match sensed {
+                    None => Control::Voltage,
+                    Some(_) => Control::Current,
+                };
+                if found != Kind::Switch(wanted) {
+                    return Err(format!("model '{word}' is of another kind"));
+                }
+                let arguments = Arguments::read(rest, found, &scope.params)?;
+                let law = self.models[model].switch(wanted, &arguments)?;
+                let current = law.current(match sensed {
+                    None => "V(c,d)",
+                    Some(_) => "I(s)",
+                });
+                let (_, mut expression) = behavioral(&format!("I={current}"), &scope.params)?;
+                expression.rewrite_nodes(|node| {
+                    let place = usize::from(node.as_bytes()[0] - b'a');
+                    nodes[place].clone()
+                });
+                if let Some(source) = sensed {
+                    expression.rewrite_currents(|_| scope.part(source));
+                }
+                nodes.truncate(2);
+                let nodes = nodes.try_into().expect("two nodes of a switch");
+                self.behavioral.push(DeviceSpec::Behavioral {
+                    name: name.into(),
+                    nodes,
+                    source: BehavioralSource::Current(expression),
                 });
                 return Ok(());
             }
@@ -1266,6 +1323,7 @@ impl Parts {
                     Kind::Bipolar(_) => kind == b'Q',
                     Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
                     Kind::Ltra => kind == b'O',
+                    Kind::Switch(_) => false,
                 };
                 if !fits {
                     return Err(format!("model '{word}' is of another kind"));
@@ -1307,11 +1365,11 @@ impl Parts {
             let local = word
                 .as_bytes()
                 .first()
-                .is_some_and(|b| matches!(b.to_ascii_uppercase(), b'V' | b'E' | b'H'))
+                .is_some_and(|b| matches!(b.to_ascii_uppercase(), b'V' | b'E' | b'H' | b'L'))
                 && scope.local_parts.contains(&word.to_ascii_lowercase());
             if !local {
                 return Err(format!(
-                    "controlling branch {word} must name a voltage source (V, E or H)"
+                    "controlling branch {word} must name a voltage source (V, E or H) or an inductor"
                 ));
             }
         }
@@ -1390,6 +1448,12 @@ impl Parts {
                 break;
             }
             raw_nodes.push(tok.as_str());
+        }
+        // Without an assignment this is the card of a switch whose model is not known.
+        if let [_, _, _, _, model] = raw_nodes[..]
+            && tokens.len() == 5
+        {
+            return Err(format!("unknown model {model}"));
         }
         if raw_nodes.len() < 2 || raw_nodes.len() % 2 != 0 {
             return Err(
@@ -2205,6 +2269,7 @@ impl NonlinearDeck {
                 });
                 None
             }
+            Kind::Switch(_) => unreachable!("switches are behavioral"),
             Kind::Ltra => {
                 let spec = card.ltra(&arguments)?;
                 let nodes: [String; 4] = nodes.try_into().map_err(missing)?;

@@ -296,13 +296,15 @@ impl<'a> Template<'a> {
                 input: Input::Branch(sense),
                 ..
             } = card.op
-                && (!matches!(sense.as_bytes()[0].to_ascii_uppercase(), b'V' | b'E' | b'H')
-                    || !names.contains(&Folded(sense)))
+                && (!matches!(
+                    sense.as_bytes()[0].to_ascii_uppercase(),
+                    b'V' | b'E' | b'H' | b'L'
+                ) || !names.contains(&Folded(sense)))
             {
                 return Err(deck.error(
                     card.at,
                     format!(
-                        "{} / {}: controlling branch {sense} must name a local voltage source (V, E or H)",
+                        "{} / {}: controlling branch {sense} must name a local voltage source (V, E or H) or an inductor",
                         block.name, card.name
                     ),
                 ));

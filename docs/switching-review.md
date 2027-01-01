@@ -13,8 +13,13 @@ A simulation with the wanted gate times shows that a switched circuit works with
 | What does a single fault do? | `Campaign` | Gate times, start state |
 | Do the faults stay within the ratings at both ends of the supply range? | `electra_review::review_supply_range` | A campaign at each end |
 | Does the result hang on a value that somebody assumed? | `electra_review::review_inputs` | Range of each value |
+| Which drivers, wires and supplies does a deck take as ideal? | `electra_review::review_ideals` | The deck |
 
 The first seven are in `electra_circuit::transient::circuit::qualify`. `electra_review::review_switching` turns them into [findings](design-review.md) with the facts behind each, as text, JSON or SARIF.
+
+## Ideal inputs
+
+A run has no late edge, no crosstalk and no supply noise if the circuit holds nothing that makes them, and it does not say so. `review_ideals` names the sources that switch devices with no impedance in between, the signals that nothing couples to another one, and the supplies without a path of their own. `WireBundle` gives the [wires of one cable](wire-bundles.md) with their couplings.
 
 ## Shorts
 

@@ -31,7 +31,7 @@ The comparisons below concern specific tasks. **Implemented** means the reposito
 | `.control`/`.endc` scripted runs | ngspice | Qualified Subset | Executes `dc`, `tran`, `ac` and `option`, one analysis of a kind per deck. Commands that only show or store results are skipped. `alter`, `altermod`, loops and all others are errors. |
 | `.options` (`gmin`, `reltol`, `abstol`, `vntol`, `itl1`/`itl2`, `temp`, `tnom`) | ngspice, SPICE3 | Qualified Subset | Parsed into `NewtonOptions`; residual checks remain enforced at Electra's normalized balance tolerances (stricter than ngspice defaults). Options of the numerical methods of SPICE are skipped. Any other option is an error. |
 | Hierarchical subcircuits (`.subckt`, `.ends`, `X`, `.include`) | ngspice, LTspice, PSpice | Qualified Subset | Linear hierarchy in `netlist/hierarchy`; nonlinear `.include`, nested `.subckt`/`.ends`, `X` instantiation with local model/node/parameter scoping and `B`-expression node rewriting in `netlist/nonlinear.rs` (`tests/roadmap_parity.rs`). Encrypted vendor libraries remain deferred. |
-| Behavioral sources (`B` — `I=expr`, `V=expr`) | ngspice, LTspice, QSPICE | Qualified Subset | `netlist/behavioral.rs`: expressions of `V(n)` and `V(a,b)` with exact derivatives, in DC, sweeps, AC, transients and harmonic balance. No branch currents, `?:` or time. A power whose base can be negative needs an even exponent, `pwr` or `abs`, because simulators disagree on the others. |
+| Behavioral sources (`B` — `I=expr`, `V=expr`) | ngspice, LTspice, QSPICE | Qualified Subset | `netlist/behavioral.rs`: expressions of `V(n)` and `V(a,b)` with exact derivatives, in DC, sweeps, AC, transients and harmonic balance. Branch currents `I(name)` and `time` count as well. No `?:`, `ddt`, delays or tables. A power whose base can be negative needs an even exponent, `pwr` or `abs`, because simulators disagree on the others. |
 | `SFFM(...)` and `AM(...)` transient waveforms | ngspice, SPICE3, LTspice | Qualified Subset | `netlist/waveform.rs`, compared with ngspice 42. `AM` takes no phases, because ngspice applies them otherwise than its manual states. |
 | BSIM3, VBIC, HICUM/L2, PSP103 | ngspice compact models | Qualified Subset | Circuit tests in `bsim3_vbic_hicum.rs`, `compact_model_plugin.rs` and `psp103_compact_model.rs` cover the Rust implementations. `ngspice_conformance.rs` replays stored samples. External PSP103 conformance remains open. |
 | Arbitrary Verilog-A compilation and encrypted vendor libraries | QSPICE, PSpice | Deferred | No general vendor library loader is claimed. See section 9. |
@@ -46,6 +46,18 @@ The comparisons below concern specific tasks. **Implemented** means the reposito
 | SPICE3 / ngspice `.raw` ASCII & binary I/O | ngspice, LTspice | Qualified Subset | `crates/electra-circuit/src/raw.rs` (`RawFile`, `RawData`, `RawPlotKind`, `RawVariable`, `from_dc_sweep`, `from_ac_sweep`, `from_transient`, `write_ascii`, `write_binary`, `parse`, `parse_all` for files with several plots) plus CLI `--raw OUT.raw` on `dc`/`ac`/`tran` (`tests/roadmap_parity.rs`, `tests/statistics_and_raw.rs`). LTspice's own binary layouts are refused. Interactive waveform UI lives in `integrations/iris-ac`. |
 | Signal Temporal Logic (STL) quantitative robustness monitoring | Formal verification / AMS monitors | Implemented | `crates/electra-circuit/src/analysis/tran/stl.rs` (`StlTrace`, `StlExpr`, `StlPredicate`, `StlFormula`, `TimeInterval`, `RobustnessReport`, `Transient::{to_stl_trace, monitor_stl}`): dimension-checked predicates refusing cross-dimension comparisons at construction naming both dimensions, `Not`/`And`/`Or`/`Implies` and `Always`/`Eventually`/`Until` over typed `aequitas::Time` intervals, vacuous `+∞`/`-∞` empty-window semantics preserving exact temporal duality at every index, and documented non-strict (`ρ >= 0`) / strict (`ρ > 0`) satisfaction boundaries. Verified in `tests/stl_monitoring.rs`. |
 | Ultrasound receiver-chain model (thermal noise, gain/blanking, single-rounding ADC) | Custom MATLAB/Python (`twsim`) | Implemented | `crates/electra-circuit/src/receiver.rs` (`ThermalNoiseSpec`, `GainBlankingStage`, `BlankingWindow`, `ReceiverState`, `AdcResolution`, `BackgroundRail`, `AdcQuantizer`, `UltrasoundReceiverChain`, `ReceiveSensitivity`): acoustic-equivalent white thermal noise `σ_p² = k_B T Z F Δf / A` (`aequitas` CODATA 2018 `BOLTZMANN_CONSTANT` + `tyche-core` deterministic counter streams), T/R blanking windows & gain, and single-rounding signed ADC quantization (`14`-bit, `16`-bit, unquantized) with background-referenced rail (`2×` peak in gate). Verified in `tests/ultrasound_receiver.rs`. |
+
+### Cards that decks are refused for
+
+A probe of 62 features in every deck analysis found no card that is ignored without an error. These are refused with one:
+
+| Group | Not read |
+| --- | --- |
+| Parts | `TC=` and `M=` on resistors, `IC=` on capacitors and inductors, switches with hysteresis or without a transition width, `U` and `P` lines |
+| Transistors | `NJF`, `PJF`, `NMF` and `PMF` models (the Rust models exist) |
+| Sources | `E` and `G` with `POLY`, `VALUE`, `TABLE` or `LAPLACE`, `PWL` with `FILE=` or `R=`, `TRNOISE`, `TRRANDOM`, and `?:`, `ddt`, `delay`, `table` in `B` expressions |
+| Directives | `.func`, `.global`, `.step`, `.lib`, `.nodeset`, `.four`, `.if`, `.csparam`, `.meas ac`, and `uic` on `.tran` |
+| Analyses | `T` and `O` lines in shooting, harmonic balance, pole-zero and noise analyses |
 
 ## 2. Schematic Capture & PCB Layout (KiCad 9/10, OrCAD X, EasyEDA Pro, DipTrace)
 

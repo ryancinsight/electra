@@ -2,6 +2,7 @@
 pub(crate) mod ac;
 pub(crate) mod behavioral;
 mod builder;
+pub(crate) use builder::sense;
 mod control;
 mod device;
 mod error;

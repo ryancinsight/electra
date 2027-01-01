@@ -107,6 +107,28 @@ pub(super) type Closed<'m> = Network<'m, &'m DiodeModel, &'m PowerMosfet>;
 /// Network with a node behind each series resistance that lies before a charge.
 pub(super) type Open<'m> = Network<'m, DiodeModel, Channel>;
 
+impl<D: Clone, P: Clone> Network<'_, D, P> {
+    /// The same devices with other linear parts at the same nodes.
+    pub fn with_circuit(&self, circuit: Circuit) -> Self {
+        Self {
+            circuit,
+            names: self.names.clone(),
+            ends: self.ends.clone(),
+            diodes: self.diodes.clone(),
+            ideal_diode_names: self.ideal_diode_names.clone(),
+            bipolars: self.bipolars.clone(),
+            mosfets: self.mosfets.clone(),
+            ekv_mosfets: self.ekv_mosfets.clone(),
+            psp103_mosfets: self.psp103_mosfets.clone(),
+            power_mosfets: self.power_mosfets.clone(),
+            plugins: self.plugins.clone(),
+            behaviorals: self.behaviorals.clone(),
+            tlines: self.tlines.clone(),
+            nports: self.nports.clone(),
+        }
+    }
+}
+
 impl<D, P> Network<'_, D, P> {
     /// Whether there are no devices.
     pub fn is_linear(&self) -> bool {
@@ -768,6 +790,19 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<Vec<usize>, NonlinearError> {
         let mut controls: Vec<usize> = expr.node_names().iter().map(|n| self.node(n)).collect();
         for (k, src_name) in expr.current_names().iter().enumerate() {
+            let circuit = &mut self.net.circuit;
+            let inductor = circuit.parts.iter().enumerate().position(|(at, part)| {
+                matches!(part.element, Element::Inductor { .. })
+                    && circuit.part_names.get(at).eq_ignore_ascii_case(src_name)
+            });
+            let sense = format!("{src_name}#sense");
+            let present = |name: &str| name.eq_ignore_ascii_case(&sense);
+            if let Some(at) = inductor
+                && !circuit.part_names.iter().any(present)
+            {
+                let (names, parts) = (&mut circuit.names, &mut circuit.parts);
+                crate::netlist::sense(names, &mut circuit.part_names, parts, at);
+            }
             let buf_alias = format!("{src_name}#buf");
             let mut slot = 0usize;
             let mut found_slot = None;
@@ -782,6 +817,7 @@ impl<'m> NonlinearCircuit<'m> {
                     let is_voltage_source = !matches!(part.element, Element::Inductor { .. });
                     if is_voltage_source
                         && (part_name.eq_ignore_ascii_case(src_name)
+                            || part_name.eq_ignore_ascii_case(&sense)
                             || part_name.eq_ignore_ascii_case(&buf_alias))
                     {
                         found_slot = Some(slot);
@@ -792,7 +828,7 @@ impl<'m> NonlinearCircuit<'m> {
             }
             let sense_slot = found_slot.ok_or_else(|| {
                 NonlinearError::Source(format!(
-                    "{name}: I({src_name}) must name a voltage source (V, E, H, or behavioral voltage source)"
+                    "{name}: I({src_name}) must name a voltage source (V, E, H, or behavioral voltage source) or an inductor"
                 ))
             })?;
             let sense_node = self.net.circuit.names.push(name, &format!("#isense{k}"));
@@ -1188,6 +1224,55 @@ impl<'m> NonlinearCircuit<'m> {
             element: Element::Capacitor { farads },
             waveform: None,
         });
+        Ok(())
+    }
+
+    /// Couple two inductors by their names with the factor `k`, `M = k sqrt(L1 L2)`. A positive
+    /// factor gives equal polarity at the first node of each.
+    ///
+    /// The pairs can come in any order. Each analysis refuses factors that would let the
+    /// windings of a core give energy without end.
+    pub fn couple_inductors(
+        &mut self,
+        name: &str,
+        first: &str,
+        second: &str,
+        k: Dimensionless,
+    ) -> Result<(), NonlinearError> {
+        let refuse = |reason: String| Err(NonlinearError::Source(format!("{name}: {reason}")));
+        let Some(factor) = crate::coupling::Factor::new(k) else {
+            return refuse("a coupling factor must lie from -1 to 1".into());
+        };
+        let circuit = &self.net.circuit;
+        let find = |label: &str| {
+            let names = circuit.part_names.iter().zip(&circuit.parts);
+            let mut inductors = names.enumerate().filter(|(_, (known, part))| {
+                matches!(part.element, Element::Inductor { .. })
+                    && known.eq_ignore_ascii_case(label)
+            });
+            inductors.next().map(|(at, _)| at)
+        };
+        let [Some(a), Some(b)] = [find(first), find(second)] else {
+            return refuse(format!("no inductors {first} and {second} to couple"));
+        };
+        let parts = [a.min(b), a.max(b)];
+        let mut cards = circuit.coupling_cards.iter();
+        if cards.any(|(known, _)| known.eq_ignore_ascii_case(name)) {
+            return refuse("another coupling has this name".into());
+        }
+        if a == b || circuit.couplings.iter().any(|known| known.parts == parts) {
+            return refuse(format!(
+                "{first} and {second} are the same or already coupled"
+            ));
+        }
+        self.reserve_part(name)?;
+        let circuit = &mut self.net.circuit;
+        circuit
+            .couplings
+            .push(crate::coupling::Coupling { parts, factor });
+        let end = circuit.couplings.len();
+        let known = circuit.coupling_cards.iter().cloned();
+        circuit.coupling_cards = known.chain([(name.into(), end)]).collect();
         Ok(())
     }
 

@@ -257,6 +257,21 @@ impl Circuit {
         })
     }
 
+    /// Name of the card, places, and derivative of the mutual inductance with respect to the
+    /// factor, for each pair.
+    pub(crate) fn factors(&self) -> impl Iterator<Item = (&str, [usize; 2], f64)> + '_ {
+        let mut cards = self.coupling_cards.iter().peekable();
+        self.couplings
+            .iter()
+            .enumerate()
+            .map(move |(at, coupling)| {
+                while cards.next_if(|(_, end)| *end <= at).is_some() {}
+                let (card, _) = cards.peek().expect("a card for each coupling");
+                let [a, b] = coupling.parts.map(|part| self.henries(part).sqrt());
+                (&**card, coupling.parts, a * b)
+            })
+    }
+
     /// Inductors that are coupled to one, together with the numerator `k * sqrt(L_other)` and
     /// denominator `2 * sqrt(L_part)` of `dM / dL_part`. Returning numerator and denominator
     /// separately lets callers multiply an adjoint inner product by the numerator before dividing

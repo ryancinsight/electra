@@ -915,6 +915,41 @@ R2 c 0 50
     let _ = dr.transient(opts, fine()).unwrap();
 }
 
+/// Inductors that close loops start from rest, as in a linear deck.
+#[test]
+fn a_source_can_drive_a_winding_directly() {
+    for parts in [
+        "V1 a 0 SIN(0 1 1meg)\nL1 a 0 10u\nL2 c 0 40u\nK1 L1 L2 0.9\nR2 c 0 200",
+        "V1 a 0 PULSE(0 1 10n 1n 1n 1 2)\nR1 a c 50\nL1 c 0 10u\nL2 c 0 30u",
+        "V1 a 0 SIN(0 1 1meg)\nL1 a 0 10u\nF1 0 c L1 1\nVs a b 0\nR1 b 0 50\nH1 d 0 Vs 1\nR3 d 0 1\n\
+         R2 c 0 10",
+    ] {
+        let deck = format!("* loop\n{parts}\n.tran 10n 2u\n.end");
+        let linear = parse(&deck).unwrap().transient().unwrap();
+        let general = parse_nonlinear(&deck)
+            .unwrap()
+            .transient(NewtonOptions::default(), TransientAccuracy::LINEAR)
+            .unwrap();
+        assert!(column(&linear, "c").iter().any(|(_, v)| v.abs() > 0.1));
+        for ((t, want), (_, found)) in column(&linear, "c").iter().zip(column(&general, "c")) {
+            assert!((found - want).abs() < 5e-6, "{parts}: {t:e} {found} {want}");
+        }
+    }
+    let held = parse_nonlinear("* dc\nV1 a 0 1\nL1 a 0 10u\nR1 a 0 1\n.tran 10n 1u\n.end").unwrap();
+    let error = held
+        .transient(NewtonOptions::default(), fine())
+        .unwrap_err();
+    assert!(error.to_string().contains(".ic I(L1)"), "{error}");
+    let clamped = "* ic\nV1 a 0 1\nL1 a 0 10u\nD1 c 0 dm\n.model dm D\nR1 a c 1k\n\
+                   .ic I(L1)=5m\n.tran 10n 100n\n.end";
+    let run = parse_nonlinear(clamped)
+        .unwrap()
+        .transient(NewtonOptions::default(), fine())
+        .unwrap();
+    let last = *current(&run, "L1").last().unwrap();
+    assert!((last - 15e-3).abs() < 1e-8, "{last}");
+}
+
 /// k12 = ±1 implies row 2 = k12 row 1 in any positive semidefinite
 /// correlation matrix. The determinant is exactly -(k23 - k12*k13)^2.
 #[test]
@@ -1045,5 +1080,78 @@ fn deck_and_optimizer_agree_on_binary_winding_slope() {
     assert_eq!(
         (row.sensitivity, other.dv_dvalue),
         (Complex64::new(d, d), Complex64::new(d, d))
+    );
+}
+
+/// Couplings of a circuit that is built without a deck, in any order of the pairs.
+#[test]
+fn calls_couple_like_cards() {
+    let cards = "V1 a 0 0\nR1 a b 50\nL1 b 0 1u\nL2 c 0 2u\nR2 c 0 80\nL3 d 0 3u\nR3 d 0 30\n";
+    let factor = Dimensionless::from_base;
+    let volts = |net: &NonlinearCircuit<'_>| {
+        let one = AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1., 0.)));
+        let small = net.small_signal(NewtonOptions::default()).unwrap();
+        let driven = small.with_source("V1", one).unwrap();
+        let point = driven.solve(Frequency::from_base(5e6)).unwrap();
+        point.voltage("d").unwrap().into_base()
+    };
+    let mut net = NonlinearCircuit::new(parse(cards).unwrap());
+    for (name, first, second) in [("K1", "L1", "L2"), ("K2", "l3", "L2"), ("K3", "L1", "L3")] {
+        net.couple_inductors(name, first, second, factor(1.))
+            .unwrap();
+    }
+    let deck = parse(&format!("{cards}K1 L1 L2 L3 1\n")).unwrap();
+    assert!((volts(&net) - volts(&NonlinearCircuit::new(deck))).norm() < 1e-12);
+    for (name, first, second, k) in [
+        ("K4", "L1", "L2", 0.5),
+        ("K4", "L1", "l1", 0.5),
+        ("K4", "L1", "R1", 0.5),
+        ("K4", "L1", "L2", f64::NAN),
+        ("k1", "L1", "L2", 0.5),
+    ] {
+        assert!(
+            net.couple_inductors(name, first, second, factor(k))
+                .is_err()
+        );
+    }
+    let mut net = NonlinearCircuit::new(parse(cards).unwrap());
+    net.couple_inductors("K1", "L1", "L2", factor(0.8)).unwrap();
+    assert!(net.couple_inductors("K1", "L2", "L3", factor(0.8)).is_err());
+    net.couple_inductors("K2", "L2", "L3", factor(0.8)).unwrap();
+    net.couple_inductors("K3", "L1", "L3", factor(-0.8))
+        .unwrap();
+    let error = net.operating_point(NewtonOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("energy"), "{error}");
+}
+
+/// The slope by a coupling factor agrees with the difference of two circuits.
+#[test]
+fn sensitivity_names_the_coupling_factor() {
+    let deck = |k: f64| {
+        format!(
+            "* k\nV1 a 0 DC 0 AC 1\nR1 a b 50\nL1 b 0 1u\nL2 c 0 2u\nR2 c 0 80\nL3 c d 3u\n\
+             R3 d 0 30\nKx L1 L2 L3 {k:.12}\n.sens V(c) AC LIN 1 5meg 5meg\n.end"
+        )
+    };
+    let run = |k: f64| {
+        let deck = parse_nonlinear(&deck(k)).unwrap();
+        let electra_circuit::nonlinear::SensitivityResult::Ac(mut points) =
+            deck.run_sens(NewtonOptions::default()).unwrap()
+        else {
+            panic!("an AC analysis")
+        };
+        points.remove(0)
+    };
+    let step = 1e-5;
+    let [low, high] = [0.4 - step, 0.4 + step].map(|k| run(k).output_phasor);
+    let want = (high - low) * (0.5 / step);
+    let point = run(0.4);
+    let mut entries = point.entries.iter().filter(|entry| entry.parameter == "K");
+    let entry = entries.next().unwrap();
+    assert_eq!(entry.part_name.to_ascii_lowercase(), "kx");
+    assert!(entries.next().is_none());
+    assert!(
+        (entry.sensitivity - want).norm() < 1e-8 * want.norm().max(1.),
+        "{want}"
     );
 }
