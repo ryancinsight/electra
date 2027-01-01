@@ -285,3 +285,28 @@ fn separated_poles_preserve_triangular_drive_signs() {
         );
     }
 }
+
+#[test]
+fn short_undamped_falling_ramp_preserves_restoring_force() {
+    let mut element = ModalElement::new(
+        ModalTable::new(Capacitance::from_base(1.), vec![mode(1., 0.)])
+            .unwrap()
+            .into_shared(),
+    );
+    let h = Time::from_base(1e-9);
+    let force = [Force::from_base(0.)];
+    element
+        .step_forces(h, ElectricPotential::from_base(1.), &force, None)
+        .unwrap();
+    let down = element
+        .step_forces(h, ElectricPotential::from_base(0.), &force, None)
+        .unwrap();
+    let a = down.surface_acceleration.into_base();
+    let q = element.state().displacement(0).into_base();
+    // At zero drive with m=k=1 and b=0, a=-q. The triangular
+    // convolution has q=h²+O(h⁴), with h² smaller than one ulp at 1.
+    assert!(
+        q > 0. && (a + q).abs() <= 16. * f64::EPSILON * q,
+        "a={a} q={q}"
+    );
+}

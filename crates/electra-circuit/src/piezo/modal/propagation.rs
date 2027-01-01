@@ -8,6 +8,7 @@ struct Response {
     impulse: f64,
     curvature: f64,
     reverse_slope: f64,
+    reverse_acceleration: f64,
     step: f64,
     ramp: f64,
 }
@@ -33,16 +34,16 @@ pub(super) fn step_mode_duhamel(
     let q = r.qq * q0 + r.impulse * v0 + r.step * (f0 / mass) + r.ramp * delta;
     // Expand about the smaller endpoint force. For a falling ramp the
     // weight of delta is integral(g)/h - g(h), tiny for a stiff channel.
-    let initial = (f0 - k * q0) / mass;
-    let v = r.vv * v0
-        + if f1.abs() < f0.abs() {
-            r.impulse * ((f1 - k * q0) / mass) + r.reverse_slope * delta
-        } else {
-            r.impulse * initial + (r.step / h) * delta
-        };
     // Differentiate the convolution. A force residual can discard both
     // magnitude and sign when b*v rounds to the entire applied force.
-    let acceleration = r.vv * initial + r.curvature * v0 + (r.impulse / h) * delta;
+    let (force, slope, acceleration_weight) = if f1.abs() < f0.abs() {
+        (f1, r.reverse_slope, r.reverse_acceleration)
+    } else {
+        (f0, r.step / h, r.impulse / h)
+    };
+    let drive = (force - k * q0) / mass;
+    let v = r.vv * v0 + (r.impulse * drive + slope * delta);
+    let acceleration = r.curvature * v0 + (r.vv * drive + acceleration_weight * delta);
     (q, v, acceleration, (r.step / h) / mass)
 }
 
@@ -53,10 +54,14 @@ pub(super) fn step_mode_duhamel(
 fn small(x: f64, y: f64, h: f64) -> Response {
     let (mut previous, mut term) = (0., 1.);
     let (mut impulse, mut vv, mut step, mut ramp) = (0., 0., 0., 0.);
+    // On a falling ramp g(h)/h - g'(h) has no constant term. Sum it
+    // directly so a short undamped step retains its O(x²) restoring force.
+    let mut reverse_acceleration = 0.;
     for n in 1..=27 {
         let n = f64::from(n);
         impulse += term;
         vv += n * term;
+        reverse_acceleration += (1. - n) * term;
         let integral = term / (n + 1.);
         step += integral;
         ramp += integral / (n + 2.);
@@ -68,6 +73,7 @@ fn small(x: f64, y: f64, h: f64) -> Response {
         impulse: h * impulse,
         curvature: -(y * vv + x * x * impulse) / h,
         reverse_slope: h * (step - impulse),
+        reverse_acceleration,
         step: h * (h * step),
         ramp: h * (h * ramp),
     }
@@ -129,6 +135,7 @@ fn response(w2: f64, damping: f64, h: f64) -> Response {
                 qq,
                 vv,
                 impulse: g,
+                reverse_acceleration: g / h - vv,
                 // g' = exp(-bt) - a g, so g'' = a²g - (a+b)exp(-bt).
                 curvature: a * (a * g) - damping * fast,
                 reverse_slope: (reverse_weight(a * h, sa, ra, slow)
@@ -166,6 +173,7 @@ fn response(w2: f64, damping: f64, h: f64) -> Response {
         impulse,
         curvature: -damping * vv - w2 * impulse,
         reverse_slope: step / h - impulse,
+        reverse_acceleration: impulse / h - vv,
         step,
         ramp,
     }
