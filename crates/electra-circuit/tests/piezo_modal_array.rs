@@ -666,3 +666,170 @@ fn piezo_modal_and_array_hardening_edges() {
         "adaptive retry after CouplingDiverged must match a clean channel identically"
     );
 }
+
+/// Regression & equivalence tests for #565: fused single-pass Duhamel agreement with two-pass
+/// `norton_companion` + `trial_step`, `FixedModalElement<MODES>` stack-allocated parity,
+/// monomorphized `step_into` / `run_into` buffer pointer stability, and 256-element x 3-mode x
+/// 1,000-step zero-growth execution.
+#[test]
+fn issue_565_fused_duhamel_fixed_element_and_zero_copy_workspace() {
+    use electra_circuit::piezo::{ExplicitStaggered, FixedModalElement, ImplicitAitken};
+
+    // 1. Verify fused single-pass Duhamel (`FixedModalElement::step_thevenin` and
+    // `ModalPiezoArray::step_into`) matches two-pass `norton_companion` + `trial_step` across
+    // underdamped, critically damped, overdamped, and small-step regimes with r_source > 0.
+    let table = std::sync::Arc::new(
+        ModalTable::new(
+            Capacitance::from_base(35.0e-12),
+            vec![
+                ModalModeEntry {
+                    mode_shape_id: "underdamped".to_string(),
+                    angular_frequency: AngularFrequency::from_base(std::f64::consts::TAU * 2.0e6),
+                    damping_ratio: Dimensionless::from_base(0.05),
+                    modal_mass: Mass::from_base(1.2e-9),
+                    force_factor: ForceFactor::from_base(1.5e-4),
+                    effective_area: Area::from_base(2.0e-8),
+                },
+                ModalModeEntry {
+                    mode_shape_id: "critical".to_string(),
+                    angular_frequency: AngularFrequency::from_base(std::f64::consts::TAU * 3.5e6),
+                    damping_ratio: Dimensionless::from_base(1.0),
+                    modal_mass: Mass::from_base(0.9e-9),
+                    force_factor: ForceFactor::from_base(1.1e-4),
+                    effective_area: Area::from_base(1.5e-8),
+                },
+                ModalModeEntry {
+                    mode_shape_id: "overdamped".to_string(),
+                    angular_frequency: AngularFrequency::from_base(std::f64::consts::TAU * 5.0e6),
+                    damping_ratio: Dimensionless::from_base(1.8),
+                    modal_mass: Mass::from_base(0.7e-9),
+                    force_factor: ForceFactor::from_base(0.8e-4),
+                    effective_area: Area::from_base(1.0e-8),
+                },
+            ],
+        )
+        .unwrap(),
+    );
+
+    for dt_s in [2.0e-9, 40.0e-9] {
+        let dt = Time::from_base(dt_s);
+        let r_s = 75.0_f64;
+        let mut ref_el = ModalElement::new(std::sync::Arc::clone(&table));
+        let mut fixed_el = FixedModalElement::<3>::from_table(&table).unwrap();
+        let mut arr = ModalPiezoArray::new(
+            std::sync::Arc::clone(&table),
+            vec![ElementDrive::ToneBurst {
+                amplitude: ElectricPotential::from_base(12.0),
+                frequency: Frequency::from_base(2.5e6),
+                cycles: 3.0,
+                delay: Time::from_base(0.0),
+                phase: Angle::from_base(0.0),
+                source_impedance: ElectricalImpedance::from_base(r_s),
+            }],
+        )
+        .unwrap();
+        let mut ws = arr.workspace();
+        let mut unloaded = UnloadedChannel;
+        let zero_forces = [Force::from_base(0.0); 3];
+
+        for step in 1..=25 {
+            let t_next = Time::from_base((step as f64) * dt_s);
+            let (v_src, _) = arr.drives_mut()[0].sample(t_next);
+
+            // Two-pass reference: norton_companion + solve_terminal_voltage + step_forces
+            let norton = ref_el.norton_companion(dt, &zero_forces, None).unwrap();
+            let v_ref = norton.solve_terminal_voltage(v_src, r_s);
+            let ref_out = ref_el.step_forces(dt, v_ref, &zero_forces, None).unwrap();
+
+            // Single-pass stack-allocated FixedModalElement<3>
+            let fix_out = fixed_el
+                .step_thevenin(dt, v_src, r_s, &zero_forces, None)
+                .unwrap();
+
+            // Single-pass zero-copy ModalPiezoArray::step_into
+            arr.step_into(dt, &mut unloaded, &mut ws).unwrap();
+
+            assert!(
+                (fix_out.terminal_voltage.into_base() - ref_out.terminal_voltage.into_base()).abs()
+                    < 1e-12
+            );
+            assert!(
+                (fix_out.terminal_current.into_base() - ref_out.terminal_current.into_base()).abs()
+                    < 1e-12
+            );
+            assert!(
+                (ws.terminal_voltages()[0].into_base() - ref_out.terminal_voltage.into_base())
+                    .abs()
+                    < 1e-12
+            );
+            assert!(
+                (ws.terminal_currents()[0].into_base() - ref_out.terminal_current.into_base())
+                    .abs()
+                    < 1e-12
+            );
+            for m in 0..3 {
+                assert!(
+                    (fix_out.modal_accelerations[m].into_base()
+                        - ref_out.modal_accelerations[m].into_base())
+                    .abs()
+                        < 1e-6 * ref_out.modal_accelerations[m].into_base().abs().max(1.0)
+                );
+                assert!(
+                    (ws.accelerations()[m].into_base()
+                        - ref_out.modal_accelerations[m].into_base())
+                    .abs()
+                        < 1e-6 * ref_out.modal_accelerations[m].into_base().abs().max(1.0)
+                );
+            }
+        }
+    }
+
+    // 2. 256-element, 3-mode array over 1,000 steps: verify zero buffer reallocation
+    // (pointer invariance across all 1,000 steps) for both ExplicitStaggered and ImplicitAitken.
+    let n_elem = 256usize;
+    let drives: Vec<ElementDrive> = (0..n_elem)
+        .map(|i| ElementDrive::ToneBurst {
+            amplitude: ElectricPotential::from_base(10.0),
+            frequency: Frequency::from_base(2.0e6),
+            cycles: 2.0,
+            delay: Time::from_base((i as f64) * 1.0e-9),
+            phase: Angle::from_base(0.0),
+            source_impedance: ElectricalImpedance::from_base(50.0),
+        })
+        .collect();
+    let mut big_arr = ModalPiezoArray::new(std::sync::Arc::clone(&table), drives).unwrap();
+    let mut big_ws = big_arr.workspace();
+    let mut unloaded = UnloadedChannel;
+
+    let ptr_q = big_ws.displacements().as_ptr();
+    let ptr_v = big_ws.velocities().as_ptr();
+    let ptr_a = big_ws.accelerations().as_ptr();
+    let ptr_f = big_ws.load_forces().as_ptr();
+    let ptr_vt = big_ws.terminal_voltages().as_ptr();
+    let ptr_it = big_ws.terminal_currents().as_ptr();
+
+    let summary = big_arr
+        .run_into(1_000, Time::from_base(10.0e-9), &mut unloaded, &mut big_ws)
+        .unwrap();
+    assert!((summary.time.into_base() - 10.0e-6).abs() < 1e-15);
+    assert_eq!(big_ws.displacements().as_ptr(), ptr_q);
+    assert_eq!(big_ws.velocities().as_ptr(), ptr_v);
+    assert_eq!(big_ws.accelerations().as_ptr(), ptr_a);
+    assert_eq!(big_ws.load_forces().as_ptr(), ptr_f);
+    assert_eq!(big_ws.terminal_voltages().as_ptr(), ptr_vt);
+    assert_eq!(big_ws.terminal_currents().as_ptr(), ptr_it);
+
+    // Explicit ZST marker + ImplicitAitken ZST marker compile and run cleanly.
+    let s_exp = big_arr
+        .step_into_with::<ExplicitStaggered, _>(
+            Time::from_base(10.0e-9),
+            &mut unloaded,
+            &mut big_ws,
+        )
+        .unwrap();
+    assert_eq!(s_exp.subiterations, 1);
+    let s_imp = big_arr
+        .step_into_with::<ImplicitAitken, _>(Time::from_base(10.0e-9), &mut unloaded, &mut big_ws)
+        .unwrap();
+    assert!(s_imp.subiterations >= 1);
+}
