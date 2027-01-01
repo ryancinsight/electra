@@ -34,6 +34,7 @@ mod recovery;
 mod root;
 mod temperature;
 mod vbic;
+mod veriloga;
 pub use aequitas::systems::si::quantities::{ElectricCharge, ThermodynamicTemperature};
 pub use bipolar::{Bipolar, BipolarCharge, BipolarPoint, BipolarSpec};
 pub use bipolar_hybrid::{
@@ -64,6 +65,7 @@ pub use psp103::{Psp103, Psp103Builder, Psp103CmcParams, Psp103Point, Psp103Spec
 pub use recovery::{CurrentSlope, Recovery, TurnOff};
 pub use temperature::SaturationLaw;
 pub use vbic::{Vbic, VbicSpec};
+pub use veriloga::VaCompactPlugin;
 
 use crate::{Dimensionless, ElectricConductance, ElectricPotential};
 
