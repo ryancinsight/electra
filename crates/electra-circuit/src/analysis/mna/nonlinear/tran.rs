@@ -64,6 +64,12 @@ const BACK: f64 = 6.;
 const FIRST: f64 = 10.;
 /// Least step over the longest one. Times closer than that are the same.
 const LEAST: f64 = 1e-9;
+/// Conductance from which on a resistor that only inductors hold gets a current of its own.
+const SMALL: f64 = 1e2;
+/// Conductance that ties a node to another one well enough for resistors of up to [`SURE`].
+const TIE: f64 = 1e-6;
+/// Conductance above which a resistor beside inductors always has a current of its own.
+const SURE: f64 = 1e6;
 
 impl Default for TransientAccuracy {
     /// 1e-4, 1 µV and 1 nA.
@@ -293,11 +299,37 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
         ))
     })?;
     circuit.couplings.clear();
+    // The conductance of an inductor in a short step is lost in a sum with that of a small
+    // resistance. Where nothing else ties their nodes to the reference, that sum leaves no
+    // solution. With a current of its own as an unknown the resistance needs no such sum.
+    let tied = |element: &Element| match *element {
+        Element::Resistor { branch } => circuit.branches[branch].conductance.into_base() >= TIE,
+        Element::Controlled(law) => circuit.controlled[law].voltage_output(),
+        Element::Voltage { .. } | Element::Capacitor { .. } => true,
+        Element::Inductor { .. } | Element::Current { .. } => false,
+    };
+    let inductors = circuit.parts.iter();
+    let inductors = inductors.filter(|part| matches!(part.element, Element::Inductor { .. }));
+    let mut ties = (inductors.count() > 0).then(|| Groups::new(circuit, tied));
+    let mut small = |circuit: &Circuit, part: &Part| match part.element {
+        Element::Resistor { branch } => {
+            let groups = ties.as_mut()?;
+            let conductance = circuit.branches[branch].conductance;
+            let value = conductance.into_base();
+            let apart = value > SURE || groups.of(part.positive) != groups.of(0);
+            (value >= SMALL && apart).then_some((branch, conductance))
+        }
+        _ => None,
+    };
     // An inductor is no longer a voltage-defined branch, which moves the ones after it.
     let mut moved: Vec<Option<usize>> = Vec::new();
     let mut kept = 0;
-    for part in &circuit.parts {
-        if circuit.voltage_output(part) {
+    let mut own = Vec::new();
+    for (at, part) in circuit.parts.iter().enumerate() {
+        if let Some((branch, conductance)) = small(circuit, part) {
+            own.push((at, branch, kept, conductance));
+            kept += 1;
+        } else if circuit.voltage_output(part) {
             if matches!(part.element, Element::Inductor { .. }) {
                 moved.push(None);
             } else {
@@ -314,6 +346,13 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
                 )
             })?;
         }
+    }
+    for (at, branch, current, conductance) in own {
+        circuit.branches[branch].conductance = ElectricConductance::from_base(0.);
+        circuit.parts[at].element = Element::Controlled(circuit.controlled.len());
+        let law = Controlled::Transresistance(current, conductance.reciprocal());
+        circuit.controlled.push(law);
+        circuit.constraints = crate::constraints::Constraints::General;
     }
     let mut stores = Vec::new();
     for at in 0..circuit.parts.len() {
@@ -549,6 +588,8 @@ struct Integrator<'n, 'm, 'w> {
     /// Longest first step after a corner, for the same reason.
     brief: f64,
     defaults: Defaults,
+    /// What the currents of voltage sources may be off at least, each in its unit.
+    small: Vec<f64>,
     /// Nodes at both ends of each charge.
     ends: Vec<[usize; 2]>,
     charge: Track,
@@ -626,6 +667,23 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             fine: !lost.is_empty(),
         });
         session.place(volts).ok_or(MnaError::Arithmetic)?;
+        // The current that store() gives to a small resistance follows from its voltage, which
+        // would have to be far better than the accuracy asks if that current were judged too.
+        let small = session.system.sources.iter().enumerate();
+        let small = small.map(|(at, source)| {
+            let own = match net.circuit.parts[source.part].element {
+                Element::Controlled(law) => match net.circuit.controlled[law] {
+                    Controlled::Transresistance(sense, _) => sense == at,
+                    _ => false,
+                },
+                _ => false,
+            };
+            match own {
+                true => f64::INFINITY,
+                false => accuracy[2] / source.current_unit.into_base(),
+            }
+        });
+        let small = small.collect();
         let head = session.now.x.head.clone();
         let linear = stores.iter().enumerate().map(|(k, store)| {
             let [a, b] = store.nodes;
@@ -668,6 +726,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             second: [head, vec![0.; amperes.len()]],
             resolved: false,
             peaks,
+            small,
             rate,
             accuracy,
             size: longest,
@@ -949,11 +1008,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             // Not a number counts as an error without bound.
             worst = if ratio <= worst { worst } else { ratio };
         };
-        // The currents of voltage sources come after the potentials, in units of their own.
-        let units = self.session.system.sources.iter();
-        let units = units.map(|source| ampere / source.current_unit.into_base());
         let nodes = self.session.system.node_count();
-        let allowed = std::iter::repeat_n(volt, nodes).chain(units);
+        // The currents of voltage sources come after the potentials.
+        let allowed = std::iter::repeat_n(volt, nodes).chain(self.small.iter().copied());
         let head = &self.session.now.x.head;
         let peaks = self.peaks[0].iter().zip(head).map(|(p, x)| p.max(x.abs()));
         for ((change, peak), allowed) in change.iter().zip(peaks).zip(allowed).skip(1) {

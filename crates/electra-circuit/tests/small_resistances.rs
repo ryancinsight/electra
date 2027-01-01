@@ -1,4 +1,5 @@
 //! Resistances far below the impedance of the circuit around them.
+use electra_circuit::nonlinear::TransientAccuracy;
 use electra_circuit::{Transient, parse};
 use std::fmt::Write;
 
@@ -66,4 +67,78 @@ fn they_do_not_cover_the_conductances_beside_them() {
             }
         }
     }
+}
+
+/// Between inductors alone, short steps have a solution too, at every accuracy (#517). The current
+/// of both inductors is one, so a decay and the step of the source have a closed form.
+#[test]
+fn they_may_lie_between_inductors() {
+    for ohms in [1., 0.1, 1e-2, 2e-3, 1e-3, 1e-5, 1e-6, 1e-8, 1e-10] {
+        let deck = format!(
+            "* cut\nI0 0 1 1\nRg2 2 0 10\nL1 1 2 3u\nRs 1 4 {ohms:e}\nL2 4 3 3u\n\
+             V6 0 3 PULSE(0 1 20n 1n 1n 1)\n.tran 1n 60n\n.end"
+        );
+        for (accuracy, allowed) in [
+            (TransientAccuracy::default(), 1e-6),
+            (TransientAccuracy::FINEST, 1e-9),
+        ] {
+            let deck = electra_circuit::parse_nonlinear(&deck).unwrap();
+            let run = deck.transient(Default::default(), accuracy).unwrap();
+            let count = run.stats.accepted + run.stats.rejected_lte + run.stats.rejected_newton;
+            println!("{ohms:e} {:?}", run.stats);
+            assert!(count < 1_000, "{ohms:e}: {count}");
+            let found = run.samples.last().unwrap();
+            // I(L1) = I0 - I(L2). The loop L1, L2, Rg, V6 has 6 µH and 10 Ω.
+            let current = found.amperes.get("L1").unwrap().into_base();
+            let tau = 6e-6 / (10. + ohms);
+            let start = ohms / (10. + ohms);
+            let ramp = |t: f64| t + tau * (-t / tau).exp_m1();
+            let drive = (ramp(40e-9) - ramp(39e-9)) / 1e-9 / (10. + ohms);
+            let want = start - drive;
+            assert!(
+                (current - want).abs() < allowed,
+                "{ohms:e} {current} {want}"
+            );
+        }
+    }
+}
+
+/// The sample at a jump shows a fast charge before it has moved, also beside a tiny resistance
+/// between inductors (#523).
+#[test]
+fn a_jump_beside_them_has_its_value() {
+    for ohms in [1e-3, 1e-6, 1e-8, 1e-11] {
+        let deck = format!(
+            "* jump\nI0 0 1 1\nRg 2 0 10\nL1 1 2 3u\nRs 1 4 {ohms:e}\nL2 4 3 3u\n\
+             V6 0 3 PWL(0 0 20n 0 20n 1)\nRr 3 9 1\nCr 9 0 0.1p\n.tran 5n 60n\n.end"
+        );
+        let deck = electra_circuit::parse_nonlinear(&deck).unwrap();
+        let run = deck
+            .transient(Default::default(), TransientAccuracy::default())
+            .unwrap();
+        let volts = |at: usize| run.samples[at].volts.get("9").unwrap().into_base();
+        assert!(volts(4).abs() < 1e-2, "{ohms:e} {}", volts(4));
+        assert!((volts(5) + 1.).abs() < 1e-3, "{ohms:e} {}", volts(5));
+    }
+}
+
+/// A resistance with its own current as an unknown takes the steps of one without it, because
+/// that current is not judged beside the voltages it follows from.
+#[test]
+fn their_currents_shorten_no_steps() {
+    let steps = |ohms: &str| {
+        let deck = format!(
+            "* tied\nV1 1 0 PULSE(0 5 10n 2n 2n 200n 500n)\nL1 1 2 50n\nRs 2 3 {ohms}\n\
+             C1 3 4 100p\nRc 4 0 {ohms}\nR1 3 0 50\n.tran 5n 1u\n.end"
+        );
+        let deck = electra_circuit::parse_nonlinear(&deck).unwrap();
+        let run = deck.transient(Default::default(), TransientAccuracy::default());
+        let run = run.unwrap();
+        let volts = run.samples.last().unwrap().volts.get("3").unwrap();
+        (run.stats.accepted, volts.into_base())
+    };
+    // Only the smaller one has its own current.
+    let [(without, before), (with, after)] = ["1.1u", "0.9u"].map(steps);
+    assert!(with.abs_diff(without) <= without / 50, "{with} {without}");
+    assert!((after - before).abs() < 1e-5, "{after} {before}");
 }
