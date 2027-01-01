@@ -54,7 +54,7 @@ The adapter's 256-unknown ceiling bounds the two dense square buffers at 1 MiB c
 
 A second fixture isolates a successful sparse solve. It has one grounded 1 Ω resistor per node, a current source from `p0` to ground, and the same 101-point sweep. At 2,048 unknowns, median setup fell from 2,043 µs on published Leto to 110 µs with the reachable-row pivot search. Total sweep time fell from 4,270 µs to 2,309 µs in nine alternating runs. Both versions peaked at 393,328 B. The sparse triangular solve allocated two vectors per excitation, or 202 allocations for the sweep. This case exercises a different path from the dense handoffs in the table. Revisit sparse solve workspace reuse before adding it to the Electra CLI.
 
-The core workspace locks 15 packages, including nine inherited third-party versions. The isolated qualification workspace locks 93, including 68 inherited third-party versions under the Atlas providers. All direct declarations refer to Atlas repositories. Keeping Leto in a separately locked integration makes its cost explicit.
+The core workspace locks 15 packages, including two inherited third-party versions. The isolated qualification workspace locks 67, including 39 inherited third-party versions under the Atlas providers. All direct declarations refer to Atlas repositories. Keeping Leto in a separately locked integration makes its cost explicit.
 
 ## Replay
 

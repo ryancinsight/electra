@@ -28,6 +28,8 @@ OPTIONAL_CHECK_PATTERNS: dict[str, tuple[str, ...]] = {
         "crates/**",
         "integrations/*/Cargo.toml",
         "integrations/*/Cargo.lock",
+        "scripts/check-dependencies.py",
+        "scripts/tests/test_dependency_closure.py",
         "scripts/tests/test_consumer_packages.py",
         "scripts/tests/test_integration_lock_versions.py",
         "scripts/tests/test_release_cohort.py",
