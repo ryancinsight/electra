@@ -2022,6 +2022,65 @@ pub(super) fn run_with_ic(
     .map(|(run, ..)| run)
 }
 
+/// A number for each edge, which two edges share if a loop without repeated nodes leads through
+/// both: the biconnected parts of the graph.
+fn blocks(nodes: usize, edges: &[[usize; 2]]) -> Vec<usize> {
+    let mut beside: Vec<Vec<usize>> = vec![Vec::new(); nodes];
+    for (edge, ends) in edges.iter().enumerate() {
+        ends.iter().for_each(|end| beside[*end].push(edge));
+    }
+    let mut blocks = vec![usize::MAX; edges.len()];
+    let mut count = 0;
+    // Order in which a walk reaches the nodes, from one, and the least order that the part of
+    // the walk behind a node comes back to.
+    let (mut order, mut least) = (vec![0; nodes], vec![0; nodes]);
+    let mut reached = 0;
+    let mut open: Vec<usize> = Vec::new();
+    for root in 0..nodes {
+        if order[root] != 0 {
+            continue;
+        }
+        reached += 1;
+        (order[root], least[root]) = (reached, reached);
+        // Nodes of the walk with the edge that led there and the next edge to follow.
+        let mut walk = vec![(root, usize::MAX, 0)];
+        while let Some((node, from, next)) = walk.last_mut() {
+            let (node, from) = (*node, *from);
+            if let Some(&edge) = beside[node].get(*next) {
+                *next += 1;
+                let other = edges[edge][0] + edges[edge][1] - node;
+                if edge == from || other == node {
+                    continue;
+                }
+                if order[other] == 0 {
+                    reached += 1;
+                    (order[other], least[other]) = (reached, reached);
+                    open.push(edge);
+                    walk.push((other, edge, 0));
+                } else if order[other] < order[node] {
+                    open.push(edge);
+                    least[node] = least[node].min(order[other]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some((before, ..)) = walk.last() {
+                least[*before] = least[*before].min(least[node]);
+                if least[node] >= order[*before] {
+                    while let Some(edge) = open.pop() {
+                        blocks[edge] = count;
+                        if edge == from {
+                            break;
+                        }
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    blocks
+}
+
 /// Solve a KCL/KVL-consistent `t = 0` state on `open` with prescribed voltage clamps
 /// (added as temporary ideal voltage sources) and prescribed inductor currents (temporarily
 /// replacing each inductor with an independent current source).
@@ -2234,32 +2293,27 @@ fn solve_clamped_open_state(
     }
     // The loops of which no clamp is a part keep their fluxes at zero, whatever the clamps do to
     // the current that they share. An inductor in a loop with a clamp keeps its current.
-    let mut loops = Groups::new(&open.circuit, |element| match element {
-        Element::Voltage { .. } => true,
-        Element::Controlled(law) => open.circuit.controlled[*law].voltage_output(),
-        _ => false,
-    });
+    let mut edges: Vec<[usize; 2]> = Vec::new();
+    let mut places = vec![None; orig_parts];
     for (idx, part) in open.circuit.parts.iter().enumerate() {
-        if matches!(part.element, Element::Inductor { .. }) && ind_map[idx].is_none() {
-            loops.join(part.positive, part.negative);
+        if open.circuit.voltage_output(part) && ind_map[idx].is_none() {
+            places[idx] = Some(edges.len());
+            edges.push([part.positive, part.negative]);
         }
     }
-    let mut held = vec![loops.of(0)];
-    let mut clamped = std::collections::BTreeSet::new();
-    for &(node, _) in clamps {
-        let group = loops.of(node);
-        if held.contains(&group) {
-            clamped.insert(group);
-        }
-        held.push(group);
-    }
+    let wires = edges.len();
+    edges.extend(clamps.iter().map(|(node, _)| [*node, 0]));
+    let blocks = blocks(orig_nodes, &edges);
+    let clamped = |idx: usize| {
+        places[idx].is_some_and(|place: usize| blocks[wires..].contains(&blocks[place]))
+    };
     let mut closing = Vec::new();
     for idx in (0..orig_parts).filter(|idx| replaced[*idx]) {
         let part = clamped_circuit.parts[idx];
         let Element::Current { amperes } = part.element else {
             unreachable!("replaced by a current source")
         };
-        let fixed = ind_map[idx].is_some() || clamped.contains(&loops.of(part.positive));
+        let fixed = ind_map[idx].is_some() || clamped(idx);
         let label = open.circuit.part_names.get(idx);
         let given = fixed.then_some(amperes.into_base());
         closing.push(Closing::open(
@@ -2389,6 +2443,30 @@ fn run_from_open_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two loops that share a node are two blocks, parallel edges are one.
+    #[test]
+    fn blocks_are_the_sets_of_loops() {
+        let edges = [
+            [0, 1],
+            [1, 2],
+            [2, 0],
+            [2, 3],
+            [3, 4],
+            [3, 4],
+            [5, 5],
+            [4, 3],
+            [6, 0],
+            [7, 0],
+            [0, 7],
+        ];
+        let found = blocks(8, &edges);
+        let same = |a: usize, b: usize| found[a] == found[b];
+        assert!(same(0, 1) && same(1, 2) && same(4, 5) && same(5, 7) && same(9, 10));
+        for (a, b) in [(2, 3), (3, 4), (0, 8), (8, 9), (6, 0), (0, 9)] {
+            assert!(!same(a, b), "{a} {b}");
+        }
+    }
 
     /// Every edge of a long pulse train is a target, up to one at the last output.
     #[test]
