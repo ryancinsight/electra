@@ -137,6 +137,8 @@ pub struct NonlinearDeck {
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
+    /// Value over the written one of parts with `M`, `SCALE` or `TC`, by lower-case name.
+    factors: Vec<(String, f64)>,
     /// Values of the parameters outside subcircuits.
     parameters: Params<'static>,
 }
@@ -1117,12 +1119,25 @@ impl Parts {
                 .map_err(|e| err(format!("{name}: {e}")));
         }
         // The braces of a B source belong to its expression.
+        let form = super::controlled::form(trimmed);
         let card = if super::device::is_coupling(first) {
             // Scope the winding names in part() exactly as for a literal K card.
             // The scalar SPICE expander would silently discard labelled units.
             scope
                 .params
                 .coupling_card(trimmed)
+                .map_err(|e| format!("{first}: {e}"))
+        } else if let Some((form, text)) = form {
+            let kind = first.as_bytes()[0].to_ascii_uppercase();
+            let source = if matches!(kind, b'E' | b'H') {
+                'V'
+            } else {
+                'I'
+            };
+            let mut words = trimmed.split_whitespace();
+            let place: Vec<&str> = words.by_ref().take(3).collect();
+            super::controlled::expression(kind, form, text)
+                .map(|text| format!("{} {source}={text}", place.join(" ")))
                 .map_err(|e| format!("{first}: {e}"))
         } else if trimmed.starts_with(['B', 'b']) {
             Ok(tighten(trimmed))
@@ -1151,7 +1166,12 @@ impl Parts {
         name: &str,
         words: &[&str],
     ) -> Result<(), String> {
-        let kind = name.as_bytes()[0].to_ascii_uppercase();
+        // A controlled source with an expression is a B source of another name.
+        let expressed = |word: &&&str| word.starts_with("V=") || word.starts_with("I=");
+        let kind = match name.as_bytes()[0].to_ascii_uppercase() {
+            b'E'..=b'H' if words.get(2).filter(expressed).is_some() => b'B',
+            kind => kind,
+        };
         let count = match kind {
             b'K' => 0,
             b'Q' => 3,
@@ -1682,6 +1702,13 @@ impl NonlinearDeck {
         self.parameters.quantity(text)
     }
 
+    /// What the fields of a part make of its written value.
+    pub(super) fn factor(&self, name: &str) -> f64 {
+        let mut found = self.factors.iter();
+        let found = found.find(|(known, _)| known.eq_ignore_ascii_case(name));
+        found.map_or(1., |(_, factor)| *factor)
+    }
+
     pub(super) fn linear_deck_mut(&mut self) -> &mut String {
         &mut self.linear_deck
     }
@@ -2095,6 +2122,7 @@ impl NonlinearDeck {
             plugins: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
+            factors: Vec::new(),
             parameters: Params::default(),
         };
         let setting = Setting { kelvin };
@@ -2110,6 +2138,13 @@ impl NonlinearDeck {
         }
         parts.separate()?;
         let mut linear = std::mem::take(&mut parts.linear);
+        for Line { origin, text } in &mut linear {
+            let scaled = super::passive::scaled(text, kelvin[0] - kelvin[1]);
+            if let Some(scaled) = scaled.map_err(|error| origin.error(error))? {
+                *text = scaled.card;
+                deck.factors.push((scaled.name, scaled.factor));
+            }
+        }
         linear.append(&mut series);
         for (directive, request) in [(".dc", dc), (".tran", tran)] {
             linear.extend(request.take().map(|Line { origin, text }| Line {

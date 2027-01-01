@@ -813,6 +813,7 @@ fn apply_device_override(
             ov.device
         )));
     }
+    let factor = deck.factor(&ov.device);
     let mut matched = false;
     let mut ac_update: Option<(String, u8, f64)> = None;
     let mut out_lines: Vec<String> = Vec::new();
@@ -848,8 +849,11 @@ fn apply_device_override(
                     )));
                 }
                 out_lines.push(format!(
-                    "{} {} {} {val:.17e}",
-                    tokens[0], tokens[1], tokens[2]
+                    "{} {} {} {:.17e}",
+                    tokens[0],
+                    tokens[1],
+                    tokens[2],
+                    val * factor
                 ));
             }
             b'C' => {
@@ -867,8 +871,11 @@ fn apply_device_override(
                     )));
                 }
                 out_lines.push(format!(
-                    "{} {} {} {val:.17e}",
-                    tokens[0], tokens[1], tokens[2]
+                    "{} {} {} {:.17e}",
+                    tokens[0],
+                    tokens[1],
+                    tokens[2],
+                    val * factor
                 ));
             }
             b'L' => {
@@ -886,8 +893,11 @@ fn apply_device_override(
                     )));
                 }
                 out_lines.push(format!(
-                    "{} {} {} {val:.17e}",
-                    tokens[0], tokens[1], tokens[2]
+                    "{} {} {} {:.17e}",
+                    tokens[0],
+                    tokens[1],
+                    tokens[2],
+                    val * factor
                 ));
             }
             b'K' => {
