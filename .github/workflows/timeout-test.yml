@@ -1,0 +1,20 @@
+name: timeout test
+on:
+  push:
+    branches: ["scratch/timeout-test"]
+permissions:
+  contents: read
+jobs:
+  slow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: sleep 300
+  gate-after-timeout:
+    needs: [slow]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          NEED: ${{ needs.slow.result }}
+        run: echo "need was $NEED"; test "$NEED" = success
