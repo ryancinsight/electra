@@ -14,9 +14,11 @@
 //! exact modal accelerations `q_m''`, terminal current, and an exact linear Norton companion
 //! `I(t + dt) = G_eq V(t + dt) + I_hist` for tight electrical source-impedance coupling.
 
+use crate::Instant;
 use aequitas::systems::si::quantities::{
     Acceleration, AngularFrequency, Area, Capacitance, Dimensionless, ElectricConductance,
-    ElectricCurrent, ElectricPotential, Force, Length, Mass, Pressure, Time, Velocity,
+    ElectricCurrent, ElectricPotential, ElectricalImpedance, Force, Length, Mass, Pressure, Time,
+    Velocity,
 };
 use electra_ac::piezo::{ElectromechanicalBvd, ForceFactor, MechanicalMode};
 use std::error::Error;
@@ -270,10 +272,10 @@ impl ModalTransducerState {
         Acceleration::from_base(self.q_ddot[mode])
     }
 
-    /// Current simulation time.
+    /// Current simulation instant.
     #[must_use]
-    pub fn time(&self) -> Time {
-        Time::from_base(self.time)
+    pub fn time(&self) -> Instant {
+        Instant::new(Time::from_base(self.time)).expect("simulation time is finite")
     }
 }
 
@@ -294,13 +296,14 @@ impl ModalNortonCompanion {
     pub fn solve_terminal_voltage(
         &self,
         v_source: ElectricPotential,
-        r_source: f64,
+        r_source: ElectricalImpedance,
     ) -> ElectricPotential {
         let vs = v_source.into_base();
-        if r_source <= 0.0 {
+        let r_s = r_source.into_base();
+        if r_s <= 0.0 {
             return v_source;
         }
-        let g_s = r_source.recip();
+        let g_s = r_s.recip();
         let g_eq = self.conductance.into_base();
         let i_h = self.history_current.into_base();
         ElectricPotential::from_base((g_s * vs - i_h) / (g_s + g_eq))
@@ -310,8 +313,8 @@ impl ModalNortonCompanion {
 /// Result of advancing one [`ModalElement`] by `dt`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModalStepOutput {
-    /// New simulation time `t + dt`.
-    pub time: Time,
+    /// New simulation instant `t + dt`.
+    pub time: Instant,
     /// Terminal voltage `V(t + dt)`.
     pub terminal_voltage: ElectricPotential,
     /// Total terminal current `I(t + dt) = C_0 (V_1 - V_0) / dt + Σ_m η_m q_m'(t + dt)`.
@@ -466,7 +469,7 @@ impl ModalElement {
         let i_total = c0 * (v1 - self.state.prev_voltage) / dt_s + i_motional;
         let i_hist = i_total - g_eq * v1;
         let output = ModalStepOutput {
-            time: Time::from_base(next.time),
+            time: Instant::new(Time::from_base(next.time)).expect("simulation time is finite"),
             terminal_voltage: voltage_next,
             terminal_current: ElectricCurrent::from_base(i_total),
             modal_velocities: modal_vels,
@@ -652,7 +655,7 @@ impl ModalElement {
             .modes
             .iter()
             .zip(pressures_next)
-            .map(|(m, p)| Force::from_base(m.effective_area.into_base() * p.into_base()))
+            .map(|(m, p)| *p * m.effective_area)
             .collect();
         self.step_forces(dt, voltage_next, &forces, added_mass)
     }
@@ -961,7 +964,7 @@ impl<const MODES: usize> FixedModalState<MODES> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FixedModalStepOutput<const MODES: usize> {
     /// New simulation time `t + dt`.
-    pub time: Time,
+    pub time: Instant,
     /// Terminal voltage `V(t + dt)`.
     pub terminal_voltage: ElectricPotential,
     /// Total terminal current `I(t + dt)`.
@@ -1043,10 +1046,11 @@ impl<const MODES: usize> FixedModalElement<MODES> {
         &mut self,
         dt: Time,
         v_source: ElectricPotential,
-        r_source_ohm: f64,
+        r_source: ElectricalImpedance,
         forces_next: &[Force; MODES],
         added_mass: Option<&[Mass; MODES]>,
     ) -> Result<FixedModalStepOutput<MODES>, ModalError> {
+        let r_source_ohm = r_source.into_base();
         let dt_s = dt.into_base();
         let vs = v_source.into_base();
         if !(dt_s.is_finite() && dt_s > 0.0) {
@@ -1145,8 +1149,10 @@ impl<const MODES: usize> FixedModalElement<MODES> {
 
         let i_total = c0 * (v1 - self.state.prev_voltage) / dt_s + i_motional;
         self.state = next;
+        let next_instant = Instant::new(Time::from_base(next.time))
+            .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?;
         Ok(FixedModalStepOutput {
-            time: Time::from_base(next.time),
+            time: next_instant,
             terminal_voltage: ElectricPotential::from_base(v1),
             terminal_current: ElectricCurrent::from_base(i_total),
             modal_velocities: modal_vels,
@@ -1169,7 +1175,13 @@ impl<const MODES: usize> FixedModalElement<MODES> {
         forces_next: &[Force; MODES],
         added_mass: Option<&[Mass; MODES]>,
     ) -> Result<FixedModalStepOutput<MODES>, ModalError> {
-        self.step_thevenin(dt, voltage_next, 0.0, forces_next, added_mass)
+        self.step_thevenin(
+            dt,
+            voltage_next,
+            ElectricalImpedance::from_base(0.0),
+            forces_next,
+            added_mass,
+        )
     }
 
     /// Advance the element by `dt` under ideal voltage `voltage_next` and opposing acoustic
