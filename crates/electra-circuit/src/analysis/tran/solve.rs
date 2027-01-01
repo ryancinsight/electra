@@ -224,7 +224,11 @@ struct Run<'c> {
     checks: MnaOptions,
     /// Distance of the instants that are always met.
     grid: f64,
-    /// Every unknown at the present time, and the same with zero for those not stored.
+    /// Every unknown at the last sample, and the state from which the next step starts.
+    ///
+    /// The unknowns that are not stored have no effect on the step. Their last values keep the
+    /// numbers small: from zero, a small resistance would carry a current whose rounding covers
+    /// that of the others.
     x: Vec<f64>,
     state: Vec<f64>,
     /// Slope of the stored unknowns at the present time, then at the stages of a step.
@@ -292,11 +296,7 @@ impl<'c> Run<'c> {
             relative: [step[0], jump[0]],
             checks,
             grid,
-            state: x
-                .iter()
-                .zip(&equations.stored)
-                .map(|(x, s)| x * s)
-                .collect(),
+            state: x.clone(),
             x,
             slopes: std::array::from_fn(|_| vec![0.; order]),
             next: vec![0.; order],
@@ -475,7 +475,7 @@ impl<'c> Run<'c> {
         }
         std::mem::swap(&mut self.x, &mut self.next);
         self.slopes.swap(0, STAGES);
-        self.equations.take_stored(&mut self.state, 1., &self.x);
+        self.state.copy_from_slice(&self.x);
         for (&ends, (_, peak)) in self.equations.stores.iter().zip(&mut self.limits) {
             *peak = peak.max(across(ends, &self.x).abs());
         }

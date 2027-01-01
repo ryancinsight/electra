@@ -21,4 +21,16 @@ impl System {
     pub(in crate::analysis) fn coefficients(&self, visit: impl FnMut(usize, usize, f64)) {
         self.stamp(&mut Coefficients(visit));
     }
+
+    /// The coefficients of all parts but the resistors.
+    pub(in crate::analysis) fn other_coefficients(&self, visit: impl FnMut(usize, usize, f64)) {
+        self.stamp_others(&mut Coefficients(visit));
+    }
+
+    /// The ends of each resistor, with its conductance in the units of their rows.
+    pub(in crate::analysis) fn resistors(&self) -> impl Iterator<Item = ([usize; 2], [f64; 2])> {
+        self.resistors
+            .iter()
+            .map(|r| ([r.a, r.b], [r.at_a, r.at_b]))
+    }
 }

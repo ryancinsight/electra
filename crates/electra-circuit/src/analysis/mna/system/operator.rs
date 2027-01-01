@@ -12,6 +12,11 @@ impl System {
         for r in &self.resistors {
             equations.inject(r, Signal::Difference(r.a, r.b));
         }
+        self.stamp_others(equations);
+    }
+
+    /// The stamps of all parts but the resistors.
+    pub(super) fn stamp_others(&self, equations: &mut impl Equations) {
         let mut controls = self.controls.voltages.iter().peekable();
         for (j, s) in self.sources.iter().enumerate() {
             let slot = self.node_count() + j;

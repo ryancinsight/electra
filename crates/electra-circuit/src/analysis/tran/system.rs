@@ -40,8 +40,55 @@ impl Factor {
     }
 }
 
+/// Products with `G`.
+///
+/// The current of a resistor follows from the difference of its potentials and leaves one node
+/// as it enters the other. Products of the conductance with each potential would differ by
+/// their rounding, and a small resistance would charge the capacitors beside it with that.
+pub(super) struct Conduction {
+    /// Nodes of each resistor, and its conductance in the units of their rows. The place of the
+    /// reference lies outside.
+    resistors: Vec<([usize; 2], [f64; 2])>,
+    others: Rows,
+}
+
+impl Conduction {
+    /// Subtract the product with `x` from `out`.
+    pub fn subtract(&self, x: &[f64], out: &mut [f64]) {
+        self.others.subtract(x, out);
+        for (ends, [a, b]) in &self.resistors {
+            let volts = across(*ends, x);
+            if let Some(out) = out.get_mut(ends[0]) {
+                *out -= a * volts;
+            }
+            if let Some(out) = out.get_mut(ends[1]) {
+                *out += b * volts;
+            }
+        }
+    }
+
+    /// Subtract the product with `x` from `out` and add the sizes of its terms to `sizes`.
+    fn subtract_sized(&self, x: &[f64], out: &mut [f64], sizes: &mut [f64]) {
+        self.others.subtract_sized(x, out, sizes);
+        for (ends, [a, b]) in &self.resistors {
+            let volts = across(*ends, x);
+            let size: f64 = ends
+                .iter()
+                .filter_map(|end| x.get(*end))
+                .map(|x| x.abs())
+                .sum();
+            for (end, share) in [(ends[0], -a), (ends[1], *b)] {
+                if let (Some(out), Some(sum)) = (out.get_mut(end), sizes.get_mut(end)) {
+                    *out += share * volts;
+                    *sum += share.abs() * size;
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Equations {
-    pub conduction: Rows,
+    pub conduction: Conduction,
     pub storage: Rows,
     /// One for a stored unknown and zero for any other.
     pub stored: Vec<f64>,
@@ -114,16 +161,24 @@ fn store(circuit: &Circuit, system: &System, mut emit: impl FnMut(usize, usize, 
 }
 
 /// `G` and `C`.
-fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Rows, Rows), MnaError> {
+fn split(circuit: &Circuit, system: &System, order: usize) -> Result<(Conduction, Rows), MnaError> {
     let mut conduction = Pattern::new(order, |add| {
-        system.coefficients(|row, column, _| add(row - 1, column - 1));
+        system.other_coefficients(|row, column, _| add(row - 1, column - 1));
     })?;
-    system.coefficients(|_, _, value| conduction.add(value));
+    system.other_coefficients(|_, _, value| conduction.add(value));
     let mut storage = Pattern::new(order, |add| {
         store(circuit, system, |row, column, _| add(row, column));
     })?;
     store(circuit, system, |_, _, value| storage.add(value));
-    Ok((conduction.rows()?, storage.rows()?))
+    // The number of the reference wraps to the largest one.
+    let resistors = system.resistors();
+    let conduction = Conduction {
+        resistors: resistors
+            .map(|(ends, shares)| (ends.map(|node| node.wrapping_sub(1)), shares))
+            .collect(),
+        others: conduction.rows()?,
+    };
+    Ok((conduction, storage.rows()?))
 }
 
 impl Equations {
