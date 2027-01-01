@@ -2,35 +2,37 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::board::Board;
+use crate::board::{Board, LayerId, NetId};
+use crate::dfm::{pad_touches_layer, via_touches_layer};
 use crate::geom::{GridSpec, Nm, Point};
 
 /// Track endpoints not anchored to a pad, via, or another track endpoint.
 pub(crate) fn dangling_ends(board: &Board<GridSpec>) -> (usize, Vec<Point>) {
     let tol = board.spec.pitch.measured();
-    let key = |p: Point| (p.x.0, p.y.0);
-    let mut ends: HashMap<(i64, i64), u32> = HashMap::new();
+    let key = |net: NetId, layer: LayerId, p: Point| (net, layer, p.x.0, p.y.0);
+    let mut ends: HashMap<(NetId, LayerId, i64, i64), u32> = HashMap::new();
     for t in &board.tracks {
-        *ends.entry(key(t.start)).or_default() += 1;
-        *ends.entry(key(t.end)).or_default() += 1;
+        if t.start == t.end {
+            continue;
+        }
+        *ends.entry(key(t.net, t.layer, t.start)).or_default() += 1;
+        *ends.entry(key(t.net, t.layer, t.end)).or_default() += 1;
     }
-    let anchors: Vec<Point> = board
-        .pads
-        .iter()
-        .map(|p| p.pos)
-        .chain(board.vias.iter().map(|v| v.pos))
-        .collect();
 
     let mut count = 0;
     let mut pts = Vec::new();
-    let mut seen: HashSet<(i64, i64)> = HashSet::new();
+    let mut seen: HashSet<(NetId, LayerId, i64, i64)> = HashSet::new();
     for t in &board.tracks {
         for end in [t.start, t.end] {
-            let k = key(end);
-            if ends[&k] >= 2 || !seen.insert(k) {
+            let k = key(t.net, t.layer, end);
+            if ends.get(&k).copied().unwrap_or(0) >= 2 || !seen.insert(k) {
                 continue;
             }
-            let anchored = anchors.iter().any(|a| a.distance(end) <= tol);
+            let anchored = board.pads.iter().any(|p| {
+                p.net == Some(t.net) && pad_touches_layer(p, t.layer) && p.pos.distance(end) <= tol
+            }) || board.vias.iter().any(|v| {
+                v.net == t.net && via_touches_layer(v, t.layer) && v.pos.distance(end) <= tol
+            });
             if !anchored {
                 count += 1;
                 pts.push(end);

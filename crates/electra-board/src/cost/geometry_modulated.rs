@@ -61,7 +61,9 @@ pub(super) fn high_speed_track_proximity(
         if preferred_gap <= 0.0 {
             continue;
         }
-        let preferred_centerline = preferred_gap + track.width.0 as f64 / 2.0;
+        let candidate_half_width = rules.signal_track.0.max(0) as f64 / 2.0;
+        let preferred_centerline =
+            preferred_gap + track.width.0 as f64 / 2.0 + candidate_half_width;
         let centerline_distance = dist_point_seg_nm(p, track.start, track.end);
         worst = worst.max(
             ((preferred_centerline - centerline_distance) / preferred_centerline).clamp(0.0, 1.0),
@@ -93,7 +95,9 @@ pub(super) fn high_speed_adjacent_layer_track_proximity(
         if preferred_gap <= 0.0 {
             continue;
         }
-        let preferred_centerline = preferred_gap + track.width.0 as f64 / 2.0;
+        let candidate_half_width = rules.signal_track.0.max(0) as f64 / 2.0;
+        let preferred_centerline =
+            preferred_gap + track.width.0 as f64 / 2.0 + candidate_half_width;
         let centerline_distance = dist_point_seg_nm(p, track.start, track.end);
         worst = worst.max(
             ((preferred_centerline - centerline_distance) / preferred_centerline).clamp(0.0, 1.0),

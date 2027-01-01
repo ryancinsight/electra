@@ -98,7 +98,7 @@ pub(crate) fn detect_split_plane_crossings<S>(
     for t in &board.tracks {
         if hs_nets.contains(&t.net) {
             for zone in &ref_zones {
-                if t.layer == zone.layer {
+                if zone.layer.0.abs_diff(t.layer.0) <= 1 {
                     let start_in = point_in_polygon(t.start, &zone.polygon);
                     let end_in = point_in_polygon(t.end, &zone.polygon);
                     if start_in != end_in {

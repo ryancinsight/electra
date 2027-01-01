@@ -12,10 +12,21 @@ use super::routing_cost::RoutingCost;
 
 impl RoutingCost for PhysicsCost {
     fn node_base(&self, p: Point, layer: LayerId, class: NetClassKind) -> f64 {
+        let layer_idx = layer.0 as usize;
+        if self.spec.nx == 0
+            || self.spec.ny == 0
+            || self.spec.nlayers == 0
+            || self.spec.pitch.0 <= 0
+            || layer_idx >= self.spec.nlayers
+        {
+            return f64::INFINITY;
+        }
         let (ix, iy) = self.spec.cell_of(p);
         let c = iy * self.spec.nx + ix;
-        let layer_idx = layer.0 as usize;
         let lc = layer_idx * self.spec.nx * self.spec.ny + c;
+        if c >= self.lv_field.len() || lc >= self.reference_field.len() {
+            return f64::INFINITY;
+        }
         let hazard = match class {
             NetClassKind::Hv => self.lv_field[c] as f64,
             _ => self.hv_field[c] as f64,
