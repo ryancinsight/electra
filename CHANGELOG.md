@@ -15,6 +15,7 @@
 
 ## Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0
 
+- Circuit adds the native `BsimCmg` multi-gate model, `LEVEL=72` netlists and optional self-heating (#561). [Tests](crates/electra-circuit/tests/bsimcmg.rs) cover four geometries, terminal derivatives, noise and circuit analyses. External compact-model equivalence remains a separate qualification under #433.
 - Circuit preserves explicit plugin noise names when a generated flicker name would collide (#556, #559).
 - Board ignores zero-length antenna segments and emits KiCad net IDs without wrapping or assigning an absent net to a real one.
 - Review exposes Circuit types. Upgrade both together for `review_ideals` and the switching checks.
