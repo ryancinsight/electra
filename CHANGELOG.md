@@ -1,5 +1,11 @@
 # Electra changelog
 
+## Unreleased
+
+- Circuit ranks tolerances by their share in the spread of a result, with errors (`Study::trial`, `Trial::causes`), for operating points, transients and small signals. `Samples::bounds` gives a range only if no sample failed. See [Circuit tolerance](docs/circuit-tolerance.md).
+- Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take 2 % to 16 % less time.
+- **Breaking.** `StudyError` has the new variant `TooManySamples`. Add it to matches without a wildcard.
+
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
 The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.

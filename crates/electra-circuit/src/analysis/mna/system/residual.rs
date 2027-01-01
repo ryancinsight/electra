@@ -1,5 +1,5 @@
 //! Solution in two words and its residual in twice the working precision.
-use super::System;
+use super::{Signal, Stamp, System, operator::Equations};
 
 /// Unevaluated sum of two parts per unknown. Large potentials that differ by a
 /// little then keep the drop between them, and with it the branch current.
@@ -67,6 +67,50 @@ impl Refined {
     }
 }
 
+/// Subtracts the terms of each part from `out`, with the rounding errors in `carry`.
+struct Remainder<'a> {
+    x: &'a Refined,
+    out: &'a mut [f64],
+    carry: &'a mut [f64],
+}
+
+impl Remainder<'_> {
+    /// A signal in two words. The drop between two nodes is taken once for all rows of a part.
+    #[inline]
+    fn read(&self, signal: Signal) -> [f64; 2] {
+        let Refined { head, tail } = self.x;
+        match signal {
+            Signal::Difference(a, b) => {
+                let (drop, error) = two_sum(head[a], -head[b]);
+                [drop, error + (tail[a] - tail[b])]
+            }
+            Signal::Unknown(at) => [head[at], tail[at]],
+        }
+    }
+
+    #[inline]
+    fn subtract(&mut self, row: usize, weight: f64, [value, rest]: [f64; 2]) {
+        let product = -weight * value;
+        let (sum, error) = two_sum(self.out[row], product);
+        self.out[row] = sum;
+        self.carry[row] += error + ((-weight).mul_add(value, -product) - weight * rest);
+    }
+}
+
+impl Equations for Remainder<'_> {
+    #[inline]
+    fn inject(&mut self, stamp: &Stamp, signal: Signal) {
+        let value = self.read(signal);
+        self.subtract(stamp.a, stamp.at_a, value);
+        self.subtract(stamp.b, -stamp.at_b, value);
+    }
+    #[inline]
+    fn voltage(&mut self, row: usize, signal: Signal, gain: f64) {
+        let value = self.read(signal);
+        self.subtract(row, gain, value);
+    }
+}
+
 impl System {
     /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors. `attached`
     /// reports further terms by row, which are subtracted as well.
@@ -81,13 +125,7 @@ impl System {
     ) -> bool {
         out.copy_from_slice(rhs);
         carry.fill(0.);
-        self.coefficients(|row, column, value| {
-            let head = x.head[column];
-            let product = -value * head;
-            let (sum, error) = two_sum(out[row], product);
-            out[row] = sum;
-            carry[row] += error + ((-value).mul_add(head, -product) - value * x.tail[column]);
-        });
+        self.stamp(&mut Remainder { x, out, carry });
         attached(&mut |row, value| {
             let (sum, error) = two_sum(out[row], -value);
             out[row] = sum;
