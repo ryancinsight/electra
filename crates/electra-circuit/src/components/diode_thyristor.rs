@@ -355,9 +355,11 @@ impl SolarCell {
         };
 
         let tol_f = 1e-12 * (iph.abs() + is + 1e-9);
+        let min_dv_scale = rs * (iph.abs() + is + 1e-9);
         for _ in 0..80 {
             let (f, df) = eval(dv);
-            if f == 0.0 || (hi - lo) <= 1e-13 * (1.0 + dv.abs() + v.abs()) {
+            let tol_dv = 1e-13 * dv.abs().max(min_dv_scale);
+            if f == 0.0 || (hi - lo) <= tol_dv {
                 break;
             }
             if f > 0.0 {
@@ -372,8 +374,9 @@ impl SolarCell {
                 0.5 * (lo + hi)
             };
             let delta = (next - dv).abs();
+            let unchanged = next == dv;
             dv = next;
-            if delta <= 1e-13 * (1.0 + dv.abs() + v.abs()) && f.abs() <= tol_f {
+            if unchanged || (delta <= tol_dv && f.abs() <= tol_f) {
                 break;
             }
         }

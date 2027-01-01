@@ -801,12 +801,11 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                                 |(other, numerator, denominator)| {
                                     let at = self.nodes + self.branches[other]?;
                                     let pair = lam_br * sol[at] + lambda[at] * i_l;
-                                    let term = (pair * numerator) / denominator;
-                                    if term.re.is_finite() && term.im.is_finite() {
-                                        Some(term)
-                                    } else {
-                                        Some(pair * (numerator / denominator))
-                                    }
+                                    Some(crate::coupling::scale_complex_ratio(
+                                        pair,
+                                        numerator,
+                                        denominator,
+                                    ))
                                 },
                             );
                             let sum = shared.fold(lam_br * i_l, |sum, x| sum + x);

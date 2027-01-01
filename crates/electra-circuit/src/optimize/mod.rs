@@ -245,10 +245,10 @@ pub fn adjoint_ac_sensitivities(
     }
     let mut rhs = vec![0.0; dim];
     if out_p != 0 {
-        rhs[2 * out_p - 2] += 1.0 / small_signal.units[0][out_p];
+        rhs[2 * out_p - 2] += small_signal.units[0][out_p];
     }
     if out_n != 0 {
-        rhs[2 * out_n - 2] -= 1.0 / small_signal.units[0][out_n];
+        rhs[2 * out_n - 2] -= small_signal.units[0][out_n];
     }
     let mut factor = Replay::new(&pattern).map_err(|e| OptimizeError::Circuit(format!("{e:?}")))?;
     let mut w = vec![0.0; dim];
@@ -297,12 +297,11 @@ pub fn adjoint_ac_sensitivities(
                             .filter_map(|(other, numerator, denominator)| {
                                 let at = small_signal.nodes + small_signal.branches[other]?;
                                 let pair = lam_br * sol[at] + lambda[at] * i_l;
-                                let term = (pair * numerator) / denominator;
-                                if term.re.is_finite() && term.im.is_finite() {
-                                    Some(term)
-                                } else {
-                                    Some(pair * (numerator / denominator))
-                                }
+                                Some(crate::coupling::scale_complex_ratio(
+                                    pair,
+                                    numerator,
+                                    denominator,
+                                ))
                             });
                     Complex64::new(0.0, omega) * shared.fold(lam_br * i_l, |sum, x| sum + x)
                 } else {
