@@ -1,5 +1,11 @@
 # Electra qualification · 2027-01-01
 
+## Circuit, Board and Review preflight
+
+The local merge of 98396fb and cb848ad (tree 0a7b2f6) passes 1,533 release tests and 41 standalone consumer cases with the three staged packages. All 12 locked archives rebuild byte for byte. The 52-point PSP103 replay reaches a maximum relative output conductance error of 9.70 × 10⁻⁶ rounded up. Independent checks of the solver changes compare all nine transient fixtures with the previous owned and packed implementations. Trace bits, residuals and iteration counts agree.
+
+Forced patch checks with cargo-semver-checks 0.51.0 against 865e928 pass 229 checks each for Board and Review. Circuit passes 227 with two major findings (`Transient` and `StudyError`). Each package skips 31 checks. In automatic mode both 0.x compatibility transitions skip all 260 checks. Review exposes Circuit types and must follow Circuit across that transition. See [release decisions](docs/release-cohort.md) and [#538](https://github.com/ryancinsight/electra/issues/538) for publication status.
+
 ## Parameter evaluation and #559 review
 
 Five [public tests](crates/electra-va/tests/parameter_expressions.rs) failed on 58e7ffb. At 2815236 the same cases and three additional tests cover signed wrapping arithmetic, adjacent floating-point bounds, aliases, signed zero, short circuits and dependent overrides. The independent probes use 2, 16 and 17 terminals. See the [contract](docs/verilog-a-evaluation.md#7-parameter-expressions).
@@ -10,7 +16,7 @@ Review of #559 (027499e, identical merge tree at 83fdeb8) found that an escaped 
 
 Against `fc6b14e`, nine of eleven initial derivative cases and eight of nine safety tests failed. Independent review also exposed cancellation at proportional signals, nonfinite derivative seeds, gain masking and overflowing noise integrals. The [directional oracle](scripts/verify-va-directions.py) compares exact rational results from binary64 inputs. At `dc4a21f`, 12,737 representable quotient and 17,620 angle derivatives differ by at most two and three ulps respectively. These are observed maxima. Exact cancellation and finite representable results are checked separately.
 
-For a model with I = u² + ddt(2u), the two-terminal baseline allocates 2/6/6 times per warmed evaluation/load/charge call, and the 17-terminal baseline 12/16/16. The [external consumer](scripts/qualify-va.py) measures zero for all six at `7efae96`. Per-source scalar noise drops from eight allocations to two for one returned vector and label. A separate 1,000-name teardown retains 80,350 bytes of static labels (#553). At `de63e72`, `1.0+(1/2)` yields 1.5 as a real parameter default and 1.0 in a current contribution (#557). The unpublished VA provider and two earlier Circuit API breaks (StudyError and Transient) remain release work under #538. See the [decision and reproduction](docs/verilog-a-evaluation.md#6-voltage-only-execution).
+For a model with I = u² + ddt(2u), the two-terminal baseline allocates 2/6/6 times per warmed evaluation/load/charge call, and the 17-terminal baseline 12/16/16. The [external consumer](scripts/qualify-va.py) measures zero for all six at `7efae96`. Per-source scalar noise drops from eight allocations to two for one returned vector and label. A separate 1,000-name teardown retains 80,350 bytes of static labels (#553). At `de63e72`, `1.0+(1/2)` yields 1.5 as a real parameter default and 1.0 in a current contribution (#557). The workspace adapter now depends on both providers. Circuit can ship independently of VA, whose first publication remains pending. See the [decision and reproduction](docs/verilog-a-evaluation.md#6-voltage-only-execution).
 
 ## Verilog-A input safety
 

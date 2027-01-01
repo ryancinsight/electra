@@ -195,7 +195,7 @@ python3 scripts/qualify-va.py --archives target/package
 
 Pass `--baseline /path/to/checkout` to compare the same consumer with an older
 tree. The script uses separate build directories. It checks archive revision and
-uses the staged VA dependency for the staged Circuit manifest. Registry consumer
+binds the private adapter to the same staged VA and Circuit archives as the consumer. Registry consumer
 verification remains a release gate. The metered run counts 1,000 calls after
 warmup. The normal allocator run reports the median of nine 10,000-call batches.
 The external probe owns the tracing and allocation dependencies. The production

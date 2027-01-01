@@ -4,7 +4,7 @@
 
 - Verilog-A 0.1.0 candidate evaluates integer subexpressions before real assignment and recomputes dependent defaults and ranges after overrides (#557). Duplicate aliases and out-of-range conversions are errors. When constructing unpublished IR directly, retain the default and range expressions and handle `ParamBoundVal::Integer`.
 
-- Circuit preserves explicit plugin noise names when a generated flicker name would collide. Verilog-A preserves directive line counts and continued escapes, scans multiline calls in linear time and retains representable slopes above a negative exponential clamp (#556, #559).
+- Verilog-A preserves directive line counts and continued escapes, scans multiline calls in linear time and retains representable slopes above a negative exponential clamp (#556, #559).
 - Verilog-A 0.1.0 candidate reuses bounded interpreter storage, corrects directional derivatives and clears failed outputs. Instantiation diagnoses clock-dependent `$abstime` until solver time is available. Exhaustive matches on the unpublished IR must handle `Op::ScaleNoise`.
 
 - Verilog-A now diagnoses empty or malformed token streams, ambiguous declarations, unsupported attributes and real literals outside the binary64 range (#524, #525). Scale suffixes round once. Unary operators bind before power and chained powers associate left to right. To preserve the previous grouping, write `-(a ** b)` or `a ** (b ** c)` explicitly. The compact-model parser accepts up to 64 nested statements and operators combined.
@@ -15,6 +15,7 @@
 
 ## Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0
 
+- Circuit preserves explicit plugin noise names when a generated flicker name would collide (#556, #559).
 - Board ignores zero-length antenna segments and emits KiCad net IDs without wrapping or assigning an absent net to a real one.
 - Review exposes Circuit types. Upgrade both together for `review_ideals` and the switching checks.
 - Workspace Verilog-A users import `electra_va_circuit::VaCompactPlugin`. The adapter and its native parity tests stay in the workspace pending separate compiler qualification.
@@ -32,6 +33,7 @@
 - Transients of circuits with devices also start where a source senses the current of an inductor in a loop (#492).
 - Circuit reads decks in 6 % to 8 % less time.
 - Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.
+- **Breaking.** `Transient` is now the alias `TransientRun<Vec<TranSample>>`. Keep `Transient` for owned samples. Use `TransientRun<S>` for signatures generic over storage and `PackedTransient` for contiguous output. Code that requires a struct declaration should refer to `TransientRun`.
 - **Breaking.** `TranSample::volts` and `amperes` are `Readings`, which keep the names once for a run. The most memory of a run with many signals falls to half or less. Iterating over a reference gives `(&str, value)`, `readings[i]` the value alone, and `readings.get("out")` a value by its name.
 - **Breaking.** `StudyError` has the new variant `TooManySamples`. Add it to matches without a wildcard.
 
