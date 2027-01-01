@@ -1,5 +1,11 @@
 # Electra qualification · 2027-01-01
 
+## Verilog-A evaluation
+
+Against `fc6b14e`, nine of eleven initial derivative cases and eight of nine safety tests failed. Independent review also exposed cancellation at proportional signals, nonfinite derivative seeds, gain masking and overflowing noise integrals. The [directional oracle](scripts/verify-va-directions.py) compares exact rational results from binary64 inputs. At `dc4a21f`, 12,737 representable quotient and 17,620 angle derivatives differ by at most two and three ulps respectively. These are observed maxima. Exact cancellation and finite representable results are checked separately.
+
+For a model with I = u² + ddt(2u), the two-terminal baseline allocates 2/6/6 times per warmed evaluation/load/charge call, and the 17-terminal baseline 12/16/16. The [external consumer](scripts/qualify-va.py) measures zero for all six at `7efae96`. Per-source scalar noise drops from eight allocations to two for one returned vector and label. A separate 1,000-name teardown retains 80,350 bytes of static labels (#553). The unpublished VA provider and two earlier Circuit API breaks (StudyError and Transient) remain release work under #538. See the [decision and reproduction](docs/verilog-a-evaluation.md#6-voltage-only-execution).
+
 ## Verilog-A input safety
 
 At `12dca96`, an empty token stream panicked and the final semicolon without EOF stalled (two-second timeout). Four public frontend regressions failed. The parser now checks for exactly one terminal EOF. Each successful advance before it consumes a token. The parser limits nested statements plus expression tree height to 64 levels, including left-associated chains. Canonical formatting adds at most one grouping pair per operator, hence up to 129 recursive productions including the leaf. This resource limit does not bound total statements or source length.
@@ -28,7 +34,7 @@ Run `python3 -B scripts/verify-touchstone.py` with scikit-rf 2.3.0 and NumPy 2.6
 
 ## Dependency audit
 
-The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. Policy-only changes to the audit or its tests also select the package job. CI exercises the actual graph and rejects altered ownership or missing receipts. Eight workspace packages including zero-dependency electra-va, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
+The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. Policy-only changes to the audit or its tests also select the package job. CI exercises the actual graph and rejects altered ownership or missing receipts. At the January release, eight workspace packages including zero-dependency electra-va, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The current workspace has eleven members with the same two inherited dependencies. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
 
 ## Electra engineering audit · 2026-12-31
 

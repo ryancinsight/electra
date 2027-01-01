@@ -1,5 +1,7 @@
 # Electra release checklist
 
+**Next target · electra-va 0.1.0** (first publication pending)
+
 **Verified releases at 865e928** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24 and Network 0.12.2 remain unchanged.
 
 - [x] [patch] Audit the locked dependency edges, remove unused permissions and check the strict diagnostic against the actual graph.
@@ -7,10 +9,12 @@
 - [x] [minor] Recover both reciprocal fixtures and a held-out DUT over 401 independent ABCD samples. Reject ambiguity and replay all standards.
 - [x] [minor] Verify independent reviews, integrated CI, package rebuilds, release order and fresh consumers. All five archives match local rebuilds byte for byte. See the [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645).
 
-**Next target · electra-va 0.1.0** (first publication pending)
+### Verilog-A qualification
 
 - [x] [patch] Diagnose malformed token streams and preserve expression semantics through the [public frontend](../crates/electra-va/tests/frontend_contract.rs) (#524, #525).
-- [ ] [patch] Verify checked derivatives (#526), VM allocation reuse (#549), noise failure handling (#550) and time dependence (#551) before first publication.
+- [x] [patch] Verify derivatives (#526) and bounded VM reuse (#549) with the [external probes](verilog-a-evaluation.md#6-voltage-only-execution) and both dispatch paths.
+- [x] [minor] Propagate checked noise failures (#550) and reject unsupported clock dependence (#551) before simulation.
+- [ ] [major] Resolve outstanding prepublication review (#556) and plugin label lifetimes (#553). Qualify the VA provider before the breaking Circuit cohort (#538).
 
 The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
 
