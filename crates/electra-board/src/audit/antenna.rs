@@ -23,6 +23,9 @@ pub(crate) fn dangling_ends(board: &Board<GridSpec>) -> (usize, Vec<Point>) {
     let mut pts = Vec::new();
     let mut seen: HashSet<(NetId, LayerId, i64, i64)> = HashSet::new();
     for t in &board.tracks {
+        if t.start == t.end {
+            continue;
+        }
         for end in [t.start, t.end] {
             let k = key(t.net, t.layer, end);
             if ends.get(&k).copied().unwrap_or(0) >= 2 || !seen.insert(k) {

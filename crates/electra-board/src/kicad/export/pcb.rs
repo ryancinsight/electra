@@ -156,7 +156,12 @@ pub fn write_kicad_pcb_with_options(
 
     s.push_str("  (net 0 \"\")\n");
     for net in &board.nets {
-        let _ = writeln!(s, "  (net {} {})", net.id.0 + 1, quote(&net.name));
+        let _ = writeln!(
+            s,
+            "  (net {} {})",
+            u64::from(net.id.0) + 1,
+            quote(&net.name)
+        );
     }
 
     let ox = spec.origin.x.to_mm();
@@ -196,7 +201,7 @@ pub fn write_kicad_pcb_with_options(
             .flatten()
         {
             Some(n) => match board.net_name(n) {
-                Some(name) => format!(" (net {} {})", n.0 + 1, quote(name)),
+                Some(name) => format!(" (net {} {})", u64::from(n.0) + 1, quote(name)),
                 None => String::new(),
             },
             None => String::new(),
@@ -228,8 +233,8 @@ pub fn write_kicad_pcb_with_options(
         }
     }
 
-    emit_segments(&mut s, &board.tracks, nlayers, &mut uuid);
-    emit_vias(&mut s, &board.vias, nlayers, &mut uuid);
+    emit_segments(&mut s, &board.tracks, board, nlayers, &mut uuid);
+    emit_vias(&mut s, &board.vias, board, nlayers, &mut uuid);
     emit_zones(
         &mut s,
         &board.zones,
@@ -243,8 +248,15 @@ pub fn write_kicad_pcb_with_options(
     s
 }
 
-fn emit_segments(s: &mut String, tracks: &[Track], nlayers: usize, uuid: &mut UuidSeq) {
+fn emit_segments(
+    s: &mut String,
+    tracks: &[Track],
+    board: &Board<GridSpec>,
+    nlayers: usize,
+    uuid: &mut UuidSeq,
+) {
     for t in tracks {
+        let net_num = board.net_name(t.net).map_or(0, |_| u64::from(t.net.0) + 1);
         let _ = writeln!(
             s,
             "  (segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net {}) (uuid \"{}\"))",
@@ -254,19 +266,26 @@ fn emit_segments(s: &mut String, tracks: &[Track], nlayers: usize, uuid: &mut Uu
             SegmentMm(t.end.y.0),
             SegmentMm(t.width.0),
             layer_name(t.layer.0, nlayers),
-            t.net.0 + 1,
+            net_num,
             uuid.next()
         );
     }
 }
 
-fn emit_vias(s: &mut String, vias: &[Via], nlayers: usize, uuid: &mut UuidSeq) {
+fn emit_vias(
+    s: &mut String,
+    vias: &[Via],
+    board: &Board<GridSpec>,
+    nlayers: usize,
+    uuid: &mut UuidSeq,
+) {
     for v in vias {
         let kind_tok = match v.kind {
             ViaKind::Micro => " micro",
             ViaKind::Blind | ViaKind::Buried => " blind",
             ViaKind::Through => "",
         };
+        let net_num = board.net_name(v.net).map_or(0, |_| u64::from(v.net.0) + 1);
         let _ = writeln!(
             s,
             "  (via{} (at {:.4} {:.4}) (size {:.4}) (drill {:.4}) (layers \"{}\" \"{}\"){} (net {}) (uuid \"{}\"))",
@@ -282,7 +301,7 @@ fn emit_vias(s: &mut String, vias: &[Via], nlayers: usize, uuid: &mut UuidSeq) {
             } else {
                 ""
             },
-            v.net.0 + 1,
+            net_num,
             uuid.next()
         );
     }
@@ -299,7 +318,7 @@ fn emit_zones(
     let mut teardrop_priority = 1u32;
     for z in zones {
         let (net_num, net_name) = match board.net_name(z.net) {
-            Some(name) => (z.net.0 + 1, name),
+            Some(name) => (u64::from(z.net.0) + 1, name),
             None => (0, ""),
         };
         let (connect, hatch, priority, island) = match z.fill {

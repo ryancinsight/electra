@@ -303,25 +303,29 @@ impl SolarCell {
 
         let v = voltage.into_base();
         let iph = self.photocurrent.into_base();
-        let is = self.i_s.into_base().max(0.0);
+        let is_raw = self.i_s.into_base();
         let vt = self.v_th_eff;
-        let rs = self.r_s.into_base().max(0.0);
+        let rs_raw = self.r_s.into_base();
         let rsh = self.r_sh.into_base();
         if !(v.is_finite()
             && iph.is_finite()
-            && is.is_finite()
+            && is_raw.is_finite()
             && vt.is_finite()
             && vt > 0.0
-            && rs.is_finite())
+            && rs_raw.is_finite()
+            && !rsh.is_nan())
         {
             return ElectricCurrent::from_base(f64::NAN);
         }
+        let is = is_raw.max(0.0);
+        let rs = rs_raw.max(0.0);
         let gsh = if rsh.is_finite() {
             rsh.max(1.0).recip()
         } else {
             0.0
         };
-        if rs == 0.0 {
+        let inv_rs = rs.recip();
+        if rs == 0.0 || !inv_rs.is_finite() {
             let (ex, _) = exp_c1(v / vt);
             return ElectricCurrent::from_base(iph - is * (ex - 1.0) - v * gsh);
         }
@@ -329,7 +333,6 @@ impl SolarCell {
         // Solve for `dv = v_d - v = I * R_s` so small `R_s` keeps full precision:
         //   h(dv) = (I_ph - V * G_sh) + I_s - I_s * exp_c1((V + dv) / V_th) - (G_sh + 1/R_s) * dv = 0
         // Strictly decreasing everywhere (`h'(dv) <= -(G_sh + 1/R_s) < 0`).
-        let inv_rs = rs.recip();
         let a = gsh + inv_rs;
         let b = iph - v * gsh;
         let eval = |dv: f64| -> (f64, f64) {
@@ -342,6 +345,9 @@ impl SolarCell {
         // Closed-form exact bracket: h(lo) >= 0 and h(hi) <= 0 for every real V.
         let mut hi = (b + is) / a;
         let mut lo = (b / a).min(-v);
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return ElectricCurrent::from_base(f64::NAN);
+        }
         let mut dv = if is > 0.0 {
             let target_rhs = iph + v * inv_rs;
             let guess_vd = if target_rhs > 0.0 {
