@@ -224,6 +224,11 @@ def _posix_group_is_live(group: int) -> bool:
         os.killpg(group, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # Darwin can deny a signal-zero probe between successful SIGKILL
+        # and reaping. Only ESRCH proves absence. A persistent denial must
+        # still hit the caller's cleanup deadline.
+        return True
     return True
 
 

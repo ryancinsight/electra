@@ -18,12 +18,13 @@ jobs:
         run: |
           rustup toolchain install 1.97.0 --profile minimal
           cargo +1.97.0 nextest run --locked -p electra-board -p electra-schematic
-          cargo +1.97.0 build --locked -p electra-board -p electra-schematic --bins
+          cargo +1.97.0 build --locked -p electra-board -p electra-schematic --bins --example drc_replay
       - name: Run native and KiCad checks on the same board
         run: |
           docker run --rm -v "$PWD:/repo:ro" -w /repo debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 sh -ec '
             apt-get update -qq
             apt-get install -y --no-install-recommends kicad python3
             kicad-cli version
+            timeout 60 /repo/target/debug/examples/drc_replay /usr/bin/kicad-cli integrations/kicad-board/fixtures/buck.kicad_pcb
             /usr/bin/python3 integrations/kicad-board/verify.py /repo/target/debug/electra-pin-table /repo/target/debug/electra-pair
             /usr/bin/python3 integrations/kicad-board/fabrication_replay.py /repo/target/debug/electra-fabrication'
