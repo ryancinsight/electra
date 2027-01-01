@@ -121,3 +121,57 @@ impl<Q> Default for Readings<Q> {
         }
     }
 }
+
+/// Shared names with their values.
+impl<Q> IntoIterator for Readings<Q> {
+    type Item = (Arc<str>, Q);
+    type IntoIter = Pairs<Q>;
+
+    fn into_iter(self) -> Pairs<Q> {
+        Pairs {
+            names: self.names,
+            values: self.values.into_vec().into_iter().enumerate(),
+        }
+    }
+}
+
+/// Names and values of a [`Readings`] that has been taken apart.
+#[derive(Clone, Debug)]
+pub struct Pairs<Q> {
+    names: Arc<[Arc<str>]>,
+    values: std::iter::Enumerate<std::vec::IntoIter<Q>>,
+}
+
+impl<Q> Iterator for Pairs<Q> {
+    type Item = (Arc<str>, Q);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (at, value) = self.values.next()?;
+        Some((self.names[at].clone(), value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.values.size_hint()
+    }
+}
+
+impl<Q> ExactSizeIterator for Pairs<Q> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readings_give_back_what_they_were_made_of() {
+        let pairs = vec![("a", 1.), ("B", 2.), ("a", 3.)];
+        let readings = Readings::from(pairs.clone());
+        assert_eq!(readings.iter().collect::<Vec<_>>(), pairs);
+        assert_eq!((readings.len(), readings[1]), (3, 2.));
+        assert_eq!((readings.get("A"), readings.get("b")), (Some(1.), Some(2.)));
+        assert_eq!(readings.get("c"), None);
+        let taken = readings.clone().into_iter();
+        assert_eq!(taken.len(), 3);
+        assert_eq!(taken.collect::<Readings<f64>>(), readings);
+        assert!(Readings::<f64>::default().is_empty());
+    }
+}
