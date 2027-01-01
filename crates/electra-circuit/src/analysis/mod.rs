@@ -15,7 +15,7 @@ pub use stats::{
 pub use sweep::{DcSample, DcSweep, LinearSweep, SourceValue, SweepError, SweepRange};
 pub use tran::{
     CompareOp, CrossingEdge, CrossingSpec, DeadTimeMeasurement, DutyCycle, MeasureDim,
-    MeasureError, MeasureKind, MeasureValue, MeasuredValue, PropagationDelay, Readings,
+    MeasureError, MeasureKind, MeasureValue, MeasuredValue, Pairs, PropagationDelay, Readings,
     RobustnessReport, SettlingMeasurement, SetupHoldMeasurement, SignalDim, StlError, StlExpr,
     StlFormula, StlPredicate, StlTrace, StlValue, TimeInterval, TranError, TranMeasure, TranSample,
     TranSignal, TranSpec, TranStats, Transient, stl,

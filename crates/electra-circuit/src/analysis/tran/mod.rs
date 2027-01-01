@@ -22,7 +22,7 @@ pub use measure::{
     MeasureKind, MeasureValue, MeasuredValue, PropagationDelay, SettlingMeasurement,
     SetupHoldMeasurement, TranMeasure, TranSignal,
 };
-pub use readings::Readings;
+pub use readings::{Pairs, Readings};
 pub(crate) use solve::Probes;
 pub use solve::{TranError, TranSample, TranStats, Transient};
 pub use stl::{
