@@ -4,7 +4,7 @@ use crate::geom::MeasuredNm;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::audit::net_util::parallel_bus_group_name;
-use crate::board::{Board, LayerId, NetClassKind, NetId, Track};
+use crate::board::{Board, LayerId, NetClassKind, NetId, Track, Via};
 use crate::geom::{Nm, Point, segments_cross};
 use crate::rules::DesignRules;
 
@@ -79,15 +79,33 @@ pub(crate) fn detect_serpentine_violations<S>(
     let tr = &board.tracks;
     let key = |p: Point| (p.x.0, p.y.0);
 
-    let mut ends: HashMap<(i64, i64), u32> = HashMap::new();
+    let mut ends: HashMap<(NetId, LayerId, i64, i64), u32> = HashMap::new();
     for t in tr {
-        *ends.entry(key(t.start)).or_default() += 1;
-        *ends.entry(key(t.end)).or_default() += 1;
+        if t.start == t.end {
+            continue;
+        }
+        *ends
+            .entry((t.net, t.layer, t.start.x.0, t.start.y.0))
+            .or_default() += 1;
+        *ends
+            .entry((t.net, t.layer, t.end.x.0, t.end.y.0))
+            .or_default() += 1;
     }
 
     for t in tr {
-        let is_routing_seg = ends.get(&key(t.start)).copied().unwrap_or(0) >= 2
-            && ends.get(&key(t.end)).copied().unwrap_or(0) >= 2;
+        if t.start == t.end {
+            continue;
+        }
+        let is_routing_seg = ends
+            .get(&(t.net, t.layer, t.start.x.0, t.start.y.0))
+            .copied()
+            .unwrap_or(0)
+            >= 2
+            && ends
+                .get(&(t.net, t.layer, t.end.x.0, t.end.y.0))
+                .copied()
+                .unwrap_or(0)
+                >= 2;
         if is_routing_seg {
             let len = t.start.distance(t.end);
             let limit = t.width.measured() * 1.5;
@@ -103,6 +121,9 @@ pub(crate) fn detect_serpentine_violations<S>(
 
     let mut groups: HashMap<(NetId, LayerId), Vec<&Track>> = HashMap::new();
     for t in tr {
+        if t.start == t.end {
+            continue;
+        }
         groups.entry((t.net, t.layer)).or_default().push(t);
     }
 
@@ -145,28 +166,31 @@ pub(crate) fn detect_serpentine_violations<S>(
         }
 
         horiz.sort_by_key(|t| t.start.y.0);
+        let horiz_max_w = horiz.iter().map(|t| t.width.0).max().unwrap_or(0);
         for i in 0..horiz.len() {
             let ti = horiz[i];
             let xi_min = ti.start.x.0.min(ti.end.x.0);
             let xi_max = ti.start.x.0.max(ti.end.x.0);
+            let max_required = 4 * ti.width.0.max(horiz_max_w);
+            let max_gap_threshold = max_required.max(rules.serpentine_compensation_bend_distance.0);
             for &tj in horiz.iter().skip(i + 1) {
                 let y_diff = (ti.start.y.0 - tj.start.y.0).abs();
+                if y_diff - (ti.width.0 + horiz_max_w) / 2 > max_gap_threshold {
+                    break;
+                }
                 let required = 4 * ti.width.0.max(tj.width.0);
                 let edge_gap = y_diff - (ti.width.0 + tj.width.0) / 2;
                 let xj_min = tj.start.x.0.min(tj.end.x.0);
                 let xj_max = tj.start.x.0.max(tj.end.x.0);
                 let overlap_min = xi_min.max(xj_min);
                 let overlap_max = xi_max.min(xj_max);
-                if edge_gap >= required && overlap_min >= overlap_max {
-                    break;
-                }
                 if overlap_min < overlap_max {
                     let midpoint = Point::new(
                         Nm((overlap_min + overlap_max) / 2),
                         Nm((ti.start.y.0 + tj.start.y.0) / 2),
                     );
                     let overlap_len = overlap_max - overlap_min;
-                    if edge_gap < required && overlap_len >= 10 * ti.width.0 {
+                    if edge_gap < required && overlap_len >= 10 * ti.width.0.max(tj.width.0) {
                         spacing_violations += 1;
                         pts.push(midpoint);
                     }
@@ -182,28 +206,31 @@ pub(crate) fn detect_serpentine_violations<S>(
         }
 
         vert.sort_by_key(|t| t.start.x.0);
+        let vert_max_w = vert.iter().map(|t| t.width.0).max().unwrap_or(0);
         for i in 0..vert.len() {
             let ti = vert[i];
             let yi_min = ti.start.y.0.min(ti.end.y.0);
             let yi_max = ti.start.y.0.max(ti.end.y.0);
+            let max_required = 4 * ti.width.0.max(vert_max_w);
+            let max_gap_threshold = max_required.max(rules.serpentine_compensation_bend_distance.0);
             for &tj in vert.iter().skip(i + 1) {
                 let x_diff = (ti.start.x.0 - tj.start.x.0).abs();
+                if x_diff - (ti.width.0 + vert_max_w) / 2 > max_gap_threshold {
+                    break;
+                }
                 let required = 4 * ti.width.0.max(tj.width.0);
                 let edge_gap = x_diff - (ti.width.0 + tj.width.0) / 2;
                 let yj_min = tj.start.y.0.min(tj.end.y.0);
                 let yj_max = tj.start.y.0.max(tj.end.y.0);
                 let overlap_min = yi_min.max(yj_min);
                 let overlap_max = yi_max.min(yj_max);
-                if edge_gap >= required && overlap_min >= overlap_max {
-                    break;
-                }
                 if overlap_min < overlap_max {
                     let midpoint = Point::new(
                         Nm((ti.start.x.0 + tj.start.x.0) / 2),
                         Nm((overlap_min + overlap_max) / 2),
                     );
                     let overlap_len = overlap_max - overlap_min;
-                    if edge_gap < required && overlap_len >= 10 * ti.width.0 {
+                    if edge_gap < required && overlap_len >= 10 * ti.width.0.max(tj.width.0) {
                         spacing_violations += 1;
                         pts.push(midpoint);
                     }
@@ -235,6 +262,12 @@ pub(crate) fn nearest_distance(p: Point, points: &[Point]) -> MeasuredNm {
         .unwrap_or(MeasuredNm::INFINITY)
 }
 
+fn via_spans_overlap(a: &Via, b: &Via) -> bool {
+    let (a_lo, a_hi) = (a.from.0.min(a.to.0), a.from.0.max(a.to.0));
+    let (b_lo, b_hi) = (b.from.0.min(b.to.0), b.from.0.max(b.to.0));
+    a_lo <= b_hi && b_lo <= a_hi
+}
+
 pub(crate) fn detect_via_spacing_violations<S>(
     board: &Board<S>,
     rules: &DesignRules,
@@ -246,7 +279,7 @@ pub(crate) fn detect_via_spacing_violations<S>(
     for i in 0..vias.len() {
         let vi = &vias[i];
         for vj in vias.iter().skip(i + 1) {
-            if vi.net == vj.net {
+            if vi.net == vj.net || !via_spans_overlap(vi, vj) {
                 continue;
             }
             let dist = vi.pos.distance(vj.pos);
@@ -274,7 +307,7 @@ pub(crate) fn detect_plane_hotspot_via_spacing_violations<S>(
             continue;
         }
         for vj in vias.iter().skip(i + 1) {
-            if vi.net != vj.net {
+            if vi.net != vj.net || !via_spans_overlap(vi, vj) {
                 continue;
             }
             let dist = vi.pos.distance(vj.pos);

@@ -105,8 +105,11 @@ pub fn write_kicad_sch_with_options(
     let num_rows = comps.len().div_ceil(cols);
     let mut row_half_h = vec![min_row_half_h; num_rows];
     for (i, c) in comps.iter().enumerate() {
+        let Some(fp) = lib.get(c.fp) else {
+            continue;
+        };
         let r = i / cols;
-        let n = lib[c.fp].pads.len().max(1);
+        let n = fp.pads.len().max(1);
         let needed_half_h = top(n) + 6.35;
         row_half_h[r] = row_half_h[r].max(needed_half_h);
     }
@@ -126,7 +129,9 @@ pub fn write_kicad_sch_with_options(
     }
 
     for (i, c) in comps.iter().enumerate() {
-        let fp = &lib[c.fp];
+        let Some(fp) = lib.get(c.fp) else {
+            continue;
+        };
         let n = fp.pads.len().max(1);
         let sx = 12.7 + (i % cols) as f64 * col_w;
         let sy = row_y[i / cols];
@@ -173,12 +178,12 @@ pub fn write_kicad_sch_with_options(
                 .get(k)
                 .copied()
                 .flatten()
-                .map(|nid| board.nets[nid.0 as usize].name.clone());
+                .and_then(|nid| board.net_name(nid));
             if let Some(name) = net {
                 let _ = writeln!(
                     s,
                     "  (global_label {} (shape input) (at {lx_sheet:.2} {ly_sheet:.2} 180) (effects (font (size 1.27 1.27)) (justify right)) (uuid \"{}\"))",
-                    quote(&name),
+                    quote(name),
                     uuid.next()
                 );
             }

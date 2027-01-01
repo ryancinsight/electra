@@ -61,7 +61,19 @@ impl<S> Board<S> {
     pub fn class_of(&self, net: NetId) -> NetClassKind {
         self.nets
             .get(net.0 as usize)
+            .filter(|n| n.id == net)
+            .or_else(|| self.nets.iter().find(|n| n.id == net))
             .map_or(NetClassKind::Signal, |n| n.class)
+    }
+
+    /// Resolve a net's name by id, checking index `id.0` first and falling back to a scan.
+    #[inline]
+    pub(crate) fn net_name(&self, id: NetId) -> Option<&str> {
+        self.nets
+            .get(id.0 as usize)
+            .filter(|net| net.id == id)
+            .or_else(|| self.nets.iter().find(|net| net.id == id))
+            .map(|net| net.name.as_str())
     }
 
     /// Pads belonging to a net.

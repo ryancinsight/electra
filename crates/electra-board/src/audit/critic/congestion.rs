@@ -9,6 +9,13 @@ use crate::place::CongestionField;
 #[must_use]
 pub fn rasterize_hotspots(points: &[Point], spec: GridSpec, weight: f64) -> CongestionField {
     let mut per_column = vec![0.0f32; spec.nx * spec.ny];
+    if spec.nx == 0 || spec.ny == 0 || spec.pitch.0 <= 0 {
+        return CongestionField {
+            spec,
+            per_column,
+            weight,
+        };
+    }
     for &p in points {
         let (ix, iy) = spec.cell_of(p);
         per_column[iy * spec.nx + ix] += 1.0;
@@ -29,14 +36,21 @@ pub fn rasterize_hotspots_radius(
     weight: f64,
 ) -> CongestionField {
     let mut per_column = vec![0.0f32; spec.nx * spec.ny];
+    if spec.nx == 0 || spec.ny == 0 || spec.pitch.0 <= 0 || radius.0 < 0 {
+        return CongestionField {
+            spec,
+            per_column,
+            weight,
+        };
+    }
     let r2 = i128::from(radius.0) * i128::from(radius.0);
     for &p in points {
         let (cx, cy) = spec.cell_of(p);
         let cells = (radius.0 / spec.pitch.0).max(0) as usize + 1;
         let y0 = cy.saturating_sub(cells);
-        let y1 = (cy + cells).min(spec.ny - 1);
+        let y1 = cy.saturating_add(cells).min(spec.ny - 1);
         let x0 = cx.saturating_sub(cells);
-        let x1 = (cx + cells).min(spec.nx - 1);
+        let x1 = cx.saturating_add(cells).min(spec.nx - 1);
         for iy in y0..=y1 {
             for ix in x0..=x1 {
                 let q = spec.point_of(ix, iy);
