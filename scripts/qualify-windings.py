@@ -9,7 +9,11 @@ import sys
 
 from allocation_resource import parse_dhat_profiles
 
-CASES = {"pair": 6000, "group32": 100, "kpulse": 64, "match1meg": 8}
+CASES = {
+    "pair": 6000, "group32": 100, "bank128": 40, "kpulse": 64,
+    "match180": 200, "match220": 8, "match1meg": 8,
+}
+SAMPLES = {"kpulse": 201, "match1meg": 251, "match220": 101}
 
 
 def build(tree, out, name):
@@ -61,8 +65,8 @@ def main(base, out):
     failures = []
     for case, repeats in CASES.items():
         report = {}
-        if case in ("kpulse", "match1meg"):
-            count = 201 if case == "kpulse" else 251
+        if case in SAMPLES:
+            count = SAMPLES[case]
             (sa, a), (sb, b) = [trace(binary, case, out, count) for binary in builds]
             report["steps_rejections_newton"] = [sa, sb]
             diffs = [abs(x-y) for row, other in zip(a, b, strict=True)

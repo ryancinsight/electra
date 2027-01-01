@@ -6,6 +6,7 @@ import tempfile
 import math
 
 CASES = {
+    "match220": ("tran 100n 10u 0 0.5n", "v(left) v(right) i(V1) i(V2)", 101, 5),
     "match180": ("ac lin 41 160k 200k", "v(out) i(V1)", 41, 5),
     "match1meg": ("tran 20n 5u 0 0.2n", "v(out) i(V1)", 251, 3),
     "kpulse": ("tran 1n 200n 0 10p", "v(c) i(L1) i(L2)", 201, 4),
