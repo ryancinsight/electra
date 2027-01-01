@@ -95,3 +95,9 @@ fn lexer_error_spans_and_diagnostics() {
         assert!(rendered.contains('^'), "rendered={rendered}");
     }
 }
+
+#[test]
+fn non_ascii_escape_in_string_literal_does_not_panic() {
+    let toks = lex("string s = \"\\é\";").expect("non-ASCII escape should lex cleanly");
+    assert!(matches!(&toks[3].kind, TokenKind::StringLit(s) if s == "é"));
+}

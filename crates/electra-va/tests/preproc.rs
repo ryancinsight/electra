@@ -192,3 +192,63 @@ fn malformed_conditionals_and_initial_defines() {
     assert_eq!(err.kind, DiagnosticKind::Preprocessor);
     assert_eq!(err.line_col.unwrap().line, 3);
 }
+
+#[test]
+fn multiline_macro_invocations_empty_args_and_lexical_param_substitution() {
+    // 1. Multiline function-like macro invocation preserves line numbers.
+    let multiline = "\
+`define ADD(a, b) ((a) + (b))
+real x = `ADD(
+    1.0,
+    2.0
+);
+real after = 3.0;
+";
+    let out = preprocess_str(multiline).expect("multiline macro invocation succeeds");
+    assert!(out.contains("real x = ((1.0) + (2.0));"), "got: {out}");
+    assert_eq!(out.lines().count(), multiline.lines().count());
+    let after_line = out
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("real after"))
+        .map(|(i, _)| i + 1)
+        .expect("after line present");
+    assert_eq!(after_line, 6);
+
+    // 2. Parameter names matching numeric exponent `e`, SPICE scale `u`/`m`, `$vt`, or `` `FOO ``
+    //    must NOT corrupt numeric literals, system functions, or nested macro names.
+    let lex_src = "\
+`define INNER 7.0
+`define SCALE(e, u, vt, INNER) (1.0e-3 * e + 10u * u + $vt * vt + `INNER + INNER)
+real r = `SCALE(2.0, 3.0, 4.0, 5.0);
+";
+    let out_lex = preprocess_str(lex_src).expect("lexical-aware substitution succeeds");
+    assert!(
+        out_lex.contains("(1.0e-3 * 2.0 + 10u * 3.0 + $vt * 4.0 + 7.0 + 5.0)"),
+        "unexpected substitution: {out_lex}"
+    );
+
+    // 3. Single-parameter macro with empty argument `` `OPT() `` vs zero-parameter `` `ZERO() ``.
+    let empty_arg = "\
+`define OPT(x) x
+`define ZERO() 42
+real y = 1.0 `OPT() + `ZERO();
+";
+    let out_empty = preprocess_str(empty_arg).expect("empty single arg succeeds");
+    assert!(
+        out_empty.contains("real y = 1.0  + 42;"),
+        "got: {out_empty}"
+    );
+
+    // 4. Backslash line continuation followed by comment/spaces still joins cleanly.
+    let cont_src = "\
+`define SUM(a, b) \\ // trailing comment after continuation
+    ((a) + (b))
+real z = `SUM(1, 2);
+";
+    let out_cont = preprocess_str(cont_src).expect("commented continuation succeeds");
+    assert!(
+        out_cont.contains("real z = ((1) + (2));"),
+        "got: {out_cont}"
+    );
+}
