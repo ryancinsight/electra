@@ -3,7 +3,9 @@
 //! Shared signal selection ([`TranSignal`]) and typed results ([`MeasureValue`],
 //! [`MeasuredValue`]) are reused by tolerance studies (`Study::measure_time`,
 //! `Study::measure_voltage`, `Study::measure_current`).
-use super::solve::{TranSample, Transient};
+use super::{SampleRows, TranSampleView, TransientRun};
+#[cfg(doc)]
+use super::{TranSample, Transient};
 use crate::{Dimensionless, ElectricCurrent, ElectricPotential, Frequency, Instant, Time};
 use std::error::Error;
 use std::fmt;
@@ -48,7 +50,7 @@ impl TranSignal {
         }
     }
 
-    fn eval(&self, sample: &TranSample, measure: &str) -> Result<f64, MeasureError> {
+    fn eval(&self, sample: TranSampleView<'_>, measure: &str) -> Result<f64, MeasureError> {
         let lookup_node = |node: &str| -> Result<f64, MeasureError> {
             if node == "0" || node.eq_ignore_ascii_case("gnd") {
                 return Ok(0.);
@@ -648,11 +650,11 @@ pub struct SettlingMeasurement {
     pub settled: bool,
 }
 
-impl Transient {
+impl<S: SampleRows> TransientRun<S> {
     /// Evaluate a single [`TranMeasure`] against this transient trace.
     pub fn measure(&self, spec: &TranMeasure) -> Result<MeasureValue, MeasureError> {
         let name = spec.name.as_str();
-        if self.samples.is_empty() {
+        if self.samples.rows().len() == 0 {
             return Err(MeasureError::EmptyWindow {
                 measure: name.to_owned(),
             });
@@ -1263,17 +1265,17 @@ fn resolve_td(td: Option<Time>, t_first: f64, measure: &str) -> Result<f64, Meas
 }
 
 fn extract_series(
-    samples: &[TranSample],
+    samples: &impl SampleRows,
     signal: &TranSignal,
     measure: &str,
 ) -> Result<Vec<(f64, f64)>, MeasureError> {
-    if samples.is_empty() {
+    if samples.rows().len() == 0 {
         return Err(MeasureError::EmptyWindow {
             measure: measure.to_owned(),
         });
     }
-    let mut out = Vec::with_capacity(samples.len());
-    for sample in samples {
+    let mut out = Vec::with_capacity(samples.rows().len());
+    for sample in samples.rows() {
         let t = sample.time.into_base();
         let y = signal.eval(sample, measure)?;
         if !(t.is_finite() && y.is_finite()) {
@@ -1477,7 +1479,7 @@ fn extract_active_intervals(
 }
 
 fn find_crossing(
-    samples: &[TranSample],
+    samples: &impl SampleRows,
     spec: &CrossingSpec,
     measure: &str,
 ) -> Result<f64, MeasureError> {
@@ -1544,7 +1546,7 @@ enum StatOp {
 }
 
 fn windowed(
-    samples: &[TranSample],
+    samples: &impl SampleRows,
     signal: &TranSignal,
     from: Option<Instant>,
     to: Option<Instant>,

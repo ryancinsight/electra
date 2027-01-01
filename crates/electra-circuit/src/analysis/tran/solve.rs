@@ -115,9 +115,12 @@ pub struct TranStats {
     pub newton_iterations: usize,
 }
 
-/// A completed transient run.
+/// A completed transient with independently owned samples.
+pub type Transient = TransientRun<Vec<TranSample>>;
+
+/// A completed transient run with sample storage `S`. Use [`Transient`] for owned rows.
 #[derive(Debug)]
-pub struct Transient {
+pub struct TransientRun<S> {
     /// Distance of the instants that the solver always meets: the print step, or an equal
     /// part of it that does not exceed the largest step of the request.
     pub step: Time,
@@ -125,7 +128,7 @@ pub struct Transient {
     /// start, before any step of a source there. One at a later step of a source shows the
     /// circuit just after it. In a circuit with devices, what dies out within about a
     /// billionth of the longest step is partly or wholly over by then.
-    pub samples: Vec<TranSample>,
+    pub samples: S,
     /// Largest physical KCL nodal current residual across all solved instants.
     pub residual_amperes: ElectricCurrent,
     /// Largest physical branch-equation voltage residual across all solved instants.

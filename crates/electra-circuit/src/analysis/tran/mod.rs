@@ -14,6 +14,8 @@ mod start;
 pub mod stl;
 mod system;
 mod ties;
+mod views;
+pub use views::{ReadingsView, SampleRows, TranSampleView};
 
 pub(crate) use drive::Intervals;
 pub(crate) use measure::parse_meas_tran;
@@ -24,7 +26,7 @@ pub use measure::{
 };
 pub use readings::{Pairs, Readings};
 pub(crate) use solve::Probes;
-pub use solve::{TranError, TranSample, TranStats, Transient};
+pub use solve::{TranError, TranSample, TranStats, Transient, TransientRun};
 pub use stl::{
     CompareOp, RobustnessReport, SignalDim, StlError, StlExpr, StlFormula, StlPredicate, StlTrace,
     StlValue, TimeInterval,
