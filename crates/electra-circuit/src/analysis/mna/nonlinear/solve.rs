@@ -1071,6 +1071,13 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             return Err(MnaError::InvalidOptions.into());
         }
         let circuit = &net.circuit;
+        if let Some(part) = crate::coupling::active(&circuit.couplings) {
+            return Err(NonlinearError::Source(format!(
+                "{}: the coupling factors of this inductor and those that it couples to would \
+                 let them give energy without end",
+                circuit.part_names.get(part)
+            )));
+        }
         let system =
             System::new(circuit, u32::MAX as usize, &net.paths()).map_err(|e| match e {
                 MnaError::Floating(node) => {

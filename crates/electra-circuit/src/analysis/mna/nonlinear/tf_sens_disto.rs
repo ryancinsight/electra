@@ -821,6 +821,32 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     mag_sensitivity: dmag,
                 });
             }
+            // One factor can couple several pairs of windings.
+            let mut cards: Vec<(&str, Complex64)> = Vec::new();
+            for (card, parts, henries) in circuit.factors() {
+                let [Some(a), Some(b)] = parts.map(|part| self.branches[part]) else {
+                    continue;
+                };
+                let [a, b] = [self.nodes + a, self.nodes + b];
+                let share = lambda[a] * sol[b] + lambda[b] * sol[a];
+                let dv = Complex64::new(0., omega * henries) * share;
+                match cards.last_mut() {
+                    Some((last, sum)) if *last == &**card => *sum += dv,
+                    _ => cards.push((card, dv)),
+                }
+            }
+            for (card, dv) in cards {
+                entries.push(AcSensitivityEntry {
+                    part_name: card.to_owned(),
+                    parameter: "K".to_owned(),
+                    sensitivity: dv,
+                    mag_sensitivity: if out_mag > 0. {
+                        (output_phasor.conj() * dv).re / out_mag
+                    } else {
+                        dv.norm()
+                    },
+                });
+            }
             out_points.push(AcSensitivityPoint {
                 frequency: freq,
                 output_phasor,

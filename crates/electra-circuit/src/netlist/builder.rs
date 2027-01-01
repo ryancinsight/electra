@@ -281,6 +281,7 @@ impl Builder {
                     ));
                 }
                 couplings.push(Coupling {
+                    card: card.as_str().into(),
                     parts,
                     factor: *factor,
                 });

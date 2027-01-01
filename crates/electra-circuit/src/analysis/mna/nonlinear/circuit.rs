@@ -1227,6 +1227,50 @@ impl<'m> NonlinearCircuit<'m> {
         Ok(())
     }
 
+    /// Couple two inductors by their names with the factor `k`, `M = k sqrt(L1 L2)`. A positive
+    /// factor gives equal polarity at the first node of each.
+    ///
+    /// The pairs can come in any order. Each analysis refuses factors that would let the
+    /// windings of a core give energy without end.
+    pub fn couple_inductors(
+        &mut self,
+        name: &str,
+        first: &str,
+        second: &str,
+        k: Dimensionless,
+    ) -> Result<(), NonlinearError> {
+        let refuse = |reason: String| Err(NonlinearError::Source(format!("{name}: {reason}")));
+        let k = k.into_base();
+        if k.is_nan() || k.abs() > 1. {
+            return refuse("a coupling factor must lie from -1 to 1".into());
+        }
+        let circuit = &self.net.circuit;
+        let find = |label: &str| {
+            let names = circuit.part_names.iter().zip(&circuit.parts);
+            let mut inductors = names.enumerate().filter(|(_, (known, part))| {
+                matches!(part.element, Element::Inductor { .. })
+                    && known.eq_ignore_ascii_case(label)
+            });
+            inductors.next().map(|(at, _)| at)
+        };
+        let [Some(a), Some(b)] = [find(first), find(second)] else {
+            return refuse(format!("no inductors {first} and {second} to couple"));
+        };
+        let parts = [a.min(b), a.max(b)];
+        if a == b || circuit.couplings.iter().any(|known| known.parts == parts) {
+            return refuse(format!(
+                "{first} and {second} are the same or already coupled"
+            ));
+        }
+        self.reserve_part(name)?;
+        self.net.circuit.couplings.push(crate::coupling::Coupling {
+            card: name.into(),
+            parts,
+            factor: k,
+        });
+        Ok(())
+    }
+
     /// Stamp a linear inductor between `a` and `b`.
     pub(crate) fn add_inductor(
         &mut self,

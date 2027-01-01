@@ -2,12 +2,15 @@
 mod passivity;
 
 use crate::{Circuit, Element};
+use std::sync::Arc;
 
 /// Two inductors, by their places among the parts, and their coupling factor.
 ///
 /// The mutual inductance is `k sqrt(L1 L2)`, so it follows a change of either inductance.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Coupling {
+    /// Name of the card, which several pairs can share.
+    pub card: Arc<str>,
     pub parts: [usize; 2],
     pub factor: f64,
 }
@@ -116,6 +119,15 @@ impl Circuit {
         self.couplings.iter().map(|coupling| {
             let own = coupling.parts.map(|part| self.henries(part));
             (coupling.parts, (own, coupling.factor))
+        })
+    }
+
+    /// Name of the card, places, and derivative of the mutual inductance with respect to the
+    /// factor, for each pair.
+    pub(crate) fn factors(&self) -> impl Iterator<Item = (&Arc<str>, [usize; 2], f64)> + '_ {
+        self.couplings.iter().map(|coupling| {
+            let [a, b] = coupling.parts.map(|part| self.henries(part).sqrt());
+            (&coupling.card, coupling.parts, a * b)
         })
     }
 
