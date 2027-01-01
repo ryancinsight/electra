@@ -54,6 +54,8 @@ OPTIONAL_CHECK_PATTERNS: dict[str, tuple[str, ...]] = {
         "crates/electra-va/**",
         "crates/electra-va-circuit/**",
         "scripts/qualify-transients.py",
+        "scripts/qualify-va.py",
+        "scripts/va-probe.rs",
         "scripts/transient-probe.rs",
         "scripts/allocation_resource.py",
         "Cargo.toml",
