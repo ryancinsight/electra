@@ -54,15 +54,15 @@ Monte Carlo run of a square grid in which every resistor varies, on a two-core m
 
 ## Limits
 
-DC only: there is no tolerance analysis of a frequency response or a transient. Tolerances of device parameters, distributions from a table and correlations other than parts that move together are not available. Decks have no cards for any of this.
+Sensitivities and the search for extremes are for operating points only. Tolerances of device parameters, distributions from a table and correlations other than parts that move together are not available. Decks have no cards for any of this.
 
 ## Which tolerance causes the spread
 
-`Study::trial` takes samples for the shares of the tolerances in the variance of each probe (Sobol indices), for an operating point, a transient run or a small-signal solution. `Trial::causes` ranks the tolerances. `alone` is the share that goes if this tolerance is removed first, and `total` the share that stays if all others are removed. The difference is what the tolerance does only together with others. Each share has a standard error, and `change` tells how far the upper end of the tolerance moves the probe. The estimates are those of Saltelli and others (2010) for `alone` and of Jansen (1999) for `total`.
+`Study::trial` takes samples for the shares of the tolerances in the variance of each probe (Sobol indices), for an operating point, a transient run or a small-signal solution. `Trial::causes` ranks the tolerances. `alone` is the share that goes if this tolerance is removed first, and `total` the share that stays if all others are removed. The difference is what the tolerance does only together with others. Each share has a standard error, and `change` tells how far the upper end of the tolerance moves the probe, by the slope between samples that differ in this tolerance alone. The estimates are those of Saltelli and others (2010) for `alone` and of Jansen (1999) for `total`.
 
 A trial needs its number of rows times the number of tolerances plus two solutions. Rows with a sample that failed are left out. Look at `Samples::failures` before using the result.
 
-Evidence: for a sum the shares equal the squares of the steps over their sum, and for a product also the common share equals its closed form, both within four standard errors. In 200 trials of 200 rows the true share lies within two standard errors in 89 % to 99.5 % of them.
+Evidence: for a sum the shares equal the squares of the steps over their sum, and for a product also the common share equals its closed form, both within four standard errors. In 200 trials of 200 rows the true share lies within two standard errors in 93 % to 97 % of them.
 
 ## Delays for a delay graph
 
@@ -70,4 +70,4 @@ Evidence: for a sum the shares equal the squares of the steps over their sum, an
 
 ## Memory and time of transient studies
 
-A transient study keeps only the signals that its measurements read, and `NonlinearCircuit::transient_watching` does the same for one run. For a ladder of 200 nodes and 400 instants the largest heap of a study falls from 2.51 MB to 0.56 MB, and for 40 nodes from 549 kB to 144 kB. The residual of Newton's method takes the drop across each part once instead of once for each matrix entry. Studies of 8 to 200 nodes take 10 % to 16 % less time, with the same numbers of steps and iterations. Both were measured on one computer with two processors, with one thread.
+A transient study keeps only the signals that its measurements read, and `NonlinearCircuit::transient_watching` does the same for one run. For a ladder of 200 nodes and 400 instants the largest heap of a study falls from 2.51 MB to 0.56 MB, and for 40 nodes from 549 kB to 144 kB. The residual of Newton's method takes the drop across each part once instead of once for each matrix entry. Studies of 8 to 200 nodes take 10 % to 16 % less time, with the same numbers of steps and with numbers of iterations that differ by less than 1 %. Both were measured on one computer with two processors, with one thread.

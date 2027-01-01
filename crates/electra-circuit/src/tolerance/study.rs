@@ -684,10 +684,17 @@ impl<'c, 'm> Study<'c, 'm> {
         let seed = Seed::new(seed);
         let count = self.factors.len();
         let width = count + 2;
-        let total = rows
-            .checked_mul(width)
-            .filter(|total| total.checked_mul(self.outputs.len().max(1) * 8).is_some())
-            .ok_or(StudyError::TooManySamples)?;
+        // Ask for the memory first. What the run takes besides the values is less than they are.
+        let room = |len: Option<usize>| -> Result<Vec<f64>, StudyError> {
+            let mut values = Vec::new();
+            let len = len.ok_or(StudyError::TooManySamples)?;
+            let found = values.try_reserve_exact(len);
+            found.map_err(|_| StudyError::TooManySamples)?;
+            Ok(values)
+        };
+        let total = rows.checked_mul(width).ok_or(StudyError::TooManySamples)?;
+        let mut steps = room(rows.checked_mul(count))?;
+        drop(room(total.checked_mul(2 * self.outputs.len().max(1)))?);
         let settings = |sample: usize, settings: &mut [f64]| {
             let (row, kind) = (sample / width, sample % width);
             self.draw_settings(seed, 2 * row + usize::from(kind == 1), settings);
@@ -705,13 +712,14 @@ impl<'c, 'm> Study<'c, 'm> {
             }
         }?;
         let names = &self.net.linear().part_names;
-        let mut first = vec![0.; rows * count];
-        for (row, settings) in first.chunks_exact_mut(count.max(1)).enumerate() {
-            self.draw_settings(seed, 2 * row, settings);
-        }
+        steps.extend((0..rows).flat_map(|row| {
+            (0..count).map(move |at| {
+                self.draw_setting(seed, 2 * row + 1, at) - self.draw_setting(seed, 2 * row, at)
+            })
+        }));
         Ok(Trial {
             samples,
-            settings: first,
+            steps,
             parts: self
                 .factors
                 .iter()
@@ -1043,8 +1051,8 @@ pub enum Analysis<'a> {
 #[derive(Clone, Debug)]
 pub struct Trial<'c> {
     samples: Samples,
-    /// Settings of the first set of each row.
-    settings: Vec<f64>,
+    /// Step of each tolerance from the first set of each row to the second one.
+    steps: Vec<f64>,
     parts: Vec<Vec<&'c str>>,
 }
 
@@ -1067,9 +1075,12 @@ pub struct Cause<'c, D> {
     pub total: Dimensionless,
     /// Standard error of `total`.
     pub total_error: Dimensionless,
-    /// Change of the probe from the middle of the tolerance to its upper end, by a straight line
-    /// through the samples.
+    /// Change of the probe from the middle of the tolerance to its upper end, by the mean slope
+    /// between samples that differ in this tolerance alone.
     pub change: Quantity<f64, D>,
+    /// Standard error of `change`. It is zero if the probe follows the tolerance on a line that
+    /// the others do not tilt.
+    pub change_error: Quantity<f64, D>,
 }
 
 /// Mean of `top` over mean of `bottom`, with its standard error.
@@ -1133,17 +1144,19 @@ impl<'c> Trial<'c> {
                 let line: Vec<[f64; 2]> = rows
                     .iter()
                     .map(|(at, row)| {
-                        let setting = self.settings[at * count + k];
-                        [off(row[0]) * setting, setting * setting]
+                        let step = self.steps[at * count + k];
+                        [(row[k + 2] - row[0]) * step, step * step]
                     })
                     .collect();
+                let [change, change_error] = ratio(&line).map(Quantity::from_base);
                 Cause {
                     parts: self.parts[k].clone(),
                     alone: Dimensionless::from_base(alone[0]),
                     alone_error: Dimensionless::from_base(alone[1]),
                     total: Dimensionless::from_base(total[0]),
                     total_error: Dimensionless::from_base(total[1]),
-                    change: Quantity::from_base(ratio(&line)[0]),
+                    change,
+                    change_error,
                 }
             })
             .collect();

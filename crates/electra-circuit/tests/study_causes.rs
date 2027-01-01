@@ -1,7 +1,7 @@
 //! Shares of tolerances in the spread of a result, and runs that keep only some signals.
 use aequitas::systems::si::quantities::{Dimensionless, ElectricPotential, Time};
 use electra_circuit::nonlinear::{NewtonOptions, NonlinearCircuit, TransientAccuracy};
-use electra_circuit::tolerance::{Analysis, Spread, Study};
+use electra_circuit::tolerance::{Analysis, Spread, Study, StudyError};
 use electra_circuit::{
     CrossingEdge, CrossingSpec, TranMeasure, TranSignal, TranSpec, parse, parse_nonlinear,
 };
@@ -42,11 +42,36 @@ fn shares_of_a_sum_follow_the_squares() {
                 "{name} {found} {error}"
             );
         }
+        // On a line the change is exact for any number of samples.
+        let found = [cause.change, cause.change_error].map(ElectricPotential::into_base);
         assert!(
-            (cause.change.into_base() - change).abs() < 0.02,
-            "{name} {:?}",
-            cause.change
+            (found[0] - change).abs() < 1e-9 && found[1] < 1e-9,
+            "{name} {found:?}"
         );
+    }
+}
+
+#[test]
+fn the_direction_of_a_small_cause_is_right_with_few_rows() {
+    let net = NonlinearCircuit::new(parse("I1 0 a 3\nI3 0 a 1\nR1 a 0 1").unwrap());
+    let mut study = Study::new(&net, NewtonOptions::default());
+    study.vary(&["I1"], part(0.1), Spread::Uniform).unwrap();
+    study.vary(&["I3"], part(0.1), Spread::Uniform).unwrap();
+    let out = study.voltage("a").unwrap();
+    for seed in 0..100 {
+        let causes = study
+            .trial(Analysis::Dc, seed, 5)
+            .unwrap()
+            .causes(out)
+            .unwrap();
+        for cause in causes {
+            let change = if cause.parts == ["I1"] { 0.3 } else { 0.1 };
+            assert!((cause.change.into_base() - change).abs() < 1e-9);
+        }
+    }
+    for rows in [usize::MAX, usize::MAX / 128, usize::MAX / 1000] {
+        let error = study.trial(Analysis::Dc, 1, rows).unwrap_err();
+        assert!(matches!(error, StudyError::TooManySamples));
     }
 }
 
