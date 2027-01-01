@@ -1,5 +1,10 @@
 # Electra changelog
 
+## Unreleased
+
+- Graph 0.1.0 (new, not published) orders dependencies, finds loops and blocks, and gives the exact range of the time between two events of a delay graph. It also projects graphs of causes with hidden variables, selection and feedback to ancestral graphs, and finds from independences what such graphs share. See [Graphs](docs/graphs.md).
+- Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
+
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
 The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.

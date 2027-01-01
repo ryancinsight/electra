@@ -1,0 +1,18 @@
+[package]
+name = "electra-quantum"
+description = "Quantum gate circuits: states, noise from relaxation times, depth and schedules"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[dependencies]
+aequitas.workspace = true
+electra-graph = { path = "../electra-graph", version = "0.1.0" }
+eunomia.workspace = true
+
+[lints]
+workspace = true

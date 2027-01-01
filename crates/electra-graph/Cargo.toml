@@ -1,0 +1,16 @@
+[package]
+name = "electra-graph"
+description = "Dependency order, delay graphs and causal graphs of circuits"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[dependencies]
+aequitas.workspace = true
+
+[lints]
+workspace = true
