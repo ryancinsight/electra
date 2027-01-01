@@ -634,7 +634,7 @@ fn expected_alter_dim(device: &str, _param: Option<&str>) -> Option<Dim> {
         b'V' => Some(Dim::VOLT),
         b'I' => Some(Dim::AMPERE),
         b'G' => Some(Dim::SIEMENS),
-        b'E' | b'F' => Some(Dim::DIMENSIONLESS),
+        b'E' | b'F' | b'K' => Some(Dim::DIMENSIONLESS),
         _ => None,
     }
 }
@@ -857,6 +857,29 @@ fn apply_device_override(
                     "{} {} {} {val:.17e}",
                     tokens[0], tokens[1], tokens[2]
                 ));
+            }
+            b'K' => {
+                if !matches!(param, None | Some("k" | "coupling" | "factor" | "value")) {
+                    return Err(ControlError::Runtime(format!(
+                        "alter {}: unsupported parameter '{}'",
+                        ov.device,
+                        ov.param.as_deref().unwrap_or("")
+                    )));
+                }
+                if val.abs() > 1.0 {
+                    return Err(ControlError::Runtime(format!(
+                        "alter {}: coupling factor must lie from -1 to 1",
+                        ov.device
+                    )));
+                }
+                if tokens.len() < 4 {
+                    return Err(ControlError::Runtime(format!(
+                        "alter {}: malformed coupling card",
+                        ov.device
+                    )));
+                }
+                let prefix = tokens[..tokens.len() - 1].join(" ");
+                out_lines.push(format!("{prefix} {val:.17e}"));
             }
             b'E' | b'G' => {
                 if !matches!(param, None | Some("gain" | "value")) {
