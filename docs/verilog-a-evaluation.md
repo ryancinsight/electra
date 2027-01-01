@@ -200,3 +200,28 @@ verification remains a release gate. The metered run counts 1,000 calls after
 warmup. The normal allocator run reports the median of nine 10,000-call batches.
 The external probe owns the tracing and allocation dependencies. The production
 VA crate has no dependencies.
+
+## 7. Parameter expressions
+
+The declared destination type applies **after** evaluation. For example,
+`1.0+(1/2)` is 1.0, and `1.0+(1.0/2)` is 1.5. See
+[Verilog-AMS 2023 §4.2.1.3](https://accellera.org/images/downloads/standards/v-ams/VAMS-LRM-2023.pdf#page=66).
+The supported integer domain follows the VM's signed 64-bit wrapping
+operations. Division truncates toward zero. Division by zero and nonfinite
+results fail when reached. An integer assignment from real requires an exact
+integer in [−2⁶³, 2⁶³). Range comparisons retain integer endpoints so that
+adjacent integers beyond 2⁵³ can still be distinguished.
+
+Folding everything into binary64 loses both the operation type and the low
+bits of large integers. The compiler retains source expressions alongside
+the evaluated values in unpublished IR. The default path uses those cached
+values. With overrides, resolve aliases to declaration IDs first, rejecting
+duplicates and writes to locals. Replay in declaration order. Before each
+step all numeric dependencies therefore have their effective values and
+the instance can recompute its own bounds. Only caller-supplied parameters
+set `$param_given`. Bias evaluation never replays these expressions.
+
+[Public regressions](../crates/electra-va/tests/parameter_expressions.rs)
+compare inline contributions and defaults, including signed zero at the
+atan2 branch cut. The [external consumer](../scripts/va-probe.rs) checks
+terminal currents after repeated instantiation on both VM paths.

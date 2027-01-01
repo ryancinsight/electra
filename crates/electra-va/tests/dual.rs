@@ -339,3 +339,13 @@ fn shifted_power() {
         "clamped extension derivative discontinuity"
     );
 }
+#[test]
+fn finite_clamp_distance_overflow() {
+    // For x = MAX the factors are bounded by 3x. Since exp(x)>x^3/6,
+    // 3x/exp(x)<18/x², well below half the smallest subnormal.
+    let x = f64::MAX;
+    let r = Dual { v: x, d: [x, -x] }.exp_clamped(-x);
+    assert_eq!(r.v, 0.);
+    assert_eq!(r.d, [0., -0.]);
+    assert!(r.d[1].is_sign_negative());
+}

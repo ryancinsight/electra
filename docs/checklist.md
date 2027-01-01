@@ -14,8 +14,9 @@
 - [x] [patch] Diagnose malformed token streams and preserve expression semantics through the [public frontend](../crates/electra-va/tests/frontend_contract.rs) (#524, #525).
 - [x] [patch] Verify derivatives (#526) and bounded VM reuse (#549) with the [external probes](verilog-a-evaluation.md#6-voltage-only-execution) and both dispatch paths.
 - [x] [minor] Propagate checked noise failures (#550) and reject unsupported clock dependence (#551) before simulation.
-- [ ] [patch] Reconcile constant and runtime integer division (#557) and resolve the remaining frontend review (#556).
-- [ ] [major] Decide plugin label lifetimes (#553) and qualify the VA provider before the breaking Circuit cohort (#538).
+- [x] [patch] Compare typed defaults with fixed and slab execution (#557). Replay #559 and verify continued directives, clamped slopes and per-source noise labels (#556).
+- [ ] [major] Verify the separate Circuit 0.20.0, Board 0.13.2 and Review 0.5.0 candidate (#538, #562) with no unpublished registry edges.
+- [ ] [major] Decide plugin label lifetimes (#553) before first VA adapter publication. The private adapter still retains static labels.
 
 The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
 
