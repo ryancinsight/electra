@@ -1,10 +1,6 @@
-# Compact-Model Plugin Surface Evaluation (OSDI 0.5 / CMC Models)
+# Native compact models and external verification
 
-**Issue**: `ryancinsight/electra#273`  
-**Status**: Phase 1 evaluation & architecture decision  
-**Scope**: Evaluate compact-model delivery surfaces for `electra-circuit` under Electra's architectural invariants (pure-Rust default build, `aequitas`-typed physical boundaries, zero external direct dependencies, no `dlopen` in default builds), specify the exact solver contracts a loaded model must satisfy, and select the first CMC model target and acceptance deck.
-
----
+[Decision #433](https://github.com/ryancinsight/electra/issues/433) supersedes the original plugin evaluation in #273. Production models use safe Rust. [Qualification](#4-psp103-qualification) uses a separate reference process.
 
 ## 1. Architectural Constraints
 
@@ -22,22 +18,9 @@ Electra enforces strict boundaries across its workspace (verified in CI by `scri
 
 ---
 
-## 2. Candidate Compact-Model Surfaces
+## 2. Decision
 
-| Option | Mechanism | Default-build safety | PDK / vendor coverage | Maintenance & perf |
-| :--- | :--- | :--- | :--- | :--- |
-| **A. Dynamic OSDI 0.5 `.osdi` (`dlopen`)** | Load OpenVAF-compiled shared objects via C ABI at runtime | Fails default-build invariant (`unsafe` FFI + `dlopen`) | Broadest (any Verilog-A compiled by OpenVAF) | High FFI & ABI-versioning overhead; requires explicit `--trust-osdi` opt-in |
-| **B. Static C-ABI OSDI 0.5 linked in** | Link pre-compiled C/LLVM static libraries (`psp103.a`, `bsimcmg.a`) | Violates pure-Rust default build; cross-compilation matrix fragility | Good for fixed CMC list | Hard to audit; breaks `cargo package` / pure-Rust CI |
-| **C. Pure-Rust `CompactModel` trait + optional out-of-tree `electra-osdi` host crate** | (1) Native Rust CMC models implementing a public `CompactModel` trait in `electra-circuit`; (2) Optional separate crate/feature (`electra-osdi`, outside default workspace build) bridging OSDI 0.5 `OsdiDescriptor` into `CompactModel` behind an explicit trust gate | **100% pure Rust & zero `dlopen` in default build** | Native CMC models in-tree + arbitrary OpenVAF `.osdi` plugins via opt-in bridge | Clean separation of concerns; zero cost to default builds |
-
-### Decision: **Option C (Two-Tier Surface)**
-
-1. **Tier 1 (Default build, pure Rust)**: Promote the internal `analysis::mna::nonlinear::device::Model<N>` contract into a documented, versioned pure-Rust compact-model surface (`CompactModel`) supporting:
-   - Compiled-in pure-Rust models (`DiodeModel`, `Bipolar`, Level-1 `Mosfet`, `EkvMosfet`, `PowerMosfet` / `VDMOS`, and upcoming CMC models such as `Psp103`),
-   - Static ahead-of-time Rust code generation from Verilog-A / OpenVAF MIR (aligning with `#178`), yielding safe, inlinable, SIMD-friendly Rust code with zero `unsafe` FFI.
-2. **Tier 2 (Opt-in plugin bridge, outside default build)**: An optional companion crate (`electra-osdi`, gated behind an explicit `unsafe` trust constructor `OsdiLibrary::load_trusted(path)`) implementing `CompactModel` over the OSDI 0.5 C descriptor (`OsdiDescriptor` v0.5: `setup_model`, `setup_instance`, `eval`, `load_resist`, `load_react`, `load_noise`, `load_spice_rhs_tran`). This allows PDK users to load vendor `.osdi` binaries without compromising Electra's pure-Rust default guarantee.
-
----
+Keep native implementations behind the existing CompactModel and CompactModelPlugin contracts. A dynamic C ABI host introduces unsafe loading of arbitrary code and ABI stability risks. Static linking introduces a platform-specific build toolchain for consumers. Neither is part of the product. A separate Verilog-A compiler remains a development track. Only an operator who trusts a specific OSDI library should execute the optional ngspice scripts.
 
 ## 3. Mandatory Solver Contracts for Any Compact Model
 
@@ -75,22 +58,31 @@ To join all Electra analyses without silent accuracy loss or solver instability,
 
 ---
 
-## 4. Phased Delivery Plan & First Model Target
+## 4. PSP103 qualification
 
-### Phase 1 (Completed / Immediate)
-1. **Evaluation & contracts documented** (this document).
-2. **Conformance harness landed** (`crates/electra-circuit/tests/ngspice_conformance.rs`, `#176`): enforces the 2% relative / `1e-12` absolute pointwise bar against committed ngspice `.dat` oracles with explicit `ExpectedUnsupported` contracts.
-3. **Near-term deck unlock (`VDMOS` `.model` bridge)**: `PowerMosfet` (`crates/electra-circuit/src/semiconductor/power.rs`) is already implemented and tested in Rust; wiring `.model ... VDMOS(...)` into `netlist/model.rs` and `netlist/nonlinear.rs` immediately unlocks 6 existing ngspice oracle decks (`clamp.cir`, `half-bridge.cir`, `source.cir`, `power-mosfet.cir`, `gate-charge.cir`, `reverse-channel.cir`).
+### Reproduction
 
-### Phase 2 (First CMC Target: **PSP 103**)
-- **Chosen first CMC model**: **PSP 103** (surface-potential compact MOSFET, Si2 CMC standard).
-  - **Why PSP 103 over BSIM4 / BSIM-CMG for Increment 1**:
-    1. **Board & RF relevance**: PSP 103 covers planar CMOS / RF / analog circuits cleanly, with exact surface-potential symmetry at `V_ds = 0` (critical for passive mixers, switches, and Volterra `.DISTO` / HB intermodulation tests where BSIM3/BSIM4 show `V_ds = 0` derivative kinks).
-    2. **Charge conservation & noise**: Exact Ward-Dutton charge partitioning (`Q_g`, `Q_d`, `Q_s`, `Q_b`) and physics-based induced gate noise align directly with Electra's TR-BDF2 and adjoint noise solvers.
-    3. **Pure-Rust implementation path**: PSP 103's core surface-potential solver (`sp_s`, `sp_d`) is compact, algebraic, and well-suited to pure-Rust implementation (`crates/electra-circuit/src/semiconductor/psp103.rs`) with `aequitas` parameter types, before adding the optional out-of-tree `electra-osdi` bridge for arbitrary vendor `.osdi` binaries.
-- **Acceptance case**: An ngspice-47 reference deck (PSP 103 inverter + common-source amplifier) exercised through DC transfer, small-signal AC, and TR-BDF2 transient in `tests/ngspice_conformance.rs`, matching ngspice-47 within the established 2% relative / `1e-12` absolute pointwise tolerance bar.
+Use [PSP 103.6](https://www.cea.fr/cea-tech/leti/pspsupport/Documents/psp103p6_summary.pdf) and [ngspice-47 with OSDI](https://ngspice.sourceforge.io/osdi.html). Build [OpenVAF-R](https://github.com/arpadbuermen/OpenVAF/tree/eef7265f3cfa092cbe7afeaa7f9c5f464319a4cb) with LLVM 22 using `cargo +1.97.0 build --locked --release --features llvm22 -p openvaf-driver`. Compile [VA-Models 103.6.0](https://github.com/dwarning/VA-Models/tree/11f5d3aec8e518b438de7276fbc7e24f712c95ad/code/psp103/vacode103p6) including its adjacent headers. This macOS arm64 run produced SHA-256 `591f6e991394cb1d2de984b60e53af77324e4d0f1334c014aa20f0e43dc098b7`. Other builds can differ. No library ships with Electra.
 
----
+```sh
+openvaf-r "$VA_MODELS/code/psp103/vacode103p6/psp103.va" -o "$TMPDIR/psp6.osdi"
+python3 -B scripts/psp103/verify.py --osdi "$TMPDIR/psp6.osdi"
+python3 -B scripts/psp103/circuits.py --osdi "$TMPDIR/psp6.osdi"
+cargo nextest run --release --locked -p electra-circuit --test ngspice_conformance psp103
+```
+
+Use Python 3.11+ with assertions. Add `--registry-version 0.19.0` to verify.py after publication. The scripts use ngspice in batch mode with startup files disabled and explicit pre_osdi. circuits.py checks 16 committed files byte for byte. A byte difference requires inspection before regeneration. The Rust tests replay the committed data without external tools.
+
+### Native contract
+
+Use local parameters (SWGEO=0), uniform NEFF=5×10²³ m⁻³, TOX=2.2 nm, VFB=−0.95 V, 300.15 K. Electra BETN is gain β=0.002 A/V². For the reference set BETN=β/Cox′ with Cox′=3.9 ε₀/TOX and total circuit COX=W L Cox′. The scripts disable quantum, gate depletion, junction, impact, gate leakage and GIDL terms. Use SI constants in Electra and the model’s historical constants in the reference.
+
+One symmetric body shift moves the gate and both quasi-Fermi levels together. Reject parameter sets permitting nonpositive mobility under forward bulk bias. Compute the ordered long-channel effective drain drop d/(1+(d/s)³)^(1/3) with the 98% pinch-off criterion and AX=3. The signed correction starts with Vds·|Vds|³, preserving three continuous derivatives at zero. The reduced model does not satisfy the full RF smoothness target in §3.6. Reverse the endpoints for negative bias. Native velocity saturation acts separately on transport. Ward–Dutton storage retains the physical separation. Channel noise uses the first and second moments of terminal injection slopes. At equilibrium both slopes equal gds, yielding 4 kT gds. The noise, partition, high-field and CLM laws remain reduced approximations. No foundry deck, short-channel extraction or full noise equivalence is certified.
+
+### Evidence
+
+- Six manufactured equilibrium conductances and six signed secants at 2⁻²⁴ V differ by less than 9.7 ppm. See standards.py for the independent implicit derivative and interval bounds. Twenty-four additional cases check reversal, polarity, XCOR and signed saturation factors. Sixteen finite drain currents require ≤2% relative error. Peak error falls from 8.09% before pinch-off correction to 0.361%.
+- Two CMOS inverters and two common-source amplifiers exercise local and rail body connections. Compare DC transfer and TR-BDF2 output voltage and signed supply current, then AC real and imaginary voltage independently. All 1,644 measurements use the existing 2% relative / 1e−12 absolute pointwise criterion. The unchanged baseline failed ten of twelve analyses. The intermediate common-shift solver still missed six values on the original decks. Keep both original and additional decks.
 
 ## 5. Live `ngspice-47` Conformance Receipts (`#273`)
 
@@ -103,7 +95,7 @@ Verified against live `/opt/homebrew/bin/ngspice` (`ngspice-47`, compiled with K
 | **BSIM3v3.3** | `NMOS`/`PMOS` `LEVEL=8` & `LEVEL=49` (`VERSION=3.3.0`) | **Supported natively** (`BSIM3` v3.3.0) | **Verified** (`bsim3-amp.cir`, `bsim3-inverter.cir`) |
 | **VBIC** | `NPN`/`PNP` `LEVEL=4` (3/4-pin & 5-pin thermal `RTH`/`CTH`) | **Supported natively** (`vbic`) | **Verified** (`vbic-amp.cir`, `vbic-thermal.cir`) |
 | **HICUM/L2** | `NPN`/`PNP` `LEVEL=8` (3/4-pin & 5-pin thermal `FLSH=1`) | **Supported natively** (`hicum2` v2.4.0) | **Verified** (`hicum-amp.cir`, `hicum-thermal.cir`) |
-| **PSP 103** | `NMOS`/`PMOS` `LEVEL=103` | **Not built-in** (`Illegal value for level. Level must be < 99 (Setting Level to 1)`); requires OpenVAF `psp103.osdi` (absent in Homebrew bottle) | Pure-Rust `Psp103` unit/FD-Jacobian/KCL/charge tests pass (`tests/psp103_compact_model.rs`); live `.osdi` oracle pending `psp103.osdi` availability |
+| **PSP 103** | PSP103_VA | Requires an explicit model library | [External qualification and native replay](#4-psp103-qualification) |
 
 ### 5.2 Discrepancies Discovered and Fixed via Live `ngspice-47` Testing
 

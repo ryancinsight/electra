@@ -100,6 +100,7 @@ Windings of round wire, foil and litz wire have their resistance and leakage ove
 | Package | Responsibility |
 | --- | --- |
 | `electra-network` | Generic two-terminal stamps with fixed-end elimination, ordered relaxation sweeps, anchored linear-network solving and conservation diagnostics. The stamp and sweep monomorphize for the caller’s scalar and storage iterator. |
+| `electra-va` | Standalone safe Rust Verilog-A frontend and dual-number arithmetic. |
 | `electra-circuit` | Electrical netlist parsing, SI conventions, independent source constraints, branch currents, DC, AC, transient and periodic analysis and the `electra` binary. |
 | `electra-ac` | RC ladder, thermal-noise, capacitor-bank, transformer, lossy conductor and line models with streaming AC sweeps, Touchstone transforms and MEMS ports. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
 | `electra-board` | Placement, routing, design rules, KiCad import, export and DRC. |
@@ -108,6 +109,8 @@ Windings of round wire, foil and litz wire have their resistance and leakage ove
 | `electra-review` | Evidence and design findings for schematic, switching and board workflows. |
 
 The workspace crates use Aequitas for dimensional arithmetic. For example, a node voltage multiplied by a branch current produces a value of type `Power`, and a voltage-valued current tolerance fails compilation. The current toolchain floor is Rust 1.95. With dependencies cached, the workspace builds offline. The locked graph has no third-party direct dependencies and two inherited third-party package versions (`libm` and `typenum`) through Aequitas/Eunomia. See the [architecture and dependency policy](docs/architecture.md).
+
+[PSP103 verification](docs/osdi-evaluation.md#4-psp103-qualification) covers a native reduced model, four ngspice-47 circuit decks and an optional external OSDI comparison. Electra loads no model binaries. For RF calibration, `Touchstone2P::extract_fixtures` requires a thru and separate short, open and matched load observations on both sides, starting at DC. See the [sampling conditions and replay](gap_audit.md#rf-qualification).
 
 The native editors and the Métis and Iris integration probes have separate qualification paths. Electra supplies typed electrical data and selection identities to both. The [design evidence](docs/design-evidence.md) connects competitor features and current research to release fixtures.
 

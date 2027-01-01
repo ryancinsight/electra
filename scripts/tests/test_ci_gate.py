@@ -203,6 +203,8 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
 
     def test_2_changed_code_and_manifest_applicability(self) -> None:
         cases = [
+            (["scripts/check-dependencies.py"], {"packages"}),
+            (["scripts/tests/test_dependency_closure.py"], {"packages"}),
             (
                 ["Cargo.toml"],
                 {"packages", "ac-tree-qualification"},

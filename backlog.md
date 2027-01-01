@@ -5,9 +5,10 @@
 
 **Workspace version 0.12.2** · [Release cohort](docs/release-cohort.md) · [Audit evidence](gap_audit.md)
 
-- [patch] Verify corrected RF transforms, winding energy and sensitivity, DRC integrity, board geometry and process cleanup through release gates. Source regressions pass. Retain the real KiCad replay.
-- [minor] Publish the six coordinated versions under [#443](https://github.com/ryancinsight/electra/issues/443). Confirm registry-only resolution and the Kwavers Driver migration. Network stays at 0.12.2.
-- [patch] Qualify the live PSP103 oracle when an OSDI model is available ([#433](https://github.com/ryancinsight/electra/issues/433)). Preserve the strict provider gate for 1.0.
+- [minor] Qualify native PSP103 against PSP103_VA 103.6.0 and asymmetric reciprocal fixture extraction. Track #514 and #515 through the [five-package release](https://github.com/ryancinsight/electra/issues/518). Validate independent consumers before closing.
+- [patch] Close the inherited inventory audit with exact ownership and checksum tests. Retain [#519](https://github.com/ryancinsight/electra/issues/519) for removal of both provider dependencies before stable promotion.
+- [minor] Extend the validated PSP domain beyond the uniform long-channel card and keep the standalone safe Verilog-A frontend separate under [#433](https://github.com/ryancinsight/electra/issues/433). Preserve the four live circuit replays and the phase ambiguity controls.
+- [patch] Preserve the [prior release and Kwavers Driver 0.9.0 adoption evidence](https://github.com/ryancinsight/electra/issues/443).
 
 ### Historical milestones
 
