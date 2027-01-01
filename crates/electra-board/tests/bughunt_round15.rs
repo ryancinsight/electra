@@ -360,6 +360,12 @@ fn r15_11_mechanical_features_stay_inside_compact_boards() {
         let w = Nm::from_mm(w_mm);
         let h = Nm::from_mm(h_mm);
         let feats = mechanical_features(w, h);
+        // A 3.2 mm drill at 20% inset breaks through the 4 and 5 mm
+        // outlines. Reject the template as a unit, preserving the 10 mm case.
+        if w_mm < 10. {
+            assert!(feats.is_empty());
+            continue;
+        }
         assert_eq!(feats.len(), 7);
         for f in &feats {
             assert!(
