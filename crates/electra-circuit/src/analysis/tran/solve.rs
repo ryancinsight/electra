@@ -101,6 +101,24 @@ impl Probes {
     }
 }
 
+/// Potentials of the nodes and currents of the parts with a voltage at time zero, for sources that
+/// have risen from zero.
+pub(crate) fn steady(circuit: &Circuit, defaults: Defaults) -> Result<[Vec<f64>; 2], TranError> {
+    let spec = Seconds {
+        step: defaults.edge,
+        stop: defaults.span,
+        start: 0.,
+        max_step: defaults.edge,
+    };
+    let mut run = Run::new(circuit, spec, TransientAccuracy::LINEAR)?;
+    let sample = run.sample(0., false)?;
+    let volts = sample.volts.values().iter().map(|v| v.into_base());
+    let mut amperes = vec![0.; circuit.parts.len()];
+    let parts = run.probes.parts.iter().zip(sample.amperes.values());
+    parts.for_each(|(part, i)| amperes[*part] = i.into_base());
+    Ok([volts.collect(), amperes])
+}
+
 /// Step and Newton-iteration statistics from a transient run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TranStats {

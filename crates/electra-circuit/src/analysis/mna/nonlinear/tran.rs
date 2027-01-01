@@ -1918,15 +1918,33 @@ pub(super) fn rest(
     // the equations mostly fix it, as the voltage can depend on it.
     let first = unlooped(circuit, given, false).and_then(|_| unlooped(circuit, given, true));
     let opened = first.is_some();
-    solve(first).or_else(
-        |error: NonlinearError| match unlooped(circuit, given, true) {
-            Some(all) if !opened => solve(Some(all)).map_err(|second| match second {
-                NonlinearError::Source(_) => second,
-                _ => error,
-            }),
-            _ => Err(error),
-        },
-    )
+    solve(first).or_else(|error: NonlinearError| {
+        let all = unlooped(circuit, given, true).filter(|_| !opened);
+        let mut reason = match all.map(|all| solve(Some(all))) {
+            Some(Ok(rest)) => return Ok(rest),
+            Some(Err(NonlinearError::Source(text))) => NonlinearError::Source(text),
+            _ => error,
+        };
+        // A source that senses an inductor can take back the current of its node. Then it counts
+        // which inductors of a loop are opened, and the equations themselves have to say it.
+        if let Some(open) = undetermined(net, circuit, given, options) {
+            match solve(Some(open)) {
+                Ok(rest) => return Ok(rest),
+                Err(NonlinearError::Source(text)) => reason = NonlinearError::Source(text),
+                Err(_) => {}
+            }
+        }
+        // Without devices the linear solver can go to the same state in steps from zero.
+        if net.net.is_linear() && given.is_empty() {
+            let steady = crate::analysis::tran::steady(circuit, defaults);
+            return steady.map_err(|_| reason).map(|[volts, amperes]| Rest {
+                volts,
+                amperes,
+                iterations: 1,
+            });
+        }
+        Err(reason)
+    })
 }
 
 /// Inductor that closes a loop.
@@ -1986,18 +2004,13 @@ fn unlooped(
         Element::Controlled(law) => controlled && circuit.controlled[*law].voltage_output(),
         _ => false,
     });
-    let current = |at: usize| {
-        given
-            .iter()
-            .find(|known| known.0 == at)
-            .map(|known| known.1)
-    };
+    let current = |at: usize| given.iter().any(|known| known.0 == at);
     let inductors = circuit
         .parts
         .iter()
         .enumerate()
         .filter(|(_, part)| inductor(part));
-    let (known, free): (Vec<_>, Vec<_>) = inductors.partition(|(at, _)| current(*at).is_some());
+    let (known, free): (Vec<_>, Vec<_>) = inductors.partition(|(at, _)| current(*at));
     let mut closing = free
         .into_iter()
         .chain(known)
@@ -2005,6 +2018,15 @@ fn unlooped(
         .map(|(at, _)| at)
         .peekable();
     closing.peek()?;
+    Some(open_at(circuit, given, closing))
+}
+
+/// The circuit with current sources in place of these inductors.
+fn open_at(
+    circuit: &Circuit,
+    given: &[(usize, f64)],
+    closing: impl Iterator<Item = usize>,
+) -> (Circuit, Vec<Closing>) {
     let mut opened = Circuit {
         names: circuit.names.clone(),
         part_names: circuit.part_names.clone(),
@@ -2015,12 +2037,147 @@ fn unlooped(
     // What stands still has no use for mutual inductances.
     opened.couplings.clear();
     let closing = closing.map(|at| {
-        let given = current(at);
+        let known = given.iter().find(|known| known.0 == at);
+        let given = known.map(|known| known.1);
         let amperes = ElectricCurrent::from_base(given.unwrap_or(0.));
         Closing::open(&mut opened, at, circuit.part_names.get(at), given, amperes)
     });
     let closing = closing.collect();
-    Some((opened, closing))
+    (opened, closing)
+}
+
+/// The circuit opened at inductors without which its equations at rest have one solution. `None` if
+/// there are none, or if something else is open too.
+///
+/// A combination of currents that the equations leave open belongs to each column too many, and a
+/// loop whose voltages are zero anyway to each row too many. To open an inductor takes its current
+/// and its voltage out. So the opened ones together have to be independent in both. By the formula
+/// of Cauchy and Binet, the determinant of the product of both sets of combinations over some
+/// inductors, with any weights in between, is a sum over all choices of them that would do.
+/// Inductors leave one by one as long as it is not zero.
+fn undetermined(
+    net: &NonlinearCircuit<'_>,
+    circuit: &Circuit,
+    given: &[(usize, f64)],
+    options: NewtonOptions,
+) -> Option<(Circuit, Vec<Closing>)> {
+    /// The elimination fills a whole matrix. Circuits with such loops are small.
+    const ORDER: usize = 2000;
+    circuit.controlled.iter().find(|law| law.senses())?;
+    let mut start = Session::new(&net.net, options, None).ok()?;
+    // This ends with an error, as the equations are singular, but it has written them down.
+    let _ = start.tangent();
+    let rows = start.equations().ok()?;
+    let order = rows.len();
+    if order > ORDER {
+        return None;
+    }
+    let mut matrix = vec![vec![0.; order]; order];
+    for (row, entries) in matrix.iter_mut().zip(rows.iter()) {
+        for entry in entries {
+            row[entry.index() as usize] += entry.value();
+        }
+    }
+    let turned = (0..order).map(|at| matrix.iter().map(|row| row[at]).collect());
+    let turned: Vec<Vec<f64>> = turned.collect();
+    let (currents, loops) = (nullspace(matrix, true), nullspace(turned, true));
+    // Unknowns are the nodes without the reference and then the branches, each of which has the
+    // row of the same number. Those with a given current are the last to leave.
+    let nodes = start.system.node_count() - 1;
+    let sources = start.system.sources.iter().enumerate();
+    let mut open: Vec<(usize, usize)> = sources
+        .map(|(at, source)| (nodes + at, source.part))
+        .filter(|(_, part)| {
+            let element = circuit.parts.get(*part).map(|part| &part.element);
+            matches!(element, Some(Element::Inductor { .. }))
+        })
+        .collect();
+    open.sort_by_key(|(_, part)| given.iter().any(|known| known.0 == *part));
+    let count = currents.len();
+    let enough = |open: &[(usize, usize)]| {
+        let product = |a: &Vec<f64>, b: &Vec<f64>| {
+            let weight = |place: usize| ((place as f64 + 1.) * 0.754_877_666).fract() + 0.5;
+            open.iter()
+                .map(|(at, _)| a[*at] * b[*at] * weight(*at))
+                .sum()
+        };
+        let row = |a| loops.iter().map(|b| product(a, b)).collect();
+        nullspace(currents.iter().map(row).collect(), false).is_empty()
+    };
+    if count == 0 || loops.len() != count || !enough(&open) {
+        return None;
+    }
+    let mut at = 0;
+    while open.len() > count {
+        let one = open.remove(at);
+        if !enough(&open) {
+            open.insert(at, one);
+            at += 1;
+        }
+    }
+    let parts = open.into_iter().map(|(_, part)| part);
+    Some(open_at(circuit, given, parts))
+}
+
+/// Combinations of the columns of a square matrix that are zero, with one as their largest entry.
+/// With `scaled` the rows and columns may have different units. Otherwise a small row is the
+/// rounding of zero.
+fn nullspace(mut matrix: Vec<Vec<f64>>, scaled: bool) -> Vec<Vec<f64>> {
+    /// Pivot over the largest entry that counts as none.
+    const NONE: f64 = 1e-9;
+    let order = matrix.len();
+    let largest = |values: &mut dyn Iterator<Item = f64>| {
+        let most = values.fold(0_f64, |most, x| most.max(x.abs()));
+        if most > 0. { most } else { 1. }
+    };
+    let mut scales = vec![1.; order];
+    for _ in 0..if scaled { 3 } else { 0 } {
+        for row in &mut matrix {
+            let most = largest(&mut row.iter().copied());
+            row.iter_mut().for_each(|x| *x /= most);
+        }
+        for (column, scale) in scales.iter_mut().enumerate() {
+            let most = largest(&mut matrix.iter().map(|row| row[column]));
+            matrix.iter_mut().for_each(|row| row[column] /= most);
+            *scale *= most;
+        }
+    }
+    // Column of each row that has been used, by elimination above and below it.
+    let mut pivots = Vec::new();
+    let mut free = Vec::new();
+    for column in 0..order {
+        let done = pivots.len();
+        let size = |row: &usize| matrix[*row][column].abs();
+        let pivot = (done..order).max_by(|a, b| size(a).total_cmp(&size(b)));
+        let Some(pivot) = pivot.filter(|row| size(row) > NONE) else {
+            free.push(column);
+            continue;
+        };
+        matrix.swap(pivot, done);
+        let mut row = std::mem::take(&mut matrix[done]);
+        let value = row[column];
+        row.iter_mut().for_each(|x| *x /= value);
+        for other in matrix.iter_mut().filter(|other| !other.is_empty()) {
+            let factor = other[column];
+            if factor != 0. {
+                let pairs = other.iter_mut().zip(&row);
+                pairs.for_each(|(x, y)| *x -= factor * y);
+            }
+        }
+        matrix[done] = row;
+        pivots.push(column);
+    }
+    let vector = |column: usize| {
+        let mut vector = vec![0.; order];
+        vector[column] = 1. / scales[column];
+        for (row, pivot) in matrix.iter().zip(&pivots) {
+            vector[*pivot] = -row[column] / scales[*pivot];
+        }
+        let most = largest(&mut vector.iter().copied());
+        vector.iter_mut().for_each(|x| *x /= most);
+        vector
+    };
+    free.into_iter().map(vector).collect()
 }
 
 /// Terms of the series of [`close`]. More than two are for chains of controlled sources.

@@ -1267,6 +1267,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.solve(Stage::END)
     }
 
+    /// Rows of the last matrix.
+    pub fn equations(&self) -> Result<crate::analysis::mna::direct::sparse::Rows, MnaError> {
+        self.matrix.rows()
+    }
+
     /// Put the derivatives of the charge of each pair of terminals of the devices by the
     /// potentials of their nodes at the present solution into `out`, in the order of
     /// [`stored`](Self::stored). `None` outside the range of a model.
