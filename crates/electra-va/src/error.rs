@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::span::{LineCol, SourceMap, Span};
 
-/// Compiler frontend stage that emitted a [`Diagnostic`].
+/// Compiler stage that emitted a [`Diagnostic`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiagnosticKind {
     /// Error during Verilog-A preprocessing (`` `define ``, `` `ifdef ``, `` `include ``).
@@ -13,6 +13,8 @@ pub enum DiagnosticKind {
     Lexer,
     /// Error during recursive-descent or Pratt expression parsing.
     Parser,
+    /// Error during semantic analysis, IR lowering, or parameter/instance validation.
+    Semantic,
 }
 
 impl fmt::Display for DiagnosticKind {
@@ -21,6 +23,7 @@ impl fmt::Display for DiagnosticKind {
             Self::Preprocessor => f.write_str("preprocessor error"),
             Self::Lexer => f.write_str("lexer error"),
             Self::Parser => f.write_str("parse error"),
+            Self::Semantic => f.write_str("semantic error"),
         }
     }
 }
@@ -117,5 +120,8 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
-/// Convenience result alias for `electra-va` frontend operations.
+/// Convenience alias for Verilog-A compiler and instantiation errors carrying source spans.
+pub type VaError = Diagnostic;
+
+/// Convenience result alias for `electra-va` compiler operations.
 pub type Result<T> = std::result::Result<T, Diagnostic>;
