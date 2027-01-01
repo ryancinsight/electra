@@ -15,7 +15,8 @@ use crate::semiconductor::{
 };
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
-    Element, Inductance, Part, Resistor, TranError, TranSpec, Transient, device::Controlled,
+    Element, Inductance, Part, Resistor, TranError, TranSignal, TranSpec, Transient,
+    device::Controlled,
 };
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -1487,6 +1488,57 @@ impl<'m> NonlinearCircuit<'m> {
         tran::run(self, spec, options, accuracy)
     }
 
+    /// Run a transient analysis like [`transient_within`](Self::transient_within) that keeps only
+    /// the given signals in its samples. A long run of a large circuit then needs far less memory.
+    /// Measurements on other signals of the result fail.
+    ///
+    /// # Errors
+    ///
+    /// [`NonlinearError::Source`] for a signal that the circuit does not have, besides the errors
+    /// of the run.
+    pub fn transient_watching(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+        signals: &[TranSignal],
+    ) -> Result<Transient, NonlinearError> {
+        let circuit = &self.net.circuit;
+        let node = |name: &str| {
+            let known = circuit.names.iter().any(|n| n.eq_ignore_ascii_case(name));
+            known || name.eq_ignore_ascii_case("gnd")
+        };
+        for signal in signals {
+            let known = match signal {
+                TranSignal::Voltage(a) => node(a),
+                TranSignal::VoltageDiff(a, b) => node(a) && node(b),
+                TranSignal::Current(part) => {
+                    let parts = circuit.part_names.iter().zip(&circuit.parts);
+                    parts
+                        .filter(|(_, p)| circuit.voltage_output(p))
+                        .any(|(name, _)| name.eq_ignore_ascii_case(part))
+                }
+            };
+            if !known {
+                let name = signal.display_name();
+                return Err(NonlinearError::Source(format!("no signal {name} to watch")));
+            }
+        }
+        let signals: Vec<&TranSignal> = signals.iter().collect();
+        tran::run_watching(self, spec, options, accuracy, &signals)
+    }
+
+    /// Run for measurements on these signals. They report a signal that is not there themselves.
+    pub(crate) fn transient_for(
+        &self,
+        spec: TranSpec,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+        signals: &[&TranSignal],
+    ) -> Result<Transient, NonlinearError> {
+        tran::run_watching(self, spec, options, accuracy, signals)
+    }
+
     /// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
     pub fn transient_with_ic(
         &self,
@@ -1526,7 +1578,20 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<ShootingResult, NonlinearError> {
-        tran::pss::run(self, spec, options, accuracy)
+        self.shooting_pss_with_ic(spec, &InitialConditions::default(), options, accuracy)
+    }
+
+    /// Like [`shooting_pss`](Self::shooting_pss), from a state where inductors have the currents of
+    /// `ic`. In loops of inductors and voltage sources they decide which periodic state is found,
+    /// because such a loop keeps its flux. Voltages in `ic` are not used.
+    pub fn shooting_pss_with_ic(
+        &self,
+        spec: &ShootingSpec,
+        ic: &InitialConditions,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<ShootingResult, NonlinearError> {
+        tran::pss::run(self, spec, ic, options, accuracy)
     }
 
     /// Solve single-tone multi-harmonic balance (periodic steady-state and THD).

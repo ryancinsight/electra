@@ -105,6 +105,8 @@ Windings of round wire, foil and litz wire have their resistance and leakage ove
 | `electra-ac` | RC ladder, thermal-noise, capacitor-bank, transformer, lossy conductor and line models with streaming AC sweeps, Touchstone transforms and MEMS ports. CLI entry points are `electra-rc`, `electra-pdn` and `electra-transformer`. |
 | `electra-board` | Placement, routing, design rules, KiCad import, export and DRC. |
 | `electra-board-field` | Trace, rail, thermal and electromagnetic models tied to board geometry. |
+| `electra-graph` | Order of dependencies, [delay graphs](docs/graphs.md) with shared paths, and causal graphs (DAG, MAG, PAG). Not published yet. |
+| `electra-quantum` | [Quantum gate circuits](docs/quantum-gates.md), their schedules, and noise from qubit lifetimes. Not published yet. |
 | `electra-schematic` | Schematic connectivity, KiCad interchange and native editing. |
 | `electra-review` | Evidence and design findings for schematic, switching and board workflows. |
 

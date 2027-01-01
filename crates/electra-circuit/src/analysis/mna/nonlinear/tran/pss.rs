@@ -11,13 +11,15 @@
 //! [`TransientAccuracy`] allows.
 use super::{
     AHEAD, Circuit, Defaults, Dimensionless, ElectricCurrent, ElectricPotential, Formula,
-    Integrator, Iterate, MIDDLE, MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, RATE,
-    ROUNDING, Rest, Seconds, Size, Slopes, Time, TranSample, Transient, TransientAccuracy, Wave,
-    longest, rest, store,
+    InitialConditions, Integrator, Iterate, MIDDLE, MnaError, NewtonOptions, NonlinearCircuit,
+    NonlinearError, RATE, ROUNDING, Rest, Seconds, Size, Slopes, Store, Time, TranSample,
+    Transient, TransientAccuracy, Wave, inductor_currents, longest, rest, store,
 };
+use crate::Element;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::tran::Probes;
 use electra_ac::Complex64;
+use std::rc::Rc;
 
 /// Configuration for [`NonlinearCircuit::shooting_pss`].
 #[derive(Clone, Copy, Debug)]
@@ -263,6 +265,7 @@ impl Integrator<'_, '_, '_> {
     /// Go back to t = 0 with other charges. `guess` is a solution that is close.
     fn begin(&mut self, charges: &[f64], guess: &Iterate) {
         self.charge[0].copy_from_slice(charges);
+        self.lost.fill([0.; 3]);
         self.flow[0].fill(0.);
         self.rough = [0.; 3];
         self.grain.fill(0.);
@@ -306,6 +309,8 @@ struct Shooting<'a, 'n, 'm, 'w> {
     /// Whether a source jumps from the end of a period to its start.
     jump: bool,
     guess: Iterate,
+    /// Loops whose flux every period keeps.
+    loops: Rc<[Loop]>,
     spec: &'a ShootingSpec,
     /// Steps of Newton's method so far.
     iterations: usize,
@@ -433,7 +438,7 @@ impl Shooting<'_, '_, '_, '_> {
         for iter in 0..self.spec.max_iterations {
             self.iterations += 1;
             let sizes = lap.sizes.clone();
-            let mut solver = Closing::new(&lap.slope, &sizes)?;
+            let mut solver = Closing::new(&lap.slope, &sizes, Rc::clone(&self.loops))?;
             let step = solver.step(&lap.end, charges);
             let size = largest(&step, &sizes);
             if !size.is_finite() {
@@ -603,20 +608,136 @@ fn units(sizes: &[f64]) -> Vec<f64> {
     sizes.iter().map(unit).collect()
 }
 
-/// Equations of the state that comes back: one less the derivatives over a period.
+/// Loop of inductors and sources. Nothing in it takes flux away, so each period keeps the flux of
+/// the start, and the currents of the periodic state follow from it.
+struct Loop {
+    /// Inductors with their direction in the loop, by place among the stores.
+    fluxes: Vec<(usize, f64)>,
+    /// Sources with their direction in the loop, by place among the parts.
+    sources: Vec<(usize, f64)>,
+    /// The inductor that closes the loop.
+    closing: usize,
+    /// Flux at the start.
+    given: f64,
+}
+
+impl Loop {
+    fn flux(&self, charges: &[f64]) -> f64 {
+        self.fluxes.iter().map(|&(k, sign)| sign * charges[k]).sum()
+    }
+
+    /// An error if the sources in the loop have a mean voltage.
+    fn check(
+        &self,
+        circuit: &Circuit,
+        part: usize,
+        period: f64,
+        defaults: Defaults,
+    ) -> Result<(), NonlinearError> {
+        let (mut mean, mut size) = (0., 0.);
+        for &(at, sign) in &self.sources {
+            let part = &circuit.parts[at];
+            let volts = match (part.waveform, part.element) {
+                (Some(slot), _) => circuit.waveforms[slot].mean(period, defaults),
+                (None, Element::Voltage { volts }) => volts.into_base(),
+                _ => 0.,
+            };
+            mean += sign * volts;
+            size += match part.waveform {
+                Some(slot) => circuit.waveforms[slot].largest(period, defaults),
+                None => volts.abs(),
+            };
+        }
+        if f64::abs(mean) <= 1e-9 * size {
+            return Ok(());
+        }
+        Err(NonlinearError::Source(format!(
+            "{}: the sources in a loop with this inductor have a mean voltage of {mean:e} V, so its \
+             current grows with every period",
+            circuit.part_names.get(part)
+        )))
+    }
+}
+
+/// Part on a way, and its direction there.
+#[derive(Clone, Copy)]
+enum Branch {
+    Inductor(usize),
+    Source(usize),
+}
+
+/// Way from a node to the next one, with the branch on it and its direction.
+type Way = (usize, Option<(Branch, f64)>);
+
+/// Independent loops of inductors and independent voltage sources, with their fluxes.
+fn loops(circuit: &Circuit, stores: &[Store], charges: &[f64]) -> Vec<Loop> {
+    // Branches without a loop, in both directions.
+    let mut forest: Vec<Vec<Way>> = vec![Vec::new(); circuit.names.len()];
+    let sources = circuit.parts.iter().enumerate().filter_map(|(at, part)| {
+        let source = matches!(part.element, Element::Voltage { .. });
+        source.then_some(([part.positive, part.negative], Branch::Source(at)))
+    });
+    let inductors = stores.iter().enumerate().filter_map(|(k, store)| {
+        let inductor = store.is_inductor();
+        inductor.then_some((store.nodes, Branch::Inductor(k)))
+    });
+    let mut found = Vec::new();
+    for ([from, to], branch) in sources.chain(inductors) {
+        // The way from each node to the end of this branch.
+        let mut ways: Vec<Option<Way>> = vec![None; forest.len()];
+        let mut open = vec![to];
+        ways[to] = Some((to, None));
+        while let Some(at) = open.pop() {
+            for &(next, part) in &forest[at] {
+                if ways[next].is_none() {
+                    ways[next] = Some((at, part));
+                    open.push(next);
+                }
+            }
+        }
+        if ways[from].is_none() {
+            forest[from].push((to, Some((branch, 1.))));
+            forest[to].push((from, Some((branch, -1.))));
+        } else if let Branch::Inductor(closing) = branch {
+            let mut around = Loop {
+                fluxes: vec![(closing, 1.)],
+                sources: Vec::new(),
+                closing,
+                given: 0.,
+            };
+            let mut at = from;
+            while let Some((next, part)) = ways[at].filter(|_| at != to) {
+                match part {
+                    Some((Branch::Inductor(k), sign)) => around.fluxes.push((k, sign)),
+                    Some((Branch::Source(k), sign)) => around.sources.push((k, sign)),
+                    None => (),
+                }
+                at = next;
+            }
+            around.given = around.flux(charges);
+            found.push(around);
+        }
+    }
+    found
+}
+
+/// Equations of the state that comes back: one less the derivatives over a period. For each loop
+/// one of them follows from the others, and the flux of the loop takes its place.
 struct Closing {
     factor: Option<Replay>,
     units: Vec<f64>,
+    loops: Rc<[Loop]>,
 }
 
 impl Closing {
-    fn new(slope: &[f64], sizes: &[f64]) -> Result<Self, MnaError> {
+    fn new(slope: &[f64], sizes: &[f64], loops: Rc<[Loop]>) -> Result<Self, MnaError> {
         let count = sizes.len();
         let units = units(sizes);
         if count == 0 {
             return Ok(Self {
                 factor: None,
                 units,
+                loops,
             });
         }
         let places = || (0..count).flat_map(|row| (0..count).map(move |column| (row, column)));
@@ -624,6 +745,12 @@ impl Closing {
             places().for_each(|(row, column)| add(row, column));
         })?;
         for (row, column) in places() {
+            if let Some(around) = loops.iter().find(|around| around.closing == row) {
+                let mut signs = around.fluxes.iter();
+                let sign = signs.find_map(|(k, sign)| (*k == column).then_some(*sign));
+                matrix.add(sign.unwrap_or(0.) * (units[column] / units[row]));
+                continue;
+            }
             let one = if row == column { 1. } else { 0. };
             let slope = slope[column * count + row] * (units[column] / units[row]);
             matrix.add(one - slope);
@@ -631,15 +758,20 @@ impl Closing {
         Ok(Self {
             factor: Some(Replay::new(&matrix)?),
             units,
+            loops,
         })
     }
 
     /// Change of the state that Newton's method asks for.
     fn step(&mut self, end: &[f64], start: &[f64]) -> Vec<f64> {
         let parts = end.iter().zip(start).zip(&self.units);
-        let miss: Vec<f64> = parts
+        let mut miss: Vec<f64> = parts
             .map(|((end, start), unit)| (end - start) / unit)
             .collect();
+        for around in self.loops.iter() {
+            let at = around.closing;
+            miss[at] = (around.given - around.flux(start)) / self.units[at];
+        }
         let mut step = vec![0.; miss.len()];
         if let Some(factor) = &mut self.factor {
             factor.solve(&miss, &mut step);
@@ -679,6 +811,7 @@ fn repeating(
 pub(in crate::analysis::mna::nonlinear) fn run(
     net: &NonlinearCircuit<'_>,
     spec: &ShootingSpec,
+    ic: &InitialConditions,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<ShootingResult, NonlinearError> {
@@ -718,7 +851,8 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let (circuit, jump) = repeating(&net.net.circuit, period, defaults)?;
 
     // The operating point with the sources at their first values.
-    let Rest { volts, amperes, .. } = rest(net, &circuit, &[], defaults, options)?;
+    let given = inductor_currents(&circuit, ic)?;
+    let Rest { volts, amperes, .. } = rest(net, &circuit, &given, defaults, options)?;
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     let stores = store(&mut open.circuit, RATE / longest(seconds))?;
     let waves = Wave::of(&circuit);
@@ -736,8 +870,14 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     )?;
 
     let mut charges = course.charge[0].clone();
+    let loops = loops(&open.circuit, &course.stores, &charges);
+    for around in &loops {
+        let part = course.stores[around.closing].part;
+        around.check(&circuit, part, period, defaults)?;
+    }
     let mut shooting = Shooting {
         guess: course.session.now.clone(),
+        loops: loops.into(),
         probes: Probes::new(&circuit),
         course,
         circuit: &circuit,

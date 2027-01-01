@@ -61,3 +61,11 @@ Every accepted step checks the current balance of each node and the voltage equa
 - The accuracy holds for the voltages of capacitors and the currents of inductors. The current of a large capacitor can be less accurate if its voltage hardly changes.
 - A voltage or current that is infinite for an instant, as at a jump of a source across a capacitor, does not appear in the samples. Its effect on the rest of the circuit does.
 - Switches, diodes and transistors are outside this analysis. `transient::circuit` solves [switched networks](switched-linear.md) exactly between events, and `nonlinear::NonlinearCircuit` runs [semiconductor circuits](nonlinear-dc.md).
+
+## Inductors that meet
+
+Where only inductors and current sources meet, their currents have to add up to zero. The conductance that stands for an inductor in a step is the length of the step over its inductance, so in a step of 1e-16 s a remainder of one rounding of 1 A is a voltage of microvolts, and it grows as steps get shorter. The error of a step would then never fall below a fine accuracy. Electra keeps each flux as two numbers and gives what rounding takes from the currents of the sources back to the equations.
+
+Evidence: two inductors with a current source between them, alone and coupled, follow the closed form within 30 µV, 0.1 µV and 1 nV for the three accuracies, with no more than a quarter of the steps rejected (`tests/inductor_cutset.rs`).
+
+A loop of inductors and independent voltage sources has no conduction that takes flux away, so a period brings back the flux that it started with, and the equations of a periodic state do not tell the flux. `shooting_pss` then keeps that of the start, which is zero, or what `.ic I(L)` gives. If the sources in the loop have a mean voltage, its current grows with every period, and the analysis says so with the name of the inductor.

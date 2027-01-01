@@ -65,10 +65,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "electra-graph"
+version = "0.1.0"
+dependencies = [
+ "aequitas",
+ "electra-circuit",
+]
+
+[[package]]
 name = "electra-network"
 version = "0.12.2"
 dependencies = [
  "aequitas",
+]
+
+[[package]]
+name = "electra-quantum"
+version = "0.1.0"
+dependencies = [
+ "aequitas",
+ "electra-graph",
+ "eunomia",
 ]
 
 [[package]]

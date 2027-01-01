@@ -35,6 +35,7 @@ use crate::{
     Frequency, Time, TranMeasure, TranSpec, Transient,
 };
 use electra_ac::Complex64;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
@@ -673,11 +674,20 @@ struct Scope<'d, 'o> {
     params: Params<'o>,
     /// From the outermost level to the innermost.
     levels: Vec<Level<'d>>,
-    /// Lowercase local part names declared directly in this scope.
-    local_parts: HashSet<String>,
+    /// Lines of this scope, and the lowercase names of the parts in them once they are needed.
+    lines: &'d [Line],
+    local_parts: OnceCell<HashSet<String>>,
 }
 
 impl Scope<'_, '_> {
+    /// Whether a line of this scope itself is a part with this name.
+    fn has_part(&self, name: &str) -> bool {
+        let parts = self
+            .local_parts
+            .get_or_init(|| collect_local_parts(self.lines));
+        parts.contains(&name.to_ascii_lowercase())
+    }
+
     /// Full name of a part. Its first letter must stay the first, because it tells its kind.
     ///
     /// Preserves `/` path separators, appends a unique `/<scope_id>` disambiguator before any
@@ -1354,7 +1364,7 @@ impl Parts {
                     .as_bytes()
                     .first()
                     .is_some_and(|b| matches!(b, b'L' | b'l'))
-                    && scope.local_parts.contains(&word.to_ascii_lowercase());
+                    && scope.has_part(word);
                 if !local {
                     return Err(format!("no inductor {word} to couple"));
                 }
@@ -1366,7 +1376,7 @@ impl Parts {
                 .as_bytes()
                 .first()
                 .is_some_and(|b| matches!(b.to_ascii_uppercase(), b'V' | b'E' | b'H' | b'L'))
-                && scope.local_parts.contains(&word.to_ascii_lowercase());
+                && scope.has_part(word);
             if !local {
                 return Err(format!(
                     "controlling branch {word} must name a voltage source (V, E or H) or an inductor"
@@ -1637,7 +1647,8 @@ impl Parts {
             ports,
             params,
             levels,
-            local_parts: collect_local_parts(&definition.body),
+            lines: &definition.body,
+            local_parts: OnceCell::new(),
         };
         for Line { origin, text } in &definition.body {
             let declares = |name| strip_directive(text, name).is_some();
@@ -1807,7 +1818,8 @@ impl NonlinearDeck {
                 definitions: &definitions,
                 models,
             }],
-            local_parts: collect_local_parts(&lines),
+            lines: &lines,
+            local_parts: OnceCell::new(),
         };
         let params = &scope.params;
         let mut settings = Settings {
@@ -2570,7 +2582,7 @@ impl NonlinearDeck {
     ) -> Result<ShootingResult, NonlinearError> {
         self.charged()?;
         let net = self.build()?;
-        net.shooting_pss(spec, options, accuracy)
+        net.shooting_pss_with_ic(spec, &self.ic, options, accuracy)
     }
 
     /// Compute finite poles, zeros, and DC gain using the deck's `.pz` directive.

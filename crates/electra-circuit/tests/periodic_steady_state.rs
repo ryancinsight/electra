@@ -520,3 +520,101 @@ Rmid mid 0 1k
     assert!(fb_res.is_stable);
     assert!(fb_res.waveform_error_volts.into_base().is_finite());
 }
+
+/// Current of a part at each instant.
+fn current(found: &ShootingResult, name: &str) -> Vec<f64> {
+    let samples = found.waveform.samples.iter();
+    let amperes = samples.map(|sample| {
+        let mut amperes = sample.amperes.iter();
+        let (_, amperes) = amperes.find(|(part, _)| part.as_ref() == name).unwrap();
+        amperes.into_base()
+    });
+    amperes.collect()
+}
+
+/// Parallel inductors and an inductor at an ideal source keep the flux of the start, which the
+/// periodic state alone cannot tell.
+#[test]
+fn loops_of_inductors_keep_their_flux() {
+    let accuracy = TransientAccuracy::LINEAR;
+    // Two inductors in parallel share the current by the inverse of their inductances.
+    let solve = |parts: &str| {
+        let deck = format!("V1 in 0 SIN(0 1 1meg)\n{parts}\n.tran 10n 1u\n.end\n");
+        solve(&deck, 1e-6, accuracy)
+    };
+    let found = solve("R1 in a 10\nL1 a 0 1u\nL2 a 0 3u").unwrap();
+    let joint = solve("R1 in a 10\nL1 a 0 0.75u").unwrap();
+    for (name, share) in [("L1", 0.75), ("L2", 0.25)] {
+        for (one, all) in current(&found, name).iter().zip(current(&joint, "L1")) {
+            assert!((one - share * all).abs() < 2e-7, "{name} {one} {all}");
+        }
+    }
+    // The current starts at zero, and the sine adds `(1 - cos ωt) / ωL`.
+    let found = solve("L1 in 0 1u\nR1 in out 1k\nC1 out 0 100p").unwrap();
+    let count = (found.waveform.samples.len() - 1) as f64;
+    for (n, i) in current(&found, "L1").iter().enumerate() {
+        let expected = (1. - (TAU * n as f64 / count).cos()) / TAU;
+        assert!((i - expected).abs() < 1e-6, "{n} {i} {expected}");
+    }
+    let unit = found.floquet_multipliers[0];
+    assert!((unit - Complex64::new(1., 0.)).norm() < 1e-9 && found.is_stable);
+}
+
+#[test]
+fn a_mean_voltage_in_a_loop_of_inductors_has_no_periodic_state() {
+    for source in [
+        "PULSE(0 1 0.1u 10n 10n 0.3u 1u)\nL1 in 0 1u",
+        // A high voltage elsewhere does not hide it, nor does its small size.
+        "SIN(3 1 1meg)\nL1 in 0 1u\nVb hv 0 400\nRh hv 0 1k\n.ic I(L1)=0",
+        "SIN(1u 1 1meg)\nL1 in 0 1u\n.ic I(L1)=0",
+    ] {
+        let deck = format!("V1 in 0 {source}\nR1 in 0 50\n.tran 10n 1u\n.end\n");
+        let error = solve(&deck, 1e-6, TransientAccuracy::default()).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("L1: the sources in a loop"), "{text}");
+    }
+}
+
+#[test]
+fn sources_without_a_mean_are_taken_at_any_accuracy() {
+    let deck = "V1 a 0 SIN(0 1 1meg)\nV2 b 0 SIN(0 1 2meg)\nL1 a b 1u\nL2 a b 2u\nK1 L1 L2 0.5\n\
+                R1 a 0 50\n.tran 10n 1u\n.end\n";
+    for accuracy in [TransientAccuracy::default(), TransientAccuracy::FINEST] {
+        let found = solve(deck, 1e-6, accuracy).unwrap();
+        assert!(found.is_stable);
+    }
+}
+
+/// A source that is not at zero at the start leaves the flux open. `.ic` gives it.
+#[test]
+fn an_initial_current_chooses_the_flux_of_a_loop() {
+    let deck = |ic: &str| {
+        format!("V1 in 0 SIN(0 1 1meg 0.25u)\nL1 in 0 1u\nR1 in 0 50\n{ic}\n.tran 10n 1u\n.end\n")
+    };
+    let accuracy = TransientAccuracy::LINEAR;
+    let error = solve(&deck(""), 1e-6, accuracy).unwrap_err();
+    assert!(error.to_string().contains(".ic I(L1)"), "{error}");
+    for start in [0., 0.2] {
+        let found = solve(&deck(&format!(".ic I(L1)={start}")), 1e-6, accuracy).unwrap();
+        let currents = current(&found, "L1");
+        let count = (currents.len() - 1) as f64;
+        for (n, i) in currents.iter().enumerate() {
+            let expected = start - (TAU * n as f64 / count).sin() / TAU;
+            assert!((i - expected).abs() < 1e-6, "{n} {i} {expected}");
+        }
+    }
+}
+
+/// A winding whose load is another inductor alone.
+#[test]
+fn coupled_inductors_in_loops_have_a_periodic_state() {
+    let deck = "V1 in 0 SIN(0 1 1meg)\nR1 in a 50\nL1 a 0 2u\nL2 b 0 1u\nL3 b 0 1u\nK1 L1 L2 0.9\n\
+                R2 b 0 1meg\n.tran 10n 1u\n.end\n";
+    let found = solve(deck, 1e-6, TransientAccuracy::LINEAR).unwrap();
+    // The square of the mutual inductance over that of the loop comes off the first winding.
+    let henries = 2e-6 - 0.81 * 2e-12 / 2e-6;
+    let reactance = Complex64::new(0., TAU * 1e6 * henries);
+    let expected = reactance / (reactance + 50.) * Complex64::new(0., -1.);
+    let out = harmonic(&wave(&found, "a"), 1);
+    assert!((out - expected).norm() < 1e-5, "{out} {expected}");
+}

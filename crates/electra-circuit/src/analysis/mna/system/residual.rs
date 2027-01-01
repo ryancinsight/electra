@@ -1,5 +1,5 @@
 //! Solution in two words and its residual in twice the working precision.
-use super::System;
+use super::{Signal, Stamp, System, operator::Equations};
 
 /// Unevaluated sum of two parts per unknown. Large potentials that differ by a
 /// little then keep the drop between them, and with it the branch current.
@@ -18,6 +18,13 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let t = s - a;
     (s, (a - (s - t)) + (b - t))
+}
+
+/// Rounded product and its exact error.
+#[inline]
+pub(in crate::analysis::mna) fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, a.mul_add(b, -product))
 }
 
 impl Refined {
@@ -67,6 +74,66 @@ impl Refined {
     }
 }
 
+/// Subtracts the terms of each part from `out`, with the rounding errors in `carry`.
+struct Remainder<'a> {
+    x: &'a Refined,
+    out: &'a mut [f64],
+    carry: &'a mut [f64],
+}
+
+impl Remainder<'_> {
+    /// A signal in two words. The drop between two nodes is taken once for all rows of a part.
+    #[inline]
+    fn read(&self, signal: Signal) -> [f64; 2] {
+        let Refined { head, tail } = self.x;
+        match signal {
+            Signal::Difference(a, b) => {
+                let (drop, error) = two_sum(head[a], -head[b]);
+                [drop, error + (tail[a] - tail[b])]
+            }
+            Signal::Unknown(at) => [head[at], tail[at]],
+        }
+    }
+
+    /// Product of a signal and a weight, in two words.
+    #[inline]
+    fn scale(weight: f64, [value, rest]: [f64; 2]) -> [f64; 2] {
+        let (product, error) = two_product(weight, value);
+        [product, error + weight * rest]
+    }
+
+    #[inline]
+    fn add(&mut self, row: usize, [term, rest]: [f64; 2]) {
+        let (sum, error) = two_sum(self.out[row], term);
+        self.out[row] = sum;
+        self.carry[row] += error + rest;
+    }
+}
+
+impl Equations for Remainder<'_> {
+    #[inline]
+    fn inject(&mut self, stamp: &Stamp, signal: Signal) {
+        let value = self.read(signal);
+        let term = Self::scale(stamp.at_a, value);
+        self.add(stamp.a, term.map(|x| -x));
+        // Rows with the same unit get the same number.
+        let same = stamp.at_a == stamp.at_b;
+        self.add(
+            stamp.b,
+            if same {
+                term
+            } else {
+                Self::scale(stamp.at_b, value)
+            },
+        );
+    }
+    #[inline]
+    fn voltage(&mut self, row: usize, signal: Signal, gain: f64) {
+        let value = self.read(signal);
+        self.add(row, Self::scale(-gain, value));
+    }
+}
+
 impl System {
     /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors. `attached`
     /// reports further terms by row, which are subtracted as well.
@@ -81,13 +148,7 @@ impl System {
     ) -> bool {
         out.copy_from_slice(rhs);
         carry.fill(0.);
-        self.coefficients(|row, column, value| {
-            let head = x.head[column];
-            let product = -value * head;
-            let (sum, error) = two_sum(out[row], product);
-            out[row] = sum;
-            carry[row] += error + ((-value).mul_add(head, -product) - value * x.tail[column]);
-        });
+        self.stamp(&mut Remainder { x, out, carry });
         attached(&mut |row, value| {
             let (sum, error) = two_sum(out[row], -value);
             out[row] = sum;

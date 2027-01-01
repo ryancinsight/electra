@@ -6,6 +6,7 @@
 //! rule alone rings after a diode turns off. Each stage is a DC problem in which every charge
 //! is a conductance with a current source, so Newton's method, the limits of the devices and
 //! the checks are those of the operating point.
+use super::ac::two_sum;
 use super::circuit::{Open, strip_tline_dc_placeholders};
 use super::device::Model;
 use super::nport::NPortCompanion;
@@ -13,6 +14,7 @@ use super::solve::{Iterate, Motion, Session, Slopes};
 use super::tline::{LineCompanion, PlacedLine};
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, TransientAccuracy};
 use crate::analysis::excitation::CurrentSum;
+use crate::analysis::mna::system::two_product;
 use crate::analysis::tran::{
     Intervals, Probes, Seconds, TranError, TranSample, TranSpec, TranStats, Transient,
 };
@@ -22,7 +24,7 @@ use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
-    Element, Inductance, Part, Resistor, Time,
+    Element, Inductance, Part, Resistor, Time, TranSignal,
 };
 use std::f64::consts::SQRT_2;
 
@@ -133,6 +135,8 @@ struct Link {
     factor: f64,
     /// Square roots `[sqrt(L_i), sqrt(L_j)]` of this and the coupled winding.
     roots: [f64; 2],
+    /// Current for each unit of flux, in 1/H.
+    share: f64,
     /// Law that adds the current from the voltage of the other inductor.
     law: Option<usize>,
 }
@@ -166,6 +170,10 @@ impl Link {
     /// exponent scaling across extreme inductance scales.
     #[inline]
     fn through_share(&self, flux: f64) -> f64 {
+        let whole = self.share * flux;
+        if self.share.is_normal() && whole.is_normal() {
+            return whole;
+        }
         if flux == 0.0 || self.factor == 0.0 {
             return 0.0;
         }
@@ -195,17 +203,49 @@ impl Store {
             },
         })
     }
-    /// Current that the past adds to the one through the conductance, from that of each store.
-    fn current(&self, k: usize, rate: f64, past: impl Fn(usize) -> f64) -> ElectricCurrent {
-        ElectricCurrent::from_base(match self.size {
-            Size::Capacitor(_) => -past(k),
-            Size::Inductor(l) if self.links.is_empty() => past(k) / (rate * l.into_base()),
-            Size::Inductor(_) => self
-                .links
-                .iter()
-                .map(|link| past(link.store) * link.conductance(rate))
-                .sum(),
-        })
+    /// Current that the past adds to the one through the conductance, and what its rounding
+    /// leaves out. The past of each store is a large number and a small one.
+    #[inline]
+    fn current(&self, k: usize, rate: f64, past: impl Fn(usize) -> [f64; 2]) -> [f64; 2] {
+        let (mut sum, mut rest) = (0., 0.);
+        let mut share = |k: usize, by: f64| {
+            let [large, small] = past(k);
+            let (product, missing) = two_product(by, large);
+            let (next, error) = two_sum(sum, product);
+            sum = next;
+            rest += error + (missing + by * small);
+        };
+        match self.size {
+            Size::Capacitor(_) => {
+                let [large, small] = past(k);
+                return [-rate * (large + small), 0.];
+            }
+            Size::Inductor(l) if self.links.is_empty() => share(k, l.into_base().recip()),
+            Size::Inductor(_) => {
+                for link in &self.links {
+                    share(link.store, link.share);
+                }
+            }
+        }
+        let (current, rest) = two_sum(sum, rest);
+        if rest.is_finite() {
+            return [current, rest];
+        }
+        // A share or a product can be out of the range of numbers where the current is not.
+        let whole = |k: usize| {
+            let [large, small] = past(k);
+            rate * (large + small)
+        };
+        let current = match self.size {
+            Size::Inductor(l) if self.links.is_empty() => whole(k) / (rate * l.into_base()),
+            _ => {
+                let links = self.links.iter();
+                links
+                    .map(|link| whole(link.store) * link.conductance(rate))
+                    .sum()
+            }
+        };
+        [current, 0.]
     }
     /// Sum over the coupled inductors by the inverse of the inductances.
     fn linked(&self, flux: impl Fn(usize) -> f64) -> f64 {
@@ -217,6 +257,9 @@ impl Store {
             .iter()
             .map(|link| link.through_share(flux(link.store)));
         shares.sum()
+    }
+    fn is_inductor(&self) -> bool {
+        matches!(self.size, Size::Inductor(_))
     }
     /// Current of inductor `k` with inductance `l` for the flux of each store.
     fn through(&self, k: usize, l: Inductance, flux: impl Fn(usize) -> f64) -> f64 {
@@ -314,13 +357,15 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
             stores[own].links.reserve_exact(places.len());
             let [positive, negative] = stores[own].nodes;
             for (column, &other) in places.iter().enumerate() {
-                let link = Link {
+                let mut link = Link {
+                    share: 0.,
                     store: other,
                     henries: group.henries[row][column],
                     factor: group.inverse_factors[row][column],
                     roots: [group.roots[row], group.roots[column]],
                     law: None,
                 };
+                link.share = link.through_share(1.);
                 let g = link.conductance(rate);
                 if !g.is_finite() {
                     return Err(MnaError::Backend(
@@ -499,6 +544,8 @@ struct Integrator<'n, 'm, 'w> {
     /// Nodes at both ends of each charge.
     ends: Vec<[usize; 2]>,
     charge: Track,
+    /// What the rounding of each flux leaves out. Empty without inductors.
+    lost: Vec<[f64; 3]>,
     flow: Track,
     /// Rounding of each charge, the largest one so far. That of a flux does not matter,
     /// because the flow of an inductor is its voltage.
@@ -560,11 +607,15 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let mut ends: Vec<[usize; 2]> = stores.iter().map(|store| store.nodes).collect();
         ends.extend(net.stores());
         let rate = RATE / longest;
+        let inductors = stores.iter().any(Store::is_inductor);
+        let lost = vec![[0.; 3]; if inductors { stores.len() } else { 0 }];
         session.motion = Some(Motion {
+            ends: ends[stores.len()..].to_vec(),
             rate,
             past: vec![0.; ends.len() - stores.len()],
             size: 0.,
             brevity: 1.,
+            fine: !lost.is_empty(),
         });
         session.place(volts).ok_or(MnaError::Arithmetic)?;
         let head = session.now.x.head.clone();
@@ -597,6 +648,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             rough: [0.; 3],
             flow: [rest.clone(), rest.clone(), rest.clone()],
             charge: [start, rest.clone(), rest.clone()],
+            lost,
             known: rest,
             volts: [head.clone(), head.clone()],
             tail: None,
@@ -633,6 +685,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 Formula::Backward => AHEAD * (middle[k] - first[k]),
             };
         }
+        if let Formula::Backward = formula {
+            for (known, [start, middle, _]) in self.known.iter_mut().zip(&self.lost) {
+                *known += AHEAD * (middle - start);
+            }
+        }
         let past = |k: usize| rate * (first[k] + self.known[k]);
         let mut changed = std::mem::replace(&mut self.rate, rate) != rate;
         let stage_kind = match formula {
@@ -668,15 +725,22 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                         }
                     }
                 }
-                let amperes = store.current(k, rate, past);
-                if !amperes.into_base().is_finite() {
+                let lost = |k: usize| self.lost.get(k).map_or(0., |lost| lost[0]);
+                let past = |k: usize| [first[k], self.known[k] + lost(k)];
+                let [amperes, rest] = store.current(k, rate, past);
+                if !amperes.is_finite() {
                     return Err(MnaError::Backend(
                         "coupled inductor history current is not finite",
                     )
                     .into());
                 }
-                size += amperes.into_base().abs();
+                size += amperes.abs();
+                let amperes = ElectricCurrent::from_base(amperes);
                 circuit.parts[store.source].element = Element::Current { amperes };
+                // The end of the stage takes this place when the sources have got the rest.
+                if let Some([.., end]) = self.lost.get_mut(k) {
+                    *end = rest;
+                }
             }
             for line in &mut self.lines {
                 let (g_eq, [ih1, ih2]) = line.stage_companion(t, rate, stage_kind, AHEAD);
@@ -707,6 +771,18 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             session.refresh_matrix()?;
         }
         session.refresh_sources()?;
+        if let Some((circuit, sums)) = &mut session.values
+            && !self.lost.is_empty()
+        {
+            for (store, [.., rest]) in self.stores.iter().zip(&self.lost) {
+                if store.is_inductor() {
+                    let source = &circuit.parts[store.source];
+                    sums[source.positive].add(ElectricCurrent::from_base(-rest));
+                    sums[source.negative].add(ElectricCurrent::from_base(*rest));
+                }
+            }
+            session.keep_rest();
+        }
         session.time = t;
         let linear = self.stores.len();
         if let Some(motion) = &mut session.motion {
@@ -747,15 +823,25 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     self.grain[k] = self.grain[k].max(ROUNDING * q.abs());
                     (q, rate * ((q - first[k]) - self.known[k]))
                 }
-                Size::Inductor(_) => (first[k] + (self.known[k] + across / rate), across),
+                Size::Inductor(_) => {
+                    let [start, middle, end] = &mut self.lost[k];
+                    let (flux, error) = two_sum(first[k], self.known[k] + across / rate);
+                    let (flux, rest) = two_sum(flux, error + *start);
+                    match formula {
+                        Formula::Trapezoid => *middle = rest,
+                        _ => *end = rest,
+                    }
+                    (flux, across)
+                }
             };
         }
-        for (k, [q, grain]) in session.stored().enumerate() {
-            let k = linear + k;
+        let mut k = linear;
+        session.stored().for_each(|[q, grain]| {
             charge[k] = q;
             change[k] = rate * ((q - first[k]) - self.known[k]);
             self.grain[k] = self.grain[k].max(ROUNDING * grain);
-        }
+            k += 1;
+        });
         // Each charge in the formula brings its rounding, and the first flow its own.
         let [start, middle, end] = &mut self.rough;
         match formula {
@@ -879,6 +965,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             np.accept();
         }
         self.charge.swap(0, 2);
+        for lost in &mut self.lost {
+            lost.swap(0, 2);
+        }
         self.flow.swap(0, 2);
         self.rough.swap(0, 2);
         self.kept[0].clone_from(&self.session.now);
@@ -931,11 +1020,27 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         // Last length whose steps had a solution, and whether that one has to do because
         // shorter ones had none.
         let (mut solved, mut settled) = (None, false);
+        // Where inductors and a small resistance meet, the conductance of a short step can be lost
+        // beside that of the resistance. Then only longer steps are left, if one is good enough.
+        // They cannot tell the values just after a jump.
+        let first = h;
+        let mut refused = None;
         let least = self.least;
         let strict = if output { BACK } else { 1. };
         let ratio = loop {
             let shorter = |factor: f64| (factor * h).max(least);
-            h = match (self.settle(t, h), solved) {
+            let found = self.settle(t, h);
+            if let Some(error) = refused.take() {
+                match found {
+                    Ok(ratio) if strict * ratio <= 1. && !output => break ratio,
+                    Err(_) if h <= 0.025 * rest => h *= 10.,
+                    _ => return Err(error),
+                }
+                refused = Some(error);
+                self.keep_start(false);
+                continue;
+            }
+            h = match (found, solved) {
                 (Ok(ratio), _) if h <= least || settled => break ratio,
                 (Ok(ratio), _) if strict * ratio <= 1. => match &shortest {
                     Some(volts) if !self.leads_to(volts) => shorter(0.01),
@@ -950,7 +1055,10 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     settled = true;
                     longer
                 }
-                (Err(error), None) if h <= least => return Err(error),
+                (Err(error), None) if h <= least => {
+                    refused = Some(error);
+                    (10. * first).min(0.25 * rest)
+                }
                 (Err(_), None) => shorter(0.05),
             };
             self.keep_start(false);
@@ -1017,6 +1125,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
         for track in [&mut self.charge[..], &mut self.flow, &mut self.volts] {
             copy(track, keep);
+        }
+        for lost in &mut self.lost {
+            copy(lost, keep);
         }
         copy(&mut self.rough, keep);
         copy(&mut self.kept, keep);
@@ -1421,7 +1532,7 @@ pub(super) fn run_on(
         ));
     }
     let (run, volts, amperes) = match state {
-        None => start(net, spec, options, accuracy)?,
+        None => start(net, spec, options, accuracy, None)?,
         Some(state) => {
             let spec = checked(spec)?;
             let accuracy = accuracy.validate()?;
@@ -1451,6 +1562,7 @@ pub(super) fn run_on(
                 spec,
                 options,
                 accuracy,
+                None,
             )?
         }
     };
@@ -1483,7 +1595,18 @@ pub(super) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<Transient, NonlinearError> {
-    start(net, spec, options, accuracy).map(|(run, ..)| run)
+    start(net, spec, options, accuracy, None).map(|(run, ..)| run)
+}
+
+/// A run that reports only the signals.
+pub(super) fn run_watching(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+    signals: &[&TranSignal],
+) -> Result<Transient, NonlinearError> {
+    start(net, spec, options, accuracy, Some(signals)).map(|(run, ..)| run)
 }
 
 fn start(
@@ -1491,6 +1614,7 @@ fn start(
     spec: TranSpec,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
+    signals: Option<&[&TranSignal]>,
 ) -> Result<Ended, NonlinearError> {
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
@@ -1514,6 +1638,7 @@ fn start(
         spec,
         options,
         accuracy_arr,
+        signals,
     )
 }
 
@@ -1972,26 +2097,11 @@ fn eliminate(mut rows: Vec<Vec<f64>>) -> Option<Vec<f64>> {
     Some(solved.map(|(at, row)| row[count] / row[at]).collect())
 }
 
-/// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
-pub(super) fn run_with_ic(
-    net: &NonlinearCircuit<'_>,
-    spec: TranSpec,
+/// Inductors with a current of their own in `ic`.
+fn inductor_currents(
+    circuit: &Circuit,
     ic: &InitialConditions,
-    options: NewtonOptions,
-    accuracy: TransientAccuracy,
-) -> Result<Transient, NonlinearError> {
-    if ic.is_empty() {
-        return run(net, spec, options, accuracy);
-    }
-    let spec = checked(spec)?;
-    let accuracy_arr = accuracy.validate()?;
-    let circuit = &net.net.circuit;
-    let defaults = Defaults {
-        edge: spec.step,
-        span: spec.stop,
-    };
-
-    // Resolve `.ic` inductor currents.
+) -> Result<Vec<(usize, f64)>, NonlinearError> {
     let mut inductor_overrides = Vec::new();
     for (name, current) in &ic.inductor_currents {
         let Some(part_idx) = circuit
@@ -2014,6 +2124,29 @@ pub(super) fn run_with_ic(
         }
         inductor_overrides.push((part_idx, val));
     }
+    Ok(inductor_overrides)
+}
+
+/// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
+pub(super) fn run_with_ic(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    ic: &InitialConditions,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+) -> Result<Transient, NonlinearError> {
+    if ic.is_empty() {
+        return run(net, spec, options, accuracy);
+    }
+    let spec = checked(spec)?;
+    let accuracy_arr = accuracy.validate()?;
+    let circuit = &net.net.circuit;
+    let defaults = Defaults {
+        edge: spec.step,
+        span: spec.stop,
+    };
+
+    let inductor_overrides = inductor_currents(circuit, ic)?;
     // First compute a baseline DC operating point to obtain the opened network topology.
     let base = rest(net, circuit, &inductor_overrides, defaults, options)?;
     let mut base_amps = base.amperes;
@@ -2114,6 +2247,7 @@ pub(super) fn run_with_ic(
         spec,
         options,
         accuracy_arr,
+        None,
     )
     .map(|(run, ..)| run)
 }
@@ -2455,13 +2589,14 @@ fn run_from_open_state(
     spec: Seconds,
     options: NewtonOptions,
     accuracy: [f64; 3],
+    signals: Option<&[&TranSignal]>,
 ) -> Result<Ended, NonlinearError> {
     let defaults = Defaults {
         edge: spec.step,
         span: spec.stop,
     };
     let waves = Wave::of(orig_circuit);
-    let probes = Probes::new(orig_circuit);
+    let probes = Probes::watching(orig_circuit, signals);
     let mut samples = Vec::new();
     if spec.start == 0. {
         let amperes = probes.parts.iter().map(|&part| init_amperes[part]);
@@ -2594,6 +2729,7 @@ mod tests {
             henries: 0.0,
             factor: 1.0,
             roots: [1e-155, 1e100],
+            share: 0.,
             law: Some(0),
         };
         let g1 = link_lo_hi.conductance(1e-200);
@@ -2608,6 +2744,7 @@ mod tests {
             henries: 0.0,
             factor: 1.0,
             roots: [1e100, 1e-155],
+            share: 0.,
             law: Some(0),
         };
         let g2 = link_hi_lo.conductance(1e250);
@@ -2622,6 +2759,7 @@ mod tests {
             henries: 0.0,
             factor: 1.0,
             roots: [1e-155, 1e150],
+            share: 0.,
             law: Some(0),
         };
         let share = link_share.through_share(1e-200);
