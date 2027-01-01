@@ -298,7 +298,18 @@ impl Store {
 /// and such an equation does not help against that.
 pub(super) fn give_currents(open: &mut Open<'_>) {
     let inductor = |part: &Part| matches!(part.element, Element::Inductor { .. });
-    if !open.circuit.parts.iter().any(inductor) {
+    let small = |circuit: &Circuit, part: &Part| match part.element {
+        Element::Resistor { branch } => {
+            let value = circuit.branches[branch].conductance;
+            (value.into_base() >= SMALL).then_some(branch)
+        }
+        _ => None,
+    };
+    // Most circuits need none of the memory below.
+    let mut parts = open.circuit.parts.iter();
+    if !parts.any(|part| small(&open.circuit, part).is_some())
+        || !open.circuit.parts.iter().any(inductor)
+    {
         return;
     }
     let devices = open.paths().into_iter().chain(open.stores());
@@ -316,9 +327,8 @@ pub(super) fn give_currents(open: &mut Open<'_>) {
     // Places of the currents that sources sense, and those of the new ones between them.
     let (mut moved, mut own, mut next) = (Vec::new(), Vec::new(), 0);
     for (at, part) in circuit.parts.iter().enumerate() {
-        if let Element::Resistor { branch } = part.element {
-            let value = circuit.branches[branch].conductance.into_base();
-            if value >= SMALL && groups.of(part.positive) != groups.of(0) {
+        if let Some(branch) = small(circuit, part) {
+            if groups.of(part.positive) != groups.of(0) {
                 own.push((at, branch, next));
                 next += 1;
             }
