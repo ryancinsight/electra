@@ -12,6 +12,7 @@
 //!   [`electra_ac::vector_fit::fit_rational`]) with TR-BDF2 recursive convolution for lossy lines.
 
 use super::NonlinearError;
+use super::tran::MIDDLE;
 use crate::{Capacitance, ElectricConductance, ElectricalImpedance, Inductance, Time};
 use aequitas::systems::si::quantities::Length;
 use electra_ac::interconnect::{Line, TwoPort};
@@ -590,121 +591,82 @@ impl RationalFilter {
     }
 }
 
-/// Time-stamped traveling-wave history buffer supporting exact jump discontinuities
-/// (duplicate timestamps) and monotone cubic-Hermite / piecewise-linear interpolation.
+/// Waves at the end of an accepted step.
+#[derive(Clone, Copy, Debug)]
+struct Past {
+    t: f64,
+    waves: [f64; 2],
+    /// Waves at the end of the first stage of the step that leads here. Euler steps have none.
+    middle: Option<[f64; 2]>,
+}
+
+/// Waves into a line in the past. Each step is the parabola through its start, its middle and its
+/// end, which no corner beside it bends. Two entries of one time are a jump.
 #[derive(Clone, Debug)]
 struct WaveHistory {
-    /// Accepted `(t, f12, f21)` samples in non-decreasing time order.
-    samples: Vec<(f64, f64, f64)>,
-    /// Number of samples committed before `restart` (`keep_start(true)`).
+    /// In the order of their times, which never falls.
+    samples: Vec<Past>,
+    /// Number of samples before a restart.
     backup_len: usize,
+    /// Time that is looked back.
+    delay: f64,
 }
 
 impl WaveHistory {
-    fn new(f12_dc: f64, f21_dc: f64) -> Self {
+    fn new(waves: [f64; 2], delay: f64) -> Self {
+        let start = Past {
+            t: 0.,
+            waves,
+            middle: None,
+        };
         Self {
-            samples: vec![(0.0, f12_dc, f21_dc)],
+            samples: vec![start],
             backup_len: 1,
+            delay,
         }
     }
 
-    fn push(&mut self, t: f64, f12: f64, f21: f64) {
-        if let Some(&(last_t, _, _)) = self.samples.last() {
-            let tol = 1e-15 * last_t.abs().max(t.abs());
-            if t < last_t - tol {
-                // Roll back stale samples after a restart/rejection.
-                while self.samples.len() > 1 && self.samples[self.samples.len() - 1].0 > t {
-                    self.samples.pop();
-                }
-                if self.samples.len() == 1 && self.samples[0].0 > t {
-                    self.samples[0] = (t, f12, f21);
-                    return;
-                }
+    fn push(&mut self, t: f64, waves: [f64; 2], middle: Option<[f64; 2]>) {
+        let last = self.samples.last().map_or(0., |last| last.t);
+        let t = t.max(last);
+        self.samples.push(Past { t, waves, middle });
+        if middle.is_some() {
+            // No restart leads back behind this step. What is older than the delay is over, and
+            // goes once it is most of all.
+            let over = self.samples.partition_point(|s| s.t <= t - self.delay);
+            if over > 64 && over > self.samples.len() / 2 {
+                self.samples.drain(..over - 1);
             }
+            self.backup_len = self.samples.len();
         }
-        let len = self.samples.len();
-        if len > 0 {
-            let last_t = self.samples[len - 1].0;
-            let tol = 1e-15 * last_t.abs().max(t.abs());
-            let t_clamped = if t < last_t { last_t } else { t };
-            if (t_clamped - last_t).abs() <= tol {
-                // Keep at most two entries at a jump instant (pre-jump and post-jump).
-                if len >= 2 && (self.samples[len - 2].0 - last_t).abs() <= tol {
-                    self.samples[len - 1] = (t_clamped, f12, f21);
-                    return;
-                }
-            }
-            self.samples.push((t_clamped, f12, f21));
-            return;
-        }
-        self.samples.push((t, f12, f21));
     }
 
     fn keep_start(&mut self, save: bool) {
         if save {
             self.backup_len = self.samples.len();
         } else {
-            self.samples.truncate(self.backup_len.max(1));
+            self.samples.truncate(self.backup_len);
         }
     }
 
-    /// Evaluate `(f12(t), f21(t))` from the accepted history buffer using monotone cubic
-    /// Hermite interpolation on smooth spans and exact linear/jump evaluation at corners.
-    fn eval(&self, t: f64) -> (f64, f64) {
-        let first = self.samples[0];
-        if t <= first.0 {
-            return (first.1, first.2);
-        }
-        let last = *self.samples.last().unwrap();
-        if t >= last.0 {
-            return (last.1, last.2);
-        }
-        // Find the rightmost index `lo` with `samples[lo].0 <= t`.
-        let hi = self.samples.partition_point(|s| s.0 <= t);
-        let lo = hi.saturating_sub(1);
-        let a = self.samples[lo];
-        let b = self.samples[hi];
-        let dt = b.0 - a.0;
-        if dt <= 0.0 {
-            return (b.1, b.2);
-        }
-        let u = ((t - a.0) / dt).clamp(0.0, 1.0);
-        // Compute Fritsch-Carlson monotone Hermite tangents using neighbors when smooth.
-        let interp = |pick: fn(&(f64, f64, f64)) -> f64| -> f64 {
-            let y0 = pick(&a);
-            let y1 = pick(&b);
-            let sec = (y1 - y0) / dt;
-            let m0 = if lo > 0 && a.0 > self.samples[lo - 1].0 {
-                let prev = self.samples[lo - 1];
-                let d_prev = (y0 - pick(&prev)) / (a.0 - prev.0);
-                if d_prev * sec > 0.0 {
-                    2.0 * d_prev * sec / (d_prev + sec)
-                } else {
-                    0.0
-                }
-            } else {
-                sec
-            };
-            let m1 = if hi + 1 < self.samples.len() && self.samples[hi + 1].0 > b.0 {
-                let next = self.samples[hi + 1];
-                let d_next = (pick(&next) - y1) / (next.0 - b.0);
-                if d_next * sec > 0.0 {
-                    2.0 * d_next * sec / (d_next + sec)
-                } else {
-                    0.0
-                }
-            } else {
-                sec
-            };
-            let u2 = u * u;
-            let u3 = u2 * u;
-            let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
-            let h10 = u3 - 2.0 * u2 + u;
-            let h01 = -2.0 * u3 + 3.0 * u2;
-            let h11 = u3 - u2;
-            h00 * y0 + h10 * dt * m0 + h01 * y1 + h11 * dt * m1
+    /// Waves at a time. Before the first one they are those of the start.
+    fn eval(&self, t: f64) -> [f64; 2] {
+        let after = self.samples.partition_point(|s| s.t <= t);
+        let (Some(a), Some(b)) = (
+            after.checked_sub(1).map(|at| self.samples[at]),
+            self.samples.get(after),
+        ) else {
+            let at = after.saturating_sub(1);
+            return self.samples[at].waves;
         };
-        (interp(|s| s.1), interp(|s| s.2))
+        let part = (t - a.t) / (b.t - a.t);
+        [0, 1].map(|k| {
+            let end = b.waves[k] - a.waves[k];
+            let square = b.middle.map_or(0., |middle| {
+                (end - (middle[k] - a.waves[k]) / MIDDLE) / (1. - MIDDLE)
+            });
+            (end - square * (1. - part)).mul_add(part, a.waves[k])
+        })
     }
 }
 
@@ -740,6 +702,8 @@ pub(crate) struct LineCompanion {
     history: WaveHistory,
     /// Stage-computed incident waves `[a1, a2]` at `[start, middle, end]`.
     last_waves: [[f64; 2]; 3],
+    /// Whether the middle of `last_waves` belongs to the present step.
+    middle: bool,
     /// Last stage reflection companion gain `G_{11}` (for LTE current conversion).
     last_g11: f64,
 }
@@ -809,7 +773,8 @@ impl LineCompanion {
             sources,
             s11: [s11_proto, s11_2],
             s21: [s21_proto, s21_2],
-            history: WaveHistory::new(a1_dc, a2_dc),
+            history: WaveHistory::new([a1_dc, a2_dc], delay),
+            middle: false,
             last_waves: [[a1_dc, a2_dc]; 3],
             last_g11: 0.0,
         })
@@ -831,7 +796,7 @@ impl LineCompanion {
         stage_kind: u8,
         ahead: f64,
     ) -> (f64, [f64; 2]) {
-        let (a1_del, a2_del) = self.history.eval(t - self.delay);
+        let [a1_del, a2_del] = self.history.eval(t - self.delay);
         let (g11, h11_1) = self.s11[0].companion(rate, stage_kind, ahead);
         let (_, h11_2) = self.s11[1].companion(rate, stage_kind, ahead);
         let (g21_1, h21_1) = self.s21[0].companion(rate, stage_kind, ahead);
@@ -856,7 +821,7 @@ impl LineCompanion {
         v1: f64,
         v2: f64,
     ) {
-        let (a1_del, a2_del) = self.history.eval(t - self.delay);
+        let [a1_del, a2_del] = self.history.eval(t - self.delay);
         let (g11, h11_1) = self.s11[0].companion(rate, stage_kind, ahead);
         let (_, h11_2) = self.s11[1].companion(rate, stage_kind, ahead);
         let b12 = self.s21[0].update_stage(rate, stage_kind, ahead, a2_del);
@@ -868,6 +833,7 @@ impl LineCompanion {
         self.s11[1].update_stage(rate, stage_kind, ahead, a2);
         let slot = if stage_kind == 1 { 1 } else { 2 };
         self.last_waves[slot] = [a1, a2];
+        self.middle = stage_kind != 0;
         self.last_g11 = g11;
     }
 
@@ -878,8 +844,8 @@ impl LineCompanion {
         self.s21[0].accept();
         self.s21[1].accept();
         self.last_waves[0] = self.last_waves[2];
-        let [a1, a2] = self.last_waves[0];
-        self.history.push(t_end, a1, a2);
+        let middle = self.middle.then_some(self.last_waves[1]);
+        self.history.push(t_end, self.last_waves[0], middle);
     }
 
     /// Save or restore state around `restart` trial steps.
@@ -1149,29 +1115,36 @@ mod tests {
     }
 
     #[test]
-    fn r8_4_wave_history_preserves_sub_ps_samples_and_sorted_order() {
-        let mut h = WaveHistory::new(0.0, 0.0);
-        // Sub-femtosecond samples must NOT be merged into t=0 by an absolute 1e-15 tol.
-        h.push(1e-16, 1.0, -1.0);
-        h.push(2e-16, 2.0, -2.0);
-        h.push(3e-16, 3.0, -3.0);
-        assert_eq!(h.samples.len(), 4);
-        let (f12, f21) = h.eval(1.5e-16);
-        assert!(
-            (f12 - 1.5).abs() < 1e-9 && (f21 + 1.5).abs() < 1e-9,
-            "expected interpolated (1.5, -1.5), got ({f12}, {f21})"
-        );
-
-        // Slightly backward timestamp within relative tolerance must preserve non-decreasing order.
-        let t_back = 3e-16 * (1.0 - 0.25e-15);
-        h.push(t_back, 3.5, -3.5);
-        for win in h.samples.windows(2) {
-            assert!(
-                win[0].0 <= win[1].0,
-                "WaveHistory timestamps became unsorted: {:?} > {:?}",
-                win[0].0,
-                win[1].0
-            );
+    fn the_history_keeps_straight_lines_jumps_and_short_steps() {
+        let mut history = WaveHistory::new([0., 0.], 1.);
+        // A parabola, and a line that changes its slope at the end of each step.
+        let waves = |t: f64| [t * (t - 3.), (t - t.floor()) * (1. + t.floor())];
+        for at in 1..=300 {
+            let t = f64::from(at);
+            let kink = [waves(t)[0], waves(t - 1.)[1] + t];
+            let middle = waves(t - 1. + MIDDLE);
+            history.push(t, kink, Some(middle));
+            history.push(t, waves(t), None);
+            for part in [0.1, 0.5, 0.9] {
+                let found = history.eval(t - 1. + part);
+                let expected = waves(t - 1. + part);
+                let close = |k: usize| (found[k] - expected[k]).abs() < 1e-9 * (1. + t * t);
+                assert!(close(0) && close(1), "{t} {part} {found:?} {expected:?}");
+            }
         }
+        assert!(history.samples.len() < 200, "{}", history.samples.len());
+        assert_eq!(history.eval(1e9), waves(300.));
+
+        let mut history = WaveHistory::new([0., 0.], 1e-12);
+        for at in 1..4 {
+            let at = f64::from(at);
+            history.push(at * 1e-16, [at, -at], None);
+        }
+        let [a, b] = history.eval(1.5e-16);
+        assert!((a - 1.5).abs() < 1e-9 && (b + 1.5).abs() < 1e-9);
+        history.keep_start(true);
+        history.push(4e-16, [9., 9.], None);
+        history.keep_start(false);
+        assert_eq!(history.eval(1.), [3., -3.]);
     }
 }

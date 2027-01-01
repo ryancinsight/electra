@@ -33,7 +33,7 @@ pub(super) mod pss;
 pub use pss::{ShootingResult, ShootingSpec};
 
 /// End of the trapezoidal stage over the step. With this one both stages have one matrix.
-const MIDDLE: f64 = 2. - SQRT_2;
+pub(super) const MIDDLE: f64 = 2. - SQRT_2;
 /// Rate of both stages times the length of the step.
 const RATE: f64 = 2. + SQRT_2;
 /// Weight of the middle charge in the backward stage.

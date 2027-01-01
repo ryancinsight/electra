@@ -797,3 +797,38 @@ Rmon mon 0 1k
     assert!(sample_at(&tr_b.samples, im, 5e-9).abs() < 1e-4);
     assert!((sample_at(&tr_b.samples, im, 15e-9) - 1.0).abs() < 1e-3);
 }
+
+/// An edge that is shorter than a step of the solver arrives straight, also if a fraction of it has
+/// come at an output (#536).
+#[test]
+fn a_short_edge_keeps_its_shape() {
+    for accuracy in [TransientAccuracy::default(), TransientAccuracy::LINEAR] {
+        for delay in ["13.475n", "13.46n", "13.425n"] {
+            let deck = format!(
+                "* edge on a line
+V1 s 0 PWL(0 0 4.45n 0 4.55n 1 1u 1)
+R1 s a 50
+T1 a 0 c 0 Z0=50 TD={delay}
+R2 c 0 1g
+.tran 1n 30n
+.end
+"
+            );
+            let run = parse_nonlinear(&deck)
+                .unwrap()
+                .transient(NewtonOptions::default(), accuracy)
+                .unwrap();
+            let node = node_idx(&run, "c");
+            let delay: f64 = delay.trim_end_matches('n').parse().unwrap();
+            for at in 0..=30 {
+                let ns = f64::from(at);
+                let expected = ((ns - delay - 4.45) / 0.1).clamp(0., 1.);
+                let found = sample_at(&run.samples, node, ns * 1e-9);
+                assert!(
+                    (found - expected).abs() < 2e-4,
+                    "{delay} {ns} {found} {expected}"
+                );
+            }
+        }
+    }
+}

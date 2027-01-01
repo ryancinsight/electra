@@ -7,6 +7,7 @@
 - Shooting finds the periodic state of circuits with loops of inductors and independent voltage sources. Such a loop keeps the flux of the start, which takes the place of the equation that the period leaves open. `.ic I(L)` or `shooting_pss_with_ic` gives another flux, and a mean voltage in the loop is an error with the name of the inductor (#489).
 - Circuit ranks tolerances by their share in the spread of a result, with errors (`Study::trial`, `Trial::causes`), for operating points, transients and small signals. `Samples::bounds` gives a range only if no sample failed. See [Circuit tolerance](docs/circuit-tolerance.md).
 - Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take about 5 % to 16 % less time.
+- Edges that are shorter than a step of the solver keep their shape on transmission lines. They arrived bent, with up to 14 % of their height off in the middle (#536). Long runs with lines no longer keep waves that are older than the delay.
 - Circuit reads decks in 6 % to 8 % less time.
 - Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.
 - **Breaking.** `StudyError` has the new variant `TooManySamples`. Add it to matches without a wildcard.
