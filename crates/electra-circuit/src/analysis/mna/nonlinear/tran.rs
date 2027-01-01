@@ -8,7 +8,7 @@
 //! the checks are those of the operating point.
 use super::ac::two_sum;
 use super::circuit::{Open, strip_tline_dc_placeholders};
-use super::control::{Control, Pilot, Place};
+use super::control::{Control, Pilot, Place, SLACK};
 use super::device::Model;
 use super::nport::NPortCompanion;
 use super::solve::{Iterate, Motion, Session, Slopes};
@@ -1205,13 +1205,19 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
     }
 
-    /// Allowed error of a signal.
-    fn allowance(&self, place: Place, values: [f64; 3]) -> f64 {
-        let [relative, volt, ampere] = self.accuracy;
-        let (peak, absolute) = match place {
+    /// Largest voltage so far that a signal comes from, and its absolute allowance.
+    fn scale(&self, place: Place) -> (f64, f64) {
+        let [_, volt, ampere] = self.accuracy;
+        match place {
             Place::Nodes(a, b) => (self.peaks[0][a].max(self.peaks[0][b]), volt),
             Place::Part(_) => (0., ampere),
-        };
+        }
+    }
+
+    /// Allowed error of a signal.
+    fn allowance(&self, place: Place, values: [f64; 3]) -> f64 {
+        let (peak, absolute) = self.scale(place);
+        let [relative, ..] = self.accuracy;
         let peak = values.iter().fold(peak, |peak, v| peak.max(v.abs()));
         relative.mul_add(peak, absolute)
     }
@@ -1283,7 +1289,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let mut changed = false;
         for (watch, above) in pilot.watches.iter().zip(&mut pilot.above) {
             let [now, ..] = self.signal(watch.place);
-            if let Some(state) = watch.state(*above, now) {
+            let (peak, absolute) = self.scale(watch.place);
+            let rounding = SLACK[0] * peak.max(now.abs()) + SLACK[1] * absolute;
+            if let Some(state) = watch.state(*above, now, rounding) {
                 changed |= above.replace(state) != Some(state);
             }
         }

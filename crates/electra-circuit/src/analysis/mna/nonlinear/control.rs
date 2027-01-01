@@ -2,10 +2,11 @@
 use super::NonlinearError;
 use crate::{Circuit, ElectricCurrent, ElectricPotential, Element, Time, TranSignal};
 
-/// Rounding of a signal over its level.
-const ROUNDING: f64 = 1e-12;
-/// Most changes of comparators within one longest step.
+/// Rounding of a signal over the largest voltage that it comes from, and over its allowed error.
+pub(super) const SLACK: [f64; 2] = [1e-12, 1e-3];
+/// Most changes of comparators within a part of the longest step.
 const CHANGES: usize = 1_000_000;
+const PART: f64 = 1. / 16.;
 
 /// Logic that reads comparators and drives voltage sources during a transient.
 ///
@@ -162,7 +163,9 @@ pub(super) struct Watch {
 
 impl Watch {
     /// Side of a value, or `None` between the levels. Once above, a value has to fall below `low`.
-    pub fn state(&self, above: Option<bool>, value: f64) -> Option<bool> {
+    /// One that is meant to be at a level can be less by its rounding.
+    pub fn state(&self, above: Option<bool>, value: f64, rounding: f64) -> Option<bool> {
+        let value = value + rounding;
         match above {
             Some(true) => (value < self.low).then_some(false),
             Some(false) => (value >= self.high).then_some(true),
@@ -208,8 +211,7 @@ impl<'c> Pilot<'c> {
                     "the comparator of {name} needs a low level that is not above the high one"
                 )));
             }
-            // A value that is meant to be at the level can be less by its rounding.
-            let [low, high] = [low, high].map(|level| level - ROUNDING * level.abs());
+
             watches.push(Watch { place, low, high });
         }
         let mut ramps: Vec<Ramp> = Vec::with_capacity(control.sources.len());
@@ -291,16 +293,17 @@ impl<'c> Pilot<'c> {
         self.next <= t
     }
 
-    /// Count a change of a comparator at `t`. Too many of them within the time `longest` are an
-    /// error.
+    /// Count a change of a comparator at `t`. Too many of them within a part of the longest step
+    /// are an error.
     pub fn count(&mut self, t: f64, longest: f64) -> Result<(), NonlinearError> {
-        if t - self.changes.1 > longest {
+        let window = PART * longest;
+        if t - self.changes.1 > window {
             self.changes = (0, t);
         }
         self.changes.0 += 1;
         if self.changes.0 > CHANGES {
             return Err(NonlinearError::Source(format!(
-                "comparators have changed {CHANGES} times within {longest} s, give them two levels that are further apart"
+                "comparators have changed {CHANGES} times within {window} s. If they chatter, give them two levels that are further apart, and else the run a shorter longest step"
             )));
         }
         Ok(())

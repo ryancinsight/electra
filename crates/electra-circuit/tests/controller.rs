@@ -341,3 +341,23 @@ fn the_end_of_a_run_is_reached_or_refused() {
     let error = result.err().unwrap().to_string();
     assert!(error.contains("two levels"), "{error}");
 }
+
+/// The difference of two equal dividers is zero but for its rounding, which is no change.
+#[test]
+fn rounding_around_zero_is_no_change() {
+    for at in 1..60 {
+        let ratio = f64::from(at) * 0.37;
+        let deck = format!(
+            "V1 in 0 PWL(0 1 1u 1 2u 3 5u 3)\nR1 in x {}\nR2 x 0 {}\nC1 x 0 1p\n\
+             R3 in y {}\nR4 y 0 {}\nC2 y 0 0.5p",
+            1e3,
+            1e3 * ratio,
+            2e3,
+            2e3 * ratio
+        );
+        let sense = [Comparator::voltage("x", "y", volt(0.), volt(0.))];
+        let mut log = Log::new(|_, _: &[Option<bool>], _: &mut Outputs<'_>| None);
+        run(&deck, [1e-7, 4e-6, 1e-4], &sense, &[], &mut log);
+        assert_eq!(log.calls, [(0., vec![Some(true)])], "{ratio}");
+    }
+}
