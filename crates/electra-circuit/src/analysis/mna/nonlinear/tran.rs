@@ -1498,10 +1498,42 @@ struct Closing {
     nodes: [usize; 2],
 }
 
+impl Closing {
+    /// Put a current source in place of an inductor. A source of no voltage in front keeps its
+    /// branch, which other sources can sense.
+    fn open(
+        circuit: &mut Circuit,
+        part: usize,
+        label: &str,
+        given: Option<f64>,
+        amperes: ElectricCurrent,
+    ) -> Self {
+        let node = circuit.names.push(label, "#loop");
+        circuit.part_names.push(label, "#loop");
+        let source = circuit.parts.len();
+        let front = &mut circuit.parts[part];
+        let nodes = [node, std::mem::replace(&mut front.negative, node)];
+        front.element = Element::Voltage {
+            volts: ElectricPotential::default(),
+        };
+        circuit.parts.push(Part {
+            positive: nodes[0],
+            negative: nodes[1],
+            element: Element::Current { amperes },
+            waveform: None,
+        });
+        Self {
+            part,
+            given,
+            source,
+            nodes,
+        }
+    }
+}
+
 /// The circuit with a current source in place of each inductor that closes a loop, if there are
 /// any. Loops lead through inductors and independent voltage sources, and with `controlled`
-/// through controlled ones, too. A source of no voltage in front keeps the branch of the
-/// inductor, which other sources can sense.
+/// through controlled ones, too.
 fn unlooped(
     circuit: &Circuit,
     given: &[(usize, f64)],
@@ -1542,30 +1574,9 @@ fn unlooped(
     // What stands still has no use for mutual inductances.
     opened.couplings.clear();
     let closing = closing.map(|at| {
-        let label = circuit.part_names.get(at);
-        let node = opened.names.push(label, "#loop");
-        opened.part_names.push(label, "#loop");
-        let source = opened.parts.len();
-        let nodes = [node, circuit.parts[at].negative];
-        opened.parts.push(Part {
-            positive: nodes[0],
-            negative: nodes[1],
-            element: Element::Current {
-                amperes: ElectricCurrent::from_base(current(at).unwrap_or(0.)),
-            },
-            waveform: None,
-        });
-        let front = &mut opened.parts[at];
-        front.negative = node;
-        front.element = Element::Voltage {
-            volts: ElectricPotential::default(),
-        };
-        Closing {
-            part: at,
-            given: current(at),
-            source,
-            nodes,
-        }
+        let given = current(at);
+        let amperes = ElectricCurrent::from_base(given.unwrap_or(0.));
+        Closing::open(&mut opened, at, circuit.part_names.get(at), given, amperes)
     });
     let closing = closing.collect();
     Some((opened, closing))
@@ -1576,7 +1587,8 @@ const ORDERS: usize = 6;
 
 /// Set the currents of the inductors that close loops. Returns the number of linear solutions.
 ///
-/// The steady state after the sources have risen from zero, in any way, is the limit of the
+/// In a linear circuit, the steady state after the sources have risen from zero in any way, and
+/// otherwise in a way near this state, is the limit of the
 /// transform `x(p)` for `p = 0`, where a change is a factor `p`. For currents that the opened
 /// circuit gets, its unknowns are a series in `p`: each term is the response to the voltages of
 /// the inductors and to the currents of the capacitors by the term before. The voltage across
@@ -2098,36 +2110,12 @@ fn solve_clamped_open_state(
         }
     }
 
-    if replaced.iter().any(|&r| r) {
-        let mut moved: Vec<Option<usize>> = Vec::new();
-        let mut kept = 0usize;
-        for (idx, part) in clamped_circuit.parts.iter().enumerate() {
-            if clamped_circuit.voltage_output(part) {
-                if replaced[idx] {
-                    moved.push(None);
-                } else {
-                    moved.push(Some(kept));
-                    kept += 1;
-                }
-            }
-        }
-        for law in &mut clamped_circuit.controlled {
-            if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
-                *sense = moved.get(*sense).copied().flatten().ok_or_else(|| {
-                    NonlinearError::Source(
-                        "current-controlled source cannot sense an inductor branch in .ic".into(),
-                    )
-                })?;
-            }
-        }
-        for (idx, part) in clamped_circuit.parts.iter_mut().enumerate() {
-            if replaced[idx] {
-                let i_val =
-                    ind_map[idx].unwrap_or_else(|| base_amps.get(idx).copied().unwrap_or(0.));
-                part.element = Element::Current {
-                    amperes: ElectricCurrent::from_base(i_val),
-                };
-            }
+    for (idx, part) in clamped_circuit.parts.iter_mut().enumerate() {
+        if replaced[idx] {
+            let i_val = ind_map[idx].unwrap_or_else(|| base_amps.get(idx).copied().unwrap_or(0.));
+            part.element = Element::Current {
+                amperes: ElectricCurrent::from_base(i_val),
+            };
         }
     }
 
@@ -2244,24 +2232,66 @@ fn solve_clamped_open_state(
             });
         }
     }
-    let clamped_open = open.with_circuit(clamped_circuit);
-    let mut session = Session::new(&clamped_open, options, None)?;
-    session.run(None)?;
-    let probes = &session.point.linear.probes;
-    let mut volts = vec![0.; orig_nodes];
-    for (i, (_, v)) in probes.volts.iter().take(orig_nodes).enumerate() {
-        volts[i] = v.into_base();
-    }
-    let mut amps = base_amps.to_vec();
-    amps.resize(orig_parts, 0.);
-    for (i, (_, a)) in probes.amperes.iter().take(orig_parts).enumerate() {
-        if !replaced[i] {
-            amps[i] = a.into_base();
-        } else if let Some(val) = ind_map[i] {
-            amps[i] = val;
+    // The loops of which no clamp is a part keep their fluxes at zero, whatever the clamps do to
+    // the current that they share. An inductor in a loop with a clamp keeps its current.
+    let mut loops = Groups::new(&open.circuit, |element| match element {
+        Element::Voltage { .. } => true,
+        Element::Controlled(law) => open.circuit.controlled[*law].voltage_output(),
+        _ => false,
+    });
+    for (idx, part) in open.circuit.parts.iter().enumerate() {
+        if matches!(part.element, Element::Inductor { .. }) && ind_map[idx].is_none() {
+            loops.join(part.positive, part.negative);
         }
     }
-    Ok((volts, amps, session.point.linear.iterations))
+    let mut held = vec![loops.of(0)];
+    let mut clamped = std::collections::BTreeSet::new();
+    for &(node, _) in clamps {
+        let group = loops.of(node);
+        if held.contains(&group) {
+            clamped.insert(group);
+        }
+        held.push(group);
+    }
+    let mut closing = Vec::new();
+    for idx in (0..orig_parts).filter(|idx| replaced[*idx]) {
+        let part = clamped_circuit.parts[idx];
+        let Element::Current { amperes } = part.element else {
+            unreachable!("replaced by a current source")
+        };
+        let fixed = ind_map[idx].is_some() || clamped.contains(&loops.of(part.positive));
+        let label = open.circuit.part_names.get(idx);
+        let given = fixed.then_some(amperes.into_base());
+        closing.push(Closing::open(
+            &mut clamped_circuit,
+            idx,
+            label,
+            given,
+            amperes,
+        ));
+    }
+    let given: Vec<(usize, f64)> = closing
+        .iter()
+        .filter_map(|closing| Some((closing.part, closing.given?)))
+        .collect();
+    let clamped_open = open.with_circuit(clamped_circuit);
+    let mut session = Session::new(&clamped_open, options, None)?;
+    let sums = vec![CurrentSum::default(); clamped_open.circuit.names.len()];
+    session.values = Some((clamped_open.circuit.values(), sums));
+    session.refresh_sources()?;
+    session.run(None)?;
+    let mut iterations = session.point.linear.iterations;
+    if closing.iter().any(|closing| closing.given.is_none()) {
+        iterations += close(&open.circuit, &mut session, &closing, &given)?;
+    }
+    let probes = &session.point.linear.probes;
+    let volts = probes.volts.iter().take(orig_nodes);
+    let amps = probes.amperes.iter().take(orig_parts);
+    Ok((
+        volts.map(|(_, v)| v.into_base()).collect(),
+        amps.map(|(_, i)| i.into_base()).collect(),
+        iterations,
+    ))
 }
 
 /// Integrate an already-opened network from explicit initial node potentials and part currents.
