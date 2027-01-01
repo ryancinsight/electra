@@ -260,8 +260,11 @@ impl Closed<'_> {
             let ends = |device: &Placed<M, N>| (device.nodes[1], device.nodes[N - 1], device.at);
             devices.iter().map(ends)
         }
-        let plugins = self.plugins.iter();
-        let plugins = plugins.map(|model| (model.nodes[1], model.nodes[2], model.at));
+        let plugins = self
+            .plugins
+            .iter()
+            .filter(|model| model.external_terminals >= 3)
+            .map(|model| (model.nodes[1], model.nodes[2], model.at));
         let transistors = of(&self.bipolars)
             .chain(of(&self.mosfets))
             .chain(of(&self.ekv_mosfets))
@@ -316,7 +319,10 @@ impl Closed<'_> {
             .chain(of(&self.psp103_mosfets))
             .chain(of(&self.power_mosfets))
             .chain(switches.flat_map(|b| [(b.plus, b.at), (b.minus, b.at)]))
-            .chain(plugins.flat_map(|model| [0, 2].map(|end| (model.nodes[end], model.at))));
+            .chain(plugins.flat_map(|model| {
+                [0, if model.external_terminals >= 3 { 2 } else { 1 }]
+                    .map(|end| (model.nodes[end], model.at))
+            }));
         all.filter(|(node, _)| *node != 0)
             .map(|(node, at)| (node, self.device(at)))
             .collect()
@@ -377,7 +383,9 @@ impl Closed<'_> {
             for [a, b] in model.model.paths().iter().chain(model.model.stores()) {
                 ways.both(&[model.nodes[*a], model.nodes[*b]]);
             }
-            ways.one(&[model.nodes[1]], &[model.nodes[0], model.nodes[2]]);
+            if model.external_terminals >= 3 {
+                ways.one(&[model.nodes[1]], &[model.nodes[0], model.nodes[2]]);
+            }
         }
         for source in &self.behaviorals {
             let ends = match source.buffer_part {

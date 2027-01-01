@@ -12,11 +12,22 @@ pub(super) fn collect(
         let m = p.nodes.len();
         let last = open_volts[p.nodes[m - 1]];
         let across: Vec<f64> = p.nodes.iter().map(|&n| open_volts[n] - last).collect();
-        for ns in p
+        let plugin_noise = p
             .model
             .try_noise_sources(&across, spec.temperature)
-            .ok_or(MnaError::Arithmetic)?
-        {
+            .ok_or(MnaError::Arithmetic)?;
+        let ext_flicker = lookup_flicker(&p.name);
+        let flicker_count = plugin_noise
+            .iter()
+            .filter(|ns| {
+                ns.terminals[0] < m
+                    && ns.terminals[1] < m
+                    && p.nodes[ns.terminals[0]] != p.nodes[ns.terminals[1]]
+                    && (ns.flicker_psd_1hz > 0.0
+                        || (ns.flicker_current_a > 0.0 && ext_flicker.is_some()))
+            })
+            .count();
+        for ns in plugin_noise {
             if ns.terminals[0] >= m || ns.terminals[1] >= m {
                 return Err(MnaError::Arithmetic.into());
             }
@@ -46,13 +57,19 @@ pub(super) fn collect(
                 });
             }
             if ns.flicker_psd_1hz > 0.0 {
-                let flicker_suffix = if !ns.label.is_empty() && ns.label != "ch_th" {
-                    ns.label
+                let label = if ns.white_psd_a2_per_hz == 0.0
+                    && !ns.label.is_empty()
+                    && ns.label != "ch_th"
+                    && ns.label != "flicker"
+                {
+                    format!("{}:{}", p.name, ns.label)
+                } else if flicker_count > 1 && !ns.label.is_empty() {
+                    format!("{}:{}:flicker", p.name, ns.label)
                 } else {
-                    "flicker"
+                    format!("{}:flicker", p.name)
                 };
                 sources.push(NoiseSource {
-                    label: format!("{}:{flicker_suffix}", p.name),
+                    label,
                     a,
                     b,
                     white: 0.0,
@@ -60,10 +77,15 @@ pub(super) fn collect(
                     flicker_exp: ns.flicker_exp,
                 });
             } else if ns.flicker_current_a > 0.0
-                && let Some((kf, af)) = lookup_flicker(&p.name)
+                && let Some((kf, af)) = ext_flicker
             {
+                let label = if flicker_count > 1 && !ns.label.is_empty() {
+                    format!("{}:{}:flicker", p.name, ns.label)
+                } else {
+                    format!("{}:flicker", p.name)
+                };
                 sources.push(NoiseSource {
-                    label: format!("{}:flicker", p.name),
+                    label,
                     a,
                     b,
                     white: 0.0,
