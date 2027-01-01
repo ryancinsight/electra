@@ -147,14 +147,13 @@ Electra's periodic/RF surface covers the analyses needed by board-level, power-e
 
 ## 8. Mixed-Signal / Digital Co-Simulation Scope Decision (#274)
 
-**Decision**: Event-driven digital co-simulation (such as a `.verilog` / digital-event scheduler coupled to the analog MNA loop) is **explicitly out of scope** in Electra's support matrix.
+**Decision**: Event-driven digital simulation is **in scope** since January 2027, at the wish of the owner ([#502](https://github.com/ryancinsight/electra/issues/502)). The earlier decision of #274 kept it out until a downstream consumer needed it.
 
-- **Intended mechanism for control logic**: Typed, pure-Rust control models remain the canonical surface for switching, drive, and blanking logic across Electra:
-  - `SwitchedCircuit` conduction patterns, exact event-crossing switching, and fault/stress qualification (`crates/electra-circuit/src/transient/circuit/`).
-  - Typed burst and pulse-train timing (`electra_ac::piezo::burst::{BurstTiming, PulseTrain, BurstDrive}`, `crates/electra-circuit/src/transient/burst.rs`).
-  - Receiver T/R blanking windows and front-end state (`electra_circuit::receiver::{GainBlankingStage, BlankingWindow, ReceiverState}`).
-  - Continuous analog behavioral expressions (`B` sources via `BehavioralExpr` in `crates/electra-circuit/src/netlist/behavioral.rs`).
-- **Rationale**: Keeps the workspace pure-Rust, `#![forbid(unsafe_code)]`, deterministic, zero-external-dependency, and Aequitas-typed at physical boundaries without maintaining a parallel HDL event-driven simulator alongside MNA/DAE analog solvers. Revisit only if a concrete downstream board/ASIC consumer requires reusable multi-clock HDL control netlists.
+- **Implemented**: `crates/electra-logic` with gates, storage, clocks, state machines in Rust (`Block`), setup and hold checks and VCD output. [Digital logic](digital-logic.md)
+- **Open**: coupling to the analog solver, so that a digital output drives a circuit and a voltage that crosses a threshold becomes an event.
+- **Not planned**: a Verilog or VHDL front end. State machines are written in Rust.
+- **Still the first choice where the sequence is known beforehand**: `SwitchedCircuit` and its exact crossings, pulse trains (`electra_ac::piezo::burst`), receiver blanking windows (`electra_circuit::receiver`) and `B` sources. They need no events.
+- **Unchanged constraints**: pure Rust without unsafe code, no external dependency, repeatable results and Aequitas types at the interfaces.
 
 ## 9. Verilog-A Model Support Scoping & Evaluation (#178)
 

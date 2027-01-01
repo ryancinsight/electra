@@ -73,6 +73,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "electra-logic"
+version = "0.1.0"
+dependencies = [
+ "aequitas",
+]
+
+[[package]]
 name = "electra-network"
 version = "0.12.2"
 dependencies = [

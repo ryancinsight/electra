@@ -79,8 +79,9 @@ Adopt a **two-layer pure-Rust design** centered on a single **Forward-AD SSA IR*
 
 - **Event-driven mixed-signal constructs**: `@(cross(...))`, `@(timer(...))`,
   `@(initial_step)` / `@(final_step)` state mutations, `transition()`, `slew()`, and
-  digital co-simulation hooks. Per the mixed-signal scope decision (`#274`), control logic
-  remains in typed Rust (`SwitchedCircuit`, `BurstTiming`, `GainBlankingStage`).
+  digital co-simulation hooks. Control logic is written in typed Rust (`SwitchedCircuit`,
+  `BurstTiming`, `GainBlankingStage`, or a `Block` of `electra-logic`, which is not coupled to
+  the analog solver yet).
 - **Frequency-domain / filter operators**: `laplace_nd`, `laplace_zp`, `zi_*`, `absdelay`
   (covered natively by `electra-ac::vector_fit` rational state-space subcircuits).
 - **External tables & file I/O**: `$table_model`, `$fopen`, `$strobe`, hierarchical module
@@ -113,8 +114,8 @@ MOSFETs:
      and charge conservation (`Q_total` exact across TR-BDF2 steps) within `1e-6` relative.
 
 *(Note: the independent benchmark's event-driven charge-pump PLL target requires
-`@(cross)`/`@(timer)` mixed-signal events and is explicitly deferred under `#274` rather
-than included in Subset v1.)*
+`@(cross)`/`@(timer)` mixed-signal events and is deferred rather than included
+in Subset v1.)*
 
 ## 5. Disposition Summary
 

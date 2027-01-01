@@ -1,0 +1,42 @@
+//! Event-driven simulation of digital circuits.
+//!
+//! - [`Logic`]: nets with four [levels](Level), gates, flip-flops, latches, clocks and stimuli.
+//! - [`Block`]: control logic written in Rust, such as the state machine of a pulse-width modulator.
+//! - [`Simulation`]: runs them event by event, keeps the waves, and reports violated setup and hold
+//!   times.
+//!
+//! Time has steps of one femtosecond, so that equal delays add up to equal times and every run of a
+//! circuit gives the same result. Nothing is computed between events.
+//!
+//! ```
+//! use aequitas::systems::si::quantities::Time;
+//! use electra_logic::{Delay, Edge, Gate, Level, Logic, Simulation};
+//! let ns = |x: f64| Time::from_base(x * 1e-9);
+//! let mut logic = Logic::new();
+//! let (clock, late, pulse) = (logic.net("clock"), logic.net("late"), logic.net("pulse"));
+//! logic.clock("source", clock, ns(100.), ns(50.), ns(0.))?;
+//! logic.gate("delay", Gate::Not, &[clock], late, Delay::both(ns(7.)))?;
+//! logic.gate("and", Gate::And, &[clock, late], pulse, Delay::both(ns(1.)))?;
+//! let mut simulation = Simulation::new(logic);
+//! simulation.advance(ns(250.))?;
+//! // Each rising edge of the clock gives a pulse as long as the delay.
+//! let rises: Vec<Time> = simulation.edges(pulse, Edge::Rise).collect();
+//! let falls: Vec<Time> = simulation.edges(pulse, Edge::Fall).collect();
+//! assert_eq!(rises, [ns(101.), ns(201.)]);
+//! assert_eq!(falls.last(), Some(&ns(208.)));
+//! # Ok::<(), electra_logic::LogicError>(())
+//! ```
+mod block;
+mod error;
+mod level;
+mod netlist;
+mod simulation;
+mod ticks;
+mod wave;
+
+pub use block::{Block, Drive};
+pub use error::LogicError;
+pub use level::{Gate, Level};
+pub use netlist::{Delay, FlipFlop, Latch, Logic, Net};
+pub use simulation::{Check, Simulation, Violation};
+pub use wave::Edge;
