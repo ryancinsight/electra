@@ -189,12 +189,12 @@ impl<const K: usize> Dual<K> {
             return self.powf(rhs.v);
         }
         let v = self.v.powf(rhs.v);
-        let ln_a = self.v.ln();
+
         let da_coeff = slopes::power(self.v, rhs.v, v);
-        let db_coeff = v * ln_a;
+        let db_coeff = slopes::exponent(self.v, rhs.v, v);
         Self {
             v,
-            d: std::array::from_fn(|i| da_coeff(self.d[i]) + db_coeff * rhs.d[i]),
+            d: std::array::from_fn(|i| da_coeff(self.d[i]) + db_coeff(rhs.d[i])),
         }
     }
 
@@ -221,11 +221,10 @@ impl<const K: usize> Dual<K> {
     #[must_use]
     pub fn hypot(self, rhs: Self) -> Self {
         let r = self.v.hypot(rhs.v);
-        if r == 0.0 {
+        if r == 0.0 && self.is_finite() && rhs.is_finite() {
             return Self::ZERO;
         }
-        let sx = self.v / r;
-        let sy = rhs.v / r;
+        let (sx, sy) = slopes::radial(self.v, rhs.v, r);
         Self {
             v: r,
             d: std::array::from_fn(|i| sx * self.d[i] + sy * rhs.d[i]),
@@ -236,6 +235,9 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn checked_hypot(self, rhs: Self) -> Option<Self> {
+        if !self.is_finite() || !rhs.is_finite() {
+            return None;
+        }
         // At the origin a nonzero direction gives a cusp proportional to |t|.
         if self.v == 0. && rhs.v == 0. && self.d.iter().chain(&rhs.d).any(|d| *d != 0.) {
             return None;

@@ -172,3 +172,29 @@ pub(crate) fn smooth_direction(x: f64, eps: f64, sx: f64, sy: f64, dx: f64, de: 
     }
     sx * dx + sy * de
 }
+
+/// d(x^p)/dp = x^p ln(x). For a subnormal primal, apply two
+/// square-root factors to the seed before multiplying by the logarithm.
+pub(crate) fn exponent(x: f64, p: f64, v: f64) -> impl Fn(f64) -> f64 {
+    let log = x.ln();
+    let factor = log * v;
+    let half = (!v.is_normal() || !factor.is_normal()).then(|| x.powf(0.5 * p));
+    move |dp| match half {
+        None => dp * factor,
+        Some(h) if log.abs() > 1. => ((dp * h) * h) * log,
+        Some(h) => ((dp * log) * h) * h,
+    }
+}
+
+/// Dividing by a rounded subnormal norm loses direction. Normalize
+/// first, since scaling both coordinates leaves the gradient unchanged.
+pub(crate) fn radial(x: f64, y: f64, r: f64) -> (f64, f64) {
+    if r.is_subnormal() {
+        let s = x.abs().max(y.abs());
+        let (a, b) = (x / s, y / s);
+        let h = a.hypot(b);
+        (a / h, b / h)
+    } else {
+        (x / r, y / r)
+    }
+}

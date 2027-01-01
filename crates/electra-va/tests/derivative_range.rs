@@ -194,3 +194,30 @@ fn scaled_derivatives() {
     // Reference exp(-750) * 10^300 rounded once. Two products, twice the exp error.
     assert!((tail / 1.9016849634750065e-26 - 1.).abs() <= 5. * f64::EPSILON);
 }
+
+#[test]
+fn exponent_seed_rescues_small_power() {
+    let x = 1e-200_f64;
+    let actual = D::constant(x)
+        .checked_pow(D { v: 2., d: [1e200] })
+        .unwrap()
+        .d[0];
+    // d(x^p)/dp = ln(x)*x^p. Cancel one power against the seed.
+    let expected = x.ln() * x;
+    assert!((actual / expected - 1.).abs() <= 4. * f64::EPSILON);
+}
+#[test]
+fn subnormal_normalization() {
+    let x = f64::from_bits(1);
+    let d = D::var(x, 0).checked_hypot(D::constant(x)).unwrap().d[0];
+    assert!((d - std::f64::consts::FRAC_1_SQRT_2).abs() <= f64::EPSILON);
+}
+#[test]
+fn invalid_seed_is_not_a_constant() {
+    for seed in [f64::NAN, f64::INFINITY] {
+        let x = D { v: 0., d: [seed] };
+        assert!(x.abs().checked().is_none());
+        assert!(x.hypot(D::ZERO).checked().is_none());
+        assert!(x.checked_hypot(D::ZERO).is_none());
+    }
+}

@@ -191,7 +191,7 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn abs(self) -> Self {
-        if self.v.is_nan() {
+        if self.v.is_nan() || self.d.iter().any(|seed| !seed.is_finite()) {
             Self {
                 v: f64::NAN,
                 d: [f64::NAN; K],

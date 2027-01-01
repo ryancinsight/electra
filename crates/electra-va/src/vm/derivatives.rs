@@ -178,12 +178,9 @@ pub(super) fn eval_binary_slab(
                     return None;
                 }
                 let da = slopes::power(x, y, v);
-                let db = v * x.ln();
-                if !db.is_finite() {
-                    return None;
-                }
+                let db = slopes::exponent(x, y, v);
                 for ((o, &a), &b) in out_d.iter_mut().zip(dx).zip(dy) {
-                    let d = da(a) + db * b;
+                    let d = da(a) + db(b);
                     if !d.is_finite() {
                         return None;
                     }
@@ -212,8 +209,7 @@ pub(super) fn eval_binary_slab(
                 }
                 out_d.fill(0.0);
             } else {
-                let sx = x / v;
-                let sy = y / v;
+                let (sx, sy) = slopes::radial(x, y, v);
                 for ((o, &a), &b) in out_d.iter_mut().zip(dx).zip(dy) {
                     let d = sx * a + sy * b;
                     if !d.is_finite() {
