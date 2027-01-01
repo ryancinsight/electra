@@ -15,6 +15,7 @@ aequitas.workspace = true
 horae-time.workspace = true
 electra-ac = { path = "../electra-ac", version = "0.15.0" }
 electra-network = { path = "../electra-network", version = "0.12.2" }
+electra-va = { path = "../electra-va", version = "0.1.0" }
 tyche-core.workspace = true
 
 [[bin]]

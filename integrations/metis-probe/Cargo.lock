@@ -526,6 +526,7 @@ dependencies = [
  "athena-core",
  "electra-ac",
  "electra-network",
+ "electra-va",
  "eunomia 0.14.1",
  "horae-time",
  "tyche-core",
@@ -567,6 +568,10 @@ dependencies = [
 [[package]]
 name = "electra-schematic"
 version = "0.9.24"
+
+[[package]]
+name = "electra-va"
+version = "0.1.0"
 
 [[package]]
 name = "elliptic-curve"

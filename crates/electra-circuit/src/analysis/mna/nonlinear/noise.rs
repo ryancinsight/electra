@@ -464,8 +464,13 @@ impl SmallSignal<'_, '_> {
                     });
                 }
                 if ns.flicker_psd_1hz > 0.0 {
+                    let flicker_suffix = if !ns.label.is_empty() && ns.label != "ch_th" {
+                        ns.label
+                    } else {
+                        "flicker"
+                    };
                     sources.push(NoiseSource {
-                        label: format!("{}:flicker", p.name),
+                        label: format!("{}:{flicker_suffix}", p.name),
                         a,
                         b,
                         white: 0.0,
