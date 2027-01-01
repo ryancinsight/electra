@@ -1,5 +1,5 @@
 //! Bundles of wires as netlists, and the edges of a clock.
-use electra_ac::interconnect::{BundleError, Wire, WireBundle};
+use electra_ac::interconnect::{BundleError, Twist, Wire, WireBundle};
 use electra_circuit::nonlinear::{NewtonOptions, TransientAccuracy};
 use electra_circuit::{
     Dimensionless, ElectricalImpedance, Time, TranSignal, Transient, parse, parse_nonlinear,
@@ -19,6 +19,13 @@ fn wire(x: f64, y: f64, radius: f64) -> Wire {
     Wire {
         center: [mm(x), mm(y)],
         radius: mm(radius),
+    }
+}
+
+fn twist(a: usize, b: usize) -> Twist {
+    Twist {
+        wires: [a, b],
+        sections: 1,
     }
 }
 
@@ -98,9 +105,9 @@ fn crosstalk_moves_the_edges_of_a_clock() {
     };
     let cable = bundle(&[0, 1, 2, 3].map(ring), 0.9, 2.1);
     let long = mm(1000.);
-    let sections = cable.sections(long, Time::from_base(2e-9));
+    let sections = cable.sections(long, Time::from_base(2e-9)).unwrap();
     assert!((20..40).contains(&sections), "{sections}");
-    let shift = |twisted: &[[usize; 2]], data: bool| {
+    let shift = |twisted: &[Twist], data: bool| {
         let ohm = ElectricalImpedance::from_base(5.);
         let part = cable
             .to_spice_subckt("cable", long, 24, &[ohm; 4], twisted)
@@ -129,7 +136,11 @@ fn crosstalk_moves_the_edges_of_a_clock() {
         assert!(found.rms <= found.peak_to_peak);
         found.peak_to_peak.into_base()
     };
-    let (quiet, plain, twisted) = (shift(&[], false), shift(&[], true), shift(&[[1, 2]], true));
+    let (quiet, plain, twisted) = (
+        shift(&[], false),
+        shift(&[], true),
+        shift(&[twist(1, 2)], true),
+    );
     assert!(quiet < 5e-12, "{quiet:e} {plain:e} {twisted:e}");
     assert!(
         plain > 20e-12 && twisted < 0.25 * plain,
@@ -164,6 +175,15 @@ fn edges_are_counted_against_an_ideal_clock() {
     assert!((found.peak_to_peak.into_base() - 4e-9).abs() < 1e-12);
     let rms = (16_f64 * 5. / 36.).sqrt() * 1e-9;
     assert!((found.rms.into_base() - rms).abs() < 1e-12);
+    // Edges on both sides of half a period from a false first one.
+    let mut edges: Vec<f64> = (0..8).map(|k| 70e-9 + 100e-9 * f64::from(k)).collect();
+    (0..8).for_each(|k| edges[k] += if k % 2 == 0 { 0.2e-9 } else { -0.2e-9 });
+    edges.insert(0, 20e-9);
+    let found = drawn(&edges[..7])
+        .measure_clock(&clock, 0., true, period, None)
+        .unwrap();
+    assert_eq!((found.edges, found.missing, found.extra), (6, 0, 1));
+    assert!((found.peak_to_peak.into_base() - 0.4e-9).abs() < 1e-12);
     // An early first edge does not set the phase.
     let run = drawn(&[20e-9, 130e-9, 230e-9, 330e-9]);
     let found = run.measure_clock(&clock, 0., true, period, None).unwrap();
@@ -204,19 +224,63 @@ fn wrong_bundles_are_refused() {
     );
     let cable = bundle(&fine, 1., 1.);
     let ohm = [ElectricalImpedance::from_base(1.); 2];
-    let net = |name: &str, sections, twisted: &[[usize; 2]]| {
+    let net = |name: &str, sections, twisted: &[Twist]| {
         cable
             .to_spice_subckt(name, mm(10.), sections, &ohm, twisted)
             .err()
     };
-    assert_eq!(net("x", 1, &[[0, 1]]), None);
+    assert_eq!(net("x", 1, &[twist(0, 1)]), None);
     assert_eq!(net("x y", 1, &[]), Some(BundleError::Name));
     assert_eq!(net("x", 0, &[]), Some(BundleError::Sections));
-    assert_eq!(net("x", 1, &[[0, 0]]), Some(BundleError::Pair(0, 0)));
-    assert_eq!(net("x", 1, &[[0, 2]]), Some(BundleError::Pair(0, 2)));
+    assert_eq!(net("x", 1, &[twist(0, 0)]), Some(BundleError::Pair(0, 0)));
+    assert_eq!(net("x", 1, &[twist(0, 2)]), Some(BundleError::Pair(0, 2)));
+    let none = cable.sections(mm(1000.), Time::default());
+    assert_eq!(none, Err(BundleError::Value));
     assert!(
         cable
             .to_spice_subckt("x", mm(10.), 1, &ohm[..1], &[])
             .is_err()
     );
+}
+
+/// Wires that screen others, and pairs of unequal wires, keep to what a deck can hold.
+#[test]
+fn decks_of_many_wires_are_valid() {
+    let ring = |count: usize, distance: f64| {
+        (0..count).map(move |at| {
+            let angle = TAU * at as f64 / count as f64;
+            wire(distance * angle.cos(), distance * angle.sin(), 0.1)
+        })
+    };
+    let wires: Vec<Wire> = std::iter::once(wire(0., 0., 0.1))
+        .chain(ring(6, 0.22))
+        .collect();
+    let cable = bundle(&wires, 0.36, 2.1);
+    let ohm = ElectricalImpedance::from_base(0.1);
+    let part = cable
+        .to_spice_subckt("cable", mm(100.), 4, &[ohm; 7], &[twist(1, 2)])
+        .unwrap();
+    let ends: String = (1..=7).map(|k| format!(" b{k}")).collect();
+    let loads: String = (1..=7).map(|k| format!("RL{k} b{k} 0 50\n")).collect();
+    let feeds: String = (1..=7).map(|k| format!("RS{k} s a{k} 50\n")).collect();
+    let starts = ends.replace('b', "a");
+    let deck = format!("* many\n{part}V1 s 0 1\n{feeds}X1{starts}{ends} 0 cable\n{loads}.end");
+    assert!(parse(&deck).is_ok());
+    assert!(parse_nonlinear(&deck).is_ok());
+    // The thick wire stays thick in the place of the thin one.
+    let cable = bundle(&[wire(0.3, 0., 0.03), wire(-0.3, 0., 0.1)], 1., 2.1);
+    let part = cable
+        .to_spice_subckt("cable", mm(1000.), 2, &[ohm; 2], &[twist(0, 1)])
+        .unwrap();
+    let values = |name: &str| -> Vec<f64> {
+        let lines = part.lines().filter(|line| line.starts_with(name));
+        lines
+            .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
+            .collect()
+    };
+    for wire in ["L1_", "L2_"] {
+        let found = values(wire);
+        assert!((found[0] / found[1] - 1.).abs() < 1e-6, "{wire} {found:?}");
+    }
+    assert!(values("L1_")[0] > 1.4 * values("L2_")[0]);
 }

@@ -11,12 +11,14 @@ shield, and the permittivity of the insulator. It gives
 - the inductance and capacitance of each pair of wires and of each wire and the shield,
 - the impedance of one wire and of a pair with opposite signals, and the delay,
 - a netlist of a length, with resistances, for `parse` and `parse_nonlinear`. Pairs of wires can
-  change places from section to section, as in a twisted pair.
+  change places along the cable, each with its own pitch. Pairs with one pitch turn together and
+  keep their coupling to each other, so give neighbors different ones.
 
 The charge around each wire follows from 40 line charges below its surface and their images in
 the shield. The impedances agree with the closed forms for a wire off the center and for two
-wires within 1e-4, down to a gap of a fifth of the radius. Closer wires whose charge is not
-resolved are refused.
+wires within 1e-4. Wires whose charge is not resolved are refused: those of equal size with a gap
+below a tenth of the radius, and thin wires closer to a thick one than a quarter of its radius.
+Couplings that other wires screen to less than a billionth do not appear in the netlist.
 
 What it assumes: one insulator in the whole shield, currents at the surface of the conductors, and
 resistances that do not depend on frequency. Take ten sections or more in the length that a wave

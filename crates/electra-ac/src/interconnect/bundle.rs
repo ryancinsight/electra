@@ -10,6 +10,9 @@ const CHARGES: usize = 40;
 const DEPTH: f64 = 0.7;
 /// Most that the potential may differ on the surface of a wire between the fitted points.
 const EVEN: f64 = 1e-4;
+/// Share of a capacitance or coupling factor that is the error of the solution. Wires between
+/// two others screen them from each other down to less than that.
+const SCREENED: f64 = 1e-9;
 
 /// Round wire at a place in the cross-section.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +21,19 @@ pub struct Wire {
     pub center: [Length; 2],
     /// Radius of the conductor.
     pub radius: Length,
+}
+
+/// Values per metre by row and column.
+type Values = Vec<Vec<f64>>;
+
+/// Two wires that change places along a cable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Twist {
+    /// The wires.
+    pub wires: [usize; 2],
+    /// Sections between two changes. Pairs with the same number turn together, and then keep
+    /// their coupling to each other. Give neighbors different numbers.
+    pub sections: usize,
 }
 
 /// Reason for which a bundle or its netlist cannot be made.
@@ -32,7 +48,8 @@ pub enum BundleError {
     Close(usize),
     /// A netlist needs at least one section.
     Sections,
-    /// A pair of wires that change places names no wire, one wire twice, or a used one.
+    /// A pair of wires that change places names no wire, one wire twice, or a used one, or has
+    /// no section between the changes.
     Pair(usize, usize),
     /// A name of a subcircuit is empty or has a character that a deck cannot hold.
     Name,
@@ -69,6 +86,9 @@ impl std::error::Error for BundleError {}
 /// and the currents, at frequencies with a thin skin, flow where the charge is.
 #[derive(Clone, Debug)]
 pub struct WireBundle {
+    wires: Vec<Wire>,
+    shield: Length,
+    permittivity: Dimensionless,
     /// Inductances in henry per metre, by row and column.
     inductance: Vec<Vec<f64>>,
     /// Entries of the capacitance matrix in farad per metre, negative between two wires.
@@ -84,6 +104,7 @@ impl WireBundle {
         shield: Length,
         permittivity: Dimensionless,
     ) -> Result<Self, BundleError> {
+        let (inner, given) = (shield, permittivity);
         let (shield, relative) = (shield.into_base(), permittivity.into_base());
         let places: Vec<[f64; 3]> = wires
             .iter()
@@ -174,6 +195,9 @@ impl WireBundle {
         let capacitance = scale(even, std::f64::consts::TAU * permittivity);
         let slowness = permeability * permittivity;
         Ok(Self {
+            wires: wires.to_vec(),
+            shield: inner,
+            permittivity: given,
             inductance,
             capacitance,
             slowness,
@@ -230,26 +254,49 @@ impl WireBundle {
 
     /// Sections for [`Self::to_spice_subckt`] with ten of them in the length that a wave
     /// travels during the quickest edge.
-    #[must_use]
-    pub fn sections(&self, length: Length, edge: Time) -> usize {
-        let count = 10. * self.delay(length).into_base() / edge.into_base();
-        // Not a number gives one section, too.
-        (count.ceil().max(1.)) as usize
+    pub fn sections(&self, length: Length, edge: Time) -> Result<usize, BundleError> {
+        let count = (10. * self.delay(length).into_base() / edge.into_base()).ceil();
+        let fine = count.is_finite() && count <= f64::from(u32::MAX) && edge.into_base() > 0.;
+        // At least one.
+        fine.then_some(count.max(1.) as usize)
+            .ok_or(BundleError::Value)
+    }
+
+    /// Inductances and capacitances by wire with each of these pairs in exchanged places.
+    fn exchanged(&self, pairs: &[[usize; 2]]) -> Result<[Values; 2], BundleError> {
+        let mut wires = self.wires.clone();
+        let mut places: Vec<usize> = (0..wires.len()).collect();
+        for &[a, b] in pairs {
+            let centers = [wires[a].center, wires[b].center];
+            (wires[b].center, wires[a].center) = (centers[0], centers[1]);
+            places.swap(a, b);
+        }
+        // Wires of the same size take over the values with the place.
+        let alike = |pair: &[usize; 2]| self.wires[pair[0]].radius == self.wires[pair[1]].radius;
+        if pairs.iter().all(alike) {
+            let moved = |values: &[Vec<f64>]| -> Vec<Vec<f64>> {
+                let row = |a: &usize| places.iter().map(|b| values[*a][*b]).collect();
+                places.iter().map(row).collect()
+            };
+            return Ok([moved(&self.inductance), moved(&self.capacitance)]);
+        }
+        let other = Self::new(&wires, self.shield, self.permittivity)?;
+        Ok([other.inductance, other.capacitance])
     }
 
     /// Netlist of a length with its ports `a1 ... an b1 ... bn ref`, for decks with `K` cards.
     ///
     /// Each section has the resistances, inductances and capacitances of its length. The wires
-    /// of each pair in `twisted` change places from one section to the next, as in a twisted
-    /// pair, so use enough sections for the pitch. The resistances hold for the whole length.
-    /// They do not depend on frequency.
+    /// of each pair in `twisted` change places along the cable, so use enough sections for the
+    /// pitch. The resistances hold for the whole length and do not depend on frequency.
+    /// Couplings that other wires screen to less than a billionth are left out.
     pub fn to_spice_subckt(
         &self,
         name: &str,
         length: Length,
         sections: usize,
         resistances: &[ElectricalImpedance],
-        twisted: &[[usize; 2]],
+        twisted: &[Twist],
     ) -> Result<String, BundleError> {
         let count = self.wires();
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -265,13 +312,14 @@ impl WireBundle {
         if ohms.len() != count || !ohms.iter().chain([&length]).all(positive) {
             return Err(BundleError::Value);
         }
-        let mut other: Vec<usize> = (0..count).collect();
-        for &[a, b] in twisted {
-            let free = |wire: usize| other.get(wire) == Some(&wire);
-            if a == b || !free(a) || !free(b) {
+        let mut used = vec![false; count];
+        for twist in twisted {
+            let [a, b] = twist.wires;
+            let free = |wire: usize| used.get(wire) == Some(&false);
+            if a == b || twist.sections == 0 || !free(a) || !free(b) {
                 return Err(BundleError::Pair(a, b));
             }
-            (other[a], other[b]) = (b, a);
+            (used[a], used[b]) = (true, true);
         }
         let step = length / sections as f64;
         let node = |wire: usize, at: usize| match at {
@@ -283,29 +331,58 @@ impl WireBundle {
         let mut out = format!(".subckt {name}");
         out.extend(ends('a').chain(ends('b')));
         out.push_str(" ref\n");
-        for at in 0..sections {
-            let place = |wire: usize| if at % 2 == 1 { other[wire] } else { wire };
+        // Few orders of the pairs come up, and each one again and again.
+        let mut known: Vec<(Vec<[usize; 2]>, [Values; 2])> = Vec::new();
+        let mut order = |at: usize| -> Result<usize, BundleError> {
+            let turned: Vec<[usize; 2]> = twisted
+                .iter()
+                .filter(|twist| at / twist.sections % 2 == 1)
+                .map(|twist| twist.wires)
+                .collect();
+            if let Some(place) = known.iter().position(|(pairs, _)| *pairs == turned) {
+                return Ok(place);
+            }
+            let values = self.exchanged(&turned)?;
+            known.push((turned, values));
+            Ok(known.len() - 1)
+        };
+        let orders: Vec<usize> = (0..sections).map(&mut order).collect::<Result<_, _>>()?;
+        for (at, place) in orders.iter().enumerate() {
+            let inductance = &known[*place].1[0];
             let tag = |wire: usize| format!("{}_{}", wire + 1, at + 1);
             for (a, r) in ohms.iter().enumerate() {
                 let (own, from, to) = (tag(a), node(a, at), node(a, at + 1));
-                let l = self.inductance[place(a)][place(a)];
+                let l = inductance[a][a];
                 let _ = writeln!(out, "R{own} {from} m{own} {:e}", r / sections as f64);
                 let _ = writeln!(out, "L{own} m{own} {to} {:e}", l * step);
-                let shield: f64 = self.capacitance[place(a)].iter().sum();
-                for (end, node) in [('a', &from), ('b', &to)] {
-                    let _ = writeln!(out, "C{own}{end} {node} ref {:e}", 0.5 * shield * step);
+                for (b, other) in inductance.iter().enumerate().take(a) {
+                    let factor = other[a] / (l * other[b]).sqrt();
+                    if factor.abs() > SCREENED {
+                        let _ = writeln!(out, "K{own}_{} L{} L{own} {factor:e}", b + 1, tag(b));
+                    }
+                }
+            }
+        }
+        // Half of the capacitance of each section lies at each of its ends.
+        for at in 0..=sections {
+            let beside = [at.checked_sub(1), (at < sections).then_some(at)];
+            let farads = |a: usize, b: usize| -> f64 {
+                let sections = beside.iter().flatten();
+                let values = sections.map(|section| known[orders[*section]].1[1][a][b]);
+                0.5 * step * values.sum::<f64>()
+            };
+            for a in 0..count {
+                let least = |b: usize| SCREENED * (farads(a, a) * farads(b, b)).sqrt();
+                let shield: f64 = (0..count).map(|b| farads(a, b)).sum();
+                let (own, from) = (format!("{}_{at}", a + 1), node(a, at));
+                if shield > least(a) {
+                    let _ = writeln!(out, "C{own} {from} ref {shield:e}");
                 }
                 for b in 0..a {
-                    let (row, column) = (place(a), place(b));
-                    let (second, factor) = (tag(b), {
-                        let both = l * self.inductance[column][column];
-                        self.inductance[row][column] / both.sqrt()
-                    });
-                    let _ = writeln!(out, "K{own}_{} L{second} L{own} {factor:e}", b + 1);
-                    let c = -0.5 * self.capacitance[row][column] * step;
-                    for (end, at) in [('a', at), ('b', at + 1)] {
-                        let (from, to) = (node(b, at), node(a, at));
-                        let _ = writeln!(out, "C{own}_{}{end} {from} {to} {c:e}", b + 1);
+                    let shared = -farads(a, b);
+                    if shared > least(b) {
+                        let to = node(b, at);
+                        let _ = writeln!(out, "C{own}_{} {to} {from} {shared:e}", b + 1);
                     }
                 }
             }

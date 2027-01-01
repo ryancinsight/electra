@@ -1088,8 +1088,13 @@ impl Transient {
                 0.5 * (values[half - 1] + values[half])
             }
         };
-        // The first edge can be far off, so the phase follows from all of them.
-        let mut phase = first;
+        // Any single edge can be far off, so the phase follows from all of them: from the mean
+        // direction on a circle, and then from the median.
+        let [sine, cosine] = edges.iter().fold([0., 0.], |[sine, cosine], t| {
+            let (s, c) = (std::f64::consts::TAU * ((t - first) / period).fract()).sin_cos();
+            [sine + s, cosine + c]
+        });
+        let mut phase = first + period * sine.atan2(cosine) / std::f64::consts::TAU;
         for _ in 0..2 {
             phase += median(edges.iter().map(|&t| place(t, phase).1).collect());
         }
