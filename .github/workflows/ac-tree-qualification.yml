@@ -204,6 +204,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
           mkdir "$RUNNER_TEMP/packed"
           echo "base=$base candidate=$GITHUB_SHA" | tee "$RUNNER_TEMP/packed/revisions.txt"
+          cargo test --release --locked -p electra-va-circuit
           cargo test --release --locked -p electra-circuit --lib --test packed_transient \
             --test study_causes --test k_ngspice --test tran_exact --test tran_measure \
             --test stl_monitoring -- --nocapture 2>&1 | tee "$RUNNER_TEMP/packed/tests.log"
