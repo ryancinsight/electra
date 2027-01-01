@@ -16,6 +16,7 @@ use std::ops::Div;
 mod bipolar;
 mod bipolar_hybrid;
 mod bsim3;
+mod bsimcmg;
 mod channel;
 mod charge;
 mod compact;
@@ -42,6 +43,7 @@ pub use bipolar_hybrid::{
     Ujt, build_hbt, hbt_spec,
 };
 pub use bsim3::{Bsim3, Bsim3MobMod, Bsim3Spec};
+pub use bsimcmg::{BsimCmg, BsimCmgGeomod, BsimCmgSpec};
 pub use charge::{ChargePoint, Depletion, DepletionSpec};
 pub use compact::{
     CompactAdapter, CompactCharge, CompactLoad, CompactModel, CompactModelPlugin,
