@@ -1,4 +1,4 @@
-name: Compare 220 kHz timing methods
+name: Repeat coupled pulse against prior packed and owned
 on:
   push:
     branches: [ci/electra-538-preflight]
@@ -33,25 +33,26 @@ jobs:
           build = runpy.run_path("scripts/qualify-transients.py")["build"]
           out = Path(os.environ["RUNNER_TEMP"])
           exe = [build(Path("prior").resolve(),"prior",out)[0],build(Path.cwd(),"candidate",out)[0]]
-          dump = [sp.check_output([x,"match220","dump"]) for x in exe]
-          assert dump[0] == dump[1] and len(dump[0].splitlines())==102
+          exe.append(build(Path("prior").resolve(),"baseline",out)[0])
+          dump = [sp.check_output([x,"kpulse","dump"]) for x in exe]
+          assert dump[0] == dump[1] == dump[2] and len(dump[0].splitlines())==202
           def batch(j,n):
-              return int(sp.check_output([exe[j],"match220",str(n)]).split()[0])
+              return int(sp.check_output([exe[j],"kpulse",str(n)]).split()[0])
           def summary(ratios):
               med = median(ratios)
               return dict(median=med,relative_mad=median(abs(r-med) for r in ratios)/med,
                           lo=sorted(ratios)[len(ratios)//10],hi=sorted(ratios)[-1-len(ratios)//10])
-          for j in [0,1,1,0]: batch(j,64)
-          total = {12:[],64:[]}
+          for j in [0,1,1,2]: batch(j,64)
+          total = {0:[],2:[]}
           for r in range(3):
               for i in range(32):
-                  for n in ([12,64] if (i//2+r)%2==0 else [64,12]):
-                      order = [0,1] if n==12 else [0,1,1,0]
-                      if i%2: order = [1-j for j in order]
-                      times = [batch(j,n) for j in order]
-                      sums = [sum(t for k,t in zip(order,times) if k==j) for j in (0,1)]
+                  for n in ([0,2] if (i//2+r)%2==0 else [2,0]):
+                      order = [n,1,1,n]
+                      if i%2: order = order[2:]+order[:2]
+                      times = [batch(j,64) for j in order]
+                      sums = [sum(t for k,t in zip(order,times) if k==j) for j in (n,1)]
                       total[n].append(sums[1]/sums[0])
                       print('raw',r,i,n,order,times)
-              for n in total: print('round',r,n,summary(total[n][-32:]))
-          for n in total: print('combined',n,summary(total[n]))
+              for n in total: print('round',r,n,sorted(total[n][-32:])[10],summary(total[n][-32:]))
+          for n in total: print('combined',n,sorted(total[n])[38],summary(total[n]))
           PY
