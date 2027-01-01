@@ -172,7 +172,9 @@ impl Psp103 {
             ef: cmc.ef,
             vth_est,
         };
-        if !(model.beta.is_finite()
+        if !(positive(model.phi_t)
+            && model.phi_b.is_finite()
+            && model.beta.is_finite()
             && model.beta > 0.0
             && model.g_body.is_finite()
             && model.g_body > 0.0
