@@ -18,7 +18,7 @@ Run `python3 -B scripts/verify-touchstone.py` with scikit-rf 2.3.0 and NumPy 2.6
 
 ## Dependency audit
 
-The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. CI exercises the actual graph and rejects altered ownership or missing receipts. Eight workspace packages including zero-dependency electra-va, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
+The baseline retained seven unused exceptions. The [locked audit](docs/architecture.md) now binds the two real exceptions to their parents, repositories and digests. Policy-only changes to the audit or its tests also select the package job. CI exercises the actual graph and rejects altered ownership or missing receipts. Eight workspace packages including zero-dependency electra-va, six Atlas providers, two inherited dependencies, zero third-party direct dependencies. The isolated Leto graph has 67 packages including 39 inherited versions. The strict zero gate still fails for libm and typenum under [#519](https://github.com/ryancinsight/electra/issues/519).
 
 ## Electra engineering audit · 2026-12-31
 
