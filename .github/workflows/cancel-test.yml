@@ -1,0 +1,30 @@
+name: cancel test
+on:
+  push:
+    branches: ["scratch/cancel-test"]
+permissions:
+  contents: read
+concurrency:
+  group: cancel-test
+  cancel-in-progress: true
+jobs:
+  work:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sleep 600
+  plain-gate:
+    needs: [work]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo done
+  gate:
+    name: ${{ matrix.gate }}
+    needs: [work]
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        gate: [named-gate]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo done
