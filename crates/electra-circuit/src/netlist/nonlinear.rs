@@ -2573,6 +2573,18 @@ impl NonlinearDeck {
         }
     }
 
+    /// Execute the deck's transient request with contiguous output, preserving any `.ic`.
+    pub fn transient_packed(
+        &self,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+    ) -> Result<crate::PackedTransient, NonlinearError> {
+        self.charged()?;
+        let net = self.build()?;
+        let missing = NonlinearError::Transient(crate::TranError::MissingDirective);
+        net.transient_packed_with_ic(self.tran.ok_or(missing)?, &self.ic, options, accuracy)
+    }
+
     /// Execute Shooting-Newton periodic steady-state analysis on this deck.
     pub fn shooting_pss(
         &self,

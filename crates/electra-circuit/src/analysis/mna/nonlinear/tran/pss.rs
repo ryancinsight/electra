@@ -327,6 +327,7 @@ impl Shooting<'_, '_, '_, '_> {
             if let Some(log) = &mut course.log {
                 log.push(Act::Sample { at, jump });
             }
+            Ok(())
         };
         course.follow(self.circuit, self.seconds, self.defaults, &mut take)?;
         let mut acts = course.log.take().unwrap_or_default();
@@ -365,7 +366,7 @@ impl Shooting<'_, '_, '_, '_> {
                     course.record();
                     course.tail = Some((1. - MIDDLE) * h);
                 }
-                Act::Sample { at, jump } => samples.push(course.sample(&self.probes, at, jump)),
+                Act::Sample { at, jump } => course.sample(&self.probes, at, jump, &mut samples)?,
             }
         }
         let stop = self.seconds.stop;

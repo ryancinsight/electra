@@ -27,6 +27,15 @@ impl<Q: Copy> Readings<Q> {
         Self { names, values }
     }
 
+    /// Borrow the names and values for this instant.
+    #[must_use]
+    pub fn view(&self) -> super::ReadingsView<'_, Q> {
+        super::ReadingsView {
+            names: &self.names,
+            values: &self.values,
+        }
+    }
+
     /// Number of values.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -42,9 +51,7 @@ impl<Q: Copy> Readings<Q> {
     /// Value with this name in any case of its letters.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Q> {
-        let mut names = self.names.iter();
-        let at = names.position(|n| n.eq_ignore_ascii_case(name))?;
-        self.values.get(at).copied()
+        self.view().get(name)
     }
 
     /// Names in the order of the values.
@@ -65,7 +72,7 @@ impl<Q: Copy> Readings<Q> {
 
     /// Names with their values.
     pub fn iter(&self) -> Iter<'_, Q> {
-        self.names.iter().zip(&self.values).map(pair)
+        self.view().iter()
     }
 }
 
@@ -75,7 +82,7 @@ pub type Iter<'a, Q> = std::iter::Map<
     fn((&'a Arc<str>, &'a Q)) -> (&'a str, Q),
 >;
 
-fn pair<'a, Q: Copy>((name, value): (&'a Arc<str>, &'a Q)) -> (&'a str, Q) {
+pub(super) fn pair<'a, Q: Copy>((name, value): (&'a Arc<str>, &'a Q)) -> (&'a str, Q) {
     (name, *value)
 }
 
