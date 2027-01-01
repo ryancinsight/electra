@@ -64,6 +64,10 @@ const BACK: f64 = 6.;
 const FIRST: f64 = 10.;
 /// Least step over the longest one. Times closer than that are the same.
 const LEAST: f64 = 1e-9;
+/// Conductance from which on a resistor without a tie to the reference gets a current of its own.
+const SMALL: f64 = 1e2;
+/// Conductance that ties a node to another one well enough.
+const TIE: f64 = 1e-6;
 
 impl Default for TransientAccuracy {
     /// 1e-4, 1 µV and 1 nA.
@@ -282,6 +286,82 @@ impl Store {
             .map(|link| link.henries * amperes(link.store));
         shares.sum()
     }
+}
+
+/// Give small resistances beside inductors a current of their own as an unknown.
+///
+/// The conductance of an inductor in a short step is lost in a sum with that of a small
+/// resistance. Where nothing else ties their nodes to the reference, that sum leaves no solution.
+/// An equation of its own for the resistance, `v = R i`, needs no such sum.
+///
+/// Nodes of devices keep the sums: the conductance of a charge can exceed every other one there,
+/// and such an equation does not help against that.
+pub(super) fn give_currents(open: &mut Open<'_>) {
+    let inductor = |part: &Part| matches!(part.element, Element::Inductor { .. });
+    let small = |circuit: &Circuit, part: &Part| match part.element {
+        Element::Resistor { branch } => {
+            let value = circuit.branches[branch].conductance;
+            (value.into_base() >= SMALL).then_some(branch)
+        }
+        _ => None,
+    };
+    // Most circuits need none of the memory below.
+    let mut parts = open.circuit.parts.iter();
+    if !parts.any(|part| small(&open.circuit, part).is_some())
+        || !open.circuit.parts.iter().any(inductor)
+    {
+        return;
+    }
+    let devices = open.paths().into_iter().chain(open.stores());
+    let devices: Vec<usize> = devices.flatten().collect();
+    let circuit = &mut open.circuit;
+    let mut groups = Groups::new(circuit, |element| match *element {
+        Element::Resistor { branch } => circuit.branches[branch].conductance.into_base() >= TIE,
+        Element::Controlled(law) => circuit.controlled[law].voltage_output(),
+        Element::Voltage { .. } | Element::Capacitor { .. } => true,
+        Element::Inductor { .. } | Element::Current { .. } => false,
+    });
+    for node in devices {
+        groups.join(0, node);
+    }
+    // Places of the currents that sources sense, and those of the new ones between them.
+    let (mut moved, mut own, mut next) = (Vec::new(), Vec::new(), 0);
+    for (at, part) in circuit.parts.iter().enumerate() {
+        if let Some(branch) = small(circuit, part) {
+            if groups.of(part.positive) != groups.of(0) {
+                own.push((at, branch, next));
+                next += 1;
+            }
+        } else if circuit.voltage_output(part) {
+            moved.push(next);
+            next += 1;
+        }
+    }
+    if own.is_empty() {
+        return;
+    }
+    for law in &mut circuit.controlled {
+        if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
+            *sense = moved[*sense];
+        }
+    }
+    for (at, branch, current) in own {
+        let conductance = &mut circuit.branches[branch].conductance;
+        let law = Controlled::Transresistance(current, conductance.reciprocal());
+        *conductance = ElectricConductance::default();
+        circuit.parts[at].element = Element::Controlled(circuit.controlled.len());
+        circuit.controlled.push(law);
+    }
+    circuit.constraints = crate::constraints::Constraints::General;
+}
+
+/// Whether the voltage-defined part `part` with the current `at` is a resistance from
+/// [`give_currents`], which senses itself.
+pub(super) fn has_own_current(circuit: &Circuit, part: usize, at: usize) -> bool {
+    let Element::Controlled(law) = circuit.parts[part].element else {
+        return false;
+    };
+    matches!(circuit.controlled[law], Controlled::Transresistance(sense, _) if sense == at)
 }
 
 /// Replace every capacitor and inductor by its conductance and source.
@@ -549,6 +629,9 @@ struct Integrator<'n, 'm, 'w> {
     /// Longest first step after a corner, for the same reason.
     brief: f64,
     defaults: Defaults,
+    /// What the currents of voltage sources may be off at least, each in its unit. Infinite for
+    /// the currents that [`give_currents`] adds.
+    small: Vec<f64>,
     /// Nodes at both ends of each charge.
     ends: Vec<[usize; 2]>,
     charge: Track,
@@ -626,6 +709,17 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             fine: !lost.is_empty(),
         });
         session.place(volts).ok_or(MnaError::Arithmetic)?;
+        // The current that give_currents() adds for a small resistance follows from its voltage, which
+        // would have to be far better than the accuracy asks if that current were judged too.
+        let small = session.system.sources.iter().enumerate();
+        let small = small.map(|(at, source)| {
+            let own = has_own_current(&net.circuit, source.part, at);
+            match own {
+                true => f64::INFINITY,
+                false => accuracy[2] / source.current_unit.into_base(),
+            }
+        });
+        let small = small.collect();
         let head = session.now.x.head.clone();
         let linear = stores.iter().enumerate().map(|(k, store)| {
             let [a, b] = store.nodes;
@@ -668,6 +762,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             second: [head, vec![0.; amperes.len()]],
             resolved: false,
             peaks,
+            small,
             rate,
             accuracy,
             size: longest,
@@ -949,11 +1044,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             // Not a number counts as an error without bound.
             worst = if ratio <= worst { worst } else { ratio };
         };
-        // The currents of voltage sources come after the potentials, in units of their own.
-        let units = self.session.system.sources.iter();
-        let units = units.map(|source| ampere / source.current_unit.into_base());
         let nodes = self.session.system.node_count();
-        let allowed = std::iter::repeat_n(volt, nodes).chain(units);
+        // The currents of voltage sources come after the potentials.
+        let allowed = std::iter::repeat_n(volt, nodes).chain(self.small.iter().copied());
         let head = &self.session.now.x.head;
         let peaks = self.peaks[0].iter().zip(head).map(|(p, x)| p.max(x.abs()));
         for ((change, peak), allowed) in change.iter().zip(peaks).zip(allowed).skip(1) {
@@ -3038,6 +3131,7 @@ fn run_from_open_state<S: Record>(
         comp.apply_stage(&mut open.circuit, rate0, 2, 0.0);
         nports.push(comp);
     }
+    give_currents(&mut open);
     let stores = store(&mut open.circuit, rate0)?;
     let state = [init_volts, init_amperes];
     let mut course = Integrator::new(
