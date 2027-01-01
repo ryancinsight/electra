@@ -5,8 +5,9 @@
 //! power of two. An embedded solution of lower order measures the error of each step, and
 //! a step whose error exceeds the [`TransientAccuracy`] is repeated with a smaller one.
 use super::{
-    Readings, Seconds,
+    PackedTransient, Readings, Seconds,
     drive::{Drive, Intervals, SAME},
+    packed::Record,
     scheme::{ERROR, GAMMA, NODES, STAGES, WEIGHTS},
     start,
     system::{Equations, across},
@@ -34,8 +35,8 @@ pub struct TranSample {
 /// Names of what a run reports, which its samples share.
 pub(crate) struct Probes {
     /// Whether each node and each branch is reported, and the names of those that are.
-    nodes: (Box<[bool]>, Arc<[Arc<str>]>),
-    branches: (Box<[bool]>, Arc<[Arc<str>]>),
+    pub(super) nodes: (Box<[bool]>, Arc<[Arc<str>]>),
+    pub(super) branches: (Box<[bool]>, Arc<[Arc<str>]>),
     /// Part of each branch.
     pub parts: Vec<usize>,
 }
@@ -75,6 +76,28 @@ impl Probes {
         }
     }
 
+    pub(super) fn selected_volts(
+        &self,
+        values: impl Iterator<Item = f64>,
+    ) -> impl Iterator<Item = ElectricPotential> {
+        self.nodes
+            .0
+            .iter()
+            .zip(values)
+            .filter_map(|(&keep, v)| keep.then_some(ElectricPotential::from_base(v)))
+    }
+
+    pub(super) fn selected_amperes(
+        &self,
+        values: impl Iterator<Item = f64>,
+    ) -> impl Iterator<Item = ElectricCurrent> {
+        self.branches
+            .0
+            .iter()
+            .zip(values)
+            .filter_map(|(&keep, i)| keep.then_some(ElectricCurrent::from_base(i)))
+    }
+
     /// Sample of the potentials in volt, the reference first, and the currents in ampere.
     pub fn sample(
         &self,
@@ -82,21 +105,15 @@ impl Probes {
         volts: impl Iterator<Item = f64>,
         amperes: impl Iterator<Item = f64>,
     ) -> TranSample {
-        fn named<Q: Copy>(
-            (kept, names): &(Box<[bool]>, Arc<[Arc<str>]>),
-            values: impl Iterator<Item = Q>,
-        ) -> Readings<Q> {
+        fn named<Q: Copy>(names: &Arc<[Arc<str>]>, values: impl Iterator<Item = Q>) -> Readings<Q> {
             let mut list = Vec::with_capacity(names.len());
-            let pairs = kept.iter().zip(values);
-            list.extend(pairs.filter_map(|(kept, value)| kept.then_some(value)));
+            list.extend(values);
             Readings::new(names.clone(), list.into())
         }
-        let volts = volts.map(ElectricPotential::from_base);
-        let amperes = amperes.map(ElectricCurrent::from_base);
         TranSample {
             time: Time::from_base(t),
-            volts: named(&self.nodes, volts),
-            amperes: named(&self.branches, amperes),
+            volts: named(&self.nodes.1, self.selected_volts(volts)),
+            amperes: named(&self.branches.1, self.selected_amperes(amperes)),
         }
     }
 }
@@ -110,12 +127,13 @@ pub(crate) fn steady(circuit: &Circuit, defaults: Defaults) -> Result<[Vec<f64>;
         start: 0.,
         max_step: defaults.edge,
     };
-    let mut run = Run::new(circuit, spec, TransientAccuracy::LINEAR)?;
-    let sample = run.sample(0., false)?;
-    let volts = sample.volts.values().iter().map(|v| v.into_base());
+    let run = Run::new(circuit, spec, TransientAccuracy::LINEAR)?;
+    let (volts, currents) = run.x.split_at(run.equations.nodes);
+    let volts = std::iter::once(&0.).chain(volts).copied();
+    let units = &run.equations.units[run.equations.nodes..];
     let mut amperes = vec![0.; circuit.parts.len()];
-    let parts = run.probes.parts.iter().zip(sample.amperes.values());
-    parts.for_each(|(part, i)| amperes[*part] = i.into_base());
+    let parts = run.probes.parts.iter().zip(currents.iter().zip(units));
+    parts.for_each(|(part, (i, unit))| amperes[*part] = i * unit);
     Ok([volts.collect(), amperes])
 }
 
@@ -133,9 +151,12 @@ pub struct TranStats {
     pub newton_iterations: usize,
 }
 
-/// A completed transient run.
+/// A completed transient with independently owned samples.
+pub type Transient = TransientRun<Vec<TranSample>>;
+
+/// A completed transient run with sample storage `S`. Use [`Transient`] for owned rows.
 #[derive(Debug)]
-pub struct Transient {
+pub struct TransientRun<S> {
     /// Distance of the instants that the solver always meets: the print step, or an equal
     /// part of it that does not exceed the largest step of the request.
     pub step: Time,
@@ -143,7 +164,7 @@ pub struct Transient {
     /// start, before any step of a source there. One at a later step of a source shows the
     /// circuit just after it. In a circuit with devices, what dies out within about a
     /// billionth of the longest step is partly or wholly over by then.
-    pub samples: Vec<TranSample>,
+    pub samples: S,
     /// Largest physical KCL nodal current residual across all solved instants.
     pub residual_amperes: ElectricCurrent,
     /// Largest physical branch-equation voltage residual across all solved instants.
@@ -651,7 +672,7 @@ impl<'c> Run<'c> {
     }
 
     /// Values at `t`, which the last step reached or where a source has just jumped.
-    fn sample(&mut self, t: f64, jump: bool) -> Result<TranSample, TranError> {
+    fn sample(&mut self, t: f64, jump: bool, samples: &mut impl Record) -> Result<(), TranError> {
         let mut unknowns = &self.x;
         let stores = !self.equations.stores.is_empty();
         if stores && (jump || self.equations.implied && self.taken > 0) {
@@ -662,7 +683,7 @@ impl<'c> Run<'c> {
         let currents = currents.iter().zip(&self.equations.units[volts.len()..]);
         let volts = std::iter::once(&0.).chain(volts).copied();
         let amperes = currents.map(|(i, unit)| i * unit);
-        Ok(self.probes.sample(t, volts, amperes))
+        Ok(samples.record(&self.probes, t, volts, amperes)?)
     }
 }
 
@@ -689,6 +710,26 @@ impl Circuit {
     /// Run the deck's `.tran` request with the given accuracy of each step, for the voltages
     /// of capacitors and the currents of inductors.
     pub fn transient_within(&self, accuracy: TransientAccuracy) -> Result<Transient, TranError> {
+        self.integrate_into(accuracy)
+    }
+
+    /// As [`Self::transient`], storing the reported rows in contiguous typed buffers.
+    pub fn transient_packed(&self) -> Result<PackedTransient, TranError> {
+        self.transient_packed_within(TransientAccuracy::LINEAR)
+    }
+
+    /// As [`Self::transient_within`], with borrowed output rows.
+    pub fn transient_packed_within(
+        &self,
+        accuracy: TransientAccuracy,
+    ) -> Result<PackedTransient, TranError> {
+        self.integrate_into(accuracy)
+    }
+
+    fn integrate_into<S: Record>(
+        &self,
+        accuracy: TransientAccuracy,
+    ) -> Result<TransientRun<S>, TranError> {
         let spec = self.tran.ok_or(TranError::MissingDirective)?.seconds();
         let mut run = Run::new(self, spec, accuracy)?;
         let grid = run.grid;
@@ -706,16 +747,9 @@ impl Circuit {
             return Err(MnaError::Backend("too many transient steps").into());
         }
         let count = count_f as u64;
-        let mut samples = Vec::new();
-        let expected = (spec.stop - spec.start) / spec.step + 2.;
-        if !expected.is_finite() || expected < 0. || expected > usize::MAX as f64 {
-            return Err(MnaError::Backend("too many samples for the memory").into());
-        }
-        samples
-            .try_reserve_exact(expected as usize)
-            .map_err(|_| MnaError::Backend("too many samples for the memory"))?;
+        let mut samples = S::prepare(&run.probes, spec)?;
         if spec.start == 0. {
-            samples.push(run.sample(0., false)?);
+            run.sample(0., false, &mut samples)?;
         }
         let goal = |k: u64| {
             if k < count {
@@ -745,11 +779,11 @@ impl Circuit {
                 run.jump(t, if after > t { after - t } else { grid })?;
             }
             if (k == count || k % every == 0) && goal >= spec.start - near {
-                samples.push(run.sample(goal, jump)?);
+                run.sample(goal, jump, &mut samples)?;
             }
         }
         let [amperes, volts] = run.residuals;
-        Ok(Transient {
+        Ok(TransientRun {
             step: Time::from_base(grid),
             samples,
             residual_amperes: ElectricCurrent::from_base(amperes),

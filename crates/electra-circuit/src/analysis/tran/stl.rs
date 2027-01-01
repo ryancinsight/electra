@@ -32,8 +32,10 @@
 //!    with the empty prefix (`j == i`) having infimum `+∞`. Thus `φ` must hold strictly
 //!    before the witness `t_j` where `ψ` holds, and `⊤ U_I ψ` coincides with `F_I ψ`.
 
+#[cfg(doc)]
+use super::Transient;
 use super::measure::TranSignal;
-use super::solve::Transient;
+use super::{SampleRows, TransientRun};
 use crate::{
     Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Frequency, Instant,
     Time,
@@ -1022,22 +1024,22 @@ impl StlTrace {
     ///
     /// Registers every non-ground node voltage as `"V(<node>)"` and every voltage-defined branch
     /// current as `"I(<part>)"`.
-    pub fn from_transient(transient: &Transient) -> Result<Self, StlError> {
-        let mut times = Vec::with_capacity(transient.samples.len());
-        for (idx, sample) in transient.samples.iter().enumerate() {
+    pub fn from_transient(transient: &TransientRun<impl SampleRows>) -> Result<Self, StlError> {
+        let mut times = Vec::with_capacity(transient.samples.rows().len());
+        for (idx, sample) in transient.samples.rows().enumerate() {
             let instant = Instant::new(sample.time).map_err(|_| StlError::NonFinite {
                 context: format!("STL trace timestamp at index {idx}"),
             })?;
             times.push(instant);
         }
         let mut trace = Self::new(times)?;
-        let Some(first) = transient.samples.first() else {
+        let Some(first) = transient.samples.rows().next() else {
             return Err(StlError::EmptyTrace);
         };
         for (idx, (node, _)) in first.volts.iter().enumerate() {
             let channel = format!("V({node})");
-            let mut values = Vec::with_capacity(transient.samples.len());
-            for s in &transient.samples {
+            let mut values = Vec::with_capacity(transient.samples.rows().len());
+            for s in transient.samples.rows() {
                 let val = s
                     .volts
                     .iter()
@@ -1054,8 +1056,8 @@ impl StlTrace {
         }
         for (idx, (part, _)) in first.amperes.iter().enumerate() {
             let channel = format!("I({part})");
-            let mut values = Vec::with_capacity(transient.samples.len());
-            for s in &transient.samples {
+            let mut values = Vec::with_capacity(transient.samples.rows().len());
+            for s in transient.samples.rows() {
                 let val = s
                     .amperes
                     .iter()
@@ -1138,7 +1140,7 @@ impl RobustnessReport {
     }
 }
 
-impl Transient {
+impl<S: SampleRows> TransientRun<S> {
     /// Convert this transient simulation result into a validated [`StlTrace`].
     pub fn to_stl_trace(&self) -> Result<StlTrace, StlError> {
         StlTrace::from_transient(self)

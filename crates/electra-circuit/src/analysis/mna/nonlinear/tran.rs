@@ -17,7 +17,8 @@ use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, Transient
 use crate::analysis::excitation::CurrentSum;
 use crate::analysis::mna::system::two_product;
 use crate::analysis::tran::{
-    Intervals, Probes, Seconds, TranError, TranSample, TranSpec, TranStats, Transient,
+    Intervals, Probes, Record, Seconds, TranError, TranSample, TranSpec, TranStats, Transient,
+    TransientRun,
 };
 use crate::constraints::Groups;
 use crate::device::Controlled;
@@ -1174,7 +1175,13 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
 
     /// Values of the last accepted solution, or those just after the jump at `t` that the last
     /// restart began with.
-    fn sample(&self, probes: &Probes, t: f64, jump: bool) -> TranSample {
+    fn sample(
+        &self,
+        probes: &Probes,
+        t: f64,
+        jump: bool,
+        samples: &mut impl Record,
+    ) -> Result<(), MnaError> {
         // The first step can hold an impulse, so the line goes through the other two.
         let back = jump && self.resolved;
         let line = |second: f64, last: f64| {
@@ -1184,7 +1191,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         let volts = volts.iter().zip(&self.volts[0]).map(|(a, b)| line(*a, *b));
         let parts = probes.parts.iter();
         let amperes = parts.map(|&part| line(amperes[part], self.ampere(part)));
-        probes.sample(t, volts, amperes)
+        samples.record(probes, t, volts, amperes)
     }
 
     /// Value of a signal at the start, in the middle, and at the end of the present step.
@@ -1406,7 +1413,7 @@ impl Integrator<'_, '_, '_> {
         circuit: &Circuit,
         spec: Seconds,
         defaults: Defaults,
-        take: &mut dyn FnMut(f64, bool, &mut Self),
+        take: &mut dyn FnMut(f64, bool, &mut Self) -> Result<(), NonlinearError>,
     ) -> Result<Option<f64>, NonlinearError> {
         let mut t = 0.;
         // The flows at the start are not known either.
@@ -1448,7 +1455,7 @@ impl Integrator<'_, '_, '_> {
                     }
                     // The value of a source that jumps is the one after the jump.
                     if let Some(at) = owed.take() {
-                        take(at, true, self);
+                        take(at, true, self)?;
                     }
                     event = event || self.advance(&mut t, to, jumps || target.jump && !early)?;
                     if let Some(pilot) = self.pilot.as_mut().filter(|_| event) {
@@ -1469,7 +1476,7 @@ impl Integrator<'_, '_, '_> {
             if target.output && target.jump {
                 owed = Some(target.at);
             } else if target.output {
-                take(target.at, false, self);
+                take(target.at, false, self)?;
             }
         }
         // An event of the controller at the end is still part of the run.
@@ -1735,37 +1742,37 @@ fn checked(spec: TranSpec) -> Result<Seconds, MnaError> {
 
 /// A run with the voltages of all nodes, those inside devices last, and the currents of the parts
 /// at its end.
-type Ended = (Transient, Vec<f64>, Vec<f64>);
+type Ended<S> = (TransientRun<S>, Vec<f64>, Vec<f64>);
 
 /// Integrate from the operating point with the sources at their values for time zero.
-pub(super) fn run(
+pub(super) fn run<S: Record>(
     net: &NonlinearCircuit<'_>,
     spec: TranSpec,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
-) -> Result<Transient, NonlinearError> {
+) -> Result<TransientRun<S>, NonlinearError> {
     start(net, spec, options, accuracy, None, None).map(|(run, ..)| run)
 }
 
 /// A run that reports only the signals.
-pub(super) fn run_watching(
+pub(super) fn run_watching<S: Record>(
     net: &NonlinearCircuit<'_>,
     spec: TranSpec,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
     signals: &[&TranSignal],
-) -> Result<Transient, NonlinearError> {
+) -> Result<TransientRun<S>, NonlinearError> {
     start(net, spec, options, accuracy, Some(signals), None).map(|(run, ..)| run)
 }
 
-fn start(
+fn start<S: Record>(
     net: &NonlinearCircuit<'_>,
     spec: TranSpec,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
     signals: Option<&[&TranSignal]>,
     pilot: Option<Pilot<'_>>,
-) -> Result<Ended, NonlinearError> {
+) -> Result<Ended<S>, NonlinearError> {
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
     let circuit = &net.net.circuit;
@@ -2526,7 +2533,7 @@ pub(super) fn run_controlled(
 }
 
 /// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
-pub(super) fn run_with_ic(
+pub(super) fn run_with_ic<S: Record>(
     net: &NonlinearCircuit<'_>,
     spec: TranSpec,
     ic: &InitialConditions,
@@ -2534,7 +2541,7 @@ pub(super) fn run_with_ic(
     accuracy: TransientAccuracy,
     signals: Option<&[&TranSignal]>,
     pilot: Option<Pilot<'_>>,
-) -> Result<Transient, NonlinearError> {
+) -> Result<TransientRun<S>, NonlinearError> {
     if ic.is_empty() {
         return start(net, spec, options, accuracy, signals, pilot).map(|(run, ..)| run);
     }
@@ -2990,7 +2997,7 @@ fn solve_clamped_open_state(
 
 /// Integrate an already-opened network from explicit initial node potentials and part currents.
 #[allow(clippy::too_many_arguments)]
-fn run_from_open_state(
+fn run_from_open_state<S: Record>(
     orig_circuit: &Circuit,
     mut open: super::circuit::Open<'_>,
     init_volts: &[f64],
@@ -3001,18 +3008,12 @@ fn run_from_open_state(
     accuracy: [f64; 3],
     signals: Option<&[&TranSignal]>,
     pilot: Option<Pilot<'_>>,
-) -> Result<Ended, NonlinearError> {
+) -> Result<Ended<S>, NonlinearError> {
     let defaults = Defaults {
         edge: spec.step,
         span: spec.stop,
     };
     let waves = Wave::of(orig_circuit);
-    let probes = Probes::watching(orig_circuit, signals);
-    let mut samples = Vec::new();
-    if spec.start == 0. {
-        let amperes = probes.parts.iter().map(|&part| init_amperes[part]);
-        samples.push(probes.sample(0., init_volts.iter().copied(), amperes));
-    }
     let mut longest = longest(spec);
     for line in &open.tlines {
         let td = line.spec.flight_time().into_base();
@@ -3053,17 +3054,35 @@ fn run_from_open_state(
     }
     course.pilot = pilot.map(Pilot::shorter);
 
+    let probes = Probes::watching(orig_circuit, signals);
+    // First-step factorization needs temporary space. Defer reserving the run
+    // until the first report after zero. The original state is immutable and
+    // still gives the pre-jump values, even after the integrator advances.
+    let begin = || -> Result<S, MnaError> {
+        let mut rows = S::prepare(&probes, spec)?;
+        if spec.start == 0. {
+            let currents = probes.parts.iter().map(|&part| init_amperes[part]);
+            rows.record(&probes, 0., init_volts.iter().copied(), currents)?;
+        }
+        Ok(rows)
+    };
+    let mut samples = None;
     let mut take = |at: f64, jump: bool, course: &mut Integrator| {
         if at >= spec.start - LEAST * longest {
-            samples.push(course.sample(&probes, at, jump));
+            let rows = match &mut samples {
+                Some(rows) => rows,
+                None => samples.insert(begin()?),
+            };
+            course.sample(&probes, at, jump, rows)?;
         }
+        Ok(())
     };
     let owed = course.follow(orig_circuit, spec, defaults, &mut take)?;
     let back = if let Some(at) = owed {
         course
             .restart(at, longest, true)
             .map_err(|e| NonlinearError::Instant(Time::from_base(at), Box::new(e)))?;
-        take(at, true, &mut course);
+        take(at, true, &mut course)?;
         course.resolved
     } else {
         false
@@ -3081,7 +3100,11 @@ fn run_from_open_state(
     for &part in &probes.parts {
         amperes[part] = line(course.second[1][part], course.ampere(part));
     }
-    let run = Transient {
+    let samples = match samples {
+        Some(rows) => rows,
+        None => begin()?,
+    };
+    let run = TransientRun {
         step: Time::from_base(longest),
         samples,
         residual_amperes: course.worst.0,

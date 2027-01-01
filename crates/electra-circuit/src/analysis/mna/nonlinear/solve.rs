@@ -1708,11 +1708,24 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             }
             if let Err(e) = self.solve(stage) {
                 return Err(match e {
-                    // Without controlled sources only a conductance beyond all others, as of an
-                    // ideal junction far above its forward voltage, makes the rows dependent.
-                    MnaError::RankDeficient if self.net.circuit.controlled.is_empty() => {
+                    // Without controlled sources or plugins only a conductance beyond all others,
+                    // as of an ideal junction far above its forward voltage, makes the rows
+                    // dependent. Plugins can define ideal voltage branches whose parallel loops
+                    // are genuinely singular (`RankDeficient`) unless a runaway junction fired.
+                    MnaError::RankDeficient
+                        if self.net.circuit.controlled.is_empty()
+                            && self.net.plugins.is_empty() =>
+                    {
                         self.record_runaway();
                         Stop::Lost(None)
+                    }
+                    MnaError::RankDeficient if !self.net.plugins.is_empty() => {
+                        self.record_runaway();
+                        if !self.runaway.is_empty() {
+                            Stop::Lost(None)
+                        } else {
+                            Stop::Lost(Some(MnaError::RankDeficient))
+                        }
                     }
                     other => Stop::Lost(Some(other)),
                 });
@@ -1938,7 +1951,9 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// The test costs more than a factor. The steps of a time integration start from an
     /// operating point that has passed it, and rely on the pivots from there on.
     fn unique(&self) -> Result<(), MnaError> {
-        if (!self.net.circuit.controlled.is_empty() || !self.net.behaviorals.is_empty())
+        if (!self.net.circuit.controlled.is_empty()
+            || !self.net.behaviorals.is_empty()
+            || !self.net.plugins.is_empty())
             && self.motion.is_none()
         {
             rank::independent(self.matrix.rows()?).map(drop)

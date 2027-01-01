@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Circuit adds [packed transient output](docs/packed-transients.md) with borrowed rows, contiguous typed values and shared signal names. Studies use it internally. Existing owned transient methods remain available (#512).
+
 - Transients no longer stall where only inductors and current sources meet. Each flux now keeps the part that its rounding leaves out, so the currents cancel to about 32 digits instead of 16. A run with `TransientAccuracy::LINEAR` that took over five million iterations takes 352 (#488).
 - After a corner of a source, a run also tries longer first steps if short ones have no solution, as with a resistance of some micro-ohms between inductors, and takes one that meets the accuracy. Such a resistance can still make a run with a fine accuracy slow or end it with an error (#517).
 - Shooting finds the periodic state of circuits with loops of inductors and independent voltage sources. Such a loop keeps the flux of the start, which takes the place of the equation that the period leaves open. `.ic I(L)` or `shooting_pss_with_ic` gives another flux, and a mean voltage in the loop is an error with the name of the inductor (#489).

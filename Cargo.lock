@@ -59,6 +59,7 @@ dependencies = [
  "athena-core",
  "electra-ac",
  "electra-network",
+ "electra-va",
  "eunomia",
  "horae-time",
  "tyche-core",

@@ -1,11 +1,12 @@
 //! Time a pulse on a line whose capacitors are reverse-biased diodes, which sharpen its edge.
-//! Usage: transient_profile SECTIONS [deck]. With `deck` it prints the ngspice deck.
+//! Usage: transient_profile SECTIONS [deck|packed]. With `deck` it prints the ngspice deck.
 use electra_circuit::nonlinear::NonlinearCircuit;
 use electra_circuit::semiconductor::{
     Depletion, DepletionSpec, DiodeModel, JunctionDiode, ThermodynamicTemperature,
 };
 use electra_circuit::{
-    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, parse,
+    Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    SampleRows, TransientRun, parse,
 };
 use std::{env, error::Error, fmt::Write, time::Instant};
 
@@ -16,7 +17,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         writeln!(line, "L{k} n{k} n{} 100n", k + 1)?;
     }
     writeln!(line, "R2 n{sections} 0 30")?;
-    if env::args().nth(2).is_some() {
+    let mode = env::args().nth(2);
+    if mode.is_some() && mode.as_deref() != Some("packed") {
         println!("Line of diodes\n{line}.model part D(IS=1e-14 CJO=200p VJ=0.7 M=0.5 RS=0.5)");
         (1..=sections).for_each(|k| println!("D{k} 0 n{k} part"));
         println!(
@@ -42,13 +44,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         net.diode(&format!("D{k}"), ["0", &format!("n{k}")], &part)?;
     }
     let start = Instant::now();
-    let run = net.transient(Default::default())?;
+    if mode.as_deref() == Some("packed") {
+        report(sections, start, net.transient_packed(Default::default())?)
+    } else {
+        report(sections, start, net.transient(Default::default())?)
+    }
+}
+
+fn report(
+    sections: usize,
+    start: Instant,
+    run: TransientRun<impl SampleRows>,
+) -> Result<(), Box<dyn Error>> {
     let elapsed = start.elapsed().as_secs_f64() * 1e3;
-    let last = run.samples.last().ok_or("no sample")?;
+    let last = run.samples.rows().next_back().ok_or("no sample")?;
     let (_, end) = last.volts.iter().next_back().ok_or("no node")?;
     println!(
         "{sections} sections, {} outputs, {elapsed:.1} ms, {:.9} V, {:.1e} A left over",
-        run.samples.len(),
+        run.samples.rows().len(),
         end.into_base(),
         run.residual_amperes.into_base()
     );

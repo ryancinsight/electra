@@ -1,7 +1,9 @@
 //! SPICE3 / ngspice `.raw` waveform file writer and reader (ASCII and little-endian binary).
 //!
 //! Numbers keep all their digits in both formats.
-use crate::{ElectricCurrent, ElectricPotential, OwnedAcPoint, Transient};
+#[cfg(doc)]
+use crate::Transient;
+use crate::{ElectricCurrent, ElectricPotential, OwnedAcPoint, SampleRows, TransientRun};
 use electra_ac::Complex64;
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -187,12 +189,12 @@ impl RawFile {
 
     /// Build a real `.raw` plot from a converged [`Transient`] run.
     #[must_use]
-    pub fn from_transient(title: &str, tran: &Transient) -> Self {
+    pub fn from_transient(title: &str, tran: &TransientRun<impl SampleRows>) -> Self {
         let mut variables = vec![RawVariable {
             name: "time".to_owned(),
             unit: "time".to_owned(),
         }];
-        if let Some(first) = tran.samples.first() {
+        if let Some(first) = tran.samples.rows().next() {
             for (name, _) in &first.volts {
                 if name != "0" {
                     variables.push(RawVariable {
@@ -208,8 +210,8 @@ impl RawFile {
                 });
             }
         }
-        let mut rows = Vec::with_capacity(tran.samples.len());
-        for s in &tran.samples {
+        let mut rows = Vec::with_capacity(tran.samples.rows().len());
+        for s in tran.samples.rows() {
             let mut row = Vec::with_capacity(variables.len());
             row.push(s.time.into_base());
             for (name, v) in &s.volts {
