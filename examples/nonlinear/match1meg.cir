@@ -1,0 +1,15 @@
+* 1 MHz step-up transformer driving a diode-limited piezo load
+V1 src 0 SIN(0 1 1meg)
+Rsrc src p 12.5
+Lp p 0 24u
+Ls out 0 96u
+K1 Lp Ls 0.985
+C0 out 0 470p
+Rm out m 50
+Lm m n 253.302959u
+Cm n 0 100p
+Dpos out 0 limit
+Dneg 0 out limit
+.model limit D(IS=1n N=1.5 RS=0.5)
+.tran 20n 5u
+.end
