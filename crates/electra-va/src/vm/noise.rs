@@ -107,16 +107,22 @@ impl VaInstance {
                     eval_bools[ir.values[inst.dst?.0 as usize].bank_index as usize] = true;
                 }
                 Op::NodeDiff { pos, neg } => {
-                    eval_reals[ir.values[inst.dst?.0 as usize].bank_index as usize] =
-                        volts[pos.0 as usize] - volts[neg.0 as usize];
+                    let v = volts[pos.0 as usize] - volts[neg.0 as usize];
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    eval_reals[ir.values[inst.dst?.0 as usize].bank_index as usize] = v;
                 }
                 Op::BranchFlow(br_id) => {
                     let br = &ir.branches[br_id.0 as usize];
                     let f = br.flow_node?.0 as usize;
                     let g = ir.ground_node()?.0 as usize;
                     let inv_r = branch_r_ref[br_id.0 as usize].recip();
-                    eval_reals[ir.values[inst.dst?.0 as usize].bank_index as usize] =
-                        (volts[f] - volts[g]) * inv_r;
+                    let v = (volts[f] - volts[g]) * inv_r;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    eval_reals[ir.values[inst.dst?.0 as usize].bank_index as usize] = v;
                 }
                 Op::LoadLocal(lid) => {
                     let lm = &ir.locals[lid.0 as usize];
@@ -235,6 +241,24 @@ impl VaInstance {
                 | Op::ContributeCharge { .. }
                 | Op::ContributeVoltage { .. }
                 | Op::ContributeFlux { .. } => {}
+                Op::ScaleNoise { psd, gain, divide } => {
+                    let raw = read_r(psd, &eval_reals);
+                    let factor = read_r(gain, &eval_reals);
+                    if !raw.is_finite() || raw < 0. || !factor.is_finite() {
+                        return None;
+                    }
+                    // Both factors move in the same direction. Squaring the
+                    // gain first could overflow even if the result fits.
+                    let scaled = if divide {
+                        raw / factor / factor
+                    } else {
+                        raw * factor * factor
+                    };
+                    if !scaled.is_finite() {
+                        return None;
+                    }
+                    eval_reals[ir.values[inst.dst?.0 as usize].bank_index as usize] = scaled;
+                }
                 Op::EmitWhiteNoise { noise, psd } => {
                     let idx = noise.0 as usize;
                     let raw = read_r(psd, &eval_reals);
@@ -266,7 +290,7 @@ impl VaInstance {
                     let idx = noise.0 as usize;
                     let raw = read_r(psd_1hz, &eval_reals);
                     let ef = read_r(exp, &eval_reals);
-                    if !raw.is_finite() || raw < 0. || !ef.is_finite() || (raw > 0. && ef <= 0.) {
+                    if !raw.is_finite() || raw < 0. || !ef.is_finite() || ef <= 0. {
                         return None;
                     }
                     let decl = &ir.noise_decls[idx];

@@ -148,3 +148,66 @@ fn cache_uses_exact_input_and_instance() {
         });
     }
 }
+#[test]
+fn sign_bit_changes_quadrant() {
+    let p = Plugin::new(standard(2, "atan2(V(n0,n1),-1.0)"));
+    for x in [0_f64, -0., 0.] {
+        assert_eq!(
+            p.load(&[x, 0.]).unwrap().currents[0],
+            std::f64::consts::PI.copysign(x)
+        );
+    }
+}
+#[test]
+fn invalid_noise_before_scaling() {
+    for expr in [
+        r#"V(n0,n1)*white_noise(-1.0,"w")"#,
+        r#"0.0*flicker_noise(-1.0,1.0,"f")"#,
+        r#"0.0*flicker_noise(1.0,-1.0,"f")"#,
+    ] {
+        assert!(standard(2, expr).eval_noise(&[0., 0.]).is_none(), "{expr}");
+    }
+    let m = standard(2, r#"white_noise((V(n0,n1)>0.0)?1.0:2.0,"thermal")"#);
+    assert!(m.eval_noise(&[f64::MAX, -f64::MAX]).is_none());
+}
+#[test]
+fn integrated_noise_range() {
+    let spec = NoiseSpec {
+        output_positive: "a".into(),
+        output_negative: None,
+        input_source: None,
+        temperature: T::from_base(300.),
+    };
+    let fs = [1., 2.].map(electra_ac::Frequency::from_base);
+    let white = r#"white_noise(1.0e308,"huge")"#;
+    let result = make_circuit(white)
+        .small_signal(opts())
+        .unwrap()
+        .noise_sweep(&spec, &fs)
+        .unwrap();
+    assert_eq!(result.integrated_rms.into_base(), 1e154);
+    let overflow = format!(r#"{white}+white_noise(1e308,"huge2")"#);
+    assert!(
+        make_circuit(&overflow)
+            .small_signal(opts())
+            .unwrap()
+            .noise_sweep(&spec, &fs)
+            .is_err()
+    );
+    for (expr, f, expected) in [
+        (r#"flicker_noise(1e-20,2.0,"tiny")"#, 1e-163, 1e306),
+        (r#"flicker_noise(1e308,2.0,"big")"#, 1e155, 1e-2),
+    ] {
+        let result = make_circuit(expr)
+            .small_signal(opts())
+            .unwrap()
+            .noise_sweep(&spec, &[electra_ac::Frequency::from_base(f)])
+            .unwrap();
+        let out = result.points[0].output.into_base();
+        // Two divisions, the input decimal roundings, and the final addition.
+        assert!(
+            (out / expected - 1.).abs() <= 6. * f64::EPSILON,
+            "{expr} {out}"
+        );
+    }
+}

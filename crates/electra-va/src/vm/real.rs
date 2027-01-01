@@ -47,7 +47,9 @@ pub(super) fn eval_binary_dual<const K: usize>(
             let (v, sx, sy) = slopes::positive(x.v, y.v);
             Dual {
                 v,
-                d: std::array::from_fn(|i| sx * x.d[i] + sy * y.d[i]),
+                d: std::array::from_fn(|i| {
+                    slopes::smooth_direction(x.v, y.v, sx, sy, x.d[i], y.d[i])
+                }),
             }
             .checked()
         }

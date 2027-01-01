@@ -134,3 +134,63 @@ fn small_signals_survive_scaling() {
         assert!((s.d[0] - expected).abs() <= f64::EPSILON);
     }
 }
+
+#[test]
+fn dimensionless_ratio() {
+    for a in [2f64.powi(-600), 2f64.powi(-60), 2f64.powi(600)] {
+        check("V(a,b)/(3.0*V(a,b))", a, (1. / 3., 0.));
+    }
+}
+#[test]
+fn angle_tangent() {
+    check(
+        "atan2(V(a,b),2e-308-V(a,b))",
+        1e-308,
+        (std::f64::consts::FRAC_PI_4, 1e308),
+    );
+    assert_eq!(
+        D { v: 1., d: [1e308] }
+            .checked_atan2(D { v: 1., d: [-1e308] })
+            .unwrap()
+            .d,
+        [1e308]
+    );
+}
+#[test]
+fn invalid_reductions() {
+    assert!(D::var(f64::NAN, 0).smooth_pos(0.).checked().is_none());
+    assert!(D::var(f64::NEG_INFINITY, 0).checked_exp().is_none());
+    assert!(
+        Dual::<0>::constant(f64::INFINITY)
+            .checked_atan2(Dual::ONE)
+            .is_none()
+    );
+}
+#[test]
+fn scaled_derivatives() {
+    let x = D {
+        v: 1e-310,
+        d: [1e-310],
+    };
+    assert_eq!(x.checked_log10().unwrap().d, [std::f64::consts::LOG10_E]);
+    check("pow(1e-200*V(a,b),-1.0)", 1., (1e200, -1e200));
+    check(
+        "1e200*smooth_pos(-1e200+1e200*V(a,b),1.0)",
+        0.,
+        (0.25, 0.25),
+    );
+    let x = D {
+        v: 1e-200,
+        d: [1e200],
+    };
+    // Two products from three inputs, then scaling by the exponent.
+    assert!((x.powf(3.).d[0] * 1e200 - 3.).abs() <= 3. * 3. * f64::EPSILON);
+    let tail = D {
+        v: -750.,
+        d: [1e300],
+    }
+    .exp()
+    .d[0];
+    // Reference exp(-750) * 10^300 rounded once. Two products, twice the exp error.
+    assert!((tail / 1.9016849634750065e-26 - 1.).abs() <= 5. * f64::EPSILON);
+}

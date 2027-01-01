@@ -428,18 +428,12 @@ impl SmallSignal<'_, '_> {
             let mut contributions = Vec::with_capacity(sources.len());
             for ns in &sources {
                 let dz = z[ns.a] - z[ns.b];
-                let psd = if f_hz > 0. && ns.flicker_num > 0. {
-                    let denom = if ns.flicker_exp == 1.0 {
-                        f_hz
-                    } else {
-                        f_hz.powf(ns.flicker_exp)
-                    };
-                    ns.white + ns.flicker_num / denom
-                } else {
-                    ns.white
-                };
-                let out_c = psd * (dz.re * dz.re + dz.im * dz.im);
+                let psd = ns.density(f_hz);
+                let out_c = (psd * dz.re) * dz.re + (psd * dz.im) * dz.im;
                 total += out_c;
+                if !total.is_finite() || out_c < 0. {
+                    return Err(MnaError::Arithmetic.into());
+                }
                 contributions.push((ns.label.clone(), VoltageNoisePsd::from_base(out_c)));
             }
 
@@ -466,6 +460,10 @@ impl SmallSignal<'_, '_> {
             });
         }
 
-        Ok(NoiseSummary::new(points))
+        let summary = NoiseSummary::new(points);
+        if !summary.integrated_rms.into_base().is_finite() {
+            return Err(MnaError::Arithmetic.into());
+        }
+        Ok(summary)
     }
 }

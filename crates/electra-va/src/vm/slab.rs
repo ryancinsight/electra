@@ -364,7 +364,8 @@ impl VaInstance {
                         node_q_d[g * m + c] -= d;
                     }
                 }
-                Op::EmitWhiteNoise { .. } | Op::EmitFlickerNoise { .. } => {}
+                Op::ScaleNoise { .. } | Op::EmitWhiteNoise { .. } | Op::EmitFlickerNoise { .. } => {
+                }
             }
         }
         out.is_finite().then_some(())

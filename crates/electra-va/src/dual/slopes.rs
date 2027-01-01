@@ -1,32 +1,108 @@
 //! Directional derivatives shared by fixed-width and flat-slab evaluation.
 
-/// For q=x/y, dq=(dx-q*dy)/y. Divide the terms separately only if the
-/// numerator cannot be represented, e.g. x=1e308, y=5e307, dy=1e308.
+/// Split a finite nonzero binary64 number as m * 2^e, 1 <= |m| < 2.
+/// Multiplying subnormals by 2^52 lifts even the minimum to normal range.
+fn split(mut v: f64) -> (f64, i32) {
+    let mut adjustment = 0;
+    if v.is_subnormal() {
+        v *= 4503599627370496.;
+        adjustment = 52;
+    }
+    let bits = v.to_bits();
+    let field = ((bits >> 52) & 2047) as i32;
+    (
+        f64::from_bits((bits & !(2047 << 52)) | (1023 << 52)),
+        field - 1023 - adjustment,
+    )
+}
+/// Scale a normal mantissa without forming a nonrepresentable scale factor.
+/// The intermediate stays normal whenever the final value can be represented.
+fn scale(mut v: f64, mut e: i32) -> f64 {
+    while e > 1023 {
+        v *= f64::from_bits(2046 << 52);
+        e -= 1023;
+    }
+    while e < -1022 {
+        v *= f64::MIN_POSITIVE;
+        e += 1022;
+    }
+    v * f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// Evaluate (dx*y - x*dy)/y², aligning the two products by powers of two.
+/// Correct the rounded second product with its FMA residual. In particular,
+/// proportional inputs cancel even when x/y is not representable.
 #[inline]
-pub(crate) fn quotient(q: f64, y: f64, dx: f64, dy: f64) -> f64 {
-    let top = (-q).mul_add(dy, dx);
-    if top.is_finite() {
-        top / y
+pub(crate) fn quotient(x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    if dy == 0. || x == 0. {
+        return dx / y;
+    }
+    let (a, i) = split(x);
+    let (b, j) = split(y);
+    let (d, l) = split(dy);
+    if dx == 0. {
+        return scale(-(a * d) / (b * b), i + l - 2 * j);
+    }
+    let (c, k) = split(dx);
+    let top = (j + k).max(i + l);
+    let c = scale(c, j + k - top);
+    let d = scale(d, i + l - top);
+    let prod = a * d;
+    let det = b.mul_add(c, -prod) - a.mul_add(d, -prod);
+    scale(det / (b * b), top - 2 * j)
+}
+
+/// Hold two factors of the slope until the directional seed is known.
+/// A nonrepresentable partial derivative can have a finite directional product.
+#[inline]
+pub(crate) fn power(x: f64, p: f64, v: f64) -> impl Fn(f64) -> f64 {
+    let factor = if p == 1. {
+        1.
+    } else if p == 0. || x == 0. {
+        0.
     } else {
-        dx / y - q * (dy / y)
+        let num = p * v;
+        if v.is_normal() && num.is_normal() {
+            num / x
+        } else {
+            p * x.powf(p - 1.)
+        }
+    };
+    let split = !factor.is_normal() && p != 0. && x != 0.;
+    let half = if split {
+        x.abs().powf(0.5 * (p - 1.))
+    } else {
+        1.
+    };
+    move |dx| {
+        if !split || dx == 0. {
+            if dx == 0. { 0. } else { factor * dx }
+        } else {
+            ((dx * half) * half) * p * v.signum() * x.signum()
+        }
     }
 }
 
-/// Derive x^p before rounding the primal to zero. Retain the inexpensive
-/// p*v/x path when both v and the numerator have a normal representation.
 #[inline]
-pub(crate) fn power(x: f64, p: f64, v: f64) -> f64 {
-    if p == 1. {
-        return 1.;
-    }
-    if p == 0. || x == 0. {
-        return 0.;
-    }
-    let num = p * v;
-    if v.is_normal() && num.is_normal() {
-        num / x
+pub(crate) fn exp(x: f64, v: f64) -> impl Fn(f64) -> f64 {
+    let half = if v.is_normal() {
+        None
     } else {
-        p * x.powf(p - 1.)
+        Some((x * 0.5).exp())
+    };
+    move |dx| match half {
+        Some(h) => (dx * h) * h,
+        None => dx * v,
+    }
+}
+
+#[inline]
+pub(crate) fn log10(x: f64, dx: f64) -> f64 {
+    let q = dx / x;
+    if q.is_finite() {
+        q * std::f64::consts::LOG10_E
+    } else {
+        (dx * std::f64::consts::LOG10_E) / x
     }
 }
 
@@ -41,9 +117,14 @@ pub(crate) fn angle(y: f64, x: f64) -> impl Fn(f64, f64) -> f64 {
     move |dy, dx| {
         let cross = v * dy - u * dx;
         if cross.is_finite() {
-            (cross / scale) / norm
+            let reduced = cross / scale;
+            if reduced.is_finite() {
+                reduced / norm
+            } else {
+                (cross / norm) / scale
+            }
         } else {
-            (v * (dy / scale) - u * (dx / scale)) / norm
+            ((v * dy) / norm - (u * dx) / norm) / scale
         }
     }
 }
@@ -53,6 +134,9 @@ pub(crate) fn angle(y: f64, x: f64) -> impl Fn(f64, f64) -> f64 {
 /// so neither the sum nor r has to fit before the factor of one half.
 #[inline]
 pub(crate) fn positive(x: f64, eps: f64) -> (f64, f64, f64) {
+    if !x.is_finite() || !eps.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     let scale = x.abs().max(eps.abs());
     if scale == 0. {
         return (0., 0., 0.);
@@ -75,4 +159,16 @@ pub(crate) fn positive(x: f64, eps: f64) -> (f64, f64, f64) {
 pub(crate) fn sech(x: f64) -> f64 {
     let e = (-x.abs()).exp();
     (2. * e) / (1. + e * e)
+}
+
+/// For x<0 the x partial is (eps/r) * (eps/(2*(r-x))).
+/// Multiply the direction first if this product is already subnormal.
+pub(crate) fn smooth_direction(x: f64, eps: f64, sx: f64, sy: f64, dx: f64, de: f64) -> f64 {
+    if x < 0. && !sx.is_normal() && eps != 0. {
+        let scale = x.abs().max(eps.abs());
+        let (u, w) = (x / scale, eps / scale);
+        let h = u.hypot(w);
+        return ((dx * (w / h)) * 0.5) * (w / (h - u)) + sy * de;
+    }
+    sx * dx + sy * de
 }

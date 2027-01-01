@@ -30,7 +30,7 @@ impl<const K: usize> Dual<K> {
         let e = self.v.exp();
         Self {
             v: e,
-            d: self.d.map(|x| x * e),
+            d: self.d.map(slopes::exp(self.v, e)),
         }
     }
 
@@ -38,7 +38,7 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn checked_exp(self) -> Option<Self> {
-        self.exp().checked()
+        self.is_finite().then(|| self.exp())?.checked()
     }
 
     /// `exp(self) - 1` with full precision near `self.v = 0`.
@@ -48,7 +48,7 @@ impl<const K: usize> Dual<K> {
         let e = self.v.exp();
         Self {
             v: self.v.exp_m1(),
-            d: self.d.map(|x| x * e),
+            d: self.d.map(slopes::exp(self.v, e)),
         }
     }
 
@@ -56,7 +56,7 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn checked_expm1(self) -> Option<Self> {
-        self.expm1().checked()
+        self.is_finite().then(|| self.expm1())?.checked()
     }
 
     /// Overflow-safe `exp(self)` clamped linearly above `max_arg` (`C^1` continuous).
@@ -127,10 +127,9 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn log10(self) -> Self {
-        let factor = std::f64::consts::LOG10_E / self.v;
         Self {
             v: self.v.log10(),
-            d: self.d.map(|x| x * factor),
+            d: self.d.map(|a| slopes::log10(self.v, a)),
         }
     }
 
@@ -155,10 +154,9 @@ impl<const K: usize> Dual<K> {
             return self;
         }
         let v = self.v.powf(p);
-        let factor = slopes::power(self.v, p, v);
         Self {
             v,
-            d: self.d.map(|x| x * factor),
+            d: self.d.map(slopes::power(self.v, p, v)),
         }
     }
 
@@ -196,7 +194,7 @@ impl<const K: usize> Dual<K> {
         let db_coeff = v * ln_a;
         Self {
             v,
-            d: std::array::from_fn(|i| da_coeff * self.d[i] + db_coeff * rhs.d[i]),
+            d: std::array::from_fn(|i| da_coeff(self.d[i]) + db_coeff * rhs.d[i]),
         }
     }
 
@@ -250,10 +248,12 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn smooth_pos(self, eps: f64) -> Self {
-        let (v, slope, _) = slopes::positive(self.v, eps);
+        let (v, slope, sy) = slopes::positive(self.v, eps);
         Self {
             v,
-            d: self.d.map(|x| x * slope),
+            d: self
+                .d
+                .map(|a| slopes::smooth_direction(self.v, eps, slope, sy, a, 0.)),
         }
     }
 
@@ -375,7 +375,7 @@ impl<const K: usize> Dual<K> {
     #[inline]
     #[must_use]
     pub fn checked_atan2(self, x: Self) -> Option<Self> {
-        if self.v == 0.0 && x.v == 0.0 {
+        if !self.is_finite() || !x.is_finite() || (self.v == 0.0 && x.v == 0.0) {
             return None;
         }
         self.atan2(x).checked()

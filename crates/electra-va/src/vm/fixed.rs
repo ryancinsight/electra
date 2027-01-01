@@ -316,7 +316,8 @@ impl VaInstance {
                     node_q[f] = (node_q[f] + val).checked()?;
                     node_q[g] = (node_q[g] - val).checked()?;
                 }
-                Op::EmitWhiteNoise { .. } | Op::EmitFlickerNoise { .. } => {}
+                Op::ScaleNoise { .. } | Op::EmitWhiteNoise { .. } | Op::EmitFlickerNoise { .. } => {
+                }
             }
         }
 

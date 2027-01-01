@@ -29,11 +29,11 @@ pub(super) fn eval_unary_slab(
                 0.5 / v
             }
         }
-        UnaryRealOp::Exp => v,
-        UnaryRealOp::Expm1 => x.exp(),
+        UnaryRealOp::Exp => return map_direction(v, dx, out_d, slopes::exp(x, v)),
+        UnaryRealOp::Expm1 => return map_direction(v, dx, out_d, slopes::exp(x, x.exp())),
         UnaryRealOp::Limexp => {
             if x <= DEFAULT_LIMEXP_THRESHOLD {
-                x.exp()
+                return map_direction(v, dx, out_d, slopes::exp(x, v));
             } else {
                 DEFAULT_LIMEXP_THRESHOLD.exp()
             }
@@ -42,7 +42,7 @@ pub(super) fn eval_unary_slab(
             return map_direction(v, dx, out_d, |a| a / x);
         }
         UnaryRealOp::Ln1p => (1.0 + x).recip(),
-        UnaryRealOp::Log10 => std::f64::consts::LOG10_E / x,
+        UnaryRealOp::Log10 => return map_direction(v, dx, out_d, |a| slopes::log10(x, a)),
         UnaryRealOp::Sin => x.cos(),
         UnaryRealOp::Cos => -x.sin(),
         UnaryRealOp::Tan => 1.0 + v * v,
@@ -146,7 +146,7 @@ pub(super) fn eval_binary_slab(
         }
         BinaryRealOp::Div => {
             for ((o, &a), &b) in out_d.iter_mut().zip(dx).zip(dy) {
-                let d = slopes::quotient(v, y, a, b);
+                let d = slopes::quotient(x, y, a, b);
                 if !d.is_finite() {
                     return None;
                 }
@@ -165,11 +165,8 @@ pub(super) fn eval_binary_slab(
                         return None;
                     }
                     let factor = slopes::power(x, y, v);
-                    if !factor.is_finite() {
-                        return None;
-                    }
                     for (o, &a) in out_d.iter_mut().zip(dx) {
-                        let d = a * factor;
+                        let d = factor(a);
                         if !d.is_finite() {
                             return None;
                         }
@@ -182,11 +179,11 @@ pub(super) fn eval_binary_slab(
                 }
                 let da = slopes::power(x, y, v);
                 let db = v * x.ln();
-                if !da.is_finite() || !db.is_finite() {
+                if !db.is_finite() {
                     return None;
                 }
                 for ((o, &a), &b) in out_d.iter_mut().zip(dx).zip(dy) {
-                    let d = da * a + db * b;
+                    let d = da(a) + db * b;
                     if !d.is_finite() {
                         return None;
                     }
@@ -239,7 +236,7 @@ pub(super) fn eval_binary_slab(
         BinaryRealOp::SmoothPos => {
             let (_, sx, sy) = slopes::positive(x, y);
             for ((o, &a), &b) in out_d.iter_mut().zip(dx).zip(dy) {
-                *o = sx * a + sy * b;
+                *o = slopes::smooth_direction(x, y, sx, sy, a, b);
                 if !o.is_finite() {
                     return None;
                 }

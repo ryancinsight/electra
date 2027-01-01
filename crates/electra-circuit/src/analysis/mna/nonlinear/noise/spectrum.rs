@@ -105,12 +105,21 @@ impl NoiseSummary {
     pub(crate) fn new(points: Vec<NoisePoint>) -> Self {
         let mut order: Vec<&NoisePoint> = points.iter().collect();
         order.sort_by(|a, b| a.frequency.into_base().total_cmp(&b.frequency.into_base()));
-        let square = order.windows(2).fold(0., |sum, pair| {
+        // Fold root areas with hypot. The integral of squared voltage can
+        // exceed binary64 even when the final RMS voltage is representable.
+        let rms = order.windows(2).fold(0_f64, |sum, pair| {
             let width = pair[1].frequency.into_base() - pair[0].frequency.into_base();
-            sum + 0.5 * width * (pair[0].output + pair[1].output).into_base()
+            let a = pair[0].output.into_base();
+            let b = pair[1].output.into_base();
+            let hi = a.max(b);
+            if hi == 0. || width == 0. {
+                return sum;
+            }
+            let mean_scale = (0.5 * (1. + a.min(b) / hi)).sqrt();
+            sum.hypot((hi.sqrt() * mean_scale) * width.sqrt())
         });
         Self {
-            integrated_rms: ElectricPotential::from_base(square.sqrt()),
+            integrated_rms: ElectricPotential::from_base(rms),
             points,
         }
     }
@@ -125,4 +134,30 @@ pub struct FlickerNoise {
     pub kf: f64,
     /// Flicker noise current exponent `AF` (default `1.0`).
     pub af: f64,
+}
+
+impl super::NoiseSource {
+    pub(super) fn density(&self, frequency: f64) -> f64 {
+        if frequency == 0. || self.flicker_num == 0. {
+            return self.white;
+        }
+        let p = self.flicker_exp;
+        let n = self.flicker_num;
+        // The monotone two-division form also handles f² outside the
+        // representable range. Split other exponents on exceptional scales.
+        self.white
+            + if p == 1. {
+                n / frequency
+            } else if p == 2. {
+                n / frequency / frequency
+            } else {
+                let denom = frequency.powf(p);
+                if denom.is_normal() {
+                    n / denom
+                } else {
+                    let half = frequency.powf(p / 2.);
+                    n / half / half
+                }
+            }
+    }
 }

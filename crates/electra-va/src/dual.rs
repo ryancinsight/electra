@@ -151,7 +151,7 @@ impl<const K: usize> Dual<K> {
         let v = self.v / rhs.v;
         Self {
             v,
-            d: std::array::from_fn(|i| slopes::quotient(v, rhs.v, self.d[i], rhs.d[i])),
+            d: std::array::from_fn(|i| slopes::quotient(self.v, rhs.v, self.d[i], rhs.d[i])),
         }
     }
 

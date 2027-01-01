@@ -2151,31 +2151,12 @@ impl<'a> Lowerer<'a> {
                     )
                 };
 
-                // Scale noise PSD by factor^2 when multiplying noise by a scalar.
-                let mut noise = Vec::new();
-                if !la.noise.is_empty() {
-                    let scale_sq = self.emit_val(
-                        ValueType::Real,
-                        self.val_bias(rr),
-                        Op::BinaryReal(BinaryRealOp::Mul, rr, rr),
-                        span,
-                        None,
-                    );
-                    for n in la.noise {
-                        noise.push(self.scale_noise(n, scale_sq, span));
-                    }
+                let mut noise = Vec::with_capacity(la.noise.len() + ra.noise.len());
+                for n in la.noise {
+                    noise.push(self.scale_noise(n, rr, false, span));
                 }
-                if !ra.noise.is_empty() {
-                    let scale_sq = self.emit_val(
-                        ValueType::Real,
-                        self.val_bias(lr),
-                        Op::BinaryReal(BinaryRealOp::Mul, lr, lr),
-                        span,
-                        None,
-                    );
-                    for n in ra.noise {
-                        noise.push(self.scale_noise(n, scale_sq, span));
-                    }
+                for n in ra.noise {
+                    noise.push(self.scale_noise(n, lr, false, span));
                 }
                 Ok(AffineVal { val: s, ddt, noise })
             }
@@ -2236,27 +2217,11 @@ impl<'a> Lowerer<'a> {
                         dep,
                     )
                 };
-                let mut noise = Vec::new();
-                if !la.noise.is_empty() {
-                    let one = self.const_real(1.0, span);
-                    let denom_sq = self.emit_val(
-                        ValueType::Real,
-                        self.val_bias(rr),
-                        Op::BinaryReal(BinaryRealOp::Mul, rr, rr),
-                        span,
-                        None,
-                    );
-                    let inv_sq = self.emit_val(
-                        ValueType::Real,
-                        self.val_bias(denom_sq),
-                        Op::BinaryReal(BinaryRealOp::Div, one, denom_sq),
-                        span,
-                        None,
-                    );
-                    for n in la.noise {
-                        noise.push(self.scale_noise(n, inv_sq, span));
-                    }
-                }
+                let noise = la
+                    .noise
+                    .into_iter()
+                    .map(|n| self.scale_noise(n, rr, true, span))
+                    .collect();
                 Ok(AffineVal { val: s, ddt, noise })
             }
             BinaryOp::Pow => {
@@ -2321,39 +2286,30 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn scale_noise(&mut self, n: PendingNoise, scale_sq: ValueId, span: Span) -> PendingNoise {
-        let kind = match n.kind {
-            PendingNoiseKind::White { psd } => {
-                let bias = self.combine_bias(psd, scale_sq);
-                let scaled = self.emit_val(
-                    ValueType::Real,
-                    bias,
-                    Op::BinaryReal(BinaryRealOp::Mul, psd, scale_sq),
-                    span,
-                    None,
-                );
-                PendingNoiseKind::White { psd: scaled }
-            }
-            PendingNoiseKind::Flicker { psd_1hz, exp } => {
-                let bias = self.combine_bias(psd_1hz, scale_sq);
-                let scaled = self.emit_val(
-                    ValueType::Real,
-                    bias,
-                    Op::BinaryReal(BinaryRealOp::Mul, psd_1hz, scale_sq),
-                    span,
-                    None,
-                );
-                PendingNoiseKind::Flicker {
-                    psd_1hz: scaled,
-                    exp,
-                }
-            }
+    fn scale_noise(
+        &mut self,
+        n: PendingNoise,
+        gain: ValueId,
+        divide: bool,
+        span: Span,
+    ) -> PendingNoise {
+        let mut scale = |psd| {
+            self.emit_val(
+                ValueType::Real,
+                BiasClass::Bias,
+                Op::ScaleNoise { psd, gain, divide },
+                span,
+                None,
+            )
         };
-        PendingNoise {
-            kind,
-            label: n.label,
-            span: n.span,
-        }
+        let kind = match n.kind {
+            PendingNoiseKind::White { psd } => PendingNoiseKind::White { psd: scale(psd) },
+            PendingNoiseKind::Flicker { psd_1hz, exp } => PendingNoiseKind::Flicker {
+                psd_1hz: scale(psd_1hz),
+                exp,
+            },
+        };
+        PendingNoise { kind, ..n }
     }
 
     fn emit_cmp(&mut self, op: CmpOp, lhs: ValueId, rhs: ValueId, span: Span) -> Result<ValueId> {
