@@ -595,7 +595,7 @@ impl RationalFilter {
 /// Turn of a wave within a longest step that counts as a corner, over the allowed error.
 const TURN: f64 = 100.;
 /// Corners on their way for each longest step of the delay from which on only larger ones count.
-const CORNERS: f64 = 32.;
+const CORNERS: f64 = 4.;
 
 /// Waves at the end of an accepted step.
 #[derive(Clone, Copy, Debug)]
