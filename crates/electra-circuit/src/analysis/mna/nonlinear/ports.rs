@@ -108,6 +108,23 @@ impl Ports {
 
     /// What lines and n-ports reflect and pass on at a frequency, which may be negative.
     pub fn scattering(&self, frequency: Frequency) -> Result<Scattered, NonlinearError> {
+        let size = Frequency::from_base(frequency.into_base().abs());
+        self.scattered(frequency, |ports| ports.spec.s_at(size))
+    }
+
+    /// The same for direct currents, where an n-port may have a value apart from its table.
+    pub fn steady(&self) -> Result<Scattered, NonlinearError> {
+        self.scattered(Frequency::from_base(0.), |ports| {
+            let values = ports.spec.dc_s_matrix()?.into_iter();
+            Ok(values.map(|value| Complex64::new(value, 0.)).collect())
+        })
+    }
+
+    fn scattered(
+        &self,
+        frequency: Frequency,
+        of: impl Fn(&PlacedPorts) -> Result<Vec<Complex64>, NonlinearError>,
+    ) -> Result<Scattered, NonlinearError> {
         let angular = AngularFrequency::from_frequency(frequency).into_base();
         if !angular.is_finite() {
             return Err(MnaError::InvalidOptions.into());
@@ -123,30 +140,12 @@ impl Ports {
             })
         });
         let ports = self.ports.iter().map(|ports| {
-            let mut values = ports.spec.s_at(size).map_err(|error| ports.named(error))?;
+            let mut values = of(ports).map_err(|error| ports.named(error))?;
             values.iter_mut().for_each(|value| *value = side(*value));
             Ok(values)
         });
         Ok(Scattered {
             angular,
-            lines: lines.collect::<Result<_, NonlinearError>>()?,
-            ports: ports.collect::<Result<_, NonlinearError>>()?,
-        })
-    }
-
-    /// The same for direct currents, where an n-port may have a value apart from its table.
-    pub fn steady(&self) -> Result<Scattered, NonlinearError> {
-        let lines = self.lines.iter().map(|line| {
-            let port = line.spec.ac_two_port(Frequency::from_base(0.));
-            port.ok_or_else(|| MnaError::Arithmetic.into())
-        });
-        let ports = self.ports.iter().map(|ports| {
-            let values = ports.spec.dc_s_matrix();
-            let values = values.map_err(|error| ports.named(error))?;
-            Ok(values.into_iter().map(|v| Complex64::new(v, 0.)).collect())
-        });
-        Ok(Scattered {
-            angular: 0.,
             lines: lines.collect::<Result<_, NonlinearError>>()?,
             ports: ports.collect::<Result<_, NonlinearError>>()?,
         })

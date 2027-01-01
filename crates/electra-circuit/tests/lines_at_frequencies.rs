@@ -1,4 +1,5 @@
-//! Lines and measured n-ports in noise, transfer function, sensitivity and distortion analyses.
+//! Lines and measured n-ports in noise, harmonic balance, transfer function, sensitivity and
+//! distortion analyses.
 use aequitas::systems::si::constants::BOLTZMANN_CONSTANT;
 use aequitas::systems::si::quantities::Angle;
 use electra_ac::touchstone::Touchstone2P;

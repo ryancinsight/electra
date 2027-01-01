@@ -2,7 +2,6 @@
 use super::ac::position;
 use super::device::Model;
 use super::ports::{PlacedLine, Scattered};
-use super::tline::TransmissionLine;
 use super::{MnaError, NonlinearError, SmallSignal};
 use crate::semiconductor::ThermodynamicTemperature;
 use crate::{ElectricPotential, Element};
@@ -29,6 +28,19 @@ struct NoiseSource {
     flicker_exp: f64,
 }
 
+/// What the waves of a part with the scattering matrix `value` lose on their way through it, by
+/// their gains to the output: `g (1 - S Sᴴ) gᴴ`.
+fn lost(gains: &[Complex64], rows: &[usize], value: impl Fn(usize, usize) -> Complex64) -> f64 {
+    let mut left = 0.;
+    for (column, &row) in rows.iter().enumerate() {
+        let waves = rows.iter().enumerate();
+        let sent = waves.map(|(k, &row)| gains[row] * value(k, column));
+        left += gains[row].norm_sqr() - sent.sum::<Complex64>().norm_sqr();
+    }
+    // Rounding or a tolerated gain of measured values can leave less than nothing.
+    left.max(0.)
+}
+
 impl SmallSignal<'_, '_> {
     /// Names of the lines and n-ports with losses, and what the thermal noise of each makes of
     /// the output, over `4 k T`. `gains` has the effect of each equation on the output.
@@ -41,33 +53,25 @@ impl SmallSignal<'_, '_> {
         at: &'s Scattered,
         gains: &'s [Complex64],
     ) -> impl Iterator<Item = (&'s str, f64)> {
-        let share = |rows: &[usize], value: &dyn Fn(usize, usize) -> Complex64| {
-            let mut left = 0.;
-            for (column, &row) in rows.iter().enumerate() {
-                let waves = rows.iter().enumerate();
-                let sent = waves.map(|(k, &row)| gains[row] * value(k, column));
-                left += gains[row].norm_sqr() - sent.sum::<Complex64>().norm_sqr();
-            }
-            // Rounding or a tolerated gain of measured values can leave less than nothing.
-            left.max(0.)
+        let lossy = |line: &PlacedLine| {
+            let (ohms, siemens) = line.spec.dc_totals();
+            ohms.into_base() > 0. || siemens.into_base() > 0.
         };
-        let lossy = |line: &&PlacedLine| matches!(line.spec, TransmissionLine::Lossy(_));
         let lines = self.ports.lines.iter().zip(&at.lines);
-        let lines = lines
-            .filter(move |(line, _)| lossy(line))
-            .map(move |(line, port)| {
-                let value = |a: usize, b: usize| match a == b {
-                    true => port.reflection,
-                    false => port.transmission,
-                };
-                let z = line.spec.reference_impedance().into_base();
-                (line.name.as_str(), z * share(&line.branches, &value))
-            });
+        let lines = lines.filter(move |(line, _)| lossy(line));
+        let lines = lines.map(move |(line, port)| {
+            let value = |a: usize, b: usize| match a == b {
+                true => port.reflection,
+                false => port.transmission,
+            };
+            let z = line.spec.reference_impedance().into_base();
+            (line.name.as_str(), z * lost(gains, &line.branches, value))
+        });
         let ports = self.ports.ports.iter().zip(&at.ports);
         lines.chain(ports.map(move |(ports, values)| {
             let count = ports.branches.len();
             let value = |a: usize, b: usize| values[a * count + b];
-            (ports.name.as_str(), share(&ports.branches, &value))
+            (ports.name.as_str(), lost(gains, &ports.branches, value))
         }))
     }
 
