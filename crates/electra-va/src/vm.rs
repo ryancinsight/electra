@@ -290,7 +290,13 @@ impl VaCompiledModule {
             let arg1 = hook
                 .arg1_init
                 .map(|vid| init_state.reals[ir.values[vid.0 as usize].bank_index as usize])
-                .filter(|v| v.is_finite() && *v > 0.0)
+                .filter(|v| {
+                    v.is_finite()
+                        && match hook.kind {
+                            LimitKind::PnjLim => *v > 0.0,
+                            LimitKind::FetLim | LimitKind::LimVds => true,
+                        }
+                })
                 .unwrap_or(hook.arg1_fallback);
             let arg2 = hook
                 .arg2_init
@@ -661,25 +667,8 @@ impl VaInstance {
             &self.param_given,
         )
         .ok()?;
-        let mut r_refs = Vec::with_capacity(self.ir.branches.len());
-        for br in &self.ir.branches {
-            let r = match br.r_ref_init {
-                Some(vid) => {
-                    let v = init.reals[self.ir.values[vid.0 as usize].bank_index as usize];
-                    if v.is_finite() && v > 0.0 {
-                        v
-                    } else {
-                        DEFAULT_FLOW_R_REF
-                    }
-                }
-                None => br.r_ref,
-            };
-            r_refs.push(if r.is_finite() && r > 0.0 {
-                r
-            } else {
-                DEFAULT_FLOW_R_REF
-            });
-        }
+        // Reuse `self.branch_r_ref` so flow-node scaling (`u_f = r_ref * I_br` and `S_V / r_ref^2`)
+        // stays consistent with the DC operating point `volts` and MNA Jacobian.
         self.eval_noise_with_init(
             volts,
             temperature_k,
@@ -689,7 +678,7 @@ impl VaInstance {
             &init.local_reals,
             &init.local_ints,
             &init.local_bools,
-            &r_refs,
+            &self.branch_r_ref,
         )
     }
 
@@ -711,7 +700,7 @@ impl VaInstance {
                 LimitKind::FetLim => fetlim(v_new, v_old, h.arg1),
                 LimitKind::LimVds => limvds(v_new, v_old),
             };
-            if v_lim != v_new {
+            if v_lim.is_finite() && v_lim != v_new {
                 if h.pos != ref_node {
                     out[h.pos] = out[h.neg] + v_lim;
                 } else if h.neg != ref_node {
@@ -1769,7 +1758,23 @@ fn eval_binary_dual<const K: usize>(op: BinaryRealOp, x: Dual<K>, y: Dual<K>) ->
             if y.d.iter().all(|&d| d == 0.0) {
                 x.smooth_pos(y.v).checked()
             } else {
-                (x + x.checked_hypot(y)?).scale(0.5).checked()
+                let r = x.v.hypot(y.v);
+                if r == 0.0 {
+                    Some(Dual::<K>::ZERO)
+                } else {
+                    let (v, sx) = if x.v >= 0.0 {
+                        (0.5 * (x.v + r), 0.5 * (1.0 + x.v / r))
+                    } else {
+                        let v = 0.5 * (y.v / (r - x.v)) * y.v;
+                        (v, v / r)
+                    };
+                    let sy = 0.5 * (y.v / r);
+                    Dual {
+                        v,
+                        d: std::array::from_fn(|i| sx * x.d[i] + sy * y.d[i]),
+                    }
+                    .checked()
+                }
             }
         }
     }
@@ -2036,19 +2041,25 @@ fn eval_binary_slab(
         BinaryRealOp::Pow => {
             let y_is_const = dy.iter().all(|&d| d == 0.0);
             if y_is_const {
-                if x == 0.0 && y < 1.0 && y != 0.0 && dx.iter().any(|&d| d != 0.0) {
-                    return None;
-                }
-                let factor = if x == 0.0 { 0.0 } else { y * v / x };
-                if !factor.is_finite() {
-                    return None;
-                }
-                for (o, &a) in out_d.iter_mut().zip(dx) {
-                    let d = a * factor;
-                    if !d.is_finite() {
+                if y == 0.0 {
+                    out_d.fill(0.0);
+                } else if y == 1.0 {
+                    out_d.copy_from_slice(dx);
+                } else {
+                    if x == 0.0 && y < 1.0 && dx.iter().any(|&d| d != 0.0) {
                         return None;
                     }
-                    *o = d;
+                    let factor = if x == 0.0 { 0.0 } else { y * v / x };
+                    if !factor.is_finite() {
+                        return None;
+                    }
+                    for (o, &a) in out_d.iter_mut().zip(dx) {
+                        let d = a * factor;
+                        if !d.is_finite() {
+                            return None;
+                        }
+                        *o = d;
+                    }
                 }
             } else {
                 if x <= 0.0 {
@@ -2187,7 +2198,7 @@ fn eval_cmp_i64(op: CmpOp, x: i64, y: i64) -> bool {
 }
 
 fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
-    if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
+    if vt > 0.0 && vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
         if vold > 0.0 {
             let arg = 1.0 + (vnew - vold) / vt;
             if arg > 0.0 {
@@ -2195,8 +2206,10 @@ fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> f64 {
             } else {
                 vcrit
             }
-        } else {
+        } else if vnew > 0.0 {
             vt * (vnew / vt).ln()
+        } else {
+            vnew
         }
     } else {
         vnew
