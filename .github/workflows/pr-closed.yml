@@ -1,0 +1,22 @@
+name: Closed pull request
+
+# Stops the checks of a pull request that is closed or merged. This run enters the concurrency group
+# of pr-gate.yml, which cancels the one in there. It has no job to do, so it needs no runner.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  stop-checks:
+    # Never true here. The lint does not take a plain `false`.
+    if: ${{ github.event.action != 'closed' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: "true"

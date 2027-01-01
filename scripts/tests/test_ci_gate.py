@@ -967,14 +967,31 @@ class WorkflowWiringTests(unittest.TestCase):
                 self.assertNotIn("\n  pull_request:", text)
                 self.assertNotIn("github.event.pull_request.head.sha", text)
 
-        # Every workflow in .github/workflows/ (*.yml and *.yaml) other than pr-gate.yml must not
+        # A cancelled run must end at once, and its gate must not be skipped, which would count as
+        # passed. `!cancelled()` gives both; no other condition does.
+        gate_job = pr_gate.split("\n  pr-gate:\n", 1)[1]
+        self.assertIn("\n    if: ${{ !cancelled() }}\n", "\n" + gate_job)
+        self.assertNotIn("always()", "\n".join(l for l in gate_job.splitlines() if not l.lstrip().startswith("#")))
+        self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", pr_gate)
+        self.assertIn("&& github.event.pull_request.number || github.sha }}\n", pr_gate)
+
+        # The run for a closed pull request only cancels: no job runs and no check of the ruleset
+        # has the name of its job.
+        closed = (workflows / "pr-closed.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  pull_request:\n    types: [closed]\n", closed)
+        self.assertIn("\npermissions: {}\n", closed)
+        self.assertIn("  group: pr-gate-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", closed)
+        self.assertEqual(self._parse_pr_gate_jobs_and_needs(closed)[0], {"stop-checks"})
+        self.assertIn("\n    if: ${{ github.event.action != 'closed' }}\n", closed)
+
+        # Every workflow in .github/workflows/ (*.yml and *.yaml) other than these two must not
         # subscribe to pull_request or merge_group or reference stale github.event.pull_request.head.sha.
         workflow_paths = sorted(
             path for pattern in ("*.yml", "*.yaml") for path in workflows.glob(pattern)
         )
         self.assertTrue(workflow_paths)
         for workflow_path in workflow_paths:
-            if workflow_path.name == "pr-gate.yml":
+            if workflow_path.name in {"pr-gate.yml", "pr-closed.yml"}:
                 continue
             text = workflow_path.read_text(encoding="utf-8")
             with self.subTest(all_workflows=workflow_path.name):
