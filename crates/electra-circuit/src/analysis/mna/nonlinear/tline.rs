@@ -592,6 +592,11 @@ impl RationalFilter {
     }
 }
 
+/// Turn of a wave within a longest step that counts as a corner, over the allowed error.
+const TURN: f64 = 100.;
+/// Corners on their way for each longest step of the delay from which on only larger ones count.
+const CORNERS: f64 = 32.;
+
 /// Waves at the end of an accepted step.
 #[derive(Clone, Copy, Debug)]
 struct Past {
@@ -651,14 +656,14 @@ impl WaveHistory {
     }
 
     /// Take the three short steps of length `h` that came after a corner at `t` as what they
-    /// are. Returns whether the waves jump or only turn there, if they do so by more than `allowed`
-    /// within the time `reach`.
-    fn corner(&mut self, t: f64, h: f64, allowed: f64, reach: f64) -> Option<bool> {
+    /// are. Returns whether the waves jump or only turn there, if they do so by more than what is
+    /// allowed for each, a turn within the time `reach`.
+    fn corner(&mut self, t: f64, h: f64, allowed: [f64; 2], reach: f64) -> Option<bool> {
         let [.., before, _, second, last] = self.samples[..] else {
             return None;
         };
         let back = [0, 1].map(|k| (second.waves[k] - last.waves[k]).mul_add(3., last.waves[k]));
-        let far = |k: usize| (back[k] - before.waves[k]).abs() > allowed;
+        let far = |k: usize| (back[k] - before.waves[k]).abs() > allowed[0];
         let jump = far(0) || far(1);
         // Slope at the end of the step that led here.
         let count = self.samples.len();
@@ -674,7 +679,7 @@ impl WaveHistory {
             (end + square) / (before.t - from.t)
         };
         let leaves = |k: usize| (last.waves[k] - second.waves[k]) / h;
-        let turns = |k: usize| (leaves(k) - arrived(k)).abs() * reach > allowed;
+        let turns = |k: usize| (leaves(k) - arrived(k)).abs() * reach > allowed[1];
         if !(jump || turns(0) || turns(1)) {
             return None;
         }
@@ -926,6 +931,11 @@ impl LineCompanion {
     /// waves have one too. `longest` is the longest step that may have to end where it arrives.
     pub(crate) fn corner(&mut self, t: f64, h: f64, longest: f64, [relative, volt, _]: [f64; 3]) {
         let allowed = self.allowed(relative, volt);
+        // Each corner becomes many where lines meet, ever smaller ones. The steps take small turns
+        // as they come. Where many are on their way, only the larger ones count.
+        let usual = CORNERS * (1. + self.delay / longest);
+        let crowd = (self.arrivals.len() as f64 / usual).max(1.).powi(2);
+        let allowed = [allowed * crowd, TURN * allowed * crowd];
         if let Some(jump) = self.history.corner(t, h, allowed, longest) {
             self.arrivals.push_back((t + self.delay, jump));
         }
@@ -939,10 +949,41 @@ impl LineCompanion {
         self.arrivals.front().copied()
     }
 
-    /// What a step of length `h` from `start` does not see of the waves that arrive in it, over
-    /// the allowed error.
+    /// What the parabola of the present step of length `h` leaves out of the waves that it sends, by
+    /// their third difference with the step before. A corner in between has none.
+    fn left_out(&self, h: f64) -> f64 {
+        /// Largest distance from the three points of a cubic with one as its first coefficient.
+        const MOST: f64 = 0.063;
+        let [.., from, last] = self.history.samples[..] else {
+            return 0.;
+        };
+        // The value before the start is that in the middle of the last step, or that of the short
+        // steps after a corner.
+        let (before, back) = match last.middle {
+            Some(middle) => (middle, (1. - MIDDLE) * (last.t - from.t) / h),
+            None => (from.waves, (last.t - from.t) / h),
+        };
+        if back <= 0. {
+            return 0.;
+        }
+        let [_, middle, end] = self.last_waves;
+        let third = |k: usize| {
+            let start = last.waves[k];
+            let first = (start - before[k]) / back;
+            let second = (middle[k] - start) / MIDDLE;
+            let third = (end[k] - middle[k]) / (1. - MIDDLE);
+            let a = (second - first) / (MIDDLE + back);
+            let b = third - second;
+            (b - a) / (1. + back)
+        };
+        MOST * third(0).abs().max(third(1).abs())
+    }
+
+    /// What a step of length `h` from `start` does not see of the waves that arrive in it, or
+    /// leaves out of those that it sends, over the allowed error.
     pub(crate) fn unseen(&self, start: f64, h: f64, [relative, volt, _]: [f64; 3]) -> f64 {
-        self.history.bend(start - self.delay, h) / self.allowed(relative, volt)
+        let bend = self.history.bend(start - self.delay, h);
+        bend.max(self.left_out(h)) / self.allowed(relative, volt)
     }
 
     /// Save or restore state around `restart` trial steps.

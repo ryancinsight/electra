@@ -881,16 +881,19 @@ fn every_arrival_is_met() {
                 .transient(NewtonOptions::default(), TransientAccuracy::default())
                 .unwrap();
             let node = node_idx(&run, "c");
-            let mut worst = (0_f64, 0.);
+            let (mut worst, mut largest) = ((0_f64, 0.), 1_f64);
             for sample in &run.samples {
                 let t = sample.time.into_base();
                 let expected = bounced(wave, [rs, rl, 13.375e-9], t);
+                largest = largest.max(expected.abs());
                 let error = (sample.volts[node].into_base() - expected).abs();
                 if error > worst.0 {
                     worst = (error, t);
                 }
             }
-            assert!(worst.0 < 1e-4, "{shape} {rs} {rl}: {worst:?}");
+            // Without losses the allowed errors of hundreds of reflections add up.
+            let allowed = if rs < 1. { 1e-3 } else { 1e-4 };
+            assert!(worst.0 < allowed * largest, "{shape} {rs} {rl}: {worst:?}");
         }
     }
 }
@@ -913,5 +916,44 @@ fn a_resistor_follows_the_wave_that_arrives() {
             let error = (a - b).into_base().abs();
             assert!(error < 1e-4, "{name} {error}");
         }
+    }
+}
+
+/// Lines of different delays make many corners out of each one. Their number stays within reason, and
+/// the result that of short steps.
+#[test]
+fn corners_do_not_multiply_without_end() {
+    let stubs = "V1 s 0 PULSE(0 1 1n .1n .1n 4.9n 10n)\nRS s n0 50\n\
+        T9 n0 0 h 0 Z0=50 TD=2.1373n\nT0 h 0 e0 0 Z0=50 TD=1.3375123n\n\
+        T1 h 0 e1 0 Z0=50 TD=0.38731931n\nRG0 e0 0 10k\nRG1 e1 0 10k";
+    let ring = "V1 s 0 PWL(0 0 4.45n 0 4.55n 1 1 1)\nRS s a 1\n\
+        T1 a 0 b 0 Z0=50 TD=13.375123n\nT2 b 0 c 0 Z0=75 TD=3.8731931n\n\
+        T3 c 0 d 0 Z0=30 TD=7.3871771n\nRL d 0 1g";
+    let sine = "V1 s 0 SIN(0 1 37meg)\nR1 s a 10\nT1 a 0 c 0 Z0=50 TD=13.375n\nR2 c 0 200";
+    let (usual, fine) = (TransientAccuracy::default(), TransientAccuracy::LINEAR);
+    for (name, deck, stop, accuracy, [most, allowed]) in [
+        ("stubs", stubs, 200, usual, [30_000., 1e-3]),
+        ("ring", ring, 1000, usual, [100_000., 3e-3]),
+        ("sine", sine, 400, usual, [3_000., 3e-4]),
+        ("sine", sine, 400, fine, [20_000., 1e-6]),
+    ] {
+        let run = |step: &str, accuracy| {
+            let deck = format!("* lines\n{deck}\n.tran 1n {stop}n 0 {step}\n.end\n");
+            let deck = parse_nonlinear(&deck).unwrap();
+            deck.transient(NewtonOptions::default(), accuracy).unwrap()
+        };
+        let found = run("1n", accuracy);
+        let short = run("0.01n", if name == "sine" { fine } else { usual });
+        let mut worst = 0_f64;
+        for (a, b) in found.samples.iter().zip(&short.samples) {
+            for (a, b) in a.volts.values().iter().zip(b.volts.values()) {
+                worst = worst.max((*a - *b).into_base().abs());
+            }
+        }
+        let steps = found.stats.accepted + found.stats.rejected_lte;
+        assert!(
+            (steps as f64) < most && worst < allowed,
+            "{name} {steps} {worst}"
+        );
     }
 }
