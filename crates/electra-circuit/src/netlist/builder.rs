@@ -225,16 +225,18 @@ impl Builder {
         self.branches.shrink_to_fit();
         self.waveforms.shrink_to_fit();
         // A sensed inductor gets a source of zero volts in series, which every analysis can sense.
-        let sensed: HashSet<_> = self.senses.iter().map(Folded).collect();
-        let inductors: Vec<usize> = (0..self.parts.len())
-            .filter(|&at| {
-                matches!(self.parts[at].element, Element::Inductor { .. })
-                    && sensed.contains(&Folded(self.part_names.get(at)))
-            })
-            .collect();
-        drop(sensed);
-        for at in inductors {
-            sense(&mut self.nodes, &mut self.part_names, &mut self.parts, at);
+        if !self.references.is_empty() {
+            let sensed: HashSet<_> = self.senses.iter().map(Folded).collect();
+            let inductors: Vec<usize> = (0..self.parts.len())
+                .filter(|&at| {
+                    matches!(self.parts[at].element, Element::Inductor { .. })
+                        && sensed.contains(&Folded(self.part_names.get(at)))
+                })
+                .collect();
+            drop(sensed);
+            for at in inductors {
+                sense(&mut self.nodes, &mut self.part_names, &mut self.parts, at);
+            }
         }
         let requires_mna = !self.controlled.is_empty()
             || self
