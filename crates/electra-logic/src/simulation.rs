@@ -6,6 +6,7 @@ use crate::{
     ticks::{Ticks, nearest, ticks, time},
 };
 use aequitas::systems::si::quantities::Time;
+use horae::time::Instant;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Rounds without time after which a circuit counts as one that never settles, beside some for
@@ -194,10 +195,10 @@ impl Simulation {
         simulation
     }
 
-    /// Present time.
+    /// Present instant.
     #[must_use]
-    pub fn now(&self) -> Time {
-        time(self.now)
+    pub fn now(&self) -> Instant {
+        Instant::new(time(self.now)).expect("simulation ticks are finite")
     }
 
     /// Present level of a net.
@@ -246,11 +247,12 @@ impl Simulation {
 
     /// Time of the next event, if there is one. This is the time up to which the nets keep their
     /// levels if no input changes.
-    pub fn next_event(&mut self) -> Option<Time> {
+    pub fn next_event(&mut self) -> Option<Instant> {
         if !self.started {
-            return Some(time(0));
+            return Some(Instant::new(time(0)).expect("zero instant is finite"));
         }
-        self.upcoming().map(time)
+        self.upcoming()
+            .map(|at| Instant::new(time(at)).expect("event ticks are finite"))
     }
 
     /// Time of the next event that has not been dropped.
@@ -312,15 +314,16 @@ impl Simulation {
     /// [`LogicError::Past`], [`LogicError::Until`], [`LogicError::Time`], [`LogicError::Loop`], and
     /// [`LogicError::Output`] for a block that set an output which it does not have. After one of the
     /// last three every later call gives it again.
-    pub fn advance(&mut self, to: Time) -> Result<(), LogicError> {
+    pub fn advance(&mut self, to: Instant) -> Result<(), LogicError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let end = ticks(to)
-            .or_else(|| nearest(to).filter(|at| *at == 0))
-            .ok_or(LogicError::Until(to))?;
+        let to_time = to.into_time();
+        let end = ticks(to_time)
+            .or_else(|| nearest(to_time).filter(|at| *at == 0))
+            .ok_or(LogicError::Until(to_time))?;
         if end < self.now {
-            return Err(LogicError::Past(to));
+            return Err(LogicError::Past(to_time));
         }
         let done = self.run(end);
         self.failed = done.clone().err();
@@ -739,7 +742,7 @@ mod tests {
         };
         logic.flip_flop("ff", part).unwrap();
         let mut run = Simulation::watching(logic, &[out]);
-        run.advance(ns(1e6)).unwrap();
+        run.advance(Instant::new(ns(1e6)).unwrap()).unwrap();
         let held: usize = run.events.values().map(Vec::len).sum();
         assert_eq!(held, run.queued);
         assert!(held < 3000, "{held}");
