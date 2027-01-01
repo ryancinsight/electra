@@ -6,8 +6,8 @@ fn r9_7_eval_field_s_continuous_across_transition_and_overflow_safe() {
         for sign in [-1.0_f64, 1.0_f64] {
             let x_in = sign * (0.05 - 1e-12);
             let x_out = sign * (0.05 + 1e-12);
-            let (s_in, dsdx_in, dsdxn_in) = eval_field_s(x_in, xn);
-            let (s_out, dsdx_out, dsdxn_out) = eval_field_s(x_out, xn);
+            let (s_in, dsdx_in, dsdxn_in) = field_at(xn)(x_in);
+            let (s_out, dsdx_out, dsdxn_out) = field_at(xn)(x_out);
             assert!(
                 (s_out - s_in).abs() < 1e-11,
                 "S jump at x={x_in}, xn={xn}: {s_in} vs {s_out}"
@@ -23,7 +23,7 @@ fn r9_7_eval_field_s_continuous_across_transition_and_overflow_safe() {
         }
         // Verify smooth 1st/2nd/3rd derivatives across x = 0, x = +-1e-4, and x = +-0.05.
         let h = 1e-5;
-        let ds = |x: f64| eval_field_s(x, xn).1;
+        let ds = |x: f64| field_at(xn)(x).1;
         let d3 = |x: f64| (ds(x + h) - 2.0 * ds(x) + ds(x - h)) / (h * h);
         let d3_0 = d3(0.0);
         let d3_1e4 = d3(1e-4);
@@ -41,14 +41,14 @@ fn r9_7_eval_field_s_continuous_across_transition_and_overflow_safe() {
         }
     }
     // Large x and xn with x - xn <= 300 must not overflow exp(x).
-    let (s, dsdx, dsdxn) = eval_field_s(750.0, 500.0);
+    let (s, dsdx, dsdxn) = field_at(500.0)(750.0);
     assert!(
         s.is_finite() && dsdx.is_finite() && dsdxn.is_finite() && s > 0.0,
         "large (x=750, xn=500) must stay finite: ({s}, {dsdx}, {dsdxn})"
     );
     // Small |x| < 0.05 with extreme negative xn < -700 must not overflow exp(-xn).
     for x in [-0.01_f64, 0.01_f64] {
-        let (s, dsdx, dsdxn) = eval_field_s(x, -750.0);
+        let (s, dsdx, dsdxn) = field_at(-750.0)(x);
         assert!(
             s.is_finite() && dsdx.is_finite() && dsdxn.is_finite(),
             "small x={x} with xn=-750 must stay finite: ({s}, {dsdx}, {dsdxn})"

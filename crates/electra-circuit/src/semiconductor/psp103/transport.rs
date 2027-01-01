@@ -3,6 +3,9 @@ use super::*;
 impl Psp103 {
     /// Core dual-number evaluation returning `(Psp103Raw, Psp103Charges, Psp103Aux)` with exact
     /// analytical derivatives wrt `[V_gs, V_ds, V_bs]`.
+    // Each caller consumes a different subset of the tuple. Inlining
+    // removes the unused charge or transport work at the call site.
+    #[inline(always)]
     pub(super) fn evaluate_core<const TRANSPORT: bool>(
         &self,
         [vgs_in, vds_in, vbs_in]: [f64; 3],

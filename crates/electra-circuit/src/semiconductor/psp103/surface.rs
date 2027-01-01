@@ -68,7 +68,14 @@ pub(super) fn depletion_field_and_slope(t: Dual3) -> (Dual3, Dual3) {
 /// `F(x, x_n) = exp(-x) + x - 1 + exp(-x_n) * (exp(x) - x - 1) >= 0`,
 /// `S(x, x_n) = sgn(x) * sqrt(F(x, x_n))` (globally `C^∞`, strictly increasing, `S'(0) > 0`).
 #[inline]
-pub(super) fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
+pub(super) fn field_at(xn: f64) -> impl Fn(f64) -> (f64, f64, f64) {
+    // x_n is fixed throughout this endpoint solve. In the scaled regime
+    // only exp(x_n) is needed. Avoid forming an overflowing exp(−x_n).
+    let carrier = if -xn > 300. { xn.exp() } else { (-xn).exp() };
+    move |x| eval_field_s(x, xn, carrier)
+}
+
+fn eval_field_s(x: f64, xn: f64, carrier: f64) -> (f64, f64, f64) {
     // Small-|x| Taylor series eliminates 0/0 cancellation near flatband x = 0 and keeps S through
     // d³S/dx³ smooth to machine precision across the |x| = 0.05 transition.
     if x.abs() < 0.05 {
@@ -87,10 +94,10 @@ pub(super) fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
         ];
         // Factor exp(-x_n) when -x_n > 300 so extreme forward-bulk calls never overflow exp(-x_n).
         let (a, b, scale, xn_factor) = if -xn > 300.0 {
-            let e_pos_xn = xn.exp();
+            let e_pos_xn = carrier;
             (e_pos_xn + 1.0, e_pos_xn - 1.0, (-0.5 * xn).exp(), 1.0)
         } else {
-            let e_neg_xn = (-xn).exp();
+            let e_neg_xn = carrier;
             (1.0 + e_neg_xn, 1.0 - e_neg_xn, 1.0, e_neg_xn)
         };
         // F(x) / (scale^2 * x^2) = sum_{n=0}^{10} c_n * x^n / (n + 2)!, c_{2k} = a, c_{2k+1} = -b.
@@ -114,7 +121,7 @@ pub(super) fn eval_field_s(x: f64, xn: f64) -> (f64, f64, f64) {
         return (s, ds_dx, ds_dxn);
     }
 
-    let e_neg_xn = (-xn).exp();
+    let e_neg_xn = carrier;
 
     // Overflow-safe evaluation: factor `exp(m)` when any exponent exceeds 300 so trial steps
     // under large gate or bulk swings never compute `INF / INF = NaN`.
@@ -193,8 +200,12 @@ pub(super) fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
     };
     x = x.clamp(lo, hi);
 
+    // Invariant at every loop boundary, including the iteration limit:
+    // field is the value and both partial derivatives at the current x.
+    let evaluate = field_at(xnv);
+    let mut field = evaluate(x);
     for _ in 0..64 {
-        let (s, ds_dx, _) = eval_field_s(x, xnv);
+        let (s, ds_dx, _) = field;
         let h = x + g * s - xgv;
         if h.abs() <= 1e-14 * (1.0 + xgv.abs()) {
             break;
@@ -211,9 +222,10 @@ pub(super) fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
         } else {
             x = 0.5 * (lo + hi);
         }
+        field = evaluate(x);
     }
 
-    let (_, ds_dx, ds_dxn) = eval_field_s(x, xnv);
+    let (_, ds_dx, ds_dxn) = field;
     let inv_dh = (1.0 + g * ds_dx).recip();
     let dx_dxg = inv_dh;
     let dx_dxn = -(g * ds_dxn) * inv_dh;
