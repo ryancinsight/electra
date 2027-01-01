@@ -13,134 +13,9 @@ use electra_ac::{Complex64, Frequency};
 const K_B: f64 = *aequitas::systems::si::constants::BOLTZMANN_CONSTANT.as_base();
 const Q_E: f64 = *aequitas::systems::si::constants::ELEMENTARY_CHARGE.as_base();
 
-/// Noise analysis configuration for [`SmallSignal::noise_sweep`].
-#[derive(Clone, Debug)]
-pub struct NoiseSpec {
-    /// Positive output node name.
-    pub output_positive: String,
-    /// Optional negative output node name (defaults to ground `"0"`).
-    pub output_negative: Option<String>,
-    /// Optional independent source name for input-referred noise PSD.
-    pub input_source: Option<String>,
-    /// Device temperature for thermal noise `4 k_B T G`.
-    pub temperature: ThermodynamicTemperature,
-}
-
-/// Noise spectral density and per-source contributions at one frequency.
-#[derive(Clone, Debug)]
-pub struct NoisePoint {
-    /// Cyclic frequency.
-    pub frequency: Frequency,
-    /// Total noise of the output voltage.
-    pub output: VoltageNoisePsd,
-    /// Noise at the input when `input_source` is set and has a gain.
-    pub input: Option<InputNoise>,
-    /// Noise of the output voltage from each source, by label.
-    pub contributions: Vec<(String, VoltageNoisePsd)>,
-}
-
-/// Noise in the quantity of the input source that gives the same noise at the output.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum InputNoise {
-    /// The input is a voltage source.
-    Voltage(VoltageNoisePsd),
-    /// The input is a current source.
-    Current(CurrentNoisePsd),
-}
-
-impl InputNoise {
-    /// Noise in series with a voltage source.
-    #[must_use]
-    pub fn voltage(self) -> Option<VoltageNoisePsd> {
-        match self {
-            Self::Voltage(density) => Some(density),
-            Self::Current(_) => None,
-        }
-    }
-    /// Noise beside a current source.
-    #[must_use]
-    pub fn current(self) -> Option<CurrentNoisePsd> {
-        match self {
-            Self::Current(density) => Some(density),
-            Self::Voltage(_) => None,
-        }
-    }
-}
-
-/// White noise that a data sheet states for a part, such as the noise at the input of an
-/// amplifier whose inside is not in the circuit. All generators are independent.
-///
-/// ```compile_fail
-/// use aequitas::systems::si::spectral::VoltageAmplitudeSpectralDensity;
-/// use electra_circuit::nonlinear::NoiseGenerator;
-/// let density = VoltageAmplitudeSpectralDensity::from_base(1e-9);
-/// let _ = NoiseGenerator::Current { name: "A1", nodes: ["in", "0"], density };
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub enum NoiseGenerator<'a> {
-    /// In series with a voltage source of the circuit, which may be one of 0 V.
-    Voltage {
-        /// Name of the source.
-        source: &'a str,
-        /// Noise voltage.
-        density: VoltageAmplitudeSpectralDensity,
-    },
-    /// Between two nodes.
-    Current {
-        /// Label of its contribution.
-        name: &'a str,
-        /// Ends of the generator.
-        nodes: [&'a str; 2],
-        /// Noise current.
-        density: CurrentAmplitudeSpectralDensity,
-    },
-}
-
-/// Noise sources that the device models do not have themselves.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AddedNoise<'a> {
-    /// Flicker noise of devices.
-    pub flicker: &'a [FlickerNoise],
-    /// White noise from data sheets, labeled with the suffix `:added`.
-    pub generators: &'a [NoiseGenerator<'a>],
-}
-
-/// Aggregated noise sweep result including trapezoidal RMS integrated output voltage noise.
-#[derive(Clone, Debug)]
-pub struct NoiseSummary {
-    /// Frequency-by-frequency noise results.
-    pub points: Vec<NoisePoint>,
-    /// Integrated output RMS voltage noise across the swept band.
-    pub integrated_rms: ElectricPotential,
-}
-
-impl NoiseSummary {
-    /// Integrate over the points by the trapezoidal rule, in the order of their frequencies.
-    pub(crate) fn new(points: Vec<NoisePoint>) -> Self {
-        let mut order: Vec<&NoisePoint> = points.iter().collect();
-        order.sort_by(|a, b| a.frequency.into_base().total_cmp(&b.frequency.into_base()));
-        let square = order.windows(2).fold(0., |sum, pair| {
-            let width = pair[1].frequency.into_base() - pair[0].frequency.into_base();
-            sum + 0.5 * width * (pair[0].output + pair[1].output).into_base()
-        });
-        Self {
-            integrated_rms: ElectricPotential::from_base(square.sqrt()),
-            points,
-        }
-    }
-}
-
-/// Per-device flicker (`1/f`) noise coefficients (`KF * I^AF / f`).
-#[derive(Clone, Debug)]
-pub struct FlickerNoise {
-    /// Device instance name (case-insensitive match).
-    pub device_name: String,
-    /// Flicker noise coefficient `KF`.
-    pub kf: f64,
-    /// Flicker noise current exponent `AF` (default `1.0`).
-    pub af: f64,
-}
-
+mod spectrum;
+pub use spectrum::*;
+mod plugin;
 struct NoiseSource {
     label: String,
     /// Unknowns whose difference in the adjoint solution is the gain to the output.
@@ -430,67 +305,13 @@ impl SmallSignal<'_, '_> {
             }
         }
         // 4b. Pluggable compact models (`CompactModelPlugin`).
-        for p in &open.plugins {
-            let m = p.nodes.len();
-            let last = open_volts[p.nodes[m - 1]];
-            let across: Vec<f64> = p.nodes.iter().map(|&n| open_volts[n] - last).collect();
-            for ns in p.model.noise_sources(&across, spec.temperature) {
-                if ns.terminals[0] >= m || ns.terminals[1] >= m {
-                    return Err(MnaError::Arithmetic.into());
-                }
-                if !(ns.white_psd_a2_per_hz.is_finite()
-                    && ns.white_psd_a2_per_hz >= 0.0
-                    && ns.flicker_current_a.is_finite()
-                    && ns.flicker_current_a >= 0.0
-                    && ns.flicker_psd_1hz.is_finite()
-                    && ns.flicker_psd_1hz >= 0.0
-                    && ns.flicker_exp.is_finite()
-                    && (ns.flicker_psd_1hz == 0.0 || ns.flicker_exp > 0.0))
-                {
-                    return Err(MnaError::Arithmetic.into());
-                }
-                let [a, b] = [p.nodes[ns.terminals[0]], p.nodes[ns.terminals[1]]];
-                if a == b {
-                    continue;
-                }
-                if ns.white_psd_a2_per_hz > 0.0 {
-                    sources.push(NoiseSource {
-                        label: format!("{}:{}", p.name, ns.label),
-                        a,
-                        b,
-                        white: ns.white_psd_a2_per_hz,
-                        flicker_num: 0.0,
-                        flicker_exp: 1.0,
-                    });
-                }
-                if ns.flicker_psd_1hz > 0.0 {
-                    let flicker_suffix = if !ns.label.is_empty() && ns.label != "ch_th" {
-                        ns.label
-                    } else {
-                        "flicker"
-                    };
-                    sources.push(NoiseSource {
-                        label: format!("{}:{flicker_suffix}", p.name),
-                        a,
-                        b,
-                        white: 0.0,
-                        flicker_num: ns.flicker_psd_1hz,
-                        flicker_exp: ns.flicker_exp,
-                    });
-                } else if ns.flicker_current_a > 0.0
-                    && let Some((kf, af)) = lookup_flicker(&p.name)
-                {
-                    sources.push(NoiseSource {
-                        label: format!("{}:flicker", p.name),
-                        a,
-                        b,
-                        white: 0.0,
-                        flicker_num: kf * ns.flicker_current_a.powf(af),
-                        flicker_exp: 1.0,
-                    });
-                }
-            }
-        }
+        plugin::collect(
+            &open.plugins,
+            &open_volts,
+            spec,
+            lookup_flicker,
+            &mut sources,
+        )?;
 
         // 5. Generators from data sheets. One in series with a source acts on the equation of its
         // branch.
@@ -607,18 +428,12 @@ impl SmallSignal<'_, '_> {
             let mut contributions = Vec::with_capacity(sources.len());
             for ns in &sources {
                 let dz = z[ns.a] - z[ns.b];
-                let psd = if f_hz > 0. && ns.flicker_num > 0. {
-                    let denom = if ns.flicker_exp == 1.0 {
-                        f_hz
-                    } else {
-                        f_hz.powf(ns.flicker_exp)
-                    };
-                    ns.white + ns.flicker_num / denom
-                } else {
-                    ns.white
-                };
-                let out_c = psd * (dz.re * dz.re + dz.im * dz.im);
+                let psd = ns.density(f_hz);
+                let out_c = (psd * dz.re) * dz.re + (psd * dz.im) * dz.im;
                 total += out_c;
+                if !total.is_finite() || out_c < 0. {
+                    return Err(MnaError::Arithmetic.into());
+                }
                 contributions.push((ns.label.clone(), VoltageNoisePsd::from_base(out_c)));
             }
 
@@ -645,6 +460,10 @@ impl SmallSignal<'_, '_> {
             });
         }
 
-        Ok(NoiseSummary::new(points))
+        let summary = NoiseSummary::new(points);
+        if !summary.integrated_rms.into_base().is_finite() {
+            return Err(MnaError::Arithmetic.into());
+        }
+        Ok(summary)
     }
 }

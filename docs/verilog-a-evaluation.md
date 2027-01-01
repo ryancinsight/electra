@@ -2,8 +2,7 @@
 
 This document evaluates Verilog-A (LRM 2.4) compact-model support for `electra-circuit`,
 proposes a concrete language subset, compares execution architectures under Electra's
-engineering invariants, and specifies the first-model target set. This is a scoping and
-evaluation deliverable; no Verilog-A compiler or runtime is implemented here.
+engineering invariants, and specifies the first-model target set. Sections 1–5 record the original scope. [Section 6](#6-voltage-only-execution) records the current VM and solver contract under #433.
 
 ## 1. Architectural Constraints
 
@@ -126,3 +125,78 @@ in Subset v1.)*
   establishes **Forward-AD SSA IR → AOT Rust codegen** over **Subset v1** and the
   three-model target ladder above as the chartered implementation path. Compact-model
   plugin / OSDI 0.5 evaluation remains tracked separately in `#273`.
+
+
+## 6. Voltage-only execution
+
+The first implementation of Track B in [#433](https://github.com/ryancinsight/electra/issues/433)
+uses the safe Rust interpreter (option B). AOT generation remains a separate phase.
+The plugin exposes exactly the external terminals, internal nodes and optional ground
+of a single immutable instance. The VM returns I, Q, ∂I/∂V and ∂Q/∂V together.
+On a domain or shape error, `eval_into` empties all four buffers and keeps their capacity.
+When the solver clock is unavailable the instance rejects executable `$abstime`
+at construction. Existing time-independent sources and `ddt` stores still work.
+
+### Storage and identity
+
+Allocating fresh banks on each Newton step repeated work even for identical bias.
+A shared mutex would also serialize independent solves. Each thread now reuses the
+following vector capacities, resetting registers, locals, loop counts and accumulators
+before each evaluation. Reentrant evaluation falls back to private scratch.
+
+| Storage | Retention per thread |
+| --- | ---: |
+| Eight fixed widths, 128 KiB each | 1 MiB |
+| Dynamic derivatives for more than 16 nodes | 1 MiB |
+| Scalar noise banks | 128 KiB |
+| Last bias and its four results | 1 MiB |
+
+These are vector capacity limits after a call. They exclude caller-owned output,
+thread-local headers, one weak ownership control block and permanent labels (#553).
+A larger model can execute and then release its scratch. The dynamic path stamps
+directly into the caller's two square matrices.
+
+Load and stored charge can share the last result only if the immutable instance
+and **every** voltage bit match. The weak pointer prevents address reuse after drop.
+The key distinguishes signed zeros because `atan2(±0,−1)` gives opposite phases.
+A miss invalidates the key before evaluating and only success installs a new key.
+The solver copies values into owned output, so callers can mutate it safely.
+Temperature-dependent noise has a separate path and replays initialization even
+at the adjacent representable temperature.
+
+### Numerical and noise contracts
+
+Quotient and angle tangents share the determinant `dx*y − x*dy`. Binary exponent
+alignment keeps both products in range. Compensating the subtracted product with
+its fused multiply-add residual preserves exact cancellation of proportional
+inputs. The denominator is y² for division or x²+y² for angle, with the larger
+coordinate factored out in the latter case. At the origin an active direction
+in `hypot` gives a cusp. Checked evaluation rejects it. Constant zero is valid.
+
+Use `CompactModelPlugin::try_noise_sources` in fallible code. An empty vector
+inside `Some` is a valid silent device. `None` fails the sweep. The existing
+vector-only hook retains its historical empty-vector convention for direct callers.
+The prepublication IR represents linear noise gain as `Op::ScaleNoise` so a zero
+gain cannot conceal a negative source density. Apply gain twice to the density
+to avoid premature squaring. Unlike exponents from one repeated flicker declaration
+cannot be summed into a single power law and fail evaluation. The solver checks
+finite accumulated output and combines trapezoidal root areas with `hypot`.
+
+### Reproduction
+
+Run from the repository root on a clean checkout. Use Python 3.11 or later.
+
+```sh
+python3 scripts/verify-va-directions.py
+cargo nextest run --locked --release --profile ci -p electra-va -p electra-circuit
+cargo package --locked -p electra-va -p electra-circuit
+python3 scripts/qualify-va.py --archives target/package
+```
+
+Pass `--baseline /path/to/checkout` to compare the same consumer with an older
+tree. The script uses separate build directories. It checks archive revision and
+uses the staged VA dependency for the staged Circuit manifest. Registry consumer
+verification remains a release gate. The metered run counts 1,000 calls after
+warmup. The normal allocator run reports the median of nine 10,000-call batches.
+The external probe owns the tracing and allocation dependencies. The production
+VA crate has no dependencies.
