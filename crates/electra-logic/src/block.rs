@@ -41,7 +41,8 @@ use aequitas::systems::si::quantities::Time;
 pub trait Block {
     /// Take the levels at an instant where an input has changed or a [wake](Drive::wake) is due.
     /// The call comes when all gates without delay have settled. If they change again at the same
-    /// instant because of other blocks or flip-flops, there is another call.
+    /// instant because of other blocks or flip-flops, there is another call. A call does not always bring
+    /// another level: an input can have gone back at the same instant.
     /// The first call comes at time zero, with every input that has no level yet unknown.
     fn react(&mut self, now: Time, inputs: &[Level], drive: &mut Drive<'_>);
 }

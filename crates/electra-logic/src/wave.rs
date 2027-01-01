@@ -30,7 +30,7 @@ impl Simulation {
     }
 
     /// Level of a net at a time up to the present one. At the instant of a change it is the new one.
-    /// Before the last change of a net that is not [watched](Self::watching) it is unknown.
+    /// Well before the last change of a net that is not [watched](Self::watching) it is unknown.
     #[must_use]
     pub fn level_at(&self, net: Net, time: Time) -> Level {
         let wave = &self.waves[net.0];

@@ -8,9 +8,10 @@ use crate::{
 use aequitas::systems::si::quantities::Time;
 use std::collections::{BTreeMap, VecDeque};
 
-/// Rounds without time after which a circuit counts as one that never settles, beside one for each
-/// part, which a chain can need.
+/// Rounds without time after which a circuit counts as one that never settles, beside some for
+/// each part, because a chain needs one, and gates behind storage settle more than once.
 const ROUNDS: usize = 10_000;
+const PATH: usize = 100;
 /// Most empty lists of events that are kept for new ones.
 const SPARE: usize = 1024;
 
@@ -91,11 +92,11 @@ pub struct Simulation {
     /// Nets of several drivers that have to be looked at in this round.
     stirred: Vec<usize>,
     is_stirred: Vec<bool>,
-    /// Parts to look at in this round, and those that wait until the gates have settled.
-    dirty: Vec<usize>,
-    late: Vec<usize>,
+    /// Parts to look at, those of each stage once the stages before have settled: gates without
+    /// delay, storage without delay and blocks, and all that has a delay.
+    dirty: [Vec<usize>; 3],
     is_dirty: Vec<bool>,
-    is_late: Vec<bool>,
+    stages: Vec<u8>,
     orders: Vec<Order>,
     inputs: Vec<Level>,
 }
@@ -172,14 +173,9 @@ impl Simulation {
             before: vec![Level::Unknown; nets],
             stirred: Vec::new(),
             is_stirred: vec![false; nets],
-            dirty: Vec::new(),
-            late: Vec::new(),
+            dirty: Default::default(),
             is_dirty: vec![false; parts],
-            is_late: logic
-                .parts
-                .iter()
-                .map(|part| !matches!(part.kind, Kind::Gate(_) | Kind::Source { .. }))
-                .collect(),
+            stages: logic.parts.iter().map(stage).collect(),
             orders: Vec::new(),
             inputs: Vec::new(),
             logic,
@@ -234,7 +230,8 @@ impl Simulation {
     }
 
     /// Bring an input of the circuit to a level at the present time. It acts with the next call of
-    /// [`advance`](Self::advance).
+    /// [`advance`](Self::advance). A level that lasts only from one call to the next at the same time
+    /// is not in the wave, but the parts have seen it.
     ///
     /// # Errors
     ///
@@ -376,13 +373,7 @@ impl Simulation {
 
     fn mark(&mut self, part: usize) {
         if !std::mem::replace(&mut self.is_dirty[part], true) {
-            let late = self.is_late[part];
-            let list = if late {
-                &mut self.late
-            } else {
-                &mut self.dirty
-            };
-            list.push(part);
+            self.dirty[usize::from(self.stages[part])].push(part);
         }
     }
 
@@ -441,7 +432,7 @@ impl Simulation {
 
     /// Everything that happens at the present time.
     fn instant(&mut self) -> Result<(), LogicError> {
-        for _ in 0..ROUNDS + self.logic.parts.len() {
+        for _ in 0..ROUNDS + PATH * self.logic.parts.len() {
             if let Some(mut targets) = self.events.remove(&self.now) {
                 self.queued -= targets.len();
                 for target in targets.drain(..) {
@@ -464,27 +455,17 @@ impl Simulation {
                     self.refresh(net);
                 }
             }
-            let late = self.dirty.is_empty();
-            let list = if late {
-                &mut self.late
-            } else {
-                &mut self.dirty
-            };
-            if list.is_empty() {
+            let Some(stage) = self.dirty.iter().position(|list| !list.is_empty()) else {
                 self.settle();
                 return Ok(());
-            }
-            let mut parts = std::mem::take(list);
+            };
+            let mut parts = std::mem::take(&mut self.dirty[stage]);
             for part in parts.drain(..) {
                 self.is_dirty[part] = false;
                 self.react(part)?;
             }
             // Parts only order events, so nothing was marked while this was in use.
-            *(if late {
-                &mut self.late
-            } else {
-                &mut self.dirty
-            }) = parts;
+            self.dirty[stage] = parts;
         }
         let now = self.now;
         let restless = self.events.get(&now).into_iter().flatten();
@@ -554,17 +535,20 @@ impl Simulation {
         let levels = &self.levels;
         let (driver, wait) = (part.driver, part.wait);
         let read = |place: usize| part.inputs.get(place).map(|net| levels[*net].read());
-        // Level of the data, which are the second input, before this instant.
-        let earlier = || {
-            let net = part.inputs[1];
+        // Level before this instant.
+        let before = |place: usize| {
+            let net = *part.inputs.get(place)?;
             let changed = self.is_touched[net];
-            (if changed {
-                self.before[net]
-            } else {
-                levels[net]
-            })
-            .read()
+            Some(
+                (if changed {
+                    self.before[net]
+                } else {
+                    levels[net]
+                })
+                .read(),
+            )
         };
+        let earlier = || before(1).unwrap_or_default();
         let output = match &mut part.kind {
             Kind::Source { .. } => return Ok(()),
             Kind::Gate(gate) => gate.of(part.inputs.iter().map(|net| levels[*net])),
@@ -591,7 +575,11 @@ impl Simulation {
                 seen,
             } => {
                 let [next_clock, next_data] = [0, 1].map(|place| read(place).unwrap_or_default());
-                let reset = read(2).unwrap_or(Level::Low);
+                // A reset that ends at the instant of an edge still holds.
+                let reset = match before(2) {
+                    Some(Level::High) => Level::High,
+                    _ => read(2).unwrap_or(Level::Low),
+                };
                 // At time zero the data begin. That is no change.
                 if next_data != *data && now > 0 && changed[1] != Some(now) {
                     *changed = [changed[1], Some(now)];
@@ -681,6 +669,16 @@ impl Simulation {
         };
         self.order(driver, output, wait.to(output), wait.transport);
         Ok(())
+    }
+}
+
+/// Stage of an instant in which a part looks at its inputs.
+fn stage(part: &Part) -> u8 {
+    match part.kind {
+        Kind::Block(_) => 1,
+        _ if part.wait.rise.min(part.wait.fall) > 0 => 2,
+        Kind::FlipFlop { .. } | Kind::Latch { .. } => 1,
+        Kind::Gate(_) | Kind::Source { .. } => 0,
     }
 }
 

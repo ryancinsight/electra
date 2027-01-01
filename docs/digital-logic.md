@@ -20,7 +20,7 @@ A net is low, high, unknown (`X`) or not driven (`Z`). Several parts can drive o
 
 Time has steps of 1 fs, so equal delays add up to equal times and a circuit always gives the same result. A delay has one value for rising and one for falling edges. A gate swallows pulses that are shorter than its delay. With `Delay::line` they pass, as on a line. After some seconds a `Time` is coarser than 1 fs. Delays stay exact then, but a time that the simulation returns can be a few femtoseconds late.
 
-Everything that happens at one instant acts together. First the gates without delay settle, and then flip-flops, latches and blocks look at their inputs, so a pulse of no length does nothing. A flip-flop takes the data from before the instant of its clock edge. Zero-delay parts in the clock or the data therefore cause no races. If this never settles, the run ends with `LogicError::Loop`, which names the nets that still change.
+Everything that happens at one instant acts together. First the gates without delay settle, then flip-flops and latches without delay and the blocks, and at last everything that has a delay. A pulse of no length between gates therefore does nothing. Give flip-flops a delay if gates turn their outputs into clocks, because without one such a clock can see a pulse of no length. A flip-flop takes the data from before the instant of its clock edge, so zero-delay parts in the clock or the data cause no races. If this never settles, the run ends with `LogicError::Loop`, which names the nets that still change.
 
 ## Results
 

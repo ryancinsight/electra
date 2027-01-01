@@ -912,3 +912,26 @@ fn large_circuits_without_delay_settle() {
     assert_eq!(run.level(nets[29_999]), Level::High);
     assert_eq!(run.level(seen), Level::High);
 }
+
+/// A pulse without length in front of a slow gate does not begin its delay again.
+#[test]
+fn pulses_without_length_do_not_restart_a_delay() {
+    let mut logic = Logic::new();
+    let [s, a, not, k, x, out] = ["s", "a", "not", "k", "x", "out"].map(|name| logic.net(name));
+    for (net, at) in [(s, 10.), (a, 14.)] {
+        let steps = [(ns(0.), Level::Low), (ns(at), Level::High)];
+        logic.stimulus("s", net, &steps).unwrap();
+    }
+    logic
+        .gate("not", Gate::Not, &[a], not, Delay::NONE)
+        .unwrap();
+    logic
+        .gate("k", Gate::Xor, &[a, not], k, Delay::NONE)
+        .unwrap();
+    logic.gate("x", Gate::And, &[s, k], x, Delay::NONE).unwrap();
+    let delay = Delay::both(ns(5.));
+    logic.gate("out", Gate::Buffer, &[x], out, delay).unwrap();
+    let mut run = Simulation::new(logic);
+    run.advance(ns(30.)).unwrap();
+    assert!(run.edges(out, Edge::Rise).eq([ns(15.)]));
+}

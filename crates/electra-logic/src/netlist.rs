@@ -69,10 +69,11 @@ impl Delay {
 
 /// Flip-flop that takes its data at the rising edge of the clock.
 ///
-/// It looks at its inputs when everything without delay has settled, so pulses of no length do not
-/// act. If the data change at the very instant of the edge, the level before that instant counts,
-/// however many parts without delay the clock or the data pass. A change within the setup time before
-/// the edge, at the edge, or within the hold time after it is a [`Violation`](crate::Violation) and
+/// It looks at its inputs when the gates without delay have settled, so their pulses of no length do
+/// not act. With a delay of its own it also waits for storage without delay. If the data change at the very instant of the edge, the level before that instant counts,
+/// however many parts without delay the clock or the data pass. A reset that ends at that instant
+/// still holds. A change within the setup time before the edge, or within the hold time from the
+/// edge on, is a [`Violation`](crate::Violation) and
 /// makes the output unknown until the next good edge.
 #[derive(Clone, Copy, Debug)]
 pub struct FlipFlop {
