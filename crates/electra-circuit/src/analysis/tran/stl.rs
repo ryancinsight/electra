@@ -1035,20 +1035,38 @@ impl StlTrace {
             return Err(StlError::EmptyTrace);
         };
         for (idx, (node, _)) in first.volts.iter().enumerate() {
-            let values: Vec<f64> = transient
-                .samples
-                .iter()
-                .map(|s| s.volts[idx].1.into_base())
-                .collect();
-            trace.add_channel(format!("V({node})"), SignalDim::Voltage, values)?;
+            let channel = format!("V({node})");
+            let mut values = Vec::with_capacity(transient.samples.len());
+            for s in &transient.samples {
+                let val = s
+                    .volts
+                    .get(idx)
+                    .filter(|(n, _)| n.as_ref() == node.as_ref())
+                    .or_else(|| s.volts.iter().find(|(n, _)| n.as_ref() == node.as_ref()))
+                    .map(|(_, v)| v.into_base())
+                    .ok_or_else(|| StlError::MissingSignal {
+                        signal: channel.clone(),
+                    })?;
+                values.push(val);
+            }
+            trace.add_channel(channel, SignalDim::Voltage, values)?;
         }
         for (idx, (part, _)) in first.amperes.iter().enumerate() {
-            let values: Vec<f64> = transient
-                .samples
-                .iter()
-                .map(|s| s.amperes[idx].1.into_base())
-                .collect();
-            trace.add_channel(format!("I({part})"), SignalDim::Current, values)?;
+            let channel = format!("I({part})");
+            let mut values = Vec::with_capacity(transient.samples.len());
+            for s in &transient.samples {
+                let val = s
+                    .amperes
+                    .get(idx)
+                    .filter(|(p, _)| p.as_ref() == part.as_ref())
+                    .or_else(|| s.amperes.iter().find(|(p, _)| p.as_ref() == part.as_ref()))
+                    .map(|(_, a)| a.into_base())
+                    .ok_or_else(|| StlError::MissingSignal {
+                        signal: channel.clone(),
+                    })?;
+                values.push(val);
+            }
+            trace.add_channel(channel, SignalDim::Current, values)?;
         }
         Ok(trace)
     }

@@ -145,3 +145,13 @@ All 6 decks (15 committed `.dat` oracle tables, 1,532 pointwise comparisons with
 | `examples/semiconductor/hicum-amp.cir` | HICUM/L2 (`LEVEL=8`, 4-pin) | TR-BDF2 TRAN | 183 | `0.0210%` (`VCC` `1e-6` floor) | `7.03e-5` |
 | `examples/semiconductor/hicum-thermal.cir` | HICUM/L2 (`LEVEL=8`, 5-pin) | DC Sweep (`V(out)`,`V(dt)`,`I(VCC)`) | 45 | `0.0189%` | `2.35e-4` |
 | `examples/semiconductor/hicum-thermal.cir` | HICUM/L2 (`LEVEL=8`, 5-pin) | TR-BDF2 Thermal TRAN | 102 | `0.0195%` | `3.10e-4` |
+
+---
+
+## 6. Architecture Decision Update (`#433`)
+
+Electra drops the `unsafe` OSDI 0.5 C-ABI dynamic host (`dlopen` / `electra-osdi`) and external OpenVAF production compilation path in favor of a 100% pure-Rust, zero-external-dependency two-track architecture:
+
+- **Track A — Native Pure-Rust CMC Models + Golden Equation Verification**: Implement industry-standard compact models (BSIM3v3.3, VBIC, HICUM/L2, PSP 103, and future CMC targets) directly in pure Rust inside `electra-circuit` with `aequitas`-typed physical interfaces, analytical Jacobians, charge-conserving reactive stamps, and golden equation / `ngspice` differential verification.
+- **Track B — Standalone Pure-Rust Verilog-A Compiler (`crates/electra-va/`)**: Build an in-tree pure-Rust Verilog-A front-end, automatic-differentiation IR, and Rust code generator (`crates/electra-va/`) enforcing `dependencies = {}`, `#![forbid(unsafe_code)]`, and `#![deny(missing_docs)]` so custom and foundry Verilog-A compact models compile ahead-of-time into safe, auditable Rust implementing Electra's solver contracts without C-ABI FFI or runtime shared-object loading.
+

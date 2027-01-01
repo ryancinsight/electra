@@ -286,27 +286,98 @@ pub struct SolarCell {
 }
 
 impl SolarCell {
-    /// Solve terminal current `I(V)` at cell voltage `v` via damped Newton iteration.
+    /// Solve terminal current `I(V)` at cell voltage `v` via safeguarded Newton-bisection on
+    /// the strictly monotone diode-voltage equation with C¹ exponential continuation.
     #[must_use]
     pub fn current_at(&self, voltage: ElectricPotential) -> ElectricCurrent {
+        const EXP_CAP: f64 = 500.0;
+        let exp_c1 = |x: f64| -> (f64, f64) {
+            if x <= EXP_CAP {
+                let e = x.exp();
+                (e, e)
+            } else {
+                let e = EXP_CAP.exp();
+                (e * (1.0 + (x - EXP_CAP)), e)
+            }
+        };
+
         let v = voltage.into_base();
         let iph = self.photocurrent.into_base();
-        let is = self.i_s.into_base();
-        let rs = self.r_s.into_base();
-        let gsh = self.r_sh.into_base().max(1.0).recip();
-        let mut i = iph - v * gsh;
-        for _ in 0..30 {
-            let vd = v + i * rs;
-            let ex = (vd / self.v_th_eff).clamp(-40.0, 40.0).exp();
-            let f = iph - is * (ex - 1.0) - vd * gsh - i;
-            let df = -(is * rs / self.v_th_eff) * ex - rs * gsh - 1.0;
-            let step = f / df;
-            i -= step;
-            if step.abs() < 1e-12 * iph.max(1e-6) {
+        let is = self.i_s.into_base().max(0.0);
+        let vt = self.v_th_eff;
+        let rs = self.r_s.into_base().max(0.0);
+        let rsh = self.r_sh.into_base();
+        if !(v.is_finite()
+            && iph.is_finite()
+            && is.is_finite()
+            && vt.is_finite()
+            && vt > 0.0
+            && rs.is_finite())
+        {
+            return ElectricCurrent::from_base(f64::NAN);
+        }
+        let gsh = if rsh.is_finite() {
+            rsh.max(1.0).recip()
+        } else {
+            0.0
+        };
+        if rs == 0.0 {
+            let (ex, _) = exp_c1(v / vt);
+            return ElectricCurrent::from_base(iph - is * (ex - 1.0) - v * gsh);
+        }
+
+        // Solve for `dv = v_d - v = I * R_s` so small `R_s` keeps full precision:
+        //   h(dv) = (I_ph - V * G_sh) + I_s - I_s * exp_c1((V + dv) / V_th) - (G_sh + 1/R_s) * dv = 0
+        // Strictly decreasing everywhere (`h'(dv) <= -(G_sh + 1/R_s) < 0`).
+        let inv_rs = rs.recip();
+        let a = gsh + inv_rs;
+        let b = iph - v * gsh;
+        let eval = |dv: f64| -> (f64, f64) {
+            let (ex, dex) = exp_c1((v + dv) / vt);
+            let f = b + is - is * ex - a * dv;
+            let df = -(is / vt) * dex - a;
+            (f, df)
+        };
+
+        // Closed-form exact bracket: h(lo) >= 0 and h(hi) <= 0 for every real V.
+        let mut hi = (b + is) / a;
+        let mut lo = (b / a).min(-v);
+        let mut dv = if is > 0.0 {
+            let target_rhs = iph + v * inv_rs;
+            let guess_vd = if target_rhs > 0.0 {
+                vt * (target_rhs / is + 1.0).ln()
+            } else {
+                0.0
+            };
+            (guess_vd - v).clamp(lo, hi)
+        } else {
+            hi
+        };
+
+        let tol_f = 1e-12 * (iph.abs() + is + 1e-9);
+        for _ in 0..80 {
+            let (f, df) = eval(dv);
+            if f == 0.0 || (hi - lo) <= 1e-13 * (1.0 + dv.abs() + v.abs()) {
+                break;
+            }
+            if f > 0.0 {
+                lo = dv;
+            } else {
+                hi = dv;
+            }
+            let newton = dv - f / df;
+            let next = if newton.is_finite() && newton > lo && newton < hi {
+                newton
+            } else {
+                0.5 * (lo + hi)
+            };
+            let delta = (next - dv).abs();
+            dv = next;
+            if delta <= 1e-13 * (1.0 + dv.abs() + v.abs()) && f.abs() <= tol_f {
                 break;
             }
         }
-        ElectricCurrent::from_base(i)
+        ElectricCurrent::from_base(dv * inv_rs)
     }
 
     /// Compute exact maximum power point `(V_mpp, I_mpp, P_max, V_oc, FF)`.
@@ -323,10 +394,18 @@ impl SolarCell {
             };
         }
         let is = self.i_s.into_base();
-        let voc_upper = (self.v_th_eff * (iph / is.max(1e-30) + 1.0).ln()).max(1e-6);
+        let voc_upper = (self.v_th_eff * (iph / is.max(f64::MIN_POSITIVE) + 1.0).ln()).max(1e-6);
         // Refine exact V_oc with finite R_sh via bisection on current_at(V) == 0.
         let mut lo = 0.0;
         let mut hi = voc_upper;
+        while self
+            .current_at(ElectricPotential::from_base(hi))
+            .into_base()
+            > 0.0
+            && hi < 1e6
+        {
+            hi *= 2.0;
+        }
         for _ in 0..50 {
             let mid = 0.5 * (lo + hi);
             if self
