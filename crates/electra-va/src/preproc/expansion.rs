@@ -98,7 +98,10 @@ impl Engine<'_> {
                         while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
                             j += 1;
                         }
-                        if j < len && bytes[j] == b'(' {
+                        if j == len {
+                            return true;
+                        }
+                        if bytes[j] == b'(' {
                             j += 1;
                             let mut depth = 1usize;
                             while j < len && depth > 0 {

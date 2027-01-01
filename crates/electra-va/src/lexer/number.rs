@@ -52,6 +52,23 @@ pub(super) fn scan_number(
         while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
             i += 1;
         }
+        if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let mut bad_end = i;
+            while bad_end < len
+                && (bytes[bad_end].is_ascii_alphanumeric() || bytes[bad_end] == b'_')
+            {
+                bad_end += 1;
+            }
+            return Err(Diagnostic::new(
+                DiagnosticKind::Lexer,
+                Span::new(start, bad_end),
+                format!(
+                    "unexpected suffix in hexadecimal literal `{}`",
+                    &source[start..bad_end]
+                ),
+            )
+            .with_source_map(map, source));
+        }
         let cleaned = digits(&source[hex_start..i]);
         if cleaned.is_empty() {
             return Err(Diagnostic::new(
