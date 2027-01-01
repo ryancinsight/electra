@@ -3,6 +3,7 @@
 //! [`AcousticLoadChannel`] for two-way acoustic coupling (e.g., `kwavers`).
 
 use super::modal::{ModalElement, ModalError, ModalStepOutput, ModalTable, ModalTransducerState};
+use crate::Instant;
 use crate::analysis::tran::Transient;
 use aequitas::systems::si::quantities::{
     Acceleration, Angle, ElectricCurrent, ElectricPotential, ElectricalImpedance, Force, Frequency,
@@ -36,8 +37,8 @@ pub enum ElementDrive {
     /// Piecewise-linear voltage waveform sampled from an `electra-circuit` transient run or
     /// arbitrary DAC buffer, with optional series source impedance `R_s >= 0`.
     Sampled {
-        /// Strictly non-decreasing sample instants (`s`).
-        times: Vec<Time>,
+        /// Strictly non-decreasing sample instants.
+        times: Vec<Instant>,
         /// Voltage samples (`V`) matching `times`.
         voltages: Vec<ElectricPotential>,
         /// Optional series source impedance `R_s >= 0`.
@@ -66,7 +67,7 @@ impl ElementDrive {
                     .find(|(n, _)| n.eq_ignore_ascii_case(node))?
                     .1
             };
-            times.push(sample.time);
+            times.push(Instant::new(sample.time).ok()?);
             voltages.push(v);
         }
         (!times.is_empty()).then_some(Self::Sampled {
@@ -101,7 +102,7 @@ impl ElementDrive {
         for sample in &transient.samples {
             let vp = lookup(sample, pos)?;
             let vn = lookup(sample, neg)?;
-            times.push(sample.time);
+            times.push(Instant::new(sample.time).ok()?);
             voltages.push(ElectricPotential::from_base(vp - vn));
         }
         (!times.is_empty()).then_some(Self::Sampled {
@@ -111,16 +112,13 @@ impl ElementDrive {
         })
     }
 
-    /// Evaluate the open-circuit drive voltage `V_src(time)` and series source resistance (`Ω`).
+    /// Evaluate the open-circuit drive voltage `V_src(time)` and series source impedance.
     #[must_use]
-    pub fn sample(&self, time: Time) -> (ElectricPotential, f64) {
-        let t = time.into_base();
-        if !t.is_finite() {
-            return (ElectricPotential::from_base(f64::NAN), 0.0);
-        }
+    pub fn sample(&self, time: Instant) -> (ElectricPotential, ElectricalImpedance) {
+        let t = time.into_time().into_base();
         match self {
-            Self::Shorted => (ElectricPotential::default(), 0.0),
-            Self::Constant(v) => (*v, 0.0),
+            Self::Shorted => (ElectricPotential::default(), ElectricalImpedance::default()),
+            Self::Constant(v) => (*v, ElectricalImpedance::default()),
             Self::ToneBurst {
                 amplitude,
                 frequency,
@@ -131,7 +129,6 @@ impl ElementDrive {
             } => {
                 let f = frequency.into_base();
                 let t0 = delay.into_base();
-                let r_s = source_impedance.into_base();
                 if !(f.is_finite()
                     && f > 0.0
                     && cycles.is_finite()
@@ -139,41 +136,43 @@ impl ElementDrive {
                     && t0.is_finite())
                     || t < t0
                 {
-                    return (ElectricPotential::default(), r_s);
+                    return (ElectricPotential::default(), *source_impedance);
                 }
                 let local = t - t0;
                 let duration = *cycles / f;
                 if local > duration {
-                    return (ElectricPotential::default(), r_s);
+                    return (ElectricPotential::default(), *source_impedance);
                 }
                 let v = amplitude.into_base() * (TAU * f * local + phase.into_base()).sin();
-                (ElectricPotential::from_base(v), r_s)
+                (ElectricPotential::from_base(v), *source_impedance)
             }
             Self::Sampled {
                 times,
                 voltages,
                 source_impedance,
             } => {
-                let r_s = source_impedance.into_base();
                 if times.is_empty() || voltages.is_empty() {
-                    return (ElectricPotential::default(), r_s);
+                    return (ElectricPotential::default(), *source_impedance);
                 }
                 let n = times.len().min(voltages.len());
-                if t <= times[0].into_base() {
-                    return (voltages[0], r_s);
+                if t <= times[0].into_time().into_base() {
+                    return (voltages[0], *source_impedance);
                 }
-                if t >= times[n - 1].into_base() {
-                    return (voltages[n - 1], r_s);
+                if t >= times[n - 1].into_time().into_base() {
+                    return (voltages[n - 1], *source_impedance);
                 }
-                let idx = times[..n].partition_point(|ti| ti.into_base() <= t);
+                let idx = times[..n].partition_point(|ti| ti.into_time().into_base() <= t);
                 let i1 = idx.min(n - 1);
                 let i0 = i1.saturating_sub(1);
-                let t0 = times[i0].into_base();
-                let t1 = times[i1].into_base();
+                let t0 = times[i0].into_time().into_base();
+                let t1 = times[i1].into_time().into_base();
                 let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
                 let v0 = voltages[i0].into_base();
                 let v1 = voltages[i1].into_base();
-                (ElectricPotential::from_base(v0 + alpha * (v1 - v0)), r_s)
+                (
+                    ElectricPotential::from_base(v0 + alpha * (v1 - v0)),
+                    *source_impedance,
+                )
             }
         }
     }
@@ -237,7 +236,7 @@ pub trait AcousticLoadChannel {
     /// current modal accelerations.
     fn evaluate_loads(
         &mut self,
-        time: Time,
+        time: Instant,
         dt: Time,
         accelerations: &[ElementAcceleration],
         out_loads: &mut [ElementModalForce],
@@ -252,7 +251,7 @@ pub trait AcousticLoadChannel {
 
     /// Notify the channel that the current time step ending at `time` (width `dt`) has converged
     /// and been committed by [`ModalPiezoArray`]. Defaults to a no-op.
-    fn commit_step(&mut self, _time: Time, _dt: Time) {}
+    fn commit_step(&mut self, _time: Instant, _dt: Time) {}
 
     /// Notify the channel that the current trial time step failed or diverged and will not be
     /// committed, allowing stateful channels to discard trial state before an adaptive retry.
@@ -267,7 +266,7 @@ pub struct UnloadedChannel;
 impl AcousticLoadChannel for UnloadedChannel {
     fn evaluate_loads(
         &mut self,
-        _time: Time,
+        _time: Instant,
         _dt: Time,
         _accelerations: &[ElementAcceleration],
         out_loads: &mut [ElementModalForce],
@@ -384,12 +383,12 @@ impl RadiationImpedanceChannel {
 impl AcousticLoadChannel for RadiationImpedanceChannel {
     fn evaluate_loads(
         &mut self,
-        time: Time,
+        time: Instant,
         dt: Time,
         accelerations: &[ElementAcceleration],
         out_loads: &mut [ElementModalForce],
     ) {
-        let t = time.into_base();
+        let t = time.into_time().into_base();
         let dt_s = dt.into_base();
         let n = self.elements.min(accelerations.len()).min(out_loads.len());
         // Support standalone callers that invoke `evaluate_loads` directly without `commit_step`:
@@ -443,13 +442,13 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
             .unwrap_or_default()
     }
 
-    fn commit_step(&mut self, time: Time, _dt: Time) {
+    fn commit_step(&mut self, time: Instant, _dt: Time) {
         if self.has_uncommitted_trial {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
             self.has_uncommitted_trial = false;
         }
-        self.last_time = time.into_base();
+        self.last_time = time.into_time().into_base();
     }
 
     fn rollback_step(&mut self) {
@@ -488,8 +487,8 @@ impl Default for CouplingConfig {
 /// Per-step telemetry snapshot returned by [`ModalPiezoArray::step`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayStepSnapshot {
-    /// Time `t + dt` of this step.
-    pub time: Time,
+    /// Instant `t + dt` of this step.
+    pub time: Instant,
     /// Number of coupling sub-iterations executed on this step.
     pub subiterations: usize,
     /// Per-element electrical & modal step outputs.
@@ -616,7 +615,8 @@ impl ModalPiezoArray {
         }
         let n = self.elements.len();
         let nm = self.table.mode_count();
-        let t_next = Time::from_base(self.elements[0].state().time + dt_s);
+        let t_next = Instant::new(Time::from_base(self.elements[0].state().time + dt_s))
+            .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?;
 
         // Collect per-element diagonal added fluid mass onto the mechanical LHS.
         let added_masses: Vec<Vec<Mass>> = (0..n)
@@ -656,13 +656,14 @@ impl ModalPiezoArray {
                     *force_slot = Force::from_base(area * p_m + f_m);
                 }
                 let (v_src, r_s) = self.drives[i].sample(t_next);
-                if !(r_s.is_finite() && r_s >= 0.0) {
+                let r_s_ohm = r_s.into_base();
+                if !(r_s_ohm.is_finite() && r_s_ohm >= 0.0) {
                     channel.rollback_step();
                     return Err(ModalError::InvalidStep(
                         "element drive source_impedance must be finite and >= 0",
                     ));
                 }
-                let v_term = if r_s > 0.0 {
+                let v_term = if r_s_ohm > 0.0 {
                     let norton = match self.elements[i].norton_companion(
                         dt,
                         &total_forces[i],

@@ -122,7 +122,7 @@ fn issue_163_coupled_bvd_ac_matches_analytical_two_port_and_reciprocity() {
             .voltage(&ports.modes[m].displacement_node)
             .unwrap()
             .into_base();
-        let q_ref = analytic.modal_displacements[m];
+        let q_ref = analytic.modal_displacements[m].into_base();
         assert!(
             (q_sim - q_ref).norm() / q_ref.norm() < 1e-6,
             "mode {m} displacement mismatch: sim={q_sim:?} ref={q_ref:?}"
@@ -549,7 +549,7 @@ fn piezo_modal_and_array_hardening_edges() {
     impl AcousticLoadChannel for NanChannel {
         fn evaluate_loads(
             &mut self,
-            _time: Time,
+            _time: electra_circuit::Instant,
             _dt: Time,
             _accelerations: &[ElementAcceleration],
             out_loads: &mut [ElementModalForce],
