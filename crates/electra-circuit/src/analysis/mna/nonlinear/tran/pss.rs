@@ -438,7 +438,6 @@ impl Shooting<'_, '_, '_, '_> {
         for iter in 0..self.spec.max_iterations {
             self.iterations += 1;
             let sizes = lap.sizes.clone();
-            self.kept_flux(&lap.end, charges)?;
             let mut solver = Closing::new(&lap.slope, &sizes, Rc::clone(&self.loops))?;
             let step = solver.step(&lap.end, charges);
             let size = largest(&step, &sizes);
@@ -510,28 +509,6 @@ impl Shooting<'_, '_, '_, '_> {
             }
         }
         Ok(None)
-    }
-
-    /// Whether the sources leave the flux of every loop as it is over a period.
-    fn kept_flux(&self, end: &[f64], start: &[f64]) -> Result<(), NonlinearError> {
-        let course = &self.course;
-        let nodes = course.session.system.node_count();
-        let volts = course.peaks[0][..nodes]
-            .iter()
-            .fold(0_f64, |most, v| most.max(*v));
-        // What the steps may leave over, with some margin.
-        let most = 100. * course.accuracy[0] * volts * self.seconds.stop;
-        for around in self.loops.iter() {
-            if (around.flux(end) - around.flux(start)).abs() > most {
-                let part = course.stores[around.closing].part;
-                return Err(NonlinearError::Source(format!(
-                    "{}: the sources in a loop with this inductor have a mean voltage, so its current \
-                     grows with every period",
-                    self.circuit.part_names.get(part)
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Largest difference of the voltages and currents, and of any over its allowance.
@@ -636,7 +613,9 @@ fn units(sizes: &[f64]) -> Vec<f64> {
 struct Loop {
     /// Inductors with their direction in the loop, by place among the stores.
     fluxes: Vec<(usize, f64)>,
-    /// The one of them that closes the loop.
+    /// Sources with their direction in the loop, by place among the parts.
+    sources: Vec<(usize, f64)>,
+    /// The inductor that closes the loop.
     closing: usize,
     /// Flux at the start.
     given: f64,
@@ -646,25 +625,64 @@ impl Loop {
     fn flux(&self, charges: &[f64]) -> f64 {
         self.fluxes.iter().map(|&(k, sign)| sign * charges[k]).sum()
     }
+
+    /// An error if the sources in the loop have a mean voltage.
+    fn check(
+        &self,
+        circuit: &Circuit,
+        part: usize,
+        period: f64,
+        defaults: Defaults,
+    ) -> Result<(), NonlinearError> {
+        let (mut mean, mut size) = (0., 0.);
+        for &(at, sign) in &self.sources {
+            let part = &circuit.parts[at];
+            let volts = match (part.waveform, part.element) {
+                (Some(slot), _) => circuit.waveforms[slot].mean(period, defaults),
+                (None, Element::Voltage { volts }) => volts.into_base(),
+                _ => 0.,
+            };
+            mean += sign * volts;
+            size += match part.waveform {
+                Some(slot) => circuit.waveforms[slot].largest(period, defaults),
+                None => volts.abs(),
+            };
+        }
+        if f64::abs(mean) <= 1e-9 * size {
+            return Ok(());
+        }
+        Err(NonlinearError::Source(format!(
+            "{}: the sources in a loop with this inductor have a mean voltage of {mean:e} V, so its \
+             current grows with every period",
+            circuit.part_names.get(part)
+        )))
+    }
 }
 
-/// Way from a node to the next one, with the inductor on it and its direction.
-type Way = (usize, Option<(usize, f64)>);
+/// Part on a way, and its direction there.
+#[derive(Clone, Copy)]
+enum Branch {
+    Inductor(usize),
+    Source(usize),
+}
+
+/// Way from a node to the next one, with the branch on it and its direction.
+type Way = (usize, Option<(Branch, f64)>);
 
 /// Independent loops of inductors and independent voltage sources, with their fluxes.
 fn loops(circuit: &Circuit, stores: &[Store], charges: &[f64]) -> Vec<Loop> {
     // Branches without a loop, in both directions.
     let mut forest: Vec<Vec<Way>> = vec![Vec::new(); circuit.names.len()];
-    let sources = circuit.parts.iter().filter_map(|part| {
+    let sources = circuit.parts.iter().enumerate().filter_map(|(at, part)| {
         let source = matches!(part.element, Element::Voltage { .. });
-        source.then_some(([part.positive, part.negative], None))
+        source.then_some(([part.positive, part.negative], Branch::Source(at)))
     });
     let inductors = stores.iter().enumerate().filter_map(|(k, store)| {
         let inductor = store.is_inductor();
-        inductor.then_some((store.nodes, Some(k)))
+        inductor.then_some((store.nodes, Branch::Inductor(k)))
     });
     let mut found = Vec::new();
-    for ([from, to], inductor) in sources.chain(inductors) {
+    for ([from, to], branch) in sources.chain(inductors) {
         // The way from each node to the end of this branch.
         let mut ways: Vec<Option<Way>> = vec![None; forest.len()];
         let mut open = vec![to];
@@ -678,20 +696,24 @@ fn loops(circuit: &Circuit, stores: &[Store], charges: &[f64]) -> Vec<Loop> {
             }
         }
         if ways[from].is_none() {
-            forest[from].push((to, inductor.map(|k| (k, 1.))));
-            forest[to].push((from, inductor.map(|k| (k, -1.))));
-        } else if let Some(closing) = inductor {
-            let mut fluxes = vec![(closing, 1.)];
-            let mut at = from;
-            while let Some((next, part)) = ways[at].filter(|_| at != to) {
-                fluxes.extend(part);
-                at = next;
-            }
+            forest[from].push((to, Some((branch, 1.))));
+            forest[to].push((from, Some((branch, -1.))));
+        } else if let Branch::Inductor(closing) = branch {
             let mut around = Loop {
-                fluxes,
+                fluxes: vec![(closing, 1.)],
+                sources: Vec::new(),
                 closing,
                 given: 0.,
             };
+            let mut at = from;
+            while let Some((next, part)) = ways[at].filter(|_| at != to) {
+                match part {
+                    Some((Branch::Inductor(k), sign)) => around.fluxes.push((k, sign)),
+                    Some((Branch::Source(k), sign)) => around.sources.push((k, sign)),
+                    None => (),
+                }
+                at = next;
+            }
             around.given = around.flux(charges);
             found.push(around);
         }
@@ -848,9 +870,14 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     )?;
 
     let mut charges = course.charge[0].clone();
+    let loops = loops(&open.circuit, &course.stores, &charges);
+    for around in &loops {
+        let part = course.stores[around.closing].part;
+        around.check(&circuit, part, period, defaults)?;
+    }
     let mut shooting = Shooting {
         guess: course.session.now.clone(),
-        loops: loops(&open.circuit, &course.stores, &charges).into(),
+        loops: loops.into(),
         probes: Probes::new(&circuit),
         course,
         circuit: &circuit,

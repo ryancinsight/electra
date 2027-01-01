@@ -934,6 +934,67 @@ impl Waveform {
         Ok(steady)
     }
 
+    /// Bound on the magnitude over a period, as [`Piece::size`] gives it.
+    pub fn largest(&self, period: f64, defaults: Defaults) -> f64 {
+        let (mut from, mut largest) = (0., 0.);
+        while from < period {
+            let to = self.corner(from + 1e-12 * period, defaults).min(period);
+            let piece = self.piece(from + 0.5 * (to - from), false, defaults);
+            largest = f64::max(largest, piece.size());
+            from = to;
+        }
+        largest
+    }
+
+    /// Mean over the period of a waveform that [`steady`](Self::steady) has made.
+    pub fn mean(&self, period: f64, defaults: Defaults) -> f64 {
+        // Equal steps give the mean of a sum of sines below the sampling rate exactly.
+        let sampled = |fastest: f64| {
+            let count = (2. * fastest * period).ceil().clamp(16., 1e6);
+            let piece = self.piece(0.5 * period, false, defaults);
+            let values = (0..count as usize).map(|n| piece.at(period * n as f64 / count));
+            values.sum::<f64>() / count
+        };
+        match self {
+            Self::Sin {
+                offset,
+                amplitude,
+                frequency,
+                phase,
+                ..
+            } => match frequency {
+                Some(0.) => offset + amplitude * phase.to_radians().sin(),
+                _ => *offset,
+            },
+            Self::Sffm {
+                carrier_frequency,
+                mod_index,
+                signal_frequency,
+                ..
+            } => {
+                // Beyond the index by this much the sidebands are below the rounding.
+                let bands = mod_index.abs() + 20. + 2. * mod_index.abs().cbrt();
+                sampled(carrier_frequency.unwrap_or(0.) + bands * signal_frequency.unwrap_or(0.))
+            }
+            Self::Am {
+                mod_frequency,
+                carrier_frequency,
+                ..
+            } => sampled(mod_frequency + carrier_frequency),
+            Self::Exp { .. } | Self::Pulse { .. } | Self::Pwl { .. } => {
+                // The value in the middle is the mean of a straight line.
+                let (mut from, mut area) = (0., 0.);
+                while from < period {
+                    let to = self.corner(from + 1e-12 * period, defaults).min(period);
+                    let middle = from + 0.5 * (to - from);
+                    area += self.piece(middle, false, defaults).at(middle) * (to - from);
+                    from = to;
+                }
+                area / period
+            }
+        }
+    }
+
     /// Time from one pulse to the next, for a waveform that has one.
     pub fn period(&self) -> Option<f64> {
         match *self {
@@ -1029,6 +1090,24 @@ mod tests {
 
     fn close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() <= 1e-12, "{actual} vs {expected}");
+    }
+
+    #[test]
+    fn means_over_a_period_match_closed_forms() {
+        let mean = |text: &str| parse(text).steady(1e-3).unwrap().mean(1e-3, D);
+        close(mean("SIN(0.25 2 3k 1u 0 30)"), 0.25);
+        close(mean("SIN(0.25 2 0 0 0 30)"), 1.25);
+        // Trapezoids of half the sum of top and bottom, also with a delay and several cycles.
+        close(mean("PULSE(-1 3 0.9m 10u 30u 100u 1m)"), -1. + 4. * 0.12);
+        close(mean("PULSE(-1 3 0.9m 1u 3u 10u 100u)"), -1. + 4. * 0.12);
+        close(mean("PWL(0 0 0.5m 2 1m 0)"), 1.);
+        // The mean of sin(6000t·2π + 2 sin(1000t·2π)) is J6(2), here with the sign of n = -6.
+        close(
+            mean("SFFM(0.5 1 6k 2 1k 90)"),
+            0.5 + 0.001_202_428_971_789_993,
+        );
+        // Equal frequencies leave half the product.
+        close(mean("AM(1 2 5k 5k 0)"), 0.5);
     }
 
     #[test]

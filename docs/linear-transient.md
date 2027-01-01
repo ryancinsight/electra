@@ -68,4 +68,4 @@ Where only inductors and current sources meet, their currents have to add up to 
 
 Evidence: two inductors with a current source between them, alone and coupled, follow the closed form within 30 µV, 0.1 µV and 1 nV for the three accuracies, with no more than a quarter of the steps rejected (`tests/inductor_cutset.rs`).
 
-A loop of inductors and voltage sources has no conduction that takes flux away, so a period brings back the flux that it started with, and the equations of a periodic state do not tell the flux. `shooting_pss` then keeps that of the start, which is zero, or what `.ic I(L)` gives. If the sources in the loop have a mean voltage, its current grows with every period, and the analysis says so with the name of the inductor.
+A loop of inductors and independent voltage sources has no conduction that takes flux away, so a period brings back the flux that it started with, and the equations of a periodic state do not tell the flux. `shooting_pss` then keeps that of the start, which is zero, or what `.ic I(L)` gives. If the sources in the loop have a mean voltage, its current grows with every period, and the analysis says so with the name of the inductor.

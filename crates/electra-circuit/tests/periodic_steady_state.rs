@@ -562,11 +562,27 @@ fn loops_of_inductors_keep_their_flux() {
 
 #[test]
 fn a_mean_voltage_in_a_loop_of_inductors_has_no_periodic_state() {
-    let deck =
-        "V1 in 0 PULSE(0 1 0.1u 10n 10n 0.3u 1u)\nL1 in 0 1u\nR1 in 0 50\n.tran 10n 1u\n.end\n";
-    let error = solve(deck, 1e-6, TransientAccuracy::LINEAR).unwrap_err();
-    let text = error.to_string();
-    assert!(text.contains("L1: the sources in a loop"), "{text}");
+    for source in [
+        "PULSE(0 1 0.1u 10n 10n 0.3u 1u)\nL1 in 0 1u",
+        // A high voltage elsewhere does not hide it, nor does its small size.
+        "SIN(3 1 1meg)\nL1 in 0 1u\nVb hv 0 400\nRh hv 0 1k\n.ic I(L1)=0",
+        "SIN(1u 1 1meg)\nL1 in 0 1u\n.ic I(L1)=0",
+    ] {
+        let deck = format!("V1 in 0 {source}\nR1 in 0 50\n.tran 10n 1u\n.end\n");
+        let error = solve(&deck, 1e-6, TransientAccuracy::default()).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("L1: the sources in a loop"), "{text}");
+    }
+}
+
+#[test]
+fn sources_without_a_mean_are_taken_at_any_accuracy() {
+    let deck = "V1 a 0 SIN(0 1 1meg)\nV2 b 0 SIN(0 1 2meg)\nL1 a b 1u\nL2 a b 2u\nK1 L1 L2 0.5\n\
+                R1 a 0 50\n.tran 10n 1u\n.end\n";
+    for accuracy in [TransientAccuracy::default(), TransientAccuracy::FINEST] {
+        let found = solve(deck, 1e-6, accuracy).unwrap();
+        assert!(found.is_stable);
+    }
 }
 
 /// A source that is not at zero at the start leaves the flux open. `.ic` gives it.
