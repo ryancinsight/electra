@@ -173,6 +173,14 @@ fn loops_of_inductors_start_as_in_linear_decks() {
         "I1 0 b 1\nR1 b 0 10\nL1 b 0 4u\nL2 c 0 1u\nL3 c b 2u\nK1 L1 L2 0.5\nK2 L1 L3 -0.3\n.tran 10n 1u",
         "I1 0 b 1\nR1 b 0 10\nL1 b 0 1u\nL2 b m 2u\nVm m 0 0\nF1 0 c Vm 10\nR2 c 0 1\n\
          L3 b 0 2u\n.tran 10n 1u",
+        // The voltage of a controlled source has a flux, too.
+        "I0 0 1 1\nL1 1 0 1u\nE1 2 0 1 0 2\nL2 2 0 1u\n.tran 10n 1u",
+        "I0 0 1 1\nR0 1 0 10\nL1 1 0 1u\nE1 2 0 1 0 2\nVs 2 3 0\nF1 1 0 Vs 2\nL2 3 0 1u\n.tran 10n 1u",
+        // A current that senses another one of the loop, and a chain of two loops.
+        "V1 1 2 0\nL2 1 3 1.4u\nI3 2 0 1.4\nF4 2 3 L2 1.2\nL6 3 2 2.3u\nR1 1 0 1k\n.tran 10n 1u",
+        "I1 0 4 1\nL1 4 0 1.7u\nL5 4 m 4.9u\nR1 m 0 3\nH6 3 4 L5 3.5\nL0 3 4 1.9u\n.tran 10n 1u",
+        "I0 0 1 1\nRg1 1 0 3.7\nRg2 2 0 3.7\nL1 3 1 4.59u\nL2 1 2 3.37u\nL3 1 0 1.13u\nH6 1 3 L2 5.3\n\
+         .tran 10n 1u",
     ];
     for deck in decks {
         let deck = format!("* loop\n{deck}\n.end");
@@ -207,6 +215,32 @@ fn loops_of_inductors_start_as_in_linear_decks() {
                 (amperes.into_base() - 1.5).abs() < 1e-6,
                 "{name} {amperes:?}"
             );
+        }
+    }
+}
+
+/// A given current leaves the others to their fluxes, in any order of the cards.
+#[test]
+fn a_given_current_leaves_the_split_of_the_others() {
+    let cards = ["L1 b 0 1u", "L2 b 0 1u", "L3 b 0 1u"];
+    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        for (coupling, want) in [("", [0.4, 0.3, 0.3]), ("K1 L1 L2 0.5\n", [0.4, 0.2, 0.4])] {
+            let lines = order.map(|at| cards[at]).join("\n");
+            let deck = format!(
+                "* ic\nI1 0 b 1\nR1 b 0 10\n{lines}\n{coupling}.ic I(L1)=0.4\n.tran 10n 1u\n.end"
+            );
+            let deck = parse_nonlinear(&deck).unwrap();
+            let (options, accuracy) = Default::default();
+            let run = deck.transient(options, accuracy).unwrap();
+            for (at, want) in want.into_iter().enumerate() {
+                let name = format!("L{}", at + 1);
+                let mut amperes = run.samples[0].amperes.iter();
+                let found = amperes.find(|(known, _)| **known == *name).unwrap().1;
+                assert!(
+                    (found.into_base() - want).abs() < 1e-9,
+                    "{order:?} {name} {found:?}"
+                );
+            }
         }
     }
 }
