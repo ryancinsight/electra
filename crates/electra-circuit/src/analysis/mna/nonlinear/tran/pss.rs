@@ -263,6 +263,7 @@ impl Integrator<'_, '_, '_> {
     /// Go back to t = 0 with other charges. `guess` is a solution that is close.
     fn begin(&mut self, charges: &[f64], guess: &Iterate) {
         self.charge[0].copy_from_slice(charges);
+        self.lost.fill([0.; 3]);
         self.flow[0].fill(0.);
         self.rough = [0.; 3];
         self.grain.fill(0.);

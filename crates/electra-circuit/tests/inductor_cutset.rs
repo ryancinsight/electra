@@ -1,10 +1,10 @@
 //! Nodes where only inductors and current sources meet: their currents have to cancel beyond
 //! the working precision, or short steps turn what is left over into a voltage.
 use aequitas::systems::si::quantities::Time;
-use electra_circuit::nonlinear::{NewtonOptions, TransientAccuracy};
+use electra_circuit::nonlinear::{NewtonOptions, NonlinearError, TransientAccuracy};
 use electra_circuit::{TranSpec, Transient, parse_nonlinear};
 
-fn run(parts: &str, accuracy: TransientAccuracy) -> Transient {
+fn attempt(parts: &str, accuracy: TransientAccuracy) -> Result<Transient, NonlinearError> {
     let deck = format!("* cut set\n{parts}\nV6 0 3 PULSE(0 1 20n 1n 1n 1)\n.end");
     let time = |t: f64| Time::from_base(t);
     let spec = TranSpec {
@@ -16,7 +16,10 @@ fn run(parts: &str, accuracy: TransientAccuracy) -> Transient {
     let net = parse_nonlinear(&deck).unwrap();
     let net = net.build().unwrap();
     net.transient_within(spec, NewtonOptions::default(), accuracy)
-        .unwrap_or_else(|e| panic!("{parts} {accuracy:?} {e:?}"))
+}
+
+fn run(parts: &str, accuracy: TransientAccuracy) -> Transient {
+    attempt(parts, accuracy).unwrap_or_else(|e| panic!("{parts} {accuracy:?} {e:?}"))
 }
 
 fn volts(run: &Transient, name: &str) -> f64 {
@@ -81,5 +84,33 @@ fn a_small_resistance_between_the_inductors_does_not_stop_the_run() {
             (found + 10. * current(6e-6)).abs() < 1.1e-3,
             "{ohms} {found} {stats:?}"
         );
+    }
+}
+
+/// Steps that have a solution but miss a fast ring are no way out of short ones without any.
+#[test]
+fn a_ring_beside_a_tiny_resistance_is_right_or_an_error() {
+    let parts = |middle: &str| {
+        format!("I0 0 1 1\nRg 2 0 10\nL1 1 2 3u\n{middle} 3 3u\nRr 3 9 1\nLr 9 10 1n\nCr 10 0 10p")
+    };
+    let exact = run(&parts("L2 1"), TransientAccuracy::LINEAR);
+    for ohms in ["1n", "1u", "10u", "100u", "10m"] {
+        let deck = parts(&format!("Rs 1 4 {ohms}\nL2 4"));
+        let Ok(found) = attempt(&deck, TransientAccuracy::default()) else {
+            continue;
+        };
+        for (a, b) in found.samples.iter().zip(&exact.samples) {
+            let at = |sample: &electra_circuit::TranSample| {
+                let node = sample.volts.iter().find(|(n, _)| &**n == "10");
+                node.unwrap().1.into_base()
+            };
+            assert!(
+                (at(a) - at(b)).abs() < 3e-3,
+                "{ohms} {:?} {} {}",
+                a.time,
+                at(a),
+                at(b)
+            );
+        }
     }
 }

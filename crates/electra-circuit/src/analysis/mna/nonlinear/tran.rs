@@ -1017,14 +1017,26 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         // Last length whose steps had a solution, and whether that one has to do because
         // shorter ones had none.
         let (mut solved, mut settled) = (None, false);
-        // First length, until only longer ones are left: where inductors and a small resistance
-        // meet, the conductance of a short step can be lost beside that of the resistance.
-        let mut first = Some(h);
+        // Where inductors and a small resistance meet, the conductance of a short step can be lost
+        // beside that of the resistance. Then only longer steps are left, if one is good enough.
+        let first = h;
+        let mut refused = None;
         let least = self.least;
         let strict = if output { BACK } else { 1. };
         let ratio = loop {
             let shorter = |factor: f64| (factor * h).max(least);
-            h = match (self.settle(t, h), solved) {
+            let found = self.settle(t, h);
+            if let Some(error) = refused.take() {
+                match found {
+                    Ok(ratio) if strict * ratio <= 1. => break ratio,
+                    Err(_) if h <= 0.025 * rest => h *= 10.,
+                    _ => return Err(error),
+                }
+                refused = Some(error);
+                self.keep_start(false);
+                continue;
+            }
+            h = match (found, solved) {
                 (Ok(ratio), _) if h <= least || settled => break ratio,
                 (Ok(ratio), _) if strict * ratio <= 1. => match &shortest {
                     Some(volts) if !self.leads_to(volts) => shorter(0.01),
@@ -1034,18 +1046,14 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     solved = Some(h);
                     shorter((0.9 / (strict * ratio).sqrt()).max(0.05))
                 }
-                (Err(error), _) if settled && (first.is_some() || h > 0.025 * rest) => {
-                    return Err(error);
-                }
-                (Err(_), _) if settled => 10. * h,
+                (Err(error), _) if settled => return Err(error),
                 (Err(_), Some(longer)) => {
                     settled = true;
                     longer
                 }
                 (Err(error), None) if h <= least => {
-                    let longer = first.take().map(|first| 10. * first);
-                    settled = true;
-                    longer.filter(|h| *h <= 0.25 * rest).ok_or(error)?
+                    refused = Some(error);
+                    (10. * first).min(0.25 * rest)
                 }
                 (Err(_), None) => shorter(0.05),
             };
