@@ -28,7 +28,13 @@ fn key(p: Point, layer: u16) -> NodeKey {
 
 /// Plated via barrel conductance across `layer_hops` layers (IPC-6012 25 µm wall thickness,
 /// nominal 0.2 mm dielectric pitch per layer hop).
-fn via_conductance(drill_m: f64, layer_hops: u16, resistivity_ohm_m: f64) -> ElectricConductance {
+fn via_conductance(
+    drill_m: f64,
+    layer_hops: u16,
+    resistivity_ohm_m: f64,
+    stackup: Option<&electra_board::stackup::Stackup>,
+    span: (u16, u16),
+) -> ElectricConductance {
     const PLATING_WALL_M: f64 = 25e-6;
     const LAYER_PITCH_M: f64 = 0.2e-3;
     let d = if drill_m.is_finite() && drill_m > 0.0 {
@@ -36,7 +42,17 @@ fn via_conductance(drill_m: f64, layer_hops: u16, resistivity_ohm_m: f64) -> Ele
     } else {
         0.2e-3
     };
-    let h = f64::from(layer_hops.max(1)) * LAYER_PITCH_M;
+    let h = stackup
+        .and_then(|st| {
+            st.span_length(
+                electra_board::board::LayerId(span.0),
+                electra_board::board::LayerId(span.1),
+            )
+        })
+        .map_or_else(
+            || f64::from(layer_hops.max(1)) * LAYER_PITCH_M,
+            aequitas::systems::si::quantities::Length::into_base,
+        );
     let area = PI * d * PLATING_WALL_M;
     let r = (resistivity_ohm_m * h / area).max(1e-6);
     ElectricConductance::from_base(r.recip())
@@ -62,6 +78,59 @@ pub fn ir_drop(
     resistivity: Resistivity,
     iters: usize,
 ) -> Option<IrDrop> {
+    ir_drop_impl(
+        board,
+        net,
+        supply,
+        load_current,
+        copper,
+        resistivity,
+        iters,
+        None,
+    )
+}
+
+/// [`ir_drop`] with via and plated-pad barrel lengths taken from a typed [`Stackup`]: the barrel
+/// length between two copper layers is the stack distance from the top face of the upper layer to
+/// the bottom face of the lower one, instead of the nominal 0.2 mm per layer hop. Track resistance
+/// on each layer uses that layer's copper thickness from the stackup when it is defined.
+///
+/// [`Stackup`]: electra_board::stackup::Stackup
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn ir_drop_with_stackup(
+    board: &Board<GridSpec>,
+    net: NetId,
+    supply: Point,
+    load_current: ElectricCurrent,
+    copper: CopperWeight,
+    resistivity: Resistivity,
+    iters: usize,
+    stackup: &electra_board::stackup::Stackup,
+) -> Option<IrDrop> {
+    ir_drop_impl(
+        board,
+        net,
+        supply,
+        load_current,
+        copper,
+        resistivity,
+        iters,
+        Some(stackup),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ir_drop_impl(
+    board: &Board<GridSpec>,
+    net: NetId,
+    supply: Point,
+    load_current: ElectricCurrent,
+    copper: CopperWeight,
+    resistivity: Resistivity,
+    iters: usize,
+    stackup: Option<&electra_board::stackup::Stackup>,
+) -> Option<IrDrop> {
     let load_a = load_current.into_base();
     let rho = resistivity.into_base();
     if !load_a.is_finite() || !(rho.is_finite() && rho > 0.0) {
@@ -86,7 +155,14 @@ pub fn ir_drop(
         if len.into_base() <= 0.0 {
             continue;
         }
-        let r = track_resistance(len, t.width.length(), copper, resistivity).into_base();
+        let r = match stackup
+            .and_then(|st| st.copper_layer(t.layer))
+            .map(|c| c.thickness.into_base())
+            .filter(|t| *t > 0.0)
+        {
+            Some(th) => rho * len.into_base() / (t.width.length().into_base() * th),
+            None => track_resistance(len, t.width.length(), copper, resistivity).into_base(),
+        };
         if !(r.is_finite() && r > 0.0) {
             continue;
         }
@@ -116,7 +192,13 @@ pub fn ir_drop(
         for pair in spanned.windows(2) {
             let (l0, a) = pair[0];
             let (l1, b) = pair[1];
-            let g = via_conductance(v.drill.length().into_base(), l1 - l0, rho);
+            let g = via_conductance(
+                v.drill.length().into_base(),
+                l1 - l0,
+                rho,
+                stackup,
+                (l0, l1),
+            );
             edges.push((a, b, g));
         }
     }
@@ -138,7 +220,7 @@ pub fn ir_drop(
         for pair in spanned.windows(2) {
             let (l0, a) = pair[0];
             let (l1, b) = pair[1];
-            let g = via_conductance(0.5e-3, l1 - l0, rho);
+            let g = via_conductance(0.5e-3, l1 - l0, rho, stackup, (l0, l1));
             edges.push((a, b, g));
         }
     }
