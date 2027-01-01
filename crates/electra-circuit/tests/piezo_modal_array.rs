@@ -666,3 +666,242 @@ fn piezo_modal_and_array_hardening_edges() {
         "adaptive retry after CouplingDiverged must match a clean channel identically"
     );
 }
+
+/// Regression test for #566 (part 1): `RadiationImpedanceChannel::rollback_step` must restore
+/// its tracked time so subsequent standalone or adaptive re-evaluations at the same or smaller
+/// timestamp behave identically to a clean channel.
+#[test]
+fn issue_566_radiation_channel_rollback_restores_time_on_re_evaluation() {
+    use aequitas::systems::si::quantities::{Acceleration, Velocity};
+    use electra_circuit::piezo::{AcousticLoadChannel, ElementAcceleration, ElementModalForce};
+
+    let r_rad = 2.5e-3;
+    let mut ch =
+        RadiationImpedanceChannel::new(1, 1, vec![Mass::from_base(0.0)], vec![r_rad], vec![0.0])
+            .unwrap();
+    let mut ch_clean =
+        RadiationImpedanceChannel::new(1, 1, vec![Mass::from_base(0.0)], vec![r_rad], vec![0.0])
+            .unwrap();
+
+    // Standalone caller providing accelerations only (exercising trapezoidal fallback + auto-commit).
+    let acc_big = [ElementAcceleration {
+        element: 0,
+        modal_velocities: vec![],
+        surface_velocity: Velocity::from_base(0.0),
+        modal_accelerations: vec![Acceleration::from_base(1.0e6)],
+        surface_acceleration: Acceleration::from_base(1.0e6),
+    }];
+    let acc_step1 = [ElementAcceleration {
+        element: 0,
+        modal_velocities: vec![],
+        surface_velocity: Velocity::from_base(0.0),
+        modal_accelerations: vec![Acceleration::from_base(4.0e5)],
+        surface_acceleration: Acceleration::from_base(4.0e5),
+    }];
+    let acc_step2 = [ElementAcceleration {
+        element: 0,
+        modal_velocities: vec![],
+        surface_velocity: Velocity::from_base(0.0),
+        modal_accelerations: vec![Acceleration::from_base(2.0e5)],
+        surface_acceleration: Acceleration::from_base(2.0e5),
+    }];
+
+    let mut out_ch = [ElementModalForce::zero(0, 1)];
+    let mut out_clean = [ElementModalForce::zero(0, 1)];
+
+    // 1. Trial step at t = 20 ns, then roll back.
+    ch.evaluate_loads(
+        Time::from_base(20e-9),
+        Time::from_base(20e-9),
+        &acc_big,
+        &mut out_ch,
+    );
+    ch.rollback_step();
+    assert!(
+        ch.committed_time().is_none(),
+        "rollback before any commit must leave committed_time empty"
+    );
+
+    // 2. Retry with half step t = 10 ns, then advance to t = 20 ns (the rolled-back timestamp)
+    // without calling commit_step. Without restoring trial_time on rollback, the t = 20 ns call
+    // failed `t > last_time + 1e-18` and silently skipped auto-committing the t = 10 ns step.
+    ch.evaluate_loads(
+        Time::from_base(10e-9),
+        Time::from_base(10e-9),
+        &acc_step1,
+        &mut out_ch,
+    );
+    ch_clean.evaluate_loads(
+        Time::from_base(10e-9),
+        Time::from_base(10e-9),
+        &acc_step1,
+        &mut out_clean,
+    );
+    assert_eq!(out_ch, out_clean);
+
+    ch.evaluate_loads(
+        Time::from_base(20e-9),
+        Time::from_base(10e-9),
+        &acc_step2,
+        &mut out_ch,
+    );
+    ch_clean.evaluate_loads(
+        Time::from_base(20e-9),
+        Time::from_base(10e-9),
+        &acc_step2,
+        &mut out_clean,
+    );
+    assert_eq!(
+        out_ch, out_clean,
+        "re-evaluation at the rolled-back timestamp must match a clean channel identically"
+    );
+    assert_eq!(ch.committed_time(), Some(Time::from_base(10e-9)));
+}
+
+/// Regression test for #566 (part 2): `RadiationImpedanceChannel` must use the exact Duhamel
+/// modal velocity from `ElementAcceleration::modal_velocities` instead of re-integrating
+/// acceleration with the trapezoidal rule, eliminating `O((ω Δt)²)` radiation-damping drift.
+#[test]
+fn issue_566_radiation_channel_uses_exact_duhamel_velocity_against_analytic_response() {
+    let f0 = 2.0e6_f64;
+    let omega0 = std::f64::consts::TAU * f0;
+    let m = 1.0e-9_f64;
+    let q_mech = 20.0_f64;
+    let zeta_mech = 0.5 / q_mech;
+    let b_mech = 2.0 * zeta_mech * omega0 * m;
+    let eta = 1.0e-4_f64;
+    let r_rad = 1.5 * b_mech;
+    let v_step = 10.0_f64;
+
+    let table = std::sync::Arc::new(
+        ModalTable::new(
+            Capacitance::from_base(20.0e-12),
+            vec![ModalModeEntry {
+                mode_shape_id: "fundamental".to_string(),
+                angular_frequency: AngularFrequency::from_base(omega0),
+                damping_ratio: Dimensionless::from_base(zeta_mech),
+                modal_mass: Mass::from_base(m),
+                force_factor: ForceFactor::from_base(eta),
+                effective_area: Area::from_base(1.0e-8),
+            }],
+        )
+        .unwrap(),
+    );
+
+    // 1. Direct harmonic analytic check at coarse step ω_0 * dt = 0.5 rad where trapezoidal
+    // velocity re-integration incurs ~(ω dt)^2 / 12 ≈ 2.1% amplitude drift, while exact
+    // modal_velocities give exact radiation force R_rad * v(t).
+    {
+        use aequitas::systems::si::quantities::{Acceleration, Velocity};
+        use electra_circuit::piezo::{AcousticLoadChannel, ElementAcceleration, ElementModalForce};
+
+        let dt_coarse = 0.5 / omega0;
+        let amp = 1.0e-9_f64;
+        let mut ch_exact = RadiationImpedanceChannel::new(
+            1,
+            1,
+            vec![Mass::from_base(0.0)],
+            vec![r_rad],
+            vec![0.0],
+        )
+        .unwrap();
+        let mut out = [ElementModalForce::zero(0, 1)];
+        let mut max_err = 0.0_f64;
+        for step in 1..=20 {
+            let t = (step as f64) * dt_coarse;
+            let v_exact = omega0 * amp * (omega0 * t).cos();
+            let a_exact = -omega0 * omega0 * amp * (omega0 * t).sin();
+            let kin = [ElementAcceleration {
+                element: 0,
+                modal_velocities: vec![Velocity::from_base(v_exact)],
+                surface_velocity: Velocity::from_base(v_exact),
+                modal_accelerations: vec![Acceleration::from_base(a_exact)],
+                surface_acceleration: Acceleration::from_base(a_exact),
+            }];
+            ch_exact.evaluate_loads(
+                Time::from_base(t),
+                Time::from_base(dt_coarse),
+                &kin,
+                &mut out,
+            );
+            ch_exact.commit_step(Time::from_base(t), Time::from_base(dt_coarse));
+            let f_got = out[0].modal_forces[0].into_base();
+            let f_exact = r_rad * v_exact;
+            max_err = max_err.max((f_got - f_exact).abs());
+        }
+        assert!(
+            max_err < 1e-18,
+            "exact modal_velocities must yield exact R_rad * v(t), got max error {max_err:.3e} N"
+        );
+    }
+
+    // 2. Full coupled single-mode step response against an exact Duhamel reference element
+    // whose modal damping equals b_mech + r_rad (same piecewise-linear drive).
+    let dt_s = 0.1 / omega0;
+    let dt = Time::from_base(dt_s);
+
+    let mut ch =
+        RadiationImpedanceChannel::new(1, 1, vec![Mass::from_base(0.0)], vec![r_rad], vec![0.0])
+            .unwrap();
+    let mut arr = ModalPiezoArray::new(
+        table,
+        vec![ElementDrive::Constant(ElectricPotential::from_base(v_step))],
+    )
+    .unwrap()
+    .with_coupling(CouplingConfig {
+        max_subiterations: 32,
+        relative_tolerance: 1e-12,
+        absolute_tolerance_n: 1e-18,
+        relaxation: 0.7,
+    })
+    .unwrap();
+
+    let zeta_tot = (b_mech + r_rad) / (2.0 * m * omega0);
+    let omega_d = omega0 * (1.0 - zeta_tot * zeta_tot).sqrt();
+    let table_ref = std::sync::Arc::new(
+        ModalTable::new(
+            Capacitance::from_base(20.0e-12),
+            vec![ModalModeEntry {
+                mode_shape_id: "fundamental".to_string(),
+                angular_frequency: AngularFrequency::from_base(omega0),
+                damping_ratio: Dimensionless::from_base(zeta_tot),
+                modal_mass: Mass::from_base(m),
+                force_factor: ForceFactor::from_base(eta),
+                effective_area: Area::from_base(1.0e-8),
+            }],
+        )
+        .unwrap(),
+    );
+    let mut ref_elem = ModalElement::new(table_ref);
+
+    let snaps = arr.run(60, dt, &mut ch).unwrap();
+    let mut max_force_mismatch = 0.0_f64;
+    let mut max_vel_rel_err = 0.0_f64;
+    let v_scale = eta * v_step / (m * omega_d);
+
+    for snap in &snaps {
+        let ref_out = ref_elem
+            .step_forces(
+                dt,
+                ElectricPotential::from_base(v_step),
+                &[Force::from_base(0.0)],
+                None,
+            )
+            .unwrap();
+        let v_duhamel = snap.elements[0].modal_velocities[0].into_base();
+        let v_ref = ref_out.modal_velocities[0].into_base();
+        let f_rad = snap.loads[0].modal_forces[0].into_base();
+        let f_expected = r_rad * v_duhamel;
+        max_force_mismatch = max_force_mismatch.max((f_rad - f_expected).abs());
+        max_vel_rel_err = max_vel_rel_err.max((v_duhamel - v_ref).abs() / v_scale);
+    }
+
+    assert!(
+        max_force_mismatch < 1e-15,
+        "radiation force must match R_rad * exact Duhamel velocity, got max mismatch {max_force_mismatch:.3e} N"
+    );
+    assert!(
+        max_vel_rel_err < 1.0e-3,
+        "coupled velocity must match exact damped Duhamel response, got max normalized error {max_vel_rel_err:.3e}"
+    );
+}
