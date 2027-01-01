@@ -6,7 +6,7 @@ use super::modal::{ModalElement, ModalError, ModalStepOutput, ModalTable, ModalT
 use crate::analysis::tran::Transient;
 use aequitas::systems::si::quantities::{
     Acceleration, Angle, ElectricCurrent, ElectricPotential, ElectricalImpedance, Force, Frequency,
-    Mass, Pressure, Time,
+    Mass, Pressure, Time, Velocity,
 };
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -179,11 +179,16 @@ impl ElementDrive {
     }
 }
 
-/// Surface acceleration readout for one array element exported to an [`AcousticLoadChannel`].
+/// Surface kinematic readout (modal velocities and accelerations) for one array element
+/// exported to an [`AcousticLoadChannel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementAcceleration {
     /// Zero-based element index in the array.
     pub element: usize,
+    /// Per-mode exact Duhamel velocities `q_m'` (`m/s`).
+    pub modal_velocities: Vec<Velocity>,
+    /// Net surface velocity `Σ_m q_m'` (`m/s`).
+    pub surface_velocity: Velocity,
     /// Per-mode accelerations `q_m''` (`m/s²`).
     pub modal_accelerations: Vec<Acceleration>,
     /// Net surface acceleration `Σ_m q_m''` (`m/s²`).
@@ -302,7 +307,8 @@ pub struct RadiationImpedanceChannel {
     last_trial_vel: Vec<Vec<f64>>,
     last_trial_accel: Vec<Vec<f64>>,
     has_uncommitted_trial: bool,
-    last_time: f64,
+    committed_time: f64,
+    trial_time: f64,
 }
 
 impl RadiationImpedanceChannel {
@@ -357,8 +363,17 @@ impl RadiationImpedanceChannel {
             last_trial_vel: vec![vec![0.0; modes]; elements],
             last_trial_accel: vec![vec![0.0; modes]; elements],
             has_uncommitted_trial: false,
-            last_time: f64::NEG_INFINITY,
+            committed_time: f64::NEG_INFINITY,
+            trial_time: f64::NEG_INFINITY,
         })
+    }
+
+    /// Last committed simulation time, if any step has been committed.
+    #[must_use]
+    pub fn committed_time(&self) -> Option<Time> {
+        self.committed_time
+            .is_finite()
+            .then(|| Time::from_base(self.committed_time))
     }
 
     /// Reset all integrated velocity/acceleration state back to rest so the channel can be reused
@@ -377,7 +392,8 @@ impl RadiationImpedanceChannel {
             a.fill(0.0);
         }
         self.has_uncommitted_trial = false;
-        self.last_time = f64::NEG_INFINITY;
+        self.committed_time = f64::NEG_INFINITY;
+        self.trial_time = f64::NEG_INFINITY;
     }
 }
 
@@ -394,24 +410,35 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
         let n = self.elements.min(accelerations.len()).min(out_loads.len());
         // Support standalone callers that invoke `evaluate_loads` directly without `commit_step`:
         // auto-commit the previous step's trial state only when time strictly advances past it.
-        if self.has_uncommitted_trial && t > self.last_time + 1e-18 {
+        if self.has_uncommitted_trial && t > self.trial_time + 1e-18 {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
+            self.committed_time = self.trial_time;
         }
-        self.last_time = t;
+        self.trial_time = t;
         for (i, acc) in accelerations.iter().enumerate().take(n) {
-            let nm = acc.modal_accelerations.len();
+            let nm = acc
+                .modal_accelerations
+                .len()
+                .max(acc.modal_velocities.len());
             if self.vel_est[i].len() < nm {
                 self.vel_est[i].resize(nm, 0.0);
                 self.prev_accel[i].resize(nm, 0.0);
                 self.last_trial_vel[i].resize(nm, 0.0);
                 self.last_trial_accel[i].resize(nm, 0.0);
             }
-            for (m, a_val) in acc.modal_accelerations.iter().enumerate() {
-                let a_now = a_val.into_base();
+            for m in 0..nm {
+                let a_now = acc
+                    .modal_accelerations
+                    .get(m)
+                    .map_or(0.0, |a| a.into_base());
                 self.last_trial_accel[i][m] = a_now;
-                self.last_trial_vel[i][m] =
-                    self.vel_est[i][m] + 0.5 * dt_s * (self.prev_accel[i][m] + a_now);
+                // Prefer exact Duhamel modal velocities when supplied; fall back to trapezoidal
+                // integration of acceleration only for callers that omit modal velocities.
+                self.last_trial_vel[i][m] = acc.modal_velocities.get(m).map_or_else(
+                    || self.vel_est[i][m] + 0.5 * dt_s * (self.prev_accel[i][m] + a_now),
+                    |v| v.into_base(),
+                );
             }
         }
         self.has_uncommitted_trial = true;
@@ -449,12 +476,14 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
             self.prev_accel.clone_from(&self.last_trial_accel);
             self.has_uncommitted_trial = false;
         }
-        self.last_time = time.into_base();
+        self.committed_time = time.into_base();
+        self.trial_time = self.committed_time;
     }
 
     fn rollback_step(&mut self) {
         self.last_trial_vel.clone_from(&self.vel_est);
         self.last_trial_accel.clone_from(&self.prev_accel);
+        self.trial_time = self.committed_time;
         self.has_uncommitted_trial = false;
     }
 }
@@ -692,6 +721,8 @@ impl ModalPiezoArray {
                 };
                 accels.push(ElementAcceleration {
                     element: i,
+                    modal_velocities: out.modal_velocities.clone(),
+                    surface_velocity: out.surface_velocity,
                     modal_accelerations: out.modal_accelerations.clone(),
                     surface_acceleration: out.surface_acceleration,
                 });
