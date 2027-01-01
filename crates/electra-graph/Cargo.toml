@@ -12,5 +12,8 @@ repository.workspace = true
 [dependencies]
 aequitas.workspace = true
 
+[dev-dependencies]
+electra-circuit = { path = "../electra-circuit" }
+
 [lints]
 workspace = true

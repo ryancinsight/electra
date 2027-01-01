@@ -69,6 +69,7 @@ name = "electra-graph"
 version = "0.1.0"
 dependencies = [
  "aequitas",
+ "electra-circuit",
 ]
 
 [[package]]
