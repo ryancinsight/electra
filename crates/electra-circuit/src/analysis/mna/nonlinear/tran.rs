@@ -138,25 +138,49 @@ struct Link {
 }
 
 impl Link {
-    /// Companion conductance `(K^{-1})_{i,j} / (rate * sqrt(L_i) * sqrt(L_j))`, pairing `rate`
-    /// with the winding roots before dividing to avoid premature `f64::MAX` overflow on small `L`.
+    /// Companion conductance `(K^{-1})_{i,j} / (rate * sqrt(L_i) * sqrt(L_j))`, taking the
+    /// direct floating-point fast path whenever every intermediate is normal and falling back to
+    /// exact base-2 exponent scaling on extreme/asymmetric scales to avoid spurious overflow or
+    /// silent underflow to zero.
+    #[inline]
     fn conductance(&self, rate: f64) -> f64 {
-        let [ri, rj] = self.roots;
-        let scaled = (self.factor / (rate * ri)) / rj;
-        if scaled.is_finite() {
-            return scaled;
+        if self.factor == 0.0 && rate.is_finite() && rate != 0.0 {
+            return 0.0;
         }
-        ((self.factor / ri) / rate) / rj
+        let [ri, rj] = self.roots;
+        let denom = rate * ri;
+        if denom.is_normal() {
+            let q = self.factor / denom;
+            if q.is_normal() {
+                let scaled = q / rj;
+                if scaled.is_normal() {
+                    return scaled;
+                }
+            }
+        }
+        crate::coupling::scale_product_over(&[self.factor], &[rate, ri, rj])
     }
 
-    /// Flux-to-current share `(K^{-1})_{i,j} * flux_j / (sqrt(L_i) * sqrt(L_j))`.
+    /// Flux-to-current share `(K^{-1})_{i,j} * flux_j / (sqrt(L_i) * sqrt(L_j))`, taking the
+    /// direct fast path when all intermediates are normal and falling back to exact base-2
+    /// exponent scaling across extreme inductance scales.
+    #[inline]
     fn through_share(&self, flux: f64) -> f64 {
-        let [ri, rj] = self.roots;
-        let scaled = (flux / rj) * self.factor / ri;
-        if scaled.is_finite() {
-            return scaled;
+        if flux == 0.0 || self.factor == 0.0 {
+            return 0.0;
         }
-        (flux * self.factor / ri) / rj
+        let [ri, rj] = self.roots;
+        let first = flux / rj;
+        if first.is_normal() {
+            let mid = first * self.factor;
+            if mid.is_normal() {
+                let scaled = mid / ri;
+                if scaled.is_normal() {
+                    return scaled;
+                }
+            }
+        }
+        crate::coupling::scale_product_over(&[flux, self.factor], &[ri, rj])
     }
 }
 
@@ -2559,5 +2583,51 @@ mod tests {
         }
         assert_eq!((corners, outputs), (4 * 60_000, 60));
         assert_eq!(before, 60e-3);
+    }
+
+    #[test]
+    fn r18k_2_asymmetric_link_conductance_and_through_share_avoid_spurious_overflow_and_underflow()
+    {
+        // 1. ri = 1e-155, rj = 1e100, rate = 1e-200 -> true G = 1.0 / 1e-255 = 1e255 (finite!)
+        let link_lo_hi = Link {
+            store: 1,
+            henries: 0.0,
+            factor: 1.0,
+            roots: [1e-155, 1e100],
+            law: Some(0),
+        };
+        let g1 = link_lo_hi.conductance(1e-200);
+        assert!(
+            g1.is_finite() && (g1 - 1e255).abs() / 1e255 < 1e-12,
+            "spurious overflow in Link::conductance: got {g1:e}, expected 1e255"
+        );
+
+        // 2. ri = 1e100, rj = 1e-155, rate = 1e250 -> true G = 1.0 / 1e195 = 1e-195 (non-zero!)
+        let link_hi_lo = Link {
+            store: 0,
+            henries: 0.0,
+            factor: 1.0,
+            roots: [1e100, 1e-155],
+            law: Some(0),
+        };
+        let g2 = link_hi_lo.conductance(1e250);
+        assert!(
+            g2 > 0.0 && (g2 - 1e-195).abs() / 1e-195 < 1e-12,
+            "silent underflow in Link::conductance: got {g2:e}, expected 1e-195"
+        );
+
+        // 3. through_share: flux = 1e-200, ri = 1e-155, rj = 1e150 -> true share = 1e-195 (non-zero!)
+        let link_share = Link {
+            store: 1,
+            henries: 0.0,
+            factor: 1.0,
+            roots: [1e-155, 1e150],
+            law: Some(0),
+        };
+        let share = link_share.through_share(1e-200);
+        assert!(
+            share > 0.0 && (share - 1e-195).abs() / 1e-195 < 1e-12,
+            "silent underflow in Link::through_share: got {share:e}, expected 1e-195"
+        );
     }
 }

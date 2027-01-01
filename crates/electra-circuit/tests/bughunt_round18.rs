@@ -511,3 +511,200 @@ fn loop_gain_duplicate_frequency_handles_exact_gain_crossing_symmetrically() {
     let m_same = compute_stability_margins(&[p_unit, p_unit, p_after]);
     assert_eq!(m_same.gain_crossings.len(), 1);
 }
+
+#[test]
+fn r18_followup_r17_15_small_rs_solar_cell_does_not_exit_prematurely() {
+    // At V = 0.0, R_s = 1e-14, I_ph = 5.0, I_s = 1.0, V_th = 1e-14 (or extreme small R_s with
+    // steep diode): hi - lo = 5e-14 <= 1e-13 * (1 + 0) caused iter 0 to break BEFORE solving!
+    let cell = SolarCell {
+        photocurrent: ElectricCurrent::from_base(5.0),
+        i_s: ElectricCurrent::from_base(1.0),
+        v_th_eff: 1e-14,
+        r_s: ElectricalImpedance::from_base(1e-14),
+        r_sh: ElectricalImpedance::from_base(1e6),
+    };
+    let i = cell
+        .current_at(ElectricPotential::from_base(0.0))
+        .into_base();
+    let vd = i * 1e-14;
+    let kcl = 5.0 - 1.0 * ((vd / 1e-14).exp() - 1.0) - vd / 1e6 - i;
+    assert!(
+        kcl.abs() < 1e-10,
+        "small-R_s SolarCell exited prematurely with KCL residual {kcl:e} (I={i})"
+    );
+}
+
+#[test]
+fn r18_followup_r18k_5_small_l_small_excitation_sensitivity_does_not_underflow_to_zero() {
+    // L1 = L2 = 1e-300 H, k = 0.5, small excitation V1 = 1e-200 V -> pair ~ 1e-200,
+    // numerator ~ 0.5e-150, denominator ~ 2e-150:
+    // true dV(q)/dL1 is non-zero (~ j * omega * (-1/50 * 1e-200) * 0.25),
+    // but naive (pair * numerator) underflows to 0.0 and passes is_finite()!
+    let deck_text = "* small-L small-excitation sensitivity\n\
+        V1 s 0 AC 1e-200\n\
+        R1 s p 50\n\
+        L1 p 0 1e-300\n\
+        L2 q 0 1e-300\n\
+        R2 q 0 50\n\
+        K1 L1 L2 0.5\n\
+        .sens V(q) AC lin 1 1k 1k\n\
+        .end";
+    let deck = parse_nonlinear(deck_text).expect("parse small-L sensitivity deck");
+    let SensitivityResult::Ac(pts) = deck
+        .run_sens(NewtonOptions::default())
+        .expect("run_sens must succeed")
+    else {
+        panic!("expected AC sensitivity result");
+    };
+    let l1_entry = pts[0]
+        .entries
+        .iter()
+        .find(|e| e.part_name.eq_ignore_ascii_case("L1"))
+        .expect("L1 sensitivity entry");
+    let omega = std::f64::consts::TAU * 1e3;
+    // Analytic: I1 ≈ V1/50 = 2e-202, V(q) ≈ -j * omega * M * I1 (with R2=50 >> omega*L2),
+    // dM/dL1 = k/2 * sqrt(L2/L1) = 0.25, so |dV(q)/dL1| ≈ omega * 0.25 * 2e-202 ≈ 3.14e-199!
+    let expected_mag = omega * 0.25 * (1e-200 / 50.0);
+    let actual_mag = l1_entry.sensitivity.norm();
+    assert!(
+        actual_mag > 0.0 && (actual_mag - expected_mag).abs() / expected_mag < 1e-6,
+        "L1 sensitivity underflowed: got {actual_mag:e}, expected {expected_mag:e}"
+    );
+
+    // Also verify optimize::adjoint_ac_sensitivities does not underflow to zero or mis-scale
+    // when small L (1e-300 H) meets small branch current (I1 = 1 V / 1e200 Ohm = 1e-200 A) and
+    // non-unit equilibration scales!
+    let net = NonlinearCircuit::new(
+        parse(
+            "V1 s 0 0\n\
+             R1 s p 1e200\n\
+             L1 p 0 1e-300\n\
+             L2 q 0 1e-300\n\
+             R2 q 0 50\n\
+             K1 L1 L2 0.5\n",
+        )
+        .unwrap(),
+    );
+    let small = net.small_signal(NewtonOptions::default()).unwrap();
+    let exc = AcExcitation::Voltage(ElectricPotential::from_base(Complex64::new(1.0, 0.0)));
+    let opt_sens =
+        adjoint_ac_sensitivities(&small, "V1", exc, Frequency::from_base(1e3), "q", None)
+            .expect("adjoint_ac_sensitivities must succeed");
+    let opt_l1 = opt_sens
+        .iter()
+        .find(|e| e.part_name.eq_ignore_ascii_case("L1"))
+        .expect("L1 optimizer entry");
+    // Analytic: I1 = 1 / 1e200 = 1e-200, |dV(q)/dL1| = omega * 0.25 * 1e-200 ≈ 1.5708e-197.
+    let expected_opt_mag = omega * 0.25 * 1e-200;
+    let opt_mag = opt_l1.dv_dvalue.norm();
+    assert!(
+        opt_mag > 0.0 && (opt_mag - expected_opt_mag).abs() / expected_opt_mag < 1e-6,
+        "optimizer L1 sensitivity underflowed or mis-scaled: got {opt_mag:e}, expected {expected_opt_mag:e}"
+    );
+    // Also verify run_sens and adjoint_ac_sensitivities agree on the exact same circuit.
+    let deck_opt = parse_nonlinear(
+        "* optimizer vs sens parity on equilibrated small-L circuit\n\
+         V1 s 0 AC 1\n\
+         R1 s p 1e200\n\
+         L1 p 0 1e-300\n\
+         L2 q 0 1e-300\n\
+         R2 q 0 50\n\
+         K1 L1 L2 0.5\n\
+         .sens V(q) AC lin 1 1k 1k\n\
+         .end",
+    )
+    .unwrap();
+    let SensitivityResult::Ac(pts_opt) = deck_opt.run_sens(NewtonOptions::default()).unwrap()
+    else {
+        panic!("expected AC sensitivity result");
+    };
+    let sens_l1 = pts_opt[0]
+        .entries
+        .iter()
+        .find(|e| e.part_name.eq_ignore_ascii_case("L1"))
+        .unwrap();
+    assert!(
+        (opt_l1.dv_dvalue - sens_l1.sensitivity).norm() <= expected_opt_mag * 1e-6,
+        "optimizer ({:?}) and run_sens ({:?}) disagreed",
+        opt_l1.dv_dvalue,
+        sens_l1.sensitivity
+    );
+}
+
+#[test]
+fn r18_followup_r18k_6_partial_constant_non_passive_subset_in_parameterized_component() {
+    let base = "V1 a 0 1\nR1 a 0 1k\n";
+    let cases = [
+        // Non-passive constant triangle {L1, L2, L3} sharing L3 with parameterized K34 L3 L4 {k}
+        format!(
+            ".subckt bad w x y z params: k=0.1x\n\
+             L1 w 0 1u\nL2 x 0 1u\nL3 y 0 1u\nL4 z 0 1u\n\
+             K12 L1 L2 0.8\nK23 L2 L3 0.8\nK13 L1 L3 -0.8\nK34 L3 L4 {{k}}\n\
+             .ends\n{base}.end"
+        ),
+        // Non-passive constant chain {L1, L2, L3} (L1-L3 uncoupled = 0, det = 1 - 0.64 - 0.64 < 0)
+        // sharing L3 with parameterized K34 L3 L4 {k}
+        format!(
+            ".subckt bad w x y z params: k=0.1x\n\
+             L1 w 0 1u\nL2 x 0 1u\nL3 y 0 1u\nL4 z 0 1u\n\
+             K12 L1 L2 0.8\nK23 L2 L3 0.8\nK34 L3 L4 {{k}}\n\
+             .ends\n{base}.end"
+        ),
+        // Non-passive constant triangle {L1, L2, L3} where EVERY vertex touches a parameterized edge
+        format!(
+            ".subckt bad a1 a2 a3 a4 a5 a6 params: k=0.1x\n\
+             L1 a1 0 1u\nL2 a2 0 1u\nL3 a3 0 1u\nL4 a4 0 1u\nL5 a5 0 1u\nL6 a6 0 1u\n\
+             K12 L1 L2 0.8\nK23 L2 L3 0.8\nK13 L1 L3 -0.8\n\
+             K14 L1 L4 {{k}}\nK25 L2 L5 {{k}}\nK36 L3 L6 {{k}}\n\
+             .ends\n{base}.end"
+        ),
+    ];
+    for deck in cases {
+        let err = parse(&deck)
+            .expect_err(&format!(
+                "expected non-passive constant subset error for:\n{deck}"
+            ))
+            .to_string();
+        assert!(err.contains("energy"), "unexpected error '{err}'");
+    }
+}
+
+#[test]
+fn r18_followup_r18k_1_mangled_slash_scope_id_isolation() {
+    // Top-level K/F targeting the new `{kind}_{path}_{base}/{scope_id}` name must be rejected.
+    let cross_k_new = "* cross-scope K with new mangled name\n\
+        .subckt pair a b\n\
+        L1 a 0 1u\n\
+        L2 b 0 1u\n\
+        .ends\n\
+        V1 s 0 1\n\
+        R1 s a 10\n\
+        R2 b 0 10\n\
+        X1 a b pair\n\
+        K1 L_X1_1/1 L_X1_2/1 0.5\n\
+        .end";
+    assert!(parse_nonlinear(cross_k_new).is_err());
+
+    // Top-level part literally named `L_X1_1/1` colliding with X1's L1 must be rejected in both orders.
+    let collide_after = "* top-level colliding part after X1\n\
+        .subckt one a\n\
+        L1 a 0 1u\n\
+        .ends\n\
+        V1 s 0 1\n\
+        R1 s a 10\n\
+        X1 a one\n\
+        L_X1_1/1 a 0 1u\n\
+        .end";
+    assert!(parse_nonlinear(collide_after).is_err());
+
+    let collide_before = "* top-level colliding part before X1\n\
+        .subckt one a\n\
+        L1 a 0 1u\n\
+        .ends\n\
+        V1 s 0 1\n\
+        R1 s a 10\n\
+        L_X1_1/1 a 0 1u\n\
+        X1 a one\n\
+        .end";
+    assert!(parse_nonlinear(collide_before).is_err());
+}

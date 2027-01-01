@@ -14,7 +14,7 @@ use crate::netlist::{
     waveform::Waveform,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -310,8 +310,24 @@ impl<'a> Template<'a> {
                 ));
             }
         }
-        // Check passivity on every connected component whose coupling edges are all constants.
+        // Check passivity on every fully-constant connected component, plus every fully-determined
+        // constant principal submatrix inside a parameterized component (induced on constant-only
+        // windings plus at most one parameterized-edge vertex, or any all-constant triangle).
         if !const_couplings.is_empty() {
+            let active_error = |first: usize| {
+                let (_, at, cname) = const_couplings
+                    .iter()
+                    .rev()
+                    .find(|(c, _, _)| c.parts.contains(&first))
+                    .expect("an active constant coupling exists");
+                deck.error(
+                    *at,
+                    format!(
+                        "{} / {cname}: the coupling factors of these inductors would let them give energy without end",
+                        block.name
+                    ),
+                )
+            };
             let n = inductor_ids.len();
             let mut parent: Vec<usize> = (0..n).collect();
             let find = |parent: &mut [usize], mut x: usize| {
@@ -335,18 +351,52 @@ impl<'a> Template<'a> {
                 .map(|(c, _, _)| *c)
                 .collect();
             if let Some(first) = active(&fully_const) {
-                let (_, at, cname) = const_couplings
+                return Err(active_error(first));
+            }
+            if !param_edges.is_empty() {
+                let mut param_verts: BTreeSet<usize> = BTreeSet::new();
+                for &[a, b] in &param_edges {
+                    param_verts.insert(a);
+                    param_verts.insert(b);
+                }
+                // Any subset with at most one vertex from `param_verts` contains no parameterized
+                // edges, so its principal submatrix is fully determined regardless of parameters.
+                for &v in &param_verts {
+                    let sub: Vec<Coupling> = const_couplings
+                        .iter()
+                        .filter(|(c, _, _)| {
+                            let ok = |u: usize| !param_verts.contains(&u) || u == v;
+                            ok(c.parts[0]) && ok(c.parts[1])
+                        })
+                        .map(|(c, _, _)| *c)
+                        .collect();
+                    if sub.len() >= 2
+                        && let Some(first) = active(&sub)
+                    {
+                        return Err(active_error(first));
+                    }
+                }
+                // Also check complete constant 3-cliques whose vertices all touch parameterized edges.
+                let edge_map: HashMap<[usize; 2], Coupling> = const_couplings
                     .iter()
-                    .rev()
-                    .find(|(c, _, _)| c.parts.contains(&first))
-                    .expect("an active constant coupling exists");
-                return Err(deck.error(
-                    *at,
-                    format!(
-                        "{} / {cname}: the coupling factors of these inductors would let them give energy without end",
-                        block.name
-                    ),
-                ));
+                    .map(|(c, _, _)| (c.parts, *c))
+                    .collect();
+                let mut const_verts: BTreeSet<usize> = BTreeSet::new();
+                for (c, _, _) in &const_couplings {
+                    const_verts.insert(c.parts[0]);
+                    const_verts.insert(c.parts[1]);
+                }
+                for (c_ab, _, _) in &const_couplings {
+                    let [a, b] = c_ab.parts;
+                    for &c in const_verts.range((b + 1)..) {
+                        if let (Some(&c_ac), Some(&c_bc)) =
+                            (edge_map.get(&[a, c]), edge_map.get(&[b, c]))
+                            && let Some(first) = active(&[*c_ab, c_ac, c_bc])
+                        {
+                            return Err(active_error(first));
+                        }
+                    }
+                }
             }
         }
         template.nodes = nodes.names;
