@@ -2,18 +2,18 @@
 
 ## January 2027 · provider identity and qualification
 
-[Issue #518](https://github.com/ryancinsight/electra/issues/518) covers the delta from published 433a473 through 5ae2724 and this sprint. On the baseline, packaged Review cannot import Ideal or call ideals, and Circuit’s packaged wire_bundle test cannot import its AC types. Rebuilding only the leaves would still resolve incompatible providers. Use the existing pinned publisher and retain the eight identities after [#513](https://github.com/ryancinsight/electra/pull/513). Verify VA publication separately before merging.
+The [release gap](https://github.com/ryancinsight/electra/issues/518) affected packaged consumers. Review could not import Ideal or call ideals, and Circuit’s wire_bundle test could not import its AC types. Rebuilding only the leaves would still resolve incompatible providers. The [publisher](https://github.com/ryancinsight/electra/actions/runs/53125200385) retained eight workspace identities after [#513](https://github.com/ryancinsight/electra/pull/513) and skipped the first VA publication. None of the five updated packages depends on VA.
 
-| Package | Published → candidate | Reason |
+| Package | Previous → released | Reason |
 | --- | --- | --- |
 | AC | 0.14.0 → 0.15.0 | Fixture extraction and wire bundle APIs |
 | Board | 0.13.0 → 0.13.1 | Compatible bounds and audit corrections |
 | Circuit | 0.18.0 → 0.19.0 | Public additions, numerical corrections, AC 0.15 |
 | Board Field | 0.16.0 → 0.17.0 | Public SeriesLoop constructor takes AC Metal |
 | Review | 0.3.0 → 0.4.0 | Ideal checks and exposed Circuit and Board Field types |
-| Network, Schematic, VA | 0.12.2, 0.9.24, 0.1.0 | Unchanged relative to b62352c |
+| Network, Schematic | 0.12.2, 0.9.24 | Unchanged relative to b62352c |
 
-Publish AC and Board before their dependents and Review last. Check cargo-semver-checks with patch enforcement even on pre-1.0 feature lines. Verify the package graph and actual archive contents independently. Nominal dependency identity and numerical behavior require additional consumer tests. [Migration](../CHANGELOG.md) · [Model decision](osdi-evaluation.md) · [Audit](../gap_audit.md)
+The [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645) confirm AC and Board first, then Board Field and Circuit, then Review. The hosted release gate classified four pre-1.0 transitions as breaking and ran no API checks on them. Local cargo-semver-checks forced patch enforcement on all five published baselines, with 229 checks passing and 31 skipped per package. [Migration](../CHANGELOG.md) · [Model decision](osdi-evaluation.md) · [Audit](../gap_audit.md)
 
 ## December 2026 · published at 433a473
 
