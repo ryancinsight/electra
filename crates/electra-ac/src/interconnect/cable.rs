@@ -101,11 +101,22 @@ impl CoaxCable {
         let external = self.external.inductance_per_length.into_base();
         let factor = self.loss.factor(frequency).ok()?.into_base();
         let shunt = self.external.capacitance_per_length.into_base();
+        let resistance = internal.re;
+        let inductance = external + internal.im / w;
+        let conductance = -factor.im * w * shunt;
+        let capacitance = factor.re * shunt;
+        if !(resistance.is_finite()
+            && inductance.is_finite()
+            && conductance.is_finite()
+            && capacitance.is_finite())
+        {
+            return None;
+        }
         Some(LineCoefficients {
-            resistance: ImpedancePerLength::from_base(internal.re),
-            inductance: MagneticPermeability::from_base(external + internal.im / w),
-            conductance: ElectricalConductivity::from_base(-factor.im * w * shunt),
-            capacitance: Permittivity::from_base(factor.re * shunt),
+            resistance: ImpedancePerLength::from_base(resistance),
+            inductance: MagneticPermeability::from_base(inductance),
+            conductance: ElectricalConductivity::from_base(conductance),
+            capacitance: Permittivity::from_base(capacitance),
         })
     }
 
