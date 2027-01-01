@@ -15,6 +15,8 @@
 - Circuit ranks tolerances by their share in the spread of a result, with errors (`Study::trial`, `Trial::causes`), for operating points, transients and small signals. `Samples::bounds` gives a range only if no sample failed. See [Circuit tolerance](docs/circuit-tolerance.md).
 - Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take about 5 % to 16 % less time.
 - Edges of sources that are shorter than a step of the solver keep their shape on transmission lines. They arrived bent, with up to 14 % of their height off in the middle (#536). Long runs with lines no longer keep waves that are older than the delay.
+- Each corner of a wave ends a step where it arrives at the end of a line, with all its reflections. Before, only the first 256 corners of the sources counted, and none of a controller. A port with resistors alone follows what arrives within the accuracy (#539). An output at the very instant at which a jump arrives shows the value after it, as at a jump of a source.
+- Transients of circuits with devices also start where a source senses the current of an inductor in a loop (#492).
 - Circuit reads decks in 6 % to 8 % less time.
 - Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.
 - **Breaking.** `TranSample::volts` and `amperes` are `Readings`, which keep the names once for a run. The most memory of a run with many signals falls to half or less. Iterating over a reference gives `(&str, value)`, `readings[i]` the value alone, and `readings.get("out")` a value by its name.

@@ -890,7 +890,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         middle.copy_from_slice(&now.x.head);
         line(now, start, middle, (1. - MIDDLE) / MIDDLE);
         self.stage(Formula::Backward, end, rate, false)?;
-        Ok(self.error(ERROR))
+        let unseen = self
+            .lines
+            .iter()
+            .map(|line| line.unseen(t, end - t, self.accuracy));
+        let unseen = unseen.fold(0., f64::max);
+        Ok(self.error(ERROR).max(unseen))
     }
 
     /// Largest error of a potential or branch current over its allowance.
@@ -1248,7 +1253,17 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
 
     /// Restart at a corner. If a comparator changes within the short steps and goes past its level by
     /// more than the accuracy, take shorter ones.
+    ///
+    /// Lines take note of the corner, which arrives at their other ends.
     fn restart_seen(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
+        let end = self.restart_compared(t, rest, output)?;
+        for line in &mut self.lines {
+            line.corner(t, (end - t) / 3., self.longest, self.accuracy);
+        }
+        Ok(end)
+    }
+
+    fn restart_compared(&mut self, t: f64, rest: f64, output: bool) -> Result<f64, NonlinearError> {
         let mut end = self.restart(t, rest, output)?;
         while self.pilot.is_some() {
             let h = (end - t) / 3.;
@@ -1404,10 +1419,9 @@ impl Integrator<'_, '_, '_> {
         // The flows at the start are not known either.
         let mut corner = true;
         let mut owed = None;
-        let delays: Vec<f64> = self.lines.iter().map(|l| l.delay).collect();
         self.compare();
         self.act(0.)?;
-        for target in Targets::with_delays(circuit, spec, defaults, self.least, &delays)? {
+        for mut target in Targets::new(circuit, spec, defaults, self.least)? {
             let mut go = || {
                 loop {
                     while let Some(pilot) = &self.pilot
@@ -1415,13 +1429,23 @@ impl Integrator<'_, '_, '_> {
                     {
                         corner |= self.act(t)?;
                     }
-                    // A ramp can end, or the controller have an event, before the target.
-                    let due = self
-                        .pilot
-                        .as_ref()
-                        .map_or(f64::INFINITY, |p| p.due(t + self.least));
+                    // A ramp can end, the controller have an event, or a corner arrive at the end
+                    // of a line before the target.
+                    let now = t + self.least;
+                    let due = self.pilot.as_ref().map_or(f64::INFINITY, |p| p.due(now));
+                    let arrivals = self.lines.iter_mut().filter_map(|line| line.arrival(now));
+                    let arrivals: Vec<(f64, bool)> = arrivals.collect();
+                    let times = arrivals.iter().map(|arrival| arrival.0);
+                    let due = times.fold(due, f64::min);
                     let early = due < target.at - self.least;
                     let to = if early { due } else { target.at };
+                    let here = arrivals.iter().filter(|(at, _)| *at <= to + self.least);
+                    let arrives = here.clone().count() > 0;
+                    let jumps = here.clone().any(|arrival| arrival.1);
+                    if !early {
+                        target.corner |= arrives;
+                        target.jump |= jumps;
+                    }
                     let mut event = false;
                     if std::mem::take(&mut corner) {
                         // A period can begin with a jump, and then its first output is one after it.
@@ -1433,7 +1457,7 @@ impl Integrator<'_, '_, '_> {
                     if let Some(at) = owed.take() {
                         take(at, true, self)?;
                     }
-                    event = event || self.advance(&mut t, to, target.jump && !early)?;
+                    event = event || self.advance(&mut t, to, jumps || target.jump && !early)?;
                     if let Some(pilot) = self.pilot.as_mut().filter(|_| event) {
                         pilot.count(t, self.longest)?;
                         corner |= self.act(t)?;
@@ -1441,6 +1465,7 @@ impl Integrator<'_, '_, '_> {
                     // The flows have a corner where a ramp ends.
                     let ends = |pilot: &Pilot| pilot.ends_near(t, self.least);
                     corner |= self.pilot.as_ref().is_some_and(ends);
+                    corner |= arrives && t >= to;
                     if t >= target.at {
                         corner |= target.corner;
                         return Ok(());
@@ -1513,8 +1538,6 @@ struct Target {
 /// corners as one.
 struct Targets<'c> {
     corners: Intervals<'c>,
-    extra: Vec<f64>,
-    extra_idx: usize,
     step: f64,
     stop: f64,
     /// Number of the next output and of the last one, which is at `stop`.
@@ -1523,93 +1546,16 @@ struct Targets<'c> {
 }
 
 impl<'c> Targets<'c> {
-    #[cfg(test)]
     fn new(
         circuit: &'c Circuit,
         spec: Seconds,
         defaults: Defaults,
         close: f64,
     ) -> Result<Self, TranError> {
-        Self::with_delays(circuit, spec, defaults, close, &[])
-    }
-
-    fn with_delays(
-        circuit: &'c Circuit,
-        spec: Seconds,
-        defaults: Defaults,
-        close: f64,
-        delays: &[f64],
-    ) -> Result<Self, TranError> {
-        let mut extra = Vec::new();
-        if !delays.is_empty() {
-            // Collect base source corners and propagate them forward chronologically across
-            // arbitrary multi-line delay combinations (`tc + k1*td1 + k2*td2 + ...`).
-            let mut unique_delays: Vec<f64> = delays
-                .iter()
-                .copied()
-                .filter(|&td| td.is_finite() && td > close)
-                .collect();
-            unique_delays.sort_by(f64::total_cmp);
-            unique_delays.dedup_by(|a, b| (*a - *b).abs() <= close);
-
-            if !unique_delays.is_empty() {
-                let mut probe = Intervals::new(circuit, defaults, close)?;
-                probe.enter();
-                let mut base_corners = vec![0.0];
-                while probe.end.is_finite() && probe.end < spec.stop && base_corners.len() < 256 {
-                    base_corners.push(probe.end);
-                    probe.enter();
-                }
-
-                #[derive(Copy, Clone, PartialEq)]
-                struct OrdTime(f64);
-                impl Eq for OrdTime {}
-                impl PartialOrd for OrdTime {
-                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                        Some(self.cmp(other))
-                    }
-                }
-                impl Ord for OrdTime {
-                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                        // Reverse order so BinaryHeap acts as a min-heap.
-                        other.0.total_cmp(&self.0)
-                    }
-                }
-
-                const MAX_DELAY_CORNERS: usize = 4096;
-                let mut heap = std::collections::BinaryHeap::new();
-                for &tc in &base_corners {
-                    heap.push(OrdTime(tc));
-                }
-                let mut last_popped: Option<f64> = None;
-                while let Some(OrdTime(t_cur)) = heap.pop() {
-                    if last_popped.is_some_and(|prev| t_cur - prev <= close) {
-                        continue;
-                    }
-                    last_popped = Some(t_cur);
-                    // Only emit propagated arrival times (skip raw base_corners which `corners` already yields).
-                    if t_cur > close && !base_corners.iter().any(|&tc| (t_cur - tc).abs() <= close)
-                    {
-                        extra.push(t_cur);
-                        if extra.len() >= MAX_DELAY_CORNERS {
-                            break;
-                        }
-                    }
-                    for &td in &unique_delays {
-                        let t_next = t_cur + td;
-                        if t_next < spec.stop - close {
-                            heap.push(OrdTime(t_next));
-                        }
-                    }
-                }
-            }
-        }
         let mut corners = Intervals::new(circuit, defaults, close)?;
         corners.enter();
         Ok(Self {
             corners,
-            extra,
-            extra_idx: 0,
             step: spec.step,
             stop: spec.stop,
             next: 1,
@@ -1631,30 +1577,15 @@ impl Iterator for Targets<'_> {
             self.next as f64 * self.step
         };
         let (end, close) = (self.corners.end, self.corners.tolerance);
-        let extra = self
-            .extra
-            .get(self.extra_idx)
-            .copied()
-            .unwrap_or(f64::INFINITY);
-        let earliest = output.min(end).min(extra);
+        let earliest = output.min(end);
         let reached = output <= earliest + close;
-        let source_corner = end <= earliest + close;
-        let delay_corner = extra <= earliest + close;
-        if reached {
-            self.next += 1;
-        }
-        while self
-            .extra
-            .get(self.extra_idx)
-            .is_some_and(|&t| t <= earliest + close)
-        {
-            self.extra_idx += 1;
-        }
-        let jump = source_corner && self.corners.enter();
+        let corner = end <= earliest + close;
+        self.next += u64::from(reached);
+        let jump = corner && self.corners.enter();
         Some(Target {
             at: if reached { output } else { earliest },
             output: reached,
-            corner: source_corner || delay_corner,
+            corner,
             jump,
         })
     }
@@ -1925,15 +1856,40 @@ pub(super) fn rest(
     // the equations mostly fix it, as the voltage can depend on it.
     let first = unlooped(circuit, given, false).and_then(|_| unlooped(circuit, given, true));
     let opened = first.is_some();
-    solve(first).or_else(
-        |error: NonlinearError| match unlooped(circuit, given, true) {
-            Some(all) if !opened => solve(Some(all)).map_err(|second| match second {
-                NonlinearError::Source(_) => second,
-                _ => error,
-            }),
-            _ => Err(error),
-        },
-    )
+    solve(first).or_else(|error: NonlinearError| {
+        let all = unlooped(circuit, given, true).filter(|_| !opened);
+        let mut reason = match all.map(|all| solve(Some(all))) {
+            Some(Ok(rest)) => return Ok(rest),
+            Some(Err(NonlinearError::Source(text))) => NonlinearError::Source(text),
+            _ => error,
+        };
+        // A voltage that is held needs no other opening.
+        let senses = circuit.controlled.iter().any(|law| law.senses());
+        if !senses || matches!(reason, NonlinearError::Source(_)) {
+            return Err(reason);
+        }
+        // Without devices the linear solver goes to the same state in steps from zero.
+        if net.net.is_linear()
+            && given.is_empty()
+            && let Ok([volts, amperes]) = crate::analysis::tran::steady(circuit, defaults)
+        {
+            return Ok(Rest {
+                volts,
+                amperes,
+                iterations: 1,
+            });
+        }
+        // A source that senses an inductor can take back the current of its node. Then it counts
+        // which inductors of a loop are opened, and the equations themselves have to say it.
+        if let Some(open) = undetermined(net, circuit, given, options) {
+            match solve(Some(open)) {
+                Ok(rest) => return Ok(rest),
+                Err(NonlinearError::Source(text)) => reason = NonlinearError::Source(text),
+                Err(_) => {}
+            }
+        }
+        Err(reason)
+    })
 }
 
 /// Inductor that closes a loop.
@@ -1993,18 +1949,13 @@ fn unlooped(
         Element::Controlled(law) => controlled && circuit.controlled[*law].voltage_output(),
         _ => false,
     });
-    let current = |at: usize| {
-        given
-            .iter()
-            .find(|known| known.0 == at)
-            .map(|known| known.1)
-    };
+    let current = |at: usize| given.iter().any(|known| known.0 == at);
     let inductors = circuit
         .parts
         .iter()
         .enumerate()
         .filter(|(_, part)| inductor(part));
-    let (known, free): (Vec<_>, Vec<_>) = inductors.partition(|(at, _)| current(*at).is_some());
+    let (known, free): (Vec<_>, Vec<_>) = inductors.partition(|(at, _)| current(*at));
     let mut closing = free
         .into_iter()
         .chain(known)
@@ -2012,6 +1963,15 @@ fn unlooped(
         .map(|(at, _)| at)
         .peekable();
     closing.peek()?;
+    Some(open_at(circuit, given, closing))
+}
+
+/// The circuit with current sources in place of these inductors.
+fn open_at(
+    circuit: &Circuit,
+    given: &[(usize, f64)],
+    closing: impl Iterator<Item = usize>,
+) -> (Circuit, Vec<Closing>) {
     let mut opened = Circuit {
         names: circuit.names.clone(),
         part_names: circuit.part_names.clone(),
@@ -2022,12 +1982,208 @@ fn unlooped(
     // What stands still has no use for mutual inductances.
     opened.couplings.clear();
     let closing = closing.map(|at| {
-        let given = current(at);
+        let known = given.iter().find(|known| known.0 == at);
+        let given = known.map(|known| known.1);
         let amperes = ElectricCurrent::from_base(given.unwrap_or(0.));
         Closing::open(&mut opened, at, circuit.part_names.get(at), given, amperes)
     });
     let closing = closing.collect();
-    Some((opened, closing))
+    (opened, closing)
+}
+
+/// The circuit opened at inductors without which its equations at rest have one solution. `None` if
+/// something else is open too.
+///
+/// A combination of currents that the equations leave open belongs to each column too many, and a
+/// loop whose voltages are zero anyway to each row too many. To open an inductor takes its current
+/// and its voltage out. So the opened ones together have to be independent in both. By the formula
+/// of Cauchy and Binet, the determinant of the product of both sets of combinations over some
+/// inductors, with any weights in between, is a sum over all choices of them that would do.
+/// Inductors leave one by one as long as it is not zero. Those with a given current are open from
+/// the beginning.
+fn undetermined(
+    net: &NonlinearCircuit<'_>,
+    circuit: &Circuit,
+    given: &[(usize, f64)],
+    options: NewtonOptions,
+) -> Option<(Circuit, Vec<Closing>)> {
+    /// The elimination fills a whole matrix.
+    const ORDER: usize = 500;
+    /// Share of the determinant that has to be left without an inductor.
+    const LEFT: f64 = 1e-9;
+    let mut start = Session::new(&net.net, options, None).ok()?;
+    // This ends with an error, as the equations are singular, but it has written them down.
+    let _ = start.tangent();
+    let rows = start.equations().ok()?;
+    let order = rows.len();
+    if order > ORDER {
+        return None;
+    }
+    // Unknowns are the nodes without the reference and then the branches, each of which has the
+    // row of the same number.
+    let nodes = start.system.node_count() - 1;
+    let sources = start.system.sources.iter().enumerate();
+    let (known, free): (Vec<_>, Vec<_>) = sources
+        .map(|(at, source)| (nodes + at, source.part))
+        .filter(|(_, part)| {
+            let element = circuit.parts.get(*part).map(|part| &part.element);
+            matches!(element, Some(Element::Inductor { .. }))
+        })
+        .partition(|(_, part)| given.iter().any(|known| known.0 == *part));
+    let kept: Vec<usize> = (0..order)
+        .filter(|at| known.iter().all(|known| known.0 != *at))
+        .collect();
+    let mut places = vec![None; order];
+    for (place, at) in kept.iter().enumerate() {
+        places[*at] = Some(place);
+    }
+    let mut matrix = vec![vec![0.; kept.len()]; kept.len()];
+    for (row, entries) in rows.iter().enumerate() {
+        for entry in entries {
+            if let (Some(row), Some(column)) = (places[row], places[entry.index() as usize]) {
+                matrix[row][column] += entry.value();
+            }
+        }
+    }
+    let turned = (0..kept.len()).map(|at| matrix.iter().map(|row| row[at]).collect());
+    let turned: Vec<Vec<f64>> = turned.collect();
+    let (currents, loops) = (nullspace(matrix), nullspace(turned));
+    let count = currents.len();
+    if loops.len() != count {
+        return None;
+    }
+    // Entries of each free inductor in the combinations, the first ones with a weight.
+    let of = |set: &[Vec<f64>], at: usize| -> Vec<f64> {
+        places[at].map_or_else(Vec::new, |at| set.iter().map(|row| row[at]).collect())
+    };
+    let weight = |at: usize| ((at as f64 + 1.) * 0.754_877_666).fract() + 0.5;
+    let entries: Vec<[Vec<f64>; 2]> = free
+        .iter()
+        .map(|(at, _)| {
+            let first = of(&currents, *at).iter().map(|x| x * weight(*at)).collect();
+            [first, of(&loops, *at)]
+        })
+        .collect();
+    let mut product = vec![vec![0.; count]; count];
+    for [a, b] in &entries {
+        for (row, a) in product.iter_mut().zip(a) {
+            row.iter_mut().zip(b).for_each(|(x, b)| *x += a * b);
+        }
+    }
+    let mut inverse = inverse(product)?;
+    let mut open: Vec<usize> = known.iter().map(|(_, part)| *part).collect();
+    for ((_, part), [a, b]) in free.iter().zip(&entries) {
+        let dot = |x: &[f64], y: &[f64]| -> f64 { x.iter().zip(y).map(|(x, y)| x * y).sum() };
+        let column: Vec<f64> = inverse.iter().map(|row| dot(row, a)).collect();
+        // The determinant without this inductor over the one with it.
+        let left = 1. - dot(b, &column);
+        if left.abs() <= LEFT {
+            open.push(*part);
+            continue;
+        }
+        let mut row = vec![0.; count];
+        for (b, from) in b.iter().zip(&inverse) {
+            row.iter_mut()
+                .zip(from)
+                .for_each(|(x, from)| *x += b * from);
+        }
+        for (to, x) in inverse.iter_mut().zip(&column) {
+            let factor = x / left;
+            to.iter_mut()
+                .zip(&row)
+                .for_each(|(to, row)| *to += factor * row);
+        }
+    }
+    open.sort_unstable();
+    Some(open_at(circuit, given, open.into_iter()))
+}
+
+/// Inverse of a small matrix whose numbers are of one kind. `None` if it has none.
+fn inverse(mut matrix: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
+    /// Pivot over the largest entry that counts as none.
+    const NONE: f64 = 1e-12;
+    let order = matrix.len();
+    let entries = matrix.iter().flatten();
+    let largest = entries.fold(0_f64, |most, x| most.max(x.abs()));
+    for (at, row) in matrix.iter_mut().enumerate() {
+        row.extend((0..order).map(|other| f64::from(u8::from(other == at))));
+    }
+    for column in 0..order {
+        let size = |row: &usize| matrix[*row][column].abs();
+        let pivot = (column..order).max_by(|a, b| size(a).total_cmp(&size(b)))?;
+        if size(&pivot) <= NONE * largest {
+            return None;
+        }
+        matrix.swap(pivot, column);
+        clear_column(&mut matrix, column, column);
+    }
+    matrix.iter_mut().for_each(|row| drop(row.drain(..order)));
+    Some(matrix)
+}
+
+/// Make the pivot of a row one and all others in its column zero.
+fn clear_column(matrix: &mut [Vec<f64>], pivot: usize, column: usize) {
+    let mut row = std::mem::take(&mut matrix[pivot]);
+    let value = row[column];
+    row.iter_mut().for_each(|x| *x /= value);
+    for other in matrix.iter_mut().filter(|other| !other.is_empty()) {
+        let factor = other[column];
+        if factor != 0. {
+            let pairs = other.iter_mut().zip(&row);
+            pairs.for_each(|(x, y)| *x -= factor * y);
+        }
+    }
+    matrix[pivot] = row;
+}
+
+/// Combinations of the columns of a square matrix that are zero, with one as their largest entry.
+/// The rows and columns may have different units.
+fn nullspace(mut matrix: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    /// Pivot over the largest entry that counts as none.
+    const NONE: f64 = 1e-9;
+    let order = matrix.len();
+    let largest = |values: &mut dyn Iterator<Item = f64>| {
+        let most = values.fold(0_f64, |most, x| most.max(x.abs()));
+        if most > 0. { most } else { 1. }
+    };
+    let mut scales = vec![1.; order];
+    for _ in 0..3 {
+        for row in &mut matrix {
+            let most = largest(&mut row.iter().copied());
+            row.iter_mut().for_each(|x| *x /= most);
+        }
+        for (column, scale) in scales.iter_mut().enumerate() {
+            let most = largest(&mut matrix.iter().map(|row| row[column]));
+            matrix.iter_mut().for_each(|row| row[column] /= most);
+            *scale *= most;
+        }
+    }
+    // Column of each row that has been used, by elimination above and below it.
+    let mut pivots = Vec::new();
+    let mut free = Vec::new();
+    for column in 0..order {
+        let done = pivots.len();
+        let size = |row: &usize| matrix[*row][column].abs();
+        let pivot = (done..order).max_by(|a, b| size(a).total_cmp(&size(b)));
+        let Some(pivot) = pivot.filter(|row| size(row) > NONE) else {
+            free.push(column);
+            continue;
+        };
+        matrix.swap(pivot, done);
+        clear_column(&mut matrix, done, column);
+        pivots.push(column);
+    }
+    let vector = |column: usize| {
+        let mut vector = vec![0.; order];
+        vector[column] = 1. / scales[column];
+        for (row, pivot) in matrix.iter().zip(&pivots) {
+            vector[*pivot] = -row[column] / scales[*pivot];
+        }
+        let most = largest(&mut vector.iter().copied());
+        vector.iter_mut().for_each(|x| *x /= most);
+        vector
+    };
+    free.into_iter().map(vector).collect()
 }
 
 /// Terms of the series of [`close`]. More than two are for chains of controlled sources.
@@ -2400,6 +2556,10 @@ pub(super) fn run_with_ic<S: Record>(
     let inductor_overrides = inductor_currents(circuit, ic)?;
     // First compute a baseline DC operating point to obtain the opened network topology.
     let base = rest(net, circuit, &inductor_overrides, defaults, options)?;
+    let kept = inductor_overrides.iter().all(|&(at, value)| {
+        let error = (base.amperes[at] - value).abs();
+        error <= 1e-9 * value.abs() + 1e-15
+    });
     let mut base_amps = base.amperes;
     for &(at, value) in &inductor_overrides {
         base_amps[at] = value;
@@ -2470,7 +2630,7 @@ pub(super) fn run_with_ic<S: Record>(
         clamped_targets.push((node_idx, val, name.clone()));
     }
 
-    let (init_volts, init_amps, ic_iters) = solve_clamped_open_state(
+    let clamped = solve_clamped_open_state(
         circuit,
         &open,
         &clamps,
@@ -2479,7 +2639,12 @@ pub(super) fn run_with_ic<S: Record>(
         options,
         &open_volts,
         &base_amps,
-    )?;
+    );
+    let (init_volts, init_amps, ic_iters) = match clamped {
+        // A loop with a source that senses it can already have been opened at these currents.
+        Err(_) if clamps.is_empty() && kept => (open_volts.clone(), base_amps.clone(), 0),
+        result => result?,
+    };
 
     for (node_idx, target_v, name) in clamped_targets {
         if (init_volts[node_idx] - target_v).abs() > 1e-5 {
