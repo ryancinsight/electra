@@ -119,6 +119,10 @@ impl CapacitorBranch for DissipativeCapacitor {
         let susceptance: ElectricConductance =
             (frequency * self.series.capacitance) * crate::angular::cycle();
         let excess = (Complex64::from(1.) - factor) / factor / susceptance.into_base();
-        Ok(lossless + ElectricalImpedance::from_base(Complex64::new(excess.im, -excess.re)))
+        let total = lossless.into_base() + Complex64::new(excess.im, -excess.re);
+        if !(total.re.is_finite() && total.im.is_finite()) {
+            return Err(BankError::DynamicRange);
+        }
+        Ok(ElectricalImpedance::from_base(total))
     }
 }

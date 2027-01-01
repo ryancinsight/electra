@@ -70,11 +70,13 @@ pub fn render_board_svg(
     let spec = board.spec;
     let nlayers = spec.nlayers;
 
-    let bw = nm((spec.nx as i64 - 1) * spec.pitch.0);
-    let bh = nm((spec.ny as i64 - 1) * spec.pitch.0);
+    let ox = nm(spec.origin.x.0);
+    let oy = nm(spec.origin.y.0);
+    let bw = nm((spec.nx.saturating_sub(1) as i64) * spec.pitch.0);
+    let bh = nm((spec.ny.saturating_sub(1) as i64) * spec.pitch.0);
     let pad = 6.0_f64;
-    let vx0 = -pad;
-    let vy0 = -pad;
+    let vx0 = ox - pad;
+    let vy0 = oy - pad;
     let vw = bw + 2.0 * pad;
     let vh = bh + 2.0 * pad;
     let display_w = vw * 4.0;
@@ -106,7 +108,7 @@ pub fn render_board_svg(
 
     let _ = writeln!(
         s,
-        "  <rect x=\"0\" y=\"0\" width=\"{bw:.3}\" height=\"{bh:.3}\" fill=\"none\" stroke=\"#FFFF00\" stroke-width=\"0.12\" stroke-dasharray=\"1,0.4\"/>",
+        "  <rect x=\"{ox:.3}\" y=\"{oy:.3}\" width=\"{bw:.3}\" height=\"{bh:.3}\" fill=\"none\" stroke=\"#FFFF00\" stroke-width=\"0.12\" stroke-dasharray=\"1,0.4\"/>",
     );
 
     if !board.zones.is_empty() {
@@ -182,7 +184,9 @@ pub fn render_board_svg(
         "  <g id=\"pads\" stroke=\"#111111\" stroke-width=\"0.03\">"
     );
     for comp in comps {
-        let fp = &lib[comp.fp];
+        let Some(fp) = lib.get(comp.fp) else {
+            continue;
+        };
         for (k, pad) in fp.pads.iter().enumerate() {
             let pos = comp.pad_pos(lib, k);
             let (sw, sh) = comp.placement.rot.apply_size(pad.size);
@@ -228,7 +232,9 @@ pub fn render_board_svg(
         "  <g id=\"courtyards\" fill=\"none\" stroke=\"#888888\" stroke-width=\"0.05\" stroke-dasharray=\"0.25,0.12\">"
     );
     for comp in comps {
-        let fp = &lib[comp.fp];
+        let Some(fp) = lib.get(comp.fp) else {
+            continue;
+        };
         let pos = comp.placement.pos;
         let (cw_nm, ch_nm) = match comp.placement.rot {
             Rot::R0 | Rot::R180 => fp.courtyard,
@@ -251,7 +257,9 @@ pub fn render_board_svg(
         "  <g id=\"refdes\" font-family=\"monospace\" font-size=\"0.7\" fill=\"#EEEEEE\" text-anchor=\"middle\" dominant-baseline=\"middle\">"
     );
     for comp in comps {
-        let fp = &lib[comp.fp];
+        let Some(fp) = lib.get(comp.fp) else {
+            continue;
+        };
         let min_side = nm(fp.courtyard.0.0.min(fp.courtyard.1.0));
         if min_side < 1.5 {
             continue;
@@ -268,8 +276,8 @@ pub fn render_board_svg(
     let _ = writeln!(s, "  </g>");
 
     {
-        let leg_x = bw + 1.5;
-        let leg_y = 0.0_f64;
+        let leg_x = ox + bw + 1.5;
+        let leg_y = oy;
         let row_h = 2.8_f64;
         let _ = writeln!(s, "  <!-- Layer legend -->");
         let _ = writeln!(
@@ -304,8 +312,8 @@ pub fn render_board_svg(
 
     let _ = writeln!(
         s,
-        "  <text x=\"0\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"1.1\" fill=\"#666666\">{} tracks | {} vias | {} nets | {:.1}\u{00d7}{:.1} mm</text>",
-        bh + 2.0,
+        "  <text x=\"{ox:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"1.1\" fill=\"#666666\">{} tracks | {} vias | {} nets | {:.1}\u{00d7}{:.1} mm</text>",
+        oy + bh + 2.0,
         board.tracks.len(),
         board.vias.len(),
         board.nets.len(),

@@ -21,8 +21,12 @@ pub(crate) fn detect_high_speed_edge_violations(
     let margin = rules.high_speed_edge_clearance.0;
     let min_x = board.spec.origin.x.0 + margin;
     let min_y = board.spec.origin.y.0 + margin;
-    let limit_x = board.spec.origin.x.0 + board.spec.pitch.0 * (board.spec.nx as i64 - 1) - margin;
-    let limit_y = board.spec.origin.y.0 + board.spec.pitch.0 * (board.spec.ny as i64 - 1) - margin;
+    let limit_x = board.spec.origin.x.0
+        + board.spec.pitch.0 * (board.spec.nx.saturating_sub(1) as i64)
+        - margin;
+    let limit_y = board.spec.origin.y.0
+        + board.spec.pitch.0 * (board.spec.ny.saturating_sub(1) as i64)
+        - margin;
 
     for t in &board.tracks {
         if hs_nets.contains(&t.net) {
@@ -54,9 +58,9 @@ pub(crate) fn detect_high_speed_component_edge_violations(
     let spec = board.spec;
     let min_x = spec.origin.x.0 + rules.high_speed_component_edge_clearance.0;
     let min_y = spec.origin.y.0 + rules.high_speed_component_edge_clearance.0;
-    let max_x = spec.origin.x.0 + (spec.nx as i64 - 1) * spec.pitch.0
+    let max_x = spec.origin.x.0 + (spec.nx.saturating_sub(1) as i64) * spec.pitch.0
         - rules.high_speed_component_edge_clearance.0;
-    let max_y = spec.origin.y.0 + (spec.ny as i64 - 1) * spec.pitch.0
+    let max_y = spec.origin.y.0 + (spec.ny.saturating_sub(1) as i64) * spec.pitch.0
         - rules.high_speed_component_edge_clearance.0;
     let mut count = 0;
     let mut pts = Vec::new();
