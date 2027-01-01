@@ -598,6 +598,27 @@ pub struct SetupHoldMeasurement {
     pub hold_time: Option<Time>,
 }
 
+/// Edges of a clock against an ideal one with the same period and the best phase.
+///
+/// Crosstalk and noise move the edges of a clock, hide some of them and add others. A circuit
+/// with ideal sources for its timing shows none of this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ClockMeasurement {
+    /// Periods with an edge.
+    pub edges: usize,
+    /// Periods between the first and the last edge without one.
+    pub missing: usize,
+    /// Edges beyond the one of a period that is closest to the ideal one.
+    pub extra: usize,
+    /// First ideal edge, which lets half of the edges come early and half late.
+    pub phase: Time,
+    /// Range of the deviations of the edges.
+    pub peak_to_peak: Time,
+    /// Root of the mean square of the deviations from their mean.
+    pub rms: Time,
+}
+
 /// Settling-time measurement into a symmetric tolerance band `|y(t) - final_value| <= tolerance_band`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -1022,6 +1043,87 @@ impl Transient {
             clock_time: Time::from_base(t_clk),
             setup_time,
             hold_time,
+        })
+    }
+
+    /// Compare the edges of a clock in one direction with those of an ideal clock.
+    pub fn measure_clock(
+        &self,
+        clock: &TranSignal,
+        threshold: f64,
+        rising: bool,
+        period: Time,
+        td: Option<Time>,
+    ) -> Result<ClockMeasurement, MeasureError> {
+        const NAME: &str = "clock";
+        let period = period.into_base();
+        if !(threshold.is_finite() && period.is_finite() && period > 0.) {
+            return Err(MeasureError::InvalidSpec {
+                measure: NAME.into(),
+                reason: "the threshold must be finite and the period positive".into(),
+            });
+        }
+        let series = extract_series(&self.samples, clock, NAME)?;
+        let start = resolve_td(td, series[0].0, NAME)?;
+        let edges: Vec<f64> = find_all_crossings(&series, threshold, start)
+            .into_iter()
+            .filter_map(|(t, up)| (up == rising).then_some(t))
+            .collect();
+        let Some(&first) = edges.first() else {
+            return Err(MeasureError::NoCrossing {
+                measure: NAME.into(),
+                signal: clock.display_name(),
+            });
+        };
+        let place = |t: f64, phase: f64| {
+            let number = ((t - phase) / period).round();
+            (number, (t - phase) - number * period)
+        };
+        let median = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            let half = values.len() / 2;
+            if values.len() % 2 == 1 {
+                values[half]
+            } else {
+                0.5 * (values[half - 1] + values[half])
+            }
+        };
+        // The first edge can be far off, so the phase follows from all of them.
+        let mut phase = first;
+        for _ in 0..2 {
+            phase += median(edges.iter().map(|&t| place(t, phase).1).collect());
+        }
+        let mut kept: Vec<(f64, f64)> = Vec::new();
+        for &t in &edges {
+            let (number, off) = place(t, phase);
+            match kept.last_mut() {
+                Some((last, best)) if *last == number => {
+                    if off.abs() < best.abs() {
+                        *best = off;
+                    }
+                }
+                _ => kept.push((number, off)),
+            }
+        }
+        let count = kept.len() as f64;
+        let mean = kept.iter().map(|(_, off)| off).sum::<f64>() / count;
+        let square = kept
+            .iter()
+            .map(|(_, off)| (off - mean).powi(2))
+            .sum::<f64>()
+            / count;
+        let range = kept.iter().fold(
+            [f64::INFINITY, f64::NEG_INFINITY],
+            |[low, high], (_, off)| [low.min(*off), high.max(*off)],
+        );
+        let span = kept[kept.len() - 1].0 - kept[0].0;
+        Ok(ClockMeasurement {
+            edges: kept.len(),
+            missing: (span + 1. - count) as usize,
+            extra: edges.len() - kept.len(),
+            phase: Time::from_base(phase + kept[0].0 * period),
+            peak_to_peak: Time::from_base(range[1] - range[0]),
+            rms: Time::from_base(square.sqrt()),
         })
     }
 
