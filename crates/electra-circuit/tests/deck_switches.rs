@@ -261,6 +261,11 @@ fn given_potentials_leave_no_current_in_loops() {
     for (cards, want) in [
         ("L1 c 0 1u\nL2 c 0 2u\n.ic V(b)=0", vec![0., 0.]),
         ("L1 c 0 1u\nL2 c 0 2u\n.ic V(b)=3", vec![2., 1.]),
+        // Another loop, through ground, with a given potential.
+        (
+            "L1 c 0 1u\nL2 c 0 2u\nR3 a d 1\nC2 d 0 1n\nL3 d 0 1u\n.ic V(b)=0 V(d)=0.5",
+            vec![0., 0., 1.],
+        ),
         // With the node of the loop itself given, its inductors keep their currents.
         ("L1 c 0 1u\nL2 c 0 2u\n.ic V(c)=0.2", vec![1. / 3., 1. / 6.]),
         // A given current in front of the loop, which another source senses.
