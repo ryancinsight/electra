@@ -84,6 +84,8 @@ pub struct Mosfet {
     surface: f64,
     transition: f64,
     junctions: [Option<JunctionDiode>; 2],
+    /// Whether this is the channel of a JFET, whose BETA is half the gain.
+    jfet: bool,
 }
 
 /// Channel and junction currents at one operating point. Conductances are derivatives by
@@ -171,6 +173,7 @@ impl Mosfet {
             surface: moved,
             transition: spec.transition.into_base(),
             junctions: [junction(spec.junctions[0])?, junction(spec.junctions[1])?],
+            jfet: false,
         })
     }
 
@@ -234,8 +237,17 @@ impl Mosfet {
     pub(crate) fn sign(&self) -> f64 {
         self.sign
     }
+    /// The same channel as that of a JFET.
+    pub(crate) fn of_jfet(self) -> Self {
+        Self { jfet: true, ..self }
+    }
+    /// BETA of the part: the gain of a MOSFET, and half of it for a JFET.
     pub(crate) fn effective_gain(&self) -> f64 {
-        self.gain
+        if self.jfet {
+            0.5 * self.gain
+        } else {
+            self.gain
+        }
     }
     pub(crate) fn threshold(&self) -> f64 {
         self.threshold

@@ -1,4 +1,4 @@
-//! `.model` cards of diodes, bipolar, level 1 MOS, and level 55 EKV 2.6 (+ Cryo-CMOS) MOS transistors.
+//! `.model` cards of diodes, bipolar transistors, JFETs, level 1 MOS, and level 55 EKV 2.6 (+ Cryo-CMOS) MOS transistors.
 //!
 //! A parameter is either used, or known to have no part in any analysis here, or refused by
 //! name. A parameter that only stores charge is refused by the analyses that need it.

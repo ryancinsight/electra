@@ -987,6 +987,23 @@ struct Parts {
     inner_parts: HashSet<String>,
 }
 
+/// Move `node` behind a resistance of `ohms` if that is not zero. Gives its card.
+fn lead(
+    inner: &mut HashSet<String>,
+    name: &str,
+    end: &str,
+    ohms: f64,
+    node: &mut String,
+) -> Option<String> {
+    (ohms > 0.).then(|| {
+        let behind = format!("{name}#{end}");
+        let card = format!("R{behind} {node} {behind} {ohms:e}");
+        inner.insert(behind.to_ascii_lowercase());
+        *node = behind;
+        card
+    })
+}
+
 impl Parts {
     /// Parameters of a scope, each of which can stand after its use. The body of a subcircuit
     /// has precedence over the defaults of its header, which can use the names of the body.
@@ -2237,7 +2254,7 @@ impl NonlinearDeck {
         Ok(deck)
     }
 
-    /// Build a D, Q or M part. Gives the resistances of a MOSFET as cards of their own.
+    /// Build a D, Q, J or M part. Gives the resistances of a JFET or MOSFET as cards of their own.
     fn device(
         &mut self,
         device: Device,
@@ -2313,12 +2330,7 @@ impl NonlinearDeck {
                     uncharged,
                 ) = card.mosfet(polarity, nodes.len(), &arguments, setting)?;
                 for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
-                    if ohms > 0. {
-                        let inner = format!("{name}#{end}");
-                        series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
-                        parts.inner.insert(inner.to_ascii_lowercase());
-                        nodes[at] = inner;
-                    }
+                    series.extend(lead(&mut parts.inner, &name, end, ohms, &mut nodes[at]));
                 }
                 match model {
                     MosfetModel::Level1(m) => {
@@ -2376,12 +2388,13 @@ impl NonlinearDeck {
                 if nodes.len() != 3 {
                     return Err("VDMOS expects 3 terminals (drain gate source)".into());
                 }
-                if gate_resistance > 0. {
-                    let inner = format!("{name}#gate");
-                    series.push(format!("R{inner} {} {inner} {gate_resistance:e}", nodes[1]));
-                    parts.inner.insert(inner.to_ascii_lowercase());
-                    nodes[1] = inner;
-                }
+                series.extend(lead(
+                    &mut parts.inner,
+                    &name,
+                    "gate",
+                    gate_resistance,
+                    &mut nodes[1],
+                ));
                 let nodes: [String; 3] = nodes.try_into().map_err(missing)?;
                 self.power_mosfets.push(model);
                 self.devices.push(DeviceSpec::PowerMosfet {
@@ -2393,16 +2406,13 @@ impl NonlinearDeck {
             }
             Kind::Jfet(polarity) => {
                 let built = card.jfet(polarity, &arguments, setting)?;
-                let mut inner = |at: usize, end: &str, ohms: f64| {
-                    if ohms > 0. {
-                        let inner = format!("{name}#{end}");
-                        series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
-                        parts.inner.insert(inner.to_ascii_lowercase());
-                        nodes[at] = inner;
-                    }
-                };
-                inner(0, "drain", built.series[0]);
-                inner(2, "source", built.series[1]);
+                if nodes.len() != 3 {
+                    return Err("a node is missing".into());
+                }
+                let [drain, source] = built.series;
+                for (at, end, ohms) in [(0, "drain", drain), (2, "source", source)] {
+                    series.extend(lead(&mut parts.inner, &name, end, ohms, &mut nodes[at]));
+                }
                 let [drain, gate, source]: [String; 3] = nodes.try_into().map_err(missing)?;
                 let ends = [(&source, "gs"), (&drain, "gd")];
                 for ((end, place), model) in ends.into_iter().zip(built.junctions) {

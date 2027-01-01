@@ -1,5 +1,5 @@
 //! `J` cards with `NJF` and `PJF` models.
-use electra_circuit::nonlinear::NewtonOptions;
+use electra_circuit::nonlinear::{NewtonOptions, SensitivityResult};
 use electra_circuit::{looks_nonlinear, parse_nonlinear};
 use std::f64::consts::TAU;
 
@@ -87,6 +87,19 @@ fn size_leads_and_temperature_act() {
         ),
         ("jm temp=77", format!("{CARD} VTOTC=10m"), "", plain / 2.25),
         ("jm", format!("{CARD} TCV=-10m"), ".temp 77", plain / 2.25),
+        // VTOTC stands before TCV, and BETATCE before BEX.
+        (
+            "jm",
+            format!("{CARD} TCV=5m VTOTC=10m"),
+            ".temp 77",
+            plain / 2.25,
+        ),
+        (
+            "jm",
+            format!("{CARD} BEX=2 BETATCE=-0.5"),
+            ".temp 77",
+            plain * 1.01_f64.powf(-25.),
+        ),
     ] {
         let model = format!("NJF({model})");
         let [found, _] = currents(part, &model, more, [10., -1.]);
@@ -121,6 +134,49 @@ fn the_gate_has_the_charge_of_its_junctions() {
 }
 
 #[test]
+fn a_card_of_a_vendor_is_read() {
+    let card = "Beta=1.304m Betatce=-.5 Rd=1 Rs=1 Lambda=2.25m Vto=-3 Vtotc=-2.5m Is=33.57f \
+                Isr=0 N=1 Nr=2 Xti=3 Alpha=0 Vk=243.6 Cgd=1.6p M=.3622 Pb=1 Fc=.5 Cgs=2.414p \
+                Kf=9.882E-18 Af=1";
+    let [found, _] = currents("jm", &format!("NJF({card})"), "", [15., 0.]);
+    assert!((11e-3..13e-3).contains(&found), "{found}");
+}
+
+#[test]
+fn the_sensitivity_belongs_to_beta() {
+    for (model, sign) in [("NJF", 1.), ("PJF", -1.)] {
+        let text = |beta: f64| {
+            format!(
+                "* slope\nVD x 0 {}\nRD x d 1k\nVG g 0 {}\nJ1 d g 0 jm\n\
+                 .model jm {model}(VTO=-2.5 BETA={beta:e})\n.sens V(d)\n.end",
+                10. * sign,
+                -sign
+            )
+        };
+        let volts = |beta: f64| {
+            let point = parse_nonlinear(&text(beta)).unwrap();
+            let point = point.operating_point(NewtonOptions::default()).unwrap();
+            let found = point.volts.iter().find(|(name, _)| &**name == "d");
+            found.unwrap().1.into_base()
+        };
+        let slope = (volts(1.301e-3) - volts(1.299e-3)) / 2e-6;
+        let run = parse_nonlinear(&text(1.3e-3)).unwrap();
+        let SensitivityResult::Dc(run) = run.run_sens(NewtonOptions::default()).unwrap() else {
+            panic!("no direct currents");
+        };
+        let found = run
+            .entries
+            .iter()
+            .find(|entry| entry.parameter == "BETA")
+            .unwrap();
+        assert!(
+            (found.sensitivity / slope - 1.).abs() < 1e-5,
+            "{found:?} {slope}"
+        );
+    }
+}
+
+#[test]
 fn wrong_cards_are_refused() {
     for (card, model) in [
         ("J1 d g jm", "NJF"),
@@ -130,6 +186,8 @@ fn wrong_cards_are_refused() {
         ("J1 d g 0 jm", "NJF(WHAT=1)"),
         ("J1 d g 0 jm", "NJF(LEVEL=2)"),
         ("J1 d g 0 jm", "NJF(RD=-1)"),
+        ("J1 d g 0 jm", "NJF(ISR=1p)"),
+        ("J1 d g 0 jm", "NJF(NLEV=3)"),
         ("J1 d g 0 jm", "NMF"),
     ] {
         let deck = format!("* wrong\nVD d 0 1\nVG g 0 0\n{card}\n.model jm {model}\n.end");
