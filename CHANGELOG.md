@@ -9,6 +9,7 @@
 - Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take about 5 % to 16 % less time.
 - Circuit reads decks in 6 % to 8 % less time.
 - Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.
+- **Breaking.** `TranSample::volts` and `amperes` are `Readings`, which keep the names once for a run. The most memory of a run falls by up to half. Iterating gives `(&str, value)`, `readings[i]` the value alone, and `readings.get("out")` a value by its name.
 - **Breaking.** `StudyError` has the new variant `TooManySamples`. Add it to matches without a wildcard.
 - Graph 0.1.0 (new, not published) orders dependencies, finds loops and blocks, and gives the exact range of the time between two events of a delay graph. It also projects graphs of causes with hidden variables, selection and feedback to ancestral graphs, and finds from independences what such graphs share. See [Graphs](docs/graphs.md).
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
