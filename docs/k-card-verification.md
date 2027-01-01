@@ -9,12 +9,16 @@ windings are Electra extensions. A K card does not model core saturation.
 
 The parser resolves forward references in the instance that owns the card.
 A parameter such as `{sense / 1V}` must give a dimensionless result. A bare
-numeric override has no unit metadata. Use labelled values in the deck when
+numeric API override has no unit metadata. Scripted `alter K1` and
+`alterparam` preserve units from named parameters and expressions. Use labelled values in the deck when
 the dimension must be checked. Scalar SPICE expression handling for other
 device classes is unchanged.
 
 The normalized inductance matrix has ones on its diagonal and k on each
-paired entry. A negative eigenvalue makes the deck nonpassive. A zero
+paired entry. For a single card coupling n windings equally, its eigenvalues
+are 1 − k (multiplicity n − 1) and 1 + (n − 1)k. This check avoids constructing
+a dense matrix. Overlapping cards still require a full passivity test.
+A negative eigenvalue makes the deck nonpassive. A zero
 eigenvalue can describe an ideal transformer for AC, linear transient and
 pole-zero calculations. Nonlinear time stepping needs a well-conditioned,
 positive definite matrix to recover currents from flux. The switched API

@@ -22,7 +22,7 @@ def build(tree, out, name):
     subprocess.run([*flags, "scripts/winding-probe.rs", "-o", binary], check=True)
     if name == "candidate":
         source = out / "typed.rs"
-        code = """use electra_circuit::{Dimensionless, Inductance,
+        code = """use electra_circuit::{Dimensionless,
                      transient::circuit::{Inductor, SwitchedNetlist}};
 pub fn couple(n:&mut SwitchedNetlist, a:Inductor,b:Inductor) {
     n.couple(a,b,Dimensionless::from_base(0.5)).unwrap();
@@ -30,7 +30,7 @@ pub fn couple(n:&mut SwitchedNetlist, a:Inductor,b:Inductor) {
         command = [*flags, "--crate-type=lib", source, "--out-dir", out]
         source.write_text(code)
         subprocess.run(command, check=True)
-        source.write_text(code.replace("Dimensionless::", "Inductance::"))
+        source.write_text(code.replace("Dimensionless", "Inductance"))
         bad = subprocess.run(command, capture_output=True, text=True)
         (out / "dimension.log").write_text(bad.stderr)
         if bad.returncode == 0 or "E0308" not in bad.stderr:

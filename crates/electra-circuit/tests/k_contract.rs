@@ -230,3 +230,27 @@ fn constants_follow_the_same_parameter_shadowing_as_the_deck() {
     let deck = format!("{PAIR}.param other={{0.2V + 0.1}}\nKok L1 L2 {{pi / 5}}\n.end");
     parse_nonlinear(&deck).unwrap();
 }
+
+#[test]
+fn scripted_coupling_keeps_dimensions_across_alterparam() {
+    use electra_circuit::{ControlOptions, ControlScript};
+    let simulate = |initial: &str, commands: &str| {
+        let source = format!(
+            "{PAIR}.param bias=0.5V gain=0.25\nK1 L1 L2 {initial}\n.control\n{commands}\nop\n.endc\n.end"
+        );
+        ControlScript::parse(&source)
+            .unwrap()
+            .run(ControlOptions::default())
+    };
+    for (initial, commands) in [
+        ("0.5", "alter K1 bias\n"),
+        ("0.5", "alter K1 factor={bias/2}\n"),
+        ("{gain}", "alterparam gain=0.25V\n"),
+        ("0.5", "alterparam gain={bias}\nalter K1 {gain}\n"),
+    ] {
+        let error = simulate(initial, commands).expect_err(commands).to_string();
+        assert!(error.contains("expected x"), "{commands}: {error}");
+    }
+    simulate("0.5", "alter K1 factor={bias/1V}\n").unwrap();
+    simulate("{gain}", "alterparam gain={bias/2V}\n").unwrap();
+}
