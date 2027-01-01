@@ -184,7 +184,13 @@ impl SmallSignal<'_, '_> {
                 continue;
             };
             let [first, second] = own.map(|henries| Wide(henries, 0.));
-            let shared = first.root().times(second.root()).times(Wide(mutual, 0.));
+            let (m1, e1) = normalize_even_pow2(own[0]);
+            let (m2, e2) = normalize_even_pow2(own[1]);
+            let shared = Wide(m1, 0.)
+                .root()
+                .times(Wide(m2, 0.).root())
+                .times(Wide(mutual, 0.))
+                .scale_pow2(e1 + e2);
             for (row, column, value) in [
                 (a, a, first),
                 (b, b, second),
@@ -245,6 +251,38 @@ impl SmallSignal<'_, '_> {
 const ZERO: Complex64 = Complex64::new(0., 0.);
 const ONE: Complex64 = Complex64::new(1., 0.);
 
+/// Express a positive finite `x` as `m * 2^(2 * half_exp)` with `m` in `[1, 4)` exactly.
+fn normalize_even_pow2(x: f64) -> (f64, i32) {
+    let (normal, bias) = if x < f64::MIN_POSITIVE {
+        (x * f64::from_bits((1023 + 64) << 52), -64)
+    } else {
+        (x, 0)
+    };
+    let bits = normal.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let total_exp = raw_exp + bias;
+    let rem = total_exp.rem_euclid(2);
+    let half_exp = total_exp.div_euclid(2);
+    let norm_bits = (bits & !(0x7ff_u64 << 52)) | (((1023 + rem) as u64) << 52);
+    (f64::from_bits(norm_bits), half_exp)
+}
+
+/// Scale `x` by `2^exp` in safe steps so intermediate powers of two never overflow or underflow.
+fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
+    while exp > 1022 {
+        x *= f64::from_bits((1023 + 1022) << 52);
+        exp -= 1022;
+    }
+    while exp < -1022 {
+        x *= f64::from_bits((1023 - 1022) << 52);
+        exp += 1022;
+    }
+    if exp != 0 {
+        x *= f64::from_bits(((1023 + exp) as u64) << 52);
+    }
+    x
+}
+
 /// Sum of two numbers whose second is below the rounding of the first.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Wide(f64, f64);
@@ -272,11 +310,19 @@ impl Wide {
         Self::sum(high, low)
     }
 
-    /// Square root of a positive number.
+    /// Exact scaling by `2^exp` without rounding in the normal range.
+    fn scale_pow2(self, exp: i32) -> Self {
+        Self(scale_pow2(self.0, exp), scale_pow2(self.1, exp))
+    }
+
+    /// Square root of a positive number, normalized by an even power of two so extreme
+    /// inductances (`1e-300` through `f64::MAX`) keep full double-double precision without overflow.
     fn root(self) -> Self {
-        let first = self.0.sqrt();
-        let rest = self.minus(Self(first, 0.).times(Self(first, 0.)));
-        Self::sum(first, 0.5 * rest.0 / first)
+        let (_, half_exp) = normalize_even_pow2(self.0);
+        let norm = self.scale_pow2(-2 * half_exp);
+        let first = norm.0.sqrt();
+        let rest = norm.minus(Self(first, 0.).times(Self(first, 0.)));
+        Self::sum(first, 0.5 * rest.0 / first).scale_pow2(half_exp)
     }
 
     fn over(self, by: Self) -> Self {
@@ -809,4 +855,45 @@ fn paired(mut left: Vec<Complex64>) -> Vec<Complex64> {
         }
     }
     roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r18k_3_wide_root_and_normalized_mutual_handle_extremes_without_nan_or_precision_loss() {
+        for x in [
+            f64::MAX,
+            1e300,
+            1.0,
+            1e-300,
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE / 16.0,
+        ] {
+            let (m, e) = normalize_even_pow2(x);
+            assert!((1.0..4.0).contains(&m), "m={m} for x={x:e}");
+            assert_eq!(scale_pow2(m, 2 * e), x, "roundtrip failed for {x:e}");
+
+            let r = Wide(x, 0.).root();
+            assert!(
+                r.0.is_finite() && r.1.is_finite(),
+                "non-finite root for {x:e}"
+            );
+            // Normalized mutual product for L1 = L2 = x, k = 1.0 must recover x without NaN.
+            let shared = Wide(m, 0.)
+                .root()
+                .times(Wide(m, 0.).root())
+                .times(Wide(1.0, 0.))
+                .scale_pow2(e + e);
+            assert!(
+                shared.0.is_finite() && shared.1.is_finite(),
+                "shared non-finite for {x:e}: ({}, {})",
+                shared.0,
+                shared.1
+            );
+            let rel = (shared.0 - x).abs() / x;
+            assert!(rel <= f64::EPSILON, "rel={rel:e} for {x:e}");
+        }
+    }
 }

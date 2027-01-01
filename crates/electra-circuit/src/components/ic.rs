@@ -369,7 +369,7 @@ impl DdsModel {
     /// Worst-case phase-truncation SFDR estimate (`~6.02 * P` dBc).
     #[must_use]
     pub fn sfdr_dbc(&self) -> f64 {
-        6.0206 * self.phase_bits.min(self.dac_bits + 2) as f64
+        6.0206 * self.phase_bits.min(self.dac_bits.saturating_add(2)) as f64
     }
 }
 

@@ -270,8 +270,22 @@ impl<'c> Run<'c> {
             })?;
         let mut equations = Equations::new(circuit, &system)?;
         let drive = Drive::new(circuit, &system);
+        if !(spec.step.is_finite()
+            && spec.step > 0.
+            && spec.stop.is_finite()
+            && spec.stop > 0.
+            && spec.start.is_finite()
+            && (0. ..spec.stop).contains(&spec.start)
+            && spec.max_step.is_finite()
+            && spec.max_step > 0.)
+        {
+            return Err(MnaError::Backend("transient spec must be finite and positive").into());
+        }
         let ratio = spec.step / spec.internal_step();
         let grid = spec.step / (ratio * (1. - SAME)).ceil().max(1.);
+        if !grid.is_finite() || grid <= 0. {
+            return Err(MnaError::Backend("transient step grid is not finite and positive").into());
+        }
         let defaults = Defaults {
             edge: spec.step,
             span: spec.stop,
@@ -631,10 +645,24 @@ impl Circuit {
         let mut run = Run::new(self, spec, accuracy)?;
         let grid = run.grid;
         let near = run.intervals.tolerance;
-        let every = (spec.step / grid).round() as u64;
-        let count = (spec.stop / grid - SAME).ceil().max(1.) as u64;
+        let every_f = (spec.step / grid).round();
+        if !every_f.is_finite() || every_f < 1. || every_f > u64::MAX as f64 {
+            return Err(MnaError::Backend("transient output cadence is out of range").into());
+        }
+        let every = every_f as u64;
+        if every == 0 {
+            return Err(MnaError::Backend("transient output cadence is zero").into());
+        }
+        let count_f = (spec.stop / grid - SAME).ceil().max(1.);
+        if !count_f.is_finite() || count_f > (1u64 << 52) as f64 {
+            return Err(MnaError::Backend("too many transient steps").into());
+        }
+        let count = count_f as u64;
         let mut samples = Vec::new();
         let expected = (spec.stop - spec.start) / spec.step + 2.;
+        if !expected.is_finite() || expected < 0. || expected > usize::MAX as f64 {
+            return Err(MnaError::Backend("too many samples for the memory").into());
+        }
         samples
             .try_reserve_exact(expected as usize)
             .map_err(|_| MnaError::Backend("too many samples for the memory"))?;

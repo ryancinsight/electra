@@ -554,11 +554,17 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
     let mut gain_crossings = Vec::new();
     let mut phase_crossings = Vec::new();
 
-    let push_exact_gain = |p: LoopGainPoint, phi: f64, out: &mut Vec<(Frequency, f64)>| {
+    let is_exact_unit_gain = |p: LoopGainPoint| -> bool {
         let f = p.frequency.into_base();
         let m = p.loop_gain.norm();
-        if f.is_finite() && f > 0.0 && m.is_finite() && m == 1.0 {
+        f.is_finite() && f > 0.0 && m.is_finite() && m == 1.0
+    };
+    let push_exact_gain = |p: LoopGainPoint, phi: f64, out: &mut Vec<(Frequency, f64)>| -> bool {
+        if is_exact_unit_gain(p) {
             out.push((p.frequency, (PI + phi).to_degrees()));
+            true
+        } else {
+            false
         }
     };
     let is_exact_neg_real = |p: LoopGainPoint| -> bool {
@@ -616,7 +622,8 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
     };
 
     // Check exact boundary crossing at the lowest swept point (points[0]).
-    push_exact_gain(points[0], unwrapped_rad[0], &mut gain_crossings);
+    let mut prev_exact_gain_emitted =
+        push_exact_gain(points[0], unwrapped_rad[0], &mut gain_crossings);
     let mut prev_exact_phase_emitted = push_exact_phase(points[0], &mut phase_crossings);
     let mut prev_emitted_odd_k = if prev_exact_phase_emitted {
         exact_odd_pi_index(unwrapped_rad[0])
@@ -631,12 +638,21 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
         let f1 = p1.frequency.into_base();
         if !(f0.is_finite() && f1.is_finite() && f0 > 0.0 && f1 > f0) {
             if f1 != f0 {
-                push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
-                prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
-            } else if !prev_exact_phase_emitted {
+                prev_exact_gain_emitted =
+                    push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
                 prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
             } else {
-                prev_exact_phase_emitted = is_exact_neg_real(p1);
+                if !prev_exact_gain_emitted {
+                    prev_exact_gain_emitted =
+                        push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
+                } else {
+                    prev_exact_gain_emitted = is_exact_unit_gain(p1);
+                }
+                if !prev_exact_phase_emitted {
+                    prev_exact_phase_emitted = push_exact_phase(p1, &mut phase_crossings);
+                } else {
+                    prev_exact_phase_emitted = is_exact_neg_real(p1);
+                }
             }
             prev_emitted_odd_k = if prev_exact_phase_emitted {
                 exact_odd_pi_index(unwrapped_rad[i + 1])
@@ -683,6 +699,7 @@ pub(crate) fn compute_stability_margins_with_unwrapped_phase(
         } else {
             push_exact_gain(p1, unwrapped_rad[i + 1], &mut gain_crossings);
         }
+        prev_exact_gain_emitted = is_exact_unit_gain(p1);
 
         // 2. Phase crossing: odd-multiple-of-pi unwrapped-phase crossing with log-magnitude
         //    interpolation whenever `unwrapped_rad` is finite; Cartesian chord fallback only for
