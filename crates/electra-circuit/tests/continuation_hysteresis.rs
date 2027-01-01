@@ -74,8 +74,8 @@ fn a_run_goes_on_from_the_end_of_another_one() {
             let error = (at(&a, node) - at(&b, node)).abs();
             assert!(error < 2e-3, "{node} at {t:e}: {error}");
         }
-        let error = (a.amperes[1].1.into_base() - b.amperes[1].1.into_base()).abs();
-        assert_eq!(&*a.amperes[1].0, "L1");
+        let error = (a.amperes[1].into_base() - b.amperes[1].into_base()).abs();
+        assert_eq!(&*a.amperes.names()[1], "L1");
         assert!(error < 2e-5, "coil at {t:e}: {error}");
     }
 }

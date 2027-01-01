@@ -37,9 +37,9 @@ fn a_step_acts_at_its_instant_and_not_a_print_step_before() {
     let rl = run("V1 in 0 PWL(0 0 1m 0 1m 5)\nR1 in a 1\nL1 a 0 1m\n.tran 0.1m 3m");
     assert!(amperes(&rl, "L1", charge) < 1e-6);
     // A sample at the jump shows the circuit after it, and the start the one before.
-    let node = |k: usize| rc.samples[k].volts[1].1.into_base();
+    let node = |k: usize| rc.samples[k].volts[1].into_base();
     assert_eq!([node(9), node(10)], [0., 5.]);
-    let source = |k: usize| rc.samples[k].amperes[0].1.into_base();
+    let source = |k: usize| rc.samples[k].amperes[0].into_base();
     assert!(source(9) == 0. && (source(10) + 5e-3).abs() < 1e-9);
     // A pulse without a rise time begins at its first level.
     let pulse = run("V1 in 0 PULSE(0 5 0 0 0 1 2)\nR1 in c 1k\nC1 c 0 1u\n.tran 0.1m 3m");
@@ -240,7 +240,7 @@ fn long_runs_do_not_stop_at_rounded_instants() {
     // The pulse of 0.1 us time constant settles in every period.
     assert_eq!(long.samples.len(), 11);
     for (sample, want) in long.samples.iter().zip([0., 4.5, 5., 5., 5., 0.5]) {
-        let got = sample.volts[2].1.into_base();
+        let got = sample.volts[2].into_base();
         assert!((got - want).abs() < 3e-4, "{got} {want}");
     }
     let fine = run(
@@ -341,7 +341,7 @@ fn storage_in_subcircuits_runs_like_the_flat_deck() {
     );
     let flat = run("I1 0 x SIN(0 1 50k)\nL1 x 0 5u\nC1 x 0 1u\nR1 x 0 5\n.tran 1u 50u");
     for (a, b) in nested.samples.iter().zip(&flat.samples) {
-        assert!((a.volts[1].1.into_base() - b.volts[1].1.into_base()).abs() < 1e-6);
+        assert!((a.volts[1].into_base() - b.volts[1].into_base()).abs() < 1e-6);
     }
 }
 

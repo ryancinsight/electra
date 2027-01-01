@@ -63,7 +63,7 @@ C1 out 0 4.7pF
     let v_tau = last
         .volts
         .iter()
-        .find(|(n, _)| n.as_ref() == "out")
+        .find(|(n, _)| *n == "out")
         .unwrap()
         .1
         .into_base();

@@ -34,7 +34,7 @@ fn sample_v(run: &Transient, idx: usize, node: &str) -> f64 {
     run.samples[idx]
         .volts
         .iter()
-        .find(|(n, _)| n.as_ref().eq_ignore_ascii_case(node))
+        .find(|(n, _)| n.eq_ignore_ascii_case(node))
         .unwrap()
         .1
         .into_base()

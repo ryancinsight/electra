@@ -41,8 +41,8 @@ fn sample_at(samples: &[electra_circuit::TranSample], node: usize, target_t: f64
         let t0 = pair[0].time.into_base();
         let t1 = pair[1].time.into_base();
         if target_t >= t0 - 1e-18 && target_t <= t1 + 1e-18 {
-            let v0 = pair[0].volts[node].1.into_base();
-            let v1 = pair[1].volts[node].1.into_base();
+            let v0 = pair[0].volts[node].into_base();
+            let v1 = pair[1].volts[node].into_base();
             if (t1 - t0).abs() <= 1e-18 {
                 return v1;
             }

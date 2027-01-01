@@ -25,7 +25,7 @@ fn wave(found: &ShootingResult, node: &str) -> Vec<(f64, f64)> {
     let samples = found.waveform.samples.iter();
     let volts = samples.map(|sample| {
         let mut volts = sample.volts.iter();
-        let (_, volts) = volts.find(|(name, _)| name.as_ref() == node).unwrap();
+        let (_, volts) = volts.find(|(name, _)| *name == node).unwrap();
         (sample.time.into_base(), volts.into_base())
     });
     volts.collect()
@@ -298,11 +298,11 @@ fn outputs_at_a_jump_have_the_values_at_the_jump() {
             let high = (time * 2e6).round() % 2.;
             let volts = |node: &str| {
                 let mut volts = sample.volts.iter();
-                volts.find(|(name, _)| name.as_ref() == node).unwrap().1
+                volts.find(|(name, _)| *name == node).unwrap().1
             };
             let ampere = |part: &str| {
                 let mut amperes = sample.amperes.iter();
-                amperes.find(|(name, _)| name.as_ref() == part).unwrap().1
+                amperes.find(|(name, _)| *name == part).unwrap().1
             };
             let out = volts("out").into_base();
             assert!((out - high).abs() < 2e-4, "{farads} {time} {out}");
@@ -526,7 +526,7 @@ fn current(found: &ShootingResult, name: &str) -> Vec<f64> {
     let samples = found.waveform.samples.iter();
     let amperes = samples.map(|sample| {
         let mut amperes = sample.amperes.iter();
-        let (_, amperes) = amperes.find(|(part, _)| part.as_ref() == name).unwrap();
+        let (_, amperes) = amperes.find(|(part, _)| *part == name).unwrap();
         amperes.into_base()
     });
     amperes.collect()

@@ -194,7 +194,7 @@ impl RawFile {
         }];
         if let Some(first) = tran.samples.first() {
             for (name, _) in &first.volts {
-                if name.as_ref() != "0" {
+                if name != "0" {
                     variables.push(RawVariable {
                         name: format!("v({name})"),
                         unit: "voltage".to_owned(),
@@ -213,7 +213,7 @@ impl RawFile {
             let mut row = Vec::with_capacity(variables.len());
             row.push(s.time.into_base());
             for (name, v) in &s.volts {
-                if name.as_ref() != "0" {
+                if name != "0" {
                     row.push(v.into_base());
                 }
             }

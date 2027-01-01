@@ -30,7 +30,7 @@ R1 in 0 1k
     let v = last
         .volts
         .iter()
-        .find(|(n, _)| n.as_ref() == "in")
+        .find(|(n, _)| *n == "in")
         .unwrap()
         .1
         .into_base();
@@ -50,7 +50,7 @@ R1 in 0 1k
         let v = s
             .volts
             .iter()
-            .find(|(n, _)| n.as_ref() == "in")
+            .find(|(n, _)| *n == "in")
             .unwrap()
             .1
             .into_base();

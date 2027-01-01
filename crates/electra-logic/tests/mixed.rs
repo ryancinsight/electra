@@ -160,7 +160,7 @@ fn a_state_machine_blanks_for_its_time() {
         let t = sample.time.into_base();
         assert_eq!(sample.volts.len(), 1);
         let expected = step(t - rise) - step(t - fall);
-        let found = sample.volts[0].1.into_base();
+        let found = sample.volts[0].into_base();
         assert!((found - expected).abs() < 2e-5, "{t} {found} {expected}");
     }
 }
@@ -269,7 +269,7 @@ fn edges_travel_along_a_line() {
     for sample in &run.analog.samples {
         let t = sample.time.into_base();
         for (name, v) in &sample.volts {
-            let expected = match &**name {
+            let expected = match name {
                 "a" => wave(t),
                 "b" => 0.5 * (wave(t) + wave(t - 26e-9)),
                 "c" => wave(t - 13e-9),

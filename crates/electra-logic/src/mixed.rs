@@ -1,5 +1,5 @@
 //! Logic and a circuit in one run.
-use crate::{Level, Logic, Net, Simulation};
+use crate::{Level, Logic, LogicError, Net, Simulation, ticks::ticks};
 use aequitas::systems::si::quantities::{ElectricPotential, Time};
 use electra_circuit::nonlinear::{
     Comparator, Control, Controller, InitialConditions, NewtonOptions, NonlinearCircuit,
@@ -142,6 +142,11 @@ impl Mixed {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<MixedRun, NonlinearError> {
+        let wrong = |error: LogicError| NonlinearError::Source(error.to_string());
+        // Better now than after the run.
+        if ticks(spec.stop).is_none() {
+            return Err(wrong(LogicError::Until(spec.stop)));
+        }
         let mut bridge = Bridge {
             logic: Simulation::new(self.logic),
             inputs: self.inputs,
@@ -156,8 +161,7 @@ impl Mixed {
         };
         let analog = circuit.transient_controlled(spec, ic, options, accuracy, control)?;
         if spec.stop > bridge.logic.now() {
-            let done = bridge.logic.advance(spec.stop);
-            done.map_err(|error| NonlinearError::Source(error.to_string()))?;
+            bridge.logic.advance(spec.stop).map_err(wrong)?;
         }
         Ok(MixedRun {
             analog,
@@ -184,7 +188,7 @@ impl Controller for Bridge {
         outputs: &mut Outputs<'_>,
     ) -> Result<(), String> {
         let logic = &mut self.logic;
-        let wrong = |error: crate::LogicError| error.to_string();
+        let wrong = |error: LogicError| error.to_string();
         // First up to this instant, and then the inputs at it.
         logic.advance(now).map_err(wrong)?;
         for (net, above) in self.inputs.iter().zip(above) {
