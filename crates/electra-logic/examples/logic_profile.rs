@@ -44,7 +44,7 @@ fn main() -> Result<(), electra_logic::LogicError> {
         let mut run = Simulation::watching(logic, &state);
         let cycles = 4_000_000 / width;
         let begin = Instant::now();
-        run.advance(ps(1000 * cycles))?;
+        run.advance(electra_logic::Instant::new(ps(1000 * cycles)).unwrap())?;
         let spent = begin.elapsed();
         let changes: usize = state.iter().map(|net| run.wave(*net).len()).sum();
         println!(
