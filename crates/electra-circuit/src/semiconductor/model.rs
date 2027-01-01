@@ -122,6 +122,15 @@ impl DiodeModel {
 
     /// Junction voltage for a terminal voltage.
     pub(crate) fn across(&self, v: f64) -> Option<f64> {
+        self.solve_junction(v, |x| self.inner(x))
+    }
+
+    #[inline]
+    fn solve_junction(
+        &self,
+        v: f64,
+        mut point: impl FnMut(f64) -> Option<[f64; 2]>,
+    ) -> Option<f64> {
         if !v.is_finite() {
             return None;
         }
@@ -138,7 +147,7 @@ impl DiodeModel {
         } else {
             ([v, 0.], v)
         };
-        Some(root::rising(bounds, start, |x| match self.inner(x) {
+        Some(root::rising(bounds, start, |x| match point(x) {
             Some([current, conductance]) => (
                 (x - v) + self.series * current,
                 1. + self.series * conductance,
@@ -149,7 +158,19 @@ impl DiodeModel {
 
     /// Current and conductance at a terminal voltage.
     pub(crate) fn evaluate(&self, v: f64) -> Option<[f64; 2]> {
-        let [current, conductance] = self.inner(self.across(v)?)?;
+        // The last Newton evaluation often already has both quantities at
+        // the accepted voltage. A rounded or clamped step may return a
+        // different voltage, even by one ULP. Re-evaluate in that case.
+        let mut last = None;
+        let voltage = self.solve_junction(v, |x| {
+            let point = self.inner(x);
+            last = point.map(|p| (x.to_bits(), p));
+            point
+        })?;
+        let [current, conductance] = match last {
+            Some((bits, pair)) if bits == voltage.to_bits() => pair,
+            _ => self.inner(voltage)?,
+        };
         Some([current, conductance / self.series.mul_add(conductance, 1.)])
     }
 
@@ -165,5 +186,41 @@ impl DiodeModel {
             capacitance += self.transit * conductance;
         }
         ChargePoint::from_base((charge, capacitance))
+    }
+}
+
+#[test]
+fn series_diode_agrees_bitwise_with_a_fresh_evaluation_at_the_root() {
+    use super::ThermodynamicTemperature;
+    use crate::Dimensionless;
+    let junction = JunctionDiode::new(
+        ElectricCurrent::from_base(1e-9),
+        Dimensionless::from_base(1.5),
+        ThermodynamicTemperature::from_base(300.15),
+    )
+    .unwrap();
+    for rs in [0., 1e-9, 0.5, 1e4] {
+        let diode = DiodeModel::new(junction.clone())
+            .with_series(ElectricalImpedance::from_base(rs))
+            .unwrap();
+        for v in (-1000..=2000).map(|i| i as f64 * 1e-3).chain([
+            -0.,
+            0.,
+            1e-300,
+            50.,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]) {
+            let expected = diode
+                .across(v)
+                .and_then(|x| diode.inner(x))
+                .map(|[i, g]| [i, g / rs.mul_add(g, 1.)].map(f64::to_bits));
+            assert_eq!(
+                diode.evaluate(v).map(|p| p.map(f64::to_bits)),
+                expected,
+                "{rs} {v}"
+            );
+        }
     }
 }
