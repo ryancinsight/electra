@@ -10,8 +10,8 @@ use crate::analysis::mna::nonlinear::{
 use crate::semiconductor::{
     Bipolar, BipolarSpec, Bsim3, Bsim3MobMod, Bsim3Spec, ChannelGain, CryoCmosParams, Depletion,
     DepletionSpec, DiodeModel, EkvMosfet, EkvSpec, HicumL2, HicumL2Spec, JunctionDiode, Mosfet,
-    MosfetSpec, PerVolt, Polarity, PowerMosfet, PowerMosfetSpec, Psp103, Psp103Spec, SaturationLaw,
-    ThermodynamicTemperature, Vbic, VbicSpec, VoltPerKelvin,
+    MosfetSpec, PerVolt, Polarity, PowerMosfet, PowerMosfetSpec, Psp103, Psp103CmcParams,
+    Psp103Spec, SaturationLaw, ThermodynamicTemperature, Vbic, VbicSpec, VoltPerKelvin,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
@@ -846,7 +846,7 @@ impl Card {
         let tox = get(&["tox", "toxo"], defaults.oxide_thickness.into_base())?;
         let neff = get(&["neff"], defaults.substrate_doping_m3)?;
         let vfb = get(&["vfb"], defaults.flatband.into_base())?;
-        let cox_per_area = 3.9 * 8.854_187_812_8e-12 / tox;
+        let cox_per_area = OXIDE * VACUUM_PERMITTIVITY.into_base() / tox;
         let betn = match find(&["betn"])? {
             Some(b) => b * instance.scale,
             None => {
@@ -858,19 +858,39 @@ impl Card {
                 kp * (width / length) * instance.scale
             }
         };
-        let mue = get(&["mue"], defaults.mobility_reduction.into_base())?;
+        let mue_opt = find(&["mue"])?;
+        let mue = mue_opt.unwrap_or(defaults.mobility_reduction.into_base());
+        let themu_opt = find(&["themu"])?;
+        let etamu = get(&["etamu"], 0.5)?;
+        let cs = get(&["cs"], 0.0)?;
+        let xcor = get(&["xcor"], 0.0)?;
         let thesat = get(&["thesat"], defaults.velocity_saturation.into_base())?;
+        let thesatb = get(&["thesatb"], 0.0)?;
+        let thesatg = get(&["thesatg"], 0.0)?;
         let alp = get(&["alp"], defaults.channel_length_modulation.into_base())?;
         let vp = get(&["vp"], defaults.clm_voltage.into_base())?;
         let cf = get(&["cf"], defaults.dibl.into_base())?;
         let cgov = get(&["cgov"], defaults.overlap_capacitance.into_base())? * instance.scale;
+        let cfr = get(&["cfr"], 0.0)? * instance.scale;
         let cgbov = get(&["cgbov"], defaults.gate_bulk_overlap.into_base())? * instance.scale;
         let rd = get(&["rd"], 0.0)? / instance.scale;
         let rs = get(&["rs"], 0.0)? / instance.scale;
         let rg = get(&["rg"], 0.0)? / instance.scale;
         let rb = get(&["rb"], 0.0)? / instance.scale;
+        let nfa = get(&["nfa"], 0.0)? / instance.scale;
+        let nfb = get(&["nfb"], 0.0)? / instance.scale;
+        let nfc = get(&["nfc"], 0.0)? / instance.scale;
+        let ef = get(&["ef"], 1.0)?;
         let stvfb = get(&["stvfb"], defaults.vfb_temp_coeff.into_base())?;
         let stbet = get(&["stbet"], defaults.mobility_temp_exp.into_base())?;
+        let stmue = get(&["stmue"], 0.0)?;
+        let stthemu = get(&["stthemu"], 0.0)?;
+        let stcs = get(&["stcs"], 0.0)?;
+        let stxcor = get(&["stxcor"], 0.0)?;
+        let stthesat = get(&["stthesat"], 0.0)?;
+        let strd = get(&["strd"], 0.0)?;
+        let strs = get(&["strs"], 0.0)?;
+        let strg = get(&["strg"], 0.0)?;
         let tnom = self.reference(setting)?;
 
         let spec = Psp103Spec {
@@ -896,8 +916,25 @@ impl Card {
             mobility_temp_exp: Dimensionless::from_base(stbet),
             reference_temp: tnom,
         };
+        let mut cmc = Psp103CmcParams::new()
+            .with_etamu(etamu)
+            .with_cs(cs)
+            .with_xcor(xcor)
+            .with_thesatb(thesatb)
+            .with_thesatg(thesatg)
+            .with_flicker_noise(nfa, nfb, nfc, ef)
+            .with_cfr(cfr)
+            .with_stmue(stmue)
+            .with_stthemu(stthemu)
+            .with_stcs(stcs)
+            .with_stxcor(stxcor)
+            .with_stthesat(stthesat)
+            .with_series_temp_exponents(strd, strs, strg);
+        if let Some(themu) = themu_opt {
+            cmc = cmc.with_mue_override(mue).with_themu(themu);
+        }
         self.finish()?;
-        let model = Psp103::new(&spec, instance.temperature)
+        let model = Psp103::new_with_cmc(&spec, &cmc, instance.temperature)
             .ok_or("a LEVEL=103 PSP103 parameter is out of range")?;
         // RD/RS/RG/RB are stamped internally by `NonlinearCircuit::psp103_mosfet` via `net.lead`,
         // so return `[0.0, 0.0]` for deck-level series resistors to avoid double-counting.
