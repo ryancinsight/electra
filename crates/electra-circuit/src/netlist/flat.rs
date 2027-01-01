@@ -13,8 +13,11 @@ pub(super) fn parse(text: &str) -> Result<Circuit, ParseError> {
     let title = title(text);
     let deck = Cards::read(text, title.is_some())?;
     let mut builder = Builder::new();
-    let mut nodes = HashMap::from([(Folded("0"), 0), (Folded("gnd"), 0)]);
-    let mut names = HashSet::with_capacity(deck.iter().count());
+    // Most lines are parts, and most parts come with no more than half a node.
+    let lines = text.bytes().filter(|byte| *byte == b'\n').count();
+    let mut nodes = HashMap::with_capacity(lines / 2);
+    nodes.extend([(Folded("0"), 0), (Folded("gnd"), 0)]);
+    let mut names = HashSet::with_capacity(lines - lines / 8);
     let mut ended = false;
     let mut requests = Requests::new();
     let mut fields = Vec::with_capacity(8);

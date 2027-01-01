@@ -78,7 +78,7 @@ pub(super) fn split_brace_fields_into<'a>(
 
 /// Check whether `text` contains any SPICE `+` continuation lines.
 pub(super) fn has_continuations(text: &str) -> bool {
-    text.lines().any(|raw| raw.trim_start().starts_with('+'))
+    text.as_bytes().contains(&b'+') && text.lines().any(|raw| raw.trim_start().starts_with('+'))
 }
 
 /// `(first_line_1based, start_byte, end_byte)` of a joined logical line.
@@ -87,7 +87,7 @@ pub(super) type LogicalSpan = (usize, usize, usize);
 /// A line without the space around it and without a comment that begins with `;`, or with
 /// `$` between spaces. Neither begins one inside single or double quotes.
 pub(super) fn code(line: &str) -> &str {
-    if !line.contains([';', '$']) {
+    if !line.bytes().any(|byte| matches!(byte, b';' | b'$')) {
         return line.trim();
     }
     let mut quote: Option<char> = None;
