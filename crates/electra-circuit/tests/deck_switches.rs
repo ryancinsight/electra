@@ -245,6 +245,38 @@ fn a_given_current_leaves_the_split_of_the_others() {
     }
 }
 
+/// Given potentials and currents change what a loop of inductors shares, and no circulating
+/// current is left.
+#[test]
+fn given_potentials_leave_no_current_in_loops() {
+    let start = |cards: &str| {
+        let deck = parse_nonlinear(&format!("* clamp\n{cards}\n.tran 10n 1u\n.end")).unwrap();
+        let (options, accuracy) = Default::default();
+        let run = deck.transient(options, accuracy).unwrap();
+        let amperes = run.samples[0].amperes.iter();
+        let inductors = amperes.filter(|(name, _)| name.starts_with('L') && !name.contains('#'));
+        inductors.map(|(_, i)| i.into_base()).collect::<Vec<f64>>()
+    };
+    let feed = "V1 a 0 1\nR1 a b 1\nC1 b 0 1n\nR2 b c 1\n";
+    for (cards, want) in [
+        ("L1 c 0 1u\nL2 c 0 2u\n.ic V(b)=0", vec![0., 0.]),
+        ("L1 c 0 1u\nL2 c 0 2u\n.ic V(b)=3", vec![2., 1.]),
+        // With the node of the loop itself given, its inductors keep their currents.
+        ("L1 c 0 1u\nL2 c 0 2u\n.ic V(c)=0.2", vec![1. / 3., 1. / 6.]),
+        // A given current in front of the loop, which another source senses.
+        (
+            "L1 c 0 1u\nL2 c 0 2u\nL3 c d 1u\nR3 d 0 1\nF1 0 e L3 1\nR4 e 0 1\n.ic I(L3)=0.1 V(b)=1.1",
+            vec![2. / 3., 1. / 3., 0.1],
+        ),
+    ] {
+        let found = start(&format!("{feed}{cards}"));
+        for (found, want) in found.iter().zip(&want) {
+            assert!((found - want).abs() < 1e-9, "{cards}: {found} {want}");
+        }
+        assert_eq!(found.len(), want.len());
+    }
+}
+
 #[test]
 fn a_switch_without_its_model_says_so() {
     let deck = parse_nonlinear("* s\nV1 b 0 1\nV2 c 0 1\nS1 b 0 c 0 mm\n.end");
