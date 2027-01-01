@@ -2,7 +2,6 @@
 mod passivity;
 
 use crate::{Circuit, Dimensionless, Element, Inductance};
-use std::sync::Arc;
 
 /// Passive pair coefficient. A method that inverts the matrix also needs leakage.
 #[derive(Clone, Copy, Debug)]
@@ -43,10 +42,8 @@ fn scaled(k: f64, a: f64, b: f64) -> Inductance {
 /// Two inductors, by their places among the parts, and their coupling factor.
 ///
 /// The mutual inductance is `k sqrt(L1 L2)`, so it follows a change of either inductance.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Coupling {
-    /// Name of the card, which several pairs can share.
-    pub card: Arc<str>,
     pub parts: [usize; 2],
     pub factor: Factor,
 }
@@ -170,11 +167,17 @@ impl Circuit {
 
     /// Name of the card, places, and derivative of the mutual inductance with respect to the
     /// factor, for each pair.
-    pub(crate) fn factors(&self) -> impl Iterator<Item = (&Arc<str>, [usize; 2], f64)> + '_ {
-        self.couplings.iter().map(|coupling| {
-            let [a, b] = coupling.parts.map(|part| self.henries(part).sqrt());
-            (&coupling.card, coupling.parts, a * b)
-        })
+    pub(crate) fn factors(&self) -> impl Iterator<Item = (&str, [usize; 2], f64)> + '_ {
+        let mut cards = self.coupling_cards.iter().peekable();
+        self.couplings
+            .iter()
+            .enumerate()
+            .map(move |(at, coupling)| {
+                while cards.next_if(|(_, end)| *end <= at).is_some() {}
+                let (card, _) = cards.peek().expect("a card for each coupling");
+                let [a, b] = coupling.parts.map(|part| self.henries(part).sqrt());
+                (&**card, coupling.parts, a * b)
+            })
     }
 
     /// Inductors that are coupled to one, together with the numerator `k * sqrt(L_other)` and

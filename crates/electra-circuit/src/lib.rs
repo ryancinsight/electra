@@ -94,6 +94,9 @@ pub struct Circuit {
     parts: Vec<Part>,
     controlled: Vec<device::Controlled>,
     couplings: Vec<coupling::Coupling>,
+    /// Name of each coupling card and the end of its pairs among the couplings.
+    /// Shared, since a solver copies the circuit several times.
+    coupling_cards: std::sync::Arc<[(Box<str>, usize)]>,
     waveforms: Vec<netlist::waveform::Waveform>,
 }
 
@@ -151,6 +154,7 @@ impl Circuit {
             parts: self.parts.clone(),
             controlled: self.controlled.clone(),
             couplings: self.couplings.clone(),
+            coupling_cards: self.coupling_cards.clone(),
             waveforms: Vec::new(),
         }
     }

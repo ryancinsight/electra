@@ -839,7 +839,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 let share = lambda[a] * sol[b] + lambda[b] * sol[a];
                 let dv = Complex64::new(0., omega * henries) * share;
                 match cards.last_mut() {
-                    Some((last, sum)) if *last == &**card => *sum += dv,
+                    Some((last, sum)) if *last == card => *sum += dv,
                     _ => cards.push((card, dv)),
                 }
             }

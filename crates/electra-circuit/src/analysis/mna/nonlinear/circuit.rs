@@ -1256,8 +1256,8 @@ impl<'m> NonlinearCircuit<'m> {
             return refuse(format!("no inductors {first} and {second} to couple"));
         };
         let parts = [a.min(b), a.max(b)];
-        let mut cards = circuit.couplings.iter().map(|known| &known.card);
-        if cards.any(|known| known.eq_ignore_ascii_case(name)) {
+        let mut cards = circuit.coupling_cards.iter();
+        if cards.any(|(known, _)| known.eq_ignore_ascii_case(name)) {
             return refuse("another coupling has this name".into());
         }
         if a == b || circuit.couplings.iter().any(|known| known.parts == parts) {
@@ -1266,11 +1266,13 @@ impl<'m> NonlinearCircuit<'m> {
             ));
         }
         self.reserve_part(name)?;
-        self.net.circuit.couplings.push(crate::coupling::Coupling {
-            card: name.into(),
-            parts,
-            factor,
-        });
+        let circuit = &mut self.net.circuit;
+        circuit
+            .couplings
+            .push(crate::coupling::Coupling { parts, factor });
+        let end = circuit.couplings.len();
+        let known = circuit.coupling_cards.iter().cloned();
+        circuit.coupling_cards = known.chain([(name.into(), end)]).collect();
         Ok(())
     }
 

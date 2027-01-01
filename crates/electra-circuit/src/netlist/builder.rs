@@ -7,7 +7,6 @@ use crate::{
     Resistor, constraints::Constraints,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 /// End of the name of the source that senses an inductor.
 const SENSE: &str = "#sense";
@@ -261,6 +260,7 @@ impl Builder {
             control: Vec::new(),
             controlled: self.controlled,
             couplings: Vec::new(),
+            coupling_cards: Default::default(),
             waveforms: self.waveforms,
         };
         if !self.couplings.is_empty() {
@@ -310,7 +310,6 @@ impl Builder {
                 if multiple {
                     known.try_reserve(pairs).map_err(capacity)?;
                 }
-                let shared: Arc<str> = label.into();
                 for (i, &first) in indices.iter().enumerate() {
                     for &second in &indices[i + 1..] {
                         let mut parts = [first, second];
@@ -320,7 +319,6 @@ impl Builder {
                             return Err(locate(label, format!("{a} and {b} are already coupled")));
                         }
                         couplings.push(Coupling {
-                            card: Arc::clone(&shared),
                             parts,
                             factor: card.factor,
                         });
@@ -342,6 +340,10 @@ impl Builder {
                 ));
             }
             circuit.couplings = couplings;
+            let cards = self.couplings.iter();
+            circuit.coupling_cards = cards
+                .map(|card| (names.get(card.name).into(), card.pairs_end))
+                .collect();
         }
         if !self.references.is_empty() {
             let branches: HashMap<_, _> = circuit

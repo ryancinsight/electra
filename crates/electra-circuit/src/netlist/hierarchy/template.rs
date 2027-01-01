@@ -271,7 +271,6 @@ impl<'a> Template<'a> {
                         }
                         if let Some(k) = const_factor {
                             let c = Coupling {
-                                card: card.name.into(),
                                 parts: pair,
                                 factor: k,
                             };
@@ -333,7 +332,7 @@ impl<'a> Template<'a> {
             let fully_const: Vec<Coupling> = const_couplings
                 .iter()
                 .filter(|(c, _, _)| !param_roots.contains(&find(&mut parent, c.parts[0])))
-                .map(|(c, _, _)| c.clone())
+                .map(|(c, _, _)| *c)
                 .collect();
             if let Some(first) = active(&fully_const) {
                 let (_, at, cname) = const_couplings
