@@ -2,7 +2,7 @@
 
 `electra-quantum` solves circuits of quantum gates. The hardware below them is in other crates: Josephson junctions, SQUIDs and cryogenic noise in `electra-circuit`, resonators and the modes of a qubit with their lifetimes in `electra-ac`.
 
-`GateCircuit` holds 21 kinds of gates on one to three qubits, among them any unitary gate on one qubit. Qubit `k` is bit `k` of the index of a state. `GateCircuit::dependencies` gives the gates as a directed graph without loops, `layers` and `depth` what can act at the same time, and `schedule` the start and end of each gate for given durations.
+`GateCircuit` holds 21 kinds of gates on one to three qubits, among them any unitary gate on one qubit. Qubit `k` is bit `k` of the index of a state. `GateCircuit::dependencies` gives which gate needs which, as the edges of a directed graph without loops for `electra_graph::Digraph`, `layers` and `depth` what can act at the same time, and `schedule` the start and end of each gate for given durations.
 
 | State | Most qubits | Memory then | Noise |
 | --- | ---: | ---: | --- |

@@ -1,5 +1,6 @@
 //! Gate circuits against matrices, the Fourier transform and the laws of relaxation.
 use aequitas::systems::si::quantities::{Angle, Time};
+use electra_graph::Digraph;
 use electra_quantum::{Gate, GateCircuit, GateTimes, Mixed, Pauli, Pure, QuantumError, Relaxation};
 use eunomia::Complex64;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -254,8 +255,12 @@ fn every_order_that_keeps_the_dependencies_gives_the_same_state() {
     let mut coin = Coin(0x2545_F491_4F6C_DD1D);
     for _ in 0..60 {
         let circuit = random(&mut coin, 4, 30);
-        let graph = circuit.dependencies();
         let count = circuit.operations().len();
+        let mut graph = Digraph::new(count);
+        for (before, after) in circuit.dependencies() {
+            graph.link(before, after);
+        }
+        assert!(graph.order().is_ok());
         let mut done = vec![false; count];
         let mut other = GateCircuit::new(4).unwrap();
         for _ in 0..count {

@@ -11,8 +11,10 @@ repository.workspace = true
 
 [dependencies]
 aequitas.workspace = true
-electra-graph = { path = "../electra-graph", version = "0.1.0" }
 eunomia.workspace = true
+
+[dev-dependencies]
+electra-graph = { path = "../electra-graph" }
 
 [lints]
 workspace = true

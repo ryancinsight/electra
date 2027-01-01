@@ -1,7 +1,6 @@
 //! Sequence of gates and what depends on what.
 use crate::{Gate, QuantumError};
 use aequitas::systems::si::quantities::Time;
-use electra_graph::Digraph;
 
 /// Gate on its qubits.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,15 +114,15 @@ impl GateCircuit {
         all
     }
 
-    /// The gates as a graph without loops: an edge leads from each gate to the next one on each of
-    /// its qubits. Every order that keeps the edges gives the same result.
+    /// What depends on what: a pair of each gate and the next one on each of its qubits, by place.
+    /// Every order that keeps the first of each pair before the second gives the same result. The
+    /// pairs are the edges of a graph without loops, such as `electra_graph::Digraph` takes.
     #[must_use]
-    pub fn dependencies(&self) -> Digraph {
-        let mut graph = Digraph::new(self.operations.len());
-        for (at, before) in self.before().iter().enumerate() {
-            before.iter().for_each(|b| graph.link(*b, at));
-        }
-        graph
+    pub fn dependencies(&self) -> Vec<(usize, usize)> {
+        let gates = self.before().into_iter().enumerate();
+        gates
+            .flat_map(|(at, before)| before.into_iter().map(move |before| (before, at)))
+            .collect()
     }
 
     /// Gates that can act at the same time, each in the first layer that is possible.
