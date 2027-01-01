@@ -149,8 +149,8 @@ Electra's periodic/RF surface covers the analyses needed by board-level, power-e
 
 **Decision**: Event-driven digital simulation is **in scope** since January 2027, at the wish of the owner ([#502](https://github.com/ryancinsight/electra/issues/502)). The earlier decision of #274 kept it out until a downstream consumer needed it.
 
-- **Implemented**: `crates/electra-logic` with gates, storage, clocks, state machines in Rust (`Block`), setup and hold checks and VCD output. [Digital logic](digital-logic.md)
-- **Open**: coupling to the analog solver, so that a digital output drives a circuit and a voltage that crosses a threshold becomes an event.
+- **Implemented**: `crates/electra-logic` with gates, storage, clocks, state machines in Rust (`Block`), setup and hold checks and VCD output. `Mixed` couples it to `NonlinearCircuit`: comparators become events, and nets drive sources with edges. [Digital logic](digital-logic.md)
+- **Open**: a card for decks, and delays from a cell library.
 - **Not planned**: a Verilog or VHDL front end. State machines are written in Rust.
 - **Still the first choice where the sequence is known beforehand**: `SwitchedCircuit` and its exact crossings, pulse trains (`electra_ac::piezo::burst`), receiver blanking windows (`electra_circuit::receiver`) and `B` sources. They need no events.
 - **Unchanged constraints**: pure Rust without unsafe code, no external dependency, repeatable results and Aequitas types at the interfaces.

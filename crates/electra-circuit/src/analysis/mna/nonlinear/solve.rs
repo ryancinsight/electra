@@ -163,17 +163,23 @@ pub(super) struct Iterate {
 }
 
 impl Iterate {
-    fn stored<'a, D: Model<2>, P: Model<3>>(
-        &'a self,
-        net: &'a Network<'_, D, P>,
-    ) -> impl Iterator<Item = [f64; 2]> + 'a {
-        charges(&net.diodes, &self.diodes)
-            .chain(charges(&net.bipolars, &self.bipolars))
-            .chain(charges(&net.mosfets, &self.mosfets))
-            .chain(charges(&net.ekv_mosfets, &self.ekv_mosfets))
-            .chain(charges(&net.psp103_mosfets, &self.psp103_mosfets))
-            .chain(charges(&net.power_mosfets, &self.power_mosfets))
-            .chain(charges_plugins(&net.plugins, &self.plugins))
+    /// Give the charges of all devices with the sizes for their rounding to `take`. Loops one after
+    /// the other set up faster than a chain of iterators.
+    fn stored<D: Model<2>, P: Model<3>>(
+        &self,
+        net: &Network<'_, D, P>,
+        mut take: impl FnMut([f64; 2]),
+    ) {
+        charges(&net.diodes, &self.diodes, &mut take);
+        charges(&net.bipolars, &self.bipolars, &mut take);
+        charges(&net.mosfets, &self.mosfets, &mut take);
+        charges(&net.ekv_mosfets, &self.ekv_mosfets, &mut take);
+        charges(&net.psp103_mosfets, &self.psp103_mosfets, &mut take);
+        charges(&net.power_mosfets, &self.power_mosfets, &mut take);
+        for (plugin, state) in net.plugins.iter().zip(&self.plugins) {
+            let used = state.stored.iter().take(plugin.model.stores().len());
+            used.for_each(|store| take(*store));
+        }
     }
 
     /// Every voltage and current at zero, with the devices at their first linearization.
@@ -322,23 +328,18 @@ fn currents<const N: usize, M>(
     }
 }
 
-/// Charges of devices with the sizes for their rounding.
 fn charges<M: Model<N>, const N: usize>(
     _: &[Placed<M, N>],
     states: &[State<N>],
-) -> impl Iterator<Item = [f64; 2]> {
-    let used = |state: &State<N>| state.stored.into_iter().take(M::STORES.len());
-    states.iter().flat_map(used)
-}
-
-fn charges_plugins<'a>(
-    plugins: &'a [PlacedPlugin],
-    states: &'a [PluginState],
-) -> impl Iterator<Item = [f64; 2]> + 'a {
-    plugins
-        .iter()
-        .zip(states)
-        .flat_map(|(p, s)| s.stored.iter().take(p.model.stores().len()).copied())
+    take: &mut impl FnMut([f64; 2]),
+) {
+    if !M::STORES.is_empty() {
+        for state in states {
+            for store in &state.stored[..M::STORES.len()] {
+                take(*store);
+            }
+        }
+    }
 }
 
 fn places_plugins(plugins: &[PlacedPlugin], add: &mut dyn FnMut(usize, usize)) {
@@ -510,12 +511,11 @@ fn flows<D: Model<2>, P: Model<3>>(
     net: &Network<'_, D, P>,
     now: &Iterate,
     motion: &Option<Motion>,
-    add: &mut dyn FnMut(usize, f64),
+    add: &mut impl FnMut(usize, f64),
 ) {
     if let Some(motion) = motion {
         let mut places = motion.ends.iter().zip(&motion.past);
-        // One closure for all kinds of devices is much faster than a loop over their chain.
-        now.stored(net).for_each(|[charge, _]| {
+        now.stored(net, |[charge, _]| {
             if let Some((&[from, to], past)) = places.next() {
                 for current in [motion.rate * charge, -past] {
                     add(from, current);
@@ -1240,10 +1240,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.linearize(false).map(drop)
     }
 
-    /// Charges of the devices at the last solution, each with the size of the numbers that it
+    /// Give `take` the charges of the devices at the last solution, each with the size of the numbers that it
     /// comes from, in the order of the past of a [`Motion`].
-    pub fn stored(&self) -> impl Iterator<Item = [f64; 2]> {
-        self.now.stored(self.net)
+    pub fn stored(&self, take: impl FnMut([f64; 2])) {
+        self.now.stored(self.net, take);
     }
 
     /// One solution from the present iterate. With `detour` the nodes may move in steps if

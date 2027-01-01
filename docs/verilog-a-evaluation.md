@@ -80,8 +80,8 @@ Adopt a **two-layer pure-Rust design** centered on a single **Forward-AD SSA IR*
 - **Event-driven mixed-signal constructs**: `@(cross(...))`, `@(timer(...))`,
   `@(initial_step)` / `@(final_step)` state mutations, `transition()`, `slew()`, and
   digital co-simulation hooks. Control logic is written in typed Rust (`SwitchedCircuit`,
-  `BurstTiming`, `GainBlankingStage`, or a `Block` of `electra-logic`, which is not coupled to
-  the analog solver yet).
+  `BurstTiming`, `GainBlankingStage`, or a `Block` of `electra-logic`
+  in a `Mixed` run).
 - **Frequency-domain / filter operators**: `laplace_nd`, `laplace_zp`, `zi_*`, `absdelay`
   (covered natively by `electra-ac::vector_fit` rational state-space subcircuits).
 - **External tables & file I/O**: `$table_model`, `$fopen`, `$strobe`, hierarchical module

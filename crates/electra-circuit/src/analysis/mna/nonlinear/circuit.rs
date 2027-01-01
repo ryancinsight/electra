@@ -1503,6 +1503,13 @@ impl<'m> NonlinearCircuit<'m> {
         accuracy: TransientAccuracy,
         signals: &[TranSignal],
     ) -> Result<Transient, NonlinearError> {
+        self.known(signals)?;
+        let signals: Vec<&TranSignal> = signals.iter().collect();
+        tran::run_watching(self, spec, options, accuracy, &signals)
+    }
+
+    /// Refuse signals that the circuit does not have.
+    fn known(&self, signals: &[TranSignal]) -> Result<(), NonlinearError> {
         let circuit = &self.net.circuit;
         let node = |name: &str| {
             let known = circuit.names.iter().any(|n| n.eq_ignore_ascii_case(name));
@@ -1524,8 +1531,7 @@ impl<'m> NonlinearCircuit<'m> {
                 return Err(NonlinearError::Source(format!("no signal {name} to watch")));
             }
         }
-        let signals: Vec<&TranSignal> = signals.iter().collect();
-        tran::run_watching(self, spec, options, accuracy, &signals)
+        Ok(())
     }
 
     /// Run for measurements on these signals. They report a signal that is not there themselves.
@@ -1547,7 +1553,35 @@ impl<'m> NonlinearCircuit<'m> {
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<Transient, NonlinearError> {
-        tran::run_with_ic(self, spec, ic, options, accuracy)
+        tran::run_with_ic(self, spec, ic, options, accuracy, None, None)
+    }
+
+    /// Run a transient analysis in which a [`Controller`](super::Controller) reads comparators and
+    /// drives voltage sources.
+    ///
+    /// The run starts from the operating point, or from `ic` if it is not empty. The controller is
+    /// called at time zero, at its own events, and where a comparator changes. The run finds that
+    /// instant by repeating the step with a shorter length, so that the signal is past the level
+    /// by no more than `accuracy` allows. Where a source jumps, the change comes up to 1e-8 of the
+    /// longest step later. A pulse is missed if it begins and ends within a step
+    /// that meets the accuracy without it.
+    ///
+    /// # Errors
+    ///
+    /// [`NonlinearError::Source`] for a signal or source that the circuit does not have, for a
+    /// source with a waveform, and for what the controller refuses, besides the errors of the run.
+    pub fn transient_controlled(
+        &self,
+        spec: TranSpec,
+        ic: &InitialConditions,
+        options: NewtonOptions,
+        accuracy: TransientAccuracy,
+        control: super::Control<'_>,
+    ) -> Result<Transient, NonlinearError> {
+        if let Some(signals) = control.signals {
+            self.known(signals)?;
+        }
+        tran::run_controlled(self, spec, ic, options, accuracy, control)
     }
 
     /// Run a transient analysis that another one can go on from.

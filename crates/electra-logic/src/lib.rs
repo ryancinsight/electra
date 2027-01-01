@@ -5,6 +5,8 @@
 //! - [`Simulation`]: runs them event by event, keeps the waves, and reports violated setup and hold
 //!   times.
 //!
+//! [`Mixed`] runs them together with a circuit of `electra-circuit`.
+//!
 //! Time has steps of one femtosecond, so that equal delays add up to equal times and every run of a
 //! circuit gives the same result. Nothing is computed between events.
 //!
@@ -29,6 +31,7 @@
 mod block;
 mod error;
 mod level;
+mod mixed;
 mod netlist;
 mod simulation;
 mod ticks;
@@ -37,6 +40,7 @@ mod wave;
 pub use block::{Block, Drive};
 pub use error::LogicError;
 pub use level::{Gate, Level};
+pub use mixed::{Driver, Mixed, MixedRun};
 pub use netlist::{Delay, FlipFlop, Latch, Logic, Net};
 pub use simulation::{Check, Simulation, Violation};
 pub use wave::Edge;

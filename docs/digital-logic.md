@@ -1,6 +1,6 @@
 # Digital logic
 
-`electra-logic` simulates gates, flip-flops, latches and state machines event by event. Use it for control logic, dead times, counters and sequences, where the voltages between the levels do not matter. It is not coupled to `electra-circuit` yet, so the result has no slopes, loads or ringing.
+`electra-logic` simulates gates, flip-flops, latches and state machines event by event. Use it for control logic, dead times, counters and sequences, where the voltages between the levels do not matter. `Mixed` runs it together with a circuit of `electra-circuit`, which adds slopes, loads and ringing.
 
 ## Parts
 
@@ -30,6 +30,16 @@ Everything that happens at one instant acts together. First the gates without de
 
 `cargo run --release -p electra-logic --example logic_profile` measures the speed on registers that feed each other.
 
+## With a circuit
+
+`Mixed::sense` lets a net follow a comparator on a voltage or current of the circuit, with or without hysteresis. `Mixed::drive` lets a voltage source follow a net, with a voltage for each level and a time for each edge. `Mixed::run` gives the samples of the circuit and the waves of the logic.
+
+Each side takes its own steps. They meet where a comparator changes, where the logic has an event, and where an edge ends. The solver finds a comparator change before it accepts a step: if the step goes past the level by more than the allowed error, it is repeated with the length that ends there. The error of the time is therefore the allowed error of the signal over its slope, plus the error that the signal has gathered. At a jump of a source it is up to 1e-8 of the longest step. Use `TransientAccuracy::LINEAR` or finer where times matter. A signal that passes a level and comes back within one step is found if the curve through the step shows it.
+
+Nothing is undone, and the logic never runs ahead of the circuit. A comparator without hysteresis whose own output pushes its signal back across the level can switch without end, and after a million changes within one longest step the run stops with an error. Give it two levels, as a real one has.
+
+`NonlinearCircuit::transient_controlled` takes any `Controller`, so a controller written in Rust can also work without `electra-logic`.
+
 ## Evidence
 
 - All gates with up to four inputs at each of the four levels, against every completion of the unknown inputs.
@@ -37,6 +47,8 @@ Everything that happens at one instant acts together. First the gates without de
 - Flip-flops behind up to three zero-delay parts, pulses without length, and runs from event to event after 3,000 s.
 - Counters, shift registers, latches, rings, shared nets, setup and hold times, and a half-bridge driver with dead time against their exact times.
 
+- With a circuit: a relaxation oscillator over 14 periods, pulses shorter than the steps, the crest of a ring, a counter clocked by a sine, a blanking timer with an RC load, edges along a transmission line and a converter with a current limit, each against its solution in closed form.
+
 ## Open
 
-Coupling to the analog solver, strengths of drivers beyond driven and not driven, delays from a cell library, and removal and recovery times of a reset. See the [roadmap](https://github.com/ryancinsight/electra/issues/502).
+Strengths of drivers beyond driven and not driven, delays from a cell library, and removal and recovery times of a reset. See the [roadmap](https://github.com/ryancinsight/electra/issues/502).

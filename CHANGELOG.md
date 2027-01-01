@@ -8,10 +8,11 @@
 - Circuit ranks tolerances by their share in the spread of a result, with errors (`Study::trial`, `Trial::causes`), for operating points, transients and small signals. `Samples::bounds` gives a range only if no sample failed. See [Circuit tolerance](docs/circuit-tolerance.md).
 - Circuit keeps only the needed signals of a transient in studies and with `NonlinearCircuit::transient_watching`. Transients of circuits with devices take about 5 % to 16 % less time.
 - Circuit reads decks in 6 % to 8 % less time.
+- Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.
 - **Breaking.** `StudyError` has the new variant `TooManySamples`. Add it to matches without a wildcard.
 - Graph 0.1.0 (new, not published) orders dependencies, finds loops and blocks, and gives the exact range of the time between two events of a delay graph. It also projects graphs of causes with hidden variables, selection and feedback to ancestral graphs, and finds from independences what such graphs share. See [Graphs](docs/graphs.md).
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
-- Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. It is not coupled to Circuit yet. See [Digital logic](docs/digital-logic.md).
+- Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. `Mixed` runs it together with a circuit. See [Digital logic](docs/digital-logic.md).
 
 ## AC 0.15.0 · Board 0.13.1 · Board Field 0.17.0 · Circuit 0.19.0 · Review 0.4.0
 
