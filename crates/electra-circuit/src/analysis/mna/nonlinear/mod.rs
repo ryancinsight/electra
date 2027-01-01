@@ -23,6 +23,7 @@
 //! ```
 mod ac;
 mod circuit;
+mod control;
 mod device;
 mod error;
 mod hb;
@@ -44,6 +45,7 @@ use super::{MnaError, MnaOptions, MnaPoint};
 use crate::{Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential};
 pub use ac::{AcExcitation, SmallSignal, SmallSignalPoint};
 pub use circuit::NonlinearCircuit;
+pub use control::{Comparator, Control, Controller, Outputs};
 pub use error::NonlinearError;
 pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,

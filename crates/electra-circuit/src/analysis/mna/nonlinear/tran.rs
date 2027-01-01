@@ -8,6 +8,7 @@
 //! the checks are those of the operating point.
 use super::ac::two_sum;
 use super::circuit::{Open, strip_tline_dc_placeholders};
+use super::control::{Control, Pilot, Place};
 use super::device::Model;
 use super::nport::NPortCompanion;
 use super::solve::{Iterate, Motion, Session, Slopes};
@@ -540,6 +541,10 @@ struct Integrator<'n, 'm, 'w> {
     lines: Vec<LineCompanion>,
     nports: Vec<NPortCompanion>,
     waves: Vec<Wave<'w>>,
+    /// Controller of some sources.
+    pilot: Option<Pilot<'w>>,
+    /// Length of the next step, if it is to end where a comparator changes.
+    cut: Option<f64>,
     defaults: Defaults,
     /// Nodes at both ends of each charge.
     ends: Vec<[usize; 2]>,
@@ -626,7 +631,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 Size::Inductor(l) => store.flux(k, l, |k| amperes[stores[k].part]),
             }
         });
-        let start: Vec<f64> = linear.chain(session.stored().map(|[q, _]| q)).collect();
+        let mut start = Vec::with_capacity(ends.len());
+        start.extend(linear);
+        session.stored(|[charge, _]| start.push(charge));
         let rest = vec![0.; start.len()];
         let peaks = [
             head.iter().map(|v| v.abs()).collect(),
@@ -639,6 +646,8 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             lines,
             nports,
             waves,
+            pilot: None,
+            cut: None,
             defaults: Defaults {
                 edge: spec.step,
                 span: spec.stop,
@@ -766,6 +775,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             for wave in &mut self.waves {
                 wave.apply(circuit, t, self.defaults);
             }
+            if let Some(pilot) = &self.pilot {
+                pilot.apply(circuit, t);
+            }
         }
         if changed {
             session.refresh_matrix()?;
@@ -836,7 +848,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             };
         }
         let mut k = linear;
-        session.stored().for_each(|[q, grain]| {
+        session.stored(|[q, grain]| {
             charge[k] = q;
             change[k] = rate * ((q - first[k]) - self.known[k]);
             self.grain[k] = self.grain[k].max(ROUNDING * grain);
@@ -1166,14 +1178,92 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         probes.sample(t, volts, amperes)
     }
 
-    /// Integrate from `t` to `to`. If a source jumps there, stop with its value before.
-    fn advance(&mut self, t: &mut f64, to: f64, jump: bool) -> Result<(), NonlinearError> {
+    /// Value of a signal at the start, in the middle, and at the end of the present step.
+    fn signal(&self, place: Place) -> [f64; 3] {
+        let heads = [&self.volts[0], &self.volts[1], &self.session.now.x.head];
+        match place {
+            Place::Nodes(a, b) => heads.map(|x| x[a] - x[b]),
+            Place::Part(part) => {
+                let store = self.stores.binary_search_by_key(&part, |store| store.part);
+                if let Ok(k) = store
+                    && let Size::Inductor(l) = self.stores[k].size
+                {
+                    return [0, 1, 2]
+                        .map(|at| self.stores[k].through(k, l, |k| self.charge[at][k]));
+                }
+                let system = &self.session.system;
+                let mut sources = system.sources.iter();
+                sources.position(|s| s.part == part).map_or([0.; 3], |at| {
+                    let unit = system.sources[at].current_unit.into_base();
+                    heads.map(|x| unit * x[system.node_count() + at])
+                })
+            }
+        }
+    }
+
+    /// Allowed error of a signal.
+    fn allowance(&self, place: Place, values: [f64; 3]) -> f64 {
+        let [relative, volt, ampere] = self.accuracy;
+        let (peak, absolute) = match place {
+            Place::Nodes(a, b) => (self.peaks[0][a].max(self.peaks[0][b]), volt),
+            Place::Part(_) => (0., ampere),
+        };
+        let peak = values.iter().fold(peak, |peak, v| peak.max(v.abs()));
+        relative.mul_add(peak, absolute)
+    }
+
+    /// Part of the present step after which the first comparator changes, if the step goes past
+    /// that by more than the accuracy. A signal that comes back within the step counts too.
+    fn overshoot(&self) -> Option<f64> {
+        let pilot = self.pilot.as_ref()?;
+        let mut first: Option<f64> = None;
+        for (watch, above) in pilot.watches.iter().zip(&pilot.above) {
+            let values = self.signal(watch.place);
+            let allowed = self.allowance(watch.place, values);
+            for over in watch.open(*above) {
+                if let Some(part) = passing(values.map(over), allowed) {
+                    first = Some(first.map_or(part, |first| first.min(part)));
+                }
+            }
+        }
+        first
+    }
+
+    /// Let the comparators see the last accepted solution. Returns whether one has changed.
+    fn compare(&mut self) -> bool {
+        let Some(mut pilot) = self.pilot.take() else {
+            return false;
+        };
+        let mut changed = false;
+        for (watch, above) in pilot.watches.iter().zip(&mut pilot.above) {
+            let [now, ..] = self.signal(watch.place);
+            if let Some(state) = watch.state(*above, now) {
+                changed |= above.replace(state) != Some(state);
+            }
+        }
+        self.pilot = Some(pilot);
+        changed
+    }
+
+    /// Call the controller. Returns whether a source begins to move.
+    fn act(&mut self, t: f64) -> Result<bool, NonlinearError> {
+        let least = self.least;
+        self.pilot
+            .as_mut()
+            .map_or(Ok(false), |pilot| pilot.act(t, least))
+    }
+
+    /// Integrate from `t` to `to`. If a source jumps there, stop with its value before. Stop
+    /// earlier where a comparator changes, and return whether one has.
+    fn advance(&mut self, t: &mut f64, to: f64, jump: bool) -> Result<bool, NonlinearError> {
         while *t < to {
             let rest = to - *t;
             // Steps of equal length that end at `to`.
             let count = (rest / self.size * (1. - 1e-12)).ceil().max(1.);
-            let h = rest / count;
-            let last = count == 1.;
+            let (h, last) = match self.cut.take() {
+                Some(h) if h < rest * (1. - 1e-12) => (h, false),
+                _ => (rest / count, count == 1.),
+            };
             let next = if last { to } else { *t + h };
             let end = if last && jump {
                 to - self.least.min(0.5 * h)
@@ -1182,6 +1272,13 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             };
             let factor = match self.step(*t, h, end) {
                 Ok(ratio) if ratio <= 1. => {
+                    if h > 2. * self.least
+                        && let Some(part) = self.overshoot()
+                    {
+                        self.cut = Some((part.min(0.95) * h).max(self.least));
+                        self.session.now.clone_from(&self.kept[0]);
+                        continue;
+                    }
                     self.stats.accepted += 1;
                     if let Some(log) = &mut self.log {
                         log.push(pss::Act::Step { t: *t, h, end });
@@ -1197,6 +1294,9 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                         growth * h
                     };
                     self.size = size.min(self.longest);
+                    if self.compare() {
+                        return Ok(true);
+                    }
                     continue;
                 }
                 Ok(ratio) if ratio.is_finite() => {
@@ -1219,9 +1319,12 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                 // The state jumps by itself, as that of a trigger does at its threshold.
                 self.size = self.longest;
                 *t = self.restart(*t, rest, false)?;
+                if self.compare() {
+                    return Ok(true);
+                }
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1241,18 +1344,53 @@ impl Integrator<'_, '_, '_> {
         let mut corner = true;
         let mut owed = None;
         let delays: Vec<f64> = self.lines.iter().map(|l| l.delay).collect();
+        self.compare();
+        self.act(0.)?;
         for target in Targets::with_delays(circuit, spec, defaults, self.least, &delays)? {
             let mut go = || {
-                if std::mem::replace(&mut corner, target.corner) {
-                    // A period can begin with a jump, and then its first output is one after it.
-                    let output = owed.is_some() || t == 0. && self.log.is_some();
-                    t = self.restart(t, target.at - t, output)?;
+                loop {
+                    while let Some(pilot) = &self.pilot
+                        && pilot.is_due(t + self.least)
+                    {
+                        corner |= self.act(t)?;
+                    }
+                    // A ramp can end, or the controller have an event, before the target.
+                    let due = self
+                        .pilot
+                        .as_ref()
+                        .map_or(f64::INFINITY, |p| p.due(t + self.least));
+                    let early = due < target.at - self.least;
+                    let to = if early { due } else { target.at };
+                    let mut event = false;
+                    if std::mem::take(&mut corner) {
+                        // A period can begin with a jump, and then its first output is one after it.
+                        let output = owed.is_some() || t == 0. && self.log.is_some();
+                        t = self.restart(t, to - t, output)?;
+                        event = self.compare();
+                    }
+                    // The value of a source that jumps is the one after the jump.
+                    if let Some(at) = owed.take() {
+                        take(at, true, self);
+                    }
+                    event = event || self.advance(&mut t, to, target.jump && !early)?;
+                    if event {
+                        corner |= self.act(t)?;
+                    } else if early {
+                        // The flows have a corner where a ramp ends, and may have one at an event.
+                        corner |= self
+                            .pilot
+                            .as_ref()
+                            .is_some_and(|p| p.ends_near(to, self.least));
+                    }
+                    if t >= target.at {
+                        corner |= target.corner
+                            || self
+                                .pilot
+                                .as_ref()
+                                .is_some_and(|p| p.ends_near(t, self.least));
+                        return Ok(());
+                    }
                 }
-                // The value of a source that jumps is the one after the jump.
-                if let Some(at) = owed.take() {
-                    take(at, true, self);
-                }
-                self.advance(&mut t, target.at, target.jump)
             };
             go().map_err(|e| NonlinearError::Instant(Time::from_base(t), Box::new(e)))?;
             if target.output && target.jump {
@@ -1263,6 +1401,31 @@ impl Integrator<'_, '_, '_> {
         }
         Ok(owed)
     }
+}
+
+/// Part of a step at whose end a value has passed zero by half of what is allowed, if it goes past
+/// more than that within the step. The value is that of the parabola through the start, the middle
+/// and the end.
+fn passing([start, middle, end]: [f64; 3], allowed: f64) -> Option<f64> {
+    let square = ((end - start) - (middle - start) / MIDDLE) / (1. - MIDDLE);
+    let slope = (end - start) - square;
+    let summit = -slope / (2. * square);
+    let summit = if square < 0. && summit > 0. && summit < 1. {
+        (0.5 * slope).mul_add(summit, start)
+    } else {
+        end
+    };
+    if middle.max(end).max(summit) <= allowed {
+        return None;
+    }
+    let below = (0.5 * allowed - start).max(0.);
+    let root = slope.mul_add(slope, 4. * square * below).max(0.).sqrt();
+    let part = 2. * below / (slope + root);
+    Some(if part.is_finite() {
+        part.clamp(0., 1.)
+    } else {
+        0.
+    })
 }
 
 /// Value at the start of three equal steps on the line through the ends of the last two.
@@ -1532,7 +1695,7 @@ pub(super) fn run_on(
         ));
     }
     let (run, volts, amperes) = match state {
-        None => start(net, spec, options, accuracy, None)?,
+        None => start(net, spec, options, accuracy, None, None)?,
         Some(state) => {
             let spec = checked(spec)?;
             let accuracy = accuracy.validate()?;
@@ -1562,6 +1725,7 @@ pub(super) fn run_on(
                 spec,
                 options,
                 accuracy,
+                None,
                 None,
             )?
         }
@@ -1595,7 +1759,7 @@ pub(super) fn run(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<Transient, NonlinearError> {
-    start(net, spec, options, accuracy, None).map(|(run, ..)| run)
+    start(net, spec, options, accuracy, None, None).map(|(run, ..)| run)
 }
 
 /// A run that reports only the signals.
@@ -1606,7 +1770,7 @@ pub(super) fn run_watching(
     accuracy: TransientAccuracy,
     signals: &[&TranSignal],
 ) -> Result<Transient, NonlinearError> {
-    start(net, spec, options, accuracy, Some(signals)).map(|(run, ..)| run)
+    start(net, spec, options, accuracy, Some(signals), None).map(|(run, ..)| run)
 }
 
 fn start(
@@ -1615,6 +1779,7 @@ fn start(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
     signals: Option<&[&TranSignal]>,
+    pilot: Option<Pilot<'_>>,
 ) -> Result<Ended, NonlinearError> {
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
@@ -1639,6 +1804,7 @@ fn start(
         options,
         accuracy_arr,
         signals,
+        pilot,
     )
 }
 
@@ -2127,6 +2293,28 @@ fn inductor_currents(
     Ok(inductor_overrides)
 }
 
+/// A run with a controller, from the operating point or from initial conditions.
+pub(super) fn run_controlled(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    ic: &InitialConditions,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+    control: Control<'_>,
+) -> Result<Transient, NonlinearError> {
+    let signals: Option<Vec<_>> = control.signals.map(|signals| signals.iter().collect());
+    let pilot = Pilot::new(&net.net.circuit, control)?;
+    run_with_ic(
+        net,
+        spec,
+        ic,
+        options,
+        accuracy,
+        signals.as_deref(),
+        Some(pilot),
+    )
+}
+
 /// Run a transient analysis starting from explicit `.ic` node voltages and inductor currents.
 pub(super) fn run_with_ic(
     net: &NonlinearCircuit<'_>,
@@ -2134,9 +2322,11 @@ pub(super) fn run_with_ic(
     ic: &InitialConditions,
     options: NewtonOptions,
     accuracy: TransientAccuracy,
+    signals: Option<&[&TranSignal]>,
+    pilot: Option<Pilot<'_>>,
 ) -> Result<Transient, NonlinearError> {
     if ic.is_empty() {
-        return run(net, spec, options, accuracy);
+        return start(net, spec, options, accuracy, signals, pilot).map(|(run, ..)| run);
     }
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
@@ -2247,7 +2437,8 @@ pub(super) fn run_with_ic(
         spec,
         options,
         accuracy_arr,
-        None,
+        signals,
+        pilot,
     )
     .map(|(run, ..)| run)
 }
@@ -2590,6 +2781,7 @@ fn run_from_open_state(
     options: NewtonOptions,
     accuracy: [f64; 3],
     signals: Option<&[&TranSignal]>,
+    pilot: Option<Pilot<'_>>,
 ) -> Result<Ended, NonlinearError> {
     let defaults = Defaults {
         edge: spec.step,
@@ -2632,6 +2824,7 @@ fn run_from_open_state(
         &open, stores, lines, nports, waves, state, spec, options, accuracy,
     )?;
     course.stats.newton_iterations += init_newton_iterations;
+    course.pilot = pilot.map(Pilot::shorter);
 
     let mut take = |at: f64, jump: bool, course: &mut Integrator| {
         if at >= spec.start - LEAST * longest {

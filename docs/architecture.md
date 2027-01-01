@@ -26,7 +26,7 @@ Keep one circuit connectivity model for CLI, editors, KiCad interchange and simu
 
 `electra-graph` depends on Aequitas alone. It orders dependencies and holds delay graphs and causal graphs. `electra-quantum` uses its order for gate circuits. No circuit solver depends on either. [Graphs](graphs.md), [quantum gates](quantum-gates.md).
 
-`electra-logic` depends on Aequitas alone and simulates digital circuits event by event. No circuit solver depends on it. [Digital logic](digital-logic.md).
+`electra-logic` simulates digital circuits event by event and couples them to `electra-circuit`, on which it depends. No circuit solver depends on it. `electra-circuit` only knows the trait `Controller`. [Digital logic](digital-logic.md).
 
 `electra-review` sits above the schematic and circuit crates. It reads an extracted schematic, holds rules with their evidence, and solves a power circuit and its alternative with the circuit crate to state the gain. No other crate depends on it. [Design review](design-review.md)
 
