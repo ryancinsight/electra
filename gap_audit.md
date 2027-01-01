@@ -1,6 +1,8 @@
 # Electra qualification · 2027-01-01
 
-Base `5ae2724ee754077c7b9de402e9e8e27528793a5d`. [Prior release](https://github.com/ryancinsight/electra/issues/443) and Driver 0.9.0 adoption verified. [Release decision](docs/release-cohort.md) and [post-merge evidence](https://github.com/ryancinsight/electra/issues/518) cover five new versions and three retained members after integrating [#513](https://github.com/ryancinsight/electra/pull/513) at b62352c.
+Base `5ae2724ee754077c7b9de402e9e8e27528793a5d`. [Prior release](https://github.com/ryancinsight/electra/issues/443) and Driver 0.9.0 adoption verified. [PR #522](https://github.com/ryancinsight/electra/pull/522/files) landed at `865e928680dd10dfc1320c5e404bf8ae2c499017` after integrating #513. The [release decision](docs/release-cohort.md) and [registry receipts](https://github.com/ryancinsight/electra/issues/518#issuecomment-8279524645) cover five new versions and two unchanged registry packages. VA 0.1.0 remained unpublished at this revision.
+
+[CI](https://github.com/ryancinsight/electra/actions/runs/53117249559) ran 15 jobs and skipped four by scope. Local replay on the landed revision passed 1,767 release tests and 69 doctests. The isolated registry consumer passed 149 tests. Nextest initially flagged a possible leaked output handle in the coupling control test. The flag did not recur in 50 targeted repeats or three complete reruns. The fresh graph still inherits libm and typenum from the same providers.
 
 ## PSP103 qualification
 
