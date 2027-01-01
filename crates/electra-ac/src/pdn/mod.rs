@@ -100,7 +100,13 @@ pub(crate) fn parallel_impedance(
     }
     // One branch needs no inversion, so its full range is kept.
     if let Some(z) = only {
-        return z.map(|z| PortImpedance::Finite(ElectricalImpedance::from_base(z)));
+        return z.and_then(|z| {
+            if z.re.is_finite() && z.im.is_finite() {
+                Ok(PortImpedance::Finite(ElectricalImpedance::from_base(z)))
+            } else {
+                Err(BankError::DynamicRange)
+            }
+        });
     }
     if unresolved {
         return Err(BankError::DynamicRange);

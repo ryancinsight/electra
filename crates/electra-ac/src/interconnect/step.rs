@@ -17,9 +17,10 @@ pub(crate) struct StepResponse {
     line: [f64; 4],
     reference: f64,
     flight: f64,
-    /// The first front, and what a further round trip leaves of it.
+    /// The first front, what a further round trip leaves of it, and its log decay per round trip.
     first: f64,
     kept: f64,
+    fade: f64,
     /// All frequencies pass alike.
     plain: bool,
     /// Passes after which the fronts have faded.
@@ -50,12 +51,22 @@ impl StepResponse {
             let weight = point.exp() * Complex64::new(2. * 0.2645, -2. * bend);
             (point, over(weight, point))
         });
+        let sum_z = impedance + reference;
+        let one_minus_r2 = 4. * (impedance / sum_z) * (reference / sum_z);
+        let fade_plain = if one_minus_r2 <= 0.75 {
+            (-one_minus_r2).ln_1p() - (series + shunt)
+        } else if reflection != 0. {
+            2. * reflection.abs().ln() - (series + shunt)
+        } else {
+            f64::NEG_INFINITY
+        };
         let mut own = Self {
             line: [r, l, g, c],
             reference,
             flight,
-            first: (1. - reflection * reflection) * loss,
+            first: one_minus_r2 * loss,
             kept: (reflection * loss).powi(2),
+            fade: fade_plain,
             plain: (series - shunt).abs() < 1e-13,
             passes: 0.,
             nodes,
@@ -63,8 +74,12 @@ impl StepResponse {
         // The slowest resonance decays no faster than the wave at half a turn per pass.
         let (_, squared, fade) = own.wave(Complex64::new(0., PI / flight));
         let resonance = squared.norm() * (-2. * fade.re).exp();
-        let decay = -own.kept.max(resonance).ln();
-        own.passes = (20. * LN_10 / decay).max(8.);
+        let decay = (-own.fade).min(-resonance.ln());
+        own.passes = if decay > 0. {
+            (20. * LN_10 / decay).max(8.)
+        } else {
+            f64::INFINITY
+        };
         own
     }
 
@@ -119,7 +134,14 @@ impl StepResponse {
         let edge = front >= 0. && (2. * front + 1. - place).abs() <= 1e-9 * place;
         let whole = if edge { front } else { self.arrived(time) };
         let half = if edge {
-            0.5 * self.first * self.kept.powf(front)
+            let decay_front = if front == 0. {
+                1.
+            } else if self.kept == 0. {
+                0.
+            } else {
+                (front * self.fade).exp()
+            };
+            0.5 * self.first * decay_front
         } else {
             0.
         };
@@ -129,9 +151,10 @@ impl StepResponse {
         if self.plain {
             let sum = if self.kept == 0. {
                 1.
+            } else if self.fade == 0. {
+                whole
             } else {
-                let fade = self.kept.ln();
-                (whole * fade).exp_m1() / fade.exp_m1()
+                (whole * self.fade).exp_m1() / self.fade.exp_m1()
             };
             return self.first * sum + half;
         }
@@ -193,5 +216,54 @@ mod tests {
             let passes = response.at(time);
             assert!((whole - passes).abs() < 1e-11, "{line:?} {whole} {passes}");
         }
+    }
+
+    #[test]
+    fn r17_11_extreme_mismatch_lossless_step_avoids_cancellation_and_nan() {
+        // Extreme impedance mismatch Z0 = 1e10 Ohm, Zref = 50 Ohm, lossless:
+        // 1 - Gamma^2 = 4 * Z0 * Zref / (Z0 + Zref)^2 ≈ 2e-8.
+        // After k=5 full passes (time = 10.5 * flight), V ≈ 5 * (1 - Gamma^2) ≈ 1e-7.
+        let l = 1e10 * 1e-9; // Z0 = sqrt(L/C) = 1e10, flight = sqrt(L*C) = 1e-9
+        let c = 1e-9 / 1e10;
+        let resp = StepResponse::new([0., l, 0., c], 50.);
+        let v = resp.at(10.5 * resp.flight);
+        let expected_first = 4. * (1e10_f64 / (1e10 + 50.)) * (50. / (1e10 + 50.));
+        assert!(v.is_finite(), "step response must be finite, got {v}");
+        assert!(
+            (v - 5. * expected_first).abs() < 1e-12,
+            "expected ~{}, got {v}",
+            5. * expected_first
+        );
+
+        // Ultra-extreme mismatch where reflection rounds to 1.0 (Z0 = 1e18, Zref = 50):
+        // Old code computed kept = 1.0, fade = 0.0, 0.0 / 0.0 = NaN!
+        let l2 = 1e18 * 1e-9;
+        let c2 = 1e-9 / 1e18;
+        let resp2 = StepResponse::new([0., l2, 0., c2], 50.);
+        let v2 = resp2.at(10.5 * resp2.flight);
+        let expected2 = 5. * 4. * (1e18_f64 / (1e18 + 50.)) * (50. / (1e18 + 50.));
+        assert!(
+            v2.is_finite(),
+            "ultra-extreme mismatch must not produce NaN: {v2}"
+        );
+        assert!(
+            (v2 - expected2).abs() <= expected2 * 1e-12,
+            "expected {expected2}, got {v2}"
+        );
+
+        // Near-underflow mismatch where one_minus_r2 underflows so fade == 0.0:
+        // geometric sum must return `whole` without 0/0 NaN.
+        let mut resp3 = resp2;
+        resp3.fade = 0.0;
+        let v3 = resp3.at(10.5 * resp3.flight);
+        assert!(v3.is_finite());
+        assert!((v3 - 5. * resp3.first).abs() <= 1e-30);
+
+        // Near-matched line (Z0 = 50, Zref = 50*(1 + 1e-10)) must remain finite and accurate.
+        let l4 = 50. * 1e-9;
+        let c4 = 1e-9 / 50.;
+        let resp4 = StepResponse::new([0., l4, 0., c4], 50. * (1. + 1e-10));
+        let v4 = resp4.at(10.5 * resp4.flight);
+        assert!(v4.is_finite() && (v4 - 1.0).abs() < 1e-12, "got {v4}");
     }
 }
