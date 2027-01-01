@@ -2,6 +2,7 @@
 pub mod ampacity;
 pub mod audit;
 pub mod dielectric;
+pub mod ipc2152;
 pub mod pdn;
 pub mod pdn_budget;
 pub mod pipeline;

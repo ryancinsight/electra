@@ -48,6 +48,10 @@ pub struct MultilayerThermalSpec {
     pub h_top: HeatTransferCoefficient,
     /// Whether the four lateral perimeter edges are held at `delta_T = 0` (Dirichlet) or adiabatic (`false`).
     pub edge_dirichlet: bool,
+    /// Convective coefficient on the four lateral perimeter edges (Robin,
+    /// `−k ∂T/∂n = h_edge ΔT`), applied only when `edge_dirichlet` is `false`. `None` keeps the
+    /// edges adiabatic. Edge faces use the voxel's lateral area `pitch × layer thickness`.
+    pub edge_convection: Option<HeatTransferCoefficient>,
 }
 
 /// Solved 3D temperature-rise field above ambient (`delta_T(iz, iy, ix)`).
@@ -274,6 +278,29 @@ pub fn solve_multilayer_3d(
         }
     }
 
+    // 4b. Lateral edge convection to ambient when edges are not Dirichlet.
+    if !spec.edge_dirichlet
+        && let Some(he) = spec.edge_convection
+    {
+        let he = he.into_base();
+        if he.is_finite() && he > 0.0 {
+            for (iz, layer) in spec.layers.iter().enumerate() {
+                let face = h * layer.thickness.into_base();
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let sides = usize::from(ix == 0) + usize::from(ix + 1 == nx);
+                        let sides_y = usize::from(iy == 0) + usize::from(iy + 1 == ny);
+                        let count = sides + sides_y;
+                        if count > 0 {
+                            diag[idx(ix, iy, iz)] +=
+                                ThermalConductance::from_base(he * face * count as f64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Run typed conservative relaxation via `electra_network::sweep`.
     for _ in 0..iters {
         let rows = (0..n_total)
@@ -426,6 +453,29 @@ pub fn solve_multilayer_3d_cg(
         for iy in 0..ny {
             for ix in 0..nx {
                 push_branch(idx(ix, iy, nz - 1), amb_node, g_top);
+            }
+        }
+    }
+
+    // Lateral edge convection to ambient when edges are not Dirichlet.
+    if !spec.edge_dirichlet
+        && let Some(he) = spec.edge_convection
+    {
+        let he = he.into_base();
+        if he.is_finite() && he > 0.0 {
+            for (iz, layer) in spec.layers.iter().enumerate() {
+                let face = h * layer.thickness.into_base();
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let count = usize::from(ix == 0)
+                            + usize::from(ix + 1 == nx)
+                            + usize::from(iy == 0)
+                            + usize::from(iy + 1 == ny);
+                        if count > 0 {
+                            push_branch(idx(ix, iy, iz), amb_node, he * face * count as f64);
+                        }
+                    }
+                }
             }
         }
     }

@@ -252,6 +252,7 @@ fn r8_14_multilayer_thermal_via_usize_max_does_not_overflow() {
         h_top: HeatTransferCoefficient::from_base(10.0),
         h_bottom: HeatTransferCoefficient::from_base(10.0),
         edge_dirichlet: false,
+        edge_convection: None,
     };
     let n_total = grid.nx * grid.ny * 2;
     let mut sources = vec![Power::default(); n_total];
