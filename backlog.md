@@ -1,5 +1,7 @@
 # Electra backlog
 
+- [patch] Verify the [netlist temperature boundary](https://github.com/ryancinsight/electra/issues/508) in the integrated Circuit 0.18.1 release. Profile the two debug timeouts in [#509](https://github.com/ryancinsight/electra/issues/509) separately.
+
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
 

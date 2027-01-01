@@ -1,5 +1,11 @@
 # Electra changelog
 
+## Circuit 0.18.1
+
+### Fixed
+
+- Validate model and instance temperatures before compact-model construction (#508). SPICE TEMP, TNOM and TREF use Aequitas affine Celsius conversion. DTEMP shifts the operating temperature by a typed interval. Nonpositive or nonfinite results now carry a temperature-specific diagnostic.
+
 ## AC 0.14.0 · Board 0.13.0 · Board Field 0.16.0 · Circuit 0.18.0 · Review 0.3.0 · Schematic 0.9.24
 
 The versions below identify the coordinated source changes since the preceding crates.io releases. Check the [release record](https://github.com/ryancinsight/electra/issues/443) for publication and downstream qualification. Network stays at 0.12.2.

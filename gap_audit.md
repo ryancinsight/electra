@@ -4,6 +4,12 @@ The review started at `35cfd22`. [PR #462](https://github.com/ryancinsight/elect
 
 ## Defects and acceptance
 
+### Circuit 0.18.1 · [#508](https://github.com/ryancinsight/electra/issues/508)
+
+At `9b8da217`, D1 TEMP=-273.15 reports a combined IS, N, EG, XTI or temperature error. Two modules independently encode the Celsius offset. Route absolute readings through Aequitas and DTEMP through TemperatureDifference before device construction. The solver receives typed kelvin values. No parser work enters Newton iterations.
+
+`netlist_temperature` covers adjacent representable inputs, conflicting and nonfinite readings, invalid control updates without another solve, and three equivalent diode decks. At 358.15 K and 0.125 V the independent source-current reference includes the 1 pS shunt. The optimized suite passes. Two debug tests exceeded 60 seconds during development ([#509](https://github.com/ryancinsight/electra/issues/509)). Registry validation remains open.
+
 | Issue | Contract and public regression |
 | --- | --- |
 | #464 | Recover either side of a transmitting fixture even at a DUT transmission zero. Reject singular inverses. Test exact binary gains and independent complex networks. |

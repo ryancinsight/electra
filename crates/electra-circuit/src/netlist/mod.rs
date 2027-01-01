@@ -13,6 +13,7 @@ mod model;
 mod nonlinear;
 pub(crate) mod number;
 mod script;
+mod temperature;
 mod title;
 mod value;
 pub(crate) mod waveform;
