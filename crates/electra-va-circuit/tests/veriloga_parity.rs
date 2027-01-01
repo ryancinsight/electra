@@ -15,7 +15,7 @@ use electra_circuit::nonlinear::{
 };
 use electra_circuit::semiconductor::{
     CompactModelPlugin, DiodeModel, EkvMosfet, EkvSpec, JunctionDiode, Polarity,
-    ThermodynamicTemperature, VaCompactPlugin,
+    ThermodynamicTemperature,
 };
 use electra_circuit::transient::Capacitance;
 use electra_circuit::{
@@ -23,6 +23,7 @@ use electra_circuit::{
     LinearSweep, MnaError, SweepRange, Time, TranSpec, parse,
 };
 use electra_va::ParamValue;
+use electra_va_circuit::VaCompactPlugin;
 
 const TEMP_K: f64 = 300.15;
 

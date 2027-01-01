@@ -4,14 +4,14 @@
 //! [`VaCompactPlugin`] wraps an immutable, thread-safe [`VaInstance`] and exposes it directly
 //! to DC operating point, DC sweep, AC small-signal, TR-BDF2 transient, Shooting-Newton PSS,
 //! Harmonic Balance, `.TF`/`.SENS`/`.PZ`/`.DISTO`, and adjoint `.NOISE` via
-//! [`crate::nonlinear::NonlinearCircuit::compact_model`].
+//! [`electra_circuit::nonlinear::NonlinearCircuit::compact_model`].
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use electra_va::{ParamValue, VaCompiledModule, VaError, VaInstance};
 
-use super::{
+use electra_circuit::semiconductor::{
     CompactModelPlugin, DynCompactCharge, DynCompactLoad, PluginNoiseSource,
     ThermodynamicTemperature,
 };
