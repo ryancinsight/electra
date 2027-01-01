@@ -12,10 +12,9 @@
 use super::{
     AHEAD, Circuit, Defaults, Dimensionless, ElectricCurrent, ElectricPotential, Formula,
     Integrator, Iterate, MIDDLE, MnaError, NewtonOptions, NonlinearCircuit, NonlinearError, RATE,
-    ROUNDING, Seconds, Session, Size, Slopes, Time, TranSample, Transient, TransientAccuracy, Wave,
-    longest, store, unlooped,
+    ROUNDING, Rest, Seconds, Size, Slopes, Time, TranSample, Transient, TransientAccuracy, Wave,
+    longest, rest, store,
 };
-use crate::analysis::excitation::CurrentSum;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::tran::Probes;
 use electra_ac::Complex64;
@@ -719,20 +718,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let (circuit, jump) = repeating(&net.net.circuit, period, defaults)?;
 
     // The operating point with the sources at their first values.
-    let opened = unlooped(&circuit).map(|(circuit, _)| net.net.with_circuit(circuit));
-    let first = opened.as_ref().unwrap_or(&net.net);
-    let mut start = Session::new(first, options, None)?;
-    let mut values = first.circuit.values();
-    for wave in &mut Wave::of(&circuit) {
-        wave.apply(&mut values, 0., defaults);
-    }
-    let sums = vec![CurrentSum::default(); circuit.names.len()];
-    start.values = Some((values, sums));
-    start.refresh_sources()?;
-    start.run(None)?;
-    let probes = &start.point.linear.probes;
-    let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
-    let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
+    let Rest { volts, amperes, .. } = rest(net, &circuit, &[], defaults, options)?;
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     let stores = store(&mut open.circuit, RATE / longest(seconds))?;
     let waves = Wave::of(&circuit);

@@ -20,7 +20,7 @@ use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
-    Element, Inductance, Part, Resistor, Time,
+    ElectricalImpedance, Element, Inductance, Part, Resistor, Time,
 };
 use std::f64::consts::SQRT_2;
 
@@ -1401,66 +1401,161 @@ fn start(
         edge: spec.step,
         span: spec.stop,
     };
-    let mut waves = Wave::of(circuit);
-
-    let (opened, closing) = unlooped(circuit).unzip();
-    let opened = opened.map(|circuit| net.net.with_circuit(circuit));
-    let first = opened.as_ref().unwrap_or(&net.net);
-    let mut start = Session::new(first, options, None)?;
-    let mut values = first.circuit.values();
-    for wave in &mut waves {
-        wave.apply(&mut values, 0., defaults);
-    }
-    let sums = vec![CurrentSum::default(); circuit.names.len()];
-    start.values = Some((values, sums));
-    start.refresh_sources()?;
-    start.run(None)?;
-    let probes = &start.point.linear.probes;
-    let volts: Vec<f64> = probes.volts.iter().map(|(_, v)| v.into_base()).collect();
-    let amperes: Vec<f64> = probes.amperes.iter().map(|(_, i)| i.into_base()).collect();
-    unforced(circuit, closing.as_deref().unwrap_or_default(), &volts)?;
-
+    let Rest {
+        volts,
+        amperes,
+        iterations,
+    } = rest(net, circuit, &[], defaults, options)?;
     let (open, open_volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     run_from_open_state(
         circuit,
         open,
         &open_volts,
         &amperes,
-        start.point.linear.iterations,
+        iterations,
         spec,
         options,
         accuracy_arr,
     )
 }
 
-/// The circuit for the state at the start, if inductors close loops with voltage sources or with
-/// each other. No equation fixes the current of such an inductor there, so it starts from zero,
-/// as in the transient of a linear deck, and the inductor is a source of no current.
-pub(super) fn unlooped(circuit: &Circuit) -> Option<(Circuit, Vec<usize>)> {
-    let defined = |part: &Part| {
-        circuit.voltage_output(part) && !matches!(part.element, Element::Inductor { .. })
-    };
-    let mut groups: Vec<usize> = (0..circuit.names.len()).collect();
-    let mut join = |a: usize, b: usize| {
-        let [mut a, mut b] = [a, b];
-        while groups[a] != a {
-            groups[a] = groups[groups[a]];
-            a = groups[a];
+/// Voltages of the nodes, currents of the parts, and the linear solutions that they took.
+pub(super) struct Rest {
+    pub volts: Vec<f64>,
+    pub amperes: Vec<f64>,
+    pub iterations: usize,
+}
+
+/// Steady state with the sources of `circuit` at time zero. Its parts are those of the network.
+///
+/// Inductors that close loops with voltage sources or with each other leave a current open. It
+/// follows from the flux of the loop, which stays at zero when all sources rise from zero. The
+/// currents of the inductors in `given` are known.
+pub(super) fn rest(
+    net: &NonlinearCircuit<'_>,
+    circuit: &Circuit,
+    given: &[usize],
+    defaults: Defaults,
+    options: NewtonOptions,
+) -> Result<Rest, NonlinearError> {
+    let solve = |opened: Option<(Circuit, Vec<Closing>)>| {
+        let (opened, closing) = opened.unzip();
+        let opened = opened.map(|circuit| net.net.with_circuit(circuit));
+        let first = opened.as_ref().unwrap_or(&net.net);
+        let mut start = Session::new(first, options, None)?;
+        let mut values = first.circuit.values();
+        for wave in &mut Wave::of(circuit) {
+            wave.apply(&mut values, 0., defaults);
         }
-        while groups[b] != b {
-            groups[b] = groups[groups[b]];
-            b = groups[b];
-        }
-        groups[a.max(b)] = a.min(b);
-        a != b
+        let sums = vec![CurrentSum::default(); first.circuit.names.len()];
+        start.values = Some((values, sums));
+        start.refresh_sources()?;
+        start.run(None)?;
+        let point = &start.point.linear;
+        let volts = point.probes.volts.iter().map(|(_, v)| v.into_base());
+        let amperes = point.probes.amperes.iter().map(|(_, i)| i.into_base());
+        let rest = Rest {
+            volts: volts.take(circuit.names.len()).collect(),
+            amperes: amperes.take(circuit.parts.len()).collect(),
+            iterations: point.iterations,
+        };
+        unforced(
+            circuit,
+            closing.as_deref().unwrap_or_default(),
+            given,
+            &rest.volts,
+        )?;
+        Ok(rest)
     };
-    for part in circuit.parts.iter().filter(|part| defined(part)) {
-        join(part.positive, part.negative);
-    }
+    // The voltage of a controlled source can depend on the current of the inductor, as that of a
+    // resistance does, and then fixes it. Only without a solution is the source an ideal one.
+    let first = unlooped(circuit, given, false);
+    let count = first.as_ref().map_or(0, |(_, closing)| closing.len());
+    solve(first).or_else(
+        |error: NonlinearError| match unlooped(circuit, given, true) {
+            Some((opened, closing)) if closing.len() > count => solve(Some((opened, closing)))
+                .map_err(|second| match second {
+                    NonlinearError::Source(_) => second,
+                    _ => error,
+                }),
+            _ => Err(error),
+        },
+    )
+}
+
+/// Inductor that closes a loop, and all inductors of the loop with their directions.
+struct Closing {
+    part: usize,
+    around: Vec<(usize, f64)>,
+}
+
+/// The circuit with equations for the fluxes of loops in place of the inductors that close them,
+/// if there are any. Loops lead through inductors and independent voltage sources, and with
+/// `controlled` through controlled ones, too.
+fn unlooped(
+    circuit: &Circuit,
+    given: &[usize],
+    controlled: bool,
+) -> Option<(Circuit, Vec<Closing>)> {
+    let inductor = |part: &Part| matches!(part.element, Element::Inductor { .. });
+    // For each node the next one towards the root of its tree, with the part in between and the
+    // direction of that part.
+    let mut trees: Vec<Option<(usize, usize, f64)>> = vec![None; circuit.names.len()];
+    let path = |trees: &[Option<(usize, usize, f64)>], mut node: usize| {
+        let mut path = Vec::new();
+        while let Some((next, part, sign)) = trees[node] {
+            path.push((node, part, sign));
+            node = next;
+        }
+        (node, path)
+    };
     let mut closing = Vec::new();
-    for (at, part) in circuit.parts.iter().enumerate() {
-        if matches!(part.element, Element::Inductor { .. }) && !join(part.positive, part.negative) {
-            closing.push(at);
+    let sources = circuit
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| match part.element {
+            Element::Voltage { .. } => true,
+            Element::Controlled(_) => controlled && circuit.voltage_output(part),
+            _ => false,
+        });
+    let inductors = circuit
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| inductor(part));
+    let (known, free): (Vec<_>, Vec<_>) = inductors.partition(|(at, _)| given.contains(at));
+    for (at, part) in sources.chain(free).chain(known) {
+        let [(from, there), (to, back)] =
+            [part.positive, part.negative].map(|node| path(&trees, node));
+        if from != to {
+            // Turn the shorter path around, so that its tree hangs on the other one.
+            let (mut next, other, mut sign, path) = if there.len() < back.len() {
+                (part.negative, part.positive, 1., there)
+            } else {
+                (part.positive, part.negative, -1., back)
+            };
+            let (mut node, mut through) = (other, at);
+            for (_, part, direction) in path {
+                let (after, ..) = trees[node].expect("a path leads on");
+                trees[node] = Some((next, through, sign));
+                (next, node, through, sign) = (node, after, part, -direction);
+            }
+            trees[node] = Some((next, through, sign));
+        } else if inductor(part) {
+            // From the negative end back to the positive one. Shared parts of both paths cancel.
+            let mut around = vec![(at, 1.)];
+            let shared = there.iter().rev().zip(back.iter().rev());
+            let shared = shared.take_while(|(a, b)| a.0 == b.0).count();
+            let ways = [(&there, -1.), (&back, 1.)];
+            for (path, way) in ways {
+                let path = &path[..path.len() - shared];
+                let wound = path
+                    .iter()
+                    .filter(|(_, at, _)| inductor(&circuit.parts[*at]));
+                around.extend(wound.map(|(_, at, sign)| (*at, way * sign)));
+            }
+            closing.push(Closing { part: at, around });
         }
     }
     if closing.is_empty() {
@@ -1472,38 +1567,97 @@ pub(super) fn unlooped(circuit: &Circuit) -> Option<(Circuit, Vec<usize>)> {
         waveforms: circuit.waveforms.clone(),
         ..circuit.values()
     };
-    // Sources sense the branches that stay, which move up.
-    let mut moved = Vec::new();
-    let mut kept = 0;
-    for (at, part) in circuit.parts.iter().enumerate() {
-        if circuit.voltage_output(part) {
-            moved.push(kept);
-            kept += usize::from(closing.binary_search(&at).is_err());
+    let branches: Vec<usize> = circuit
+        .parts
+        .iter()
+        .scan(0, |next, part| {
+            let branch = *next;
+            *next += usize::from(circuit.voltage_output(part));
+            Some(branch)
+        })
+        .collect();
+    let mutuals: Vec<_> = circuit.mutuals().collect();
+    for Closing { part: at, around } in &closing {
+        let part = &circuit.parts[*at];
+        // Share of each current in the flux around the loop.
+        let mut shares = std::collections::BTreeMap::<usize, f64>::new();
+        for (wound, sign) in around {
+            if let Element::Inductor { henries } = circuit.parts[*wound].element {
+                *shares.entry(*wound).or_default() += sign * henries.into_base();
+            }
+            for ([a, b], mutual) in &mutuals {
+                let other = match wound {
+                    wound if wound == a => b,
+                    wound if wound == b => a,
+                    _ => continue,
+                };
+                *shares.entry(*other).or_default() += sign * mutual;
+            }
         }
-    }
-    for law in &mut opened.controlled {
-        if let Controlled::CurrentGain(sense, _) | Controlled::Transresistance(sense, _) = law {
-            *sense = moved[*sense];
-        }
-    }
-    // What stands still here has no use for mutual inductances.
-    opened.couplings.clear();
-    for &at in &closing {
-        opened.parts[at].element = Element::Current {
-            amperes: ElectricCurrent::default(),
+        let size = shares
+            .values()
+            .fold(0_f64, |size, share| size.max(share.abs()));
+        // The voltage across the inductor is that of the loop, zero, so the sum of these
+        // voltages in a row is zero, too. A given current stands alone.
+        let known = given.contains(at);
+        let mut shares: Vec<(usize, f64)> = match known {
+            true => vec![(*at, 1.)],
+            false => shares
+                .into_iter()
+                .map(|(part, share)| (part, share / size))
+                .collect(),
         };
+        shares.retain(|(_, share)| *share != 0.);
+        let count = shares.len();
+        let mut positive = part.positive;
+        for (place, (sensed, share)) in shares.into_iter().enumerate() {
+            let negative = if place + 1 == count {
+                part.negative
+            } else {
+                opened
+                    .names
+                    .push("", &format!("{}#loop{place}", circuit.part_names.get(*at)))
+            };
+            let element = Element::Controlled(opened.controlled.len());
+            opened.controlled.push(Controlled::Transresistance(
+                branches[sensed],
+                ElectricalImpedance::from_base(share),
+            ));
+            let piece = Part {
+                positive,
+                negative,
+                element,
+                waveform: None,
+            };
+            if place == 0 {
+                opened.parts[*at] = piece;
+            } else {
+                let name = format!("{}#loop{place}", circuit.part_names.get(*at));
+                opened.part_names.push("", &name);
+                opened.parts.push(piece);
+            }
+            positive = negative;
+        }
     }
+    opened.constraints = crate::constraints::Constraints::General;
+    // What stands still has no use for mutual inductances.
+    opened.couplings.clear();
     Some((opened, closing))
 }
 
-/// Refuse a start at which a source holds a voltage across an inductor, whose current then has
-/// no steady value.
-fn unforced(circuit: &Circuit, closing: &[usize], volts: &[f64]) -> Result<(), NonlinearError> {
-    for &at in closing {
-        let part = &circuit.parts[at];
+/// Refuse a start at which a source holds a voltage across a loop of inductors, whose current
+/// then has no steady value.
+fn unforced(
+    circuit: &Circuit,
+    closing: &[Closing],
+    given: &[usize],
+    volts: &[f64],
+) -> Result<(), NonlinearError> {
+    for Closing { part: at, .. } in closing {
+        let part = &circuit.parts[*at];
         let [a, b] = [part.positive, part.negative].map(|node| volts[node]);
-        if (a - b).abs() > 1e-9 * (1. + a.abs().max(b.abs())) {
-            let name = circuit.part_names.get(at);
+        if !given.contains(at) && (a - b).abs() > 1e-9 * (1. + a.abs().max(b.abs())) {
+            let name = circuit.part_names.get(*at);
             return Err(NonlinearError::Source(format!(
                 "{name}: a source holds {:e} V across this inductor at the start, so its current \
                  has no steady value; give one with .ic I({name})=...",
@@ -1533,38 +1687,6 @@ pub(super) fn run_with_ic(
         span: spec.stop,
     };
 
-    // First compute a baseline DC operating point to obtain the opened network topology.
-    let (opened, closing) = unlooped(circuit).unzip();
-    let opened = opened.map(|circuit| net.net.with_circuit(circuit));
-    let first = opened.as_ref().unwrap_or(&net.net);
-    let mut base_start = Session::new(first, options, None)?;
-    let mut base_values = first.circuit.values();
-    for wave in &mut Wave::of(circuit) {
-        wave.apply(&mut base_values, 0., defaults);
-    }
-    let sums = vec![CurrentSum::default(); circuit.names.len()];
-    base_start.values = Some((base_values, sums));
-    base_start.refresh_sources()?;
-    base_start.run(None)?;
-    let base_volts: Vec<f64> = base_start
-        .point
-        .linear
-        .probes
-        .volts
-        .iter()
-        .map(|(_, v)| v.into_base())
-        .collect();
-    let mut base_amps: Vec<f64> = base_start
-        .point
-        .linear
-        .probes
-        .amperes
-        .iter()
-        .map(|(_, i)| i.into_base())
-        .collect();
-
-    let (open, open_volts) = net.net.open(&base_volts).ok_or(MnaError::Arithmetic)?;
-
     // Resolve `.ic` inductor currents.
     let mut inductor_overrides = Vec::new();
     for (name, current) in &ic.inductor_currents {
@@ -1586,12 +1708,16 @@ pub(super) fn run_with_ic(
         if !val.is_finite() {
             return Err(MnaError::InvalidOptions.into());
         }
-        base_amps[part_idx] = val;
         inductor_overrides.push((part_idx, val));
     }
-    let mut free = closing.unwrap_or_default();
-    free.retain(|at| !inductor_overrides.iter().any(|(given, _)| given == at));
-    unforced(circuit, &free, &base_volts)?;
+    // First compute a baseline DC operating point to obtain the opened network topology.
+    let given: Vec<usize> = inductor_overrides.iter().map(|(at, _)| *at).collect();
+    let base = rest(net, circuit, &given, defaults, options)?;
+    let mut base_amps = base.amperes;
+    for &(at, value) in &inductor_overrides {
+        base_amps[at] = value;
+    }
+    let (open, open_volts) = net.net.open(&base.volts).ok_or(MnaError::Arithmetic)?;
 
     // Resolve `.ic` node voltage clamps, avoiding conflicts with ideal voltage sources.
     let n_nodes = open.circuit.names.len();
@@ -1681,7 +1807,7 @@ pub(super) fn run_with_ic(
         open,
         &init_volts,
         &init_amps,
-        base_start.point.linear.iterations + ic_iters,
+        base.iterations + ic_iters,
         spec,
         options,
         accuracy_arr,

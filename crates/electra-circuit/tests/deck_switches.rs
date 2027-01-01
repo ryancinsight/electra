@@ -155,3 +155,64 @@ fn wrong_switches_are_named() {
         );
     }
 }
+
+/// The transient of a linear deck and that of a deck with devices start in the same state.
+#[test]
+fn loops_of_inductors_start_as_in_linear_decks() {
+    let decks = [
+        // A controlled source that depends on the current is a resistance.
+        "V1 a 0 5\nH1 a out Vs 10\nL1 out x 1u\nVs x 0 0\n.tran 10n 1u",
+        "V1 a 0 5\nH1 a out L1 10\nL1 out 0 1u\n.tran 10n 1u",
+        "V1 a 0 5\nH1 a b Vs 0.1\nL1 b x 10u\nVs x o 0\nE1 o 0 a 0 0.5\n.tran 10n 1u",
+        // Ones that do not need a loop.
+        "V1 a 0 0\nE1 b 0 a 0 2\nL1 b 0 1u\nR1 b 0 1\n.tran 10n 1u",
+        // The flux, not the order, splits a current.
+        "I1 0 b 1\nR1 b 0 10\nL1 b 0 1u\nL2 b 0 2u\n.tran 10n 1u",
+        "I1 0 b 1\nR1 b 0 10\nL2 b 0 2u\nL1 0 b 1u\nL3 b 0 3u\n.tran 10n 1u",
+        "I1 0 b 1\nR1 b 0 10\nL1 b 0 1u\nL2 b 0 1u\nK1 L1 L2 0.5\n.tran 10n 1u",
+        "I1 0 b 1\nR1 b 0 10\nL1 b 0 4u\nL2 c 0 1u\nL3 c b 2u\nK1 L1 L2 0.5\nK2 L1 L3 -0.3\n.tran 10n 1u",
+        "I1 0 b 1\nR1 b 0 10\nL1 b 0 1u\nL2 b m 2u\nVm m 0 0\nF1 0 c Vm 10\nR2 c 0 1\n\
+         L3 b 0 2u\n.tran 10n 1u",
+    ];
+    for deck in decks {
+        let deck = format!("* loop\n{deck}\n.end");
+        let (options, accuracy) = Default::default();
+        let linear = parse(&deck).unwrap().transient().unwrap();
+        let other = parse_nonlinear(&deck)
+            .unwrap()
+            .transient(options, accuracy)
+            .unwrap();
+        for (a, b) in linear.samples.iter().zip(&other.samples) {
+            for ((name, a), (_, b)) in a.amperes.iter().zip(&b.amperes) {
+                let (a, b) = (a.into_base(), b.into_base());
+                assert!((a - b).abs() < 1e-6, "{deck} {name}: {a} {b}");
+            }
+            for ((name, a), (_, b)) in a.volts.iter().zip(&b.volts) {
+                let (a, b) = (a.into_base(), b.into_base());
+                assert!((a - b).abs() < 1e-5, "{deck} {name}: {a} {b}");
+            }
+        }
+    }
+    // Any current of a loop that holds a voltage fixes it.
+    for name in ["L1", "L2"] {
+        let deck =
+            format!("* given\nV1 a 0 1\nL1 a b 1u\nL2 b 0 1u\n.ic I({name})=1\n.tran 10n 1u\n.end");
+        let (options, accuracy) = Default::default();
+        let run = parse_nonlinear(&deck)
+            .unwrap()
+            .transient(options, accuracy)
+            .unwrap();
+        for (_, amperes) in run.samples.last().unwrap().amperes.iter().skip(1) {
+            assert!(
+                (amperes.into_base() - 1.5).abs() < 1e-6,
+                "{name} {amperes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_switch_without_its_model_says_so() {
+    let error = parse_nonlinear("* s\nV1 b 0 1\nV2 c 0 1\nS1 b 0 c 0 mm\n.end").unwrap_err();
+    assert!(error.to_string().contains("unknown model mm"), "{error}");
+}

@@ -1481,7 +1481,6 @@ impl Card {
         })
     }
 
-    /// Build a lossy uniform RLGC transmission-line specification from an `LTRA` `.model` card.
     /// Law of a switch, from the cards of LTspice (`SW` and `CSW` with a negative hysteresis)
     /// or of PSpice (`VSWITCH` and `ISWITCH`, or their parameters on the other names).
     pub fn switch(&self, control: Control, args: &Arguments) -> Result<SwitchLaw, String> {
@@ -1520,6 +1519,7 @@ impl Card {
         Ok(SwitchLaw { controls, ohms })
     }
 
+    /// Build a lossy uniform RLGC transmission-line specification from an `LTRA` `.model` card.
     pub fn ltra(&self, args: &Arguments) -> Result<LossyLineSpec, String> {
         let inst_len = args.fields.find(&["len"])?;
         args.fields.finish()?;
