@@ -9,6 +9,7 @@ mod device;
 mod error;
 pub(crate) mod expr;
 mod flat;
+mod functions;
 mod hierarchy;
 mod model;
 mod nonlinear;

@@ -284,10 +284,13 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
                 });
             found |= is(&[
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
-                ".sens", ".disto", ".ic",
-            ]) || head.starts_with([
-                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
-            ]) || has_portnum
+                ".sens", ".disto", ".ic", ".func", ".global",
+            ]) || super::controlled::form(card).is_some()
+                || head.starts_with(['R', 'r', 'C', 'c', 'L', 'l']) && card.contains('=')
+                || head.starts_with([
+                    'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
+                ])
+                || has_portnum
                 || computes(card);
         }
     }
@@ -955,6 +958,8 @@ struct Device {
 #[derive(Default)]
 struct Parts {
     base_dir: Option<PathBuf>,
+    /// Nodes of `.global`, by lower-case name.
+    global: HashSet<String>,
     models: HashMap<String, Card>,
     devices: Vec<Device>,
     behavioral: Vec<DeviceSpec>,
@@ -1038,8 +1043,12 @@ impl Parts {
         if ground(name) {
             return "0".into();
         }
-        if let Some(outer) = scope.ports.get(&name.to_ascii_lowercase()) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(outer) = scope.ports.get(&lower) {
             return outer.clone();
+        }
+        if self.global.contains(&lower) {
+            return lower;
         }
         let full = format!("{}/{name}", scope.path);
         self.inner.insert(full.to_ascii_lowercase());
@@ -1808,6 +1817,7 @@ impl NonlinearDeck {
         overrides: Overrides<'_>,
         control_dimensions: Option<&expr::Dimensions>,
     ) -> Result<Self, ParseError> {
+        let lines = super::functions::put(lines)?;
         // Inspect the gathered cards before definitions leave the top-level list.
         let dimensions = control_dimensions.cloned().or_else(|| {
             lines
@@ -1822,6 +1832,12 @@ impl NonlinearDeck {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
             ..Parts::default()
         };
+        for line in &lines {
+            if let Some(names) = strip_directive(&line.text, ".global") {
+                let names = names.split_whitespace().map(str::to_ascii_lowercase);
+                parts.global.extend(names);
+            }
+        }
         let given = overrides.given()?;
         let mut own = HashSet::new();
         for Line { origin, text } in &lines {
@@ -1873,7 +1889,7 @@ impl NonlinearDeck {
             if ended {
                 return Err(err("unexpected content after .end".into()));
             }
-            if [".param", ".model"]
+            if [".param", ".model", ".global"]
                 .iter()
                 .any(|name| strip_directive(card, name).is_some())
             {
@@ -3148,7 +3164,7 @@ fn parse_disto_directive(text: &str) -> Result<DistoSpec, String> {
     }
 }
 
-fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
+pub(super) fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
     let (head, rest) = card.split_at_checked(directive.len())?;
     if !head.eq_ignore_ascii_case(directive) {
         return None;
