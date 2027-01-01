@@ -26,6 +26,7 @@ mod circuit;
 mod device;
 mod error;
 mod hb;
+mod ideal;
 mod loop_gain;
 mod noise;
 mod nport;
@@ -47,6 +48,7 @@ pub use error::NonlinearError;
 pub use hb::{
     HarmonicBalancePoint, HarmonicBalanceSpec, HbExcitation, TwoToneHbPoint, TwoToneHbSpec,
 };
+pub use ideal::Ideal;
 pub(crate) use loop_gain::compute_stability_margins_with_unwrapped_phase;
 pub use loop_gain::{
     LoopGainPoint, LoopInjectionMethod, LoopMarginLimits, LoopProbeSpec, StabilityMargins,

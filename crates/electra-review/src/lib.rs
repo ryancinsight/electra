@@ -27,6 +27,7 @@ pub mod board;
 mod conditions;
 mod design;
 mod finding;
+mod ideal;
 mod mask;
 mod measure;
 mod report;
@@ -36,6 +37,7 @@ mod switching;
 
 pub use assumption::{Input, review_inputs};
 pub use board::{BoardReviewSubject, review_board};
+pub use ideal::review_ideals;
 pub use mask::review_mask;
 pub use switching::{
     BlankingCheck, CommandLinkCheck, ContinuousLoopCheck, DeadTimeLossCheck, DiscreteLoopCheck,
