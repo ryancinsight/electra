@@ -141,3 +141,31 @@ fn canonical_depth_bound_includes_left_chains_and_call_operands() {
         assert!(parse_str(&over).is_err());
     }
 }
+
+#[test]
+fn function_formals_resolve_independently_of_order() {
+    let module = |header: &str| {
+        format!("module m; analog function real f{header} begin f=x; end endfunction endmodule")
+    };
+    for bad in [
+        "; real x=3; input x;",
+        "; input x; real x=3;",
+        "; input real x; integer x;",
+        "(input real x); integer x;",
+        "; integer x; input real x;",
+        "; input x; real x; integer x;",
+    ] {
+        assert!(parse_str(&module(bad)).is_err(), "{bad}");
+    }
+    assert!(parse_str("module m; analog (* *) x=1; endmodule").is_err());
+    let expected = format_source_file(&parse_str(&module("(input real x);")).unwrap());
+    for form in [
+        "; input x; real x;",
+        "; real x; input x;",
+        "(x); input x; real x;",
+    ] {
+        let text = format_source_file(&parse_str(&module(form)).unwrap());
+        assert_eq!(text, expected);
+        assert_eq!(format_source_file(&parse_str(&text).unwrap()), text);
+    }
+}

@@ -1,4 +1,12 @@
 use super::*;
+use std::collections::BTreeMap;
+
+struct Formal {
+    index: usize,
+    directed: bool,
+    typed: bool,
+}
+
 impl Parser<'_> {
     pub(super) fn parse_analog_function(&mut self) -> Result<AnalogFunctionDecl> {
         let start = self.expect(&TokenKind::Analog, "`analog`")?.span;
@@ -16,7 +24,7 @@ impl Parser<'_> {
         };
         let (name, _) = self.expect_ident("analog function name")?;
         let mut params: Vec<AnalogFnParam> = Vec::new();
-        let mut directions = std::collections::BTreeSet::new();
+        let mut formals = BTreeMap::new();
 
         // Optional ANSI-style parameter list: `analog function real foo(input real x, input real y);`
         if self.eat(&TokenKind::LParen).is_some() {
@@ -42,6 +50,7 @@ impl Parser<'_> {
                         }
                         _ => PortDirection::Input,
                     };
+                    let typed = matches!(self.peek().kind, TokenKind::Real | TokenKind::Integer);
                     let pty = match self.peek().kind {
                         TokenKind::Real => {
                             self.advance();
@@ -54,11 +63,18 @@ impl Parser<'_> {
                         _ => VarType::Real,
                     };
                     let (pname, pspan) = self.expect_ident("function parameter")?;
-                    if params.iter().any(|p| p.name == pname) {
+                    if formals
+                        .insert(
+                            pname.clone(),
+                            Formal {
+                                index: params.len(),
+                                directed: explicit,
+                                typed,
+                            },
+                        )
+                        .is_some()
+                    {
                         return Err(self.err(pspan, "duplicate formal parameter"));
-                    }
-                    if explicit {
-                        directions.insert(pname.clone());
                     }
                     params.push(AnalogFnParam {
                         direction,
@@ -112,15 +128,28 @@ impl Parser<'_> {
                     let dend = self.expect(&TokenKind::Semi, "`;`")?.span;
                     let pspan = dstart.merge(dend);
                     for pname in pnames {
-                        if !directions.insert(pname.clone()) {
-                            return Err(self.err(pspan, "duplicate formal direction"));
-                        }
-                        if let Some(existing) = params.iter_mut().find(|p| p.name == pname) {
-                            existing.direction = direction;
+                        if let Some(entry) = formals.get_mut(&pname) {
+                            if entry.directed {
+                                return Err(self.err(pspan, "duplicate formal direction"));
+                            }
+                            entry.directed = true;
+                            params[entry.index].direction = direction;
                             if let Some(ty) = explicit_ty {
-                                existing.ty = ty;
+                                if entry.typed {
+                                    return Err(self.err(pspan, "duplicate formal type"));
+                                }
+                                entry.typed = true;
+                                params[entry.index].ty = ty;
                             }
                         } else {
+                            formals.insert(
+                                pname.clone(),
+                                Formal {
+                                    index: params.len(),
+                                    directed: true,
+                                    typed: explicit_ty.is_some(),
+                                },
+                            );
                             params.push(AnalogFnParam {
                                 direction,
                                 ty: explicit_ty.unwrap_or(VarType::Real),
@@ -131,35 +160,32 @@ impl Parser<'_> {
                     }
                 }
                 TokenKind::Real | TokenKind::Integer => {
-                    let vdecl = self.parse_var_decl(decl_attrs)?;
-                    // If a variable matches an already-declared formal parameter, update its type;
-                    // otherwise keep it as a local variable.
-                    let mut remaining = Vec::new();
-                    for init in vdecl.decls {
-                        if let Some(p) = params.iter_mut().find(|p| p.name == init.name) {
-                            if init.init.is_some() || !vdecl.attributes.is_empty() {
-                                return Err(self.err(
-                                    init.span,
-                                    "unsupported formal initializer or attribute",
-                                ));
-                            }
-                            p.ty = vdecl.ty;
-                        } else {
-                            remaining.push(init);
-                        }
-                    }
-                    if !remaining.is_empty() {
-                        vars.push(VarDecl {
-                            attributes: vdecl.attributes,
-                            ty: vdecl.ty,
-                            decls: remaining,
-                            span: vdecl.span,
-                        });
-                    }
+                    vars.push(self.parse_var_decl(decl_attrs)?);
                 }
                 _ => break,
             }
         }
+
+        // Resolve types only after collecting all directions. A preceding declaration
+        // cannot silently become a local with the same name as a later input.
+        for decl in &mut vars {
+            for var in &decl.decls {
+                if let Some(entry) = formals.get_mut(&var.name) {
+                    if var.init.is_some() || !decl.attributes.is_empty() {
+                        return Err(
+                            self.err(var.span, "unsupported formal initializer or attribute")
+                        );
+                    }
+                    if entry.typed {
+                        return Err(self.err(var.span, "duplicate formal type"));
+                    }
+                    params[entry.index].ty = decl.ty;
+                    entry.typed = true;
+                }
+            }
+            decl.decls.retain(|var| !formals.contains_key(&var.name));
+        }
+        vars.retain(|decl| !decl.decls.is_empty());
 
         let body = Box::new(self.parse_stmt()?);
         let end = self.expect(&TokenKind::Endfunction, "`endfunction`")?.span;

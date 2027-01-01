@@ -194,8 +194,8 @@ impl<'a> Parser<'a> {
     fn parse_attributes(&mut self) -> Result<Vec<Attribute>> {
         let mut attrs = Vec::new();
         while self.eat(&TokenKind::AttrStart).is_some() {
-            if self.eat(&TokenKind::AttrEnd).is_some() {
-                continue;
+            if let Some(end) = self.eat(&TokenKind::AttrEnd) {
+                return Err(self.err(end.span, "empty attribute list"));
             }
             loop {
                 let (name, name_span) = self.expect_ident("attribute")?;
