@@ -37,7 +37,7 @@ Use `.subckt` and named Aequitas-typed parameters to instantiate a circuit repea
 
 Use `electra op FILE` for nominal bias and `electra dc FILE` with one `.dc SOURCE START STOP STEP` directive for a transfer sweep. In the example, `.dc Vin 0 3 500m` produces seven samples and the divider output rises from 0 to 2 V. The nominal 9 V supply still gives 6 V in `op` mode. The signed step can descend. A reachable endpoint is included, and a nondivisible interval ends at the last grid point inside the range.
 
-Use `electra tran FILE` with one `.tran TSTEP TSTOP [TSTART [TMAX]]` directive to follow the circuit over time. The solver controls its error and does not depend on the print step. [Method, start and limits](docs/linear-transient.md)
+Use `electra tran FILE` with one `.tran TSTEP TSTOP [TSTART [TMAX]]` directive to follow the circuit over time. The solver controls its error and does not depend on the print step. [Method, start and limits](docs/linear-transient.md). [Wires of one cable and the edges of a clock](docs/wire-bundles.md)
 
 The Rust API accepts a typed voltage or current range through `Circuit::sweep_source`. Use `Circuit::dc_sweep` for a deck-defined range. Each call to `next_point` returns the excitation and borrows the voltages, device currents and residual data for that point. Copy any traces you want to retain before advancing. See the [verification and performance measurements](docs/dc-transfer.md).
 
