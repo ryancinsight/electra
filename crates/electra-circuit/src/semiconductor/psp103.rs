@@ -1,6 +1,6 @@
-//! Pure-Rust surface-potential compact MOSFET model (CMC PSP 103 core, `#273` Phase 2b).
+//! Pure-Rust surface-potential compact MOSFET model (CMC PSP 103.6 core, `#273` Phase 2b / `#433`).
 //!
-//! Implements the Si2 CMC PSP 103 surface-potential formulation with zero `unsafe` code and
+//! Implements the Si2 CMC PSP 103.6 surface-potential formulation with zero `unsafe` code and
 //! zero external dependencies:
 //! - Exact globally monotone, `C^∞` surface-potential solver `x_s(V_gb, V_sb)`, `x_d(V_gb, V_db)`
 //!   spanning accumulation, depletion, weak inversion, moderate inversion, and strong inversion
@@ -8,18 +8,27 @@
 //!   precision down into deep subthreshold leakage) and overflow-safe `exp(x - x_n)` factoring.
 //! - Exact Gummel symmetry at `V_ds = 0`: drain current `I_ds` is strictly odd and `C^∞` in
 //!   `V_ds`, enabling distortion-free Harmonic Balance and Volterra `.DISTO` intermodulation.
-//! - Vertical-field mobility reduction (`MUE`), smooth even lateral velocity saturation
-//!   (`THESAT`), smooth even channel-length modulation (`ALP`, `VP`), and even DIBL (`CF`).
+//! - Published CMC PSP 103.6 mobility degradation (`MUE`, `THEMU`, `ETAMU`, `CS`, `XCOR`),
+//!   mobility-coupled lateral velocity saturation (`THESAT`, `THESATB`, `THESATG`), pinch-off-excess
+//!   channel-length modulation (`ALP`, `VP`) with `g_ds(0)` bit-for-bit independent of `ALP`, and
+//!   even DIBL (`CF`).
 //! - Exact charge-conserving Ward–Dutton terminal charge partitioning (`Q_g + Q_d + Q_s + Q_b = 0`)
-//!   with gate overlap (`CGOV`, `CGBOV`), evaluated alongside exact analytical Jacobians via
-//!   zero-allocation stack dual arithmetic (`Dual3`).
+//!   with gate overlap and outer fringe capacitances (`CGOV`, `CFR`, `CGBOV`), evaluated alongside
+//!   exact analytical Jacobians via zero-allocation stack dual arithmetic (`Dual3`).
+//! - Variant B exact Nyquist-preserving channel thermal noise (`S_id(V_ds=0) == 4 k_B T g_ds(0)`
+//!   to `< 1e-12`, approaching `(8/3) k_B T g_m` in strong-inversion saturation and `2 q I_ds` in
+//!   subthreshold saturation) and McWhorter `1/f^EF` flicker noise (`NFA`, `NFB`, `NFC`, `EF`).
 //! - External series lead resistances `RD`, `RS`, `RG`, `RB` opened as linear resistors onto
-//!   internal nodes `[d_in, g_in, b_in, s_in]` inside [`crate::nonlinear::NonlinearCircuit`].
+//!   internal nodes inside [`crate::nonlinear::NonlinearCircuit`].
 //!
 //! Reference: G. Gildenblat et al., "PSP: An Advanced Surface-Potential-Based MOSFET Model for
-//! Circuit Simulation," *IEEE Trans. Electron Devices* 53(9):1979–1993 (2006).
+//! Circuit Simulation," *IEEE Trans. Electron Devices* 53(9):1979–1993 (2006), and Si2 CMC PSP
+//! 103.6 Technical Manual.
 
-use super::compact::{CompactCharge, CompactLoad, CompactModel, CompactNoiseSource};
+use super::compact::{
+    CompactCharge, CompactLoad, CompactModel, CompactModelPlugin, CompactNoiseSource,
+    DynCompactCharge, DynCompactLoad, PluginNoiseSource,
+};
 use super::dual::Dual;
 use super::{
     ChannelGain, PerVolt, Polarity, ThermodynamicTemperature, VoltPerKelvin, not_negative,
@@ -123,6 +132,403 @@ impl Default for Psp103Spec {
     }
 }
 
+/// Optional CMC PSP 103.6 extension parameters (mobility field/Coulomb/non-universality,
+/// velocity-saturation bias dependence, McWhorter `1/f^EF` flicker noise, outer fringe
+/// capacitance `CFR`, and temperature scaling exponents).
+///
+/// Construct via [`Psp103CmcParams::default`] / [`Psp103CmcParams::new`] and the fluent `with_*`
+/// builder methods, or attach directly from [`Psp103Spec`] via [`Psp103Spec::with_cmc`] and its
+/// builder helpers.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Psp103CmcParams {
+    /// Optional CMC `TOX`-scaled vertical-field mobility coefficient `MUE >= 0` (`cm/MV` scale
+    /// matching `E_eff0 = 1e-8 * EPS_OX / (EPS_SI * TOX)`). When `Some(mue)`, vertical-field
+    /// mobility degradation uses `(mue * E_effm)^THEMU`; when `None`, falls back to legacy
+    /// `Psp103Spec::mobility_reduction * phi_t * (q_bm + ETAMU * q_im)`.
+    pub mue_override: Option<f64>,
+    /// Mobility reduction exponent `THEMU >= 0` (dimensionless, default `1.5`).
+    pub themu: f64,
+    /// Inversion-charge weight in effective vertical field `ETAMU >= 0` (default `0.5`).
+    pub etamu: f64,
+    /// Coulomb scattering coefficient `CS >= 0` (dimensionless, default `0.0`).
+    pub cs: f64,
+    /// Non-universality factor `XCOR >= 0` (`1/V`, default `0.0`).
+    pub xcor: f64,
+    /// Bulk-bias dependence of velocity saturation `THESATB` (`1/V`, default `0.0`).
+    pub thesatb: f64,
+    /// Gate-bias dependence of velocity saturation `THESATG >= 0` (dimensionless, default `0.0`).
+    pub thesatg: f64,
+    /// First McWhorter flicker noise parameter `NFA >= 0` (`V⁻¹ m⁻⁴`, default `0.0`).
+    pub nfa: f64,
+    /// Second McWhorter flicker noise parameter `NFB >= 0` (`V⁻¹ m⁻²`, default `0.0`).
+    pub nfb: f64,
+    /// Third McWhorter flicker noise parameter `NFC >= 0` (`V⁻¹`, default `0.0`).
+    pub nfc: f64,
+    /// Flicker noise frequency exponent `EF > 0` (`S(f) = S_fl(1 Hz) / f^EF`, default `1.0`).
+    pub ef: f64,
+    /// Outer gate-source / gate-drain fringe capacitance `CFR >= 0` per side (`F`, default `0.0`).
+    pub cfr: f64,
+    /// Temperature exponent of `MUE` (`STMUE`, `MUE(T) = MUE * (T_nom / T)^STMUE`, default `0.0`).
+    pub stmue: f64,
+    /// Temperature exponent of `THEMU` (`STTHEMU`, `THEMU(T) = THEMU * (T_nom / T)^STTHEMU`, default `0.0`).
+    pub stthemu: f64,
+    /// Temperature exponent of `CS` (`STCS`, `CS(T) = CS * (T_nom / T)^STCS`, default `0.0`).
+    pub stcs: f64,
+    /// Temperature exponent of `XCOR` (`STXCOR`, `XCOR(T) = XCOR * (T_nom / T)^STXCOR`, default `0.0`).
+    pub stxcor: f64,
+    /// Temperature exponent of `THESAT` (`STTHESAT`, `THESAT(T) = THESAT * (T_nom / T)^STTHESAT`, default `0.0`).
+    pub stthesat: f64,
+    /// Temperature exponent of `RD` (`STRD`, `RD(T) = RD * (T / T_nom)^STRD`, default `0.0`).
+    pub strd: f64,
+    /// Temperature exponent of `RS` (`STRS`, `RS(T) = RS * (T / T_nom)^STRS`, default `0.0`).
+    pub strs: f64,
+    /// Temperature exponent of `RG` (`STRG`, `RG(T) = RG * (T / T_nom)^STRG`, default `0.0`).
+    pub strg: f64,
+}
+
+impl Default for Psp103CmcParams {
+    fn default() -> Self {
+        Self {
+            mue_override: None,
+            themu: 1.5,
+            etamu: 0.5,
+            cs: 0.0,
+            xcor: 0.0,
+            thesatb: 0.0,
+            thesatg: 0.0,
+            nfa: 0.0,
+            nfb: 0.0,
+            nfc: 0.0,
+            ef: 1.0,
+            cfr: 0.0,
+            stmue: 0.0,
+            stthemu: 0.0,
+            stcs: 0.0,
+            stxcor: 0.0,
+            stthesat: 0.0,
+            strd: 0.0,
+            strs: 0.0,
+            strg: 0.0,
+        }
+    }
+}
+
+impl Psp103CmcParams {
+    /// Construct default CMC PSP 103.6 extension parameters.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable the CMC `TOX`-scaled vertical-field mobility override `MUE`.
+    #[must_use]
+    pub fn with_mue_override(mut self, mue: f64) -> Self {
+        self.mue_override = Some(mue);
+        self
+    }
+
+    /// Set mobility reduction exponent `THEMU >= 0`.
+    #[must_use]
+    pub fn with_themu(mut self, themu: f64) -> Self {
+        self.themu = themu;
+        self
+    }
+
+    /// Set effective-field inversion-charge weight `ETAMU >= 0`.
+    #[must_use]
+    pub fn with_etamu(mut self, etamu: f64) -> Self {
+        self.etamu = etamu;
+        self
+    }
+
+    /// Set Coulomb scattering coefficient `CS >= 0`.
+    #[must_use]
+    pub fn with_cs(mut self, cs: f64) -> Self {
+        self.cs = cs;
+        self
+    }
+
+    /// Set non-universality factor `XCOR >= 0` (`1/V`).
+    #[must_use]
+    pub fn with_xcor(mut self, xcor: f64) -> Self {
+        self.xcor = xcor;
+        self
+    }
+
+    /// Set bulk-bias velocity saturation coefficient `THESATB` (`1/V`).
+    #[must_use]
+    pub fn with_thesatb(mut self, thesatb: f64) -> Self {
+        self.thesatb = thesatb;
+        self
+    }
+
+    /// Set gate-bias velocity saturation coefficient `THESATG >= 0`.
+    #[must_use]
+    pub fn with_thesatg(mut self, thesatg: f64) -> Self {
+        self.thesatg = thesatg;
+        self
+    }
+
+    /// Set McWhorter flicker noise parameters `(NFA, NFB, NFC, EF)`.
+    #[must_use]
+    pub fn with_flicker_noise(mut self, nfa: f64, nfb: f64, nfc: f64, ef: f64) -> Self {
+        self.nfa = nfa;
+        self.nfb = nfb;
+        self.nfc = nfc;
+        self.ef = ef;
+        self
+    }
+
+    /// Set outer fringe capacitance `CFR >= 0` per side (`F`).
+    #[must_use]
+    pub fn with_cfr(mut self, cfr: f64) -> Self {
+        self.cfr = cfr;
+        self
+    }
+
+    /// Set temperature exponent `STMUE`.
+    #[must_use]
+    pub fn with_stmue(mut self, stmue: f64) -> Self {
+        self.stmue = stmue;
+        self
+    }
+
+    /// Set temperature exponent `STTHEMU`.
+    #[must_use]
+    pub fn with_stthemu(mut self, stthemu: f64) -> Self {
+        self.stthemu = stthemu;
+        self
+    }
+
+    /// Set temperature exponent `STCS`.
+    #[must_use]
+    pub fn with_stcs(mut self, stcs: f64) -> Self {
+        self.stcs = stcs;
+        self
+    }
+
+    /// Set temperature exponent `STXCOR`.
+    #[must_use]
+    pub fn with_stxcor(mut self, stxcor: f64) -> Self {
+        self.stxcor = stxcor;
+        self
+    }
+
+    /// Set temperature exponent `STTHESAT`.
+    #[must_use]
+    pub fn with_stthesat(mut self, stthesat: f64) -> Self {
+        self.stthesat = stthesat;
+        self
+    }
+
+    /// Set series resistance temperature exponents `(STRD, STRS, STRG)`.
+    #[must_use]
+    pub fn with_series_temp_exponents(mut self, strd: f64, strs: f64, strg: f64) -> Self {
+        self.strd = strd;
+        self.strs = strs;
+        self.strg = strg;
+        self
+    }
+}
+
+/// Fluent builder pairing a backward-compatible [`Psp103Spec`] with optional CMC PSP 103.6
+/// extension parameters ([`Psp103CmcParams`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Psp103Builder {
+    spec: Psp103Spec,
+    cmc: Psp103CmcParams,
+}
+
+impl Psp103Builder {
+    /// Replace the full CMC PSP 103.6 extension parameter bundle.
+    #[must_use]
+    pub fn with_cmc(mut self, cmc: Psp103CmcParams) -> Self {
+        self.cmc = cmc;
+        self
+    }
+
+    /// Enable the CMC `TOX`-scaled vertical-field mobility override `MUE`.
+    #[must_use]
+    pub fn with_mue_override(mut self, mue: f64) -> Self {
+        self.cmc.mue_override = Some(mue);
+        self
+    }
+
+    /// Set mobility reduction exponent `THEMU >= 0`.
+    #[must_use]
+    pub fn with_themu(mut self, themu: f64) -> Self {
+        self.cmc.themu = themu;
+        self
+    }
+
+    /// Set effective-field inversion-charge weight `ETAMU >= 0`.
+    #[must_use]
+    pub fn with_etamu(mut self, etamu: f64) -> Self {
+        self.cmc.etamu = etamu;
+        self
+    }
+
+    /// Set Coulomb scattering coefficient `CS >= 0`.
+    #[must_use]
+    pub fn with_cs(mut self, cs: f64) -> Self {
+        self.cmc.cs = cs;
+        self
+    }
+
+    /// Set non-universality factor `XCOR >= 0` (`1/V`).
+    #[must_use]
+    pub fn with_xcor(mut self, xcor: f64) -> Self {
+        self.cmc.xcor = xcor;
+        self
+    }
+
+    /// Set bulk-bias velocity saturation coefficient `THESATB` (`1/V`).
+    #[must_use]
+    pub fn with_thesatb(mut self, thesatb: f64) -> Self {
+        self.cmc.thesatb = thesatb;
+        self
+    }
+
+    /// Set gate-bias velocity saturation coefficient `THESATG >= 0`.
+    #[must_use]
+    pub fn with_thesatg(mut self, thesatg: f64) -> Self {
+        self.cmc.thesatg = thesatg;
+        self
+    }
+
+    /// Set McWhorter flicker noise parameters `(NFA, NFB, NFC, EF)`.
+    #[must_use]
+    pub fn with_flicker_noise(mut self, nfa: f64, nfb: f64, nfc: f64, ef: f64) -> Self {
+        self.cmc.nfa = nfa;
+        self.cmc.nfb = nfb;
+        self.cmc.nfc = nfc;
+        self.cmc.ef = ef;
+        self
+    }
+
+    /// Set outer fringe capacitance `CFR >= 0` per side.
+    #[must_use]
+    pub fn with_cfr(mut self, cfr: Capacitance) -> Self {
+        self.cmc.cfr = cfr.into_base();
+        self
+    }
+
+    /// Set CMC temperature exponents `(STMUE, STTHEMU, STCS, STXCOR, STTHESAT, STRD, STRS, STRG)`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_temp_exponents(
+        mut self,
+        stmue: f64,
+        stthemu: f64,
+        stcs: f64,
+        stxcor: f64,
+        stthesat: f64,
+        strd: f64,
+        strs: f64,
+        strg: f64,
+    ) -> Self {
+        self.cmc.stmue = stmue;
+        self.cmc.stthemu = stthemu;
+        self.cmc.stcs = stcs;
+        self.cmc.stxcor = stxcor;
+        self.cmc.stthesat = stthesat;
+        self.cmc.strd = strd;
+        self.cmc.strs = strs;
+        self.cmc.strg = strg;
+        self
+    }
+
+    /// Borrow the base [`Psp103Spec`].
+    #[must_use]
+    pub fn spec(&self) -> &Psp103Spec {
+        &self.spec
+    }
+
+    /// Borrow the configured [`Psp103CmcParams`].
+    #[must_use]
+    pub fn cmc_params(&self) -> &Psp103CmcParams {
+        &self.cmc
+    }
+
+    /// Validate and build a [`Psp103`] model at operating temperature `temperature`.
+    #[must_use]
+    pub fn build(&self, temperature: ThermodynamicTemperature) -> Option<Psp103> {
+        Psp103::new_with_cmc(&self.spec, &self.cmc, temperature)
+    }
+}
+
+impl Psp103Spec {
+    /// Start a fluent [`Psp103Builder`] with default [`Psp103CmcParams`].
+    #[must_use]
+    pub fn cmc_builder(self) -> Psp103Builder {
+        Psp103Builder {
+            spec: self,
+            cmc: Psp103CmcParams::default(),
+        }
+    }
+
+    /// Attach a [`Psp103CmcParams`] bundle and return a [`Psp103Builder`].
+    #[must_use]
+    pub fn with_cmc(self, cmc: Psp103CmcParams) -> Psp103Builder {
+        Psp103Builder { spec: self, cmc }
+    }
+
+    /// Start a [`Psp103Builder`] with CMC `TOX`-scaled `MUE` override enabled.
+    #[must_use]
+    pub fn with_mue_override(self, mue: f64) -> Psp103Builder {
+        self.cmc_builder().with_mue_override(mue)
+    }
+
+    /// Start a [`Psp103Builder`] with mobility reduction exponent `THEMU`.
+    #[must_use]
+    pub fn with_themu(self, themu: f64) -> Psp103Builder {
+        self.cmc_builder().with_themu(themu)
+    }
+
+    /// Start a [`Psp103Builder`] with effective-field weight `ETAMU`.
+    #[must_use]
+    pub fn with_etamu(self, etamu: f64) -> Psp103Builder {
+        self.cmc_builder().with_etamu(etamu)
+    }
+
+    /// Start a [`Psp103Builder`] with Coulomb scattering coefficient `CS`.
+    #[must_use]
+    pub fn with_cs(self, cs: f64) -> Psp103Builder {
+        self.cmc_builder().with_cs(cs)
+    }
+
+    /// Start a [`Psp103Builder`] with non-universality factor `XCOR`.
+    #[must_use]
+    pub fn with_xcor(self, xcor: f64) -> Psp103Builder {
+        self.cmc_builder().with_xcor(xcor)
+    }
+
+    /// Start a [`Psp103Builder`] with bulk-bias velocity saturation coefficient `THESATB`.
+    #[must_use]
+    pub fn with_thesatb(self, thesatb: f64) -> Psp103Builder {
+        self.cmc_builder().with_thesatb(thesatb)
+    }
+
+    /// Start a [`Psp103Builder`] with gate-bias velocity saturation coefficient `THESATG`.
+    #[must_use]
+    pub fn with_thesatg(self, thesatg: f64) -> Psp103Builder {
+        self.cmc_builder().with_thesatg(thesatg)
+    }
+
+    /// Start a [`Psp103Builder`] with McWhorter flicker noise parameters `(NFA, NFB, NFC, EF)`.
+    #[must_use]
+    pub fn with_flicker_noise(self, nfa: f64, nfb: f64, nfc: f64, ef: f64) -> Psp103Builder {
+        self.cmc_builder().with_flicker_noise(nfa, nfb, nfc, ef)
+    }
+
+    /// Start a [`Psp103Builder`] with outer fringe capacitance `CFR` per side.
+    #[must_use]
+    pub fn with_cfr(self, cfr: Capacitance) -> Psp103Builder {
+        self.cmc_builder().with_cfr(cfr)
+    }
+}
+
 /// Evaluated PSP 103 operating point in physical SI quantities.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Psp103Point {
@@ -161,7 +567,29 @@ pub(crate) struct Psp103Charges {
     pub dq_s: [f64; 3],
 }
 
-/// Validated CMC PSP 103 surface-potential MOSFET model at a fixed operating temperature `T`.
+#[derive(Clone, Copy, Debug)]
+struct Psp103Aux {
+    xs: f64,
+    xd: f64,
+    xns: f64,
+    xnd: f64,
+    dxns_dv_scaled: f64,
+    dxnd_dv_scaled: f64,
+    qis: f64,
+    qid: f64,
+    qbm: f64,
+    alpha_m: f64,
+    g_mob: f64,
+    g_vsat: f64,
+    g_clm: f64,
+    fj: f64,
+}
+
+const PSP103_PLUGIN_PATHS: [[usize; 2]; 3] = [[0, 2], [3, 2], [3, 0]];
+const PSP103_PLUGIN_JUNCTIONS: [[usize; 2]; 2] = [[3, 2], [3, 0]];
+const PSP103_PLUGIN_STORES: [[usize; 2]; 3] = [[0, 3], [1, 3], [2, 3]];
+
+/// Validated CMC PSP 103.6 surface-potential MOSFET model at a fixed operating temperature `T`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Psp103 {
     sign: f64,
@@ -170,18 +598,31 @@ pub struct Psp103 {
     vfb: f64,
     g_body: f64,
     beta: f64,
+    tox: f64,
     theta_mu: f64,
+    mue_override: Option<f64>,
+    themu: f64,
+    etamu: f64,
+    cs: f64,
+    xcor: f64,
     theta_sat: f64,
+    thesatb: f64,
+    thesatg: f64,
     alp: f64,
     vp: f64,
     cf: f64,
     cox_tot: f64,
     cgov: f64,
+    cfr: f64,
     cgbov: f64,
     rd: f64,
     rs: f64,
     rg: f64,
     rb: f64,
+    nfa: f64,
+    nfb: f64,
+    nfc: f64,
+    ef: f64,
     vth_est: f64,
 }
 
@@ -190,6 +631,19 @@ impl Psp103 {
     /// Returns `None` if any physical parameter or temperature is non-finite or out of range.
     #[must_use]
     pub fn new(spec: &Psp103Spec, temperature: ThermodynamicTemperature) -> Option<Self> {
+        Self::new_with_cmc(spec, &Psp103CmcParams::default(), temperature)
+    }
+
+    /// Validate and construct a PSP 103.6 compact model with optional CMC extension parameters
+    /// `cmc` at operating temperature `temperature`.
+    ///
+    /// Returns `None` if any physical parameter or temperature is non-finite or out of range.
+    #[must_use]
+    pub fn new_with_cmc(
+        spec: &Psp103Spec,
+        cmc: &Psp103CmcParams,
+        temperature: ThermodynamicTemperature,
+    ) -> Option<Self> {
         let t = temperature.into_base();
         let t_nom = spec.reference_temp.into_base();
         let l = spec.length.into_base();
@@ -198,16 +652,16 @@ impl Psp103 {
         let neff = spec.substrate_doping_m3;
         let betn = spec.gain_factor.into_base();
         let vfb_nom = spec.flatband.into_base();
-        let theta_mu = spec.mobility_reduction.into_base();
-        let theta_sat = spec.velocity_saturation.into_base();
+        let theta_mu_nom = spec.mobility_reduction.into_base();
+        let theta_sat_nom = spec.velocity_saturation.into_base();
         let alp = spec.channel_length_modulation.into_base();
         let vp = spec.clm_voltage.into_base();
         let cf = spec.dibl.into_base();
         let cgov = spec.overlap_capacitance.into_base();
         let cgbov = spec.gate_bulk_overlap.into_base();
-        let rd = spec.drain_resistance.into_base();
-        let rs = spec.source_resistance.into_base();
-        let rg = spec.gate_resistance.into_base();
+        let rd_nom = spec.drain_resistance.into_base();
+        let rs_nom = spec.source_resistance.into_base();
+        let rg_nom = spec.gate_resistance.into_base();
         let rb = spec.bulk_resistance.into_base();
         let stvfb = spec.vfb_temp_coeff.into_base();
         let stbet = spec.mobility_temp_exp.into_base();
@@ -220,30 +674,53 @@ impl Psp103 {
             && positive(neff)
             && positive(betn)
             && vfb_nom.is_finite()
-            && not_negative(theta_mu)
-            && not_negative(theta_sat)
+            && not_negative(theta_mu_nom)
+            && not_negative(theta_sat_nom)
             && not_negative(alp)
             && positive(vp)
             && not_negative(cf)
             && not_negative(cgov)
             && not_negative(cgbov)
-            && not_negative(rd)
-            && not_negative(rs)
-            && not_negative(rg)
+            && not_negative(rd_nom)
+            && not_negative(rs_nom)
+            && not_negative(rg_nom)
             && not_negative(rb)
             && stvfb.is_finite()
-            && stbet.is_finite())
+            && stbet.is_finite()
+            && cmc.mue_override.is_none_or(not_negative)
+            && not_negative(cmc.themu)
+            && not_negative(cmc.etamu)
+            && not_negative(cmc.cs)
+            && not_negative(cmc.xcor)
+            && cmc.thesatb.is_finite()
+            && not_negative(cmc.thesatg)
+            && not_negative(cmc.nfa)
+            && not_negative(cmc.nfb)
+            && not_negative(cmc.nfc)
+            && positive(cmc.ef)
+            && not_negative(cmc.cfr)
+            && cmc.stmue.is_finite()
+            && cmc.stthemu.is_finite()
+            && cmc.stcs.is_finite()
+            && cmc.stxcor.is_finite()
+            && cmc.stthesat.is_finite()
+            && cmc.strd.is_finite()
+            && cmc.strs.is_finite()
+            && cmc.strg.is_finite())
         {
             return None;
         }
 
         let phi_t = thermal_voltage(t);
-        // Varshni silicon bandgap E_g(T) and intrinsic carrier concentration n_i(T) (m^-3).
-        let eg = 1.16 - (7.02e-4 * t * t) / (t + 1108.0);
-        let t_ratio = t / 300.15;
+        // Varshni silicon bandgap E_g(T) and consistent intrinsic carrier concentration n_i(T)
+        // using eg_ref = E_g(300.15 K) so n_i(300.15 K) == 1.45e16 m^-3 exactly.
+        let eg_at = |tk: f64| 1.16 - (7.02e-4 * tk * tk) / (tk + 1108.0);
+        let eg = eg_at(t);
+        let eg_ref = eg_at(300.15);
+        let t_ratio_300 = t / 300.15;
         let ni = 1.45e16
-            * t_ratio.powf(1.5)
-            * (0.5 * (1.12 / thermal_voltage(300.15) - eg / phi_t)).exp();
+            * t_ratio_300.powf(1.5)
+            * (0.5 * (eg_ref / thermal_voltage(300.15) - eg / phi_t)).exp();
         let ni_clamped = ni.max(1.0);
         // Bulk Fermi potential phi_B = 2 phi_T ln(NEFF / n_i) (clamped >= 0.2 V for numerical safety).
         let phi_b = (2.0 * phi_t * (neff / ni_clamped).max(10.0).ln()).max(0.2);
@@ -254,8 +731,20 @@ impl Psp103 {
         let gamma = (2.0 * Q_E * EPS_SI * neff).sqrt() / cox_per_area;
         let g_body = gamma / phi_t.sqrt();
 
+        let tr = t / t_nom;
+        let inv_tr = t_nom / t;
+
         let vfb = vfb_nom + stvfb * (t - t_nom);
-        let beta = betn * (t / t_nom).powf(-stbet);
+        let beta = betn * tr.powf(-stbet);
+        let theta_mu = theta_mu_nom * inv_tr.powf(cmc.stmue);
+        let mue_override = cmc.mue_override.map(|m| m * inv_tr.powf(cmc.stmue));
+        let themu = cmc.themu * inv_tr.powf(cmc.stthemu);
+        let cs = cmc.cs * inv_tr.powf(cmc.stcs);
+        let xcor = cmc.xcor * inv_tr.powf(cmc.stxcor);
+        let theta_sat = theta_sat_nom * inv_tr.powf(cmc.stthesat);
+        let rd = rd_nom * tr.powf(cmc.strd);
+        let rs = rs_nom * tr.powf(cmc.strs);
+        let rg = rg_nom * tr.powf(cmc.strg);
         let vth_est = vfb + phi_b + gamma * phi_b.sqrt();
 
         let model = Self {
@@ -265,25 +754,47 @@ impl Psp103 {
             vfb,
             g_body,
             beta,
+            tox,
             theta_mu,
+            mue_override,
+            themu,
+            etamu: cmc.etamu,
+            cs,
+            xcor,
             theta_sat,
+            thesatb: cmc.thesatb,
+            thesatg: cmc.thesatg,
             alp,
             vp,
             cf,
             cox_tot,
             cgov,
+            cfr: cmc.cfr,
             cgbov,
             rd,
             rs,
             rg,
             rb,
+            nfa: cmc.nfa,
+            nfb: cmc.nfb,
+            nfc: cmc.nfc,
+            ef: cmc.ef,
             vth_est,
         };
         if !(model.beta.is_finite()
             && model.beta > 0.0
             && model.g_body.is_finite()
             && model.g_body > 0.0
-            && model.cox_tot.is_finite())
+            && model.cox_tot.is_finite()
+            && not_negative(model.theta_mu)
+            && model.mue_override.is_none_or(not_negative)
+            && not_negative(model.themu)
+            && not_negative(model.cs)
+            && not_negative(model.xcor)
+            && not_negative(model.theta_sat)
+            && not_negative(model.rd)
+            && not_negative(model.rs)
+            && not_negative(model.rg))
         {
             return None;
         }
@@ -309,6 +820,41 @@ impl Psp103 {
     #[must_use]
     pub fn threshold_estimate(&self) -> ElectricPotential {
         ElectricPotential::from_base(self.vth_est)
+    }
+
+    /// Normalized PSP body factor `G = γ / sqrt(φ_T)` (dimensionless).
+    #[inline]
+    #[must_use]
+    pub fn body_factor(&self) -> f64 {
+        self.g_body
+    }
+
+    /// Thermal voltage `φ_T = k_B T / q` (`V`).
+    #[inline]
+    #[must_use]
+    pub fn thermal_voltage(&self) -> ElectricPotential {
+        ElectricPotential::from_base(self.phi_t)
+    }
+
+    /// Bulk Fermi potential `φ_B = 2 φ_T ln(N_eff / n_i(T))` (`V`).
+    #[inline]
+    #[must_use]
+    pub fn bulk_fermi_potential(&self) -> ElectricPotential {
+        ElectricPotential::from_base(self.phi_b)
+    }
+
+    /// Temperature-adjusted flat-band voltage `V_FB(T)` (`V`).
+    #[inline]
+    #[must_use]
+    pub fn flatband_voltage(&self) -> ElectricPotential {
+        ElectricPotential::from_base(self.vfb)
+    }
+
+    /// Total intrinsic gate oxide capacitance `C_ox * W * L` (`F`).
+    #[inline]
+    #[must_use]
+    pub fn oxide_capacitance(&self) -> Capacitance {
+        Capacitance::from_base(self.cox_tot)
     }
 
     /// External drain series resistance `RD`.
@@ -339,11 +885,11 @@ impl Psp103 {
         ElectricalImpedance::from_base(self.rb)
     }
 
-    /// Whether this model stores intrinsic oxide or overlap charge.
+    /// Whether this model stores intrinsic oxide, overlap, or fringe charge.
     #[inline]
     #[must_use]
     pub fn stores(&self) -> bool {
-        self.cox_tot > 0.0 || self.cgov > 0.0 || self.cgbov > 0.0
+        self.cox_tot > 0.0 || self.cgov > 0.0 || self.cfr > 0.0 || self.cgbov > 0.0
     }
 
     /// Evaluate the PSP 103 operating point for `[V_gs, V_ds, V_bs]` in physical SI quantities.
@@ -360,48 +906,91 @@ impl Psp103 {
         }
     }
 
-    /// Core dual-number evaluation returning both `(Psp103Raw, Psp103Charges)` with exact analytical
-    /// derivatives wrt `[V_gs, V_ds, V_bs]`.
-    pub(crate) fn evaluate_both(
+    /// Evaluate the normalized midpoint linearization factor `α_m` and normalized bulk depletion
+    /// charge `q_bm = G sqrt(exp(-x_eff) + x_eff - 1)` at `[V_gs, V_ds, V_bs]`.
+    #[must_use]
+    pub fn evaluate_midpoint_alpha_and_qbm(
+        &self,
+        [vgs, vds, vbs]: [ElectricPotential; 3],
+    ) -> (f64, f64) {
+        let (_, _, aux) = self.evaluate_core([vgs.into_base(), vds.into_base(), vbs.into_base()]);
+        (aux.alpha_m, aux.qbm)
+    }
+
+    /// Evaluate bias-dependent channel thermal noise (Variant B exact Nyquist-preserving) and
+    /// McWhorter `1/f^EF` flicker noise contributors for `[V_d, V_g, V_b, V_s]` (`CompactModel<4>`
+    /// terminal order, returning terminal indices `[0, 3]` for drain-source).
+    #[must_use]
+    pub fn plugin_noise_sources(
+        &self,
+        volts: &[f64; 4],
+        temperature: ThermodynamicTemperature,
+    ) -> Vec<PluginNoiseSource> {
+        let (white, flicker_1hz, id_abs) = self.eval_noise_psd(
+            [
+                volts[1] - volts[3],
+                volts[0] - volts[3],
+                volts[2] - volts[3],
+            ],
+            temperature,
+        );
+        vec![PluginNoiseSource {
+            label: "ch_th",
+            terminals: [0, 3],
+            white_psd_a2_per_hz: white,
+            flicker_current_a: id_abs,
+            flicker_psd_1hz: flicker_1hz,
+            flicker_exp: self.ef,
+        }]
+    }
+
+    /// Core dual-number evaluation returning `(Psp103Raw, Psp103Charges, Psp103Aux)` with exact
+    /// analytical derivatives wrt `[V_gs, V_ds, V_bs]`.
+    fn evaluate_core(
         &self,
         [vgs_in, vds_in, vbs_in]: [f64; 3],
-    ) -> (Psp103Raw, Psp103Charges) {
+    ) -> (Psp103Raw, Psp103Charges, Psp103Aux) {
         let s = self.sign;
         // Mirror PMOS biases to N-channel equivalent; chain rule multiplies every derivative by `s`.
-        let vgs = Dual3::var(s * vgs_in, 0).scale(1.0);
-        let vds = Dual3::var(s * vds_in, 1).scale(1.0);
-        let vbs = Dual3::var(s * vbs_in, 2).scale(1.0);
+        let vgs = Dual3::var(s * vgs_in, 0);
+        let vds = Dual3::var(s * vds_in, 1);
+        let vbs = Dual3::var(s * vbs_in, 2);
 
         let inv_pt = self.phi_t.recip();
         let vgb = vgs.sub(vbs);
         let vsb = vbs.scale(-1.0);
         let vdb = vds.sub(vbs);
 
-        // Even, C^infinity DIBL shift at V_ds = 0: cf * (sqrt(V_ds^2 + vp^2) - vp).
-        let vp2 = self.vp * self.vp;
-        let vds_smooth = vds.mul(vds).add_const(vp2).sqrt().add_const(-self.vp);
+        // Even, C^infinity rationalized DIBL shift at V_ds = 0:
+        //   vds_smooth = V_ds^2 / (hypot(V_ds, vp) + vp) == sqrt(V_ds^2 + vp^2) - vp.
+        let vds_smooth = vds
+            .mul(vds)
+            .div(dual_hypot_const(vds, self.vp).add_const(self.vp));
         let vgb_eff = vgb.add(vds_smooth.scale(self.cf));
 
         let xg = vgb_eff.add_const(-self.vfb).scale(inv_pt);
-        // Smooth C^infinity lower bound on normalized quasi-Fermi splitting (x_n >= -40) so extreme
-        // forward bulk trial steps never overflow exp(-x_n) while preserving exact physical bias
-        // (V_bs <= +1.5 V) and exact Gummel symmetry between source and drain.
-        let xns = smooth_pos(
-            vsb.add_const(self.phi_b).scale(inv_pt).add_const(40.0),
-            0.01,
-        )
-        .add_const(-40.0);
-        let xnd = smooth_pos(
-            vdb.add_const(self.phi_b).scale(inv_pt).add_const(40.0),
-            0.01,
-        )
-        .add_const(-40.0);
+        // Smooth C^infinity lower bound on normalized quasi-Fermi splitting (x_n >= -40) with
+        // eps = 1e-5 so bias shift at normal biases is < 1e-12 while extreme forward bulk trial
+        // steps never overflow exp(-x_n) and Gummel symmetry is preserved.
+        let xns = vsb
+            .add_const(self.phi_b)
+            .scale(inv_pt)
+            .add_const(40.0)
+            .smooth_pos(1.0e-5)
+            .add_const(-40.0);
+        let xnd = vdb
+            .add_const(self.phi_b)
+            .scale(inv_pt)
+            .add_const(40.0)
+            .smooth_pos(1.0e-5)
+            .add_const(-40.0);
 
         let xs = solve_sp_dual(xg, xns, self.g_body);
         let xd = solve_sp_dual(xg, xnd, self.g_body);
 
         let xm = xs.add(xd).scale(0.5);
         let dx = xd.sub(xs); // Strictly odd in V_ds!
+        let dpsi = dx.scale(self.phi_t);
 
         // Exact rationalized normalized inversion charges q_is, q_id (zero subthreshold cancellation).
         let qis = inversion_charge_dual(xs, xns, self.g_body);
@@ -409,9 +998,13 @@ impl Psp103 {
         let qim = qis.add(qid).scale(0.5);
         let dq = qis.sub(qid); // Strictly odd in V_ds!
 
-        // Smooth bulk charge proxy at midpoint (even in V_ds) for vertical-field mobility degradation.
-        let xm_pos = smooth_pos(xm, 1.0);
-        let qbm = xm_pos.sqrt().scale(self.g_body);
+        // Exact smooth bulk depletion field S_dep(x_eff) = sqrt(exp(-x_eff) + x_eff - 1) and
+        // midpoint linearization alpha_nochain = 1 + G * (1 - exp(-x_eff)) / (2 * S_dep(x_eff)),
+        // approaching 1 + G / sqrt(2) at flatband (x_m = 0).
+        let xm_eff = xm.smooth_pos(1.0e-7);
+        let (s_dep_m, alpha_term_m) = depletion_field_and_slope(xm_eff);
+        let qbm = s_dep_m.scale(self.g_body);
+        let alpha_m = alpha_term_m.scale(self.g_body).add_const(1.0);
 
         // Symmetric Pao-Sah / PSP charge-sheet core current: beta * phi_T^2 * (q_im * dx + (q_is - q_id)).
         let i_core = qim
@@ -419,28 +1012,88 @@ impl Psp103 {
             .add(dq)
             .scale(self.beta * self.phi_t * self.phi_t);
 
-        // Even vertical-field mobility reduction: 1 + theta_mu * phi_T * (q_bm + 0.5 * q_im).
-        let g_mob = qbm
-            .add(qim.scale(0.5))
-            .scale(self.theta_mu * self.phi_t)
-            .add_const(1.0);
+        // Published CMC PSP 103.6 mobility degradation:
+        //   E_eff0 = 1e-8 * (EPS_OX / (EPS_SI * TOX))
+        //   E_effm = E_eff0 * phi_t * (q_bm + etamu * q_im)
+        //   mu_term = (mue * E_effm)^themu  (or legacy theta_mu * phi_t * (q_bm + etamu * q_im))
+        //   cs_term = cs * (q_bm / (q_bm + q_im + 1e-30))^2
+        //   G_mob = (1 + mu_term + cs_term) / max_smooth(1 + xcor * V_mb+, 1e-6)
+        let q_eff_vert = qbm.add(qim.scale(self.etamu)).scale(self.phi_t);
+        let mu_term = if let Some(mue) = self.mue_override {
+            if mue > 0.0 {
+                let e_eff0 = 1.0e-8 * (EPS_OX / (EPS_SI * self.tox));
+                let e_effm = q_eff_vert.scale(e_eff0);
+                e_effm.scale(mue).powf(self.themu)
+            } else {
+                Dual3::constant(0.0)
+            }
+        } else if self.theta_mu > 0.0 {
+            q_eff_vert.scale(self.theta_mu)
+        } else {
+            Dual3::constant(0.0)
+        };
+        let cs_term = if self.cs > 0.0 {
+            let ratio = qbm.div(qbm.add(qim).add_const(1.0e-30));
+            ratio.mul(ratio).scale(self.cs)
+        } else {
+            Dual3::constant(0.0)
+        };
+        let g_mob_num = mu_term.add(cs_term).add_const(1.0);
+        let g_mob = if self.xcor > 0.0 {
+            let v_mb = vsb.add(vdb).scale(0.5);
+            let v_mb_pos = v_mb.smooth_pos(1.0e-4);
+            let denom_raw = v_mb_pos.scale(self.xcor).add_const(1.0);
+            let denom = denom_raw
+                .add_const(-1.0e-6)
+                .smooth_pos(1.0e-9)
+                .add_const(1.0e-6);
+            g_mob_num.div(denom)
+        } else {
+            g_mob_num
+        };
 
-        // Even C^infinity velocity saturation: 0.5 * (1 + sqrt(1 + 2 * (theta_sat * phi_T * dx)^2)).
-        let lat = dx.scale(self.theta_sat * self.phi_t);
-        let g_vsat = lat
-            .mul(lat)
-            .scale(2.0)
-            .add_const(1.0)
-            .sqrt()
-            .add_const(1.0)
-            .scale(0.5);
-
-        // Even C^infinity channel-length modulation: 1 + alp * ln(1 + vds_smooth / vp).
-        let g_clm = if self.alp > 0.0 {
-            vds_smooth
-                .scale(self.vp.recip())
+        // Even C^infinity velocity saturation coupled with 1 / G_mob:
+        //   thesat_eff = thesat * (1 + thesatb * V_sb) / (1 + thesatg * q_im)
+        //   lat = (thesat_eff * dpsi) / G_mob
+        //   G_vsat = 0.5 * (1 + sqrt(1 + 2 * lat^2))
+        let g_vsat = if self.theta_sat > 0.0 {
+            let thesat_b_fac = if self.thesatb != 0.0 {
+                vsb.scale(self.thesatb)
+                    .add_const(1.0 - 1.0e-6)
+                    .smooth_pos(1.0e-6)
+                    .add_const(1.0e-6)
+            } else {
+                Dual3::constant(1.0)
+            };
+            let thesat_g_den = if self.thesatg > 0.0 {
+                qim.scale(self.thesatg).add_const(1.0)
+            } else {
+                Dual3::constant(1.0)
+            };
+            let thesat_eff = thesat_b_fac.div(thesat_g_den).scale(self.theta_sat);
+            let lat = thesat_eff.mul(dpsi).div(g_mob);
+            lat.mul(lat)
+                .scale(2.0)
                 .add_const(1.0)
-                .ln()
+                .sqrt()
+                .add_const(1.0)
+                .scale(0.5)
+        } else {
+            Dual3::constant(1.0)
+        };
+
+        // Even C^infinity channel-length modulation driven by pinch-off excess v_pinch = V_ds - dpsi:
+        //   dv_clm = v_pinch^2 / (hypot(v_pinch, vp) + vp)
+        //   G_clm = 1 + alp * ln(1 + dv_clm / vp)
+        // At V_ds = 0, v_pinch = 0 and dv_clm = (0, [0,0,0]), so g_ds(0) is bit-for-bit independent of ALP.
+        let g_clm = if self.alp > 0.0 {
+            let v_pinch = vds.sub(dpsi);
+            let dv_clm = v_pinch
+                .mul(v_pinch)
+                .div(dual_hypot_const(v_pinch, self.vp).add_const(self.vp));
+            dv_clm
+                .scale(self.vp.recip())
+                .ln_1p()
                 .scale(self.alp)
                 .add_const(1.0)
         } else {
@@ -457,9 +1110,6 @@ impl Psp103 {
         //   Q_s = -C_ox phi_T * q_im * (1/2 + F_j/6 + F_j^2/6 - F_j^3/30)  -> 60% of Q_i in saturation, 50% at V_ds=0
         //   Q_g =  C_ox phi_T * (x_g - x_m + dx * F_j / 6)                 -> C_gs -> (2/3) C_ox in saturation
         let scale_q = self.cox_tot * self.phi_t;
-        let alpha_m = Dual3::constant(self.g_body)
-            .div(xm_pos.add_const(1.0).sqrt().scale(2.0))
-            .add_const(1.0);
         let fj = dq.div(qim.add(alpha_m).scale(2.0).add_const(1e-12));
         let fj2 = fj.mul(fj);
         let fj3 = fj2.mul(fj);
@@ -471,10 +1121,11 @@ impl Psp103 {
         let qd_int = qi_base.mul(even_part.sub(odd_part));
         let qs_int = qi_base.mul(even_part.add(odd_part));
 
-        // Overlap charges (strictly linear capacitances).
+        // Linear overlap + outer fringe capacitances (CGOV + CFR per side, CGBOV gate-bulk).
+        let c_gd_ext = self.cgov + self.cfr;
         let vgd = vgs.sub(vds);
-        let q_gso = vgs.scale(self.cgov);
-        let q_gdo = vgd.scale(self.cgov);
+        let q_gso = vgs.scale(c_gd_ext);
+        let q_gdo = vgd.scale(c_gd_ext);
         let q_gbo = vgb.scale(self.cgbov);
 
         let qg = qg_int.add(q_gso).add(q_gdo).add(q_gbo);
@@ -499,18 +1150,186 @@ impl Psp103 {
             dq_d: qd.d,
             dq_s: qs.d,
         };
+        let aux = Psp103Aux {
+            xs: xs.v,
+            xd: xd.v,
+            xns: xns.v,
+            xnd: xnd.v,
+            dxns_dv_scaled: -self.phi_t * xns.d[2],
+            dxnd_dv_scaled: self.phi_t * xnd.d[1],
+            qis: qis.v,
+            qid: qid.v,
+            qbm: qbm.v,
+            alpha_m: alpha_m.v,
+            g_mob: g_mob.v,
+            g_vsat: g_vsat.v,
+            g_clm: g_clm.v,
+            fj: fj.v,
+        };
+        (raw, charges, aux)
+    }
+
+    /// Core dual-number evaluation returning `(Psp103Raw, Psp103Charges)` with exact analytical
+    /// derivatives wrt `[V_gs, V_ds, V_bs]`.
+    pub(crate) fn evaluate_both(&self, v: [f64; 3]) -> (Psp103Raw, Psp103Charges) {
+        let (raw, charges, _) = self.evaluate_core(v);
         (raw, charges)
     }
 
     pub(crate) fn evaluate_raw(&self, v: [f64; 3]) -> Psp103Raw {
-        self.evaluate_both(v).0
+        self.evaluate_core(v).0
+    }
+
+    /// Evaluate Variant B Nyquist-preserving thermal noise `S_id,nyq`, McWhorter flicker noise
+    /// numerator `S_fl(1 Hz)`, and `|I_ds|` at `[V_gs, V_ds, V_bs]` and noise temperature `temperature`.
+    fn eval_noise_psd(
+        &self,
+        v: [f64; 3],
+        temperature: ThermodynamicTemperature,
+    ) -> (f64, f64, f64) {
+        let (raw, _, aux) = self.evaluate_core(v);
+        let t = temperature.into_base().max(0.0);
+        let id_abs = raw.id.abs();
+
+        // Variant B exact Nyquist-preserving channel thermal noise:
+        //   g_end(x, x_n) = (q_i * (dx/dx_n)|_{x_g} - (dq_i/dx_n)|_{x_g}) * (phi_t * dx_n/dV_eb)
+        //   q_eff,nyq = 0.5 * (g_s + g_d)
+        //   S_id,nyq = 4 k_B T * (beta * phi_t * q_eff,nyq * G_clm / (G_mob * G_vsat)) * (1 + F_j^2 / 3)
+        // At V_ds = 0: F_j = 0, g_s == g_d, and S_id,nyq == 4 k_B T g_ds(0) to < 1e-12 across all regions.
+        let g_end = |x_v: f64, xn_v: f64, dxn_dv_scaled: f64| -> f64 {
+            let (_, ds_dx, ds_dxn) = eval_field_s(x_v, xn_v);
+            let dx_dxn = -(self.g_body * ds_dxn) / (1.0 + self.g_body * ds_dx);
+            let x_d1 = Dual::<1> {
+                v: x_v,
+                d: [dx_dxn],
+            };
+            let xn_d1 = Dual::<1>::var(xn_v, 0);
+            let qi_d1 = inversion_charge_dual(x_d1, xn_d1, self.g_body);
+            ((qi_d1.v * dx_dxn - qi_d1.d[0]) * dxn_dv_scaled).max(0.0)
+        };
+        let g_s = g_end(aux.xs, aux.xns, aux.dxns_dv_scaled);
+        let g_d = g_end(aux.xd, aux.xnd, aux.dxnd_dv_scaled);
+        let q_eff_nyq = 0.5 * (g_s + g_d);
+        let mob_vsat = aux.g_mob * aux.g_vsat;
+        let white = if mob_vsat > 0.0 && mob_vsat.is_finite() {
+            (4.0 * K_B
+                * t
+                * (self.beta * self.phi_t * q_eff_nyq * aux.g_clm / mob_vsat)
+                * (1.0 + aux.fj * aux.fj / 3.0))
+                .max(0.0)
+        } else {
+            0.0
+        };
+
+        // Published CMC PSP 103.6 McWhorter flicker noise (at f = 1 Hz, scaled by G_clm / (G_mob * G_vsat)):
+        //   S_fl(1 Hz) = (q * phi_t^2 * beta * |I_ds| * G_clm) / (C_ox * G_mob * G_vsat * N*) *
+        //                int_{N_lo}^{N_hi} (NFA + NFB * N + NFC * N^2) / (N + N*) dN
+        let flicker_1hz = if (self.nfa > 0.0 || self.nfb > 0.0 || self.nfc > 0.0)
+            && id_abs > 0.0
+            && mob_vsat > 0.0
+            && mob_vsat.is_finite()
+        {
+            let c_ox = EPS_OX / self.tox;
+            let n0 = c_ox * self.phi_t / Q_E;
+            let n_star = (n0 * aux.alpha_m).max(1e-30);
+            let n_s = n0 * aux.qis.max(0.0);
+            let n_d = n0 * aux.qid.max(0.0);
+            let (n_hi, n_lo) = if n_s >= n_d { (n_s, n_d) } else { (n_d, n_s) };
+            let dn = n_hi - n_lo;
+            let bracket = if dn <= 0.0 {
+                0.0
+            } else if dn < 1.0e-3 * (n_lo + n_star) {
+                // 3-point Gauss-Legendre quadrature avoids subtraction cancellation for small dN/N*.
+                const X_GL: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+                const W_GL: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+                let mid = 0.5 * (n_hi + n_lo);
+                let half = 0.5 * dn;
+                let mut acc = 0.0;
+                for (&xi, &wi) in X_GL.iter().zip(&W_GL) {
+                    let n = mid + half * xi;
+                    acc += wi * (self.nfa + n * (self.nfb + n * self.nfc)) / (n + n_star);
+                }
+                (half * acc).max(0.0)
+            } else {
+                let n_m = 0.5 * (n_hi + n_lo);
+                let log_term = (dn / (n_lo + n_star)).ln_1p();
+                ((self.nfa - self.nfb * n_star + self.nfc * n_star * n_star) * log_term
+                    + (self.nfb + self.nfc * (n_m - n_star)) * dn)
+                    .max(0.0)
+            };
+            let prefactor = (Q_E * self.phi_t * self.phi_t * self.beta * id_abs * aux.g_clm)
+                / (c_ox * mob_vsat * n_star);
+            (prefactor * bracket).max(0.0)
+        } else {
+            0.0
+        };
+
+        (white, flicker_1hz, id_abs)
     }
 }
 
-/// Smooth `C^∞` positive part `0.5 * (x + sqrt(x^2 + eps^2))`.
+/// Overflow-safe `hypot(x, c) = sqrt(x^2 + c^2)` in `Dual3`.
 #[inline]
-fn smooth_pos(x: Dual3, eps: f64) -> Dual3 {
-    x.mul(x).add_const(eps * eps).sqrt().add(x).scale(0.5)
+fn dual_hypot_const(x: Dual3, c: f64) -> Dual3 {
+    let r = x.v.hypot(c);
+    let slope = if r == 0.0 { 0.0 } else { x.v / r };
+    Dual3 {
+        v: r,
+        d: x.d.map(|d| d * slope),
+    }
+}
+
+/// Evaluate exact depletion field `S_dep(t) = sqrt(exp(-t) + t - 1)` and its no-chain slope
+/// `alpha_term(t) = (1 - exp(-t)) / (2 * S_dep(t))` (approaching `1 / sqrt(2)` as `t -> 0+`)
+/// with an 11-term Taylor branch for `t < 0.05` so both value and derivatives are smooth to
+/// machine precision across flatband and across the `t = 0.05` transition.
+#[inline]
+fn depletion_field_and_slope(t: Dual3) -> (Dual3, Dual3) {
+    if t.v < 0.05 {
+        const INV_FACT_P: [f64; 11] = [
+            1.0 / 2.0,
+            1.0 / 6.0,
+            1.0 / 24.0,
+            1.0 / 120.0,
+            1.0 / 720.0,
+            1.0 / 5_040.0,
+            1.0 / 40_320.0,
+            1.0 / 362_880.0,
+            1.0 / 3_628_800.0,
+            1.0 / 39_916_800.0,
+            1.0 / 479_001_600.0,
+        ];
+        const INV_FACT_Q: [f64; 11] = [
+            1.0,
+            1.0 / 2.0,
+            1.0 / 6.0,
+            1.0 / 24.0,
+            1.0 / 120.0,
+            1.0 / 720.0,
+            1.0 / 5_040.0,
+            1.0 / 40_320.0,
+            1.0 / 362_880.0,
+            1.0 / 3_628_800.0,
+            1.0 / 39_916_800.0,
+        ];
+        let mut p = Dual3::constant(0.0);
+        let mut q = Dual3::constant(0.0);
+        for n in (0..INV_FACT_P.len()).rev() {
+            let sgn = if n % 2 == 0 { 1.0 } else { -1.0 };
+            p = p.mul(t).add_const(sgn * INV_FACT_P[n]);
+            q = q.mul(t).add_const(sgn * INV_FACT_Q[n]);
+        }
+        let sqrt_p = p.sqrt();
+        let s_dep = t.mul(sqrt_p);
+        let alpha_term = q.div(sqrt_p.scale(2.0));
+        (s_dep, alpha_term)
+    } else {
+        let neg_em1 = (-t).exp_m1();
+        let f_dep = neg_em1.add(t);
+        let s_dep = f_dep.sqrt();
+        let alpha_term = (-neg_em1).div(s_dep.scale(2.0));
+        (s_dep, alpha_term)
+    }
 }
 
 /// Evaluate signed normalized semiconductor field function `S(x, x_n)` and its partial derivatives
@@ -643,10 +1462,10 @@ fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
     };
     x = x.clamp(lo, hi);
 
-    for _ in 0..48 {
+    for _ in 0..64 {
         let (s, ds_dx, _) = eval_field_s(x, xnv);
         let h = x + g * s - xgv;
-        if h.abs() <= 1e-13 * (1.0 + xgv.abs()) {
+        if h.abs() <= 1e-14 * (1.0 + xgv.abs()) {
             break;
         }
         if h < 0.0 {
@@ -678,11 +1497,11 @@ fn solve_sp_dual(xg: Dual3, xn: Dual3, g: f64) -> Dual3 {
 }
 
 /// Globally `C^∞` rationalized normalized inversion charge `q_i(x, x_n) = G * F_inv / (S + S_dep)`
-/// with smooth positive-part regularization `x_eff = smooth_pos(x, 0.05)` so weak-inversion
+/// with smooth positive-part regularization `x_eff = x.smooth_pos(0.05)` so weak-inversion
 /// subthreshold current retains full 16-digit precision without `S - S_dep` cancellation and
 /// accumulation smoothly decays as `exp(x - x_n)` with zero branch discontinuities.
-fn inversion_charge_dual(x: Dual3, xn: Dual3, g: f64) -> Dual3 {
-    let x_eff = smooth_pos(x, 0.05);
+fn inversion_charge_dual<const K: usize>(x: Dual<K>, xn: Dual<K>, g: f64) -> Dual<K> {
+    let x_eff = x.smooth_pos(0.05);
     // Small-x_eff Taylor series prevents 1 - (1+t)e^{-t} and e^{-t}+t-1 cancellation in
     // accumulation while keeping value and derivatives smooth to machine precision across t = 0.05.
     let (one_minus_lin, f_dep) = if x_eff.v < 0.05 {
@@ -723,21 +1542,13 @@ fn inversion_charge_dual(x: Dual3, xn: Dual3, g: f64) -> Dual3 {
         let fd_v = t2 * p_fd;
         let dfd_dt = 2.0 * t * p_fd + t2 * dp_fd;
         (
-            Dual3 {
+            Dual {
                 v: oml_v,
-                d: [
-                    x_eff.d[0] * doml_dt,
-                    x_eff.d[1] * doml_dt,
-                    x_eff.d[2] * doml_dt,
-                ],
+                d: x_eff.d.map(|dx| dx * doml_dt),
             },
-            Dual3 {
+            Dual {
                 v: fd_v,
-                d: [
-                    x_eff.d[0] * dfd_dt,
-                    x_eff.d[1] * dfd_dt,
-                    x_eff.d[2] * dfd_dt,
-                ],
+                d: x_eff.d.map(|dx| dx * dfd_dt),
             },
         )
     } else {
@@ -751,21 +1562,13 @@ fn inversion_charge_dual(x: Dual3, xn: Dual3, g: f64) -> Dual3 {
         let fd_v = neg_em1 + t;
         let dfd_dt = -neg_em1;
         (
-            Dual3 {
+            Dual {
                 v: oml_v,
-                d: [
-                    x_eff.d[0] * doml_dt,
-                    x_eff.d[1] * doml_dt,
-                    x_eff.d[2] * doml_dt,
-                ],
+                d: x_eff.d.map(|dx| dx * doml_dt),
             },
-            Dual3 {
+            Dual {
                 v: fd_v,
-                d: [
-                    x_eff.d[0] * dfd_dt,
-                    x_eff.d[1] * dfd_dt,
-                    x_eff.d[2] * dfd_dt,
-                ],
+                d: x_eff.d.map(|dx| dx * dfd_dt),
             },
         )
     };
@@ -825,7 +1628,7 @@ fn fet_limit(new: f64, old: f64, vto: f64) -> f64 {
 }
 
 /// Drain (`0`), gate (`1`), bulk (`2`), source (`3`) pure-Rust [`CompactModel<4>`] implementation
-/// for CMC PSP 103.
+/// for CMC PSP 103.6.
 impl CompactModel<4> for Psp103 {
     const PATHS: &'static [[usize; 2]] = &[[0, 3], [2, 3], [2, 0]];
     const JUNCTIONS: &'static [[usize; 2]] = &[[2, 3], [2, 0]];
@@ -909,22 +1712,180 @@ impl CompactModel<4> for Psp103 {
         volts: &[f64; 4],
         temperature: ThermodynamicTemperature,
     ) -> Vec<CompactNoiseSource> {
-        let r = self.evaluate_raw([
-            volts[1] - volts[3],
-            volts[0] - volts[3],
-            volts[2] - volts[3],
-        ]);
-        let t = temperature.into_base().max(0.0);
-        // PSP channel thermal noise: 4 k_B T * (2/3) * max(|g_m|, 1.5 |g_ds|) smoothly reduces to
-        // exact Johnson-Nyquist 4 k_B T g_ds at V_ds = 0 and (8/3) k_B T g_m in saturation.
-        let g_noise = r.gm.abs().max(1.5 * r.gds.abs());
-        let white = (8.0 / 3.0) * K_B * t * g_noise;
+        let (white, _, id_abs) = self.eval_noise_psd(
+            [
+                volts[1] - volts[3],
+                volts[0] - volts[3],
+                volts[2] - volts[3],
+            ],
+            temperature,
+        );
         vec![CompactNoiseSource {
             label: "ch_th",
             terminals: [0, 3],
             white_psd_a2_per_hz: white,
-            flicker_current_a: r.id.abs(),
+            flicker_current_a: id_abs,
         }]
+    }
+}
+
+/// SPICE / OSDI caller pin-order `[D, G, S, B]` (`0=D, 1=G, 2=S, 3=B`) pure-Rust
+/// [`CompactModelPlugin`] implementation for CMC PSP 103.6.
+impl CompactModelPlugin for Psp103 {
+    fn model_name(&self) -> &'static str {
+        "psp103"
+    }
+
+    fn num_terminals(&self) -> usize {
+        4
+    }
+
+    fn lead_resistances(&self) -> Vec<(usize, &'static str, ElectricalImpedance)> {
+        let mut leads = Vec::new();
+        for (idx, tag, r) in [
+            (0, "drain", self.rd),
+            (1, "gate", self.rg),
+            (2, "source", self.rs),
+            (3, "bulk", self.rb),
+        ] {
+            if r > 0.0 {
+                leads.push((idx, tag, ElectricalImpedance::from_base(r)));
+            }
+        }
+        leads
+    }
+
+    fn paths(&self) -> &[[usize; 2]] {
+        &PSP103_PLUGIN_PATHS
+    }
+
+    fn junctions(&self) -> &[[usize; 2]] {
+        &PSP103_PLUGIN_JUNCTIONS
+    }
+
+    fn stores(&self) -> &[[usize; 2]] {
+        &PSP103_PLUGIN_STORES
+    }
+
+    fn load(&self, volts: &[f64]) -> Option<DynCompactLoad> {
+        let mut out = DynCompactLoad::zeros(4);
+        self.load_into(volts, &mut out)?;
+        Some(out)
+    }
+
+    fn load_into(&self, volts: &[f64], out: &mut DynCompactLoad) -> Option<()> {
+        if volts.len() != 4 {
+            return None;
+        }
+        let r = self.evaluate_raw([
+            volts[1] - volts[2],
+            volts[0] - volts[2],
+            volts[3] - volts[2],
+        ]);
+        out.reset(4);
+        out.currents[0] += r.id;
+        out.currents[2] -= r.id;
+        for ([p, m], g) in [([1, 2], r.gm), ([0, 2], r.gds), ([3, 2], r.gmb)] {
+            out.jacobian[p] += g;
+            out.jacobian[m] -= g;
+            out.jacobian[2 * 4 + p] -= g;
+            out.jacobian[2 * 4 + m] += g;
+        }
+        out.is_finite().then_some(())
+    }
+
+    fn stored(&self, volts: &[f64]) -> Option<DynCompactCharge> {
+        let mut out = DynCompactCharge::default();
+        self.stored_into(volts, &mut out)?;
+        Some(out)
+    }
+
+    fn stored_into(&self, volts: &[f64], out: &mut DynCompactCharge) -> Option<()> {
+        if volts.len() != 4 {
+            return None;
+        }
+        let (_, q) = self.evaluate_both([
+            volts[1] - volts[2],
+            volts[0] - volts[2],
+            volts[3] - volts[2],
+        ]);
+        let q_arr = [q.q_d, q.q_g, q.q_s];
+        let mut dq = [0.0_f64; 3 * 4];
+        for (row_idx, d) in [q.dq_d, q.dq_g, q.dq_s].into_iter().enumerate() {
+            let row = row_idx * 4;
+            // Controls are Vgs = V[1] - V[2], Vds = V[0] - V[2], Vbs = V[3] - V[2].
+            dq[row] = d[1];
+            dq[row + 1] = d[0];
+            dq[row + 2] = -(d[0] + d[1] + d[2]);
+            dq[row + 3] = d[2];
+        }
+        out.fill_from_terminal_charges(4, volts, &q_arr, &dq);
+        out.is_finite().then_some(())
+    }
+
+    fn start(&self) -> Vec<f64> {
+        vec![0.0; 4]
+    }
+
+    fn limit(&self, new: &[f64], old: &[f64], out: &mut [f64]) {
+        out.copy_from_slice(new);
+        if new.len() != 4 || old.len() != 4 || out.len() != 4 {
+            return;
+        }
+        let s = self.sign;
+        let vgs_new = s * (new[1] - new[2]);
+        let vgs_old = s * (old[1] - old[2]);
+        let vgs_lim = fet_limit(vgs_new, vgs_old, self.vth_est);
+        // Only overwrite `out` when limiting actually fired; avoids 1-ULP rounding when V_s != 0.
+        if vgs_lim != vgs_new {
+            out[1] = new[2] + s * vgs_lim;
+        }
+
+        let vds_new = s * (new[0] - new[2]);
+        let vds_old = s * (old[0] - old[2]);
+        let dvds = vds_new - vds_old;
+        if dvds.abs() > 5.0 {
+            let vds_lim = vds_old + dvds.signum() * 5.0;
+            out[0] = new[2] + s * vds_lim;
+        }
+    }
+
+    fn noise_sources(
+        &self,
+        volts: &[f64],
+        temperature: ThermodynamicTemperature,
+    ) -> Vec<PluginNoiseSource> {
+        if volts.len() != 4 {
+            return Vec::new();
+        }
+        let (white, flicker_1hz, id_abs) = self.eval_noise_psd(
+            [
+                volts[1] - volts[2],
+                volts[0] - volts[2],
+                volts[3] - volts[2],
+            ],
+            temperature,
+        );
+        vec![PluginNoiseSource {
+            label: "ch_th",
+            terminals: [0, 2],
+            white_psd_a2_per_hz: white,
+            flicker_current_a: id_abs,
+            flicker_psd_1hz: flicker_1hz,
+            flicker_exp: self.ef,
+        }]
+    }
+
+    fn dc_beta_term(&self, volts: &[f64]) -> Option<(usize, usize, f64, f64)> {
+        if volts.len() != 4 {
+            return None;
+        }
+        let r = self.evaluate_raw([
+            volts[1] - volts[2],
+            volts[0] - volts[2],
+            volts[3] - volts[2],
+        ]);
+        Some((0, 2, r.id, self.beta))
     }
 }
 
@@ -994,7 +1955,7 @@ mod tests {
 
     #[test]
     fn inversion_charge_dual_continuous_across_taylor_seam() {
-        // x_eff = smooth_pos(x, 0.05) equals 0.05 at x = 0.075 (since 0.5*(x+sqrt(x^2+0.0025))=0.05 => x=0.0375).
+        // x_eff = x.smooth_pos(0.05) equals 0.05 at x = 0.0375 (since 0.5*(x+sqrt(x^2+0.0025))=0.05).
         // Verify smooth value, 1st, and 2nd derivatives across both x_eff = 0.05 and x_eff = 1e-3.
         let g = 15.0;
         let xn = Dual3::constant(25.0);
@@ -1008,5 +1969,21 @@ mod tests {
                 "inversion_charge_dual jump at x={x_target}: rel_v={rel_v:.3e}, rel_d={rel_d:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn depletion_field_and_slope_continuous_across_seam_and_flatband() {
+        let eps = 1e-12;
+        let (s_lo, a_lo) = depletion_field_and_slope(Dual3::var(0.05 - eps, 0));
+        let (s_hi, a_hi) = depletion_field_and_slope(Dual3::var(0.05 + eps, 0));
+        // Extrapolated jump across the t = 0.05 seam must be at machine precision (< 1e-14).
+        let s_jump = ((s_hi.v - s_lo.v) - 2.0 * eps * s_hi.d[0]).abs();
+        let a_jump = ((a_hi.v - a_lo.v) - 2.0 * eps * a_hi.d[0]).abs();
+        assert!(s_jump < 1e-14, "s_dep seam jump={s_jump:.3e}");
+        assert!(a_jump < 1e-14, "alpha_term seam jump={a_jump:.3e}");
+        assert!((s_hi.d[0] - s_lo.d[0]).abs() < 1e-11);
+        assert!((a_hi.d[0] - a_lo.d[0]).abs() < 1e-11);
+        let (_, a0) = depletion_field_and_slope(Dual3::var(0.0, 0));
+        assert!((a0.v - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-15);
     }
 }

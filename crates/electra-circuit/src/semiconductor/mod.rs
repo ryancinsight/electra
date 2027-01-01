@@ -60,7 +60,7 @@ pub use nmos::{LongChannelNmos, NmosPoint};
 pub use npn::{Npn, NpnPoint};
 pub(crate) use power::Channel;
 pub use power::{PowerMosfet, PowerMosfetCharge, PowerMosfetPoint, PowerMosfetSpec};
-pub use psp103::{Psp103, Psp103Point, Psp103Spec};
+pub use psp103::{Psp103, Psp103Builder, Psp103CmcParams, Psp103Point, Psp103Spec};
 pub use recovery::{CurrentSlope, Recovery, TurnOff};
 pub use temperature::SaturationLaw;
 pub use vbic::{Vbic, VbicSpec};

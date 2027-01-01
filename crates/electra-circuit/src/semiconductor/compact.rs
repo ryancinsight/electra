@@ -659,6 +659,10 @@ impl<M: CompactModel<N> + Send + Sync, const N: usize> CompactModelPlugin for Co
             return;
         };
         let lim_in = self.model.limit(new_in, &old_in);
+        if lim_in == new_in {
+            out.copy_from_slice(new);
+            return;
+        }
         let ref_val = lim_in[self.caller_from_inner[N - 1]];
         for i in 0..N {
             out[self.inner_from_caller[i]] = lim_in[i] - ref_val;

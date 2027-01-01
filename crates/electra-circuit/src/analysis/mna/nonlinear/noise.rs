@@ -2,7 +2,7 @@
 use super::device::Model;
 use super::{MnaError, NonlinearError, SmallSignal, ac::position};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
-use crate::semiconductor::{CompactModel, ThermodynamicTemperature};
+use crate::semiconductor::ThermodynamicTemperature;
 use crate::{ElectricPotential, Element};
 use aequitas::systems::si::quantities::{AngularFrequency, CurrentNoisePsd, VoltageNoisePsd};
 use aequitas::systems::si::spectral::{
@@ -373,22 +373,6 @@ impl SmallSignal<'_, '_> {
                 add(at, "flicker", ends, 0., kf * id.powf(af));
             }
         }
-        for (m, at) in open
-            .psp103_mosfets
-            .iter()
-            .zip(closed.psp103_mosfets.iter().map(|m| m.at))
-        {
-            let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
-            for ns in m.model.noise_sources(&across, spec.temperature) {
-                let ends = [m.nodes[ns.terminals[0]], m.nodes[ns.terminals[1]]];
-                add(at, ns.label, ends, ns.white_psd_a2_per_hz, 0.);
-                if ns.flicker_current_a > 0.
-                    && let Some((kf, af)) = lookup_flicker(name(at))
-                {
-                    add(at, "flicker", ends, 0., kf * ns.flicker_current_a.powf(af));
-                }
-            }
-        }
         for (m, at) in open.power_mosfets.iter().zip(power()) {
             let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[2]]);
             let load = m.model.load(&across).ok_or(MnaError::Arithmetic)?;
@@ -399,6 +383,50 @@ impl SmallSignal<'_, '_> {
                 && let Some((kf, af)) = lookup_flicker(name(at))
             {
                 add(at, "flicker", ends, 0., kf * id.powf(af));
+            }
+        }
+        for (m, at) in open
+            .psp103_mosfets
+            .iter()
+            .zip(closed.psp103_mosfets.iter().map(|m| m.at))
+        {
+            let across = m.nodes.map(|n| open_volts[n] - open_volts[m.nodes[3]]);
+            for ns in m.model.plugin_noise_sources(&across, spec.temperature) {
+                let ends = [m.nodes[ns.terminals[0]], m.nodes[ns.terminals[1]]];
+                if ends[0] == ends[1] {
+                    continue;
+                }
+                if ns.white_psd_a2_per_hz > 0.0 {
+                    sources.push(NoiseSource {
+                        label: format!("{}:{}", name(at), ns.label),
+                        a: ends[0],
+                        b: ends[1],
+                        white: ns.white_psd_a2_per_hz,
+                        flicker_num: 0.0,
+                        flicker_exp: 1.0,
+                    });
+                }
+                if ns.flicker_psd_1hz > 0.0 {
+                    sources.push(NoiseSource {
+                        label: format!("{}:flicker", name(at)),
+                        a: ends[0],
+                        b: ends[1],
+                        white: 0.0,
+                        flicker_num: ns.flicker_psd_1hz,
+                        flicker_exp: ns.flicker_exp,
+                    });
+                } else if ns.flicker_current_a > 0.
+                    && let Some((kf, af)) = lookup_flicker(name(at))
+                {
+                    sources.push(NoiseSource {
+                        label: format!("{}:flicker", name(at)),
+                        a: ends[0],
+                        b: ends[1],
+                        white: 0.0,
+                        flicker_num: kf * ns.flicker_current_a.powf(af),
+                        flicker_exp: 1.0,
+                    });
+                }
             }
         }
         // 4b. Pluggable compact models (`CompactModelPlugin`).
