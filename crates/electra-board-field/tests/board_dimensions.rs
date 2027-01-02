@@ -181,7 +181,10 @@ fn amplitude_and_pdn_references() {
         Frequency::from_base(1e9),
         CopperWeight::from_oz_per_ft2(1.),
     );
-    close(rise.into_base(), 1.623_778_079_954_983_6e-10);
+    // 70-digit reference at w/h=0.3. With filling (1+1/√41)/2,
+    // αc = 0.1065543506794931/m, αd = 0.3055251240761254/m.
+    // The previous value assumed the whole field traversed dielectric.
+    close(rise.into_base(), 1.442_278_161_644_665e-10);
     let c = Capacitance::from_base(100e-9);
     let l = Inductance::from_base(0.5e-9);
     close(
@@ -206,4 +209,27 @@ fn typed_checks_compare_before_display() {
     let count = Bound::upper("vias", usize::MAX, usize::MAX - 1);
     assert!(!count.passes());
     assert_eq!(count.margin(), -1);
+}
+
+#[test]
+fn substrate_filling_survives_next_permittivity_above_vacuum() {
+    let loss = |er, delta| {
+        risetime_degradation(
+            mm(0.3),
+            mm(1.),
+            Dimensionless::from_base(er),
+            Dimensionless::from_base(delta),
+            Frequency::from_base(1e9),
+            CopperWeight::from_oz_per_ft2(1.),
+        )
+        .into_base()
+    };
+    // Effective permittivity is affine in er. Its derivative is the
+    // substrate filling fraction (1+1/sqrt(41))/2 for this geometry.
+    let er = 1.0_f64.next_up();
+    let fraction = (1. + 41_f64.sqrt().recip()) / 2.;
+    let expected = 0.35 * std::f64::consts::PI * 0.02 * fraction / 299_792_458.;
+    close(loss(er, 0.02) - loss(er, 0.), expected);
+    assert_eq!(loss(1., 0.02), loss(1., 0.));
+    close(loss(4.3, 0.), 3.729_402_273_782_259e-11);
 }

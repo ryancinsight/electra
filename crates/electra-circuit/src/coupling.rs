@@ -207,10 +207,20 @@ fn factors(group: &[usize], couplings: &[Coupling]) -> Vec<Vec<f64>> {
     matrix
 }
 
+/// Every pair is stored in ascending part order. When consecutive intervals
+/// are disjoint and ascending the matrix is already block diagonal, with
+/// two-by-two blocks in the required output order. Interleaved, overlapping
+/// and out-of-order cards still use the full connected-component analysis.
+fn ordered_pairs(couplings: &[Coupling]) -> bool {
+    couplings
+        .windows(2)
+        .all(|pair| pair[0].parts[1] < pair[1].parts[0])
+}
+
 /// First inductor of a group whose windings with these factors could give energy without end.
 pub(crate) fn active(couplings: &[Coupling]) -> Option<usize> {
     // The eigenvalues of a single pair are 1 ± k, both nonnegative by construction.
-    if couplings.len() <= 1 {
+    if ordered_pairs(couplings) {
         return None;
     }
     // Each isolated pair already has a checked Factor, even in a bank of
@@ -317,10 +327,15 @@ impl Circuit {
     /// The groups of coupled inductors, or the first inductor of a group in which some windings
     /// are perfectly coupled, so that fluxes do not fix the currents.
     pub(crate) fn coupled(&self) -> Result<Vec<Group>, usize> {
-        if let [pair] = self.couplings.as_slice() {
-            return self
-                .coupled_pair(pair.parts.to_vec(), pair.factor)
-                .map(|group| vec![group]);
+        if ordered_pairs(&self.couplings) {
+            // Collecting Result loses the exact lower size hint and reserves
+            // four groups even for a single transformer. Each pair here is
+            // exactly one group, including when the input is empty.
+            let mut groups = Vec::with_capacity(self.couplings.len());
+            for pair in &self.couplings {
+                groups.push(self.coupled_pair(pair.parts.to_vec(), pair.factor)?);
+            }
+            return Ok(groups);
         }
         let invert = |parts: Vec<usize>| {
             let factors = factors(&parts, &self.couplings);

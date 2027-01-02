@@ -11,7 +11,7 @@ use electra_ac::Complex64;
 use electra_circuit::nonlinear::{AcExcitation, NewtonOptions, NonlinearCircuit};
 use electra_circuit::receiver::{
     BlankingWindow, Decibel, GainBlankingStage, LinearDbTgc, LnaNoiseModel, PiecewiseLinearTgc,
-    TgcStage,
+    PowerLevel, TgcStage,
 };
 use electra_circuit::ultrasound::{
     Bipolar, DwellPattern, HvPulser, MultiLevel, OutputPath, OutputStage, TrSwitch, Unipolar,
@@ -71,7 +71,9 @@ fn kwavers_driver_five_level_and_reactive_parity() {
     assert_eq!(cmp[0].n_levels, 3);
     assert_eq!(cmp[1].n_levels, 5);
     assert_eq!(cmp[2].additional_rails, 1);
-    assert!(cmp[2].dynamic_loss.into_base() < cmp[1].dynamic_loss.into_base());
+    assert_eq!(cmp[1].cr_efficiency.into_base(), 0.85);
+    assert_eq!(cmp[2].cr_efficiency.into_base(), 0.70);
+    assert!(cmp[1].dynamic_loss.into_base() < cmp[2].dynamic_loss.into_base());
     assert!(cmp[1].dynamic_loss.into_base() < cmp[0].dynamic_loss.into_base());
 
     // Reactive tuning formulas match kwavers-driver/src/driver/reactive.rs
@@ -272,7 +274,7 @@ fn tr_switch_analytical_and_mna_stamp() {
 
     let nf = sw
         .noise_figure_db(ElectricalImpedance::from_base(50.0))
-        .as_db();
+        .in_unit::<Decibel>();
     let expected_nf = 10.0 * (1.0 + 12.0 / 50.0_f64).log10();
     assert!((nf - expected_nf).abs() < 1e-12);
     assert!(sw.is_adequate(VoltageRange::bipolar(ElectricPotential::from_base(80.0)).unwrap()));
@@ -282,7 +284,7 @@ fn tr_switch_analytical_and_mna_stamp() {
             Frequency::from_base(5e6),
             ElectricalImpedance::from_base(50.0)
         )
-        .as_db()
+        .in_unit::<Decibel>()
             > 40.0
     );
 
@@ -333,7 +335,9 @@ fn tgc_zero_copy_and_lna_noise_matching() {
     ];
 
     // Zero-copy GainBlankingStage::apply_into
-    let stage = GainBlankingStage::from_gain_db(20.0, blank.clone()).unwrap();
+    let stage =
+        GainBlankingStage::from_gain_db(PowerLevel::from_unit::<Decibel>(20.0), blank.clone())
+            .unwrap();
     let mut out = [Pressure::from_base(0.0); 4];
     let blanked = stage.apply_into(&times, &samples, &mut out).unwrap();
     assert_eq!(blanked, 2);
@@ -344,33 +348,54 @@ fn tgc_zero_copy_and_lna_noise_matching() {
     // Zero-copy TgcStage with LinearDbTgc: 0 dB at t=0, +0.5 dB/us -> +10 dB at 20 us, +30 dB at 60 us
     let curve = LinearDbTgc::new(
         Instant::new(Time::from_base(0.0)).unwrap(),
-        Decibel::new(0.0),
+        PowerLevel::from_unit::<Decibel>(0.0),
         0.5e6,
-        Decibel::new(0.0),
-        Decibel::new(60.0),
+        PowerLevel::from_unit::<Decibel>(0.0),
+        PowerLevel::from_unit::<Decibel>(60.0),
     )
     .unwrap();
     let tgc = TgcStage::new(curve, blank);
     let b2 = tgc.apply_into(&times, &samples, &mut out).unwrap();
     assert_eq!(b2, 2);
-    assert!((out[2].into_base() - Decibel::new(10.0).to_amplitude_ratio()).abs() < 1e-9);
-    assert!((out[3].into_base() - Decibel::new(30.0).to_amplitude_ratio()).abs() < 1e-9);
+    assert!(
+        (out[2].into_base()
+            - PowerLevel::from_unit::<Decibel>(10.0)
+                .linear_amplitude_ratio()
+                .into_base())
+        .abs()
+            < 1e-9
+    );
+    assert!(
+        (out[3].into_base()
+            - PowerLevel::from_unit::<Decibel>(30.0)
+                .linear_amplitude_ratio()
+                .into_base())
+        .abs()
+            < 1e-9
+    );
 
     // PiecewiseLinearTgc
     let pw = PiecewiseLinearTgc::new([
         (
             Instant::new(Time::from_base(0.0)).unwrap(),
-            Decibel::new(0.0),
+            PowerLevel::from_unit::<Decibel>(0.0),
         ),
         (
             Instant::new(Time::from_base(40e-6)).unwrap(),
-            Decibel::new(40.0),
+            PowerLevel::from_unit::<Decibel>(40.0),
         ),
     ])
     .unwrap();
     let tgc_pw = TgcStage::new(pw, Vec::new());
     tgc_pw.apply_into(&times, &samples, &mut out).unwrap();
-    assert!((out[2].into_base() - Decibel::new(20.0).to_amplitude_ratio()).abs() < 1e-9);
+    assert!(
+        (out[2].into_base()
+            - PowerLevel::from_unit::<Decibel>(20.0)
+                .linear_amplitude_ratio()
+                .into_base())
+        .abs()
+            < 1e-9
+    );
 
     // LNA noise model: F(Z_opt) == F_min
     let lna = LnaNoiseModel::new(
@@ -404,4 +429,66 @@ fn tgc_zero_copy_and_lna_noise_matching() {
     lna.stamp(&mut ckt, "LNA1", ["in", "out", "0"]).unwrap();
     let dc = ckt.operating_point(NewtonOptions::default()).unwrap();
     assert!((dc.voltage("out").unwrap().into_base() - 0.1).abs() < 5e-4);
+}
+
+#[test]
+fn pulser_programmed_slew_and_dead_time_are_physical_limits() {
+    use electra_circuit::ultrasound::VoltageSlewRate;
+    let v = ElectricPotential::from_base;
+    let r = ElectricalImpedance::from_base;
+    let t = Time::from_base;
+    let builder = HvPulser::<Bipolar>::builder()
+        .rails(VoltageRange::bipolar(v(50.0)).unwrap())
+        .output_stage(OutputStage::resistive(r(1.0)));
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(builder.slew_rate_v_per_s(bad).build().is_err());
+    }
+    let pulser = builder
+        .slew_rate(VoltageSlewRate::from_base(1e8))
+        .dead_time(t(100e-9))
+        .build()
+        .unwrap();
+    let estimate = |hz, swing| {
+        pulser.try_dissipation(
+            Frequency::from_base(hz),
+            Dimensionless::from_base(1.0),
+            Capacitance::from_base(1e-9),
+            v(swing),
+            r(0.0),
+            DwellPattern::Equal,
+        )
+    };
+    let d = estimate(1e6, 100.0).unwrap();
+    assert!(!d.edges_settle());
+    assert!((d.edge_time.into_base() - 495e-9).abs() < 1e-19);
+    assert!((d.step_time.into_base() - 150e-9).abs() < 1e-19);
+    assert!(estimate(220e3, 100.0).unwrap().edges_settle());
+    assert!(!estimate(4e6, 100.0).unwrap().edges_settle());
+    assert!(estimate(1e6, 101.0).is_err());
+    assert!(estimate(0.0, 100.0).is_err());
+    let mut ckt = NonlinearCircuit::new(parse("Rload out 0 1000\n.tran 10n 3u\n").unwrap());
+    let stamp = |ckt: &mut NonlinearCircuit<'_>, dwell| {
+        pulser.stamp_multilevel_cycle(
+            ckt,
+            "ptest",
+            ["out", "0"],
+            v(-50.0),
+            v(100.0),
+            t(dwell),
+            t(1e-9),
+        )
+    };
+    assert!(stamp(&mut ckt, 250e-9).is_err());
+    let node = stamp(&mut ckt, 1e-6).unwrap();
+    let run = ckt.transient(NewtonOptions::default()).unwrap();
+    let mut saw_ramp = false;
+    for (idx, sample) in run.samples.iter().enumerate() {
+        let time = sample.time.into_base();
+        if time > 1e-6 && time < 1.6e-6 {
+            let expected = -50.0 + (time - 1.1e-6).max(0.0) * 1e8;
+            assert!((sample_v(&run, idx, &node) - expected).abs() < 1e-6);
+            saw_ramp |= time > 1.1e-6;
+        }
+    }
+    assert!(saw_ramp);
 }

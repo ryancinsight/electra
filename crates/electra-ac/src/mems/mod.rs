@@ -40,3 +40,34 @@ pub use rf_mems::{
     AcousticResonator, AcousticResonatorKind, LadderAcousticFilter, RfMemsError, RfMemsSwitch,
     RfMemsSwitchKind, TunableMemsCapacitor,
 };
+
+use crate::{
+    Capacitance, Dimensionless, ElectricPotential, Frequency, Length, Permittivity, Power,
+};
+use aequitas::systems::si::quantities::Area;
+
+/// Clamped, parallel-plate capacitance for absolute permittivity and the
+/// effective electrode overlap. Assumes a uniform field and positive spacing.
+#[inline]
+#[must_use]
+pub fn parallel_plate_capacitance(
+    permittivity: Permittivity,
+    area: Area,
+    spacing: Length,
+) -> Capacitance {
+    permittivity * area / spacing
+}
+
+/// Cycle-averaged dielectric heating of a sinusoidally driven capacitor.
+/// The voltage is zero-to-peak. Using peak-to-peak or RMS here would
+/// multiply the power by four or one half respectively.
+#[inline]
+#[must_use]
+pub fn dielectric_loss_power(
+    frequency: Frequency,
+    capacitance: Capacitance,
+    peak_voltage: ElectricPotential,
+    loss_tangent: Dimensionless,
+) -> Power {
+    (frequency * std::f64::consts::PI) * capacitance * peak_voltage * peak_voltage * loss_tangent
+}

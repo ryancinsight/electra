@@ -54,6 +54,9 @@ OPTIONAL_CHECK_PATTERNS: dict[str, tuple[str, ...]] = {
         "crates/electra-va/**",
         "crates/electra-va-circuit/**",
         "scripts/qualify-transients.py",
+        "scripts/qualify-frontend.py",
+        "scripts/frontend-probe.rs",
+        "scripts/matching-reference.py",
         "scripts/qualify-va.py",
         "scripts/va-probe.rs",
         "scripts/transient-probe.rs",
@@ -62,6 +65,7 @@ OPTIONAL_CHECK_PATTERNS: dict[str, tuple[str, ...]] = {
         "Cargo.lock",
     ),
     "board-replay": (
+        "crates/electra-board-field/**",
         "crates/electra-board/**",
         "crates/electra-schematic/**",
         "integrations/kicad-board/**",

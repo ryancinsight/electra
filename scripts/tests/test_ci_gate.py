@@ -214,6 +214,10 @@ class ScopeAndVerdictScenariosTests(unittest.TestCase):
                 {"packages", "ac-tree-qualification", "tyche-replay"},
             ),
             (
+                ["crates/electra-board-field/tests/board_dimensions.rs"],
+                {"packages", "native-schematic", "board-replay"},
+            ),
+            (
                 ["crates/electra-board/src/lib.rs"],
                 {"packages", "native-schematic", "board-replay"},
             ),

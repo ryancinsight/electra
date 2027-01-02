@@ -1,6 +1,6 @@
 //! Stackup-aware IR drop coupling copper zones (planes) with routed tracks and exact-annulus vias.
 //!
-//! The legacy [`super::ir_drop`] models tracks and vias only, assumes a fixed 0.2 mm dielectric
+//! The legacy [`super::ir_drop()`] models tracks and vias only, assumes a fixed 0.2 mm dielectric
 //! pitch per layer hop and approximates the via barrel area as `π d t_w`. This solver adds the
 //! board's copper zones as finite-volume sheet meshes, uses the real dielectric thickness between
 //! copper layers for via barrels, and uses the exact barrel annulus `π t_w (d + t_w)`.
@@ -14,9 +14,8 @@ use electra_board::geom::{GridSpec, Point, point_in_polygon};
 
 use crate::ampacity::{CopperWeight, copper_thickness, track_resistance};
 
-/// TODO(aequitas#325): replace with the aequitas `SheetResistance` (Ω/sq) quantity. Sheet
-/// resistance has the dimension of resistance, so it is carried as an impedance for now.
-pub type SheetResistance = aequitas::systems::si::quantities::ElectricalImpedance;
+/// Sheet resistance (Ω/sq), re-exported from `aequitas`.
+pub use aequitas::systems::si::quantities::SheetResistance;
 
 /// Copper stack of the board: finished copper thickness per layer and dielectric thickness
 /// between consecutive copper layers.

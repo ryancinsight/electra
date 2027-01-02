@@ -21,13 +21,12 @@ use crate::{
     Complex64, Decibel, Dimensionless, ElectricalImpedance, Frequency, Length, PortImpedance,
     PowerLevel, Time, pdn::BankError,
 };
-use aequitas::systems::si::quantities::{AcousticImpedance, Velocity};
+use aequitas::systems::si::quantities::{
+    AcousticImpedance, ElectricPotentialPerPressure, PressurePerElectricPotential, Velocity,
+};
+pub use aequitas::systems::si::units::{Megarayl, Rayl};
 use std::f64::consts::{LN_10, TAU};
 use std::fmt::{self, Write as _};
-
-// TODO(aequitas#324): replace raw Pa·s/m Rayl conversions and internal piezoelectric
-// transmitting constant h (V/m) with typed aequitas Rayl/Megarayl and piezo
-// constitutive constants once ryancinsight/aequitas#326 is published.
 
 /// Conversion factor from dB to Nepers: `ln(10) / 20`.
 const DB_TO_NP: f64 = LN_10 / 20.0;
@@ -408,29 +407,40 @@ pub struct StackPoint {
     /// Electrical input impedance `Z_in(ω)` at the transducer electrodes.
     pub impedance: PortImpedance,
     /// Effective complex specific acoustic impedance seen at the piezo front face (Pa·s/m).
-    pub front_load: Complex64,
+    pub front_load: AcousticImpedance<Complex64>,
     /// Effective complex specific acoustic impedance seen at the piezo back face (Pa·s/m).
-    pub back_load: Complex64,
+    pub back_load: AcousticImpedance<Complex64>,
     /// Voltage-driven transmit transfer function `H_TX(ω) = P_front / V_in` (Pa/V).
-    pub tx_pressure_per_volt: Complex64,
+    ///
+    /// ```compile_fail
+    /// use electra_ac::piezo::StackPoint;
+    /// fn reversed(point: &mut StackPoint) {
+    ///     point.tx_pressure_per_volt = point.rx_volt_per_pressure_oc;
+    /// }
+    /// ```
+    pub tx_pressure_per_volt: PressurePerElectricPotential<Complex64>,
     /// Open-circuit receive sensitivity `H_RX,oc(ω) = V_oc / P_inc` (V/Pa) for an incident
     /// plane wave in the front medium.
-    pub rx_volt_per_pressure_oc: Complex64,
+    pub rx_volt_per_pressure_oc: ElectricPotentialPerPressure<Complex64>,
 }
 
 impl StackPoint {
     /// Generator-driven transmit transfer function `P_front / V_s` (Pa/V) behind a Thévenin
     /// source impedance `source_impedance` (Ω).
     #[must_use]
-    pub fn tx_from_source(&self, source_impedance: Complex64) -> Complex64 {
+    pub fn tx_from_source(
+        &self,
+        source_impedance: ElectricalImpedance<Complex64>,
+    ) -> PressurePerElectricPotential<Complex64> {
+        let source_impedance = source_impedance.into_base();
         match self.impedance {
             PortImpedance::Finite(z) => {
                 let zin = z.into_base();
                 let denom = zin + source_impedance;
                 if denom == Complex64::new(0.0, 0.0) {
-                    Complex64::new(0.0, 0.0)
+                    PressurePerElectricPotential::from_base(Complex64::new(0.0, 0.0))
                 } else {
-                    self.tx_pressure_per_volt * (zin / denom)
+                    self.tx_pressure_per_volt * Dimensionless::from_base(zin / denom)
                 }
             }
             PortImpedance::Open => self.tx_pressure_per_volt,
@@ -440,25 +450,35 @@ impl StackPoint {
     /// Loaded receive transfer function `V_out / P_inc` (V/Pa) across electrical receiver
     /// load `load_impedance` (Ω).
     #[must_use]
-    pub fn rx_loaded(&self, load_impedance: Complex64) -> Complex64 {
+    pub fn rx_loaded(
+        &self,
+        load_impedance: ElectricalImpedance<Complex64>,
+    ) -> ElectricPotentialPerPressure<Complex64> {
+        let load_impedance = load_impedance.into_base();
         match self.impedance {
             PortImpedance::Finite(z) => {
                 let zin = z.into_base();
                 let denom = zin + load_impedance;
                 if denom == Complex64::new(0.0, 0.0) {
-                    Complex64::new(0.0, 0.0)
+                    ElectricPotentialPerPressure::from_base(Complex64::new(0.0, 0.0))
                 } else {
-                    self.rx_volt_per_pressure_oc * (load_impedance / denom)
+                    self.rx_volt_per_pressure_oc * Dimensionless::from_base(load_impedance / denom)
                 }
             }
-            PortImpedance::Open => Complex64::new(0.0, 0.0),
+            PortImpedance::Open => {
+                ElectricPotentialPerPressure::from_base(Complex64::new(0.0, 0.0))
+            }
         }
     }
 
     /// Two-way pulse-echo voltage transfer function `H_PE(ω) = V_rx / V_s` (dimensionless)
     /// for an ideal specular plane reflector in the front medium.
     #[must_use]
-    pub fn pulse_echo(&self, source_impedance: Complex64, load_impedance: Complex64) -> Complex64 {
+    pub fn pulse_echo(
+        &self,
+        source_impedance: ElectricalImpedance<Complex64>,
+        load_impedance: ElectricalImpedance<Complex64>,
+    ) -> Dimensionless<Complex64> {
         self.tx_from_source(source_impedance) * self.rx_loaded(load_impedance)
     }
 
@@ -467,8 +487,8 @@ impl StackPoint {
     /// has 0 dB insertion loss.
     #[must_use]
     pub fn insertion_loss(&self, reference: ElectricalImpedance) -> PowerLevel {
-        let r0 = Complex64::new(reference.into_base(), 0.0);
-        let gain = 2.0 * self.pulse_echo(r0, r0).norm();
+        let r0 = ElectricalImpedance::from_base(Complex64::new(reference.into_base(), 0.0));
+        let gain = 2.0 * self.pulse_echo(r0, r0).into_base().norm();
         if gain > 0.0 && gain.is_finite() {
             PowerLevel::from_unit::<Decibel>(-20.0 * gain.log10())
         } else {
@@ -613,7 +633,7 @@ impl<'a> AcousticStackView<'a> {
     pub fn front_load_and_transfer(
         &self,
         frequency: Frequency,
-    ) -> Result<(Complex64, Complex64), StackError> {
+    ) -> Result<(AcousticImpedance<Complex64>, Dimensionless<Complex64>), StackError> {
         check_frequency(frequency)?;
         let mut z_load = Complex64::new(self.faces.front.into_base(), 0.0);
         let mut transfer = Complex64::new(1.0, 0.0);
@@ -622,18 +642,24 @@ impl<'a> AcousticStackView<'a> {
             z_load = z_in;
             transfer *= p_ratio;
         }
-        Ok((z_load, transfer))
+        Ok((
+            AcousticImpedance::from_base(z_load),
+            Dimensionless::from_base(transfer),
+        ))
     }
 
     /// Compute the effective complex specific acoustic load seen at the piezo back face.
-    pub fn back_load(&self, frequency: Frequency) -> Result<Complex64, StackError> {
+    pub fn back_load(
+        &self,
+        frequency: Frequency,
+    ) -> Result<AcousticImpedance<Complex64>, StackError> {
         check_frequency(frequency)?;
         let mut z_load = Complex64::new(self.faces.back.into_base(), 0.0);
         for layer in self.back_layers.iter().rev() {
             let (z_in, _) = layer.transform_load(frequency, z_load);
             z_load = z_in;
         }
-        Ok(z_load)
+        Ok(AcousticImpedance::from_base(z_load))
     }
 
     /// Evaluate electrical input impedance, effective loads, and TX/RX transfer functions
@@ -648,8 +674,12 @@ impl<'a> AcousticStackView<'a> {
                 impedance: PortImpedance::Open,
                 front_load,
                 back_load,
-                tx_pressure_per_volt: Complex64::new(0.0, 0.0),
-                rx_volt_per_pressure_oc: Complex64::new(0.0, 0.0),
+                tx_pressure_per_volt: PressurePerElectricPotential::from_base(Complex64::new(
+                    0.0, 0.0,
+                )),
+                rx_volt_per_pressure_oc: ElectricPotentialPerPressure::from_base(Complex64::new(
+                    0.0, 0.0,
+                )),
             });
         }
 
@@ -674,8 +704,8 @@ impl<'a> AcousticStackView<'a> {
         let cos_h = Complex64::new(cos_re, -sin_re * th);
 
         let own = real(self.plate.acoustic_impedance().into_base()) * root;
-        let z1 = front_load / own;
-        let z2 = back_load / own;
+        let z1 = front_load.into_base() / own;
+        let z2 = back_load.into_base() / own;
         let k2 = real(spec.coupling.into_base().powi(2)) / slope;
 
         let up = j * (z1 + z2) * cos_h - sin_h * 2.0;
@@ -705,7 +735,7 @@ impl<'a> AcousticStackView<'a> {
         let area = spec.area.into_base();
         let p1_over_i =
             (h / real(area * omega)) * (z1 * sin_h * 2.0 * (z2 * cos_h + j * sin_h)) / down;
-        let p_med_over_i = p1_over_i * front_transfer;
+        let p_med_over_i = p1_over_i * front_transfer.into_base();
         let tx_pressure_per_volt = p_med_over_i / z_in;
 
         // Exact reciprocity for an incident plane wave in front medium Z_f:
@@ -730,8 +760,10 @@ impl<'a> AcousticStackView<'a> {
             impedance: PortImpedance::Finite(ElectricalImpedance::from_base(z_in)),
             front_load,
             back_load,
-            tx_pressure_per_volt,
-            rx_volt_per_pressure_oc,
+            tx_pressure_per_volt: PressurePerElectricPotential::from_base(tx_pressure_per_volt),
+            rx_volt_per_pressure_oc: ElectricPotentialPerPressure::from_base(
+                rx_volt_per_pressure_oc,
+            ),
         })
     }
 
@@ -746,9 +778,9 @@ impl<'a> AcousticStackView<'a> {
         &self,
         start: Frequency,
         stop: Frequency,
-        source_impedance: Complex64,
-        load_impedance: Complex64,
-        out: &mut [(Frequency, Complex64)],
+        source_impedance: ElectricalImpedance<Complex64>,
+        load_impedance: ElectricalImpedance<Complex64>,
+        out: &mut [(Frequency, Dimensionless<Complex64>)],
     ) -> Result<usize, StackError> {
         let f0 = start.into_base();
         let f1 = stop.into_base();
@@ -785,14 +817,20 @@ impl<'a> AcousticStackView<'a> {
             return Err(StackError::InvalidSweep);
         }
 
-        let r0_c = Complex64::new(r0, 0.0);
-        let mut sweep = vec![(Frequency::from_base(0.0), Complex64::new(0.0, 0.0)); steps];
+        let r0_c = ElectricalImpedance::from_base(Complex64::new(r0, 0.0));
+        let mut sweep = vec![
+            (
+                Frequency::from_base(0.0),
+                Dimensionless::from_base(Complex64::new(0.0, 0.0))
+            );
+            steps
+        ];
         self.pulse_echo_sweep(start, stop, r0_c, r0_c, &mut sweep)?;
 
         let mut peak_idx = 0usize;
         let mut peak_mag = 0.0_f64;
         for (i, &(_, h)) in sweep.iter().enumerate() {
-            let m = h.norm();
+            let m = h.into_base().norm();
             if m > peak_mag {
                 peak_mag = m;
                 peak_idx = i;
@@ -808,8 +846,8 @@ impl<'a> AcousticStackView<'a> {
         let thresh = peak_mag * 10.0_f64.powf(-6.0 / 20.0);
         let mut lower_6db = sweep[0].0.into_base();
         for i in (0..peak_idx).rev() {
-            let m_lo = sweep[i].1.norm();
-            let m_hi = sweep[i + 1].1.norm();
+            let m_lo = sweep[i].1.into_base().norm();
+            let m_hi = sweep[i + 1].1.into_base().norm();
             if m_lo <= thresh && m_hi >= thresh {
                 let frac = if (m_hi - m_lo).abs() > 0.0 {
                     (thresh - m_lo) / (m_hi - m_lo)
@@ -823,8 +861,8 @@ impl<'a> AcousticStackView<'a> {
         }
         let mut upper_6db = sweep[steps - 1].0.into_base();
         for i in peak_idx..(steps - 1) {
-            let m_lo = sweep[i].1.norm();
-            let m_hi = sweep[i + 1].1.norm();
+            let m_lo = sweep[i].1.into_base().norm();
+            let m_hi = sweep[i + 1].1.into_base().norm();
             if m_lo >= thresh && m_hi <= thresh {
                 let frac = if (m_lo - m_hi).abs() > 0.0 {
                     (m_lo - thresh) / (m_lo - m_hi)
@@ -1000,12 +1038,15 @@ impl<const FRONT: usize, const BACK: usize> AcousticStack<FRONT, BACK> {
     pub fn front_load_and_transfer(
         &self,
         frequency: Frequency,
-    ) -> Result<(Complex64, Complex64), StackError> {
+    ) -> Result<(AcousticImpedance<Complex64>, Dimensionless<Complex64>), StackError> {
         self.as_view().front_load_and_transfer(frequency)
     }
 
     /// Effective complex specific acoustic load at the piezo back face.
-    pub fn back_load(&self, frequency: Frequency) -> Result<Complex64, StackError> {
+    pub fn back_load(
+        &self,
+        frequency: Frequency,
+    ) -> Result<AcousticImpedance<Complex64>, StackError> {
         self.as_view().back_load(frequency)
     }
 
@@ -1025,9 +1066,9 @@ impl<const FRONT: usize, const BACK: usize> AcousticStack<FRONT, BACK> {
         &self,
         start: Frequency,
         stop: Frequency,
-        source_impedance: Complex64,
-        load_impedance: Complex64,
-        out: &mut [(Frequency, Complex64)],
+        source_impedance: ElectricalImpedance<Complex64>,
+        load_impedance: ElectricalImpedance<Complex64>,
+        out: &mut [(Frequency, Dimensionless<Complex64>)],
     ) -> Result<usize, StackError> {
         self.as_view()
             .pulse_echo_sweep(start, stop, source_impedance, load_impedance, out)
@@ -1070,7 +1111,7 @@ fn check_frequency(frequency: Frequency) -> Result<f64, StackError> {
 /// Estimate the -20 dB envelope ringdown duration of the two-way pulse-echo impulse
 /// response from a uniform frequency sweep via direct analytic-signal synthesis.
 fn estimate_ringdown_20db(
-    sweep: &[(Frequency, Complex64)],
+    sweep: &[(Frequency, Dimensionless<Complex64>)],
     peak_frequency: Frequency,
 ) -> Option<Time> {
     if sweep.len() < 8 {
@@ -1095,7 +1136,7 @@ fn estimate_ringdown_20db(
         for &(f, h) in sweep {
             let phase = TAU * f.into_base() * t;
             let (s, c) = phase.sin_cos();
-            sum += h * Complex64::new(c, s);
+            sum += h.into_base() * Complex64::new(c, s);
         }
         let mag = sum.norm();
         *slot = mag;

@@ -269,3 +269,57 @@ fn second_match_checks_its_own_gain_even_when_the_first_is_valid() {
         );
     }
 }
+
+#[test]
+fn flat_windings_preserve_forward_references_case_and_scope() {
+    let flat = "* four coils\n.param scale=2\nKp\tLs lp {1V / 2V}\nKs lY LX -0.75\n\
+                Lp a 0 1u\nLS b 0 4u\nLx c 0 9u\nLy d 0 16u\n\
+                V1 src 0 AC 1\nR1 src a 5 SCALE = {scale}\nR2 b 0 10\nR3 c 0 10\nR4 d 0 10\n\
+                .ac lin 3 180k 1meg\n.end";
+    let scoped = "* four coils\n.subckt windings a b c d\nKp ls LP 0.5\nKs LY Lx -0.75\n\
+                  Lp a 0 1u\nLs b 0 4u\nLx c 0 9u\nLy d 0 16u\n.ends\n\
+                  X1 a b c d windings\nV1 src 0 AC 1\nR1 src a 10\nR2 b 0 10\nR3 c 0 10\nR4 d 0 10\n\
+                  .ac lin 3 180k 1meg\n.end";
+    let output = |source| {
+        parse_nonlinear(source)
+            .unwrap()
+            .ac_sweep(NewtonOptions::default())
+            .unwrap()
+            .into_iter()
+            .map(|point| {
+                point
+                    .volts
+                    .into_iter()
+                    .find(|(name, _)| &**name == "b")
+                    .unwrap()
+                    .1
+                    .into_base()
+            })
+            .collect::<Vec<_>>()
+    };
+    let actual = output(flat);
+    assert_eq!(actual.len(), 3);
+    for (v, reference) in actual.into_iter().zip(output(scoped)) {
+        assert!(reference.norm() > 0.001 && (v - reference).norm() < 1e-12);
+    }
+    for (from, to, message) in [
+        ("Ls lp", "Lx", "expected Kname"),
+        ("Ls lp", "Lmissing lp", "no inductor Lmissing"),
+        ("Ls lp", "Ls ls", "cannot couple to itself"),
+        ("Ks lY LX", "Ks Lp Ls", "already coupled"),
+        ("Ks lY LX", "kp lY LX", "duplicate element name"),
+    ] {
+        let err = parse_nonlinear(&flat.replace(from, to))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(message), "{err}");
+    }
+}
+
+#[test]
+fn overlapping_pairs_still_require_group_passivity() {
+    let source = "* pair overlap\nL1 a 0 1u\nL2 b 0 1u\nL3 c 0 1u\nK1 L2 L1 0.9\nK2 L3 L2 0.9\n";
+    assert!(parse_nonlinear(source).is_err());
+    parse_nonlinear(&source.replace("0.9", "0.6")).unwrap();
+}

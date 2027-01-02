@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ryancinsight/electra
-          ref: 6db578185ec73a3dc596982a49e19008af144c03
+          ref: 96313ddf8a5c605616e94f08bb21a8495f27e76c
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
@@ -23,17 +23,17 @@ jobs:
       - name: Verify source, vcs, checksum and release tag
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "6db578185ec73a3dc596982a49e19008af144c03"
+          test "$(git rev-parse HEAD)" = "96313ddf8a5c605616e94f08bb21a8495f27e76c"
           python3 - <<'PY'
           import hashlib, io, json, subprocess, tarfile, time, tomllib
           from pathlib import Path
           def read(url):
               return subprocess.check_output(['curl','-fsSL','--retry','4',url])
-          for item in 'electra-ac:0.16.0 electra-board:0.13.2 electra-board-field:0.18.0 electra-circuit:0.20.0 electra-review:0.5.0'.split():
+          for item in 'electra-board-field:0.18.1'.split():
               name, version = item.split(':')
               tag = f'{name}-v{version}'
               ref = subprocess.check_output(['git','ls-remote','https://github.com/ryancinsight/electra.git','refs/tags/'+tag],text=True)
-              assert ref.split()[0] == '6db578185ec73a3dc596982a49e19008af144c03', ref
+              assert ref.split()[0] == '96313ddf8a5c605616e94f08bb21a8495f27e76c', ref
               index = f'https://index.crates.io/{name[:2]}/{name[2:4]}/{name}'
               for i in range(15):
                   match=[r for r in map(json.loads,read(index).decode().splitlines()) if r['vers']==version]
@@ -45,7 +45,7 @@ jobs:
               assert digest==match[0]['cksum']
               tar=tarfile.open(fileobj=io.BytesIO(data))
               vcs=json.load(tar.extractfile(f'{name}-{version}/.cargo_vcs_info.json'))
-              assert vcs['git']['sha1']=='6db578185ec73a3dc596982a49e19008af144c03' and not vcs['git'].get('dirty')
+              assert vcs['git']['sha1']=='96313ddf8a5c605616e94f08bb21a8495f27e76c' and not vcs['git'].get('dirty')
               assert vcs['path_in_vcs']=='crates/'+name
               root=Path(vcs['path_in_vcs'])
               manifest=tomllib.loads((root/'Cargo.toml').read_text())
@@ -80,7 +80,7 @@ jobs:
           cp crates/electra-board/src/audit/fault_report.rs "$work/src/audit/"
           cp crates/electra-board/tests/{kicad_pcb,kicad_import_export,audit_verify}.rs "$work/tests/"
           cp crates/electra-review/tests/{board_review,switching_timing_review,switching_review}.rs "$work/tests/"
-          cp crates/electra-board-field/tests/driver_physics_migration.rs "$work/tests/"
+          cp crates/electra-board-field/tests/{board_dimensions,driver_physics_migration}.rs "$work/tests/"
           cd "$work"
           cat >Cargo.toml <<'TOML'
           [package]
@@ -91,7 +91,7 @@ jobs:
           electra-circuit = "=0.20.0"
           electra-board = "=0.13.2"
           electra-review = "=0.5.0"
-          electra-board-field = "=0.18.0"
+          electra-board-field = "=0.18.1"
           electra-ac = "=0.16.0"
           electra-schematic = "=0.9.24"
           aequitas = { version = "=0.14.4", default-features = false }
@@ -260,3 +260,10 @@ jobs:
           }
           RS
           cargo run --release --locked --bin allocprobe
+          mkdir -p "$RUNNER_TEMP/floor/src"
+          cd "$RUNNER_TEMP/floor"
+          printf '%s\n' '[package]' 'name="floor"' 'version="0.0.0"' 'edition="2024"' '[dependencies]' 'electra-board="=0.13.1"' 'electra-board-field="=0.18.1"' >Cargo.toml
+          touch src/lib.rs
+          if cargo generate-lockfile >floor.log 2>&1; then exit 1; fi
+          cat floor.log
+          grep 'failed to select a version for .*electra-board' floor.log

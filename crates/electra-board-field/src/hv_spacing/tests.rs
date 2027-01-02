@@ -214,7 +214,15 @@ fn slot_aware_creepage_exceeds_air_clearance() {
 
 #[test]
 fn stand_in_units() {
-    assert!((Mil::of(Mil::length(10.0)) - 10.0).abs() < 1e-12);
-    assert!((Mil::length(1.0).in_unit::<Millimeter>() - 0.0254).abs() < 1e-15);
-    assert!((VoltPerMillimeter::of(VoltPerMillimeter::field(3.0)) - 3.0).abs() < 1e-12);
+    assert!((Length::from_unit::<Mil>(10.0_f64).in_unit::<Mil>() - 10.0).abs() < 1e-12);
+    assert!((Length::from_unit::<Mil>(1.0_f64).in_unit::<Millimeter>() - 0.0254).abs() < 1e-15);
+    assert!(
+        (aequitas::systems::si::quantities::ElectricFieldStrength::from_unit::<VoltPerMillimeter>(
+            3.0_f64
+        )
+        .in_unit::<VoltPerMillimeter>()
+            - 3.0)
+            .abs()
+            < 1e-12
+    );
 }

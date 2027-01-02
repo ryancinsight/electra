@@ -1,5 +1,11 @@
 # Electra qualification · 2027-01-01
 
+## Registry qualification at 6db57818
+
+The [five archive receipts](https://github.com/ryancinsight/electra/issues/538#issuecomment-8299839778) cover 816 tracked payloads. The release job and the PR gate passed. Independent full-workspace testing exposed one failure in 2,093 cases, also present in the registry probe (179 of 180 passed). The old 1 GHz rise-time reference assumed homogeneous dielectric. With the substrate fraction (1 + 1/√41)/2 the 70-digit result rounded to binary64 is 1.442278161644665 × 10⁻¹⁰ s/m. Evaluating the fraction directly also avoids cancellation immediately above unit permittivity.
+
+A consumer with Board 0.13.1 and Board Field 0.18.0 resolved but failed on six stackup imports. Board Field 0.18.1 requires Board 0.13.2. At t = 1 s, all three modal drivers accepted a half-ulp duration that changed mechanical state without clock progress. Circuit now validates the rounded endpoint before evaluation (#612). Main gained a public ASM-HEMT model after 6db57818, so the clock correction belongs to the next Circuit minor release (#599).
+
 ## Radiation response
 
 After #581 at 889c81a, four of seven public [radiation cases](crates/electra-circuit/tests/radiation_response.rs) failed. At ζ = 10⁸ and h = 1 ns the unit ramp returned zero damper force instead of 4.6826882695 × 10⁻¹⁰ N. The [impulse moments](crates/electra-circuit/src/piezo/modal/propagation.rs) avoid cancellation and preserve the actual damping ratio near critical damping. Differentiating the convolution also preserves acceleration signs for a triangular drive at ζ = 10¹⁶, where the original force residual lost the drive to rounding. Standalone loads now commit on strictly increasing times, including adjacent representable instants. The 32-step power check compares endpoint energy rates against drive power less mechanical and radiation losses at eight steps per period. It does not assume continuously viscous loading between endpoints.
@@ -14,7 +20,7 @@ With constant mobility, zero DIBL and negligible velocity saturation, DC current
 
 The local merge of 98396fb and cb848ad (tree 0a7b2f6) passes 1,533 release tests and 41 standalone consumer cases with the three staged packages. All 12 locked archives rebuild byte for byte. The 52-point PSP103 replay reaches a maximum relative output conductance error of 9.70 × 10⁻⁶ rounded up. Independent checks of the solver changes compare all nine transient fixtures with the previous owned and packed implementations. Trace bits, residuals and iteration counts agree.
 
-Forced patch checks with cargo-semver-checks 0.51.0 against 865e928 pass 229 checks each for Board and Review. After #581 Circuit passes 226 with three major findings (`Transient`, `StudyError` and added fields on two public piezo readouts). Each package skips 31 checks. In automatic mode both 0.x compatibility transitions skip all 260 checks. Review exposes Circuit types and must follow Circuit across that transition. See [release decisions](docs/release-cohort.md) and [#538](https://github.com/ryancinsight/electra/issues/538) for publication status.
+Forced patch checks with cargo-semver-checks 0.51.0 against 865e928 pass 229 checks each for Board and Review. At 6db57818 AC passes 229. Circuit passes 224 with five breaking categories (added fields, enum expansion, generic methods, struct removal and field removal). Board Field passes 226 with three breaking categories (added field, argument count and generic count). Each package skips 31 checks. In automatic mode the four 0.x compatibility transitions skip all 260 checks. Review exposes Circuit types and must follow Circuit across that transition. See [release decisions](docs/release-cohort.md) and [#538](https://github.com/ryancinsight/electra/issues/538) for publication status.
 
 ## Parameter evaluation and #559 review
 

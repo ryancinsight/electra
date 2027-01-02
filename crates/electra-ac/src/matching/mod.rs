@@ -27,8 +27,8 @@ use std::f64::consts::PI;
 use std::fmt::{self, Write as _};
 use std::marker::PhantomData;
 
-// TODO(aequitas#323): adopt typed reactance/susceptance laws and
-// AngularFrequency::from_frequency once ryancinsight/aequitas#326 is published.
+/// Constrained matching, manufacturing qualification and causal adaptation.
+pub mod control;
 
 /// ZST marker for a 2-element L-section matching network.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -350,6 +350,46 @@ pub enum MatchElement {
 }
 
 impl MatchElement {
+    // Validate once at bank construction, outside repeated corner reductions.
+    fn validate(self) -> Result<(), MatchError> {
+        let (value, quality, reference) = match self {
+            Self::Through => return Ok(()),
+            Self::IdealTransformer { turns_ratio } => (turns_ratio, None, None),
+            Self::SeriesInductor {
+                inductance,
+                quality,
+                ref_freq,
+            }
+            | Self::ShuntInductor {
+                inductance,
+                quality,
+                ref_freq,
+            } => (inductance.into_base(), quality, Some(ref_freq)),
+            Self::SeriesCapacitor {
+                capacitance,
+                quality,
+                ref_freq,
+            }
+            | Self::ShuntCapacitor {
+                capacitance,
+                quality,
+                ref_freq,
+            } => (capacitance.into_base(), quality, Some(ref_freq)),
+        };
+        if !value.is_finite() || value <= 0.0 {
+            return Err(MatchError::InvalidParameters);
+        }
+        if let Some(q) = quality {
+            if !q.into_base().is_finite() || q.into_base() <= 0.0 {
+                return Err(MatchError::InvalidComponentQuality);
+            }
+            if let Some(f) = reference {
+                check_freq(f)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate the 2×2 electrical ABCD matrix of this element at `frequency`.
     #[must_use]
     pub fn abcd(self, frequency: Frequency) -> ElectricalAbcd {
@@ -408,7 +448,7 @@ impl MatchElement {
 
     fn from_series_reactance(x: f64, f0: Frequency, q: ComponentQuality) -> Self {
         let w0 = crate::angular::angular(f0).into_base();
-        if x.abs() < 1e-15 {
+        if x == 0.0 {
             Self::Through
         } else if x > 0.0 {
             Self::SeriesInductor {
@@ -427,7 +467,7 @@ impl MatchElement {
 
     fn from_shunt_susceptance(b: f64, f0: Frequency, q: ComponentQuality) -> Self {
         let w0 = crate::angular::angular(f0).into_base();
-        if b.abs() < 1e-15 {
+        if b == 0.0 {
             Self::Through
         } else if b > 0.0 {
             Self::ShuntCapacitor {
@@ -532,18 +572,11 @@ impl<Topology, Branch, const N: usize> MatchingNetwork<Topology, Branch, N> {
         let z_in = m.input_impedance(z_load);
         let gamma = (z_in - z_source.conj()) / (z_in + z_source);
         let gmag = gamma.norm();
-        let rl = if gmag > 0.0 && gmag.is_finite() {
-            PowerLevel::from_unit::<Decibel>(-20.0 * gmag.log10())
-        } else {
-            PowerLevel::from_unit::<Decibel>(f64::INFINITY)
-        };
+        // The logarithm maps a perfect match to +inf, leaving NaN distinguishable.
+        let rl = PowerLevel::from_unit::<Decibel>(-20.0 * gmag.log10());
         let denom = m.a * z_load + m.b + m.c * z_source * z_load + m.d * z_source;
         let gt = (4.0 * z_source.re * z_load.re) / denom.norm_sqr();
-        let il = if gt > 0.0 && gt.is_finite() {
-            PowerLevel::from_unit::<Decibel>(-10.0 * gt.log10())
-        } else {
-            PowerLevel::from_unit::<Decibel>(f64::INFINITY)
-        };
+        let il = PowerLevel::from_unit::<Decibel>(-10.0 * gt.log10());
         let vswr = if gmag < 1.0 {
             (1.0 + gmag) / (1.0 - gmag)
         } else {
@@ -744,42 +777,39 @@ pub fn synthesize_l_all(
         count: 0,
     };
 
-    // Placement 1: Shunt on load, series on source (valid when G_L <= 1 / R_s).
-    let y_l = Complex64::new(1.0, 0.0) / z_load;
-    let g_l = y_l.re;
-    let b_l = y_l.im;
-    let disc_load = g_l / z_source.re - g_l * g_l;
-    if disc_load >= -1e-15 {
-        let root = disc_load.max(0.0).sqrt();
-        let signs: &[f64] = if root > 1e-15 { &[1.0, -1.0] } else { &[1.0] };
-        for &sgn in signs {
-            let b1 = sgn * root;
-            let b_sh = b1 - b_l;
-            let x_ser = -z_source.im + z_source.re * (b1 / g_l);
-            let e0 = MatchElement::from_series_reactance(x_ser, f0, quality);
-            let e1 = MatchElement::from_shunt_susceptance(b_sh, f0, quality);
-            out.networks[out.count] = Some((LPlacement::ShuntLoad, MatchingNetwork::new([e0, e1])));
-            out.count += 1;
+    // Normalize by the series resistance before comparing feasibility. Both
+    // placements use q² = Rp / Rs - 1, independent of the impedance scale.
+    for (placement, shunt, series) in [
+        (LPlacement::ShuntLoad, z_load, z_source),
+        (LPlacement::ShuntSource, z_source, z_load),
+    ] {
+        let x_over_r = shunt.im / shunt.re;
+        let rp = shunt.im.mul_add(x_over_r, shunt.re);
+        let q2 = rp / series.re - 1.0;
+        if !q2.is_finite() || q2 < -8.0 * f64::EPSILON {
+            continue;
         }
-    }
-
-    // Placement 2: Shunt on source, series on load (valid when G_s <= 1 / R_L).
-    let y_s = Complex64::new(1.0, 0.0) / z_source;
-    let g_s = y_s.re;
-    let b_s = y_s.im;
-    let disc_src = z_load.re / g_s - z_load.re * z_load.re;
-    if disc_src >= -1e-15 {
-        let root = disc_src.max(0.0).sqrt();
-        let signs: &[f64] = if root > 1e-15 { &[1.0, -1.0] } else { &[1.0] };
-        for &sgn in signs {
-            let x1 = sgn * root;
-            let x_ser = x1 - z_load.im;
-            let b_sh = -b_s + g_s * (x1 / z_load.re);
-            let e0 = MatchElement::from_shunt_susceptance(b_sh, f0, quality);
-            let e1 = MatchElement::from_series_reactance(x_ser, f0, quality);
-            out.networks[out.count] =
-                Some((LPlacement::ShuntSource, MatchingNetwork::new([e0, e1])));
-            out.count += 1;
+        let q = q2.max(0.0).sqrt();
+        for signed_q in [q, -q].into_iter().take(if q == 0.0 { 1 } else { 2 }) {
+            let x = signed_q.mul_add(series.re, -series.im);
+            let b = (signed_q + x_over_r) / rp;
+            let make = |quality| {
+                let ser = MatchElement::from_series_reactance(x, f0, quality);
+                let sh = MatchElement::from_shunt_susceptance(b, f0, quality);
+                MatchingNetwork::new(match placement {
+                    LPlacement::ShuntLoad => [ser, sh],
+                    LPlacement::ShuntSource => [sh, ser],
+                })
+            };
+            // Verify the lossless design before adding finite component loss.
+            let residual = make(ComponentQuality::lossless())
+                .evaluate(f0, z_source, z_load)
+                .reflection
+                .norm();
+            if residual.is_finite() && residual <= 1e-9 {
+                out.networks[out.count] = Some((placement, make(quality)));
+                out.count += 1;
+            }
         }
     }
 
@@ -1136,16 +1166,31 @@ impl BodeFanoBound {
     /// Maximum achievable rectangular passband bandwidth `Δf_max` for a target uniform
     /// return loss `target_return_loss` (e.g. 10 dB or 20 dB).
     pub fn max_bandwidth(&self, target_return_loss: PowerLevel) -> Result<Frequency, MatchError> {
-        let rl_db = target_return_loss.in_unit::<Decibel>();
-        if !(rl_db.is_finite() && rl_db > 0.0) {
+        let ln_inv_gamma = target_return_loss.into_natural_log() * 0.5;
+        let bandwidth = self.integral_limit_rad_per_s / (2.0 * PI) / ln_inv_gamma;
+        if bandwidth.is_finite() && bandwidth > 0.0 && ln_inv_gamma > 0.0 {
+            Ok(Frequency::from_base(bandwidth))
+        } else {
+            Err(MatchError::InvalidParameters)
+        }
+    }
+
+    fn from_integral(integral: f64, df: f64) -> Result<Self, MatchError> {
+        let exponent = integral / (2.0 * PI) / df;
+        if !exponent.is_finite() || exponent <= 0.0 {
             return Err(MatchError::InvalidParameters);
         }
-        let gamma_max = 10.0_f64.powf(-rl_db / 20.0);
-        let ln_inv_gamma = (1.0 / gamma_max).ln();
-        // Δω_max = integral_limit / ln(1/|Γ|), Δf_max = Δω_max / (2π).
-        Ok(Frequency::from_base(
-            self.integral_limit_rad_per_s / (2.0 * PI * ln_inv_gamma),
-        ))
+        // Keep the log-domain answer independent of linear underflow.
+        let max_return_loss =
+            crate::AmplitudeLevel::from_unit::<crate::Neper>(exponent).square_law_power();
+        if !max_return_loss.into_natural_log().is_finite() {
+            return Err(MatchError::InvalidParameters);
+        }
+        Ok(Self {
+            integral_limit_rad_per_s: integral,
+            min_reflection: Dimensionless::from_base((-exponent).exp()),
+            max_return_loss,
+        })
     }
 }
 
@@ -1164,14 +1209,7 @@ pub fn bode_fano_parallel_rc(
         return Err(MatchError::InvalidParameters);
     }
     let integral = PI / (r * c);
-    let dw = 2.0 * PI * df;
-    let gamma_min = (-integral / dw).exp();
-    let rl = PowerLevel::from_unit::<Decibel>(-20.0 * gamma_min.log10());
-    Ok(BodeFanoBound {
-        integral_limit_rad_per_s: integral,
-        min_reflection: Dimensionless::from_base(gamma_min),
-        max_return_loss: rl,
-    })
+    BodeFanoBound::from_integral(integral, df)
 }
 
 /// Compute the Bode–Fano matching bound for a series-RLC load (e.g. a BVD motional branch
@@ -1189,14 +1227,7 @@ pub fn bode_fano_series_rlc(
         return Err(MatchError::InvalidParameters);
     }
     let integral = PI * r / l;
-    let dw = 2.0 * PI * df;
-    let gamma_min = (-integral / dw).exp();
-    let rl = PowerLevel::from_unit::<Decibel>(-20.0 * gamma_min.log10());
-    Ok(BodeFanoBound {
-        integral_limit_rad_per_s: integral,
-        min_reflection: Dimensionless::from_base(gamma_min),
-        max_return_loss: rl,
-    })
+    BodeFanoBound::from_integral(integral, df)
 }
 
 /// Transform a transducer load impedance `z_load` through a [`Line`] at `frequency`
@@ -1283,6 +1314,11 @@ impl<Topology, Branch, const N: usize, const STATES: usize>
         if STATES == 0 {
             return Err(MatchError::EmptyBank);
         }
+        for state in &states {
+            for element in state.elements() {
+                element.validate()?;
+            }
+        }
         Ok(Self { states })
     }
 
@@ -1292,43 +1328,18 @@ impl<Topology, Branch, const N: usize, const STATES: usize>
         &self.states
     }
 
-    /// Select the state minimizing `|Γ_in|` at a single `(frequency, z_source, z_load)` corner
-    /// with zero heap allocation.
-    #[must_use]
+    /// Minimize reflection for one valid passive operating point.
     pub fn select_best(
         &self,
         frequency: Frequency,
         z_source: Complex64,
         z_load: Complex64,
-    ) -> AdaptiveSelection {
-        let mut best_idx = 0usize;
-        let mut best_gamma = f64::INFINITY;
-        let mut best_gt = 0.0_f64;
-        for (idx, net) in self.states.iter().enumerate() {
-            let pt = net.evaluate(frequency, z_source, z_load);
-            let g = pt.reflection.norm();
-            if g < best_gamma {
-                best_gamma = g;
-                best_gt = pt.transducer_power_gain.into_base();
-                best_idx = idx;
-            }
-        }
-        let rl = if best_gamma > 0.0 && best_gamma.is_finite() {
-            PowerLevel::from_unit::<Decibel>(-20.0 * best_gamma.log10())
-        } else {
-            PowerLevel::from_unit::<Decibel>(f64::INFINITY)
-        };
-        AdaptiveSelection {
-            state_index: best_idx,
-            worst_reflection: Dimensionless::from_base(best_gamma),
-            worst_return_loss: rl,
-            min_transducer_gain: Dimensionless::from_base(best_gt),
-        }
+    ) -> Result<AdaptiveSelection, MatchError> {
+        self.select_robust(&[(frequency, z_source, z_load)])
     }
 
-    /// Select the single state that minimizes the worst-case `|Γ_in|` across a set of
-    /// operating corners `(frequency, z_source, z_load)` (e.g. temperature, aging, or
-    /// acoustic load-shift corners) with zero heap allocation.
+    /// Minimize worst-case reflection, rejecting invalid measurements before
+    /// ranking. A state must evaluate successfully at every corner to qualify.
     pub fn select_robust(
         &self,
         corners: &[(Frequency, Complex64, Complex64)],
@@ -1336,41 +1347,50 @@ impl<Topology, Branch, const N: usize, const STATES: usize>
         if corners.is_empty() {
             return Err(MatchError::EmptyBank);
         }
-        let mut best_idx = 0usize;
-        let mut best_worst_gamma = f64::INFINITY;
-        let mut best_min_gt = 0.0_f64;
-
-        for (idx, net) in self.states.iter().enumerate() {
-            let mut worst_gamma = 0.0_f64;
-            let mut min_gt = f64::INFINITY;
+        for &(f, zs, zl) in corners {
+            check_freq(f)?;
+            check_z(zs)?;
+            check_z(zl)?;
+        }
+        let mut best = None;
+        'state: for (idx, net) in self.states.iter().enumerate() {
+            let mut worst = 0.0_f64;
+            let mut gain = f64::INFINITY;
             for &(f, zs, zl) in corners {
                 let pt = net.evaluate(f, zs, zl);
-                let g = pt.reflection.norm();
-                if g > worst_gamma {
-                    worst_gamma = g;
+                if !pt.valid_passive() {
+                    continue 'state;
                 }
-                let gt = pt.transducer_power_gain.into_base();
-                if gt < min_gt {
-                    min_gt = gt;
-                }
+                worst = worst.max(pt.reflection.norm());
+                gain = gain.min(pt.transducer_power_gain.into_base());
             }
-            if worst_gamma < best_worst_gamma {
-                best_worst_gamma = worst_gamma;
-                best_min_gt = min_gt;
-                best_idx = idx;
+            if best
+                .as_ref()
+                .is_none_or(|p: &AdaptiveSelection| worst < p.worst_reflection.into_base())
+            {
+                best = Some(AdaptiveSelection {
+                    state_index: idx,
+                    worst_reflection: Dimensionless::from_base(worst),
+                    worst_return_loss: PowerLevel::from_unit::<Decibel>(-20.0 * worst.log10()),
+                    min_transducer_gain: Dimensionless::from_base(gain),
+                });
             }
         }
-        let rl = if best_worst_gamma > 0.0 && best_worst_gamma.is_finite() {
-            PowerLevel::from_unit::<Decibel>(-20.0 * best_worst_gamma.log10())
-        } else {
-            PowerLevel::from_unit::<Decibel>(f64::INFINITY)
-        };
-        Ok(AdaptiveSelection {
-            state_index: best_idx,
-            worst_reflection: Dimensionless::from_base(best_worst_gamma),
-            worst_return_loss: rl,
-            min_transducer_gain: Dimensionless::from_base(best_min_gt),
-        })
+        best.ok_or(MatchError::InvalidParameters)
+    }
+}
+
+impl MatchPoint {
+    fn valid_passive(&self) -> bool {
+        let gain = self.transducer_power_gain.into_base();
+        let gamma = self.reflection.norm();
+        self.input_impedance.re.is_finite()
+            && self.input_impedance.re >= 0.0
+            && self.input_impedance.im.is_finite()
+            && gamma.is_finite()
+            && gain.is_finite()
+            && gain >= 0.0
+            && gamma * gamma + gain <= 1.0 + 1e-10
     }
 }
 
