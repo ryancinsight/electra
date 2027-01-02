@@ -64,6 +64,7 @@ impl<'a, F: DirectFactor> Session<'a, F> {
                 &mut self.residual,
                 &mut self.work,
                 |_| (),
+                |_| (),
             );
             let mut settled = !remains;
             let corrected = remains && {

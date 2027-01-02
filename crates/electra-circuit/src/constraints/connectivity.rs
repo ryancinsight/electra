@@ -16,7 +16,7 @@ pub(super) fn join(links: &mut [usize], a: usize, b: usize) -> bool {
     true
 }
 
-use crate::{Circuit, Element, Resistor};
+use crate::{Circuit, Element};
 
 /// Groups of the nodes that parts of some kind join.
 pub(crate) struct Groups(Vec<usize>);
@@ -24,10 +24,15 @@ pub(crate) struct Groups(Vec<usize>);
 impl Groups {
     pub fn new(circuit: &Circuit, joins: impl Fn(&Element) -> bool) -> Self {
         let mut groups = Self((0..circuit.names.len()).collect());
-        for part in circuit.parts.iter().filter(|part| joins(&part.element)) {
-            groups.join(part.positive, part.negative);
-        }
+        groups.join_parts(circuit, joins);
         groups
+    }
+
+    /// Unite the nodes of the parts for which `joins` holds.
+    fn join_parts(&mut self, circuit: &Circuit, joins: impl Fn(&Element) -> bool) {
+        for part in circuit.parts.iter().filter(|part| joins(&part.element)) {
+            self.join(part.positive, part.negative);
+        }
     }
 
     /// Unite two groups. Returns false if they are one already.
@@ -39,6 +44,17 @@ impl Groups {
     pub fn of(&mut self, node: usize) -> usize {
         root(&mut self.0, node)
     }
+}
+
+/// Takes a pair of nodes.
+type Join<'a> = dyn FnMut([usize; 2]) + 'a;
+
+/// What islands are to be found by.
+pub(crate) struct Loose<'a> {
+    /// Whether a branch is one that leaves them.
+    pub branch: &'a dyn Fn(usize) -> bool,
+    /// Gives the pairs of nodes that devices hold together, by a path or a charge.
+    pub inside: &'a dyn Fn(&mut Join<'_>),
 }
 
 /// Sets of nodes that only loose parts connect to the rest of a circuit.
@@ -61,16 +77,24 @@ impl Islands {
         self.nodes.is_empty()
     }
 
-    /// The islands that the branches for which `loose` holds connect to other nodes.
-    fn new(c: &Circuit, groups: &mut Groups, loose: &dyn Fn(usize) -> bool) -> Self {
+    /// The islands that loose branches connect to other nodes, in `groups` of single nodes.
+    fn new(c: &Circuit, groups: &mut Groups, loose: &Loose<'_>) -> Self {
+        groups.join_parts(c, |element| match *element {
+            Element::Resistor { branch } => !(loose.branch)(branch),
+            // The current of a source holds no voltage.
+            Element::Controlled(law) => c.controlled[law].voltage_output(),
+            Element::Current { .. } | Element::Capacitor { .. } => false,
+            _ => true,
+        });
+        (loose.inside)(&mut |[a, b]| {
+            groups.join(a, b);
+        });
         let count = c.names.len();
         let ground = groups.of(0);
-        let crossing = |groups: &mut Groups, branch: &Resistor| {
-            [branch.from, branch.to].map(|node| groups.of(node))
-        };
         let mut islands = Self::default();
-        for (_, branch) in c.branches.iter().enumerate().filter(|(at, _)| loose(*at)) {
-            let [a, b] = crossing(groups, branch);
+        let branches = c.branches.iter().enumerate();
+        for (_, branch) in branches.filter(|(at, _)| (loose.branch)(*at)) {
+            let [a, b] = [branch.from, branch.to].map(|node| groups.of(node));
             if a == b {
                 continue;
             }
@@ -94,29 +118,24 @@ impl Islands {
 /// A passive/ideal-voltage component needs a route to reference for a unique potential.
 /// `links` are further pairs of nodes with a path for current between them.
 ///
-/// Gives a node without one, which a controlled source may still hold, and the islands that the
-/// branches for which `loose` holds leave.
+/// Gives a node without one, which a controlled source may still hold, and the islands.
 pub(crate) fn floating_node(
     c: &Circuit,
     links: &[[usize; 2]],
-    loose: Option<&dyn Fn(usize) -> bool>,
+    loose: Option<&Loose<'_>>,
 ) -> (Option<usize>, Islands) {
-    let mut groups = Groups::new(c, |element| match *element {
-        Element::Current { .. } | Element::Capacitor { .. } => false,
-        Element::Resistor { branch } => loose.is_none_or(|loose| !loose(branch)),
-        // The output current of a source holds no voltage.
-        Element::Controlled(law) => loose.is_none() || c.controlled[law].voltage_output(),
-        _ => true,
-    });
-    for &[a, b] in links {
-        groups.join(a, b);
-    }
+    let mut groups = Groups((0..c.names.len()).collect());
     let mut islands = Islands::default();
     if let Some(loose) = loose {
         islands = Islands::new(c, &mut groups, loose);
-        for (_, branch) in c.branches.iter().enumerate().filter(|(at, _)| loose(*at)) {
-            groups.join(branch.from, branch.to);
-        }
+        let nodes = groups.0.iter_mut().enumerate();
+        nodes.for_each(|(node, group)| *group = node);
+    }
+    groups.join_parts(c, |element| {
+        !matches!(element, Element::Current { .. } | Element::Capacitor { .. })
+    });
+    for &[a, b] in links {
+        groups.join(a, b);
     }
     let ground = groups.of(0);
     let floating = (1..c.names.len()).find(|&n| groups.of(n) != ground);

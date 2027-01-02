@@ -280,3 +280,57 @@ fn a_periodic_state_has_islands_too() {
         assert!((a - b).abs() < 1e-3, "{a} {b}");
     }
 }
+
+/// Only an inductor leads to the gate, whose charge flows out through the channel side.
+#[test]
+fn a_gate_behind_an_inductor_takes_its_charge() {
+    let model = "VDMOS(VTO=2 KP=5 RD=10m RS=5m CGS=1n CGDMAX=1n CGDMIN=100p CJO=300p IS=1e-12)";
+    let run = |inductor: &str, accuracy| {
+        let deck = format!(
+            "* g\n.model M1 {model}\nV1 in 0 PULSE(0 5 5n 2n 2n 40n 100n)\nR1 in a 10\n\
+             {inductor}\nM1 d g 0 M1\nRD dd d 10\nVD dd 0 10\n.tran 1n 60n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        deck.transient(NewtonOptions::default(), accuracy).unwrap()
+    };
+    let fine = TransientAccuracy::LINEAR;
+    // A large resistance beside the inductor ties the gate to the rest without an island.
+    let (island, tied) = (run("L1 a g 20n", fine), run("L1 a g 20n\nRt a g 1g", fine));
+    for (a, b) in island.samples.iter().zip(&tied.samples) {
+        for node in ["g", "d"] {
+            let [a, b] = [a, b].map(|sample| sample.volts.get(node).unwrap().into_base());
+            assert!((a - b).abs() < 1e-3, "{node}: {a} {b}");
+        }
+    }
+    assert!(
+        run("L1 a g 20n", TransientAccuracy::default())
+            .stats
+            .accepted
+            < 1000
+    );
+}
+
+/// A behavioral current leaves the island of the diode, as one of a source does.
+#[test]
+fn a_behavioral_current_leaves_an_island() {
+    let run = |source: &str, accuracy| {
+        let deck = format!(
+            "* b\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\n\
+             L1 1 3 50n\nD1 3 4 D1\nL2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n{source}\n.tran 1n 110n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        deck.transient(NewtonOptions::default(), accuracy).unwrap()
+    };
+    let fine = TransientAccuracy::LINEAR;
+    for (behavioral, linear) in [
+        ("B1 4 0 I=0.01*V(5)", "G1 4 0 5 0 0.01"),
+        ("B1 4 3 I=0.01*V(5)", "G1 4 3 5 0 0.01"),
+    ] {
+        let (a, b) = (run(behavioral, fine), run(linear, fine));
+        for (a, b) in a.samples.iter().zip(&b.samples) {
+            let [a, b] = [a, b].map(|sample| sample.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 1e-4, "{behavioral}: {a} {b}");
+        }
+    }
+    run("B1 4 0 I=0.01*V(5)*V(5)", TransientAccuracy::FINEST);
+}

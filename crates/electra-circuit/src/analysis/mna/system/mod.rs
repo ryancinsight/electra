@@ -91,13 +91,12 @@ impl System {
         Self::with_loose(c, max_order, links, None)
     }
 
-    /// The same with the sums of the islands that the branches for which `loose` holds connect to
-    /// the rest.
+    /// The same with the sums of the islands that loose branches connect to the rest.
     pub fn with_loose(
         c: &Circuit,
         max_order: usize,
         links: &[[usize; 2]],
-        loose: Option<&dyn Fn(usize) -> bool>,
+        loose: Option<&constraints::Loose<'_>>,
     ) -> Result<Self, MnaError> {
         let count = c.parts.iter().filter(|p| c.voltage_output(p)).count();
         let order = c.names.len() - 1 + count;

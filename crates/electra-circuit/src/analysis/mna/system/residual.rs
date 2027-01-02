@@ -142,8 +142,8 @@ impl Equations for Remainder<'_> {
 
 impl System {
     /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors. `attached`
-    /// reports further terms by row, which are subtracted as well. They are inside the islands, whose
-    /// sums do not have them.
+    /// reports further terms by row, which are subtracted as well. The sums of islands do not have
+    /// them, but those that `leaving` reports for their rows.
     /// Returns whether any equation has a remainder.
     pub(in crate::analysis::mna) fn residual(
         &self,
@@ -152,17 +152,20 @@ impl System {
         out: &mut [f64],
         carry: &mut [f64],
         attached: impl FnOnce(&mut dyn FnMut(usize, f64)),
+        leaving: impl FnOnce(&mut dyn FnMut(usize, f64)),
     ) -> bool {
         out.copy_from_slice(rhs);
         carry.fill(0.);
         self.stamp(&mut Remainder { x, out, carry });
-        attached(&mut |row, value| {
+        let subtract = |out: &mut [f64], carry: &mut [f64], row: usize, value: f64| {
             let (sum, error) = two_sum(out[row], -value);
             out[row] = sum;
             carry[row] += error;
-        });
+        };
+        attached(&mut |row, value| subtract(out, carry, row, value));
         if !self.islands.is_empty() {
             self.island_residual(x, rhs, out, carry);
+            leaving(&mut |row, value| subtract(out, carry, row, value));
         }
         // Attached terms may also reach the reference, which has no equation.
         out[0] = 0.;

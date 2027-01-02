@@ -223,6 +223,26 @@ impl<D, P> Network<'_, D, P> {
 impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
     /// Pairs of nodes that a device can connect for direct current.
     pub fn paths(&self) -> Vec<[usize; 2]> {
+        let sources = self.behaviorals.iter().map(|b| [b.plus, b.minus]);
+        self.device_paths()
+            .chain(sources)
+            .chain(self.line_paths())
+            .collect()
+    }
+
+    /// Give the pairs of nodes that devices hold together, by a path or a charge. The current of a
+    /// behavioral source does not hold its nodes.
+    pub fn joined(&self, join: &mut dyn FnMut([usize; 2])) {
+        let pairs = self.device_paths().chain(self.stores());
+        pairs.chain(self.line_paths()).for_each(&mut *join);
+        for plugin in &self.plugins {
+            for pair in plugin.nodes.windows(2) {
+                join([pair[0], pair[1]]);
+            }
+        }
+    }
+
+    fn device_paths(&self) -> impl Iterator<Item = [usize; 2]> {
         fn of<M: Model<N>, const N: usize>(
             devices: &[Placed<M, N>],
         ) -> impl Iterator<Item = [usize; 2]> {
@@ -240,19 +260,21 @@ impl<D: Model<2>, P: Model<3>> Network<'_, D, P> {
                     .iter()
                     .map(move |&[a, b]| [p.nodes[a], p.nodes[b]])
             }))
-            .chain(self.behaviorals.iter().map(|b| [b.plus, b.minus]))
-            .chain(self.tlines.iter().flat_map(|t| {
-                let [a, b, c, d] = t.nodes;
-                [[a, b], [c, d], [a, c]]
-            }))
-            .chain(self.nports.iter().flat_map(|np| {
-                let aux_paths = np.aux_nodes.iter().map(|&w| [w, 0]);
-                let port_paths = np.ports.iter().copied();
-                let first_p = np.ports.first().map_or(0, |p| p[0]);
-                let inter_port = np.ports.iter().skip(1).map(move |p| [first_p, p[0]]);
-                aux_paths.chain(port_paths).chain(inter_port)
-            }))
-            .collect()
+    }
+
+    /// The same for lines and n-ports.
+    fn line_paths(&self) -> impl Iterator<Item = [usize; 2]> {
+        let lines = self.tlines.iter().flat_map(|t| {
+            let [a, b, c, d] = t.nodes;
+            [[a, b], [c, d], [a, c]]
+        });
+        lines.chain(self.nports.iter().flat_map(|np| {
+            let aux_paths = np.aux_nodes.iter().map(|&w| [w, 0]);
+            let port_paths = np.ports.iter().copied();
+            let first_p = np.ports.first().map_or(0, |p| p[0]);
+            let inter_port = np.ports.iter().skip(1).map(move |p| [first_p, p[0]]);
+            aux_paths.chain(port_paths).chain(inter_port)
+        }))
     }
 
     /// Nodes at both ends of every charge in a device, by kind of device.

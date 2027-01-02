@@ -6,6 +6,7 @@ use crate::analysis::excitation::{CurrentSum, Excitation};
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
 use crate::analysis::mna::system::{Refined, rank};
 use crate::analysis::mna::{Balance, Drive, MnaError, MnaOptions, MnaPoint, System};
+use crate::constraints::Loose;
 use crate::netlist::behavioral::Tape;
 use crate::semiconductor::{DynCompactCharge, DynCompactLoad};
 use crate::{Circuit, ElectricConductance, ElectricCurrent};
@@ -560,19 +561,6 @@ fn stamp<const N: usize, M>(
     }
 }
 
-/// Row of the sum of each island, its nodes, and the unit of each over that of the row.
-fn island_holds(system: &System, mut visit: impl FnMut(usize, usize, f64)) {
-    let islands = system.islands();
-    if !islands.is_empty() {
-        for node in 1..system.node_count() {
-            if let Some(island) = islands.of(node).checked_sub(1) {
-                let row = islands.nodes[island];
-                visit(row, node, system.unit(node) / system.unit(row));
-            }
-        }
-    }
-}
-
 /// Largest argument jump among matching periodic ops whose argument depends on controls,
 /// together with its direction (`+1`, `-1`, or `0`).
 fn max_periodic_delta(old: &[(usize, f64, bool)], new: &[(usize, f64, bool)]) -> (f64, i8) {
@@ -935,22 +923,51 @@ fn currents_behaviorals(
     add: &mut dyn FnMut(usize, f64),
 ) {
     for (dev, state) in devices.iter().zip(states) {
-        let scale = if dev.expr.has_periodic() {
-            periodic_scale
-        } else {
-            1.0
-        };
-        if scale == 0.0 {
-            continue;
-        }
-        let mut i = state.current;
-        for ((&node, &g), &v0) in dev.controls.iter().zip(&state.grad).zip(&state.volts) {
-            i += g * (x.difference(node, 0) - v0);
-        }
-        i *= scale;
+        let i = dev.current(state, x, periodic_scale);
         add(dev.plus, i);
         add(dev.minus, -i);
     }
+}
+
+impl PlacedBehavioral {
+    /// Factor on the current while a continuation brings in the periodic sources.
+    fn scale(&self, periodic_scale: f64) -> f64 {
+        if self.expr.has_periodic() {
+            periodic_scale
+        } else {
+            1.
+        }
+    }
+
+    /// Current from `plus` to `minus` of the linearized source at the present voltages.
+    fn current(&self, state: &BehavioralState, x: &Refined, periodic_scale: f64) -> f64 {
+        let scale = self.scale(periodic_scale);
+        if scale == 0. {
+            return 0.;
+        }
+        let mut i = state.current;
+        for ((&node, &g), &v0) in self.controls.iter().zip(&state.grad).zip(&state.volts) {
+            i += g * (x.difference(node, 0) - v0);
+        }
+        i * scale
+    }
+}
+
+/// The sources whose current leaves an island, each with its place, the row of the sum and the sign
+/// of its current there.
+fn leaving_behaviorals<'a>(
+    devices: &'a [PlacedBehavioral],
+    system: &'a System,
+) -> impl Iterator<Item = (&'a PlacedBehavioral, usize, usize, f64)> {
+    let islands = system.islands();
+    let some = if islands.is_empty() { &[] } else { devices };
+    some.iter().enumerate().flat_map(move |(at, dev)| {
+        let ends = [dev.plus, dev.minus].map(|node| islands.of(node));
+        let leaves = ends[0] != ends[1];
+        let ends = ends.into_iter().zip([1., -1.]);
+        let ends = ends.filter(move |(island, _)| leaves && *island != 0);
+        ends.map(move |(island, sign)| (dev, at, islands.nodes[island - 1], sign))
+    })
 }
 
 fn places_behaviorals(devices: &[PlacedBehavioral], add: &mut dyn FnMut(usize, usize)) {
@@ -975,11 +992,7 @@ fn stamp_behaviorals(
     matrix: &mut Pattern,
 ) {
     for (dev, state) in devices.iter().zip(states) {
-        let scale = if dev.expr.has_periodic() {
-            periodic_scale
-        } else {
-            1.0
-        };
+        let scale = dev.scale(periodic_scale);
         for (row, sign) in [(dev.plus, 1.), (dev.minus, -1.)] {
             if row == 0 {
                 continue;
@@ -1116,14 +1129,19 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 circuit.part_names.get(part)
             )));
         }
-        let system = System::with_loose(circuit, u32::MAX as usize, &net.paths(), loose).map_err(
-            |e| match e {
+        let inside = |join: &mut dyn FnMut([usize; 2])| net.joined(join);
+        let loose = loose.map(|branch| Loose {
+            branch,
+            inside: &inside,
+        });
+        let paths = net.paths();
+        let system = System::with_loose(circuit, u32::MAX as usize, &paths, loose.as_ref())
+            .map_err(|e| match e {
                 MnaError::Floating(node) => {
                     NonlinearError::Floating(circuit.names.get(node).to_owned())
                 }
                 other => other.into(),
-            },
-        )?;
+            })?;
         let order = system.dimension();
         let nodes = system.node_count();
         let mut rhs = vec![0.; order];
@@ -1139,7 +1157,13 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             places(&net.power_mosfets, &mut add);
             places_plugins(&net.plugins, &mut add);
             places_behaviorals(&net.behaviorals, &mut add);
-            island_holds(&system, |row, node, _| add(row - 1, node - 1));
+            for &row in &system.islands().nodes {
+                add(row - 1, row - 1);
+            }
+            for (dev, _, row, _) in leaving_behaviorals(&net.behaviorals, &system) {
+                let controls = dev.controls.iter().filter(|control| **control != 0);
+                controls.for_each(|control| add(row - 1, control - 1));
+            }
             system.island_coefficients(|row, column, _| add(row - 1, column - 1));
         })?;
         system.coefficients(|_, _, value| matrix.add(value));
@@ -1862,7 +1886,21 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             (Some(Motion { fine: true, .. }), Some((_, sums))) => sums.as_slice(),
             _ => &[],
         };
-        system.residual(x, &self.rhs[1], &mut self.residual, &mut self.step, |out| {
+        // A node takes the same hold whether it stands for an island or not.
+        let volts = |node: usize| stage.hold * (x.head[node] - held[node]);
+        let leaving = |out: &mut dyn FnMut(usize, f64)| {
+            for &row in &system.islands().nodes {
+                out(row, volts(row));
+                if let Some(rest) = sums.get(row) {
+                    out(row, -rest.value().into_base() / system.unit(row));
+                }
+            }
+            for (dev, at, row, sign) in leaving_behaviorals(&net.behaviorals, system) {
+                let current = dev.current(&now.behaviorals[at], x, stage.periodic_scale);
+                out(row, sign * current / system.unit(row));
+            }
+        };
+        let attached = |out: &mut dyn FnMut(usize, f64)| {
             let mut add = |node: usize, current: f64| {
                 if node != 0 {
                     out(node, current / system.unit(node));
@@ -1890,23 +1928,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 }
             }
             if stage.hold != 0. {
-                let volts = x.head[..system.node_count()].iter().zip(held);
-                for (node, (v, held)) in volts.enumerate().skip(1) {
-                    out(node, stage.hold * (v - held));
-                }
+                (1..system.node_count()).for_each(|node| out(node, volts(node)));
             }
-        });
-        // What the sums of the islands have besides the parts that leave them.
-        for &row in &system.islands().nodes {
-            if let Some(rest) = sums.get(row) {
-                self.residual[row] += rest.value().into_base() / system.unit(row);
-            }
-        }
-        if stage.hold != 0. {
-            island_holds(system, |row, node, unit| {
-                self.residual[row] -= stage.hold * unit * (x.head[node] - held[node]);
-            });
-        }
+        };
+        let (residual, carry) = (&mut self.residual, &mut self.step);
+        system.residual(x, &self.rhs[1], residual, carry, attached, leaving);
         self.step[0] = 0.;
         // Without devices the matrix of the last iteration still holds.
         if net.is_linear()
@@ -1939,7 +1965,17 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         for &row in &system.islands().nodes {
             matrix.clear_row(row - 1);
         }
-        island_holds(system, |_, _, unit| matrix.add(stage.hold * unit));
+        for _ in &system.islands().nodes {
+            matrix.add(stage.hold);
+        }
+        for (dev, at, row, sign) in leaving_behaviorals(&net.behaviorals, system) {
+            let factor = sign * dev.scale(stage.periodic_scale) / system.unit(row);
+            for (&control, &g) in dev.controls.iter().zip(&now.behaviorals[at].grad) {
+                if control != 0 {
+                    matrix.add(factor * g);
+                }
+            }
+        }
         system.island_coefficients(|_, _, value| matrix.add(value));
         let factor = match self.factor.take() {
             Some(mut factor) => factor.refresh(matrix).then_some(factor),
