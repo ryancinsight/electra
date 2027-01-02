@@ -2,6 +2,7 @@
 pub mod contact;
 pub mod design;
 pub mod mask_drc;
+pub mod shaped;
 use crate::{
     board::{NetId, Track},
     geom::{Nm, length_from_nm},
