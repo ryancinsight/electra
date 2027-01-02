@@ -12,9 +12,8 @@ use super::ports::Ports;
 use super::{MnaError, NewtonOptions, NonlinearCircuit, NonlinearError};
 use crate::analysis::mna::System;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
-use crate::{
-    Dimensionless, ElectricCurrent, ElectricPotential, Element, LinearSweep, SweepRange, Time,
-};
+use crate::{Dimensionless, ElectricCurrent, ElectricPotential, Element, LinearSweep, SweepRange};
+use crate::{Instant, Time};
 use aequitas::systems::si::quantities::Angle;
 use athena_core::LinearOperator;
 use electra_ac::{Complex64, Frequency};
@@ -152,7 +151,7 @@ impl HarmonicBalancePoint {
 
     /// Sample one full period `0..T` at `N = 2H + 1` evenly spaced points.
     #[must_use]
-    pub fn waveform(&self, node: &str) -> Option<Vec<(Time, ElectricPotential)>> {
+    pub fn waveform(&self, node: &str) -> Option<Vec<(Instant, ElectricPotential)>> {
         let phasors: Option<Vec<Complex64>> = (0..=self.harmonics)
             .map(|k| Some(self.harmonic(node, k)?.into_base()))
             .collect();
@@ -167,7 +166,11 @@ impl HarmonicBalancePoint {
                 v.re * cos - v.im * sin
             });
             let volts = ElectricPotential::from_base(terms.sum());
-            (Time::from_base(share * period), volts)
+            (
+                Instant::new(Time::from_base(share * period))
+                    .expect("harmonic-balance sample times are finite and not negative"),
+                volts,
+            )
         };
         Some((0..count).map(sample).collect())
     }

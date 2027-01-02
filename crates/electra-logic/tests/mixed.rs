@@ -102,11 +102,14 @@ fn a_sine_clocks_a_counter() {
     // The sine rises past 0.5 V at 1/12 of each period, so there are 14 edges until 13.9 µs,
     // the first one during the reset.
     let run = run(mixed, &deck, [100., 13_900.]);
-    let edges: Vec<Time> = run.logic.edges(clock, Edge::Rise).collect();
+    let edges: Vec<_> = run.logic.edges(clock, Edge::Rise).collect();
     assert_eq!(edges.len(), 14);
     for (at, time) in edges.iter().enumerate() {
         let expected = ns(1000. * (at as f64 + 1. / 12.));
-        assert!((*time - expected).abs() < ns(1e-3), "{at} {time:?}");
+        assert!(
+            (time.into_time() - expected).abs() < ns(1e-3),
+            "{at} {time:?}"
+        );
     }
     assert_eq!(run.logic.number(&bits), Some(13 % 8));
     assert!(run.logic.violations().is_empty());
@@ -125,7 +128,7 @@ fn a_sine_clocks_a_counter() {
 struct OneShot(Time, Level);
 
 impl Block for OneShot {
-    fn react(&mut self, _: Time, inputs: &[Level], drive: &mut Drive<'_>) {
+    fn react(&mut self, _: electra_logic::Instant, inputs: &[Level], drive: &mut Drive<'_>) {
         if (self.1, inputs[0]) == (Level::Low, Level::High) {
             drive.set(0, Level::High, ns(0.));
             drive.set(0, Level::Low, self.0);
@@ -153,7 +156,10 @@ fn a_state_machine_blanks_for_its_time() {
     let run = run(mixed, deck, [5., 600.]);
     // The input passes 1 V in the middle of its edge.
     let [rise, fall] = [Edge::Rise, Edge::Fall].map(|edge| run.logic.edges(blank, edge).next());
-    let (rise, fall) = (rise.unwrap().into_base(), fall.unwrap().into_base());
+    let (rise, fall) = (
+        rise.unwrap().into_time().into_base(),
+        fall.unwrap().into_time().into_base(),
+    );
     assert!((rise - 110e-9).abs() < 1e-14 && (fall - rise - 300e-9).abs() < 2e-15);
     let tau = 1e-7;
     // Response to a line of 1 V within 10 ns that begins at zero and goes on.
@@ -195,7 +201,7 @@ fn a_current_limit_sets_the_duty() {
         .filter(|t| *t < off)
         .last()
         .unwrap_or(on);
-    let found = (off - on).into_base();
+    let found = off.duration_since(on).unwrap().into_time().into_base();
     // The switch acts two gates and half an edge after the clock, and one gate and half an edge
     // after the limit.
     let (late_on, late_off) = (2.5e-9, 1.5e-9);
@@ -259,7 +265,12 @@ fn edges_travel_along_a_line() {
         .logic
         .wave(clock)
         .skip(1)
-        .map(|(t, level)| (t.into_base(), if level == Level::High { 2. } else { -2. }))
+        .map(|(t, level)| {
+            (
+                t.into_time().into_base(),
+                if level == Level::High { 2. } else { -2. },
+            )
+        })
         .collect();
     assert_eq!(edges.len(), 13);
     let wave = |t: f64| -> f64 {
@@ -302,7 +313,12 @@ fn edges_bounce_on_a_line() {
         .logic
         .wave(clock)
         .skip(1)
-        .map(|(t, level)| (t.into_base(), if level == Level::High { 1. } else { -1. }))
+        .map(|(t, level)| {
+            (
+                t.into_time().into_base(),
+                if level == Level::High { 1. } else { -1. },
+            )
+        })
         .collect();
     let wave = |t: f64| -> f64 {
         let edges = edges.iter();

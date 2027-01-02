@@ -1,6 +1,6 @@
 //! Parts whose logic is written in Rust.
 use crate::{
-    Level,
+    Instant, Level,
     ticks::{Ticks, ticks},
 };
 use aequitas::systems::si::quantities::Time;
@@ -15,7 +15,7 @@ use aequitas::systems::si::quantities::Time;
 /// struct OneShot { length: Time, before: Level }
 ///
 /// impl Block for OneShot {
-///     fn react(&mut self, _: Time, inputs: &[Level], drive: &mut Drive<'_>) {
+///     fn react(&mut self, _: Instant, inputs: &[Level], drive: &mut Drive<'_>) {
 ///         if (self.before, inputs[0]) == (Level::Low, Level::High) {
 ///             drive.set(0, Level::High, Time::from_base(0.));
 ///             drive.set(0, Level::Low, self.length);
@@ -34,7 +34,7 @@ use aequitas::systems::si::quantities::Time;
 /// logic.block("timer", Box::new(timer), &[start], &[out]);
 /// let mut simulation = Simulation::new(logic);
 /// simulation.advance(Instant::new(us(20.)).unwrap())?;
-/// assert_eq!(simulation.level_at(out, us(7.9)), Level::High);
+/// assert_eq!(simulation.level_at(out, Instant::new(us(7.9)).unwrap()), Level::High);
 /// assert_eq!(simulation.level(out), Level::Low);
 /// # Ok::<(), electra_logic::LogicError>(())
 /// ```
@@ -44,7 +44,7 @@ pub trait Block {
     /// instant because of other blocks or flip-flops, there is another call. A call does not always bring
     /// another level: an input can have gone back at the same instant.
     /// The first call comes at time zero, with every input that has no level yet unknown.
-    fn react(&mut self, now: Time, inputs: &[Level], drive: &mut Drive<'_>);
+    fn react(&mut self, now: Instant, inputs: &[Level], drive: &mut Drive<'_>);
 }
 
 pub(crate) enum Order {

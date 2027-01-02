@@ -1,6 +1,5 @@
 //! Waves of the nets.
-use crate::{Level, Net, Simulation, ticks};
-use aequitas::systems::si::quantities::Time;
+use crate::{Instant, Level, Net, Simulation, ticks};
 use std::fmt::Write;
 
 /// Direction of a change.
@@ -16,7 +15,7 @@ impl Simulation {
     /// Changes of a net so far, each with the level from then on. The first one is at time zero.
     /// Levels that last for no time are left out. Of a net that is not [watched](Self::watching)
     /// only the last change is there.
-    pub fn wave(&self, net: Net) -> impl ExactSizeIterator<Item = (Time, Level)> + '_ {
+    pub fn wave(&self, net: Net) -> impl ExactSizeIterator<Item = (Instant, Level)> + '_ {
         let wave = &self.waves[net.0];
         // Of other nets the change before the last one is there too, in case the last is undone.
         let first = if self.watched[net.0] {
@@ -26,15 +25,15 @@ impl Simulation {
         };
         wave[first..]
             .iter()
-            .map(|&(at, level)| (ticks::time(at), level))
+            .map(|&(at, level)| (ticks::instant(at), level))
     }
 
     /// Level of a net at a time up to the present one. At the instant of a change it is the new one.
     /// Well before the last change of a net that is not [watched](Self::watching) it is unknown.
     #[must_use]
-    pub fn level_at(&self, net: Net, time: Time) -> Level {
+    pub fn level_at(&self, net: Net, time: Instant) -> Level {
         let wave = &self.waves[net.0];
-        let time = ticks::nearest(time);
+        let time = ticks::nearest(time.into_time());
         let after = wave.partition_point(|&(at, _)| Some(at) <= time);
         after
             .checked_sub(1)
@@ -42,7 +41,7 @@ impl Simulation {
     }
 
     /// Times of the edges of a net so far. The level at time zero is no edge.
-    pub fn edges(&self, net: Net, edge: Edge) -> impl Iterator<Item = Time> + '_ {
+    pub fn edges(&self, net: Net, edge: Edge) -> impl Iterator<Item = Instant> + '_ {
         let to = Level::from(edge == Edge::Rise);
         let changes = self.wave(net).skip(1);
         changes.filter_map(move |(time, level)| (level == to).then_some(time))

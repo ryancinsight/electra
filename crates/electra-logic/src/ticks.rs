@@ -23,6 +23,11 @@ pub(crate) fn nearest(time: Time) -> Option<Ticks> {
     (whole >= 0.).then_some(whole as Ticks)
 }
 
+/// Instant of a tick.
+pub(crate) fn instant(ticks: Ticks) -> crate::Instant {
+    crate::Instant::new(time(ticks)).expect("simulation ticks are finite")
+}
+
 /// Time of a tick. It leads back to this tick, or after some seconds, where the numbers are
 /// further apart than the ticks, to one that is not earlier.
 pub(crate) fn time(ticks: Ticks) -> Time {
