@@ -1934,9 +1934,10 @@ impl NonlinearDeck {
             if ended {
                 return Err(err("unexpected content after .end".into()));
             }
-            if [".param", ".model", ".global"]
-                .iter()
-                .any(|name| strip_directive(card, name).is_some())
+            if card.starts_with('.')
+                && [".param", ".model", ".global"]
+                    .iter()
+                    .any(|name| strip_directive(card, name).is_some())
             {
                 continue;
             }
@@ -3220,7 +3221,16 @@ fn parse_disto_directive(text: &str) -> Result<DistoSpec, String> {
     }
 }
 
+#[inline]
 pub(super) fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
+    // Most cards are parts: the first byte tells them from a directive without a call.
+    if card.as_bytes().first() != directive.as_bytes().first() {
+        return None;
+    }
+    strip_word(card, directive)
+}
+
+fn strip_word<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
     let (head, rest) = card.split_at_checked(directive.len())?;
     if !head.eq_ignore_ascii_case(directive) {
         return None;

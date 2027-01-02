@@ -129,6 +129,13 @@ impl Ports {
         if !angular.is_finite() {
             return Err(MnaError::InvalidOptions.into());
         }
+        if self.is_empty() {
+            return Ok(Scattered {
+                angular,
+                lines: Vec::new(),
+                ports: Vec::new(),
+            });
+        }
         let size = Frequency::from_base(frequency.into_base().abs());
         // The response to a negative frequency is the conjugate of that to the positive one.
         let side = |value: Complex64| if angular < 0. { value.conj() } else { value };
@@ -156,7 +163,15 @@ impl Ports {
     ///
     /// A port with the reference `z` has the equation `v - z i = S (v + z i)`. Its unknown is
     /// `z i` for a line and `sqrt(z) i` for an n-port, whose equations are over `sqrt(z)`.
-    pub fn waves(&self, at: Option<&Scattered>, mut emit: impl FnMut(usize, usize, Complex64)) {
+    #[inline]
+    pub fn waves(&self, at: Option<&Scattered>, emit: impl FnMut(usize, usize, Complex64)) {
+        // Most circuits have neither, and each solution asks for them several times.
+        if !self.is_empty() {
+            self.emit_waves(at, emit);
+        }
+    }
+
+    fn emit_waves(&self, at: Option<&Scattered>, mut emit: impl FnMut(usize, usize, Complex64)) {
         let one = Complex64::new(1., 0.);
         for (k, line) in self.lines.iter().enumerate() {
             let port = at.map(|at| &at.lines[k]);
