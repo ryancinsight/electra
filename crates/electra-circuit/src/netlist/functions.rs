@@ -1,5 +1,6 @@
 //! `.func name(arguments) {expression}`: functions that a deck defines, put in place where
 //! expressions call them.
+use super::conditions;
 use super::error::ParseError;
 use super::nonlinear::{Line, strip_directive};
 use std::collections::HashMap;
@@ -37,7 +38,12 @@ fn scope(
     let mut own = Functions::new();
     // Cards, and bodies of subcircuits between their first and last line.
     let (mut cards, mut bodies, mut depth) = (Vec::new(), Vec::new(), 0_usize);
+    let mut conditionals = 0_usize;
     for line in lines {
+        if depth == 0 {
+            conditionals += usize::from(conditions::starts(&line.text));
+            conditionals -= usize::from(conditionals > 0 && conditions::ends(&line.text));
+        }
         if strip_directive(&line.text, ".ends").is_some() {
             depth = depth.saturating_sub(1);
         }
@@ -48,6 +54,10 @@ fn scope(
             let body: &mut Vec<Line> = bodies.last_mut().expect("the body of this depth");
             body.push(line);
         } else if let Some(text) = strip_directive(&line.text, ".func") {
+            if conditionals > 0 {
+                let message = ".func cannot be in a branch of .if: use condition ? a : b within it";
+                return Err(line.origin.error(message));
+            }
             let (name, function) = define(text).map_err(|error| line.origin.error(error))?;
             if own.contains_key(&name) {
                 let message = format!(".func: '{name}' is defined twice");
@@ -124,8 +134,9 @@ fn define(text: &str) -> Result<(String, Function), String> {
 
 /// Put the calls in the expressions of a card in place.
 fn card(text: &str, functions: &[Functions]) -> Result<String, String> {
-    let whole =
-        text.trim_start().starts_with(['B', 'b']) || strip_directive(text, ".param").is_some();
+    let whole = text.trim_start().starts_with(['B', 'b'])
+        || strip_directive(text, ".param").is_some()
+        || conditions::belongs(text);
     if whole {
         return calls(text, functions, 0);
     }

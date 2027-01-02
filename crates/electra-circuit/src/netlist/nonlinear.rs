@@ -3,6 +3,7 @@
 //!
 //! What a deck states is either used, or known to have no effect on a result, or refused
 //! with its line. Nothing is left out in silence.
+use super::conditions;
 use super::{
     Cards, FileError, ParseError,
     behavioral::{BehavioralExpr, BehavioralSource},
@@ -295,7 +296,8 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             found |= is(&[
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
                 ".sens", ".disto", ".ic", ".func", ".global",
-            ]) || super::controlled::form(card).is_some()
+            ]) || conditions::belongs(card.trim_start())
+                || super::controlled::form(card).is_some()
                 || super::passive::has_fields(card)
                 || head.starts_with([
                     'D', 'd', 'Q', 'q', 'J', 'j', 'M', 'm', 'Z', 'z', 'B', 'b', 'T', 't', 'O', 'o',
@@ -603,6 +605,8 @@ struct Subcircuit {
     /// Defaults of its parameters.
     defaults: expr::Definitions,
     body: Vec<Line>,
+    /// Whether some cards of the body depend on a condition.
+    conditional: bool,
     inner: Definitions,
 }
 
@@ -612,11 +616,18 @@ type Definitions = HashMap<String, Subcircuit>;
 fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
     let (mut rest, mut found) = (Vec::new(), Definitions::new());
     let mut lines = lines.into_iter();
+    let mut conditionals = 0_usize;
     while let Some(line) = lines.next() {
+        conditionals += usize::from(conditions::starts(&line.text));
+        conditionals -= usize::from(conditionals > 0 && conditions::ends(&line.text));
         let Some(header) = strip_directive(&line.text, ".subckt") else {
             rest.push(line);
             continue;
         };
+        if conditionals > 0 {
+            let message = "a .subckt within another one cannot be in a branch of .if";
+            return Err(line.origin.error(message));
+        }
         let header = header.trim_start();
         let name_end = header.find(char::is_whitespace).unwrap_or(header.len());
         let name = &header[..name_end];
@@ -655,6 +666,7 @@ fn define(lines: Vec<Line>) -> Result<(Vec<Line>, Definitions), ParseError> {
             origin: origin.clone(),
             ports,
             defaults,
+            conditional: body.iter().any(|line| conditions::belongs(&line.text)),
             body,
             inner,
         };
@@ -1792,12 +1804,24 @@ impl Parts {
         if let Some(name) = values.keys().find(|name| !declared(name)) {
             return Err(err(format!("'{kind}' has no parameter '{name}'")));
         }
+        let chosen;
+        let body: &[Line] = if definition.conditional {
+            let known = conditions::Known {
+                outer: Some(&scope.params),
+                given: &values,
+                defaults: &definition.defaults,
+            };
+            chosen = conditions::choose(&definition.body, &known)?;
+            &chosen
+        } else {
+            &definition.body
+        };
         let params = Self::params(
             Some(&scope.params),
             values,
             dimensions,
             Some(definition),
-            &definition.body,
+            body,
         )?;
         let path = if scope.path.is_empty() {
             name.to_owned()
@@ -1807,7 +1831,7 @@ impl Parts {
         let mut levels = scope.levels[..=at].to_vec();
         levels.push(Level {
             definitions: &definition.inner,
-            models: self.declare(&path, &params, &definition.body)?,
+            models: self.declare(&path, &params, body)?,
         });
         self.next_scope_id += 1;
         let inside = Scope {
@@ -1816,10 +1840,10 @@ impl Parts {
             ports,
             params,
             levels,
-            lines: &definition.body,
+            lines: body,
             local_parts: OnceCell::new(),
         };
-        for Line { origin, text } in &definition.body {
+        for Line { origin, text } in body {
             let declares = |name| strip_directive(text, name).is_some();
             if !declares(".param") && !declares(".model") {
                 self.place(&inside, origin, text, depth + 1)?;
@@ -2005,6 +2029,18 @@ impl NonlinearDeck {
                 })
                 .then(expr::Dimensions::new)
         });
+        let given = overrides.given()?;
+        let conditional = lines.iter().any(|line| conditions::belongs(&line.text));
+        let lines = if conditional {
+            let known = conditions::Known {
+                outer: None,
+                given: &given,
+                defaults: &[],
+            };
+            conditions::choose(&lines, &known)?
+        } else {
+            lines
+        };
         let (lines, definitions) = define(lines)?;
         let mut parts = Parts {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
@@ -2016,7 +2052,6 @@ impl NonlinearDeck {
                 parts.global.extend(names);
             }
         }
-        let given = overrides.given()?;
         let mut own = HashSet::new();
         for Line { origin, text } in &lines {
             if let Some(rest) = strip_directive(text, ".param") {

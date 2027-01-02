@@ -539,21 +539,23 @@ impl<'o> Params<'o> {
         entries: &[(String, String)],
         dimensions: Option<Dimensions>,
     ) -> Result<Self, (usize, String)> {
-        let places = entries.iter().enumerate();
-        let mut scope = Resolver {
-            entries,
-            places: places.map(|(at, (name, _))| (&**name, at)).collect(),
-            open: Vec::new(),
-            params: Self {
-                values: given,
-                dimensions,
-                outer,
-            },
-        };
+        let mut scope = Resolver::new(outer, given, entries, dimensions);
         for (at, (name, _)) in entries.iter().enumerate() {
             scope.resolve(name).map_err(|message| (at, message))?;
         }
         Ok(scope.params)
+    }
+
+    /// Value of one expression with the definitions in `entries`, of which it reads only those that
+    /// it needs. They hold as in [`bind`](Self::bind).
+    pub(super) fn single(
+        outer: Option<&'o Self>,
+        given: HashMap<String, f64>,
+        entries: &[(String, String)],
+        text: &str,
+    ) -> Result<f64, String> {
+        let mut scope = Resolver::new(outer, given, entries, None);
+        evaluate(unbraced(text), |name| scope.resolve(name))
     }
 
     /// Keep only top-level bindings. Ordinary analyses have no control
@@ -617,7 +619,26 @@ struct Resolver<'e, 'o> {
     params: Params<'o>,
 }
 
-impl Resolver<'_, '_> {
+impl<'e, 'o> Resolver<'e, 'o> {
+    fn new(
+        outer: Option<&'o Params<'o>>,
+        given: HashMap<String, f64>,
+        entries: &'e [(String, String)],
+        dimensions: Option<Dimensions>,
+    ) -> Self {
+        let places = entries.iter().enumerate();
+        Self {
+            entries,
+            places: places.map(|(at, (name, _))| (&**name, at)).collect(),
+            open: Vec::new(),
+            params: Params {
+                values: given,
+                dimensions,
+                outer,
+            },
+        }
+    }
+
     fn resolve(&mut self, name: &str) -> Result<f64, String> {
         if let Some(value) = self.params.values.get(name) {
             return Ok(*value);
