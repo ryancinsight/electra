@@ -56,6 +56,7 @@ impl System {
                 *v = normalized(i.value(), unit)?;
             }
         }
+        self.sum_injections(c, rhs, injections)?;
         for (j, s) in self.sources.iter().enumerate() {
             let slot = self.units.len() + j;
             if Some(s.part) == swept {

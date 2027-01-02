@@ -75,10 +75,10 @@ impl Refined {
 }
 
 /// Subtracts the terms of each part from `out`, with the rounding errors in `carry`.
-struct Remainder<'a> {
-    x: &'a Refined,
-    out: &'a mut [f64],
-    carry: &'a mut [f64],
+pub(super) struct Remainder<'a> {
+    pub x: &'a Refined,
+    pub out: &'a mut [f64],
+    pub carry: &'a mut [f64],
 }
 
 impl Remainder<'_> {
@@ -100,6 +100,13 @@ impl Remainder<'_> {
     fn scale(weight: f64, [value, rest]: [f64; 2]) -> [f64; 2] {
         let (product, error) = two_product(weight, value);
         [product, error + weight * rest]
+    }
+
+    /// Subtract a signal with a weight from a row.
+    #[inline]
+    pub fn subtract(&mut self, row: usize, signal: Signal, weight: f64) {
+        let value = self.read(signal);
+        self.add(row, Self::scale(-weight, value));
     }
 
     #[inline]
@@ -129,14 +136,14 @@ impl Equations for Remainder<'_> {
     }
     #[inline]
     fn voltage(&mut self, row: usize, signal: Signal, gain: f64) {
-        let value = self.read(signal);
-        self.add(row, Self::scale(-gain, value));
+        self.subtract(row, signal, gain);
     }
 }
 
 impl System {
     /// Overwrite `out` with `rhs - A x`, using `carry` for the rounding errors. `attached`
-    /// reports further terms by row, which are subtracted as well.
+    /// reports further terms by row, which are subtracted as well. They are inside the islands, whose
+    /// sums do not have them.
     /// Returns whether any equation has a remainder.
     pub(in crate::analysis::mna) fn residual(
         &self,
@@ -154,6 +161,7 @@ impl System {
             out[row] = sum;
             carry[row] += error;
         });
+        self.island_residual(x, rhs, out, carry);
         // Attached terms may also reach the reference, which has no equation.
         out[0] = 0.;
         carry[0] = 0.;

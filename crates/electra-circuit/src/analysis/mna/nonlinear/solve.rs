@@ -560,6 +560,19 @@ fn stamp<const N: usize, M>(
     }
 }
 
+/// Row of the sum of each island, its nodes, and the unit of each over that of the row.
+fn island_holds(system: &System, mut visit: impl FnMut(usize, usize, f64)) {
+    let islands = system.islands();
+    if !islands.is_empty() {
+        for node in 1..system.node_count() {
+            if let Some(island) = islands.of(node).checked_sub(1) {
+                let row = islands.nodes[island];
+                visit(row, node, system.unit(node) / system.unit(row));
+            }
+        }
+    }
+}
+
 /// Largest argument jump among matching periodic ops whose argument depends on controls,
 /// together with its direction (`+1`, `-1`, or `0`).
 fn max_periodic_delta(old: &[(usize, f64, bool)], new: &[(usize, f64, bool)]) -> (f64, i8) {
@@ -1071,6 +1084,19 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         options: NewtonOptions,
         swept: Option<usize>,
     ) -> Result<Self, NonlinearError> {
+        let mut sums = vec![CurrentSum::default(); net.circuit.names.len()];
+        Self::with_loose(net, options, swept, None, &mut sums)
+    }
+
+    /// The same with the sums of the islands that the branches for which `loose` holds connect to
+    /// the rest. `sums` is memory for one value by node.
+    pub fn with_loose(
+        net: &'c Network<'m, D, P>,
+        options: NewtonOptions,
+        swept: Option<usize>,
+        loose: Option<&dyn Fn(usize) -> bool>,
+        sums: &mut [CurrentSum],
+    ) -> Result<Self, NonlinearError> {
         let limits = MnaOptions {
             current_absolute: options.current_absolute,
             voltage_absolute: options.voltage_absolute,
@@ -1090,17 +1116,18 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 circuit.part_names.get(part)
             )));
         }
-        let system =
-            System::new(circuit, u32::MAX as usize, &net.paths()).map_err(|e| match e {
+        let system = System::with_loose(circuit, u32::MAX as usize, &net.paths(), loose).map_err(
+            |e| match e {
                 MnaError::Floating(node) => {
                     NonlinearError::Floating(circuit.names.get(node).to_owned())
                 }
                 other => other.into(),
-            })?;
+            },
+        )?;
         let order = system.dimension();
         let nodes = system.node_count();
         let mut rhs = vec![0.; order];
-        let drive = system.rhs(circuit, swept, &mut rhs)?;
+        let drive = system.rhs_with(circuit, swept, &mut rhs, sums)?;
         let mut matrix = Pattern::new(order - 1, |mut add| {
             system.coefficients(|row, column, _| add(row - 1, column - 1));
             (0..nodes - 1).for_each(|node| add(node, node));
@@ -1112,6 +1139,8 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             places(&net.power_mosfets, &mut add);
             places_plugins(&net.plugins, &mut add);
             places_behaviorals(&net.behaviorals, &mut add);
+            island_holds(&system, |row, node, _| add(row - 1, node - 1));
+            system.island_coefficients(|row, column, _| add(row - 1, column - 1));
         })?;
         system.coefficients(|_, _, value| matrix.add(value));
         matrix.hold();
@@ -1348,6 +1377,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 residual[node] -= current / system.unit(node);
             }
         });
+        system.sum_islands(residual);
         added(&mut |branch, volts| {
             residual[system.node_count() + branch] += volts * system.output_weight(branch);
         });
@@ -1866,6 +1896,17 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 }
             }
         });
+        // What the sums of the islands have besides the parts that leave them.
+        for &row in &system.islands().nodes {
+            if let Some(rest) = sums.get(row) {
+                self.residual[row] += rest.value().into_base() / system.unit(row);
+            }
+        }
+        if stage.hold != 0. {
+            island_holds(system, |row, node, unit| {
+                self.residual[row] -= stage.hold * unit * (x.head[node] - held[node]);
+            });
+        }
         self.step[0] = 0.;
         // Without devices the matrix of the last iteration still holds.
         if net.is_linear()
@@ -1895,6 +1936,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             stage.periodic_scale,
             matrix,
         );
+        for &row in &system.islands().nodes {
+            matrix.clear_row(row - 1);
+        }
+        island_holds(system, |_, _, unit| matrix.add(stage.hold * unit));
+        system.island_coefficients(|_, _, value| matrix.add(value));
         let factor = match self.factor.take() {
             Some(mut factor) => factor.refresh(matrix).then_some(factor),
             None => None,
