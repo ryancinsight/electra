@@ -144,6 +144,14 @@ impl CompactModelPlugin for BsimCmg {
         volts: &[f64],
         temperature: ThermodynamicTemperature,
     ) -> Vec<PluginNoiseSource> {
+        self.try_noise_sources(volts, temperature)
+            .unwrap_or_default()
+    }
+    fn try_noise_sources(
+        &self,
+        volts: &[f64],
+        temperature: ThermodynamicTemperature,
+    ) -> Option<Vec<PluginNoiseSource>> {
         self.eval_noise(volts, temperature.into_base())
     }
 }

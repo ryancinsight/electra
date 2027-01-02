@@ -9,19 +9,17 @@
 //! - Noise evaluation uses a dedicated scalar `f64` fast path (`IsNoiseEval = true`), scaling
 //!   voltage noise on flow branches by `1 / (r_ref * r_ref)`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::ast::ParamType;
 use crate::dual::{DEFAULT_LIMEXP_THRESHOLD, Dual, slopes};
 use crate::error::{Diagnostic, DiagnosticKind, Result};
 use crate::ir::{
-    BiasClass, BinaryIntOp, BinaryRealOp, BranchId, CmpOp, DEFAULT_FLOW_R_REF, LimitKind, NoiseId,
-    Op, ParamValue, UnaryIntOp, UnaryRealOp, VaModuleIr, ValueId,
+    BiasClass, BinaryRealOp, BranchId, DEFAULT_FLOW_R_REF, LimitKind, NoiseId, Op, ParamValue,
+    UnaryRealOp, VaModuleIr, ValueId,
 };
 use crate::parser::{parse_str, parse_with_includes};
 use crate::preproc::{IncludeResolver, PreprocOptions};
-use crate::sema::{lower_source_file, validate_param_bounds};
+use crate::sema::{lower_source_file, resolve_parameters};
 use crate::span::Span;
 
 /// Exact 2019 SI Boltzmann constant `k_B` (`J/K`).
@@ -299,13 +297,15 @@ impl VaInstance {
 mod derivatives;
 mod fixed;
 mod initialization;
-mod integer;
+
 mod limit;
 mod noise;
 mod real;
 mod slab;
+use crate::ir::arithmetic::{
+    binary_integer, binary_real, compare_integer, compare_real, truncate, unary_integer, unary_real,
+};
 use derivatives::{eval_binary_slab, eval_unary_slab};
 use initialization::run_init_insts;
-use integer::{binary_integer, compare_integer, compare_real, real_to_int, unary_integer};
 use limit::{fetlim, limvds, pnjlim};
-use real::{binary_real, eval_binary_dual, eval_unary_dual, unary_real};
+use real::{eval_binary_dual, eval_unary_dual};

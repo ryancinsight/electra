@@ -314,28 +314,22 @@ impl Card {
             param_words.push(w);
         }
         let mut fields = Fields::new(param_words.into_iter(), params)?;
-        if raw_kind_psp {
+        if raw_kind_psp || raw_kind_bsimcmg {
             if let Some(t) = fields.find(&["type"])?
                 && t < 0.0
             {
                 kind = Kind::Mosfet(Polarity::P);
             }
-            // Tag bare `PSP103(...)` cards with `level = 103` when `level` is not explicitly given.
-            if !fields.entries.iter().any(|(k, _)| k == "level") {
-                fields.entries.push(("level".into(), 103.0));
-                fields.read.borrow_mut().push(false);
-            }
-        }
-        if raw_kind_bsimcmg {
-            if let Some(t) = fields.find(&["type"])?
-                && t < 0.0
-            {
-                kind = Kind::Mosfet(Polarity::P);
-            }
-            // Tag bare `BSIMCMG(...)` cards with `level = 72` when `level` is not explicitly given.
-            if !fields.entries.iter().any(|(k, _)| k == "level") {
-                fields.entries.push(("level".into(), 72.0));
-                fields.read.borrow_mut().push(false);
+            let expected = if raw_kind_psp { 103.0 } else { 72.0 };
+            match fields.find(&["level"])? {
+                Some(level) if level != expected => {
+                    return Err(format!("{kind_str} requires LEVEL={expected}, got {level}"));
+                }
+                Some(_) => {}
+                None => {
+                    fields.entries.push(("level".into(), expected));
+                    fields.read.borrow_mut().push(false);
+                }
             }
         }
         if matches!(kind, Kind::Vdmos(_)) {
@@ -669,7 +663,6 @@ impl Card {
         let hfin = inst
             .find(&["hfin"])?
             .unwrap_or(get(&["hfin"], defaults.hfin)?);
-        let mult_inst = inst.find(&["m"])?.unwrap_or(1.0);
         inst.finish()?;
 
         let spec = BsimCmgSpec {
@@ -682,7 +675,7 @@ impl Card {
             tfin,
             hfin,
             eot: get(&["eot"], defaults.eot)?,
-            multiplier: instance.scale * mult_inst,
+            multiplier: instance.scale,
             phig: get(&["phig"], defaults.phig)?,
             nbody: get(&["nbody"], defaults.nbody)?,
             nsd: get(&["nsd"], defaults.nsd)?,

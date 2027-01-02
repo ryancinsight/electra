@@ -154,6 +154,7 @@ pub struct VaBranch {
     pub r_ref_init: Option<ValueId>,
 }
 
+pub(crate) mod arithmetic;
 mod parameters;
 pub use parameters::*;
 

@@ -249,7 +249,7 @@ fn canonical_pair([a, b]: [usize; 2]) -> [usize; 2] {
     if a <= b { [a, b] } else { [b, a] }
 }
 
-fn unary_math_op(name: &str) -> Option<UnaryRealOp> {
+pub(super) fn unary_math_op(name: &str) -> Option<UnaryRealOp> {
     Some(match name {
         "abs" => UnaryRealOp::Abs,
         "sqrt" => UnaryRealOp::Sqrt,
@@ -277,7 +277,7 @@ fn unary_math_op(name: &str) -> Option<UnaryRealOp> {
     })
 }
 
-fn binary_math_op(name: &str) -> Option<BinaryRealOp> {
+pub(super) fn binary_math_op(name: &str) -> Option<BinaryRealOp> {
     Some(match name {
         "pow" => BinaryRealOp::Pow,
         "min" => BinaryRealOp::Min,

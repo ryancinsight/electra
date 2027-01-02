@@ -205,8 +205,19 @@ impl Record for PackedSamples {
         amperes: impl Iterator<Item = f64>,
     ) -> Result<(), MnaError> {
         self.times.try_reserve(1).map_err(|_| capacity())?;
-        self.volts.append(probes.selected_volts(volts))?;
-        self.amperes.append(probes.selected_amperes(amperes))?;
+        // append bounds each iterator by the number of named channels,
+        // excluding internal nodes even on the unfiltered path.
+        if self.volts.names.len() == probes.nodes.0.len() {
+            self.volts.append(volts.map(ElectricPotential::from_base))?;
+        } else {
+            self.volts.append(probes.selected_volts(volts))?;
+        }
+        if self.amperes.names.len() == probes.branches.0.len() {
+            self.amperes
+                .append(amperes.map(ElectricCurrent::from_base))?;
+        } else {
+            self.amperes.append(probes.selected_amperes(amperes))?;
+        }
         self.times.push(Time::from_base(t));
         Ok(())
     }

@@ -61,7 +61,11 @@ impl Probes {
             };
             signals.is_none_or(|signals| signals.iter().any(needs))
         };
-        let select = |names: &mut dyn Iterator<Item = &str>, current: bool| {
+        let select = |names: &mut dyn ExactSizeIterator<Item = &str>, current: bool| {
+            if signals.is_none() {
+                let mask = vec![true; names.len()].into_boxed_slice();
+                return (mask, names.map(Arc::from).collect());
+            }
             let names: Vec<&str> = names.collect();
             let kept: Box<[bool]> = names.iter().map(|name| keeps(name, current)).collect();
             let chosen = names.iter().zip(&kept).filter(|(_, kept)| **kept);

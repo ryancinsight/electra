@@ -122,10 +122,8 @@ pub(super) fn run_init_insts(
             Op::RealToInt(v) => {
                 let dst = inst.dst.expect("dst");
                 let r = read_r(v, &reals);
-                if !r.is_finite() {
-                    return Err(fail("non-finite real-to-int conversion during init"));
-                }
-                ints[ir.values[dst.0 as usize].bank_index as usize] = real_to_int(r)
+
+                ints[ir.values[dst.0 as usize].bank_index as usize] = truncate(r)
                     .ok_or_else(|| fail("real-to-int conversion out of range during init"))?;
             }
             Op::ToBool(v) => {
