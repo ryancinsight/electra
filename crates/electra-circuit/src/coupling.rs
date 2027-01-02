@@ -328,11 +328,14 @@ impl Circuit {
     /// are perfectly coupled, so that fluxes do not fix the currents.
     pub(crate) fn coupled(&self) -> Result<Vec<Group>, usize> {
         if ordered_pairs(&self.couplings) {
-            return self
-                .couplings
-                .iter()
-                .map(|pair| self.coupled_pair(pair.parts.to_vec(), pair.factor))
-                .collect();
+            // Collecting Result loses the exact lower size hint and reserves
+            // four groups even for a single transformer. Each pair here is
+            // exactly one group, including when the input is empty.
+            let mut groups = Vec::with_capacity(self.couplings.len());
+            for pair in &self.couplings {
+                groups.push(self.coupled_pair(pair.parts.to_vec(), pair.factor)?);
+            }
+            return Ok(groups);
         }
         let invert = |parts: Vec<usize>| {
             let factors = factors(&parts, &self.couplings);
