@@ -239,5 +239,5 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p electra-va
-          cargo package --locked -p electra-va -p electra-circuit -p electra-va-circuit
+          cargo package --locked -p electra-ac -p electra-va -p electra-circuit -p electra-va-circuit
           python3 scripts/qualify-va.py --archives target/package
