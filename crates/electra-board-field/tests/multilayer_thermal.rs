@@ -41,6 +41,7 @@ fn multilayer_3d_matches_exact_1d_series_resistance_and_captures_anisotropy_and_
         h_bottom: HeatTransferCoefficient::from_base(h_bot),
         h_top: HeatTransferCoefficient::from_base(0.0),
         edge_dirichlet: false,
+        edge_convection: None,
     };
 
     // Inject 10 mW per cell uniformly on top layer (layer 1), total 160 mW across 16 cells (16 mm^2).
@@ -125,6 +126,7 @@ fn multilayer_3d_with_proteus_temperature_law_tracks_negative_tcr_conductivity_d
         h_bottom: HeatTransferCoefficient::from_base(50.0),
         h_top: HeatTransferCoefficient::from_base(0.0),
         edge_dirichlet: true,
+        edge_convection: None,
     };
 
     let mut src = vec![Power::default(); 9];
@@ -154,6 +156,7 @@ fn multilayer_3d_explicit_anchor_beats_edge_dirichlet() {
         h_bottom: HeatTransferCoefficient::from_base(10.0),
         h_top: HeatTransferCoefficient::from_base(0.0),
         edge_dirichlet: true,
+        edge_convection: None,
     };
     let sources = vec![Power::default(); 9];
     // Explicitly fix edge node (0, 0, 0) to +15 K while edge_dirichlet is enabled.
@@ -197,6 +200,7 @@ fn multilayer_3d_explicit_anchor_beats_edge_dirichlet() {
         h_bottom: HeatTransferCoefficient::from_base(h_bot),
         h_top: HeatTransferCoefficient::from_base(0.0),
         edge_dirichlet: false,
+        edge_convection: None,
     };
     let q_cell = 0.010;
     let mut src4 = vec![Power::default(); 32];
