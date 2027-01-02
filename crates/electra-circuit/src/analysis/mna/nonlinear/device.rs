@@ -253,6 +253,7 @@ impl Model<2> for DiodeModel {
         load.branch([0, 1], current, [([0, 1], conductance)]);
         Some(load)
     }
+    #[inline]
     fn stored(&self, volts: &[f64; 2]) -> Option<Stored<2>> {
         let mut stored = Stored::ZERO;
         if self.stores() {

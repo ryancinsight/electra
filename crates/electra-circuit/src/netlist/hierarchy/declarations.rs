@@ -59,7 +59,10 @@ impl<'a> Block<'a> {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let word = &rest[..end];
             let after = rest[end..].trim_start();
-            if word.len() >= 7 && word[..7].eq_ignore_ascii_case("params:") {
+            if word
+                .get(..7)
+                .is_some_and(|head| head.eq_ignore_ascii_case("params:"))
+            {
                 let tail = if word.len() == 7 {
                     after.trim()
                 } else {
