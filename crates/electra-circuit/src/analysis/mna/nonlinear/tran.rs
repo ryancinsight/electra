@@ -70,6 +70,8 @@ const LEAST: f64 = 1e-9;
 const SMALL: f64 = 1e2;
 /// Conductance that ties a node to another one well enough.
 const TIE: f64 = 1e-6;
+/// The same over the largest conductance, beside which a smaller one is mostly rounding.
+const WEAK: f64 = 1e-14;
 
 impl Default for TransientAccuracy {
     /// 1e-4, 1 µV and 1 nA.
@@ -317,8 +319,11 @@ pub(super) fn give_currents(open: &mut Open<'_>) {
     let devices = open.paths().into_iter().chain(open.stores());
     let devices: Vec<usize> = devices.flatten().collect();
     let circuit = &mut open.circuit;
+    let branches = circuit.branches.iter();
+    let largest = branches.map(|branch| branch.conductance.into_base());
+    let tie = TIE.max(WEAK * largest.fold(0., f64::max));
     let mut groups = Groups::new(circuit, |element| match *element {
-        Element::Resistor { branch } => circuit.branches[branch].conductance.into_base() >= TIE,
+        Element::Resistor { branch } => circuit.branches[branch].conductance.into_base() >= tie,
         Element::Controlled(law) => circuit.controlled[law].voltage_output(),
         Element::Voltage { .. } | Element::Capacitor { .. } => true,
         Element::Inductor { .. } | Element::Current { .. } => false,
@@ -1140,27 +1145,40 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         // Last length whose steps had a solution, and whether that one has to do because
         // shorter ones had none.
         let (mut solved, mut settled) = (None, false);
-        // Where inductors and a small resistance meet, the conductance of a short step can be lost
-        // beside that of the resistance. Then only longer steps are left, if one is good enough.
+        // Where inductors and a small resistance or the large charge of a diode meet, the
+        // conductance of a short step can be lost beside the other, which leaves no solution or
+        // one that is mostly rounding. Then only longer steps are left, if one is good enough.
         // They cannot tell the values just after a jump.
         let first = h;
-        let mut refused = None;
+        let mut longer: Option<Option<NonlinearError>> = None;
         let least = self.least;
         let strict = if output { BACK } else { 1. };
         let ratio = loop {
             let shorter = |factor: f64| (factor * h).max(least);
             let found = self.settle(t, h);
-            if let Some(error) = refused.take() {
-                match found {
-                    Ok(ratio) if strict * ratio <= 1. && !output => break ratio,
-                    Err(_) if h <= 0.025 * rest => h *= 10.,
-                    _ => return Err(error),
+            if let Some(reason) = &mut longer {
+                if let Ok(ratio) = found
+                    && strict * ratio <= 1.
+                    && !output
+                {
+                    break ratio;
                 }
-                refused = Some(error);
+                if h <= 0.025 * rest {
+                    h *= 10.;
+                } else if let Some(error) = reason.take() {
+                    return Err(error);
+                } else {
+                    // No length is better than the least one.
+                    (longer, settled, h) = (None, true, least);
+                }
                 self.keep_start(false);
                 continue;
             }
             h = match (found, solved) {
+                (Ok(ratio), _) if h <= least && ratio > 1. && !(output || settled) => {
+                    longer = Some(None);
+                    (10. * first).min(0.25 * rest)
+                }
                 (Ok(ratio), _) if h <= least || settled => break ratio,
                 (Ok(ratio), _) if strict * ratio <= 1. => match &shortest {
                     Some(volts) if !self.leads_to(volts) => shorter(0.01),
@@ -1176,7 +1194,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     longer
                 }
                 (Err(error), None) if h <= least => {
-                    refused = Some(error);
+                    longer = Some(Some(error));
                     (10. * first).min(0.25 * rest)
                 }
                 (Err(_), None) => shorter(0.05),
