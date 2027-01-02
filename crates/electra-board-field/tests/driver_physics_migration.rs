@@ -272,7 +272,10 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
     assert!((k - 0.2).abs() < 1e-12);
     let z_diff =
         si_emi::differential_microstrip_impedance(w, h, Length::from_base(0.4e-3), er).into_base();
-    assert!((z_diff - 2. * z_hammerstad * (1. - k)).abs() < 1e-12);
+    assert!(
+        z_diff > 1.5 * z_hammerstad && z_diff < 2. * z_hammerstad,
+        "z_diff={z_diff}, z0={z_hammerstad}"
+    );
 
     let zm = si_emi::branch_match_impedance(
         ElectricalImpedance::from_base(50.),
@@ -359,6 +362,122 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
     );
     let emi = emi.square_law_power().in_unit::<Decibel>();
     assert!(emi.is_finite() && emi > 0. && emi < 80., "emi={emi}");
+}
+
+#[test]
+fn differential_microstrip_impedance_matches_kirschning_jansen_and_bem() {
+    use electra_board_field::trace::CoupledShunt;
+
+    let w = Length::from_base(0.2e-3);
+    let h = Length::from_base(0.2e-3);
+    let er = Dimensionless::from_base(4.4);
+    let z0 = si_emi::microstrip_impedance(w, h, er).into_base();
+
+    // Standard 1:1:1 pair (w = h = s = 0.2 mm, er = 4.4): Z_diff ~ 118 Ohm (not 72 Ohm).
+    let z_111 = si_emi::differential_microstrip_impedance(w, h, h, er).into_base();
+    assert!(
+        (z_111 - 118.0).abs() < 5.0,
+        "1:1:1 Z_diff={z_111} Ohm (expected ~118 Ohm)"
+    );
+
+    // Tightly coupled pair (s = 0.5 h): stays ~95-108 Ohm (old heuristic gave ~28.8 Ohm).
+    let z_tight =
+        si_emi::differential_microstrip_impedance(w, h, Length::from_base(0.1e-3), er).into_base();
+    assert!(
+        z_tight > 85.0 && z_tight < z_111,
+        "s=0.5h Z_diff={z_tight} Ohm"
+    );
+
+    // Limits: s -> 0 stays finite and positive; s -> large approaches 2 * Z0.
+    let z_zero = si_emi::differential_microstrip_impedance(w, h, Length::default(), er).into_base();
+    assert!(
+        z_zero.is_finite() && z_zero > 20.0 && z_zero < z_tight,
+        "s->0 Z_diff={z_zero}"
+    );
+    let z_far =
+        si_emi::differential_microstrip_impedance(w, h, Length::from_base(20e-3), er).into_base();
+    assert!(
+        ((z_far - 2. * z0) / (2. * z0)).abs() < 1e-3,
+        "s->inf Z_diff={z_far}, 2*Z0={}",
+        2. * z0
+    );
+
+    // Cross-validate against 2D BEM CoupledShunt::microstrip across s/h in [0.25, 3.0]
+    // using a thin trace (1 um) to match the zero-thickness analytical assumption.
+    let plane = Bar {
+        bottom: Length::from_base(0.),
+        width: Length::from_base(20e-3),
+        thickness: Length::from_base(0.035e-3),
+    };
+    let track = Bar {
+        bottom: Length::from_base(0.235e-3),
+        width: w,
+        thickness: Length::from_base(1e-6),
+    };
+    for ratio in [0.25, 0.5, 1.0, 2.0, 3.0] {
+        let s = Length::from_base(ratio * h.into_base());
+        let z_kj = si_emi::differential_microstrip_impedance(w, h, s, er).into_base();
+        let bem = CoupledShunt::microstrip(track, s, plane, er).unwrap();
+        let z_bem = 2. * bem.odd.characteristic_impedance().into_base();
+        let rel_err = ((z_kj - z_bem) / z_bem).abs();
+        assert!(
+            rel_err < 0.05,
+            "s/h={ratio}: z_kj={z_kj:.2} Ohm, z_bem={z_bem:.2} Ohm, rel_err={rel_err:.4}"
+        );
+    }
+}
+
+#[test]
+fn risetime_degradation_includes_microstrip_dielectric_filling_factor() {
+    use aequitas::systems::si::constants::SPEED_OF_LIGHT;
+    use std::f64::consts::PI;
+
+    let w = Length::from_base(0.3e-3);
+    let h = Length::from_base(1.0e-3);
+    let er = Dimensionless::from_base(4.4);
+    let freq = Frequency::from_base(1e9);
+    let copper = CopperWeight::from_oz_per_ft2(1.);
+
+    // Difference between tan_delta = 0.02 and tan_delta = 0 isolates the dielectric term alpha_d * edge.
+    let deg_lossy =
+        si_emi::risetime_degradation(w, h, er, Dimensionless::from_base(0.02), freq, copper)
+            .into_base();
+    let deg_lossless =
+        si_emi::risetime_degradation(w, h, er, Dimensionless::from_base(0.0), freq, copper)
+            .into_base();
+    let eeff = si_emi::microstrip_effective_er(w, h, er).into_base();
+    let c = *SPEED_OF_LIGHT.as_base();
+    let expected_alpha_d =
+        PI * freq.into_base() * (4.4 / 3.4) * ((eeff - 1.) / eeff.sqrt()) * 0.02 / c;
+    let edge = 0.35 / 1e9;
+    let got_dielectric = deg_lossy - deg_lossless;
+    let expected_dielectric = expected_alpha_d * edge;
+    assert!(
+        ((got_dielectric - expected_dielectric) / expected_dielectric).abs() < 1e-12,
+        "got={got_dielectric}, expected={expected_dielectric}"
+    );
+
+    // For air/vacuum (er = 1), dielectric loss must vanish cleanly (no 0/0 NaN).
+    let deg_air_lossy = si_emi::risetime_degradation(
+        w,
+        h,
+        Dimensionless::from_base(1.0),
+        Dimensionless::from_base(0.02),
+        freq,
+        copper,
+    )
+    .into_base();
+    let deg_air_zero = si_emi::risetime_degradation(
+        w,
+        h,
+        Dimensionless::from_base(1.0),
+        Dimensionless::from_base(0.0),
+        freq,
+        copper,
+    )
+    .into_base();
+    assert!(deg_air_lossy.is_finite());
+    assert!((deg_air_lossy - deg_air_zero).abs() < 1e-18);
 }
 
 #[test]
