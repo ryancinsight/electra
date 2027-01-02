@@ -146,6 +146,18 @@ impl VaInstance {
                     Op::IsNoiseEval => {
                         eval_bools[ir.values[inst.dst?.0 as usize].bank_index as usize] = true;
                     }
+                    Op::Analysis(mask)
+                        if mask & crate::analysis::analysis_flag::NOISE != 0
+                            && crate::analysis::current_analysis()
+                                == crate::analysis::AnalysisKind::Unspecified =>
+                    {
+                        // Standalone noise evaluation is the noise analysis.
+                        eval_bools[ir.values[inst.dst?.0 as usize].bank_index as usize] = true;
+                    }
+                    Op::Analysis(mask) => {
+                        eval_bools[ir.values[inst.dst?.0 as usize].bank_index as usize] =
+                            crate::analysis::AnalysisKind::Noise.matches(mask);
+                    }
                     Op::NodeDiff { pos, neg } => {
                         let v = volts[pos.0 as usize] - volts[neg.0 as usize];
                         if !v.is_finite() {

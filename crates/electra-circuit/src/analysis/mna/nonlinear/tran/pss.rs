@@ -863,6 +863,9 @@ pub(in crate::analysis::mna::nonlinear) fn run(
 
     // The operating point with the sources at their first values.
     let given = inductor_currents(&circuit, ic)?;
+    // The initial operating point is the transient OP: `analysis()` answers `ic`, `static`, `tran`.
+    let _analysis =
+        crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::TranOp);
     let Rest { volts, amperes, .. } = rest(net, &circuit, &given, defaults, options)?;
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
     give_currents(&mut open);

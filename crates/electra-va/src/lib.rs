@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod analysis;
 pub mod ast;
 pub mod dual;
 pub mod error;
@@ -39,6 +40,7 @@ pub mod sema;
 pub mod span;
 pub mod vm;
 
+pub use analysis::{AnalysisGuard, AnalysisKind, analysis_flag, current_analysis};
 pub use ast::{SourceFile, format_source_file};
 pub use dual::{DEFAULT_LIMEXP_THRESHOLD, Dual};
 pub use error::{Diagnostic, DiagnosticKind, Result, VaError};

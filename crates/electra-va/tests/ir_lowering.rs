@@ -359,8 +359,8 @@ endmodule
             .ir()
             .eval_insts
             .iter()
-            .any(|i| matches!(i.op, Op::IsNoiseEval)),
-        "expected Op::IsNoiseEval in eval_insts"
+            .any(|i| matches!(i.op, Op::Analysis(_))),
+        "expected Op::Analysis in eval_insts"
     );
     let inst = compiled
         .instantiate_default(DEFAULT_TEMPERATURE_K)

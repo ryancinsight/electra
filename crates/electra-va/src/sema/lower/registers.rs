@@ -49,7 +49,11 @@ impl Lowerer<'_> {
             | Op::Temperature
             | Op::Vt
             | Op::Mfactor => false,
-            Op::NodeDiff { .. } | Op::BranchFlow(_) | Op::Abstime | Op::IsNoiseEval => true,
+            Op::NodeDiff { .. }
+            | Op::BranchFlow(_)
+            | Op::Abstime
+            | Op::IsNoiseEval
+            | Op::Analysis(_) => true,
             Op::VtAt(a)
             | Op::IntToReal(a)
             | Op::RealToInt(a)
