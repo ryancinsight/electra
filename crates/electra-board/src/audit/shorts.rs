@@ -1,15 +1,100 @@
 //! Clearance and etch-quality audits over routed copper.
 
-use crate::audit::crosstalk::point_features;
+use crate::audit::crosstalk::{CopperShape, PointFeature, point_features};
 use crate::audit::fault_report::is_hv;
 use crate::board::Board;
 use crate::geom::MeasuredNm;
 use crate::geom::{Nm, Point, dist_point_seg_nm, dist_seg_seg_nm};
+use crate::place::{Component, FootprintDef};
 use crate::rules::DesignRules;
+
+/// Exact Euclidean distance in nanometres from a copper feature's outer edge to segment `[a, b]`.
+/// Returns `<= 0.0` when the segment overlaps the copper feature.
+#[inline]
+fn dist_feature_to_seg_nm(ft: &PointFeature, a: Point, b: Point) -> f64 {
+    match ft.shape {
+        CopperShape::Circle { radius_nm } => dist_point_seg_nm(ft.pos, a, b) - radius_nm as f64,
+        CopperShape::Rect {
+            half_w_nm,
+            half_h_nm,
+        } => {
+            let min_x = ft.pos.x.0 - half_w_nm;
+            let max_x = ft.pos.x.0 + half_w_nm;
+            let min_y = ft.pos.y.0 - half_h_nm;
+            let max_y = ft.pos.y.0 + half_h_nm;
+            let inside =
+                |p: Point| p.x.0 >= min_x && p.x.0 <= max_x && p.y.0 >= min_y && p.y.0 <= max_y;
+            if inside(a) || inside(b) {
+                return 0.0;
+            }
+            let c0 = Point::new(Nm(min_x), Nm(min_y));
+            let c1 = Point::new(Nm(max_x), Nm(min_y));
+            let c2 = Point::new(Nm(max_x), Nm(max_y));
+            let c3 = Point::new(Nm(min_x), Nm(max_y));
+            dist_seg_seg_nm(a, b, c0, c1)
+                .min(dist_seg_seg_nm(a, b, c1, c2))
+                .min(dist_seg_seg_nm(a, b, c2, c3))
+                .min(dist_seg_seg_nm(a, b, c3, c0))
+        }
+    }
+}
+
+/// Exact edge-to-edge Euclidean distance in nanometres between two copper features.
+#[inline]
+fn dist_feature_to_feature_nm(fi: &PointFeature, fj: &PointFeature) -> f64 {
+    match (fi.shape, fj.shape) {
+        (CopperShape::Circle { radius_nm: ri }, CopperShape::Circle { radius_nm: rj }) => {
+            let dx = (fi.pos.x.0 - fj.pos.x.0) as f64;
+            let dy = (fi.pos.y.0 - fj.pos.y.0) as f64;
+            dx.hypot(dy) - ri as f64 - rj as f64
+        }
+        (
+            CopperShape::Rect {
+                half_w_nm: wi,
+                half_h_nm: hi,
+            },
+            CopperShape::Rect {
+                half_w_nm: wj,
+                half_h_nm: hj,
+            },
+        ) => {
+            let dx = ((fi.pos.x.0 - fj.pos.x.0).abs() - wi - wj).max(0) as f64;
+            let dy = ((fi.pos.y.0 - fj.pos.y.0).abs() - hi - hj).max(0) as f64;
+            dx.hypot(dy)
+        }
+        (
+            CopperShape::Rect {
+                half_w_nm,
+                half_h_nm,
+            },
+            CopperShape::Circle { radius_nm },
+        ) => {
+            let dx = ((fj.pos.x.0 - fi.pos.x.0).abs() - half_w_nm).max(0) as f64;
+            let dy = ((fj.pos.y.0 - fi.pos.y.0).abs() - half_h_nm).max(0) as f64;
+            dx.hypot(dy) - radius_nm as f64
+        }
+        (
+            CopperShape::Circle { radius_nm },
+            CopperShape::Rect {
+                half_w_nm,
+                half_h_nm,
+            },
+        ) => {
+            let dx = ((fi.pos.x.0 - fj.pos.x.0).abs() - half_w_nm).max(0) as f64;
+            let dy = ((fi.pos.y.0 - fj.pos.y.0).abs() - half_h_nm).max(0) as f64;
+            dx.hypot(dy) - radius_nm as f64
+        }
+    }
+}
 
 /// Different-net copper whose **edge-to-edge** gap is below `risk_margin` (a graded warning band
 /// beyond binary DRC); HV-involved pairs weighted 2×, `score` ramps linearly as the gap closes.
-pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, Vec<Point>) {
+pub(crate) fn near_shorts<S>(
+    board: &Board<S>,
+    comps: &[Component],
+    lib: &[FootprintDef],
+    risk_margin: Nm,
+) -> (usize, f64, Vec<Point>) {
     let m = risk_margin.measured();
     let mut count = 0usize;
     let mut score = 0.0f64;
@@ -61,15 +146,14 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
         }
     }
 
-    let feats = point_features(board);
+    let feats = point_features(board, comps, lib);
     for ft in &feats {
         for t in tr {
             if t.net == ft.net || !ft.on_layer(t.layer.0) {
                 continue;
             }
-            let gap = MeasuredNm::from_nm(dist_point_seg_nm(ft.pos, t.start, t.end))
-                - t.width.measured() * 0.5
-                - ft.radius;
+            let gap = MeasuredNm::from_nm(dist_feature_to_seg_nm(ft, t.start, t.end))
+                - t.width.measured() * 0.5;
             let hv = ft.hv || is_hv(board, t.net);
             hit(gap, hv, ft.pos, &mut count, &mut score);
         }
@@ -77,13 +161,16 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
 
     for i in 0..feats.len() {
         let fi = &feats[i];
+        let (hxi, hyi) = fi.shape.half_extents_nm();
         for fj in feats.iter().skip(i + 1) {
             if fi.net == fj.net || !fi.spans_overlap(fj) {
                 continue;
             }
-            let reach = m + fi.radius + fj.radius;
-            if MeasuredNm::from_nm((fi.pos.x.0 - fj.pos.x.0).abs() as f64) > reach
-                || MeasuredNm::from_nm((fi.pos.y.0 - fj.pos.y.0).abs() as f64) > reach
+            let (hxj, hyj) = fj.shape.half_extents_nm();
+            let reach_x = m + MeasuredNm::from_nm((hxi + hxj) as f64);
+            let reach_y = m + MeasuredNm::from_nm((hyi + hyj) as f64);
+            if MeasuredNm::from_nm((fi.pos.x.0 - fj.pos.x.0).abs() as f64) > reach_x
+                || MeasuredNm::from_nm((fi.pos.y.0 - fj.pos.y.0).abs() as f64) > reach_y
             {
                 continue;
             }
@@ -91,7 +178,7 @@ pub(crate) fn near_shorts<S>(board: &Board<S>, risk_margin: Nm) -> (usize, f64, 
                 Nm((fi.pos.x.0 + fj.pos.x.0) / 2),
                 Nm((fi.pos.y.0 + fj.pos.y.0) / 2),
             );
-            let gap = fi.pos.distance(fj.pos) - fi.radius - fj.radius;
+            let gap = MeasuredNm::from_nm(dist_feature_to_feature_nm(fi, fj));
             hit(gap, fi.hv || fj.hv, at, &mut count, &mut score);
         }
     }

@@ -52,8 +52,9 @@ pub fn audit_with_field(
 ) -> FaultReport {
     let build_up_mm = rules.build_up_thickness.in_unit::<Millimeter>();
     let (crossings, mut hotspots) = flight_crossings(board);
-    let (clearance, _clearance_score, clearance_pts) = near_shorts(board, rules.min_clearance);
-    let (near, near_score, near_pts) = near_shorts(board, rules.min_clearance * 3);
+    let (clearance, _clearance_score, clearance_pts) =
+        near_shorts(board, comps, lib, rules.min_clearance);
+    let (near, near_score, near_pts) = near_shorts(board, comps, lib, rules.min_clearance * 3);
     let (dangling, dang_pts) = dangling_ends(board);
     let crosstalk_n = crosstalk(board, Nm(board.spec.pitch.0 * 3 / 2));
     let (via_adj, via_pts) = via_adjacency(board, rules.via_diameter() + rules.min_clearance);

@@ -34,8 +34,8 @@ pub mod vacuum_tube;
 
 pub use capacitor::{stamp_real_capacitor, stamp_supercapacitor};
 pub use diode_thyristor::{
-    GunnDiode, LaserDiode, Led, Photodiode, PhotodiodeKind, PinDiode, SolarCell, SolarMpp,
-    Thyristor, ThyristorKind, TunnelDiode, TvsDiode,
+    GunnDiode, LaserDiode, Led, Photodiode, PhotodiodeError, PhotodiodeKind, PinDiode, SolarCell,
+    SolarMpp, Thyristor, ThyristorKind, TunnelDiode, TvsDiode,
 };
 pub use electromechanical::{
     DcMotor, ElectromechanicalRelay, ForcePerCurrent, FrequencyReferenceKind, FrequencyStability,
