@@ -22,13 +22,14 @@ use crate::analysis::tran::{
 };
 use crate::constraints::Groups;
 use crate::device::Controlled;
-use crate::names::Names;
+use crate::names::{Folded, Names};
 use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
 use crate::{
     Capacitance, Circuit, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
     Element, Inductance, Part, Resistor, Time, TranSignal,
 };
+use std::collections::HashMap;
 use std::f64::consts::SQRT_2;
 
 pub(super) mod pss;
@@ -2631,9 +2632,16 @@ fn given_parts<'a>(
     [article, kind]: [&str; 2],
     is: impl Fn(&Element) -> bool,
 ) -> Result<Vec<(usize, f64)>, NonlinearError> {
+    let mut given = given.peekable();
+    if given.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    // The first of two parts with one name, as where it is looked up alone.
+    let parts = (0..circuit.parts.len()).rev();
+    let places = parts.map(|part| (Folded(circuit.part_names.get(part)), part));
+    let places: HashMap<_, _> = places.collect();
     let place = |(name, value): (&String, f64)| {
-        let mut names = circuit.part_names.iter();
-        let Some(part) = names.position(|known| known.eq_ignore_ascii_case(name)) else {
+        let Some(&part) = places.get(&Folded(name)) else {
             let message = format!("{name}: no such {kind} for .ic");
             return Err(NonlinearError::Source(message));
         };
@@ -2672,16 +2680,6 @@ fn run_uncharged<S: Record>(
             return Err(MnaError::InvalidOptions.into());
         }
     }
-    // The charges behind the series resistances of a device belong to the voltages at its leads.
-    for part in &circuit.parts {
-        let inner = part.negative;
-        if matches!(part.element, Element::Resistor { .. })
-            && !known[inner]
-            && circuit.names.get(inner).contains('#')
-        {
-            volts[inner] = volts[part.positive];
-        }
-    }
     let mut amperes = vec![0.; circuit.parts.len()];
     for (part, value) in inductor_currents(circuit, ic)? {
         amperes[part] = value;
@@ -2691,9 +2689,18 @@ fn run_uncharged<S: Record>(
     let charged = given_parts(circuit, given, ["a", "capacitor"], |element| {
         matches!(element, Element::Capacitor { .. })
     })?;
-    let (open, volts) = net.net.open(&volts).ok_or_else(|| {
-        NonlinearError::Source("an initial voltage is outside the range of a device".into())
-    })?;
+    let (open, _) = net
+        .net
+        .open(&vec![0.; volts.len()])
+        .ok_or(MnaError::Arithmetic)?;
+    // The charges behind the series resistances of a device belong to the voltages at its leads.
+    volts.resize(open.circuit.names.len(), 0.);
+    known.resize(volts.len(), false);
+    for &[inner, outer] in &open.inner {
+        if !known[inner] {
+            volts[inner] = volts[outer];
+        }
+    }
     run_from_open_state(
         circuit,
         open,

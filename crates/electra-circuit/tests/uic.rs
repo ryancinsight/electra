@@ -244,7 +244,8 @@ fn coupled_windings_start_with_their_currents() {
 #[test]
 fn a_measured_pad_starts_without_waves() {
     let [none, half] = [0., 0.5].map(|re| Complex64::new(re, 0.));
-    let points = [0., 1e9].map(|at| (Frequency::from_base(at), [[none, half], [half, none]]));
+    let points =
+        [0., 1e8, 3e8, 1e9].map(|at| (Frequency::from_base(at), [[none, half], [half, none]]));
     let data = Touchstone2P {
         reference: ElectricalImpedance::from_base(50.),
         points: points.to_vec(),
@@ -264,4 +265,31 @@ fn a_measured_pad_starts_without_waves() {
     // The pad sends 0.5 V into 25 ohm.
     let exact = |t: f64| 0.5 + 0.5 * (-t / 25e-9).exp();
     assert!(off(&run.unwrap(), "b", exact) < 1e-4);
+}
+
+/// The charges behind the series resistances of a device start with the voltages of its leads.
+#[test]
+fn charges_inside_devices_start_from_the_leads() {
+    let cards = "Vcc c 0 5\nRb b 0 100k\nQ1 c b 0 Q\n.ic v(b)=0.6 v(c)=5\n.tran 1n 2u uic";
+    let model = "NPN(IS=1e-15 BF=100 RB=1k CJE=100p CJC=10p)";
+    let gummel = run(&format!(".model Q {model}\n{cards}"));
+    let first = gummel.samples[0].volts.get("b").unwrap().into_base();
+    // The base resistance and that to the reference divide the voltage of the charge.
+    assert!((first - 0.6 * 100. / 101.).abs() < 2e-2, "{first}");
+    // A name with the sign of inner nodes does not make a node one.
+    let named = run("C0 in 0 1u IC=5\nR1 in x#1 1k\nC1 x#1 0 1n\n.ic v(in)=5\n.tran 10n 1u uic");
+    let first = named.samples[0].volts.get("x#1").unwrap().into_base();
+    assert!(first.abs() < 1e-3, "{first}");
+}
+
+/// What the deck gives also reaches a run that is set up in Rust.
+#[test]
+fn the_conditions_of_a_deck_have_its_values() {
+    let deck =
+        "* c\nC1 a 0 1n IC=5\nL1 a b 1u IC=1m\nR1 b 0 1k\n.ic I(L1)=3\n.tran 1n 9n uic\n.end";
+    let deck = parse_nonlinear(deck).unwrap();
+    let ic = deck.initial_conditions();
+    assert!(ic.no_operating_point && ic.capacitor_voltages.len() == 1);
+    assert_eq!(ic.inductor_currents.len(), 1);
+    assert_eq!(ic.inductor_currents[0].1.into_base(), 1e-3);
 }

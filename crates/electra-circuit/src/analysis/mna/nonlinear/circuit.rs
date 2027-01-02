@@ -84,6 +84,8 @@ impl Clone for PlacedPlugin {
 /// MOSFET.
 pub(super) struct Network<'m, D, P> {
     pub circuit: Circuit,
+    /// Each node inside a device and the one that it has the voltage of without a current.
+    pub inner: Vec<[usize; 2]>,
     pub names: Names,
     /// End of the terminals of each device, after a leading zero.
     pub ends: Vec<usize>,
@@ -113,6 +115,7 @@ impl<D: Clone, P: Clone> Network<'_, D, P> {
     pub fn with_circuit(&self, circuit: Circuit) -> Self {
         Self {
             circuit,
+            inner: self.inner.clone(),
             names: self.names.clone(),
             ends: self.ends.clone(),
             diodes: self.diodes.clone(),
@@ -151,6 +154,7 @@ impl<D, P> Network<'_, D, P> {
             return outer;
         }
         let inner = self.circuit.names.push(name, part);
+        self.inner.push([inner, outer]);
         let branch = self.circuit.branches.len();
         self.circuit.branches.push(Resistor {
             from: outer,
@@ -236,6 +240,7 @@ impl<'m> Closed<'m> {
                 part_names: self.circuit.part_names.clone(),
                 ..self.circuit.values()
             },
+            inner: self.inner.clone(),
             names: Names::default(),
             ends: vec![0],
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
@@ -454,6 +459,7 @@ impl<'m> NonlinearCircuit<'m> {
                 .collect(),
             net: Network {
                 circuit,
+                inner: Vec::new(),
                 names: Names::default(),
                 ends: vec![0],
                 diodes: Vec::new(),
@@ -524,6 +530,7 @@ impl<'m> NonlinearCircuit<'m> {
         Self {
             net: Network {
                 circuit,
+                inner: self.net.inner.clone(),
                 names: self.net.names.clone(),
                 ends: self.net.ends.clone(),
                 diodes: self.net.diodes.clone(),
@@ -598,8 +605,8 @@ impl<'m> NonlinearCircuit<'m> {
         let inner = if model.base_resistance() == ElectricalImpedance::default() {
             outer[1]
         } else {
-            let inner = self.net.circuit.names.len();
-            self.net.circuit.names.push(name, "#base");
+            let inner = self.net.circuit.names.push(name, "#base");
+            self.net.inner.push([inner, outer[1]]);
             inner
         };
         let nodes = [collector, outer[1], inner, emitter];
@@ -767,10 +774,22 @@ impl<'m> NonlinearCircuit<'m> {
             let inner = self.net.circuit.names.push(name, &tag);
             nodes.push(inner);
         }
+        let inside = nodes.len() - model.internal_nodes().len()..nodes.len();
         if model.uses_ground_reference() {
             nodes.push(0);
         }
         debug_assert_eq!(nodes.len(), total);
+        // The resistances of a model lead from its terminals inwards, in the order of its paths.
+        let mut reached: Vec<bool> = (0..total).map(|k| !inside.contains(&k)).collect();
+        let leads = || {
+            let paths = model.paths().iter();
+            paths.filter(|path| !model.junctions().contains(path))
+        };
+        while let Some(&[a, b]) = leads().find(|[a, b]| reached[*a] != reached[*b]) {
+            let [to, from] = if reached[a] { [b, a] } else { [a, b] };
+            reached[to] = true;
+            self.net.inner.push([nodes[to], nodes[from]]);
+        }
         self.net.plugins.push(PlacedPlugin {
             name: name.to_owned(),
             nodes,

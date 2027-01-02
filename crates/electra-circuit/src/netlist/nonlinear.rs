@@ -35,7 +35,6 @@ use crate::{
     Frequency, Time, TranMeasure, TranSpec, Transient,
 };
 use electra_ac::Complex64;
-use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -122,8 +121,10 @@ pub struct NonlinearDeck {
     sens: Option<SensitivitySpec>,
     disto: Option<DistoSpec>,
     ic: InitialConditions,
-    /// Values of `IC=`: the voltages of capacitors and the currents of inductors.
-    starts: Vec<(String, f64)>,
+    /// The same with the values of `IC=`, for a transient with `uic`.
+    from_zero: InitialConditions,
+    /// A part with `IC=`.
+    charged_part: Option<String>,
     /// Whether the transient of the deck has `uic`.
     uic: bool,
     flicker: Vec<FlickerNoise>,
@@ -1868,32 +1869,34 @@ impl NonlinearDeck {
     ) -> Result<Transient, NonlinearError> {
         self.charged()?;
         let net = self.build()?;
-        let start = self.start(uic)?;
-        net.transient_with_ic(spec, &start, options, accuracy)
+        net.transient_with_ic(spec, self.start(uic)?, options, accuracy)
     }
 
     /// What a transient starts from, with `uic` or without.
-    fn start(&self, uic: bool) -> Result<Cow<'_, InitialConditions>, NonlinearError> {
-        if !uic {
-            return match self.starts.first() {
-                None => Ok(Cow::Borrowed(&self.ic)),
-                Some((name, _)) => Err(NonlinearError::Source(format!(
-                    "{name}: IC takes effect with uic on .tran alone. Without it, use .ic"
-                ))),
-            };
+    fn start(&self, uic: bool) -> Result<&InitialConditions, NonlinearError> {
+        match &self.charged_part {
+            _ if uic => Ok(&self.from_zero),
+            None => Ok(&self.ic),
+            Some(name) => Err(NonlinearError::Source(format!(
+                "{name}: IC takes effect with uic on .tran alone. Without it, use .ic"
+            ))),
         }
-        let mut ic = self.ic.clone().without_operating_point();
-        for (name, value) in &self.starts {
-            ic = if name.starts_with(['C', 'c']) {
-                ic.with_capacitor_voltage(name, ElectricPotential::from_base(*value))
-            } else {
-                // The value of the part comes before one of .ic.
-                let other = |(given, _): &(String, _)| !given.eq_ignore_ascii_case(name);
-                ic.inductor_currents.retain(other);
-                ic.with_inductor_current(name, ElectricCurrent::from_base(*value))
-            };
+    }
+
+    /// Start a capacitor with a voltage, or an inductor with a current.
+    fn charge(&mut self, name: &str, value: f64) {
+        let ic = &mut self.from_zero;
+        if name.starts_with(['C', 'c']) {
+            let volts = ElectricPotential::from_base(value);
+            ic.capacitor_voltages.push((name.into(), volts));
+        } else {
+            // The value of the part comes before one of .ic.
+            let other = |(given, _): &(String, _)| !given.eq_ignore_ascii_case(name);
+            ic.inductor_currents.retain(other);
+            let amperes = ElectricCurrent::from_base(value);
+            ic.inductor_currents.push((name.into(), amperes));
         }
-        Ok(Cow::Owned(ic))
+        self.charged_part.get_or_insert_with(|| name.into());
     }
 
     fn read(text: &str, path: Option<&Path>, overrides: Overrides<'_>) -> Result<Self, ParseError> {
@@ -2226,7 +2229,8 @@ impl NonlinearDeck {
             sens,
             disto,
             ic,
-            starts: Vec::new(),
+            from_zero: InitialConditions::default(),
+            charged_part: None,
             uic: false,
             flicker: Vec::new(),
             options: settings.solver,
@@ -2259,12 +2263,14 @@ impl NonlinearDeck {
         }
         parts.separate()?;
         let mut linear = std::mem::take(&mut parts.linear);
+        deck.from_zero = deck.ic.clone().without_operating_point();
         for Line { origin, text } in &mut linear {
             let scaled = super::passive::scaled(text, kelvin[0] - kelvin[1]);
             if let Some(scaled) = scaled.map_err(|error| origin.error(error))? {
                 *text = scaled.card;
-                let initial = scaled.initial.map(|value| (scaled.name.clone(), value));
-                deck.starts.extend(initial);
+                if let Some(value) = scaled.initial {
+                    deck.charge(&scaled.name, value);
+                }
                 deck.factors.push((scaled.name, scaled.factor));
             }
         }
@@ -2578,9 +2584,10 @@ impl NonlinearDeck {
     }
 
     /// Parsed `.ic` initial conditions (empty if none specified).
+    /// With `uic` on `.tran` they have the values of `IC=` too.
     #[must_use]
     pub fn initial_conditions(&self) -> &InitialConditions {
-        &self.ic
+        if self.uic { &self.from_zero } else { &self.ic }
     }
 
     /// Solver options parsed from `.options` (`gmin`, `reltol`, `abstol`, `vntol`, `itl1`/`itl2`).
@@ -2768,8 +2775,7 @@ impl NonlinearDeck {
         let net = self.build()?;
         let missing = NonlinearError::Transient(crate::analysis::tran::TranError::MissingDirective);
         let spec = self.tran.ok_or(missing)?;
-        let start = self.start(self.uic)?;
-        net.transient_with_ic(spec, &start, options, accuracy)
+        net.transient_with_ic(spec, self.start(self.uic)?, options, accuracy)
     }
 
     /// Execute the deck's transient request with contiguous output, preserving any `.ic`.
@@ -2782,7 +2788,7 @@ impl NonlinearDeck {
         let net = self.build()?;
         let missing = NonlinearError::Transient(crate::TranError::MissingDirective);
         let start = self.start(self.uic)?;
-        net.transient_packed_with_ic(self.tran.ok_or(missing)?, &start, options, accuracy)
+        net.transient_packed_with_ic(self.tran.ok_or(missing)?, start, options, accuracy)
     }
 
     /// Execute Shooting-Newton periodic steady-state analysis on this deck.
@@ -2794,7 +2800,8 @@ impl NonlinearDeck {
     ) -> Result<ShootingResult, NonlinearError> {
         self.charged()?;
         let net = self.build()?;
-        net.shooting_pss_with_ic(spec, &self.ic, options, accuracy)
+        // Only the flux of loops stays in a periodic state, and IC= gives that as well as .ic.
+        net.shooting_pss_with_ic(spec, &self.from_zero, options, accuracy)
     }
 
     /// Compute finite poles, zeros, and DC gain using the deck's `.pz` directive.
