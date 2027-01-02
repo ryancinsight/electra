@@ -184,7 +184,7 @@ fn amplitude_and_pdn_references() {
     // 70-digit reference at w/h=0.3. With filling (1+1/√41)/2,
     // αc = 0.1065543506794931/m, αd = 0.3055251240761254/m.
     // The previous value assumed the whole field traversed dielectric.
-    close(rise.into_base(), 1.442_278_161_644_664_8e-10);
+    close(rise.into_base(), 1.442_278_161_644_665e-10);
     let c = Capacitance::from_base(100e-9);
     let l = Inductance::from_base(0.5e-9);
     close(
