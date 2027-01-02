@@ -6,6 +6,7 @@ mod analysis;
 pub mod components;
 mod constraints;
 mod coupling;
+pub mod detectors;
 mod device;
 pub mod mems;
 mod names;
