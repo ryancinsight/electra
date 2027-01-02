@@ -8,7 +8,7 @@
 //! Simulators disagree on a negative base and on the order of `a^b^c`: ngspice takes the
 //! magnitude of the base and works from the left. Both are errors here.
 use super::number::magnitude;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Deepest nesting of parentheses and calls, and longest chain of parameters used before
 /// they are defined.
@@ -539,17 +539,7 @@ impl<'o> Params<'o> {
         entries: &[(String, String)],
         dimensions: Option<Dimensions>,
     ) -> Result<Self, (usize, String)> {
-        let places = entries.iter().enumerate();
-        let mut scope = Resolver {
-            entries,
-            places: places.map(|(at, (name, _))| (&**name, at)).collect(),
-            open: Vec::new(),
-            params: Self {
-                values: given,
-                dimensions,
-                outer,
-            },
-        };
+        let mut scope = Resolver::new(outer, given, entries, dimensions);
         for (at, (name, _)) in entries.iter().enumerate() {
             scope.resolve(name).map_err(|message| (at, message))?;
         }
@@ -608,21 +598,97 @@ impl<'o> Params<'o> {
 }
 
 /// A scope whose definitions can use later ones.
-struct Resolver<'e, 'o> {
+pub(super) struct Resolver<'e, 'o> {
     entries: &'e [(String, String)],
     /// Place of the definition that holds for each name.
     places: HashMap<&'e str, usize>,
     /// Definitions that wait for the value of another one.
     open: Vec<usize>,
+    /// Which definitions do not hold yet. Empty if all do.
+    hidden: Vec<bool>,
+    /// Names read from outside of the scope, if they are of interest.
+    outside: Option<HashSet<String>>,
     params: Params<'o>,
 }
 
-impl Resolver<'_, '_> {
+impl<'e, 'o> Resolver<'e, 'o> {
+    fn new(
+        outer: Option<&'o Params<'o>>,
+        given: HashMap<String, f64>,
+        entries: &'e [(String, String)],
+        dimensions: Option<Dimensions>,
+    ) -> Self {
+        let places = entries.iter().enumerate();
+        Self {
+            entries,
+            places: places.map(|(at, (name, _))| (&**name, at)).collect(),
+            open: Vec::new(),
+            hidden: Vec::new(),
+            outside: None,
+            params: Params {
+                values: given,
+                dimensions,
+                outer,
+            },
+        }
+    }
+
+    /// A scope in which no definition holds before [`show`](Self::show).
+    pub(super) fn hiding(
+        outer: Option<&'o Params<'o>>,
+        given: HashMap<String, f64>,
+        entries: &'e [(String, String)],
+    ) -> Self {
+        let mut scope = Self::new(outer, given, entries, None);
+        scope.places.clear();
+        scope.hidden = vec![true; entries.len()];
+        scope.outside = Some(HashSet::new());
+        scope
+    }
+
+    /// Let a definition hold. Whether a value that was read already can have changed, after which
+    /// all but those in `given` are evaluated again.
+    pub(super) fn show(&mut self, at: usize, given: &HashMap<String, f64>) -> bool {
+        let name = &*self.entries[at].0;
+        self.hidden[at] = false;
+        let place = self.places.entry(name).or_insert(at);
+        *place = at.max(*place);
+        if given.contains_key(name) {
+            return false;
+        }
+        let outside = self.outside.as_ref();
+        let read = self.params.values.contains_key(name)
+            || outside.is_some_and(|names| names.contains(name));
+        if read {
+            self.params.values.clone_from(given);
+            self.outside = Some(HashSet::new());
+        }
+        read
+    }
+
+    /// Value of an expression with the definitions that hold.
+    pub(super) fn value(&mut self, text: &str) -> Result<f64, String> {
+        evaluate(unbraced(text), |name| self.resolve(name))
+    }
+
+    fn hides(&self, at: usize) -> bool {
+        self.hidden.get(at).is_some_and(|hidden| *hidden)
+    }
+
+    fn reads_outside(&mut self, name: &str) {
+        if let Some(names) = &mut self.outside
+            && !names.contains(name)
+        {
+            names.insert(name.into());
+        }
+    }
+
     fn resolve(&mut self, name: &str) -> Result<f64, String> {
         if let Some(value) = self.params.values.get(name) {
             return Ok(*value);
         }
         let Some(&at) = self.places.get(name) else {
+            self.reads_outside(name);
             return self.params.get(name);
         };
         if self.open.last() == Some(&at)
@@ -630,7 +696,8 @@ impl Resolver<'_, '_> {
             && self
                 .entries
                 .iter()
-                .filter(|(known, _)| known == name)
+                .enumerate()
+                .filter(|&(at, (known, _))| known == name && !self.hides(at))
                 .count()
                 == 1
         {

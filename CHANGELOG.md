@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Circuit decks take `.if`, `.elseif`, `.else` and `.endif`, also in subcircuits, where each instance has its own branch (#491). Only the chosen branch counts, also for its `.param` cards, which ngspice reads from every branch.
 - Verilog-A 0.1.0 candidate evaluates integer subexpressions before real assignment and recomputes dependent defaults and ranges after overrides (#557). Duplicate aliases and out-of-range conversions are errors. When constructing unpublished IR directly, retain the default and range expressions and handle `ParamBoundVal::Integer`.
 
 - Verilog-A preserves directive line counts and continued escapes, scans multiline calls in linear time and retains representable slopes above a negative exponential clamp (#556, #559).
