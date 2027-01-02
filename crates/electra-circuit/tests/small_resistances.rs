@@ -170,11 +170,17 @@ fn a_diode_between_inductors_has_a_short_run() {
         (130, 5.632963),
         (160, 0.942977),
     ];
-    for (before, known) in [("50n", &NGSPICE[..]), ("200n", &[])] {
+    let cases = [
+        ("50n", "10n", &NGSPICE[..]),
+        ("200n", "10n", &[]),
+        // Each short step after the corner at 47 ns has a solution, but one of rounding.
+        ("10n", "1f", &[]),
+    ];
+    for (before, behind, known) in cases {
         let deck = format!(
             "* d\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\n\
              V1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\nL1 1 3 {before}\nD1 3 4 D1\n\
-             L2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end\n"
+             L2 4 5 {behind}\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end\n"
         );
         let deck = parse_nonlinear(&deck).unwrap();
         let run = deck.transient(NewtonOptions::default(), TransientAccuracy::LINEAR);
@@ -204,5 +210,22 @@ fn a_weak_tie_holds_no_tiny_resistance() {
             let [a, b] = [tiny, small].map(|s| s.volts.get("5").unwrap().into_base());
             assert!((a - b).abs() < 2e-4, "{a} {b}");
         }
+    }
+}
+
+/// A ring of 4.4 ns after a ramp of 10 ps. Its first steps have a large error that is not
+/// rounding, so no longer step may go past it.
+#[test]
+fn a_ring_after_a_corner_is_not_passed_over() {
+    let deck = "* ring\nV1 1 0 PWL(0 0 1.999m 0 1.99900001m 5 10 5)\nR1 1 2 0.1\nL1 2 3 100n\n\
+                C1 3 0 5p\n.tran 1m 8m\n.end\n";
+    let deck = parse_nonlinear(deck).unwrap();
+    for (accuracy, allowed) in [
+        (TransientAccuracy::default(), 1.),
+        (TransientAccuracy::LINEAR, 0.1),
+    ] {
+        let run = deck.transient(NewtonOptions::default(), accuracy).unwrap();
+        let found = run.samples[2].volts.get("3").unwrap().into_base();
+        assert!((found - 2.323).abs() < allowed, "{found}");
     }
 }

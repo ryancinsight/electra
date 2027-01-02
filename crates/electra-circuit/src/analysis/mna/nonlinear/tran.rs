@@ -1183,6 +1183,10 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         // conductance of a short step can be lost beside the other, which leaves no solution or
         // one that is mostly rounding. Then only longer steps are left, if one is good enough.
         // They cannot tell the values just after a jump.
+        //
+        // The error of a real fast change, as of a ring, rises with the length until a step damps
+        // it. That of rounding falls, and only then may a longer step go past it.
+        let mut shorter_error = f64::INFINITY;
         let first = h;
         let mut longer: Option<Option<NonlinearError>> = None;
         let least = self.least;
@@ -1191,6 +1195,13 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             let shorter = |factor: f64| (factor * h).max(least);
             let found = self.settle(t, h);
             if let Some(reason) = &mut longer {
+                let error = found.as_ref().map_or(f64::INFINITY, |ratio| *ratio);
+                if error > 2. * shorter_error {
+                    (longer, settled, h) = (None, true, least.min(first));
+                    self.keep_start(false);
+                    continue;
+                }
+                shorter_error = error;
                 if let Ok(ratio) = found
                     && strict * ratio <= 1.
                     && !output
@@ -1203,7 +1214,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
                     return Err(error);
                 } else {
                     // No length is better than the least one.
-                    (longer, settled, h) = (None, true, least);
+                    (longer, settled, h) = (None, true, least.min(first));
                 }
                 self.keep_start(false);
                 continue;
@@ -1211,6 +1222,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             h = match (found, solved) {
                 (Ok(ratio), _) if h <= least && ratio > 1. && !(output || settled) => {
                     longer = Some(None);
+                    shorter_error = ratio;
                     (10. * first).min(0.25 * rest)
                 }
                 (Ok(ratio), _) if h <= least || settled => break ratio,
