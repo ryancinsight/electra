@@ -76,13 +76,35 @@ impl CompactModelPlugin for BsimCmg {
         let phi_f = vt * (self.spec.nbody.max(ni) / ni).ln();
         let vth_est = vfb + 2.0 * phi_f + self.dv_qm;
 
+        let set_gi = |out: &mut [f64], target: f64| {
+            let delta = target - out[self.idx_gi];
+            out[self.idx_gi] = target;
+            if self.idx_gi != 1 {
+                out[1] += delta;
+            }
+        };
+        let set_di = |out: &mut [f64], target: f64| {
+            let delta = target - out[self.idx_di];
+            out[self.idx_di] = target;
+            if self.idx_di != 0 {
+                out[0] += delta;
+            }
+        };
+        let set_si = |out: &mut [f64], target: f64| {
+            let delta = target - out[self.idx_si];
+            out[self.idx_si] = target;
+            if self.idx_si != 2 {
+                out[2] += delta;
+            }
+        };
+
         // Limit intrinsic gate-source voltage via SPICE `fetlim` without touching unchanged entries.
         let vgs_new = s * (new[self.idx_gi] - new[self.idx_si]);
         let vgs_old = s * (old[self.idx_gi] - old[self.idx_si]);
         let vgs_lim = fetlim(vgs_new, vgs_old, vth_est);
         let mut changed = false;
         if vgs_lim != vgs_new {
-            out[self.idx_gi] = out[self.idx_si] + s * vgs_lim;
+            set_gi(out, out[self.idx_si] + s * vgs_lim);
             changed = true;
         }
 
@@ -92,7 +114,7 @@ impl CompactModelPlugin for BsimCmg {
         let dvds = vds_new - vds_old;
         if dvds.abs() > 5.0 {
             let vds_lim = vds_old + dvds.signum() * 5.0;
-            out[self.idx_di] = out[self.idx_si] + s * vds_lim;
+            set_di(out, out[self.idx_si] + s * vds_lim);
             changed = true;
         }
 
@@ -105,25 +127,27 @@ impl CompactModelPlugin for BsimCmg {
             let vbs_old = s * (old[self.idx_b] - old[self.idx_si]);
             let vbs_lim = pnjlim(vbs_new, vbs_old, nvt, vcrit);
             if vbs_lim != vbs_new {
-                out[self.idx_si] = out[self.idx_b] - s * vbs_lim;
+                set_si(out, out[self.idx_b] - s * vbs_lim);
                 changed = true;
             }
             let vbd_new = s * (out[self.idx_b] - out[self.idx_di]);
             let vbd_old = s * (old[self.idx_b] - old[self.idx_di]);
             let vbd_lim = pnjlim(vbd_new, vbd_old, nvt, vcrit);
             if vbd_lim != vbd_new {
-                out[self.idx_di] = out[self.idx_b] - s * vbd_lim;
+                set_di(out, out[self.idx_b] - s * vbd_lim);
                 changed = true;
             }
         }
 
         // Limit self-heating temperature step to `|ΔT_new - ΔT_old| <= 25 K`.
         if self.self_heating
-            && let Some(t_idx) = self.idx_t
+            && let (Some(t_idx), Some(gnd_idx)) = (self.idx_t, self.idx_gnd)
         {
-            let d = out[t_idx] - old[t_idx];
+            let dt_new = out[t_idx] - out[gnd_idx];
+            let dt_old = old[t_idx] - old[gnd_idx];
+            let d = dt_new - dt_old;
             if d.abs() > 25.0 {
-                out[t_idx] = old[t_idx] + d.signum() * 25.0;
+                out[t_idx] = out[gnd_idx] + dt_old + d.signum() * 25.0;
                 changed = true;
             }
         }

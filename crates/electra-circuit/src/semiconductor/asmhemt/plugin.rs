@@ -67,12 +67,30 @@ impl CompactModelPlugin for AsmHemt {
         }
         let mut changed = false;
 
+        // Helper to shift an intrinsic terminal while preserving its series drop to the external
+        // pin (prevents `limit()` from synthesizing artificial huge drops & Joule heating across
+        // access regions or `RG` during high-voltage Newton steps).
+        let set_gi = |out: &mut [f64], target: f64| {
+            let delta = target - out[self.idx_gi];
+            out[self.idx_gi] = target;
+            if self.idx_gi != 1 {
+                out[1] += delta;
+            }
+        };
+        let set_di = |out: &mut [f64], target: f64| {
+            let delta = target - out[self.idx_di];
+            out[self.idx_di] = target;
+            if self.idx_di != 0 {
+                out[0] += delta;
+            }
+        };
+
         // Limit intrinsic gate-source voltage step via SPICE `fetlim` without altering unchanged bits.
         let vgs_new = new[self.idx_gi] - new[self.idx_si];
         let vgs_old = old[self.idx_gi] - old[self.idx_si];
         let vgs_lim = fetlim(vgs_new, vgs_old, self.spec.voff);
         if vgs_lim != vgs_new {
-            out[self.idx_gi] = out[self.idx_si] + vgs_lim;
+            set_gi(out, out[self.idx_si] + vgs_lim);
             changed = true;
         }
 
@@ -85,13 +103,13 @@ impl CompactModelPlugin for AsmHemt {
             let vgs_cur = out[self.idx_gi] - out[self.idx_si];
             let vgs_pnj = pnjlim(vgs_cur, old[self.idx_gi] - old[self.idx_si], nvt, vcrit);
             if vgs_pnj != vgs_cur {
-                out[self.idx_gi] = out[self.idx_si] + vgs_pnj;
+                set_gi(out, out[self.idx_si] + vgs_pnj);
                 changed = true;
             }
             let vgd_cur = out[self.idx_gi] - out[self.idx_di];
             let vgd_pnj = pnjlim(vgd_cur, old[self.idx_gi] - old[self.idx_di], nvt, vcrit);
             if vgd_pnj != vgd_cur {
-                out[self.idx_di] = out[self.idx_gi] - vgd_pnj;
+                set_di(out, out[self.idx_gi] - vgd_pnj);
                 changed = true;
             }
         }
@@ -101,17 +119,19 @@ impl CompactModelPlugin for AsmHemt {
         let vds_old = old[self.idx_di] - old[self.idx_si];
         let dvds = vds_new - vds_old;
         if dvds.abs() > 10.0 {
-            out[self.idx_di] = out[self.idx_si] + vds_old + dvds.signum() * 10.0;
+            set_di(out, out[self.idx_si] + vds_old + dvds.signum() * 10.0);
             changed = true;
         }
 
         // Limit self-heating temperature step to `|ΔT_new - ΔT_old| <= 25 K`.
         if self.self_heating
-            && let Some(dt_idx) = self.idx_dt
+            && let (Some(dt_idx), Some(gnd_idx)) = (self.idx_dt, self.idx_gnd)
         {
-            let d = out[dt_idx] - old[dt_idx];
+            let dt_new = out[dt_idx] - out[gnd_idx];
+            let dt_old = old[dt_idx] - old[gnd_idx];
+            let d = dt_new - dt_old;
             if d.abs() > 25.0 {
-                out[dt_idx] = old[dt_idx] + d.signum() * 25.0;
+                out[dt_idx] = out[gnd_idx] + dt_old + d.signum() * 25.0;
                 changed = true;
             }
         }
@@ -132,6 +152,15 @@ impl CompactModelPlugin for AsmHemt {
         volts: &[f64],
         temperature: ThermodynamicTemperature,
     ) -> Vec<PluginNoiseSource> {
+        self.try_noise_sources(volts, temperature)
+            .unwrap_or_default()
+    }
+
+    fn try_noise_sources(
+        &self,
+        volts: &[f64],
+        temperature: ThermodynamicTemperature,
+    ) -> Option<Vec<PluginNoiseSource>> {
         self.eval_noise(volts, temperature.into_base())
     }
 }

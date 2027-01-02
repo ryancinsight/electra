@@ -339,10 +339,15 @@ impl Card {
             }
         }
         if raw_kind_hemt {
-            // Tag bare `ASMHEMT`/`HEMT`/`GANHEMT` cards with `level = 101` when `level` is absent.
-            if !fields.entries.iter().any(|(k, _)| k == "level") {
-                fields.entries.push(("level".into(), 101.0));
-                fields.read.borrow_mut().push(false);
+            match fields.find(&["level"])? {
+                Some(level) if level != 101.0 => {
+                    return Err(format!("{kind_str} requires LEVEL=101, got {level}"));
+                }
+                Some(_) => {}
+                None => {
+                    fields.entries.push(("level".into(), 101.0));
+                    fields.read.borrow_mut().push(false);
+                }
             }
         }
         if matches!(kind, Kind::Vdmos(_)) {
