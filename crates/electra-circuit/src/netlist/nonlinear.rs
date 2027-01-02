@@ -770,6 +770,9 @@ fn behavioral(text: &str, params: &Params<'_>) -> Result<(char, BehavioralExpr),
 
 /// Put the values of `{expr}` in place, and remove the space around `=`.
 fn expand(card: &str, params: &Params<'_>) -> Result<String, String> {
+    if !card.contains('{') {
+        return Ok(tighten(card));
+    }
     let mut out = String::with_capacity(card.len());
     let mut rest = card;
     while let Some(open) = rest.find('{') {
@@ -819,8 +822,14 @@ fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
 
 /// Remove the space around `=`.
 fn tighten(card: &str) -> String {
-    let parts: Vec<&str> = card.split('=').map(str::trim).collect();
-    parts.join("=")
+    let mut parts = card.split('=').map(str::trim);
+    let mut out = String::with_capacity(card.len());
+    out.extend(parts.next());
+    for part in parts {
+        out.push('=');
+        out.push_str(part);
+    }
+    out
 }
 
 /// Split whitespace-separated tokens while preserving single- or double-quoted spans
@@ -1967,13 +1976,12 @@ impl NonlinearDeck {
                 continue;
             }
             let inside = control.is_some();
-            let request = |name: &str| {
-                if inside {
-                    is(name)
-                } else {
-                    is(&format!(".{name}"))
-                }
+            let command = if inside {
+                Some(word)
+            } else {
+                word.strip_prefix('.')
             };
+            let request = |name: &str| command.is_some_and(|word| word.eq_ignore_ascii_case(name));
             if request("meas") || request("measure") {
                 let (_, raw_rest) = card.split_once(char::is_whitespace).unwrap_or((card, ""));
                 let raw_rest = raw_rest.trim();
