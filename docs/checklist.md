@@ -1,6 +1,13 @@
 # Electra release checklist
 
-**Next target · electra-va 0.1.0** (first publication pending)
+**Target · Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0** ([#538](https://github.com/ryancinsight/electra/issues/538))
+
+- [x] [patch] Compare Board with 0.13.1 and replay antenna and KiCad export regressions.
+- [x] [major] Confirm the three Circuit SemVer findings and the Readings migration, migrate Review and verify consumer type identity. See [migration](../CHANGELOG.md) and [preflight](../gap_audit.md#circuit-board-and-review-preflight).
+- [x] [major] Check the [radiation response](../crates/electra-circuit/tests/radiation_response.rs), including adjacent time steps, coarse energy balance and strongly overdamped loads (#566, #581).
+- [x] [minor] Verify [LEVEL=72](../crates/electra-circuit/tests/bsimcmg_contract.rs) multiplicity, four-pin dispatch, thermal derivatives, invalid noise and charge partition (#561, #572).
+- [x] [major] Rebuild all 12 locked packages, including the private adapter. Keep VA 0.1.0 first publication separate.
+- [ ] [major] Verify landed CI, registry checksums, tags and fresh consumers for all three packages. Record receipts under [#538](https://github.com/ryancinsight/electra/issues/538).
 
 **Verified releases at 865e928** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24 and Network 0.12.2 remain unchanged.
 
@@ -14,8 +21,8 @@
 - [x] [patch] Diagnose malformed token streams and preserve expression semantics through the [public frontend](../crates/electra-va/tests/frontend_contract.rs) (#524, #525).
 - [x] [patch] Verify derivatives (#526) and bounded VM reuse (#549) with the [external probes](verilog-a-evaluation.md#6-voltage-only-execution) and both dispatch paths.
 - [x] [minor] Propagate checked noise failures (#550) and reject unsupported clock dependence (#551) before simulation.
-- [ ] [patch] Reconcile constant and runtime integer division (#557) and resolve the remaining frontend review (#556).
-- [ ] [major] Decide plugin label lifetimes (#553) and qualify the VA provider before the breaking Circuit cohort (#538).
+- [x] [patch] Compare typed defaults with fixed and slab execution (#557). Replay #559 and verify continued directives, clamped slopes and per-source noise labels (#556).
+- [ ] [major] Decide plugin label lifetimes (#553) before first VA adapter publication. The private adapter still retains static labels.
 
 The milestone checklist below measures the historical v1 acceptance fixtures. Its percentage does not establish current package availability or competitive parity.
 

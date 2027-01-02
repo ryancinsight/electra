@@ -71,6 +71,23 @@ fn measure<F: FnMut(usize)>(name: &str, mut f: F) {
         println!("{name} median_ns={:.1}", runs[4] as f64 / 10000.);
     }
 }
+fn parameters(n: usize) {
+    let _case = tracing::info_span!("parameters", n).entered();
+    let m=tracing::info_span!("arrange").in_scope(||{
+        let pins=(0..n).map(|i|format!("n{i}")).collect::<Vec<_>>().join(",");
+        Module::compile_str(&format!("module m({pins}); inout {pins}; electrical {pins}; parameter integer A=1; parameter real P=1.0+(A/2) from [-4:4]; analog I(n0,n1)<+P; endmodule")).unwrap()
+    });
+    for (a, expected) in [(1, 1.), (-7, -2.), (5, 3.)] {
+        let result = tracing::info_span!("act", a).in_scope(|| {
+            m.instantiate(300., &[("A", electra_va::ParamValue::Int(a))])
+                .unwrap()
+                .eval(&vec![0.; n])
+                .unwrap()
+        });
+        tracing::info_span!("assert", expected)
+            .in_scope(|| assert_eq!(&result.currents[..2], &[expected, -expected]));
+    }
+}
 fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -79,6 +96,9 @@ fn main() {
         .init();
     for n in [2, 17] {
         println!("{n} nodes");
+        if std::env::var_os("VA_BASELINE").is_none() {
+            parameters(n);
+        }
         let p = plugin(n, 0);
         let mut volts = vec![0.; n];
         let mut v = VaEvalResult::default();

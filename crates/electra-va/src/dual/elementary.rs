@@ -73,7 +73,15 @@ impl<const K: usize> Dual<K> {
             self.exp()
         } else {
             let e = max_arg.exp();
-            let v = e * (1.0 + (self.v - max_arg));
+            // Apply exp(max_arg) only after scaling both directions.
+            let slope = slopes::exp(max_arg, e);
+            let distance = 1.0 + (self.v - max_arg);
+            let v = if distance.is_infinite() && self.v.is_finite() && max_arg.is_finite() {
+                // Opposite signs. Scale each finite addend before summing.
+                slope(self.v) + slope(1.0 - max_arg)
+            } else {
+                slope(distance)
+            };
             if v.is_nan() {
                 Self {
                     v: f64::NAN,
@@ -82,7 +90,7 @@ impl<const K: usize> Dual<K> {
             } else {
                 Self {
                     v,
-                    d: self.d.map(|x| x * e),
+                    d: self.d.map(slope),
                 }
             }
         }

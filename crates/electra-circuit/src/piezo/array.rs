@@ -2,11 +2,14 @@
 //! a shared immutable [`ModalTable`], per-element modal states, and a pure-data
 //! [`AcousticLoadChannel`] for two-way acoustic coupling (e.g., `kwavers`).
 
-use super::modal::{ModalElement, ModalError, ModalStepOutput, ModalTable, ModalTransducerState};
+use super::modal::{
+    ModalElement, ModalError, ModalNortonCompanion, ModalStepOutput, ModalTable, Response,
+};
+use crate::Instant;
 use crate::analysis::tran::Transient;
 use aequitas::systems::si::quantities::{
-    Acceleration, Angle, ElectricCurrent, ElectricPotential, ElectricalImpedance, Force, Frequency,
-    Mass, Pressure, Time,
+    Acceleration, Angle, ElectricConductance, ElectricCurrent, ElectricPotential,
+    ElectricalImpedance, Force, Frequency, Length, Mass, Pressure, Time, Velocity,
 };
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -36,8 +39,8 @@ pub enum ElementDrive {
     /// Piecewise-linear voltage waveform sampled from an `electra-circuit` transient run or
     /// arbitrary DAC buffer, with optional series source impedance `R_s >= 0`.
     Sampled {
-        /// Strictly non-decreasing sample instants (`s`).
-        times: Vec<Time>,
+        /// Strictly non-decreasing sample instants.
+        times: Vec<Instant>,
         /// Voltage samples (`V`) matching `times`.
         voltages: Vec<ElectricPotential>,
         /// Optional series source impedance `R_s >= 0`.
@@ -66,7 +69,7 @@ impl ElementDrive {
                     .find(|(n, _)| n.eq_ignore_ascii_case(node))?
                     .1
             };
-            times.push(sample.time);
+            times.push(Instant::new(sample.time).ok()?);
             voltages.push(v);
         }
         (!times.is_empty()).then_some(Self::Sampled {
@@ -101,7 +104,7 @@ impl ElementDrive {
         for sample in &transient.samples {
             let vp = lookup(sample, pos)?;
             let vn = lookup(sample, neg)?;
-            times.push(sample.time);
+            times.push(Instant::new(sample.time).ok()?);
             voltages.push(ElectricPotential::from_base(vp - vn));
         }
         (!times.is_empty()).then_some(Self::Sampled {
@@ -111,16 +114,13 @@ impl ElementDrive {
         })
     }
 
-    /// Evaluate the open-circuit drive voltage `V_src(time)` and series source resistance (`Ω`).
+    /// Evaluate the open-circuit drive voltage `V_src(time)` and series source impedance.
     #[must_use]
-    pub fn sample(&self, time: Time) -> (ElectricPotential, f64) {
-        let t = time.into_base();
-        if !t.is_finite() {
-            return (ElectricPotential::from_base(f64::NAN), 0.0);
-        }
+    pub fn sample(&self, time: Instant) -> (ElectricPotential, ElectricalImpedance) {
+        let t = time.into_time().into_base();
         match self {
-            Self::Shorted => (ElectricPotential::default(), 0.0),
-            Self::Constant(v) => (*v, 0.0),
+            Self::Shorted => (ElectricPotential::default(), ElectricalImpedance::default()),
+            Self::Constant(v) => (*v, ElectricalImpedance::default()),
             Self::ToneBurst {
                 amplitude,
                 frequency,
@@ -131,7 +131,6 @@ impl ElementDrive {
             } => {
                 let f = frequency.into_base();
                 let t0 = delay.into_base();
-                let r_s = source_impedance.into_base();
                 if !(f.is_finite()
                     && f > 0.0
                     && cycles.is_finite()
@@ -139,51 +138,58 @@ impl ElementDrive {
                     && t0.is_finite())
                     || t < t0
                 {
-                    return (ElectricPotential::default(), r_s);
+                    return (ElectricPotential::default(), *source_impedance);
                 }
                 let local = t - t0;
                 let duration = *cycles / f;
                 if local > duration {
-                    return (ElectricPotential::default(), r_s);
+                    return (ElectricPotential::default(), *source_impedance);
                 }
                 let v = amplitude.into_base() * (TAU * f * local + phase.into_base()).sin();
-                (ElectricPotential::from_base(v), r_s)
+                (ElectricPotential::from_base(v), *source_impedance)
             }
             Self::Sampled {
                 times,
                 voltages,
                 source_impedance,
             } => {
-                let r_s = source_impedance.into_base();
                 if times.is_empty() || voltages.is_empty() {
-                    return (ElectricPotential::default(), r_s);
+                    return (ElectricPotential::default(), *source_impedance);
                 }
                 let n = times.len().min(voltages.len());
-                if t <= times[0].into_base() {
-                    return (voltages[0], r_s);
+                if t <= times[0].into_time().into_base() {
+                    return (voltages[0], *source_impedance);
                 }
-                if t >= times[n - 1].into_base() {
-                    return (voltages[n - 1], r_s);
+                if t >= times[n - 1].into_time().into_base() {
+                    return (voltages[n - 1], *source_impedance);
                 }
-                let idx = times[..n].partition_point(|ti| ti.into_base() <= t);
+                let idx = times[..n].partition_point(|ti| ti.into_time().into_base() <= t);
                 let i1 = idx.min(n - 1);
                 let i0 = i1.saturating_sub(1);
-                let t0 = times[i0].into_base();
-                let t1 = times[i1].into_base();
+                let t0 = times[i0].into_time().into_base();
+                let t1 = times[i1].into_time().into_base();
                 let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
                 let v0 = voltages[i0].into_base();
                 let v1 = voltages[i1].into_base();
-                (ElectricPotential::from_base(v0 + alpha * (v1 - v0)), r_s)
+                (
+                    ElectricPotential::from_base(v0 + alpha * (v1 - v0)),
+                    *source_impedance,
+                )
             }
         }
     }
 }
 
-/// Surface acceleration readout for one array element exported to an [`AcousticLoadChannel`].
+/// Surface kinematic readout (modal velocities and accelerations) for one array element
+/// exported to an [`AcousticLoadChannel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementAcceleration {
     /// Zero-based element index in the array.
     pub element: usize,
+    /// Per-mode exact Duhamel velocities `q_m'` (`m/s`).
+    pub modal_velocities: Vec<Velocity>,
+    /// Net surface velocity `Σ_m q_m'` (`m/s`).
+    pub surface_velocity: Velocity,
     /// Per-mode accelerations `q_m''` (`m/s²`).
     pub modal_accelerations: Vec<Acceleration>,
     /// Net surface acceleration `Σ_m q_m''` (`m/s²`).
@@ -237,11 +243,61 @@ pub trait AcousticLoadChannel {
     /// current modal accelerations.
     fn evaluate_loads(
         &mut self,
-        time: Time,
+        time: Instant,
         dt: Time,
         accelerations: &[ElementAcceleration],
         out_loads: &mut [ElementModalForce],
     );
+
+    /// Zero-copy, contiguous SoA load evaluation exchanging flat row-major slices indexed as
+    /// `[element * modes + mode]` via `aequitas` slice views (`from_base_slice` / `as_base_slice`).
+    ///
+    /// Implementations that override this method (such as [`UnloadedChannel`] and
+    /// [`RadiationImpedanceChannel`]) execute with **zero heap allocations** inside
+    /// [`ModalPiezoArray::step_into`]. The default implementation adapts to
+    /// [`Self::evaluate_loads`] for custom channels.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_loads_contiguous(
+        &mut self,
+        time: Instant,
+        dt: Time,
+        elements: usize,
+        modes: usize,
+        velocities: &[Velocity],
+        accelerations: &[Acceleration],
+        out_pressures: &mut [Pressure],
+        out_forces: &mut [Force],
+    ) {
+        let mut acc_buf = Vec::with_capacity(elements);
+        let mut load_buf = Vec::with_capacity(elements);
+        for i in 0..elements {
+            let base = i * modes;
+            let v_slice = &velocities[base..base + modes];
+            let surf_v: f64 = v_slice.iter().map(|v| v.into_base()).sum();
+            let slice = &accelerations[base..base + modes];
+            let surf: f64 = slice.iter().map(|a| a.into_base()).sum();
+            acc_buf.push(ElementAcceleration {
+                element: i,
+                modal_velocities: v_slice.to_vec(),
+                surface_velocity: Velocity::from_base(surf_v),
+                modal_accelerations: slice.to_vec(),
+                surface_acceleration: Acceleration::from_base(surf),
+            });
+            load_buf.push(ElementModalForce::zero(i, modes));
+        }
+        self.evaluate_loads(time, dt, &acc_buf, &mut load_buf);
+        for (i, load) in load_buf.iter().enumerate() {
+            let base = i * modes;
+            for m in 0..modes {
+                if let Some(&p) = load.modal_pressures.get(m) {
+                    out_pressures[base + m] = p;
+                }
+                if let Some(&f) = load.modal_forces.get(m) {
+                    out_forces[base + m] = f;
+                }
+            }
+        }
+    }
 
     /// Optional per-element, per-mode diagonal added fluid mass `m_rad >= 0` (`kg`) moved onto
     /// the mechanical LHS (`m_eff = m_m + m_rad`) to ensure unconditional stability under heavy
@@ -252,7 +308,7 @@ pub trait AcousticLoadChannel {
 
     /// Notify the channel that the current time step ending at `time` (width `dt`) has converged
     /// and been committed by [`ModalPiezoArray`]. Defaults to a no-op.
-    fn commit_step(&mut self, _time: Time, _dt: Time) {}
+    fn commit_step(&mut self, _time: Instant, _dt: Time) {}
 
     /// Notify the channel that the current trial time step failed or diverged and will not be
     /// committed, allowing stateful channels to discard trial state before an adaptive retry.
@@ -267,7 +323,7 @@ pub struct UnloadedChannel;
 impl AcousticLoadChannel for UnloadedChannel {
     fn evaluate_loads(
         &mut self,
-        _time: Time,
+        _time: Instant,
         _dt: Time,
         _accelerations: &[ElementAcceleration],
         out_loads: &mut [ElementModalForce],
@@ -275,6 +331,21 @@ impl AcousticLoadChannel for UnloadedChannel {
         for load in out_loads {
             load.clear();
         }
+    }
+
+    fn evaluate_loads_contiguous(
+        &mut self,
+        _time: Instant,
+        _dt: Time,
+        _elements: usize,
+        _modes: usize,
+        _velocities: &[Velocity],
+        _accelerations: &[Acceleration],
+        out_pressures: &mut [Pressure],
+        out_forces: &mut [Force],
+    ) {
+        out_pressures.fill(Pressure::default());
+        out_forces.fill(Force::default());
     }
 }
 
@@ -302,7 +373,8 @@ pub struct RadiationImpedanceChannel {
     last_trial_vel: Vec<Vec<f64>>,
     last_trial_accel: Vec<Vec<f64>>,
     has_uncommitted_trial: bool,
-    last_time: f64,
+    committed_time: f64,
+    trial_time: f64,
 }
 
 impl RadiationImpedanceChannel {
@@ -357,8 +429,18 @@ impl RadiationImpedanceChannel {
             last_trial_vel: vec![vec![0.0; modes]; elements],
             last_trial_accel: vec![vec![0.0; modes]; elements],
             has_uncommitted_trial: false,
-            last_time: f64::NEG_INFINITY,
+            committed_time: f64::NEG_INFINITY,
+            trial_time: f64::NEG_INFINITY,
         })
+    }
+
+    /// Last committed simulation instant, if any step has been committed.
+    #[must_use]
+    pub fn committed_time(&self) -> Option<Instant> {
+        self.committed_time
+            .is_finite()
+            .then(|| Instant::new(Time::from_base(self.committed_time)).ok())
+            .flatten()
     }
 
     /// Reset all integrated velocity/acceleration state back to rest so the channel can be reused
@@ -377,41 +459,53 @@ impl RadiationImpedanceChannel {
             a.fill(0.0);
         }
         self.has_uncommitted_trial = false;
-        self.last_time = f64::NEG_INFINITY;
+        self.committed_time = f64::NEG_INFINITY;
+        self.trial_time = f64::NEG_INFINITY;
     }
 }
 
 impl AcousticLoadChannel for RadiationImpedanceChannel {
     fn evaluate_loads(
         &mut self,
-        time: Time,
+        time: Instant,
         dt: Time,
         accelerations: &[ElementAcceleration],
         out_loads: &mut [ElementModalForce],
     ) {
-        let t = time.into_base();
+        let t = time.into_time().into_base();
         let dt_s = dt.into_base();
         let n = self.elements.min(accelerations.len()).min(out_loads.len());
         // Support standalone callers that invoke `evaluate_loads` directly without `commit_step`:
         // auto-commit the previous step's trial state only when time strictly advances past it.
-        if self.has_uncommitted_trial && t > self.last_time + 1e-18 {
+        if self.has_uncommitted_trial && t > self.trial_time {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
+            self.committed_time = self.trial_time;
         }
-        self.last_time = t;
+        self.trial_time = t;
         for (i, acc) in accelerations.iter().enumerate().take(n) {
-            let nm = acc.modal_accelerations.len();
+            let nm = acc
+                .modal_accelerations
+                .len()
+                .max(acc.modal_velocities.len());
             if self.vel_est[i].len() < nm {
                 self.vel_est[i].resize(nm, 0.0);
                 self.prev_accel[i].resize(nm, 0.0);
                 self.last_trial_vel[i].resize(nm, 0.0);
                 self.last_trial_accel[i].resize(nm, 0.0);
             }
-            for (m, a_val) in acc.modal_accelerations.iter().enumerate() {
-                let a_now = a_val.into_base();
+            for m in 0..nm {
+                let a_now = acc
+                    .modal_accelerations
+                    .get(m)
+                    .map_or(0.0, |a| a.into_base());
                 self.last_trial_accel[i][m] = a_now;
-                self.last_trial_vel[i][m] =
-                    self.vel_est[i][m] + 0.5 * dt_s * (self.prev_accel[i][m] + a_now);
+                // Prefer exact Duhamel modal velocities when supplied; fall back to trapezoidal
+                // integration of acceleration only for callers that omit modal velocities.
+                self.last_trial_vel[i][m] = acc.modal_velocities.get(m).map_or_else(
+                    || self.vel_est[i][m] + 0.5 * dt_s * (self.prev_accel[i][m] + a_now),
+                    |v| v.into_base(),
+                );
             }
         }
         self.has_uncommitted_trial = true;
@@ -436,6 +530,70 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
         }
     }
 
+    fn evaluate_loads_contiguous(
+        &mut self,
+        time: Instant,
+        _dt: Time,
+        elements: usize,
+        modes: usize,
+        velocities: &[Velocity],
+        accelerations: &[Acceleration],
+        out_pressures: &mut [Pressure],
+        out_forces: &mut [Force],
+    ) {
+        out_pressures.fill(Pressure::default());
+        out_forces.fill(Force::default());
+        let n = self.elements.min(elements);
+        let t = time.into_time().into_base();
+        if self.has_uncommitted_trial && t > self.trial_time {
+            self.vel_est.clone_from(&self.last_trial_vel);
+            self.prev_accel.clone_from(&self.last_trial_accel);
+            self.committed_time = self.trial_time;
+        }
+        self.trial_time = t;
+        let vel_raw = Velocity::as_base_slice(velocities);
+        let acc_raw = Acceleration::as_base_slice(accelerations);
+        let force_raw = Force::as_base_slice_mut(out_forces);
+        for i in 0..n {
+            let base = i * modes;
+            let nm_store = modes
+                .min(self.last_trial_vel[i].len())
+                .min(self.last_trial_accel[i].len());
+            for m in 0..nm_store {
+                if let Some(&v_im) = vel_raw.get(base + m) {
+                    self.last_trial_vel[i][m] = v_im;
+                }
+                if let Some(&a_im) = acc_raw.get(base + m) {
+                    self.last_trial_accel[i][m] = a_im;
+                }
+            }
+        }
+        self.has_uncommitted_trial = true;
+        for i in 0..n {
+            let row = i * self.elements;
+            let out_base = i * modes;
+            for m in 0..modes {
+                let mut f = 0.0_f64;
+                for j in 0..n {
+                    let idx = j * modes + m;
+                    let r_ij = self.resistance_matrix_n_s_per_m[row + j];
+                    if let Some(&v_jm) = vel_raw.get(idx) {
+                        f += r_ij * v_jm;
+                    }
+                    if i != j
+                        && let Some(&a_jm) = acc_raw.get(idx)
+                    {
+                        let m_ij = self.mutual_mass_matrix_kg[row + j];
+                        f += m_ij * a_jm;
+                    }
+                }
+                if let Some(slot) = force_raw.get_mut(out_base + m) {
+                    *slot = f;
+                }
+            }
+        }
+    }
+
     fn added_fluid_mass(&self, element: usize, _mode: usize) -> Mass {
         self.diagonal_added_mass
             .get(element)
@@ -443,18 +601,20 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
             .unwrap_or_default()
     }
 
-    fn commit_step(&mut self, time: Time, _dt: Time) {
+    fn commit_step(&mut self, time: Instant, _dt: Time) {
         if self.has_uncommitted_trial {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
             self.has_uncommitted_trial = false;
         }
-        self.last_time = time.into_base();
+        self.committed_time = time.into_time().into_base();
+        self.trial_time = self.committed_time;
     }
 
     fn rollback_step(&mut self) {
         self.last_trial_vel.clone_from(&self.vel_est);
         self.last_trial_accel.clone_from(&self.prev_accel);
+        self.trial_time = self.committed_time;
         self.has_uncommitted_trial = false;
     }
 }
@@ -488,8 +648,8 @@ impl Default for CouplingConfig {
 /// Per-step telemetry snapshot returned by [`ModalPiezoArray::step`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayStepSnapshot {
-    /// Time `t + dt` of this step.
-    pub time: Time,
+    /// Instant `t + dt` of this step.
+    pub time: Instant,
     /// Number of coupling sub-iterations executed on this step.
     pub subiterations: usize,
     /// Per-element electrical & modal step outputs.
@@ -513,6 +673,178 @@ impl ArrayStepSnapshot {
     }
 }
 
+/// Zero-sized marker trait selecting the coupling loop strategy at compile time so
+/// [`ModalPiezoArray::step_into_with`] monomorphizes into a branch-free loop.
+pub trait CouplingStrategy {
+    /// Whether implicit Aitken-accelerated sub-iterations are enabled.
+    const IMPLICIT: bool;
+}
+
+/// Zero-sized marker for single-pass explicit staggered coupling (with LHS diagonal added mass).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExplicitStaggered;
+
+impl CouplingStrategy for ExplicitStaggered {
+    const IMPLICIT: bool = false;
+}
+
+/// Zero-sized marker for Aitken-accelerated implicit two-way acoustic coupling.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImplicitAitken;
+
+impl CouplingStrategy for ImplicitAitken {
+    const IMPLICIT: bool = true;
+}
+
+/// Lightweight `Copy` summary returned by [`ModalPiezoArray::step_into`] and
+/// [`ModalPiezoArray::step_into_with`] with zero heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArrayStepSummary {
+    /// New simulation instant `t + dt`.
+    pub time: Instant,
+    /// Number of coupling sub-iterations executed on this step.
+    pub subiterations: usize,
+}
+
+/// Reusable contiguous SoA scratch and output workspace for [`ModalPiezoArray::step_into`].
+///
+/// All per-element, per-mode arrays are stored flat in row-major `[element * modes + mode]`
+/// order and exposed as zero-copy typed slices via `aequitas::Quantity::from_base_slice`.
+/// After construction, repeated calls to [`ModalPiezoArray::step_into`] perform **zero heap
+/// allocations**.
+#[derive(Clone, Debug)]
+pub struct ArrayStepWorkspace {
+    elements: usize,
+    modes: usize,
+    added_masses: Vec<f64>,
+    iter_pressures: Vec<f64>,
+    iter_forces: Vec<f64>,
+    eval_pressures: Vec<f64>,
+    eval_forces: Vec<f64>,
+    total_forces: Vec<f64>,
+    trial_q: Vec<f64>,
+    trial_q_dot: Vec<f64>,
+    trial_q_ddot: Vec<f64>,
+    trial_prev_forces: Vec<f64>,
+    trial_v_term: Vec<f64>,
+    trial_i_term: Vec<f64>,
+    trial_g_eq: Vec<f64>,
+    trial_i_hist: Vec<f64>,
+    responses: Vec<Response>,
+    prev_res: Vec<f64>,
+    cur_res: Vec<f64>,
+}
+
+impl ArrayStepWorkspace {
+    /// Pre-allocate a reusable workspace for an array of `elements` elements and `modes` modes.
+    #[must_use]
+    pub fn new(elements: usize, modes: usize) -> Self {
+        let total = elements * modes;
+        Self {
+            elements,
+            modes,
+            added_masses: vec![0.0; total],
+            iter_pressures: vec![0.0; total],
+            iter_forces: vec![0.0; total],
+            eval_pressures: vec![0.0; total],
+            eval_forces: vec![0.0; total],
+            total_forces: vec![0.0; total],
+            trial_q: vec![0.0; total],
+            trial_q_dot: vec![0.0; total],
+            trial_q_ddot: vec![0.0; total],
+            trial_prev_forces: vec![0.0; total],
+            trial_v_term: vec![0.0; elements],
+            trial_i_term: vec![0.0; elements],
+            trial_g_eq: vec![0.0; elements],
+            trial_i_hist: vec![0.0; elements],
+            responses: vec![Response::default(); modes],
+            prev_res: vec![0.0; total * 2],
+            cur_res: vec![0.0; total * 2],
+        }
+    }
+
+    /// Number of elements this workspace is sized for.
+    #[must_use]
+    pub const fn elements(&self) -> usize {
+        self.elements
+    }
+
+    /// Number of modes per element this workspace is sized for.
+    #[must_use]
+    pub const fn modes(&self) -> usize {
+        self.modes
+    }
+
+    /// Zero-copy contiguous slice of modal displacements `[element * modes + mode]`.
+    #[must_use]
+    pub fn displacements(&self) -> &[Length] {
+        Length::from_base_slice(&self.trial_q)
+    }
+
+    /// Zero-copy contiguous slice of modal velocities `[element * modes + mode]`.
+    #[must_use]
+    pub fn velocities(&self) -> &[Velocity] {
+        Velocity::from_base_slice(&self.trial_q_dot)
+    }
+
+    /// Zero-copy contiguous slice of modal accelerations `[element * modes + mode]`.
+    #[must_use]
+    pub fn accelerations(&self) -> &[Acceleration] {
+        Acceleration::from_base_slice(&self.trial_q_ddot)
+    }
+
+    /// Zero-copy contiguous slice of converged acoustic pressures `[element * modes + mode]`.
+    #[must_use]
+    pub fn load_pressures(&self) -> &[Pressure] {
+        Pressure::from_base_slice(&self.iter_pressures)
+    }
+
+    /// Zero-copy contiguous slice of converged acoustic forces `[element * modes + mode]`.
+    #[must_use]
+    pub fn load_forces(&self) -> &[Force] {
+        Force::from_base_slice(&self.iter_forces)
+    }
+
+    /// Zero-copy slice of per-element terminal voltages `V(t + dt)`.
+    #[must_use]
+    pub fn terminal_voltages(&self) -> &[ElectricPotential] {
+        ElectricPotential::from_base_slice(&self.trial_v_term)
+    }
+
+    /// Zero-copy slice of per-element terminal currents `I(t + dt)`.
+    #[must_use]
+    pub fn terminal_currents(&self) -> &[ElectricCurrent] {
+        ElectricCurrent::from_base_slice(&self.trial_i_term)
+    }
+
+    /// Total electrical current summed across all array elements.
+    #[must_use]
+    pub fn total_current(&self) -> ElectricCurrent {
+        ElectricCurrent::from_base(self.trial_i_term.iter().sum())
+    }
+
+    /// Zero-copy slice of modal velocities for a single `element`.
+    #[must_use]
+    pub fn element_velocities(&self, element: usize) -> &[Velocity] {
+        let base = element * self.modes;
+        Velocity::from_base_slice(&self.trial_q_dot[base..base + self.modes])
+    }
+
+    /// Zero-copy slice of modal accelerations for a single `element`.
+    #[must_use]
+    pub fn element_accelerations(&self, element: usize) -> &[Acceleration] {
+        let base = element * self.modes;
+        Acceleration::from_base_slice(&self.trial_q_ddot[base..base + self.modes])
+    }
+
+    /// Zero-copy slice of converged opposing modal forces for a single `element`.
+    #[must_use]
+    pub fn element_load_forces(&self, element: usize) -> &[Force] {
+        let base = element * self.modes;
+        Force::from_base_slice(&self.iter_forces[base..base + self.modes])
+    }
+}
+
 /// Array-level piezoelectric transducer assembly sharing one immutable `Arc<ModalTable>` across
 /// `N` elements with independent per-element drives, per-element modal states, LHS added fluid
 /// mass splitting, and optional sub-iterated implicit coupling over an [`AcousticLoadChannel`].
@@ -522,7 +854,8 @@ pub struct ModalPiezoArray {
     elements: Vec<ModalElement>,
     drives: Vec<ElementDrive>,
     coupling: CouplingConfig,
-    last_loads: Vec<ElementModalForce>,
+    last_pressures: Vec<f64>,
+    last_forces: Vec<f64>,
 }
 
 impl ModalPiezoArray {
@@ -538,14 +871,20 @@ impl ModalPiezoArray {
         let elements = (0..n)
             .map(|_| ModalElement::new(Arc::clone(&table)))
             .collect();
-        let last_loads = (0..n).map(|i| ElementModalForce::zero(i, nm)).collect();
         Ok(Self {
             table,
             elements,
             drives,
             coupling: CouplingConfig::default(),
-            last_loads,
+            last_pressures: vec![0.0; n * nm],
+            last_forces: vec![0.0; n * nm],
         })
+    }
+
+    /// Pre-allocate an [`ArrayStepWorkspace`] sized for this array.
+    #[must_use]
+    pub fn workspace(&self) -> ArrayStepWorkspace {
+        ArrayStepWorkspace::new(self.elements.len(), self.table.mode_count())
     }
 
     /// Configure implicit coupling sub-iteration parameters.
@@ -599,149 +938,147 @@ impl ModalPiezoArray {
         for el in &mut self.elements {
             el.reset();
         }
-        for load in &mut self.last_loads {
-            load.clear();
-        }
+        self.last_pressures.fill(0.0);
+        self.last_forces.fill(0.0);
     }
 
-    /// Advance the entire `N`-element array by `dt` coupled to `channel`.
-    pub fn step(
+    /// Zero-allocation, monomorphized array step with a compile-time [`CouplingStrategy`] marker
+    /// ([`ExplicitStaggered`] or [`ImplicitAitken`]).
+    pub fn step_into_with<S: CouplingStrategy, C: AcousticLoadChannel + ?Sized>(
         &mut self,
         dt: Time,
-        channel: &mut dyn AcousticLoadChannel,
-    ) -> Result<ArrayStepSnapshot, ModalError> {
+        channel: &mut C,
+        ws: &mut ArrayStepWorkspace,
+    ) -> Result<ArrayStepSummary, ModalError> {
         let dt_s = dt.into_base();
         if !(dt_s.is_finite() && dt_s > 0.0) {
             return Err(ModalError::InvalidStep("dt must be finite and > 0"));
         }
         let n = self.elements.len();
         let nm = self.table.mode_count();
-        let t_next = Time::from_base(self.elements[0].state().time + dt_s);
+        if ws.elements != n {
+            return Err(ModalError::DimensionMismatch {
+                expected: n,
+                got: ws.elements,
+            });
+        }
+        if ws.modes != nm {
+            return Err(ModalError::DimensionMismatch {
+                expected: nm,
+                got: ws.modes,
+            });
+        }
+        let t_next_s = self.elements[0].state().time + dt_s;
+        let t_next = Instant::new(Time::from_base(t_next_s))
+            .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?;
 
-        // Collect per-element diagonal added fluid mass onto the mechanical LHS.
-        let added_masses: Vec<Vec<Mass>> = (0..n)
-            .map(|i| {
-                (0..nm)
-                    .map(|m| channel.added_fluid_mass(i, m))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // Query per-element, per-mode diagonal added fluid mass (monomorphized when C is concrete).
+        for i in 0..n {
+            let base = i * nm;
+            for m in 0..nm {
+                let m_add = channel.added_fluid_mass(i, m).into_base();
+                if !(m_add.is_finite() && m_add >= 0.0) {
+                    return Err(ModalError::InvalidStep(
+                        "channel added_fluid_mass must be finite and >= 0",
+                    ));
+                }
+                ws.added_masses[base + m] = m_add;
+            }
+        }
 
-        // Start fixed-point sub-iteration from previous step's converged loads.
-        let mut iter_loads = self.last_loads.clone();
-        let mut eval_loads: Vec<ElementModalForce> =
-            (0..n).map(|i| ElementModalForce::zero(i, nm)).collect();
-        let mut trial_states: Vec<ModalTransducerState> = Vec::with_capacity(n);
-        let mut trial_outputs: Vec<ModalStepOutput> = Vec::with_capacity(n);
-        let mut accels: Vec<ElementAcceleration> = Vec::with_capacity(n);
+        ws.iter_pressures.copy_from_slice(&self.last_pressures);
+        ws.iter_forces.copy_from_slice(&self.last_forces);
 
-        let mut total_forces = vec![vec![Force::default(); nm]; n];
-        let mut prev_res: Vec<f64> = Vec::new();
-        let mut cur_res: Vec<f64> = vec![0.0; n * nm];
+        let max_iters = if S::IMPLICIT {
+            self.coupling.max_subiterations
+        } else {
+            1
+        };
         let mut omega = self.coupling.relaxation;
         let mut subiters = 0usize;
         let mut converged = false;
 
-        for iter in 0..self.coupling.max_subiterations {
+        for iter in 0..max_iters {
             subiters = iter + 1;
-            trial_states.clear();
-            trial_outputs.clear();
-            accels.clear();
+            for i in 0..n {
+                let base = i * nm;
+                for (m, mode) in self.table.modes().iter().enumerate() {
+                    let idx = base + m;
+                    ws.total_forces[idx] = mode.effective_area.into_base() * ws.iter_pressures[idx]
+                        + ws.iter_forces[idx];
+                }
+            }
 
             for i in 0..n {
-                for (m, force_slot) in total_forces[i].iter_mut().enumerate().take(nm) {
-                    let area = self.table.modes()[m].effective_area.into_base();
-                    let p_m = iter_loads[i].modal_pressures[m].into_base();
-                    let f_m = iter_loads[i].modal_forces[m].into_base();
-                    *force_slot = Force::from_base(area * p_m + f_m);
-                }
-                let (v_src, r_s) = self.drives[i].sample(t_next);
-                if !(r_s.is_finite() && r_s >= 0.0) {
-                    channel.rollback_step();
-                    return Err(ModalError::InvalidStep(
-                        "element drive source_impedance must be finite and >= 0",
-                    ));
-                }
-                let v_term = if r_s > 0.0 {
-                    let norton = match self.elements[i].norton_companion(
-                        dt,
-                        &total_forces[i],
-                        Some(&added_masses[i]),
-                    ) {
-                        Ok(norton) => norton,
-                        Err(e) => {
-                            channel.rollback_step();
-                            return Err(e);
-                        }
-                    };
-                    norton.solve_terminal_voltage(v_src, r_s)
-                } else {
-                    v_src
-                };
-                let (next_state, out) = match self.elements[i].trial_step(
-                    dt,
-                    v_term,
-                    &total_forces[i],
-                    Some(&added_masses[i]),
+                let base = i * nm;
+                let (v_src_q, r_s) = self.drives[i].sample(t_next);
+                let v_src = v_src_q.into_base();
+                let (v1, i_tot, g_eq, i_hist) = match self.elements[i].trial_step_thevenin_into(
+                    dt_s,
+                    v_src,
+                    r_s.into_base(),
+                    &ws.total_forces[base..base + nm],
+                    &ws.added_masses[base..base + nm],
+                    &mut ws.trial_q[base..base + nm],
+                    &mut ws.trial_q_dot[base..base + nm],
+                    &mut ws.trial_q_ddot[base..base + nm],
+                    &mut ws.trial_prev_forces[base..base + nm],
+                    &mut ws.responses,
                 ) {
-                    Ok(pair) => pair,
+                    Ok(vals) => vals,
                     Err(e) => {
                         channel.rollback_step();
                         return Err(e);
                     }
                 };
-                accels.push(ElementAcceleration {
-                    element: i,
-                    modal_accelerations: out.modal_accelerations.clone(),
-                    surface_acceleration: out.surface_acceleration,
-                });
-                trial_states.push(next_state);
-                trial_outputs.push(out);
+                ws.trial_v_term[i] = v1;
+                ws.trial_i_term[i] = i_tot;
+                ws.trial_g_eq[i] = g_eq;
+                ws.trial_i_hist[i] = i_hist;
             }
 
-            channel.evaluate_loads(t_next, dt, &accels, &mut eval_loads);
+            channel.evaluate_loads_contiguous(
+                t_next,
+                dt,
+                n,
+                nm,
+                Velocity::from_base_slice(&ws.trial_q_dot),
+                Acceleration::from_base_slice(&ws.trial_q_ddot),
+                Pressure::from_base_slice_mut(&mut ws.eval_pressures),
+                Force::from_base_slice_mut(&mut ws.eval_forces),
+            );
 
-            // Validate channel load dimensions and finiteness unconditionally (including
-            // `max_subiterations == 1`) before accepting or computing residuals.
             let mut diff_sq = 0.0_f64;
             let mut norm_sq = 0.0_f64;
             for i in 0..n {
-                if eval_loads[i].modal_pressures.len() != nm {
-                    channel.rollback_step();
-                    return Err(ModalError::DimensionMismatch {
-                        expected: nm,
-                        got: eval_loads[i].modal_pressures.len(),
-                    });
-                }
-                if eval_loads[i].modal_forces.len() != nm {
-                    channel.rollback_step();
-                    return Err(ModalError::DimensionMismatch {
-                        expected: nm,
-                        got: eval_loads[i].modal_forces.len(),
-                    });
-                }
-                for m in 0..nm {
-                    let area = self.table.modes()[m].effective_area.into_base();
-                    let p_new = eval_loads[i].modal_pressures[m].into_base();
-                    let fm_new = eval_loads[i].modal_forces[m].into_base();
-                    let f_new = area * p_new + fm_new;
-                    if !(p_new.is_finite() && fm_new.is_finite() && f_new.is_finite()) {
+                let base = i * nm;
+                for (m, mode) in self.table.modes().iter().enumerate() {
+                    let idx = base + m;
+                    let p_new = ws.eval_pressures[idx];
+                    let f_new = ws.eval_forces[idx];
+                    if !p_new.is_finite() || !f_new.is_finite() {
                         channel.rollback_step();
                         return Err(ModalError::InvalidStep(
-                            "acoustic load channel returned non-finite load",
+                            "acoustic channel returned non-finite load",
                         ));
                     }
-                    let f_old = area * iter_loads[i].modal_pressures[m].into_base()
-                        + iter_loads[i].modal_forces[m].into_base();
-                    let d = f_new - f_old;
-                    cur_res[i * nm + m] = d;
+                    let a_eff = mode.effective_area.into_base();
+                    let f_old_tot = a_eff * ws.iter_pressures[idx] + ws.iter_forces[idx];
+                    let f_new_tot = a_eff * p_new + f_new;
+                    let d = f_new_tot - f_old_tot;
                     diff_sq += d * d;
-                    norm_sq += f_new * f_new;
+                    norm_sq += f_new_tot * f_new_tot;
+                    if S::IMPLICIT {
+                        let ridx = idx * 2;
+                        ws.cur_res[ridx] = p_new - ws.iter_pressures[idx];
+                        ws.cur_res[ridx + 1] = f_new - ws.iter_forces[idx];
+                    }
                 }
             }
 
-            if self.coupling.max_subiterations == 1 {
-                iter_loads.clone_from(&eval_loads);
+            if !S::IMPLICIT || max_iters == 1 {
+                ws.iter_pressures.copy_from_slice(&ws.eval_pressures);
+                ws.iter_forces.copy_from_slice(&ws.eval_forces);
                 converged = true;
                 break;
             }
@@ -751,15 +1088,16 @@ impl ModalPiezoArray {
             if diff <= self.coupling.relative_tolerance * scale
                 || diff <= self.coupling.absolute_tolerance_n
             {
-                iter_loads.clone_from(&eval_loads);
+                ws.iter_pressures.copy_from_slice(&ws.eval_pressures);
+                ws.iter_forces.copy_from_slice(&ws.eval_forces);
                 converged = true;
                 break;
             }
-            // Dynamic Aitken Δ² relaxation (Küttler & Wall 2008) for partitioned FSI stability.
-            if !prev_res.is_empty() {
+
+            if iter > 0 {
                 let mut dot = 0.0_f64;
                 let mut dr_sq = 0.0_f64;
-                for (&r_prev, &r_cur) in prev_res.iter().zip(&cur_res) {
+                for (&r_prev, &r_cur) in ws.prev_res.iter().zip(ws.cur_res.iter()) {
                     let dr = r_cur - r_prev;
                     dot += r_prev * dr;
                     dr_sq += dr * dr;
@@ -768,16 +1106,12 @@ impl ModalPiezoArray {
                     omega = (-omega * dot / dr_sq).clamp(0.05, 1.0);
                 }
             }
-            prev_res.clone_from(&cur_res);
-            for i in 0..n {
-                for m in 0..nm {
-                    let p_blend = (1.0 - omega) * iter_loads[i].modal_pressures[m].into_base()
-                        + omega * eval_loads[i].modal_pressures[m].into_base();
-                    let fm_blend = (1.0 - omega) * iter_loads[i].modal_forces[m].into_base()
-                        + omega * eval_loads[i].modal_forces[m].into_base();
-                    iter_loads[i].modal_pressures[m] = Pressure::from_base(p_blend);
-                    iter_loads[i].modal_forces[m] = Force::from_base(fm_blend);
-                }
+            ws.prev_res.copy_from_slice(&ws.cur_res);
+            for idx in 0..(n * nm) {
+                ws.iter_pressures[idx] =
+                    (1.0 - omega) * ws.iter_pressures[idx] + omega * ws.eval_pressures[idx];
+                ws.iter_forces[idx] =
+                    (1.0 - omega) * ws.iter_forces[idx] + omega * ws.eval_forces[idx];
             }
         }
 
@@ -788,27 +1122,133 @@ impl ModalPiezoArray {
             });
         }
 
-        for (el, next) in self.elements.iter_mut().zip(trial_states) {
-            el.commit(next);
+        for (i, el) in self.elements.iter_mut().enumerate() {
+            let base = i * nm;
+            el.commit_slices(
+                &ws.trial_q[base..base + nm],
+                &ws.trial_q_dot[base..base + nm],
+                &ws.trial_q_ddot[base..base + nm],
+                ws.trial_v_term[i],
+                &ws.trial_prev_forces[base..base + nm],
+                t_next_s,
+            );
         }
         channel.commit_step(t_next, dt);
-        self.last_loads = iter_loads.clone();
+        self.last_pressures.copy_from_slice(&ws.iter_pressures);
+        self.last_forces.copy_from_slice(&ws.iter_forces);
 
-        Ok(ArrayStepSnapshot {
+        Ok(ArrayStepSummary {
             time: t_next,
             subiterations: subiters,
-            elements: trial_outputs,
-            accelerations: accels,
-            loads: iter_loads,
+        })
+    }
+
+    /// Zero-allocation, monomorphized array step dispatching to [`ExplicitStaggered`] when
+    /// `coupling.max_subiterations == 1` or [`ImplicitAitken`] otherwise.
+    pub fn step_into<C: AcousticLoadChannel + ?Sized>(
+        &mut self,
+        dt: Time,
+        channel: &mut C,
+        ws: &mut ArrayStepWorkspace,
+    ) -> Result<ArrayStepSummary, ModalError> {
+        if self.coupling.max_subiterations == 1 {
+            self.step_into_with::<ExplicitStaggered, C>(dt, channel, ws)
+        } else {
+            self.step_into_with::<ImplicitAitken, C>(dt, channel, ws)
+        }
+    }
+
+    /// Run `steps` fixed steps of size `dt` into `ws` with **zero heap allocations**.
+    pub fn run_into<C: AcousticLoadChannel + ?Sized>(
+        &mut self,
+        steps: usize,
+        dt: Time,
+        channel: &mut C,
+        ws: &mut ArrayStepWorkspace,
+    ) -> Result<ArrayStepSummary, ModalError> {
+        let mut last = ArrayStepSummary {
+            time: self.elements[0].state().time(),
+            subiterations: 0,
+        };
+        for _ in 0..steps {
+            last = self.step_into(dt, channel, ws)?;
+        }
+        Ok(last)
+    }
+
+    /// Advance the entire `N`-element array by `dt` coupled to `channel`, returning an owned
+    /// [`ArrayStepSnapshot`]. Prefer [`Self::step_into`] in allocation-sensitive hot loops.
+    pub fn step<C: AcousticLoadChannel + ?Sized>(
+        &mut self,
+        dt: Time,
+        channel: &mut C,
+    ) -> Result<ArrayStepSnapshot, ModalError> {
+        let mut ws = self.workspace();
+        let summary = self.step_into(dt, channel, &mut ws)?;
+        let n = self.elements.len();
+        let nm = self.table.mode_count();
+        let mut elements = Vec::with_capacity(n);
+        let mut accelerations = Vec::with_capacity(n);
+        let mut loads = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * nm;
+            let vel_slice = &ws.trial_q_dot[base..base + nm];
+            let surf_vel = Velocity::from_base(vel_slice.iter().sum());
+            let modal_vels: Vec<Velocity> =
+                vel_slice.iter().map(|&v| Velocity::from_base(v)).collect();
+            let acc_slice = &ws.trial_q_ddot[base..base + nm];
+            let surf_accel = Acceleration::from_base(acc_slice.iter().sum());
+            let modal_accels: Vec<Acceleration> = acc_slice
+                .iter()
+                .map(|&a| Acceleration::from_base(a))
+                .collect();
+            accelerations.push(ElementAcceleration {
+                element: i,
+                modal_velocities: modal_vels.clone(),
+                surface_velocity: surf_vel,
+                modal_accelerations: modal_accels.clone(),
+                surface_acceleration: surf_accel,
+            });
+            elements.push(ModalStepOutput {
+                time: summary.time,
+                terminal_voltage: ElectricPotential::from_base(ws.trial_v_term[i]),
+                terminal_current: ElectricCurrent::from_base(ws.trial_i_term[i]),
+                modal_velocities: modal_vels,
+                surface_velocity: surf_vel,
+                modal_accelerations: modal_accels,
+                surface_acceleration: surf_accel,
+                norton: ModalNortonCompanion {
+                    conductance: ElectricConductance::from_base(ws.trial_g_eq[i]),
+                    history_current: ElectricCurrent::from_base(ws.trial_i_hist[i]),
+                },
+            });
+            loads.push(ElementModalForce {
+                element: i,
+                modal_pressures: ws.iter_pressures[base..base + nm]
+                    .iter()
+                    .map(|&p| Pressure::from_base(p))
+                    .collect(),
+                modal_forces: ws.iter_forces[base..base + nm]
+                    .iter()
+                    .map(|&f| Force::from_base(f))
+                    .collect(),
+            });
+        }
+        Ok(ArrayStepSnapshot {
+            time: summary.time,
+            subiterations: summary.subiterations,
+            elements,
+            accelerations,
+            loads,
         })
     }
 
     /// Run `steps` fixed steps of size `dt`, returning the snapshot at each step.
-    pub fn run(
+    pub fn run<C: AcousticLoadChannel + ?Sized>(
         &mut self,
         steps: usize,
         dt: Time,
-        channel: &mut dyn AcousticLoadChannel,
+        channel: &mut C,
     ) -> Result<Vec<ArrayStepSnapshot>, ModalError> {
         let mut out = Vec::with_capacity(steps);
         for _ in 0..steps {

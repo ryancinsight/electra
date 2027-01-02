@@ -505,7 +505,7 @@ fn unsupported_statements_are_refused_with_their_line() {
         (diode("D(IS=1e-14 IS=2e-14)"), 6, "duplicate"),
         (diode("D(IS=1e-14 N)"), 6, "'N'"),
         (diode("NPN(IS=1e-14)"), 5, "another kind"),
-        (diode("NJF(BETA=1m)"), 6, "'NJF'"),
+        (diode("NMF(BETA=1m)"), 6, "'NMF'"),
         (mos("W=1u L=1u", "NMOS(LEVEL=3)"), 5, "LEVEL=3"),
         (mos("W=1u L=1u", "NMOS(TOX=20n NSUB=1e16)"), 5, "NSUB"),
         (mos("W=1u L=1u", "NMOS(LD=1u)"), 5, "effective L"),
@@ -534,7 +534,7 @@ fn unsupported_statements_are_refused_with_their_line() {
             "temperature",
         ),
         ("t\nV1 a 0 1\n.control\nop".into(), 3, "unterminated"),
-        (deck("D1 x 0 part", "D", "R9 x 0 1k tc1=1m"), 7, "R9"),
+        (deck("D1 x 0 part", "D", "R9 x 0 1k temp=50"), 7, "R9"),
         (deck("D1 x 0 part", "D", "V9 y 0 {2^3^2}"), 7, "parentheses"),
     ];
     for (text, line, word) in cases {
@@ -648,7 +648,7 @@ fn subcircuits_refuse_what_the_deck_refuses() {
             3,
             "'ikf'",
         ),
-        ("R1 a b {r} tc1=1", "X1 in out s", 3, "R_X1_1"),
+        ("R1 a b {r} temp=50", "X1 in out s", 3, "R_X1_1"),
         (".temp 50", "X1 in out s", 3, "'.temp'"),
         ("R1 a b {r}", "X1 in out s q=2", 6, "'q'"),
         ("R1 a b {r}", "X1 in s", 6, "2 ports"),

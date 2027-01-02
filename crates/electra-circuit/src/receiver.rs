@@ -928,3 +928,435 @@ impl UltrasoundReceiverChain {
         Ok((analog, noise_rms, blanked))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Zero-copy GainBlankingStage::apply_into, TGC Stage, and LNA Noise Model (#570)
+// ---------------------------------------------------------------------------
+
+use crate::nonlinear::{NonlinearCircuit, NonlinearError};
+pub use crate::ultrasound::{Decibel, DiodeBridge, IntegratedMosfet, TrSwitch};
+use crate::{Capacitance, ElectricalImpedance};
+use aequitas::systems::si::spectral::{
+    CurrentAmplitudeSpectralDensity, VoltageAmplitudeSpectralDensity,
+};
+use electra_ac::Complex64;
+
+impl GainBlankingStage {
+    /// Zero-allocation gain and blanking application writing directly into `out`.
+    ///
+    /// Returns the number of blanked samples. `times`, `pressure`, and `out` must all
+    /// have the same length.
+    pub fn apply_into(
+        &self,
+        times: &[Instant],
+        pressure: &[Pressure],
+        out: &mut [Pressure],
+    ) -> Result<usize, ReceiverError> {
+        if times.len() != pressure.len() || pressure.len() != out.len() {
+            return Err(ReceiverError::LengthMismatch {
+                times: times.len(),
+                samples: pressure.len().min(out.len()),
+            });
+        }
+        let mut blanked = 0usize;
+        for (idx, ((&t, &p), dst)) in times.iter().zip(pressure).zip(out.iter_mut()).enumerate() {
+            let p_pa = p.into_base();
+            if !p_pa.is_finite() {
+                return Err(ReceiverError::NonFiniteSample { index: idx });
+            }
+            if !t.into_time().into_base().is_finite() {
+                return Err(ReceiverError::InvalidBlanking("timestamps must be finite"));
+            }
+            match self.state_at(t) {
+                ReceiverState::Blanked => {
+                    blanked += 1;
+                    *dst = Pressure::from_base(0.0);
+                }
+                ReceiverState::Active { gain } => {
+                    let scaled = p_pa * gain.into_base();
+                    if !scaled.is_finite() {
+                        return Err(ReceiverError::NonFiniteSample { index: idx });
+                    }
+                    *dst = Pressure::from_base(scaled);
+                }
+            }
+        }
+        Ok(blanked)
+    }
+}
+
+/// Monomorphizable Time-Gain Compensation (TGC) curve `G(t)` returning linear amplitude gain.
+pub trait TgcGainCurve {
+    /// Evaluate linear amplitude gain at instant `t`.
+    fn linear_gain_at(&self, t: Instant) -> Dimensionless;
+}
+
+/// Linear-in-dB TGC slope: `G_dB(t) = clamp(g0_db + slope_db_per_s * (t - t0), g_min_db, g_max_db)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearDbTgc {
+    /// Reference start instant `t0`.
+    pub t_start: Instant,
+    /// Initial gain at `t_start` in dB.
+    pub initial_gain: Decibel,
+    /// Gain ramp rate in dB per second (e.g. `0.5e6` for `0.5 dB/us`).
+    pub slope_db_per_s: f64,
+    /// Minimum clamped gain in dB.
+    pub min_gain: Decibel,
+    /// Maximum clamped gain in dB.
+    pub max_gain: Decibel,
+}
+
+impl LinearDbTgc {
+    /// Construct a validated linear-in-dB TGC profile.
+    pub fn new(
+        t_start: Instant,
+        initial_gain: Decibel,
+        slope_db_per_s: f64,
+        min_gain: Decibel,
+        max_gain: Decibel,
+    ) -> Result<Self, ReceiverError> {
+        if !t_start.into_time().into_base().is_finite()
+            || !initial_gain.as_db().is_finite()
+            || !slope_db_per_s.is_finite()
+            || !min_gain.as_db().is_finite()
+            || !max_gain.as_db().is_finite()
+            || min_gain.as_db() > max_gain.as_db()
+        {
+            return Err(ReceiverError::InvalidGain(
+                "TGC parameters must be finite with min_gain <= max_gain",
+            ));
+        }
+        Ok(Self {
+            t_start,
+            initial_gain,
+            slope_db_per_s,
+            min_gain,
+            max_gain,
+        })
+    }
+
+    /// Evaluate gain in dB at instant `t`.
+    #[must_use]
+    pub fn gain_db_at(&self, t: Instant) -> Decibel {
+        let dt = (t.into_time().into_base() - self.t_start.into_time().into_base()).max(0.0);
+        let db = (self.initial_gain.as_db() + self.slope_db_per_s * dt)
+            .clamp(self.min_gain.as_db(), self.max_gain.as_db());
+        Decibel::new(db)
+    }
+}
+
+impl TgcGainCurve for LinearDbTgc {
+    #[inline]
+    fn linear_gain_at(&self, t: Instant) -> Dimensionless {
+        Dimensionless::from_base(self.gain_db_at(t).to_amplitude_ratio())
+    }
+}
+
+/// Piecewise-linear-in-dB TGC curve defined by `N` compile-time breakpoints `(Instant, Decibel)`
+/// with zero heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PiecewiseLinearTgc<const N: usize> {
+    /// Sorted `(t_i, gain_db_i)` knots.
+    pub knots: [(Instant, Decibel); N],
+}
+
+impl<const N: usize> PiecewiseLinearTgc<N> {
+    /// Construct a validated piecewise-linear TGC curve (`N >= 2`, strictly increasing times).
+    pub fn new(knots: [(Instant, Decibel); N]) -> Result<Self, ReceiverError> {
+        if N < 2 {
+            return Err(ReceiverError::InvalidGain(
+                "piecewise TGC requires at least 2 knots",
+            ));
+        }
+        for i in 0..N {
+            let t = knots[i].0.into_time().into_base();
+            let g = knots[i].1.as_db();
+            if !t.is_finite() || !g.is_finite() {
+                return Err(ReceiverError::InvalidGain("TGC knots must be finite"));
+            }
+            if i > 0 && t <= knots[i - 1].0.into_time().into_base() {
+                return Err(ReceiverError::InvalidGain(
+                    "TGC knot timestamps must be strictly increasing",
+                ));
+            }
+        }
+        Ok(Self { knots })
+    }
+
+    /// Evaluate interpolated gain in dB at instant `t`.
+    #[must_use]
+    pub fn gain_db_at(&self, t: Instant) -> Decibel {
+        let ts = t.into_time().into_base();
+        if ts <= self.knots[0].0.into_time().into_base() {
+            return self.knots[0].1;
+        }
+        if ts >= self.knots[N - 1].0.into_time().into_base() {
+            return self.knots[N - 1].1;
+        }
+        for w in self.knots.windows(2) {
+            let t0 = w[0].0.into_time().into_base();
+            let t1 = w[1].0.into_time().into_base();
+            if ts >= t0 && ts <= t1 {
+                let frac = (ts - t0) / (t1 - t0);
+                let g0 = w[0].1.as_db();
+                let g1 = w[1].1.as_db();
+                return Decibel::new(g0 + frac * (g1 - g0));
+            }
+        }
+        self.knots[N - 1].1
+    }
+}
+
+impl<const N: usize> TgcGainCurve for PiecewiseLinearTgc<N> {
+    #[inline]
+    fn linear_gain_at(&self, t: Instant) -> Dimensionless {
+        Dimensionless::from_base(self.gain_db_at(t).to_amplitude_ratio())
+    }
+}
+
+/// Zero-copy programmable Time-Gain Compensation (TGC) + blanking receiver stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TgcStage<C: TgcGainCurve> {
+    curve: C,
+    blanking_windows: Vec<BlankingWindow>,
+}
+
+impl<C: TgcGainCurve> TgcStage<C> {
+    /// Construct a TGC stage with curve `C` and transmit blanking windows.
+    #[must_use]
+    pub fn new(curve: C, blanking_windows: Vec<BlankingWindow>) -> Self {
+        Self {
+            curve,
+            blanking_windows,
+        }
+    }
+
+    /// Reference to the underlying TGC curve.
+    #[must_use]
+    pub const fn curve(&self) -> &C {
+        &self.curve
+    }
+
+    /// Receiver state and instantaneous gain at `t`.
+    #[must_use]
+    pub fn state_at(&self, t: Instant) -> ReceiverState {
+        if self.blanking_windows.iter().any(|w| w.contains(t)) {
+            ReceiverState::Blanked
+        } else {
+            ReceiverState::Active {
+                gain: self.curve.linear_gain_at(t),
+            }
+        }
+    }
+
+    /// Zero-allocation TGC + blanking application over slices, writing into `out`.
+    pub fn apply_into(
+        &self,
+        times: &[Instant],
+        pressure: &[Pressure],
+        out: &mut [Pressure],
+    ) -> Result<usize, ReceiverError> {
+        if times.len() != pressure.len() || pressure.len() != out.len() {
+            return Err(ReceiverError::LengthMismatch {
+                times: times.len(),
+                samples: pressure.len().min(out.len()),
+            });
+        }
+        let mut blanked = 0usize;
+        for (idx, ((&t, &p), dst)) in times.iter().zip(pressure).zip(out.iter_mut()).enumerate() {
+            let p_pa = p.into_base();
+            if !p_pa.is_finite() {
+                return Err(ReceiverError::NonFiniteSample { index: idx });
+            }
+            if !t.into_time().into_base().is_finite() {
+                return Err(ReceiverError::InvalidBlanking("timestamps must be finite"));
+            }
+            match self.state_at(t) {
+                ReceiverState::Blanked => {
+                    blanked += 1;
+                    *dst = Pressure::from_base(0.0);
+                }
+                ReceiverState::Active { gain } => {
+                    let scaled = p_pa * gain.into_base();
+                    if !scaled.is_finite() {
+                        return Err(ReceiverError::NonFiniteSample { index: idx });
+                    }
+                    *dst = Pressure::from_base(scaled);
+                }
+            }
+        }
+        Ok(blanked)
+    }
+}
+
+/// Low-Noise Amplifier (LNA) input-referred noise, impedance, and overload model.
+///
+/// Computes exact source-impedance-dependent noise factor:
+/// `F(Z_s) = 1 + (e_n^2 + |Z_s|^2 i_n^2 + 2 Re(rho * Z_s) e_n i_n) / (4 k_B T Re(Z_s))`,
+/// optimal noise-matching source impedance `Z_opt`, and minimum noise factor `F_min`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LnaNoiseModel {
+    /// Input-referred voltage noise spectral density `e_n` (`V / sqrt(Hz)`).
+    pub e_n: VoltageAmplitudeSpectralDensity,
+    /// Input-referred current noise spectral density `i_n` (`A / sqrt(Hz)`).
+    pub i_n: CurrentAmplitudeSpectralDensity,
+    /// Complex correlation coefficient `rho = <e_n i_n*> / (e_n i_n)` with `|rho| <= 1`.
+    pub correlation: Complex64,
+    /// Midband voltage gain (linear).
+    pub voltage_gain: Dimensionless,
+    /// Input shunt resistance `R_in`.
+    pub r_in: ElectricalImpedance,
+    /// Input shunt capacitance `C_in`.
+    pub c_in: Capacitance,
+    /// Input 1 dB compression / overload voltage amplitude.
+    pub overload_voltage: ElectricPotential,
+    /// Recovery time after an input overload event.
+    pub overload_recovery: Time,
+}
+
+impl LnaNoiseModel {
+    /// Construct a validated LNA noise model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        e_n: VoltageAmplitudeSpectralDensity,
+        i_n: CurrentAmplitudeSpectralDensity,
+        correlation: Complex64,
+        voltage_gain: Dimensionless,
+        r_in: ElectricalImpedance,
+        c_in: Capacitance,
+        overload_voltage: ElectricPotential,
+        overload_recovery: Time,
+    ) -> Result<Self, ReceiverError> {
+        let en = e_n.into_base();
+        let in_ = i_n.into_base();
+        let rho_mag = correlation.re.hypot(correlation.im);
+        if !en.is_finite() || en < 0.0 || !in_.is_finite() || in_ < 0.0 {
+            return Err(ReceiverError::InvalidThermalNoise(
+                "e_n and i_n must be finite and non-negative",
+            ));
+        }
+        if !rho_mag.is_finite() || rho_mag > 1.0 + 1e-12 {
+            return Err(ReceiverError::InvalidThermalNoise(
+                "noise correlation magnitude |rho| must be <= 1",
+            ));
+        }
+        if !voltage_gain.into_base().is_finite() || voltage_gain.into_base() <= 0.0 {
+            return Err(ReceiverError::InvalidGain(
+                "LNA voltage gain must be finite and positive",
+            ));
+        }
+        if !r_in.into_base().is_finite() || r_in.into_base() <= 0.0 {
+            return Err(ReceiverError::InvalidThermalNoise("r_in must be > 0"));
+        }
+        Ok(Self {
+            e_n,
+            i_n,
+            correlation,
+            voltage_gain,
+            r_in,
+            c_in,
+            overload_voltage,
+            overload_recovery,
+        })
+    }
+
+    /// Optimal source impedance `Z_opt` (in ohms) that minimizes the LNA noise factor:
+    /// `R_opt = (e_n / i_n) * sqrt(1 - Im(rho)^2)`, `X_opt = -(e_n / i_n) * Im(rho)`
+    /// (for `rho = rho_r + j rho_i` in `2 Re(rho Z_s) = 2(rho_r R_s - rho_i X_s)`,
+    /// minimizing over `X_s` gives `X_opt = (e_n / i_n) * rho_i`).
+    #[must_use]
+    pub fn optimal_source_impedance(&self) -> Complex64 {
+        let en = self.e_n.into_base();
+        let in_ = self.i_n.into_base();
+        if in_ <= 0.0 {
+            return Complex64::new(f64::INFINITY, 0.0);
+        }
+        let z0 = en / in_;
+        let rho_i = self.correlation.im.clamp(-1.0, 1.0);
+        let r_opt = z0 * (1.0 - rho_i * rho_i).max(0.0).sqrt();
+        let x_opt = z0 * rho_i;
+        Complex64::new(r_opt, x_opt)
+    }
+
+    /// Linear noise factor `F(Z_s)` for a source impedance `z_s` (ohms) at temperature `temp`.
+    pub fn noise_factor(
+        &self,
+        z_s: Complex64,
+        temp: ThermodynamicTemperature,
+    ) -> Result<Dimensionless, ReceiverError> {
+        let t_k = temp.into_base();
+        if !t_k.is_finite()
+            || t_k <= 0.0
+            || !z_s.re.is_finite()
+            || z_s.re <= 0.0
+            || !z_s.im.is_finite()
+        {
+            return Err(ReceiverError::InvalidThermalNoise(
+                "temperature and Re(Z_s) must be finite and positive",
+            ));
+        }
+        let kb = *BOLTZMANN_CONSTANT.as_base();
+        let en = self.e_n.into_base();
+        let in_ = self.i_n.into_base();
+        let z_mag_sq = z_s.re * z_s.re + z_s.im * z_s.im;
+        let cross = 2.0 * (self.correlation.re * z_s.re - self.correlation.im * z_s.im) * en * in_;
+        let f = 1.0 + (en * en + z_mag_sq * in_ * in_ + cross) / (4.0 * kb * t_k * z_s.re);
+        Ok(Dimensionless::from_base(f))
+    }
+
+    /// Noise figure `NF(Z_s) = 10 log10(F(Z_s))` in dB.
+    pub fn noise_figure_db(
+        &self,
+        z_s: Complex64,
+        temp: ThermodynamicTemperature,
+    ) -> Result<Decibel, ReceiverError> {
+        let f = self.noise_factor(z_s, temp)?;
+        Ok(Decibel::from_power_ratio(f.into_base()))
+    }
+
+    /// Theoretical minimum noise factor `F_min = 1 + (e_n i_n / (2 k_B T)) * (Re(rho) + sqrt(1 - Im(rho)^2))`.
+    pub fn minimum_noise_factor(
+        &self,
+        temp: ThermodynamicTemperature,
+    ) -> Result<Dimensionless, ReceiverError> {
+        let t_k = temp.into_base();
+        if !t_k.is_finite() || t_k <= 0.0 {
+            return Err(ReceiverError::InvalidThermalNoise(
+                "temperature must be finite and positive",
+            ));
+        }
+        let kb = *BOLTZMANN_CONSTANT.as_base();
+        let en = self.e_n.into_base();
+        let in_ = self.i_n.into_base();
+        let rho_i = self.correlation.im.clamp(-1.0, 1.0);
+        let f_min = 1.0
+            + (en * in_ / (2.0 * kb * t_k))
+                * (self.correlation.re + (1.0 - rho_i * rho_i).max(0.0).sqrt());
+        Ok(Dimensionless::from_base(f_min))
+    }
+
+    /// Stamp a small-signal / large-signal LNA macromodel between `[inp, out, gnd]`
+    /// with input impedance `R_in || C_in` and smooth overload compression.
+    pub fn stamp(
+        &self,
+        circuit: &mut NonlinearCircuit<'_>,
+        name: &str,
+        [inp, out, gnd]: [&str; 3],
+    ) -> Result<(), NonlinearError> {
+        circuit.add_resistor(&format!("{name}_Rin"), [inp, gnd], self.r_in)?;
+        if self.c_in.into_base() > 0.0 {
+            circuit.add_capacitor(&format!("{name}_Cin"), [inp, gnd], self.c_in)?;
+        }
+        let g = self.voltage_gain.into_base();
+        let v_ov = self.overload_voltage.into_base().max(1e-3);
+        let v_in = if gnd == "0" {
+            format!("V({inp})")
+        } else {
+            format!("(V({inp}) - V({gnd}))")
+        };
+        let v_sat = g * v_ov;
+        let expr = format!("{v_sat:.17e} * tanh({v_in} / {v_ov:.17e})");
+        let bexpr = crate::BehavioralExpr::parse(&expr).map_err(NonlinearError::Source)?;
+        circuit.behavioral_voltage(&format!("{name}_Blna"), [out, gnd], bexpr)
+    }
+}

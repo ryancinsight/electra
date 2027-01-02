@@ -137,6 +137,8 @@ pub struct NonlinearDeck {
     devices: Vec<DeviceSpec>,
     /// A device and the parameter whose charge its model leaves out.
     uncharged: Option<(String, &'static str)>,
+    /// Value over the written one of parts with `M`, `SCALE` or `TC`, by lower-case name.
+    factors: Vec<(String, f64)>,
     /// Values of the parameters outside subcircuits.
     parameters: Params<'static>,
 }
@@ -236,7 +238,8 @@ fn computes(card: &str) -> bool {
 }
 
 /// Whether only [`parse_nonlinear`] reads a deck: one with `.model`, `D`, `Q`, `M`, `B`,
-/// `.options`, `.temp`, `.ac`, arithmetic or parameters without a unit.
+/// `.options`, `.temp`, `.ac`, `.func`, `.global`, arithmetic, parameters without a unit, fields
+/// such as `M` and `TC` of R, C and L, or `VALUE`, `TABLE` and `POLY`.
 pub fn looks_nonlinear(text: &str) -> bool {
     let titled = nonlinear_title(text).is_some();
     cards_look_nonlinear(text.lines().skip(usize::from(titled)).map(super::code))
@@ -282,10 +285,14 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
                 });
             found |= is(&[
                 ".model", ".options", ".option", ".temp", ".ac", ".sp", ".noise", ".pz", ".tf",
-                ".sens", ".disto", ".ic",
-            ]) || head.starts_with([
-                'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
-            ]) || has_portnum
+                ".sens", ".disto", ".ic", ".func", ".global",
+            ]) || super::controlled::form(card).is_some()
+                || super::passive::has_fields(card)
+                || head.starts_with([
+                    'D', 'd', 'Q', 'q', 'J', 'j', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
+                    'W', 'w',
+                ])
+                || has_portnum
                 || computes(card);
         }
     }
@@ -764,6 +771,9 @@ fn behavioral(text: &str, params: &Params<'_>) -> Result<(char, BehavioralExpr),
 
 /// Put the values of `{expr}` in place, and remove the space around `=`.
 fn expand(card: &str, params: &Params<'_>) -> Result<String, String> {
+    if !card.contains('{') {
+        return Ok(tighten(card));
+    }
     let mut out = String::with_capacity(card.len());
     let mut rest = card;
     while let Some(open) = rest.find('{') {
@@ -795,7 +805,10 @@ fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_end];
         let after = rest[tok_end..].trim_start();
-        if tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("params:") {
+        if tok
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("params:"))
+        {
             let params_tail = if tok.len() == 7 { after } else { &rest[7..] };
             return (positional, params_tail);
         }
@@ -810,8 +823,14 @@ fn split_positional_and_params(text: &str) -> (Vec<&str>, &str) {
 
 /// Remove the space around `=`.
 fn tighten(card: &str) -> String {
-    let parts: Vec<&str> = card.split('=').map(str::trim).collect();
-    parts.join("=")
+    let mut parts = card.split('=').map(str::trim);
+    let mut out = String::with_capacity(card.len());
+    out.extend(parts.next());
+    for part in parts {
+        out.push('=');
+        out.push_str(part);
+    }
+    out
 }
 
 /// Split whitespace-separated tokens while preserving single- or double-quoted spans
@@ -949,10 +968,15 @@ struct Device {
     arguments: Arguments,
 }
 
+/// Definitions of subcircuits within each other. Each level takes a part of the stack.
+const NESTED: usize = 256;
+
 /// Parts of the flat deck.
 #[derive(Default)]
 struct Parts {
     base_dir: Option<PathBuf>,
+    /// Nodes of `.global`, by lower-case name.
+    global: HashSet<String>,
     models: HashMap<String, Card>,
     devices: Vec<Device>,
     behavioral: Vec<DeviceSpec>,
@@ -970,6 +994,23 @@ struct Parts {
     /// Top-level parts that could collide with mangled subcircuit part names, and inner parts.
     written_parts: HashMap<String, Origin>,
     inner_parts: HashSet<String>,
+}
+
+/// Move `node` behind a resistance of `ohms` if that is not zero. Gives its card.
+fn lead(
+    inner: &mut HashSet<String>,
+    name: &str,
+    end: &str,
+    ohms: f64,
+    node: &mut String,
+) -> Option<String> {
+    (ohms > 0.).then(|| {
+        let behind = format!("{name}#{end}");
+        let card = format!("R{behind} {node} {behind} {ohms:e}");
+        inner.insert(behind.to_ascii_lowercase());
+        *node = behind;
+        card
+    })
 }
 
 impl Parts {
@@ -1036,8 +1077,12 @@ impl Parts {
         if ground(name) {
             return "0".into();
         }
-        if let Some(outer) = scope.ports.get(&name.to_ascii_lowercase()) {
+        let lower = name.to_ascii_lowercase();
+        if let Some(outer) = scope.ports.get(&lower) {
             return outer.clone();
+        }
+        if self.global.contains(&lower) {
+            return lower;
         }
         let full = format!("{}/{name}", scope.path);
         self.inner.insert(full.to_ascii_lowercase());
@@ -1117,12 +1162,25 @@ impl Parts {
                 .map_err(|e| err(format!("{name}: {e}")));
         }
         // The braces of a B source belong to its expression.
+        let form = super::controlled::form(trimmed);
         let card = if super::device::is_coupling(first) {
             // Scope the winding names in part() exactly as for a literal K card.
             // The scalar SPICE expander would silently discard labelled units.
             scope
                 .params
                 .coupling_card(trimmed)
+                .map_err(|e| format!("{first}: {e}"))
+        } else if let Some((form, text)) = form {
+            let kind = first.as_bytes()[0].to_ascii_uppercase();
+            let source = if matches!(kind, b'E' | b'H') {
+                'V'
+            } else {
+                'I'
+            };
+            let mut words = trimmed.split_whitespace();
+            let place: Vec<&str> = words.by_ref().take(3).collect();
+            super::controlled::expression(kind, form, text, |text| expand(text, &scope.params))
+                .map(|text| format!("{} {source}={text}", place.join(" ")))
                 .map_err(|e| format!("{first}: {e}"))
         } else if trimmed.starts_with(['B', 'b']) {
             Ok(tighten(trimmed))
@@ -1140,7 +1198,7 @@ impl Parts {
         if !self.names.insert(name.to_ascii_lowercase()) {
             return Err(err(format!("duplicate element name '{name}'")));
         }
-        self.part(scope, origin, &name, &words[1..])
+        self.part(scope, origin, &name, &words[1..], form.is_some())
             .map_err(|e| err(format!("{name}: {e}")))
     }
 
@@ -1150,11 +1208,16 @@ impl Parts {
         origin: &Origin,
         name: &str,
         words: &[&str],
+        expressed: bool,
     ) -> Result<(), String> {
-        let kind = name.as_bytes()[0].to_ascii_uppercase();
+        // A controlled source with an expression is a B source of another name.
+        let kind = match expressed {
+            true => b'B',
+            false => name.as_bytes()[0].to_ascii_uppercase(),
+        };
         let count = match kind {
             b'K' => 0,
-            b'Q' => 3,
+            b'Q' | b'J' => 3,
             b'M' => {
                 if words
                     .get(3)
@@ -1285,12 +1348,10 @@ impl Parts {
                 });
                 return Ok(());
             }
-            b'D' | b'Q' | b'M' | b'O' => {
+            b'D' | b'Q' | b'M' | b'J' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
                 // Bipolar cards take 3, 4, or 5 terminals: `Q c b e [substrate [thermal]] model [area]`.
-                // Disambiguate rightmost known bipolar model whose trailing tokens parse as valid
-                // BJT Arguments, falling back to rightmost known bipolar model (for accurate
-                // argument errors) or `at = 0` (to preserve unknown/wrong-kind diagnostics).
+                // MOSFET cards take 4 or 5 terminals (or 3 for VDMOS): `M d g s b [thermal] model [...]`.
                 let at = if kind == b'Q' {
                     let known_bipolar = |idx: usize| {
                         known(idx).filter(|m| matches!(self.models[*m].kind, Kind::Bipolar(_)))
@@ -1309,29 +1370,60 @@ impl Parts {
                         })
                         .or_else(|| (0..=2).rev().find(|&idx| known_bipolar(idx).is_some()))
                         .unwrap_or(0)
+                } else if kind == b'M' && count == 4 {
+                    let known_mos = |idx: usize| {
+                        known(idx).filter(|m| {
+                            matches!(self.models[*m].kind, Kind::Mosfet(_) | Kind::Vdmos(_))
+                        })
+                    };
+                    // Prefer an existing four-pin card with valid arguments.
+                    // OFF can be both a legacy flag and a model identifier.
+                    (0..=1)
+                        .find(|&idx| {
+                            known_mos(idx).is_some_and(|m| {
+                                Arguments::read(
+                                    &rest[idx + 1..],
+                                    self.models[m].kind,
+                                    &scope.params,
+                                )
+                                .is_ok()
+                            })
+                        })
+                        .or_else(|| (0..=1).rev().find(|&idx| known_mos(idx).is_some()))
+                        .unwrap_or_else(|| {
+                            if known(0).is_some() {
+                                0
+                            } else if rest.len() > 1 && known(1).is_some() {
+                                1
+                            } else {
+                                0
+                            }
+                        })
                 } else {
                     0
                 };
-                if kind == b'Q' && at > 0 {
-                    for &extra in &rest[..at] {
-                        nodes.push(self.node(scope, origin, extra));
-                    }
-                }
                 let Some(word) = rest.get(at) else {
                     return Err(match kind {
                         b'D' => "expected Dname anode cathode model [area]",
                         b'Q' => "expected Qname c b e [substrate [thermal]] model [area]",
+                        b'J' => "expected Jname d g s model [area]",
                         b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
-                        _ => "expected Mname d g s b model [W=...] [L=...]",
+                        _ => "expected Mname d g s b [t] model [W=...] [L=...]",
                     }
                     .into());
                 };
+                if (kind == b'Q' || kind == b'M') && at > 0 {
+                    for &extra in &rest[..at] {
+                        nodes.push(self.node(scope, origin, extra));
+                    }
+                }
                 let model = known(at).ok_or_else(|| format!("unknown model '{word}'"))?;
                 let found = self.models[model].kind;
                 let fits = match found {
                     Kind::Diode => kind == b'D',
                     Kind::Bipolar(_) => kind == b'Q',
                     Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
+                    Kind::Jfet(_) => kind == b'J',
                     Kind::Ltra => kind == b'O',
                     Kind::Switch(_) => false,
                 };
@@ -1682,6 +1774,13 @@ impl NonlinearDeck {
         self.parameters.quantity(text)
     }
 
+    /// What the fields of a part make of its written value.
+    pub(super) fn factor(&self, name: &str) -> f64 {
+        let mut found = self.factors.iter();
+        let found = found.find(|(known, _)| known.eq_ignore_ascii_case(name));
+        found.map_or(1., |(_, factor)| *factor)
+    }
+
     pub(super) fn linear_deck_mut(&mut self) -> &mut String {
         &mut self.linear_deck
     }
@@ -1781,6 +1880,19 @@ impl NonlinearDeck {
         overrides: Overrides<'_>,
         control_dimensions: Option<&expr::Dimensions>,
     ) -> Result<Self, ParseError> {
+        let mut depth = 0_usize;
+        for line in &lines {
+            if strip_directive(&line.text, ".subckt").is_some() {
+                depth += 1;
+            } else if strip_directive(&line.text, ".ends").is_some() {
+                depth = depth.saturating_sub(1);
+            }
+            if depth > NESTED {
+                let message = format!("more than {NESTED} subcircuits within each other");
+                return Err(line.origin.error(message));
+            }
+        }
+        let lines = super::functions::put(lines)?;
         // Inspect the gathered cards before definitions leave the top-level list.
         let dimensions = control_dimensions.cloned().or_else(|| {
             lines
@@ -1795,6 +1907,12 @@ impl NonlinearDeck {
             base_dir: path.and_then(Path::parent).map(Path::to_path_buf),
             ..Parts::default()
         };
+        for line in &lines {
+            if let Some(names) = strip_directive(&line.text, ".global") {
+                let names = names.split_whitespace().map(str::to_ascii_lowercase);
+                parts.global.extend(names);
+            }
+        }
         let given = overrides.given()?;
         let mut own = HashSet::new();
         for Line { origin, text } in &lines {
@@ -1846,9 +1964,10 @@ impl NonlinearDeck {
             if ended {
                 return Err(err("unexpected content after .end".into()));
             }
-            if [".param", ".model"]
-                .iter()
-                .any(|name| strip_directive(card, name).is_some())
+            if card.starts_with('.')
+                && [".param", ".model", ".global"]
+                    .iter()
+                    .any(|name| strip_directive(card, name).is_some())
             {
                 continue;
             }
@@ -1878,13 +1997,12 @@ impl NonlinearDeck {
                 continue;
             }
             let inside = control.is_some();
-            let request = |name: &str| {
-                if inside {
-                    is(name)
-                } else {
-                    is(&format!(".{name}"))
-                }
+            let command = if inside {
+                Some(word)
+            } else {
+                word.strip_prefix('.')
             };
+            let request = |name: &str| command.is_some_and(|word| word.eq_ignore_ascii_case(name));
             if request("meas") || request("measure") {
                 let (_, raw_rest) = card.split_once(char::is_whitespace).unwrap_or((card, ""));
                 let raw_rest = raw_rest.trim();
@@ -2095,6 +2213,7 @@ impl NonlinearDeck {
             plugins: Vec::new(),
             devices: std::mem::take(&mut parts.behavioral),
             uncharged: None,
+            factors: Vec::new(),
             parameters: Params::default(),
         };
         let setting = Setting { kelvin };
@@ -2110,6 +2229,13 @@ impl NonlinearDeck {
         }
         parts.separate()?;
         let mut linear = std::mem::take(&mut parts.linear);
+        for Line { origin, text } in &mut linear {
+            let scaled = super::passive::scaled(text, kelvin[0] - kelvin[1]);
+            if let Some(scaled) = scaled.map_err(|error| origin.error(error))? {
+                *text = scaled.card;
+                deck.factors.push((scaled.name, scaled.factor));
+            }
+        }
         linear.append(&mut series);
         for (directive, request) in [(".dc", dc), (".tran", tran)] {
             linear.extend(request.take().map(|Line { origin, text }| Line {
@@ -2138,7 +2264,7 @@ impl NonlinearDeck {
         Ok(deck)
     }
 
-    /// Build a D, Q or M part. Gives the resistances of a MOSFET as cards of their own.
+    /// Build a D, Q, J or M part. Gives the resistances of a JFET or MOSFET as cards of their own.
     fn device(
         &mut self,
         device: Device,
@@ -2212,18 +2338,13 @@ impl NonlinearDeck {
                         series: ohms,
                     },
                     uncharged,
-                ) = card.mosfet(polarity, &arguments, setting)?;
+                ) = card.mosfet(polarity, nodes.len(), &arguments, setting)?;
                 for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
-                    if ohms > 0. {
-                        let inner = format!("{name}#{end}");
-                        series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
-                        parts.inner.insert(inner.to_ascii_lowercase());
-                        nodes[at] = inner;
-                    }
+                    series.extend(lead(&mut parts.inner, &name, end, ohms, &mut nodes[at]));
                 }
-                let nodes = nodes.try_into().map_err(missing)?;
                 match model {
                     MosfetModel::Level1(m) => {
+                        let nodes = nodes.try_into().map_err(missing)?;
                         self.mosfets.push(m);
                         self.devices.push(DeviceSpec::Mosfet {
                             name: name.clone(),
@@ -2232,6 +2353,7 @@ impl NonlinearDeck {
                         });
                     }
                     MosfetModel::Ekv(m) => {
+                        let nodes = nodes.try_into().map_err(missing)?;
                         self.ekv_mosfets.push(m);
                         self.devices.push(DeviceSpec::EkvMosfet {
                             name: name.clone(),
@@ -2240,6 +2362,7 @@ impl NonlinearDeck {
                         });
                     }
                     MosfetModel::Psp103(m) => {
+                        let nodes = nodes.try_into().map_err(missing)?;
                         self.psp103_mosfets.push(m);
                         self.devices.push(DeviceSpec::Psp103Mosfet {
                             name: name.clone(),
@@ -2248,10 +2371,19 @@ impl NonlinearDeck {
                         });
                     }
                     MosfetModel::Bsim3(m) => {
+                        let nodes: [String; 4] = nodes.try_into().map_err(missing)?;
                         self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
                         self.devices.push(DeviceSpec::Plugin {
                             name: name.clone(),
                             nodes: nodes.into(),
+                            model: self.plugins.len() - 1,
+                        });
+                    }
+                    MosfetModel::BsimCmg(m) => {
+                        self.plugins.push(AssertUnwindSafe(Arc::from(*m)));
+                        self.devices.push(DeviceSpec::Plugin {
+                            name: name.clone(),
+                            nodes,
                             model: self.plugins.len() - 1,
                         });
                     }
@@ -2266,18 +2398,50 @@ impl NonlinearDeck {
                 if nodes.len() != 3 {
                     return Err("VDMOS expects 3 terminals (drain gate source)".into());
                 }
-                if gate_resistance > 0. {
-                    let inner = format!("{name}#gate");
-                    series.push(format!("R{inner} {} {inner} {gate_resistance:e}", nodes[1]));
-                    parts.inner.insert(inner.to_ascii_lowercase());
-                    nodes[1] = inner;
-                }
+                series.extend(lead(
+                    &mut parts.inner,
+                    &name,
+                    "gate",
+                    gate_resistance,
+                    &mut nodes[1],
+                ));
                 let nodes: [String; 3] = nodes.try_into().map_err(missing)?;
                 self.power_mosfets.push(model);
                 self.devices.push(DeviceSpec::PowerMosfet {
                     name: name.clone(),
                     nodes,
                     model: self.power_mosfets.len() - 1,
+                });
+                None
+            }
+            Kind::Jfet(polarity) => {
+                let built = card.jfet(polarity, &arguments, setting)?;
+                if nodes.len() != 3 {
+                    return Err("a node is missing".into());
+                }
+                let [drain, source] = built.series;
+                for (at, end, ohms) in [(0, "drain", drain), (2, "source", source)] {
+                    series.extend(lead(&mut parts.inner, &name, end, ohms, &mut nodes[at]));
+                }
+                let [drain, gate, source]: [String; 3] = nodes.try_into().map_err(missing)?;
+                let ends = [(&source, "gs"), (&drain, "gd")];
+                for ((end, place), model) in ends.into_iter().zip(built.junctions) {
+                    self.diodes.push(model);
+                    let nodes = match polarity {
+                        crate::semiconductor::Polarity::N => [gate.clone(), end.clone()],
+                        crate::semiconductor::Polarity::P => [end.clone(), gate.clone()],
+                    };
+                    self.devices.push(DeviceSpec::Diode {
+                        name: format!("{name}#{place}"),
+                        nodes,
+                        model: self.diodes.len() - 1,
+                    });
+                }
+                self.mosfets.push(built.channel);
+                self.devices.push(DeviceSpec::Mosfet {
+                    name: name.clone(),
+                    nodes: [drain, gate, source.clone(), source],
+                    model: self.mosfets.len() - 1,
                 });
                 None
             }
@@ -3113,7 +3277,16 @@ fn parse_disto_directive(text: &str) -> Result<DistoSpec, String> {
     }
 }
 
-fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
+#[inline]
+pub(super) fn strip_directive<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
+    // Most cards are parts: the first byte tells them from a directive without a call.
+    if card.as_bytes().first() != directive.as_bytes().first() {
+        return None;
+    }
+    strip_word(card, directive)
+}
+
+fn strip_word<'a>(card: &'a str, directive: &str) -> Option<&'a str> {
     let (head, rest) = card.split_at_checked(directive.len())?;
     if !head.eq_ignore_ascii_case(directive) {
         return None;

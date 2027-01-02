@@ -347,6 +347,8 @@ impl TransmissionLine {
 /// Placed transmission line inside a `NonlinearCircuit` / `Network`.
 #[derive(Clone)]
 pub(crate) struct PlacedLine {
+    /// Name of the element.
+    pub name: String,
     /// Port nodes `[n1p, n1n, n2p, n2n]`.
     pub nodes: [usize; 4],
     pub spec: TransmissionLine,

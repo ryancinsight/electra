@@ -11,6 +11,10 @@ fn ns(x: f64) -> Time {
     Time::from_base((x * 1e6).round() / 1e15)
 }
 
+fn inst(t: Time) -> electra_logic::Instant {
+    electra_logic::Instant::new(t).unwrap()
+}
+
 /// Whole femtoseconds.
 fn fs(x: u64) -> Time {
     Time::from_base(x as f64 / 1e15)
@@ -111,7 +115,7 @@ fn gates_know_their_output_whenever_it_does_not_depend_on_what_is_unknown() {
                 let out = logic.net("out");
                 logic.gate("g", gate, &nets, out, Delay::NONE).unwrap();
                 let mut run = Simulation::new(logic);
-                run.advance(ns(1.)).unwrap();
+                run.advance(inst(ns(1.))).unwrap();
                 assert_eq!(
                     run.level(out),
                     reference(gate, &inputs),
@@ -176,7 +180,7 @@ fn random_circuits_match_a_simulation_of_every_time_step() {
             parts.push((gate, from, rise, fall, line));
         }
         let mut run = Simulation::new(logic);
-        run.advance(fs(STEPS as u64)).unwrap();
+        run.advance(inst(fs(STEPS as u64))).unwrap();
 
         // Level of every net at every step, and what the inputs of each gate ask for.
         let mut levels = vec![vec![Level::Unknown; nets.len()]; STEPS + 1];
@@ -278,7 +282,8 @@ fn a_counter_counts() {
         let mut run = Simulation::new(logic);
         for n in 0..1500_u32 {
             // Just before the edge that counts on.
-            run.advance(ns(5. + 10. * f64::from(n)) - ns(0.01)).unwrap();
+            run.advance(inst(ns(5. + 10. * f64::from(n)) - ns(0.01)))
+                .unwrap();
             assert_eq!(run.number(&count), Some(u64::from(n) % 1024));
         }
         assert!(run.violations().is_empty());
@@ -315,7 +320,7 @@ fn a_register_without_delay_shifts_by_one_place_for_each_edge() {
         logic.flip_flop("stage", part).unwrap();
     }
     let mut run = Simulation::new(logic);
-    run.advance(ns(99.)).unwrap();
+    run.advance(inst(ns(99.))).unwrap();
     for (place, stage) in stages.iter().enumerate() {
         for n in place..levels.len() {
             let level = run.level_at(*stage, ns(10. * n as f64 + 1.));
@@ -345,7 +350,7 @@ fn loops_hold_ring_or_are_refused() {
         .gate("b", Gate::Nand, &[reset, q], p, Delay::both(ns(1.)))
         .unwrap();
     let mut run = Simulation::new(logic);
-    run.advance(ns(100.)).unwrap();
+    run.advance(inst(ns(100.))).unwrap();
     let held = [5., 30., 60., 99.].map(|t| run.level_at(q, ns(t)));
     assert_eq!(held, [Level::Unknown, Level::High, Level::Low, Level::High]);
 
@@ -367,7 +372,7 @@ fn loops_hold_ring_or_are_refused() {
         logic.gate("inverter", gate, inputs, to, delay).unwrap();
     }
     let mut run = Simulation::new(logic);
-    run.advance(ns(1000.)).unwrap();
+    run.advance(inst(ns(1000.))).unwrap();
     let rises: Vec<Time> = run
         .edges(ring[3], Edge::Rise)
         .filter(|t| *t > ns(60.))
@@ -390,8 +395,8 @@ fn loops_hold_ring_or_are_refused() {
         .gate("buffer", Gate::Buffer, &[a], b, Delay::NONE)
         .unwrap();
     let mut run = Simulation::new(logic);
-    run.advance(ns(2.)).unwrap();
-    let error = run.advance(ns(4.)).unwrap_err();
+    run.advance(inst(ns(2.))).unwrap();
+    let error = run.advance(inst(ns(4.))).unwrap_err();
     let LogicError::Loop { time, names } = &error else {
         panic!("{error}");
     };
@@ -433,7 +438,7 @@ fn data_that_change_too_close_to_an_edge_are_reported() {
         };
         logic.flip_flop("ff", part).unwrap();
         let mut run = Simulation::new(logic);
-        run.advance(ns(210.)).unwrap();
+        run.advance(inst(ns(210.))).unwrap();
         let found = run.violations();
         if let Some((check, missing, time)) = expected {
             assert_eq!(found.len(), 1, "{change}");
@@ -477,7 +482,7 @@ fn drivers_share_a_net() {
     }
     let levels = |logic: Logic| {
         let mut run = Simulation::new(logic);
-        run.advance(ns(40.)).unwrap();
+        run.advance(inst(ns(40.))).unwrap();
         [5., 12., 17., 25., 35.].map(|t| run.level_at(bus, ns(t)))
     };
     use Level::{Floating, High, Low, Unknown};
@@ -493,14 +498,17 @@ fn drivers_share_a_net() {
         .unwrap();
     let mut run = Simulation::new(logic);
     run.set(enable, Low).unwrap();
-    run.advance(ns(1.)).unwrap();
+    run.advance(inst(ns(1.))).unwrap();
     assert_eq!(run.level(bus), Floating);
     run.set(enable, High).unwrap();
     assert_eq!(run.level(bus), Floating);
-    run.advance(ns(1.)).unwrap();
-    assert_eq!((run.level(bus), run.now()), (High, ns(1.)));
+    run.advance(inst(ns(1.))).unwrap();
+    assert_eq!((run.level(bus), run.now()), (High, inst(ns(1.))));
     assert!(matches!(run.set(bus, Low), Err(LogicError::Driven(_))));
-    assert!(matches!(run.advance(ns(0.5)), Err(LogicError::Past(_))));
+    assert!(matches!(
+        run.advance(inst(ns(0.5))),
+        Err(LogicError::Past(_))
+    ));
 }
 
 #[test]
@@ -517,7 +525,7 @@ fn a_latch_follows_and_holds() {
     };
     logic.latch("latch", part).unwrap();
     let mut run = Simulation::new(logic);
-    run.advance(ns(200.)).unwrap();
+    run.advance(inst(ns(200.))).unwrap();
     for n in 20..400 {
         let t = 0.5 * f64::from(n) + 0.25;
         let open = (t / 10.).floor() % 2. == 1.;
@@ -564,7 +572,7 @@ fn a_block_keeps_its_dead_time() {
     };
     logic.block("control", Box::new(control), &[], &[high, low]);
     let mut run = Simulation::new(logic);
-    run.advance(ns(1e6)).unwrap();
+    run.advance(inst(ns(1e6))).unwrap();
     let times = |net, edge| run.edges(net, edge).collect::<Vec<Time>>();
     let (on, off) = (times(high, Edge::Rise), times(high, Edge::Fall));
     let (low_on, low_off) = (times(low, Edge::Rise), times(low, Edge::Fall));
@@ -601,7 +609,7 @@ fn wrong_parts_are_refused() {
         let mut logic = Logic::new();
         let out = logic.net("out");
         logic.block("wrong", Box::new(block), &[], &[out]);
-        let error = Simulation::new(logic).advance(ns(1.)).unwrap_err();
+        let error = Simulation::new(logic).advance(inst(ns(1.))).unwrap_err();
         let expected = if output {
             LogicError::Output("wrong".into())
         } else {
@@ -619,7 +627,7 @@ fn the_vcd_file_holds_every_change() {
     let mut logic = logic;
     let nets = names.map(|name| logic.net(name));
     let mut run = Simulation::new(logic);
-    run.advance(ns(1000.)).unwrap();
+    run.advance(inst(ns(1000.))).unwrap();
     let text = run.vcd();
     let (mut codes, mut now) = (HashMap::new(), 0);
     let mut found: HashMap<&str, Vec<(u64, String)>> = HashMap::new();
@@ -657,7 +665,7 @@ fn a_run_keeps_the_waves_that_are_asked_for() {
     let mut all = Simulation::new(again);
     let mut few = Simulation::watching(logic, &[state[0]]);
     for run in [&mut all, &mut few] {
-        run.advance(ns(1000.)).unwrap();
+        run.advance(inst(ns(1000.))).unwrap();
     }
     assert!(few.wave(state[0]).eq(all.wave(state[0])));
     assert!(all.wave(state[0]).len() > 10);
@@ -704,12 +712,12 @@ fn zero_delays_before_a_flip_flop_do_not_matter() {
     for buffers in 0..4 {
         let (logic, out) = sampled(buffers, [0., 0.], 100.);
         let mut run = Simulation::new(logic);
-        run.advance(ns(150.)).unwrap();
+        run.advance(inst(ns(150.))).unwrap();
         assert_eq!(run.level(out), Level::Low, "{buffers}");
         assert!(run.violations().is_empty());
         let (logic, out) = sampled(buffers, [0., 1.], 100.);
         let mut run = Simulation::new(logic);
-        run.advance(ns(150.)).unwrap();
+        run.advance(inst(ns(150.))).unwrap();
         assert_eq!(run.level(out), Level::Unknown, "{buffers}");
         let [found] = run.violations() else { panic!() };
         assert_eq!((found.check, found.missing), (Check::Hold, ns(1.)));
@@ -735,12 +743,12 @@ fn zero_delays_before_a_flip_flop_do_not_matter() {
     };
     logic.flip_flop("second", part).unwrap();
     let mut run = Simulation::new(logic);
-    run.advance(ns(150.)).unwrap();
+    run.advance(inst(ns(150.))).unwrap();
     assert_eq!(
         [first, out].map(|net| run.level(net)),
         [Level::High, Level::Unknown]
     );
-    run.advance(ns(250.)).unwrap();
+    run.advance(inst(ns(250.))).unwrap();
     assert_eq!(run.level(out), Level::High);
 }
 
@@ -776,7 +784,7 @@ fn pulses_without_length_do_not_act() {
         logic.flip_flop(name, part).unwrap();
     }
     let mut run = Simulation::new(logic);
-    run.advance(ns(60.)).unwrap();
+    run.advance(inst(ns(60.))).unwrap();
     assert_eq!(
         [out, still].map(|net| run.level(net)),
         [Level::High, Level::Unknown]
@@ -794,13 +802,13 @@ fn the_last_level_of_an_instant_counts() {
         }
         let mut run = Simulation::watching(logic, if watched { &nets } else { &[] });
         let all = |run: &mut Simulation, level, at| {
-            run.advance(ns(at)).unwrap();
+            run.advance(inst(ns(at))).unwrap();
             for net in &nets {
                 run.set(*net, level).unwrap();
             }
-            run.advance(ns(at)).unwrap();
+            run.advance(inst(ns(at))).unwrap();
         };
-        run.advance(ns(0.)).unwrap();
+        run.advance(inst(ns(0.))).unwrap();
         all(&mut run, Level::High, 0.);
         assert_eq!(run.edges(nets[0], Edge::Rise).count(), 0);
         for level in [Level::Low, Level::High, Level::Low, Level::High] {
@@ -865,19 +873,25 @@ fn a_failed_run_stays_failed() {
         logic.block("odd", Box::new(block), &[a], &[out]);
         logic.gate("b", Gate::Buffer, &[a], b, Delay::NONE).unwrap();
         let mut run = Simulation::new(logic);
-        let error = run.advance(ns(5.)).unwrap_err();
+        let error = run.advance(inst(ns(5.))).unwrap_err();
         assert!(error.to_string().contains(text), "{error}");
-        assert_eq!(run.advance(ns(9.)), Err(error));
+        assert_eq!(run.advance(inst(ns(9.))), Err(error));
     }
     let mut run = Simulation::new(Logic::new());
-    for bad in [5000., f64::NAN, f64::INFINITY, -1.] {
-        let time = Time::from_base(bad);
+    for bad in [f64::NAN, f64::INFINITY] {
         assert!(
-            matches!(run.advance(time), Err(LogicError::Until(_))),
+            electra_logic::Instant::new(Time::from_base(bad)).is_err(),
             "{bad}"
         );
     }
-    run.advance(Time::from_base(1e-16)).unwrap();
+    for bad in [5000., -1.] {
+        let instant = inst(Time::from_base(bad));
+        assert!(
+            matches!(run.advance(instant), Err(LogicError::Until(_))),
+            "{bad}"
+        );
+    }
+    run.advance(inst(Time::from_base(1e-16))).unwrap();
 }
 
 /// A long chain without a loop settles, and many drivers of a net that switch together do so in
@@ -908,7 +922,7 @@ fn large_circuits_without_delay_settle() {
         .gate("seen", Gate::Buffer, &[bus], seen, Delay::NONE)
         .unwrap();
     let mut run = Simulation::new(logic);
-    run.advance(ns(21.)).unwrap();
+    run.advance(inst(ns(21.))).unwrap();
     assert_eq!(run.level(nets[29_999]), Level::High);
     assert_eq!(run.level(seen), Level::High);
 }
@@ -932,6 +946,6 @@ fn pulses_without_length_do_not_restart_a_delay() {
     let delay = Delay::both(ns(5.));
     logic.gate("out", Gate::Buffer, &[x], out, delay).unwrap();
     let mut run = Simulation::new(logic);
-    run.advance(ns(30.)).unwrap();
+    run.advance(inst(ns(30.))).unwrap();
     assert!(run.edges(out, Edge::Rise).eq([ns(15.)]));
 }

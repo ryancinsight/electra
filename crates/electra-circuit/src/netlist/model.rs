@@ -1,4 +1,4 @@
-//! `.model` cards of diodes, bipolar, level 1 MOS, and level 55 EKV 2.6 (+ Cryo-CMOS) MOS transistors.
+//! `.model` cards of diodes, bipolar transistors, JFETs, level 1 MOS, and level 55 EKV 2.6 (+ Cryo-CMOS) MOS transistors.
 //!
 //! A parameter is either used, or known to have no part in any analysis here, or refused by
 //! name. A parameter that only stores charge is refused by the analyses that need it.
@@ -8,10 +8,11 @@ use crate::analysis::mna::nonlinear::{
     ResistancePerLength,
 };
 use crate::semiconductor::{
-    Bipolar, BipolarSpec, Bsim3, Bsim3MobMod, Bsim3Spec, ChannelGain, CryoCmosParams, Depletion,
-    DepletionSpec, DiodeModel, EkvMosfet, EkvSpec, HicumL2, HicumL2Spec, JunctionDiode, Mosfet,
-    MosfetSpec, PerVolt, Polarity, PowerMosfet, PowerMosfetSpec, Psp103, Psp103CmcParams,
-    Psp103Spec, SaturationLaw, ThermodynamicTemperature, Vbic, VbicSpec, VoltPerKelvin,
+    Bipolar, BipolarSpec, Bsim3, Bsim3MobMod, Bsim3Spec, BsimCmg, BsimCmgGeomod, BsimCmgSpec,
+    ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel, EkvMosfet, EkvSpec, HicumL2,
+    HicumL2Spec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
+    PowerMosfetSpec, Psp103, Psp103CmcParams, Psp103Spec, SaturationLaw, ThermodynamicTemperature,
+    Vbic, VbicSpec, VoltPerKelvin,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
@@ -30,6 +31,7 @@ pub(super) enum Kind {
     Bipolar(Polarity),
     Mosfet(Polarity),
     Vdmos(Polarity),
+    Jfet(Polarity),
     Ltra,
     Switch(Control),
 }
@@ -214,12 +216,13 @@ impl Setting {
 }
 
 /// Built compact model for a MOSFET `.model` card (Level 1, Level 8/49 BSIM3v3.3,
-/// Level 55 EKV, or Level 103 PSP 103).
+/// Level 55 EKV, Level 72 BSIM-CMG, or Level 103 PSP 103).
 pub(super) enum MosfetModel {
     Level1(Mosfet),
     Ekv(EkvMosfet),
     Psp103(Psp103),
     Bsim3(Box<Bsim3>),
+    BsimCmg(Box<BsimCmg>),
 }
 
 /// Built compact model for a BJT `.model` card (Level 1 SGP, Level 4 VBIC, or Level 8 HICUM/L2).
@@ -246,6 +249,7 @@ pub(super) struct VdmosParts {
 /// Name of a parameter whose charge the model leaves out, so that only DC results hold.
 pub(super) type Uncharged = Option<&'static str>;
 
+mod jfet;
 mod psp103;
 
 impl Card {
@@ -256,13 +260,16 @@ impl Card {
         let name = words.next().ok_or("expected a model name")?;
         let kind_str = words.next().ok_or("expected a model type")?;
         let raw_kind_psp = kind_str.eq_ignore_ascii_case("psp103");
+        let raw_kind_bsimcmg = kind_str.eq_ignore_ascii_case("bsimcmg");
         let mut kind = match kind_str.to_ascii_lowercase().as_str() {
             "d" => Kind::Diode,
             "npn" => Kind::Bipolar(Polarity::N),
             "pnp" => Kind::Bipolar(Polarity::P),
+            "njf" => Kind::Jfet(Polarity::N),
+            "pjf" => Kind::Jfet(Polarity::P),
             "nmos" => Kind::Mosfet(Polarity::N),
             "pmos" => Kind::Mosfet(Polarity::P),
-            "psp103" => Kind::Mosfet(Polarity::N),
+            "psp103" | "bsimcmg" => Kind::Mosfet(Polarity::N),
             "vdmos" => Kind::Vdmos(Polarity::N),
             "ltra" => Kind::Ltra,
             "sw" | "vswitch" => Kind::Switch(Control::Voltage),
@@ -307,16 +314,22 @@ impl Card {
             param_words.push(w);
         }
         let mut fields = Fields::new(param_words.into_iter(), params)?;
-        if raw_kind_psp {
+        if raw_kind_psp || raw_kind_bsimcmg {
             if let Some(t) = fields.find(&["type"])?
                 && t < 0.0
             {
                 kind = Kind::Mosfet(Polarity::P);
             }
-            // Tag bare `PSP103(...)` cards with `level = 103` when `level` is not explicitly given.
-            if !fields.entries.iter().any(|(k, _)| k == "level") {
-                fields.entries.push(("level".into(), 103.0));
-                fields.read.borrow_mut().push(false);
+            let expected = if raw_kind_psp { 103.0 } else { 72.0 };
+            match fields.find(&["level"])? {
+                Some(level) if level != expected => {
+                    return Err(format!("{kind_str} requires LEVEL={expected}, got {level}"));
+                }
+                Some(_) => {}
+                None => {
+                    fields.entries.push(("level".into(), expected));
+                    fields.read.borrow_mut().push(false);
+                }
             }
         }
         if matches!(kind, Kind::Vdmos(_)) {
@@ -579,17 +592,139 @@ impl Card {
     pub fn mosfet(
         &self,
         polarity: Polarity,
+        external_terminals: usize,
         args: &Arguments,
         setting: &Setting,
     ) -> Result<(MosfetParts, Uncharged), String> {
         self.mark_inert();
         match self.fields.find(&["level"])? {
-            None | Some(1.) => self.mosfet_level1(polarity, args, setting),
-            Some(8.) | Some(49.) => self.mosfet_bsim3(polarity, args, setting),
-            Some(55.) => self.mosfet_ekv(polarity, args, setting),
-            Some(103.) => self.mosfet_psp103(polarity, args, setting),
-            Some(level) => Err(format!("LEVEL={level} is not supported")),
+            Some(72.) => self.mosfet_bsimcmg(polarity, external_terminals, args, setting),
+            other => {
+                if external_terminals != 4 {
+                    return Err("MOSFET expects 4 terminals (drain gate source bulk)".into());
+                }
+                match other {
+                    None | Some(1.) => self.mosfet_level1(polarity, args, setting),
+                    Some(8.) | Some(49.) => self.mosfet_bsim3(polarity, args, setting),
+                    Some(55.) => self.mosfet_ekv(polarity, args, setting),
+                    Some(103.) => self.mosfet_psp103(polarity, args, setting),
+                    Some(level) => Err(format!("LEVEL={level} is not supported")),
+                }
+            }
         }
+    }
+
+    fn mosfet_bsimcmg(
+        &self,
+        polarity: Polarity,
+        external_terminals: usize,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<(MosfetParts, Uncharged), String> {
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        let inst = &args.fields;
+
+        if !matches!(external_terminals, 4 | 5) {
+            return Err("BSIM-CMG expects 4 terminals (d g s b) or 5 terminals (d g s b t)".into());
+        }
+
+        // Allow optional `TYPE` on `NMOS`/`PMOS` cards as well as bare `BSIMCMG`.
+        let polarity = match find(&["type"])? {
+            Some(t) if t < 0.0 => Polarity::P,
+            Some(t) if t > 0.0 => Polarity::N,
+            _ => polarity,
+        };
+        let defaults = BsimCmgSpec::default_for(polarity);
+
+        let geomod_raw = get(&["geomod"], defaults.geomod as i32 as f64)?;
+        if geomod_raw.fract() != 0.0 {
+            return Err(format!("invalid BSIM-CMG GEOMOD={geomod_raw}"));
+        }
+        let geomod = BsimCmgGeomod::from_code(geomod_raw as i32)
+            .ok_or_else(|| format!("unsupported BSIM-CMG GEOMOD={geomod_raw} (expected 0..=3)"))?;
+
+        let shmod_raw = get(&["shmod"], f64::from(defaults.shmod))?;
+        if shmod_raw.fract() != 0.0 || !(0.0..=1.0).contains(&shmod_raw) {
+            return Err(format!(
+                "unsupported BSIM-CMG SHMOD={shmod_raw} (expected 0 or 1)"
+            ));
+        }
+        let shmod = shmod_raw as u8;
+
+        let length = inst.find(&["l"])?.unwrap_or(get(&["l"], defaults.length)?);
+        let nfin = inst
+            .find(&["nfin"])?
+            .unwrap_or(get(&["nfin"], defaults.nfin)?);
+        let tfin = inst
+            .find(&["tfin"])?
+            .unwrap_or(get(&["tfin"], defaults.tfin)?);
+        let hfin = inst
+            .find(&["hfin"])?
+            .unwrap_or(get(&["hfin"], defaults.hfin)?);
+        inst.finish()?;
+
+        let spec = BsimCmgSpec {
+            polarity,
+            geomod,
+            external_terminals,
+            length,
+            lint: get(&["lint"], defaults.lint)?,
+            nfin,
+            tfin,
+            hfin,
+            eot: get(&["eot"], defaults.eot)?,
+            multiplier: instance.scale,
+            phig: get(&["phig"], defaults.phig)?,
+            nbody: get(&["nbody"], defaults.nbody)?,
+            nsd: get(&["nsd"], defaults.nsd)?,
+            qmfactor: get(&["qmfactor"], defaults.qmfactor)?,
+            dvt0: get(&["dvt0"], defaults.dvt0)?,
+            dvt1: get(&["dvt1"], defaults.dvt1)?,
+            eta0: get(&["eta0"], defaults.eta0)?,
+            drout: get(&["drout"], defaults.drout)?,
+            u0: get(&["u0"], defaults.u0)?,
+            ua: get(&["ua"], defaults.ua)?,
+            eu: get(&["eu"], defaults.eu)?,
+            ud: get(&["ud"], defaults.ud)?,
+            vsat: get(&["vsat"], defaults.vsat)?,
+            mexp: get(&["mexp"], defaults.mexp)?,
+            ptwg: get(&["ptwg"], defaults.ptwg)?,
+            pclm: get(&["pclm"], defaults.pclm)?,
+            rd: get(&["rd"], defaults.rd)?,
+            rs: get(&["rs"], defaults.rs)?,
+            rg: get(&["rg"], defaults.rg)?,
+            cgso: get(&["cgso"], defaults.cgso)?,
+            cgdo: get(&["cgdo"], defaults.cgdo)?,
+            cgbo: get(&["cgbo"], defaults.cgbo)?,
+            js: get(&["js"], defaults.js)?,
+            nj: get(&["nj"], defaults.nj)?,
+            cjs: get(&["cjs"], defaults.cjs)?,
+            cjd: get(&["cjd"], defaults.cjd)?,
+            pb: get(&["pb"], defaults.pb)?,
+            mj: get(&["mj"], defaults.mj)?,
+            tnom: self.reference(setting)?,
+            kt1: get(&["kt1"], defaults.kt1)?,
+            ute: get(&["ute"], defaults.ute)?,
+            at: get(&["at"], defaults.at)?,
+            shmod,
+            rth0: get(&["rth0"], defaults.rth0)?,
+            cth0: get(&["cth0"], defaults.cth0)?,
+            kf: get(&["kf"], defaults.kf)?,
+            af: get(&["af"], defaults.af)?,
+            ef: get(&["ef"], defaults.ef)?,
+        };
+        self.finish()?;
+        let model = BsimCmg::new(&spec, instance.temperature)
+            .ok_or("a LEVEL=72 BSIM-CMG parameter is out of range")?;
+        Ok((
+            MosfetParts {
+                model: MosfetModel::BsimCmg(Box::new(model)),
+                series: [0.0, 0.0],
+            },
+            None,
+        ))
     }
 
     fn mosfet_level1(

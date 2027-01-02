@@ -7,6 +7,8 @@ use crate::{
     BehavioralExpr, Capacitance, Dimensionless, ElectricCurrent, ElectricPotential,
     ElectricalImpedance,
 };
+use aequitas::systems::si::quantities::Power;
+use std::fmt;
 
 /// RF PIN diode attenuator / switch with forward-bias intrinsic resistance `R_s(I_f)`.
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +215,89 @@ pub enum PhotodiodeKind {
     Apd,
 }
 
+/// Validation or operating-region error for [`Photodiode`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PhotodiodeError {
+    /// Primary responsivity must be finite and `>= 0`.
+    InvalidResponsivity(f64),
+    /// Surface leakage dark current `I_ds` must be finite and `>= 0`.
+    InvalidSurfaceDarkCurrent(ElectricCurrent),
+    /// Bulk generation/diffusion dark current `I_db` must be finite and `>= 0`.
+    InvalidBulkDarkCurrent(ElectricCurrent),
+    /// Breakdown voltage `V_br` must be finite and strictly positive (`> 0 V`).
+    InvalidBreakdownVoltage(ElectricPotential),
+    /// Miller ionization exponent `n` must be finite and strictly positive (`> 0`).
+    InvalidMillerExponent(f64),
+    /// Reverse bias voltage must be finite.
+    InvalidBiasVoltage(ElectricPotential),
+    /// Incident optical power must be finite and `>= 0 W`.
+    InvalidOpticalPower(Power),
+    /// APD reverse bias reached or exceeded avalanche breakdown (`v_reverse >= breakdown_voltage`).
+    AvalancheBreakdown {
+        /// Applied reverse bias voltage.
+        v_reverse: ElectricPotential,
+        /// Device avalanche breakdown voltage `V_br`.
+        breakdown_voltage: ElectricPotential,
+    },
+}
+
+impl fmt::Display for PhotodiodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidResponsivity(r) => {
+                write!(
+                    f,
+                    "photodiode responsivity must be finite and >= 0, got {r} A/W"
+                )
+            }
+            Self::InvalidSurfaceDarkCurrent(i) => write!(
+                f,
+                "photodiode surface dark current must be finite and >= 0, got {} A",
+                i.into_base()
+            ),
+            Self::InvalidBulkDarkCurrent(i) => write!(
+                f,
+                "photodiode bulk dark current must be finite and >= 0, got {} A",
+                i.into_base()
+            ),
+            Self::InvalidBreakdownVoltage(v) => write!(
+                f,
+                "photodiode breakdown voltage must be finite and > 0 V, got {} V",
+                v.into_base()
+            ),
+            Self::InvalidMillerExponent(n) => {
+                write!(
+                    f,
+                    "photodiode Miller exponent must be finite and > 0, got {n}"
+                )
+            }
+            Self::InvalidBiasVoltage(v) => {
+                write!(
+                    f,
+                    "photodiode reverse bias must be finite, got {} V",
+                    v.into_base()
+                )
+            }
+            Self::InvalidOpticalPower(p) => write!(
+                f,
+                "photodiode optical power must be finite and >= 0 W, got {} W",
+                p.into_base()
+            ),
+            Self::AvalancheBreakdown {
+                v_reverse,
+                breakdown_voltage,
+            } => write!(
+                f,
+                "APD avalanche breakdown: reverse bias {} V >= breakdown voltage {} V",
+                v_reverse.into_base(),
+                breakdown_voltage.into_base()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PhotodiodeError {}
+
 /// Photodiode optoelectronic model (`PN`, `PIN`, `APD`).
 #[derive(Clone, Copy, Debug)]
 pub struct Photodiode {
@@ -220,38 +305,119 @@ pub struct Photodiode {
     pub kind: PhotodiodeKind,
     /// Primary responsivity (`A / W`).
     pub responsivity_a_per_w: f64,
-    /// Dark current `I_dark`.
-    pub dark_current: ElectricCurrent,
-    /// Breakdown voltage `V_br` (used for APD avalanche gain).
+    /// Unmultiplied surface leakage dark current `I_ds`.
+    pub surface_dark_current: ElectricCurrent,
+    /// Bulk generation/diffusion dark current `I_db` (multiplied by `M(V)` in an APD).
+    pub bulk_dark_current: ElectricCurrent,
+    /// Breakdown voltage `V_br` (`> 0 V`, used for APD avalanche gain).
     pub breakdown_voltage: ElectricPotential,
-    /// Miller exponent `n` (used for APD).
+    /// Miller exponent `n` (`> 0`, used for APD).
     pub miller_n: f64,
 }
 
 impl Photodiode {
-    /// Reverse-bias avalanche multiplication gain `M(V_rev)` (`1.0` for PN/PIN).
-    #[must_use]
-    pub fn gain(&self, v_reverse: ElectricPotential) -> f64 {
-        if self.kind != PhotodiodeKind::Apd {
-            return 1.0;
-        }
-        let r =
-            (v_reverse.into_base() / self.breakdown_voltage.into_base().max(1.0)).clamp(0.0, 0.99);
-        1.0 / (1.0 - r.powf(self.miller_n)).max(1e-3)
+    /// Construct and validate a [`Photodiode`] model.
+    pub fn new(
+        kind: PhotodiodeKind,
+        responsivity_a_per_w: f64,
+        surface_dark_current: ElectricCurrent,
+        bulk_dark_current: ElectricCurrent,
+        breakdown_voltage: ElectricPotential,
+        miller_n: f64,
+    ) -> Result<Self, PhotodiodeError> {
+        let pd = Self {
+            kind,
+            responsivity_a_per_w,
+            surface_dark_current,
+            bulk_dark_current,
+            breakdown_voltage,
+            miller_n,
+        };
+        pd.validate()?;
+        Ok(pd)
     }
 
-    /// Total reverse photocurrent + dark current under `optical_power_w`.
-    #[must_use]
+    /// Validate physical parameter invariants (`V_br > 0`, `miller_n > 0`, finite non-negative
+    /// responsivity and dark currents).
+    pub fn validate(&self) -> Result<(), PhotodiodeError> {
+        if !(self.responsivity_a_per_w.is_finite() && self.responsivity_a_per_w >= 0.0) {
+            return Err(PhotodiodeError::InvalidResponsivity(
+                self.responsivity_a_per_w,
+            ));
+        }
+        let i_ds = self.surface_dark_current.into_base();
+        if !(i_ds.is_finite() && i_ds >= 0.0) {
+            return Err(PhotodiodeError::InvalidSurfaceDarkCurrent(
+                self.surface_dark_current,
+            ));
+        }
+        let i_db = self.bulk_dark_current.into_base();
+        if !(i_db.is_finite() && i_db >= 0.0) {
+            return Err(PhotodiodeError::InvalidBulkDarkCurrent(
+                self.bulk_dark_current,
+            ));
+        }
+        let v_br = self.breakdown_voltage.into_base();
+        if !(v_br.is_finite() && v_br > 0.0) {
+            return Err(PhotodiodeError::InvalidBreakdownVoltage(
+                self.breakdown_voltage,
+            ));
+        }
+        if !(self.miller_n.is_finite() && self.miller_n > 0.0) {
+            return Err(PhotodiodeError::InvalidMillerExponent(self.miller_n));
+        }
+        Ok(())
+    }
+
+    /// Reverse-bias avalanche multiplication gain `M(V_rev) = 1 / (1 - (V_rev / V_br)^n)`
+    /// (`1.0` for PN/PIN). Returns [`PhotodiodeError::AvalancheBreakdown`] when
+    /// `v_reverse >= breakdown_voltage` for an APD.
+    pub fn gain(&self, v_reverse: ElectricPotential) -> Result<f64, PhotodiodeError> {
+        self.validate()?;
+        let v_rev = v_reverse.into_base();
+        if !v_rev.is_finite() {
+            return Err(PhotodiodeError::InvalidBiasVoltage(v_reverse));
+        }
+        if self.kind != PhotodiodeKind::Apd {
+            return Ok(1.0);
+        }
+        let v_br = self.breakdown_voltage.into_base();
+        if v_rev >= v_br {
+            return Err(PhotodiodeError::AvalancheBreakdown {
+                v_reverse,
+                breakdown_voltage: self.breakdown_voltage,
+            });
+        }
+        if v_rev <= 0.0 {
+            return Ok(1.0);
+        }
+        let r = v_rev / v_br;
+        let denom = 1.0 - r.powf(self.miller_n);
+        if !(denom.is_finite() && denom > 0.0) {
+            return Err(PhotodiodeError::AvalancheBreakdown {
+                v_reverse,
+                breakdown_voltage: self.breakdown_voltage,
+            });
+        }
+        Ok(1.0 / denom)
+    }
+
+    /// Total reverse photocurrent + dark current under incident radiant power `optical_power`:
+    /// `I_total = M(V_rev) * (R * P_opt + I_db) + I_ds`.
     pub fn photocurrent(
         &self,
-        optical_power_w: f64,
+        optical_power: Power,
         v_reverse: ElectricPotential,
-    ) -> ElectricCurrent {
-        let m = self.gain(v_reverse);
-        ElectricCurrent::from_base(
-            m * self.responsivity_a_per_w * optical_power_w.max(0.0)
-                + self.dark_current.into_base(),
-        )
+    ) -> Result<ElectricCurrent, PhotodiodeError> {
+        let p_w = optical_power.into_base();
+        if !(p_w.is_finite() && p_w >= 0.0) {
+            return Err(PhotodiodeError::InvalidOpticalPower(optical_power));
+        }
+        let m = self.gain(v_reverse)?;
+        Ok(ElectricCurrent::from_base(
+            m * (self.responsivity_a_per_w * p_w + self.bulk_dark_current.into_base())
+                + self.surface_dark_current.into_base(),
+        ))
     }
 }
 

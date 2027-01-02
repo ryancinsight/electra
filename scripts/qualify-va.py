@@ -29,6 +29,8 @@ def execute(source, mode):
     names = ["electra-va", "electra-circuit"]
     if not embedded:
         names.append("electra-va-circuit")
+    if mode == "archives":
+        names.append("electra-ac")
     for name in names:
         path = source / "crates" / name
         if mode == "archives":
@@ -63,9 +65,9 @@ electra-circuit = {{ path = {deps["electra-circuit"]} }}
         if not embedded:
             manifest += f'electra-va-circuit = {{ path = {deps["electra-va-circuit"]} }}\n'
         if mode == "archives":
-            # The adapter must share both providers with the external consumer.
+            # The staged Circuit and adapter must resolve the same staged AC.
             manifest += '[patch.crates-io]\n'
-            for name in ["electra-va", "electra-circuit"]:
+            for name in ["electra-va", "electra-circuit", "electra-ac"]:
                 manifest += f'{name} = {{ path = {deps[name]} }}\n'
         (project / "Cargo.toml").write_text(manifest)
         for flags in (["--features", "meter"], ["--locked"]):

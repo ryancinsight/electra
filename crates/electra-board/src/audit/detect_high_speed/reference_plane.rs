@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use aequitas::systems::si::units::Nanometer;
-
 use crate::audit::antenna::polygon_vertex_mean;
 use crate::audit::net_util::{high_speed_net_set, track_midpoint};
 use crate::audit::policy::AuditPolicy;
@@ -12,9 +10,23 @@ use crate::audit::reference::{
     adjacent_reference_covers, power_reference_zone_for_track, reference_zones,
 };
 use crate::board::{Board, LayerId, NetClassKind, NetId, Zone, ZoneFill};
-use crate::geom::{GridSpec, Point, distance_to_polygon_boundary, point_in_polygon};
+use crate::geom::{GridSpec, Point, dist_seg_seg_nm, point_in_polygon, segment_in_polygon};
 use crate::place::Component;
 use crate::rules::DesignRules;
+
+/// Minimum Euclidean distance in nanometres from segment `[start, end]` to any edge of `polygon`.
+fn segment_to_polygon_boundary_nm(start: Point, end: Point, polygon: &[Point]) -> Option<f64> {
+    if polygon.len() < 2 {
+        return None;
+    }
+    let mut prev = *polygon.last()?;
+    let mut nearest = f64::INFINITY;
+    for &curr in polygon {
+        nearest = nearest.min(dist_seg_seg_nm(start, end, prev, curr));
+        prev = curr;
+    }
+    Some(nearest)
+}
 
 pub(crate) fn detect_reference_plane_margin_violations<S>(
     board: &Board<S>,
@@ -32,13 +44,23 @@ pub(crate) fn detect_reference_plane_margin_violations<S>(
         }
         let mid = track_midpoint(t);
         let required = rules.high_speed_reference_plane_margin_widths * t.width.0 as f64;
+        // Consider only strictly adjacent reference planes (excluding same-layer pours where
+        // abs_diff == 0), checking the full track segment rather than only its midpoint.
         let mut margin: Option<f64> = None;
-        for zone in zones.iter().filter(|z| z.layer.0.abs_diff(t.layer.0) <= 1) {
-            if point_in_polygon(mid, &zone.polygon)
-                && let Some(dist) = distance_to_polygon_boundary(mid, &zone.polygon)
-                    .map(|len| len.in_unit::<Nanometer>())
-            {
-                margin = Some(margin.map_or(dist, |cur| cur.min(dist)));
+        for zone in zones.iter().filter(|z| z.layer.0.abs_diff(t.layer.0) == 1) {
+            if segment_in_polygon(t.start, t.end, &zone.polygon) {
+                if let Some(dist) = segment_to_polygon_boundary_nm(t.start, t.end, &zone.polygon) {
+                    margin = Some(margin.map_or(dist, |cur| cur.min(dist)));
+                }
+            } else {
+                let overlaps = point_in_polygon(t.start, &zone.polygon)
+                    || point_in_polygon(t.end, &zone.polygon)
+                    || point_in_polygon(mid, &zone.polygon)
+                    || segment_to_polygon_boundary_nm(t.start, t.end, &zone.polygon)
+                        .is_some_and(|d| d == 0.0);
+                if overlaps {
+                    margin = Some(0.0);
+                }
             }
         }
         if margin.is_some_and(|m| m < required) {
