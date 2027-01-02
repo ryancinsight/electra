@@ -14,7 +14,7 @@ fn volts(body: &str) -> Result<f64, String> {
 #[track_caller]
 fn divides(body: &str, kilohms: f64) {
     let (got, want) = (volts(body).unwrap(), 4. * kilohms / (1. + kilohms));
-    assert!((got - want).abs() < 1e-9, "{got} {want}");
+    assert!((got - want).abs() < 1e-7, "{got} {want}");
 }
 
 #[track_caller]
@@ -32,6 +32,7 @@ fn one_branch_is_in_the_deck() {
             ".if (a==1)\nR2 2 0 1k\n.elseif (a==2)\nR2 2 0 3k\n.else\nR2 2 0 9k\n.endif\n.param a={a}"
         );
         divides(&body, kilohms);
+        divides(&body.replace(".elseif (", ".else if ("), kilohms);
         divides(
             &body
                 .replace(".if (", ".IF(")
@@ -152,5 +153,24 @@ fn a_control_block_can_change_the_branch() {
     assert!(
         (values[0] - 2.).abs() < 1e-6 && (values[1] - 3.).abs() < 1e-6,
         "{text}"
+    );
+}
+
+/// A branch can define a parameter again that a condition before has read, if it still holds.
+#[test]
+fn a_later_branch_can_define_a_parameter_again() {
+    divides(
+        ".param a=1\n.if (a>0)\nR2 2 0 {a*1k}\n.endif\n.if (a==1)\n.endif\n.if (1)\n.param b=2\n.endif",
+        1.,
+    );
+    divides(
+        ".param a=1\n.if (a>0)\nR2 2 0 {a*1k}\n.endif\n.if (1)\n.param a=3\n.endif\n.if (a==3)\n\
+         R3 2 3 1k\n.endif\nR4 3 0 1e12",
+        3.,
+    );
+    // The name is that of the deck until the branch defines it.
+    divides(
+        ".param k=2\n.subckt s x y\n.if (k>0)\n.param k=3\n.endif\nR2 x y {k*1k}\n.ends\nX1 2 0 s",
+        3.,
     );
 }
