@@ -1,7 +1,7 @@
 [package]
 name = "electra-review"
 description = "Design review of schematics: stress, robustness, consolidation and modernization findings with evidence"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,9 +10,9 @@ repository.workspace = true
 
 [dependencies]
 aequitas.workspace = true
-electra-board = { path = "../electra-board", version = "0.13.1" }
-electra-board-field = { path = "../electra-board-field", version = "0.17.0" }
-electra-circuit = { path = "../electra-circuit", version = "0.19.0" }
+electra-board = { path = "../electra-board", version = "0.13.2" }
+electra-board-field = { path = "../electra-board-field", version = "0.18.0" }
+electra-circuit = { path = "../electra-circuit", version = "0.20.0" }
 electra-schematic = { path = "../electra-schematic", version = "0.9.24" }
 
 [lints]

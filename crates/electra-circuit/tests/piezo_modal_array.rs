@@ -892,8 +892,7 @@ fn issue_566_radiation_channel_rollback_restores_time_on_re_evaluation() {
     );
 
     // 2. Retry with half step t = 10 ns, then advance to t = 20 ns (the rolled-back timestamp)
-    // without calling commit_step. Without restoring trial_time on rollback, the t = 20 ns call
-    // failed `t > last_time + 1e-18` and silently skipped auto-committing the t = 10 ns step.
+    // without an explicit commit. Only the retried step should become committed.
     ch.evaluate_loads(
         Instant::new(Time::from_base(10e-9)).unwrap(),
         Time::from_base(10e-9),
