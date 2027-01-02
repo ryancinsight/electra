@@ -12,7 +12,7 @@ use electra_ac::{
 };
 use electra_board::{
     board::{Board, LayerId, NetClassKind, Track},
-    geom::{Nm, Point},
+    geom::{GridSpec, Nm, Point},
 };
 use electra_board_field::ampacity::CopperWeight;
 use electra_board_field::{
@@ -54,7 +54,8 @@ fn ampacity_skin_electromigration_and_via_mechanics_match_driver_formulas() {
         Length::default()
     );
 
-    let mut board = Board::new(());
+    let spec = GridSpec::cover(Nm::from_mm(10.), Nm::from_mm(10.), Nm::from_mm(0.5), 4).unwrap();
+    let mut board = Board::new(spec);
     let n_thin = board.add_net("N_THIN", NetClassKind::Power);
     let n_ok = board.add_net("N_OK", NetClassKind::Power);
     board.tracks.push(Track {
@@ -76,7 +77,6 @@ fn ampacity_skin_electromigration_and_via_mechanics_match_driver_formulas() {
         |_| ElectricCurrent::from_base(1.),
         TemperatureDifference::from_base(10.),
         CopperWeight::from_oz_per_ft2(1.),
-        false,
     );
     assert_eq!(deficits.len(), 1);
     assert_eq!(deficits[0].net, n_thin);
@@ -359,4 +359,100 @@ fn si_and_emi_models_match_bem_and_closed_forms() {
     );
     let emi = emi.square_law_power().in_unit::<Decibel>();
     assert!(emi.is_finite() && emi > 0. && emi < 80., "emi={emi}");
+}
+
+#[test]
+fn foil_ac_resistance_factor_matches_dowell_analytical_limits() {
+    use aequitas::systems::si::constants::VACUUM_PERMEABILITY;
+    use std::f64::consts::PI;
+
+    let t = Length::from_base(35e-6);
+    let rho = ANNEALED_COPPER_RESISTIVITY;
+    let mu0 = *VACUUM_PERMEABILITY.as_base();
+    let freq_for_u = |u: f64| -> Frequency {
+        // u = t / (2 * delta), delta = sqrt(rho / (pi * f * mu0))
+        // => f = 4 * u^2 * rho / (pi * mu0 * t^2)
+        let t_m = t.into_base();
+        Frequency::from_base(4. * u * u * rho.into_base() / (PI * mu0 * t_m * t_m))
+    };
+
+    // Low-u fourth-order Maclaurin scaling: 1 + (4/45) u^4 (not O(u^2)).
+    for u in [1e-3, 1e-2] {
+        let got = ampacity::foil_ac_resistance_factor(t, freq_for_u(u), rho).into_base();
+        let expected = 1. + (4. / 45.) * u.powi(4);
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "u={u}: got={got}, expected={expected}"
+        );
+    }
+
+    // Mid-band analytical values: u * (sinh(2u) + sin(2u)) / (cosh(2u) - cos(2u)).
+    for u in [0.5, 1.0, 2.0] {
+        let got = ampacity::foil_ac_resistance_factor(t, freq_for_u(u), rho).into_base();
+        let two_u = 2. * u;
+        let expected = u * (two_u.sinh() + two_u.sin()) / (two_u.cosh() - two_u.cos());
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "u={u}: got={got}, expected={expected}"
+        );
+    }
+    // Check specific reference values cited in Dowell (1966).
+    let at_half = ampacity::foil_ac_resistance_factor(t, freq_for_u(0.5), rho).into_base();
+    assert!((at_half - 1.005_542_3).abs() < 1e-6, "u=0.5: {at_half}");
+    let at_one = ampacity::foil_ac_resistance_factor(t, freq_for_u(1.0), rho).into_base();
+    assert!((at_one - 1.085_635_7).abs() < 1e-6, "u=1.0: {at_one}");
+
+    // High-u asymptotic limit: R_ac / R_dc -> u without hyperbolic overflow.
+    for u in [50.0, 1000.0] {
+        let got = ampacity::foil_ac_resistance_factor(t, freq_for_u(u), rho).into_base();
+        assert!(got.is_finite(), "u={u}: non-finite {got}");
+        assert!(
+            ((got - u) / u).abs() < 1e-12,
+            "u={u}: got={got}, expected={u}"
+        );
+    }
+}
+
+#[test]
+fn ampacity_check_classifies_external_and_internal_layers_per_track() {
+    let spec = GridSpec::cover(Nm::from_mm(20.), Nm::from_mm(20.), Nm::from_mm(0.5), 4).unwrap();
+    let mut board = Board::new(spec);
+    let current = ElectricCurrent::from_base(1.);
+    let temp_rise = TemperatureDifference::from_base(10.);
+    let copper = CopperWeight::from_oz_per_ft2(1.);
+
+    let w_ext_req = ampacity::ipc2221_min_width(current, temp_rise, copper, false);
+    let w_int_req = ampacity::ipc2221_min_width(current, temp_rise, copper, true);
+    // Pick a track width strictly between external (~0.30 mm) and internal (~0.78 mm) limits.
+    let mid_width = Nm::from_mm(0.45);
+    assert!(mid_width.length() > w_ext_req && mid_width.length() < w_int_req);
+
+    let n_top = board.add_net("TOP_OK", NetClassKind::Power);
+    let n_bot = board.add_net("BOT_OK", NetClassKind::Power);
+    let n_inner_fail = board.add_net("INNER_FAIL", NetClassKind::Power);
+    let n_inner_ok = board.add_net("INNER_OK", NetClassKind::Power);
+    let n_mixed_fail = board.add_net("MIXED_FAIL", NetClassKind::Power);
+
+    let seg = |y_mm: f64, width: Nm, layer: u16, net| Track {
+        start: Point::new(Nm(0), Nm::from_mm(y_mm)),
+        end: Point::new(Nm::from_mm(5.), Nm::from_mm(y_mm)),
+        width,
+        layer: LayerId(layer),
+        net,
+    };
+
+    board.tracks.push(seg(1., mid_width, 0, n_top));
+    board.tracks.push(seg(2., mid_width, 3, n_bot));
+    board.tracks.push(seg(3., mid_width, 1, n_inner_fail));
+    board.tracks.push(seg(4., Nm::from_mm(1.0), 2, n_inner_ok));
+    // Mixed net: outer segment passes, inner segment is too narrow for internal IPC-2221.
+    board.tracks.push(seg(5., mid_width, 0, n_mixed_fail));
+    board.tracks.push(seg(6., mid_width, 1, n_mixed_fail));
+
+    let deficits = ampacity::ampacity_check(&board, |_| current, temp_rise, copper);
+    assert_eq!(deficits.len(), 2, "deficits={deficits:?}");
+    assert_eq!(deficits[0].net, n_inner_fail);
+    assert_eq!(deficits[0].required, w_int_req);
+    assert_eq!(deficits[1].net, n_mixed_fail);
+    assert_eq!(deficits[1].required, w_int_req);
 }
