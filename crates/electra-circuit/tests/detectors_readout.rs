@@ -30,7 +30,7 @@ fn sample_v(run: &Transient, idx: usize, node: &str) -> f64 {
 #[test]
 fn apd_mcintyre_excess_noise_and_mna_stamp() {
     let apd = OpticalDetector::<Apd>::new(
-        Responsivity::from_a_per_w(0.5),
+        Responsivity::from_base(0.5),
         ElectricCurrent::from_base(10e-9),
         ElectricCurrent::from_base(2e-9),
         Capacitance::from_base(10e-12),
@@ -75,10 +75,7 @@ fn apd_mcintyre_excess_noise_and_mna_stamp() {
     assert!((psd - expected_psd).abs() / expected_psd < 1e-12);
 
     // Zero-copy slice photon flux ingestion
-    let fluxes = [
-        PhotonFlux::from_photons_per_s(0.0),
-        PhotonFlux::from_photons_per_s(1e12),
-    ];
+    let fluxes = [PhotonFlux::from_base(0.0), PhotonFlux::from_base(1e12)];
     let mut currents = [ElectricCurrent::from_base(0.0); 2];
     apd.photocurrent_from_flux_into(&fluxes, Length::from_base(850e-9), v_rev, &mut currents)
         .unwrap();
@@ -153,12 +150,12 @@ fn tia_butterworth_synthesis_matches_ac_mna_within_one_percent() {
     let nep = tia.nep(
         c_det,
         det_noise,
-        Responsivity::from_a_per_w(0.8),
+        Responsivity::from_base(0.8),
         Frequency::from_base(1e5),
     );
     let d_star = tia.specific_detectivity(nep, Area::from_base(1e-6));
-    assert!(nep.as_w_per_rt_hz() > 0.0);
-    assert!(d_star.as_jones() > 1e10);
+    assert!(nep.into_base() > 0.0);
+    assert!(d_star.in_jones() > 1e10);
 }
 
 #[test]
@@ -260,7 +257,7 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
 
     // PMT dynode cascade gain & ENF
     let pmt = PmtDetector::new(
-        Responsivity::from_a_per_w(0.08),
+        Responsivity::from_base(0.08),
         10,
         4.0,
         ElectricCurrent::from_base(1e-15),
@@ -334,7 +331,7 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
 
     // Verify PinPhotodiode compiles and has unity gain
     let pin = OpticalDetector::<PinPhotodiode>::new(
-        Responsivity::from_a_per_w(0.6),
+        Responsivity::from_base(0.6),
         ElectricCurrent::from_base(1e-9),
         ElectricCurrent::from_base(0.0),
         Capacitance::from_base(5e-12),

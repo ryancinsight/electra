@@ -4,8 +4,9 @@ use aequitas::systems::si::quantities::{
     AcousticImpedance, Area, Pressure, ThermodynamicTemperature,
 };
 use electra_circuit::receiver::{
-    AdcQuantizer, AdcResolution, BackgroundRail, BlankingWindow, GainBlankingStage,
-    ReceiveSensitivity, ReceiverError, ReceiverState, ThermalNoiseSpec, UltrasoundReceiverChain,
+    AdcQuantizer, AdcResolution, BackgroundRail, BlankingWindow, Decibel, GainBlankingStage,
+    PowerLevel, ReceiveSensitivity, ReceiverError, ReceiverState, ThermalNoiseSpec,
+    UltrasoundReceiverChain,
 };
 use electra_circuit::{Dimensionless, ElectricPotential, Frequency, Instant, Time};
 
@@ -64,7 +65,9 @@ fn thermal_noise_matches_analytic_kbtzf_df_over_a_and_is_deterministic() {
 #[test]
 fn gain_and_blanking_zero_transmit_dead_zone_and_scale_active_samples() {
     let blank = BlankingWindow::new(inst(0.0), inst(5.0e-6)).unwrap();
-    let stage = GainBlankingStage::from_gain_db(20.0, vec![blank]).unwrap(); // +20 dB = 10x
+    let stage =
+        GainBlankingStage::from_gain_db(PowerLevel::from_unit::<Decibel>(20.0), vec![blank])
+            .unwrap(); // +20 dB = 10x
     rel_close(stage.gain().into_base(), 10.0, 1e-13);
 
     assert_eq!(stage.state_at(inst(0.0)), ReceiverState::Blanked);

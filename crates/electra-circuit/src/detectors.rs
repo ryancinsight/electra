@@ -36,99 +36,8 @@ use std::f64::consts::{E, TAU};
 use std::fmt;
 use std::marker::PhantomData;
 
-// ---------------------------------------------------------------------------
-// Local aequitas stand-in types (TODO(aequitas#324))
-// ---------------------------------------------------------------------------
-
-/// Detector optical responsivity in `A / W`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `Responsivity` once ryancinsight/aequitas#324
-/// merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct Responsivity(pub f64);
-
-impl Responsivity {
-    /// Construct from `A / W`.
-    #[must_use]
-    pub const fn from_a_per_w(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in `A / W`.
-    #[must_use]
-    pub const fn as_a_per_w(self) -> f64 {
-        self.0
-    }
-}
-
-/// Noise Equivalent Power (`NEP`) in `W / sqrt(Hz)`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `NoiseEquivalentPower` once
-/// ryancinsight/aequitas#324 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct NoiseEquivalentPower(pub f64);
-
-impl NoiseEquivalentPower {
-    /// Construct from `W / sqrt(Hz)`.
-    #[must_use]
-    pub const fn from_w_per_rt_hz(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in `W / sqrt(Hz)`.
-    #[must_use]
-    pub const fn as_w_per_rt_hz(self) -> f64 {
-        self.0
-    }
-}
-
-/// Specific detectivity `D*` in SI base units `m * sqrt(Hz) / W`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `SpecificDetectivity` once
-/// ryancinsight/aequitas#324 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct SpecificDetectivity(pub f64);
-
-impl SpecificDetectivity {
-    /// Construct from SI base units `m * sqrt(Hz) / W`.
-    #[must_use]
-    pub const fn from_si(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in SI base units `m * sqrt(Hz) / W`.
-    #[must_use]
-    pub const fn as_si(self) -> f64 {
-        self.0
-    }
-
-    /// Value in Jones (`cm * sqrt(Hz) / W = 100 * SI`).
-    #[must_use]
-    pub fn as_jones(self) -> f64 {
-        self.0 * 100.0
-    }
-}
-
-/// Optical photon flux in `photons / s`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `PhotonFlux` once
-/// ryancinsight/aequitas#324 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct PhotonFlux(pub f64);
-
-impl PhotonFlux {
-    /// Construct from photons per second.
-    #[must_use]
-    pub const fn from_photons_per_s(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in photons per second.
-    #[must_use]
-    pub const fn as_photons_per_s(self) -> f64 {
-        self.0
-    }
-}
+pub use aequitas::systems::si::quantities::{PhotonFlux, Responsivity};
+pub use aequitas::systems::si::spectral::{NoiseEquivalentPower, SpecificDetectivity};
 
 /// Errors returned by detector or readout front-end construction and evaluation.
 #[derive(Clone, Debug, PartialEq)]
@@ -264,7 +173,7 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         miller_n: f64,
         active_area: Area,
     ) -> Result<Self, DetectorError> {
-        if !responsivity.0.is_finite() || responsivity.0 < 0.0 {
+        if !responsivity.into_base().is_finite() || responsivity.into_base() < 0.0 {
             return Err(DetectorError::InvalidParameter(
                 "responsivity must be finite and >= 0",
             ));
@@ -372,7 +281,7 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
     ) -> Result<ElectricCurrent, DetectorError> {
         let p = optical_power.into_base().max(0.0);
         let m = self.gain(v_rev)?.into_base();
-        let i_tot = m * (self.responsivity.0 * p + self.dark_current_bulk.into_base())
+        let i_tot = m * (self.responsivity.into_base() * p + self.dark_current_bulk.into_base())
             + self.dark_current_surface.into_base();
         Ok(ElectricCurrent::from_base(i_tot))
     }
@@ -394,7 +303,7 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         let m = self.gain(v_rev)?.into_base();
         let f_m = self.excess_noise_factor(v_rev)?.into_base();
         let p = optical_power.into_base().max(0.0);
-        let i_primary = self.responsivity.0 * p + self.dark_current_bulk.into_base();
+        let i_primary = self.responsivity.into_base() * p + self.dark_current_bulk.into_base();
         let shot_mult = 2.0 * q * m * m * f_m * i_primary;
         let shot_surf = 2.0 * q * self.dark_current_surface.into_base();
         let johnson = 4.0 * kb * t_k / self.r_sh.into_base();
@@ -415,7 +324,7 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
             });
         }
         let m = self.gain(v_rev)?.into_base();
-        let r = self.responsivity.0;
+        let r = self.responsivity.into_base();
         let idb = self.dark_current_bulk.into_base();
         let ids = self.dark_current_surface.into_base();
         for (&p, dst) in optical_power.iter().zip(out.iter_mut()) {
@@ -445,11 +354,11 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         }
         let e_ph = (*PLANCK_CONSTANT.as_base()) * (*SPEED_OF_LIGHT.as_base()) / lam;
         let m = self.gain(v_rev)?.into_base();
-        let r = self.responsivity.0;
+        let r = self.responsivity.into_base();
         let idb = self.dark_current_bulk.into_base();
         let ids = self.dark_current_surface.into_base();
         for (&phi, dst) in flux.iter().zip(out.iter_mut()) {
-            let p_opt = phi.0.max(0.0) * e_ph;
+            let p_opt = phi.into_base().max(0.0) * e_ph;
             *dst = ElectricCurrent::from_base(m * (r * p_opt + idb) + ids);
         }
         Ok(())
@@ -688,7 +597,7 @@ impl PmtDetector {
         r_anode: ElectricalImpedance,
         transit_time_spread: Time,
     ) -> Result<Self, DetectorError> {
-        if !cathode_responsivity.0.is_finite() || cathode_responsivity.0 < 0.0 {
+        if !cathode_responsivity.into_base().is_finite() || cathode_responsivity.into_base() < 0.0 {
             return Err(DetectorError::InvalidParameter(
                 "cathode_responsivity must be >= 0",
             ));
@@ -732,7 +641,7 @@ impl PmtDetector {
     #[must_use]
     pub fn anode_current(&self, optical_power: Power) -> ElectricCurrent {
         let m = self.total_gain().into_base();
-        let i_k = self.cathode_responsivity.0 * optical_power.into_base().max(0.0)
+        let i_k = self.cathode_responsivity.into_base() * optical_power.into_base().max(0.0)
             + self.dark_current_cathode.into_base();
         ElectricCurrent::from_base(m * i_k)
     }
@@ -748,7 +657,7 @@ impl PmtDetector {
         let kb = *BOLTZMANN_CONSTANT.as_base();
         let m = self.total_gain().into_base();
         let f = self.excess_noise_factor().into_base();
-        let i_k = self.cathode_responsivity.0 * optical_power.into_base().max(0.0)
+        let i_k = self.cathode_responsivity.into_base() * optical_power.into_base().max(0.0)
             + self.dark_current_cathode.into_base();
         let shot = 2.0 * q * m * m * f * i_k;
         let thermal = 4.0 * kb * temp.into_base() / self.r_anode.into_base();
@@ -1211,7 +1120,7 @@ impl TransimpedanceAmplifier {
         let si = self
             .input_noise_current_psd(c_det, detector_noise, freq)
             .into_base();
-        NoiseEquivalentPower::from_w_per_rt_hz(si.sqrt() / responsivity.0)
+        NoiseEquivalentPower::from_base(si.sqrt() / responsivity.into_base())
     }
 
     /// Specific detectivity `D* = sqrt(A) / NEP` (`m * sqrt(Hz) / W`).
@@ -1221,7 +1130,7 @@ impl TransimpedanceAmplifier {
         nep: NoiseEquivalentPower,
         active_area: Area,
     ) -> SpecificDetectivity {
-        SpecificDetectivity::from_si(active_area.into_base().sqrt() / nep.0)
+        SpecificDetectivity::from_nep(active_area, nep)
     }
 
     /// Stamp the linear dominant-pole TIA between `[inp, out, gnd]` into a [`NonlinearCircuit`]

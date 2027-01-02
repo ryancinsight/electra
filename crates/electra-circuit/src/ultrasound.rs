@@ -19,50 +19,7 @@ use std::f64::consts::{PI, TAU};
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Local typed decibel wrapper.
-///
-/// `TODO(aequitas#323)`: replace with `aequitas` logarithmic level / `NoiseFigure` types
-/// once ryancinsight/aequitas#323 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct Decibel(pub f64);
-
-impl Decibel {
-    /// Construct from a decibel value.
-    #[must_use]
-    pub const fn new(db: f64) -> Self {
-        Self(db)
-    }
-
-    /// Raw value in dB.
-    #[must_use]
-    pub const fn as_db(self) -> f64 {
-        self.0
-    }
-
-    /// Convert from a linear power ratio `P_out / P_in` (`10 log10(ratio)`).
-    #[must_use]
-    pub fn from_power_ratio(ratio: f64) -> Self {
-        Self(10.0 * ratio.log10())
-    }
-
-    /// Convert to a linear power ratio `10^(dB / 10)`.
-    #[must_use]
-    pub fn to_power_ratio(self) -> f64 {
-        10.0_f64.powf(self.0 / 10.0)
-    }
-
-    /// Convert from a linear amplitude ratio `A_out / A_in` (`20 log10(ratio)`).
-    #[must_use]
-    pub fn from_amplitude_ratio(ratio: f64) -> Self {
-        Self(20.0 * ratio.log10())
-    }
-
-    /// Convert to a linear amplitude ratio `10^(dB / 20)`.
-    #[must_use]
-    pub fn to_amplitude_ratio(self) -> f64 {
-        10.0_f64.powf(self.0 / 20.0)
-    }
-}
+pub use aequitas::systems::si::levels::{Decibel, NoiseFigure, PowerLevel};
 
 /// Errors returned when constructing or validating ultrasound TX/RX hardware models.
 #[derive(Clone, Debug, PartialEq)]
@@ -1261,14 +1218,15 @@ impl<K> TrSwitch<K> {
     /// Noise figure contribution of the series `R_on` in a reference impedance `z_ref`
     /// (typically 50 ohm): `NF = 10 log10(1 + R_on / Z_ref)`.
     #[must_use]
-    pub fn noise_figure_db(&self, z_ref: ElectricalImpedance) -> Decibel {
-        Decibel::from_power_ratio(1.0 + self.r_on.into_base() / z_ref.into_base())
+    pub fn noise_figure_db(&self, z_ref: ElectricalImpedance) -> NoiseFigure {
+        let f = Dimensionless::from_base(1.0 + self.r_on.into_base() / z_ref.into_base());
+        NoiseFigure::from_noise_factor(f).unwrap_or_else(|| NoiseFigure::from_unit::<Decibel>(0.0))
     }
 
     /// Off-state capacitive feedthrough isolation in dB at frequency `freq` into `z_load`:
     /// `ISO = -20 log10(|Z_load / (Z_load + 1/(j omega C_off) || R_off)|)`.
     #[must_use]
-    pub fn off_isolation_db(&self, freq: Frequency, z_load: ElectricalImpedance) -> Decibel {
+    pub fn off_isolation_db(&self, freq: Frequency, z_load: ElectricalImpedance) -> PowerLevel {
         let w = TAU * freq.into_base();
         let g_off = 1.0 / self.r_off.into_base();
         let b_off = w * self.c_off.into_base();
@@ -1278,7 +1236,7 @@ impl<K> TrSwitch<K> {
         let re = 1.0 + g_off * z_l;
         let im = b_off * z_l;
         let h_mag = (y_off_mag * z_l) / re.hypot(im);
-        Decibel::new(-20.0 * h_mag.max(1e-18).log10())
+        PowerLevel::from_unit::<Decibel>(-20.0 * h_mag.max(1e-18).log10())
     }
 
     /// PCB area saved per channel vs. an external diode clamp (mm^2).

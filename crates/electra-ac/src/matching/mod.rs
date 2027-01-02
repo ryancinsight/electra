@@ -27,9 +27,6 @@ use std::f64::consts::PI;
 use std::fmt::{self, Write as _};
 use std::marker::PhantomData;
 
-// TODO(aequitas#323): adopt typed reactance/susceptance laws and
-// AngularFrequency::from_frequency once ryancinsight/aequitas#326 is published.
-
 /// ZST marker for a 2-element L-section matching network.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LMatch;

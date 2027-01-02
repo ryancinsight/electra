@@ -11,7 +11,7 @@ use electra_ac::Complex64;
 use electra_circuit::nonlinear::{AcExcitation, NewtonOptions, NonlinearCircuit};
 use electra_circuit::receiver::{
     BlankingWindow, Decibel, GainBlankingStage, LinearDbTgc, LnaNoiseModel, PiecewiseLinearTgc,
-    TgcStage,
+    PowerLevel, TgcStage,
 };
 use electra_circuit::ultrasound::{
     Bipolar, DwellPattern, HvPulser, MultiLevel, OutputPath, OutputStage, TrSwitch, Unipolar,
@@ -272,7 +272,7 @@ fn tr_switch_analytical_and_mna_stamp() {
 
     let nf = sw
         .noise_figure_db(ElectricalImpedance::from_base(50.0))
-        .as_db();
+        .in_unit::<Decibel>();
     let expected_nf = 10.0 * (1.0 + 12.0 / 50.0_f64).log10();
     assert!((nf - expected_nf).abs() < 1e-12);
     assert!(sw.is_adequate(VoltageRange::bipolar(ElectricPotential::from_base(80.0)).unwrap()));
@@ -282,7 +282,7 @@ fn tr_switch_analytical_and_mna_stamp() {
             Frequency::from_base(5e6),
             ElectricalImpedance::from_base(50.0)
         )
-        .as_db()
+        .in_unit::<Decibel>()
             > 40.0
     );
 
@@ -333,7 +333,9 @@ fn tgc_zero_copy_and_lna_noise_matching() {
     ];
 
     // Zero-copy GainBlankingStage::apply_into
-    let stage = GainBlankingStage::from_gain_db(20.0, blank.clone()).unwrap();
+    let stage =
+        GainBlankingStage::from_gain_db(PowerLevel::from_unit::<Decibel>(20.0), blank.clone())
+            .unwrap();
     let mut out = [Pressure::from_base(0.0); 4];
     let blanked = stage.apply_into(&times, &samples, &mut out).unwrap();
     assert_eq!(blanked, 2);
@@ -344,33 +346,54 @@ fn tgc_zero_copy_and_lna_noise_matching() {
     // Zero-copy TgcStage with LinearDbTgc: 0 dB at t=0, +0.5 dB/us -> +10 dB at 20 us, +30 dB at 60 us
     let curve = LinearDbTgc::new(
         Instant::new(Time::from_base(0.0)).unwrap(),
-        Decibel::new(0.0),
+        PowerLevel::from_unit::<Decibel>(0.0),
         0.5e6,
-        Decibel::new(0.0),
-        Decibel::new(60.0),
+        PowerLevel::from_unit::<Decibel>(0.0),
+        PowerLevel::from_unit::<Decibel>(60.0),
     )
     .unwrap();
     let tgc = TgcStage::new(curve, blank);
     let b2 = tgc.apply_into(&times, &samples, &mut out).unwrap();
     assert_eq!(b2, 2);
-    assert!((out[2].into_base() - Decibel::new(10.0).to_amplitude_ratio()).abs() < 1e-9);
-    assert!((out[3].into_base() - Decibel::new(30.0).to_amplitude_ratio()).abs() < 1e-9);
+    assert!(
+        (out[2].into_base()
+            - PowerLevel::from_unit::<Decibel>(10.0)
+                .linear_amplitude_ratio()
+                .into_base())
+        .abs()
+            < 1e-9
+    );
+    assert!(
+        (out[3].into_base()
+            - PowerLevel::from_unit::<Decibel>(30.0)
+                .linear_amplitude_ratio()
+                .into_base())
+        .abs()
+            < 1e-9
+    );
 
     // PiecewiseLinearTgc
     let pw = PiecewiseLinearTgc::new([
         (
             Instant::new(Time::from_base(0.0)).unwrap(),
-            Decibel::new(0.0),
+            PowerLevel::from_unit::<Decibel>(0.0),
         ),
         (
             Instant::new(Time::from_base(40e-6)).unwrap(),
-            Decibel::new(40.0),
+            PowerLevel::from_unit::<Decibel>(40.0),
         ),
     ])
     .unwrap();
     let tgc_pw = TgcStage::new(pw, Vec::new());
     tgc_pw.apply_into(&times, &samples, &mut out).unwrap();
-    assert!((out[2].into_base() - Decibel::new(20.0).to_amplitude_ratio()).abs() < 1e-9);
+    assert!(
+        (out[2].into_base()
+            - PowerLevel::from_unit::<Decibel>(20.0)
+                .linear_amplitude_ratio()
+                .into_base())
+        .abs()
+            < 1e-9
+    );
 
     // LNA noise model: F(Z_opt) == F_min
     let lna = LnaNoiseModel::new(

@@ -22,12 +22,9 @@ use crate::{
     PowerLevel, Time, pdn::BankError,
 };
 use aequitas::systems::si::quantities::{AcousticImpedance, Velocity};
+pub use aequitas::systems::si::units::{Megarayl, Rayl};
 use std::f64::consts::{LN_10, TAU};
 use std::fmt::{self, Write as _};
-
-// TODO(aequitas#324): replace raw Pa·s/m Rayl conversions and internal piezoelectric
-// transmitting constant h (V/m) with typed aequitas Rayl/Megarayl and piezo
-// constitutive constants once ryancinsight/aequitas#326 is published.
 
 /// Conversion factor from dB to Nepers: `ln(10) / 20`.
 const DB_TO_NP: f64 = LN_10 / 20.0;
