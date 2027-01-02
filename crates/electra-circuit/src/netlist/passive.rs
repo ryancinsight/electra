@@ -1,5 +1,5 @@
-//! Fields that change the value of a resistor, a capacitor or an inductor: `M`, `SCALE`, `TC`,
-//! `TC1` and `TC2`.
+//! Fields of a resistor, a capacitor or an inductor: `M`, `SCALE`, `TC`, `TC1` and `TC2` change its
+//! value, and `IC` is what a transient with `uic` starts from.
 use super::value::Unit;
 
 /// A card with its value alone, and the value over the written one.
@@ -7,6 +7,8 @@ pub(super) struct Scaled {
     pub card: String,
     pub name: String,
     pub factor: f64,
+    /// Voltage of a capacitor or current of an inductor at the start.
+    pub initial: Option<f64>,
 }
 
 /// Whether a card of an R, C or L has one of these fields, or one that is refused by name.
@@ -44,7 +46,7 @@ pub(super) fn scaled(text: &str, warmer: f64) -> Result<Option<Scaled>, String> 
         super::number::magnitude(text)
             .ok_or_else(|| format!("{name}: {field} has no number '{text}'"))
     };
-    let [mut many, mut scale, mut first, mut second] = [None; 4];
+    let [mut many, mut scale, mut first, mut second, mut initial] = [None; 5];
     for field in fields {
         let Some((key, text)) = field.split_once('=') else {
             return Err(format!("{name}: unexpected field '{field}'"));
@@ -73,11 +75,7 @@ pub(super) fn scaled(text: &str, warmer: f64) -> Result<Option<Scaled>, String> 
                     "{name}: a part has the temperature of the circuit; {key} is not supported"
                 ));
             }
-            "ic" => {
-                return Err(format!(
-                    "{name}: give the start of a transient with .ic; IC is not supported on a part"
-                ));
-            }
+            "ic" if kind != Some(b'R') => set(&mut initial, text)?,
             _ => return Err(format!("{name}: unknown field '{key}'")),
         }
     }
@@ -113,5 +111,6 @@ pub(super) fn scaled(text: &str, warmer: f64) -> Result<Option<Scaled>, String> 
         card: format!("{name} {from} {to} {found:e}"),
         name: name.to_ascii_lowercase(),
         factor,
+        initial,
     }))
 }

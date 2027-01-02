@@ -81,7 +81,7 @@ fn other_fields_are_refused() {
         "R1 a 0 1k W=1u",
         "R1 a 0 1k 2 M=1",
         "R1 a 0 1k TC=-1",
-        "C1 a 0 1n IC=1\nR1 a 0 1",
+        "R1 a 0 1k IC=1",
     ] {
         let deck = format!("* refused\nI1 0 a 1m\n{card}\n.temp 77\n.end");
         let error = parse_nonlinear(&deck)

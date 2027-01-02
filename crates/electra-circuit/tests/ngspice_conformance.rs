@@ -1401,11 +1401,11 @@ Rload d 0 10
     );
 }
 
-/// 4. Explicit `ExpectedUnsupported` contracts for the 11 remaining committed ngspice oracle decks
+/// 4. Explicit `ExpectedUnsupported` contracts for the 9 remaining committed ngspice oracle decks
 ///    that rely on features not yet wired into `parse_nonlinear` (`.control` `foreach`/`alter`
-///    scripting, 2D `dc` sweeps, or `uic`/`IC=`).
+///    scripting or 2D `dc` sweeps).
 #[test]
-fn conformance_eleven_expected_unsupported_contracts() {
+fn conformance_nine_expected_unsupported_contracts() {
     struct UnsupportedContract {
         name: &'static str,
         deck: &'static str,
@@ -1458,19 +1458,9 @@ fn conformance_eleven_expected_unsupported_contracts() {
             deck: include_str!("../../../examples/semiconductor/npn-op.cir"),
             reason: "2D nested dc sweep (`dc VB ... VC ...`)",
         },
-        UnsupportedContract {
-            name: "semiconductor/recovery.cir",
-            deck: include_str!("../../../examples/semiconductor/recovery.cir"),
-            reason: "element IC= + .tran uic + inductor branch current I(L1)",
-        },
-        UnsupportedContract {
-            name: "switched/limited-pulser.cir",
-            deck: include_str!("../../../examples/switched/limited-pulser.cir"),
-            reason: ".tran uic modifier",
-        },
     ];
 
-    assert_eq!(contracts.len(), 11);
+    assert_eq!(contracts.len(), 9);
     for c in &contracts {
         let res = parse_nonlinear(c.deck);
         assert!(

@@ -29,7 +29,7 @@ The run starts at rest, with every source at the value it has before t = 0. The 
 - A loop of inductors, or of inductors and sources, holds no net flux. Inductors in parallel share a current by the reciprocals of their values.
 - A controlled source can take part in such a sum, as in an integrator of a transconductance and a capacitor.
 
-The solver finds this state with implicit steps from zero that grow by a factor of eight. Such steps keep every open sum and let the other modes die out. A deck without `.tran` still reports a loop of inductors as an error, because the operating point has no unique currents. A current source into a node between capacitors, or a voltage across a loop of inductors, that is not zero at t = 0 leaves no state at rest. The run then returns `TranError::Unsteady` with the name of the node or the inductor. Neither `UIC` nor `IC=` is available.
+The solver finds this state with implicit steps from zero that grow by a factor of eight. Such steps keep every open sum and let the other modes die out. A deck without `.tran` still reports a loop of inductors as an error, because the operating point has no unique currents. A current source into a node between capacitors, or a voltage across a loop of inductors, that is not zero at t = 0 leaves no state at rest. The run then returns `TranError::Unsteady` with the name of the node or the inductor. A deck with `uic` or `IC=` belongs to `parse_nonlinear`, whose transients start from these values without a state at rest.
 
 ## Method
 
