@@ -11,6 +11,47 @@ use aequitas::systems::si::quantities::{
 };
 use std::f64::consts::TAU;
 
+/// Lossless series resonance of the motional branch in a BVD equivalent circuit.
+///
+/// # Errors
+/// Returns a component error for nonpositive or nonfinite inputs, or a frequency
+/// error for an unrepresentable result.
+pub fn bvd_series_resonance(l: Inductance, c: Capacitance) -> Result<Frequency, BankError> {
+    let (l, c) = (l.into_base(), c.into_base());
+    if !l.is_finite() || l <= 0.0 {
+        return Err(BankError::Inductance);
+    }
+    if !c.is_finite() || c <= 0.0 {
+        return Err(BankError::Capacitance);
+    }
+    // Taking square roots first avoids overflow or underflow of the LC product.
+    let hz = TAU.recip() / l.sqrt() / c.sqrt();
+    if !hz.is_finite() || hz <= 0.0 {
+        return Err(BankError::Frequency);
+    }
+    Ok(Frequency::from_base(hz))
+}
+
+/// Lossless single-mode BVD antiresonance with the clamped capacitance in
+/// parallel with the series branch. The square of this frequency is the sum
+/// of the squared resonance frequencies computed with each capacitance.
+///
+/// # Errors
+/// Returns the same errors as [`bvd_series_resonance`].
+pub fn bvd_anti_resonance(
+    l: Inductance,
+    c: Capacitance,
+    clamped: Capacitance,
+) -> Result<Frequency, BankError> {
+    let series = bvd_series_resonance(l, c)?.into_base();
+    let shunt = bvd_series_resonance(l, clamped)?.into_base();
+    let hz = series.hypot(shunt);
+    if !hz.is_finite() {
+        return Err(BankError::Frequency);
+    }
+    Ok(Frequency::from_base(hz))
+}
+
 /// Series resistance, inductance and capacitance of one motional mode.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MotionalBranch {

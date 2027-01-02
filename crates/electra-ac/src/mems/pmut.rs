@@ -370,8 +370,12 @@ impl PmutMembrane {
         let mut piezo_moments = Vec::with_capacity(piezo_count);
         for (layer, &z_mid) in layers.iter().zip(&layer_midpoints) {
             if let Some(p) = layer.piezo {
-                let t = layer.thickness.into_base();
-                let c_i = p.permittivity.into_base() * area_elec / t;
+                let c_i = super::parallel_plate_capacitance(
+                    p.permittivity,
+                    Area::from_base(area_elec),
+                    layer.thickness,
+                )
+                .into_base();
                 // Bending moment per unit width per volt across this layer:
                 // M_p / V_i = -e_{31,f} * (z_mid - z_0).
                 let m_i = -p.e31_f_c_per_m2 * (z_mid - z0);

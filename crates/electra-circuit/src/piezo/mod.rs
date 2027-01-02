@@ -10,6 +10,8 @@
 
 mod array;
 mod modal;
+mod waveform;
+pub use waveform::{SampledDriveView, WaveformBoundary};
 
 pub use array::{
     AcousticLoadChannel, ArrayStepSnapshot, ArrayStepSummary, ArrayStepWorkspace, CouplingConfig,

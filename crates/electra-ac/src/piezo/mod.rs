@@ -12,6 +12,7 @@ pub mod stack;
 pub use bender::{Bender, BenderError, BenderMode, BenderSpec, ForceFactor, TipMass, Wiring};
 pub use bvd::{
     BvdLoad, ElectromechanicalBvd, ElectromechanicalFrequencyPoint, MechanicalMode, MotionalBranch,
+    bvd_anti_resonance, bvd_series_resonance,
 };
 pub use plate::{Faces, Plate, PlateError, PlateMode, PlateSpec};
 pub use stack::{

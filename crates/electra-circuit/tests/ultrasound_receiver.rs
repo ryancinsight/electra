@@ -4,8 +4,9 @@ use aequitas::systems::si::quantities::{
     AcousticImpedance, Area, Pressure, ThermodynamicTemperature,
 };
 use electra_circuit::receiver::{
-    AdcQuantizer, AdcResolution, BackgroundRail, BlankingWindow, GainBlankingStage,
-    ReceiveSensitivity, ReceiverError, ReceiverState, ThermalNoiseSpec, UltrasoundReceiverChain,
+    AdcQuantizer, AdcResolution, BackgroundRail, BlankingWindow, Decibel, GainBlankingStage,
+    PowerLevel, ReceiveSensitivity, ReceiverError, ReceiverState, ThermalNoiseSpec,
+    UltrasoundReceiverChain,
 };
 use electra_circuit::{Dimensionless, ElectricPotential, Frequency, Instant, Time};
 
@@ -64,7 +65,9 @@ fn thermal_noise_matches_analytic_kbtzf_df_over_a_and_is_deterministic() {
 #[test]
 fn gain_and_blanking_zero_transmit_dead_zone_and_scale_active_samples() {
     let blank = BlankingWindow::new(inst(0.0), inst(5.0e-6)).unwrap();
-    let stage = GainBlankingStage::from_gain_db(20.0, vec![blank]).unwrap(); // +20 dB = 10x
+    let stage =
+        GainBlankingStage::from_gain_db(PowerLevel::from_unit::<Decibel>(20.0), vec![blank])
+            .unwrap(); // +20 dB = 10x
     rel_close(stage.gain().into_base(), 10.0, 1e-13);
 
     assert_eq!(stage.state_at(inst(0.0)), ReceiverState::Blanked);
@@ -346,4 +349,35 @@ fn adc_extreme_bit_depths_ties_to_even_and_underflow_overflow_guards() {
             .unwrap_err(),
         ReceiverError::NonFiniteSample { index: 0 }
     );
+}
+
+#[test]
+fn adc_reuses_storage_and_borrows_bypass_without_partial_writes() {
+    let p = Pressure::from_base;
+    let samples = [-2., -1., -0.125, 0.125, 0.375, 0.5, 1., 1.2].map(p);
+    let rail = BackgroundRail::explicit(p(1.)).unwrap();
+    let bypass = AdcQuantizer::new(AdcResolution::Unquantized, rail).unwrap();
+    let view = bypass.quantize_into(&samples, &mut [], &mut []).unwrap();
+    assert!(std::ptr::eq(view.samples, &samples[..]));
+    let mut out = [p(0.); 8];
+    let mut codes = [0; 8];
+    let ptr = out.as_ptr();
+    for bits in [1, 3, 12, 16, 52] {
+        let adc = AdcQuantizer::new(AdcResolution::Bits(bits), rail).unwrap();
+        let owned = adc.quantize(&samples).unwrap();
+        let record = adc.quantize_into(&samples, &mut out, &mut codes).unwrap();
+        assert_eq!(record.samples.as_ptr(), ptr);
+        assert_eq!(record.samples, owned.samples);
+        assert_eq!(record.codes, owned.codes.as_deref());
+        assert_eq!(record.clipped_samples, owned.clipped_samples);
+        let saved = (out, codes);
+        let mut bad = samples;
+        bad[7] = p(f64::NAN);
+        assert!(adc.quantize_into(&bad, &mut out, &mut codes).is_err());
+        assert!(
+            adc.quantize_into(&samples, &mut out, &mut codes[..7])
+                .is_err()
+        );
+        assert_eq!((out, codes), saved);
+    }
 }

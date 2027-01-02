@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- Circuit adds the ASM-HEMT model and LEVEL=101 cards (#583).
-- Circuit rejects modal steps whose endpoint rounds back to the current instant. Use a step large enough to advance the clock. A rejected step preserves the previous state and channel time (#612).
-
 - Verilog-A 0.1.0 candidate evaluates integer subexpressions before real assignment and recomputes dependent defaults and ranges after overrides (#557). Duplicate aliases and out-of-range conversions are errors. When constructing unpublished IR directly, retain the default and range expressions and handle `ParamBoundVal::Integer`.
 
 - Verilog-A preserves directive line counts and continued escapes, scans multiline calls in linear time and retains representable slopes above a negative exponential clamp (#556, #559).
@@ -15,6 +12,18 @@
 - Graph 0.1.0 (new, not published) orders dependencies, finds loops and blocks, and gives the exact range of the time between two events of a delay graph. It also projects graphs of causes with hidden variables, selection and feedback to ancestral graphs, and finds from independences what such graphs share. See [Graphs](docs/graphs.md).
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
 - Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. `Mixed` runs it together with a circuit. See [Digital logic](docs/digital-logic.md).
+
+## AC 0.17.0 · Board 0.14.0 · Board Field 0.19.0 · Circuit 0.21.0 · Review 0.6.0
+
+- `parse_nonlinear` reads `IC=` of capacitors and inductors and `uic` of `.tran` and the command `tran` (#491). Such a run starts from these charges and currents, or the voltages of `.ic`, and from zero for all others, lines and the charges of devices among them. Values that contradict each other or a source share their charge or flux. `IC=` without `uic` is an error of the transient. In Rust, `InitialConditions` has `without_operating_point` and `with_capacitor_voltage`, and two more public fields.
+- Circuit adds the ASM-HEMT model and LEVEL=101 cards (#583). The model uses the common instance scale once for both Z and M cards.
+- Circuit rejects modal steps whose endpoint rounds back to the current instant. Use a step large enough to advance the clock. A rejected step preserves the previous state and channel time (#612).
+
+- **Breaking.** Use Aequitas 0.14.6 for the electrical boundary. Supply acoustic impedance to stack loads, electrical impedance to terminations and typed pressure-to-voltage or voltage-to-pressure transfer values. Use SheetResistance for guard rings and Aequitas length and field units for board spacing. Upgrade Review with its providers to preserve Rust type identity.
+- **Breaking.** Construct detector quantities with Aequitas units. Use mu_tau_e and mu_tau_h for mobility-lifetime products. Recheck pulser settings against the typed slew, dwell and output current constraints.
+- The nonlinear parser borrows local winding names and reuses expanded passive cards. Ordered disjoint pairs bypass graph construction. Coupled groups still undergo passivity checks.
+- AC adds constrained adaptive matching, typed MEMS capacitance and dielectric power, and loaded piezo stack analysis. Passive matching rejects invalid measurements and retains representable extreme-scale solutions.
+- Circuit validates sampled drives and edge timing, checks finite-gain feedback feasibility, integrates receiver noise and reports detector energy width. See [adaptive ultrasound](docs/adaptive-ultrasound.md) for migration and qualification.
 
 ## Board Field 0.18.1
 
@@ -60,7 +69,6 @@
 - Lines (`T`, `O`) and measured n-ports work in noise, harmonic balance with one and two tones, transfer function, sensitivity and distortion analyses too. Those with losses have the thermal noise of a passive part at the temperature of the analysis, labeled `<name>:th` (#490).
 - Sensitivity and distortion sweeps keep the order of elimination and solve forward and transposed with the same factors. 120 frequencies of an RLC ladder with 200 sections take 8 times fewer instructions for sensitivities, and 31 take 5 times fewer for distortion.
 - `parse_nonlinear` reads `J` cards with `NJF` and `PJF` models: the channel of Shichman and Hodges, both gate junctions with their charges, `RD`, `RS`, area, noise and the laws of the temperature of ngspice (#491). `B` other than 1, `ISR`, `ALPHA`, `NLEV=3` and `LEVEL=2` are refused. The current of the gate belongs to the parts `J1#gs` and `J1#gd`.
-- `parse_nonlinear` reads `IC=` of capacitors and inductors and `uic` of `.tran` and the command `tran` (#491). Such a run starts from these charges and currents, or the voltages of `.ic`, and from zero for all others, lines and the charges of devices among them. Values that contradict each other or a source share their charge or flux. `IC=` without `uic` is an error of the transient. In Rust, `InitialConditions` has `without_operating_point` and `with_capacitor_voltage`, and two more public fields.
 - `parse_nonlinear` reads `M`, `SCALE`, `TC`, `TC1` and `TC2` of resistors, capacitors and inductors, `VALUE`, `VOL`, `CUR` and `TABLE` of `E` and `G` sources, `POLY` of `E`, `F`, `G` and `H` sources, `table(x, x1, y1, …)` in the expressions of B, E and G sources, `.func` and `.global` (#491). A `.func` in a subcircuit holds there alone. `alter` keeps the factors of a part. Fields without a meaning here, such as `TEMP` of one part, are refused by name.
 - Circuit reads decks in 6 % to 8 % less time.
 - Circuit has `NonlinearCircuit::transient_controlled`: a `Controller` reads comparators on voltages and currents and drives voltage sources during a transient. The run stops where a comparator changes, within the accuracy.

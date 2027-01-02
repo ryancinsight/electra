@@ -1072,3 +1072,53 @@ fn issue_566_radiation_channel_uses_exact_duhamel_velocity_against_analytic_resp
         "coupled velocity must match exact damped Duhamel response, got max normalized error {max_vel_rel_err:.3e}"
     );
 }
+
+#[test]
+fn sampled_drives_reject_truncation_and_define_boundaries() {
+    use electra_circuit::piezo::{SampledDriveView, WaveformBoundary};
+    let t = |us| Instant::new(Time::from_base(us * 1e-6)).unwrap();
+    let times = [t(0.), t(1.), t(2.)];
+    let v = ElectricPotential::from_base;
+    let voltages = [v(0.), v(50.)];
+    let r = ElectricalImpedance::from_base(1.);
+    let malformed = ElementDrive::Sampled {
+        times: times.to_vec(),
+        voltages: voltages.to_vec(),
+        source_impedance: r,
+    };
+    assert!(malformed.try_sample(t(10.)).is_err());
+    assert!(malformed.sample(t(10.)).0.into_base().is_nan());
+    let table = ModalTable::from_electromechanical_bvd(&sample_two_mode_bvd(), &["a", "b"])
+        .unwrap()
+        .into_shared();
+    assert!(ModalPiezoArray::new(table.clone(), vec![malformed.clone()]).is_err());
+    let mut arr = ModalPiezoArray::new(table, vec![ElementDrive::Shorted]).unwrap();
+    assert!(arr.replace_drive(0, malformed.clone()).is_err());
+    assert_eq!(arr.drives_mut()[0], ElementDrive::Shorted);
+    arr.drives_mut()[0] = malformed;
+    assert!(
+        arr.step(Time::from_base(1e-8), &mut UnloadedChannel)
+            .is_err()
+    );
+    assert!(SampledDriveView::new(&[t(0.), t(0.)], &voltages, r).is_err());
+    assert!(SampledDriveView::new(&[t(1.), t(0.)], &voltages, r).is_err());
+    assert!(SampledDriveView::new(&times[..2], &[v(0.), v(f64::NAN)], r).is_err());
+    let view = SampledDriveView::new(&times[..2], &voltages, r).unwrap();
+    assert_eq!(
+        view.sample(t(0.5), WaveformBoundary::Reject).unwrap().0,
+        v(25.)
+    );
+    assert_eq!(
+        view.sample(t(1.), WaveformBoundary::Zero).unwrap().0,
+        v(50.)
+    );
+    assert_eq!(
+        view.sample(t(10.), WaveformBoundary::Hold).unwrap().0,
+        v(50.)
+    );
+    assert_eq!(
+        view.sample(t(10.), WaveformBoundary::Zero).unwrap().0,
+        v(0.)
+    );
+    assert!(view.sample(t(10.), WaveformBoundary::Reject).is_err());
+}

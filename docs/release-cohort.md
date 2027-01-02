@@ -1,5 +1,9 @@
 # Release decisions
 
+## January 2027 · adaptive ultrasound and shared electronics (#599)
+
+The independent merge of #562 reserves its original version numbers. Publish AC 0.17.0 and Board 0.14.0 before Board Field 0.19.0 and Circuit 0.21.0. Review 0.6.0 follows both. Each package changes public Rust type identity directly or through its providers. Network and Schematic stay on their indexed versions. See the [migration notes](../CHANGELOG.md). Kwavers must resolve this cohort from the registry before its driver and transducer releases.
+
 ## January 2027 · transient output and Board fixes (#538)
 
 The [five archive receipts](https://github.com/ryancinsight/electra/issues/538#issuecomment-8299839778) cover the sources at 6db57818. Rebuild just those packages to compare compressed archives. Repackaging Network or Schematic locally also changes their checksums in dependent lockfiles.
@@ -12,7 +16,7 @@ The [five archive receipts](https://github.com/ryancinsight/electra/issues/538#i
 | Board | 0.13.1 → 0.13.2 | Compatible fixes plus new stackup, IPC-2581, guard-ring and shaped clearance APIs. These additions exceeded the planned patch scope. The published version is immutable. |
 | Review | 0.4.0 → 0.5.0 | Public arguments include NonlinearCircuit and switching types. The new dependency must agree with callers on their Rust type identity. |
 
-See the [migration notes](../CHANGELOG.md). Logic and the standalone integrations follow the new path versions. Board Field 0.18.1 raises the Board floor to 0.13.2 for stackup imports. The Board Field patch satisfies Review 0.5.0. The clock correction (#612) follows the public ASM-HEMT addition (#583) into the next Circuit minor release. Keep Circuit out of the patch upload. Network and Schematic retain their indexed versions. Circuit and Review share the new AC and Board Field types.
+See the [migration notes](../CHANGELOG.md). Logic and the standalone integrations follow the new path versions. [Board Field 0.18.1](https://github.com/ryancinsight/electra/issues/538#issuecomment-8305087257) raises the Board floor to 0.13.2 for stackup imports. The Board Field patch satisfies Review 0.5.0. The clock correction (#612) follows the public ASM-HEMT addition (#583) into the next Circuit minor release. Keep Circuit out of the patch upload. Network and Schematic retain their indexed versions. Circuit and Review share the new AC and Board Field types.
 
 The unreleased Verilog-A adapter now depends on both Circuit and VA. Import it from the private workspace crate `electra-va-circuit` instead of Circuit's semiconductor module. This keeps the normal registry dependency graph resolvable without a first upload of VA. The compiler's own release and defect gates (#433 and #524–526) remain separate. The three-platform qualification runs the same adapter parity tests.
 

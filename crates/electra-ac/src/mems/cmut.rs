@@ -238,7 +238,7 @@ impl CmutCell {
     /// Zero-bias clamped capacitance `C_0(0) = eps_0 A / g_eff`.
     #[must_use]
     pub fn zero_bias_capacitance(&self) -> Capacitance {
-        Capacitance::from_base(EPS_0 * self.spec.area.into_base() / self.g_eff)
+        super::parallel_plate_capacitance(VACUUM_PERMITTIVITY, self.spec.area, self.effective_gap())
     }
 
     /// Unbiased (zero-voltage) mechanical resonant frequency `f_0 = sqrt(k_1 / m_eff) / (2 pi)`.
@@ -352,7 +352,12 @@ impl CmutCell {
         };
 
         let gap = g - w0;
-        let c0 = EPS_0 * a / gap;
+        let c0 = super::parallel_plate_capacitance(
+            VACUUM_PERMITTIVITY,
+            self.spec.area,
+            Length::from_base(gap),
+        )
+        .into_base();
         let eta = EPS_0 * a * v / (gap * gap);
         let k_mech = k1 + 3.0 * k3 * w0 * w0;
         let dk_es = eta * eta / c0; // == eps_0 A V^2 / (g - w0)^3

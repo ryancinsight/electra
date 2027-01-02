@@ -211,6 +211,23 @@ fn parsed_initial_conditions_reach_packed_output() {
 }
 
 #[test]
+fn packed_tank_starts_from_charge_and_flux_without_an_operating_point() {
+    let deck = parse_nonlinear("L1 a 0 1m IC=1m\nC1 a 0 1n IC=1\n.tran 20n 20u uic").unwrap();
+    let accuracy = TransientAccuracy::LINEAR;
+    let owned = deck.transient(Default::default(), accuracy).unwrap();
+    let packed = deck.transient_packed(Default::default(), accuracy).unwrap();
+    identical(&owned, &packed);
+    assert!(packed.samples.len() > 50);
+    assert_eq!(packed.samples.first().unwrap().time.into_base(), 0.);
+    // V(0) = 1 V, V'(0) = -I(0)/C = -1e6 V/s and 1/sqrt(LC) = 1e6 rad/s.
+    for row in packed.samples.iter() {
+        let phase = 1e6 * row.time.into_base();
+        let voltage = row.volts.get("a").unwrap().into_base();
+        assert!((voltage - (phase.cos() - phase.sin())).abs() < 2e-3);
+    }
+}
+
+#[test]
 fn matching_circuits_preserve_all_columns_and_solver_work() {
     for text in [
         include_str!("../../../examples/nonlinear/kpulse.cir"),

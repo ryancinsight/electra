@@ -12,7 +12,7 @@ repository.workspace = true
 [dependencies]
 aequitas.workspace = true
 horae-time.workspace = true
-electra-circuit = { path = "../electra-circuit", version = "0.20.0" }
+electra-circuit = { path = "../electra-circuit", version = "0.21.0" }
 
 [lints]
 workspace = true
