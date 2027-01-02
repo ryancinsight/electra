@@ -2,7 +2,9 @@
 //! a shared immutable [`ModalTable`], per-element modal states, and a pure-data
 //! [`AcousticLoadChannel`] for two-way acoustic coupling (e.g., `kwavers`).
 
-use super::modal::{ModalElement, ModalError, ModalNortonCompanion, ModalStepOutput, ModalTable};
+use super::modal::{
+    ModalElement, ModalError, ModalNortonCompanion, ModalStepOutput, ModalTable, Response,
+};
 use crate::Instant;
 use crate::analysis::tran::Transient;
 use aequitas::systems::si::quantities::{
@@ -475,7 +477,7 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
         let n = self.elements.min(accelerations.len()).min(out_loads.len());
         // Support standalone callers that invoke `evaluate_loads` directly without `commit_step`:
         // auto-commit the previous step's trial state only when time strictly advances past it.
-        if self.has_uncommitted_trial && t > self.trial_time + 1e-18 {
+        if self.has_uncommitted_trial && t > self.trial_time {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
             self.committed_time = self.trial_time;
@@ -543,7 +545,7 @@ impl AcousticLoadChannel for RadiationImpedanceChannel {
         out_forces.fill(Force::default());
         let n = self.elements.min(elements);
         let t = time.into_time().into_base();
-        if self.has_uncommitted_trial && t > self.trial_time + 1e-18 {
+        if self.has_uncommitted_trial && t > self.trial_time {
             self.vel_est.clone_from(&self.last_trial_vel);
             self.prev_accel.clone_from(&self.last_trial_accel);
             self.committed_time = self.trial_time;
@@ -728,8 +730,7 @@ pub struct ArrayStepWorkspace {
     trial_i_term: Vec<f64>,
     trial_g_eq: Vec<f64>,
     trial_i_hist: Vec<f64>,
-    scratch_dq: Vec<f64>,
-    scratch_dv: Vec<f64>,
+    responses: Vec<Response>,
     prev_res: Vec<f64>,
     cur_res: Vec<f64>,
 }
@@ -756,8 +757,7 @@ impl ArrayStepWorkspace {
             trial_i_term: vec![0.0; elements],
             trial_g_eq: vec![0.0; elements],
             trial_i_hist: vec![0.0; elements],
-            scratch_dq: vec![0.0; modes],
-            scratch_dv: vec![0.0; modes],
+            responses: vec![Response::default(); modes],
             prev_res: vec![0.0; total * 2],
             cur_res: vec![0.0; total * 2],
         }
@@ -1023,8 +1023,7 @@ impl ModalPiezoArray {
                     &mut ws.trial_q_dot[base..base + nm],
                     &mut ws.trial_q_ddot[base..base + nm],
                     &mut ws.trial_prev_forces[base..base + nm],
-                    &mut ws.scratch_dq,
-                    &mut ws.scratch_dv,
+                    &mut ws.responses,
                 ) {
                     Ok(vals) => vals,
                     Err(e) => {

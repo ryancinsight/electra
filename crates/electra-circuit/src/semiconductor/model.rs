@@ -158,6 +158,11 @@ impl DiodeModel {
 
     /// Current and conductance at a terminal voltage.
     pub(crate) fn evaluate(&self, v: f64) -> Option<[f64; 2]> {
+        // Opening a storage diode moves its series resistor into the network.
+        // The terminal voltage is then the junction voltage and dV/dVj is one.
+        if self.series == 0. {
+            return self.inner(v);
+        }
         // The last Newton evaluation often already has both quantities at
         // the accepted voltage. A rounded or clamped step may return a
         // different voltage, even by one ULP. Re-evaluate in that case.

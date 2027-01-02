@@ -383,8 +383,15 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
     // An inductor is no longer a voltage-defined branch, which moves the ones after it.
     let mut moved: Vec<Option<usize>> = Vec::new();
     let mut kept = 0;
+    let mut count = 0usize;
     for part in &circuit.parts {
-        if circuit.voltage_output(part) {
+        if matches!(
+            part.element,
+            Element::Capacitor { .. } | Element::Inductor { .. }
+        ) {
+            count += 1;
+        }
+        if !circuit.controlled.is_empty() && circuit.voltage_output(part) {
             if matches!(part.element, Element::Inductor { .. }) {
                 moved.push(None);
             } else {
@@ -402,7 +409,34 @@ fn store(circuit: &mut Circuit, rate: f64) -> Result<Vec<Store>, NonlinearError>
             })?;
         }
     }
-    let mut stores = Vec::new();
+    // Each linear store adds one conductance and one history source.
+    // Coupled groups also stamp one controlled source per off-diagonal.
+    let overflow = || MnaError::Backend("too many history sources");
+    let laws = groups
+        .iter()
+        .try_fold(0usize, |total, group| {
+            let n = group.parts.len();
+            total.checked_add(n.checked_mul(n.saturating_sub(1))?)
+        })
+        .ok_or_else(overflow)?;
+    let extra = count.checked_add(laws).ok_or_else(overflow)?;
+    circuit
+        .branches
+        .try_reserve_exact(count)
+        .map_err(|_| overflow())?;
+    circuit
+        .controlled
+        .try_reserve_exact(laws)
+        .map_err(|_| overflow())?;
+    circuit
+        .parts
+        .try_reserve_exact(extra)
+        .map_err(|_| overflow())?;
+    circuit
+        .part_names
+        .try_reserve_exact(extra)
+        .map_err(|_| overflow())?;
+    let mut stores = Vec::with_capacity(count);
     for at in 0..circuit.parts.len() {
         let part = &mut circuit.parts[at];
         let size = match part.element {
@@ -1241,8 +1275,18 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             self.accept();
         }
         self.second[0].copy_from_slice(&self.volts[0]);
-        for part in 0..self.second[1].len() {
-            self.second[1][part] = self.ampere(part);
+        for (out, (_, current)) in self.second[1]
+            .iter_mut()
+            .zip(&self.session.point.linear.probes.amperes)
+        {
+            *out = current.into_base();
+        }
+        for (k, store) in self.stores.iter().enumerate() {
+            if let Size::Inductor(l) = store.size
+                && let Some(out) = self.second[1].get_mut(store.part)
+            {
+                *out = store.through(k, l, |i| self.charge[0][i]);
+            }
         }
         self.stage(Formula::Euler, h.mul_add(3., t), h.recip(), true)?;
         let ratio = self.error(EULER);
@@ -1280,12 +1324,21 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         }
     }
 
-    /// Current of a part at the last accepted solution.
-    fn ampere(&self, part: usize) -> f64 {
-        let store = self.stores.binary_search_by_key(&part, |store| store.part);
-        match store.map(|k| (k, self.stores[k].size)) {
-            Ok((k, Size::Inductor(l))) => self.stores[k].through(k, l, |k| self.charge[0][k]),
-            _ => self.session.point.linear.probes.amperes[part].1.into_base(),
+    /// Both branch probes and stores follow deck order. Advance a single
+    /// cursor through the stores instead of searching for every reading.
+    fn currents(&self) -> impl FnMut(usize) -> f64 + '_ {
+        let mut k = 0;
+        move |part| {
+            while k < self.stores.len() && self.stores[k].part < part {
+                k += 1;
+            }
+            if let Some(store) = self.stores.get(k)
+                && store.part == part
+                && let Size::Inductor(l) = store.size
+            {
+                return store.through(k, l, |i| self.charge[0][i]);
+            }
+            self.session.point.linear.probes.amperes[part].1.into_base()
         }
     }
 
@@ -1305,8 +1358,11 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
         };
         let [volts, amperes] = &self.second;
         let volts = volts.iter().zip(&self.volts[0]).map(|(a, b)| line(*a, *b));
-        let parts = probes.parts.iter();
-        let amperes = parts.map(|&part| line(amperes[part], self.ampere(part)));
+        let mut current = self.currents();
+        let amperes = probes
+            .parts
+            .iter()
+            .map(|&part| line(amperes[part], current(part)));
         samples.record(probes, t, volts, amperes)
     }
 
@@ -1835,8 +1891,9 @@ pub(super) fn run_on(
             "a state does not hold the history of lines and measured networks".into(),
         ));
     }
-    let (run, volts, amperes) = match state {
-        None => start(net, spec, options, accuracy, None, None)?,
+    let mut end = [Vec::new(), Vec::new()];
+    let run = match state {
+        None => start(net, spec, options, accuracy, None, None, Some(&mut end))?,
         Some(state) => {
             let spec = checked(spec)?;
             let accuracy = accuracy.validate()?;
@@ -1869,9 +1926,11 @@ pub(super) fn run_on(
                 accuracy,
                 None,
                 None,
+                Some(&mut end),
             )?
         }
     };
+    let [volts, amperes] = end;
     let state = TranState {
         nodes: circuit.names.iter().map(Into::into).collect(),
         volts,
@@ -1890,10 +1949,6 @@ fn checked(spec: TranSpec) -> Result<Seconds, MnaError> {
     good.then_some(spec).ok_or(MnaError::InvalidOptions)
 }
 
-/// A run with the voltages of all nodes, those inside devices last, and the currents of the parts
-/// at its end.
-type Ended<S> = (TransientRun<S>, Vec<f64>, Vec<f64>);
-
 /// Integrate from the operating point with the sources at their values for time zero.
 pub(super) fn run<S: Record>(
     net: &NonlinearCircuit<'_>,
@@ -1901,7 +1956,7 @@ pub(super) fn run<S: Record>(
     options: NewtonOptions,
     accuracy: TransientAccuracy,
 ) -> Result<TransientRun<S>, NonlinearError> {
-    start(net, spec, options, accuracy, None, None).map(|(run, ..)| run)
+    start(net, spec, options, accuracy, None, None, None)
 }
 
 /// A run that reports only the signals.
@@ -1912,7 +1967,7 @@ pub(super) fn run_watching<S: Record>(
     accuracy: TransientAccuracy,
     signals: &[&TranSignal],
 ) -> Result<TransientRun<S>, NonlinearError> {
-    start(net, spec, options, accuracy, Some(signals), None).map(|(run, ..)| run)
+    start(net, spec, options, accuracy, Some(signals), None, None)
 }
 
 fn start<S: Record>(
@@ -1922,7 +1977,8 @@ fn start<S: Record>(
     accuracy: TransientAccuracy,
     signals: Option<&[&TranSignal]>,
     pilot: Option<Pilot<'_>>,
-) -> Result<Ended<S>, NonlinearError> {
+    end: Option<&mut [Vec<f64>; 2]>,
+) -> Result<TransientRun<S>, NonlinearError> {
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
     let circuit = &net.net.circuit;
@@ -1948,6 +2004,7 @@ fn start<S: Record>(
         accuracy_arr,
         signals,
         pilot,
+        end,
     )
 }
 
@@ -2735,8 +2792,8 @@ fn run_uncharged<S: Record>(
         accuracy,
         signals,
         pilot,
+        None,
     )
-    .map(|(run, ..)| run)
 }
 
 /// Place of a node with a voltage in `.ic`.
@@ -2782,7 +2839,7 @@ pub(super) fn run_with_ic<S: Record>(
     pilot: Option<Pilot<'_>>,
 ) -> Result<TransientRun<S>, NonlinearError> {
     if ic.is_empty() {
-        return start(net, spec, options, accuracy, signals, pilot).map(|(run, ..)| run);
+        return start(net, spec, options, accuracy, signals, pilot, None);
     }
     if ic.no_operating_point {
         return run_uncharged(net, spec, ic, options, accuracy, signals, pilot);
@@ -2898,8 +2955,8 @@ pub(super) fn run_with_ic<S: Record>(
         accuracy_arr,
         signals,
         pilot,
+        None,
     )
-    .map(|(run, ..)| run)
 }
 
 /// A number for each edge, which two edges share if a loop without repeated nodes leads through
@@ -3245,7 +3302,8 @@ fn run_from_open_state<S: Record>(
     accuracy: [f64; 3],
     signals: Option<&[&TranSignal]>,
     pilot: Option<Pilot<'_>>,
-) -> Result<Ended<S>, NonlinearError> {
+    end: Option<&mut [Vec<f64>; 2]>,
+) -> Result<TransientRun<S>, NonlinearError> {
     let defaults = Defaults {
         edge: spec.step,
         span: spec.stop,
@@ -3339,18 +3397,23 @@ fn run_from_open_state<S: Record>(
     } else {
         false
     };
-    let line = |second: f64, last: f64| {
-        if back { line_back(second, last) } else { last }
-    };
-    let volts: Vec<f64> = course.second[0]
-        .iter()
-        .zip(&course.volts[0])
-        .take(init_volts.len())
-        .map(|(&second, &last)| line(second, last))
-        .collect();
-    let mut amperes = vec![0.; init_amperes.len()];
-    for &part in &probes.parts {
-        amperes[part] = line(course.second[1][part], course.ampere(part));
+    // Only resumable runs need terminal values for the internal nodes.
+    if let Some([volts, amperes]) = end {
+        let line = |second: f64, last: f64| {
+            if back { line_back(second, last) } else { last }
+        };
+        volts.extend(
+            course.second[0]
+                .iter()
+                .zip(&course.volts[0])
+                .take(init_volts.len())
+                .map(|(&second, &last)| line(second, last)),
+        );
+        amperes.resize(init_amperes.len(), 0.);
+        let mut current = course.currents();
+        for &part in &probes.parts {
+            amperes[part] = line(course.second[1][part], current(part));
+        }
     }
     let samples = match samples {
         Some(rows) => rows,
@@ -3363,7 +3426,7 @@ fn run_from_open_state<S: Record>(
         residual_volts: course.worst.1,
         stats: course.stats,
     };
-    Ok((run, volts, amperes))
+    Ok(run)
 }
 
 #[cfg(test)]
