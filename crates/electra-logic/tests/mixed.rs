@@ -110,7 +110,10 @@ fn a_sine_clocks_a_counter() {
     }
     assert_eq!(run.logic.number(&bits), Some(13 % 8));
     assert!(run.logic.violations().is_empty());
-    assert_eq!(run.logic.now(), ns(13_900.));
+    assert_eq!(
+        run.logic.now(),
+        electra_logic::Instant::new(ns(13_900.)).unwrap()
+    );
     for (at, expected) in [(0, 2.), (1, 0.), (2, 2.)] {
         let found = last(&run, &format!("c{at}"));
         // The last change was over 80 time constants ago.

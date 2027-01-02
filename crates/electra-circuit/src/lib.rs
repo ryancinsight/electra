@@ -6,6 +6,7 @@ mod analysis;
 pub mod components;
 mod constraints;
 mod coupling;
+pub mod detectors;
 mod device;
 pub mod mems;
 mod names;
@@ -18,6 +19,7 @@ pub mod receiver;
 pub mod semiconductor;
 pub mod tolerance;
 pub mod transient;
+pub mod ultrasound;
 use aequitas::systems::si::dimensions;
 pub use aequitas::systems::si::quantities::{
     Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,

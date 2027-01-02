@@ -7,7 +7,7 @@ use crate::{
     pdn::{BankError, SeriesCapacitor, parallel_impedance, series_admittance},
 };
 use aequitas::systems::si::quantities::{
-    AngularFrequency, Area, DampingCoefficient, Mass, SpringStiffness, Velocity,
+    AngularFrequency, Area, DampingCoefficient, Length, Mass, SpringStiffness, Velocity,
 };
 use std::f64::consts::TAU;
 
@@ -299,7 +299,7 @@ impl MechanicalMode {
         if !(f.is_finite() && f > 0.0) {
             return Err(BankError::Frequency);
         }
-        let omega = TAU * f;
+        let omega = crate::angular::angular(frequency).into_base();
         if !omega.is_finite() {
             return Err(BankError::DynamicRange);
         }
@@ -321,7 +321,7 @@ pub struct ElectromechanicalFrequencyPoint<const MODES: usize = 1> {
     /// Modal velocities `v_m = (η_m V - F_load,m) / Z_mech,m(ω)`.
     pub modal_velocities: [Velocity<Complex64>; MODES],
     /// Modal displacements `q_m = v_m / (jω)`.
-    pub modal_displacements: [Complex64; MODES],
+    pub modal_displacements: [Length<Complex64>; MODES],
 }
 
 /// Multi-mode electromechanical Butterworth–Van Dyke transducer combining an electrical
@@ -408,7 +408,7 @@ impl<const MODES: usize> ElectromechanicalBvd<MODES> {
         if !(f.is_finite() && f > 0.0) {
             return Err(BankError::Frequency);
         }
-        let omega = TAU * f;
+        let omega = crate::angular::angular(frequency).into_base();
         if !omega.is_finite() {
             return Err(BankError::DynamicRange);
         }
@@ -422,7 +422,7 @@ impl<const MODES: usize> ElectromechanicalBvd<MODES> {
             return Err(BankError::DynamicRange);
         }
         let mut modal_velocities = [Velocity::from_base(Complex64::new(0.0, 0.0)); MODES];
-        let mut modal_displacements = [Complex64::new(0.0, 0.0); MODES];
+        let mut modal_displacements = [Length::from_base(Complex64::new(0.0, 0.0)); MODES];
         for i in 0..MODES {
             let mode = &self.mechanical[i];
             let f_load = external_forces[i].into_base();
@@ -444,7 +444,7 @@ impl<const MODES: usize> ElectromechanicalBvd<MODES> {
                 return Err(BankError::DynamicRange);
             }
             modal_velocities[i] = Velocity::from_base(vel);
-            modal_displacements[i] = disp;
+            modal_displacements[i] = Length::from_base(disp);
             i_total += vel * eta;
             if !(i_total.re.is_finite() && i_total.im.is_finite()) {
                 return Err(BankError::DynamicRange);
