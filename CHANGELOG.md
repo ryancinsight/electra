@@ -15,18 +15,36 @@
 
 ## AC 0.17.0 · Board 0.14.0 · Board Field 0.19.0 · Circuit 0.21.0 · Review 0.6.0
 
+- Circuit adds the ASM-HEMT model and LEVEL=101 cards (#583). The model uses the common instance scale once for both Z and M cards.
+- Circuit rejects modal steps whose endpoint rounds back to the current instant. Use a step large enough to advance the clock. A rejected step preserves the previous state and channel time (#612).
+
 - **Breaking.** Use Aequitas 0.14.6 for the electrical boundary. Supply acoustic impedance to stack loads, electrical impedance to terminations and typed pressure-to-voltage or voltage-to-pressure transfer values. Use SheetResistance for guard rings and Aequitas length and field units for board spacing. Upgrade Review with its providers to preserve Rust type identity.
 - **Breaking.** Construct detector quantities with Aequitas units. Use mu_tau_e and mu_tau_h for mobility-lifetime products. Recheck pulser settings against the typed slew, dwell and output current constraints.
 - The nonlinear parser borrows local winding names and reuses expanded passive cards. Ordered disjoint pairs bypass graph construction. Coupled groups still undergo passivity checks.
 - AC adds constrained adaptive matching, typed MEMS capacitance and dielectric power, and loaded piezo stack analysis. Passive matching rejects invalid measurements and retains representable extreme-scale solutions.
 - Circuit validates sampled drives and edge timing, checks finite-gain feedback feasibility, integrates receiver noise and reports detector energy width. See [adaptive ultrasound](docs/adaptive-ultrasound.md) for migration and qualification.
 
+## Board Field 0.18.1
+
+### Fixed
+
+- Board Field requires Board 0.13.2, the first release with the stackup module. Update both together if a lockfile still selects Board 0.13.1. The rise-time calculation retains the substrate contribution when effective permittivity rounds to one (#538).
+
 ## AC 0.16.0 · Board 0.13.2 · Board Field 0.18.0 · Circuit 0.20.0 · Review 0.5.0
+
+### Breaking
+
+- For `Photodiode`, replace `dark_current` with `surface_dark_current` and `bulk_dark_current`. Assign the previous value to surface current and zero to bulk to preserve the old unmultiplied dark term. Only the bulk term sees avalanche gain. Pass typed `Power` to `photocurrent` and handle `PhotodiodeError` from both `gain` and `photocurrent` (#584).
+- Add `edge_convection: None` to `MultilayerThermalSpec` literals for the previous lateral boundary. Allow type inference for the channel parameter of `ModalPiezoArray::step` and `run`, or specialize method references with the channel type.
+
 
 - **Breaking.** AC modal displacements are now `Length<Complex64>`. Read the complex metres with `into_base()`. Upgrade Board Field with AC to keep the same Rust material types.
 - **Breaking.** Board Field `ampacity_check` now uses the layer count of `Board<GridSpec>`. For other board scales choose `ampacity_check_with_layers` or `ampacity_check_uniform`. Review foil losses and internal trace widths after the Dowell and layer corrections.
 - **Breaking.** Use `Instant` for modal readouts, drive samples and load-channel timestamps, `Time` for durations and `ElectricalImpedance` for the Thévenin source resistance. Convert instants to offsets with `into_time()`.
 
+### Added and changed
+
+- AC includes matching networks and piezo stacks. Board adds typed stackups, IPC-2581 export, guard-ring checks and shaped clearances. The high-speed reference margin checks whole traces against adjacent layers, excluding same-layer pours. Circuit adds detector and ultrasound signal paths, JFET cards and frequency-domain port analyses.
 - Fixed and array piezo steps reuse the same impulse response for the electrical solve and final mechanical state. `FixedModalElement` keeps it on the stack. `ArrayStepWorkspace` reserves one reusable response per mode across all elements. Use `step_into` with `UnloadedChannel` or `RadiationImpedanceChannel` to avoid per-step allocations. Custom channels can override `evaluate_loads_contiguous` to bypass the compatibility copy (#565, #585).
 
 - **Breaking.** When constructing `ModalStepOutput` or `ElementAcceleration`, supply `modal_velocities` in mode order and their sum as `surface_velocity`, both in m/s. Use `..` in patterns that ignore the new fields. Prefer the velocities from `ModalElement::trial_step`. The radiation channel now uses those velocities directly and restores the committed time on rollback (#566, #581). Standalone channels commit on any strict advance. Impulse integrals preserve the response of strongly overdamped ramps and undamped near-period steps.

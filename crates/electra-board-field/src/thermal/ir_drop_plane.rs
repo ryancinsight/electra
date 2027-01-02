@@ -1,6 +1,6 @@
 //! Stackup-aware IR drop coupling copper zones (planes) with routed tracks and exact-annulus vias.
 //!
-//! The legacy [`super::ir_drop`] models tracks and vias only, assumes a fixed 0.2 mm dielectric
+//! The legacy [`super::ir_drop()`] models tracks and vias only, assumes a fixed 0.2 mm dielectric
 //! pitch per layer hop and approximates the via barrel area as `π d t_w`. This solver adds the
 //! board's copper zones as finite-volume sheet meshes, uses the real dielectric thickness between
 //! copper layers for via barrels, and uses the exact barrel annulus `π t_w (d + t_w)`.

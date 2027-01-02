@@ -1010,15 +1010,14 @@ impl ModalPiezoArray {
                 got: ws.modes,
             });
         }
+        let t_next = super::modal::next_instant(self.elements[0].state().time, dt_s)?;
+        let t_next_s = t_next.into_time().into_base();
         if self.drives_dirty {
             for drive in &self.drives {
                 drive.validate_record()?;
             }
             self.drives_dirty = false;
         }
-        let t_next_s = self.elements[0].state().time + dt_s;
-        let t_next = Instant::new(Time::from_base(t_next_s))
-            .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?;
 
         // Query per-element, per-mode diagonal added fluid mass (monomorphized when C is concrete).
         for i in 0..n {

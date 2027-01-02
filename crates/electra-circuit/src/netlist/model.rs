@@ -770,7 +770,6 @@ impl Card {
         let length = inst.find(&["l"])?.unwrap_or(get(&["l"], defaults.length)?);
         let width = inst.find(&["w"])?.unwrap_or(get(&["w"], defaults.width)?);
         let nf = inst.find(&["nf"])?.unwrap_or(get(&["nf"], defaults.nf)?);
-        let mult_inst = inst.find(&["m"])?.unwrap_or(1.0);
         inst.finish()?;
 
         let parse_u8 = |name: &str, raw: f64, max_v: u8| -> Result<u8, String> {
@@ -794,7 +793,8 @@ impl Card {
             length,
             width,
             nf,
-            multiplier: instance.scale * mult_inst,
+            // The common instance parser has already applied M to the area.
+            multiplier: instance.scale,
             tbar: get(&["tbar"], defaults.tbar)?,
             epsilon: get(&["epsilon"], defaults.epsilon)?,
             voff: get(&["voff"], defaults.voff)?,

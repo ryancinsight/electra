@@ -17,7 +17,7 @@ jobs:
       - name: Build and test the board engines
         run: |
           rustup toolchain install 1.97.0 --profile minimal
-          cargo +1.97.0 nextest run --locked -p electra-board -p electra-schematic
+          cargo +1.97.0 nextest run --locked -p electra-board -p electra-board-field -p electra-schematic
           cargo +1.97.0 build --locked -p electra-board -p electra-schematic --bins --example drc_replay
       - name: Run native and KiCad checks on the same board
         run: |

@@ -26,10 +26,15 @@ use std::f64::consts::PI;
 /// in substrate `er` (Hammerstad).
 #[must_use]
 pub fn microstrip_effective_er(w: Length, h: Length, er: Dimensionless) -> Dimensionless {
+    Dimensionless::from_base(1. + (er.into_base() - 1.) * substrate_fraction(w, h))
+}
+
+// The Hammerstad model is affine in substrate permittivity. Its slope is
+// (ε_eff−1)/(ε_r−1). Evaluating the slope directly avoids 0/δ when ε_eff
+// rounds to one for a representable ε_r > 1.
+fn substrate_fraction(w: Length, h: Length) -> f64 {
     let wh = (w.into_base() / h.into_base()).max(1e-6);
-    let e = er.into_base();
-    let eeff = 0.5 * (e + 1.) + 0.5 * (e - 1.) / (1. + 12. / wh).sqrt();
-    Dimensionless::from_base(eeff)
+    0.5 * (1. + (1. + 12. / wh).sqrt().recip())
 }
 
 /// Characteristic impedance of a single-ended microstrip (Hammerstad).
@@ -228,8 +233,7 @@ pub fn risetime_degradation(
     // α_d = (π f / c) · (ε_r / (ε_r - 1)) · ((ε_eff - 1) / √ε_eff) · tan δ, with α_d = 0 for ε_r <= 1.
     let er_val = er.into_base();
     let alpha_d = if er_val > 1. {
-        PI * f_hz * (er_val / (er_val - 1.)) * ((eeff - 1.) / eeff.sqrt()) * tan_delta.into_base()
-            / c
+        PI * f_hz * (er_val / eeff.sqrt()) * substrate_fraction(w, h) * tan_delta.into_base() / c
     } else {
         0.
     };

@@ -6,15 +6,17 @@ The independent merge of #562 reserves its original version numbers. Publish AC 
 
 ## January 2027 · transient output and Board fixes (#538)
 
-| Package | Indexed → candidate | Compatibility |
+The [five archive receipts](https://github.com/ryancinsight/electra/issues/538#issuecomment-8299839778) cover the sources at 6db57818. Rebuild just those packages to compare compressed archives. Repackaging Network or Schematic locally also changes their checksums in dependent lockfiles.
+
+| Package | Previous → released | Compatibility |
 | --- | --- | --- |
 | AC | 0.15.0 → 0.16.0 | Public modal displacements carry complex length instead of a raw complex number. |
-| Board Field | 0.17.0 → 0.18.0 | Layer-aware ampacity changes the board argument. Shared material types follow AC 0.16. |
-| Circuit | 0.19.0 → 0.20.0 | The Transient struct becomes an alias of TransientRun with owned samples. Readings replaces tuple vectors and exhaustive StudyError matches need another arm. Modal output and element acceleration literals require the per-mode and summed velocity fields. Packed output, controller support, the additive BSIM-CMG model and nonlinear analyses share the same version. |
-| Board | 0.13.1 → 0.13.2 | Antenna audit and KiCad net numbering corrections preserve signatures. |
+| Board Field | 0.17.0 → 0.18.0 | Layer-aware ampacity changes the board argument. Shared material types follow AC 0.16. Thermal specifications add edge convection. |
+| Circuit | 0.19.0 → 0.20.0 | The Transient struct becomes an alias of TransientRun with owned samples. Readings replaces tuple vectors and exhaustive StudyError matches need another arm. Modal output and element acceleration literals require the per-mode and summed velocity fields. Photodiodes separate surface and bulk currents and return checked results. Packed output, controller support, the additive BSIM-CMG model and nonlinear analyses share the same version. |
+| Board | 0.13.1 → 0.13.2 | Compatible fixes plus new stackup, IPC-2581, guard-ring and shaped clearance APIs. These additions exceeded the planned patch scope. The published version is immutable. |
 | Review | 0.4.0 → 0.5.0 | Public arguments include NonlinearCircuit and switching types. The new dependency must agree with callers on their Rust type identity. |
 
-See the [migration notes](../CHANGELOG.md). Logic and the standalone integrations follow the new path versions. Board Field accepts the Board patch. Network and Schematic retain their indexed versions. Circuit and Review share the new AC and Board Field types.
+See the [migration notes](../CHANGELOG.md). Logic and the standalone integrations follow the new path versions. Board Field 0.18.1 raises the Board floor to 0.13.2 for stackup imports. The Board Field patch satisfies Review 0.5.0. The clock correction (#612) follows the public ASM-HEMT addition (#583) into the next Circuit minor release. Keep Circuit out of the patch upload. Network and Schematic retain their indexed versions. Circuit and Review share the new AC and Board Field types.
 
 The unreleased Verilog-A adapter now depends on both Circuit and VA. Import it from the private workspace crate `electra-va-circuit` instead of Circuit's semiconductor module. This keeps the normal registry dependency graph resolvable without a first upload of VA. The compiler's own release and defect gates (#433 and #524–526) remain separate. The three-platform qualification runs the same adapter parity tests.
 

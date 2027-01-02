@@ -209,7 +209,7 @@ jobs:
           cargo test --locked --release -p electra-ac --test matching --test manufacturing --test mems_dielectric --test bvd_modes --test piezo_stack --test piezo_burst
           cargo test --locked --release -p electra-circuit --test jfet_cards --test detectors_readout --test ultrasound_tx_rx --test ultrasound_receiver --test matching_circuit --test piezo_stack_transient
           python3 scripts/qualify-frontend.py | tee "$RUNNER_TEMP/packed/frontend.log"
-          cargo test --release --locked -p electra-circuit --lib --test bsimcmg --test bsimcmg_contract --test piezo_modal_array --test radiation_response --test packed_transient \
+          cargo test --release --locked -p electra-circuit --lib --test asmhemt --test bsimcmg --test bsimcmg_contract --test piezo_modal_array --test radiation_response --test modal_clock --test packed_transient \
             --test transmission_line --test sensed_loops \
             --test continuation_hysteresis --test coupled_inductors --test bughunt_round11 \
             --test study_causes --test k_ngspice --test tran_exact --test tran_measure \

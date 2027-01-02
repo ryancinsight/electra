@@ -65,6 +65,7 @@ OPTIONAL_CHECK_PATTERNS: dict[str, tuple[str, ...]] = {
         "Cargo.lock",
     ),
     "board-replay": (
+        "crates/electra-board-field/**",
         "crates/electra-board/**",
         "crates/electra-schematic/**",
         "integrations/kicad-board/**",
