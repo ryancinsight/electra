@@ -304,7 +304,7 @@ impl AsmHemt {
         charge_out: Option<&mut DynCompactCharge>,
         noise_out: Option<&mut NoiseEval>,
     ) -> Option<()> {
-        if volts.len() != self.total {
+        if volts.len() != self.total || !volts.iter().all(|v| v.is_finite()) {
             return None;
         }
         let m = self.total;
@@ -417,7 +417,8 @@ impl AsmHemt {
         // `D_vsat(0) == 1`, `D'_vsat(0) == 0`, preserving Gummel symmetry & Nyquist noise).
         let vsat_temp = t_ratio.add_const(-1.0).scale(self.spec.at).add_const(1.0);
         let vsat_t = vsat_temp
-            .smooth_pos(0.05)
+            .add_const(-0.1)
+            .smooth_pos(1.0e-3)
             .add_const(0.1)
             .scale(self.spec.vsat);
         let esat_l = (vsat_t.scale(2.0 * self.spec.length)) / mu_eff;
@@ -450,7 +451,8 @@ impl AsmHemt {
             } else {
                 0.0
             };
-            let r_d0 = (self.spec.rdc / self.spec.multiplier + r_2deg_d).max(1e-6);
+            let r_d0 =
+                (self.spec.rdc / self.spec.multiplier + r_2deg_d).max(1e-12 / self.spec.multiplier);
             let r_d_tot = rt_acc.scale(r_d0) + dr_d_tr.scale(1.0 / self.spec.multiplier);
             let i_sat_d = if self.spec.ns0accd > 0.0 {
                 self.w_tot * Q_E * self.spec.ns0accd * self.spec.vsataccs
@@ -468,7 +470,8 @@ impl AsmHemt {
             } else {
                 0.0
             };
-            let r_s0 = (self.spec.rsc / self.spec.multiplier + r_2deg_s).max(1e-6);
+            let r_s0 =
+                (self.spec.rsc / self.spec.multiplier + r_2deg_s).max(1e-12 / self.spec.multiplier);
             let r_s_tot = rt_acc.scale(r_s0);
             let i_sat_s = if self.spec.ns0accs > 0.0 {
                 self.w_tot * Q_E * self.spec.ns0accs * self.spec.vsataccs
@@ -484,7 +487,11 @@ impl AsmHemt {
         let (i_rg, g_rg) = if self.idx_gi != 1 {
             let r_g0 = self.spec.rg / self.spec.multiplier;
             let tcr_factor = t_k.add_const(-self.t_nom).scale(1.0e-3).add_const(1.0);
-            let r_g_t = tcr_factor.smooth_pos(0.05).add_const(0.2).scale(r_g0);
+            let r_g_t = tcr_factor
+                .add_const(-0.2)
+                .smooth_pos(1.0e-4)
+                .add_const(0.2)
+                .scale(r_g0);
             ((v_g - v_gi) / r_g_t, r_g_t.v.recip())
         } else {
             (Dual10::constant(0.0), 0.0)
@@ -634,6 +641,9 @@ impl AsmHemt {
                 if self.spec.igmod == 1 {
                     p_diss = p_diss + i_gs_leak * (v_gi - v_si) + i_gd_leak * (v_gi - v_di);
                 }
+                if self.idx_b.is_some() && self.spec.gsub > 0.0 {
+                    p_diss = p_diss + i_bs_sub * (v_b - v_si) + i_bd_sub * (v_b - v_di);
+                }
                 let i_th = dt_k.scale(1.0 / r_th) - p_diss;
                 stamp_branch(dt_idx, gnd_idx, i_th);
             } else if self.spec.external_terminals == 5
@@ -681,8 +691,10 @@ impl AsmHemt {
             let q_d_tot = q_d_ch - q_ov_gd + q_ov_ds;
             let q_s_tot = q_s_ch - q_ov_gs - q_ov_ds;
 
-            let mut q_term = vec![0.0_f64; m];
-            let mut dq_term = vec![0.0_f64; m * m];
+            // Up to 5 external terminals + 3 internal leads + 2 traps + 1 ground reference <= 11.
+            const MAX_NODES: usize = 11;
+            let mut q_term = [0.0_f64; MAX_NODES];
+            let mut dq_term = [0.0_f64; MAX_NODES * MAX_NODES];
 
             let mut add_charge = |node: usize, q_dual: Dual10, scale: f64| {
                 q_term[node] += scale * q_dual.v;
@@ -723,13 +735,21 @@ impl AsmHemt {
             //   At V_ds = 0: |Q_inv| = C_g * W_tot * L * V_tn * xi_m, so
             //   4 * k_B * T_dev * (mu_eff / L^2) * |Q_inv| == 4 * k_B * T_dev * g_ds(0)
             //   to machine precision (< 1e-14), and cleanly equals 0.0 (non-NaN) at V_g = -40 V!
-            let t_dev = t_k.v.max(1.0);
+            let t_dev = t_k.v;
             let q_inv_abs = (q_scale.v * q_inv_norm.v).abs();
             let g_noise =
                 (mu_eff.v * g_clm.v / (self.spec.length * self.spec.length * d_vsat.v)) * q_inv_abs;
             ns.t_dev = t_dev;
             ns.id_abs = ids_int.v.abs();
-            ns.white_ch_psd = (4.0 * K_B * t_dev * g_noise).max(0.0);
+            ns.white_ch_psd = 4.0 * K_B * t_dev * g_noise;
+            if !(ns.t_dev.is_finite()
+                && ns.t_dev > 0.0
+                && ns.id_abs.is_finite()
+                && ns.white_ch_psd.is_finite()
+                && ns.white_ch_psd >= 0.0)
+            {
+                return None;
+            }
             ns.g_rd_acc = g_rd_acc;
             ns.g_rs_acc = g_rs_acc;
             ns.g_rg = g_rg;
@@ -741,9 +761,16 @@ impl AsmHemt {
     }
 
     /// Build ASM-HEMT noise contributors at `volts` and ambient `temperature` (C7).
-    pub(super) fn eval_noise(&self, volts: &[f64], ambient_temp_k: f64) -> Vec<PluginNoiseSource> {
+    pub(super) fn eval_noise(
+        &self,
+        volts: &[f64],
+        ambient_temp_k: f64,
+    ) -> Option<Vec<PluginNoiseSource>> {
+        if !ambient_temp_k.is_finite() || ambient_temp_k <= 0.0 {
+            return None;
+        }
         let mut snap = NoiseEval {
-            t_dev: ambient_temp_k.max(1.0),
+            t_dev: ambient_temp_k,
             id_abs: 0.0,
             white_ch_psd: 0.0,
             g_rd_acc: 0.0,
@@ -752,18 +779,7 @@ impl AsmHemt {
             ig_s_abs: 0.0,
             ig_d_abs: 0.0,
         };
-        if self
-            .eval_core(
-                volts,
-                Some(ambient_temp_k.max(1.0)),
-                None,
-                None,
-                Some(&mut snap),
-            )
-            .is_none()
-        {
-            return Vec::new();
-        }
+        self.eval_core(volts, Some(ambient_temp_k), None, None, Some(&mut snap))?;
 
         let mult = self.spec.multiplier;
         // C7: M-scaled flicker noise `M * KF * (|I_ds|/M)^AF / (C_g * (W_tot/M) * L)`.
@@ -775,6 +791,9 @@ impl AsmHemt {
         } else {
             0.0
         };
+        if !flicker_psd_1hz.is_finite() || flicker_psd_1hz < 0.0 {
+            return None;
+        }
 
         let mut out = vec![PluginNoiseSource {
             label: "ch_th",
@@ -786,50 +805,45 @@ impl AsmHemt {
         }];
 
         let four_kt = 4.0 * K_B * snap.t_dev;
-        if self.has_drain_access && snap.g_rd_acc > 0.0 {
-            out.push(PluginNoiseSource::white(
+        for (active, label, terminals, g) in [
+            (
+                self.has_drain_access,
                 "rd_th",
                 [0, self.idx_di],
-                four_kt * snap.g_rd_acc,
-                0.0,
-            ));
-        }
-        if self.has_source_access && snap.g_rs_acc > 0.0 {
-            out.push(PluginNoiseSource::white(
+                snap.g_rd_acc,
+            ),
+            (
+                self.has_source_access,
                 "rs_th",
                 [self.idx_si, 2],
-                four_kt * snap.g_rs_acc,
-                0.0,
-            ));
-        }
-        if self.idx_gi != 1 && snap.g_rg > 0.0 {
-            out.push(PluginNoiseSource::white(
-                "rg_th",
-                [1, self.idx_gi],
-                four_kt * snap.g_rg,
-                0.0,
-            ));
+                snap.g_rs_acc,
+            ),
+            (self.idx_gi != 1, "rg_th", [1, self.idx_gi], snap.g_rg),
+        ] {
+            if active && g > 0.0 {
+                let psd = four_kt * g;
+                if !psd.is_finite() || psd < 0.0 {
+                    return None;
+                }
+                out.push(PluginNoiseSource::white(label, terminals, psd, 0.0));
+            }
         }
         if self.spec.igmod == 1 {
             let two_q = 2.0 * Q_E;
-            if snap.ig_s_abs > 0.0 {
-                out.push(PluginNoiseSource::white(
-                    "igs_shot",
-                    [self.idx_gi, self.idx_si],
-                    two_q * snap.ig_s_abs,
-                    0.0,
-                ));
-            }
-            if snap.ig_d_abs > 0.0 {
-                out.push(PluginNoiseSource::white(
-                    "igd_shot",
-                    [self.idx_gi, self.idx_di],
-                    two_q * snap.ig_d_abs,
-                    0.0,
-                ));
+            for (label, terminals, ig_abs) in [
+                ("igs_shot", [self.idx_gi, self.idx_si], snap.ig_s_abs),
+                ("igd_shot", [self.idx_gi, self.idx_di], snap.ig_d_abs),
+            ] {
+                if ig_abs > 0.0 {
+                    let psd = two_q * ig_abs;
+                    if !psd.is_finite() || psd < 0.0 {
+                        return None;
+                    }
+                    out.push(PluginNoiseSource::white(label, terminals, psd, 0.0));
+                }
             }
         }
 
-        out
+        Some(out)
     }
 }

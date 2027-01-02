@@ -137,12 +137,16 @@ impl BsimCmg {
 
         // Velocity saturation (strictly even in V_ds, D_vsat(0) = 1, D'_vsat(0) = 0).
         let vsat_temp_factor = t_ratio.add_const(-1.0).scale(self.spec.at).add_const(1.0);
-        let vsat_pos = vsat_temp_factor.smooth_pos(0.05).add_const(0.1);
+        let vsat_pos = vsat_temp_factor
+            .add_const(-0.1)
+            .smooth_pos(1.0e-3)
+            .add_const(0.1);
         let vsat_t = vsat_pos.scale(self.spec.vsat);
         let ptwg_mod = if self.spec.ptwg != 0.0 {
             let v_ov_est = (vt * qm).scale(2.0);
             (v_ov_est.scale(self.spec.ptwg).add_const(1.0))
-                .smooth_pos(0.05)
+                .add_const(-0.1)
+                .smooth_pos(1.0e-3)
                 .add_const(0.1)
         } else {
             Dual5::constant(1.0)

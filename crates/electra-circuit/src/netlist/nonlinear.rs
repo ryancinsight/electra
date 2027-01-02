@@ -1277,7 +1277,11 @@ impl Parts {
                 if words
                     .get(3)
                     .and_then(|word| scope.model(word))
-                    .is_some_and(|m| matches!(self.models[m].kind, Kind::Vdmos(_) | Kind::Hemt))
+                    .is_some_and(|m| {
+                        matches!(self.models[m].kind, Kind::Vdmos(_) | Kind::Hemt)
+                            && Arguments::read(&words[4..], self.models[m].kind, &scope.params)
+                                .is_ok()
+                    })
                 {
                     3
                 } else {
@@ -1430,8 +1434,9 @@ impl Parts {
                     let known_hemt = |idx: usize| {
                         known(idx).filter(|m| matches!(self.models[*m].kind, Kind::Hemt))
                     };
+                    // Prefer the fewest pins with valid arguments so `Z d g s mod OFF` is not
+                    // hijacked by an unrelated `.model off asmhemt(...)`.
                     (0..=2)
-                        .rev()
                         .find(|&idx| {
                             known_hemt(idx).is_some_and(|m| {
                                 Arguments::read(
