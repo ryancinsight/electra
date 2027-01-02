@@ -57,7 +57,7 @@ pub(crate) struct Loose<'a> {
     pub inside: &'a Pairs<'a>,
 }
 
-/// Sets of nodes that only loose parts connect to the rest of a circuit.
+/// Sets of several nodes that only loose parts connect to the rest of a circuit.
 #[derive(Default)]
 pub(crate) struct Islands {
     /// Number of the island of each node, from one, or zero. Empty without islands.
@@ -89,6 +89,8 @@ impl Islands {
         (loose.inside)(&mut |[a, b]| {
             groups.join(a, b);
         });
+        // Mark of a group of several nodes before it has a number.
+        const SEVERAL: u32 = u32::MAX;
         let count = c.names.len();
         let ground = groups.of(0);
         let mut islands = Self::default();
@@ -101,15 +103,23 @@ impl Islands {
             for group in [a, b] {
                 if islands.of.is_empty() {
                     islands.of = vec![0; count];
+                    for node in 0..count {
+                        let root = groups.of(node);
+                        if root != node {
+                            islands.of[root] = SEVERAL;
+                        }
+                    }
                 }
-                if group != ground && islands.of[group] == 0 {
+                // The equation of a single node is its own sum.
+                if group != ground && islands.of[group] == SEVERAL {
                     islands.nodes.push(group);
                     islands.of[group] = islands.nodes.len() as u32;
                 }
             }
         }
         for node in 0..islands.of.len() {
-            islands.of[node] = islands.of[groups.of(node)];
+            let island = islands.of[groups.of(node)];
+            islands.of[node] = if island == SEVERAL { 0 } else { island };
         }
         islands
     }

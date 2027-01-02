@@ -69,7 +69,7 @@ const LEAST: f64 = 1e-9;
 /// Conductance over the largest one of the linear parts, below which a tie is loose. It may be lost
 /// beside the capacitance of a device in the shortest steps, which is far above that one. A sum without
 /// need has the same solution.
-const WEAK: f64 = 1e-6;
+const WEAK: f64 = 1e-8;
 
 impl Default for TransientAccuracy {
     /// 1e-4, 1 µV and 1 nA.
