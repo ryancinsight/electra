@@ -46,15 +46,15 @@ impl Groups {
     }
 }
 
-/// Takes a pair of nodes.
-type Join<'a> = dyn FnMut([usize; 2]) + 'a;
+/// Gives pairs of nodes to what it is called with.
+type Pairs<'a> = dyn Fn(&mut dyn FnMut([usize; 2])) + 'a;
 
 /// What islands are to be found by.
 pub(crate) struct Loose<'a> {
     /// Whether a branch is one that leaves them.
     pub branch: &'a dyn Fn(usize) -> bool,
     /// Gives the pairs of nodes that devices hold together, by a path or a charge.
-    pub inside: &'a dyn Fn(&mut Join<'_>),
+    pub inside: &'a Pairs<'a>,
 }
 
 /// Sets of nodes that only loose parts connect to the rest of a circuit.
