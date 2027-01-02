@@ -15,6 +15,7 @@
 
 ## AC 0.17.0 · Board 0.14.0 · Board Field 0.19.0 · Circuit 0.21.0 · Review 0.6.0
 
+- `parse_nonlinear` reads `IC=` of capacitors and inductors and `uic` of `.tran` and the command `tran` (#491). Such a run starts from these charges and currents, or the voltages of `.ic`, and from zero for all others, lines and the charges of devices among them. Values that contradict each other or a source share their charge or flux. `IC=` without `uic` is an error of the transient. In Rust, `InitialConditions` has `without_operating_point` and `with_capacitor_voltage`, and two more public fields.
 - Circuit adds the ASM-HEMT model and LEVEL=101 cards (#583). The model uses the common instance scale once for both Z and M cards.
 - Circuit rejects modal steps whose endpoint rounds back to the current instant. Use a step large enough to advance the clock. A rejected step preserves the previous state and channel time (#612).
 

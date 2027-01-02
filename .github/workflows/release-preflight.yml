@@ -1,4 +1,4 @@
-name: Repeat packed solver measurements on macOS
+name: Compare Newton snapshots on macOS
 on:
   push:
     branches: [ci/electra-538-preflight]
@@ -11,11 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 935f5893c6fff7a9efc8cfe2ada24f0db3ef3c7d
+          ref: d1d9f3adc9709692b8fe29735445dec40bf13621
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 96313ddf8a5c605616e94f08bb21a8495f27e76c
+          ref: 794757b0b2edf73a899d20ab272e34fee11d9fd8
           path: prior
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
