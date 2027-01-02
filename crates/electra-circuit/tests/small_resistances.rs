@@ -1,6 +1,6 @@
 //! Resistances far below the impedance of the circuit around them.
-use electra_circuit::nonlinear::TransientAccuracy;
-use electra_circuit::{Transient, parse};
+use electra_circuit::nonlinear::{NewtonOptions, ShootingSpec, TransientAccuracy};
+use electra_circuit::{Time, Transient, parse, parse_nonlinear};
 use std::fmt::Write;
 
 /// Ladder of inductors and capacitors, as of a line, with a resistance in each section.
@@ -155,4 +155,204 @@ fn a_diode_between_inductors_keeps_its_iterations() {
     let run = deck.transient(Default::default(), TransientAccuracy::LINEAR);
     let count = run.unwrap().stats.newton_iterations;
     assert!(count < 25_000, "{count}");
+}
+
+/// A diode that is on holds a charge, whose conductance in a very short step hides that of the
+/// inductors on both sides. The values are those of ngspice with steps of 5 ps.
+#[test]
+fn a_diode_between_inductors_has_a_short_run() {
+    const NGSPICE: [(usize, f64); 7] = [
+        (12, 1.086946),
+        (30, 5.625016),
+        (48, 4.528736),
+        (60, 0.945015),
+        (100, 0.162581),
+        (130, 5.632963),
+        (160, 0.942977),
+    ];
+    let cases = [
+        ("50n", "10n", &NGSPICE[..]),
+        ("200n", "10n", &[]),
+        // Each short step after the corner at 47 ns has a solution, but one of rounding.
+        ("10n", "1f", &[]),
+    ];
+    for (before, behind, known) in cases {
+        let deck = format!(
+            "* d\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\n\
+             V1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\nL1 1 3 {before}\nD1 3 4 D1\n\
+             L2 4 5 {behind}\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        let run = deck.transient(NewtonOptions::default(), TransientAccuracy::LINEAR);
+        let run = run.unwrap();
+        assert!(run.stats.accepted < 20_000, "{:?}", run.stats);
+        for (at, volts) in known {
+            let found = run.samples[*at].volts.get("5").unwrap().into_base();
+            assert!((found - volts).abs() < 3e-4, "{at}: {found} {volts}");
+        }
+    }
+}
+
+/// A tie that is lost beside the conductance of the resistance does not hold its nodes.
+#[test]
+fn a_weak_tie_holds_no_tiny_resistance() {
+    for tie in ["Rt 3 0 1meg", "Rt 3 t 1meg\nCt t 0 1f"] {
+        let runs = ["1p", "1u"].map(|ohms| {
+            let deck = format!(
+                "* t\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\nL1 1 3 50n\nRs 3 4 {ohms}\n{tie}\n\
+                 L2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end\n"
+            );
+            let deck = parse_nonlinear(&deck).unwrap();
+            let run = deck.transient(NewtonOptions::default(), TransientAccuracy::LINEAR);
+            run.unwrap()
+        });
+        for (tiny, small) in runs[0].samples.iter().zip(&runs[1].samples) {
+            let [a, b] = [tiny, small].map(|s| s.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 2e-4, "{a} {b}");
+        }
+    }
+}
+
+/// Rings after a ramp of 10 ps. Their first steps have a large error that is not rounding, so no
+/// longer step may go past them to the 5 V at which they end.
+#[test]
+fn a_ring_after_a_corner_is_not_passed_over() {
+    let ring = |parts: [&str; 3], accuracy| {
+        let [ohms, henries, farads] = parts;
+        let deck = format!(
+            "* ring\nV1 1 0 PWL(0 0 1.999m 0 1.99900001m 5 10 5)\nR1 1 2 {ohms}\n\
+             L1 2 3 {henries}\nC1 3 0 {farads}\n.tran 1m 3m\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        let run = deck.transient(NewtonOptions::default(), accuracy).unwrap();
+        run.samples[2].volts.get("3").unwrap().into_base()
+    };
+    // Periods of 4.4 ns and 0.2 ns.
+    let slow = ring(["0.1", "100n", "5p"], TransientAccuracy::LINEAR);
+    assert!((slow - 2.323).abs() < 0.1, "{slow}");
+    for parts in [["0.1", "100n", "5p"], ["1m", "1n", "1p"]] {
+        let volts = ring(parts, TransientAccuracy::default());
+        assert!((volts - 5.).abs() > 0.5, "{parts:?}: {volts}");
+    }
+}
+
+/// The same at the finest accuracy, where the steps after a corner are shortest.
+#[test]
+fn islands_of_inductors_keep_the_finest_accuracy() {
+    let parts = [
+        "D1 3 4 D1",
+        "Rs 3 4 1p\nRt 3 0 1meg",
+        // Two islands with a shared inductor between them.
+        "D1 3 m D1\nLm m n 1n\nR2 n 4 1u",
+    ];
+    for middle in parts {
+        let deck = format!(
+            "* i\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\n\
+             L1 1 3 50n\n{middle}\nL2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 110n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        let [fine, finest] = [TransientAccuracy::LINEAR, TransientAccuracy::FINEST]
+            .map(|accuracy| deck.transient(NewtonOptions::default(), accuracy).unwrap());
+        for (a, b) in fine.samples.iter().zip(&finest.samples) {
+            let [a, b] = [a, b].map(|sample| sample.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 1e-4, "{middle}: {a} {b}");
+        }
+    }
+}
+
+/// The state at the end of 20 periods, by which the run has settled, is that of shooting.
+#[test]
+fn a_periodic_state_has_islands_too() {
+    let deck = "* p\n.model D1 D(IS=1e-9 RS=10m CJO=50p TT=5n)\nV1 1 0 SIN(0 5 1meg)\n\
+                L1 1 3 1u\nD1 3 4 D1\nL2 4 5 1u\nR1 5 0 10\nC1 5 0 10n\n.tran 10n 20u\n.end\n";
+    let deck = parse_nonlinear(deck).unwrap();
+    let options = NewtonOptions::default();
+    let run = deck.transient(options, TransientAccuracy::LINEAR).unwrap();
+    let spec = ShootingSpec {
+        samples_per_period: 100,
+        ..ShootingSpec::new(Time::from_base(1e-6))
+    };
+    let found = deck
+        .shooting_pss(&spec, options, TransientAccuracy::LINEAR)
+        .unwrap();
+    for (a, b) in run.samples[1900..].iter().zip(&found.waveform.samples) {
+        let [a, b] = [a, b].map(|sample| sample.volts.get("5").unwrap().into_base());
+        assert!((a - b).abs() < 1e-3, "{a} {b}");
+    }
+}
+
+/// Only an inductor leads to the gate, whose charge flows out through the channel side.
+#[test]
+fn a_gate_behind_an_inductor_takes_its_charge() {
+    let model = "VDMOS(VTO=2 KP=5 RD=10m RS=5m CGS=1n CGDMAX=1n CGDMIN=100p CJO=300p IS=1e-12)";
+    let run = |inductor: &str, accuracy| {
+        let deck = format!(
+            "* g\n.model M1 {model}\nV1 in 0 PULSE(0 5 5n 2n 2n 40n 100n)\nR1 in a 10\n\
+             {inductor}\nM1 d g 0 M1\nRD dd d 10\nVD dd 0 10\n.tran 1n 60n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        deck.transient(NewtonOptions::default(), accuracy).unwrap()
+    };
+    let fine = TransientAccuracy::LINEAR;
+    // A large resistance beside the inductor ties the gate to the rest without an island.
+    let (island, tied) = (run("L1 a g 20n", fine), run("L1 a g 20n\nRt a g 1g", fine));
+    for (a, b) in island.samples.iter().zip(&tied.samples) {
+        for node in ["g", "d"] {
+            let [a, b] = [a, b].map(|sample| sample.volts.get(node).unwrap().into_base());
+            assert!((a - b).abs() < 1e-3, "{node}: {a} {b}");
+        }
+    }
+    assert!(
+        run("L1 a g 20n", TransientAccuracy::default())
+            .stats
+            .accepted
+            < 1000
+    );
+}
+
+/// A behavioral current leaves the island of the diode, as one of a source does.
+#[test]
+fn a_behavioral_current_leaves_an_island() {
+    let run = |source: &str, accuracy| {
+        let deck = format!(
+            "* b\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\n\
+             L1 1 3 50n\nD1 3 4 D1\nL2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n{source}\n.tran 1n 110n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        deck.transient(NewtonOptions::default(), accuracy).unwrap()
+    };
+    let fine = TransientAccuracy::LINEAR;
+    for (behavioral, linear) in [
+        ("B1 4 0 I=0.01*V(5)", "G1 4 0 5 0 0.01"),
+        ("B1 4 3 I=0.01*V(5)", "G1 4 3 5 0 0.01"),
+    ] {
+        let (a, b) = (run(behavioral, fine), run(linear, fine));
+        for (a, b) in a.samples.iter().zip(&b.samples) {
+            let [a, b] = [a, b].map(|sample| sample.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 1e-4, "{behavioral}: {a} {b}");
+        }
+    }
+    run("B1 4 0 I=0.01*V(5)*V(5)", TransientAccuracy::FINEST);
+}
+
+/// Beside the charge of the diode, a tie of some megohms is lost in the shortest steps.
+#[test]
+fn a_tie_beside_an_inductor_is_lost_in_short_steps() {
+    for tie in ["Rt 1 3 10meg", "Rt 4 5 1g"] {
+        let deck = format!(
+            "* t\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\n\
+             L1 1 3 50n\nD1 3 4 D1\nL2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\nR9 4 3 1meg\n{tie}\n\
+             .tran 1n 60n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        let run = |accuracy| deck.transient(NewtonOptions::default(), accuracy).unwrap();
+        let (coarse, fine) = (
+            run(TransientAccuracy::LINEAR),
+            run(TransientAccuracy::FINEST),
+        );
+        for (a, b) in coarse.samples.iter().zip(&fine.samples) {
+            let [a, b] = [a, b].map(|sample| sample.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 1e-3, "{tie}: {a} {b}");
+        }
+    }
 }

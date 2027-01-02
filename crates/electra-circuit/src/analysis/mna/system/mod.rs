@@ -1,6 +1,7 @@
 //! Normalize KCL rows and branch-current unknowns at the numerical boundary.
 mod coefficients;
 mod control;
+mod islands;
 mod operator;
 pub(super) mod rank;
 mod residual;
@@ -80,12 +81,23 @@ pub(in crate::analysis) struct System {
     controls: Couplings,
     /// Controlled sources can make the equations dependent.
     pub controlled: bool,
+    islands: constraints::Islands,
 }
 
 impl System {
     /// Normalize the parts of a circuit. `links` are pairs of nodes that further devices
     /// connect; they count as paths to the reference.
     pub fn new(c: &Circuit, max_order: usize, links: &[[usize; 2]]) -> Result<Self, MnaError> {
+        Self::with_loose(c, max_order, links, None)
+    }
+
+    /// The same with the sums of the islands that loose branches connect to the rest.
+    pub fn with_loose(
+        c: &Circuit,
+        max_order: usize,
+        links: &[[usize; 2]],
+        loose: Option<&constraints::Loose<'_>>,
+    ) -> Result<Self, MnaError> {
         let count = c.parts.iter().filter(|p| c.voltage_output(p)).count();
         let order = c.names.len() - 1 + count;
         if order > max_order {
@@ -95,10 +107,13 @@ impl System {
             });
         }
         // A controlled source can fix the voltage of a node without a path to it.
-        if c.controlled.is_empty()
-            && let Some(n) = constraints::floating_node(c, links)
-        {
-            return Err(MnaError::Floating(n));
+        let mut islands = constraints::Islands::default();
+        if c.controlled.is_empty() || loose.is_some() {
+            let (floating, found) = constraints::floating_node(c, links, loose);
+            if let (Some(node), true) = (floating, c.controlled.is_empty()) {
+                return Err(MnaError::Floating(node));
+            }
+            islands = found;
         }
         let mut units = vec![ElectricCurrent::default(); c.names.len()];
         for r in &c.branches {
@@ -156,6 +171,7 @@ impl System {
             resistors,
             sources,
             units,
+            islands,
         })
     }
 
