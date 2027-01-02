@@ -428,16 +428,22 @@ fn diodes_optoelectronics_solar_and_thyristors() {
         .optical_power_w(ElectricCurrent::from_base(0.01))
             == 0.0
     );
-    let apd = Photodiode {
-        kind: PhotodiodeKind::Apd,
-        responsivity_a_per_w: 0.8,
-        dark_current: ElectricCurrent::from_base(1e-9),
-        breakdown_voltage: ElectricPotential::from_base(100.0),
-        miller_n: 3.0,
-    };
+    let apd = Photodiode::new(
+        PhotodiodeKind::Apd,
+        0.8,
+        ElectricCurrent::from_base(2e-10),
+        ElectricCurrent::from_base(1e-9),
+        ElectricPotential::from_base(100.0),
+        3.0,
+    )
+    .unwrap();
     assert!(
-        apd.photocurrent(1e-3, ElectricPotential::from_base(90.0))
-            .into_base()
+        apd.photocurrent(
+            aequitas::systems::si::quantities::Power::from_base(1e-3),
+            ElectricPotential::from_base(90.0),
+        )
+        .unwrap()
+        .into_base()
             > 1e-3
     );
 
@@ -1068,4 +1074,151 @@ fn regression_issue_297_nonlinear_component_edge_cases() {
             .into_base()
             .is_nan()
     );
+}
+
+/// Regression tests for #567: `Photodiode` parameter validation, avalanche breakdown error,
+/// and APD bulk vs. surface dark-current multiplication.
+#[test]
+fn issue_567_photodiode_validation_breakdown_and_apd_dark_current() {
+    use aequitas::systems::si::quantities::Power;
+    use electra_circuit::components::PhotodiodeError;
+
+    // 1. Non-positive breakdown_voltage and miller_n <= 0 must return typed errors (never M = 1000).
+    let zero_vbr = Photodiode::new(
+        PhotodiodeKind::Apd,
+        0.8,
+        ElectricCurrent::from_base(0.0),
+        ElectricCurrent::from_base(0.0),
+        ElectricPotential::from_base(0.0),
+        3.0,
+    );
+    assert!(matches!(
+        zero_vbr,
+        Err(PhotodiodeError::InvalidBreakdownVoltage(_))
+    ));
+
+    let neg_vbr = Photodiode::new(
+        PhotodiodeKind::Apd,
+        0.8,
+        ElectricCurrent::from_base(0.0),
+        ElectricCurrent::from_base(0.0),
+        ElectricPotential::from_base(-10.0),
+        3.0,
+    );
+    assert!(matches!(
+        neg_vbr,
+        Err(PhotodiodeError::InvalidBreakdownVoltage(_))
+    ));
+
+    for bad_n in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        let res = Photodiode::new(
+            PhotodiodeKind::Apd,
+            0.8,
+            ElectricCurrent::from_base(0.0),
+            ElectricCurrent::from_base(0.0),
+            ElectricPotential::from_base(100.0),
+            bad_n,
+        );
+        assert!(matches!(
+            res,
+            Err(PhotodiodeError::InvalidMillerExponent(_))
+        ));
+
+        // Even if constructed directly via struct literal, gain() must reject invalid miller_n.
+        let raw = Photodiode {
+            kind: PhotodiodeKind::Apd,
+            responsivity_a_per_w: 0.8,
+            surface_dark_current: ElectricCurrent::from_base(0.0),
+            bulk_dark_current: ElectricCurrent::from_base(0.0),
+            breakdown_voltage: ElectricPotential::from_base(100.0),
+            miller_n: bad_n,
+        };
+        assert!(matches!(
+            raw.gain(ElectricPotential::from_base(50.0)),
+            Err(PhotodiodeError::InvalidMillerExponent(_))
+        ));
+    }
+
+    // Small positive V_br < 1 V must NOT be clamped to 1 V.
+    let low_vbr = Photodiode::new(
+        PhotodiodeKind::Apd,
+        0.5,
+        ElectricCurrent::from_base(0.0),
+        ElectricCurrent::from_base(0.0),
+        ElectricPotential::from_base(0.5),
+        2.0,
+    )
+    .unwrap();
+    let m_low = low_vbr.gain(ElectricPotential::from_base(0.25)).unwrap();
+    let expected_low = 1.0 / (1.0 - 0.5_f64.powi(2));
+    assert!((m_low - expected_low).abs() < 1e-12);
+
+    // 2. v_reverse >= breakdown_voltage returns AvalancheBreakdown error for APD.
+    let apd = Photodiode::new(
+        PhotodiodeKind::Apd,
+        0.8,
+        ElectricCurrent::from_base(3.0e-9),
+        ElectricCurrent::from_base(1.0e-9),
+        ElectricPotential::from_base(100.0),
+        3.0,
+    )
+    .unwrap();
+    assert!(matches!(
+        apd.gain(ElectricPotential::from_base(100.0)),
+        Err(PhotodiodeError::AvalancheBreakdown { .. })
+    ));
+    assert!(matches!(
+        apd.gain(ElectricPotential::from_base(110.0)),
+        Err(PhotodiodeError::AvalancheBreakdown { .. })
+    ));
+    assert!(matches!(
+        apd.photocurrent(Power::from_base(1e-6), ElectricPotential::from_base(100.0)),
+        Err(PhotodiodeError::AvalancheBreakdown { .. })
+    ));
+
+    // Negative optical power is rejected.
+    assert!(matches!(
+        apd.photocurrent(Power::from_base(-1e-6), ElectricPotential::from_base(50.0)),
+        Err(PhotodiodeError::InvalidOpticalPower(_))
+    ));
+
+    // 3. APD photocurrent multiplies bulk_dark_current by M(V_rev) and leaves surface_dark_current unmultiplied.
+    let v_rev = ElectricPotential::from_base(90.0);
+    let m = apd.gain(v_rev).unwrap();
+    let expected_m = 1.0 / (1.0 - 0.9_f64.powi(3));
+    assert!((m - expected_m).abs() < 1e-12);
+
+    // Dark condition (P_opt = 0): I_dark = M * I_db + I_ds.
+    let i_dark = apd
+        .photocurrent(Power::from_base(0.0), v_rev)
+        .unwrap()
+        .into_base();
+    let expected_dark = expected_m * 1.0e-9 + 3.0e-9;
+    assert!((i_dark - expected_dark).abs() < 1e-20);
+
+    // Illuminated condition: I_total = M * (R * P_opt + I_db) + I_ds.
+    let p_opt = 2.0e-6;
+    let i_lit = apd
+        .photocurrent(Power::from_base(p_opt), v_rev)
+        .unwrap()
+        .into_base();
+    let expected_lit = expected_m * (0.8 * p_opt + 1.0e-9) + 3.0e-9;
+    assert!((i_lit - expected_lit).abs() < 1e-18);
+
+    // PIN diode has M = 1: I_total = R * P_opt + I_db + I_ds.
+    let pin = Photodiode::new(
+        PhotodiodeKind::Pin,
+        0.8,
+        ElectricCurrent::from_base(3.0e-9),
+        ElectricCurrent::from_base(1.0e-9),
+        ElectricPotential::from_base(50.0),
+        2.0,
+    )
+    .unwrap();
+    assert_eq!(pin.gain(ElectricPotential::from_base(10.0)).unwrap(), 1.0);
+    let i_pin = pin
+        .photocurrent(Power::from_base(p_opt), ElectricPotential::from_base(10.0))
+        .unwrap()
+        .into_base();
+    assert!((i_pin - (0.8 * p_opt + 4.0e-9)).abs() < 1e-18);
 }
