@@ -2774,8 +2774,8 @@ fn run_uncharged<S: Record>(
         accuracy,
         signals,
         pilot,
+        None,
     )
-    .map(|(run, ..)| run)
 }
 
 /// Place of a node with a voltage in `.ic`.
