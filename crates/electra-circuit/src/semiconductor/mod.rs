@@ -13,6 +13,7 @@
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 use aequitas::systems::si::quantities::TemperatureDifference;
 use std::ops::Div;
+mod asmhemt;
 mod bipolar;
 mod bipolar_hybrid;
 mod bsim3;
@@ -36,6 +37,7 @@ mod root;
 mod temperature;
 mod vbic;
 pub use aequitas::systems::si::quantities::{ElectricCharge, ThermodynamicTemperature};
+pub use asmhemt::{AsmHemt, AsmHemtSpec};
 pub use bipolar::{Bipolar, BipolarCharge, BipolarPoint, BipolarSpec};
 pub use bipolar_hybrid::{
     AvalancheBipolar, DarlingtonPair, HbtTechnology, Phototransistor, SchottkyBipolar, SziklaiPair,

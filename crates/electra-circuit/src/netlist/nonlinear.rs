@@ -297,8 +297,8 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             ]) || super::controlled::form(card).is_some()
                 || super::passive::has_fields(card)
                 || head.starts_with([
-                    'D', 'd', 'Q', 'q', 'J', 'j', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
-                    'W', 'w',
+                    'D', 'd', 'Q', 'q', 'J', 'j', 'M', 'm', 'Z', 'z', 'B', 'b', 'T', 't', 'O', 'o',
+                    'S', 's', 'W', 'w',
                 ])
                 || has_portnum
                 || computes(card);
@@ -1225,12 +1225,12 @@ impl Parts {
         };
         let count = match kind {
             b'K' => 0,
-            b'Q' | b'J' => 3,
+            b'Q' | b'J' | b'Z' => 3,
             b'M' => {
                 if words
                     .get(3)
                     .and_then(|word| scope.model(word))
-                    .is_some_and(|m| matches!(self.models[m].kind, Kind::Vdmos(_)))
+                    .is_some_and(|m| matches!(self.models[m].kind, Kind::Vdmos(_) | Kind::Hemt))
                 {
                     3
                 } else {
@@ -1356,10 +1356,11 @@ impl Parts {
                 });
                 return Ok(());
             }
-            b'D' | b'Q' | b'M' | b'J' | b'O' => {
+            b'D' | b'Q' | b'M' | b'J' | b'Z' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
                 // Bipolar cards take 3, 4, or 5 terminals: `Q c b e [substrate [thermal]] model [area]`.
-                // MOSFET cards take 4 or 5 terminals (or 3 for VDMOS): `M d g s b [thermal] model [...]`.
+                // HEMT `Z` cards take 3, 4, or 5 terminals: `Z d g s [b [dt]] model [...]`.
+                // MOSFET/HEMT `M` cards take 3 (VDMOS/HEMT), 4, or 5 terminals: `M d g s [b [t]] model [...]`.
                 let at = if kind == b'Q' {
                     let known_bipolar = |idx: usize| {
                         known(idx).filter(|m| matches!(self.models[*m].kind, Kind::Bipolar(_)))
@@ -1378,10 +1379,41 @@ impl Parts {
                         })
                         .or_else(|| (0..=2).rev().find(|&idx| known_bipolar(idx).is_some()))
                         .unwrap_or(0)
+                } else if kind == b'Z' {
+                    let known_hemt = |idx: usize| {
+                        known(idx).filter(|m| matches!(self.models[*m].kind, Kind::Hemt))
+                    };
+                    (0..=2)
+                        .rev()
+                        .find(|&idx| {
+                            known_hemt(idx).is_some_and(|m| {
+                                Arguments::read(
+                                    &rest[idx + 1..],
+                                    self.models[m].kind,
+                                    &scope.params,
+                                )
+                                .is_ok()
+                            })
+                        })
+                        .or_else(|| (0..=2).rev().find(|&idx| known_hemt(idx).is_some()))
+                        .unwrap_or_else(|| {
+                            if known(0).is_some() {
+                                0
+                            } else if rest.len() > 1 && known(1).is_some() {
+                                1
+                            } else if rest.len() > 2 && known(2).is_some() {
+                                2
+                            } else {
+                                0
+                            }
+                        })
                 } else if kind == b'M' && count == 4 {
                     let known_mos = |idx: usize| {
                         known(idx).filter(|m| {
-                            matches!(self.models[*m].kind, Kind::Mosfet(_) | Kind::Vdmos(_))
+                            matches!(
+                                self.models[*m].kind,
+                                Kind::Mosfet(_) | Kind::Vdmos(_) | Kind::Hemt
+                            )
                         })
                     };
                     // Prefer an existing four-pin card with valid arguments.
@@ -1415,12 +1447,13 @@ impl Parts {
                         b'D' => "expected Dname anode cathode model [area]",
                         b'Q' => "expected Qname c b e [substrate [thermal]] model [area]",
                         b'J' => "expected Jname d g s model [area]",
+                        b'Z' => "expected Zname d g s [b [dt]] model [W=...] [L=...]",
                         b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
                         _ => "expected Mname d g s b [t] model [W=...] [L=...]",
                     }
                     .into());
                 };
-                if (kind == b'Q' || kind == b'M') && at > 0 {
+                if (kind == b'Q' || kind == b'M' || kind == b'Z') && at > 0 {
                     for &extra in &rest[..at] {
                         nodes.push(self.node(scope, origin, extra));
                     }
@@ -1432,6 +1465,7 @@ impl Parts {
                     Kind::Bipolar(_) => kind == b'Q',
                     Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
                     Kind::Jfet(_) => kind == b'J',
+                    Kind::Hemt => kind == b'M' || kind == b'Z',
                     Kind::Ltra => kind == b'O',
                     Kind::Switch(_) => false,
                 };
@@ -2489,6 +2523,16 @@ impl NonlinearDeck {
                     name: name.clone(),
                     nodes: [drain, gate, source.clone(), source],
                     model: self.mosfets.len() - 1,
+                });
+                None
+            }
+            Kind::Hemt => {
+                let model = card.hemt(nodes.len(), &arguments, setting)?;
+                self.plugins.push(AssertUnwindSafe(Arc::new(model)));
+                self.devices.push(DeviceSpec::Plugin {
+                    name: name.clone(),
+                    nodes,
+                    model: self.plugins.len() - 1,
                 });
                 None
             }
