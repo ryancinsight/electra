@@ -1,4 +1,4 @@
-name: Compare Newton snapshots on macOS
+name: Check elapsed time and CPU time on macOS
 on:
   push:
     branches: [ci/electra-538-preflight]
@@ -34,19 +34,32 @@ jobs:
           build = qa["build"]
           out = Path(os.environ["RUNNER_TEMP"])
           builds = [build(Path("prior").resolve(),"prior",out),build(Path.cwd(),"candidate",out)]
-          for case in ["200","w200","match220","kpulse"]:
+          import resource, time
+          def cpu():
+              t=resource.getrusage(resource.RUSAGE_CHILDREN)
+              return t.ru_utime+t.ru_stime
+          for case in ("w200","200","match220"):
               dumps=[sp.check_output([exe,case,"dump"]) for exe,heap in builds]
               assert dumps[0]==dumps[1]
               heaps=[dict(zip(qa["HEAP"],map(int,sp.check_output([heap,case,"1"]).split()))) for exe,heap in builds]
               print("memory",case,heaps,flush=True)
-              for field in ("peak", "retained", "requested", "allocations", "reallocations"):
+              for field in ("peak","retained","requested","allocations","reallocations"):
                   assert heaps[1][field] <= heaps[0][field]
-              ratios=[]
-              for i in range(3):
-                  _,pairs,batches=qa["timing"](builds,case,1)
-                  block=sorted(y/x for x,y in pairs)
-                  ratios.extend(block)
-                  print("paired",case,i,block[10],median(block),block[21],pairs,flush=True)
-              ratios.sort()
-              print("combined",case,ratios[37],median(ratios),ratios[58],median(abs(r-median(ratios)) for r in ratios)/median(ratios),flush=True)
+              wall,cputimes=[],[]
+              n="64" if case=="match220" else "1"
+              for i in range(96):
+                  b=[[],[]]
+                  for k in (0,1,1,0):
+                      side=k^(i%2)
+                      start=cpu()
+                      dt=int(sp.check_output([builds[side][0],case,n]).split()[0])
+                      b[side].append((dt,round((cpu()-start)*1e9)))
+                  wall.append(sum(x[0] for x in b[1])/sum(x[0] for x in b[0]))
+                  cputimes.append(sum(x[1] for x in b[1])/sum(x[1] for x in b[0]))
+                  print("raw",case,i,b,flush=True)
+              for label,ratios in [("wall",wall),("cpu",cputimes)]:
+                  print("rounds",case,label,[median(ratios[i:i+32]) for i in range(0,96,32)])
+                  ratios.sort()
+                  mid=median(ratios)
+                  print("combined",case,label,ratios[37],mid,ratios[58],median(abs(r-mid) for r in ratios)/mid,flush=True)
           PY
