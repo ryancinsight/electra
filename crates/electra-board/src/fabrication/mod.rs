@@ -5,6 +5,7 @@ mod excellon;
 mod export;
 pub mod gdsii;
 mod gerber;
+pub mod ipc2581;
 pub mod kicad_cli;
 mod nearby;
 pub mod readiness;

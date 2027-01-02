@@ -12,6 +12,7 @@ pub mod detect_high_speed;
 pub mod detect_power;
 pub mod detect_track;
 pub mod fault_report;
+pub mod guard_ring;
 pub mod net_util;
 pub mod policy;
 mod reference;

@@ -11,4 +11,5 @@ pub mod place;
 pub mod render;
 pub mod route;
 pub mod rules;
+pub mod stackup;
 pub mod verify;
