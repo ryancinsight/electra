@@ -64,6 +64,70 @@ impl CopperStack {
     }
 }
 
+/// Mesh of one copper zone.
+struct ZoneMesh<'z> {
+    zone: &'z electra_board::board::Zone,
+    min_x: i64,
+    min_y: i64,
+    nx: usize,
+    ny: usize,
+    ids: Vec<Option<usize>>,
+    rs: f64,
+}
+
+/// Tie node `k` at `p`, inside the zone of `mesh`, to the mesh nodes around it.
+///
+/// The four corners of the mesh cell that holds `p` take bilinear weights, so a via anywhere in a
+/// cell sees the plane resistance of its surroundings and a via on a mesh node or line lands on
+/// it. Corners outside the zone are left out and the weights are shared again. The tie conductance
+/// is ten times that of the mesh itself (`10 / Rs`), which adds well under a tenth of a square of sheet resistance while keeping Gauss-Seidel well conditioned.
+fn tie_into_mesh(
+    mesh: &ZoneMesh<'_>,
+    k: usize,
+    p: Point,
+    pitch_nm: i64,
+    pos: &[(Point, u16)],
+    edges: &mut Vec<(usize, usize, f64)>,
+) {
+    let fx = (p.x.0 - mesh.min_x) as f64 / pitch_nm as f64;
+    let fy = (p.y.0 - mesh.min_y) as f64 / pitch_nm as f64;
+    let (i0, j0) = (fx.floor().max(0.0) as usize, fy.floor().max(0.0) as usize);
+    let (tx, ty) = (fx - i0 as f64, fy - j0 as f64);
+    let corners = [
+        (i0, j0, (1.0 - tx) * (1.0 - ty)),
+        (i0 + 1, j0, tx * (1.0 - ty)),
+        (i0, j0 + 1, (1.0 - tx) * ty),
+        (i0 + 1, j0 + 1, tx * ty),
+    ];
+    let mut ties: Vec<(usize, f64)> = corners
+        .iter()
+        .filter(|(i, j, w)| *i < mesh.nx && *j < mesh.ny && *w > 0.0)
+        .filter_map(|(i, j, w)| mesh.ids[j * mesh.nx + i].map(|id| (id, *w)))
+        .filter(|(id, _)| *id != k)
+        .collect();
+    if ties.is_empty() {
+        // Every corner of the cell is outside the zone: use the nearest mesh node of the zone.
+        let nearest = mesh.ids.iter().flatten().copied().min_by(|&a, &b| {
+            pos[a]
+                .0
+                .euclid(p)
+                .into_base()
+                .total_cmp(&pos[b].0.euclid(p).into_base())
+        });
+        if let Some(m) = nearest {
+            ties.push((m, 1.0));
+        }
+    }
+    let total: f64 = ties.iter().map(|(_, w)| w).sum();
+    if total <= 0.0 {
+        return;
+    }
+    let g = 10.0 / mesh.rs;
+    for (id, w) in ties {
+        edges.push((k, id, g * w / total));
+    }
+}
+
 /// A current port: injected (positive, supply) or drawn (negative, load) at a board position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurrentPort {
@@ -157,6 +221,11 @@ pub fn ir_drop_with_planes(
 
     // Zones as finite-volume meshes.
     let pitch_nm = (mesh_pitch.into_base() * 1e9).round() as i64;
+    if pitch_nm <= 0 {
+        return None;
+    }
+    // Mesh of each zone, kept so that vias can be tied into the plane around them.
+    let mut meshes: Vec<ZoneMesh<'_>> = Vec::new();
     for z in board
         .zones
         .iter()
@@ -232,6 +301,15 @@ pub fn ir_drop_with_planes(
                 edges.push((k, m, 1.0 / r));
             }
         }
+        meshes.push(ZoneMesh {
+            zone: z,
+            min_x,
+            min_y,
+            nx,
+            ny,
+            ids,
+            rs,
+        });
     }
 
     // Vias: exact annulus.
@@ -239,9 +317,24 @@ pub fn ir_drop_with_planes(
     for v in board.vias.iter().filter(|v| v.net == net) {
         let lo = v.from.0.min(v.to.0);
         let hi = v.from.0.max(v.to.0);
-        let here: Vec<(u16, usize)> = (lo..=hi)
-            .filter_map(|l| index.get(&(v.pos.x.0, v.pos.y.0, l)).map(|&k| (l, k)))
-            .collect();
+        let mut here: Vec<(u16, usize)> = Vec::new();
+        for l in lo..=hi {
+            if let Some(&k) = index.get(&(v.pos.x.0, v.pos.y.0, l)) {
+                here.push((l, k));
+                continue;
+            }
+            // No track endpoint or mesh node at the via centre: tie the via into the plane of
+            // each zone of this net on the layer that contains it.
+            let Some(mesh) = meshes
+                .iter()
+                .find(|m| m.zone.layer.0 == l && in_zone(v.pos, &m.zone.polygon))
+            else {
+                continue;
+            };
+            let k = node(v.pos, l, &mut index, &mut pos);
+            tie_into_mesh(mesh, k, v.pos, pitch_nm, &pos, &mut edges);
+            here.push((l, k));
+        }
         let d = v.drill.length().into_base();
         let area = PI * tp * (d + tp);
         for w in here.windows(2) {
@@ -296,6 +389,25 @@ pub fn ir_drop_with_planes(
             }
             volt[i] = s / d;
         }
+    }
+    // Kirchhoff residual at every node but the reference. A disconnected or unbalanced network
+    // has no solution, and Gauss-Seidel then drifts in proportion to the iteration count.
+    let scale = inj.iter().fold(0.0_f64, |m, i| m.max(i.abs()));
+    let mut worst = 0.0_f64;
+    for i in 0..n {
+        if i == reference {
+            continue;
+        }
+        let mut res = inj[i];
+        for &(j, g) in &adj[i] {
+            res -= g * (volt[i] - volt[j]);
+        }
+        worst = worst.max(res.abs());
+    }
+    if !(worst.is_finite() && volt.iter().all(|v| v.is_finite()))
+        || (scale > 0.0 && worst > 1e-6 * scale)
+    {
+        return None;
     }
     let vmax = port_nodes
         .iter()
@@ -413,5 +525,111 @@ mod tests {
         let t = 25e-6;
         let exact = PI / 4.0 * ((d + 2.0 * t) * (d + 2.0 * t) - d * d);
         assert!((PI * t * (d + t) - exact).abs() < 1e-18);
+    }
+
+    #[test]
+    fn via_off_the_mesh_grid_joins_the_planes_and_unsolved_networks_fail() {
+        use electra_board::board::{Via, ViaKind};
+        let spec =
+            GridSpec::cover(Nm::from_mm(20.0), Nm::from_mm(10.0), Nm::from_mm(1.0), 2).unwrap();
+        let rho = Resistivity::from_base(1.7241e-8);
+        let stack = CopperStack::uniform(
+            2,
+            CopperWeight::from_oz_per_ft2(1.0),
+            Length::from_unit::<Millimeter>(0.2),
+        );
+        let solve = |via_x: f64, iters: usize| {
+            let mut b = Board::new(spec);
+            let net = b.add_net("VDD", NetClassKind::Power);
+            for l in [0u16, 1] {
+                b.zones.push(Zone {
+                    net,
+                    layer: LayerId(l),
+                    polygon: vec![pt(0.0, -2.0), pt(10.0, -2.0), pt(10.0, 2.0), pt(0.0, 2.0)],
+                    fill: ZoneFill::Solid,
+                });
+            }
+            b.vias.push(Via {
+                pos: pt(via_x, 0.0),
+                drill: Nm::from_mm(0.3),
+                diameter: Nm::from_mm(0.6),
+                net,
+                from: LayerId(0),
+                to: LayerId(1),
+                kind: ViaKind::Through,
+                filled: false,
+            });
+            let ports = [
+                CurrentPort {
+                    at: pt(1.0, 0.0),
+                    layer: Some(LayerId(0)),
+                    current: ElectricCurrent::from_unit::<Ampere>(1.0),
+                },
+                CurrentPort {
+                    at: pt(9.0, 0.0),
+                    layer: Some(LayerId(1)),
+                    current: ElectricCurrent::from_unit::<Ampere>(-1.0),
+                },
+            ];
+            ir_drop_with_planes(
+                &b,
+                net,
+                &stack,
+                &ports,
+                rho,
+                Length::from_unit::<Millimeter>(0.025),
+                Length::from_unit::<Millimeter>(0.5),
+                iters,
+            )
+            .map(|r| r.max_drop.into_base())
+        };
+        let on_grid = solve(5.0, 20_000).expect("via on a mesh node");
+        let off_grid = solve(5.2, 20_000).expect("via off the mesh grid");
+        assert!(
+            (off_grid - on_grid).abs() < 0.1 * on_grid,
+            "{off_grid} vs {on_grid}"
+        );
+        // The answer does not depend on the iteration count once it has settled.
+        let later = solve(5.2, 200_000).unwrap();
+        assert!(
+            (later - off_grid).abs() < 1e-6 * off_grid,
+            "{later} vs {off_grid}"
+        );
+
+        // Two tracks of one net on different layers with no via between them: no solution.
+        let mut b = Board::new(spec);
+        let net = b.add_net("VDD", NetClassKind::Power);
+        for l in [0u16, 1] {
+            b.tracks.push(Track {
+                start: pt(0.0, 0.0),
+                end: pt(10.0, 0.0),
+                width: Nm::from_mm(1.0),
+                layer: LayerId(l),
+                net,
+            });
+        }
+        let ports = [
+            CurrentPort {
+                at: pt(0.0, 0.0),
+                layer: Some(LayerId(0)),
+                current: ElectricCurrent::from_unit::<Ampere>(1.0),
+            },
+            CurrentPort {
+                at: pt(10.0, 0.0),
+                layer: Some(LayerId(1)),
+                current: ElectricCurrent::from_unit::<Ampere>(-1.0),
+            },
+        ];
+        let r = ir_drop_with_planes(
+            &b,
+            net,
+            &stack,
+            &ports,
+            rho,
+            Length::from_unit::<Millimeter>(0.025),
+            Length::from_unit::<Millimeter>(0.5),
+            20_000,
+        );
+        assert!(r.is_none(), "{r:?}");
     }
 }
