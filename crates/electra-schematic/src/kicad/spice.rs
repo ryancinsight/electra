@@ -584,10 +584,11 @@ impl Deck<'_> {
                     &source(&kind, params)?,
                 )
             }
-            "D" | "NPN" | "PNP" | "NMOS" | "PMOS" => {
+            "D" | "NPN" | "PNP" | "NMOS" | "PMOS" | "NJFET" | "PJFET" => {
                 let (letter, pins, known): (char, &[&str], &str) = match device.as_str() {
                     "D" => ('D', &["A", "K"], "D"),
                     "NPN" | "PNP" => ('Q', &["C", "B", "E"], "GUMMELPOON"),
+                    "NJFET" | "PJFET" => ('J', &["D", "G", "S"], "SHICHMANHODGES"),
                     _ => ('M', &["D", "G", "S", "B"], "MOS1"),
                 };
                 if let Some(kind) = kind.filter(|kind| kind != known) {
@@ -603,7 +604,13 @@ impl Deck<'_> {
                     }
                     None => {
                         let name = format!("__{}", plain(part.reference).replace('/', "_"));
-                        let _ = write!(self.models, ".model {name} {device}(");
+                        // KiCad names the device NJFET or PJFET; SPICE names the model NJF or PJF.
+                        let kind = match device.as_str() {
+                            "NJFET" => "NJF",
+                            "PJFET" => "PJF",
+                            other => other,
+                        };
+                        let _ = write!(self.models, ".model {name} {kind}(");
                         for (key, text) in params.iter().filter(|(k, _)| !OWN.contains(&&**k)) {
                             let _ = write!(self.models, " {key}={}", number(text)?);
                         }
