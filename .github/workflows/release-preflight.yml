@@ -1,65 +1,268 @@
-name: Check elapsed time and CPU time on macOS
+name: Registry verification for ryancinsight/electra
 on:
   push:
     branches: [ci/electra-538-preflight]
 permissions:
   contents: read
 jobs:
-  repeatability:
-    runs-on: macos-15
+  verify:
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d1d9f3adc9709692b8fe29735445dec40bf13621
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 794757b0b2edf73a899d20ab272e34fee11d9fd8
-          path: prior
+          repository: ryancinsight/electra
+          ref: 67f08093f7608e27689214149dbf72f3efcc4de1
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: "1.97.0"
-      - name: Compare prior and candidate on identical fixtures
+      - name: Verify source, vcs, checksum and release tag
         run: |
           set -euo pipefail
-          git rev-parse HEAD
-          git -C prior rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "67f08093f7608e27689214149dbf72f3efcc4de1"
           python3 - <<'PY'
-          from statistics import median
-          import subprocess as sp, runpy, os
+          import hashlib, io, json, subprocess, tarfile, time, tomllib
           from pathlib import Path
-          qa = runpy.run_path("scripts/qualify-transients.py")
-          build = qa["build"]
-          out = Path(os.environ["RUNNER_TEMP"])
-          builds = [build(Path("prior").resolve(),"prior",out),build(Path.cwd(),"candidate",out)]
-          import resource, time
-          def cpu():
-              t=resource.getrusage(resource.RUSAGE_CHILDREN)
-              return t.ru_utime+t.ru_stime
-          for case in ("w200","200","match220"):
-              dumps=[sp.check_output([exe,case,"dump"]) for exe,heap in builds]
-              assert dumps[0]==dumps[1]
-              heaps=[dict(zip(qa["HEAP"],map(int,sp.check_output([heap,case,"1"]).split()))) for exe,heap in builds]
-              print("memory",case,heaps,flush=True)
-              for field in ("peak","retained","requested","allocations","reallocations"):
-                  assert heaps[1][field] <= heaps[0][field]
-              wall,cputimes=[],[]
-              n="64" if case=="match220" else "1"
-              for i in range(96):
-                  b=[[],[]]
-                  for k in (0,1,1,0):
-                      side=k^(i%2)
-                      start=cpu()
-                      dt=int(sp.check_output([builds[side][0],case,n]).split()[0])
-                      b[side].append((dt,round((cpu()-start)*1e9)))
-                  wall.append(sum(x[0] for x in b[1])/sum(x[0] for x in b[0]))
-                  cputimes.append(sum(x[1] for x in b[1])/sum(x[1] for x in b[0]))
-                  print("raw",case,i,b,flush=True)
-              for label,ratios in [("wall",wall),("cpu",cputimes)]:
-                  print("rounds",case,label,[median(ratios[i:i+32]) for i in range(0,96,32)])
-                  ratios.sort()
-                  mid=median(ratios)
-                  print("combined",case,label,ratios[37],mid,ratios[58],median(abs(r-mid) for r in ratios)/mid,flush=True)
+          def read(url):
+              return subprocess.check_output(['curl','-fsSL','--retry','4',url])
+          for item in 'electra-ac:0.17.0 electra-board:0.14.0 electra-board-field:0.19.0 electra-circuit:0.21.0 electra-review:0.6.0'.split():
+              name, version = item.split(':')
+              tag = f'{name}-v{version}'
+              ref = subprocess.check_output(['git','ls-remote','https://github.com/ryancinsight/electra.git','refs/tags/'+tag],text=True)
+              assert ref.split()[0] == '67f08093f7608e27689214149dbf72f3efcc4de1', ref
+              index = f'https://index.crates.io/{name[:2]}/{name[2:4]}/{name}'
+              for i in range(15):
+                  match=[r for r in map(json.loads,read(index).decode().splitlines()) if r['vers']==version]
+                  if match: break
+                  time.sleep(10)
+              assert len(match)==1 and not match[0]['yanked']
+              data=read(f'https://static.crates.io/crates/{name}/{name}-{version}.crate')
+              digest=hashlib.sha256(data).hexdigest()
+              assert digest==match[0]['cksum']
+              tar=tarfile.open(fileobj=io.BytesIO(data))
+              vcs=json.load(tar.extractfile(f'{name}-{version}/.cargo_vcs_info.json'))
+              assert vcs['git']['sha1']=='67f08093f7608e27689214149dbf72f3efcc4de1' and not vcs['git'].get('dirty')
+              assert vcs['path_in_vcs']=='crates/'+name
+              root=Path(vcs['path_in_vcs'])
+              manifest=tomllib.loads((root/'Cargo.toml').read_text())
+              assert manifest['package']['version']==version
+              published=tomllib.loads(tar.extractfile(f'{name}-{version}/Cargo.toml').read().decode())
+              assert published['package']['name']==name and published['package']['version']==version
+              edges={d['name']:d['req'] for d in match[0]['deps'] if d['name'].startswith('electra-') and d['kind']=='normal'}
+              assert 'electra-va' not in edges and 'electra-va-circuit' not in edges
+              assert set(edges)=={k for k in published.get('dependencies',{}) if k.startswith('electra-')}
+              print('NORMAL',name,edges)
+              checked=0
+              for m in tar.getmembers():
+                  if not m.isfile(): continue
+                  p=m.name.split('/',1)[1]
+                  if p in ['Cargo.toml','Cargo.lock','.cargo_vcs_info.json']: continue
+                  if p=='Cargo.toml.orig': p='Cargo.toml'
+                  source=root/p
+                  if p=='README.md' and manifest['package'].get('readme')=={'workspace':True}: source=Path(p)
+                  assert source.read_bytes()==tar.extractfile(m).read(),str(source)
+                  checked+=1
+              print('VERIFIED',name,version,digest,checked,tag,vcs)
           PY
+      - name: Exercise the published consumer
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/smoke/crates/smoke"
+          mkdir -p "$work/src" "$work/tests" "$RUNNER_TEMP/smoke/examples/nonlinear"
+          mkdir -p "$RUNNER_TEMP/smoke/examples/"{semiconductor,switched}
+          cp examples/semiconductor/recovery.{cir,dat} "$RUNNER_TEMP/smoke/examples/semiconductor/"
+          cp examples/switched/limited-pulser.{cir,dat} "$RUNNER_TEMP/smoke/examples/switched/"
+          cp examples/nonlinear/{match220,match1meg,kpulse}.cir "$RUNNER_TEMP/smoke/examples/nonlinear/"
+          cp crates/electra-ac/tests/{piezo_stack,matching,bvd_modes,piezo_burst,mems_dielectric,manufacturing}.rs "$work/tests/"
+          cp crates/electra-circuit/tests/{asmhemt,uic,ultrasound_receiver,modal_clock,jfet_cards,controlled_expressions,deck_functions,lines_at_frequencies,passive_fields,small_resistances,matching_circuit,piezo_stack_transient,detectors_readout,ultrasound_tx_rx,universal_components,bsimcmg,bsimcmg_contract,piezo_modal_array,radiation_response,packed_transient,tran_measure,k_contract,compact_model_plugin}.rs "$work/tests/"
+          mkdir -p "$work/src/audit"
+          cp crates/electra-board/src/audit/fault_report.rs "$work/src/audit/"
+          cp crates/electra-board/tests/{kicad_pcb,kicad_import_export,audit_verify}.rs "$work/tests/"
+          cp crates/electra-review/tests/{board_review,switching_timing_review,switching_review}.rs "$work/tests/"
+          cp crates/electra-board-field/tests/{board_dimensions,driver_physics_migration}.rs "$work/tests/"
+          mkdir -p "$work/src/bin"
+          cp scripts/frontend-probe.rs "$work/src/bin/frontend.rs"
+          cd "$work"
+          cat >Cargo.toml <<'TOML'
+          [package]
+          name = "smoke"
+          version = "0.0.0"
+          edition = "2024"
+          [dependencies]
+          electra-circuit = "=0.21.0"
+          electra-board = "=0.14.0"
+          electra-review = "=0.6.0"
+          electra-board-field = "=0.19.0"
+          electra-ac = "=0.17.0"
+          electra-schematic = "=0.9.24"
+          aequitas = { version = "=0.14.6", default-features = false }
+          TOML
+          cat >src/main.rs <<'RS'
+          use electra_circuit::{parse, parse_nonlinear, TranSignal, nonlinear::NonlinearCircuit};
+          fn main() -> Result<(), Box<dyn std::error::Error>> {
+              let deck = parse_nonlinear("V1 rail 0 5\nV2 gate 0 PULSE(0 5 0 1n 1n 50n 100n)\nS1 rail out gate 0 sw\nR1 out 0 100\n.model sw SW VT=2 VH=-0.5")?;
+              let report = electra_review::review_ideals(&deck.build()?);
+              assert_eq!(report.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["ideal-timing","ideal-supply"]);
+              let rc = parse("V1 in 0 PULSE(0 1 0 1n 1n 10u 20u)\nR1 in out 1k\nC1 out 0 1n\n.tran 1n 10u")?;
+              let spec = rc.tran_spec().unwrap();
+              let net = NonlinearCircuit::new(rc);
+              let watch = [TranSignal::Voltage("out".into()), TranSignal::Current("V1".into())];
+              let run = net.transient_packed_watching(spec, Default::default(), Default::default(), &watch)?;
+              assert_eq!(run.samples.len(),10001);
+              let v = run.samples.get(1000).unwrap().volts.get("out").unwrap().into_base();
+              assert!((v-(1.-(-1f64).exp())).abs()<0.001);
+              println!("RC at 1 us = {v} V, {} samples",run.samples.len());
+              Ok(())
+          }
+          RS
+          cargo generate-lockfile
+          cargo run --locked --bin smoke
+          cargo tree --locked | grep electra-
+          cargo test --locked --tests --no-fail-fast
+          mkdir -p src/bin
+          cat >src/bin/allocprobe.rs <<'RS'
+          #![allow(unused_imports)]
+          mod meter {
+              use std::{
+                  alloc::{GlobalAlloc, Layout, System},
+                  sync::atomic::{AtomicUsize, Ordering::Relaxed},
+              };
+              static LIVE: AtomicUsize = AtomicUsize::new(0);
+              static PEAK: AtomicUsize = AtomicUsize::new(0);
+              static CALLS: AtomicUsize = AtomicUsize::new(0);
+              static GROWS: AtomicUsize = AtomicUsize::new(0);
+              static BLOCKS: AtomicUsize = AtomicUsize::new(0);
+              static BYTES: AtomicUsize = AtomicUsize::new(0);
+              struct Count;
+              #[global_allocator]
+              static ALLOC: Count = Count;
+              fn add(n: usize) {
+                  BYTES.fetch_add(n, Relaxed);
+                  let now = LIVE.fetch_add(n, Relaxed) + n;
+                  PEAK.fetch_max(now, Relaxed);
+              }
+              // Each request is passed to System unchanged. Only successful calls update counters.
+              // SAFETY: System owns every block. All calls preserve its pointer and layout
+              // contracts, and accounting only uses non-allocating atomic operations.
+              unsafe impl GlobalAlloc for Count {
+                  unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+                      // SAFETY: Forward the caller’s valid nonzero layout unchanged.
+                      let p = unsafe { System.alloc(l) };
+                      if !p.is_null() {
+                          CALLS.fetch_add(1, Relaxed);
+                          BLOCKS.fetch_add(1, Relaxed);
+                          add(l.size());
+                      }
+                      p
+                  }
+                  unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+                      // SAFETY: Forward the valid layout and preserve zero initialization.
+                      let p = unsafe { System.alloc_zeroed(l) };
+                      if !p.is_null() {
+                          CALLS.fetch_add(1, Relaxed);
+                          BLOCKS.fetch_add(1, Relaxed);
+                          add(l.size());
+                      }
+                      p
+                  }
+                  unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+                      // SAFETY: The original System allocation and layout are passed back together.
+                      unsafe { System.dealloc(p, l) };
+                      LIVE.fetch_sub(l.size(), Relaxed);
+                      BLOCKS.fetch_sub(1, Relaxed);
+                  }
+                  unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+                      // SAFETY: Forward the live System block, its original layout and valid new size.
+                      let q = unsafe { System.realloc(p, l, n) };
+                      if !q.is_null() {
+                          GROWS.fetch_add(1, Relaxed);
+                          LIVE.fetch_sub(l.size(), Relaxed);
+                          add(n);
+                      }
+                      q
+                  }
+              }
+              pub fn reset() -> (usize, usize) {
+                  let l = LIVE.load(Relaxed);
+                  PEAK.store(l, Relaxed);
+                  CALLS.store(0, Relaxed);
+                  GROWS.store(0, Relaxed);
+                  BYTES.store(0, Relaxed);
+                  (l, BLOCKS.load(Relaxed))
+              }
+              pub fn read((l, b): (usize, usize)) -> [usize; 6] {
+                  [
+                      CALLS.load(Relaxed),
+                      GROWS.load(Relaxed),
+                      BYTES.load(Relaxed),
+                      PEAK.load(Relaxed) - l,
+                      LIVE.load(Relaxed) - l,
+                      BLOCKS.load(Relaxed) - b,
+                  ]
+              }
+          }
+          use std::hint::black_box;
+          use aequitas::systems::si::quantities::{
+              Acceleration, AngularFrequency, Area, Capacitance, Dimensionless, ElectricPotential, Force,
+              Mass, Time, Velocity,
+          };
+          use electra_ac::piezo::ForceFactor;
+          use electra_circuit::piezo::{
+              AcousticLoadChannel, CouplingConfig, ElementAcceleration, ElementDrive, ElementModalForce,
+              ModalElement, ModalModeEntry, ModalPiezoArray, ModalTable, RadiationImpedanceChannel,
+          };
+          fn mode(w: f64, z: f64) -> ModalModeEntry {
+              ModalModeEntry {
+                  mode_shape_id: "real".into(),
+                  angular_frequency: AngularFrequency::from_base(w),
+                  damping_ratio: Dimensionless::from_base(z),
+                  modal_mass: Mass::from_base(1.),
+                  force_factor: ForceFactor::from_base(1.),
+                  effective_area: Area::from_base(1.),
+              }
+          }
+          
+          use electra_circuit::piezo::{FixedModalElement,UnloadedChannel};
+          fn main(){
+              for n in [1,200,1024] {
+                  let w=std::f64::consts::TAU;
+                  let table=ModalTable::new(Capacitance::from_base(1e-9),vec![mode(w*220000.,0.05),mode(w*1e6,0.05)]).unwrap().into_shared();
+                  let voltage=ElectricPotential::from_base(1.);
+                  let dt=Time::from_base(20e-9);
+                  let mut fixed=FixedModalElement::<2>::from_table(&table).unwrap();
+                  let mut array=ModalPiezoArray::new(table,vec![ElementDrive::Constant(voltage);n]).unwrap().with_coupling(CouplingConfig{max_subiterations:1,..Default::default()}).unwrap();
+                  let m=meter::reset();
+                  let mut ws=array.workspace();
+                  let initial=meter::read(m);
+                  let mut ch=UnloadedChannel;
+                  let m=meter::reset();
+                  let t=std::time::Instant::now();
+                  for _ in 0..256 {
+                      let x=fixed.step_forces(dt,voltage,&[Force::default();2],None).unwrap();
+                      black_box(array.step_into(dt,&mut ch,&mut ws).unwrap());
+                      assert_eq!(&ws.velocities()[..2],&x.modal_velocities);
+                      assert_eq!(&ws.accelerations()[2*n-2..],&x.modal_accelerations);
+                  }
+                  let time=t.elapsed();
+                  let steady=meter::read(m);
+                  println!("n={n} workspace={initial:?} fixed+unloaded={steady:?} 256 steps={time:?}");
+                  assert_eq!(steady,[0;6]);
+                  if n<=200 {
+                      let mut rho=vec![0.;n*n];
+                      for i in 0..n{rho[n*i+i]=1.;}
+                      let mut ch=RadiationImpedanceChannel::new(n,2,vec![Mass::default();n],rho,vec![0.;n*n]).unwrap();
+                      let m=meter::reset();
+                      for _ in 0..32 { black_box(array.step_into(dt,&mut ch,&mut ws).unwrap()); }
+                      let steady=meter::read(m);
+                      println!("n={n} radiation={steady:?}");
+                      assert_eq!(steady,[0;6]);
+                  }
+              }
+          }
+          RS
+          cargo run --release --locked --bin allocprobe
+          cargo run --release --locked --bin frontend
