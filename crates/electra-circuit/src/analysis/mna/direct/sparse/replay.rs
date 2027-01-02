@@ -83,6 +83,11 @@ impl Pattern {
         self.next = self.held.1;
     }
 
+    /// Set the entries of a row to zero. The stamps to come count from there.
+    pub fn clear_row(&mut self, row: usize) {
+        self.values[self.ends[row]..self.ends[row + 1]].fill(0.);
+    }
+
     /// Add the next stamp in the order of the first visit.
     #[inline]
     pub fn add(&mut self, value: f64) {

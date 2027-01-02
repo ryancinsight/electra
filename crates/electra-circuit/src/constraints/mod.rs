@@ -1,6 +1,6 @@
 //! Compile independent voltage constraints once, retaining original node and part identities.
 mod connectivity;
-pub(crate) use connectivity::{Groups, floating_node};
+pub(crate) use connectivity::{Groups, Islands, Loose, floating_node};
 mod cycles;
 mod error;
 pub(crate) use error::VoltageError;
