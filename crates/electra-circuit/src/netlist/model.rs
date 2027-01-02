@@ -8,11 +8,11 @@ use crate::analysis::mna::nonlinear::{
     ResistancePerLength,
 };
 use crate::semiconductor::{
-    Bipolar, BipolarSpec, Bsim3, Bsim3MobMod, Bsim3Spec, BsimCmg, BsimCmgGeomod, BsimCmgSpec,
-    ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel, EkvMosfet, EkvSpec, HicumL2,
-    HicumL2Spec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity, PowerMosfet,
-    PowerMosfetSpec, Psp103, Psp103CmcParams, Psp103Spec, SaturationLaw, ThermodynamicTemperature,
-    Vbic, VbicSpec, VoltPerKelvin,
+    AsmHemt, AsmHemtSpec, Bipolar, BipolarSpec, Bsim3, Bsim3MobMod, Bsim3Spec, BsimCmg,
+    BsimCmgGeomod, BsimCmgSpec, ChannelGain, CryoCmosParams, Depletion, DepletionSpec, DiodeModel,
+    EkvMosfet, EkvSpec, HicumL2, HicumL2Spec, JunctionDiode, Mosfet, MosfetSpec, PerVolt, Polarity,
+    PowerMosfet, PowerMosfetSpec, Psp103, Psp103CmcParams, Psp103Spec, SaturationLaw,
+    ThermodynamicTemperature, Vbic, VbicSpec, VoltPerKelvin,
 };
 use crate::{
     Capacitance, Dimensionless, ElectricCurrent, ElectricPotential, ElectricalImpedance, Time,
@@ -32,6 +32,7 @@ pub(super) enum Kind {
     Mosfet(Polarity),
     Vdmos(Polarity),
     Jfet(Polarity),
+    Hemt,
     Ltra,
     Switch(Control),
 }
@@ -151,7 +152,7 @@ impl Arguments {
             .peekable();
         let bare = !matches!(
             kind,
-            Kind::Mosfet(_) | Kind::Vdmos(_) | Kind::Ltra | Kind::Switch(_)
+            Kind::Mosfet(_) | Kind::Vdmos(_) | Kind::Hemt | Kind::Ltra | Kind::Switch(_)
         );
         let area = words.next_if(|word| bare && !word.contains('='));
         Ok(Self {
@@ -261,6 +262,10 @@ impl Card {
         let kind_str = words.next().ok_or("expected a model type")?;
         let raw_kind_psp = kind_str.eq_ignore_ascii_case("psp103");
         let raw_kind_bsimcmg = kind_str.eq_ignore_ascii_case("bsimcmg");
+        let raw_kind_hemt = matches!(
+            kind_str.to_ascii_lowercase().as_str(),
+            "asmhemt" | "hemt" | "ganhemt"
+        );
         let mut kind = match kind_str.to_ascii_lowercase().as_str() {
             "d" => Kind::Diode,
             "npn" => Kind::Bipolar(Polarity::N),
@@ -270,6 +275,7 @@ impl Card {
             "nmos" => Kind::Mosfet(Polarity::N),
             "pmos" => Kind::Mosfet(Polarity::P),
             "psp103" | "bsimcmg" => Kind::Mosfet(Polarity::N),
+            "asmhemt" | "hemt" | "ganhemt" => Kind::Hemt,
             "vdmos" => Kind::Vdmos(Polarity::N),
             "ltra" => Kind::Ltra,
             "sw" | "vswitch" => Kind::Switch(Control::Voltage),
@@ -330,6 +336,13 @@ impl Card {
                     fields.entries.push(("level".into(), expected));
                     fields.read.borrow_mut().push(false);
                 }
+            }
+        }
+        if raw_kind_hemt {
+            // Tag bare `ASMHEMT`/`HEMT`/`GANHEMT` cards with `level = 101` when `level` is absent.
+            if !fields.entries.iter().any(|(k, _)| k == "level") {
+                fields.entries.push(("level".into(), 101.0));
+                fields.read.borrow_mut().push(false);
             }
         }
         if matches!(kind, Kind::Vdmos(_)) {
@@ -725,6 +738,126 @@ impl Card {
             },
             None,
         ))
+    }
+
+    /// Build a CMC ASM-HEMT compact model (`LEVEL=101`) from an `asmhemt`/`hemt`/`ganhemt` card.
+    pub fn hemt(
+        &self,
+        external_terminals: usize,
+        args: &Arguments,
+        setting: &Setting,
+    ) -> Result<AsmHemt, String> {
+        self.mark_inert();
+        match self.fields.find(&["level"])? {
+            None | Some(101.) => {}
+            Some(level) => {
+                return Err(format!(
+                    "HEMT LEVEL={level} is not supported (expected 101)"
+                ));
+            }
+        }
+        if !matches!(external_terminals, 3..=5) {
+            return Err(
+                "ASM-HEMT expects 3 (d g s), 4 (d g s b), or 5 (d g s b dt) terminals".into(),
+            );
+        }
+        let find = |names: &[&str]| self.fields.find(names);
+        let get = |names: &[&str], default: f64| find(names).map(|v| v.unwrap_or(default));
+        let instance = setting.instance(args)?;
+        let inst = &args.fields;
+        let defaults = AsmHemtSpec::default();
+
+        let length = inst.find(&["l"])?.unwrap_or(get(&["l"], defaults.length)?);
+        let width = inst.find(&["w"])?.unwrap_or(get(&["w"], defaults.width)?);
+        let nf = inst.find(&["nf"])?.unwrap_or(get(&["nf"], defaults.nf)?);
+        let mult_inst = inst.find(&["m"])?.unwrap_or(1.0);
+        inst.finish()?;
+
+        let parse_u8 = |name: &str, raw: f64, max_v: u8| -> Result<u8, String> {
+            if raw.fract() != 0.0 || !(0.0..=f64::from(max_v)).contains(&raw) {
+                return Err(format!(
+                    "unsupported ASM-HEMT {name}={raw} (expected 0..={max_v})"
+                ));
+            }
+            Ok(raw as u8)
+        };
+        let igmod = parse_u8("IGMOD", get(&["igmod"], f64::from(defaults.igmod))?, 1)?;
+        let shmod = parse_u8("SHMOD", get(&["shmod"], f64::from(defaults.shmod))?, 1)?;
+        let trapmod = parse_u8(
+            "TRAPMOD",
+            get(&["trapmod"], f64::from(defaults.trapmod))?,
+            2,
+        )?;
+
+        let spec = AsmHemtSpec {
+            external_terminals,
+            length,
+            width,
+            nf,
+            multiplier: instance.scale * mult_inst,
+            tbar: get(&["tbar"], defaults.tbar)?,
+            epsilon: get(&["epsilon"], defaults.epsilon)?,
+            voff: get(&["voff"], defaults.voff)?,
+            gamma0i: get(&["gamma0i"], defaults.gamma0i)?,
+            gamma1i: get(&["gamma1i"], defaults.gamma1i)?,
+            nfactor: get(&["nfactor"], defaults.nfactor)?,
+            eta0: get(&["eta0"], defaults.eta0)?,
+            u0: get(&["u0"], defaults.u0)?,
+            ua: get(&["ua"], defaults.ua)?,
+            ub: get(&["ub"], defaults.ub)?,
+            vsat: get(&["vsat"], defaults.vsat)?,
+            mexp: get(&["mexp", "theta"], defaults.mexp)?,
+            lambda: get(&["lambda"], defaults.lambda)?,
+            rsc: get(&["rsc"], defaults.rsc)?,
+            rdc: get(&["rdc"], defaults.rdc)?,
+            lsg: get(&["lsg"], defaults.lsg)?,
+            ldg: get(&["ldg"], defaults.ldg)?,
+            ns0accs: get(&["ns0accs"], defaults.ns0accs)?,
+            ns0accd: get(&["ns0accd"], defaults.ns0accd)?,
+            mexpaccs: get(&["mexpaccs"], defaults.mexpaccs)?,
+            mexpaccd: get(&["mexpaccd"], defaults.mexpaccd)?,
+            u0accs: get(&["u0accs"], defaults.u0accs)?,
+            vsataccs: get(&["vsataccs"], defaults.vsataccs)?,
+            uter: get(&["uter"], defaults.uter)?,
+            rg: get(&["rg"], defaults.rg)?,
+            igmod,
+            igsdio: get(&["igsdio"], defaults.igsdio)?,
+            njgs: get(&["njgs"], defaults.njgs)?,
+            igpf: get(&["igpf"], defaults.igpf)?,
+            vpf: get(&["vpf"], defaults.vpf)?,
+            gsub: get(&["gsub"], defaults.gsub)?,
+            cgso: get(&["cgso"], defaults.cgso)?,
+            cgdo: get(&["cgdo"], defaults.cgdo)?,
+            cdso: get(&["cdso"], defaults.cdso)?,
+            tnom: self.reference(setting)?,
+            ute: get(&["ute"], defaults.ute)?,
+            kt1: get(&["kt1"], defaults.kt1)?,
+            at: get(&["at"], defaults.at)?,
+            shmod,
+            rth0: get(&["rth0"], defaults.rth0)?,
+            cth0: get(&["cth0"], defaults.cth0)?,
+            trapmod,
+            taucap1: get(&["taucap1"], defaults.taucap1)?,
+            tauem1: get(&["tauem1"], defaults.tauem1)?,
+            ctrap1: get(&["ctrap1"], defaults.ctrap1)?,
+            atrap1: get(&["atrap1"], defaults.atrap1)?,
+            vtrapth1: get(&["vtrapth1"], defaults.vtrapth1)?,
+            vofftr1: get(&["vofftr1"], defaults.vofftr1)?,
+            rdtr1: get(&["rdtr1"], defaults.rdtr1)?,
+            taucap2: get(&["taucap2"], defaults.taucap2)?,
+            tauem2: get(&["tauem2"], defaults.tauem2)?,
+            ctrap2: get(&["ctrap2"], defaults.ctrap2)?,
+            atrap2: get(&["atrap2"], defaults.atrap2)?,
+            vtrapth2: get(&["vtrapth2"], defaults.vtrapth2)?,
+            vofftr2: get(&["vofftr2"], defaults.vofftr2)?,
+            rdtr2: get(&["rdtr2"], defaults.rdtr2)?,
+            kf: get(&["kf"], defaults.kf)?,
+            af: get(&["af"], defaults.af)?,
+            ef: get(&["ef"], defaults.ef)?,
+        };
+        self.finish()?;
+        AsmHemt::new(&spec, instance.temperature)
+            .ok_or_else(|| "a LEVEL=101 ASM-HEMT parameter is out of range".into())
     }
 
     fn mosfet_level1(
