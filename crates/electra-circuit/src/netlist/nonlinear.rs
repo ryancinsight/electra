@@ -289,7 +289,8 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             ]) || super::controlled::form(card).is_some()
                 || super::passive::has_fields(card)
                 || head.starts_with([
-                    'D', 'd', 'Q', 'q', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's', 'W', 'w',
+                    'D', 'd', 'Q', 'q', 'J', 'j', 'M', 'm', 'B', 'b', 'T', 't', 'O', 'o', 'S', 's',
+                    'W', 'w',
                 ])
                 || has_portnum
                 || computes(card);
@@ -995,6 +996,23 @@ struct Parts {
     inner_parts: HashSet<String>,
 }
 
+/// Move `node` behind a resistance of `ohms` if that is not zero. Gives its card.
+fn lead(
+    inner: &mut HashSet<String>,
+    name: &str,
+    end: &str,
+    ohms: f64,
+    node: &mut String,
+) -> Option<String> {
+    (ohms > 0.).then(|| {
+        let behind = format!("{name}#{end}");
+        let card = format!("R{behind} {node} {behind} {ohms:e}");
+        inner.insert(behind.to_ascii_lowercase());
+        *node = behind;
+        card
+    })
+}
+
 impl Parts {
     /// Parameters of a scope, each of which can stand after its use. The body of a subcircuit
     /// has precedence over the defaults of its header, which can use the names of the body.
@@ -1199,7 +1217,7 @@ impl Parts {
         };
         let count = match kind {
             b'K' => 0,
-            b'Q' => 3,
+            b'Q' | b'J' => 3,
             b'M' => {
                 if words
                     .get(3)
@@ -1330,7 +1348,7 @@ impl Parts {
                 });
                 return Ok(());
             }
-            b'D' | b'Q' | b'M' | b'O' => {
+            b'D' | b'Q' | b'M' | b'J' | b'O' => {
                 let known = |at: usize| rest.get(at).and_then(|word| scope.model(word));
                 // Bipolar cards take 3, 4, or 5 terminals: `Q c b e [substrate [thermal]] model [area]`.
                 // MOSFET cards take 4 or 5 terminals (or 3 for VDMOS): `M d g s b [thermal] model [...]`.
@@ -1388,6 +1406,7 @@ impl Parts {
                     return Err(match kind {
                         b'D' => "expected Dname anode cathode model [area]",
                         b'Q' => "expected Qname c b e [substrate [thermal]] model [area]",
+                        b'J' => "expected Jname d g s model [area]",
                         b'O' => "expected Oname n1+ n1- n2+ n2- model [LEN=...]",
                         _ => "expected Mname d g s b [t] model [W=...] [L=...]",
                     }
@@ -1404,6 +1423,7 @@ impl Parts {
                     Kind::Diode => kind == b'D',
                     Kind::Bipolar(_) => kind == b'Q',
                     Kind::Mosfet(_) | Kind::Vdmos(_) => kind == b'M',
+                    Kind::Jfet(_) => kind == b'J',
                     Kind::Ltra => kind == b'O',
                     Kind::Switch(_) => false,
                 };
@@ -2244,7 +2264,7 @@ impl NonlinearDeck {
         Ok(deck)
     }
 
-    /// Build a D, Q or M part. Gives the resistances of a MOSFET as cards of their own.
+    /// Build a D, Q, J or M part. Gives the resistances of a JFET or MOSFET as cards of their own.
     fn device(
         &mut self,
         device: Device,
@@ -2320,12 +2340,7 @@ impl NonlinearDeck {
                     uncharged,
                 ) = card.mosfet(polarity, nodes.len(), &arguments, setting)?;
                 for (at, end, ohms) in [(0, "drain", ohms[0]), (2, "source", ohms[1])] {
-                    if ohms > 0. {
-                        let inner = format!("{name}#{end}");
-                        series.push(format!("R{inner} {} {inner} {ohms:e}", nodes[at]));
-                        parts.inner.insert(inner.to_ascii_lowercase());
-                        nodes[at] = inner;
-                    }
+                    series.extend(lead(&mut parts.inner, &name, end, ohms, &mut nodes[at]));
                 }
                 match model {
                     MosfetModel::Level1(m) => {
@@ -2383,18 +2398,50 @@ impl NonlinearDeck {
                 if nodes.len() != 3 {
                     return Err("VDMOS expects 3 terminals (drain gate source)".into());
                 }
-                if gate_resistance > 0. {
-                    let inner = format!("{name}#gate");
-                    series.push(format!("R{inner} {} {inner} {gate_resistance:e}", nodes[1]));
-                    parts.inner.insert(inner.to_ascii_lowercase());
-                    nodes[1] = inner;
-                }
+                series.extend(lead(
+                    &mut parts.inner,
+                    &name,
+                    "gate",
+                    gate_resistance,
+                    &mut nodes[1],
+                ));
                 let nodes: [String; 3] = nodes.try_into().map_err(missing)?;
                 self.power_mosfets.push(model);
                 self.devices.push(DeviceSpec::PowerMosfet {
                     name: name.clone(),
                     nodes,
                     model: self.power_mosfets.len() - 1,
+                });
+                None
+            }
+            Kind::Jfet(polarity) => {
+                let built = card.jfet(polarity, &arguments, setting)?;
+                if nodes.len() != 3 {
+                    return Err("a node is missing".into());
+                }
+                let [drain, source] = built.series;
+                for (at, end, ohms) in [(0, "drain", drain), (2, "source", source)] {
+                    series.extend(lead(&mut parts.inner, &name, end, ohms, &mut nodes[at]));
+                }
+                let [drain, gate, source]: [String; 3] = nodes.try_into().map_err(missing)?;
+                let ends = [(&source, "gs"), (&drain, "gd")];
+                for ((end, place), model) in ends.into_iter().zip(built.junctions) {
+                    self.diodes.push(model);
+                    let nodes = match polarity {
+                        crate::semiconductor::Polarity::N => [gate.clone(), end.clone()],
+                        crate::semiconductor::Polarity::P => [end.clone(), gate.clone()],
+                    };
+                    self.devices.push(DeviceSpec::Diode {
+                        name: format!("{name}#{place}"),
+                        nodes,
+                        model: self.diodes.len() - 1,
+                    });
+                }
+                self.mosfets.push(built.channel);
+                self.devices.push(DeviceSpec::Mosfet {
+                    name: name.clone(),
+                    nodes: [drain, gate, source.clone(), source],
+                    model: self.mosfets.len() - 1,
                 });
                 None
             }
