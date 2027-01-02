@@ -19,6 +19,7 @@ pub mod receiver;
 pub mod semiconductor;
 pub mod tolerance;
 pub mod transient;
+pub mod ultrasound;
 use aequitas::systems::si::dimensions;
 pub use aequitas::systems::si::quantities::{
     Capacitance, Dimensionless, ElectricConductance, ElectricCurrent, ElectricPotential,
