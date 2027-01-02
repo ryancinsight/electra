@@ -19,148 +19,9 @@ pub(super) struct NoiseEval {
     pub(super) g_rg: f64,
 }
 
-#[inline]
-fn dual_hypot_const(x: Dual5, c: f64) -> Dual5 {
-    let r = x.v.hypot(c);
-    if r == 0.0 {
-        Dual5::constant(0.0)
-    } else {
-        let slope = x.v / r;
-        Dual5 {
-            v: r,
-            d: x.d.map(|d| d * slope),
-        }
-    }
-}
-
-/// Exact `atanh(x) - x` for `|x| < 1`, cancellation-free near `x = 0`.
-#[inline]
-fn dual_atanh_minus_x(x: Dual5) -> Dual5 {
-    let xv = x.v.clamp(-1.0 + 1e-15, 1.0 - 1e-15);
-    let x2 = xv * xv;
-    let (v, slope) = if xv.abs() < 1.0e-4 {
-        let v = xv * x2 * (1.0 / 3.0 + x2 * (0.2 + x2 / 7.0));
-        let slope = x2 * (1.0 + x2 * (1.0 + x2));
-        (v, slope)
-    } else {
-        let v = xv.atanh() - xv;
-        let slope = x2 / (1.0 - x2);
-        (v, slope)
-    };
-    Dual5 {
-        v,
-        d: x.d.map(|d| d * slope),
-    }
-}
-
-/// Solve the unified multi-gate charge equation
-/// `F(u) = u + ln(1 + exp(u) / q0) + 2 * exp(u) - v = 0`
-/// for `u = ln(q)` via Halley's method, returning `(q, u)` with exact IFT derivatives in `Dual5`.
-#[inline]
-fn solve_norm_charge(v: Dual5, q0: f64) -> (Dual5, Dual5) {
-    let vv = v.v;
-    if vv < -45.0 {
-        // Deep subthreshold: `q = exp(v)` is exact to < 1e-16 and avoids exp underflow issues.
-        let qv = if vv < -700.0 { 0.0 } else { vv.exp() };
-        let q = Dual5 {
-            v: qv,
-            d: v.d.map(|d| d * qv),
-        };
-        return (q, v);
-    }
-
-    let mut u = if vv > 2.0 {
-        let q_init = 0.5 * (vv - (0.5 * vv).max(1.0).ln());
-        q_init.max(1e-12).ln()
-    } else if vv < -2.0 {
-        vv
-    } else {
-        0.5 * vv - 0.5
-    };
-
-    for _ in 0..32 {
-        let q = u.min(500.0).exp();
-        let r = q / q0;
-        let f = u + r.ln_1p() + 2.0 * q - vv;
-        let df = 1.0 + r / (1.0 + r) + 2.0 * q;
-        let d2f = r / ((1.0 + r) * (1.0 + r)) + 2.0 * q;
-        let denom = df - 0.5 * f * d2f / df;
-        let step = f / denom;
-        u -= step;
-        if step.abs() <= 1e-14 * (1.0 + u.abs()) {
-            break;
-        }
-    }
-
-    let qv = u.min(500.0).exp();
-    let r = qv / q0;
-    let df = 1.0 + r / (1.0 + r) + 2.0 * qv;
-    let inv_df = df.recip();
-    let u_dual = Dual5 {
-        v: u,
-        d: v.d.map(|d| d * inv_df),
-    };
-    let q_dual = Dual5 {
-        v: qv,
-        d: u_dual.d.map(|d| d * qv),
-    };
-    (q_dual, u_dual)
-}
-
-/// Silicon bandgap `E_g(T)` in `Dual5`.
-#[inline]
-fn dual_silicon_eg(t_k: Dual5) -> Dual5 {
-    Dual5::constant(1.16) - (t_k * t_k).scale(7.02e-4) / t_k.add_const(1108.0)
-}
-
-/// Intrinsic carrier concentration `n_i(T)` in `Dual5` (`1.45e16 m^-3` at `300.15 K`).
-#[inline]
-fn dual_silicon_ni(t_k: Dual5, eg_t: Dual5, vt: Dual5) -> Dual5 {
-    let eg_ref = silicon_eg(T_REF_NI);
-    let vt_ref = K_B * T_REF_NI / Q_E;
-    let ratio = t_k.scale(1.0 / T_REF_NI);
-    let expo = (Dual5::constant(eg_ref / vt_ref) - eg_t / vt).scale(0.5);
-    ratio.powf(1.5).scale(1.45e16) * expo.exp()
-}
-
-/// Smooth junction depletion charge `Q_j(v_j)` (`C^1` continuous across `fc * pb`).
-#[inline]
-fn junction_charge(v_j: Dual5, cj0: f64, pb: f64, mj: f64) -> Dual5 {
-    if cj0 <= 0.0 {
-        return Dual5::constant(0.0);
-    }
-    const FC: f64 = 0.5;
-    let fcp = FC * pb;
-    let one_m = 1.0 - mj;
-    if v_j.v <= fcp {
-        let s = Dual5::constant(1.0) - v_j.scale(1.0 / pb);
-        (Dual5::constant(1.0) - s.powf(one_m)).scale(cj0 * pb / one_m)
-    } else {
-        let s0 = 1.0 - FC;
-        let q0 = cj0 * pb * (1.0 - s0.powf(one_m)) / one_m;
-        let c0 = cj0 * s0.powf(-mj);
-        let dc0 = cj0 * mj * s0.powf(-mj - 1.0) / pb;
-        let dv = v_j.add_const(-fcp);
-        Dual5::constant(q0) + dv.scale(c0) + (dv * dv).scale(0.5 * dc0)
-    }
-}
-
-/// Temperature-dependent extrinsic resistor conductance `(G(T), dG/dΔT)`.
-#[inline]
-fn ext_res_conductance(r0: f64, m: f64, t_dev: f64, t_nom: f64) -> (f64, f64) {
-    if r0 <= 0.0 {
-        return (0.0, 0.0);
-    }
-    // Mild positive metallic TCR `alpha = 1e-3 / K`, floored at 0.2 to stay strictly positive.
-    const TCR: f64 = 1.0e-3;
-    let raw = 1.0 + TCR * (t_dev - t_nom);
-    let (scale, dscale_dt) = if raw > 0.2 { (raw, TCR) } else { (0.2, 0.0) };
-    let r_eff = (r0 / m) * scale;
-    let g = 1.0 / r_eff;
-    let dg_dt = -g * dscale_dt / scale;
-    (g, dg_dt)
-}
-
+mod channel;
+mod material;
+use material::*;
 impl BsimCmg {
     /// Core electrothermal evaluation for DC/AC/transient (`load_out` and/or `charge_out`) and
     /// noise snapshot (`noise_out`).
@@ -172,7 +33,7 @@ impl BsimCmg {
         charge_out: Option<&mut DynCompactCharge>,
         noise_out: Option<&mut NoiseEval>,
     ) -> Option<()> {
-        if volts.len() != self.total {
+        if volts.len() != self.total || !volts.iter().all(|v| v.is_finite()) {
             return None;
         }
         let m = self.total;
@@ -250,14 +111,8 @@ impl BsimCmg {
 
         let dq = qs - qd;
         let qm = (qs + qd).scale(0.5);
-        let qm_plus_q0 = qm.add_const(self.q0);
-
-        // Exact drift-diffusion charge-sheet integral (cancellation-free at V_ds = 0):
-        //   int_{qd}^{qs} (1 + q/(q + q0) + 2*q) dq
-        // = dq * (1 + qm/(qm + q0) + 2*qm) - 2*q0*(atanh(x) - x),  x = dq / (2*(qm + q0)).
-        let x_int = dq / qm_plus_q0.scale(2.0);
-        let i_core = dq * (Dual5::constant(1.0) + qm / qm_plus_q0 + qm.scale(2.0))
-            - dual_atanh_minus_x(x_int).scale(2.0 * self.q0);
+        let channel = channel::Channel::new(qs, qd, self.q0);
+        let i_core = channel.current();
 
         // Mobility degradation (symmetric in qs, qd).
         let t_ratio = t_k.scale(1.0 / self.t_nom);
@@ -421,6 +276,9 @@ impl BsimCmg {
                     if ext != int && g > 0.0 {
                         let dv = volts[ext] - volts[int];
                         let i_r = g * dv;
+                        // Chain through the clipped device temperature for both
+                        // current and Joule power. Outside the clamp dT/dΔT = 0.
+                        let dg_dt = dg_dt * t_k.d[4];
                         let di_dt = dg_dt * dv;
                         out.currents[ext] += i_r;
                         out.currents[int] -= i_r;
@@ -466,25 +324,14 @@ impl BsimCmg {
             }
         }
 
-        // Exact Ward–Dutton channel charge integral (zero cancellation at V_ds = 0):
-        //   h_m = q_m + 0.5 >= 0.5 (since normalized I_core ~ (2*q + 1) dq = 2*(q + 0.5) dq)
-        //   Q_inv_norm = q_m + dq^2 / (12 * h_m)
-        //   Q_d_norm   = q_m/2 - dq/12 + dq^2/(24*h_m) + dq^3/(240*h_m^2)
-        //   Q_s_norm   = q_m/2 + dq/12 + dq^2/(24*h_m) - dq^3/(240*h_m^2)
         let q_scale = vt.scale(2.0 * self.cox * self.w_tot * self.l_eff);
-        let hm = qm.add_const(0.5);
-        let dq2 = dq * dq;
-        let dq2_over_hm = dq2 / hm;
-        let q_inv_norm = qm + dq2_over_hm.scale(1.0 / 12.0);
-
+        let Some((qd_norm, qs_norm)) =
+            (charge_out.is_some() || noise_out.is_some()).then(|| channel.partition())
+        else {
+            return Some(());
+        };
+        let q_inv_norm = qd_norm + qs_norm;
         if let Some(out) = charge_out {
-            let dq3_over_hm2 = (dq2_over_hm * dq) / hm;
-            let qd_norm = qm.scale(0.5) - dq.scale(1.0 / 12.0)
-                + dq2_over_hm.scale(1.0 / 24.0)
-                + dq3_over_hm2.scale(1.0 / 240.0);
-            let qs_norm = qm.scale(0.5) + dq.scale(1.0 / 12.0) + dq2_over_hm.scale(1.0 / 24.0)
-                - dq3_over_hm2.scale(1.0 / 240.0);
-
             let q_inv_tot = -(q_scale * q_inv_norm);
             let q_d_ch = -(q_scale * qd_norm);
             let q_s_ch = -(q_scale * qs_norm);
@@ -517,8 +364,11 @@ impl BsimCmg {
             let q_si_ext = (q_s_ch - q_ov_gs - q_j_bs).scale(s);
             let q_b_ext = (-q_ov_gb + q_j_bs + q_j_bd).scale(s);
 
-            let mut q_term = vec![0.0_f64; m];
-            let mut dq_term = vec![0.0_f64; m * m];
+            // Four electrical terminals, three internal leads, one thermal
+            // terminal and its reference bound the active prefix by nine.
+            const MAX_NODES: usize = 4 + 3 + 2;
+            let mut q_term = [0.; MAX_NODES];
+            let mut dq_term = [0.; MAX_NODES * MAX_NODES];
 
             for (node_idx, q_dual) in [
                 (self.idx_gi, q_g_ext),
@@ -560,12 +410,15 @@ impl BsimCmg {
             //   S_id = 4 * k_B * T_dev * (mu_eff / L_eff^2) * |Q_inv_tot|
             //        = 4 * k_B * T_dev * (mu_eff * W_tot / L_eff * 2*Cox*Vt*qm)
             //        = 4 * k_B * T_dev * g_ds(0)  to machine precision (< 1e-14)!
-            let t_dev = t_k.v.max(1.0);
+            let t_dev = t_k.v;
             let q_inv_abs = (q_scale.v * q_inv_norm.v).abs();
             let g_noise = (mu_eff.v * g_clm.v / (self.l_eff * self.l_eff * d_vsat.v)) * q_inv_abs;
             ns.t_dev = t_dev;
             ns.id_abs = ids_int.v.abs();
-            ns.white_ch_psd = (4.0 * K_B * t_dev * g_noise).max(0.0);
+            ns.white_ch_psd = 4.0 * K_B * t_dev * g_noise;
+            if !(ns.id_abs.is_finite() && ns.white_ch_psd.is_finite() && ns.white_ch_psd >= 0.) {
+                return None;
+            }
             ns.g_rd = g_rd;
             ns.g_rs = g_rs;
             ns.g_rg = g_rg;
@@ -577,28 +430,23 @@ impl BsimCmg {
     /// Build noise contributors at `volts` and ambient `temperature` (using self-heated `T_dev`
     /// when `self_heating`, exact Nyquist thermal noise, `M`-scaled `1/f^EF` flicker noise, and
     /// internal extrinsic resistor Johnson noise per C7).
-    pub(super) fn eval_noise(&self, volts: &[f64], ambient_temp_k: f64) -> Vec<PluginNoiseSource> {
+    pub(super) fn eval_noise(
+        &self,
+        volts: &[f64],
+        ambient_temp_k: f64,
+    ) -> Option<Vec<PluginNoiseSource>> {
+        if !ambient_temp_k.is_finite() || ambient_temp_k <= 0. {
+            return None;
+        }
         let mut snap = NoiseEval {
-            t_dev: ambient_temp_k.max(1.0),
+            t_dev: ambient_temp_k,
             id_abs: 0.0,
             white_ch_psd: 0.0,
             g_rd: 0.0,
             g_rs: 0.0,
             g_rg: 0.0,
         };
-        if self
-            .eval_core(
-                volts,
-                Some(ambient_temp_k.max(1.0)),
-                None,
-                None,
-                Some(&mut snap),
-            )
-            .is_none()
-        {
-            return Vec::new();
-        }
-
+        self.eval_core(volts, Some(ambient_temp_k), None, None, Some(&mut snap))?;
         let mult = self.spec.multiplier;
         // C7: M-scaled flicker noise `M * KF * (|I_ds|/M)^AF / (C_ox * (W_tot/M) * L_eff)`.
         let flicker_psd_1hz = if self.spec.kf > 0.0 && snap.id_abs > 0.0 {
@@ -610,6 +458,9 @@ impl BsimCmg {
             0.0
         };
 
+        if !flicker_psd_1hz.is_finite() {
+            return None;
+        }
         let mut out = vec![PluginNoiseSource {
             label: "ch_th",
             terminals: [self.idx_di, self.idx_si],
@@ -628,6 +479,9 @@ impl BsimCmg {
                 ("rg_th", 1, self.idx_gi, snap.g_rg),
             ] {
                 if ext != int && g > 0.0 {
+                    if !(four_kt * g).is_finite() {
+                        return None;
+                    }
                     out.push(PluginNoiseSource::white(
                         label,
                         [ext, int],
@@ -638,6 +492,6 @@ impl BsimCmg {
             }
         }
 
-        out
+        Some(out)
     }
 }

@@ -1778,6 +1778,12 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     }
 
     fn linearize(&mut self, skip_periodic_clamp: bool) -> Option<bool> {
+        // The nonlinear transient driver also handles passive coupled circuits.
+        // With no device states the empty passes are exact and only set warm.
+        if self.net.is_linear() {
+            self.now.warm = true;
+            return Some(true);
+        }
         let Iterate {
             x,
             warm,

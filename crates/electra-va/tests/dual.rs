@@ -309,3 +309,43 @@ fn r20_2_and_r20_3_recip_sub_1e154_and_nonfinite_derivative_propagation() {
     let ec_neg_inf_max = Dual::<1>::var(0.0, 0).exp_clamped(f64::NEG_INFINITY);
     assert!(ec_neg_inf_max.v.is_nan() && ec_neg_inf_max.d[0].is_nan());
 }
+#[test]
+fn clamped_overflow_reconciliation() {
+    let t = 2_f64.powi(1023);
+    let got = Dual { v: t, d: [t] }.exp_clamped(-800.);
+    // 95-digit reference for 2^1023 exp(-800), rounded to nearest.
+    // At this scale 1+800 cannot change that rounded product. Allow
+    // two exp half-factor errors and the final product rounding.
+    let expected = 3.2968564797561e-40_f64;
+    assert!(expected.is_normal());
+    assert!(
+        (got.v - expected).abs() < 8. * f64::EPSILON * expected
+            && (got.d[0] - expected).abs() < 8. * f64::EPSILON * expected,
+        "got={got:?}, want={expected:e}"
+    );
+}
+#[test]
+fn shifted_power() {
+    let x = -800_f64;
+    let t = 2_f64.powi(1023);
+    let lower = Dual { v: x, d: [t] }.exp_clamped(x);
+    let upper = Dual {
+        v: x.next_up(),
+        d: [t],
+    }
+    .exp_clamped(x);
+    assert_eq!(
+        lower.d[0], upper.d[0],
+        "clamped extension derivative discontinuity"
+    );
+}
+#[test]
+fn finite_clamp_distance_overflow() {
+    // For x = MAX the factors are bounded by 3x. Since exp(x)>x^3/6,
+    // 3x/exp(x)<18/x², well below half the smallest subnormal.
+    let x = f64::MAX;
+    let r = Dual { v: x, d: [x, -x] }.exp_clamped(-x);
+    assert_eq!(r.v, 0.);
+    assert_eq!(r.d, [0., -0.]);
+    assert!(r.d[1].is_sign_negative());
+}

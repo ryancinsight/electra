@@ -1,5 +1,19 @@
 # Release decisions
 
+## January 2027 · transient output and Board fixes (#538)
+
+| Package | Indexed → candidate | Compatibility |
+| --- | --- | --- |
+| AC | 0.15.0 → 0.16.0 | Public modal displacements carry complex length instead of a raw complex number. |
+| Board Field | 0.17.0 → 0.18.0 | Layer-aware ampacity changes the board argument. Shared material types follow AC 0.16. |
+| Circuit | 0.19.0 → 0.20.0 | The Transient struct becomes an alias of TransientRun with owned samples. Readings replaces tuple vectors and exhaustive StudyError matches need another arm. Modal output and element acceleration literals require the per-mode and summed velocity fields. Packed output, controller support, the additive BSIM-CMG model and nonlinear analyses share the same version. |
+| Board | 0.13.1 → 0.13.2 | Antenna audit and KiCad net numbering corrections preserve signatures. |
+| Review | 0.4.0 → 0.5.0 | Public arguments include NonlinearCircuit and switching types. The new dependency must agree with callers on their Rust type identity. |
+
+See the [migration notes](../CHANGELOG.md). Logic and the standalone integrations follow the new path versions. Board Field accepts the Board patch. Network and Schematic retain their indexed versions. Circuit and Review share the new AC and Board Field types.
+
+The unreleased Verilog-A adapter now depends on both Circuit and VA. Import it from the private workspace crate `electra-va-circuit` instead of Circuit's semiconductor module. This keeps the normal registry dependency graph resolvable without a first upload of VA. The compiler's own release and defect gates (#433 and #524–526) remain separate. The three-platform qualification runs the same adapter parity tests.
+
 ## January 2027 · provider identity and qualification
 
 The [release gap](https://github.com/ryancinsight/electra/issues/518) affected packaged consumers. Review could not import Ideal or call ideals, and Circuit’s wire_bundle test could not import its AC types. Rebuilding only the leaves would still resolve incompatible providers. The [publisher](https://github.com/ryancinsight/electra/actions/runs/53125200385) retained eight workspace identities after [#513](https://github.com/ryancinsight/electra/pull/513) and skipped the first VA publication. None of the five updated packages depends on VA.

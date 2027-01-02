@@ -27,6 +27,22 @@ pub(super) fn collect(
                         || (ns.flicker_current_a > 0.0 && ext_flicker.is_some()))
             })
             .count();
+        // Direct labels have priority even when they occur after a generated
+        // label. A generated suffix always ends in "flicker", never a digit.
+        let direct =
+            |label: &str, white: f64| white == 0.0 && !matches!(label, "" | "ch_th" | "flicker");
+        let mut labels = Labels::default();
+        if flicker_count > 0
+            && (plugin_noise.len() > 1 || plugin_noise[0].white_psd_a2_per_hz > 0.0)
+        {
+            for ns in &plugin_noise {
+                if ns.white_psd_a2_per_hz > 0.0
+                    || (ns.flicker_psd_1hz > 0.0 && direct(ns.label, ns.white_psd_a2_per_hz))
+                {
+                    labels.reserved.insert(ns.label);
+                }
+            }
+        }
         for ns in plugin_noise {
             if ns.terminals[0] >= m || ns.terminals[1] >= m {
                 return Err(MnaError::Arithmetic.into());
@@ -57,16 +73,10 @@ pub(super) fn collect(
                 });
             }
             if ns.flicker_psd_1hz > 0.0 {
-                let label = if ns.white_psd_a2_per_hz == 0.0
-                    && !ns.label.is_empty()
-                    && ns.label != "ch_th"
-                    && ns.label != "flicker"
-                {
+                let label = if direct(ns.label, ns.white_psd_a2_per_hz) {
                     format!("{}:{}", p.name, ns.label)
-                } else if flicker_count > 1 && !ns.label.is_empty() {
-                    format!("{}:{}:flicker", p.name, ns.label)
                 } else {
-                    format!("{}:flicker", p.name)
+                    labels.flicker(&p.name, ns.label, flicker_count)
                 };
                 sources.push(NoiseSource {
                     label,
@@ -79,11 +89,7 @@ pub(super) fn collect(
             } else if ns.flicker_current_a > 0.0
                 && let Some((kf, af)) = ext_flicker
             {
-                let label = if flicker_count > 1 && !ns.label.is_empty() {
-                    format!("{}:{}:flicker", p.name, ns.label)
-                } else {
-                    format!("{}:flicker", p.name)
-                };
+                let label = labels.flicker(&p.name, ns.label, flicker_count);
                 sources.push(NoiseSource {
                     label,
                     a,
@@ -97,4 +103,39 @@ pub(super) fn collect(
     }
 
     Ok(())
+}
+
+#[derive(Default)]
+struct Labels<'a> {
+    reserved: std::collections::HashSet<&'a str>,
+    counts: std::collections::HashMap<&'a str, usize>,
+}
+impl<'a> Labels<'a> {
+    /// Preserve the conventional spelling where possible. Distinct bases
+    /// cannot share a numbered candidate, so only explicit names can occupy
+    /// a future suffix. Per-base cursors never revisit a rejected candidate.
+    fn flicker(&mut self, instance: &str, label: &'a str, count: usize) -> String {
+        use std::fmt::Write;
+        let key = if count > 1 { label } else { "" };
+        let mut name = if key.is_empty() {
+            format!("{instance}:flicker")
+        } else {
+            format!("{instance}:{key}:flicker")
+        };
+        if count == 1 && self.reserved.is_empty() {
+            return name;
+        }
+        let next = self.counts.entry(key).or_default();
+        let len = name.len();
+        loop {
+            if *next != 0 {
+                name.truncate(len);
+                write!(name, ":{next}").expect("writing to String");
+            }
+            *next += 1;
+            if !self.reserved.contains(&name[instance.len() + 1..]) {
+                return name;
+            }
+        }
+    }
 }
