@@ -30,6 +30,9 @@ enum Op {
     Unless(usize),
     /// Leave out so many operations.
     Skip(usize),
+    /// Straight lines through so many points, whose coordinates follow as constants. The ends hold
+    /// their values.
+    Table(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,6 +194,13 @@ impl Tape {
                     }
                 }
                 Op::Skip(count) => at += count,
+                Op::Table(count) => {
+                    let (x, place) = self.pop();
+                    let points = &ops[at..at + 2 * count];
+                    at += 2 * count;
+                    let (value, slope) = line(points, x)?;
+                    self.link(controls, value, [place, FLAT], [slope, 0.]);
+                }
             }
         }
         let value = self.stack.last()?.0;
@@ -221,6 +231,35 @@ impl Tape {
         into.copy_from_slice(&self.shares[..controls]);
         into.iter().all(|slope| slope.is_finite()).then_some(())
     }
+}
+
+/// Value and slope at `x` of straight lines through points, which are pairs of constants.
+fn line(points: &[Op], x: f64) -> Option<(f64, f64)> {
+    let number = |at: usize| match points[at] {
+        Op::Const(value) => value,
+        _ => f64::NAN,
+    };
+    if !x.is_finite() {
+        return None;
+    }
+    let (mut low, mut high) = (0, points.len() / 2);
+    while low < high {
+        let middle = usize::midpoint(low, high);
+        if number(2 * middle) <= x {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 {
+        return Some((number(1), 0.));
+    }
+    if 2 * low == points.len() {
+        return Some((number(points.len() - 1), 0.));
+    }
+    let [from, before, to, after] = [0, 1, 2, 3].map(|k| number(2 * low - 2 + k));
+    let slope = (after - before) / (to - from);
+    Some((slope.mul_add(x - from, before), slope))
 }
 
 /// Value of an operator, and its slopes over both operands.
@@ -749,6 +788,23 @@ impl Algebra for Program<'_> {
                 return a.with([b], Op::SignedPower, false);
             }
             "if" => return self.choose(exact(name, args)?),
+            "table" => {
+                let mut args = args.into_iter();
+                let input = args.next().ok_or("table expects an input and points")?;
+                let values: Option<Vec<f64>> = args.map(|point| point.value()).collect();
+                let values = values.ok_or("the points of a table must be constants")?;
+                let rising = |pair: &[f64]| pair[0] < pair[2];
+                let whole = !values.is_empty() && values.len().is_multiple_of(2);
+                if !whole || !values.windows(3).step_by(2).all(rising) {
+                    return Err("table expects pairs x, y with rising x".into());
+                }
+                let constant = input.value().is_some();
+                let Branch { mut ops, .. } = input;
+                ops.push(Op::Table(values.len() / 2));
+                ops.extend(values.into_iter().map(Op::Const));
+                let positive = false;
+                return Branch { ops, positive }.settled(constant);
+            }
             "abs" => UnaryFn::Abs,
             "sqrt" => UnaryFn::Sqrt,
             "exp" => UnaryFn::Exp,

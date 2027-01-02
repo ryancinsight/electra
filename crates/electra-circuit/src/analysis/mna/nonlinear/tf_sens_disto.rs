@@ -12,7 +12,7 @@ use super::device::Model;
 use super::error::NonlinearError;
 use super::{MnaError, NewtonOptions};
 use crate::analysis::ac_spec::AcSpec;
-use crate::analysis::mna::direct::sparse::{Pattern, Replay};
+use crate::analysis::mna::direct::sparse::Replay;
 use crate::{Dimensionless, ElectricConductance, ElectricPotential, ElectricalImpedance, Element};
 
 const ZERO: Complex64 = Complex64::new(0.0, 0.0);
@@ -351,37 +351,6 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         }
     }
 
-    /// Factor the real DC Jacobian (`omega = 0`), either forward (`transposed = false`) or
-    /// transposed (`transposed = true`).
-    fn factor_dc(&self, transposed: bool) -> Result<Replay, NonlinearError> {
-        if !self.tlines.is_empty() {
-            return Err(NonlinearError::Source(
-                "small-signal TF/SENS/DISTO analysis does not yet support distributed transmission lines"
-                    .into(),
-            ));
-        }
-        if !self.nports.is_empty() {
-            return Err(NonlinearError::Source(
-                "small-signal TF/SENS/DISTO analysis does not yet support Touchstone n-port elements"
-                    .into(),
-            ));
-        }
-        let dim = self.units[0].len() - 1;
-        let mut pattern = Pattern::new(dim, |add| {
-            for st in &self.stamps {
-                if transposed {
-                    add(st.column as usize - 1, st.row as usize - 1);
-                } else {
-                    add(st.row as usize - 1, st.column as usize - 1);
-                }
-            }
-        })?;
-        for st in &self.stamps {
-            pattern.add(st.steady);
-        }
-        Ok(Replay::new(&pattern)?)
-    }
-
     /// Solve `J_dc * x_phys = rhs_phys` using an already-factored forward DC LU.
     fn solve_dc_forward(&self, factor: &mut Replay, rhs_phys: &[f64]) -> Vec<f64> {
         let order = self.units[0].len();
@@ -399,8 +368,8 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         x_phys
     }
 
-    /// Solve `J_dc^T * lambda_phys = e_phys` using an already-factored transposed DC LU.
-    fn solve_dc_adjoint(&self, factor_t: &mut Replay, e_phys: &[f64]) -> Vec<f64> {
+    /// Solve `J_dc^T * lambda_phys = e_phys` from the factors of `J_dc`.
+    fn solve_dc_adjoint(&self, factor: &mut Replay, e_phys: &[f64]) -> Vec<f64> {
         let order = self.units[0].len();
         let dim = order - 1;
         let mut rhs_scaled = vec![0.0; dim];
@@ -408,88 +377,10 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             rhs_scaled[c - 1] = e_phys[c] * self.units[0][c];
         }
         let mut w = vec![0.0; dim];
-        factor_t.solve(&rhs_scaled, &mut w);
+        factor.solve_transpose(&rhs_scaled, &mut w);
         let mut lambda = vec![0.0; order];
         for r in 1..order {
             lambda[r] = w[r - 1] / self.units[1][r];
-        }
-        lambda
-    }
-
-    /// Factor the complex small-signal matrix `G + j * angular * C` (allowing negative `angular`
-    /// for difference-frequency products `f1 - f2`) and solve against arbitrary physical RHS vectors.
-    fn factor_complex(&self, angular: f64, transposed: bool) -> Result<Replay, NonlinearError> {
-        if !self.tlines.is_empty() {
-            return Err(NonlinearError::Source(
-                "small-signal AC SENS/DISTO analysis does not yet support distributed transmission lines"
-                    .into(),
-            ));
-        }
-        if !self.nports.is_empty() {
-            return Err(NonlinearError::Source(
-                "small-signal AC SENS/DISTO analysis does not yet support Touchstone n-port elements"
-                    .into(),
-            ));
-        }
-        if !angular.is_finite() {
-            return Err(MnaError::InvalidOptions.into());
-        }
-        let dim = 2 * (self.units[0].len() - 1);
-        let mut pattern = Pattern::new(dim, |add| {
-            for st in &self.stamps {
-                let (r, c) = if transposed {
-                    (2 * (st.column as usize - 1), 2 * (st.row as usize - 1))
-                } else {
-                    (2 * (st.row as usize - 1), 2 * (st.column as usize - 1))
-                };
-                for (i, j) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
-                    add(r + i, c + j);
-                }
-            }
-        })?;
-        for st in &self.stamps {
-            let moving = angular * st.moving;
-            for val in [st.steady, st.steady, -moving, moving] {
-                pattern.add(val);
-            }
-        }
-        Ok(Replay::new(&pattern)?)
-    }
-
-    fn solve_complex_forward(&self, factor: &mut Replay, rhs_phys: &[Complex64]) -> Vec<Complex64> {
-        let order = self.units[0].len();
-        let dim = 2 * (order - 1);
-        let mut rhs_scaled = vec![0.0; dim];
-        for r in 1..order {
-            let inv = 1.0 / self.units[1][r];
-            rhs_scaled[2 * r - 2] = rhs_phys[r].re * inv;
-            rhs_scaled[2 * r - 1] = rhs_phys[r].im * inv;
-        }
-        let mut x_scaled = vec![0.0; dim];
-        factor.solve(&rhs_scaled, &mut x_scaled);
-        let mut x_phys = vec![ZERO; order];
-        for c in 1..order {
-            let u = self.units[0][c];
-            x_phys[c] = Complex64::new(x_scaled[2 * c - 2] * u, x_scaled[2 * c - 1] * u);
-        }
-        x_phys
-    }
-
-    fn solve_complex_adjoint(&self, factor_t: &mut Replay, e_phys: &[Complex64]) -> Vec<Complex64> {
-        let order = self.units[0].len();
-        let dim = 2 * (order - 1);
-        let mut rhs_scaled = vec![0.0; dim];
-        for c in 1..order {
-            let u = self.units[0][c];
-            rhs_scaled[2 * c - 2] = e_phys[c].re * u;
-            rhs_scaled[2 * c - 1] = e_phys[c].im * u;
-        }
-        let mut w = vec![0.0; dim];
-        factor_t.solve(&rhs_scaled, &mut w);
-        let mut lambda = vec![ZERO; order];
-        for r in 1..order {
-            let inv = 1.0 / self.units[1][r];
-            lambda[r] = Complex64::new(w[2 * r - 2] * inv, w[2 * r - 1] * inv);
         }
         lambda
     }
@@ -529,7 +420,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             }
         };
 
-        let mut factor = self.factor_dc(false)?;
+        let mut factor = self.factor_steady()?;
         let x_in = self.solve_dc_forward(&mut factor, &rhs_in);
 
         let transfer_function = match (out, is_voltage_input) {
@@ -636,8 +527,8 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             }
         };
 
-        let mut factor_t = self.factor_dc(true)?;
-        let lambda = self.solve_dc_adjoint(&mut factor_t, &e_out);
+        let mut factor = self.factor_steady()?;
+        let lambda = self.solve_dc_adjoint(&mut factor, &e_out);
 
         let norm = |nominal: f64, sens: f64| -> f64 {
             if output_value.abs() > 0.0 {
@@ -761,16 +652,16 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         }
 
         let mut out_points = Vec::new();
+        let mut work = self.work()?;
         for freq in frequencies {
             let f_hz = freq.into_base();
             if !(f_hz.is_finite() && f_hz >= 0.0) {
                 return Err(MnaError::InvalidOptions.into());
             }
             let omega = TAU * f_hz;
-            let mut factor = self.factor_complex(omega, false)?;
-            let sol = self.solve_complex_forward(&mut factor, &rhs_src);
-            let mut factor_t = self.factor_complex(omega, true)?;
-            let lambda = self.solve_complex_adjoint(&mut factor_t, &e_out);
+            self.factor_at(&mut work, freq)?;
+            let sol = self.solve_plain(&mut work, &rhs_src)?;
+            let lambda = self.solve_transposed(&mut work, &e_out)?;
 
             let output_phasor = match out {
                 ResolvedOutput::Voltage(p, n) => sol[p] - sol[n],
@@ -958,13 +849,18 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         };
 
         let mut results = Vec::new();
+        let mut work = self.work()?;
+        // The response at one frequency in rad/s, which is negative for some differences.
+        let mut respond = |angular: f64, of: &[Complex64]| {
+            self.factor_signed(&mut work, Frequency::from_base(angular / TAU))?;
+            Ok::<_, NonlinearError>(self.solve_plain(&mut work, of)?)
+        };
         for freq in spec.sweep.frequencies() {
             let f1 = freq.into_base();
             let w1 = TAU * f1;
 
             // 1. Linear fundamental response at f1.
-            let mut fac_1 = self.factor_complex(w1, false)?;
-            let v1 = self.solve_complex_forward(&mut fac_1, &rhs_f1);
+            let v1 = respond(w1, &rhs_f1)?;
 
             // 2. 2nd harmonic at 2*f1:
             //    forcing = -( (1/4) D^2 I[v1, v1] + j*(2*w1) * (1/4) D^2 Q[v1, v1] ).
@@ -977,8 +873,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 let forcing = d2i_11[n] * 0.25 + Complex64::new(0.0, w2) * (d2q_11[n] * 0.25);
                 rhs_hd2[n] = -forcing;
             }
-            let mut fac_2 = self.factor_complex(w2, false)?;
-            let v_hd2 = self.solve_complex_forward(&mut fac_2, &rhs_hd2);
+            let v_hd2 = respond(w2, &rhs_hd2)?;
 
             // 3. 3rd harmonic at 3*f1:
             //    direct cubic: (1/24) D^3[v1, v1, v1]
@@ -1001,8 +896,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 let q3 = d3q_111[n] / 24.0 + d2q_12[n] * 0.5;
                 rhs_hd3[n] = -(i3 + Complex64::new(0.0, w3) * q3);
             }
-            let mut fac_3 = self.factor_complex(w3, false)?;
-            let v_hd3 = self.solve_complex_forward(&mut fac_3, &rhs_hd3);
+            let v_hd3 = respond(w3, &rhs_hd3)?;
 
             // 4. Optional two-tone intermodulation products (SIM2, DIM2, DIM3).
             let (f2_freq, sim2, dim2, dim3) = if let (Some(ratio), Some(rhs2)) =
@@ -1010,8 +904,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             {
                 let f2 = f1 * ratio;
                 let wf2 = TAU * f2;
-                let mut fac_f2 = self.factor_complex(wf2, false)?;
-                let vf2 = self.solve_complex_forward(&mut fac_f2, rhs2);
+                let vf2 = respond(wf2, rhs2)?;
                 let vf2_conj: Vec<Complex64> = vf2[..self.nodes].iter().map(|c| c.conj()).collect();
 
                 // SIM2 at f1 + f2: (1/2) D^2[v1, vf2]
@@ -1029,8 +922,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     rhs_sim2[n] =
                         -(d2i_sum[n] * 0.5 + Complex64::new(0.0, w_sum) * (d2q_sum[n] * 0.5));
                 }
-                let mut fac_sum = self.factor_complex(w_sum, false)?;
-                let v_sim2 = self.solve_complex_forward(&mut fac_sum, &rhs_sim2);
+                let v_sim2 = respond(w_sum, &rhs_sim2)?;
 
                 // DIM2 at f1 - f2: (1/2) D^2[v1, vf2*]
                 let (d2i_diff, d2q_diff) =
@@ -1042,8 +934,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     rhs_dim2[n] =
                         -(d2i_diff[n] * 0.5 + Complex64::new(0.0, w_diff) * (d2q_diff[n] * 0.5));
                 }
-                let mut fac_diff = self.factor_complex(w_diff, false)?;
-                let v_dim2 = self.solve_complex_forward(&mut fac_diff, &rhs_dim2);
+                let v_dim2 = respond(w_diff, &rhs_dim2)?;
 
                 // DIM3 at 2*f1 - f2:
                 //   direct cubic: (1/8) D^3[v1, v1, vf2*]
@@ -1069,8 +960,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                     let q_t = d3q_dim3[n] * 0.125 + (d2q_c1[n] + d2q_c2[n]) * 0.5;
                     rhs_dim3[n] = -(i_t + Complex64::new(0.0, w_dim3) * q_t);
                 }
-                let mut fac_dim3 = self.factor_complex(w_dim3, false)?;
-                let v_dim3 = self.solve_complex_forward(&mut fac_dim3, &rhs_dim3);
+                let v_dim3 = respond(w_dim3, &rhs_dim3)?;
 
                 let report_nodes = |sol: &[Complex64],
                                     flip_conj: bool|
