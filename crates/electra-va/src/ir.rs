@@ -266,7 +266,7 @@ pub enum Op {
     },
     /// Convert integer SSA value to real.
     IntToReal(ValueId),
-    /// Truncate real SSA value to integer.
+    /// Convert a real SSA value to an integer, rounded to nearest with ties away from zero.
     RealToInt(ValueId),
     /// Convert real/int/bool SSA value to boolean (`!= 0`).
     ToBool(ValueId),

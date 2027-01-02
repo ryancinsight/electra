@@ -2,11 +2,13 @@
 use super::{BinaryIntOp, BinaryRealOp, CmpOp, UnaryIntOp, UnaryRealOp};
 use crate::dual::{DEFAULT_LIMEXP_THRESHOLD, slopes};
 
-/// Truncate only representable inputs. The positive endpoint rounds up
-/// when cast from i64::MAX, so compare against the exclusive power of two.
+/// Convert a real to an integer per Verilog/Verilog-AMS rules: round to the nearest integer,
+/// with ties away from zero (`f64::round`). The positive endpoint rounds up when cast from
+/// `i64::MAX`, so compare against the exclusive power of two `-LOW`.
 pub(crate) fn truncate(x: f64) -> Option<i64> {
     const LOW: f64 = i64::MIN as f64;
-    (LOW..-LOW).contains(&x).then_some(x as i64)
+    let rounded = x.round();
+    (rounded.is_finite() && (LOW..-LOW).contains(&rounded)).then_some(rounded as i64)
 }
 
 pub(crate) fn unary_integer(op: UnaryIntOp, x: i64) -> i64 {
