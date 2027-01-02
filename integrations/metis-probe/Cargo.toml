@@ -10,7 +10,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
-aequitas = { version = "0.14.4", default-features = false }
+aequitas = { version = "0.14.6", default-features = false }
 electra-circuit = {path="../../crates/electra-circuit"}
 iris = { package = "iris-viz", version = "0.4.2", default-features = false }
 electra-schematic = { path = "../../crates/electra-schematic" }

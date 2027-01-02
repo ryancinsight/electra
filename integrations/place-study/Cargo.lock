@@ -15,9 +15,9 @@ dependencies = [
 
 [[package]]
 name = "aequitas"
-version = "0.14.4"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a9056974be1a07c31c70e1dc112e510618acc9bf03ed5232537091709d2013"
+checksum = "d42d4fef1566aae9bf1d1b4047979430d43911dc6f0eac0db4659a2f9cce1cc8"
 dependencies = [
  "eunomia 0.14.1",
  "typenum",
@@ -33,7 +33,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 name = "electra-ac"
 version = "0.15.0"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "electra-network",
  "eunomia 0.14.1",
  "proteus-mat",
@@ -43,14 +43,14 @@ dependencies = [
 name = "electra-network"
 version = "0.12.2"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
 ]
 
 [[package]]
 name = "electra-place-study"
 version = "0.9.0"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "electra-ac",
  "kwavers-driver",
 ]
@@ -130,7 +130,7 @@ version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19cc18a0e663f6b275f6df8078682f35b054f354bc087e04f6b431ac93f7a5a9"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "eunomia 0.14.1",
 ]
 
