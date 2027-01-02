@@ -5,6 +5,7 @@
 //! and text reporting.
 
 mod drc;
+pub mod eco;
 mod electrical;
 mod mechanical;
 mod schematic;
