@@ -3,7 +3,7 @@ use crate::{
     Drive, Level, Logic, LogicError, Net,
     block::Order,
     netlist::{Kind, Part},
-    ticks::{Ticks, nearest, ticks, time},
+    ticks::{Ticks, instant, nearest, ticks, time},
 };
 use aequitas::systems::si::quantities::Time;
 use horae::time::Instant;
@@ -33,7 +33,7 @@ pub struct Violation {
     /// Which time is too short.
     pub check: Check,
     /// When it first showed: the edge of the clock, or the change of the data at or after it.
-    pub first: Time,
+    pub first: Instant,
     /// Number of edges where it did.
     pub count: u64,
     /// The most that is missing at any of them.
@@ -631,7 +631,7 @@ impl Simulation {
                         self.violations.push(Violation {
                             part: part.name.clone(),
                             check,
-                            first: time(now),
+                            first: instant(now),
                             count: 1,
                             missing: short,
                         });
@@ -648,7 +648,7 @@ impl Simulation {
                     orders: &mut orders,
                     valid: true,
                 };
-                block.react(time(now), &self.inputs, &mut drive);
+                block.react(instant(now), &self.inputs, &mut drive);
                 if !drive.valid {
                     return Err(LogicError::Time(part.name.clone()));
                 }
@@ -748,6 +748,9 @@ mod tests {
         assert!(held < 3000, "{held}");
         assert!(run.waves.iter().all(|wave| wave.len() < 3));
         let [found] = run.violations() else { panic!() };
-        assert_eq!((found.count, found.first), (100_000, ns(5.)));
+        assert_eq!(
+            (found.count, found.first),
+            (100_000, Instant::new(ns(5.)).unwrap())
+        );
     }
 }

@@ -22,10 +22,10 @@
 //! let mut simulation = Simulation::new(logic);
 //! simulation.advance(Instant::new(ns(250.)).unwrap())?;
 //! // Each rising edge of the clock gives a pulse as long as the delay.
-//! let rises: Vec<Time> = simulation.edges(pulse, Edge::Rise).collect();
-//! let falls: Vec<Time> = simulation.edges(pulse, Edge::Fall).collect();
-//! assert_eq!(rises, [ns(101.), ns(201.)]);
-//! assert_eq!(falls.last(), Some(&ns(208.)));
+//! let rises: Vec<Instant> = simulation.edges(pulse, Edge::Rise).collect();
+//! let falls: Vec<Instant> = simulation.edges(pulse, Edge::Fall).collect();
+//! assert_eq!(rises, [ns(101.), ns(201.)].map(|t| Instant::new(t).unwrap()));
+//! assert_eq!(falls.last(), Some(&Instant::new(ns(208.)).unwrap()));
 //! # Ok::<(), electra_logic::LogicError>(())
 //! ```
 mod block;

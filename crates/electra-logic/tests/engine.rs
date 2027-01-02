@@ -1,8 +1,8 @@
 //! The engine against exact results and against a simulator that looks at every time step.
 use aequitas::systems::si::quantities::Time;
 use electra_logic::{
-    Block, Check, Delay, Drive, Edge, FlipFlop, Gate, Latch, Level, Logic, LogicError, Net,
-    Simulation,
+    Block, Check, Delay, Drive, Edge, FlipFlop, Gate, Instant, Latch, Level, Logic, LogicError,
+    Net, Simulation,
 };
 use std::collections::HashMap;
 
@@ -224,7 +224,7 @@ fn random_circuits_match_a_simulation_of_every_time_step() {
         for (n, net) in nets.iter().enumerate() {
             changes += run.wave(*net).len();
             for (t, levels) in levels.iter().enumerate() {
-                let found = run.level_at(*net, fs(t as u64));
+                let found = run.level_at(*net, inst(fs(t as u64)));
                 assert_eq!(found, levels[n], "trial {trial} net {n} step {t} {parts:?}");
             }
         }
@@ -323,7 +323,7 @@ fn a_register_without_delay_shifts_by_one_place_for_each_edge() {
     run.advance(inst(ns(99.))).unwrap();
     for (place, stage) in stages.iter().enumerate() {
         for n in place..levels.len() {
-            let level = run.level_at(*stage, ns(10. * n as f64 + 1.));
+            let level = run.level_at(*stage, inst(ns(10. * n as f64 + 1.)));
             assert_eq!(level, Level::from(levels[n - place]), "{place} {n}");
         }
     }
@@ -351,7 +351,7 @@ fn loops_hold_ring_or_are_refused() {
         .unwrap();
     let mut run = Simulation::new(logic);
     run.advance(inst(ns(100.))).unwrap();
-    let held = [5., 30., 60., 99.].map(|t| run.level_at(q, ns(t)));
+    let held = [5., 30., 60., 99.].map(|t| run.level_at(q, inst(ns(t))));
     assert_eq!(held, [Level::Unknown, Level::High, Level::Low, Level::High]);
 
     // A ring of inverters has the sum of all its delays as the period.
@@ -373,13 +373,13 @@ fn loops_hold_ring_or_are_refused() {
     }
     let mut run = Simulation::new(logic);
     run.advance(inst(ns(1000.))).unwrap();
-    let rises: Vec<Time> = run
+    let rises: Vec<Instant> = run
         .edges(ring[3], Edge::Rise)
-        .filter(|t| *t > ns(60.))
+        .filter(|t| *t > inst(ns(60.)))
         .collect();
     assert!(rises.len() > 50);
     for pair in rises.windows(2) {
-        assert!(((pair[1] - pair[0]) - ns(15.)).abs() < fs(1));
+        assert!(((pair[1].into_time() - pair[0].into_time()) - ns(15.)).abs() < fs(1));
     }
 
     // Without delay it never settles.
@@ -444,11 +444,14 @@ fn data_that_change_too_close_to_an_edge_are_reported() {
             assert_eq!(found.len(), 1, "{change}");
             assert_eq!((found[0].check, found[0].part.as_str()), (check, "ff"));
             assert!((found[0].missing - ns(missing)).abs() < fs(1), "{change}");
-            assert_eq!(found[0].first, ns(time));
-            assert_eq!(run.level_at(out, ns(150.)), Level::Unknown);
+            assert_eq!(found[0].first, inst(ns(time)));
+            assert_eq!(run.level_at(out, inst(ns(150.))), Level::Unknown);
         } else {
             assert!(found.is_empty(), "{change} {found:?}");
-            assert_eq!(run.level_at(out, ns(150.)), Level::from(change < 100.));
+            assert_eq!(
+                run.level_at(out, inst(ns(150.))),
+                Level::from(change < 100.)
+            );
         }
         // The next edge is good again.
         assert_eq!(run.level(out), Level::High);
@@ -483,7 +486,7 @@ fn drivers_share_a_net() {
     let levels = |logic: Logic| {
         let mut run = Simulation::new(logic);
         run.advance(inst(ns(40.))).unwrap();
-        [5., 12., 17., 25., 35.].map(|t| run.level_at(bus, ns(t)))
+        [5., 12., 17., 25., 35.].map(|t| run.level_at(bus, inst(ns(t))))
     };
     use Level::{Floating, High, Low, Unknown};
     let mut pulled = Logic::new();
@@ -536,8 +539,8 @@ fn a_latch_follows_and_holds() {
             (t / 20.).floor() * 20. - 1e-3
         };
         assert_eq!(
-            run.level_at(out, ns(t)),
-            run.level_at(data, ns(from)),
+            run.level_at(out, inst(ns(t))),
+            run.level_at(data, inst(ns(from))),
             "{t}"
         );
     }
@@ -551,7 +554,7 @@ struct HalfBridge {
 }
 
 impl Block for HalfBridge {
-    fn react(&mut self, _: Time, _: &[Level], drive: &mut Drive<'_>) {
+    fn react(&mut self, _: Instant, _: &[Level], drive: &mut Drive<'_>) {
         let none = Time::from_base(0.);
         drive.set(1, Level::Low, none);
         drive.set(0, Level::High, self.dead);
@@ -573,15 +576,15 @@ fn a_block_keeps_its_dead_time() {
     logic.block("control", Box::new(control), &[], &[high, low]);
     let mut run = Simulation::new(logic);
     run.advance(inst(ns(1e6))).unwrap();
-    let times = |net, edge| run.edges(net, edge).collect::<Vec<Time>>();
+    let times = |net, edge| run.edges(net, edge).collect::<Vec<Instant>>();
     let (on, off) = (times(high, Edge::Rise), times(high, Edge::Fall));
     let (low_on, low_off) = (times(low, Edge::Rise), times(low, Edge::Fall));
     assert!(on.len() == 1000 && off.len() == 1000);
     for n in 0..999 {
-        assert_eq!(on[n], ns(1000. * n as f64 + 30.));
-        assert_eq!(low_on[n], ns(1000. * n as f64 + 430.));
-        assert!(((low_on[n] - off[n]) - ns(30.)).abs() < fs(1));
-        assert!(((on[n + 1] - low_off[n]) - ns(30.)).abs() < fs(1));
+        assert_eq!(on[n], inst(ns(1000. * n as f64 + 30.)));
+        assert_eq!(low_on[n], inst(ns(1000. * n as f64 + 430.)));
+        assert!(((low_on[n].into_time() - off[n].into_time()) - ns(30.)).abs() < fs(1));
+        assert!(((on[n + 1].into_time() - low_off[n].into_time()) - ns(30.)).abs() < fs(1));
     }
 }
 
@@ -589,7 +592,7 @@ fn a_block_keeps_its_dead_time() {
 fn wrong_parts_are_refused() {
     struct Wrong(usize, f64);
     impl Block for Wrong {
-        fn react(&mut self, _: Time, _: &[Level], drive: &mut Drive<'_>) {
+        fn react(&mut self, _: Instant, _: &[Level], drive: &mut Drive<'_>) {
             drive.set(self.0, Level::High, ns(self.1));
         }
     }
@@ -651,7 +654,12 @@ fn the_vcd_file_holds_every_change() {
     for (name, net) in names.iter().zip(nets) {
         let expected: Vec<(u64, String)> = run
             .wave(net)
-            .map(|(t, level)| ((t.into_base() * 1e15).round() as u64, level.to_string()))
+            .map(|(t, level)| {
+                (
+                    (t.into_time().into_base() * 1e15).round() as u64,
+                    level.to_string(),
+                )
+            })
             .collect();
         assert_eq!(found[name], expected, "{name}");
     }
@@ -814,12 +822,15 @@ fn the_last_level_of_an_instant_counts() {
         for level in [Level::Low, Level::High, Level::Low, Level::High] {
             all(&mut run, level, 1.);
         }
-        assert!(run.wave(nets[3]).eq([(ns(0.), Level::High)]), "{watched}");
+        assert!(
+            run.wave(nets[3]).eq([(inst(ns(0.)), Level::High)]),
+            "{watched}"
+        );
         all(&mut run, Level::Low, 2.);
-        assert_eq!(run.wave(nets[3]).last(), Some((ns(2.), Level::Low)));
+        assert_eq!(run.wave(nets[3]).last(), Some((inst(ns(2.)), Level::Low)));
         all(&mut run, Level::High, 2.);
         all(&mut run, Level::Low, 2.);
-        assert_eq!(run.wave(nets[3]).last(), Some((ns(2.), Level::Low)));
+        assert_eq!(run.wave(nets[3]).last(), Some((inst(ns(2.)), Level::Low)));
         if watched {
             let last = run.vcd().lines().last().unwrap().to_string();
             assert!(last.starts_with('0'), "{last}");
@@ -854,8 +865,8 @@ fn late_events_are_reached() {
 struct Odd(usize, Option<f64>);
 
 impl Block for Odd {
-    fn react(&mut self, now: Time, _: &[Level], drive: &mut Drive<'_>) {
-        if now >= ns(1.) {
+    fn react(&mut self, now: Instant, _: &[Level], drive: &mut Drive<'_>) {
+        if now.into_time() >= ns(1.) {
             if let Some(after) = self.1 {
                 drive.wake(ns(after));
             }
@@ -947,5 +958,5 @@ fn pulses_without_length_do_not_restart_a_delay() {
     logic.gate("out", Gate::Buffer, &[x], out, delay).unwrap();
     let mut run = Simulation::new(logic);
     run.advance(inst(ns(30.))).unwrap();
-    assert!(run.edges(out, Edge::Rise).eq([ns(15.)]));
+    assert!(run.edges(out, Edge::Rise).eq([inst(ns(15.))]));
 }
