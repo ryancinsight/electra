@@ -13,7 +13,7 @@ use super::{
     AHEAD, Circuit, Defaults, Dimensionless, ElectricCurrent, ElectricPotential, Formula,
     InitialConditions, Integrator, Iterate, MIDDLE, MnaError, NewtonOptions, NonlinearCircuit,
     NonlinearError, RATE, ROUNDING, Rest, Seconds, Size, Slopes, Store, Time, TranSample,
-    Transient, TransientAccuracy, Wave, inductor_currents, longest, rest, store,
+    Transient, TransientAccuracy, Wave, give_currents, inductor_currents, longest, rest, store,
 };
 use crate::Element;
 use crate::analysis::mna::direct::sparse::{Pattern, Replay};
@@ -865,6 +865,7 @@ pub(in crate::analysis::mna::nonlinear) fn run(
     let given = inductor_currents(&circuit, ic)?;
     let Rest { volts, amperes, .. } = rest(net, &circuit, &given, defaults, options)?;
     let (mut open, volts) = net.net.open(&volts).ok_or(MnaError::Arithmetic)?;
+    give_currents(&mut open);
     let stores = store(&mut open.circuit, RATE / longest(seconds))?;
     let waves = Wave::of(&circuit);
     let state = [&volts[..], &amperes[..]];

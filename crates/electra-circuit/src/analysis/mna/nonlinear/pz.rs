@@ -111,12 +111,12 @@ impl SmallSignal<'_, '_> {
     ///
     /// Fails if the output does not depend on the input, or if a root does not settle.
     pub fn pole_zero(&self, spec: &PoleZeroSpec) -> Result<PoleZeroResult, NonlinearError> {
-        if !self.tlines.is_empty() {
+        if !self.ports.lines.is_empty() {
             return Err(NonlinearError::Source(
                 "pole-zero analysis does not support distributed transmission lines".into(),
             ));
         }
-        if !self.nports.is_empty() {
+        if !self.ports.ports.is_empty() {
             return Err(NonlinearError::Source(
                 "pole-zero analysis does not support tabulated Touchstone n-port elements".into(),
             ));
