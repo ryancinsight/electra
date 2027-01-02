@@ -1,12 +1,12 @@
 //! Typed one-sided source densities and propagation through a complex transfer.
-use crate::{Complex64, ElectricPotential, Frequency};
-use aequitas::{Quantity, systems::si::quantities::ElectricCurrent};
-use core::ops::{Div, Mul};
+use crate::Complex64;
+use aequitas::Quantity;
+use core::ops::Mul;
 
+pub(super) use aequitas::systems::si::quantities::CurrentNoisePsd;
 /// Mean-square voltage per unit positive-frequency bandwidth, in V²/Hz.
 /// Multiplying this quantity by bandwidth produces a mean-square voltage.
-pub type VoltageNoisePsd = <<ElectricPotential as Mul>::Output as Div<Frequency>>::Output;
-pub(super) type CurrentNoisePsd = <<ElectricCurrent as Mul>::Output as Div<Frequency>>::Output;
+pub use aequitas::systems::si::quantities::VoltageNoisePsd;
 
 /// Multiply a voltage or current source PSD by the squared magnitude of its
 /// transfer. Weight each component before squaring to retain representable

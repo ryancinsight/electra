@@ -532,10 +532,11 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         frequency: Frequency,
     ) -> Result<Scattered, NonlinearError> {
         let at = self.ports.scattering(frequency)?;
+        let angular = at.angular;
         work.matrix.clear();
         for stamp in &self.stamps {
             let steady = stamp.steady + stamp.rest[0];
-            let moving = at.angular * (stamp.moving + stamp.rest[1]);
+            let moving = angular * (stamp.moving + stamp.rest[1]);
             for value in [steady, steady, -moving, moving] {
                 work.matrix.add(value);
             }
@@ -660,9 +661,11 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         for (scale, rhs) in scale.iter_mut().zip(&work.rhs) {
             *scale = rhs.abs();
         }
+        // A copy, which the writes below cannot change.
+        let angular = at.angular;
         for stamp in &self.stamps {
             let (row, column) = stamp.place();
-            let moving = at.angular * stamp.moving;
+            let moving = angular * stamp.moving;
             let (re, im) = (x[column], x[column + 1]);
             for (row, a, b) in [
                 (row, stamp.steady * re, -moving * im),

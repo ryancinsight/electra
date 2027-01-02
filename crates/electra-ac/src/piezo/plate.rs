@@ -171,7 +171,7 @@ impl Plate {
 
     /// Characteristic acoustic impedance of the material.
     pub fn acoustic_impedance(&self) -> AcousticImpedance {
-        AcousticImpedance::from_base(self.0.density.into_base() * self.0.velocity.into_base())
+        self.0.density.characteristic_impedance(self.0.velocity)
     }
 
     /// Lowest parallel resonance of the free plate, `v / (2 t)`.

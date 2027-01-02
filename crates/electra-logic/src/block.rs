@@ -9,7 +9,7 @@ use aequitas::systems::si::quantities::Time;
 ///
 /// ```
 /// use aequitas::systems::si::quantities::Time;
-/// use electra_logic::{Block, Drive, Level, Logic, Simulation};
+/// use electra_logic::{Block, Drive, Instant, Level, Logic, Simulation};
 ///
 /// /// Output that is high for a time after each rising edge of the input.
 /// struct OneShot { length: Time, before: Level }
@@ -33,7 +33,7 @@ use aequitas::systems::si::quantities::Time;
 /// let timer = OneShot { length: us(5.), before: Level::Unknown };
 /// logic.block("timer", Box::new(timer), &[start], &[out]);
 /// let mut simulation = Simulation::new(logic);
-/// simulation.advance(us(20.))?;
+/// simulation.advance(Instant::new(us(20.)).unwrap())?;
 /// assert_eq!(simulation.level_at(out, us(7.9)), Level::High);
 /// assert_eq!(simulation.level(out), Level::Low);
 /// # Ok::<(), electra_logic::LogicError>(())
