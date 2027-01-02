@@ -8,6 +8,7 @@ use aequitas::systems::si::quantities::{
 };
 use electra_ac::Complex64;
 use electra_ac::piezo::{ElectromechanicalBvd, ForceFactor, MechanicalMode};
+use electra_circuit::Instant;
 use electra_circuit::mems::{bvd_coupled_subcircuit, stamp_bvd_coupled};
 use electra_circuit::nonlinear::{
     AcExcitation, NewtonOptions, NonlinearCircuit, TransientAccuracy,
@@ -122,7 +123,7 @@ fn issue_163_coupled_bvd_ac_matches_analytical_two_port_and_reciprocity() {
             .voltage(&ports.modes[m].displacement_node)
             .unwrap()
             .into_base();
-        let q_ref = analytic.modal_displacements[m];
+        let q_ref = analytic.modal_displacements[m].into_base();
         assert!(
             (q_sim - q_ref).norm() / q_ref.norm() < 1e-6,
             "mode {m} displacement mismatch: sim={q_sim:?} ref={q_ref:?}"
@@ -549,7 +550,7 @@ fn piezo_modal_and_array_hardening_edges() {
     impl AcousticLoadChannel for NanChannel {
         fn evaluate_loads(
             &mut self,
-            _time: Time,
+            _time: electra_circuit::Instant,
             _dt: Time,
             _accelerations: &[ElementAcceleration],
             out_loads: &mut [ElementModalForce],
@@ -733,17 +734,18 @@ fn issue_565_fused_duhamel_fixed_element_and_zero_copy_workspace() {
         let zero_forces = [Force::from_base(0.0); 3];
 
         for step in 1..=25 {
-            let t_next = Time::from_base((step as f64) * dt_s);
+            let t_next = Instant::new(Time::from_base((step as f64) * dt_s)).unwrap();
             let (v_src, _) = arr.drives_mut()[0].sample(t_next);
+            let r_s_q = ElectricalImpedance::from_base(r_s);
 
             // Two-pass reference: norton_companion + solve_terminal_voltage + step_forces
             let norton = ref_el.norton_companion(dt, &zero_forces, None).unwrap();
-            let v_ref = norton.solve_terminal_voltage(v_src, r_s);
+            let v_ref = norton.solve_terminal_voltage(v_src, r_s_q);
             let ref_out = ref_el.step_forces(dt, v_ref, &zero_forces, None).unwrap();
 
             // Single-pass stack-allocated FixedModalElement<3>
             let fix_out = fixed_el
-                .step_thevenin(dt, v_src, r_s, &zero_forces, None)
+                .step_thevenin(dt, v_src, r_s_q, &zero_forces, None)
                 .unwrap();
 
             // Single-pass zero-copy ModalPiezoArray::step_into
@@ -811,7 +813,7 @@ fn issue_565_fused_duhamel_fixed_element_and_zero_copy_workspace() {
     let summary = big_arr
         .run_into(1_000, Time::from_base(10.0e-9), &mut unloaded, &mut big_ws)
         .unwrap();
-    assert!((summary.time.into_base() - 10.0e-6).abs() < 1e-15);
+    assert!((summary.time.into_time().into_base() - 10.0e-6).abs() < 1e-15);
     assert_eq!(big_ws.displacements().as_ptr(), ptr_q);
     assert_eq!(big_ws.velocities().as_ptr(), ptr_v);
     assert_eq!(big_ws.accelerations().as_ptr(), ptr_a);
@@ -878,7 +880,7 @@ fn issue_566_radiation_channel_rollback_restores_time_on_re_evaluation() {
 
     // 1. Trial step at t = 20 ns, then roll back.
     ch.evaluate_loads(
-        Time::from_base(20e-9),
+        Instant::new(Time::from_base(20e-9)).unwrap(),
         Time::from_base(20e-9),
         &acc_big,
         &mut out_ch,
@@ -893,13 +895,13 @@ fn issue_566_radiation_channel_rollback_restores_time_on_re_evaluation() {
     // without calling commit_step. Without restoring trial_time on rollback, the t = 20 ns call
     // failed `t > last_time + 1e-18` and silently skipped auto-committing the t = 10 ns step.
     ch.evaluate_loads(
-        Time::from_base(10e-9),
+        Instant::new(Time::from_base(10e-9)).unwrap(),
         Time::from_base(10e-9),
         &acc_step1,
         &mut out_ch,
     );
     ch_clean.evaluate_loads(
-        Time::from_base(10e-9),
+        Instant::new(Time::from_base(10e-9)).unwrap(),
         Time::from_base(10e-9),
         &acc_step1,
         &mut out_clean,
@@ -907,13 +909,13 @@ fn issue_566_radiation_channel_rollback_restores_time_on_re_evaluation() {
     assert_eq!(out_ch, out_clean);
 
     ch.evaluate_loads(
-        Time::from_base(20e-9),
+        Instant::new(Time::from_base(20e-9)).unwrap(),
         Time::from_base(10e-9),
         &acc_step2,
         &mut out_ch,
     );
     ch_clean.evaluate_loads(
-        Time::from_base(20e-9),
+        Instant::new(Time::from_base(20e-9)).unwrap(),
         Time::from_base(10e-9),
         &acc_step2,
         &mut out_clean,
@@ -922,7 +924,10 @@ fn issue_566_radiation_channel_rollback_restores_time_on_re_evaluation() {
         out_ch, out_clean,
         "re-evaluation at the rolled-back timestamp must match a clean channel identically"
     );
-    assert_eq!(ch.committed_time(), Some(Time::from_base(10e-9)));
+    assert_eq!(
+        ch.committed_time(),
+        Some(Instant::new(Time::from_base(10e-9)).unwrap())
+    );
 }
 
 /// Regression test for #566 (part 2): `RadiationImpedanceChannel` must use the exact Duhamel
@@ -985,13 +990,9 @@ fn issue_566_radiation_channel_uses_exact_duhamel_velocity_against_analytic_resp
                 modal_accelerations: vec![Acceleration::from_base(a_exact)],
                 surface_acceleration: Acceleration::from_base(a_exact),
             }];
-            ch_exact.evaluate_loads(
-                Time::from_base(t),
-                Time::from_base(dt_coarse),
-                &kin,
-                &mut out,
-            );
-            ch_exact.commit_step(Time::from_base(t), Time::from_base(dt_coarse));
+            let t_inst = Instant::new(Time::from_base(t)).unwrap();
+            ch_exact.evaluate_loads(t_inst, Time::from_base(dt_coarse), &kin, &mut out);
+            ch_exact.commit_step(t_inst, Time::from_base(dt_coarse));
             let f_got = out[0].modal_forces[0].into_base();
             let f_exact = r_rad * v_exact;
             max_err = max_err.max((f_got - f_exact).abs());
