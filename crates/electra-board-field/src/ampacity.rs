@@ -13,8 +13,8 @@ use electra_ac::{
     conductor::{ANNEALED_COPPER_RESISTIVITY, Resistivity},
 };
 use electra_board::{
-    board::{Board, NetId},
-    geom::Nm,
+    board::{Board, LayerId, NetId},
+    geom::{GridSpec, Nm},
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -98,10 +98,94 @@ pub struct AmpacityDeficit {
     pub required: Length,
 }
 
-/// Check every routed net on `board` against its IPC-2221 minimum width requirement.
+/// Returns `true` when `layer` is an internal copper layer of an `nlayers` stackup
+/// (neither top layer `0` nor bottom layer `nlayers - 1`).
+#[inline]
+const fn is_internal_layer(layer: LayerId, nlayers: usize) -> bool {
+    nlayers > 2 && layer.0 > 0 && (layer.0 as usize) + 1 < nlayers
+}
+
+/// Check every routed net on `board` against its IPC-2221 minimum width requirement,
+/// classifying each track as external (`0` or `nlayers - 1`) or internal from
+/// `board.spec.nlayers`.
+///
+/// For nets routed across both external and internal layers, each layer class is checked
+/// against its own IPC-2221 limit and the tightest shortfall is reported. Results are
+/// returned in ascending [`NetId`] order.
+pub fn ampacity_check(
+    board: &Board<GridSpec>,
+    current: impl Fn(NetId) -> ElectricCurrent,
+    temp_rise: TemperatureDifference,
+    copper: CopperWeight,
+) -> Vec<AmpacityDeficit> {
+    ampacity_check_with_layers(board, board.spec.nlayers, current, temp_rise, copper)
+}
+
+/// Check every routed net on `board` against its IPC-2221 minimum width requirement for a
+/// stackup of `nlayers` copper layers, classifying each track as external (`0` or
+/// `nlayers - 1`) or internal.
 ///
 /// Results are returned in ascending [`NetId`] order.
-pub fn ampacity_check<S>(
+pub fn ampacity_check_with_layers<S>(
+    board: &Board<S>,
+    nlayers: usize,
+    current: impl Fn(NetId) -> ElectricCurrent,
+    temp_rise: TemperatureDifference,
+    copper: CopperWeight,
+) -> Vec<AmpacityDeficit> {
+    let mut narrowest: BTreeMap<u32, (Option<i64>, Option<i64>)> = BTreeMap::new();
+    for t in &board.tracks {
+        let entry = narrowest.entry(t.net.0).or_insert((None, None));
+        let slot = if is_internal_layer(t.layer, nlayers) {
+            &mut entry.1
+        } else {
+            &mut entry.0
+        };
+        *slot = Some(slot.map_or(t.width.0, |w| w.min(t.width.0)));
+    }
+    let mut deficits = Vec::new();
+    for (id, (ext_nm, int_nm)) in narrowest {
+        let net = NetId(id);
+        let i_net = current(net);
+        let mut worst: Option<AmpacityDeficit> = None;
+        for (width_opt, internal) in [(ext_nm, false), (int_nm, true)] {
+            let Some(width_nm) = width_opt else {
+                continue;
+            };
+            let required = ipc2221_min_width(i_net, temp_rise, copper, internal);
+            let actual = Nm(width_nm).length();
+            if actual < required {
+                let candidate = AmpacityDeficit {
+                    net,
+                    actual,
+                    required,
+                };
+                worst = Some(match worst {
+                    None => candidate,
+                    Some(prev) => {
+                        if actual.into_base() / required.into_base()
+                            < prev.actual.into_base() / prev.required.into_base()
+                        {
+                            candidate
+                        } else {
+                            prev
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(deficit) = worst {
+            deficits.push(deficit);
+        }
+    }
+    deficits
+}
+
+/// Check every routed net on `board` against a single uniform external/internal IPC-2221
+/// limit, overriding per-track layer classification.
+///
+/// Results are returned in ascending [`NetId`] order.
+pub fn ampacity_check_uniform<S>(
     board: &Board<S>,
     current: impl Fn(NetId) -> ElectricCurrent,
     temp_rise: TemperatureDifference,
@@ -153,8 +237,14 @@ pub fn copper_skin_depth(frequency: Frequency) -> Length {
     skin_depth(frequency, ANNEALED_COPPER_RESISTIVITY)
 }
 
-/// AC/DC resistance ratio for a flat foil carrying current on both faces:
-/// `(t / (2δ)) · coth(t / (2δ))`, clamped to `>= 1`.
+/// AC/DC resistance ratio for a flat foil of thickness `t` carrying symmetric current on
+/// both faces (Dowell 1966; Ramo, Whinnery & Van Duzer):
+///
+/// `R_ac / R_dc = Re[(1 + j) u · coth((1 + j) u)] = u · (sinh(2u) + sin(2u)) / (cosh(2u) - cos(2u))`
+///
+/// where `u = t / (2δ)`. Uses the fourth-order Maclaurin series `1 + (4/45) u⁴` for
+/// `u < 1e-2` to avoid cancellation and the exact asymptotic limit `u` for `u > 20` to
+/// prevent hyperbolic overflow.
 #[must_use]
 pub fn foil_ac_resistance_factor(
     thickness: Length,
@@ -167,7 +257,15 @@ pub fn foil_ac_resistance_factor(
         return Dimensionless::from_base(1.);
     }
     let u = t / (2. * delta);
-    let ratio = if u < 1e-3 { 1. } else { (u / u.tanh()).max(1.) };
+    let ratio = if u < 1e-2 {
+        let u2 = u * u;
+        1. + (4. / 45.) * u2 * u2
+    } else if u > 20. {
+        u
+    } else {
+        let two_u = 2. * u;
+        (u * (two_u.sinh() + two_u.sin()) / (two_u.cosh() - two_u.cos())).max(1.)
+    };
     Dimensionless::from_base(ratio)
 }
 
