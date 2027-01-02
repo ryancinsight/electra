@@ -267,13 +267,17 @@ impl<'m> Closed<'m> {
     /// those of this one. The nodes and parts of this network come first and keep their
     /// places. Returns `None` for potentials outside the range of a model.
     pub fn open(&self, volts: &[f64]) -> Option<(Open<'m>, Vec<f64>)> {
+        // A diode has one lead at most, and a power MOSFET one more at its drain and source.
+        let leads = self.inner.len() + self.diodes.len() + 3 * self.power_mosfets.len();
+        let mut inner = Vec::with_capacity(leads);
+        inner.extend_from_slice(&self.inner);
         let mut open = Network {
             circuit: Circuit {
                 names: self.circuit.names.clone(),
                 part_names: self.circuit.part_names.clone(),
                 ..self.circuit.values()
             },
-            inner: self.inner.clone(),
+            inner,
             names: Names::default(),
             ends: vec![0],
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
