@@ -183,7 +183,8 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         net: &'c NonlinearCircuit<'m>,
         options: NewtonOptions,
     ) -> Result<Self, NonlinearError> {
-        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::AcOp);
+        let _analysis =
+            crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::AcOp);
         let dc = net.operating_point(options)?;
         let volts = dc.linear.probes.volts.iter();
         let volts: Vec<f64> = volts.map(|(_, v)| v.into_base()).collect();
@@ -247,7 +248,8 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             add(a, b, [0., -henries * columns[b]]);
             add(b, a, [0., -henries * columns[a]]);
         }
-        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::Ac);
+        let _analysis =
+            crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::Ac);
         let leakage = options.leakage.into_base();
         stamp_devices(&open.diodes, &volts, leakage, &mut add)
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))

@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use electra_circuit::nonlinear::{AcExcitation, NewtonOptions, NoiseSpec, NonlinearCircuit};
-use electra_circuit::semiconductor::{
-    CompactModelPlugin, ThermodynamicTemperature, VaCompactPlugin,
-};
+use electra_circuit::semiconductor::{CompactModelPlugin, ThermodynamicTemperature};
 use electra_circuit::{ElectricPotential, Time, TranSpec, parse};
 use electra_va::{AnalysisGuard, AnalysisKind, VaCompiledModule};
+use electra_va_circuit::VaCompactPlugin;
 
 const TEMP_K: f64 = 300.15;
 

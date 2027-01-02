@@ -10,8 +10,10 @@
 //!
 //! Each model returns the derivatives of its currents, for a Newton iteration or a
 //! small-signal circuit. Parameters have the meaning of the SPICE model cards.
+mod analysis_context;
 use aequitas::systems::si::constants::{BOLTZMANN_CONSTANT, ELEMENTARY_CHARGE};
 use aequitas::systems::si::quantities::TemperatureDifference;
+pub use analysis_context::{AnalysisGuard, AnalysisKind, current_analysis};
 use std::ops::Div;
 mod bipolar;
 mod bipolar_hybrid;

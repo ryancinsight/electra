@@ -1250,7 +1250,8 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// Newton's method alone does not converge.
     pub fn advance(&mut self, detour: bool) -> Result<(), NonlinearError> {
         // Verilog-A `analysis()`: a transient time point answers `tran` only.
-        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::Tran);
+        let _analysis =
+            crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::Tran);
         self.used = 0;
         self.runaway.clear();
         if detour {
@@ -1362,7 +1363,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     pub fn run(&mut self, excitation: Excitation) -> Result<(), NonlinearError> {
         // Verilog-A `analysis()`: a transient time point, or a DC solve unless an AC, noise
         // or transient analysis already named the operating point it computes.
-        use electra_va::{AnalysisGuard, AnalysisKind};
+        use crate::semiconductor::{AnalysisGuard, AnalysisKind};
         let _analysis = AnalysisGuard::enter(if self.motion.is_some() {
             AnalysisKind::Tran
         } else {

@@ -63,11 +63,32 @@ impl Evaluation {
         result
     }
 }
+
+fn map_analysis(kind: electra_circuit::semiconductor::AnalysisKind) -> AnalysisKind {
+    use electra_circuit::semiconductor::AnalysisKind as C;
+    match kind {
+        C::Unspecified => AnalysisKind::Unspecified,
+        C::Dc => AnalysisKind::Dc,
+        C::TranOp => AnalysisKind::TranOp,
+        C::Tran => AnalysisKind::Tran,
+        C::AcOp => AnalysisKind::AcOp,
+        C::Ac => AnalysisKind::Ac,
+        C::NoiseOp => AnalysisKind::NoiseOp,
+        C::Noise => AnalysisKind::Noise,
+    }
+}
+
+pub(super) fn enter_circuit_analysis() -> Option<electra_va::AnalysisGuard> {
+    let kind = map_analysis(electra_circuit::semiconductor::current_analysis());
+    (kind != AnalysisKind::Unspecified).then(|| electra_va::AnalysisGuard::enter(kind))
+}
+
 pub(super) fn evaluate(
     instance: &Arc<VaInstance>,
     volts: &[f64],
     mut copy: impl FnMut(&VaEvalResult) -> Option<()>,
 ) -> Option<()> {
+    let _guard = enter_circuit_analysis();
     LAST.try_with(|cell| {
         if let Ok(mut entry) = cell.try_borrow_mut() {
             entry.serve(instance, volts, &mut copy)

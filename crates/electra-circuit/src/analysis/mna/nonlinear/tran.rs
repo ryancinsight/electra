@@ -1930,7 +1930,8 @@ fn start<S: Record>(
         span: spec.stop,
     };
     // The initial operating point is the transient OP: `analysis()` answers `ic`, `static`, `tran`.
-    let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::TranOp);
+    let _analysis =
+        crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::TranOp);
     let Rest {
         volts,
         amperes,
@@ -2707,7 +2708,8 @@ pub(super) fn run_with_ic<S: Record>(
 
     let inductor_overrides = inductor_currents(circuit, ic)?;
     // The initial operating point is the transient OP: `analysis()` answers `ic`, `static`, `tran`.
-    let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::TranOp);
+    let _analysis =
+        crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::TranOp);
     // First compute a baseline DC operating point to obtain the opened network topology.
     let base = rest(net, circuit, &inductor_overrides, defaults, options)?;
     let kept = inductor_overrides.iter().all(|&(at, value)| {

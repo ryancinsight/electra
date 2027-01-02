@@ -138,7 +138,9 @@ impl SmallSignal<'_, '_> {
         let dc = if self.net.net.plugins.is_empty() {
             &self.dc
         } else {
-            let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::NoiseOp);
+            let _analysis = crate::semiconductor::AnalysisGuard::enter(
+                crate::semiconductor::AnalysisKind::NoiseOp,
+            );
             noise_op = self.net.operating_point(self.options)?;
             &noise_op
         };
@@ -372,7 +374,8 @@ impl SmallSignal<'_, '_> {
             }
         }
         // 4b. Pluggable compact models (`CompactModelPlugin`).
-        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::Noise);
+        let _analysis =
+            crate::semiconductor::AnalysisGuard::enter(crate::semiconductor::AnalysisKind::Noise);
         plugin::collect(
             &open.plugins,
             &open_volts,
