@@ -26,6 +26,7 @@ use crate::analysis::mna::nonlinear::{
     TransferFunctionResult, TransferFunctionSpec, TransientAccuracy, TransmissionLine,
     TwoToneHbPoint, TwoToneHbSpec,
 };
+use crate::names::Folded;
 use crate::semiconductor::{
     Bipolar, CompactModelPlugin, DiodeModel, EkvMosfet, Mosfet, PowerMosfet, Psp103,
     ThermodynamicTemperature,
@@ -681,9 +682,9 @@ struct Scope<'d, 'o> {
     params: Params<'o>,
     /// From the outermost level to the innermost.
     levels: Vec<Level<'d>>,
-    /// Lines of this scope, and the lowercase names of the parts in them once they are needed.
+    /// Borrow the local names from the scope lines only when branch resolution needs them.
     lines: &'d [Line],
-    local_parts: OnceCell<HashSet<String>>,
+    local_parts: OnceCell<HashSet<Folded<'d>>>,
 }
 
 impl Scope<'_, '_> {
@@ -692,7 +693,26 @@ impl Scope<'_, '_> {
         let parts = self
             .local_parts
             .get_or_init(|| collect_local_parts(self.lines));
-        parts.contains(&name.to_ascii_lowercase())
+        parts.contains(&Folded(name))
+    }
+
+    /// Check local references before either forwarding a top-level card or
+    /// qualifying the windings of an instance. The last operand is the factor.
+    fn check_windings<'a>(
+        &self,
+        mut operands: impl DoubleEndedIterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let (Some(_factor), Some(a), Some(b)) =
+            (operands.next_back(), operands.next(), operands.next())
+        else {
+            return Err("expected Kname L1 L2 [L3 ...] factor".into());
+        };
+        for word in [a, b].into_iter().chain(operands) {
+            if !word.starts_with(['L', 'l']) || !self.has_part(word) {
+                return Err(format!("no inductor {word} to couple"));
+            }
+        }
+        Ok(())
     }
 
     /// Full name of a part. Its first letter must stay the first, because it tells its kind.
@@ -726,8 +746,8 @@ impl Scope<'_, '_> {
     }
 }
 
-/// Collect lowercase local part names declared directly in a scope's card list.
-fn collect_local_parts(lines: &[Line]) -> HashSet<String> {
+/// Collect case-insensitive local part names without copying the names or their text.
+fn collect_local_parts(lines: &[Line]) -> HashSet<Folded<'_>> {
     let mut out = HashSet::new();
     let mut in_control = false;
     for Line { text, .. } in lines {
@@ -750,7 +770,7 @@ fn collect_local_parts(lines: &[Line]) -> HashSet<String> {
             break;
         }
         if !first.starts_with('.') && !first.starts_with(['X', 'x']) {
-            out.insert(first.to_ascii_lowercase());
+            out.insert(Folded(first));
         }
     }
     out
@@ -1188,17 +1208,44 @@ impl Parts {
             expand(trimmed, &scope.params)
         };
         let card = card.map_err(err)?;
-        let words: Vec<&str> = card.split_whitespace().collect();
-        let label = *words.first().ok_or_else(|| err("expected a part".into()))?;
+        let mut words = card.split_whitespace();
+        let label = words.next().ok_or_else(|| err("expected a part".into()))?;
         if label.starts_with('.') {
             return Err(err(format!("unsupported directive '{label}'")));
         }
-        let name = scope.part(label);
-        self.record_part_name(scope, origin, &name);
+        // Top-level R/L/C and K cards already have their final spelling after
+        // expression expansion. Keep the owned card instead of constructing
+        // strings per terminal and rebuilding it. Names with internal separators
+        // still need collision tracking through node() on the general path.
+        let kind = label.as_bytes()[0].to_ascii_uppercase();
+        let flat = scope.path.is_empty()
+            && matches!(kind, b'R' | b'L' | b'C' | b'K')
+            && !card.contains(['/', '#']);
+        let scoped;
+        let name = if flat {
+            label
+        } else {
+            scoped = scope.part(label);
+            self.record_part_name(scope, origin, &scoped);
+            &scoped
+        };
         if !self.names.insert(name.to_ascii_lowercase()) {
             return Err(err(format!("duplicate element name '{name}'")));
         }
-        self.part(scope, origin, &name, &words[1..], form.is_some())
+        if flat {
+            if kind == b'K' {
+                scope
+                    .check_windings(words)
+                    .map_err(|e| err(format!("{name}: {e}")))?;
+            }
+            self.linear.push(Line {
+                origin: origin.clone(),
+                text: card,
+            });
+            return Ok(());
+        }
+        let operands: Vec<&str> = words.collect();
+        self.part(scope, origin, name, &operands, form.is_some())
             .map_err(|e| err(format!("{name}: {e}")))
     }
 
@@ -1448,19 +1495,7 @@ impl Parts {
             _ => 0,
         };
         if kind == b'K' {
-            if branches < 2 {
-                return Err("expected Kname L1 L2 [L3 ...] factor".into());
-            }
-            for &word in &rest[..branches] {
-                let local = word
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| matches!(b, b'L' | b'l'))
-                    && scope.has_part(word);
-                if !local {
-                    return Err(format!("no inductor {word} to couple"));
-                }
-            }
+            scope.check_windings(rest.iter().copied())?;
         } else if matches!(kind, b'F' | b'H')
             && let Some(&word) = rest.first()
         {
