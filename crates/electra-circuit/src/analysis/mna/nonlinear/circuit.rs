@@ -80,11 +80,43 @@ impl Clone for PlacedPlugin {
     }
 }
 
+impl PlacedPlugin {
+    /// Each node inside the device and the one that it has the voltage of without a current.
+    ///
+    /// A model does not say which of its paths are leads. They are what conducts best without a
+    /// voltage, so each inner node goes with the strongest conductance that leads to the
+    /// terminals. A channel or a junction hardly conducts then.
+    pub fn inner(&self) -> Option<Vec<[usize; 2]>> {
+        let total = self.nodes.len();
+        let count = self.model.internal_nodes().len();
+        let inside = self.external_terminals..self.external_terminals + count;
+        let load = self.model.load(&vec![0.; total])?;
+        let conductance = |[a, b]: [usize; 2]| {
+            let [there, back] = [[a, b], [b, a]].map(|[r, c]| -load.jacobian[r * total + c]);
+            there.min(back)
+        };
+        let mut reached: Vec<bool> = (0..total).map(|k| !inside.contains(&k)).collect();
+        let mut leads = Vec::with_capacity(count);
+        loop {
+            let open = self.model.paths().iter().copied();
+            let open = open.filter(|&[a, b]| reached[a] != reached[b]);
+            let best = open.max_by(|a, b| conductance(*a).total_cmp(&conductance(*b)));
+            let Some([a, b]) = best else {
+                return Some(leads);
+            };
+            let [to, from] = if reached[a] { [b, a] } else { [a, b] };
+            reached[to] = true;
+            leads.push([self.nodes[to], self.nodes[from]]);
+        }
+    }
+}
+
 /// Linear parts and devices, with `D` as the model of a diode and `P` as that of a power
 /// MOSFET.
 pub(super) struct Network<'m, D, P> {
     pub circuit: Circuit,
-    /// Each node inside a device and the one that it has the voltage of without a current.
+    /// Each node behind a series resistance of a device and the one before it. Those inside a
+    /// plugin are in [`PlacedPlugin::inner`].
     pub inner: Vec<[usize; 2]>,
     pub names: Names,
     /// End of the terminals of each device, after a leading zero.
@@ -774,22 +806,10 @@ impl<'m> NonlinearCircuit<'m> {
             let inner = self.net.circuit.names.push(name, &tag);
             nodes.push(inner);
         }
-        let inside = nodes.len() - model.internal_nodes().len()..nodes.len();
         if model.uses_ground_reference() {
             nodes.push(0);
         }
         debug_assert_eq!(nodes.len(), total);
-        // The resistances of a model lead from its terminals inwards, in the order of its paths.
-        let mut reached: Vec<bool> = (0..total).map(|k| !inside.contains(&k)).collect();
-        let leads = || {
-            let paths = model.paths().iter();
-            paths.filter(|path| !model.junctions().contains(path))
-        };
-        while let Some(&[a, b]) = leads().find(|[a, b]| reached[*a] != reached[*b]) {
-            let [to, from] = if reached[a] { [b, a] } else { [a, b] };
-            reached[to] = true;
-            self.net.inner.push([nodes[to], nodes[from]]);
-        }
         self.net.plugins.push(PlacedPlugin {
             name: name.to_owned(),
             nodes,

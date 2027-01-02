@@ -1891,8 +1891,10 @@ impl NonlinearDeck {
             ic.capacitor_voltages.push((name.into(), volts));
         } else {
             // The value of the part comes before one of .ic.
-            let other = |(given, _): &(String, _)| !given.eq_ignore_ascii_case(name);
-            ic.inductor_currents.retain(other);
+            let same = |(given, _): &(String, _)| given.eq_ignore_ascii_case(name);
+            if self.ic.inductor_currents.iter().any(same) {
+                ic.inductor_currents.retain(|given| !same(given));
+            }
             let amperes = ElectricCurrent::from_base(value);
             ic.inductor_currents.push((name.into(), amperes));
         }

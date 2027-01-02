@@ -4,9 +4,11 @@ use electra_ac::{Complex64, Frequency};
 use electra_circuit::nonlinear::{
     InitialConditions, NewtonOptions, NonlinearCircuit, TouchstoneNPortSpec, TransientAccuracy,
 };
+use electra_circuit::semiconductor::{ThermodynamicTemperature, VaCompactPlugin};
 use electra_circuit::{
     ElectricPotential, ElectricalImpedance, Transient, parse, parse_nonlinear, run_control,
 };
+use std::sync::Arc;
 
 fn run(deck: &str) -> Transient {
     let deck = format!("* uic\n{deck}\n.end\n");
@@ -292,4 +294,62 @@ fn the_conditions_of_a_deck_have_its_values() {
     assert!(ic.no_operating_point && ic.capacitor_voltages.len() == 1);
     assert_eq!(ic.inductor_currents.len(), 1);
     assert_eq!(ic.inductor_currents[0].1.into_base(), 1e-3);
+}
+
+/// The channel comes before the leads among the paths of this model, but does not conduct yet.
+#[test]
+fn an_inner_node_goes_with_its_lead_and_not_the_channel() {
+    let run = run(
+        ".model f nmos(LEVEL=72 SHMOD=1 RTH0=1000 CTH0=1e-9 RD=100 RS=100 CJS=1p CJD=1p)\n\
+         M1 d g s 0 f L=30n NFIN=10\nRd d 0 1k\nRg g 0 1k\nRs s 0 1k\n.ic v(d)=1\n.tran 10p 1n uic",
+    );
+    let [drain, source] = ["d", "s"].map(|node| run.samples[0].volts.get(node).unwrap());
+    let [drain, source] = [drain, source].map(|volts| volts.into_base());
+    assert!(
+        (drain - 1. / 1.1).abs() < 1e-2 && source.abs() < 1e-2,
+        "{drain} {source}"
+    );
+}
+
+/// Run `deck` with a Verilog-A module `m(a, c)` between `a` and the reference, from `.ic V(a)=1`.
+fn module(contributions: &str, deck: &str) -> Transient {
+    let source = format!(
+        "module m(a, c);\n inout a, c;\n electrical a, c, ai;\n analog begin\n{contributions}\n end\nendmodule\n"
+    );
+    let warm = ThermodynamicTemperature::from_base(300.15);
+    let model = VaCompactPlugin::from_source(&source, warm, &[]).unwrap();
+    let linear = parse(&format!("* va\n{deck}\n.end\n")).unwrap();
+    let spec = linear.tran_spec().unwrap();
+    let mut net = NonlinearCircuit::new(linear);
+    net.compact_model("U1", &["a", "0"], Arc::new(model))
+        .unwrap();
+    let start = InitialConditions::default()
+        .without_operating_point()
+        .with_node_voltage("a", ElectricPotential::from_base(1.));
+    let options = NewtonOptions::default();
+    let run = net.transient_with_ic(spec, &start, options, TransientAccuracy::LINEAR);
+    run.unwrap()
+}
+
+/// The order in which a module states its branches does not matter.
+#[test]
+fn a_module_starts_with_the_charge_of_its_lead() {
+    let lead = "I(a, ai) <+ V(a, ai) / 100;";
+    let inner = "I(ai, c) <+ V(ai, c) / 1e5 + ddt(1n * V(ai, c));";
+    for both in [[lead, inner], [inner, lead]] {
+        let run = module(&both.concat(), "R1 a 0 1k\n.tran 10n 2u");
+        // 1 nF behind 100 ohm discharges into 1 kohm and 100 kohm.
+        let tau = 1e-9 / (1. / 1100. + 1e-5);
+        assert!(off(&run, "a", |t| (-t / tau).exp() / 1.1) < 1e-5);
+    }
+}
+
+/// The current inside a module starts from zero, whatever its voltage.
+#[test]
+fn a_module_with_an_inductance_starts_without_a_current() {
+    let branch = "V(a, c) <+ 25.0 * I(a, c) + ddt(10u * I(a, c)); I(a, ai) <+ V(a, ai) / 1.0;";
+    let run = module(branch, "V1 in 0 5\nR1 in a 100\n.tran 1n 400n");
+    let settled = 5. * 25. / 125.;
+    let exact = |t: f64| settled + (5. - settled) * (-t * 125. / 10e-6).exp();
+    assert!(off(&run, "a", exact) < 1e-4);
 }

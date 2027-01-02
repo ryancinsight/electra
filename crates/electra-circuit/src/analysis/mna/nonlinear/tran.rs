@@ -2696,7 +2696,11 @@ fn run_uncharged<S: Record>(
     // The charges behind the series resistances of a device belong to the voltages at its leads.
     volts.resize(open.circuit.names.len(), 0.);
     known.resize(volts.len(), false);
-    for &[inner, outer] in &open.inner {
+    let mut leads = open.inner.clone();
+    for plugin in &open.plugins {
+        leads.extend(plugin.inner().ok_or(MnaError::Arithmetic)?);
+    }
+    for [inner, outer] in leads {
         if !known[inner] {
             volts[inner] = volts[outer];
         }
