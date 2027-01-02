@@ -1,8 +1,10 @@
 //! Steady-state 2-D heat conduction, Joule track heating, IR drop, thermal via conductance,
 //! and lumped transient / junction-temperature models.
 
+pub mod boundary;
 pub mod electrothermal;
 pub mod ir_drop;
+pub mod ir_drop_plane;
 pub mod joule_source;
 pub mod multilayer;
 pub mod transient;

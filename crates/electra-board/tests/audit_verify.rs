@@ -1171,3 +1171,166 @@ fn lvs_detects_cross_net_x_crossing_copper_overlap_and_non_45_intermediate_cells
         assert!(lvs(&b).pass);
     }
 }
+
+#[test]
+fn near_shorts_uses_real_pad_geometry_and_exact_layer_membership() {
+    let spec = GridSpec::cover(Nm::from_mm(20.0), Nm::from_mm(20.0), Nm::from_mm(0.5), 4).unwrap();
+    let rules = DesignRules::default_four_layer();
+
+    // (a) HV pad with 1.5 mm x 1.5 mm copper (half-width 0.75 mm) at (5, 5), LV track of width
+    // 0.2 mm passing at y = 5.95 mm. True edge-to-edge gap is 0.95 - 0.75 - 0.10 = 0.10 mm,
+    // which violates min_clearance (0.15 mm) and near-short margin (0.45 mm). A zero-radius pad
+    // model would compute 0.95 - 0.10 = 0.85 mm and miss it completely.
+    let mut b = Board::new(spec);
+    let hv = b.add_net("HV_TX", NetClassKind::Hv);
+    let lv = b.add_net("LV_SIG", NetClassKind::Signal);
+    let fp = FootprintDef::new(
+        "HV_PAD",
+        (Nm::from_mm(2.0), Nm::from_mm(2.0)),
+        Role::Passive,
+        vec![PadDef {
+            offset: Point::new(Nm(0), Nm(0)),
+            size: (Nm::from_mm(1.5), Nm::from_mm(1.5)),
+            layers: vec![LayerId(0)],
+            power_pin: false,
+        }],
+    );
+    let lib = vec![fp];
+    let comps = vec![Component {
+        fp: 0,
+        nets: vec![Some(hv)],
+        refdes: "J1".into(),
+        placement: Placement {
+            pos: Point::new(Nm::from_mm(5.0), Nm::from_mm(5.0)),
+            rot: Rot::R0,
+        },
+        ..Default::default()
+    }];
+    b.add_pad(Pad {
+        pos: Point::new(Nm::from_mm(5.0), Nm::from_mm(5.0)),
+        layers: vec![LayerId(0)],
+        net: Some(hv),
+    });
+    b.tracks.push(Track {
+        start: Point::new(Nm::from_mm(2.0), Nm::from_mm(5.95)),
+        end: Point::new(Nm::from_mm(8.0), Nm::from_mm(5.95)),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: lv,
+    });
+    let report = audit(&b, &comps, &lib, &rules);
+    assert!(
+        report.clearance_violations >= 1 && report.near_shorts >= 1,
+        "expected HV pad-edge clearance/near-short violation, got clearance={}, near_shorts={}",
+        report.clearance_violations,
+        report.near_shorts
+    );
+
+    // (b) Non-contiguous pad layers [F.Cu (0), B.Cu (3)] must NOT collide with an inner LayerId(1)
+    // track, and an empty pad layer list must NOT silently default to LayerId(0).
+    let mut b_layers = Board::new(spec);
+    let n1 = b_layers.add_net("N1", NetClassKind::Signal);
+    let n2 = b_layers.add_net("N2", NetClassKind::Signal);
+    let n3 = b_layers.add_net("N3", NetClassKind::Signal);
+    b_layers.add_pad(Pad {
+        pos: Point::new(Nm::from_mm(5.0), Nm::from_mm(5.0)),
+        layers: vec![LayerId(0), LayerId(3)],
+        net: Some(n1),
+    });
+    b_layers.add_pad(Pad {
+        pos: Point::new(Nm::from_mm(10.0), Nm::from_mm(10.0)),
+        layers: Vec::new(),
+        net: Some(n3),
+    });
+    // Track on inner layer 1 passing directly under the [0, 3] pad.
+    b_layers.tracks.push(Track {
+        start: Point::new(Nm::from_mm(2.0), Nm::from_mm(5.0)),
+        end: Point::new(Nm::from_mm(8.0), Nm::from_mm(5.0)),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(1),
+        net: n2,
+    });
+    // Track on layer 0 passing directly over the empty-layers pad.
+    b_layers.tracks.push(Track {
+        start: Point::new(Nm::from_mm(8.0), Nm::from_mm(10.0)),
+        end: Point::new(Nm::from_mm(12.0), Nm::from_mm(10.0)),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: n2,
+    });
+    let r_layers = audit(&b_layers, &[], &[], &rules);
+    assert_eq!(r_layers.clearance_violations, 0);
+    assert_eq!(r_layers.near_shorts, 0);
+}
+
+#[test]
+fn reference_plane_margin_checks_full_segment_and_excludes_same_layer_pours() {
+    let spec = GridSpec::cover(Nm::from_mm(40.0), Nm::from_mm(40.0), Nm::from_mm(0.5), 4).unwrap();
+    let rules = DesignRules::default_four_layer();
+    let policy = AuditPolicy {
+        high_speed_prefixes: &["CLK_"],
+        ..Default::default()
+    };
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        vec![
+            Point::new(Nm::from_mm(x0), Nm::from_mm(y0)),
+            Point::new(Nm::from_mm(x1), Nm::from_mm(y0)),
+            Point::new(Nm::from_mm(x1), Nm::from_mm(y1)),
+            Point::new(Nm::from_mm(x0), Nm::from_mm(y1)),
+        ]
+    };
+
+    // (a) Midpoint (15, 20) sits well inside the In1.Cu GND plane [0..22, 0..40],
+    // but the endpoint (28, 20) crosses the plane split at x = 22.
+    let mut b_split = Board::new(spec);
+    let gnd = b_split.add_net("GND", NetClassKind::Ground);
+    let clk = b_split.add_net("CLK_ADC", NetClassKind::Signal);
+    b_split.zones.push(Zone {
+        net: gnd,
+        layer: LayerId(1),
+        polygon: rect(0.0, 0.0, 22.0, 40.0),
+        fill: ZoneFill::Solid,
+    });
+    b_split.tracks.push(Track {
+        start: Point::new(Nm::from_mm(2.0), Nm::from_mm(20.0)),
+        end: Point::new(Nm::from_mm(28.0), Nm::from_mm(20.0)),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: clk,
+    });
+    let r_split = audit_with_policy(&b_split, &[], &[], &rules, &policy);
+    assert_eq!(
+        r_split.reference_plane_margin_violations, 1,
+        "track crossing plane split past its midpoint must be flagged"
+    );
+
+    // (b) Track on F.Cu (0) over a solid adjacent In1.Cu (1) GND plane (15 mm margin) with a
+    // coplanar same-layer F.Cu (0) guard pour (0.2 mm margin) must NOT be falsely flagged.
+    let mut b_same_layer = Board::new(spec);
+    let gnd2 = b_same_layer.add_net("GND", NetClassKind::Ground);
+    let clk2 = b_same_layer.add_net("CLK_ADC", NetClassKind::Signal);
+    b_same_layer.zones.push(Zone {
+        net: gnd2,
+        layer: LayerId(1),
+        polygon: rect(0.0, 0.0, 40.0, 40.0),
+        fill: ZoneFill::Solid,
+    });
+    b_same_layer.zones.push(Zone {
+        net: gnd2,
+        layer: LayerId(0),
+        polygon: rect(5.0, 19.8, 35.0, 25.0),
+        fill: ZoneFill::Solid,
+    });
+    b_same_layer.tracks.push(Track {
+        start: Point::new(Nm::from_mm(10.0), Nm::from_mm(20.0)),
+        end: Point::new(Nm::from_mm(30.0), Nm::from_mm(20.0)),
+        width: Nm::from_mm(0.2),
+        layer: LayerId(0),
+        net: clk2,
+    });
+    let r_same = audit_with_policy(&b_same_layer, &[], &[], &rules, &policy);
+    assert_eq!(
+        r_same.reference_plane_margin_violations, 0,
+        "same-layer pour must not trigger reference-plane margin violation over solid adjacent GND"
+    );
+}

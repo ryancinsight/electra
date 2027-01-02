@@ -21,6 +21,7 @@ pub mod ibis;
 pub mod interconnect;
 mod ladder;
 pub mod magnetics;
+pub mod matching;
 pub mod mems;
 pub mod nodal;
 pub mod pdn;

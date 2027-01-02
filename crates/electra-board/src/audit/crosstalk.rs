@@ -1,10 +1,12 @@
 //! Pre-routing coupling signals: HV-to-LV pad proximity, flight-line crossings, and the
 //! shared point-copper model.
 
+use std::collections::BTreeSet;
+
 use crate::audit::fault_report::is_hv;
-use crate::board::{Board, NetId};
-use crate::geom::MeasuredNm;
-use crate::geom::{Nm, Point, segments_cross};
+use crate::board::{Board, LayerId, NetId};
+use crate::geom::{MeasuredNm, Nm, Point, segments_cross};
+use crate::place::{Component, FootprintDef};
 
 /// HV↔LV pad pairs closer than `coupling` — EMI aggressor↔victim zones the next placement should
 /// pull apart.
@@ -96,32 +98,141 @@ pub(crate) fn flight_crossings<S>(board: &Board<S>) -> (usize, Vec<Point>) {
     (count, pts)
 }
 
-/// Point copper features — via and pad centres, each a copper disc of `radius` existing only on
-/// the inclusive layer span `[lo, hi]`.
-pub(crate) fn point_features<S>(board: &Board<S>) -> Vec<PointFeature> {
+/// Compact, copyable layer-membership bitmask for copper features (layers `0..64`).
+///
+/// Preserves non-contiguous pad layer sets without collapsing to `[min, max]` and represents
+/// an empty layer list as zero bits rather than defaulting to layer `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct LayerMask(u64);
+
+impl LayerMask {
+    /// Build a mask for the inclusive layer span `[min(from, to), max(from, to)]`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_span(from: u16, to: u16) -> Self {
+        let (lo, hi) = (from.min(to), from.max(to));
+        let mut bits = 0u64;
+        let mut layer = lo;
+        while layer <= hi && layer < 64 {
+            bits |= 1u64 << layer;
+            layer += 1;
+        }
+        Self(bits)
+    }
+
+    /// Build a mask from an explicit slice of copper layers.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_layers(layers: &[LayerId]) -> Self {
+        let mut bits = 0u64;
+        for layer in layers {
+            if layer.0 < 64 {
+                bits |= 1u64 << layer.0;
+            }
+        }
+        Self(bits)
+    }
+
+    /// Whether `layer` is present in this mask.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn on_layer(self, layer: u16) -> bool {
+        layer < 64 && (self.0 & (1u64 << layer)) != 0
+    }
+
+    /// Whether this mask shares at least one copper layer with `other`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn overlaps(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+/// Copper geometry of a via or pad feature centred at [`PointFeature::pos`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopperShape {
+    /// Circular copper disc (vias, or pads without footprint dimensions).
+    Circle { radius_nm: i64 },
+    /// Axis-aligned rectangular pad with half-extents `(half_w_nm, half_h_nm)` in nanometres.
+    Rect { half_w_nm: i64, half_h_nm: i64 },
+}
+
+impl CopperShape {
+    /// Half-extents `(hx, hy)` of the axis-aligned bounding box in nanometres.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn half_extents_nm(self) -> (i64, i64) {
+        match self {
+            CopperShape::Circle { radius_nm } => (radius_nm, radius_nm),
+            CopperShape::Rect {
+                half_w_nm,
+                half_h_nm,
+            } => (half_w_nm, half_h_nm),
+        }
+    }
+}
+
+/// Copper features for vias and pads, resolving real pad dimensions from `comps`/`lib` when
+/// available and preserving exact per-layer membership via [`LayerMask`].
+pub(crate) fn point_features<S>(
+    board: &Board<S>,
+    comps: &[Component],
+    lib: &[FootprintDef],
+) -> Vec<PointFeature> {
     let mut f = Vec::new();
     for v in &board.vias {
-        let (lo, hi) = (v.from.0.min(v.to.0), v.from.0.max(v.to.0));
         f.push(PointFeature {
             pos: v.pos,
             net: v.net,
             hv: is_hv(board, v.net),
-            radius: v.diameter.measured() * 0.5,
-            lo,
-            hi,
+            shape: CopperShape::Circle {
+                radius_nm: (v.diameter.0 / 2).max(0),
+            },
+            layers: LayerMask::from_span(v.from.0, v.to.0),
         });
     }
+
+    let mut covered_pads: BTreeSet<(i64, i64, u32)> = BTreeSet::new();
+    for comp in comps {
+        let Some(fp) = lib.get(comp.fp) else {
+            continue;
+        };
+        for (k, pad) in fp.pads.iter().enumerate() {
+            let Some(net) = comp.nets.get(k).copied().flatten() else {
+                continue;
+            };
+            let pos = comp.pad_pos(lib, k);
+            let (w, h) = comp.placement.rot.apply_size(pad.size);
+            let shape = if w.0 > 0 || h.0 > 0 {
+                CopperShape::Rect {
+                    half_w_nm: (w.0 / 2).max(0),
+                    half_h_nm: (h.0 / 2).max(0),
+                }
+            } else {
+                CopperShape::Circle { radius_nm: 0 }
+            };
+            covered_pads.insert((pos.x.0, pos.y.0, net.0));
+            f.push(PointFeature {
+                pos,
+                net,
+                hv: is_hv(board, net),
+                shape,
+                layers: LayerMask::from_layers(&pad.layers),
+            });
+        }
+    }
+
     for p in &board.pads {
         if let Some(n) = p.net {
-            let lo = p.layers.iter().map(|l| l.0).min().unwrap_or(0);
-            let hi = p.layers.iter().map(|l| l.0).max().unwrap_or(0);
+            if covered_pads.contains(&(p.pos.x.0, p.pos.y.0, n.0)) {
+                continue;
+            }
             f.push(PointFeature {
                 pos: p.pos,
                 net: n,
                 hv: is_hv(board, n),
-                radius: MeasuredNm::ZERO,
-                lo,
-                hi,
+                shape: CopperShape::Circle { radius_nm: 0 },
+                layers: LayerMask::from_layers(&p.layers),
             });
         }
     }
@@ -136,24 +247,24 @@ pub(crate) struct PointFeature {
     pub net: NetId,
     /// Whether the net is high-voltage.
     pub hv: bool,
-    /// Copper radius in nanometres.
-    pub radius: MeasuredNm,
-    /// Lowest copper layer the feature occupies.
-    pub lo: u16,
-    /// Highest copper layer the feature occupies.
-    pub hi: u16,
+    /// Copper shape centred at `pos`.
+    pub shape: CopperShape,
+    /// Exact set of copper layers the feature occupies.
+    pub layers: LayerMask,
 }
 
 impl PointFeature {
-    /// Whether this feature's copper overlaps `layer`.
+    /// Whether this feature's copper occupies `layer`.
+    #[inline]
     #[must_use]
     pub fn on_layer(&self, layer: u16) -> bool {
-        self.lo <= layer && layer <= self.hi
+        self.layers.on_layer(layer)
     }
 
-    /// Whether this feature's layer span overlaps `other`'s.
+    /// Whether this feature shares at least one copper layer with `other`.
+    #[inline]
     #[must_use]
     pub fn spans_overlap(&self, other: &PointFeature) -> bool {
-        self.lo <= other.hi && other.lo <= self.hi
+        self.layers.overlaps(other.layers)
     }
 }
