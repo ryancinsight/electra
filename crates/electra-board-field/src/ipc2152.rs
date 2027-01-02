@@ -233,17 +233,28 @@ fn table_current(table: &[(f64, [f64; 4])], width: f64, rise_idx_lo: usize, f: f
     c_lo * (c_hi / c_lo).powf(f)
 }
 
-fn rise_bracket(dt: f64) -> (usize, f64) {
+/// Rise bracket of the external table, and a factor for rises outside its 10–40 °C range.
+///
+/// Below 10 °C the 10 °C current is scaled by `(ΔT / 10)^0.44`, the ΔT law of the IPC-2221/2152
+/// chart family, so the capacity falls with the allowed rise. Above 40 °C the 40 °C value is kept,
+/// which is conservative.
+fn rise_bracket(dt: f64) -> (usize, f64, f64) {
+    let scale = if dt < RISES[0] {
+        (dt.max(0.0) / RISES[0]).powf(0.44)
+    } else {
+        1.0
+    };
     let dt = dt.clamp(RISES[0], RISES[3]);
     let mut k = 0;
     while k + 2 < 4 && dt > RISES[k + 1] {
         k += 1;
     }
-    (k, (dt - RISES[k]) / (RISES[k + 1] - RISES[k]))
+    (k, (dt - RISES[k]) / (RISES[k + 1] - RISES[k]), scale)
 }
 
 /// Current capacity of an external trace of `width` from the published IPC-2152 table, for 1 oz or
-/// 2 oz copper, temperature rises 10–40 °C.
+/// 2 oz copper, temperature rises 10–40 °C. Below 10 °C the capacity follows `I ∝ ΔT^0.44` from the
+/// 10 °C value; above 40 °C it stays at the 40 °C value.
 #[must_use]
 pub fn ipc2152_external_current(
     width: Length,
@@ -255,18 +266,18 @@ pub fn ipc2152_external_current(
     } else {
         &EXT_1OZ
     };
-    let (k, f) = rise_bracket(temp_rise.into_base());
-    ElectricCurrent::from_unit::<Ampere>(table_current(table, mil(width), k, f))
+    let (k, f, scale) = rise_bracket(temp_rise.into_base());
+    ElectricCurrent::from_unit::<Ampere>(scale * table_current(table, mil(width), k, f))
 }
 
 fn external_table_width_mil(i: f64, dt: f64, oz: f64) -> f64 {
     let table: &[(f64, [f64; 4])] = if oz >= 1.5 { &EXT_2OZ } else { &EXT_1OZ };
-    let (k, f) = rise_bracket(dt);
+    let (k, f, scale) = rise_bracket(dt);
     // invert by bisection in log width
     let (mut lo, mut hi) = (0.5f64, 2000.0f64);
     for _ in 0..80 {
         let mid = (lo * hi).sqrt();
-        if table_current(table, mid, k, f) < i {
+        if scale * table_current(table, mid, k, f) < i {
             lo = mid;
         } else {
             hi = mid;
@@ -425,5 +436,56 @@ mod tests {
             "{}",
             i.in_unit::<Ampere>()
         );
+    }
+
+    #[test]
+    fn external_table_outside_10_to_40c_does_not_overstate_ampacity() {
+        let oz1 = CopperWeight::from_oz_per_ft2(1.0);
+        let w = |mil: f64| Length::from_base(mil * MIL_M);
+        let amps_at =
+            |dt: f64| ipc2152_external_current(w(10.0), kelvin(dt), oz1).in_unit::<Ampere>();
+        // Below 10 °C: 10 °C current scaled by (ΔT / 10)^0.44.
+        assert!(
+            (amps_at(5.0) - 0.5_f64.powf(0.44)).abs() < 1e-12,
+            "{}",
+            amps_at(5.0)
+        );
+        assert!(amps_at(5.0) < amps_at(10.0));
+        assert!(amps_at(2.0) < amps_at(5.0));
+        assert_eq!(amps_at(0.0), 0.0);
+        // Above 40 °C: held at the 40 °C value.
+        assert!((amps_at(60.0) - 1.9).abs() < 1e-12);
+        // Width for 1 A grows below 10 °C.
+        let width_at = |dt: f64| {
+            ipc2152_min_width(
+                Ipc2152Chart::ExternalTable,
+                amps(1.0),
+                kelvin(dt),
+                oz1,
+                &Ipc2152Modifiers::default(),
+            )
+            .in_unit::<Millimeter>()
+        };
+        assert!(
+            width_at(5.0) > width_at(10.0) * 1.2,
+            "{} vs {}",
+            width_at(5.0),
+            width_at(10.0)
+        );
+        // Round trip: the width for the scaled current carries that current.
+        let i5 = amps_at(5.0);
+        let back = ipc2152_external_current(
+            ipc2152_min_width(
+                Ipc2152Chart::ExternalTable,
+                ElectricCurrent::from_unit::<Ampere>(i5),
+                kelvin(5.0),
+                oz1,
+                &Ipc2152Modifiers::default(),
+            ),
+            kelvin(5.0),
+            oz1,
+        )
+        .in_unit::<Ampere>();
+        assert!((back - i5).abs() < 1e-6, "{back} vs {i5}");
     }
 }
