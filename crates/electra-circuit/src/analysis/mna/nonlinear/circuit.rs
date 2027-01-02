@@ -85,7 +85,8 @@ impl PlacedPlugin {
     ///
     /// A model does not say which of its paths are leads. They are what conducts best without a
     /// voltage, so each inner node goes with the strongest conductance that leads to the
-    /// terminals. A channel or a junction hardly conducts then.
+    /// terminals. A junction or the channel of an enhancement device hardly conducts then. A channel
+    /// that conducts better than its leads without a voltage would be taken for one.
     pub fn inner(&self) -> Option<Vec<[usize; 2]>> {
         let total = self.nodes.len();
         let count = self.model.internal_nodes().len();
