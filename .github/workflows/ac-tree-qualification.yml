@@ -205,7 +205,7 @@ jobs:
           mkdir "$RUNNER_TEMP/packed"
           echo "base=$base candidate=$GITHUB_SHA" | tee "$RUNNER_TEMP/packed/revisions.txt"
           cargo test --release --locked -p electra-va-circuit
-          cargo test --release --locked -p electra-circuit --lib --test bsimcmg --test bsimcmg_contract --test piezo_modal_array --test radiation_response --test modal_clock --test packed_transient \
+          cargo test --release --locked -p electra-circuit --lib --test asmhemt --test bsimcmg --test bsimcmg_contract --test piezo_modal_array --test radiation_response --test modal_clock --test packed_transient \
             --test transmission_line --test sensed_loops \
             --test continuation_hysteresis --test coupled_inductors --test bughunt_round11 \
             --test study_causes --test k_ngspice --test tran_exact --test tran_measure \

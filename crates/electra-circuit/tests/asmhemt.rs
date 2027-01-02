@@ -827,3 +827,23 @@ fn limit_exact_preservation_thermal_clamp_and_spec_validation() {
         );
     }
 }
+
+#[test]
+fn parallel_instances_apply_the_hemt_multiplier_once() {
+    for (device, model) in [("Z1", "asmhemt"), ("Z1", "ganhemt"), ("M1", "hemt")] {
+        let current = |scale: &str| {
+            let deck = parse_nonlinear(&format!(
+                "VD d 0 5\nVG g 0 -1\n{device} d g 0 h {scale}\n.model h {model}(VOFF=-3)\n.end\n"
+            ))
+            .unwrap();
+            let net = deck.build().unwrap();
+            let dc = net.operating_point(deck.options()).unwrap();
+            dc.devices().find(|(name, _)| *name == device).unwrap().1[0].into_base()
+        };
+        let single = current("M=1");
+        assert!(single > 0. && single.is_finite());
+        // Equal effective widths and lead resistances must give the same DC solve.
+        assert_eq!(current("M=4"), current("AREA=4"));
+        assert_eq!(current("M=4 AREA=0.25"), single);
+    }
+}
