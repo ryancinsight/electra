@@ -1,5 +1,9 @@
 # Release decisions
 
+## January 2027 · adaptive ultrasound and shared electronics (#599)
+
+The independent merge of #562 reserves its original version numbers. Publish AC 0.17.0 and Board 0.14.0 before Board Field 0.19.0 and Circuit 0.21.0. Review 0.6.0 follows both. Each package changes public Rust type identity directly or through its providers. Network and Schematic stay on their indexed versions. See the [migration notes](../CHANGELOG.md). Kwavers must resolve this cohort from the registry before its driver and transducer releases.
+
 ## January 2027 · transient output and Board fixes (#538)
 
 | Package | Indexed → candidate | Compatibility |

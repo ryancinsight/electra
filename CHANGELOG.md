@@ -13,10 +13,15 @@
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
 - Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. `Mixed` runs it together with a circuit. See [Digital logic](docs/digital-logic.md).
 
-## AC 0.16.0 · Board 0.13.2 · Board Field 0.18.0 · Circuit 0.20.0 · Review 0.5.0
+## AC 0.17.0 · Board 0.14.0 · Board Field 0.19.0 · Circuit 0.21.0 · Review 0.6.0
 
+- **Breaking.** Use Aequitas 0.14.6 for the electrical boundary. Supply acoustic impedance to stack loads, electrical impedance to terminations and typed pressure-to-voltage or voltage-to-pressure transfer values. Use SheetResistance for guard rings and Aequitas length and field units for board spacing. Upgrade Review with its providers to preserve Rust type identity.
+- **Breaking.** Construct detector quantities with Aequitas units. Use mu_tau_e and mu_tau_h for mobility-lifetime products. Recheck pulser settings against the typed slew, dwell and output current constraints.
+- The nonlinear parser borrows local winding names and reuses expanded passive cards. Ordered disjoint pairs bypass graph construction. Coupled groups still undergo passivity checks.
 - AC adds constrained adaptive matching, typed MEMS capacitance and dielectric power, and loaded piezo stack analysis. Passive matching rejects invalid measurements and retains representable extreme-scale solutions.
 - Circuit validates sampled drives and edge timing, checks finite-gain feedback feasibility, integrates receiver noise and reports detector energy width. See [adaptive ultrasound](docs/adaptive-ultrasound.md) for migration and qualification.
+
+## AC 0.16.0 · Board 0.13.2 · Board Field 0.18.0 · Circuit 0.20.0 · Review 0.5.0
 
 - **Breaking.** AC modal displacements are now `Length<Complex64>`. Read the complex metres with `into_base()`. Upgrade Board Field with AC to keep the same Rust material types.
 - **Breaking.** Board Field `ampacity_check` now uses the layer count of `Board<GridSpec>`. For other board scales choose `ampacity_check_with_layers` or `ampacity_check_uniform`. Review foil losses and internal trace widths after the Dowell and layer corrections.
