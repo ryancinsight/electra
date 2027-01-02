@@ -1384,8 +1384,9 @@ impl Parts {
                             matches!(self.models[*m].kind, Kind::Mosfet(_) | Kind::Vdmos(_))
                         })
                     };
+                    // Prefer an existing four-pin card with valid arguments.
+                    // OFF can be both a legacy flag and a model identifier.
                     (0..=1)
-                        .rev()
                         .find(|&idx| {
                             known_mos(idx).is_some_and(|m| {
                                 Arguments::read(

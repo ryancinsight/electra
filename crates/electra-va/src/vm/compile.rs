@@ -85,78 +85,7 @@ impl VaCompiledModule {
                 "$abstime requires a solver clock, which is unavailable in voltage-only evaluation",
             ));
         }
-        let mut name_to_idx: HashMap<&str, usize> =
-            HashMap::with_capacity(ir.params.len() + ir.aliases.len());
-        for (idx, p) in ir.params.iter().enumerate() {
-            name_to_idx.insert(p.name.as_str(), idx);
-        }
-        for a in &ir.aliases {
-            name_to_idx.insert(a.alias.as_str(), a.target.0 as usize);
-        }
-
-        let mut param_reals = vec![0.0; ir.params.len()];
-        let mut param_ints = vec![0i64; ir.params.len()];
-        let mut param_given = vec![false; ir.params.len()];
-        for (idx, p) in ir.params.iter().enumerate() {
-            match &p.default {
-                ParamValue::Real(v) => param_reals[idx] = *v,
-                ParamValue::Int(v) => param_ints[idx] = *v,
-                ParamValue::Str(_) => {}
-            }
-        }
-
-        for (raw_name, val) in overrides {
-            let Some(&idx) = name_to_idx.get(*raw_name) else {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::Semantic,
-                    Span::default(),
-                    format!(
-                        "unknown parameter override `{raw_name}` for module `{}`",
-                        ir.name
-                    ),
-                ));
-            };
-            let decl = &ir.params[idx];
-            if decl.is_local {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::Semantic,
-                    decl.span,
-                    format!("cannot override `localparam` `{}`", decl.name),
-                ));
-            }
-            match (decl.ty, val) {
-                (ParamType::Real, ParamValue::Real(v)) => {
-                    validate_param_bounds(&decl.name, *v, &decl.bounds, decl.span)?;
-                    param_reals[idx] = *v;
-                }
-                (ParamType::Real, ParamValue::Int(v)) => {
-                    let fv = *v as f64;
-                    validate_param_bounds(&decl.name, fv, &decl.bounds, decl.span)?;
-                    param_reals[idx] = fv;
-                }
-                (ParamType::Integer, ParamValue::Int(v)) => {
-                    validate_param_bounds(&decl.name, *v as f64, &decl.bounds, decl.span)?;
-                    param_ints[idx] = *v;
-                }
-                (ParamType::Integer, ParamValue::Real(v)) if v.is_finite() && v.fract() == 0.0 => {
-                    validate_param_bounds(&decl.name, *v, &decl.bounds, decl.span)?;
-                    param_ints[idx] = *v as i64;
-                }
-                (ParamType::String, ParamValue::Str(_)) => {}
-                _ => {
-                    return Err(Diagnostic::new(
-                        DiagnosticKind::Semantic,
-                        decl.span,
-                        format!(
-                            "type mismatch for parameter `{}` (expected {:?})",
-                            decl.name, decl.ty
-                        ),
-                    ));
-                }
-            }
-            param_given[idx] = true;
-        }
-
+        let (param_reals, param_ints, param_given) = resolve_parameters(ir, overrides)?;
         let init_state = run_init_insts(
             ir,
             temperature_k,

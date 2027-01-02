@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "aequitas",
  "tyche-core",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board-field"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "aequitas",
  "electra-ac",
@@ -53,13 +53,12 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "aequitas",
  "athena-core",
  "electra-ac",
  "electra-network",
- "electra-va",
  "eunomia",
  "horae-time",
  "tyche-core",
@@ -100,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "electra-review"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aequitas",
  "electra-board",
@@ -116,6 +115,15 @@ version = "0.9.24"
 [[package]]
 name = "electra-va"
 version = "0.1.0"
+
+[[package]]
+name = "electra-va-circuit"
+version = "0.1.0"
+dependencies = [
+ "electra-ac",
+ "electra-circuit",
+ "electra-va",
+]
 
 [[package]]
 name = "eunomia"

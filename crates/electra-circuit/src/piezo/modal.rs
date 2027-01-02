@@ -9,10 +9,15 @@
 //! ```
 //!
 //! Time integration uses an unconditionally stable exact exponential / Duhamel propagator
-//! (piecewise-linear forcing on `[t, t + dt]`, backed by a 12-term exact matrix-exponential
-//! Taylor series for small `ω dt < 0.1` to eliminate floating-point cancellation), yielding
+//! with piecewise-linear forcing and cancellation-safe impulse moments, yielding
 //! exact modal accelerations `q_m''`, terminal current, and an exact linear Norton companion
 //! `I(t + dt) = G_eq V(t + dt) + I_hist` for tight electrical source-impedance coupling.
+
+mod propagation;
+mod state;
+pub(super) use propagation::Response;
+use propagation::{response, step_mode_duhamel};
+pub use state::{ModalNortonCompanion, ModalStepOutput, ModalTransducerState};
 
 use crate::Instant;
 use aequitas::systems::si::quantities::{
@@ -223,114 +228,6 @@ impl ModalTable {
     }
 }
 
-/// Per-element dynamic state of a modal reduced-order transducer (`q`, `q'`, `q''`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModalTransducerState {
-    /// Modal displacements `q_m` (`m`).
-    pub q: Vec<f64>,
-    /// Modal velocities `q_m'` (`m/s`).
-    pub q_dot: Vec<f64>,
-    /// Modal accelerations `q_m''` (`m/s²`).
-    pub q_ddot: Vec<f64>,
-    /// Previous terminal voltage `V(t)` (`V`) for piecewise-linear forcing and `C_0 dV/dt`.
-    pub prev_voltage: f64,
-    /// Previous per-mode opposing external load force `F_load,m(t)` (`N`).
-    pub prev_forces: Vec<f64>,
-    /// Current simulation time (`s`).
-    pub time: f64,
-}
-
-impl ModalTransducerState {
-    /// Initialize a quiescent (at-rest) state for `mode_count` modes at `t = 0`.
-    #[must_use]
-    pub fn rest(mode_count: usize) -> Self {
-        Self {
-            q: vec![0.0; mode_count],
-            q_dot: vec![0.0; mode_count],
-            q_ddot: vec![0.0; mode_count],
-            prev_voltage: 0.0,
-            prev_forces: vec![0.0; mode_count],
-            time: 0.0,
-        }
-    }
-
-    /// Typed displacement of mode `m`.
-    #[must_use]
-    pub fn displacement(&self, mode: usize) -> Length {
-        Length::from_base(self.q[mode])
-    }
-
-    /// Typed velocity of mode `m`.
-    #[must_use]
-    pub fn velocity(&self, mode: usize) -> Velocity {
-        Velocity::from_base(self.q_dot[mode])
-    }
-
-    /// Typed acceleration of mode `m`.
-    #[must_use]
-    pub fn acceleration(&self, mode: usize) -> Acceleration {
-        Acceleration::from_base(self.q_ddot[mode])
-    }
-
-    /// Current simulation instant.
-    #[must_use]
-    pub fn time(&self) -> Instant {
-        Instant::new(Time::from_base(self.time)).expect("simulation time is finite")
-    }
-}
-
-/// Exact discrete-time Norton companion of a [`ModalElement`] at `t + dt`:
-/// `I(t + dt) = g_eq * V(t + dt) + i_hist`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ModalNortonCompanion {
-    /// Equivalent instantaneous conductance `G_eq = C_0 / dt + Σ_m η_m² (∂q_m' / ∂f_1,m)`.
-    pub conductance: ElectricConductance,
-    /// Equivalent history current source `I_hist` (independent of `V(t + dt)`).
-    pub history_current: ElectricCurrent,
-}
-
-impl ModalNortonCompanion {
-    /// Solve the terminal voltage when driven by a Thévenin source `(v_source, r_source)`:
-    /// `V = (V_src / R_s - I_hist) / (1 / R_s + G_eq)` (returns `v_source` if `r_source == 0`).
-    #[must_use]
-    pub fn solve_terminal_voltage(
-        &self,
-        v_source: ElectricPotential,
-        r_source: ElectricalImpedance,
-    ) -> ElectricPotential {
-        let vs = v_source.into_base();
-        let r_s = r_source.into_base();
-        if r_s <= 0.0 {
-            return v_source;
-        }
-        let g_s = r_s.recip();
-        let g_eq = self.conductance.into_base();
-        let i_h = self.history_current.into_base();
-        ElectricPotential::from_base((g_s * vs - i_h) / (g_s + g_eq))
-    }
-}
-
-/// Result of advancing one [`ModalElement`] by `dt`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModalStepOutput {
-    /// New simulation instant `t + dt`.
-    pub time: Instant,
-    /// Terminal voltage `V(t + dt)`.
-    pub terminal_voltage: ElectricPotential,
-    /// Total terminal current `I(t + dt) = C_0 (V_1 - V_0) / dt + Σ_m η_m q_m'(t + dt)`.
-    pub terminal_current: ElectricCurrent,
-    /// Per-mode exact Duhamel velocities `q_m'(t + dt)`.
-    pub modal_velocities: Vec<Velocity>,
-    /// Net surface velocity `Σ_m q_m'(t + dt)`.
-    pub surface_velocity: Velocity,
-    /// Per-mode accelerations `q_m''(t + dt)`.
-    pub modal_accelerations: Vec<Acceleration>,
-    /// Net surface acceleration `Σ_m q_m''(t + dt)`.
-    pub surface_acceleration: Acceleration,
-    /// Exact Norton companion at `t + dt` for circuit-level coupling.
-    pub norton: ModalNortonCompanion,
-}
-
 /// Single reduced-order modal transducer element pairing a shared `Arc<ModalTable>` with
 /// private mutable [`ModalTransducerState`].
 #[derive(Clone, Debug)]
@@ -469,7 +366,8 @@ impl ModalElement {
         let i_total = c0 * (v1 - self.state.prev_voltage) / dt_s + i_motional;
         let i_hist = i_total - g_eq * v1;
         let output = ModalStepOutput {
-            time: Instant::new(Time::from_base(next.time)).expect("simulation time is finite"),
+            time: Instant::new(Time::from_base(next.time))
+                .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?,
             terminal_voltage: voltage_next,
             terminal_current: ElectricCurrent::from_base(i_total),
             modal_velocities: modal_vels,
@@ -487,13 +385,12 @@ impl ModalElement {
     /// Fused single-pass Thévenin terminal-voltage solve and modal trial advance into
     /// caller-owned slices with **zero heap allocations**.
     ///
-    /// Evaluates [`step_mode_duhamel_affine`] **once** per mode (instead of twice via
-    /// `norton_companion` + `trial_step`), solves `V_1` against `(v_source, r_source)`,
-    /// and reconstructs exact `(q, q', q'')` by affine superposition.
+    /// Cache one impulse response per mode to solve the terminal voltage,
+    /// then apply the final force using those same moments.
     ///
     /// Returns `(v_term, i_term, g_eq, i_hist)` in SI base units.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn trial_step_thevenin_into(
+    pub(super) fn trial_step_thevenin_into(
         &self,
         dt_s: f64,
         v_source: f64,
@@ -504,8 +401,7 @@ impl ModalElement {
         out_q_dot: &mut [f64],
         out_q_ddot: &mut [f64],
         out_prev_forces: &mut [f64],
-        scratch_dq: &mut [f64],
-        scratch_dv: &mut [f64],
+        responses: &mut [Response],
     ) -> Result<(f64, f64, f64, f64), ModalError> {
         let nm = self.table.mode_count();
         if !(dt_s.is_finite() && dt_s > 0.0) {
@@ -551,21 +447,17 @@ impl ModalElement {
             let k = mode.stiffness_n_per_m();
             let eta = mode.force_factor.into_base();
             let f0 = eta * self.state.prev_voltage - self.state.prev_forces[m];
-            let (q1_zero, v1_zero, dq1_df1, dv1_df1) = step_mode_duhamel_affine(
+            responses[m] = response(k / m_eff, b / m_eff, dt_s);
+            let (_, v1_zero, _, dv1_df1) = responses[m].advance(
                 self.state.q[m],
                 self.state.q_dot[m],
                 m_eff,
-                b,
                 k,
                 f0,
                 -f_ext1,
                 dt_s,
             );
-            out_q[m] = q1_zero;
-            out_q_dot[m] = v1_zero;
             out_prev_forces[m] = f_ext1;
-            scratch_dq[m] = dq1_df1;
-            scratch_dv[m] = dv1_df1;
             g_eq += eta * eta * dv1_df1;
             i_hist += eta * v1_zero;
         }
@@ -580,13 +472,18 @@ impl ModalElement {
         let mut i_motional = 0.0_f64;
         for (m, mode) in self.table.modes.iter().enumerate() {
             let m_eff = mode.modal_mass.into_base() + added_mass[m];
-            let b = mode.damping_n_s_per_m();
             let k = mode.stiffness_n_per_m();
             let eta = mode.force_factor.into_base();
-            let df = eta * v1;
-            let q1 = out_q[m] + scratch_dq[m] * df;
-            let v_m1 = out_q_dot[m] + scratch_dv[m] * df;
-            let a1 = (df - out_prev_forces[m] - b * v_m1 - k * q1) / m_eff;
+            let f0 = eta * self.state.prev_voltage - self.state.prev_forces[m];
+            let (q1, v_m1, a1, _) = responses[m].advance(
+                self.state.q[m],
+                self.state.q_dot[m],
+                m_eff,
+                k,
+                f0,
+                eta * v1 - out_prev_forces[m],
+                dt_s,
+            );
             out_q[m] = q1;
             out_q_dot[m] = v_m1;
             out_q_ddot[m] = a1;
@@ -702,208 +599,6 @@ fn validate_step_inputs(
     }
     Ok(dt_s)
 }
-
-/// Exact propagator for `m_eff q'' + b q' + k q = f0 + (f1 - f0) * (tau / dt)` over `tau in [0, dt]`.
-/// Returns `(q1, v1, a1, dv1_df1)`.
-#[allow(clippy::too_many_arguments)]
-fn step_mode_duhamel(
-    q0: f64,
-    v0: f64,
-    m_eff: f64,
-    b: f64,
-    k: f64,
-    f0: f64,
-    f1: f64,
-    dt: f64,
-) -> (f64, f64, f64, f64) {
-    let w2 = k / m_eff;
-    let w = w2.sqrt();
-    let two_zw = b / m_eff;
-    let z = two_zw / (2.0 * w);
-    let r0 = f0 / m_eff;
-    let slope = (f1 - f0) / (m_eff * dt);
-
-    // Small-step regime: 12-term exact matrix exponential of the 4x4 augmented linear system
-    // [q, v, r, s]' = [v, -w^2 q - 2 z w v + r, s, 0]. Zero division by w or dt; accurate to <1e-18.
-    if w.max(two_zw) * dt < 0.1 {
-        let apply_exp = |mut x: [f64; 4]| -> [f64; 4] {
-            let mut sum = x;
-            for n in 1..=12 {
-                let scale = dt / (n as f64);
-                let next = [
-                    x[1] * scale,
-                    (-w2 * x[0] - two_zw * x[1] + x[2]) * scale,
-                    x[3] * scale,
-                    0.0,
-                ];
-                x = next;
-                for i in 0..4 {
-                    sum[i] += x[i];
-                }
-            }
-            sum
-        };
-        let end = apply_exp([q0, v0, r0, slope]);
-        let sens = apply_exp([0.0, 0.0, 0.0, 1.0 / (m_eff * dt)]);
-        let (q1, v1) = (end[0], end[1]);
-        let a1 = (f1 - b * v1 - k * q1) / m_eff;
-        return (q1, v1, a1, sens[1]);
-    }
-
-    // Closed-form exact Duhamel solution for arbitrary step size (unconditionally stable).
-    let inv_w2 = w2.recip();
-    let qp0 = (r0 - two_zw * slope * inv_w2) * inv_w2;
-    let vp0 = slope * inv_w2;
-    let qp1 = (f1 / m_eff - two_zw * slope * inv_w2) * inv_w2;
-    let vp1 = vp0;
-
-    let e0 = q0 - qp0;
-    let ed0 = v0 - vp0;
-
-    let (phi_qq, phi_qv, phi_vq, phi_vv) = if z < 1.0 - 1e-7 {
-        let sigma = z * w;
-        let wd = w * (1.0 - z * z).sqrt();
-        let decay = (-sigma * dt).exp();
-        let (sn, cs) = (wd * dt).sin_cos();
-        let s_over_wd = sigma / wd;
-        (
-            decay * (cs + s_over_wd * sn),
-            decay * (sn / wd),
-            decay * (-(w2 / wd) * sn),
-            decay * (cs - s_over_wd * sn),
-        )
-    } else if z <= 1.0 + 1e-7 {
-        let decay = (-w * dt).exp();
-        (
-            decay * (1.0 + w * dt),
-            decay * dt,
-            decay * (-w2 * dt),
-            decay * (1.0 - w * dt),
-        )
-    } else {
-        let sigma = z * w;
-        let beta = w * (z * z - 1.0).sqrt();
-        // Avoid catastrophic cancellation in `lam1 = -sigma + beta` when `z >> 1`:
-        // `lam1 * lam2 = w^2` with `lam2 = -(sigma + beta)`.
-        let lam2 = -(sigma + beta);
-        let lam1 = -w2 / (sigma + beta);
-        let e1 = (lam1 * dt).exp();
-        let e2 = (lam2 * dt).exp();
-        let inv_2b = (2.0 * beta).recip();
-        (
-            (lam1 * e2 - lam2 * e1) * inv_2b,
-            (e1 - e2) * inv_2b,
-            (w2 * (e2 - e1)) * inv_2b,
-            (lam1 * e1 - lam2 * e2) * inv_2b,
-        )
-    };
-
-    let q1 = phi_qq * e0 + phi_qv * ed0 + qp1;
-    let v1 = phi_vq * e0 + phi_vv * ed0 + vp1;
-    let a1 = (f1 - b * v1 - k * q1) / m_eff;
-    let ds_df1 = (m_eff * dt).recip();
-    let dv1_df1 = (phi_vq * (two_zw * inv_w2 * inv_w2) + (1.0 - phi_vv) * inv_w2) * ds_df1;
-    (q1, v1, a1, dv1_df1)
-}
-
-/// Exact affine propagator for `m_eff q'' + b q' + k q = f0 + (f1 - f0) * (tau / dt)` over
-/// `tau in [0, dt]`. Returns `(q1, v1, dq1_df1, dv1_df1)` so a Thévenin terminal-voltage solve
-/// and modal state update can be fused into a single Duhamel evaluation.
-#[allow(clippy::too_many_arguments)]
-fn step_mode_duhamel_affine(
-    q0: f64,
-    v0: f64,
-    m_eff: f64,
-    b: f64,
-    k: f64,
-    f0: f64,
-    f1: f64,
-    dt: f64,
-) -> (f64, f64, f64, f64) {
-    let w2 = k / m_eff;
-    let w = w2.sqrt();
-    let two_zw = b / m_eff;
-    let z = two_zw / (2.0 * w);
-    let r0 = f0 / m_eff;
-    let slope = (f1 - f0) / (m_eff * dt);
-
-    if w.max(two_zw) * dt < 0.1 {
-        let apply_exp = |mut x: [f64; 4]| -> [f64; 4] {
-            let mut sum = x;
-            for n in 1..=12 {
-                let scale = dt / (n as f64);
-                let next = [
-                    x[1] * scale,
-                    (-w2 * x[0] - two_zw * x[1] + x[2]) * scale,
-                    x[3] * scale,
-                    0.0,
-                ];
-                x = next;
-                for i in 0..4 {
-                    sum[i] += x[i];
-                }
-            }
-            sum
-        };
-        let end = apply_exp([q0, v0, r0, slope]);
-        let sens = apply_exp([0.0, 0.0, 0.0, 1.0 / (m_eff * dt)]);
-        return (end[0], end[1], sens[0], sens[1]);
-    }
-
-    let inv_w2 = w2.recip();
-    let qp0 = (r0 - two_zw * slope * inv_w2) * inv_w2;
-    let vp0 = slope * inv_w2;
-    let qp1 = (f1 / m_eff - two_zw * slope * inv_w2) * inv_w2;
-    let vp1 = vp0;
-
-    let e0 = q0 - qp0;
-    let ed0 = v0 - vp0;
-
-    let (phi_qq, phi_qv, phi_vq, phi_vv) = if z < 1.0 - 1e-7 {
-        let sigma = z * w;
-        let wd = w * (1.0 - z * z).sqrt();
-        let decay = (-sigma * dt).exp();
-        let (sn, cs) = (wd * dt).sin_cos();
-        let s_over_wd = sigma / wd;
-        (
-            decay * (cs + s_over_wd * sn),
-            decay * (sn / wd),
-            decay * (-(w2 / wd) * sn),
-            decay * (cs - s_over_wd * sn),
-        )
-    } else if z <= 1.0 + 1e-7 {
-        let decay = (-w * dt).exp();
-        (
-            decay * (1.0 + w * dt),
-            decay * dt,
-            decay * (-w2 * dt),
-            decay * (1.0 - w * dt),
-        )
-    } else {
-        let sigma = z * w;
-        let beta = w * (z * z - 1.0).sqrt();
-        let lam2 = -(sigma + beta);
-        let lam1 = -w2 / (sigma + beta);
-        let e1 = (lam1 * dt).exp();
-        let e2 = (lam2 * dt).exp();
-        let inv_2b = (2.0 * beta).recip();
-        (
-            (lam1 * e2 - lam2 * e1) * inv_2b,
-            (e1 - e2) * inv_2b,
-            (w2 * (e2 - e1)) * inv_2b,
-            (lam1 * e1 - lam2 * e2) * inv_2b,
-        )
-    };
-
-    let q1 = phi_qq * e0 + phi_qv * ed0 + qp1;
-    let v1 = phi_vq * e0 + phi_vv * ed0 + vp1;
-    let ds_df1 = (m_eff * dt).recip();
-    let dq1_df1 =
-        ((phi_qq - 1.0) * (two_zw * inv_w2 * inv_w2) - phi_qv * inv_w2) * ds_df1 + inv_w2 / m_eff;
-    let dv1_df1 = (phi_vq * (two_zw * inv_w2 * inv_w2) + (1.0 - phi_vv) * inv_w2) * ds_df1;
-    (q1, v1, dq1_df1, dv1_df1)
-}
-
 /// Stack-allocated modal state for a const-generic [`FixedModalElement<MODES>`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FixedModalState<const MODES: usize> {
@@ -1068,10 +763,7 @@ impl<const MODES: usize> FixedModalElement<MODES> {
         let c0 = self.clamped_capacitance;
         let mut g_eq = c0 / dt_s;
         let mut i_hist = -(c0 / dt_s) * self.state.prev_voltage;
-        let mut q_zero = [0.0; MODES];
-        let mut v_zero = [0.0; MODES];
-        let mut dq_df1 = [0.0; MODES];
-        let mut dv_df1 = [0.0; MODES];
+        let mut responses = [Response::default(); MODES];
         let mut f_ext = [0.0; MODES];
         let mut m_rad_arr = [0.0; MODES];
 
@@ -1091,20 +783,16 @@ impl<const MODES: usize> FixedModalElement<MODES> {
             let m_eff = self.modal_mass[m] + mr;
             let eta = self.force_factor[m];
             let f0 = eta * self.state.prev_voltage - self.state.prev_forces[m];
-            let (q1z, v1z, dq, dv) = step_mode_duhamel_affine(
+            responses[m] = response(self.stiffness[m] / m_eff, self.damping[m] / m_eff, dt_s);
+            let (_, v1z, _, dv) = responses[m].advance(
                 self.state.q[m],
                 self.state.q_dot[m],
                 m_eff,
-                self.damping[m],
                 self.stiffness[m],
                 f0,
                 -fe,
                 dt_s,
             );
-            q_zero[m] = q1z;
-            v_zero[m] = v1z;
-            dq_df1[m] = dq;
-            dv_df1[m] = dv;
             g_eq += eta * eta * dv;
             i_hist += eta * v1z;
         }
@@ -1133,10 +821,16 @@ impl<const MODES: usize> FixedModalElement<MODES> {
         for m in 0..MODES {
             let m_eff = self.modal_mass[m] + m_rad_arr[m];
             let eta = self.force_factor[m];
-            let df = eta * v1;
-            let q1 = q_zero[m] + dq_df1[m] * df;
-            let v_m1 = v_zero[m] + dv_df1[m] * df;
-            let a1 = (df - f_ext[m] - self.damping[m] * v_m1 - self.stiffness[m] * q1) / m_eff;
+            let f0 = eta * self.state.prev_voltage - self.state.prev_forces[m];
+            let (q1, v_m1, a1, _) = responses[m].advance(
+                self.state.q[m],
+                self.state.q_dot[m],
+                m_eff,
+                self.stiffness[m],
+                f0,
+                eta * v1 - f_ext[m],
+                dt_s,
+            );
             next.q[m] = q1;
             next.q_dot[m] = v_m1;
             next.q_ddot[m] = a1;
@@ -1148,9 +842,9 @@ impl<const MODES: usize> FixedModalElement<MODES> {
         }
 
         let i_total = c0 * (v1 - self.state.prev_voltage) / dt_s + i_motional;
-        self.state = next;
         let next_instant = Instant::new(Time::from_base(next.time))
             .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?;
+        self.state = next;
         Ok(FixedModalStepOutput {
             time: next_instant,
             terminal_voltage: ElectricPotential::from_base(v1),

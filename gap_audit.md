@@ -1,10 +1,32 @@
 # Electra qualification · 2027-01-01
 
+## Radiation response
+
+After #581 at 889c81a, four of seven public [radiation cases](crates/electra-circuit/tests/radiation_response.rs) failed. At ζ = 10⁸ and h = 1 ns the unit ramp returned zero damper force instead of 4.6826882695 × 10⁻¹⁰ N. The [impulse moments](crates/electra-circuit/src/piezo/modal/propagation.rs) avoid cancellation and preserve the actual damping ratio near critical damping. Differentiating the convolution also preserves acceleration signs for a triangular drive at ζ = 10¹⁶, where the original force residual lost the drive to rounding. Standalone loads now commit on strictly increasing times, including adjacent representable instants. The 32-step power check compares endpoint energy rates against drive power less mechanical and radiation losses at eight steps per period. It does not assume continuously viscous loading between endpoints.
+
+## Level 72 release review
+
+Main advanced to 158a720 during #538 qualification. At 30bf2d8 the original seven BSIM-CMG tests pass and six new [contract tests](crates/electra-circuit/tests/bsimcmg_contract.rs) fail. With leakage disabled, M=4 produces 16 times the unit current. A model named OFF changes a four-pin drain voltage from 1.19222 V to 0.20364 V. A conflicting named LEVEL silently changes the model. The clamped lead stamps a derivative despite constant current. Invalid checked noise becomes silence.
+
+With constant mobility, zero DIBL and negligible velocity saturation, DC current fraction gives normalized channel position. At 0.6 V drain and 0.7 V gate the old gate charge of 9.47852 × 10⁻¹⁷ C exceeds the upper sum of 9.43181 × 10⁻¹⁷ C. The [shared primitive](crates/electra-circuit/src/semiconductor/bsimcmg/physics/channel.rs) now uses the DC weight for both Ward–Dutton partitions. Endpoint bounds enclose all three charges on three bias pairs. This establishes internal consistency. Independent external model equivalence remains under #433.
+
+## Circuit, Board and Review preflight
+
+The local merge of 98396fb and cb848ad (tree 0a7b2f6) passes 1,533 release tests and 41 standalone consumer cases with the three staged packages. All 12 locked archives rebuild byte for byte. The 52-point PSP103 replay reaches a maximum relative output conductance error of 9.70 × 10⁻⁶ rounded up. Independent checks of the solver changes compare all nine transient fixtures with the previous owned and packed implementations. Trace bits, residuals and iteration counts agree.
+
+Forced patch checks with cargo-semver-checks 0.51.0 against 865e928 pass 229 checks each for Board and Review. After #581 Circuit passes 226 with three major findings (`Transient`, `StudyError` and added fields on two public piezo readouts). Each package skips 31 checks. In automatic mode both 0.x compatibility transitions skip all 260 checks. Review exposes Circuit types and must follow Circuit across that transition. See [release decisions](docs/release-cohort.md) and [#538](https://github.com/ryancinsight/electra/issues/538) for publication status.
+
+## Parameter evaluation and #559 review
+
+Five [public tests](crates/electra-va/tests/parameter_expressions.rs) failed on 58e7ffb. At 2815236 the same cases and three additional tests cover signed wrapping arithmetic, adjacent floating-point bounds, aliases, signed zero, short circuits and dependent overrides. The independent probes use 2, 16 and 17 terminals. See the [contract](docs/verilog-a-evaluation.md#7-parameter-expressions).
+
+Review of #559 (027499e, identical merge tree at 83fdeb8) found that an escaped quote could end a continued string, a final comment could lose a newline and a generated flicker name could hide a white source. A clamped exponential also lost both the extension and directional derivative at a threshold of −800. All six new failing cases now pass. Independent release medians for 8k, 16k, 32k and 64k blank lines before a macro argument list fell from 11, 39, 152 and 625 ms to 0.061, 0.112, 0.215 and 0.435 ms at 1126d3d. The scanner consumes each physical byte once. The integrated VA and Circuit release suite at e7b373c passes 1,136 tests without skips. Registry verification remains separate under #538.
+
 ## Verilog-A evaluation
 
 Against `fc6b14e`, nine of eleven initial derivative cases and eight of nine safety tests failed. Independent review also exposed cancellation at proportional signals, nonfinite derivative seeds, gain masking and overflowing noise integrals. The [directional oracle](scripts/verify-va-directions.py) compares exact rational results from binary64 inputs. At `dc4a21f`, 12,737 representable quotient and 17,620 angle derivatives differ by at most two and three ulps respectively. These are observed maxima. Exact cancellation and finite representable results are checked separately.
 
-For a model with I = u² + ddt(2u), the two-terminal baseline allocates 2/6/6 times per warmed evaluation/load/charge call, and the 17-terminal baseline 12/16/16. The [external consumer](scripts/qualify-va.py) measures zero for all six at `7efae96`. Per-source scalar noise drops from eight allocations to two for one returned vector and label. A separate 1,000-name teardown retains 80,350 bytes of static labels (#553). At `de63e72`, `1.0+(1/2)` yields 1.5 as a real parameter default and 1.0 in a current contribution (#557). The unpublished VA provider and two earlier Circuit API breaks (StudyError and Transient) remain release work under #538. See the [decision and reproduction](docs/verilog-a-evaluation.md#6-voltage-only-execution).
+For a model with I = u² + ddt(2u), the two-terminal baseline allocates 2/6/6 times per warmed evaluation/load/charge call, and the 17-terminal baseline 12/16/16. The [external consumer](scripts/qualify-va.py) measures zero for all six at `7efae96`. Per-source scalar noise drops from eight allocations to two for one returned vector and label. A separate 1,000-name teardown retains 80,350 bytes of static labels (#553). At `de63e72`, `1.0+(1/2)` yields 1.5 as a real parameter default and 1.0 in a current contribution (#557). The workspace adapter now depends on both providers. Circuit can ship independently of VA, whose first publication remains pending. See the [decision and reproduction](docs/verilog-a-evaluation.md#6-voltage-only-execution).
 
 ## Verilog-A input safety
 

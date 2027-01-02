@@ -1,24 +1,5 @@
 use super::*;
 
-fn update_in_string(in_string: &mut bool, s: &str) {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if *in_string {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                *in_string = false;
-            }
-        } else if bytes[i] == b'"' {
-            *in_string = true;
-        }
-        i += 1;
-    }
-}
-
 pub(super) fn collect_continued_line(
     source: &str,
     initial_tail: &str,
@@ -28,7 +9,7 @@ pub(super) fn collect_continued_line(
     let mut buf = String::new();
     let mut current = initial_tail;
     let mut newlines = usize::from(initial_has_nl);
-    let mut in_string = false;
+    let mut quotes = quotes::Quotes::default();
     let bytes = source.as_bytes();
     let len = bytes.len();
 
@@ -36,7 +17,9 @@ pub(super) fn collect_continued_line(
         let trimmed_end = current.trim_end_matches([' ', '\t']);
         if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
             buf.push_str(without_bs);
-            update_in_string(&mut in_string, without_bs);
+            for byte in without_bs.bytes() {
+                quotes.feed(byte);
+            }
             if next_pos >= len {
                 break;
             }
@@ -61,7 +44,7 @@ pub(super) fn collect_continued_line(
                     .as_bytes()
                     .first()
                     .is_some_and(u8::is_ascii_whitespace);
-            if !in_string && !prev_has_ws && !next_has_ws {
+            if !quotes.inside && !prev_has_ws && !next_has_ws {
                 buf.push(' ');
             }
             current = next_current;
