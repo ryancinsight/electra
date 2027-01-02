@@ -117,7 +117,8 @@ impl PlacedPlugin {
 pub(super) struct Network<'m, D, P> {
     pub circuit: Circuit,
     /// Each node behind a series resistance of a device and the one before it. Those inside a
-    /// plugin are in [`PlacedPlugin::inner`].
+    /// plugin are in [`PlacedPlugin::inner`]. Empty in the networks that are made from that of the
+    /// circuit for a solution: [`Closed::open`] only adds parts that are such leads.
     pub inner: Vec<[usize; 2]>,
     pub names: Names,
     /// End of the terminals of each device, after a leading zero.
@@ -148,7 +149,7 @@ impl<D: Clone, P: Clone> Network<'_, D, P> {
     pub fn with_circuit(&self, circuit: Circuit) -> Self {
         Self {
             circuit,
-            inner: self.inner.clone(),
+            inner: Vec::new(),
             names: self.names.clone(),
             ends: self.ends.clone(),
             diodes: self.diodes.clone(),
@@ -181,13 +182,27 @@ impl<D, P> Network<'_, D, P> {
             && self.nports.is_empty()
     }
 
+    /// A [`lead`](Self::lead) of a device that is being placed, which goes into `inner` too.
+    fn placed_lead(
+        &mut self,
+        name: &str,
+        part: &str,
+        outer: usize,
+        r: ElectricalImpedance,
+    ) -> usize {
+        let inner = self.lead(name, part, outer, r);
+        if inner != outer {
+            self.inner.push([inner, outer]);
+        }
+        inner
+    }
+
     /// Node behind a lead resistance, or the outer node without one.
     fn lead(&mut self, name: &str, part: &str, outer: usize, r: ElectricalImpedance) -> usize {
         if r == ElectricalImpedance::default() {
             return outer;
         }
         let inner = self.circuit.names.push(name, part);
-        self.inner.push([inner, outer]);
         let branch = self.circuit.branches.len();
         self.circuit.branches.push(Resistor {
             from: outer,
@@ -267,17 +282,13 @@ impl<'m> Closed<'m> {
     /// those of this one. The nodes and parts of this network come first and keep their
     /// places. Returns `None` for potentials outside the range of a model.
     pub fn open(&self, volts: &[f64]) -> Option<(Open<'m>, Vec<f64>)> {
-        // A diode has one lead at most, and a power MOSFET one more at its drain and source.
-        let leads = self.inner.len() + self.diodes.len() + 3 * self.power_mosfets.len();
-        let mut inner = Vec::with_capacity(leads);
-        inner.extend_from_slice(&self.inner);
         let mut open = Network {
             circuit: Circuit {
                 names: self.circuit.names.clone(),
                 part_names: self.circuit.part_names.clone(),
                 ..self.circuit.values()
             },
-            inner,
+            inner: Vec::new(),
             names: Names::default(),
             ends: vec![0],
             diodes: Vec::with_capacity(self.diodes.len() + self.power_mosfets.len()),
@@ -633,12 +644,12 @@ impl<'m> NonlinearCircuit<'m> {
     ) -> Result<(), NonlinearError> {
         let at = self.name(name, 3)?;
         let outer = [self.node(collector), self.node(base), self.node(emitter)];
-        let collector = self
-            .net
-            .lead(name, "#collector", outer[0], model.collector_resistance());
+        let collector =
+            self.net
+                .placed_lead(name, "#collector", outer[0], model.collector_resistance());
         let emitter = self
             .net
-            .lead(name, "#emitter", outer[2], model.emitter_resistance());
+            .placed_lead(name, "#emitter", outer[2], model.emitter_resistance());
         let inner = if model.base_resistance() == ElectricalImpedance::default() {
             outer[1]
         } else {
@@ -699,16 +710,16 @@ impl<'m> NonlinearCircuit<'m> {
         ];
         let d_in = self
             .net
-            .lead(name, "#drain", outer[0], model.drain_resistance());
+            .placed_lead(name, "#drain", outer[0], model.drain_resistance());
         let g_in = self
             .net
-            .lead(name, "#gate", outer[1], model.gate_resistance());
+            .placed_lead(name, "#gate", outer[1], model.gate_resistance());
         let s_in = self
             .net
-            .lead(name, "#source", outer[2], model.source_resistance());
+            .placed_lead(name, "#source", outer[2], model.source_resistance());
         let b_in = self
             .net
-            .lead(name, "#bulk", outer[3], model.bulk_resistance());
+            .placed_lead(name, "#bulk", outer[3], model.bulk_resistance());
         let nodes = [d_in, g_in, b_in, s_in];
         self.net.psp103_mosfets.push(Placed { nodes, model, at });
         Ok(())
@@ -799,7 +810,7 @@ impl<'m> NonlinearCircuit<'m> {
                 } else {
                     format!("#{suffix}")
                 };
-                nodes[term] = self.net.lead(name, &tag, nodes[term], r);
+                nodes[term] = self.net.placed_lead(name, &tag, nodes[term], r);
             }
         }
         for &suffix in model.internal_nodes() {
