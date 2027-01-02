@@ -5,6 +5,7 @@
 use super::modal::{
     ModalElement, ModalError, ModalNortonCompanion, ModalStepOutput, ModalTable, Response,
 };
+use super::{SampledDriveView, WaveformBoundary};
 use crate::Instant;
 use crate::analysis::tran::Transient;
 use aequitas::systems::si::quantities::{
@@ -39,7 +40,7 @@ pub enum ElementDrive {
     /// Piecewise-linear voltage waveform sampled from an `electra-circuit` transient run or
     /// arbitrary DAC buffer, with optional series source impedance `R_s >= 0`.
     Sampled {
-        /// Strictly non-decreasing sample instants.
+        /// Strictly increasing sample instants.
         times: Vec<Instant>,
         /// Voltage samples (`V`) matching `times`.
         voltages: Vec<ElectricPotential>,
@@ -49,6 +50,29 @@ pub enum ElementDrive {
 }
 
 impl ElementDrive {
+    /// Validate a sampled drive once at binding or replacement.
+    fn validate_record(&self) -> Result<(), ModalError> {
+        if let Self::Sampled {
+            times,
+            voltages,
+            source_impedance,
+        } = self
+        {
+            SampledDriveView::new(times, voltages, *source_impedance)?;
+        }
+        Ok(())
+    }
+
+    /// Check data integrity before sampling an externally constructed drive.
+    /// Use [SampledDriveView] for repeated borrowed lookups.
+    pub fn try_sample(
+        &self,
+        time: Instant,
+    ) -> Result<(ElectricPotential, ElectricalImpedance), ModalError> {
+        self.validate_record()?;
+        self.sample_validated(time)
+    }
+
     /// Bind an element drive directly to a node voltage trace from a solved [`Transient`] netlist
     /// run (ASCII case-insensitive node lookup).
     #[must_use]
@@ -72,11 +96,13 @@ impl ElementDrive {
             times.push(Instant::new(sample.time).ok()?);
             voltages.push(v);
         }
-        (!times.is_empty()).then_some(Self::Sampled {
+        let drive = Self::Sampled {
             times,
             voltages,
             source_impedance,
-        })
+        };
+        drive.validate_record().ok()?;
+        Some(drive)
     }
 
     /// Bind an element drive directly to a differential node voltage `V(pos) - V(neg)` from a
@@ -107,18 +133,33 @@ impl ElementDrive {
             times.push(Instant::new(sample.time).ok()?);
             voltages.push(ElectricPotential::from_base(vp - vn));
         }
-        (!times.is_empty()).then_some(Self::Sampled {
+        let drive = Self::Sampled {
             times,
             voltages,
             source_impedance,
+        };
+        drive.validate_record().ok()?;
+        Some(drive)
+    }
+
+    /// Evaluate the open-circuit drive voltage and resistance. Invalid waveforms
+    /// return NaN for both channels. Prefer [Self::try_sample] to retain the error.
+    #[must_use]
+    pub fn sample(&self, time: Instant) -> (ElectricPotential, ElectricalImpedance) {
+        self.try_sample(time).unwrap_or_else(|_| {
+            (
+                ElectricPotential::from_base(f64::NAN),
+                ElectricalImpedance::from_base(f64::NAN),
+            )
         })
     }
 
-    /// Evaluate the open-circuit drive voltage `V_src(time)` and series source impedance.
-    #[must_use]
-    pub fn sample(&self, time: Instant) -> (ElectricPotential, ElectricalImpedance) {
+    fn sample_validated(
+        &self,
+        time: Instant,
+    ) -> Result<(ElectricPotential, ElectricalImpedance), ModalError> {
         let t = time.into_time().into_base();
-        match self {
+        Ok(match self {
             Self::Shorted => (ElectricPotential::default(), ElectricalImpedance::default()),
             Self::Constant(v) => (*v, ElectricalImpedance::default()),
             Self::ToneBurst {
@@ -138,12 +179,12 @@ impl ElementDrive {
                     && t0.is_finite())
                     || t < t0
                 {
-                    return (ElectricPotential::default(), *source_impedance);
+                    return Ok((ElectricPotential::default(), *source_impedance));
                 }
                 let local = t - t0;
                 let duration = *cycles / f;
                 if local > duration {
-                    return (ElectricPotential::default(), *source_impedance);
+                    return Ok((ElectricPotential::default(), *source_impedance));
                 }
                 let v = amplitude.into_base() * (TAU * f * local + phase.into_base()).sin();
                 (ElectricPotential::from_base(v), *source_impedance)
@@ -153,30 +194,14 @@ impl ElementDrive {
                 voltages,
                 source_impedance,
             } => {
-                if times.is_empty() || voltages.is_empty() {
-                    return (ElectricPotential::default(), *source_impedance);
+                return SampledDriveView {
+                    times,
+                    voltages,
+                    source_impedance: *source_impedance,
                 }
-                let n = times.len().min(voltages.len());
-                if t <= times[0].into_time().into_base() {
-                    return (voltages[0], *source_impedance);
-                }
-                if t >= times[n - 1].into_time().into_base() {
-                    return (voltages[n - 1], *source_impedance);
-                }
-                let idx = times[..n].partition_point(|ti| ti.into_time().into_base() <= t);
-                let i1 = idx.min(n - 1);
-                let i0 = i1.saturating_sub(1);
-                let t0 = times[i0].into_time().into_base();
-                let t1 = times[i1].into_time().into_base();
-                let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-                let v0 = voltages[i0].into_base();
-                let v1 = voltages[i1].into_base();
-                (
-                    ElectricPotential::from_base(v0 + alpha * (v1 - v0)),
-                    *source_impedance,
-                )
+                .sample(time, WaveformBoundary::Hold);
             }
-        }
+        })
     }
 }
 
@@ -853,6 +878,7 @@ pub struct ModalPiezoArray {
     table: Arc<ModalTable>,
     elements: Vec<ModalElement>,
     drives: Vec<ElementDrive>,
+    drives_dirty: bool,
     coupling: CouplingConfig,
     last_pressures: Vec<f64>,
     last_forces: Vec<f64>,
@@ -866,6 +892,9 @@ impl ModalPiezoArray {
                 "piezo array must contain at least one element",
             ));
         }
+        for drive in &drives {
+            drive.validate_record()?;
+        }
         let n = drives.len();
         let nm = table.mode_count();
         let elements = (0..n)
@@ -875,6 +904,7 @@ impl ModalPiezoArray {
             table,
             elements,
             drives,
+            drives_dirty: false,
             coupling: CouplingConfig::default(),
             last_pressures: vec![0.0; n * nm],
             last_forces: vec![0.0; n * nm],
@@ -930,7 +960,19 @@ impl ModalPiezoArray {
 
     /// Mutable access to per-element drives (e.g., for dynamic beamforming updates).
     pub fn drives_mut(&mut self) -> &mut [ElementDrive] {
+        self.drives_dirty = true;
         &mut self.drives
+    }
+
+    /// Replace one drive atomically. Failed validation leaves the previous binding intact.
+    pub fn replace_drive(&mut self, index: usize, drive: ElementDrive) -> Result<(), ModalError> {
+        drive.validate_record()?;
+        let slot = self
+            .drives
+            .get_mut(index)
+            .ok_or(ModalError::InvalidParameter("drive index out of range"))?;
+        *slot = drive;
+        Ok(())
     }
 
     /// Reset all elements and cached loads back to rest at `t = 0`.
@@ -970,6 +1012,12 @@ impl ModalPiezoArray {
         }
         let t_next = super::modal::next_instant(self.elements[0].state().time, dt_s)?;
         let t_next_s = t_next.into_time().into_base();
+        if self.drives_dirty {
+            for drive in &self.drives {
+                drive.validate_record()?;
+            }
+            self.drives_dirty = false;
+        }
 
         // Query per-element, per-mode diagonal added fluid mass (monomorphized when C is concrete).
         for i in 0..n {
@@ -1010,7 +1058,7 @@ impl ModalPiezoArray {
 
             for i in 0..n {
                 let base = i * nm;
-                let (v_src_q, r_s) = self.drives[i].sample(t_next);
+                let (v_src_q, r_s) = self.drives[i].sample_validated(t_next)?;
                 let v_src = v_src_q.into_base();
                 let (v1, i_tot, g_eq, i_hist) = match self.elements[i].trial_step_thevenin_into(
                     dt_s,

@@ -349,7 +349,9 @@ fn cable_plus_transducer_co_matching_and_adaptive_varactor_bank() {
         .evaluate(f0, Complex64::new(50.0, 0.0), z_shifted)
         .reflection
         .norm();
-    let sel = bank.select_best(f0, Complex64::new(50.0, 0.0), z_shifted);
+    let sel = bank
+        .select_best(f0, Complex64::new(50.0, 0.0), z_shifted)
+        .unwrap();
     assert!(
         sel.worst_reflection.into_base() < fixed_gamma * 0.65,
         "adaptive bank ({:.3}) should beat fixed match ({:.3})",
@@ -366,4 +368,250 @@ fn cable_plus_transducer_co_matching_and_adaptive_varactor_bank() {
     let robust = bank.select_robust(&corners).unwrap();
     assert!(robust.worst_return_loss.in_unit::<Decibel>() > 10.0);
     assert_eq!(bank.select_robust(&[]).unwrap_err(), MatchError::EmptyBank);
+}
+
+use electra_ac::matching::{
+    AdaptiveBank, LowPass, MatchElement, MatchingNetwork, SeriesInductor,
+    control::{Action, Controller, Corner, Limits, Policy},
+};
+use electra_ac::{ElectricCurrent, ElectricPotential, Power, Time};
+
+fn corner(x: f64) -> Corner {
+    Corner {
+        frequency: Frequency::from_base(1e6),
+        source: ElectricalImpedance::from_base(Complex64::new(50., 0.)),
+        load: ElectricalImpedance::from_base(Complex64::new(25., x)),
+        source_rms: ElectricPotential::from_base(10.),
+    }
+}
+fn limits() -> Limits {
+    Limits {
+        reflection: Dimensionless::from_base(0.4),
+        input_current: ElectricCurrent::from_base(0.2),
+        load_voltage: ElectricPotential::from_base(100.),
+        network_loss: Power::from_base(0.3),
+        delivered_floor: Power::from_base(0.1),
+    }
+}
+fn coil(x: f64, q: f64) -> MatchingNetwork<SeriesInductor, LowPass, 1> {
+    MatchingNetwork::new([MatchElement::SeriesInductor {
+        inductance: Inductance::from_base(x / (2. * PI * 1e6)),
+        quality: Some(Dimensionless::from_base(q)),
+        ref_freq: Frequency::from_base(1e6),
+    }])
+}
+
+#[test]
+fn invalid_readings_never_win_and_perfect_match_remains_distinct() {
+    let bank = AdaptiveBank::new([coil(250., 10.)]).unwrap();
+    let c = corner(-250.);
+    let (f, s, l) = (c.frequency, c.source.into_base(), c.load.into_base());
+    let perfect = bank.select_best(f, s, l).unwrap();
+    assert!(perfect.worst_return_loss.in_unit::<Decibel>().is_infinite());
+    let nan = Complex64::new(f64::NAN, 0.);
+    assert!(
+        bank.states()[0]
+            .evaluate(f, s, nan)
+            .return_loss
+            .in_unit::<Decibel>()
+            .is_nan()
+    );
+    assert_eq!(
+        bank.select_best(f, s, nan).unwrap_err(),
+        MatchError::InvalidImpedance
+    );
+    for i in 0..3 {
+        let mut corners = [(f, s, l); 3];
+        corners[i].2 = nan;
+        assert_eq!(
+            bank.select_robust(&corners).unwrap_err(),
+            MatchError::InvalidImpedance
+        );
+    }
+    for invalid in [coil(f64::NAN, 10.), coil(-1., 1.), coil(1., 0.)] {
+        assert!(AdaptiveBank::new([invalid, coil(250., 10.)]).is_err());
+    }
+    // Positive finite parts can still overflow at the requested frequency.
+    let invalid = coil(250., f64::from_bits(1));
+    assert!(
+        AdaptiveBank::new([invalid])
+            .unwrap()
+            .select_best(f, s, l)
+            .is_err()
+    );
+    assert_eq!(
+        AdaptiveBank::new([invalid, coil(250., 10.)])
+            .unwrap()
+            .select_best(f, s, l)
+            .unwrap()
+            .state_index,
+        1
+    );
+    assert!(bank.select_best(Frequency::from_base(0.), s, l).is_err());
+}
+
+#[test]
+fn conjugate_match_is_scale_invariant_and_log_bounds_survive_underflow() {
+    let f = Frequency::from_base(1e6);
+    for scale in [1e-18, 1e-6, 1., 1e6, 1e18] {
+        for (a, b) in [(100., 50.), (50., 100.)] {
+            let s = Complex64::new(a * scale, 0.);
+            let l = Complex64::new(b * scale, 0.);
+            let net = synthesize_l_lowpass(s, l, f, ComponentQuality::lossless()).unwrap();
+            assert!(net.evaluate(f, s, l).reflection.norm() < 1e-12);
+            for (_, n) in synthesize_l_all(s, l, f, ComponentQuality::lossless())
+                .unwrap()
+                .iter()
+            {
+                assert!(n.evaluate(f, s, l).reflection.norm() < 1e-12);
+            }
+        }
+    }
+    let r = ElectricalImpedance::from_base(50.);
+    let bw = Frequency::from_base(1e4);
+    for bound in [
+        bode_fano_parallel_rc(r, Capacitance::from_base(1e-9), bw).unwrap(),
+        bode_fano_series_rlc(r, Inductance::from_base(2.5e-6), bw).unwrap(),
+    ] {
+        assert_eq!(bound.min_reflection.into_base(), 0.);
+        assert!((bound.max_return_loss.in_unit::<Decibel>() - 20000. / 10f64.ln()).abs() < 1e-9);
+        assert!(
+            (bound
+                .max_bandwidth(bound.max_return_loss)
+                .unwrap()
+                .into_base()
+                - 1e4)
+                .abs()
+                < 1e-9
+        );
+    }
+}
+
+#[test]
+fn robust_load_power_rejects_dissipative_match_and_obeys_each_limit() {
+    let b = AdaptiveBank::new([coil(250., 10.), coil(250., 100.)]).unwrap();
+    let c = corner(-250.);
+    let p = b.optimize(&[c], limits()).unwrap().unwrap();
+    assert_eq!(p.state, 1);
+    assert!((p.delivered.into_base() - 25. * (10f64 / 77.5).powi(2)).abs() < 1e-13);
+    assert!((p.dissipation.into_base() - 2.5 * (10f64 / 77.5).powi(2)).abs() < 1e-13);
+    let l = Limits {
+        reflection: Dimensionless::from_base(0.01),
+        ..limits()
+    };
+    assert_eq!(b.optimize(&[c], l).unwrap().unwrap().state, 0);
+    for constraint in [
+        Limits {
+            network_loss: Power::from_base(0.03),
+            ..limits()
+        },
+        Limits {
+            input_current: ElectricCurrent::from_base(0.09),
+            ..limits()
+        },
+        Limits {
+            load_voltage: ElectricPotential::from_base(20.),
+            ..limits()
+        },
+        Limits {
+            delivered_floor: Power::from_base(0.45),
+            ..limits()
+        },
+    ] {
+        assert_eq!(b.optimize(&[c], constraint).unwrap(), None);
+    }
+    assert!(b.optimize(&[c, corner(f64::NAN)], limits()).is_err());
+    assert_eq!(b.optimize(&[c, corner(-100.)], limits()).unwrap(), None);
+}
+
+#[test]
+fn controller_blocks_dropouts_stale_samples_and_unsafe_dwell() {
+    let b = AdaptiveBank::new([coil(250., 100.), coil(100., 100.)]).unwrap();
+    let t = Time::from_base;
+    let policy = Policy {
+        dwell: t(5.),
+        blanking: t(2.),
+        max_age: t(1.),
+        hysteresis: Power::from_base(0.02),
+    };
+    let mut ctl = Controller::new(&b, limits(), policy).unwrap();
+    let first = [corner(-250.)];
+    let second = [corner(-100.)];
+    assert_eq!(
+        ctl.update(t(0.), Some((t(0.), &first))).unwrap(),
+        Action::Switch(0)
+    );
+    assert_eq!(
+        ctl.update(t(1.), Some((t(1.), &first))).unwrap(),
+        Action::Inhibit
+    );
+    assert!(matches!(
+        ctl.update(t(2.), Some((t(2.), &first))).unwrap(),
+        Action::Drive(_)
+    ));
+    assert_eq!(
+        ctl.update(t(3.), Some((t(3.), &second))).unwrap(),
+        Action::Inhibit
+    );
+    assert_eq!(
+        ctl.update(t(5.), Some((t(5.), &second))).unwrap(),
+        Action::Switch(1)
+    );
+    assert_eq!(
+        ctl.update(t(7.), Some((t(6.), &second))).unwrap(),
+        Action::Inhibit
+    );
+    assert_eq!(ctl.update(t(8.), None).unwrap(), Action::Inhibit);
+    assert_eq!(
+        ctl.update(t(9.), Some((t(7.), &second))).unwrap(),
+        Action::Inhibit
+    );
+    assert!(ctl.update(t(8.), Some((t(8.), &second))).is_err());
+    assert!(
+        ctl.update(t(10.), Some((t(10.), &[corner(f64::NAN)])))
+            .is_err()
+    );
+}
+
+#[test]
+fn correlated_coil_variation_improves_yield_with_factory_trim() {
+    let corners = [corner(-250.), corner(-251.)];
+    let samples = [0.95, 1., 1.05].into_iter().map(|factor| {
+        let b = AdaptiveBank::new([coil(250. * factor, 100.), coil(265. * factor, 100.)]).unwrap();
+        (b, &corners[..])
+    });
+    let report = AdaptiveBank::manufacturing_yield(
+        samples,
+        Limits {
+            reflection: Dimensionless::from_base(0.31),
+            ..limits()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.total, 3);
+    assert_eq!(report.fixed, [1, 1]);
+    assert_eq!(report.calibrated, 2);
+}
+
+#[test]
+fn power_hysteresis_prevents_unnecessary_switching() {
+    let b = AdaptiveBank::new([coil(250., 100.), coil(260., 100.)]).unwrap();
+    let t = Time::from_base;
+    let policy = Policy {
+        dwell: t(0.),
+        blanking: t(0.),
+        max_age: t(1.),
+        hysteresis: Power::from_base(0.01),
+    };
+    let mut ctl = Controller::new(&b, limits(), policy).unwrap();
+    assert_eq!(
+        ctl.update(t(0.), Some((t(0.), &[corner(-250.)]))).unwrap(),
+        Action::Switch(0)
+    );
+    let shifted = [corner(-260.)];
+    assert_eq!(b.optimize(&shifted, limits()).unwrap().unwrap().state, 1);
+    let Action::Drive(active) = ctl.update(t(1.), Some((t(1.), &shifted))).unwrap() else {
+        panic!("expected hold")
+    };
+    assert_eq!(active.state, 0);
 }

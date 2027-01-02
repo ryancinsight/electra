@@ -1060,10 +1060,11 @@ pub(super) struct Session<'c, 'm, D, P> {
     /// Right-hand side with the sources at full value, and scaled for a stage.
     rhs: [Vec<f64>; 2],
     pub now: Iterate,
-    /// The iterate before the present point.
-    before: Iterate,
-    /// Reusable scratch iterate for `settle` and `rise` continuation stages.
+    /// Initial iterate until settling starts, then the last accepted continuation point.
+    /// Source ramping starts from rest and can reuse the same storage.
     saved: Iterate,
+    /// A periodic ramp can fail before settling, which still needs the initial iterate.
+    periodic: Option<Iterate>,
     /// Voltages that a stage holds the nodes at.
     held: Vec<f64>,
     matrix: Pattern,
@@ -1194,7 +1195,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             values: None,
             drive,
             rhs: [rhs.clone(), rhs],
-            before: rest.clone(),
+            periodic: net
+                .behaviorals
+                .iter()
+                .any(|b| b.expr.has_periodic())
+                .then(|| rest.clone()),
             saved: rest.clone(),
             now: rest,
             held: vec![0.; order],
@@ -1305,7 +1310,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         self.used = 0;
         self.runaway.clear();
         if detour {
-            self.before.clone_from(&self.now);
+            self.saved.clone_from(&self.now);
         }
         let result = match self.newton(Stage::END, ATTEMPT, None) {
             Err(Stop::Lost(_)) if detour => self.settle(None),
@@ -1489,12 +1494,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     ///   time step to preserve multi-well branch continuity), then periodic-source homotopy,
     ///   then `rise`.
     fn search(&mut self, excitation: Excitation) -> Result<(), Stop> {
-        self.before.clone_from(&self.now);
+        self.saved.clone_from(&self.now);
         let mut lost = match self.newton(Stage::END, ATTEMPT, excitation) {
             Err(Stop::Lost(error)) => error,
             other => return other,
         };
-        let has_periodic = self.net.behaviorals.iter().any(|b| b.expr.has_periodic());
         #[derive(Clone, Copy)]
         enum Continuation {
             Periodic,
@@ -1516,8 +1520,14 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
         };
         for step in order {
             let result = match step {
-                Continuation::Periodic if has_periodic => self.periodic_homotopy(excitation),
-                Continuation::Periodic => continue,
+                Continuation::Periodic => {
+                    let Some(mut scratch) = self.periodic.take() else {
+                        continue;
+                    };
+                    let result = self.periodic_homotopy(excitation, &mut scratch);
+                    self.periodic = Some(scratch);
+                    result
+                }
                 Continuation::Settle => self.settle(excitation),
                 Continuation::Rise => self.rise(excitation),
             };
@@ -1531,7 +1541,11 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
 
     /// Ramp periodic behavioral sources from 0 (linear/non-periodic DC bias) to 1 so Newton
     /// starts inside the root band rather than marching across distant `2π` fold bifurcations.
-    fn periodic_homotopy(&mut self, excitation: Excitation) -> Result<(), Stop> {
+    fn periodic_homotopy(
+        &mut self,
+        excitation: Excitation,
+        saved: &mut Iterate,
+    ) -> Result<(), Stop> {
         let reserve = self.limits.max_iterations / 2;
         if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
             return Err(Stop::Lost(None));
@@ -1546,7 +1560,7 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
             STAGE,
             None,
         )?;
-        self.saved.clone_from(&self.now);
+        saved.clone_from(&self.now);
         let (mut at, mut step) = (0.0_f64, 0.25_f64);
         loop {
             if reserve > 0 && self.used + reserve >= self.limits.max_iterations {
@@ -1571,10 +1585,10 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
                 Ok(()) => {
                     at = next;
                     step = (step * 1.5).min(1.0);
-                    self.saved.clone_from(&self.now);
+                    saved.clone_from(&self.now);
                 }
                 Err(Stop::Lost(error)) => {
-                    self.now.clone_from(&self.saved);
+                    self.now.clone_from(saved);
                     step *= 0.25;
                     if step < 1e-4 {
                         return Err(Stop::Lost(error));
@@ -1592,7 +1606,6 @@ impl<'c, 'm, D: Model<2>, P: Model<3>> Session<'c, 'm, D, P> {
     /// at the threshold of a trigger.
     fn settle(&mut self, excitation: Excitation) -> Result<(), Stop> {
         let [mut hold, most, least] = HOLDS;
-        self.saved.clone_from(&self.before);
         self.now.clone_from(&self.saved);
         // The slow return after a lost step and the reserve of iterations serve the many wells of
         // periodic sources. Other circuits, such as chains of saturating switches, need their
@@ -2104,6 +2117,36 @@ mod tests {
     use super::*;
     use crate::analysis::mna::nonlinear::circuit::NonlinearCircuit;
     use crate::{BehavioralExpr, parse};
+
+    #[test]
+    fn periodic_ramp_keeps_the_start_for_settling() {
+        let mut ckt = NonlinearCircuit::new(parse("R1 out 0 1k\n").unwrap());
+        let plain = Session::new(&ckt.net, NewtonOptions::default(), None).unwrap();
+        assert!(plain.periodic.is_none());
+        drop(plain);
+        ckt.behavioral_current(
+            "B1",
+            ["out", "0"],
+            BehavioralExpr::parse("sin(V(out))").unwrap(),
+        )
+        .unwrap();
+        let mut session = Session::new(&ckt.net, NewtonOptions::default(), None).unwrap();
+        let mut scratch = session.periodic.take().unwrap();
+        let node = ckt.net.behaviorals[0].controls[0];
+        session.saved.x.head[node] = 0.25;
+        let start = session.saved.x.head.clone();
+        let buffer = scratch.x.head.as_ptr();
+        assert!(session.periodic_homotopy(None, &mut scratch).is_ok());
+        assert_eq!(scratch.x.head[node], 0.);
+        assert_eq!(scratch.x.head.as_ptr(), buffer);
+        assert_eq!(session.saved.x.head, start);
+        session.used = session.limits.max_iterations;
+        assert!(matches!(
+            session.periodic_homotopy(None, &mut scratch),
+            Err(Stop::Lost(_))
+        ));
+        assert_eq!(session.saved.x.head, start);
+    }
 
     #[test]
     fn place_linearizes_periodic_and_domain_restricted_behaviorals_at_target() {
