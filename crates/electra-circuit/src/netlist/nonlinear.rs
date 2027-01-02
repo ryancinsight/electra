@@ -35,6 +35,7 @@ use crate::{
     Frequency, Time, TranMeasure, TranSpec, Transient,
 };
 use electra_ac::Complex64;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -121,6 +122,10 @@ pub struct NonlinearDeck {
     sens: Option<SensitivitySpec>,
     disto: Option<DistoSpec>,
     ic: InitialConditions,
+    /// Values of `IC=`: the voltages of capacitors and the currents of inductors.
+    starts: Vec<(String, f64)>,
+    /// Whether the transient of the deck has `uic`.
+    uic: bool,
     flicker: Vec<FlickerNoise>,
     options: NewtonOptions,
     ac_sources: Vec<(Box<str>, AcExcitation)>,
@@ -267,6 +272,8 @@ fn cards_look_nonlinear<'c>(cards: impl Iterator<Item = &'c str>) -> bool {
             continue;
         };
         let is = |names: &[&str]| names.iter().any(|name| head.eq_ignore_ascii_case(name));
+        let last = || card.split_whitespace().next_back().unwrap_or("");
+        found |= is(&[".tran", "tran"]) && last().eq_ignore_ascii_case("uic");
         if head.starts_with('*') {
             continue;
         }
@@ -1855,16 +1862,38 @@ impl NonlinearDeck {
     pub(super) fn transient_spec(
         &self,
         spec: TranSpec,
+        uic: bool,
         options: NewtonOptions,
         accuracy: TransientAccuracy,
     ) -> Result<Transient, NonlinearError> {
         self.charged()?;
         let net = self.build()?;
-        if self.ic.is_empty() {
-            net.transient_within(spec, options, accuracy)
-        } else {
-            net.transient_with_ic(spec, &self.ic, options, accuracy)
+        let start = self.start(uic)?;
+        net.transient_with_ic(spec, &start, options, accuracy)
+    }
+
+    /// What a transient starts from, with `uic` or without.
+    fn start(&self, uic: bool) -> Result<Cow<'_, InitialConditions>, NonlinearError> {
+        if !uic {
+            return match self.starts.first() {
+                None => Ok(Cow::Borrowed(&self.ic)),
+                Some((name, _)) => Err(NonlinearError::Source(format!(
+                    "{name}: IC takes effect with uic on .tran alone. Without it, use .ic"
+                ))),
+            };
         }
+        let mut ic = self.ic.clone().without_operating_point();
+        for (name, value) in &self.starts {
+            ic = if name.starts_with(['C', 'c']) {
+                ic.with_capacitor_voltage(name, ElectricPotential::from_base(*value))
+            } else {
+                // The value of the part comes before one of .ic.
+                let other = |(given, _): &(String, _)| !given.eq_ignore_ascii_case(name);
+                ic.inductor_currents.retain(other);
+                ic.with_inductor_current(name, ElectricCurrent::from_base(*value))
+            };
+        }
+        Ok(Cow::Owned(ic))
     }
 
     fn read(text: &str, path: Option<&Path>, overrides: Overrides<'_>) -> Result<Self, ParseError> {
@@ -2197,6 +2226,8 @@ impl NonlinearDeck {
             sens,
             disto,
             ic,
+            starts: Vec::new(),
+            uic: false,
             flicker: Vec::new(),
             options: settings.solver,
             ac_sources: Vec::new(),
@@ -2232,14 +2263,22 @@ impl NonlinearDeck {
             let scaled = super::passive::scaled(text, kelvin[0] - kelvin[1]);
             if let Some(scaled) = scaled.map_err(|error| origin.error(error))? {
                 *text = scaled.card;
+                let initial = scaled.initial.map(|value| (scaled.name.clone(), value));
+                deck.starts.extend(initial);
                 deck.factors.push((scaled.name, scaled.factor));
             }
         }
         linear.append(&mut series);
         for (directive, request) in [(".dc", dc), (".tran", tran)] {
-            linear.extend(request.take().map(|Line { origin, text }| Line {
-                origin,
-                text: format!("{directive} {text}"),
+            linear.extend(request.take().map(|Line { origin, text }| {
+                let times = text.rsplit_once(char::is_whitespace);
+                let times = times.filter(|(_, last)| last.eq_ignore_ascii_case("uic"));
+                deck.uic |= directive == ".tran" && times.is_some();
+                let text = times.map_or(&*text, |(times, _)| times);
+                Line {
+                    origin,
+                    text: format!("{directive} {text}"),
+                }
             }));
         }
         // The first line is the title. Every other one is a card in the order of `linear`.
@@ -2729,11 +2768,8 @@ impl NonlinearDeck {
         let net = self.build()?;
         let missing = NonlinearError::Transient(crate::analysis::tran::TranError::MissingDirective);
         let spec = self.tran.ok_or(missing)?;
-        if self.ic.is_empty() {
-            net.transient_within(spec, options, accuracy)
-        } else {
-            net.transient_with_ic(spec, &self.ic, options, accuracy)
-        }
+        let start = self.start(self.uic)?;
+        net.transient_with_ic(spec, &start, options, accuracy)
     }
 
     /// Execute the deck's transient request with contiguous output, preserving any `.ic`.
@@ -2745,7 +2781,8 @@ impl NonlinearDeck {
         self.charged()?;
         let net = self.build()?;
         let missing = NonlinearError::Transient(crate::TranError::MissingDirective);
-        net.transient_packed_with_ic(self.tran.ok_or(missing)?, &self.ic, options, accuracy)
+        let start = self.start(self.uic)?;
+        net.transient_packed_with_ic(self.tran.ok_or(missing)?, &start, options, accuracy)
     }
 
     /// Execute Shooting-Newton periodic steady-state analysis on this deck.

@@ -91,8 +91,8 @@ The error is the difference from a run with 1e-8. Both programs take about the s
 - The finest accuracy is 1e-10, 1 pV and 1 fA. Finer ones are refused, because the rounding would then decide the steps.
 - `parse_nonlinear` reads `AC mag [phase_deg]` phasors on `V`/`I` cards for `.ac` sweeps (`AcSpec` / `AcSweepKind`); programmatic `small_signal` calls pass explicit `AcExcitation` values.
 - `parse_nonlinear` uses, skips as harmless, or refuses each statement of a deck by name. A model parameter that only stores charge leaves DC analyses available and refuses the others.
-- The command line keeps the linear reader and its `--solver` choice for a deck without devices, `.temp`, `.options`, `.ac`, `.noise`, `.pz`, `.ic` and arithmetic.
-- Transient initial conditions are supported via `.ic V(node)=val` / `I(inductor)=val` and `NonlinearCircuit::transient_with_ic`; programmatic DC operating-point initial guesses are not yet exposed.
+- The command line keeps the linear reader and its `--solver` choice for a deck without devices, `.temp`, `.options`, `.ac`, `.noise`, `.pz`, `.ic`, `uic` and arithmetic.
+- Transient initial conditions are supported via `.ic V(node)=val` / `I(inductor)=val` and `NonlinearCircuit::transient_with_ic`. With `uic` on `.tran`, or `InitialConditions::without_operating_point`, there is no operating point: capacitors, inductors, devices and lines start from `IC=`, `.ic` or zero, and the first output has the values just after that start. Programmatic DC operating-point initial guesses are not yet exposed.
 
 ## Noise of parts from data sheets
 

@@ -22,6 +22,7 @@ use crate::analysis::tran::{
 };
 use crate::constraints::Groups;
 use crate::device::Controlled;
+use crate::names::Names;
 use crate::netlist::waveform::{Defaults, Waveform};
 use crate::semiconductor::{Channel, DiodeModel};
 use crate::{
@@ -654,6 +655,8 @@ struct Integrator<'n, 'm, 'w> {
     /// through its steps lead back to the start. They do not where shorter ones had no solution.
     second: [Vec<f64>; 2],
     resolved: bool,
+    /// Whether the start is a jump, whose first output is the one after it.
+    fresh: bool,
     /// Largest size so far of each unknown and of the current of each inductor.
     peaks: [Vec<f64>; 2],
     /// Rate of the matrix.
@@ -761,6 +764,7 @@ impl<'n, 'm, 'w> Integrator<'n, 'm, 'w> {
             tail: None,
             second: [head, vec![0.; amperes.len()]],
             resolved: false,
+            fresh: false,
             peaks,
             small,
             rate,
@@ -1511,7 +1515,7 @@ impl Integrator<'_, '_, '_> {
         let mut t = 0.;
         // The flows at the start are not known either.
         let mut corner = true;
-        let mut owed = None;
+        let mut owed = self.fresh.then_some(0.);
         self.compare();
         self.act(0.)?;
         for mut target in Targets::new(circuit, spec, defaults, self.least)? {
@@ -1684,20 +1688,53 @@ impl Iterator for Targets<'_> {
     }
 }
 
-/// Initial node voltages and inductor currents for a transient run (`.ic`).
+/// Initial values for a transient run: those of `.ic`, and with `uic` the charges and currents that
+/// it starts from.
+///
+/// Node voltages and inductor currents alone are held while the run looks for its operating point.
+/// With [`without_operating_point`](Self::without_operating_point) there is no such point.
+/// Every capacitor and device then has the charge of its given voltage, or of that between the given
+/// node voltages, and every inductor its given current. All others are zero. Values that
+/// contradict each other or a source share their charge or flux at the start, as the circuit would.
 #[derive(Clone, Debug, Default)]
 pub struct InitialConditions {
     /// Prescribed node voltages `(node_name, voltage)` at `t = 0`.
     pub node_voltages: Vec<(String, ElectricPotential)>,
     /// Prescribed inductor currents `(inductor_name, current)` at `t = 0`.
     pub inductor_currents: Vec<(String, ElectricCurrent)>,
+    /// Voltages `(capacitor_name, voltage)` whose charge a capacitor has at `t = 0`. They need
+    /// [`no_operating_point`](Self::no_operating_point).
+    pub capacitor_voltages: Vec<(String, ElectricPotential)>,
+    /// Whether the run starts from these values alone, as with `uic`.
+    pub no_operating_point: bool,
 }
 
 impl InitialConditions {
-    /// True if no node voltages or inductor currents are prescribed.
+    /// True if nothing is prescribed, so that a run starts from the operating point.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.node_voltages.is_empty() && self.inductor_currents.is_empty()
+        self.node_voltages.is_empty()
+            && self.inductor_currents.is_empty()
+            && self.capacitor_voltages.is_empty()
+            && !self.no_operating_point
+    }
+
+    /// Start from the given values and zero for all others (`uic`).
+    #[must_use]
+    pub const fn without_operating_point(mut self) -> Self {
+        self.no_operating_point = true;
+        self
+    }
+
+    /// Give a capacitor the charge of `voltage` from its first to its second node at `t = 0`.
+    #[must_use]
+    pub fn with_capacitor_voltage(
+        mut self,
+        name: impl Into<String>,
+        voltage: ElectricPotential,
+    ) -> Self {
+        self.capacitor_voltages.push((name.into(), voltage));
+        self
     }
 
     /// Add a prescribed initial node voltage `V(name) = voltage` at `t = 0`.
@@ -1807,6 +1844,7 @@ pub(super) fn run_on(
                 &state.volts,
                 &state.amperes,
                 0,
+                None,
                 spec,
                 options,
                 accuracy,
@@ -1885,6 +1923,7 @@ fn start<S: Record>(
         &open_volts,
         &amperes,
         iterations,
+        None,
         spec,
         options,
         accuracy_arr,
@@ -2578,29 +2617,107 @@ fn inductor_currents(
     circuit: &Circuit,
     ic: &InitialConditions,
 ) -> Result<Vec<(usize, f64)>, NonlinearError> {
-    let mut inductor_overrides = Vec::new();
-    for (name, current) in &ic.inductor_currents {
-        let Some(part_idx) = circuit
-            .part_names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(name))
-        else {
-            return Err(NonlinearError::Source(format!(
-                "{name}: no such inductor for .ic"
-            )));
+    let given = ic.inductor_currents.iter();
+    let given = given.map(|(name, current)| (name, current.into_base()));
+    given_parts(circuit, given, ["an", "inductor"], |element| {
+        matches!(element, Element::Inductor { .. })
+    })
+}
+
+/// Places and values of the parts in `given`, which have to be of the kind `is`.
+fn given_parts<'a>(
+    circuit: &Circuit,
+    given: impl Iterator<Item = (&'a String, f64)>,
+    [article, kind]: [&str; 2],
+    is: impl Fn(&Element) -> bool,
+) -> Result<Vec<(usize, f64)>, NonlinearError> {
+    let place = |(name, value): (&String, f64)| {
+        let mut names = circuit.part_names.iter();
+        let Some(part) = names.position(|known| known.eq_ignore_ascii_case(name)) else {
+            let message = format!("{name}: no such {kind} for .ic");
+            return Err(NonlinearError::Source(message));
         };
-        if !matches!(circuit.parts[part_idx].element, Element::Inductor { .. }) {
-            return Err(NonlinearError::Source(format!(
-                "{name}: element is not an inductor for .ic"
-            )));
+        if !is(&circuit.parts[part].element) {
+            let message = format!("{name}: element is not {article} {kind} for .ic");
+            return Err(NonlinearError::Source(message));
         }
-        let val = current.into_base();
-        if !val.is_finite() {
+        if !value.is_finite() {
             return Err(MnaError::InvalidOptions.into());
         }
-        inductor_overrides.push((part_idx, val));
+        Ok((part, value))
+    };
+    given.map(place).collect()
+}
+
+/// A run that starts from the charges and currents in `ic` and from zero for all others.
+fn run_uncharged<S: Record>(
+    net: &NonlinearCircuit<'_>,
+    spec: TranSpec,
+    ic: &InitialConditions,
+    options: NewtonOptions,
+    accuracy: TransientAccuracy,
+    signals: Option<&[&TranSignal]>,
+    pilot: Option<Pilot<'_>>,
+) -> Result<TransientRun<S>, NonlinearError> {
+    let spec = checked(spec)?;
+    let accuracy = accuracy.validate()?;
+    let circuit = &net.net.circuit;
+    let mut volts = vec![0.; circuit.names.len()];
+    let mut known = vec![false; volts.len()];
+    for (name, voltage) in &ic.node_voltages {
+        let node = ic_node(&circuit.names, name)?;
+        volts[node] = voltage.into_base();
+        known[node] = true;
+        if !volts[node].is_finite() {
+            return Err(MnaError::InvalidOptions.into());
+        }
     }
-    Ok(inductor_overrides)
+    // The charges behind the series resistances of a device belong to the voltages at its leads.
+    for part in &circuit.parts {
+        let inner = part.negative;
+        if matches!(part.element, Element::Resistor { .. })
+            && !known[inner]
+            && circuit.names.get(inner).contains('#')
+        {
+            volts[inner] = volts[part.positive];
+        }
+    }
+    let mut amperes = vec![0.; circuit.parts.len()];
+    for (part, value) in inductor_currents(circuit, ic)? {
+        amperes[part] = value;
+    }
+    let given = ic.capacitor_voltages.iter();
+    let given = given.map(|(name, voltage)| (name, voltage.into_base()));
+    let charged = given_parts(circuit, given, ["a", "capacitor"], |element| {
+        matches!(element, Element::Capacitor { .. })
+    })?;
+    let (open, volts) = net.net.open(&volts).ok_or_else(|| {
+        NonlinearError::Source("an initial voltage is outside the range of a device".into())
+    })?;
+    run_from_open_state(
+        circuit,
+        open,
+        &volts,
+        &amperes,
+        0,
+        Some(&charged),
+        spec,
+        options,
+        accuracy,
+        signals,
+        pilot,
+    )
+    .map(|(run, ..)| run)
+}
+
+/// Place of a node with a voltage in `.ic`.
+fn ic_node(names: &Names, name: &str) -> Result<usize, NonlinearError> {
+    if name == "0" || name.eq_ignore_ascii_case("gnd") {
+        let message = "cannot specify .ic voltage on ground node";
+        return Err(NonlinearError::Source(message.into()));
+    }
+    let node = names.iter().position(|n| n.eq_ignore_ascii_case(name));
+    node.ok_or_else(|| NonlinearError::Source(format!("{name}: no such node for .ic")))
 }
 
 /// A run with a controller, from the operating point or from initial conditions.
@@ -2637,6 +2754,13 @@ pub(super) fn run_with_ic<S: Record>(
 ) -> Result<TransientRun<S>, NonlinearError> {
     if ic.is_empty() {
         return start(net, spec, options, accuracy, signals, pilot).map(|(run, ..)| run);
+    }
+    if ic.no_operating_point {
+        return run_uncharged(net, spec, ic, options, accuracy, signals, pilot);
+    }
+    if let Some((name, _)) = ic.capacitor_voltages.first() {
+        let message = format!("{name}: its initial voltage needs a run without operating point");
+        return Err(NonlinearError::Source(message));
     }
     let spec = checked(spec)?;
     let accuracy_arr = accuracy.validate()?;
@@ -2696,21 +2820,7 @@ pub(super) fn run_with_ic<S: Record>(
     let mut clamps = Vec::new();
     let mut clamped_targets = Vec::new();
     for (name, voltage) in &ic.node_voltages {
-        if name == "0" || name.eq_ignore_ascii_case("gnd") {
-            return Err(NonlinearError::Source(
-                "cannot specify .ic voltage on ground node".into(),
-            ));
-        }
-        let Some(node_idx) = open
-            .circuit
-            .names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(name))
-        else {
-            return Err(NonlinearError::Source(format!(
-                "{name}: no such node for .ic"
-            )));
-        };
+        let node_idx = ic_node(&open.circuit.names, name)?;
         let val = voltage.into_base();
         if !val.is_finite() {
             return Err(MnaError::InvalidOptions.into());
@@ -2753,6 +2863,7 @@ pub(super) fn run_with_ic<S: Record>(
         &init_volts,
         &init_amps,
         base.iterations + ic_iters,
+        None,
         spec,
         options,
         accuracy_arr,
@@ -3089,6 +3200,9 @@ fn solve_clamped_open_state(
 }
 
 /// Integrate an already-opened network from explicit initial node potentials and part currents.
+///
+/// With `charged` these are not a solution of the circuit but only give the charges, those of the
+/// capacitors in `charged` apart, and the fluxes. Lines and n-ports are then without waves.
 #[allow(clippy::too_many_arguments)]
 fn run_from_open_state<S: Record>(
     orig_circuit: &Circuit,
@@ -3096,6 +3210,7 @@ fn run_from_open_state<S: Record>(
     init_volts: &[f64],
     init_amperes: &[f64],
     init_newton_iterations: usize,
+    charged: Option<&[(usize, f64)]>,
     spec: Seconds,
     options: NewtonOptions,
     accuracy: [f64; 3],
@@ -3116,18 +3231,23 @@ fn run_from_open_state<S: Record>(
     }
     strip_tline_dc_placeholders(&mut open.circuit, &open.tlines);
     let rate0 = RATE / longest;
+    let still = charged.map(|_| [vec![0.; init_volts.len()], vec![0.; init_amperes.len()]]);
+    let [past_volts, past_amperes] = match &still {
+        Some([volts, amperes]) => [&volts[..], &amperes[..]],
+        None => [init_volts, init_amperes],
+    };
     let lines = attach_tlines(
         &mut open.circuit,
         &open.tlines,
-        init_volts,
-        init_amperes,
+        past_volts,
+        past_amperes,
         rate0,
         spec.step,
         spec.stop,
     )?;
     let mut nports = Vec::with_capacity(open.nports.len());
     for placed in &open.nports {
-        let comp = NPortCompanion::new(placed, init_volts)?;
+        let comp = NPortCompanion::new(placed, past_volts)?;
         comp.apply_stage(&mut open.circuit, rate0, 2, 0.0);
         nports.push(comp);
     }
@@ -3138,6 +3258,15 @@ fn run_from_open_state<S: Record>(
         &open, stores, lines, nports, waves, state, spec, options, accuracy,
     )?;
     course.stats.newton_iterations += init_newton_iterations;
+    course.fresh = charged.is_some();
+    for &(part, volts) in charged.unwrap_or_default() {
+        let store = course.stores.iter().position(|store| store.part == part);
+        if let Some(k) = store
+            && let Size::Capacitor(farads) = course.stores[k].size
+        {
+            course.charge[0][k] = farads.into_base() * volts;
+        }
+    }
     if pilot.is_some() {
         // The comparators see the currents of sources at the start too.
         let nodes = course.session.system.node_count();
@@ -3154,7 +3283,7 @@ fn run_from_open_state<S: Record>(
     // still gives the pre-jump values, even after the integrator advances.
     let begin = || -> Result<S, MnaError> {
         let mut rows = S::prepare(&probes, spec)?;
-        if spec.start == 0. {
+        if spec.start == 0. && charged.is_none() {
             let currents = probes.parts.iter().map(|&part| init_amperes[part]);
             rows.record(&probes, 0., init_volts.iter().copied(), currents)?;
         }

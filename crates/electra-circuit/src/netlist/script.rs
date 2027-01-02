@@ -369,12 +369,13 @@ impl ControlScript {
                     stop,
                     start,
                     max_step,
+                    uic,
                 } => {
                     let accuracy = state.accuracy;
                     let (deck, opts) = state.deck_and_opts()?;
                     let spec =
                         eval_tran_spec(step, stop, start.as_deref(), max_step.as_deref(), deck)?;
-                    let tran = deck.transient_spec(spec, opts, accuracy)?;
+                    let tran = deck.transient_spec(spec, *uic, opts, accuracy)?;
                     let idx = report.tran_results.len();
                     report.tran_results.push(tran);
                     state.active = Some(ActivePlot::Tran(idx));
