@@ -334,3 +334,25 @@ fn a_behavioral_current_leaves_an_island() {
     }
     run("B1 4 0 I=0.01*V(5)*V(5)", TransientAccuracy::FINEST);
 }
+
+/// Beside the charge of the diode, a tie of some megohms is lost in the shortest steps.
+#[test]
+fn a_tie_beside_an_inductor_is_lost_in_short_steps() {
+    for tie in ["Rt 1 3 10meg", "Rt 4 5 1g"] {
+        let deck = format!(
+            "* t\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\n\
+             L1 1 3 50n\nD1 3 4 D1\nL2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\nR9 4 3 1meg\n{tie}\n\
+             .tran 1n 60n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        let run = |accuracy| deck.transient(NewtonOptions::default(), accuracy).unwrap();
+        let (coarse, fine) = (
+            run(TransientAccuracy::LINEAR),
+            run(TransientAccuracy::FINEST),
+        );
+        for (a, b) in coarse.samples.iter().zip(&fine.samples) {
+            let [a, b] = [a, b].map(|sample| sample.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 1e-3, "{tie}: {a} {b}");
+        }
+    }
+}

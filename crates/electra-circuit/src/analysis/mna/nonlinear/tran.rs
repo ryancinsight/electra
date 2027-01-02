@@ -66,8 +66,10 @@ const BACK: f64 = 6.;
 const FIRST: f64 = 10.;
 /// Least step over the longest one. Times closer than that are the same.
 const LEAST: f64 = 1e-9;
-/// Conductance over the largest one beside which it is mostly rounding.
-const WEAK: f64 = 1e-14;
+/// Conductance over the largest one of the linear parts, below which a tie is loose. It may be lost
+/// beside the capacitance of a device in the shortest steps, which is far above that one. A sum without
+/// need has the same solution.
+const WEAK: f64 = 1e-6;
 
 impl Default for TransientAccuracy {
     /// 1e-4, 1 µV and 1 nA.
