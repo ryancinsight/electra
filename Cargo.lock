@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board-field"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "aequitas",
  "electra-ac",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "electra-circuit"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "aequitas",
  "athena-core",

@@ -1,13 +1,19 @@
 # Electra release checklist
 
-**Target · Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0** ([#538](https://github.com/ryancinsight/electra/issues/538))
+**Target · Board Field 0.18.1 · Circuit 0.20.1** ([#538](https://github.com/ryancinsight/electra/issues/538))
 
-- [x] [patch] Compare Board with 0.13.1 and replay antenna and KiCad export regressions.
-- [x] [major] Confirm the three Circuit SemVer findings and the Readings migration, migrate Review and verify consumer type identity. See [migration](../CHANGELOG.md) and [preflight](../gap_audit.md#circuit-board-and-review-preflight).
+- [x] [patch] Require Board 0.13.2 and test the substrate filling term just above vacuum. Include Board Field in the board replay.
+- [x] [patch] Reject nonadvancing [modal clocks](../crates/electra-circuit/tests/modal_clock.rs) at a rounding tie and preserve the next representable advance (#612).
+- [ ] [patch] Verify patch tags, checksums and standalone consumers in [#538](https://github.com/ryancinsight/electra/issues/538).
+
+**Published at 6db57818** · AC 0.16.0, Board 0.13.2, Board Field 0.18.0, Circuit 0.20.0 and Review 0.5.0
+
+- [x] [minor] Compare Board with 0.13.1 and replay antenna and KiCad export regressions.
+- [x] [major] Confirm the five Circuit and three Board Field SemVer findings and the Readings migration, migrate Review and verify consumer type identity. See [migration](../CHANGELOG.md) and [preflight](../gap_audit.md#circuit-board-and-review-preflight).
 - [x] [major] Check the [radiation response](../crates/electra-circuit/tests/radiation_response.rs), including adjacent time steps, coarse energy balance and strongly overdamped loads (#566, #581).
 - [x] [minor] Verify [LEVEL=72](../crates/electra-circuit/tests/bsimcmg_contract.rs) multiplicity, four-pin dispatch, thermal derivatives, invalid noise and charge partition (#561, #572).
 - [x] [major] Rebuild all 12 locked packages, including the private adapter. Keep VA 0.1.0 first publication separate.
-- [ ] [major] Verify landed CI, registry checksums, tags and fresh consumers for all three packages. Record receipts under [#538](https://github.com/ryancinsight/electra/issues/538).
+- [x] [major] Verify landed CI, tags, checksums and [five archive receipts](https://github.com/ryancinsight/electra/issues/538#issuecomment-8299839778). Resolve the registry findings in the patch entries above.
 
 **Verified releases at 865e928** · AC 0.15.0, Board 0.13.1, Board Field 0.17.0, Circuit 0.19.0 and Review 0.4.0. Schematic 0.9.24 and Network 0.12.2 remain unchanged.
 

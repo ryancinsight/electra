@@ -31,6 +31,12 @@ def planned(root):
 
 
 class ReleaseCohort(unittest.TestCase):
+    def test_field_requires_the_first_board_with_stackup(self):
+        path = ROOT / "crates/electra-board-field/Cargo.toml"
+        requirement = tomllib.loads(path.read_text())["dependencies"]["electra-board"]["version"]
+        # Workspace paths hide whether the lowest allowed registry version has stackup.
+        self.assertGreaterEqual(tuple(map(int, requirement.split("."))), (0, 13, 2))
+
     def test_the_plan_names_the_version_of_every_manifest(self):
         self.assertEqual(planned(ROOT), declared(ROOT))
 
