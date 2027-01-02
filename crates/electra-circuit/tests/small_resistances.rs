@@ -1,6 +1,6 @@
 //! Resistances far below the impedance of the circuit around them.
-use electra_circuit::nonlinear::TransientAccuracy;
-use electra_circuit::{Transient, parse};
+use electra_circuit::nonlinear::{NewtonOptions, TransientAccuracy};
+use electra_circuit::{Transient, parse, parse_nonlinear};
 use std::fmt::Write;
 
 /// Ladder of inductors and capacitors, as of a line, with a resistance in each section.
@@ -155,4 +155,54 @@ fn a_diode_between_inductors_keeps_its_iterations() {
     let run = deck.transient(Default::default(), TransientAccuracy::LINEAR);
     let count = run.unwrap().stats.newton_iterations;
     assert!(count < 25_000, "{count}");
+}
+
+/// A diode that is on holds a charge, whose conductance in a very short step hides that of the
+/// inductors on both sides. The values are those of ngspice with steps of 5 ps.
+#[test]
+fn a_diode_between_inductors_has_a_short_run() {
+    const NGSPICE: [(usize, f64); 7] = [
+        (12, 1.086946),
+        (30, 5.625016),
+        (48, 4.528736),
+        (60, 0.945015),
+        (100, 0.162581),
+        (130, 5.632963),
+        (160, 0.942977),
+    ];
+    for (before, known) in [("50n", &NGSPICE[..]), ("200n", &[])] {
+        let deck = format!(
+            "* d\n.model D1 D(IS=1e-9 RS=1m CJO=50p TT=5n)\n\
+             V1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\nL1 1 3 {before}\nD1 3 4 D1\n\
+             L2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end\n"
+        );
+        let deck = parse_nonlinear(&deck).unwrap();
+        let run = deck.transient(NewtonOptions::default(), TransientAccuracy::LINEAR);
+        let run = run.unwrap();
+        assert!(run.stats.accepted < 20_000, "{:?}", run.stats);
+        for (at, volts) in known {
+            let found = run.samples[*at].volts.get("5").unwrap().into_base();
+            assert!((found - volts).abs() < 3e-4, "{at}: {found} {volts}");
+        }
+    }
+}
+
+/// A tie that is lost beside the conductance of the resistance does not hold its nodes.
+#[test]
+fn a_weak_tie_holds_no_tiny_resistance() {
+    for tie in ["Rt 3 0 1meg", "Rt 3 t 1meg\nCt t 0 1f"] {
+        let runs = ["1p", "1u"].map(|ohms| {
+            let deck = format!(
+                "* t\nV1 1 0 PULSE(0 5 5n 2n 2n 40n 100n)\nL1 1 3 50n\nRs 3 4 {ohms}\n{tie}\n\
+                 L2 4 5 10n\nR1 5 0 10\nC1 5 0 1n\n.tran 1n 200n\n.end\n"
+            );
+            let deck = parse_nonlinear(&deck).unwrap();
+            let run = deck.transient(NewtonOptions::default(), TransientAccuracy::LINEAR);
+            run.unwrap()
+        });
+        for (tiny, small) in runs[0].samples.iter().zip(&runs[1].samples) {
+            let [a, b] = [tiny, small].map(|s| s.volts.get("5").unwrap().into_base());
+            assert!((a - b).abs() < 2e-4, "{a} {b}");
+        }
+    }
 }
