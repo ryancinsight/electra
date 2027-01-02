@@ -14,9 +14,8 @@ use electra_board::geom::{GridSpec, Point, point_in_polygon};
 
 use crate::ampacity::{CopperWeight, copper_thickness, track_resistance};
 
-/// TODO(aequitas#325): replace with the aequitas `SheetResistance` (Ω/sq) quantity. Sheet
-/// resistance has the dimension of resistance, so it is carried as an impedance for now.
-pub type SheetResistance = aequitas::systems::si::quantities::ElectricalImpedance;
+/// Sheet resistance (Ω/sq), re-exported from `aequitas`.
+pub use aequitas::systems::si::quantities::SheetResistance;
 
 /// Copper stack of the board: finished copper thickness per layer and dielectric thickness
 /// between consecutive copper layers.

@@ -130,9 +130,9 @@ fn thick_attenuating_backing_converges_without_overflow() {
     let f_hi = Frequency::from_base(20e6);
     let pt = stack.at(f_hi).unwrap();
     // Must not overflow, and effective back load must equal semi-infinite z_backing.
-    assert!(pt.back_load.re.is_finite() && pt.back_load.im.is_finite());
-    let rel =
-        (pt.back_load - Complex64::new(z_backing.into_base(), 0.0)).norm() / z_backing.into_base();
+    assert!(pt.back_load.into_base().re.is_finite() && pt.back_load.into_base().im.is_finite());
+    let rel = (pt.back_load.into_base() - Complex64::new(z_backing.into_base(), 0.0)).norm()
+        / z_backing.into_base();
     assert!(
         rel < 1e-12,
         "thick backing did not converge to Z_b: {rel:.3e}"
@@ -211,27 +211,30 @@ fn reciprocity_and_lossless_zero_db_insertion_loss() {
     let z_in = z_in_q.into_base();
 
     // Verify exact reciprocity relation: H_RX,oc = (2 A / Z_f) * H_TX * Z_in.
-    let expected_rx =
-        pt.tx_pressure_per_volt * z_in * (2.0 * plate.spec().area.into_base() / z_w.into_base());
-    let rec_err = (pt.rx_volt_per_pressure_oc - expected_rx).norm() / expected_rx.norm();
+    let expected_rx = pt.tx_pressure_per_volt.into_base()
+        * z_in
+        * (2.0 * plate.spec().area.into_base() / z_w.into_base());
+    let rec_err =
+        (pt.rx_volt_per_pressure_oc.into_base() - expected_rx).norm() / expected_rx.norm();
     assert!(rec_err < 1e-14, "reciprocity error: {rec_err:.3e}");
 
     // Verify H_PE == H_TX_gen * H_RX_loaded for arbitrary asymmetric Z_s, Z_L.
-    let zs = Complex64::new(50.0, 25.0);
-    let zl = Complex64::new(100.0, -40.0);
+    let zs = ElectricalImpedance::from_base(Complex64::new(50.0, 25.0));
+    let zl = ElectricalImpedance::from_base(Complex64::new(100.0, -40.0));
     let pe = pt.pulse_echo(zs, zl);
     let prod = pt.tx_from_source(zs) * pt.rx_loaded(zl);
-    assert!((pe - prod).norm() < 1e-15);
+    assert!((pe - prod).into_base().norm() < 1e-15);
 
     // For a lossless 1-face transducer conjugate-matched at both TX and RX (Z_s = Z_L = Z_in^*),
     // the available power ratio |2 * Re(Z_in) / (Z_in + Z_in^*)| -> |2 H_PE(Z_in^*, Z_in^*)| = 1
     // (0.000 dB two-way insertion loss!).
-    let z_conj = z_in.conj();
+    let z_conj = ElectricalImpedance::from_base(z_in.conj());
     let pe_matched = pt.pulse_echo(z_conj, z_conj);
     // Available-voltage-referred two-way gain is 2 * |H_PE| when Z_s = Z_L^* (here real part matches).
     // Power ratio = |V_rx|^2 / (Re(Z_L) * |V_s|^2 / (4 Re(Z_s))) = 4 * |H_PE|^2 * (Re(Z_s)/Re(Z_L)) = |2 H_PE|^2.
     // P_rx / P_av = (|V_rx|^2 Re(Z_L) / (2 |Z_L|^2)) / (|V_s|^2 / (8 Re(Z_s)))
-    let two_way_power_gain = (2.0 * pe_matched.norm()).powi(2) * (z_in.re / z_in.norm()).powi(2);
+    let two_way_power_gain =
+        (2.0 * pe_matched.into_base().norm()).powi(2) * (z_in.re / z_in.norm()).powi(2);
     assert!(
         (two_way_power_gain - 1.0).abs() < 1e-6,
         "lossless conjugate-matched two-way power gain should be 1.0, got {two_way_power_gain:.8}"
@@ -333,20 +336,23 @@ fn desilets_matching_layers_broaden_bandwidth_and_lower_insertion_loss() {
     assert!(rd.into_base() > 0.0 && rd.into_base() < 10e-6);
 
     // Zero-allocation sweep into stack buffer works cleanly.
-    let mut buf = [(Frequency::from_base(0.0), Complex64::new(0.0, 0.0)); 16];
+    let mut buf = [(
+        Frequency::from_base(0.0),
+        Dimensionless::from_base(Complex64::new(0.0, 0.0)),
+    ); 16];
     let count = double
         .pulse_echo_sweep(
             f_start,
             f_stop,
-            Complex64::new(50.0, 0.0),
-            Complex64::new(50.0, 0.0),
+            ElectricalImpedance::from_base(Complex64::new(50.0, 0.0)),
+            ElectricalImpedance::from_base(Complex64::new(50.0, 0.0)),
             &mut buf,
         )
         .unwrap();
     assert_eq!(count, 16);
     assert!(
         buf.iter()
-            .all(|(_, h)| h.re.is_finite() && h.im.is_finite())
+            .all(|(_, h)| h.into_base().re.is_finite() && h.into_base().im.is_finite())
     );
 }
 

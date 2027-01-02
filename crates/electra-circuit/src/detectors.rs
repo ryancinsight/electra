@@ -36,97 +36,14 @@ use std::f64::consts::{E, TAU};
 use std::fmt;
 use std::marker::PhantomData;
 
-// ---------------------------------------------------------------------------
-// Local aequitas stand-in types (TODO(aequitas#324))
-// ---------------------------------------------------------------------------
+pub use aequitas::systems::si::quantities::{PhotonFlux, Responsivity};
+pub use aequitas::systems::si::spectral::{NoiseEquivalentPower, SpecificDetectivity};
 
-/// Detector optical responsivity in `A / W`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `Responsivity` once ryancinsight/aequitas#324
-/// merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct Responsivity(pub f64);
-
-impl Responsivity {
-    /// Construct from `A / W`.
-    #[must_use]
-    pub const fn from_a_per_w(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in `A / W`.
-    #[must_use]
-    pub const fn as_a_per_w(self) -> f64 {
-        self.0
-    }
-}
-
-/// Noise Equivalent Power (`NEP`) in `W / sqrt(Hz)`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `NoiseEquivalentPower` once
-/// ryancinsight/aequitas#324 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct NoiseEquivalentPower(pub f64);
-
-impl NoiseEquivalentPower {
-    /// Construct from `W / sqrt(Hz)`.
-    #[must_use]
-    pub const fn from_w_per_rt_hz(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in `W / sqrt(Hz)`.
-    #[must_use]
-    pub const fn as_w_per_rt_hz(self) -> f64 {
-        self.0
-    }
-}
-
-/// Specific detectivity `D*` in SI base units `m * sqrt(Hz) / W`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `SpecificDetectivity` once
-/// ryancinsight/aequitas#324 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct SpecificDetectivity(pub f64);
-
-impl SpecificDetectivity {
-    /// Construct from SI base units `m * sqrt(Hz) / W`.
-    #[must_use]
-    pub const fn from_si(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in SI base units `m * sqrt(Hz) / W`.
-    #[must_use]
-    pub const fn as_si(self) -> f64 {
-        self.0
-    }
-
-    /// Value in Jones (`cm * sqrt(Hz) / W = 100 * SI`).
-    #[must_use]
-    pub fn as_jones(self) -> f64 {
-        self.0 * 100.0
-    }
-}
-
-/// Optical photon flux in `photons / s`.
-///
-/// `TODO(aequitas#324)`: replace with `aequitas` `PhotonFlux` once
-/// ryancinsight/aequitas#324 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct PhotonFlux(pub f64);
-
-impl PhotonFlux {
-    /// Construct from photons per second.
-    #[must_use]
-    pub const fn from_photons_per_s(val: f64) -> Self {
-        Self(val)
-    }
-
-    /// Value in photons per second.
-    #[must_use]
-    pub const fn as_photons_per_s(self) -> f64 {
-        self.0
+fn nonnegative(value: f64, label: &'static str) -> Result<f64, DetectorError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(DetectorError::InvalidParameter(label))
     }
 }
 
@@ -264,7 +181,7 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         miller_n: f64,
         active_area: Area,
     ) -> Result<Self, DetectorError> {
-        if !responsivity.0.is_finite() || responsivity.0 < 0.0 {
+        if !responsivity.into_base().is_finite() || responsivity.into_base() < 0.0 {
             return Err(DetectorError::InvalidParameter(
                 "responsivity must be finite and >= 0",
             ));
@@ -335,6 +252,7 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
 
     /// Avalanche multiplication gain `M(V_rev)` (compile-time `1.0` for PN/PIN).
     pub fn gain(&self, v_rev: ElectricPotential) -> Result<Dimensionless, DetectorError> {
+        nonnegative(v_rev.into_base(), "invalid reverse bias")?;
         if !K::HAS_AVALANCHE {
             return Ok(Dimensionless::from_base(1.0));
         }
@@ -370,9 +288,9 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         optical_power: Power,
         v_rev: ElectricPotential,
     ) -> Result<ElectricCurrent, DetectorError> {
-        let p = optical_power.into_base().max(0.0);
+        let p = nonnegative(optical_power.into_base(), "invalid optical power")?;
         let m = self.gain(v_rev)?.into_base();
-        let i_tot = m * (self.responsivity.0 * p + self.dark_current_bulk.into_base())
+        let i_tot = m * (self.responsivity.into_base() * p + self.dark_current_bulk.into_base())
             + self.dark_current_surface.into_base();
         Ok(ElectricCurrent::from_base(i_tot))
     }
@@ -393,8 +311,8 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         let kb = *BOLTZMANN_CONSTANT.as_base();
         let m = self.gain(v_rev)?.into_base();
         let f_m = self.excess_noise_factor(v_rev)?.into_base();
-        let p = optical_power.into_base().max(0.0);
-        let i_primary = self.responsivity.0 * p + self.dark_current_bulk.into_base();
+        let p = nonnegative(optical_power.into_base(), "invalid optical power")?;
+        let i_primary = self.responsivity.into_base() * p + self.dark_current_bulk.into_base();
         let shot_mult = 2.0 * q * m * m * f_m * i_primary;
         let shot_surf = 2.0 * q * self.dark_current_surface.into_base();
         let johnson = 4.0 * kb * t_k / self.r_sh.into_base();
@@ -415,11 +333,14 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
             });
         }
         let m = self.gain(v_rev)?.into_base();
-        let r = self.responsivity.0;
+        let r = self.responsivity.into_base();
         let idb = self.dark_current_bulk.into_base();
         let ids = self.dark_current_surface.into_base();
+        for sample in optical_power {
+            nonnegative(sample.into_base(), "invalid optical power")?;
+        }
         for (&p, dst) in optical_power.iter().zip(out.iter_mut()) {
-            *dst = ElectricCurrent::from_base(m * (r * p.into_base().max(0.0) + idb) + ids);
+            *dst = ElectricCurrent::from_base(m * (r * p.into_base() + idb) + ids);
         }
         Ok(())
     }
@@ -445,11 +366,14 @@ impl<K: OpticalDetectorFamily> OpticalDetector<K> {
         }
         let e_ph = (*PLANCK_CONSTANT.as_base()) * (*SPEED_OF_LIGHT.as_base()) / lam;
         let m = self.gain(v_rev)?.into_base();
-        let r = self.responsivity.0;
+        let r = self.responsivity.into_base();
         let idb = self.dark_current_bulk.into_base();
         let ids = self.dark_current_surface.into_base();
+        for sample in flux {
+            nonnegative(sample.into_base(), "invalid photon flux")?;
+        }
         for (&phi, dst) in flux.iter().zip(out.iter_mut()) {
-            let p_opt = phi.0.max(0.0) * e_ph;
+            let p_opt = phi.into_base() * e_ph;
             *dst = ElectricCurrent::from_base(m * (r * p_opt + idb) + ids);
         }
         Ok(())
@@ -688,7 +612,7 @@ impl PmtDetector {
         r_anode: ElectricalImpedance,
         transit_time_spread: Time,
     ) -> Result<Self, DetectorError> {
-        if !cathode_responsivity.0.is_finite() || cathode_responsivity.0 < 0.0 {
+        if !cathode_responsivity.into_base().is_finite() || cathode_responsivity.into_base() < 0.0 {
             return Err(DetectorError::InvalidParameter(
                 "cathode_responsivity must be >= 0",
             ));
@@ -732,7 +656,7 @@ impl PmtDetector {
     #[must_use]
     pub fn anode_current(&self, optical_power: Power) -> ElectricCurrent {
         let m = self.total_gain().into_base();
-        let i_k = self.cathode_responsivity.0 * optical_power.into_base().max(0.0)
+        let i_k = self.cathode_responsivity.into_base() * optical_power.into_base().max(0.0)
             + self.dark_current_cathode.into_base();
         ElectricCurrent::from_base(m * i_k)
     }
@@ -748,7 +672,7 @@ impl PmtDetector {
         let kb = *BOLTZMANN_CONSTANT.as_base();
         let m = self.total_gain().into_base();
         let f = self.excess_noise_factor().into_base();
-        let i_k = self.cathode_responsivity.0 * optical_power.into_base().max(0.0)
+        let i_k = self.cathode_responsivity.into_base() * optical_power.into_base().max(0.0)
             + self.dark_current_cathode.into_base();
         let shot = 2.0 * q * m * m * f * i_k;
         let thermal = 4.0 * kb * temp.into_base() / self.r_anode.into_base();
@@ -895,20 +819,32 @@ impl DirectSemiconductorDetector {
                 "interaction depth must lie in [0, thickness]",
             ));
         }
+        nonnegative(
+            self.mu_tau_e_m2_per_v,
+            "invalid electron mobility-lifetime product",
+        )?;
+        nonnegative(
+            self.mu_tau_h_m2_per_v,
+            "invalid hole mobility-lifetime product",
+        )?;
         let e_field = v / d;
         let lam_e = self.mu_tau_e_m2_per_v * e_field;
         let lam_h = self.mu_tau_h_m2_per_v * e_field;
-        let term_e = if lam_e > 0.0 {
-            (lam_e / d) * (1.0 - (-(d - x) / lam_e).exp())
-        } else {
-            0.0
+        // Avoid cancellation for nearly complete charge collection (drift length >> d).
+        let contribution = |distance: f64, lambda: f64| {
+            if distance == 0.0 || lambda == 0.0 {
+                return 0.0;
+            }
+            let u = distance / lambda;
+            if u == 0.0 {
+                distance / d
+            } else {
+                (distance / d) * (-(-u).exp_m1() / u)
+            }
         };
-        let term_h = if lam_h > 0.0 {
-            (lam_h / d) * (1.0 - (-x / lam_h).exp())
-        } else {
-            0.0
-        };
-        Ok(Dimensionless::from_base(term_e + term_h))
+        Ok(Dimensionless::from_base(
+            contribution(d - x, lam_e) + contribution(x, lam_h),
+        ))
     }
 
     /// Induced charge `Q_coll = Q_0 * eta(depth)` collected on the readout electrode.
@@ -917,6 +853,7 @@ impl DirectSemiconductorDetector {
         e_dep: Energy,
         depth: Length,
     ) -> Result<ElectricCharge, DetectorError> {
+        nonnegative(e_dep.into_base(), "invalid deposited energy")?;
         let eta = self.hecht_cce(depth)?.into_base();
         Ok(ElectricCharge::from_base(
             self.deposited_charge(e_dep).into_base() * eta,
@@ -1000,7 +937,8 @@ impl ScintillatorPulse {
             });
         }
         let mev_j = 1.0e6 * (*ELEMENTARY_CHARGE.as_base());
-        let n_photons = (e_dep.into_base().max(0.0) / mev_j) * self.light_yield_photons_per_mev;
+        let n_photons = (nonnegative(e_dep.into_base(), "invalid deposited energy")? / mev_j)
+            * self.light_yield_photons_per_mev;
         let e_ph = (*PLANCK_CONSTANT.as_base()) * (*SPEED_OF_LIGHT.as_base())
             / self.emission_wavelength.into_base();
         let e_light = n_photons * e_ph;
@@ -1014,7 +952,7 @@ impl ScintillatorPulse {
                 *dst = Power::from_base(0.0);
             } else {
                 let shape = if tr > 0.0 {
-                    (-dt / td).exp() - (-dt / tr).exp()
+                    (-dt / td).exp() * (-(-(dt / td) * ((td - tr) / tr)).exp_m1())
                 } else {
                     (-dt / td).exp()
                 };
@@ -1065,6 +1003,9 @@ impl TransimpedanceAmplifier {
         i_n: CurrentAmplitudeSpectralDensity,
         temp: ThermodynamicTemperature,
     ) -> Result<Self, DetectorError> {
+        nonnegative(c_in.into_base(), "invalid amplifier input capacitance")?;
+        nonnegative(e_n.into_base(), "invalid voltage noise density")?;
+        nonnegative(i_n.into_base(), "invalid current noise density")?;
         if !r_f.into_base().is_finite() || r_f.into_base() <= 0.0 {
             return Err(DetectorError::InvalidParameter("r_f must be > 0"));
         }
@@ -1093,28 +1034,67 @@ impl TransimpedanceAmplifier {
         })
     }
 
-    /// Synthesize feedback capacitance `C_f` for a target second-order damping ratio `zeta`
-    /// (use `zeta = std::f64::consts::FRAC_1_SQRT_2` for maximally flat Butterworth ~65.5 deg PM,
-    /// or `zeta = 1.0` for critical damping).
-    ///
-    /// Solves the exact second-order TIA closed-loop damping equation:
-    /// `(R_f C_f + 1 / w_gbw)^2 = 4 zeta^2 R_f (C_det + C_in + C_f) / w_gbw`.
-    #[must_use]
-    pub fn synthesize_cf_for_damping(&self, c_det: Capacitance, zeta: f64) -> Capacitance {
-        let rf = self.r_f.into_base();
-        let w_gbw = TAU * self.gbw.into_base();
-        let c_s = c_det.into_base() + self.c_in.into_base();
-        let z2 = zeta * zeta;
-        // Quadratic in x = R_f * C_f:
-        // x^2 + (2/w_gbw - 4 z^2 / w_gbw) x + (1/w_gbw^2 - 4 z^2 R_f C_s / w_gbw) = 0
-        let b = (2.0 - 4.0 * z2) / w_gbw;
-        let c = 1.0 / (w_gbw * w_gbw) - 4.0 * z2 * rf * c_s / w_gbw;
-        let disc = (b * b - 4.0 * c).max(0.0);
-        let x = 0.5 * (-b + disc.sqrt());
-        Capacitance::from_base((x / rf).max(0.0))
+    /// Solve the same finite-DC-gain model as the AC transfer function.
+    /// With x = ω_g R_f C_f, y = ω_g R_f (C_det + C_in), k = 1 + 1/A,
+    /// the damping equation is (kx + 1 + y/A)² = 4 ζ² k (x + y).
+    /// Returns the larger physical root, or an error for an unattainable target.
+    pub fn try_synthesize_cf_for_damping(
+        &self,
+        c_det: Capacitance,
+        damping: Dimensionless,
+    ) -> Result<Capacitance, DetectorError> {
+        let z = damping.into_base();
+        let a = self.dc_gain;
+        let scale = TAU * self.gbw.into_base() * self.r_f.into_base();
+        let y = scale
+            * (nonnegative(c_det.into_base(), "invalid detector capacitance")?
+                + nonnegative(self.c_in.into_base(), "invalid input capacitance")?);
+        if !(z.is_finite()
+            && z > 0.0
+            && scale.is_finite()
+            && scale > 0.0
+            && a.is_finite()
+            && a > 1.0
+            && y.is_finite())
+        {
+            return Err(DetectorError::InvalidParameter(
+                "invalid TIA operating point",
+            ));
+        }
+        let k = 1.0 + 1.0 / a;
+        let p = 1.0 + y / a;
+        let b = p - 2.0 * z * z;
+        let radicand = z.mul_add(z, y - 1.0);
+        let infeasible = DetectorError::InvalidParameter(
+            "unattainable damping for nonnegative feedback capacitance",
+        );
+        if radicand < 0.0 {
+            return Err(infeasible);
+        }
+        let root = 2.0 * z * radicand.sqrt();
+        // Rationalize the difference near a zero feedback solution.
+        let u = if b > 0.0 {
+            (4.0 * z * z * k * y - p * p) / (b + root)
+        } else {
+            root - b
+        };
+        let cf = (u / k) / scale;
+        if cf.is_finite() && cf >= 0.0 && (cf > 0.0 || y > 0.0) {
+            Ok(Capacitance::from_base(cf))
+        } else {
+            Err(infeasible)
+        }
     }
 
-    /// Synthesize maximally flat Butterworth (`zeta = 1 / sqrt(2)`, ~65.5 deg phase margin) `C_f`.
+    /// Compatibility API. Invalid or infeasible targets return NaN.
+    /// Prefer [Self::try_synthesize_cf_for_damping] for a checked result.
+    #[must_use]
+    pub fn synthesize_cf_for_damping(&self, c_det: Capacitance, zeta: f64) -> Capacitance {
+        self.try_synthesize_cf_for_damping(c_det, Dimensionless::from_base(zeta))
+            .unwrap_or_else(|_| Capacitance::from_base(f64::NAN))
+    }
+
+    /// Maximally flat Butterworth feedback capacitor, or NaN if infeasible.
     #[must_use]
     pub fn synthesize_cf_butterworth(&self, c_det: Capacitance) -> Capacitance {
         self.synthesize_cf_for_damping(c_det, std::f64::consts::FRAC_1_SQRT_2)
@@ -1211,7 +1191,7 @@ impl TransimpedanceAmplifier {
         let si = self
             .input_noise_current_psd(c_det, detector_noise, freq)
             .into_base();
-        NoiseEquivalentPower::from_w_per_rt_hz(si.sqrt() / responsivity.0)
+        NoiseEquivalentPower::from_base(si.sqrt() / responsivity.into_base())
     }
 
     /// Specific detectivity `D* = sqrt(A) / NEP` (`m * sqrt(Hz) / W`).
@@ -1221,7 +1201,7 @@ impl TransimpedanceAmplifier {
         nep: NoiseEquivalentPower,
         active_area: Area,
     ) -> SpecificDetectivity {
-        SpecificDetectivity::from_si(active_area.into_base().sqrt() / nep.0)
+        SpecificDetectivity::from_nep(active_area, nep)
     }
 
     /// Stamp the linear dominant-pole TIA between `[inp, out, gnd]` into a [`NonlinearCircuit`]
@@ -1484,7 +1464,7 @@ impl<const SHAPER_ORDER: usize> ChargeSensitiveAmplifier<SHAPER_ORDER> {
     #[must_use]
     pub fn pileup_probability(&self, event_rate: Frequency, dead_time: Time) -> Dimensionless {
         let lam = event_rate.into_base().max(0.0) * dead_time.into_base().max(0.0);
-        Dimensionless::from_base(1.0 - (-lam).exp())
+        Dimensionless::from_base(-(-lam).exp_m1())
     }
 
     /// Stamp a buffered CR-RC^n shaper between `[inp, out, gnd]` into a [`NonlinearCircuit`]

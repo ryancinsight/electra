@@ -8,55 +8,13 @@
 //! only for data-driven callers such as net-class tables.
 //!
 //! Every table is a `const` array; lookups allocate nothing.
+pub use aequitas::systems::si::units::{KilovoltPerMillimeter, Mil, Thou, VoltPerMillimeter};
 use aequitas::systems::si::{
-    quantities::{Dimensionless, ElectricFieldStrength, ElectricPotential, Length},
-    units::{Millimeter, Volt, VoltPerMeter},
+    quantities::{Dimensionless, ElectricPotential, Length},
+    units::{Millimeter, Volt},
 };
 use electra_board::geom::{Nm, Point, dist_seg_seg_nm, point_in_polygon, segments_cross};
 use std::marker::PhantomData;
-
-// ---------------------------------------------------------------------------------------------
-// Local typed stand-ins for units that arrive with aequitas#325.
-// ---------------------------------------------------------------------------------------------
-
-/// TODO(aequitas#325): replace with the aequitas `Mil`/`Thou` length unit (1 mil = 25.4 µm exactly).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Mil;
-
-impl Mil {
-    /// Metres per mil, exact.
-    pub const METRES: f64 = 25.4e-6;
-
-    /// Convert a length to mil.
-    #[must_use]
-    pub fn of(length: Length) -> f64 {
-        length.into_base() / Self::METRES
-    }
-
-    /// Length of `mil` mil.
-    #[must_use]
-    pub fn length(mil: f64) -> Length {
-        Length::from_base(mil * Self::METRES)
-    }
-}
-
-/// TODO(aequitas#325): replace with the aequitas `V/mm` / `kV/mm` electric-field units.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VoltPerMillimeter;
-
-impl VoltPerMillimeter {
-    /// Express an electric field strength in V/mm.
-    #[must_use]
-    pub fn of(field: ElectricFieldStrength) -> f64 {
-        field.in_unit::<VoltPerMeter>() / 1000.0
-    }
-
-    /// Field strength of `v_per_mm` V/mm.
-    #[must_use]
-    pub fn field(v_per_mm: f64) -> ElectricFieldStrength {
-        ElectricFieldStrength::from_unit::<VoltPerMeter>(v_per_mm * 1000.0)
-    }
-}
 
 #[inline]
 fn mm(v: f64) -> Length {

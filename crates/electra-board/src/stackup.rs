@@ -3,15 +3,18 @@
 //!
 //! One `Stackup` can feed KiCad I/O, DRC, field extraction, PDN, IR-drop and thermal solvers, in
 //! place of the flat `DesignRules::dielectric_er` / `dielectric_height` pair.
-use aequitas::systems::si::quantities::{Dimensionless, Length};
+use aequitas::systems::si::{
+    quantities::{Dimensionless, Length, SurfaceMassDensity},
+    units::OuncePerSquareFoot,
+};
 
 use crate::board::LayerId;
 
-/// TODO(aequitas#325): replace with the aequitas `SurfaceMassDensity` (oz/ft²) quantity.
-/// Nominal copper foil weight, in ounces per square foot (1 oz ≈ 34.8 µm finished).
+/// Nominal copper foil weight backed by `aequitas`'s `SurfaceMassDensity` (oz/ft²;
+/// 1 oz/ft² ≈ 34.8 µm finished thickness).
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct CopperWeightOz(f64);
+pub struct CopperWeightOz(SurfaceMassDensity);
 
 impl CopperWeightOz {
     /// Nominal finished thickness of 1 oz/ft² copper.
@@ -20,19 +23,31 @@ impl CopperWeightOz {
     /// Weight in oz/ft².
     #[must_use]
     pub const fn from_oz_per_ft2(oz: f64) -> Self {
-        Self(oz)
+        Self(SurfaceMassDensity::from_base(oz * OuncePerSquareFoot::SCALE))
+    }
+
+    /// Construct directly from a typed `SurfaceMassDensity`.
+    #[must_use]
+    pub const fn from_surface_mass_density(density: SurfaceMassDensity) -> Self {
+        Self(density)
+    }
+
+    /// Underlying typed `SurfaceMassDensity`.
+    #[must_use]
+    pub const fn surface_mass_density(self) -> SurfaceMassDensity {
+        self.0
     }
 
     /// Weight in oz/ft².
     #[must_use]
     pub const fn oz_per_ft2(self) -> f64 {
-        self.0
+        *self.0.as_base() / OuncePerSquareFoot::SCALE
     }
 
     /// Nominal finished copper thickness.
     #[must_use]
     pub fn thickness(self) -> Length {
-        Length::from_base(self.0.max(0.0) * Self::OZ_THICKNESS_M)
+        Length::from_base(self.oz_per_ft2().max(0.0) * Self::OZ_THICKNESS_M)
     }
 }
 

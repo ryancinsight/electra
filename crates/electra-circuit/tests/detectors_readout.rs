@@ -30,7 +30,7 @@ fn sample_v(run: &Transient, idx: usize, node: &str) -> f64 {
 #[test]
 fn apd_mcintyre_excess_noise_and_mna_stamp() {
     let apd = OpticalDetector::<Apd>::new(
-        Responsivity::from_a_per_w(0.5),
+        Responsivity::from_base(0.5),
         ElectricCurrent::from_base(10e-9),
         ElectricCurrent::from_base(2e-9),
         Capacitance::from_base(10e-12),
@@ -75,15 +75,23 @@ fn apd_mcintyre_excess_noise_and_mna_stamp() {
     assert!((psd - expected_psd).abs() / expected_psd < 1e-12);
 
     // Zero-copy slice photon flux ingestion
-    let fluxes = [
-        PhotonFlux::from_photons_per_s(0.0),
-        PhotonFlux::from_photons_per_s(1e12),
-    ];
+    let fluxes = [PhotonFlux::from_base(0.0), PhotonFlux::from_base(1e12)];
     let mut currents = [ElectricCurrent::from_base(0.0); 2];
     apd.photocurrent_from_flux_into(&fluxes, Length::from_base(850e-9), v_rev, &mut currents)
         .unwrap();
     assert!(currents[1].into_base() > currents[0].into_base());
 
+    let saved = currents;
+    assert!(
+        apd.photocurrent_from_flux_into(
+            &[fluxes[1], PhotonFlux::from_base(f64::NAN)],
+            Length::from_base(850e-9),
+            v_rev,
+            &mut currents
+        )
+        .is_err()
+    );
+    assert_eq!(currents, saved);
     // MNA DC stamp check into a 1 kOhm load resistor
     let mut ckt = NonlinearCircuit::new(parse("Rload out 0 1000\n").unwrap());
     apd.stamp(&mut ckt, "APD1", ["0", "out"], p_opt, v_rev)
@@ -153,12 +161,12 @@ fn tia_butterworth_synthesis_matches_ac_mna_within_one_percent() {
     let nep = tia.nep(
         c_det,
         det_noise,
-        Responsivity::from_a_per_w(0.8),
+        Responsivity::from_base(0.8),
         Frequency::from_base(1e5),
     );
     let d_star = tia.specific_detectivity(nep, Area::from_base(1e-6));
-    assert!(nep.as_w_per_rt_hz() > 0.0);
-    assert!(d_star.as_jones() > 1e10);
+    assert!(nep.into_base() > 0.0);
+    assert!(d_star.in_jones() > 1e10);
 }
 
 #[test]
@@ -260,7 +268,7 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
 
     // PMT dynode cascade gain & ENF
     let pmt = PmtDetector::new(
-        Responsivity::from_a_per_w(0.08),
+        Responsivity::from_base(0.08),
         10,
         4.0,
         ElectricCurrent::from_base(1e-15),
@@ -289,6 +297,16 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
         "cce_anode={cce_anode} vs cathode={cce_cathode}"
     );
 
+    let mut high_transport = czt;
+    high_transport.mu_tau_e_m2_per_v = 1e16;
+    high_transport.mu_tau_h_m2_per_v = 1e16;
+    assert_eq!(
+        high_transport
+            .hecht_cce(Length::from_base(1e-3))
+            .unwrap()
+            .into_base(),
+        1.0
+    );
     // Silicon 5.9 keV Fe-55 X-ray -> ~1639 e-h pairs
     let si = DirectSemiconductorDetector::silicon(
         Length::from_base(300e-6),
@@ -334,7 +352,7 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
 
     // Verify PinPhotodiode compiles and has unity gain
     let pin = OpticalDetector::<PinPhotodiode>::new(
-        Responsivity::from_a_per_w(0.6),
+        Responsivity::from_base(0.6),
         ElectricCurrent::from_base(1e-9),
         ElectricCurrent::from_base(0.0),
         Capacitance::from_base(5e-12),
@@ -360,4 +378,39 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
             .into_base(),
         1.0
     );
+}
+
+#[test]
+fn finite_gain_tia_rejects_infeasible_damping_and_recovers_butterworth_shape() {
+    let c = Capacitance::from_base;
+    let f = Frequency::from_base;
+    let mut tia = TransimpedanceAmplifier::new(
+        ElectricalImpedance::from_base(1e6),
+        c(0.),
+        f(1e8),
+        100.,
+        c(2e-12),
+        VoltageAmplitudeSpectralDensity::from_base(1e-9),
+        CurrentAmplitudeSpectralDensity::from_base(1e-12),
+        ThermodynamicTemperature::from_base(300.),
+    )
+    .unwrap();
+    let detector = c(98e-12);
+    let target = Dimensionless::from_base(std::f64::consts::FRAC_1_SQRT_2);
+    assert!(tia.try_synthesize_cf_for_damping(detector, target).is_err());
+    assert!(tia.synthesize_cf_butterworth(detector).into_base().is_nan());
+    for gain in [250., 500., 1e3, 1e5, 1e8] {
+        tia.dc_gain = gain;
+        tia.c_f = tia.try_synthesize_cf_for_damping(detector, target).unwrap();
+        let dc = tia.closed_loop_transimpedance(detector, f(0.)).norm();
+        let bw = tia.closed_loop_bandwidth(detector).into_base();
+        for ratio in [0.1_f64, 0.5, 1., 2., 10.] {
+            let measured = tia
+                .closed_loop_transimpedance(detector, f(ratio * bw))
+                .norm()
+                / dc;
+            let expected = (1. + ratio.powi(4)).sqrt().recip();
+            assert!((measured - expected).abs() < 1e-12);
+        }
+    }
 }

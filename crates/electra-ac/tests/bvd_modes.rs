@@ -136,3 +136,27 @@ fn immersion_keeps_the_compliance_and_scales_mass_with_the_square() {
     let still = air.immersed(Frequency::from_base(6.57e6), 0.);
     assert_eq!(still.unwrap_err(), BankError::Resistance);
 }
+
+#[test]
+fn lossless_bvd_frequencies_and_invalid_components() {
+    use electra_ac::piezo::{bvd_anti_resonance, bvd_series_resonance};
+    let c = Capacitance::from_base(50e-12);
+    let c0 = Capacitance::from_base(250e-12);
+    for f in [220e3_f64, 1e6, 2e6, 4e6] {
+        let l = Inductance::from_base(1.0 / ((TAU * f).powi(2) * c.into_base()));
+        let fs = bvd_series_resonance(l, c).unwrap().into_base();
+        let fp = bvd_anti_resonance(l, c, c0).unwrap().into_base();
+        assert!((fs / f - 1.0).abs() < 1e-14);
+        assert!(((fp / fs).powi(2) - 1.2).abs() < 1e-14);
+        assert!(matches!(
+            bvd_anti_resonance(l, c, Capacitance::from_base(0.0)),
+            Err(BankError::Capacitance)
+        ));
+    }
+    for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            bvd_series_resonance(Inductance::from_base(value), c),
+            Err(BankError::Inductance)
+        ));
+    }
+}

@@ -9,9 +9,8 @@ use aequitas::systems::si::quantities::{ElectricCurrent, ElectricPotential, Leng
 use crate::board::{Board, LayerId, NetId};
 use crate::geom::{Nm, Point};
 
-/// TODO(aequitas#325): replace with the aequitas `SheetResistance` (Ω/sq). Sheet resistance has
-/// the dimension of resistance, so it is carried as an impedance until then.
-pub type SheetResistance = aequitas::systems::si::quantities::ElectricalImpedance;
+/// Surface sheet resistance (Ω/sq), re-exported from `aequitas`.
+pub use aequitas::systems::si::quantities::SheetResistance;
 
 /// Surface leakage current `I = ΔV · L / (ρ_s · d)` across a surface gap of length `path_length`
 /// and width `gap`.

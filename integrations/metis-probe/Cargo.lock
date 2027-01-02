@@ -88,9 +88,9 @@ dependencies = [
 
 [[package]]
 name = "aequitas"
-version = "0.14.4"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a9056974be1a07c31c70e1dc112e510618acc9bf03ed5232537091709d2013"
+checksum = "d42d4fef1566aae9bf1d1b4047979430d43911dc6f0eac0db4659a2f9cce1cc8"
 dependencies = [
  "eunomia 0.14.1",
  "typenum",
@@ -136,7 +136,7 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06e4aa238ab4cb8ca77a7ea6d62e7fc1b358f31e32adb4a49824e68481350319"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "eunomia 0.14.1",
 ]
 
@@ -493,7 +493,7 @@ dependencies = [
 name = "electra-ac"
 version = "0.16.0"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "electra-network",
  "eunomia 0.14.1",
  "proteus-mat",
@@ -503,7 +503,7 @@ dependencies = [
 name = "electra-board"
 version = "0.13.2"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "tyche-core",
 ]
 
@@ -511,7 +511,7 @@ dependencies = [
 name = "electra-board-field"
 version = "0.18.0"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "electra-ac",
  "electra-board",
  "electra-network",
@@ -522,7 +522,7 @@ dependencies = [
 name = "electra-circuit"
 version = "0.20.0"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "athena-core",
  "electra-ac",
  "electra-network",
@@ -544,7 +544,7 @@ dependencies = [
 name = "electra-metis-probe"
 version = "0.9.0"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "electra-ac",
  "electra-board",
  "electra-board-field",
@@ -561,7 +561,7 @@ dependencies = [
 name = "electra-network"
 version = "0.12.2"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
 ]
 
 [[package]]
@@ -948,7 +948,7 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1006da67dd71f4cd618de0644b35eff7bd2d373f0ac28053d5b52a50d9383b65"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "eunomia 0.14.1",
 ]
 
@@ -1004,7 +1004,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b21ff90dc1203e3d4c33731aea9f997f206be2c81d0f1f34e31a151e1a0b2e5e"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "eunomia 0.14.1",
 ]
 
@@ -1637,7 +1637,7 @@ version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19cc18a0e663f6b275f6df8078682f35b054f354bc087e04f6b431ac93f7a5a9"
 dependencies = [
- "aequitas 0.14.4",
+ "aequitas 0.14.6",
  "eunomia 0.14.1",
 ]
 

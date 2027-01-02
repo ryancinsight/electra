@@ -19,50 +19,10 @@ use std::f64::consts::{PI, TAU};
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Local typed decibel wrapper.
-///
-/// `TODO(aequitas#323)`: replace with `aequitas` logarithmic level / `NoiseFigure` types
-/// once ryancinsight/aequitas#323 merges and is released.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct Decibel(pub f64);
+pub use aequitas::systems::si::levels::{Decibel, NoiseFigure, PowerLevel};
 
-impl Decibel {
-    /// Construct from a decibel value.
-    #[must_use]
-    pub const fn new(db: f64) -> Self {
-        Self(db)
-    }
-
-    /// Raw value in dB.
-    #[must_use]
-    pub const fn as_db(self) -> f64 {
-        self.0
-    }
-
-    /// Convert from a linear power ratio `P_out / P_in` (`10 log10(ratio)`).
-    #[must_use]
-    pub fn from_power_ratio(ratio: f64) -> Self {
-        Self(10.0 * ratio.log10())
-    }
-
-    /// Convert to a linear power ratio `10^(dB / 10)`.
-    #[must_use]
-    pub fn to_power_ratio(self) -> f64 {
-        10.0_f64.powf(self.0 / 10.0)
-    }
-
-    /// Convert from a linear amplitude ratio `A_out / A_in` (`20 log10(ratio)`).
-    #[must_use]
-    pub fn from_amplitude_ratio(ratio: f64) -> Self {
-        Self(20.0 * ratio.log10())
-    }
-
-    /// Convert to a linear amplitude ratio `10^(dB / 20)`.
-    #[must_use]
-    pub fn to_amplitude_ratio(self) -> f64 {
-        10.0_f64.powf(self.0 / 20.0)
-    }
-}
+/// Maximum rate of change of the output potential (V/s).
+pub type VoltageSlewRate = <ElectricPotential as std::ops::Div<Time>>::Output;
 
 /// Errors returned when constructing or validating ultrasound TX/RX hardware models.
 #[derive(Clone, Debug, PartialEq)]
@@ -381,8 +341,8 @@ pub struct LevelComparison {
     pub additional_rails: usize,
 }
 
-/// Zero-allocation comparison of 3-level RTZ, 5-level integrated (eta=0.70), and
-/// 5-level external-FET (eta=0.85) charge-recovery topologies.
+/// Zero-allocation comparison of 3-level RTZ, 5-level integrated (eta=0.85), and
+/// 5-level external-FET (eta=0.70) charge-recovery topologies.
 #[must_use]
 pub fn compare_drive_topologies(
     c_load: Capacitance,
@@ -393,8 +353,8 @@ pub fn compare_drive_topologies(
 ) -> [LevelComparison; 3] {
     let presets: [(&'static str, usize, f64); 3] = [
         ("3-level return-to-zero", 3, 0.0),
-        ("5-level integrated", 5, 0.70),
-        ("5-level external FET", 5, 0.85),
+        ("5-level integrated", 5, 0.85),
+        ("5-level external FET", 5, 0.70),
     ];
     let p_3lv = dynamic_switching_loss(c_load, v_pp, freq, duty, 3, Dimensionless::from_base(0.0));
     presets.map(|(label, n, eta)| {
@@ -693,7 +653,7 @@ impl DwellPattern {
     pub fn path_fractions(self, n_levels: usize) -> (f64, f64) {
         match self {
             Self::Equal => {
-                let steps = (2 * n_levels.saturating_sub(1)).max(2) as f64;
+                let steps = 2.0 * n_levels.saturating_sub(1).max(1) as f64;
                 let frac = 1.0 / steps;
                 (frac, frac)
             }
@@ -733,10 +693,24 @@ pub struct PulserDissipation {
 }
 
 impl PulserDissipation {
+    /// Reject estimates from invalid or unrepresentable operating points.
+    pub fn checked(self) -> Result<Self, UltrasoundError> {
+        if !self.step_time.into_base().is_finite()
+            || !self.device_total.into_base().is_finite()
+            || !self.edge_time.into_base().is_finite()
+        {
+            return Err(UltrasoundError::InvalidParameter(
+                "invalid pulser operating point",
+            ));
+        }
+        Ok(self)
+    }
     /// Returns `true` if the slowest edge settles within its available step dwell time.
     #[must_use]
     pub fn edges_settle(&self) -> bool {
-        self.edge_time.into_base() <= self.step_time.into_base()
+        let edge = self.edge_time.into_base();
+        let dwell = self.step_time.into_base();
+        edge.is_finite() && edge >= 0.0 && dwell.is_finite() && dwell > 0.0 && edge <= dwell
     }
 }
 
@@ -862,7 +836,13 @@ impl<T: PulserTopology> PulserBuilder<T, Ready> {
         self
     }
 
-    /// Configure optional controlled output slew rate in V/s.
+    /// Configure the maximum absolute rate of change of output voltage.
+    #[must_use]
+    pub fn slew_rate(self, slew_rate: VoltageSlewRate) -> Self {
+        self.slew_rate_v_per_s(slew_rate.into_base())
+    }
+
+    /// Compatibility input in V/s. Prefer [Self::slew_rate].
     #[must_use]
     pub const fn slew_rate_v_per_s(mut self, slew_rate: f64) -> Self {
         self.slew_rate_v_per_s = Some(slew_rate);
@@ -887,6 +867,39 @@ impl<T: PulserTopology> PulserBuilder<T, Ready> {
         let output = self
             .output
             .ok_or(UltrasoundError::InvalidParameter("missing output stage"))?;
+        VoltageRange::new(rails.min, rails.max)?;
+        if self
+            .slew_rate_v_per_s
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
+            return Err(UltrasoundError::InvalidParameter(
+                "slew must be finite and positive",
+            ));
+        }
+        for path in [Some(output.source), Some(output.sink), output.zero_clamp]
+            .into_iter()
+            .flatten()
+        {
+            let r = path.r_on.into_base();
+            let peak = path.peak_current.into_base();
+            if !r.is_finite() || r < 0.0 || peak.is_nan() || peak <= 0.0 {
+                return Err(UltrasoundError::InvalidParameter(
+                    "invalid resistance or current limit",
+                ));
+            }
+        }
+        if [
+            self.q_g.into_base(),
+            self.v_gate.into_base(),
+            self.q_rr.into_base(),
+        ]
+        .iter()
+        .any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return Err(UltrasoundError::InvalidParameter(
+                "gate and recovery parameters must be finite and nonnegative",
+            ));
+        }
         let eta = self.cr_efficiency.into_base();
         if !eta.is_finite() || !(0.0..=1.0).contains(&eta) {
             return Err(UltrasoundError::InvalidParameter(
@@ -973,7 +986,37 @@ impl<T: PulserTopology> HvPulser<T> {
         r_series: ElectricalImpedance,
         dwell: DwellPattern,
     ) -> PulserDissipation {
-        let levels = T::LEVELS;
+        self.dissipation_for_levels(T::LEVELS, drive_freq, duty, c_load, v_pp, r_series, dwell)
+    }
+
+    /// Checked estimate. Reject operating points outside the rail span or physical domain.
+    pub fn try_dissipation(
+        &self,
+        drive_freq: Frequency,
+        duty: Dimensionless,
+        c_load: Capacitance,
+        v_pp: ElectricPotential,
+        r_series: ElectricalImpedance,
+        dwell: DwellPattern,
+    ) -> Result<PulserDissipation, UltrasoundError> {
+        let est = self.dissipation(drive_freq, duty, c_load, v_pp, r_series, dwell);
+        est.checked()
+    }
+
+    /// Evaluate a programmable driver with runtime-selected active level count.
+    /// Invalid operating points cannot pass [PulserDissipation::edges_settle].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dissipation_for_levels(
+        &self,
+        levels: usize,
+        drive_freq: Frequency,
+        duty: Dimensionless,
+        c_load: Capacitance,
+        v_pp: ElectricPotential,
+        r_series: ElectricalImpedance,
+        dwell: DwellPattern,
+    ) -> PulserDissipation {
         let dynamic_total =
             dynamic_switching_loss(c_load, v_pp, drive_freq, duty, levels, self.cr_efficiency);
         let c_oss_loss = dynamic_switching_loss(
@@ -984,8 +1027,22 @@ impl<T: PulserTopology> HvPulser<T> {
             levels,
             self.cr_efficiency,
         );
-        let step = T::edge_step(v_pp);
-        let (source, sink) = (self.output.source, self.output.sink);
+        let step =
+            ElectricPotential::from_base(v_pp.into_base() / levels.saturating_sub(1).max(1) as f64);
+        // A voltage slew limit is equivalent to an additional current ceiling I=C·dV/dt.
+        // Combine limits before solving the constant-current and exponential phases.
+        let cap = c_load.into_base() + self.c_oss.into_base();
+        let edge_cap = Capacitance::from_base(cap);
+        let limited = |mut path: OutputPath| {
+            if let Some(rate) = self.slew_rate_v_per_s
+                && cap > 0.0
+            {
+                path.peak_current =
+                    ElectricCurrent::from_base(path.peak_current.into_base().min(cap * rate));
+            }
+            path
+        };
+        let (source, sink) = (limited(self.output.source), limited(self.output.sink));
         let (rail, zero) = dwell.path_fractions(levels);
         let mut series_share =
             0.5 * (source.series_share(step, r_series) + sink.series_share(step, r_series));
@@ -996,31 +1053,67 @@ impl<T: PulserTopology> HvPulser<T> {
         let mut current_limited =
             source.saturates(step, r_series) || sink.saturates(step, r_series);
         let mut edge_time_s = source
-            .edge_time(step, r_series, c_load)
+            .edge_time(step, r_series, edge_cap)
             .into_base()
-            .max(sink.edge_time(step, r_series, c_load).into_base());
-        let mut fraction = rail.min(zero);
+            .max(sink.edge_time(step, r_series, edge_cap).into_base());
+        let dead = self.dead_time.into_base();
+        let f = drive_freq.into_base();
+        let available = |fraction: f64| (fraction / f - dead).max(0.0);
+        let mut dwell_time = available(rail.min(zero));
 
-        if let Some(clamp) = self.output.zero_clamp.filter(|_| levels % 2 == 1) {
+        if let Some(clamp) = self
+            .output
+            .zero_clamp
+            .filter(|_| levels >= 3 && levels % 2 == 1)
+            .map(limited)
+        {
             series_share +=
                 (clamp.series_share(step, r_series) - series_share) / (levels - 1) as f64;
             peak_edge_current =
                 peak_edge_current.max(clamp.demanded_current(step, r_series).into_base());
             current_limited |= clamp.saturates(step, r_series);
-            let clamp_time = clamp.edge_time(step, r_series, c_load).into_base();
-            if clamp_time * rail > edge_time_s * zero {
+            let clamp_time = clamp.edge_time(step, r_series, edge_cap).into_base();
+            if available(zero) == 0.0
+                || clamp_time * available(rail) > edge_time_s * available(zero)
+            {
                 edge_time_s = clamp_time;
-                fraction = zero;
+                dwell_time = available(zero);
             } else {
-                fraction = rail;
+                dwell_time = available(rail);
             }
         }
 
         let dyn_tot = dynamic_total.into_base();
         let dynamic_series_r = dyn_tot * series_share;
         let dynamic_device = dyn_tot - dynamic_series_r;
-        let f = drive_freq.into_base();
         let d = duty.into_base();
+        let v = v_pp.into_base();
+        let rs = r_series.into_base();
+        if !(levels >= 2
+            && f.is_finite()
+            && f > 0.0
+            && (0.0..=1.0).contains(&d)
+            && cap.is_finite()
+            && c_load.into_base() >= 0.0
+            && rs.is_finite()
+            && rs >= 0.0
+            && v.is_finite()
+            && v >= 0.0
+            && v <= self.rails.peak_to_peak().into_base()
+            && dead.is_finite()
+            && dead >= 0.0
+            && rail > 0.0
+            && rail <= 1.0
+            && ((zero > 0.0 && zero <= 1.0) || (levels.is_multiple_of(2) && zero == f64::INFINITY))
+            && self
+                .slew_rate_v_per_s
+                .is_none_or(|rate| rate.is_finite() && rate > 0.0))
+        {
+            dwell_time = f64::NAN;
+        }
+        if let Some(rate) = self.slew_rate_v_per_s {
+            edge_time_s = edge_time_s.max((1.0 - EDGE_SETTLE_FRACTION) * step.into_base() / rate);
+        }
         let gate = d * self.q_g.into_base() * self.v_gate.into_base() * f;
         let recovery = d * self.q_rr.into_base() * v_pp.into_base() * f;
         let coss = c_oss_loss.into_base();
@@ -1036,7 +1129,7 @@ impl<T: PulserTopology> HvPulser<T> {
             peak_edge_current: ElectricCurrent::from_base(peak_edge_current),
             current_limited,
             edge_time: Time::from_base(edge_time_s),
-            step_time: Time::from_base(fraction / f),
+            step_time: Time::from_base(dwell_time),
         }
     }
 
@@ -1049,6 +1142,9 @@ impl<T: PulserTopology> HvPulser<T> {
     /// The waveform steps smoothly via `tanh` transitions of characteristic width `t_edge`
     /// from `v_low` up through `N - 1` equal steps to `v_high = v_low + v_pp` and back
     /// down through `N - 1` equal steps to `v_low`, with uniform step dwell `step_dwell`.
+    /// With controlled slew or dead time, use bounded linear source ramps after a
+    /// hold interval. This Thévenin approximation does not model a tri-stated
+    /// bridge or individual switch conduction during the hold interval.
     #[allow(clippy::too_many_arguments)]
     pub fn stamp_multilevel_cycle(
         &self,
@@ -1062,26 +1158,54 @@ impl<T: PulserTopology> HvPulser<T> {
     ) -> Result<String, NonlinearError> {
         let steps = T::LEVELS.saturating_sub(1).max(1);
         let dv = v_pp.into_base() / steps as f64;
-        let dt = step_dwell.into_base().max(1e-12);
-        let te = t_edge.into_base().max(1e-12);
+        let dt = step_dwell.into_base();
+        let te = t_edge.into_base();
         let v0 = v_low.into_base();
-
-        // Build smooth stepped ramp-up (steps edges) and ramp-down (steps edges)
-        // starting at t = dt so t = 0 starts cleanly at v_low.
-        let mut expr = format!("{v0:.17e}");
-        for k in 0..steps {
-            let t_k = dt * (k + 1) as f64;
-            expr.push_str(&format!(
-                " + {:.17e} * 0.5 * (1 + tanh((time - {t_k:.17e}) / {te:.17e}))",
-                dv
+        let dead = self.dead_time.into_base();
+        let range = VoltageRange::new(v_low, ElectricPotential::from_base(v0 + v_pp.into_base()))
+            .map_err(|e| NonlinearError::Source(e.to_string()))?;
+        if !(self.rails.contains(range)
+            && dt.is_finite()
+            && dt > 0.0
+            && te.is_finite()
+            && te > 0.0
+            && dv.is_finite()
+            && dv >= 0.0
+            && dead >= 0.0
+            && dead < dt
+            && self
+                .slew_rate_v_per_s
+                .is_none_or(|rate| rate.is_finite() && rate > 0.0))
+        {
+            return Err(NonlinearError::Source(
+                "invalid pulser swing or edge timing".into(),
             ));
         }
-        for k in 0..steps {
-            let t_k = dt * (steps + 1 + k) as f64;
-            expr.push_str(&format!(
-                " - {:.17e} * 0.5 * (1 + tanh((time - {t_k:.17e}) / {te:.17e}))",
-                dv
-            ));
+        let ramp = if dead > 0.0 || self.slew_rate_v_per_s.is_some() {
+            let width = (2.0 * te).max(dv / self.slew_rate_v_per_s.unwrap_or(f64::INFINITY));
+            if width > dt - dead {
+                return Err(NonlinearError::Source(
+                    "pulser ramp exceeds available dwell".into(),
+                ));
+            }
+            Some(width)
+        } else {
+            None
+        };
+        let mut expr = format!("{v0:.17e}");
+        for (leg, sign) in [(0, "+"), (1, "-")] {
+            for k in 0..steps {
+                let t_k = dt * (leg * steps + k + 1) as f64 + dead;
+                if let Some(width) = ramp {
+                    expr.push_str(&format!(
+                        " {sign} {dv:.17e} * min(1,max(0,(time - {t_k:.17e}) / {width:.17e}))"
+                    ));
+                } else {
+                    expr.push_str(&format!(
+                        " {sign} {dv:.17e} * 0.5 * (1 + tanh((time - {t_k:.17e}) / {te:.17e}))"
+                    ));
+                }
+            }
         }
 
         let drv_node = format!("{name}_drv");
@@ -1261,14 +1385,15 @@ impl<K> TrSwitch<K> {
     /// Noise figure contribution of the series `R_on` in a reference impedance `z_ref`
     /// (typically 50 ohm): `NF = 10 log10(1 + R_on / Z_ref)`.
     #[must_use]
-    pub fn noise_figure_db(&self, z_ref: ElectricalImpedance) -> Decibel {
-        Decibel::from_power_ratio(1.0 + self.r_on.into_base() / z_ref.into_base())
+    pub fn noise_figure_db(&self, z_ref: ElectricalImpedance) -> NoiseFigure {
+        let f = Dimensionless::from_base(1.0 + self.r_on.into_base() / z_ref.into_base());
+        NoiseFigure::from_noise_factor(f).unwrap_or_else(|| NoiseFigure::from_unit::<Decibel>(0.0))
     }
 
     /// Off-state capacitive feedthrough isolation in dB at frequency `freq` into `z_load`:
     /// `ISO = -20 log10(|Z_load / (Z_load + 1/(j omega C_off) || R_off)|)`.
     #[must_use]
-    pub fn off_isolation_db(&self, freq: Frequency, z_load: ElectricalImpedance) -> Decibel {
+    pub fn off_isolation_db(&self, freq: Frequency, z_load: ElectricalImpedance) -> PowerLevel {
         let w = TAU * freq.into_base();
         let g_off = 1.0 / self.r_off.into_base();
         let b_off = w * self.c_off.into_base();
@@ -1278,7 +1403,7 @@ impl<K> TrSwitch<K> {
         let re = 1.0 + g_off * z_l;
         let im = b_off * z_l;
         let h_mag = (y_off_mag * z_l) / re.hypot(im);
-        Decibel::new(-20.0 * h_mag.max(1e-18).log10())
+        PowerLevel::from_unit::<Decibel>(-20.0 * h_mag.max(1e-18).log10())
     }
 
     /// PCB area saved per channel vs. an external diode clamp (mm^2).

@@ -130,24 +130,24 @@ impl ThermalNoiseSpec {
         Ok(spec)
     }
 
-    /// Construct from system noise figure in decibels (`NF_dB >= 0`, `F = 10^(NF_dB / 10)`).
+    /// Construct from a typed system noise figure (`NF >= 0 dB`, `F = 10^(NF_dB / 10)`).
     pub fn from_noise_figure_db(
         temperature: ThermodynamicTemperature,
         acoustic_impedance: AcousticImpedance,
-        noise_figure_db: f64,
+        noise_figure: NoiseFigure,
         bandwidth: Frequency,
         element_area: Area,
     ) -> Result<Self, ReceiverError> {
-        if !noise_figure_db.is_finite() || noise_figure_db < 0.0 {
+        let nf_db = noise_figure.in_unit::<Decibel>();
+        if !nf_db.is_finite() || nf_db < 0.0 {
             return Err(ReceiverError::InvalidThermalNoise(
                 "noise figure in dB must be finite and nonnegative",
             ));
         }
-        let factor = 10.0_f64.powf(noise_figure_db / 10.0);
         Self::new(
             temperature,
             acoustic_impedance,
-            Dimensionless::from_base(factor),
+            noise_figure.noise_factor(),
             bandwidth,
             element_area,
         )
@@ -159,7 +159,7 @@ impl ThermalNoiseSpec {
         Self::from_noise_figure_db(
             ThermodynamicTemperature::from_base(310.15),
             AcousticImpedance::from_base(1.48e6),
-            14.0,
+            NoiseFigure::from_unit::<Decibel>(14.0),
             Frequency::from_base(20.0e6),
             element_area,
         )
@@ -391,16 +391,16 @@ impl GainBlankingStage {
         })
     }
 
-    /// Construct from amplitude gain in decibels (`G = 10^(gain_db / 20)`).
+    /// Construct from a typed logarithmic gain level (`G = 10^(gain_db / 20)`).
     pub fn from_gain_db(
-        gain_db: f64,
+        gain: PowerLevel,
         blanking_windows: Vec<BlankingWindow>,
     ) -> Result<Self, ReceiverError> {
+        let gain_db = gain.in_unit::<Decibel>();
         if !gain_db.is_finite() {
             return Err(ReceiverError::InvalidGain("gain in dB must be finite"));
         }
-        let linear = 10.0_f64.powf(gain_db / 20.0);
-        Self::new(Dimensionless::from_base(linear), blanking_windows)
+        Self::new(gain.linear_amplitude_ratio(), blanking_windows)
     }
 
     /// Unity-gain stage with no blanking windows.
@@ -647,6 +647,21 @@ pub struct QuantizedRecord {
     pub clipped_samples: usize,
 }
 
+/// A zero-allocation ADC result. Unquantized records borrow the input directly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuantizedView<'a> {
+    /// Reconstructed samples or the original unquantized input.
+    pub samples: &'a [Pressure],
+    /// Signed ADC codes for quantized samples.
+    pub codes: Option<&'a [i64]>,
+    /// Full-scale pressure.
+    pub rail: Pressure,
+    /// Resolution in pressure units.
+    pub lsb: Option<Pressure>,
+    /// Number of saturated codes.
+    pub clipped_samples: usize,
+}
+
 /// Single-rounding signed ADC quantizer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdcQuantizer {
@@ -694,52 +709,88 @@ impl AdcQuantizer {
         }
     }
 
+    fn validate_samples(samples: &[Pressure]) -> Result<(), ReceiverError> {
+        if let Some(index) = samples.iter().position(|p| !p.into_base().is_finite()) {
+            return Err(ReceiverError::NonFiniteSample { index });
+        }
+        Ok(())
+    }
+
+    fn encode(self, samples: &[Pressure], bits: u8, mut emit: impl FnMut(Pressure, i64)) -> usize {
+        let half_levels = 1i64 << (bits - 1);
+        let step = self.rail.rail().into_base() / (half_levels as f64);
+        let mut clipped = 0;
+        for p in samples {
+            let raw = (p.into_base() / step).round_ties_even();
+            let code = (raw as i64).clamp(-half_levels, half_levels - 1);
+            clipped += usize::from(raw != code as f64);
+            emit(Pressure::from_base((code as f64) * step), code);
+        }
+        clipped
+    }
+
+    /// Quantize into reusable buffers. Each must match the input length in quantized
+    /// mode. Both are ignored in bypass mode. Errors leave both buffers unchanged.
+    pub fn quantize_into<'a>(
+        self,
+        samples: &'a [Pressure],
+        out: &'a mut [Pressure],
+        codes: &'a mut [i64],
+    ) -> Result<QuantizedView<'a>, ReceiverError> {
+        Self::validate_samples(samples)?;
+        let mut view = QuantizedView {
+            samples,
+            codes: None,
+            rail: self.rail.rail(),
+            lsb: self.lsb(),
+            clipped_samples: 0,
+        };
+        if let AdcResolution::Bits(bits) = self.resolution {
+            for len in [out.len(), codes.len()] {
+                if len != samples.len() {
+                    return Err(ReceiverError::LengthMismatch {
+                        times: samples.len(),
+                        samples: len,
+                    });
+                }
+            }
+            let mut index = 0;
+            view.clipped_samples = self.encode(samples, bits, |pressure, code| {
+                out[index] = pressure;
+                codes[index] = code;
+                index += 1;
+            });
+            view.samples = out;
+            view.codes = Some(codes);
+        }
+        Ok(view)
+    }
+
     /// Quantize every sample with **exactly one** rounding onto the signed grid.
     pub fn quantize(self, samples: &[Pressure]) -> Result<QuantizedRecord, ReceiverError> {
-        for (idx, p) in samples.iter().enumerate() {
-            if !p.into_base().is_finite() {
-                return Err(ReceiverError::NonFiniteSample { index: idx });
+        Self::validate_samples(samples)?;
+        let mut out = Vec::with_capacity(samples.len());
+        let (codes, clipped_samples) = match self.resolution {
+            AdcResolution::Unquantized => {
+                out.extend_from_slice(samples);
+                (None, 0)
             }
-        }
-        match self.resolution {
-            AdcResolution::Unquantized => Ok(QuantizedRecord {
-                samples: samples.to_vec(),
-                codes: None,
-                rail: self.rail.rail(),
-                lsb: None,
-                clipped_samples: 0,
-            }),
             AdcResolution::Bits(bits) => {
-                let half_levels = 1i64 << (bits - 1);
-                let min_code = -half_levels;
-                let max_code = half_levels - 1;
-                let step = self.rail.rail().into_base() / (half_levels as f64);
                 let mut codes = Vec::with_capacity(samples.len());
-                let mut out = Vec::with_capacity(samples.len());
-                let mut clipped = 0usize;
-                for &p in samples {
-                    let raw = (p.into_base() / step).round_ties_even();
-                    let code = if raw < min_code as f64 {
-                        clipped += 1;
-                        min_code
-                    } else if raw > max_code as f64 {
-                        clipped += 1;
-                        max_code
-                    } else {
-                        raw as i64
-                    };
+                let clipped = self.encode(samples, bits, |pressure, code| {
+                    out.push(pressure);
                     codes.push(code);
-                    out.push(Pressure::from_base((code as f64) * step));
-                }
-                Ok(QuantizedRecord {
-                    samples: out,
-                    codes: Some(codes),
-                    rail: self.rail.rail(),
-                    lsb: Some(Pressure::from_base(step)),
-                    clipped_samples: clipped,
-                })
+                });
+                (Some(codes), clipped)
             }
-        }
+        };
+        Ok(QuantizedRecord {
+            samples: out,
+            codes,
+            rail: self.rail.rail(),
+            lsb: self.lsb(),
+            clipped_samples,
+        })
     }
 }
 
@@ -934,7 +985,9 @@ impl UltrasoundReceiverChain {
 // ---------------------------------------------------------------------------
 
 use crate::nonlinear::{NonlinearCircuit, NonlinearError};
-pub use crate::ultrasound::{Decibel, DiodeBridge, IntegratedMosfet, TrSwitch};
+pub use crate::ultrasound::{
+    Decibel, DiodeBridge, IntegratedMosfet, NoiseFigure, PowerLevel, TrSwitch,
+};
 use crate::{Capacitance, ElectricalImpedance};
 use aequitas::systems::si::spectral::{
     CurrentAmplitudeSpectralDensity, VoltageAmplitudeSpectralDensity,
@@ -997,30 +1050,33 @@ pub struct LinearDbTgc {
     /// Reference start instant `t0`.
     pub t_start: Instant,
     /// Initial gain at `t_start` in dB.
-    pub initial_gain: Decibel,
+    pub initial_gain: PowerLevel,
     /// Gain ramp rate in dB per second (e.g. `0.5e6` for `0.5 dB/us`).
     pub slope_db_per_s: f64,
     /// Minimum clamped gain in dB.
-    pub min_gain: Decibel,
+    pub min_gain: PowerLevel,
     /// Maximum clamped gain in dB.
-    pub max_gain: Decibel,
+    pub max_gain: PowerLevel,
 }
 
 impl LinearDbTgc {
     /// Construct a validated linear-in-dB TGC profile.
     pub fn new(
         t_start: Instant,
-        initial_gain: Decibel,
+        initial_gain: PowerLevel,
         slope_db_per_s: f64,
-        min_gain: Decibel,
-        max_gain: Decibel,
+        min_gain: PowerLevel,
+        max_gain: PowerLevel,
     ) -> Result<Self, ReceiverError> {
+        let init_db = initial_gain.in_unit::<Decibel>();
+        let min_db = min_gain.in_unit::<Decibel>();
+        let max_db = max_gain.in_unit::<Decibel>();
         if !t_start.into_time().into_base().is_finite()
-            || !initial_gain.as_db().is_finite()
+            || !init_db.is_finite()
             || !slope_db_per_s.is_finite()
-            || !min_gain.as_db().is_finite()
-            || !max_gain.as_db().is_finite()
-            || min_gain.as_db() > max_gain.as_db()
+            || !min_db.is_finite()
+            || !max_db.is_finite()
+            || min_db > max_db
         {
             return Err(ReceiverError::InvalidGain(
                 "TGC parameters must be finite with min_gain <= max_gain",
@@ -1037,32 +1093,34 @@ impl LinearDbTgc {
 
     /// Evaluate gain in dB at instant `t`.
     #[must_use]
-    pub fn gain_db_at(&self, t: Instant) -> Decibel {
+    pub fn gain_db_at(&self, t: Instant) -> PowerLevel {
         let dt = (t.into_time().into_base() - self.t_start.into_time().into_base()).max(0.0);
-        let db = (self.initial_gain.as_db() + self.slope_db_per_s * dt)
-            .clamp(self.min_gain.as_db(), self.max_gain.as_db());
-        Decibel::new(db)
+        let db = (self.initial_gain.in_unit::<Decibel>() + self.slope_db_per_s * dt).clamp(
+            self.min_gain.in_unit::<Decibel>(),
+            self.max_gain.in_unit::<Decibel>(),
+        );
+        PowerLevel::from_unit::<Decibel>(db)
     }
 }
 
 impl TgcGainCurve for LinearDbTgc {
     #[inline]
     fn linear_gain_at(&self, t: Instant) -> Dimensionless {
-        Dimensionless::from_base(self.gain_db_at(t).to_amplitude_ratio())
+        self.gain_db_at(t).linear_amplitude_ratio()
     }
 }
 
-/// Piecewise-linear-in-dB TGC curve defined by `N` compile-time breakpoints `(Instant, Decibel)`
+/// Piecewise-linear-in-dB TGC curve defined by `N` compile-time breakpoints `(Instant, PowerLevel)`
 /// with zero heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PiecewiseLinearTgc<const N: usize> {
     /// Sorted `(t_i, gain_db_i)` knots.
-    pub knots: [(Instant, Decibel); N],
+    pub knots: [(Instant, PowerLevel); N],
 }
 
 impl<const N: usize> PiecewiseLinearTgc<N> {
     /// Construct a validated piecewise-linear TGC curve (`N >= 2`, strictly increasing times).
-    pub fn new(knots: [(Instant, Decibel); N]) -> Result<Self, ReceiverError> {
+    pub fn new(knots: [(Instant, PowerLevel); N]) -> Result<Self, ReceiverError> {
         if N < 2 {
             return Err(ReceiverError::InvalidGain(
                 "piecewise TGC requires at least 2 knots",
@@ -1070,7 +1128,7 @@ impl<const N: usize> PiecewiseLinearTgc<N> {
         }
         for i in 0..N {
             let t = knots[i].0.into_time().into_base();
-            let g = knots[i].1.as_db();
+            let g = knots[i].1.in_unit::<Decibel>();
             if !t.is_finite() || !g.is_finite() {
                 return Err(ReceiverError::InvalidGain("TGC knots must be finite"));
             }
@@ -1085,7 +1143,7 @@ impl<const N: usize> PiecewiseLinearTgc<N> {
 
     /// Evaluate interpolated gain in dB at instant `t`.
     #[must_use]
-    pub fn gain_db_at(&self, t: Instant) -> Decibel {
+    pub fn gain_db_at(&self, t: Instant) -> PowerLevel {
         let ts = t.into_time().into_base();
         if ts <= self.knots[0].0.into_time().into_base() {
             return self.knots[0].1;
@@ -1098,9 +1156,9 @@ impl<const N: usize> PiecewiseLinearTgc<N> {
             let t1 = w[1].0.into_time().into_base();
             if ts >= t0 && ts <= t1 {
                 let frac = (ts - t0) / (t1 - t0);
-                let g0 = w[0].1.as_db();
-                let g1 = w[1].1.as_db();
-                return Decibel::new(g0 + frac * (g1 - g0));
+                let g0 = w[0].1.in_unit::<Decibel>();
+                let g1 = w[1].1.in_unit::<Decibel>();
+                return PowerLevel::from_unit::<Decibel>(g0 + frac * (g1 - g0));
             }
         }
         self.knots[N - 1].1
@@ -1110,7 +1168,7 @@ impl<const N: usize> PiecewiseLinearTgc<N> {
 impl<const N: usize> TgcGainCurve for PiecewiseLinearTgc<N> {
     #[inline]
     fn linear_gain_at(&self, t: Instant) -> Dimensionless {
-        Dimensionless::from_base(self.gain_db_at(t).to_amplitude_ratio())
+        self.gain_db_at(t).linear_amplitude_ratio()
     }
 }
 
@@ -1309,9 +1367,11 @@ impl LnaNoiseModel {
         &self,
         z_s: Complex64,
         temp: ThermodynamicTemperature,
-    ) -> Result<Decibel, ReceiverError> {
+    ) -> Result<NoiseFigure, ReceiverError> {
         let f = self.noise_factor(z_s, temp)?;
-        Ok(Decibel::from_power_ratio(f.into_base()))
+        NoiseFigure::from_noise_factor(f).ok_or(ReceiverError::InvalidThermalNoise(
+            "computed noise factor must be finite and >= 1",
+        ))
     }
 
     /// Theoretical minimum noise factor `F_min = 1 + (e_n i_n / (2 k_B T)) * (Re(rho) + sqrt(1 - Im(rho)^2))`.
