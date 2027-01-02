@@ -23,7 +23,9 @@ impl CopperWeightOz {
     /// Weight in oz/ft².
     #[must_use]
     pub const fn from_oz_per_ft2(oz: f64) -> Self {
-        Self(SurfaceMassDensity::from_base(oz * OuncePerSquareFoot::SCALE))
+        Self(SurfaceMassDensity::from_base(
+            oz * OuncePerSquareFoot::SCALE,
+        ))
     }
 
     /// Construct directly from a typed `SurfaceMassDensity`.

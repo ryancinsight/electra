@@ -713,9 +713,9 @@ pub struct DirectSemiconductorDetector {
     /// Applied detector reverse bias `V_bias`.
     pub bias_voltage: ElectricPotential,
     /// Electron mobility-lifetime product `mu_e * tau_e` (`m^2 / V`).
-    pub mu_tau_e_m2_per_v: f64,
+    pub mu_tau_e: MobilityLifetime,
     /// Hole mobility-lifetime product `mu_h * tau_h` (`m^2 / V`).
-    pub mu_tau_h_m2_per_v: f64,
+    pub mu_tau_h: MobilityLifetime,
     /// Bulk leakage current `I_leak`.
     pub leakage_current: ElectricCurrent,
     /// Detector capacitance `C_det`.
@@ -744,8 +744,8 @@ impl DirectSemiconductorDetector {
             w_pair: Self::energy_from_ev(3.6),
             thickness,
             bias_voltage,
-            mu_tau_e_m2_per_v: 1.0e-4, // 1 cm^2/V
-            mu_tau_h_m2_per_v: 3.0e-5, // 0.3 cm^2/V
+            mu_tau_e: MobilityLifetime::from_base(1.0e-4), // 1 cm^2/V
+            mu_tau_h: MobilityLifetime::from_base(3.0e-5), // 0.3 cm^2/V
             leakage_current,
             c_det,
             r_det: ElectricalImpedance::from_base(1e10),
@@ -765,8 +765,8 @@ impl DirectSemiconductorDetector {
             w_pair: Self::energy_from_ev(2.96),
             thickness,
             bias_voltage,
-            mu_tau_e_m2_per_v: 1.0e-3,
-            mu_tau_h_m2_per_v: 1.0e-3,
+            mu_tau_e: MobilityLifetime::from_base(1.0e-3),
+            mu_tau_h: MobilityLifetime::from_base(1.0e-3),
             leakage_current,
             c_det,
             r_det: ElectricalImpedance::from_base(1e11),
@@ -786,8 +786,8 @@ impl DirectSemiconductorDetector {
             w_pair: Self::energy_from_ev(4.43),
             thickness,
             bias_voltage,
-            mu_tau_e_m2_per_v: 1.0e-7, // 1e-3 cm^2/V
-            mu_tau_h_m2_per_v: 5.0e-9, // 5e-5 cm^2/V
+            mu_tau_e: MobilityLifetime::from_base(1.0e-7), // 1e-3 cm^2/V
+            mu_tau_h: MobilityLifetime::from_base(5.0e-9), // 5e-5 cm^2/V
             leakage_current,
             c_det,
             r_det: ElectricalImpedance::from_base(1e10),
@@ -820,16 +820,16 @@ impl DirectSemiconductorDetector {
             ));
         }
         nonnegative(
-            self.mu_tau_e_m2_per_v,
+            self.mu_tau_e.into_base(),
             "invalid electron mobility-lifetime product",
         )?;
         nonnegative(
-            self.mu_tau_h_m2_per_v,
+            self.mu_tau_h.into_base(),
             "invalid hole mobility-lifetime product",
         )?;
         let e_field = v / d;
-        let lam_e = self.mu_tau_e_m2_per_v * e_field;
-        let lam_h = self.mu_tau_h_m2_per_v * e_field;
+        let lam_e = self.mu_tau_e.into_base() * e_field;
+        let lam_h = self.mu_tau_h.into_base() * e_field;
         // Avoid cancellation for nearly complete charge collection (drift length >> d).
         let contribution = |distance: f64, lambda: f64| {
             if distance == 0.0 || lambda == 0.0 {
@@ -1506,5 +1506,78 @@ impl<const SHAPER_ORDER: usize> ChargeSensitiveAmplifier<SHAPER_ORDER> {
             prev_node = next_node;
         }
         Ok(())
+    }
+}
+
+/// Carrier mobility multiplied by trapping lifetime, in square metres per volt.
+pub type MobilityLifetime = <Area as std::ops::Div<ElectricPotential>>::Output;
+
+impl DirectSemiconductorDetector {
+    /// Gaussian FWHM in deposited energy at a known depth. Independent Fano
+    /// and electronics noise, with depth-corrected mean collection. Additional
+    /// trapping variance, incomplete shaping and pile-up are excluded.
+    pub fn energy_fwhm(
+        &self,
+        energy: Energy,
+        depth: Length,
+        fano: Dimensionless,
+        enc: ElectricCharge,
+    ) -> Result<Energy, DetectorError> {
+        let deposited = nonnegative(energy.into_base(), "invalid deposited energy")?;
+        let factor = nonnegative(fano.into_base(), "invalid Fano factor")?;
+        let electrons =
+            nonnegative(enc.into_base(), "invalid noise charge")? / *ELEMENTARY_CHARGE.as_base();
+        let collection = self.hecht_cce(depth)?.into_base();
+        let w = self.w_pair.into_base();
+        if !(w.is_finite() && w > 0. && collection.is_finite() && collection > 0.) {
+            return Err(DetectorError::InvalidParameter(
+                "invalid ionization or collection",
+            ));
+        }
+        let sigma = (factor * (deposited / w))
+            .sqrt()
+            .hypot(electrons / collection);
+        let width = (8.0 * std::f64::consts::LN_2).sqrt() * w * sigma;
+        Ok(Energy::from_base(nonnegative(
+            width,
+            "unrepresentable energy width",
+        )?))
+    }
+}
+
+impl TransimpedanceAmplifier {
+    /// Integrate one-sided noise through the finite-gain transimpedance.
+    /// Assumes white detector noise. Refine the grid to resolve narrow peaks.
+    pub fn output_noise_rms(
+        &self,
+        c_det: Capacitance,
+        noise: CurrentNoisePsd,
+        grid: &[Frequency],
+    ) -> Result<ElectricPotential, DetectorError> {
+        nonnegative(c_det.into_base(), "invalid detector capacitance")?;
+        nonnegative(noise.into_base(), "invalid detector PSD")?;
+        let invalid =
+            DetectorError::InvalidParameter("expected an increasing nonnegative frequency grid");
+        if grid.len() < 2 {
+            return Err(invalid);
+        }
+        let mut variance = 0.;
+        let mut previous: Option<(f64, f64)> = None;
+        for &freq in grid {
+            let f = nonnegative(freq.into_base(), "invalid frequency")?;
+            let density = self.input_noise_current_psd(c_det, noise, freq).into_base()
+                * self.closed_loop_transimpedance(c_det, freq).norm_sqr();
+            nonnegative(density, "invalid output PSD")?;
+            if let Some((last, value)) = previous {
+                if f <= last {
+                    return Err(invalid);
+                }
+                variance += (f - last) * (0.5 * value + 0.5 * density);
+            }
+            previous = Some((f, density));
+        }
+        Ok(ElectricPotential::from_base(
+            nonnegative(variance, "invalid output variance")?.sqrt(),
+        ))
     }
 }

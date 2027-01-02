@@ -21,8 +21,16 @@ Run from the workspace root with ngspice on PATH or a Linux installation of libn
 ```sh
 set -o pipefail
 cargo run --locked --release -p electra-ac --example matching_reference | python3 scripts/matching-reference.py
-cargo test --locked -p electra-ac --test matching --test piezo_stack --test bvd_modes
+cargo test --locked -p electra-ac --test matching --test manufacturing --test mems_dielectric --test piezo_stack --test bvd_modes
 cargo test --locked -p electra-circuit --test ultrasound_tx_rx --test ultrasound_receiver --test detectors_readout --test piezo_modal_array
 ```
 
 The AC comparison uses independent series RLC decks at 220 kHz, 1 MHz, 2 MHz and 4 MHz, each at three relative frequencies and two Q values. It does not validate nonlinear switch dynamics or material parameters.
+
+## Qualification limits
+
+The manufacturing test uses deterministic synthetic lots with correlated shifts, multiple thermal offsets and frequency-dependent component loss. The controller tests include stale observations, abrupt detuning and recovery. Passing these scenarios provides a regression check. Estimating production yield requires measured joint distributions and independent validation lots.
+
+Use peak sinusoidal voltage in dielectric_loss_power. For detectors, energy_fwhm models Fano and input charge fluctuations at a specified interaction depth. Integrate TIA noise with output_noise_rms over a resolved frequency grid. The integral excludes out-of-band contributions. Refine the grid around resonances before using the estimate.
+
+Run `python3 scripts/qualify-frontend.py` to compare caller-owned and allocating paths in an optimized external consumer.

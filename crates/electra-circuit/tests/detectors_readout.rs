@@ -298,8 +298,8 @@ fn sipm_pmt_czt_hecht_and_scintillator_benchmarks() {
     );
 
     let mut high_transport = czt;
-    high_transport.mu_tau_e_m2_per_v = 1e16;
-    high_transport.mu_tau_h_m2_per_v = 1e16;
+    high_transport.mu_tau_e = electra_circuit::detectors::MobilityLifetime::from_base(1e16);
+    high_transport.mu_tau_h = electra_circuit::detectors::MobilityLifetime::from_base(1e16);
     assert_eq!(
         high_transport
             .hecht_cce(Length::from_base(1e-3))
@@ -413,4 +413,56 @@ fn finite_gain_tia_rejects_infeasible_damping_and_recovers_butterworth_shape() {
             assert!((measured - expected).abs() < 1e-12);
         }
     }
+}
+
+#[test]
+fn detector_width_and_band_noise_are_dimensionally_distinct() {
+    use aequitas::systems::si::quantities::ElectricCharge;
+    let si = DirectSemiconductorDetector::silicon(
+        Length::from_base(300e-6),
+        ElectricPotential::from_base(100.),
+        Capacitance::from_base(5e-12),
+        ElectricCurrent::from_base(1e-10),
+    );
+    let ev = DirectSemiconductorDetector::energy_from_ev;
+    let depth = Length::from_base(150e-6);
+    let fano = Dimensionless::from_base(0.12);
+    let width = si
+        .energy_fwhm(ev(5900.), depth, fano, ElectricCharge::default())
+        .unwrap();
+    let reference = 2.3548200450309493 * (0.12_f64 * 5900. * 3.6).sqrt();
+    assert!((width.into_base() / ev(1.).into_base() - reference).abs() < 1e-10);
+    assert!(
+        si.energy_fwhm(ev(5900.), depth, fano, ElectricCharge::from_base(1e-17))
+            .unwrap()
+            > width
+    );
+
+    let tia = TransimpedanceAmplifier::new(
+        ElectricalImpedance::from_base(1e5),
+        Capacitance::from_base(1e-12),
+        Frequency::from_base(1e8),
+        1e5,
+        Capacitance::from_base(2e-12),
+        VoltageAmplitudeSpectralDensity::from_base(2e-9),
+        CurrentAmplitudeSpectralDensity::from_base(1e-12),
+        ThermodynamicTemperature::from_base(300.),
+    )
+    .unwrap();
+    let noise = CurrentNoisePsd::from_base(1e-22);
+    let f = Frequency::from_base;
+    let rms = |grid: &[Frequency]| tia.output_noise_rms(si.c_det, noise, grid);
+    assert!(rms(&[f(1.), f(1.)]).is_err());
+    assert!(rms(&[f(2.), f(1.)]).is_err());
+    let low = rms(&[f(0.), f(1.)]).unwrap().into_base();
+    let high = rms(&[f(0.), f(4.)]).unwrap().into_base();
+    assert!((high / low - 2.).abs() < 1e-8);
+    let integrate = |n: usize| {
+        rms(&(0..=n)
+            .map(|i| f(1e7 * i as f64 / n as f64))
+            .collect::<Vec<_>>())
+        .unwrap()
+        .into_base()
+    };
+    assert!((integrate(2048) / integrate(4096) - 1.).abs() < 1e-6);
 }
