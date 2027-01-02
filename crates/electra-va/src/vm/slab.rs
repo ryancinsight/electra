@@ -230,7 +230,7 @@ impl VaInstance {
                     if !r.is_finite() {
                         return None;
                     }
-                    eval_ints[idx] = r as i64;
+                    eval_ints[idx] = real_to_int(r)?;
                 }
                 Op::ToBool(v) => {
                     let idx = ir.values[inst.dst?.0 as usize].bank_index as usize;

@@ -306,6 +306,6 @@ mod real;
 mod slab;
 use derivatives::{eval_binary_slab, eval_unary_slab};
 use initialization::run_init_insts;
-use integer::{binary_integer, compare_integer, compare_real, unary_integer};
+use integer::{binary_integer, compare_integer, compare_real, real_to_int, unary_integer};
 use limit::{fetlim, limvds, pnjlim};
 use real::{binary_real, eval_binary_dual, eval_unary_dual, unary_real};

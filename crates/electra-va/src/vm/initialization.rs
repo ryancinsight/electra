@@ -125,7 +125,8 @@ pub(super) fn run_init_insts(
                 if !r.is_finite() {
                     return Err(fail("non-finite real-to-int conversion during init"));
                 }
-                ints[ir.values[dst.0 as usize].bank_index as usize] = r as i64;
+                ints[ir.values[dst.0 as usize].bank_index as usize] = real_to_int(r)
+                    .ok_or_else(|| fail("real-to-int conversion out of range during init"))?;
             }
             Op::ToBool(v) => {
                 let dst = inst.dst.expect("dst");
