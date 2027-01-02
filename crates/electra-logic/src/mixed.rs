@@ -160,8 +160,10 @@ impl Mixed {
             signals: self.signals.as_deref(),
         };
         let analog = circuit.transient_controlled(spec, ic, options, accuracy, control)?;
-        if spec.stop > bridge.logic.now() {
-            bridge.logic.advance(spec.stop).map_err(wrong)?;
+        let stop =
+            crate::Instant::new(spec.stop).map_err(|_| wrong(LogicError::Until(spec.stop)))?;
+        if stop > bridge.logic.now() {
+            bridge.logic.advance(stop).map_err(wrong)?;
         }
         Ok(MixedRun {
             analog,
@@ -178,7 +180,7 @@ struct Bridge {
 
 impl Controller for Bridge {
     fn next_event(&mut self) -> Option<Time> {
-        self.logic.next_event()
+        self.logic.next_event().map(crate::Instant::into_time)
     }
 
     fn act(
@@ -189,15 +191,16 @@ impl Controller for Bridge {
     ) -> Result<(), String> {
         let logic = &mut self.logic;
         let wrong = |error: LogicError| error.to_string();
+        let instant = crate::Instant::new(now).map_err(|_| wrong(LogicError::Until(now)))?;
         // First up to this instant, and then the inputs at it.
-        logic.advance(now).map_err(wrong)?;
+        logic.advance(instant).map_err(wrong)?;
         for (net, above) in self.inputs.iter().zip(above) {
             let level = above.map_or(Level::Unknown, Level::from);
             if logic.level(*net) != level {
                 logic.set(*net, level).map_err(wrong)?;
             }
         }
-        logic.advance(now).map_err(wrong)?;
+        logic.advance(instant).map_err(wrong)?;
         for (at, (net, driver)) in self.outputs.iter().enumerate() {
             let to = driver.volts(logic.level(*net));
             outputs.ramp(at, to, [driver.fall, driver.rise]);

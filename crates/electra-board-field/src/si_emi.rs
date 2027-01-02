@@ -80,7 +80,15 @@ pub fn crosstalk_coupling(spacing: Length, height: Length) -> Dimensionless {
     Dimensionless::from_base(1. / (1. + r * r))
 }
 
-/// Differential (odd-mode) impedance `2 · Z₀ · (1 - k)` of a loosely-coupled microstrip pair.
+/// Differential impedance `Z_diff = 2 · Z_0o` of a symmetric edge-coupled microstrip pair
+/// with trace width `w`, substrate height `h`, edge-to-edge spacing `s`, and relative
+/// permittivity `er`.
+///
+/// Uses the closed-form quasi-static odd-mode equations of M. Kirschning and R. H. Jansen,
+/// *"Accurate Wide-Range Design Equations for the Frequency-Dependent Characteristic of
+/// Parallel Coupled Microstrip Lines,"* IEEE Trans. MTT, vol. 32, no. 1, pp. 83–90, Jan. 1984
+/// (valid across `0.1 <= w/h <= 10`, `0.1 <= s/h <= 10`, `1 <= er <= 18`). Tends to `2 · Z₀`
+/// for wide spacing (`s/h -> ∞`) and remains finite as `s -> 0`.
 #[must_use]
 pub fn differential_microstrip_impedance(
     w: Length,
@@ -88,9 +96,53 @@ pub fn differential_microstrip_impedance(
     s: Length,
     er: Dimensionless,
 ) -> ElectricalImpedance {
+    let hm = h.into_base();
+    let wm = w.into_base();
+    let sm = s.into_base();
+    let e = er.into_base();
+    if !(hm.is_finite() && hm > 0. && wm.is_finite() && wm > 0. && e.is_finite() && e >= 1.) {
+        return ElectricalImpedance::default();
+    }
     let z0 = microstrip_impedance(w, h, er).into_base();
-    let k = crosstalk_coupling(s, h).into_base();
-    ElectricalImpedance::from_base(2. * z0 * (1. - k))
+    let eeff = microstrip_effective_er(w, h, er).into_base();
+    let u = (wm / hm).max(1e-6);
+    if !sm.is_finite() {
+        return ElectricalImpedance::from_base(2. * z0);
+    }
+    // Clamp tiny/non-positive spacing to a finite tight-coupling floor so Z_diff stays positive
+    // and never diverges or collapses to zero as s -> 0.
+    let g = (sm / hm).max(0.01);
+    if g > 1e3 {
+        return ElectricalImpedance::from_base(2. * z0);
+    }
+
+    // Odd-mode static effective permittivity (Kirschning & Jansen 1984, eqs. 4–8).
+    let a_o = 0.7287 * (eeff - 0.5 * (e + 1.)) * (1. - (-0.179 * u).exp());
+    let b_o = 0.747 * e / (0.15 + e);
+    let c_o = b_o - (b_o - 0.207) * (-0.414 * u).exp();
+    let d_o = 0.593 + 0.694 * (-0.562 * u).exp();
+    let eeff_o = (0.5 * (e + 1.) + a_o - eeff) * (-c_o * g.powf(d_o)).exp() + eeff;
+
+    // Odd-mode static characteristic impedance (Kirschning & Jansen 1984, eqs. 11–20).
+    let q1 = 0.8695 * u.powf(0.194);
+    let q2 = 1. + 0.7519 * g + 0.189 * g.powf(2.31);
+    let g10 = g.powi(10);
+    let q3 = 0.1975
+        + (16.6 + (8.4 / g).powi(6)).powf(-0.387)
+        + (g10 / (1. + (g / 3.4).powi(10))).ln() / 241.;
+    let eg = (-g).exp();
+    let q4 = 2. * q1 / (q2 * (eg * u.powf(q3) + (2. - eg) * u.powf(-q3)));
+    let q5 = 1.794 + 1.14 * (1. + 0.638 / (g + 0.517 * g.powf(2.43))).ln();
+    let q6 = 0.2305
+        + (g10 / (1. + (g / 5.8).powi(10))).ln() / 281.3
+        + (1. + 0.598 * g.powf(1.154)).ln() / 5.1;
+    let q7 = (10. + 190. * g * g) / (1. + 82.3 * g * g * g);
+    let q8 = (-6.5 - 0.95 * g.ln() - (g / 0.15).powi(5)).exp();
+    let q9 = q7.ln() * (q8 + 1. / 16.5);
+    let q10 = (q2 * q4 - q5 * (u.ln() * q6 * u.powf(-q9)).exp()) / q2;
+
+    let z0_odd = z0 * (eeff / eeff_o).sqrt() / (1. - (z0 / 377.) * eeff.sqrt() * q10);
+    ElectricalImpedance::from_base(2. * z0_odd)
 }
 
 /// Upper target line impedance `z_driver · (1 + Γ_max) / (1 - Γ_max)` for reflection coefficient
@@ -172,7 +224,15 @@ pub fn risetime_degradation(
     let z0 = microstrip_impedance(w, h, er).into_base().max(1.);
     let r_prime = rs / (w.into_base() + t_cu).max(1e-12);
     let alpha_c = r_prime / (2. * z0);
-    let alpha_d = PI * f_hz * eeff.sqrt() * tan_delta.into_base() / c;
+    // Microstrip inhomogeneous dielectric filling factor (Pozar / Hammerstad–Jensen):
+    // α_d = (π f / c) · (ε_r / (ε_r - 1)) · ((ε_eff - 1) / √ε_eff) · tan δ, with α_d = 0 for ε_r <= 1.
+    let er_val = er.into_base();
+    let alpha_d = if er_val > 1. {
+        PI * f_hz * (er_val / (er_val - 1.)) * ((eeff - 1.) / eeff.sqrt()) * tan_delta.into_base()
+            / c
+    } else {
+        0.
+    };
     let bandwidth = Frequency::from_unit::<Prefixed<Giga, Hertz>>(1.);
     let edge = Dimensionless::from_base(0.35) / bandwidth;
     ReciprocalLength::from_base(alpha_c + alpha_d) * edge
