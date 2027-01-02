@@ -104,12 +104,18 @@ impl System {
 
     /// Add a current through a part to the sums for the right-hand sides of its nodes, or of the
     /// islands that stand for them.
+    #[inline]
     pub(in crate::analysis::mna) fn inject(
         &self,
         ends: [usize; 2],
         amperes: crate::ElectricCurrent,
         injections: &mut [CurrentSum],
     ) {
+        if self.islands.is_empty() {
+            injections[ends[0]].add(-amperes);
+            injections[ends[1]].add(amperes);
+            return;
+        }
         for (node, amperes) in ends.into_iter().zip([-amperes, amperes]) {
             let island = self.islands.of(node);
             if island == 0 || self.islands.nodes[island - 1] != node {
@@ -127,9 +133,6 @@ impl System {
         out: &mut [f64],
         carry: &mut [f64],
     ) {
-        if self.islands.is_empty() {
-            return;
-        }
         for &row in &self.islands.nodes {
             (out[row], carry[row]) = (rhs[row], 0.);
         }

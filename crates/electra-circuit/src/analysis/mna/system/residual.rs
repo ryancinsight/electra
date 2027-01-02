@@ -161,7 +161,9 @@ impl System {
             out[row] = sum;
             carry[row] += error;
         });
-        self.island_residual(x, rhs, out, carry);
+        if !self.islands.is_empty() {
+            self.island_residual(x, rhs, out, carry);
+        }
         // Attached terms may also reach the reference, which has no equation.
         out[0] = 0.;
         carry[0] = 0.;
