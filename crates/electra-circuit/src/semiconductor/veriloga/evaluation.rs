@@ -1,7 +1,7 @@
 //! A single successful voltage-only evaluation can serve both load and charge.
 //! A Weak pointer pins the allocation identity against address reuse without
 //! retaining the instance's compiled model, parameters or initial values.
-use electra_va::{VaEvalResult, VaInstance};
+use electra_va::{AnalysisKind, VaEvalResult, VaInstance, current_analysis};
 use std::{
     cell::RefCell,
     sync::{Arc, Weak},
@@ -11,6 +11,7 @@ use std::{
 struct Evaluation {
     owner: Weak<VaInstance>,
     key: Vec<f64>,
+    analysis: AnalysisKind,
     out: VaEvalResult,
 }
 thread_local! {static LAST:RefCell<Evaluation>=RefCell::default();}
@@ -26,6 +27,7 @@ impl Evaluation {
     }
     fn matches(&self, instance: &Arc<VaInstance>, volts: &[f64]) -> bool {
         std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(instance))
+            && self.analysis == current_analysis()
             && self.key.len() == volts.len()
             && self
                 .key
@@ -52,6 +54,7 @@ impl Evaluation {
             && self.key.try_reserve_exact(volts.len()).is_ok()
         {
             self.key.extend_from_slice(volts);
+            self.analysis = current_analysis();
             self.owner = Arc::downgrade(instance);
         }
         if self.capacity() > Self::MAX_VALUES {

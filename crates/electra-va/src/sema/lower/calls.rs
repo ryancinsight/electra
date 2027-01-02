@@ -199,34 +199,43 @@ impl Lowerer<'_> {
             });
         }
 
-        // 5. `analysis("noise")` -> `IsNoiseEval`; other `analysis(...)` fold to `false` so
-        //    reactive `else` branches remain active for `CompactModelPlugin::stored`.
+        // 5. `analysis(...)` -> `Op::Analysis(mask)` over the current analysis kind.
+        //    Unknown names are rejected.
         if callee == "analysis" {
-            if args.len() != 1 {
+            if args.is_empty() {
                 return Err(Diagnostic::new(
                     DiagnosticKind::Semantic,
                     span,
-                    format!("`analysis` expects 1 string argument, got {}", args.len()),
+                    "`analysis` expects at least 1 string argument, got 0".to_owned(),
                 ));
             }
-            let ExprKind::Str(kind) = &args[0].kind else {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::Semantic,
-                    args[0].span,
-                    "`analysis(...)` argument must be a string literal",
-                ));
-            };
-            let v = if kind.eq_ignore_ascii_case("noise") {
-                self.emit_val(
-                    ValueType::Bool,
-                    BiasClass::Bias,
-                    Op::IsNoiseEval,
-                    span,
-                    None,
-                )
-            } else {
-                self.const_bool(false, span)
-            };
+            let mut mask = 0u8;
+            for arg in args {
+                let ExprKind::Str(kind) = &arg.kind else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::Semantic,
+                        arg.span,
+                        "`analysis(...)` argument must be a string literal",
+                    ));
+                };
+                let Some(bit) = crate::analysis::analysis_flag::of_name(kind) else {
+                    return Err(Diagnostic::new(
+                        DiagnosticKind::Semantic,
+                        arg.span,
+                        format!(
+                            "unknown `analysis(...)` name '{kind}'; expected nodeset, static, ic, dc, tran, ac, or noise"
+                        ),
+                    ));
+                };
+                mask |= bit;
+            }
+            let v = self.emit_val(
+                ValueType::Bool,
+                BiasClass::Bias,
+                Op::Analysis(mask),
+                span,
+                None,
+            );
             return Ok(AffineVal::pure(v));
         }
 

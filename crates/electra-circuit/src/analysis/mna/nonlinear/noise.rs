@@ -132,8 +132,17 @@ impl SmallSignal<'_, '_> {
         };
 
         // Reconstruct opened node voltages to evaluate semiconductor shot/thermal noise.
-        let dc_volts: Vec<f64> = self
-            .dc
+        // Verilog-A `analysis()`: the bias of a noise analysis is the noise OP (`static`, `noise`),
+        // not the AC OP that `small_signal` computed, so solve it again when a plugin is present.
+        let noise_op;
+        let dc = if self.net.net.plugins.is_empty() {
+            &self.dc
+        } else {
+            let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::NoiseOp);
+            noise_op = self.net.operating_point(self.options)?;
+            &noise_op
+        };
+        let dc_volts: Vec<f64> = dc
             .linear
             .probes
             .volts
@@ -363,6 +372,7 @@ impl SmallSignal<'_, '_> {
             }
         }
         // 4b. Pluggable compact models (`CompactModelPlugin`).
+        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::Noise);
         plugin::collect(
             &open.plugins,
             &open_volts,

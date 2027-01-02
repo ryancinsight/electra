@@ -56,7 +56,7 @@ pub enum ValueType {
 pub enum BiasClass {
     /// Depends only on constants, parameters, `$temperature`, `$mfactor`, `$param_given`.
     Init,
-    /// Depends on node potentials, branch flows, `$abstime`, or `IsNoiseEval`.
+    /// Depends on node potentials, branch flows, `$abstime`, or `IsNoiseEval`, or `Analysis`.
     Bias,
 }
 
@@ -245,6 +245,9 @@ pub enum Op {
     Abstime,
     /// True only during scalar `noise_sources` evaluation; false during `load`/`stored`.
     IsNoiseEval,
+    /// `analysis(...)`: true when the current analysis matches any of the queried
+    /// [`crate::analysis_flag`] bits. During noise evaluation it answers as `Noise`.
+    Analysis(u8),
     /// Potential difference `V(pos) - V(neg)` (or `Temp(pos) - Temp(neg)`).
     NodeDiff {
         /// Positive node.

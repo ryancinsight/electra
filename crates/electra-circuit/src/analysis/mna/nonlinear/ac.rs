@@ -75,6 +75,8 @@ pub struct SmallSignal<'c, 'm> {
     pub(crate) net: &'c NonlinearCircuit<'m>,
     pub(super) dc: NonlinearPoint<'c>,
     limits: MnaOptions,
+    /// The options of the operating point, to solve it again for another analysis.
+    pub(super) options: NewtonOptions,
     pub(crate) stamps: Vec<Stamp>,
     /// Lines and n-ports.
     pub(super) ports: Ports,
@@ -181,6 +183,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         net: &'c NonlinearCircuit<'m>,
         options: NewtonOptions,
     ) -> Result<Self, NonlinearError> {
+        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::AcOp);
         let dc = net.operating_point(options)?;
         let volts = dc.linear.probes.volts.iter();
         let volts: Vec<f64> = volts.map(|(_, v)| v.into_base()).collect();
@@ -244,6 +247,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
             add(a, b, [0., -henries * columns[b]]);
             add(b, a, [0., -henries * columns[a]]);
         }
+        let _analysis = electra_va::AnalysisGuard::enter(electra_va::AnalysisKind::Ac);
         let leakage = options.leakage.into_base();
         stamp_devices(&open.diodes, &volts, leakage, &mut add)
             .and_then(|()| stamp_devices(&open.bipolars, &volts, leakage, &mut add))
@@ -276,6 +280,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
         Ok(Self {
             net,
             dc,
+            options,
             limits: MnaOptions {
                 current_absolute: options.current_absolute,
                 voltage_absolute: options.voltage_absolute,
@@ -448,6 +453,7 @@ impl<'c, 'm> SmallSignal<'c, 'm> {
                 currents: Vec::new(),
             },
             limits: self.limits,
+            options: self.options,
             stamps: self.stamps.clone(),
             ports: self.ports.clone(),
             units: self.units.clone(),

@@ -161,6 +161,10 @@ impl VaInstance {
                     let idx = ir.values[inst.dst?.0 as usize].bank_index as usize;
                     eval_bools[idx] = false;
                 }
+                Op::Analysis(mask) => {
+                    let idx = ir.values[inst.dst?.0 as usize].bank_index as usize;
+                    eval_bools[idx] = crate::analysis::current_analysis().matches(mask);
+                }
                 Op::NodeDiff { pos, neg } => {
                     let idx = ir.values[inst.dst?.0 as usize].bank_index as usize;
                     let p = pos.0 as usize;
