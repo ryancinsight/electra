@@ -7,7 +7,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-WORKSPACE = {"electra-network", "electra-graph", "electra-quantum", "electra-logic", "electra-circuit", "electra-ac", "electra-schematic", "electra-board", "electra-board-field", "electra-review", "electra-va"}
+WORKSPACE = {"electra-network", "electra-graph", "electra-quantum", "electra-logic", "electra-circuit", "electra-ac", "electra-schematic", "electra-board", "electra-board-field", "electra-review", "electra-va", "electra-va-circuit"}
 PROVIDERS = {"athena-core": "athena", "aequitas": "aequitas", "eunomia": "eunomia", "horae-time": "horae", "proteus-mat": "proteus", "tyche-core": "tyche"}
 # The default policy records exact parent, registry artifact and upstream
 # repository. The strict policy permits no exceptions, including these.

@@ -25,7 +25,13 @@ def execute(source, mode):
     deps = {}
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=30).strip()
-    for name in ["electra-va", "electra-circuit"]:
+    embedded = mode == "baseline" and not (source / "crates/electra-va-circuit").exists()
+    names = ["electra-va", "electra-circuit"]
+    if not embedded:
+        names.append("electra-va-circuit")
+    if mode == "archives":
+        names.append("electra-ac")
+    for name in names:
         path = source / "crates" / name
         if mode == "archives":
             manifest = root / "crates" / name / "Cargo.toml"
@@ -47,6 +53,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 [features]
+embedded = []
 meter = ["dep:stats_alloc"]
 [dependencies]
 tracing = "=0.1.44"
@@ -55,11 +62,17 @@ stats_alloc = {{ version = "=0.1.10", optional = true }}
 electra-va = {{ path = {deps["electra-va"]} }}
 electra-circuit = {{ path = {deps["electra-circuit"]} }}
 '''
+        if not embedded:
+            manifest += f'electra-va-circuit = {{ path = {deps["electra-va-circuit"]} }}\n'
         if mode == "archives":
-            # The staged Circuit manifest names its unpublished provider by version.
-            manifest += f'[patch.crates-io]\nelectra-va = {{ path = {deps["electra-va"]} }}\n'
+            # The staged Circuit and adapter must resolve the same staged AC.
+            manifest += '[patch.crates-io]\n'
+            for name in ["electra-va", "electra-circuit", "electra-ac"]:
+                manifest += f'{name} = {{ path = {deps[name]} }}\n'
         (project / "Cargo.toml").write_text(manifest)
         for flags in (["--features", "meter"], ["--locked"]):
+            if embedded:
+                flags.extend(["--features", "embedded"])
             subprocess.run(["cargo", "run", "--release", *flags], cwd=project,
                            env=env, timeout=420, check=True)
 

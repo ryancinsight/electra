@@ -191,10 +191,8 @@ impl VaInstance {
                 Op::RealToInt(v) => {
                     let dst = inst.dst?;
                     let r = read_r(v, eval_reals).v;
-                    if !r.is_finite() {
-                        return None;
-                    }
-                    eval_ints[ir.values[dst.0 as usize].bank_index as usize] = r as i64;
+
+                    eval_ints[ir.values[dst.0 as usize].bank_index as usize] = truncate(r)?;
                 }
                 Op::ToBool(v) => {
                     let dst = inst.dst?;
