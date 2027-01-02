@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board-field"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "aequitas 0.14.4",
  "electra-ac",

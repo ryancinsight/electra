@@ -273,6 +273,7 @@ impl ModalElement {
         added_mass: Option<&[Mass]>,
     ) -> Result<ModalNortonCompanion, ModalError> {
         let dt_s = validate_step_inputs(self.table.mode_count(), dt, 0.0, forces_next, added_mass)?;
+        next_instant(self.state.time, dt_s)?;
         let c0 = self.table.clamped_capacitance.into_base();
         let mut g_eq = c0 / dt_s;
         let mut i_hist = -(c0 / dt_s) * self.state.prev_voltage;
@@ -315,6 +316,7 @@ impl ModalElement {
     ) -> Result<(ModalTransducerState, ModalStepOutput), ModalError> {
         let v1 = voltage_next.into_base();
         let dt_s = validate_step_inputs(self.table.mode_count(), dt, v1, forces_next, added_mass)?;
+        let end = next_instant(self.state.time, dt_s)?;
         let nm = self.table.mode_count();
         let c0 = self.table.clamped_capacitance.into_base();
         let mut next = ModalTransducerState {
@@ -323,7 +325,7 @@ impl ModalElement {
             q_ddot: vec![0.0; nm],
             prev_voltage: v1,
             prev_forces: Vec::with_capacity(nm),
-            time: self.state.time + dt_s,
+            time: end.into_time().into_base(),
         };
         let mut g_eq = c0 / dt_s;
         let mut i_motional = 0.0_f64;
@@ -366,8 +368,7 @@ impl ModalElement {
         let i_total = c0 * (v1 - self.state.prev_voltage) / dt_s + i_motional;
         let i_hist = i_total - g_eq * v1;
         let output = ModalStepOutput {
-            time: Instant::new(Time::from_base(next.time))
-                .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?,
+            time: end,
             terminal_voltage: voltage_next,
             terminal_current: ElectricCurrent::from_base(i_total),
             modal_velocities: modal_vels,
@@ -556,6 +557,20 @@ impl ModalElement {
             .collect();
         self.step_forces(dt, voltage_next, &forces, added_mass)
     }
+}
+
+/// Clock advancement is stricter than a positive duration. At a rounding
+/// tie a positive duration may leave the stored instant unchanged. Reject
+/// before constructing trial state, querying the channel or mutating buffers.
+pub(super) fn next_instant(time: f64, dt: f64) -> Result<Instant, ModalError> {
+    let next = time + dt;
+    if next <= time {
+        return Err(ModalError::InvalidStep(
+            "step does not advance simulation time",
+        ));
+    }
+    Instant::new(Time::from_base(next))
+        .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))
 }
 
 fn validate_step_inputs(
@@ -760,6 +775,7 @@ impl<const MODES: usize> FixedModalElement<MODES> {
             ));
         }
 
+        let end = next_instant(self.state.time, dt_s)?;
         let c0 = self.clamped_capacitance;
         let mut g_eq = c0 / dt_s;
         let mut i_hist = -(c0 / dt_s) * self.state.prev_voltage;
@@ -810,7 +826,7 @@ impl<const MODES: usize> FixedModalElement<MODES> {
             q_ddot: [0.0; MODES],
             prev_voltage: v1,
             prev_forces: f_ext,
-            time: self.state.time + dt_s,
+            time: end.into_time().into_base(),
         };
         let mut modal_vels = [Velocity::from_base(0.0); MODES];
         let mut modal_accels = [Acceleration::from_base(0.0); MODES];
@@ -842,11 +858,9 @@ impl<const MODES: usize> FixedModalElement<MODES> {
         }
 
         let i_total = c0 * (v1 - self.state.prev_voltage) / dt_s + i_motional;
-        let next_instant = Instant::new(Time::from_base(next.time))
-            .map_err(|_| ModalError::InvalidStep("simulation time overflowed"))?;
         self.state = next;
         Ok(FixedModalStepOutput {
-            time: next_instant,
+            time: end,
             terminal_voltage: ElectricPotential::from_base(v1),
             terminal_current: ElectricCurrent::from_base(i_total),
             modal_velocities: modal_vels,
