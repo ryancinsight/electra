@@ -1,10 +1,11 @@
 # Electra release checklist
 
-**Target · Board Field 0.18.1 · Circuit 0.20.1** ([#538](https://github.com/ryancinsight/electra/issues/538))
+**Target · Board Field 0.18.1** ([#538](https://github.com/ryancinsight/electra/issues/538))
 
 - [x] [patch] Require Board 0.13.2 and test the substrate filling term just above vacuum. Include Board Field in the board replay.
 - [x] [patch] Reject nonadvancing [modal clocks](../crates/electra-circuit/tests/modal_clock.rs) at a rounding tie and preserve the next representable advance (#612).
-- [ ] [patch] Verify patch tags, checksums and standalone consumers in [#538](https://github.com/ryancinsight/electra/issues/538).
+- [ ] [minor] Replay the clock tests on the next published Circuit line with ASM-HEMT (#599, #612).
+- [ ] [patch] Verify the Board Field tag, checksum and standalone consumers in [#538](https://github.com/ryancinsight/electra/issues/538).
 
 **Published at 6db57818** · AC 0.16.0, Board 0.13.2, Board Field 0.18.0, Circuit 0.20.0 and Review 0.5.0
 

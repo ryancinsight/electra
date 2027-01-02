@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Circuit adds the ASM-HEMT model and LEVEL=101 cards (#583).
+- Circuit rejects modal steps whose endpoint rounds back to the current instant. Use a step large enough to advance the clock. A rejected step preserves the previous state and channel time (#612).
+
 - Verilog-A 0.1.0 candidate evaluates integer subexpressions before real assignment and recomputes dependent defaults and ranges after overrides (#557). Duplicate aliases and out-of-range conversions are errors. When constructing unpublished IR directly, retain the default and range expressions and handle `ParamBoundVal::Integer`.
 
 - Verilog-A preserves directive line counts and continued escapes, scans multiline calls in linear time and retains representable slopes above a negative exponential clamp (#556, #559).
@@ -13,12 +16,11 @@
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
 - Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. `Mixed` runs it together with a circuit. See [Digital logic](docs/digital-logic.md).
 
-## Board Field 0.18.1 · Circuit 0.20.1
+## Board Field 0.18.1
 
 ### Fixed
 
 - Board Field requires Board 0.13.2, the first release with the stackup module. Update both together if a lockfile still selects Board 0.13.1. The rise-time calculation retains the substrate contribution when effective permittivity rounds to one (#538).
-- Circuit rejects modal steps whose endpoint rounds back to the current instant. Use a step large enough to advance the clock. A rejected step preserves the previous state and channel time (#612).
 
 ## AC 0.16.0 · Board 0.13.2 · Board Field 0.18.0 · Circuit 0.20.0 · Review 0.5.0
 

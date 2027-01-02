@@ -4,7 +4,7 @@
 
 The [five archive receipts](https://github.com/ryancinsight/electra/issues/538#issuecomment-8299839778) cover 816 tracked payloads. The release job and the PR gate passed. Independent full-workspace testing exposed one failure in 2,093 cases, also present in the registry probe (179 of 180 passed). The old 1 GHz rise-time reference assumed homogeneous dielectric. With the substrate fraction (1 + 1/√41)/2 the 70-digit result rounded to binary64 is 1.442278161644665 × 10⁻¹⁰ s/m. Evaluating the fraction directly also avoids cancellation immediately above unit permittivity.
 
-A consumer with Board 0.13.1 and Board Field 0.18.0 resolved but failed on six stackup imports. Board Field 0.18.1 requires Board 0.13.2. At t = 1 s, all three modal drivers accepted a half-ulp duration that changed mechanical state without clock progress. Circuit 0.20.1 validates the rounded endpoint before evaluation (#612).
+A consumer with Board 0.13.1 and Board Field 0.18.0 resolved but failed on six stackup imports. Board Field 0.18.1 requires Board 0.13.2. At t = 1 s, all three modal drivers accepted a half-ulp duration that changed mechanical state without clock progress. Circuit now validates the rounded endpoint before evaluation (#612). Main gained a public ASM-HEMT model after 6db57818, so the clock correction belongs to the next Circuit minor release (#599).
 
 ## Radiation response
 
