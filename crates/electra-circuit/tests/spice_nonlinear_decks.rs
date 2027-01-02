@@ -505,7 +505,7 @@ fn unsupported_statements_are_refused_with_their_line() {
         (diode("D(IS=1e-14 IS=2e-14)"), 6, "duplicate"),
         (diode("D(IS=1e-14 N)"), 6, "'N'"),
         (diode("NPN(IS=1e-14)"), 5, "another kind"),
-        (diode("NJF(BETA=1m)"), 6, "'NJF'"),
+        (diode("NMF(BETA=1m)"), 6, "'NMF'"),
         (mos("W=1u L=1u", "NMOS(LEVEL=3)"), 5, "LEVEL=3"),
         (mos("W=1u L=1u", "NMOS(TOX=20n NSUB=1e16)"), 5, "NSUB"),
         (mos("W=1u L=1u", "NMOS(LD=1u)"), 5, "effective L"),
