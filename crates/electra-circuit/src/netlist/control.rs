@@ -43,7 +43,7 @@ pub enum ControlCommand {
         /// Stop frequency token (or `{expr}`).
         stop: String,
     },
-    /// Transient time-domain sweep (`tran TSTEP TSTOP [TSTART [TMAX]]`).
+    /// Transient time-domain sweep (`tran TSTEP TSTOP [TSTART [TMAX]] [UIC]`).
     Tran {
         /// Output time step token (or `{expr}`).
         step: String,
@@ -53,6 +53,8 @@ pub enum ControlCommand {
         start: Option<String>,
         /// Optional maximum internal step token (or `{expr}`).
         max_step: Option<String>,
+        /// Whether the run starts from initial conditions and not from the operating point.
+        uic: bool,
     },
     /// Print one or more node/branch expressions (or `all`) from the latest analysis.
     Print {
@@ -372,6 +374,9 @@ pub(crate) fn parse_control_line(card: &str) -> Result<ControlCommand, String> {
     if is("tran") {
         let mut words = Vec::new();
         super::split_brace_fields_into(rest, &mut words)?;
+        let uic = words
+            .pop_if(|word| word.eq_ignore_ascii_case("uic"))
+            .is_some();
         if !(2..=4).contains(&words.len()) {
             return Err(".tran expects 2 to 4 time values".into());
         }
@@ -383,6 +388,7 @@ pub(crate) fn parse_control_line(card: &str) -> Result<ControlCommand, String> {
             stop: words[1].to_owned(),
             start: words.get(2).map(|&s| s.to_owned()),
             max_step: words.get(3).map(|&s| s.to_owned()),
+            uic,
         });
     }
     if is("print") {
@@ -530,7 +536,11 @@ impl<S: Copy> Requests<S> {
                     stop,
                     start,
                     max_step,
+                    uic,
                 } => {
+                    if *uic {
+                        return Err("uic needs the reader of nonlinear decks".into());
+                    }
                     let mut toks = vec![step.clone(), stop.clone()];
                     if let Some(s) = start {
                         toks.push(s.clone());
