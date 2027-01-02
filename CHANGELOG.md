@@ -13,7 +13,11 @@
 - Quantum 0.1.0 (new, not published) solves gate circuits without noise and with relaxation and dephasing, and gives their depth and schedule. See [Quantum gates](docs/quantum-gates.md).
 - Logic 0.1.0 (new, not published) simulates gates, flip-flops, latches, clocks and state machines event by event in steps of 1 fs, with unknown and undriven levels, setup and hold checks and VCD output. `Mixed` runs it together with a circuit. See [Digital logic](docs/digital-logic.md).
 
-## Circuit 0.20.0 · Board 0.13.2 · Review 0.5.0
+## AC 0.16.0 · Board 0.13.2 · Board Field 0.18.0 · Circuit 0.20.0 · Review 0.5.0
+
+- **Breaking.** AC modal displacements are now `Length<Complex64>`. Read the complex metres with `into_base()`. Upgrade Board Field with AC to keep the same Rust material types.
+- **Breaking.** Board Field `ampacity_check` now uses the layer count of `Board<GridSpec>`. For other board scales choose `ampacity_check_with_layers` or `ampacity_check_uniform`. Review foil losses and internal trace widths after the Dowell and layer corrections.
+- **Breaking.** Use `Instant` for modal readouts, drive samples and load-channel timestamps, `Time` for durations and `ElectricalImpedance` for the Thévenin source resistance. Convert instants to offsets with `into_time()`.
 
 - Fixed and array piezo steps reuse the same impulse response for the electrical solve and final mechanical state. `FixedModalElement` keeps it on the stack. `ArrayStepWorkspace` reserves one reusable response per mode across all elements. Use `step_into` with `UnloadedChannel` or `RadiationImpedanceChannel` to avoid per-step allocations. Custom channels can override `evaluate_loads_contiguous` to bypass the compatibility copy (#565, #585).
 

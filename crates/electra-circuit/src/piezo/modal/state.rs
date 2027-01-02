@@ -1,6 +1,8 @@
 //! Mechanical state and terminal readout at a step boundary.
+use crate::Instant;
 use aequitas::systems::si::quantities::{
-    Acceleration, ElectricConductance, ElectricCurrent, ElectricPotential, Length, Time, Velocity,
+    Acceleration, ElectricConductance, ElectricCurrent, ElectricPotential, ElectricalImpedance,
+    Length, Time, Velocity,
 };
 
 /// Per-element dynamic state of a modal reduced-order transducer (`q`, `q'`, `q''`).
@@ -54,8 +56,8 @@ impl ModalTransducerState {
 
     /// Current simulation time.
     #[must_use]
-    pub fn time(&self) -> Time {
-        Time::from_base(self.time)
+    pub fn time(&self) -> Instant {
+        Instant::new(Time::from_base(self.time)).expect("simulation time is finite")
     }
 }
 
@@ -76,9 +78,10 @@ impl ModalNortonCompanion {
     pub fn solve_terminal_voltage(
         &self,
         v_source: ElectricPotential,
-        r_source: f64,
+        r_source: ElectricalImpedance,
     ) -> ElectricPotential {
         let vs = v_source.into_base();
+        let r_source = r_source.into_base();
         if r_source <= 0.0 {
             return v_source;
         }
@@ -93,7 +96,7 @@ impl ModalNortonCompanion {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModalStepOutput {
     /// New simulation time `t + dt`.
-    pub time: Time,
+    pub time: Instant,
     /// Terminal voltage `V(t + dt)`.
     pub terminal_voltage: ElectricPotential,
     /// Total terminal current `I(t + dt) = C_0 (V_1 - V_0) / dt + Σ_m η_m q_m'(t + dt)`.

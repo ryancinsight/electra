@@ -8,6 +8,10 @@ use electra_circuit::piezo::{
     AcousticLoadChannel, CouplingConfig, ElementAcceleration, ElementDrive, ElementModalForce,
     ModalElement, ModalModeEntry, ModalPiezoArray, ModalTable, RadiationImpedanceChannel,
 };
+fn instant(t: Time) -> electra_circuit::Instant {
+    electra_circuit::Instant::new(t).unwrap()
+}
+
 fn sample(a: f64, v: &[f64]) -> ElementAcceleration {
     ElementAcceleration {
         element: 0,
@@ -27,12 +31,17 @@ fn strictly_increasing_ticks() {
     let mut out = [ElementModalForce::zero(0, 1)];
     let h = 2f64.powi(-60);
     let d = Time::from_base(h);
-    ch.evaluate_loads(d, d, &[sample(1. / h, &[])], &mut out);
+    ch.evaluate_loads(instant(d), d, &[sample(1. / h, &[])], &mut out);
     assert_eq!(out[0].modal_forces[0].into_base(), 0.5);
-    ch.evaluate_loads(Time::from_base(2. * h), d, &[sample(1. / h, &[])], &mut out);
+    ch.evaluate_loads(
+        instant(Time::from_base(2. * h)),
+        d,
+        &[sample(1. / h, &[])],
+        &mut out,
+    );
     assert_eq!(
         (out[0].modal_forces[0].into_base(), ch.committed_time()),
-        (1.5, Some(d))
+        (1.5, Some(instant(d)))
     );
 }
 
@@ -41,23 +50,33 @@ fn retry_same_and_restore() {
     let mut ch = channel();
     let mut out = [ElementModalForce::zero(0, 1)];
     let dt = Time::from_base(0.25);
-    ch.evaluate_loads(dt, dt, &[sample(2., &[4.])], &mut out);
-    ch.commit_step(dt, dt);
+    ch.evaluate_loads(instant(dt), dt, &[sample(2., &[4.])], &mut out);
+    ch.commit_step(instant(dt), dt);
     ch.evaluate_loads(
-        Time::from_base(0.75),
+        instant(Time::from_base(0.75)),
         Time::from_base(0.5),
         &[sample(-3., &[-2.])],
         &mut out,
     );
     ch.rollback_step();
-    assert_eq!(ch.committed_time(), Some(dt));
+    assert_eq!(ch.committed_time(), Some(instant(dt)));
     for a in [6., 10.] {
-        ch.evaluate_loads(Time::from_base(0.5), dt, &[sample(a, &[])], &mut out);
+        ch.evaluate_loads(
+            instant(Time::from_base(0.5)),
+            dt,
+            &[sample(a, &[])],
+            &mut out,
+        );
         assert_eq!(out[0].modal_forces[0].into_base(), 4. + 0.125 * (2. + a));
     }
-    ch.evaluate_loads(Time::from_base(0.75), dt, &[sample(2., &[])], &mut out);
+    ch.evaluate_loads(
+        instant(Time::from_base(0.75)),
+        dt,
+        &[sample(2., &[])],
+        &mut out,
+    );
     assert_eq!(out[0].modal_forces[0].into_base(), 7.);
-    assert_eq!(ch.committed_time(), Some(Time::from_base(0.5)));
+    assert_eq!(ch.committed_time(), Some(instant(Time::from_base(0.5))));
 }
 fn mode(w: f64, z: f64) -> ModalModeEntry {
     ModalModeEntry {
@@ -236,16 +255,16 @@ fn next_representable_time_commits_the_latest_trial() {
     let mut out = [ElementModalForce::zero(0, 1)];
     let t = 1e-8_f64;
     let d = Time::from_base(t);
-    ch.evaluate_loads(d, d, &[sample(0., &[-1.])], &mut out);
-    ch.evaluate_loads(d, d, &[sample(0., &[2.])], &mut out);
+    ch.evaluate_loads(instant(d), d, &[sample(0., &[-1.])], &mut out);
+    ch.evaluate_loads(instant(d), d, &[sample(0., &[2.])], &mut out);
     assert_eq!(ch.committed_time(), None);
     ch.evaluate_loads(
-        Time::from_base(t.next_up()),
+        instant(Time::from_base(t.next_up())),
         Time::from_base(t.next_up() - t),
         &[sample(0., &[])],
         &mut out,
     );
-    assert_eq!(ch.committed_time(), Some(d));
+    assert_eq!(ch.committed_time(), Some(instant(d)));
     assert_eq!(out[0].modal_forces[0].into_base(), 2.);
 }
 
@@ -319,10 +338,10 @@ fn contiguous_loads_commit_only_on_strict_time_advance() {
     for (at, v, committed) in [
         (t, -1., None),
         (t, 2., None),
-        (t.next_up(), 3., Some(Time::from_base(t))),
+        (t.next_up(), 3., Some(instant(Time::from_base(t)))),
     ] {
         ch.evaluate_loads_contiguous(
-            Time::from_base(at),
+            instant(Time::from_base(at)),
             Time::from_base(at - t.next_down()),
             1,
             1,

@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "electra-ac"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aequitas",
  "electra-network",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "electra-board-field"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "aequitas",
  "electra-ac",
@@ -78,6 +78,7 @@ version = "0.1.0"
 dependencies = [
  "aequitas",
  "electra-circuit",
+ "horae-time",
 ]
 
 [[package]]

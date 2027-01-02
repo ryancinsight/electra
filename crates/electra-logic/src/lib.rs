@@ -12,7 +12,7 @@
 //!
 //! ```
 //! use aequitas::systems::si::quantities::Time;
-//! use electra_logic::{Delay, Edge, Gate, Level, Logic, Simulation};
+//! use electra_logic::{Delay, Edge, Gate, Instant, Level, Logic, Simulation};
 //! let ns = |x: f64| Time::from_base(x * 1e-9);
 //! let mut logic = Logic::new();
 //! let (clock, late, pulse) = (logic.net("clock"), logic.net("late"), logic.net("pulse"));
@@ -20,7 +20,7 @@
 //! logic.gate("delay", Gate::Not, &[clock], late, Delay::both(ns(7.)))?;
 //! logic.gate("and", Gate::And, &[clock, late], pulse, Delay::both(ns(1.)))?;
 //! let mut simulation = Simulation::new(logic);
-//! simulation.advance(ns(250.))?;
+//! simulation.advance(Instant::new(ns(250.)).unwrap())?;
 //! // Each rising edge of the clock gives a pulse as long as the delay.
 //! let rises: Vec<Time> = simulation.edges(pulse, Edge::Rise).collect();
 //! let falls: Vec<Time> = simulation.edges(pulse, Edge::Fall).collect();
@@ -39,6 +39,7 @@ mod wave;
 
 pub use block::{Block, Drive};
 pub use error::LogicError;
+pub use horae::time::Instant;
 pub use level::{Gate, Level};
 pub use mixed::{Driver, Mixed, MixedRun};
 pub use netlist::{Delay, FlipFlop, Latch, Logic, Net};
